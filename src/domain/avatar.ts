@@ -236,6 +236,28 @@ export type AvatarErrorCode =
   | "ARTIFACT_SIZE_MISMATCH"
   | "ARTIFACT_ALREADY_EXISTS"
   | "ARTIFACT_INVALID"
+  | "REPLAY_MISMATCH"
+  | "ANSWER_EXPIRED"
+  | "ANSWER_NOT_REQUESTED"
+  | "ANSWER_ALREADY_RESOLVED"
+  | "ANSWER_SIGNATURE_INVALID"
+  | "UNTRUSTED_KEY"
+  | "ANSWER_GRANT_STALE"
+  | "ANSWER_KEY_UNPROVISIONED"
+  | "BRIDGE_REQUEST_INVALID"
+  | "BRIDGE_IDENTITY_MISMATCH"
+  | "BRIDGE_MANIFEST_MISMATCH"
+  | "BRIDGE_INGEST_DEADLINE"
+  | "BRIDGE_LATE_REQUEST"
+  | "BRIDGE_ACK_WRITE_FAILED"
+  | "RETRY_NOT_HUMAN_OWNER"
+  | "RETRY_GRANT_STALE"
+  | "RETRY_TARGET_CHANGED"
+  | "RETRY_CONFIRMATION_REQUIRED"
+  | "RETRY_CONFIRMATION_MISMATCH"
+  | "RETRY_NOT_REQUESTED"
+  | "RETRY_OLD_ANCHOR_INVALID"
+  | "BRIDGE_ANSWER_NOT_PENDING"
   | "TRANSPORT_UNAVAILABLE"
   | "AVATAR_INTERNAL_ERROR";
 
@@ -748,6 +770,12 @@ export function isValidAvatarRuntimeCapabilities(raw: unknown): boolean {
   if (!Array.isArray(raw.capabilities)) return false;
   const caps = raw.capabilities.map((x) => String(x));
   if (!caps.includes("avatarJobs") || !caps.includes("persistentSession")) return false;
+  // Phase1B is deferred-only: a v2 runtime must prove the real MCP bridge asset/profile was
+  // installed and preflighted. Missing bridge capability is an explicit legacy/unavailable gate,
+  // never a silent downgrade to a bridge-less worker.
+  if (raw.mcpClientAvailable !== true || raw.bridgeTool !== true) return false;
+  if (!caps.includes("mcpBridge") || !caps.includes("deferredOnly")) return false;
+  if (raw.inlineBrokerEnabled === true) return false;
   if (raw.aclSafe !== true) return false;
   const sids = Array.isArray(raw.allowedSids)
     ? raw.allowedSids
@@ -906,6 +934,12 @@ export interface AvatarBridgeRequestRecord {
   readonly expiresAt: string;
   readonly consumedAt: string | null;
   readonly attempts: number;
+  readonly answerSignature: Record<string, unknown> | null;
+  readonly ackJson: Record<string, unknown> | null;
+  readonly ackSha256: string | null;
+  readonly ackWrittenAt: string | null;
+  readonly ackAttempts: number;
+  readonly orphanReason: string;
   readonly rowVersion: number;
 }
 

@@ -445,7 +445,7 @@ async function main() {
       let st = SqliteStorage.open({ dataDir: mdir });
       let health = st.getMigrationHealth();
       ok(health.control.ok === true, `control migration health: ${JSON.stringify(health.control)}`);
-      eq(health.control.version, 23, "control version reaches exactly v23 (Wave2: 0018 indexes + 0019 store schema + 0020 delegations + 0021 bot kind + 0022 tool carrier grants + 0023 avatar phase1a)");
+  eq(health.control.version, 24, "control version reaches exactly v24 (Wave2: 0018 indexes + 0019 store schema + 0020 delegations + 0021 bot kind + 0022 tool carrier grants + 0023 avatar phase1a + 0024 avatar phase1b)");
       eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations WHERE version = 14").get()?.n ?? 0), 1, "0014 recorded exactly once");
       eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations WHERE version = 15").get()?.n ?? 0), 1, "0015 recorded exactly once");
       eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations WHERE version = 16").get()?.n ?? 0), 1, "0016 recorded exactly once");
@@ -521,7 +521,7 @@ async function main() {
 
       // idempotent reopen
       st = SqliteStorage.open({ dataDir: mdir });
-      eq(st.getMigrationHealth().control.version, 23, "reopen stays at v23");
+  eq(st.getMigrationHealth().control.version, 24, "reopen stays at v24");
       eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations WHERE version = 14").get()?.n ?? 0), 1, "0014 not re-applied on reopen");
       eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations WHERE version = 15").get()?.n ?? 0), 1, "0015 not re-applied on reopen");
       eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations WHERE version = 16").get()?.n ?? 0), 1, "0016 not re-applied on reopen");

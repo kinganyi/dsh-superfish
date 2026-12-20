@@ -204,6 +204,12 @@ function mapBridgeRequest(row: Record<string, unknown>): AvatarBridgeRequestReco
     expiresAt: str(row.expires_at),
     consumedAt: nstr(row.consumed_at),
     attempts: num(row.attempts),
+    answerSignature: jsonObjectOrNull(row.answer_signature_json),
+    ackJson: jsonObjectOrNull(row.ack_json),
+    ackSha256: nstr(row.ack_sha256),
+    ackWrittenAt: nstr(row.ack_written_at),
+    ackAttempts: num(row.ack_attempts),
+    orphanReason: str(row.orphan_reason),
     rowVersion: num(row.row_version, 1),
   };
 }
@@ -416,6 +422,167 @@ export interface AvatarOutboxFilter {
 
 const OUTBOX_SELECT = `SELECT * FROM sf_avatar_outbox`;
 
+export interface AvatarBridgeRequestPatch {
+  readonly status?: AvatarBridgeRequestRecord["status"];
+  readonly answerJson?: Record<string, unknown> | null;
+  readonly answerHash?: string | null;
+  readonly answerVersion?: number;
+  readonly resolutionKind?: AvatarBridgeRequestRecord["resolutionKind"];
+  readonly resolvedBy?: string | null;
+  readonly resumeJobId?: string | null;
+  readonly resumeState?: AvatarBridgeRequestRecord["resumeState"];
+  readonly confirmationRef?: string | null;
+  readonly grantId?: string | null;
+  readonly grantVersion?: number | null;
+  readonly targetVersion?: string | null;
+  readonly targetHash?: string | null;
+  readonly answeredAt?: string | null;
+  readonly expiresAt?: string;
+  readonly consumedAt?: string | null;
+  readonly attempts?: number;
+  readonly answerSignature?: Record<string, unknown> | null;
+  readonly ackJson?: Record<string, unknown> | null;
+  readonly ackSha256?: string | null;
+  readonly ackWrittenAt?: string | null;
+  readonly ackAttempts?: number;
+  readonly orphanReason?: string;
+}
+
+const BRIDGE_REQUEST_PATCH_COLUMNS: Readonly<Record<string, string>> = {
+  status: "status",
+  answerJson: "answer_json",
+  answerHash: "answer_hash",
+  answerVersion: "answer_version",
+  resolutionKind: "resolution_kind",
+  resolvedBy: "resolved_by",
+  resumeJobId: "resume_job_id",
+  resumeState: "resume_state",
+  confirmationRef: "confirmation_ref",
+  grantId: "grant_id",
+  grantVersion: "grant_version",
+  targetVersion: "target_version",
+  targetHash: "target_hash",
+  answeredAt: "answered_at",
+  expiresAt: "expires_at",
+  consumedAt: "consumed_at",
+  attempts: "attempts",
+  answerSignature: "answer_signature_json",
+  ackJson: "ack_json",
+  ackSha256: "ack_sha256",
+  ackWrittenAt: "ack_written_at",
+  ackAttempts: "ack_attempts",
+  orphanReason: "orphan_reason",
+};
+
+function bridgePatchValue(key: string, value: unknown): unknown {
+  if (key === "answerJson" || key === "answerSignature" || key === "ackJson") {
+    return value === null || value === undefined ? null : JSON.stringify(value);
+  }
+  return value === undefined ? null : value;
+}
+
+export interface AvatarFinalEvidenceRow {
+  readonly evidenceId: string;
+  readonly jobId: string;
+  readonly claimHash: string;
+  readonly status: string;
+  readonly fencingToken: number | null;
+  readonly manifestHash: string | null;
+  readonly deferredIdsJson: string;
+  readonly remoteSessionId: string | null;
+  readonly evidenceJson: string;
+  readonly conflict: boolean;
+  readonly observedAt: string;
+}
+
+export interface AvatarBridgeGrantRow {
+  readonly grantId: string;
+  readonly endpointId: string;
+  readonly membershipId: string;
+  readonly projectId: string;
+  readonly grantVersion: number;
+  readonly allowedKindsJson: string;
+  readonly sourceRefHash: string;
+  readonly expiresAt: string;
+  readonly status: "active" | "revoked" | "expired";
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface AvatarAnswerKeyRow {
+  readonly keyId: string;
+  readonly algorithm: "ed25519";
+  readonly publicKeyPem: string;
+  readonly fingerprint: string;
+  readonly privateKeyFile: string;
+  readonly status: "active" | "grace" | "revoked";
+  readonly createdAt: string;
+  readonly activatedAt: string;
+  readonly graceUntil: string | null;
+  readonly revokedAt: string | null;
+  readonly provisionedAt: string | null;
+  readonly provisionEventId: string | null;
+}
+
+export interface AvatarBridgeLaneStateRow {
+  readonly endpointId: string;
+  readonly lastPollAt: string | null;
+  readonly nextEligibleAt: string | null;
+  readonly consecutiveFailures: number;
+  readonly totalPolls: number;
+  readonly totalIngested: number;
+  readonly totalAcks: number;
+  readonly lastError: string;
+  readonly updatedAt: string;
+}
+
+function mapBridgeGrant(row: Record<string, unknown>): AvatarBridgeGrantRow {
+  return {
+    grantId: str(row.grant_id),
+    endpointId: str(row.endpoint_id),
+    membershipId: str(row.membership_id),
+    projectId: str(row.project_id),
+    grantVersion: num(row.grant_version),
+    allowedKindsJson: str(row.allowed_kinds_json),
+    sourceRefHash: str(row.source_ref_hash),
+    expiresAt: str(row.expires_at),
+    status: str(row.status) as AvatarBridgeGrantRow["status"],
+    createdAt: str(row.created_at),
+    updatedAt: str(row.updated_at),
+  };
+}
+
+function mapAnswerKey(row: Record<string, unknown>): AvatarAnswerKeyRow {
+  return {
+    keyId: str(row.key_id),
+    algorithm: "ed25519",
+    publicKeyPem: str(row.public_key_pem),
+    fingerprint: str(row.fingerprint),
+    privateKeyFile: str(row.private_key_file),
+    status: str(row.status) as AvatarAnswerKeyRow["status"],
+    createdAt: str(row.created_at),
+    activatedAt: str(row.activated_at),
+    graceUntil: nstr(row.grace_until),
+    revokedAt: nstr(row.revoked_at),
+    provisionedAt: nstr(row.provisioned_at),
+    provisionEventId: nstr(row.provision_event_id),
+  };
+}
+
+function mapLaneState(row: Record<string, unknown>): AvatarBridgeLaneStateRow {
+  return {
+    endpointId: str(row.endpoint_id),
+    lastPollAt: nstr(row.last_poll_at),
+    nextEligibleAt: nstr(row.next_eligible_at),
+    consecutiveFailures: num(row.consecutive_failures),
+    totalPolls: num(row.total_polls),
+    totalIngested: num(row.total_ingested),
+    totalAcks: num(row.total_acks),
+    lastError: str(row.last_error),
+    updatedAt: str(row.updated_at),
+  };
+}
+
 export class AvatarStore {
   private readonly db: SqlDatabase;
 
@@ -616,8 +783,9 @@ export class AvatarStore {
          answer_hash, answer_version, resolution_kind, resolved_by, deferred_job_id, resume_job_id,
          resume_state, retry_seq, parent_bridge_request_id, retry_of_request_id, confirmation_ref,
          grant_id, grant_version, target_version, target_hash, created_at, answered_at, expires_at,
-         consumed_at, attempts, row_version
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         consumed_at, attempts, answer_signature_json, ack_json, ack_sha256, ack_written_at,
+         ack_attempts, orphan_reason, row_version
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       row.bridgeRequestId, row.requestNonce, row.requestRemoteSeq, row.jobId, row.endpointId,
       row.remoteSessionId, row.membershipId, row.requestKind, JSON.stringify(row.requestJson ?? {}),
@@ -626,7 +794,10 @@ export class AvatarStore {
       row.resolutionKind, row.resolvedBy, row.deferredJobId, row.resumeJobId, row.resumeState,
       row.retrySeq, row.parentBridgeRequestId, row.retryOfRequestId, row.confirmationRef, row.grantId,
       row.grantVersion, row.targetVersion, row.targetHash, row.createdAt, row.answeredAt, row.expiresAt,
-      row.consumedAt, row.attempts, row.rowVersion,
+      row.consumedAt, row.attempts,
+      row.answerSignature === null ? null : JSON.stringify(row.answerSignature),
+      row.ackJson === null ? null : JSON.stringify(row.ackJson),
+      row.ackSha256, row.ackWrittenAt, row.ackAttempts, row.orphanReason, row.rowVersion,
     );
   }
 
@@ -658,6 +829,81 @@ export class AvatarStore {
       .map(mapBridgeRequest);
   }
 
+  listBridgeRequestsByEndpoint(endpointId: string, limit = 500): AvatarBridgeRequestRecord[] {
+    const cap = Math.max(1, Math.min(2000, Math.trunc(limit)));
+    return this.db
+      .prepare("SELECT * FROM sf_avatar_bridge_requests WHERE endpoint_id = ? ORDER BY created_at ASC, bridge_request_id ASC LIMIT ?")
+      .all(endpointId, cap)
+      .map(mapBridgeRequest);
+  }
+
+  listBridgeRequestsByMembership(membershipId: string, limit = 200): AvatarBridgeRequestRecord[] {
+    const cap = Math.max(1, Math.min(1000, Math.trunc(limit)));
+    return this.db
+      .prepare("SELECT * FROM sf_avatar_bridge_requests WHERE membership_id = ? ORDER BY created_at DESC, bridge_request_id DESC LIMIT ?")
+      .all(membershipId, cap)
+      .map(mapBridgeRequest);
+  }
+
+  listBridgeRequests(filter: {
+    readonly statuses?: readonly string[];
+    readonly jobId?: string;
+    readonly endpointId?: string;
+    readonly limit?: number;
+  } = {}): AvatarBridgeRequestRecord[] {
+    const clauses: string[] = [];
+    const params: unknown[] = [];
+    if (filter.statuses && filter.statuses.length > 0) {
+      clauses.push(`status IN (${filter.statuses.map(() => "?").join(", ")})`);
+      params.push(...filter.statuses);
+    }
+    if (filter.jobId !== undefined) { clauses.push("job_id = ?"); params.push(filter.jobId); }
+    if (filter.endpointId !== undefined) { clauses.push("endpoint_id = ?"); params.push(filter.endpointId); }
+    const where = clauses.length > 0 ? ` WHERE ${clauses.join(" AND ")}` : "";
+    const cap = Math.max(1, Math.min(2000, Math.trunc(filter.limit ?? 500)));
+    return this.db
+      .prepare(`SELECT * FROM sf_avatar_bridge_requests${where} ORDER BY created_at ASC, bridge_request_id ASC LIMIT ?`)
+      .all(...params, cap)
+      .map(mapBridgeRequest);
+  }
+
+  getBridgeRequestByConfirmationRef(confirmationRef: string): AvatarBridgeRequestRecord | null {
+    const row = this.db
+      .prepare("SELECT * FROM sf_avatar_bridge_requests WHERE confirmation_ref = ? LIMIT 1")
+      .get(confirmationRef);
+    return row ? mapBridgeRequest(row) : null;
+  }
+
+  getMaxBridgeSeq(jobId: string): number {
+    const row = this.db
+      .prepare("SELECT max(request_remote_seq) AS n FROM sf_avatar_bridge_requests WHERE job_id = ?")
+      .get(jobId);
+    return num(row?.n, 0);
+  }
+
+  updateBridgeRequestCas(
+    bridgeRequestId: string,
+    expectedRowVersion: number,
+    patch: AvatarBridgeRequestPatch,
+  ): AvatarBridgeRequestRecord | null {
+    const sets: string[] = ["row_version = row_version + 1"];
+    const params: unknown[] = [];
+    for (const [key, value] of Object.entries(patch)) {
+      const col = BRIDGE_REQUEST_PATCH_COLUMNS[key];
+      if (!col) throw new Error(`updateBridgeRequestCas: unknown field ${key}`);
+      if (value === undefined) continue;
+      sets.push(`${col} = ?`);
+      params.push(bridgePatchValue(key, value));
+    }
+    if (sets.length === 1) return this.getBridgeRequest(bridgeRequestId);
+    params.push(bridgeRequestId, expectedRowVersion);
+    const res = this.db
+      .prepare(`UPDATE sf_avatar_bridge_requests SET ${sets.join(", ")} WHERE bridge_request_id = ? AND row_version = ?`)
+      .run(...params);
+    if (Number(res.changes) !== 1) return null;
+    return this.getBridgeRequest(bridgeRequestId);
+  }
+
   insertBridgeResume(row: AvatarBridgeResumeRecord): void {
     this.db.prepare(
       `INSERT INTO sf_avatar_bridge_resumes (
@@ -678,6 +924,168 @@ export class AvatarStore {
       .prepare("SELECT * FROM sf_avatar_bridge_resumes WHERE child_job_id = ?")
       .get(childJobId);
     return row ? mapBridgeResume(row) : null;
+  }
+
+  // ── Phase1B manifest / final evidence / grants / keys / lane telemetry ──────────────────────
+
+  insertBridgeManifestItems(jobId: string, items: readonly { readonly requestId: string; readonly requestHash: string; readonly expiresAt: string }[]): void {
+    const stmt = this.db.prepare(
+      `INSERT INTO sf_avatar_bridge_manifest_items (job_id, request_id, request_hash, expires_at)
+       VALUES (?, ?, ?, ?)`,
+    );
+    for (const item of items) stmt.run(jobId, item.requestId, item.requestHash, item.expiresAt);
+  }
+
+  listBridgeManifestItems(jobId: string): { readonly requestId: string; readonly requestHash: string; readonly expiresAt: string }[] {
+    return this.db
+      .prepare("SELECT request_id, request_hash, expires_at FROM sf_avatar_bridge_manifest_items WHERE job_id = ? ORDER BY request_id ASC")
+      .all(jobId)
+      .map((row) => ({ requestId: str(row.request_id), requestHash: str(row.request_hash), expiresAt: str(row.expires_at) }));
+  }
+
+  insertFinalEvidence(row: AvatarFinalEvidenceRow): boolean {
+    const res = this.db.prepare(
+      `INSERT OR IGNORE INTO sf_avatar_bridge_final_evidence (
+         evidence_id, job_id, claim_hash, status, fencing_token, manifest_hash, deferred_ids_json,
+         remote_session_id, evidence_json, conflict, observed_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      row.evidenceId, row.jobId, row.claimHash, row.status, row.fencingToken, row.manifestHash,
+      row.deferredIdsJson, row.remoteSessionId, row.evidenceJson, row.conflict ? 1 : 0, row.observedAt,
+    );
+    return Number(res.changes) === 1;
+  }
+
+  listFinalEvidenceByJob(jobId: string): AvatarFinalEvidenceRow[] {
+    return this.db
+      .prepare("SELECT * FROM sf_avatar_bridge_final_evidence WHERE job_id = ? ORDER BY observed_at ASC, evidence_id ASC")
+      .all(jobId)
+      .map((row) => ({
+        evidenceId: str(row.evidence_id),
+        jobId: str(row.job_id),
+        claimHash: str(row.claim_hash),
+        status: str(row.status),
+        fencingToken: nnum(row.fencing_token),
+        manifestHash: nstr(row.manifest_hash),
+        deferredIdsJson: str(row.deferred_ids_json),
+        remoteSessionId: nstr(row.remote_session_id),
+        evidenceJson: str(row.evidence_json),
+        conflict: bool(row.conflict),
+        observedAt: str(row.observed_at),
+      }));
+  }
+
+  insertBridgeGrant(row: AvatarBridgeGrantRow): void {
+    this.db.prepare(
+      `INSERT INTO sf_avatar_bridge_grants (
+         grant_id, endpoint_id, membership_id, project_id, grant_version, allowed_kinds_json,
+         source_ref_hash, expires_at, status, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      row.grantId, row.endpointId, row.membershipId, row.projectId, row.grantVersion,
+      row.allowedKindsJson, row.sourceRefHash, row.expiresAt, row.status, row.createdAt, row.updatedAt,
+    );
+  }
+
+  getBridgeGrant(grantId: string): AvatarBridgeGrantRow | null {
+    const row = this.db.prepare("SELECT * FROM sf_avatar_bridge_grants WHERE grant_id = ?").get(grantId);
+    return row ? mapBridgeGrant(row) : null;
+  }
+
+  getLatestBridgeGrant(endpointId: string): AvatarBridgeGrantRow | null {
+    const row = this.db
+      .prepare("SELECT * FROM sf_avatar_bridge_grants WHERE endpoint_id = ? ORDER BY grant_version DESC LIMIT 1")
+      .get(endpointId);
+    return row ? mapBridgeGrant(row) : null;
+  }
+
+  listBridgeGrantsByEndpoint(endpointId: string): AvatarBridgeGrantRow[] {
+    return this.db
+      .prepare("SELECT * FROM sf_avatar_bridge_grants WHERE endpoint_id = ? ORDER BY grant_version ASC")
+      .all(endpointId)
+      .map(mapBridgeGrant);
+  }
+
+  insertAnswerKey(row: AvatarAnswerKeyRow): void {
+    this.db.prepare(
+      `INSERT INTO sf_avatar_answer_keys (
+         key_id, algorithm, public_key_pem, fingerprint, private_key_file, status,
+         created_at, activated_at, grace_until, revoked_at, provisioned_at, provision_event_id
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      row.keyId, row.algorithm, row.publicKeyPem, row.fingerprint, row.privateKeyFile, row.status,
+      row.createdAt, row.activatedAt, row.graceUntil, row.revokedAt, row.provisionedAt, row.provisionEventId,
+    );
+  }
+
+  getAnswerKey(keyId: string): AvatarAnswerKeyRow | null {
+    const row = this.db.prepare("SELECT * FROM sf_avatar_answer_keys WHERE key_id = ?").get(keyId);
+    return row ? mapAnswerKey(row) : null;
+  }
+
+  listAnswerKeys(): AvatarAnswerKeyRow[] {
+    return this.db.prepare("SELECT * FROM sf_avatar_answer_keys ORDER BY created_at ASC").all().map(mapAnswerKey);
+  }
+
+  getActiveAnswerKey(): AvatarAnswerKeyRow | null {
+    const row = this.db
+      .prepare("SELECT * FROM sf_avatar_answer_keys WHERE status = 'active' ORDER BY activated_at DESC, key_id DESC LIMIT 1")
+      .get();
+    return row ? mapAnswerKey(row) : null;
+  }
+
+  /** Update only lifecycle metadata (never public key/fingerprint/private ref). */
+  updateAnswerKeyLifecycle(
+    keyId: string,
+    patch: {
+      readonly status?: "active" | "grace" | "revoked";
+      readonly graceUntil?: string | null;
+      readonly revokedAt?: string | null;
+      readonly provisionedAt?: string | null;
+      readonly provisionEventId?: string | null;
+    },
+  ): AvatarAnswerKeyRow | null {
+    const sets: string[] = [];
+    const params: unknown[] = [];
+    if (patch.status !== undefined) { sets.push("status = ?"); params.push(patch.status); }
+    if (patch.graceUntil !== undefined) { sets.push("grace_until = ?"); params.push(patch.graceUntil); }
+    if (patch.revokedAt !== undefined) { sets.push("revoked_at = ?"); params.push(patch.revokedAt); }
+    if (patch.provisionedAt !== undefined) { sets.push("provisioned_at = ?"); params.push(patch.provisionedAt); }
+    if (patch.provisionEventId !== undefined) { sets.push("provision_event_id = ?"); params.push(patch.provisionEventId); }
+    if (sets.length === 0) return this.getAnswerKey(keyId);
+    params.push(keyId);
+    const res = this.db.prepare(`UPDATE sf_avatar_answer_keys SET ${sets.join(", ")} WHERE key_id = ?`).run(...params);
+    return Number(res.changes) === 1 ? this.getAnswerKey(keyId) : null;
+  }
+
+  getBridgeLaneState(endpointId: string): AvatarBridgeLaneStateRow | null {
+    const row = this.db.prepare("SELECT * FROM sf_avatar_bridge_lane_state WHERE endpoint_id = ?").get(endpointId);
+    return row ? mapLaneState(row) : null;
+  }
+
+  listBridgeLaneStates(): AvatarBridgeLaneStateRow[] {
+    return this.db.prepare("SELECT * FROM sf_avatar_bridge_lane_state ORDER BY endpoint_id ASC").all().map(mapLaneState);
+  }
+
+  upsertBridgeLaneState(row: AvatarBridgeLaneStateRow): void {
+    this.db.prepare(
+      `INSERT INTO sf_avatar_bridge_lane_state (
+         endpoint_id, last_poll_at, next_eligible_at, consecutive_failures, total_polls,
+         total_ingested, total_acks, last_error, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(endpoint_id) DO UPDATE SET
+         last_poll_at = excluded.last_poll_at,
+         next_eligible_at = excluded.next_eligible_at,
+         consecutive_failures = excluded.consecutive_failures,
+         total_polls = excluded.total_polls,
+         total_ingested = excluded.total_ingested,
+         total_acks = excluded.total_acks,
+         last_error = excluded.last_error,
+         updated_at = excluded.updated_at`,
+    ).run(
+      row.endpointId, row.lastPollAt, row.nextEligibleAt, row.consecutiveFailures, row.totalPolls,
+      row.totalIngested, row.totalAcks, row.lastError, row.updatedAt,
+    );
   }
 
   // ── Outbox ────────────────────────────────────────────────────────────────────────────────

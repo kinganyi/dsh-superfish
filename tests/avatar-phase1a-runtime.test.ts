@@ -26,11 +26,16 @@ import { applyForTest } from "../src/host/index.ts";
 
 const OWNER = { actorId: "owner", humanApprovalVerified: true } as const;
 const V2_CAPS = {
-  workerVersion: "2.0.0",
+  workerVersion: "2.1.0",
   protocolVersion: 2,
-  capabilities: ["avatarJobs", "persistentSession", "sessionResume", "aclProbe"],
+  capabilities: ["avatarJobs", "persistentSession", "sessionResume", "aclProbe", "preflightGate", "mcpBridge", "deferredOnly", "bridgeProfileR2", "answerSignatureVerify"],
   aclSafe: true,
   allowedSids: ["S-1-5-18", "S-1-5-32-544", "S-1-5-21-1-2-3-1001"],
+  mcpClientAvailable: true,
+  bridgeTool: true,
+  bridgeHook: "deferred-only",
+  deferredOnly: true,
+  inlineBrokerEnabled: false,
 };
 const cleanups: Array<() => void> = [];
 afterEach(() => {
@@ -406,12 +411,13 @@ class LocalAvatarTransport implements AvatarStationTransport {
       return {
         ok: true, op: "probe",
         data: this.probeOverride ?? {
-          ok: true, code: "OK", protocolVersion: 2, workerVersion: "2.0.0",
-          capabilities: ["avatarJobs", "persistentSession", "sessionResume", "aclProbe"],
-          mcpClientAvailable: false, bridgeTool: false, bridgeHook: "phase1b-reserved",
-          inlineBrokerEnabled: false, inlineBrokerUnsupported: true,
+          ok: true, code: "OK", protocolVersion: 2, workerVersion: "2.1.0",
+          capabilities: V2_CAPS.capabilities,
+          mcpClientAvailable: true, bridgeTool: true, bridgeHook: "deferred-only",
+          inlineBrokerEnabled: false, inlineBrokerUnsupported: true, deferredOnly: true,
           sessionResume: "session-id", approvalPolicy: "never", permissionMode: "workspace-write",
-          checks: { acl: true }, acl: { ok: true, safe: true, allowedSids: V2_CAPS.allowedSids, roots: [{ label: "workDir", safe: true }] },
+          checks: { acl: true, canary: true }, acl: { ok: true, safe: true, allowedSids: V2_CAPS.allowedSids, roots: [{ label: "workDir", safe: true }] },
+          bridgeAssetSha256: `sha256:${sha256Hex("fake-bridge-asset")}`,
           workerAssetSha256: sha256Hex("fake-asset"), checkedAt: new Date().toISOString(), dshVersion: "0.3.0-rc.4",
         },
       };

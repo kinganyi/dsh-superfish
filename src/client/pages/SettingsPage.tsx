@@ -17,6 +17,7 @@ import { ErrorBanner, StatusDot, type Tone } from "../components/Primitives.tsx"
 import { useSwrSuperfish } from "../hooks/useSwrSuperfish.ts";
 import type { ThemeMode } from "../theme.ts";
 import { AboutSection } from "./settings/AboutSection.tsx";
+import { AvatarSection } from "./settings/AvatarSection.tsx";
 import { AuditsSection } from "./settings/AuditsSection.tsx";
 import { ExecutorsSection } from "./settings/ExecutorsSection.tsx";
 import { HealthBackupSection } from "./settings/HealthBackupSection.tsx";
@@ -327,6 +328,12 @@ export function SettingsPage(props: {
                   onNotice={setNotice}
                 />
                 <StationsSection
+                  isActive={isActive && group === "executors"}
+                  onOverviewChanged={onOverviewChanged}
+                  onError={setError}
+                  onNotice={setNotice}
+                />
+                <AvatarSection
                   isActive={isActive && group === "executors"}
                   onOverviewChanged={onOverviewChanged}
                   onError={setError}

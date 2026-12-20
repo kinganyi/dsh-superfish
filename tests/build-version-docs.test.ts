@@ -283,36 +283,35 @@ describe("About / Health show plugin build separately from storage schema", () =
 describe("remote-station documentation wording", () => {
   const read = (rel: string) => readFileSync(join(REPO_ROOT, rel), "utf8");
 
-  it("remote avatar doc opens with a prominent unimplemented-design warning", () => {
+  it("remote avatar doc opens with a prominent implemented-scope / default-off warning", () => {
     const doc = read("docs/ARCHITECTURE-REMOTE-AVATAR.md");
     const head = doc.split(/\r?\n/).slice(0, 16).join("\n");
     expect(head).toContain("[!WARNING]");
-    expect(head).toContain("仅架构设计 v0.9");
-    expect(head).toContain("未实施业务代码");
-    expect(head).toContain("无 remote avatar 工具/迁移");
-    expect(head).toContain("live 仍为旧驻点一次性 DSH 执行");
-    expect(head).toContain("Phase0A/0B 待 owner 决策");
-    expect(head).toContain("不得据此验收新协作模式");
+    expect(head).toContain("Phase1B deferred-only 桥");
+    expect(head).toContain("生产/live 仍为旧驻点一次性 DSH 执行");
+    expect(head).toContain("`avatarEnabled` 默认 false");
+    expect(head).toContain("不得把隔离证据写成生产已启用");
+    expect(doc).toContain("## 21. Phase1B 实现口径追加");
   });
 
   it("README / ARCHITECTURE / DELEGATIONS keep the old-station one-time wording", () => {
     const readme = read("README.md");
     expect(readme).toContain("旧驻点 · 一次性远程执行");
     expect(readme).toContain("不唤醒本地成员会话");
-    expect(readme).toContain("未实施业务代码，无 remote avatar 工具或迁移");
-    expect(readme).toContain("Phase0A/0B 待 owner 决策");
+    expect(readme).toContain("远端持久分身（Phase1A+1B，本地集成；`avatarEnabled` 默认关闭，生产未启用）");
+    expect(readme).toContain("只记录请求后立即返回 deferred");
 
     const arch = read("docs/ARCHITECTURE.md");
     expect(arch).toContain("不唤醒本地成员会话");
     expect(arch).toContain("sf_station_tasks");
     expect(arch).toContain("dispatch:false");
     expect(arch).toContain("旧驻点一次性远程执行");
-    // 2.11.0 docs pinned the pre-Phase1A warning; the Phase1A core backend landed on this branch,
-    // so ARCHITECTURE.md now records the narrower implemented scope while the design doc keeps its
-    // unimplemented-design warning and the old v1 station path remains live.
-    expect(arch).toContain("Phase1A 核心后端");
+    // 2.11.0 docs pinned the pre-Phase1A warning; Phase1A+1B landed on this branch while the old v1
+    // station path remains live and production/avatarEnabled remains default-off.
+    expect(arch).toContain("Phase1A+1B");
     expect(arch).toContain("feature flag `avatarEnabled`");
-    expect(arch).toContain("Phase1B bridge（deferred-only）/ MCP / 签名 / 动态清单 / 完整 UI / 生产驻点 ACL 硬化与启用尚未实施");
+    expect(arch).toContain("Phase1B deferred-only 桥");
+    expect(arch).toContain("生产驻点 ACL 硬化/默认启用");
     expect(arch).toContain("avatar-worker-v2.mjs");
     expect(arch).toContain("默认关闭");
     expect(arch).toContain("pluginVersion");

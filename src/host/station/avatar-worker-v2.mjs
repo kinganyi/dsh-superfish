@@ -13,7 +13,7 @@ import crypto from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-export const AVATAR_WORKER_V2_VERSION = "2.0.0";
+export const AVATAR_WORKER_V2_VERSION = "2.1.0";
 export const AVATAR_WORKER_PROTOCOL_VERSION = 2;
 export const AVATAR_WORKER_CAPABILITIES = Object.freeze([
   "avatarJobs",
@@ -21,6 +21,10 @@ export const AVATAR_WORKER_CAPABILITIES = Object.freeze([
   "sessionResume",
   "aclProbe",
   "preflightGate",
+  "mcpBridge",
+  "deferredOnly",
+  "bridgeProfileR2",
+  "answerSignatureVerify",
 ]);
 export const AVATAR_WORKER_LIMITS = Object.freeze({
   maxArtifacts: 64,
@@ -32,6 +36,9 @@ export const AVATAR_WORKER_LIMITS = Object.freeze({
   maxManifestFiles: 32,
   maxManifestFileBytes: 8 * 1024 * 1024,
   maxManifestBytes: 32 * 1024 * 1024,
+  maxBridgeRequests: 1000,
+  maxBridgeRequestBytes: 64 * 1024,
+  maxBridgeListEntries: 128,
 });
 const SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const SAFE_SESSION_RE = /^session-[A-Za-z0-9-]{8,120}$/;
@@ -202,6 +209,10 @@ export function avatarLayout(workDir, endpointId) {
     outbox: path.join(ep, "outbox"),
     state: path.join(ep, "state"),
     bridge: path.join(ep, "bridge"),
+    bridgeScript: path.join(station, "bin", "avatar-bridge-mcp.mjs"),
+    canaryAdapter: path.join(station, "bin", "avatar-canary-adapter.mjs"),
+    bridgeContext: path.join(avatars, "bridge-context.json"),
+    canaryDir: path.join(avatars, ".canary"),
     logs: path.join(ep, "logs"),
     lease: path.join(ep, "lease.json"),
     session: path.join(ep, "session.json"),
@@ -215,6 +226,7 @@ export function avatarLayout(workDir, endpointId) {
     claimFile: (jobId) => path.join(ep, "state", jobId, "claim.json"),
     childFile: (jobId) => path.join(ep, "state", jobId, "child.json"),
     rejectedFile: (jobId) => path.join(ep, "state", jobId, "rejected.json"),
+    bridgeDir: (jobId) => path.join(ep, "state", jobId, "bridge"),
   };
 }
 
@@ -235,6 +247,16 @@ export function defaultConfig(workDir) {
     approvalPolicy: "never",
     timeoutMs: 900_000,
     leaseTtlMs: 30_000,
+    bridgeEnabled: true,
+    bridgeMcpVersion: "1.0.0",
+    mcpClientName: "@deepseek-ai/dsh-mcp-client",
+    mcpClientVersion: "0.3.0-rc.4",
+    bridgeAssetSha256: null,
+    mcpClientEntrySha256: null,
+    canaryAdapterSha256: null,
+    bridgeCanaryTimeoutMs: 75_000,
+    bridgeToolCallTimeoutMs: 15_000,
+    answerTrust: { keys: [] },
     ...AVATAR_WORKER_LIMITS,
   };
 }
@@ -489,6 +511,57 @@ export function acquireEndpointLease(L, options = {}) {
   return lease;
 }
 
+/**
+ * B1: recovery of an already-claimed job must emit the fencing token the local job/endpoint
+ * already knows. We may re-acquire that SAME token only after positively proving the recorded
+ * worker + DSH child are dead (or the previous lease was explicitly released); no token+1 is
+ * consumed for a recovery-only receipt. The next normal job still advances to oldToken+1, matching
+ * the local endpoint generation after owner reconciliation.
+ */
+export function acquireRecoveryLease(L, options = {}) {
+  ensureDir(L.endpoint);
+  const token = Number(options.token);
+  const jobId = options.jobId ?? null;
+  const workerId = options.workerId ?? `worker-${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
+  const inspector = options.processInspector ?? inspectProcess;
+  if (!Number.isInteger(token) || token < 1) throw new WorkerError("LEASE_CORRUPTED", "claimed job has no valid fencing token");
+  let current;
+  try { current = JSON.parse(fs.readFileSync(L.lease, "utf8").replace(/^\uFEFF/, "")); } catch (error) {
+    throw new WorkerError("LEASE_CORRUPTED", `claim recovery requires an intact lease (${error?.code ?? error?.message ?? error})`);
+  }
+  if (!isPlainObject(current)) throw new WorkerError("LEASE_CORRUPTED", "lease is not an object");
+  const currentToken = Number.isInteger(current.token) ? current.token : current.fencingToken;
+  if (current.fencingToken !== undefined && current.fencingToken !== currentToken) throw new WorkerError("LEASE_CORRUPTED", "lease token aliases disagree");
+  if (currentToken !== token) throw new WorkerError("STALE_FENCING", `claim token ${token} differs from lease token ${currentToken}; refusing ambiguous recovery`);
+  if (current.state === "active") {
+    const ownerActual = inspector(Number(current.pid));
+    const ownerAlive = Boolean(ownerActual && matchesIdentity({
+      pid: current.pid, creationTimeMs: current.processStartTimeMs, workerMarker: "avatar-worker-v2.mjs",
+    }, ownerActual, "worker"));
+    let childAlive = false;
+    if (current.childPid) {
+      const childActual = inspector(Number(current.childPid));
+      childAlive = Boolean(childActual && sameIdentity({
+        pid: current.childPid, creationTimeMs: current.childStartTimeMs, commandLine: current.childCommandLine,
+      }, childActual));
+    }
+    if (ownerAlive || childAlive) throw new WorkerError("REMOTE_SESSION_BUSY", "recovery refused: prior worker or DSH child is still alive");
+  } else if (current.state !== "released") {
+    throw new WorkerError("LEASE_CORRUPTED", `unknown lease state ${String(current.state)}`);
+  }
+  const acquiredAt = nowIso();
+  const processStartTime = processStartTimeIso();
+  const lease = {
+    protocolVersion: 2, token, fencingToken: token, ownerWorkerId: workerId, pid: process.pid,
+    processStartTime, processStartTimeMs: Date.parse(processStartTime),
+    leaseId: `lease-recovery-${crypto.randomUUID()}`, state: "active", jobId,
+    heartbeatAt: acquiredAt, ttlMs: Number(options.ttlMs ?? 30_000), acquiredAt,
+    childPid: null, childStartTimeMs: null, childCommandLine: null, recovery: true,
+  };
+  atomicWriteJson(L.lease, lease);
+  return lease;
+}
+
 // A small helper kept separate so process start time can be approximated consistently.
 function ensureProcessUptimeHelper() {
   if (!Math.processUptimeFallback) {
@@ -676,6 +749,7 @@ function buildPrompt(envelope, cfg, stagedInputs) {
     "你是 SuperFish 的远端执行分身，在隔离工作区中完成一个已授权任务。",
     `工作区：${cfg.workspaceDir}`,
     "不得读取或输出任何凭据/密钥；不得访问工作区与任务上下文之外的本机资料；结果写在工作区普通文件中。",
+    "如缺少只能由本地员工作用域/授权资料提供的信息，可调用 mcp__ask_local__ask_local（kind=project_context.read / role_memory.search / file.read / status.read / clarify；question 写清需要什么；refs 可选）。该工具是 deferred-only：写入请求后立即返回 status=deferred。一旦收到 deferred，不要编造本地答案；请在本轮给出简短 needs_local 说明并结束，以便本地回答后在同一会话续聊。本地动作/写操作/凭据绝不通过桥请求。",
     "",
     "任务目标：",
     envelope.objective,
@@ -924,17 +998,447 @@ function findSessionStorage(dshHome, sessionId) {
   return hits.length > 0 ? hits[0] : null;
 }
 
+// ── Phase1B profile-only R2 / pinned answer trust / real MCP preflight canary ────────────────
+
+function normalizeComparePath(p) {
+  return path.resolve(String(p ?? "")).replaceAll("/", "\\").toLowerCase();
+}
+
+function yamlScalar(text, key) {
+  const m = new RegExp(`^\\s*${key}:\\s*(.+?)\\s*$`, "m").exec(text);
+  if (!m) return null;
+  let v = m[1].trim();
+  if ((v.startsWith("'") && v.endsWith("'")) || (v.startsWith('"') && v.endsWith('"'))) v = v.slice(1, -1);
+  return v;
+}
+
+function resolveMcpClientPaths(cfg) {
+  const cliDir = path.resolve(path.dirname(cfg.dshEntry), "..");
+  const pkgDir = path.join(cliDir, "node_modules", ...String(cfg.mcpClientName).split("/"));
+  return { pkgDir, pkgJson: path.join(pkgDir, "package.json"), entry: path.join(pkgDir, "lib", "index.js") };
+}
+
+export function validateAnswerTrustConfig(cfg) {
+  const errors = [];
+  const keys = [];
+  const raw = cfg?.answerTrust?.keys;
+  if (!Array.isArray(raw) || raw.length === 0) {
+    return { ok: false, code: "ANSWER_TRUST_UNPROVISIONED", errors: ["answerTrust.keys must pin at least one key"], keys: [] };
+  }
+  for (const [i, k] of raw.entries()) {
+    if (!isPlainObject(k)) { errors.push(`keys[${i}] must be an object`); continue; }
+    if (typeof k.keyId !== "string" || !SAFE_ID_RE.test(k.keyId)) errors.push(`keys[${i}].keyId invalid`);
+    if (typeof k.publicKeyPem !== "string" || !k.publicKeyPem.includes("BEGIN PUBLIC KEY")) errors.push(`keys[${i}].publicKeyPem invalid`);
+    if (typeof k.fingerprint !== "string" || !SHA256_TAGGED_RE.test(k.fingerprint)) errors.push(`keys[${i}].fingerprint invalid`);
+    let derived = null;
+    try { derived = sha256Tag(crypto.createPublicKey(k.publicKeyPem).export({ type: "spki", format: "der" })); } catch { errors.push(`keys[${i}].publicKeyPem cannot be parsed`); }
+    if (derived && derived !== k.fingerprint) errors.push(`keys[${i}] fingerprint does not match pinned public key`);
+    if (k.status !== undefined && !["active", "grace", "revoked"].includes(k.status)) errors.push(`keys[${i}].status invalid`);
+    if (k.status === "revoked") errors.push(`keys[${i}] is revoked and cannot be pinned`);
+    keys.push({ keyId: k.keyId, fingerprint: k.fingerprint, publicKeyPem: k.publicKeyPem, status: k.status ?? "active", graceUntil: k.graceUntil ?? null });
+  }
+  const active = keys.filter((k) => k.status === "active" || k.status === "grace");
+  if (active.length === 0) errors.push("answerTrust must contain at least one active/grace key");
+  if (new Set(keys.map((k) => k.keyId)).size !== keys.length) errors.push("duplicate answerTrust keyId");
+  return errors.length === 0
+    ? { ok: true, code: "ANSWER_TRUST_OK", errors: [], keys }
+    : { ok: false, code: "ANSWER_TRUST_INVALID", errors, keys };
+}
+
+export function validateProfileR2({ workDir, endpointId, config, layout }) {
+  const cfg = config;
+  const L = layout ?? avatarLayout(workDir, endpointId);
+  const errors = [];
+  const details = {};
+  if (cfg.bridgeEnabled !== true) errors.push("bridgeEnabled must be true for Phase1B worker");
+  const profileDir = path.join(cfg.dshHome, "profiles", cfg.profile);
+  let pkg = null;
+  let patchText = "";
+  try { pkg = readJson(path.join(profileDir, "package.json")); } catch { errors.push("profile package.json missing/unreadable"); }
+  try { patchText = fs.readFileSync(path.join(profileDir, "cordis.patch.yml"), "utf8"); } catch { errors.push("profile cordis.patch.yml missing/unreadable"); }
+  const bundles = Array.isArray(pkg?.dsh?.profile?.bundles) ? pkg.dsh.profile.bundles.map(String) : [];
+  if (!bundles.includes("@deepseek-ai/dsh-headless")) errors.push("profile must include @deepseek-ai/dsh-headless bundle");
+  if (patchText) {
+    if (!/^\s*-\s*id:\s*credentials\s*$/m.test(patchText)) errors.push("profile patch must keep the credentials pointer block");
+    const credAt = patchText.indexOf("id: credentials");
+    const credBlock = credAt >= 0 ? patchText.slice(credAt, credAt + 500) : "";
+    if (!/^\s*path:\s*\S+/m.test(credBlock)) errors.push("credentials path pointer missing");
+    if (!/^\s*watch:\s*false\s*$/m.test(credBlock)) errors.push("credentials watch must stay false");
+    if (!/^\s*-\s*id:\s*agent-default-model\s*$/m.test(patchText)
+      || !/^\s*provider:\s*deepseek-official\s*$/m.test(patchText)
+      || !/^\s*model:\s*deepseek-flash\s*$/m.test(patchText)) {
+      errors.push("agent-default-model must be deepseek-official/deepseek-flash");
+    }
+    const insertAt = patchText.indexOf("- insert:");
+    const insert = insertAt >= 0 ? patchText.slice(insertAt) : "";
+    if (!insert) errors.push("profile patch lacks - insert: mcp-client block");
+    const mcpInsert = insert.includes("@deepseek-ai/dsh-mcp-client");
+    if (!mcpInsert) errors.push("profile patch lacks @deepseek-ai/dsh-mcp-client insert");
+    if (mcpInsert) {
+      if ((insert.match(/@deepseek-ai\/dsh-mcp-client/g) ?? []).length !== 1) errors.push("mcp-client insert must appear exactly once");
+      if (!/^\s*serverName:\s*ask_local\s*$/m.test(insert)) errors.push("mcp-client serverName must be ask_local");
+      if (!/^\s*transport:\s*stdio\s*$/m.test(insert)) errors.push("mcp-client transport must be stdio");
+      const command = yamlScalar(insert, "command");
+      if (!command || normalizeComparePath(command) !== normalizeComparePath(cfg.nodeExe)) errors.push("mcp-client command must be the pinned absolute nodeExe");
+      const argsLine = yamlScalar(insert, "args");
+      let args = null;
+      if (!argsLine) errors.push("mcp-client args missing");
+      else if (argsLine.startsWith("[") && argsLine.endsWith("]")) {
+        const inner = argsLine.slice(1, -1).trim();
+        args = inner ? inner.split(",").map((s) => {
+          let v = s.trim();
+          if ((v.startsWith("'") && v.endsWith("'")) || (v.startsWith('"') && v.endsWith('"'))) v = v.slice(1, -1).replaceAll("''", "'");
+          return v;
+        }) : [];
+      }
+      if (!Array.isArray(args) || args.length !== 1 || normalizeComparePath(args[0]) !== normalizeComparePath(L.bridgeScript)) {
+        errors.push("mcp-client args must be exactly the installed thin bridge script");
+      }
+      const cwd = yamlScalar(insert, "cwd");
+      if (!cwd || normalizeComparePath(cwd) !== normalizeComparePath(L.station)) errors.push("mcp-client cwd must be the station directory");
+      if (!/^\s*env:\s*\{\s*\}\s*$/m.test(insert)) errors.push("mcp-client env whitelist must be empty {}");
+      const startup = Number(yamlScalar(insert, "startupTimeoutMs"));
+      if (!Number.isInteger(startup) || startup < 1000 || startup > 60000) errors.push("startupTimeoutMs must be 1000..60000");
+      const toolCall = Number(yamlScalar(insert, "toolCallTimeoutMs"));
+      if (!Number.isInteger(toolCall) || toolCall < 1000 || toolCall > 60000) errors.push("toolCallTimeoutMs must be 1000..60000");
+      if (!/^\s*failOnStartupError:\s*true\s*$/m.test(insert)) errors.push("failOnStartupError must be true");
+      const reconnectAt = insert.indexOf("reconnect:");
+      const reconnect = reconnectAt >= 0 ? insert.slice(reconnectAt, reconnectAt + 120) : "";
+      if (!reconnect || !/^\s*enabled:\s*false\s*$/m.test(reconnect.replace("reconnect:", ""))) errors.push("mcp-client reconnect must be disabled");
+      if (!/^\s*toolLoading:\s*eager\s*$/m.test(insert)) errors.push("toolLoading must be eager");
+      details.command = command;
+      details.args = Array.isArray(args) ? args : null;
+      details.startupTimeoutMs = startup;
+      details.toolCallTimeoutMs = toolCall;
+    }
+  }
+  let bridgeSha = null; let mcpEntrySha = null; let adapterSha = null;
+  try { bridgeSha = sha256Tag(fs.readFileSync(L.bridgeScript)); } catch { errors.push("installed avatar-bridge-mcp.mjs missing"); }
+  try { adapterSha = sha256Tag(fs.readFileSync(L.canaryAdapter)); } catch { errors.push("installed avatar-canary-adapter.mjs missing"); }
+  const mcpPaths = resolveMcpClientPaths(cfg);
+  let mcpVersion = null;
+  try {
+    const mcpPkg = readJson(mcpPaths.pkgJson);
+    mcpVersion = String(mcpPkg?.version ?? "");
+    if (mcpPkg?.name !== cfg.mcpClientName) errors.push("installed mcp-client package name mismatch");
+    if (mcpVersion !== cfg.mcpClientVersion) errors.push(`mcp-client version ${mcpVersion || "missing"} != pinned ${cfg.mcpClientVersion}`);
+    mcpEntrySha = sha256Tag(fs.readFileSync(mcpPaths.entry));
+  } catch { errors.push("installed @deepseek-ai/dsh-mcp-client package/entry missing"); }
+  details.mcpClientVersion = mcpVersion;
+  details.mcpClientEntry = mcpPaths.entry;
+  details.bridgeAssetSha256 = bridgeSha;
+  details.mcpClientEntrySha256 = mcpEntrySha;
+  details.canaryAdapterSha256 = adapterSha;
+  if (!SHA256_TAGGED_RE.test(String(cfg.bridgeAssetSha256 ?? "")) || cfg.bridgeAssetSha256 !== bridgeSha) errors.push("bridgeAssetSha256 does not match installed thin bridge");
+  if (!SHA256_TAGGED_RE.test(String(cfg.mcpClientEntrySha256 ?? "")) || cfg.mcpClientEntrySha256 !== mcpEntrySha) errors.push("mcpClientEntrySha256 does not match installed mcp-client");
+  if (!SHA256_TAGGED_RE.test(String(cfg.canaryAdapterSha256 ?? "")) || cfg.canaryAdapterSha256 !== adapterSha) errors.push("canaryAdapterSha256 does not match installed canary adapter");
+  const trust = validateAnswerTrustConfig(cfg);
+  details.answerTrustKeys = trust.keys.map((k) => ({ keyId: k.keyId, fingerprint: k.fingerprint, status: k.status }));
+  if (!trust.ok) errors.push(...trust.errors);
+  return { ok: errors.length === 0, code: errors.length === 0 ? "PROFILE_R2_OK" : "PROFILE_R2_INVALID", errors, details };
+}
+
+export function verifyIngestAckFile(rawAck, expectedRequest, cfg) {
+  const errors = [];
+  const forbidden = ["answer", "answerText", "answerJson", "answerHash", "answerVersion", "resolutionKind", "result", "resultText", "business", "childJobId", "resumeJobId"];
+  if (!isPlainObject(rawAck)) return { ok: false, code: "ACK_INVALID", errors: ["ack must be an object"] };
+  for (const field of forbidden) if (Object.prototype.hasOwnProperty.call(rawAck, field)) errors.push(`ACK must not contain business field: ${field}`);
+  const allowed = new Set(["v", "bridgeRequestId", "nonce", "requestHash", "manifestHash", "ingestedAt", "ackVersion", "endpointId", "jobId", "fingerprint", "signerKeyId", "signature"]);
+  for (const key of Object.keys(rawAck)) if (!allowed.has(key)) errors.push(`ACK contains unexpected field: ${key}`);
+  if (rawAck.v !== "avatar-ingest-ack-v1" || rawAck.ackVersion !== 1) errors.push("ACK version invalid");
+  if (typeof rawAck.ingestedAt !== "string" || !Number.isFinite(Date.parse(rawAck.ingestedAt))) errors.push("ACK ingestedAt invalid");
+  if (!isPlainObject(expectedRequest)) return { ok: false, code: "ACK_INVALID", errors: ["expected request missing"] };
+  if (rawAck.bridgeRequestId !== expectedRequest.requestId || rawAck.nonce !== expectedRequest.nonce
+    || rawAck.requestHash !== expectedRequest.requestHash || rawAck.endpointId !== expectedRequest.endpointId
+    || rawAck.jobId !== expectedRequest.jobId) errors.push("ACK identity/hash does not match the expected request");
+  if (rawAck.manifestHash !== expectedRequest.manifestHash) errors.push("ACK manifestHash mismatch");
+  const expectedFingerprint = sha256Tag(canonicalJson({
+    v: rawAck.v, bridgeRequestId: rawAck.bridgeRequestId, nonce: rawAck.nonce, requestHash: rawAck.requestHash,
+    manifestHash: rawAck.manifestHash, ingestedAt: rawAck.ingestedAt, ackVersion: rawAck.ackVersion,
+    endpointId: rawAck.endpointId, jobId: rawAck.jobId,
+  }));
+  if (rawAck.fingerprint !== expectedFingerprint) errors.push("ACK fingerprint mismatch");
+  if (typeof rawAck.signerKeyId !== "string" || typeof rawAck.signature !== "string") errors.push("ACK missing signerKeyId/signature");
+  else {
+    const trust = validateAnswerTrustConfig(cfg);
+    const pin = trust.keys.find((k) => k.keyId === rawAck.signerKeyId);
+    if (!pin) errors.push("UNTRUSTED_KEY: ACK signer key is not pinned");
+    else {
+      const payload = canonicalJson({
+        v: "avatar-ingest-ack-signature-v1",
+        ack: {
+          v: rawAck.v, bridgeRequestId: rawAck.bridgeRequestId, nonce: rawAck.nonce,
+          requestHash: rawAck.requestHash, manifestHash: rawAck.manifestHash, ingestedAt: rawAck.ingestedAt,
+          ackVersion: rawAck.ackVersion, endpointId: rawAck.endpointId, jobId: rawAck.jobId, fingerprint: rawAck.fingerprint,
+        },
+      });
+      let ok = false;
+      try { ok = crypto.verify(null, Buffer.from(payload, "utf8"), pin.publicKeyPem, Buffer.from(rawAck.signature, "base64")); } catch { ok = false; }
+      if (!ok) errors.push("ANSWER_SIGNATURE_INVALID: ACK Ed25519 signature invalid");
+    }
+  }
+  return errors.length === 0 ? { ok: true, code: "ACK_VALID", errors: [] } : { ok: false, code: String(errors[0]).split(":")[0], errors };
+}
+
+export function inspectBridgeRequests({ bridgeDir, endpointId, jobId, remoteSessionId }) {
+  let names = [];
+  try { names = fs.readdirSync(bridgeDir).filter((n) => n.endsWith(".req.json")).sort(); } catch (error) {
+    if (error && error.code === "ENOENT") return { requests: [], manifest: null, manifestHash: null };
+    throw error;
+  }
+  if (names.length > Number(AVATAR_WORKER_LIMITS.maxBridgeRequests)) throw new WorkerError("BRIDGE_REQUEST_INVALID", "too many bridge request files");
+  const requests = [];
+  const seeSeq = new Set(); const seeNonce = new Set();
+  for (const name of names) {
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.req\.json$/.test(name)) throw new WorkerError("BRIDGE_REQUEST_INVALID", `unsafe request filename: ${name}`);
+    const file = path.join(bridgeDir, name);
+    const st = fs.lstatSync(file);
+    if (!st.isFile() || st.isSymbolicLink() || st.nlink > 1) throw new WorkerError("BRIDGE_REQUEST_INVALID", `unsafe request file: ${name}`);
+    if (st.size > AVATAR_WORKER_LIMITS.maxBridgeRequestBytes) throw new WorkerError("BRIDGE_REQUEST_INVALID", `request file too large: ${name}`);
+    let req;
+    try { req = JSON.parse(fs.readFileSync(file, "utf8")); } catch { throw new WorkerError("BRIDGE_REQUEST_INVALID", `invalid JSON request file: ${name}`); }
+    if (!isPlainObject(req)) throw new WorkerError("BRIDGE_REQUEST_INVALID", `request not an object: ${name}`);
+    const allowed = new Set(["v", "endpointId", "jobId", "remoteSessionId", "requestId", "nonce", "seq", "request_remote_seq", "kind", "question", "refs", "expiresAt", "deferredJobId", "manifestHash", "requestHash", "bridgeInstanceId", "mcpJsonRpcId", "declaredExpectedCount"]);
+    for (const key of Object.keys(req)) if (!allowed.has(key)) throw new WorkerError("BRIDGE_REQUEST_INVALID", `unexpected field ${key} in ${name}`);
+    if (req.v !== "avatar-bridge-request-v1" || req.endpointId !== endpointId || req.jobId !== jobId
+      || req.remoteSessionId !== remoteSessionId || req.deferredJobId !== jobId) {
+      throw new WorkerError("BRIDGE_REQUEST_INVALID", `request identity/version mismatch in ${name}`);
+    }
+    if (typeof req.requestId !== "string" || `${req.requestId}.req.json` !== name) throw new WorkerError("BRIDGE_REQUEST_INVALID", `request filename/requestId mismatch: ${name}`);
+    if (typeof req.nonce !== "string" || !/^[0-9a-f]{32,64}$/.test(req.nonce) || seeNonce.has(req.nonce)) throw new WorkerError("BRIDGE_REQUEST_INVALID", `invalid/duplicate nonce: ${name}`);
+    seeNonce.add(req.nonce);
+    if (!Number.isInteger(req.seq) || req.seq < 1 || seeSeq.has(req.seq) || (req.request_remote_seq !== undefined && req.request_remote_seq !== req.seq)) {
+      throw new WorkerError("BRIDGE_REQUEST_INVALID", `invalid/duplicate seq: ${name}`);
+    }
+    seeSeq.add(req.seq);
+    const kinds = ["project_context.read", "role_memory.search", "file.read", "status.read", "clarify", "local_action"];
+    if (typeof req.kind !== "string" || !kinds.includes(req.kind)) throw new WorkerError("BRIDGE_REQUEST_INVALID", `invalid kind: ${name}`);
+    if (typeof req.question !== "string" || req.question.trim().length < 1 || req.question.length > 4000) throw new WorkerError("BRIDGE_REQUEST_INVALID", `invalid question: ${name}`);
+    if (!Array.isArray(req.refs) || req.refs.length > 8 || req.refs.some((x) => typeof x !== "string" || x.length < 1 || x.length > 256) || new Set(req.refs).size !== req.refs.length) {
+      throw new WorkerError("BRIDGE_REQUEST_INVALID", `invalid refs: ${name}`);
+    }
+    if (typeof req.expiresAt !== "string" || !Number.isFinite(Date.parse(req.expiresAt)) || new Date(Date.parse(req.expiresAt)).toISOString() !== req.expiresAt) {
+      throw new WorkerError("BRIDGE_REQUEST_INVALID", `invalid expiresAt: ${name}`);
+    }
+    if (req.manifestHash !== undefined && req.manifestHash !== null && !SHA256_TAGGED_RE.test(String(req.manifestHash))) {
+      throw new WorkerError("BRIDGE_REQUEST_INVALID", `invalid provisional manifestHash: ${name}`);
+    }
+    if (typeof req.requestHash !== "string" || !SHA256_TAGGED_RE.test(req.requestHash)) throw new WorkerError("BRIDGE_REQUEST_INVALID", `invalid requestHash: ${name}`);
+    const computedHash = sha256Tag(canonicalJson({
+      v: "avatar-bridge-request-v1", endpointId: req.endpointId, jobId: req.jobId,
+      remoteSessionId: req.remoteSessionId, requestId: req.requestId, nonce: req.nonce,
+      seq: req.seq, kind: req.kind, question: req.question, refs: req.refs,
+      expiresAt: req.expiresAt, deferredJobId: req.deferredJobId,
+    }));
+    if (computedHash !== req.requestHash) throw new WorkerError("BRIDGE_REQUEST_INVALID", `requestHash mismatch: ${name}`);
+    requests.push({ requestId: req.requestId, requestHash: req.requestHash, expiresAt: req.expiresAt, seq: req.seq });
+  }
+  if (requests.length === 0) return { requests: [], manifest: null, manifestHash: null };
+  const items = requests.map((r) => ({ requestId: r.requestId, requestHash: r.requestHash, expiresAt: r.expiresAt }))
+    .sort((a, b) => (a.requestId < b.requestId ? -1 : a.requestId > b.requestId ? 1 : 0));
+  const manifest = {
+    v: "avatar-bridge-manifest-v1", endpointId, jobId, remoteSessionId,
+    expectedCount: items.length, items,
+  };
+  const manifestHash = sha256Tag(canonicalJson(manifest));
+  return { requests, manifest, manifestHash };
+}
+
+function parseJsonLinesLocal(text) {
+  const out = [];
+  for (const line of String(text ?? "").split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    try { out.push(JSON.parse(line)); } catch { /* ignore unparseable */ }
+  }
+  return out;
+}
+
+function parseDeferredResultText(text) {
+  let value = text;
+  try {
+    for (let depth = 0; depth < 5; depth += 1) {
+      if (typeof value === "string") { value = JSON.parse(value.trim()); continue; }
+      if (value && typeof value === "object") {
+        if (value.status === "deferred") return value;
+        if (value.structuredContent) { value = value.structuredContent; continue; }
+        if (Array.isArray(value.content)) {
+          value = value.content.filter((c) => c && c.type === "text").map((c) => c.text).join("");
+          continue;
+        }
+      }
+      return null;
+    }
+  } catch { return null; }
+  return value && typeof value === "object" && value.status === "deferred" ? value : null;
+}
+
+/**
+ * Real DSH + real mcp-client stdio preflight canary. Uses a one-shot deterministic adapter via
+ * `--patch` (never the real model); it requires actual tool visibility, an actual deferred result
+ * and the actual request file written by the thin bridge. Failure throws no dispatch path: the
+ * caller receives ok:false and never claims/executes the job.
+ */
+export async function runBridgePreflightCanary({ workDir, endpointId, config, layout }) {
+  const cfg = config ?? loadConfig(workDir);
+  const L = layout ?? avatarLayout(workDir, endpointId);
+  const id = crypto.randomBytes(8).toString("hex");
+  const canaryJobId = `preflight-${id}`;
+  const runDir = path.join(L.canaryDir, id);
+  const overlayPath = path.join(runDir, "overlay.patch.yml");
+  const adapterLog = path.join(runDir, "adapter.jsonl");
+  const bridgeDir = L.bridgeDir(canaryJobId);
+  const requiredTool = "mcp__ask_local__ask_local";
+  const previousContext = fs.existsSync(L.bridgeContext) ? fs.readFileSync(L.bridgeContext) : null;
+  const session = readJsonIf(L.session);
+  const sessionId = session && typeof session.remoteSessionId === "string" && SAFE_SESSION_RE.test(session.remoteSessionId)
+    ? session.remoteSessionId : "session-00000000-0000-4000-8000-000000000001";
+  const canaryArgs = { kind: "clarify", question: "Preflight canary: is ask_local visible and callable?" };
+  const base = {
+    ok: false, code: "STARTUP_GATE_FAILED", requiredTool, evaluatedAt: nowIso(),
+    scopeNote: "Checks real DSH MCP mount visibility/callability only; not real-model tool choice and not an answer path.",
+  };
+  let rawForResult = {};
+  try {
+    ensureDir(runDir); ensureDir(bridgeDir);
+    const psQuote = (v) => `'${String(v).replaceAll("'", "''")}'`;
+    const overlay = [
+      "# SuperFish Avatar Phase1B one-shot preflight canary overlay (never written to profile).",
+      "- id: agent-default-model",
+      "  config:",
+      "    provider: sf-avatar-canary",
+      "    model: sf-avatar-canary",
+      "- insert:",
+      "    - id: sf-avatar-canary-adapter",
+      `      name: ${psQuote(L.canaryAdapter)}`,
+      "",
+    ].join("\n");
+    fs.writeFileSync(overlayPath, overlay, { encoding: "utf8", mode: 0o600 });
+    atomicWriteJson(L.bridgeContext, {
+      v: "avatar-bridge-context-v1", endpointId, jobId: canaryJobId, remoteSessionId: sessionId,
+      deferredOnly: true, inlineBrokerEnabled: false, createdAt: nowIso(),
+    });
+    const env = {
+      ...buildChildEnv(cfg, workDir),
+      SF_AVATAR_CANARY_LOG: adapterLog,
+      SF_AVATAR_CANARY_ARGS_JSON: JSON.stringify(canaryArgs),
+    };
+    const args = [
+      cfg.dshEntry, "--profile", cfg.profile, "--patch", overlayPath, "--json",
+      "--permission-mode", cfg.permissionMode, "--approval-policy", cfg.approvalPolicy,
+    ];
+    const timeoutMs = Math.max(1000, Number(cfg.bridgeCanaryTimeoutMs) || 75_000);
+    const startedMs = Date.now();
+    const spawnRes = await new Promise((resolve) => {
+      let child;
+      let stdout = "";
+      let stderr = "";
+      let settled = false;
+      let timedOut = false;
+      let spawnError = null;
+      try {
+        child = spawn(cfg.nodeExe, args, { cwd: cfg.workspaceDir, env, stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
+      } catch (error) {
+        resolve({ exitCode: null, timedOut: false, spawnError: String(error?.message ?? error), stdout: "", stderr: "" });
+        return;
+      }
+      const finish = (code) => {
+        if (settled) return; settled = true; clearTimeout(timer);
+        resolve({ exitCode: code, timedOut, spawnError, stdout, stderr, durationMs: Date.now() - startedMs });
+      };
+      const timer = setTimeout(() => {
+        timedOut = true;
+        try { child.kill(); } catch { /* ignore */ }
+        if (process.platform === "win32" && child.pid) {
+          try { spawnSync("taskkill.exe", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" }); } catch { /* ignore */ }
+        }
+        setTimeout(() => finish(null), 1500).unref?.();
+      }, timeoutMs);
+      timer.unref?.();
+      child.on("error", (error) => { spawnError = String(error?.message ?? error); finish(null); });
+      child.stdout.setEncoding("utf8"); child.stderr.setEncoding("utf8");
+      child.stdout.on("data", (chunk) => { if (stdout.length < 16 * 1024 * 1024) stdout += chunk; });
+      child.stderr.on("data", (chunk) => { if (stderr.length < 1024 * 1024) stderr += chunk; });
+      child.on("close", (code) => finish(code));
+      try { child.stdin.end("Preflight canary only. Call the ask_local tool once with the supplied arguments, then finish promptly.\n"); } catch { /* error reported by close/error */ }
+    });
+    rawForResult = {
+      exitCode: spawnRes.exitCode, timedOut: spawnRes.timedOut, spawnError: spawnRes.spawnError,
+      durationMs: spawnRes.durationMs,
+    };
+    const stdoutEvents = parseJsonLinesLocal(spawnRes.stdout);
+    const adapterRows = fs.existsSync(adapterLog) ? parseJsonLinesLocal(fs.readFileSync(adapterLog, "utf8")) : [];
+    const toolNames = [...new Set(adapterRows.flatMap((r) => Array.isArray(r.toolNames) ? r.toolNames.map(String) : []))];
+    const adapterSawTool = adapterRows.some((r) => r.hasAskLocal === true || (Array.isArray(r.toolNames) && r.toolNames.includes(requiredTool)));
+    const toolRow = [...adapterRows].reverse().find((r) => r.lastMessageRole === "tool" && typeof r.lastToolText === "string" && r.lastToolText.trim());
+    const deferred = toolRow ? parseDeferredResultText(toolRow.lastToolText) : null;
+    const finalEvent = [...stdoutEvents].reverse().find((e) => e && e.type === "final") ?? null;
+    const sessionEvent = stdoutEvents.find((e) => e && e.type === "session" && typeof e.sessionId === "string") ?? null;
+    const result = {
+      ...base, exitCode: spawnRes.exitCode, timedOut: spawnRes.timedOut,
+      observedToolNames: toolNames.slice(0, 80), adapterCalls: adapterRows.length,
+      sessionId: sessionEvent?.sessionId ?? null,
+      finalKind: finalEvent?.reason?.kind ?? null,
+      canaryJobId,
+    };
+    if (spawnRes.spawnError) return { ...result, code: "STARTUP_GATE_SPAWN_ERROR", message: spawnRes.spawnError };
+    if (spawnRes.timedOut) return { ...result, code: "STARTUP_GATE_TIMEOUT", message: `canary exceeded ${timeoutMs}ms` };
+    if (spawnRes.exitCode !== 0) return { ...result, code: "STARTUP_GATE_EXIT_NONZERO", message: `canary DSH exit code ${String(spawnRes.exitCode)}` };
+    if (!adapterSawTool || !toolNames.includes(requiredTool)) return { ...result, code: "STARTUP_GATE_MISSING_TOOL", message: `${requiredTool} not visible in real DSH options.tools` };
+    if (!toolRow) return { ...result, code: "STARTUP_GATE_TOOL_CALL_FAILED", message: "adapter observed no mcp ask_local tool result" };
+    if (!deferred || typeof deferred.bridgeRequestId !== "string" || !SHA256_TAGGED_RE.test(String(deferred.requestHash ?? ""))
+      || !SHA256_TAGGED_RE.test(String(deferred.bridgeManifestHash ?? ""))) {
+      return { ...result, code: "STARTUP_GATE_TOOL_CALL_FAILED", message: "tool result was not a valid deferred envelope" };
+    }
+    const reqFile = path.join(bridgeDir, `${deferred.bridgeRequestId}.req.json`);
+    let req = null;
+    try { req = JSON.parse(fs.readFileSync(reqFile, "utf8")); } catch { req = null; }
+    const reqHash = req ? sha256Tag(canonicalJson({
+      v: "avatar-bridge-request-v1", endpointId: req.endpointId, jobId: req.jobId,
+      remoteSessionId: req.remoteSessionId, requestId: req.requestId, nonce: req.nonce,
+      seq: req.seq, kind: req.kind, question: req.question, refs: req.refs,
+      expiresAt: req.expiresAt, deferredJobId: req.deferredJobId,
+    })) : null;
+    const singleManifestHash = req ? sha256Tag(canonicalJson({
+      v: "avatar-bridge-manifest-v1", endpointId, jobId: canaryJobId, remoteSessionId: sessionId,
+      expectedCount: 1, items: [{ requestId: req.requestId, requestHash: req.requestHash, expiresAt: req.expiresAt }],
+    })) : null;
+    if (!req || req.requestId !== deferred.bridgeRequestId || reqHash !== deferred.requestHash
+      || req.jobId !== canaryJobId || req.endpointId !== endpointId || req.remoteSessionId !== sessionId
+      || singleManifestHash !== deferred.bridgeManifestHash || req.manifestHash !== singleManifestHash) {
+      return { ...result, code: "STARTUP_GATE_CANARY_FAILED", message: "deferred envelope did not match the durable bridge request file" };
+    }
+    const finalText = typeof finalEvent?.text === "string" ? finalEvent.text : "";
+    if (!sessionEvent || finalEvent?.reason?.kind !== "completed" || !finalText.includes("SF_AVATAR_CANARY_OK")
+      || !finalText.includes(deferred.bridgeRequestId)) {
+      return { ...result, code: "STARTUP_GATE_CANARY_FAILED", message: "canary DSH output lacked session/completed marker" };
+    }
+    return {
+      ...result, ok: true, code: "STARTUP_GATE_PASS", gate: "PASS",
+      bridgeRequestId: deferred.bridgeRequestId, requestHash: deferred.requestHash,
+      manifestHash: deferred.bridgeManifestHash, finalText: finalText.slice(0, 500),
+      stderrTail: String(spawnRes.stderr ?? "").slice(-500),
+    };
+  } catch (error) {
+    return { ...base, code: "STARTUP_GATE_CANARY_FAILED", message: String(error?.message ?? error).slice(0, 500), ...rawForResult };
+  } finally {
+    try { if (previousContext !== null) atomicWriteFile(L.bridgeContext, previousContext); else fs.rmSync(L.bridgeContext, { force: true }); } catch { /* best effort */ }
+    try { fs.rmSync(L.stateDir(canaryJobId), { recursive: true, force: true, maxRetries: 3, retryDelay: 80 }); } catch { /* best effort */ }
+    try { fs.rmSync(runDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 80 }); } catch { /* best effort */ }
+  }
+}
+
 export async function runPreflight({ workDir, endpointId, config, canaryHook, skipAcl = false, skipDshVersion = false }) {
   const L = avatarLayout(workDir, endpointId);
   const cfg = config ?? loadConfig(workDir);
-  const checks = { paths: false, acl: false, dshVersion: false, profile: false, session: true, canary: true };
+  const checks = { paths: false, acl: false, dshVersion: false, profile: false, profileR2: false, bridgeAssets: false, answerTrust: false, session: true, canary: false };
   const result = {
     protocolVersion: AVATAR_WORKER_PROTOCOL_VERSION,
     workerVersion: AVATAR_WORKER_V2_VERSION,
     capabilities: [...AVATAR_WORKER_CAPABILITIES],
     mcpClientAvailable: false,
     bridgeTool: false,
-    bridgeHook: "phase1b-reserved",
+    bridgeHook: "deferred-only",
+    bridgeMcpVersion: cfg.bridgeMcpVersion,
     inlineBrokerEnabled: false,
     sessionResume: "session-id",
     approvalPolicy: cfg.approvalPolicy,
@@ -995,6 +1499,19 @@ export async function runPreflight({ workDir, endpointId, config, canaryHook, sk
     result.message = "isolated profile is missing headless bundle or deepseek-flash model patch";
     return result;
   }
+  const r2 = validateProfileR2({ workDir, endpointId, config: cfg, layout: L });
+  result.profileR2 = r2;
+  checks.profileR2 = r2.ok === true;
+  checks.bridgeAssets = typeof r2.details?.bridgeAssetSha256 === "string"
+    && r2.details.bridgeAssetSha256 === cfg.bridgeAssetSha256
+    && r2.details.mcpClientEntrySha256 === cfg.mcpClientEntrySha256
+    && r2.details.canaryAdapterSha256 === cfg.canaryAdapterSha256;
+  checks.answerTrust = validateAnswerTrustConfig(cfg).ok === true;
+  if (!r2.ok) {
+    result.code = "PROFILE_R2_INVALID";
+    result.message = r2.errors.join("; ").slice(0, 1200);
+    return result;
+  }
   if (!skipDshVersion) {
     let ver;
     try {
@@ -1037,24 +1554,33 @@ export async function runPreflight({ workDir, endpointId, config, canaryHook, sk
     checks.session = true;
     result.session = { remoteSessionId: null, adoptable: false, firstRun: true };
   }
-  // Phase1B hook: callers/tests may inject a canary. Phase1A has no bridge and never claims MCP.
+  // Real DSH + mcp-client stdio canary. A non-zero exit alone never proves readiness: visibility,
+  // actual deferred call result and the durable bridge request file must all agree.
+  let canary;
   if (typeof canaryHook === "function") {
     try {
-      const canary = await canaryHook({ workDir, endpointId, cfg, result });
-      checks.canary = Boolean(canary && canary.ok === true);
-      result.canary = canary;
+      canary = await canaryHook({ workDir, endpointId, cfg, result });
     } catch (err) {
-      checks.canary = false;
-      result.canary = { ok: false, code: "CANARY_FAILED", message: String(err?.message ?? err) };
-    }
-    if (!checks.canary) {
-      result.code = "PREFLIGHT_CANARY_FAILED";
-      result.message = "preflight canary failed";
-      return result;
+      canary = { ok: false, code: "CANARY_FAILED", message: String(err?.message ?? err) };
     }
   } else {
-    result.canary = { ok: true, status: "not_required_phase1a", bridgeHook: "reserved" };
+    canary = await runBridgePreflightCanary({ workDir, endpointId, config: cfg, layout: L });
   }
+  result.canary = canary;
+  checks.canary = Boolean(canary && canary.ok === true);
+  if (!checks.canary) {
+    result.canaryCode = canary?.code ?? "PREFLIGHT_CANARY_FAILED";
+    result.code = "PREFLIGHT_CANARY_FAILED";
+    result.message = `${result.canaryCode}: ${String(canary?.message ?? "preflight canary failed")}`.slice(0, 1000);
+    return result;
+  }
+  result.mcpClientAvailable = true;
+  result.bridgeTool = true;
+  result.mcpToolCallTimeoutMs = Number(r2.details?.toolCallTimeoutMs ?? cfg.bridgeToolCallTimeoutMs);
+  result.mcpStartupTimeoutMs = Number(r2.details?.startupTimeoutMs ?? 15000);
+  result.mcpClientVersion = r2.details?.mcpClientVersion ?? cfg.mcpClientVersion;
+  result.bridgeAssetSha256 = r2.details?.bridgeAssetSha256 ?? null;
+  result.canary = canary;
   result.ok = true;
   result.code = "OK";
   result.message = "preflight passed";
@@ -1307,6 +1833,8 @@ export async function runWorkerJob(options) {
   const startedMs = Date.now();
   let lease = null;
   let heartbeatTimer = null;
+  let runnerActiveOrUnknown = false;
+  let holdLease = false;
   try {
     const already = existingOutboxRun(L, jobId);
     if (already) return already;
@@ -1344,7 +1872,9 @@ export async function runWorkerJob(options) {
     }
     // Claim/replay detection happens only after structural validation.
     const existingClaim = readJsonIf(L.claimFile(jobId));
-    lease = acquireEndpointLease(L, { workerId, jobId, ttlMs: cfg.leaseTtlMs, processInspector });
+    lease = existingClaim
+      ? acquireRecoveryLease(L, { workerId, jobId, token: Number(existingClaim.fencingToken), ttlMs: cfg.leaseTtlMs, processInspector })
+      : acquireEndpointLease(L, { workerId, jobId, ttlMs: cfg.leaseTtlMs, processInspector });
     const base = {
       protocolVersion: 2,
       protocol: "avatar-worker-v2",
@@ -1372,7 +1902,9 @@ export async function runWorkerJob(options) {
     };
     if (existingClaim) {
       // Never rerun a previously claimed job. Emit one honest indeterminate result (same input,
-      // no runner invoked) under the fresh lease so Relay can reconcile the local job.
+      // no runner invoked) under the SAME recovered generation token so Relay can reconcile the
+      // local job without a false STALE_FENCING_TOKEN. Recovery never advances token; only after
+      // positive proof prior owner/DSH are dead may this same generation be re-acquired.
       const fin = writeFinal({
         status: "indeterminate",
         reason: "ALREADY_CLAIMED_NO_RESULT",
@@ -1484,11 +2016,16 @@ export async function runWorkerJob(options) {
     }
     const prompt = buildPrompt(envelope, cfg, stagedInputs);
     atomicWriteJson(path.join(L.stateDir(jobId), "envelope.json"), envelope);
+    atomicWriteJson(L.bridgeContext, {
+      v: "avatar-bridge-context-v1", endpointId, jobId, remoteSessionId: effectiveSessionId,
+      deferredOnly: true, inlineBrokerEnabled: false, createdAt: nowIso(),
+    });
     heartbeatTimer = setInterval(() => {
       try { heartbeatLease(L, lease); } catch { /* fence failure is surfaced by final write */ }
     }, Math.max(500, Math.floor(Number(cfg.leaseTtlMs ?? 30_000) / 3)));
     heartbeatTimer.unref?.();
     let rr;
+    runnerActiveOrUnknown = true;
     try {
       rr = await runner({
         cfg, config: cfg, workDir, endpointId, jobId, jobDir: L.stateDir(jobId),
@@ -1508,6 +2045,9 @@ export async function runWorkerJob(options) {
       };
     }
     if (!rr || typeof rr !== "object") throw new WorkerError("RUNNER_INVALID", "runner returned no result");
+    if (!rr.killRefused) runnerActiveOrUnknown = false;
+    if (rr.killRefused) holdLease = true;
+    try { fs.rmSync(L.bridgeContext, { force: true }); } catch { /* next job overwrites */ }
     const cancelRequestedAfter = fs.existsSync(L.cancelFile(jobId));
     const dshSession = rr.finalSessionId ?? rr.sessionId ?? null;
     const sessionEventId = rr.sessionEventId ?? null;
@@ -1552,8 +2092,30 @@ export async function runWorkerJob(options) {
       errorDetail = `exit=${String(exitCode)} final=${String(finalKind)}${firstError}`.slice(0, 500);
       reason = errorCode;
     }
-    // Persist the session binding only after an authoritative completed exit with matching ids.
+    let bridgeInfo = { requests: [], manifest: null, manifestHash: null };
     if (status === "completed") {
+      try {
+        bridgeInfo = inspectBridgeRequests({
+          bridgeDir: L.bridgeDir(jobId), endpointId, jobId, remoteSessionId: dshSession,
+        });
+        if (bridgeInfo.requests.length > 0) {
+          atomicWriteJson(path.join(L.bridgeDir(jobId), "manifest.json"), {
+            ...bridgeInfo.manifest, manifestHash: bridgeInfo.manifestHash, createdAt: nowIso(),
+          });
+          status = "needs_local";
+          reason = "bridge_deferred_requests";
+        }
+      } catch (error) {
+        status = "failed";
+        errorCode = error instanceof WorkerError ? error.code : "BRIDGE_REQUEST_INVALID";
+        errorDetail = String(error?.message ?? error).slice(0, 500);
+        reason = errorCode;
+      }
+    }
+    // Persist/adopt a session binding only after an authoritative completed DSH turn (completed
+    // or needs_local). Cancelled/timed-out/failed turns never adopt an uncommitted session id.
+    const sessionAdopted = status === "completed" || status === "needs_local";
+    if (sessionAdopted) {
       const now = nowIso();
       if (!session) {
         atomicWriteJson(L.session, {
@@ -1602,19 +2164,26 @@ export async function runWorkerJob(options) {
       errorDetail: errorDetail || null,
       exitCode,
       finalText: typeof rr.finalText === "string" ? rr.finalText : "",
-      remoteSessionId: status === "completed" ? dshSession : (dshSession ?? effectiveSessionId),
+      remoteSessionId: sessionAdopted ? dshSession : effectiveSessionId,
       requestedSessionId: envelope.requestedSessionId ?? null,
       resumed: Boolean(effectiveSessionId),
       artifactCount: collected.artifacts.length,
       artifacts: collected.artifacts,
       skippedArtifacts: collected.skipped,
       cancelRequested: Boolean(cancelRequestedAfter || rr.cancelled),
-      workerConfirmation: status === "cancelled" ? { confirmed: true, killVerified: true, killedAt: nowIso() } : null,
+      workerConfirmation: status === "cancelled" && rr.killConfirmed === true
+        ? { confirmed: true, killVerified: true, killedAt: nowIso() } : null,
       sessionStorage: (() => {
-        if (!dshSession) return null;
+        if (!sessionAdopted || !dshSession) return null;
         const st = findSessionStorage(cfg.dshHome, dshSession);
         return st ? { relativePath: st.relativePath, sizeBytes: st.sizeBytes } : null;
       })(),
+      ...(status === "needs_local" && bridgeInfo.manifest ? {
+        deferredRequestIds: bridgeInfo.manifest.items.map((it) => it.requestId),
+        expectedCount: bridgeInfo.manifest.expectedCount,
+        bridgeManifestHash: bridgeInfo.manifestHash,
+        bridgeManifest: bridgeInfo.manifest,
+      } : {}),
       dsh: {
         exitCode,
         signal: rr.signal ?? null,
@@ -1635,12 +2204,19 @@ export async function runWorkerJob(options) {
       },
     });
     if (heartbeatTimer) clearInterval(heartbeatTimer);
+    if (holdLease || runnerActiveOrUnknown) {
+      // B2 fail-closed: a killRefused/unknown-child outcome never clears child identity or frees the
+      // endpoint lease. The next worker is blocked by REMOTE_SESSION_BUSY until the recorded child
+      // is positively proven dead or owner reconciles it.
+      return { executed: true, alreadyFinal: false, leaseHeld: true, result: fin.result, outboxSha256: fin.outboxSha256 };
+    }
     releaseEndpointLease(L, lease);
     lease = null;
     return { executed: true, alreadyFinal: false, result: fin.result, outboxSha256: fin.outboxSha256 };
   } finally {
+    try { if (fs.existsSync(L.bridgeContext)) fs.rmSync(L.bridgeContext, { force: true }); } catch { /* best effort */ }
     if (heartbeatTimer) clearInterval(heartbeatTimer);
-    if (lease) {
+    if (lease && !holdLease && !runnerActiveOrUnknown) {
       try { releaseEndpointLease(L, lease); } catch { /* preserve original error */ }
     }
     lock?.release();
@@ -1683,7 +2259,8 @@ export function recoverEndpoint(options) {
       if (!fs.existsSync(L.claimFile(name))) continue;
       if (fs.existsSync(L.outboxFile(name))) { actions.push({ jobId: name, action: "outbox_present_kept" }); continue; }
       const envelope = readJsonIf(path.join(dir, "envelope.json")) ?? readJsonIf(L.inboxFile(name));
-      lease = acquireEndpointLease(L, { workerId, jobId: name, ttlMs: cfg.leaseTtlMs, processInspector });
+      const claim = readJsonIf(L.claimFile(name));
+      lease = acquireRecoveryLease(L, { workerId, jobId: name, token: Number(claim?.fencingToken), ttlMs: cfg.leaseTtlMs, processInspector });
       const result = {
         protocolVersion: 2, protocol: "avatar-worker-v2", jobId: name, endpointId,
         fencingToken: lease.token, workerId, workerVersion: AVATAR_WORKER_V2_VERSION,

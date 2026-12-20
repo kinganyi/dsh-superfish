@@ -1,10 +1,10 @@
 # SuperFish 本地会话 × 远端持久分身 可执行架构设计
 
 > [!WARNING]
-> **仅架构设计 v0.9，未实施业务代码/无 remote avatar 工具/迁移；live 仍为旧驻点一次性 DSH 执行；Phase0A/0B 待 owner 决策，不得据此验收新协作模式。**
-> 本文的远端持久分身、Avatar 服务、协作桥、`superfish_remote_avatar` 工具与 `sf_avatar_*` 表均未落地。当前 live 只有旧驻点一次性远程执行：成员 `runtimeNodeId` 非空时，调度器直接派远端一次性 DSH headless 会话任务，不唤醒本地成员会话。不得把本文当作现役架构说明、已交付能力或验收依据。
+> **实现状态（as-of 2026-12-21）： §21 追加已记录 Phase1A 核心 + Phase1B deferred-only 桥的隔离分支实现；`avatarEnabled` 默认 false，生产/live 仍为旧驻点一次性 DSH 执行，生产启用/发布需独立验收，不得把隔离证据写成生产已启用。**
+> §0–§20 保留 v0.9 盲审设计规范原文（不是生产启用或发布声明）；实现范围、动态清单 provisional→authoritative 口径、Broker post-ingest 语义、签名/公钥与残余以 §21 和 `docs/AVATAR-PHASE1A-CONTRACT.md` §11 为准。旧驻点一次性 DSH 逻辑保持不变：成员 `runtimeNodeId` 非空时，调度器直接派远端一次性 DSH headless 会话任务，不唤醒本地成员会话；`superfish_remote_avatar` 是默认关闭的独立 v2 路径。
 
-> 版本：`v0.9 盲审修订稿`｜日期：2026-12-19｜主笔：Super Agent PM（超级肥鱼）｜状态：已按独立异构盲审（GPT-6 Luna）R1–R7/O1–O8/Y1–Y3 修订；待复审与 owner 决策；本文不实施业务代码。
+> 版本：`v0.9 盲审修订稿` + §21 实现口径追加｜日期：2026-12-19 / 2026-12-21｜主笔：Super Agent PM（超级肥鱼）｜状态：§0–§20 已按独立异构盲审修订并作为冻结规范；§21 记录本分支隔离实现与残余；生产启用待 owner 决策与独立验收。
 > **修订优先效力**：§13（v0.2）、§14（v0.3）、§15（v0.4）、§16（v0.5）为完整替代条款；优先级 **§20 > §19 > §18 > §17 > §16 > §15 > §14 > §13**（与前文冲突时依次适用）（尤其是 endpoint 唯一键、bridge 幂等/等待协议、异步通知来源、Worker 锁、MCP 回程、共享机 ACL、事件唯一账本、兼容矩阵、Wave 0 gate）。其余章节为背景与细节，仍须与 §13 合读。
 > 取证基线：`dsh-superfish @ ae3f896067f787d25b85afbce240759ce7cca13b`（main，2.11.0 本地集成；文中源码行号以该取证基线为准）；DSH `0.3.0-rc.4` 源码（本机 `DSH_SOURCE` 检出）。
 > 证据报告（只读取证，本设计的事实底稿；路径相对研发认知工作区 `.tmp/remote-station/design-research/`）：`dsh.md`（625 行，DSH 宿主能力）、`sf.md`（427 行，SuperFish 现状）、`remote.md`（536 行，Worker/部署）。
@@ -966,3 +966,10 @@ CREATE TABLE sf_avatar_bridge_resumes (
 ---
 
 > v0.9 结论：已明确重试的快照需要当前 grant/目标重验与 owner 显式确认；`finalizing` 的清单范围、终态优先级、迟到/孤儿处理和 bridge lane 公平游标/ACK 可验证。当前仍仅可进行隔离 Phase0A/0B Spike；业务实现/迁移/启用需第五轮复审通过、Wave 0 独立签字与 owner 决策。优先级：§20 > §19 > §18 > §17 > §16 > §15 > §14 > §13；前文冲突以本节为准。
+
+## 21. Phase1B 实现口径追加（as-of 2026-12-21；不修改 §1–§20 规范）
+
+- **范围**：在本分支 `feat/avatar-phase1b` 落地 deferred-only MCP 薄桥、真实 profile-only R2 + DSH/mcp-client canary、Worker v2.1 动态清单/结构化 needs_local、Host/Relay 幂等摄入/签名 ACK/`finalizing` 截止/孤儿/公平 lane、只读 post-ingest Broker、`respond_bridge`/owner answer/签名/唯一 child、owner 显式 `retry_from_bridge` 重验、最小 overview/UI、迁移 0024。`avatarEnabled` 仍默认 false；生产 profile/库/驻点未启用。
+- **动态清单的实现解释**：§18.2 的“请求文件包含 manifestHash”与“模型动态产生 ≥3 请求后 worker 汇总清单”不能在同一时刻同时要求 final hash；实现让薄桥写/返回 **provisional**（当下已落盘请求集合）`bridgeManifestHash`，worker 在 DSH 正常结束后重算 **authoritative** 完整清单哈希并放 outbox/`bridge/manifest.json`；host 以 outbox 清单项 requestHash/expiresAt 为唯一终态依据，绝不拿 provisional hash 决定 needs_local。请求 `requestHash` 仍不含 manifestHash，动态性不破坏 §18.2 的不可变最终绑定。
+- **Broker 口径**：§17.3 的 deferred-only 优先于旧 inline 描述；本实现的只读 Broker 在摄入/最终化后自动短答 `project_context.read/role_memory.search/status.read` 与已授权 `file.read`，写 `resolution_kind=broker_reply`、不建 child/resume、不通过 ACK 回传；`clarify` 留待本地回答；`local_action` 拒绝。需要远端续聊时仍由本地回答生成唯一 child。详见 `docs/AVATAR-PHASE1A-CONTRACT.md` §11。
+- **验证边界**：Phase1B 的隔离真实 E2E 使用真实 OpenSSH、保护根、最终 built worker/bridge、真实 mcp-client/DSH canary 与真实 deepseek-flash；测试 owner 主体为显式测试注入的权威 human gate 服务调用（不是真人 UI 点击）。真实证据必须绑定最终 HEAD 的 build-stamp；生产启用/异构复核/完整 UI 仍为残余。

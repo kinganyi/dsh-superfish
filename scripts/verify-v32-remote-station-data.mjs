@@ -288,8 +288,8 @@ async function main() {
   // ═══════════════════════════════════════════════════════════════════════════════════════════
   // T1 — fresh migration / schema / constraints / idempotent reopen
   // ═══════════════════════════════════════════════════════════════════════════════════════════
-  await test("T1. fresh control v23 + v3.2-unified + 36 SQL manifest, membership runtime schema, CHECK/FK failability, idempotent reopen", async () => {
-    eq(migFiles.length, 23, "control migration files = 23 (0001..0023)");
+  await test("T1. fresh control v24 + v3.2-unified + 37 SQL manifest, membership runtime schema, CHECK/FK failability, idempotent reopen", async () => {
+    eq(migFiles.length, 24, "control migration files = 24 (0001..0024)");
     ok(migFiles.includes("0015_v32_remote_station.sql"), "0015_v32_remote_station.sql present in lib/migrations/control");
     ok(migFiles.includes("0016_v33_membership_runtime.sql"), "0016_v33_membership_runtime.sql present in lib/migrations/control");
     ok(migFiles.includes("0017_v34_root_unbind_integrity.sql"), "0017_v34_root_unbind_integrity.sql present in lib/migrations/control");
@@ -299,9 +299,10 @@ async function main() {
     ok(migFiles.includes("0021_v37_tool_carrier_bot.sql"), "0021_v37_tool_carrier_bot.sql present in lib/migrations/control");
     ok(migFiles.includes("0022_v37_tool_carrier_grants_audit.sql"), "0022_v37_tool_carrier_grants_audit.sql present in lib/migrations/control");
     ok(migFiles.includes("0023_v38_avatar_phase1.sql"), "0023_v38_avatar_phase1.sql present in lib/migrations/control");
+    ok(migFiles.includes("0024_v39_avatar_phase1b.sql"), "0024_v39_avatar_phase1b.sql present in lib/migrations/control");
     const memFiles = readdirSync(join(PLUGIN_DIR, "lib", "migrations", "memory")).filter((f) => f.endsWith(".sql"));
     const corpusFiles = readdirSync(join(PLUGIN_DIR, "lib", "migrations", "corpus")).filter((f) => f.endsWith(".sql"));
-    eq(migFiles.length + memFiles.length + corpusFiles.length, 36, "36 SQL migrations total (23 control + 9 memory + 4 corpus)");
+    eq(migFiles.length + memFiles.length + corpusFiles.length, 37, "37 SQL migrations total (24 control + 9 memory + 4 corpus)");
     ok(!/--\s*@disable-foreign-keys/.test(mig0015Sql.split("\n").slice(0, 10).join("\n")), "0015 has no top-of-file --disable-foreign-keys directive (additive)");
     ok(/UPDATE sf_meta[\s\S]*v3\.2-unified/.test(mig0015Sql), "0015 SQL updates sf_meta.schema_edition to v3.2-unified");
     ok(!/--\s*@disable-foreign-keys/.test(mig0016Sql.split("\n").slice(0, 10).join("\n")), "0016 has no top-of-file --disable-foreign-keys directive (additive)");
@@ -315,8 +316,8 @@ async function main() {
       st = SqliteStorage.open({ dataDir: dir });
       const health = st.getMigrationHealth();
       ok(health.control.ok === true, `control migration health ok: ${JSON.stringify(health.control)}`);
-      eq(health.control.version, 23, "control version = 23");
-      eq(Number(st.controlDb.prepare("PRAGMA user_version").get()?.user_version ?? 0), 23, "PRAGMA user_version = 23");
+      eq(health.control.version, 24, "control version = 24");
+      eq(Number(st.controlDb.prepare("PRAGMA user_version").get()?.user_version ?? 0), 24, "PRAGMA user_version = 24");
       eq(Number(st.controlDb.prepare("PRAGMA foreign_keys").get()?.foreign_keys ?? 0), 1, "control DB opened with foreign_keys=ON");
       eq(health.memory.version, 9, "memory version reaches 9 (0009 mem_access retention)");
       eq(health.corpus.version, 5, "corpus version reaches 5 (0005 JSON write guard)");
@@ -473,7 +474,7 @@ async function main() {
       st = null;
 
       st = SqliteStorage.open({ dataDir: dir });
-      eq(st.getMigrationHealth().control.version, 23, "reopen stays at control 23");
+    eq(st.getMigrationHealth().control.version, 24, "reopen stays at control 24");
       eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations WHERE version = 15").get()?.n ?? 0), 1, "0015 ledger row still exactly once after reopen");
       eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations WHERE version = 16").get()?.n ?? 0), 1, "0016 ledger row still exactly once after reopen");
       eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations WHERE version = 17").get()?.n ?? 0), 1, "0017 ledger row still exactly once after reopen");
@@ -524,7 +525,7 @@ async function main() {
       st = SqliteStorage.open({ dataDir: dir });
       const health = st.getMigrationHealth();
       ok(health.control.ok === true, "upgraded control health ok");
-      eq(health.control.version, 23, "v14 fixture upgrades to control v23");
+    eq(health.control.version, 24, "v14 fixture upgrades to control v24");
       eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations WHERE version = 14").get()?.n ?? 0), 1, "0014 ledger row preserved");
       eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations WHERE version = 15").get()?.n ?? 0), 1, "0015 applied exactly once during v14 → v17");
       eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations WHERE version = 16").get()?.n ?? 0), 1, "0016 applied exactly once during v14 → v17");
@@ -601,7 +602,7 @@ async function main() {
         raw.close();
       }
       st15 = SqliteStorage.open({ dataDir: dir15 });
-      eq(st15.getMigrationHealth().control.version, 23, "v15 fixture upgrades to control v23");
+    eq(st15.getMigrationHealth().control.version, 24, "v15 fixture upgrades to control v24");
       const activeBind = st15.controlDb.prepare("SELECT runtime_node_id FROM sf_project_memberships WHERE membership_id='pmb_v15_active'").get();
       const inactiveBind = st15.controlDb.prepare("SELECT runtime_node_id FROM sf_project_memberships WHERE membership_id='pmb_v15_inactive'").get();
       const legacyBotBind = st15.controlDb.prepare("SELECT runtime_node_id FROM sf_bots WHERE bot_id='bot_v15'").get();

@@ -45,11 +45,16 @@ import {
 
 const OWNER = { actorId: "owner", humanApprovalVerified: true } as const;
 const V2_CAPS = {
-  workerVersion: "2.0.0",
+  workerVersion: "2.1.0",
   protocolVersion: 2,
-  capabilities: ["avatarJobs", "persistentSession", "sessionResume", "aclProbe"],
+  capabilities: ["avatarJobs", "persistentSession", "sessionResume", "aclProbe", "mcpBridge", "deferredOnly", "bridgeProfileR2", "answerSignatureVerify"],
   aclSafe: true,
   allowedSids: ["S-1-5-18", "S-1-5-32-544", "S-1-5-21-1-2-3-1001"],
+  mcpClientAvailable: true,
+  bridgeTool: true,
+  bridgeHook: "deferred-only",
+  deferredOnly: true,
+  inlineBrokerEnabled: false,
 } as const;
 const cleanups: Array<() => void> = [];
 
@@ -225,28 +230,29 @@ async function dispatchClaimed(env: Env, fx: MemberFixture, extra: Record<string
 
 // ── Migration / schema ──────────────────────────────────────────────────────────────────────
 
-describe("control migration 0023 (v0.9 final schema)", () => {
-  it("is control v23 = 23 control + 9 memory + 4 corpus = 36 SQL files", () => {
+describe("control migration 0023+0024 (v0.9 final schema + Phase1B)", () => {
+  it("is control v24 = 24 control + 9 memory + 4 corpus = 37 SQL files", () => {
     const control = loadMigrations("control");
-    expect(control).toHaveLength(23);
-    expect(control[control.length - 1]!.name).toBe("0023_v38_avatar_phase1.sql");
-    expect(control[control.length - 1]!.version).toBe(23);
+    expect(control).toHaveLength(24);
+    expect(control[control.length - 1]!.name).toBe("0024_v39_avatar_phase1b.sql");
+    expect(control[control.length - 1]!.version).toBe(24);
     expect(loadMigrations("memory")).toHaveLength(9);
     expect(loadMigrations("corpus")).toHaveLength(4);
-    expect(control.length + loadMigrations("memory").length + loadMigrations("corpus").length).toBe(36);
+    expect(control.length + loadMigrations("memory").length + loadMigrations("corpus").length).toBe(37);
   });
 
-  it("fresh control DB reaches v23 and creates the final tables (no legacy sf_avatar_events)", () => {
+  it("fresh control DB reaches v24 and creates the final tables (no legacy sf_avatar_events)", () => {
     const db = new DatabaseSync(":memory:");
     db.exec("PRAGMA foreign_keys = ON;");
     const res = ensureMigrations(db as unknown as SqlDatabase, "control");
-    expect(res.version).toBe(23);
-    expect(Number((db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version)).toBe(23);
+    expect(res.version).toBe(24);
+    expect(Number((db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version)).toBe(24);
     const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'sf_avatar%' ORDER BY name")
       .all().map((r) => String(r.name));
     expect(tables).toEqual([
-      "sf_avatar_artifacts", "sf_avatar_bridge_requests", "sf_avatar_bridge_resumes",
-      "sf_avatar_endpoints", "sf_avatar_jobs", "sf_avatar_outbox",
+      "sf_avatar_answer_keys", "sf_avatar_artifacts", "sf_avatar_bridge_final_evidence",
+      "sf_avatar_bridge_grants", "sf_avatar_bridge_lane_state", "sf_avatar_bridge_manifest_items",
+      "sf_avatar_bridge_requests", "sf_avatar_bridge_resumes", "sf_avatar_endpoints", "sf_avatar_jobs", "sf_avatar_outbox",
     ]);
     expect(tables).not.toContain("sf_avatar_events");
     const jobCols = db.prepare("PRAGMA table_info(sf_avatar_jobs)").all().map((r) => String(r.name));
@@ -288,15 +294,16 @@ describe("control migration 0023 (v0.9 final schema)", () => {
     const beforeTables = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'sf_avatar%'").all();
     expect(beforeTables).toHaveLength(0);
     const up = ensureMigrations(db as unknown as SqlDatabase, "control");
-    expect(up).toEqual({ applied: 1, version: 23 });
+    expect(up).toEqual({ applied: 2, version: 24 });
     expect(db.prepare("SELECT name FROM sf_migrations WHERE version = 23").get()?.name).toBe("0023_v38_avatar_phase1.sql");
+    expect(db.prepare("SELECT name FROM sf_migrations WHERE version = 24").get()?.name).toBe("0024_v39_avatar_phase1b.sql");
     // ledger checksum must equal the on-disk sha256 of the normalized SQL
-    const stored = db.prepare("SELECT checksum FROM sf_migrations WHERE version = 23").get() as { checksum: string };
+    const stored = db.prepare("SELECT checksum FROM sf_migrations WHERE version = 24").get() as { checksum: string };
     const mig = all[all.length - 1]!;
     expect(stored.checksum).toBe(mig.checksum);
     expect(stored.checksum).toBe(sha256Hex(mig.sql));
     // tampering the ledger is detected on reopen
-    db.prepare("UPDATE sf_migrations SET checksum = ? WHERE version = 23").run("0".repeat(64));
+    db.prepare("UPDATE sf_migrations SET checksum = ? WHERE version = 24").run("0".repeat(64));
     expect(() => ensureMigrations(db as unknown as SqlDatabase, "control")).toThrow(/checksum drift/i);
     db.close();
   });

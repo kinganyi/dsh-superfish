@@ -146,9 +146,29 @@ function copyAvatarWorkerV2() {
 const avatarWorkerArtifact = copyAvatarWorkerV2();
 console.log("copied avatar worker v2 into lib/avatar-worker-v2.mjs");
 
+// Remote Avatar Phase1B: thin deferred-only stdio MCP bridge + deterministic preflight canary
+// adapter. Both are standalone Node ESM assets copied verbatim into the plugin lib/.
+function copyAvatarBridgeAsset(name) {
+  const src = join(PLUGIN_DIR, "src", "host", "station", name);
+  const dst = join(LIB, name);
+  if (!existsSync(src) || statSync(src).size === 0) {
+    throw new Error(`build: avatar bridge asset source is missing or empty: ${src}`);
+  }
+  copyFileSync(src, dst);
+  if (statSync(dst).size === 0) throw new Error(`build: copied avatar bridge asset is 0 bytes: ${dst}`);
+  return name;
+}
+const avatarBridgeMcpArtifact = copyAvatarBridgeAsset("avatar-bridge-mcp.mjs");
+const avatarCanaryAdapterArtifact = copyAvatarBridgeAsset("avatar-canary-adapter.mjs");
+console.log("copied avatar bridge MCP + canary adapter into lib/");
+
 // `test-exports.js` is a non-shipped build artifact (pure client helpers for verification
 // suites). It is fingerprinted like every other artifact so a stale test build cannot pass.
-const artifactNames = ["index.js", "client.js", "index.d.ts", "corpus-worker.js", "test-exports.js", stationWorkerArtifact, avatarWorkerArtifact, ...copiedMigrations];
+const artifactNames = [
+  "index.js", "client.js", "index.d.ts", "corpus-worker.js", "test-exports.js",
+  stationWorkerArtifact, avatarWorkerArtifact, avatarBridgeMcpArtifact, avatarCanaryAdapterArtifact,
+  ...copiedMigrations,
+];
 const sourceFp = sourceTreeFingerprint(PLUGIN_DIR);
 const packageVersion = readPackageVersion(PLUGIN_DIR);
 const { gitCommit, gitDirty } = readGitInfo(PLUGIN_DIR);

@@ -61,22 +61,22 @@ function expectThrow(fn, regex, msg) {
 }
 
 // ── T1: fresh migrations + adopted schemas + guards ───────────────────────────
-await test("W2-1 fresh migrations: control v23 / memory v9 / corpus v5, 36 SQL files, adopted store schemas, index manifest", () => {
+await test("W2-1 fresh migrations: control v24 / memory v9 / corpus v5, 37 SQL files, adopted store schemas, index manifest", () => {
   const counts = {};
   for (const kind of ["control", "memory", "corpus"]) {
     counts[kind] = readdirSync(join(MIG_ROOT, kind)).filter((f) => /^\d+_.+\.sql$/.test(f)).length;
   }
-  assert.deepEqual(counts, { control: 23, memory: 9, corpus: 4 });
-  assert.equal(counts.control + counts.memory + counts.corpus, 36, "36 migration files total");
+  assert.deepEqual(counts, { control: 24, memory: 9, corpus: 4 });
+  assert.equal(counts.control + counts.memory + counts.corpus, 37, "37 migration files total");
 
   const dir = makeTempDir("fresh");
   let st = null;
   try {
     st = SqliteStorage.open({ dataDir: dir, memoryAccessRetention: false });
     const h = st.getMigrationHealth();
-    assert.deepEqual([h.control.version, h.memory.version, h.corpus.version], [23, 9, 5]);
+    assert.deepEqual([h.control.version, h.memory.version, h.corpus.version], [24, 9, 5]);
     assert.ok(h.control.ok && h.memory.ok && h.corpus.ok);
-    assert.equal(st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations").get().n, 23);
+    assert.equal(st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations").get().n, 24);
     assert.equal(st.memoryDb.prepare("SELECT count(*) AS n FROM mem_migrations").get().n, 9);
     assert.equal(st.corpusDb.prepare("SELECT count(*) AS n FROM corpus_migrations").get().n, 4);
 

@@ -18,7 +18,7 @@ import {
 
 const TOOL_NAME = "superfish_remote_avatar";
 
-const CALLER_FIELDS = ["action", "objective", "contextRefs", "mode", "timeoutSec", "jobId", "eventId", "summary", "note"] as const;
+const CALLER_FIELDS = ["action", "objective", "contextRefs", "mode", "timeoutSec", "jobId", "eventId", "summary", "note", "bridgeRequestId", "answer"] as const;
 const CALLER_FIELD_SET: ReadonlySet<string> = new Set(CALLER_FIELDS);
 
 const CONTEXT_REF_SCHEMA = {
@@ -41,10 +41,12 @@ const PARAMETERS = {
   properties: {
     action: {
       type: "string" as const,
-      enum: ["dispatch", "status", "cancel", "report", "accept"],
+      enum: ["dispatch", "status", "cancel", "report", "accept", "respond_bridge", "retry_from_bridge"],
       description:
         "dispatch 派发远端分身任务（默认异步）；status 查看本成员任务与待汇报收件箱（不会自动标记已读）；" +
-        "cancel 走状态机取消；report 由本地 BOT 明确记录已向用户汇报；accept 仅在 report 之后记录用户验收。",
+        "cancel 走状态机取消；report 由本地 BOT 明确记录已向用户汇报；accept 仅在 report 之后记录用户验收。" +
+        "respond_bridge 由本地 BOT 回答自己成员/会话的 pending 桥请求并原子生成唯一 child resume（不自动重试）；" +
+        "retry_from_bridge 仅限所有者经设置页 Human Gate 显式确认，本地 BOT 调用只会被 HUMAN_GATE_REQUIRED 拒绝。",
     },
     objective: { type: "string" as const, description: "dispatch 必填：任务目标/验收/约束（1..8000 字，不得含凭据）" },
     contextRefs: {
@@ -62,6 +64,8 @@ const PARAMETERS = {
     eventId: { type: "string" as const, description: "report/accept 的待汇报事件 id（来自 status 的 inbox/awaitingAcceptance）" },
     summary: { type: "string" as const, description: "report 必填：已向用户汇报的结果摘要（非空，<=2000 字）；不自动已读" },
     note: { type: "string" as const, description: "accept 可选：用户验收备注" },
+    bridgeRequestId: { type: "string" as const, description: "respond_bridge 必填：来自 status 的 bridgeRequests/pendingBridgeRequests 的 bridgeRequestId" },
+    answer: { type: "string" as const, description: "respond_bridge 必填：给远端分身的本地回答文本（1..4000 字符，不得含凭据）" },
   },
   required: ["action"],
   additionalProperties: false,
@@ -96,8 +100,8 @@ export function buildRemoteAvatarTool(service: AvatarService): DshToolDefinition
           }
         }
         const action = typeof args.action === "string" ? args.action : "";
-        if (!["dispatch", "status", "cancel", "report", "accept"].includes(action)) {
-          return invalid("action 必须是 dispatch / status / cancel / report / accept");
+        if (!["dispatch", "status", "cancel", "report", "accept", "respond_bridge", "retry_from_bridge"].includes(action)) {
+          return invalid("action 必须是 dispatch / status / cancel / report / accept / respond_bridge / retry_from_bridge");
         }
         if (exec !== undefined && isSubagentExecContext(exec)) {
           return toolErrorResponse(TOOL_NAME, "AVATAR_FORBIDDEN", "子代理会话不能操作远端分身；只能由绑定了成员席位的本地根会话调用");
@@ -127,6 +131,16 @@ export function buildRemoteAvatarTool(service: AvatarService): DshToolDefinition
         if (action === "report") {
           const res = service.reportInbox(caller, { eventId: args.eventId, jobId: args.jobId, summary: args.summary });
           return res.ok ? toLosslessJsonObject({ ok: true, data: res.data }) : toolErrorResponse(TOOL_NAME, res.code, res.message);
+        }
+        if (action === "respond_bridge") {
+          const res = service.respondBridge(caller, { bridgeRequestId: args.bridgeRequestId, answer: args.answer });
+          return res.ok ? toLosslessJsonObject({ ok: true, data: res.data }) : toolErrorResponse(TOOL_NAME, res.code, res.message);
+        }
+        if (action === "retry_from_bridge") {
+          return toolErrorResponse(
+            TOOL_NAME, "HUMAN_GATE_REQUIRED",
+            "retry_from_bridge 是显式所有者动作：本地 BOT/自动化只能提示；请所有者在设置页经 Human Gate 预览版本并确认重试。",
+          );
         }
         const res = service.acceptInbox(caller, { eventId: args.eventId, jobId: args.jobId, note: args.note });
         return res.ok ? toLosslessJsonObject({ ok: true, data: res.data }) : toolErrorResponse(TOOL_NAME, res.code, res.message);

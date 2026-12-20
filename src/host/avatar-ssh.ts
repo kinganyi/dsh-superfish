@@ -114,6 +114,43 @@ try {
     Write-Output ('SF_AVATAR_PROBE_JSON:' + $last)
     exit 0
   }
+  if ($op -eq 'list_dir') {
+    $rel = [string]$req.relPath
+    $full = Get-RelFull $work $rel
+    if (-not (Test-Path -LiteralPath $full -PathType Container)) { Emit @{ ok = $false; code = 'REMOTE_FILE_NOT_FOUND'; message = 'directory not found' }; exit 0 }
+    $limit = 128
+    try { $requestedLimit = [int]$req.limit; if ($requestedLimit -gt 0 -and $requestedLimit -le 512) { $limit = $requestedLimit } } catch { }
+    $items = New-Object System.Collections.ArrayList
+    $entries = @(Get-ChildItem -LiteralPath $full -Force | Select-Object -First ($limit + 1))
+    $truncated = $entries.Count -gt $limit
+    foreach ($it in @($entries | Select-Object -First $limit)) {
+      $kind = 'file'
+      $size = [long]0
+      try { $size = [long]$it.Length } catch { $size = [long]0 }
+      if (($it.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { $kind = 'unsafe' }
+      elseif ($it.PSIsContainer) { $kind = 'dir' }
+      [void]$items.Add(@{ name = [string]$it.Name; type = $kind; size = $size; mtimeMs = [long]([DateTimeOffset]$it.LastWriteTimeUtc).ToUnixTimeMilliseconds() })
+    }
+    Emit @{ ok = $true; data = @{ entries = @($items); count = $items.Count; truncated = $truncated } }
+    exit 0
+  }
+  if ($op -eq 'provision_key') {
+    $cfgPath = Join-Path $work 'station\avatars\config.json'
+    if (-not (Test-Path -LiteralPath $cfgPath -PathType Leaf)) { Emit @{ ok = $false; code = 'AVATAR_UNAVAILABLE'; message = 'avatar worker config missing' }; exit 0 }
+    $cfg = Get-Content -LiteralPath $cfgPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    $trustObj = $req.trust
+    if ($null -eq $trustObj -or $null -eq $trustObj.keys) { Emit @{ ok = $false; code = 'INVALID_ARGUMENT'; message = 'trust store payload missing' }; exit 0 }
+    $cfg | Add-Member -NotePropertyName answerTrust -NotePropertyValue $trustObj -Force
+    $backupDir = Join-Path $work 'station\avatars\backups'
+    if (-not (Test-Path -LiteralPath $backupDir)) { [void](New-Item -ItemType Directory -Path $backupDir -Force) }
+    $stamp = (Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssfffZ')
+    Copy-Item -LiteralPath $cfgPath -Destination (Join-Path $backupDir ('config.json.' + $stamp + '.bak')) -Force
+    $tmp = $cfgPath + '.tmp-' + [Guid]::NewGuid().ToString('N')
+    [IO.File]::WriteAllText($tmp, ($cfg | ConvertTo-Json -Depth 20), (New-Object System.Text.UTF8Encoding($false)))
+    Move-Item -LiteralPath $tmp -Destination $cfgPath -Force
+    Emit @{ ok = $true; data = @{ provisioned = $true; keyCount = @($trustObj.keys).Count } }
+    exit 0
+  }
   $rel = [string]$req.relPath
   if ($op -eq 'commit_upload') {
     $tmpName = [string]$req.tempName
@@ -410,7 +447,7 @@ export function createOpenSshAvatarTransport(options: OpenSshAvatarTransportOpti
       return { ok: false, code: "SSH_INVALID_TARGET", message: "未知的 Avatar 传输操作", retryable: false };
     }
     const payload = { ...(input.payload ?? {}) };
-    if (input.op !== "ping" && input.op !== "probe") {
+    if (input.op !== "ping" && input.op !== "probe" && input.op !== "provision_key") {
       if (!isSafeAvatarRelPath(payload.relPath)) {
         return { ok: false, code: "AVATAR_PATH_UNSAFE", message: "relPath 不合法", retryable: false };
       }

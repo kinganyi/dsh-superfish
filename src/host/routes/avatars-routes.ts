@@ -76,6 +76,59 @@ export async function tryHandleAvatarsRoutes(rctx: RouteContext): Promise<boolea
     return true;
   }
   const engine = deps.engine;
+  if (seg.length === 2 && seg[1] === "overview" && method === "GET") {
+    rctx.sendJson(200, true, svc.getOwnerOverview(), null);
+    return true;
+  }
+  if (seg.length === 2 && seg[1] === "bridges" && method === "GET") {
+    const overview = svc.getOwnerOverview();
+    rctx.sendJson(200, true, { bridges: overview.bridges, pendingBridges: overview.pendingBridges }, null);
+    return true;
+  }
+  if (seg.length === 2 && seg[1] === "answer-key" && method === "POST") {
+    const parsed = await rctx.readJsonBodyOrReply();
+    if (!parsed) return true;
+    const key = svc.ensureAnswerKey();
+    if (!key.ok) { sendAvatarError(rctx, key.code, key.message); return true; }
+    rctx.sendJson(200, true, { key: key.data, trust: svc.getAnswerTrustStore() }, null);
+    return true;
+  }
+  if (seg.length === 3 && seg[1] === "bridges" && SAFE_ID_RE.test(seg[2]!) && method === "GET") {
+    const request = svc.getBridgeRequestForRuntime(seg[2]!);
+    if (!request) { sendAvatarError(rctx, "ANSWER_NOT_REQUESTED", "bridge request 不存在", 404); return true; }
+    rctx.sendJson(200, true, { bridgeRequest: request, answerSignature: request.answerSignature }, null);
+    return true;
+  }
+  if (seg.length === 4 && seg[1] === "bridges" && SAFE_ID_RE.test(seg[2]!) && seg[3] === "retry-preview" && method === "GET") {
+    const actorId = rctx.actorFromBody({}, true);
+    const res = svc.getBridgeRetryPreview(ownerActor(rctx, actorId, "avatar.bridge.retry_preview"), seg[2]!);
+    if (!res.ok) { sendAvatarError(rctx, res.code, res.message); return true; }
+    rctx.sendJson(200, true, { preview: res.data }, null);
+    return true;
+  }
+  if (seg.length === 4 && seg[1] === "bridges" && SAFE_ID_RE.test(seg[2]!) && seg[3] === "respond" && method === "POST") {
+    const parsed = await rctx.readJsonBodyOrReply();
+    if (!parsed) return true;
+    const actorId = rctx.actorFromBody(parsed.body, true);
+    const res = svc.respondBridgeAsOwner(ownerActor(rctx, actorId, "avatar.bridge.respond"), {
+      bridgeRequestId: seg[2]!, answer: parsed.body.answer,
+    });
+    if (!res.ok) { sendAvatarError(rctx, res.code, res.message); return true; }
+    rctx.sendJson(200, true, res.data, null);
+    return true;
+  }
+  if (seg.length === 4 && seg[1] === "bridges" && SAFE_ID_RE.test(seg[2]!) && seg[3] === "retry" && method === "POST") {
+    const parsed = await rctx.readJsonBodyOrReply();
+    if (!parsed) return true;
+    const actorId = rctx.actorFromBody(parsed.body, true);
+    const res = svc.retryFromBridge(ownerActor(rctx, actorId, "avatar.bridge.retry"), {
+      bridgeRequestId: seg[2]!, confirmationHash: parsed.body.confirmationHash,
+      reason: parsed.body.reason, answer: parsed.body.answer,
+    });
+    if (!res.ok) { sendAvatarError(rctx, res.code, res.message); return true; }
+    rctx.sendJson(200, true, res.data, null);
+    return true;
+  }
   if (seg.length === 2 && seg[1] === "endpoints" && method === "GET") {
     rctx.sendJson(200, true, { endpoints: svc.listAllEndpoints() }, null);
     return true;
@@ -110,6 +163,17 @@ export async function tryHandleAvatarsRoutes(rctx: RouteContext): Promise<boolea
   const endpointId = seg[2]!;
   const ep = svc.getEndpointById(endpointId);
   if (!ep) { sendAvatarError(rctx, "ENDPOINT_NOT_FOUND", "endpoint 不存在"); return true; }
+  if (seg.length === 4 && seg[3] === "provision-answer-trust" && method === "POST") {
+    const parsed = await rctx.readJsonBodyOrReply();
+    if (!parsed) return true;
+    const relay = deps.avatarRelay;
+    if (!relay) { sendAvatarError(rctx, "TRANSPORT_UNAVAILABLE", "Avatar Relay 未装配", 503); return true; }
+    const trust = svc.getAnswerTrustStore();
+    const installed = await relay.provisionAnswerTrust(ep, trust);
+    if (!installed.ok) { sendAvatarError(rctx, installed.code, installed.message, 502); return true; }
+    rctx.sendJson(200, true, { provisioned: true, keyCount: installed.keyCount, trust }, null);
+    return true;
+  }
   if (seg.length === 4 && seg[3] === "probe" && method === "POST") {
     const nodeRes = engine.getRuntimeNode(ep.nodeId);
     if (!nodeRes.ok) { sendAvatarError(rctx, "NODE_NOT_FOUND", nodeRes.message); return true; }

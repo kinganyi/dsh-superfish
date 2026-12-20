@@ -52,6 +52,8 @@ const dtsPath = join(LIB, "index.d.ts");
 const corpusWorkerPath = join(LIB, "corpus-worker.js");
 const stationWorkerPath = join(LIB, "station-worker.mjs");
 const avatarWorkerPath = join(LIB, "avatar-worker-v2.mjs");
+const avatarBridgePath = join(LIB, "avatar-bridge-mcp.mjs");
+const avatarCanaryPath = join(LIB, "avatar-canary-adapter.mjs");
 const testExportsPath = join(LIB, "test-exports.js");
 
 check("lib/index.js exists & non-empty", sizeOf(hostPath) > 0, `size=${sizeOf(hostPath)}`);
@@ -60,9 +62,11 @@ check("lib/index.d.ts exists & non-empty", sizeOf(dtsPath) > 0, `size=${sizeOf(d
 check("lib/corpus-worker.js exists & non-empty", sizeOf(corpusWorkerPath) > 0, `size=${sizeOf(corpusWorkerPath)}`);
 check("lib/station-worker.mjs exists & non-empty", sizeOf(stationWorkerPath) > 0, `size=${sizeOf(stationWorkerPath)}`);
 check("lib/avatar-worker-v2.mjs exists & non-empty", sizeOf(avatarWorkerPath) > 0, `size=${sizeOf(avatarWorkerPath)}`);
+check("lib/avatar-bridge-mcp.mjs exists & non-empty", sizeOf(avatarBridgePath) > 0, `size=${sizeOf(avatarBridgePath)}`);
+check("lib/avatar-canary-adapter.mjs exists & non-empty", sizeOf(avatarCanaryPath) > 0, `size=${sizeOf(avatarCanaryPath)}`);
 check("lib/test-exports.js (non-shipped test artifact) exists & non-empty", sizeOf(testExportsPath) > 0, `size=${sizeOf(testExportsPath)}`);
 
-// The full shipped migration set (36 SQL files / 3 databases: control 23, memory 9, corpus 4). Every one of these MUST be present
+// The full shipped migration set (37 SQL files / 3 databases: control 24, memory 9, corpus 4). Every one of these MUST be present
 // in `lib/migrations/` — a missing file silently degrades a fresh install to an older schema, so
 // this list is part of the artifact fingerprint contract, not a convenience.
 const requiredMigrations = [
@@ -89,6 +93,7 @@ const requiredMigrations = [
   "migrations/control/0021_v37_tool_carrier_bot.sql",
   "migrations/control/0022_v37_tool_carrier_grants_audit.sql",
   "migrations/control/0023_v38_avatar_phase1.sql",
+  "migrations/control/0024_v39_avatar_phase1b.sql",
   "migrations/memory/0001_v21_memory.sql",
   "migrations/memory/0002_v23_memory_hardening.sql",
   "migrations/memory/0003_v24_memory_sharing.sql",
@@ -103,8 +108,8 @@ const requiredMigrations = [
   "migrations/corpus/0004_v26_perf_indexes.sql",
   "migrations/corpus/0005_v35_tool_stats_json_guard.sql",
 ];
-// The build-artifact contract is exactly: 7 build outputs (6 shipped runtime + 1 non-shipped
-// test-exports artifact) + 36 SQL migrations = 43 files.
+// The build-artifact contract is exactly: 9 build outputs (8 shipped runtime + 1 non-shipped
+// test-exports artifact) + 37 SQL migrations = 46 files.
 // `lib/build-stamp.json` (the manifest) and source maps are build metadata rather than independently
 // shipped runtime artifacts, so they stay outside this set. The generated tsconfig lives in the
 // git-ignored `.tmp/` directory (it embeds machine-specific absolute `typeRoots`), never in `lib/`.
@@ -115,18 +120,20 @@ const requiredBuildArtifacts = [
   "corpus-worker.js",
   "station-worker.mjs",
   "avatar-worker-v2.mjs",
+  "avatar-bridge-mcp.mjs",
+  "avatar-canary-adapter.mjs",
   "test-exports.js",
 ];
 const requiredArtifacts = [...requiredBuildArtifacts, ...requiredMigrations];
 check(
-  "build-artifact manifest is complete (43 files: 7 build outputs + 36 SQL migrations)",
-  requiredArtifacts.length === 43 && new Set(requiredArtifacts).size === 43,
+  "build-artifact manifest is complete (46 files: 9 build outputs + 37 SQL migrations)",
+  requiredArtifacts.length === 46 && new Set(requiredArtifacts).size === 46,
   `manifest lists ${String(requiredArtifacts.length)} entries / ${String(new Set(requiredArtifacts).size)} unique`,
 );
 check(
-  "shipped migration manifest is complete (36 SQL files)",
-  requiredMigrations.length === 36,
-  `expected 36 migrations, manifest lists ${String(requiredMigrations.length)}`,
+  "shipped migration manifest is complete (37 SQL files)",
+  requiredMigrations.length === 37,
+  `expected 37 migrations, manifest lists ${String(requiredMigrations.length)}`,
 );
 for (const m of requiredMigrations) {
   check(`lib/${m} exists & non-empty`, sizeOf(join(LIB, m)) > 0);
@@ -162,6 +169,8 @@ const hostText = existsSync(hostPath) ? readFileSync(hostPath, "utf8") : "";
 const corpusWorkerText = existsSync(corpusWorkerPath) ? readFileSync(corpusWorkerPath, "utf8") : "";
 const stationWorkerText = existsSync(stationWorkerPath) ? readFileSync(stationWorkerPath, "utf8") : "";
 const avatarWorkerText = existsSync(avatarWorkerPath) ? readFileSync(avatarWorkerPath, "utf8") : "";
+const avatarBridgeText = existsSync(avatarBridgePath) ? readFileSync(avatarBridgePath, "utf8") : "";
+const avatarCanaryText = existsSync(avatarCanaryPath) ? readFileSync(avatarCanaryPath, "utf8") : "";
 const testExportsText = existsSync(testExportsPath) ? readFileSync(testExportsPath, "utf8") : "";
 const dtsText = existsSync(dtsPath) ? readFileSync(dtsPath, "utf8") : "";
 
@@ -170,6 +179,22 @@ check(
   clientText.includes("window.__ModuleLoader__.load")
     && clientText.includes(`id: "${ID}"`)
     && clientText.includes("return module.exports"),
+);
+check(
+  "avatar-bridge-mcp asset is standalone ESM with deferred-only tool + JSON-RPC protocol",
+  /\bexport\b/.test(avatarBridgeText)
+  && avatarBridgeText.includes("AVATAR_BRIDGE_MCP_VERSION")
+  && avatarBridgeText.includes("ask_local")
+  && avatarBridgeText.includes("status: \"deferred\"")
+  && avatarBridgeText.includes("bridgeManifestHash")
+  && !/from\s+["']\.\.?\//.test(avatarBridgeText),
+);
+check(
+  "avatar-canary-adapter asset is standalone ESM with real-adapter exports + canary marker",
+  /\bexport\b/.test(avatarCanaryText)
+  && avatarCanaryText.includes("SF_AVATAR_CANARY_OK")
+  && avatarCanaryText.includes("mcp__ask_local__ask_local")
+  && !/from\s+["']\.\.?\//.test(avatarCanaryText),
 );
 check(
   "client bundle is CJS factory (no top-level ESM export)",
@@ -242,7 +267,9 @@ check(
     ["lib/index.d.ts", dtsText],
     ["lib/corpus-worker.js", corpusWorkerText],
   ["lib/station-worker.mjs", stationWorkerText],
-  ["lib/avatar-worker-v2.mjs", avatarWorkerText],
+    ["lib/avatar-worker-v2.mjs", avatarWorkerText],
+    ["lib/avatar-bridge-mcp.mjs", avatarBridgeText],
+    ["lib/avatar-canary-adapter.mjs", avatarCanaryText],
     ["lib/test-exports.js", testExportsText],
   ];
   const leaked = shipped
@@ -295,7 +322,7 @@ if (!existsSync(STAMP_PATH)) {
   );
   const unexpectedArtifacts = stampedKeys.filter((name) => !expectedSet.has(name)).sort();
   check(
-  "build-stamp artifact manifest equals the full 43-file build-artifact set",
+  "build-stamp artifact manifest equals the full 46-file build-artifact set",
     missingArtifacts.length === 0 && unexpectedArtifacts.length === 0 && stampedKeys.length === requiredArtifacts.length,
     `missing=[${missingArtifacts.join(", ")}] unexpected=[${unexpectedArtifacts.join(", ")}] stamped=${String(stampedKeys.length)}`,
   );
@@ -307,6 +334,14 @@ if (!existsSync(STAMP_PATH)) {
 check(
   "build-stamp artifact manifest includes avatar-worker-v2.mjs",
   Object.prototype.hasOwnProperty.call(stampedArtifacts, "avatar-worker-v2.mjs"),
+);
+check(
+  "build-stamp artifact manifest includes avatar-bridge-mcp.mjs",
+  Object.prototype.hasOwnProperty.call(stampedArtifacts, "avatar-bridge-mcp.mjs"),
+);
+check(
+  "build-stamp artifact manifest includes avatar-canary-adapter.mjs",
+  Object.prototype.hasOwnProperty.call(stampedArtifacts, "avatar-canary-adapter.mjs"),
 );
   for (const name of requiredArtifacts) {
     const expectedSha = stampedArtifacts[name];

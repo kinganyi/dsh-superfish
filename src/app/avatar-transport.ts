@@ -20,7 +20,9 @@ export type AvatarTransportOp =
   | "read_file"
   | "write_file"
   | "remove_file"
-  | "probe";
+  | "probe"
+  | "list_dir"
+  | "provision_key";
 
 export interface AvatarTransportCallOptions {
   readonly timeoutMs?: number;
@@ -71,7 +73,7 @@ export interface AvatarStationTransport {
 }
 
 export const AVATAR_TRANSPORT_OPS: readonly AvatarTransportOp[] = Object.freeze([
-  "ping", "mkdir", "read_file", "write_file", "remove_file", "probe",
+  "ping", "mkdir", "read_file", "write_file", "remove_file", "probe", "list_dir", "provision_key",
 ]);
 
 /** Relative POSIX path below the station workDir: no traversal, drive, ADS, control characters. */

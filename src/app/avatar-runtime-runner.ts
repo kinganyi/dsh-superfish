@@ -28,6 +28,9 @@ export interface AvatarRuntimeTickSummary {
   readonly indeterminate: number;
   readonly waiting: number;
   readonly errors: number;
+  readonly bridgeIngested: number;
+  readonly bridgeAcked: number;
+  readonly bridgeEndpointsPolled: number;
 }
 
 export class AvatarRuntimeRunner {
@@ -88,6 +91,7 @@ export class AvatarRuntimeRunner {
       return Promise.resolve({
         skipped: true, delivered: 0, dispatchFailed: 0, cancelSignals: 0,
         polled: 0, finalized: 0, indeterminate: 0, waiting: 0, errors: 0,
+        bridgeIngested: 0, bridgeAcked: 0, bridgeEndpointsPolled: 0,
       });
     }
     if (this.inFlight) return this.inFlight;
@@ -105,9 +109,12 @@ export class AvatarRuntimeRunner {
     let indeterminate = 0;
     let waiting = 0;
     let errors = 0;
+    let bridgeIngested = 0;
+    let bridgeAcked = 0;
+    let bridgeEndpointsPolled = 0;
     try {
       const active = this.service.listActiveJobsForRuntime();
-      if (!active.ok) return { skipped: false, delivered, dispatchFailed, cancelSignals, polled, finalized, indeterminate, waiting, errors: errors + 1 };
+      if (!active.ok) return { skipped: false, delivered, dispatchFailed, cancelSignals, polled, finalized, indeterminate, waiting, errors: errors + 1, bridgeIngested, bridgeAcked, bridgeEndpointsPolled };
       let processed = 0;
       for (const { job, endpoint } of active.data.items) {
         if (processed >= this.pollLimit) break;
@@ -150,10 +157,29 @@ export class AvatarRuntimeRunner {
       } else if (pumped.code !== "TRANSPORT_UNAVAILABLE") {
         errors += 1;
       }
-      return { skipped: false, delivered, dispatchFailed, cancelSignals, polled, finalized, indeterminate, waiting, errors };
+      // Separate bridge lane: real wall-clock finalizing deadlines and fair per-endpoint bridge
+      // ingestion/ACK run independently of the job poll/pump queue and never hold its locks.
+      if (typeof this.relay.pollBridgeOnce === "function") {
+        try {
+          const lane = await this.relay.pollBridgeOnce();
+          bridgeIngested = lane.ingested;
+          bridgeAcked = lane.acked;
+          bridgeEndpointsPolled = lane.endpointsPolled;
+          errors += lane.errors;
+        } catch (err) {
+          errors += 1;
+          this.logger?.warn?.(`[avatar-runtime] bridge lane failed: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      } else if (typeof this.service.applyBridgeLifecycle === "function") {
+        this.service.applyBridgeLifecycle();
+      }
+      return {
+        skipped: false, delivered, dispatchFailed, cancelSignals, polled, finalized, indeterminate, waiting, errors,
+        bridgeIngested, bridgeAcked, bridgeEndpointsPolled,
+      };
     } catch (err) {
       this.logger?.warn?.(`[avatar-runtime] tick failed: ${err instanceof Error ? err.message : String(err)}`);
-      return { skipped: false, delivered, dispatchFailed, cancelSignals, polled, finalized, indeterminate, waiting, errors: errors + 1 };
+      return { skipped: false, delivered, dispatchFailed, cancelSignals, polled, finalized, indeterminate, waiting, errors: errors + 1, bridgeIngested, bridgeAcked, bridgeEndpointsPolled };
     }
   }
 }

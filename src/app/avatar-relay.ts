@@ -50,6 +50,13 @@ export interface AvatarRelayOptions {
   /** Extra grace after the job deadline before a missing outbox is declared lost. */
   readonly resultGraceMs?: number;
   readonly expectedWorkerAssetSha256?: string;
+  readonly expectedBridgeAssetSha256?: string;
+  /** Per-operation wall-clock cap for bridge lane SSH/list/get/put (default 5000ms). */
+  readonly bridgeOpTimeoutMs?: number;
+  /** Max bridge request files inspected/ingested per job per tick (default 32). */
+  readonly bridgeMaxItemsPerPoll?: number;
+  /** Max jobs inspected per endpoint per tick (default 4). */
+  readonly bridgeMaxJobsPerEndpoint?: number;
 }
 
 export interface AvatarProbeCapabilities extends Record<string, unknown> {
@@ -62,6 +69,10 @@ export interface AvatarProbeCapabilities extends Record<string, unknown> {
   readonly mcpClientAvailable: boolean;
   readonly bridgeTool: boolean;
   readonly bridgeHook: string;
+  readonly deferredOnly?: boolean;
+  readonly mcpClientVersion?: string;
+  readonly mcpToolCallTimeoutMs?: number;
+  readonly bridgeAssetSha256?: string;
   readonly inlineBrokerEnabled: boolean;
   readonly inlineBrokerUnsupported: boolean;
   readonly sessionResume: "session-id";
@@ -86,11 +97,20 @@ export interface AvatarProbeFailure {
 
 export interface AvatarRelayPollResult {
   readonly ok: boolean;
-  readonly action?: "waiting" | "claimed" | "finalized" | "indeterminate" | "stale" | "rejected";
+  readonly action?: "waiting" | "claimed" | "finalizing" | "finalized" | "indeterminate" | "stale" | "rejected";
   readonly code?: string;
   readonly message?: string;
   readonly status?: string;
   readonly retryable?: boolean;
+}
+
+export interface AvatarRelayBridgeLaneResult {
+  readonly ok: boolean;
+  readonly endpointsPolled: number;
+  readonly ingested: number;
+  readonly acked: number;
+  readonly errors: number;
+  readonly skippedBackoff: number;
 }
 
 type NodeResult = { readonly ok: true; readonly target: AvatarTransportTarget } | { readonly ok: false; readonly code: string; readonly message: string };
@@ -122,6 +142,10 @@ export class AvatarRelay implements AvatarRelayPort {
   private readonly logger: AvatarRelayOptions["logger"];
   private readonly resultGraceMs: number;
   private readonly expectedWorkerAssetSha256: string | undefined;
+  private readonly expectedBridgeAssetSha256: string | undefined;
+  private readonly bridgeOpTimeoutMs: number;
+  private readonly bridgeMaxItemsPerPoll: number;
+  private readonly bridgeMaxJobsPerEndpoint: number;
 
   constructor(options: AvatarRelayOptions) {
     this.service = options.service;
@@ -132,6 +156,10 @@ export class AvatarRelay implements AvatarRelayPort {
     this.logger = options.logger;
     this.resultGraceMs = Math.max(0, Number(options.resultGraceMs ?? 30_000));
     this.expectedWorkerAssetSha256 = options.expectedWorkerAssetSha256;
+    this.expectedBridgeAssetSha256 = options.expectedBridgeAssetSha256;
+    this.bridgeOpTimeoutMs = Math.max(50, Number(options.bridgeOpTimeoutMs ?? 5000));
+    this.bridgeMaxItemsPerPoll = Math.max(1, Math.min(128, Number(options.bridgeMaxItemsPerPoll ?? 32)));
+    this.bridgeMaxJobsPerEndpoint = Math.max(1, Math.min(16, Number(options.bridgeMaxJobsPerEndpoint ?? 4)));
   }
 
   private targetFor(endpoint: Pick<AvatarEndpointRecord, "nodeId">): NodeResult {
@@ -205,12 +233,20 @@ export class AvatarRelay implements AvatarRelayPort {
     const checkRecord = isObject(pf.checks) ? pf.checks : null;
     if (pf.protocolVersion !== 2 || !/^2\.\d+\.\d+/.test(workerVersion)
       || !caps.includes("avatarJobs") || !caps.includes("persistentSession")
-      || checkRecord?.acl !== true || !acl || acl.ok !== true || acl.safe !== true || allowedSids.length === 0) {
-      return { ok: false, code: "AVATAR_UNAVAILABLE", message: "worker probe did not satisfy v2 + persistentSession + ACL safe capability matrix", retryable: false, preflight: pf };
+      || !caps.includes("mcpBridge") || !caps.includes("deferredOnly")
+      || pf.mcpClientAvailable !== true || pf.bridgeTool !== true
+      || pf.inlineBrokerEnabled === true
+      || checkRecord?.acl !== true || checkRecord?.canary !== true || !acl || acl.ok !== true || acl.safe !== true || allowedSids.length === 0) {
+      return { ok: false, code: "AVATAR_UNAVAILABLE", message: "worker probe did not satisfy v2 + persistentSession + deferredOnly MCP bridge + real canary + ACL safe capability matrix", retryable: false, preflight: pf };
     }
     if (this.expectedWorkerAssetSha256 && assetSha && assetSha !== this.expectedWorkerAssetSha256) {
       return { ok: false, code: "AVATAR_UNAVAILABLE", message: "worker asset hash mismatch", retryable: false, preflight: pf };
     }
+    const bridgeAssetSha = typeof pf.bridgeAssetSha256 === "string" ? pf.bridgeAssetSha256 : undefined;
+    if (this.expectedBridgeAssetSha256 && bridgeAssetSha !== this.expectedBridgeAssetSha256) {
+      return { ok: false, code: "AVATAR_UNAVAILABLE", message: "thin bridge asset hash mismatch", retryable: false, preflight: pf };
+    }
+    const deferredOnly = pf.inlineBrokerEnabled !== true && pf.inlineBrokerUnsupported === true;
     const capabilities: AvatarProbeCapabilities = {
       workerVersion,
       protocolVersion: 2,
@@ -220,7 +256,11 @@ export class AvatarRelay implements AvatarRelayPort {
       ...(assetSha ? { workerAssetSha256: assetSha } : {}),
       mcpClientAvailable: pf.mcpClientAvailable === true,
       bridgeTool: pf.bridgeTool === true,
-      bridgeHook: typeof pf.bridgeHook === "string" ? pf.bridgeHook : "phase1b-reserved",
+      bridgeHook: typeof pf.bridgeHook === "string" ? pf.bridgeHook : "deferred-only",
+      deferredOnly,
+      ...(typeof pf.mcpClientVersion === "string" ? { mcpClientVersion: pf.mcpClientVersion } : {}),
+      ...(Number.isFinite(Number(pf.mcpToolCallTimeoutMs)) ? { mcpToolCallTimeoutMs: Number(pf.mcpToolCallTimeoutMs) } : {}),
+      ...(bridgeAssetSha ? { bridgeAssetSha256: bridgeAssetSha } : {}),
       inlineBrokerEnabled: false,
       inlineBrokerUnsupported: true,
       sessionResume: "session-id",
@@ -359,6 +399,14 @@ export class AvatarRelay implements AvatarRelayPort {
     if (typeof outbox.status !== "string" || ![
       "completed", "failed", "cancelled", "interrupted", "needs_local", "indeterminate",
     ].includes(outbox.status)) return "outbox status invalid";
+    if (outbox.status === "needs_local") {
+      if (!Array.isArray(outbox.deferredRequestIds) || outbox.deferredRequestIds.length < 1 || outbox.deferredRequestIds.length > 1000
+        || outbox.deferredRequestIds.some((x) => typeof x !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(x) || x.includes(".."))
+        || new Set(outbox.deferredRequestIds).size !== outbox.deferredRequestIds.length) return "needs_local deferredRequestIds invalid";
+      if (!Number.isInteger(outbox.expectedCount) || outbox.expectedCount !== outbox.deferredRequestIds.length) return "needs_local expectedCount invalid";
+      if (typeof outbox.bridgeManifestHash !== "string" || !/^sha256:[0-9a-f]{64}$/.test(outbox.bridgeManifestHash)) return "needs_local bridgeManifestHash invalid";
+      if (!isObject(outbox.bridgeManifest)) return "needs_local bridgeManifest missing";
+    }
     if (!Array.isArray(outbox.artifacts)) return "outbox artifacts missing";
     if (outbox.artifacts.length > 256) return "outbox artifacts exceed hard cap";
     for (const a of outbox.artifacts) {
@@ -456,6 +504,31 @@ export class AvatarRelay implements AvatarRelayPort {
     // Stale worker receipts are never allowed to mutate state or stage files.
     if (outboxToken !== currentEndpoint.fencingToken
       || (currentJob.fencingToken !== null && outboxToken !== currentJob.fencingToken)) {
+      // B1 compatibility: a recovery-only indeterminate receipt (old worker / crash recovery) may
+      // legitimately carry the higher generation that the restarted worker acquired. It can only
+      // converge the job to safe terminal indeterminate, never complete/stage/rerun it.
+      const recoveryCode = typeof outbox.errorCode === "string" ? outbox.errorCode : "";
+      const isRecoveryOnly = outbox.status === "indeterminate"
+        && Number.isInteger(outboxToken) && outboxToken >= currentEndpoint.fencingToken
+        && (recoveryCode === "ALREADY_CLAIMED_NO_RESULT" || recoveryCode === "CLAIMED_NO_RESULT_ON_WORKER_RESTART");
+      if (isRecoveryOnly) {
+        const reason = clip(typeof outbox.errorDetail === "string" && outbox.errorDetail ? outbox.errorDetail : recoveryCode);
+        const ind = this.service.markJobIndeterminate(job.jobId, { reason });
+        if (!ind.ok) {
+          if (ind.code === "JOB_ALREADY_TERMINAL") return { ok: true, action: "finalized", status: ind.message };
+          return { ok: false, code: ind.code, message: ind.message, retryable: true };
+        }
+        return { ok: true, action: "indeterminate", status: ind.data.job.status, code: ind.data.job.errorCode };
+      }
+      const started = Date.parse(currentJob.startedAt ?? currentJob.updatedAt);
+      if (currentJob.status === "running" && Number.isFinite(started)
+        && this.now() - started > this.timeoutFor(currentJob) + this.resultGraceMs) {
+        const ind = this.service.markJobIndeterminate(job.jobId, {
+          reason: "STALE_FENCING_OUTBOX_RECONCILE_TIMEOUT",
+          ...(currentJob.fencingToken !== null ? { fencingToken: currentJob.fencingToken } : {}),
+        });
+        if (ind.ok) return { ok: true, action: "indeterminate", status: ind.data.job.status, code: ind.data.job.errorCode };
+      }
       return { ok: false, action: "stale", code: "STALE_FENCING_TOKEN", message: "outbox token is not current endpoint/job generation", retryable: false };
     }
     if (outbox.status === "indeterminate") {
@@ -527,7 +600,8 @@ export class AvatarRelay implements AvatarRelayPort {
         bytes: staged.data.artifact.bytes, state: staged.data.artifact.state, mime: staged.data.artifact.mime,
       });
     }
-    const remoteSessionId = typeof outbox.remoteSessionId === "string" && outbox.remoteSessionId.trim() ? outbox.remoteSessionId.trim().slice(0, 128) : null;
+    const observedOutboxSession = typeof outbox.remoteSessionId === "string" && outbox.remoteSessionId.trim() ? outbox.remoteSessionId.trim().slice(0, 128) : null;
+    const remoteSessionId = finalStatus === "completed" || finalStatus === "needs_local" ? observedOutboxSession : null;
     if (integrityError) {
       const res = this.service.recordWorkerFinal(job.jobId, {
         fencingToken: outboxToken,
@@ -574,12 +648,218 @@ export class AvatarRelay implements AvatarRelayPort {
       ...(errorCode ? { errorCode } : {}),
       ...(errorDetail ? { errorDetail } : {}),
       ...(remoteSessionId ? { remoteSessionId } : {}),
+      ...(finalStatus === "needs_local" ? {
+        deferredRequestIds: outbox.deferredRequestIds as readonly string[],
+        expectedCount: Number(outbox.expectedCount),
+        manifestHash: String(outbox.bridgeManifestHash),
+        bridgeManifest: outbox.bridgeManifest,
+      } : {}),
     });
     if (!res.ok) {
       if (res.code === "JOB_ALREADY_TERMINAL") return { ok: true, action: "finalized", status: res.message };
       return { ok: false, code: res.code, message: res.message, retryable: true };
     }
-    return { ok: true, action: "finalized", status: res.data.job.status, code: errorCode || undefined };
+    return {
+      ok: true,
+      action: res.data.job.status === "finalizing" ? "finalizing" : "finalized",
+      status: res.data.job.status, code: errorCode || undefined,
+    };
+  }
+
+  // ── Phase1B bridge lane ──────────────────────────────────────────────────────────────────
+
+  private async withAbort<T>(fn: (signal: AbortSignal) => Promise<T>): Promise<T> {
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const timeout = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => {
+        const error = Object.assign(new Error("BRIDGE_OP_TIMEOUT"), { code: "BRIDGE_OP_TIMEOUT" });
+        controller.abort(error);
+        reject(error);
+      }, this.bridgeOpTimeoutMs);
+      (timer as { unref?: () => void }).unref?.();
+    });
+    try {
+      return await Promise.race([fn(controller.signal), timeout]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  /** Owner-governed provisioning of the pinned public key trust store in remote config.json. */
+  async provisionAnswerTrust(endpoint: AvatarEndpointRecord, trust: { readonly keys: readonly Record<string, unknown>[] }): Promise<
+    { readonly ok: true; readonly keyCount: number } | { readonly ok: false; readonly code: string; readonly message: string }
+  > {
+    const t = this.targetFor(endpoint);
+    if (!t.ok) return { ok: false, code: t.code, message: t.message };
+    try {
+      const res = await this.transport.call({
+        target: t.target, op: "provision_key", payload: { trust },
+        options: { timeoutMs: Math.max(15_000, this.bridgeOpTimeoutMs) },
+      });
+      if (!res.ok) return { ok: false, code: res.code, message: res.message };
+      return { ok: true, keyCount: Number(res.data.keyCount ?? trust.keys.length) };
+    } catch (err) {
+      return { ok: false, code: "TRANSPORT_UNAVAILABLE", message: clip(err instanceof Error ? err.message : err) };
+    }
+  }
+
+  private async readBridgeJsonFile(target: AvatarTransportTarget, relPath: string, maxBytes: number, signal: AbortSignal): Promise<
+    { readonly ok: true; readonly parsed: Record<string, unknown>; readonly sha256: string }
+    | { readonly ok: false; readonly code: string; readonly message: string; readonly notFound?: boolean; readonly retryable?: boolean }
+  > {
+    let file;
+    try { file = await this.transport.getFile({ target, relPath, maxBytes, options: { timeoutMs: this.bridgeOpTimeoutMs, signal } }); } catch (err) {
+      return { ok: false, code: "TRANSPORT_UNAVAILABLE", message: clip(err instanceof Error ? err.message : err), retryable: true };
+    }
+    if (!file.ok) return { ...file, notFound: /NOT_FOUND|MISSING|ENOENT/i.test(file.code), retryable: file.retryable === true };
+    const parsed = parseJsonBuffer(file.content);
+    if (!parsed) return { ok: false, code: "REMOTE_JSON_INVALID", message: `invalid JSON at ${relPath}`, retryable: false };
+    return { ok: true, parsed, sha256: file.sha256 };
+  }
+
+  private async writeAckForRequest(target: AvatarTransportTarget, endpointId: string, req: {
+    readonly bridgeRequestId: string; readonly jobId: string;
+    readonly ackJson: Record<string, unknown> | null; readonly ackSha256: string | null; readonly ackWrittenAt: string | null;
+  }, signal: AbortSignal): Promise<{ readonly ok: boolean; readonly acked: boolean; readonly error?: string }> {
+    if (req.ackWrittenAt) return { ok: true, acked: false };
+    if (!req.ackJson) return { ok: false, acked: false, error: "ACK_MISSING" };
+    const content = Buffer.from(JSON.stringify(req.ackJson, null, 2) + "\n", "utf8");
+    const relPath = avatarRemoteRel(endpointId, "state", req.jobId, "bridge", `${req.bridgeRequestId}.ack.json`);
+    try {
+      const put = await this.transport.putFile({ target, relPath, content, idempotentExisting: true, options: { timeoutMs: this.bridgeOpTimeoutMs, signal } });
+      if (!put.ok) {
+        this.service.recordBridgeAckFailure(req.bridgeRequestId, put.code || put.message);
+        return { ok: false, acked: false, error: put.code || put.message };
+      }
+      const sha = req.ackSha256 || sha256Tag(canonicalJson(req.ackJson));
+      const marked = this.service.markBridgeAckWritten(req.bridgeRequestId, sha);
+      if (!marked.ok) return { ok: false, acked: false, error: marked.code };
+      return { ok: true, acked: true };
+    } catch (err) {
+      this.service.recordBridgeAckFailure(req.bridgeRequestId, clip(err instanceof Error ? err.message : err));
+      return { ok: false, acked: false, error: clip(err instanceof Error ? err.message : err) };
+    }
+  }
+
+  private async pollBridgeEndpoint(item: {
+    readonly endpoint: AvatarEndpointRecord;
+    readonly finalizingJobIds: readonly string[];
+    readonly activeJobIds: readonly string[];
+    readonly pendingAckRequestIds: readonly string[];
+  }): Promise<{ readonly ok: boolean; readonly ingested: number; readonly acked: number; readonly errors: number; readonly error?: string }> {
+    const t = this.targetFor(item.endpoint);
+    if (!t.ok) return { ok: false, ingested: 0, acked: 0, errors: 1, error: `${t.code}: ${t.message}` };
+    const target = t.target;
+    let ingested = 0; let acked = 0; let errors = 0; let lastError = "";
+    const processedRequestIds = new Set<string>();
+    const jobIds = [...item.finalizingJobIds, ...item.activeJobIds].slice(0, this.bridgeMaxJobsPerEndpoint);
+    for (const jobId of jobIds) {
+      const job = this.service.getJobForRuntime(jobId);
+      if (!job) continue;
+      const relDir = avatarRemoteRel(item.endpoint.endpointId, "state", jobId, "bridge");
+      let names: string[] = [];
+      let listFailed = false;
+      try {
+        const listed = await this.withAbort((signal) => this.transport.call({
+          target, op: "list_dir", payload: { relPath: relDir, limit: this.bridgeMaxItemsPerPoll + 1 },
+          options: { timeoutMs: this.bridgeOpTimeoutMs, signal },
+        }));
+        if (listed.ok) {
+          const entries = Array.isArray(listed.data.entries) ? listed.data.entries : [];
+          names = entries
+            .filter((e): e is Record<string, unknown> => isObject(e) && e.type === "file" && typeof e.name === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.req\.json$/.test(e.name))
+            .map((e) => String(e.name)).sort().slice(0, this.bridgeMaxItemsPerPoll);
+        } else if (listed.code === "REMOTE_FILE_NOT_FOUND") {
+          names = [];
+        } else if (listed.code === "UNSUPPORTED" && Array.isArray(job.deferredRequestIds)) {
+          names = job.deferredRequestIds.slice(0, this.bridgeMaxItemsPerPoll).map((id) => `${id}.req.json`);
+        } else { listFailed = true; lastError = `${listed.code}: ${listed.message}`; }
+      } catch (err) {
+        listFailed = true; lastError = clip(err instanceof Error ? err.message : err);
+      }
+      if (listFailed) {
+        // A timeout/transport error on any job's bridge directory is an endpoint failure and
+        // participates in persisted exponential backoff; missing directory is not a failure.
+        errors += 1;
+        continue;
+      }
+      for (const name of names) {
+        const requestId = name.slice(0, -".req.json".length);
+        if (processedRequestIds.has(requestId)) continue;
+        processedRequestIds.add(requestId);
+        const reqRel = `${relDir}/${name}`;
+        const maxBytes = 64 * 1024;
+        let read;
+        try {
+          read = await this.withAbort((signal) => this.readBridgeJsonFile(target, reqRel, maxBytes, signal));
+        } catch (err) {
+          errors += 1; lastError = clip(err instanceof Error ? err.message : err); continue;
+        }
+        if (!read.ok) { if (!read.notFound) { errors += 1; lastError = `${read.code}: ${read.message}`; } continue; }
+        let ing;
+        try {
+          ing = this.service.ingestBridgeRequest(item.endpoint.endpointId, read.parsed, { requestId });
+        } catch (err) {
+          errors += 1; lastError = clip(err instanceof Error ? err.message : err); continue;
+        }
+        if (!ing.ok) {
+          errors += 1; lastError = `${ing.code}: ${ing.message}`;
+          continue;
+        }
+        if (ing.data.created) ingested += 1;
+        const ackRes = await this.withAbort((signal) => this.writeAckForRequest(target, item.endpoint.endpointId, ing.data.request, signal));
+        if (ackRes.acked) acked += 1;
+        if (!ackRes.ok && ackRes.error) { errors += 1; lastError = ackRes.error; }
+        void ing.data.ack;
+      }
+    }
+    for (const requestId of item.pendingAckRequestIds.slice(0, this.bridgeMaxItemsPerPoll)) {
+      if (processedRequestIds.has(requestId)) continue;
+      const req = this.service.getBridgeRequestForRuntime(requestId);
+      if (!req || req.ackWrittenAt) continue;
+      try {
+        const ackRes = await this.withAbort((signal) => this.writeAckForRequest(target, item.endpoint.endpointId, req, signal));
+        if (ackRes.acked) acked += 1;
+        if (!ackRes.ok && ackRes.error) { errors += 1; lastError = ackRes.error; }
+      } catch (err) { errors += 1; lastError = clip(err instanceof Error ? err.message : err); }
+    }
+    return { ok: errors === 0, ingested, acked, errors, ...(lastError ? { error: lastError } : {}) };
+  }
+
+  /**
+   * Weighted fair bridge lane tick: finalizing (deadline) endpoints >> ordinary active endpoints
+   * > ACK-only cleanup. Each eligible endpoint gets one independent bounded slot per tick; slow or
+   * failing endpoints arm persisted exponential backoff and never block the others.
+   */
+  async pollBridgeOnce(): Promise<AvatarRelayBridgeLaneResult> {
+    if (!this.service.enabled) return { ok: true, endpointsPolled: 0, ingested: 0, acked: 0, errors: 0, skippedBackoff: 0 };
+    this.service.applyBridgeLifecycle();
+    const nowMs = this.now();
+    const plan = this.service.listBridgeLaneWork();
+    const weighted = plan.items.map((item) => ({
+      item,
+      priority: item.finalizingJobIds.length > 0 ? 3 : ((item.activeJobIds.length > 0 || item.pendingAckRequestIds.length > 0) ? 2 : 1),
+    })).sort((a, b) => b.priority - a.priority || a.item.endpoint.endpointId.localeCompare(b.item.endpoint.endpointId));
+    const eligible = [];
+    let skippedBackoff = 0;
+    for (const entry of weighted) {
+      const persisted = this.service.getBridgeLaneStateForRuntime(entry.item.endpoint.endpointId);
+      if (persisted?.nextEligibleAt && Date.parse(persisted.nextEligibleAt) > nowMs) { skippedBackoff += 1; continue; }
+      eligible.push(entry);
+    }
+    let endpointsPolled = 0; let ingested = 0; let acked = 0; let errors = 0;
+    const results = await Promise.all(eligible.map(async (entry) => {
+      const outcome = await this.pollBridgeEndpoint(entry.item);
+      const updated = this.service.recordBridgeLaneOutcome(entry.item.endpoint.endpointId, {
+        ok: outcome.ok, error: outcome.error, ingested: outcome.ingested, acked: outcome.acked, nowMs: this.now(),
+      });
+      void updated;
+      return outcome;
+    }));
+    for (const r of results) { endpointsPolled += 1; ingested += r.ingested; acked += r.acked; errors += r.errors; }
+    this.service.applyBridgeLifecycle();
+    return { ok: errors === 0, endpointsPolled, ingested, acked, errors, skippedBackoff };
   }
 }
 
