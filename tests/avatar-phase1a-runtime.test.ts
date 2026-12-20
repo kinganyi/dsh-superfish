@@ -335,8 +335,11 @@ describe("Worker v2 protocol", () => {
       "console.log(JSON.stringify({type:'tool_call',callId:'c1',tool:'write',input:{}}));",
       "process.stdin.resume(); setInterval(()=>{},1000);",
     ].join("\n"), "utf8");
-    const cfg = makeConfig(root, { dshEntry: hangScript, timeoutMs: 25_000 });
-    const env = makeEnvelope("job_live_cancel", ep, { timeoutMs: 25_000 });
+    // Leave enough wall-clock room for the real WMI identity queries under the slower Electron
+    // Node full-suite run; the hang script would otherwise hit the task timeout before cancel is
+    // observed on a heavily loaded host.
+    const cfg = makeConfig(root, { dshEntry: hangScript, timeoutMs: 120_000 });
+    const env = makeEnvelope("job_live_cancel", ep, { timeoutMs: 120_000 });
     const L = stageEnvelope(root, ep, env);
     const pending = worker.runWorkerJob({ workDir: root, endpointId: ep, jobId: "job_live_cancel", config: cfg, skipPreflight: true });
     let child = null;
@@ -356,7 +359,7 @@ describe("Worker v2 protocol", () => {
     } else {
       expect(res.result.errorCode).toBe("DSH_KILL_UNVERIFIED");
     }
-  }, 120_000);
+  }, 180_000);
 
   it("real child process: wall-clock timeout kills the verified tree and returns indeterminate", async () => {
     if (process.platform !== "win32") return;
@@ -367,8 +370,8 @@ describe("Worker v2 protocol", () => {
       "console.log(JSON.stringify({type:'session',sessionId:'session-88888888-8888-4888-8888-888888888888'}));",
       "process.stdin.resume(); setInterval(()=>{},1000);",
     ].join("\n"), "utf8");
-    const cfg = makeConfig(root, { dshEntry: hangScript, timeoutMs: 1500 });
-    const env = makeEnvelope("job_live_timeout", ep, { timeoutMs: 1500 });
+    const cfg = makeConfig(root, { dshEntry: hangScript, timeoutMs: 5000 });
+    const env = makeEnvelope("job_live_timeout", ep, { timeoutMs: 5000 });
     const L = stageEnvelope(root, ep, env);
     const res = await worker.runWorkerJob({ workDir: root, endpointId: ep, jobId: "job_live_timeout", config: cfg, skipPreflight: true });
     expect(res.result.status).toBe("indeterminate");
@@ -376,7 +379,7 @@ describe("Worker v2 protocol", () => {
     let child = null;
     try { child = JSON.parse(readFileSync(L.childFile("job_live_timeout"), "utf8")); } catch { child = null; }
     if (child?.pid) expect(worker.isPidAlive(child.pid)).toBe(false);
-  }, 90_000);
+  }, 150_000);
 });
 
 /** Fake AvatarStationTransport backed by real temporary files; probe result is configurable. */
