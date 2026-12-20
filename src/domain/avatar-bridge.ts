@@ -555,9 +555,12 @@ export function signAvatarIngestAck(ack: AvatarIngestAckV1, keyId: string, priva
   return { ...ack, signerKeyId: keyId, signature: sig };
 }
 
-export function verifyAvatarIngestAckSignature(ack: AvatarIngestAckV1, pin: AvatarAnswerTrustPin): boolean {
+export function verifyAvatarIngestAckSignature(ack: AvatarIngestAckV1, pin: AvatarAnswerTrustPin, nowMs: number = Date.now()): boolean {
   if (!ack.signerKeyId || !ack.signature || ack.signerKeyId !== pin.keyId) return false;
+  if (pin.status && !["active", "grace"].includes(pin.status)) return false;
+  if (pin.status === "grace" && pin.graceUntil && Date.parse(pin.graceUntil) <= nowMs) return false;
   try {
+    if (pin.fingerprint && computePublicKeyFingerprint(pin.publicKeyPem) !== pin.fingerprint) return false;
     return cryptoVerify(null, Buffer.from(canonicalJson(computeAckSignaturePayload(ack)), "utf8"), pin.publicKeyPem, Buffer.from(ack.signature, "base64"));
   } catch {
     return false;
@@ -568,6 +571,7 @@ export function validateAvatarIngestAck(
   raw: unknown,
   expectedRequest: Pick<AvatarBridgeRequestFileV1, "requestId" | "nonce" | "requestHash" | "manifestHash" | "endpointId" | "jobId">,
   trust?: readonly AvatarAnswerTrustPin[],
+  nowMs: number = Date.now(),
 ): AvatarIngestAckV1 {
   if (raw === null || typeof raw !== "object" || Array.isArray(raw)) throw new BridgeValidationError("ACK_INVALID", "ack must be an object");
   const a = raw as Record<string, unknown>;
@@ -603,7 +607,10 @@ export function validateAvatarIngestAck(
     if (!ack.signerKeyId) throw new BridgeValidationError("UNTRUSTED_KEY", "ACK missing signerKeyId");
     const pins = trust.filter((p) => p.keyId === ack.signerKeyId);
     if (pins.length !== 1) throw new BridgeValidationError("UNTRUSTED_KEY", "ACK signer key is not pinned exactly once");
-    if (!verifyAvatarIngestAckSignature(ack, pins[0]!)) throw new BridgeValidationError("ANSWER_SIGNATURE_INVALID", "ACK signature invalid");
+    const pin = pins[0]!;
+    if (pin.status && !["active", "grace"].includes(pin.status)) throw new BridgeValidationError("UNTRUSTED_KEY", "ACK signer key is revoked/retired");
+    if (pin.status === "grace" && pin.graceUntil && Date.parse(pin.graceUntil) <= nowMs) throw new BridgeValidationError("UNTRUSTED_KEY", "ACK signer key grace window expired");
+    if (!verifyAvatarIngestAckSignature(ack, pin, nowMs)) throw new BridgeValidationError("ANSWER_SIGNATURE_INVALID", "ACK signature invalid");
   }
   return ack;
 }

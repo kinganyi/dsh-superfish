@@ -34,6 +34,7 @@ import {
   type AvatarAnswerSignedPayloadV1,
 } from "../src/domain/avatar-bridge.ts";
 import { buildAvatarProfileR2Patch } from "../src/app/avatar-provisioner.ts";
+import { AvatarAnswerKeyManager } from "../src/app/avatar-bridge-keys.ts";
 
 const OWNER = { actorId: "owner", humanApprovalVerified: true } as const;
 const BRIDGE_SCRIPT = join(process.cwd(), "src", "host", "station", "avatar-bridge-mcp.mjs");
@@ -230,6 +231,7 @@ class FileAvatarTransport implements AvatarStationTransport {
   puts: string[] = [];
   probeFailure: { code: string; message: string; retryable?: boolean } | null = null;
   listDelayMs = 0;
+  listResolveDelayMs = 0;
   slowListPathPart = "";
   registerTarget(target: { nodeId: string; workDir: string }) { this.targets.set(target.nodeId, target.workDir); }
   rootFor(target: { nodeId: string; workDir: string }): string { return resolve(this.targets.get(target.nodeId) ?? target.workDir); }
@@ -262,6 +264,7 @@ class FileAvatarTransport implements AvatarStationTransport {
     if (call.op === "ping") return { ok: true, op: "ping", data: { pong: true } };
     if (call.op === "mkdir") { mkdirSync(full, { recursive: true }); return { ok: true, op: "mkdir", data: { created: true } }; }
     if (call.op === "list_dir") {
+      if (this.listResolveDelayMs > 0) await sleepReal(this.listResolveDelayMs);
       if (this.listDelayMs > 0 && (!this.slowListPathPart || rel.includes(this.slowListPathPart))) {
         await new Promise((resolvePromise, reject) => {
           const timer = setTimeout(() => { reject(Object.assign(new Error("slow list timeout"), { code: "SLOW_LIST" })); }, this.listDelayMs);
@@ -709,7 +712,7 @@ describe("answer -> unique child resume, Ed25519 signature/trust, explicit owner
     const rig = makeRig("retry");
     const sessionId = await seedCompletedSession(rig);
     const start = await startRunning(rig, "retry original objective");
-    const req = makeBridgeRequest(rig, start.jobId, sessionId, 1, "clarify", "需要确认方案");
+    const req = makeBridgeRequest(rig, start.jobId, sessionId, 1, "clarify", "需要确认方案", { refs: ["policy:q1", "section:2"] });
     expect(rig.service.ingestBridgeRequest(rig.endpointId, req, { requestId: req.requestId }).ok).toBe(true);
     const { manifest, manifestHash } = buildAvatarBridgeManifest({
       endpointId: rig.endpointId, jobId: start.jobId, remoteSessionId: sessionId,
@@ -763,6 +766,34 @@ describe("answer -> unique child resume, Ed25519 signature/trust, explicit owner
     expect(retried.data.childJob.remoteSessionId).toBe(sessionId);
     expect(retried.data.childJob.objective).toContain("按方案 A 完成");
     expect(rig.service.getBridgeRequestForRuntime(req.requestId)!.status).toBe("answered");
+    // N6: the retried request persists the complete canonical request payload (question/refs/kind/
+    // expiresAt preserved; only identity/nonce/seq/hash/retry bindings are new) and is re-validatable.
+    const newRow = rig.service.getBridgeRequestForRuntime(retried.data.request.bridgeRequestId)!;
+    expect(newRow.requestJson).toMatchObject({
+      v: "avatar-bridge-request-v1", endpointId: rig.endpointId, jobId: childId, remoteSessionId: sessionId,
+      requestId: newRow.bridgeRequestId, nonce: newRow.requestNonce, seq: newRow.requestRemoteSeq,
+      request_remote_seq: newRow.requestRemoteSeq, kind: "clarify", question: "需要确认方案",
+      refs: ["policy:q1", "section:2"], expiresAt: req.expiresAt, deferredJobId: childId,
+      manifestHash: null, requestHash: newRow.requestHash,
+    });
+    expect(newRow.requestNonce).not.toBe(req.nonce);
+    expect(newRow.requestId).not.toBe(req.requestId);
+    expect(newRow.requestRemoteSeq).toBe(1);
+    const revalidated = validateAvatarBridgeRequestFile(newRow.requestJson, {
+      endpointId: rig.endpointId, jobId: childId, remoteSessionId: sessionId, requestId: newRow.bridgeRequestId,
+    });
+    expect(revalidated).toMatchObject({ question: "需要确认方案", refs: ["policy:q1", "section:2"], requestHash: newRow.requestHash });
+    expect(revalidated.requestHash).toBe(computeAvatarBridgeRequestHash({
+      endpointId: rig.endpointId, jobId: childId, remoteSessionId: sessionId,
+      requestId: newRow.bridgeRequestId, nonce: newRow.requestNonce, seq: newRow.requestRemoteSeq,
+      kind: "clarify", question: "需要确认方案", refs: ["policy:q1", "section:2"],
+      expiresAt: req.expiresAt, deferredJobId: childId,
+    }));
+    expect(retried.data.request.questionPreview).toBe("需要确认方案");
+    expect(retried.data.request.refs).toEqual(["policy:q1", "section:2"]);
+    // The old request/anchor remains untouched and is not reused by the new retry request.
+    expect(rig.service.getBridgeRequestForRuntime(req.requestId)!.requestJson.question).toBe("需要确认方案");
+    expect(rig.service.getBridgeRequestForRuntime(req.requestId)!.answerVersion).toBe(1);
     const anchorsBefore = Number((rig.storage.controlDb.prepare("SELECT count(*) AS n FROM sf_avatar_bridge_resumes").get() as { n: number }).n);
     expect(anchorsBefore).toBe(2);
     const replay = rig.service.retryFromBridge(OWNER, { bridgeRequestId: req.requestId, confirmationHash: expectedHash });
@@ -856,8 +887,8 @@ function writeFakeSessionStorage(cfg: Record<string, unknown>, sid: string) {
 
 interface BridgeRelayRig { readonly rig: Rig; readonly target: AvatarTransportTarget; readonly relay: AvatarRelay; readonly cfg: Record<string, unknown>; readonly remoteRoot: string; readonly transport: FileAvatarTransport; readonly node: AvatarRelayNode; }
 
-function makeBridgeRelayRig(tag: string): BridgeRelayRig {
-  const rig = makeRig(tag);
+function makeBridgeRelayRig(tag: string, overrides: Partial<AvatarServiceConfig> = {}): BridgeRelayRig {
+  const rig = makeRig(tag, overrides);
   const remoteRoot = join(rig.dir, "remote-root");
   mkdirSync(remoteRoot, { recursive: true });
   const cfg = makeWorkerConfig(remoteRoot, rig);
@@ -953,6 +984,44 @@ describe("Phase1A review regressions B1-B3", () => {
     expect(() => worker.acquireEndpointLease(L, { workerId: "next-worker", jobId: "job-next", processInspector: inspectorAlive })).toThrow(/REMOTE_SESSION_BUSY/);
     // Only after positive proof both old owner and child are absent can token advance and proceed.
     const next = worker.acquireEndpointLease(L, { workerId: "next-worker", jobId: "job-next", processInspector: () => null });
+    expect(next.token).toBe(2);
+    worker.releaseEndpointLease(L, next);
+  });
+
+  it("N1: runner exception with an unknown spawned child keeps lease active, retains child identity and blocks the next worker", async () => {
+    const root = tempDir("n1-runner-throw");
+    const ep = "ep-n1";
+    const cfg = makeWorkerConfig(root);
+    const env = makeWorkerEnvelope("job-n1", ep, null);
+    const L = stageWorkerEnvelope(root, ep, env);
+    const childIdentity = { pid: 424243, creationTimeMs: 1700000000123, commandLine: "node.exe avatar-worker-v2.mjs fake-child-n1" };
+    const res = await worker.runWorkerJob({
+      workDir: root, endpointId: ep, jobId: "job-n1", config: cfg, skipPreflight: true,
+      runner: async (ctx: { onChildIdentity?: (id: typeof childIdentity) => void }) => {
+        ctx.onChildIdentity?.(childIdentity);
+        throw new Error("runner crashed after spawning an unverified child");
+      },
+    });
+    expect(res.executed).toBe(true);
+    expect(res.result.status).toBe("indeterminate");
+    expect(res.result.errorCode).toBe("RUNNER_EXCEPTION");
+    expect(res.result.dsh?.killConfirmed).toBe(false);
+    expect(res.leaseHeld).toBe(true);
+    const lease = JSON.parse(readFileSync(L.lease, "utf8"));
+    expect(lease.state).toBe("active");
+    expect(lease.token).toBe(1);
+    expect(lease.childPid).toBe(childIdentity.pid);
+    expect(lease.childStartTimeMs).toBe(childIdentity.creationTimeMs);
+    expect(lease.childCommandLine).toBe(childIdentity.commandLine);
+    // An unrelated/unknown still-live child identity must block takeover with REMOTE_SESSION_BUSY.
+    const inspectorAlive = (pid: number) => pid === childIdentity.pid
+      ? { pid: childIdentity.pid, creationTimeMs: childIdentity.creationTimeMs, commandLine: childIdentity.commandLine }
+      : null;
+    expect(() => worker.acquireEndpointLease(L, { workerId: "next-worker", jobId: "job-next-n1", processInspector: inspectorAlive }))
+      .toThrow(/REMOTE_SESSION_BUSY/);
+    expect(JSON.parse(readFileSync(L.lease, "utf8")).childPid).toBe(childIdentity.pid);
+    // Only after positive absence proof can a fresh generation start.
+    const next = worker.acquireEndpointLease(L, { workerId: "next-worker", jobId: "job-next-n1", processInspector: () => null });
     expect(next.token).toBe(2);
     worker.releaseEndpointLease(L, next);
   });
@@ -1114,6 +1183,395 @@ describe("Relay bridge lane full file-IPC integration (real timers/files, signed
   });
 });
 
+describe("Phase1B independent-review fixes N2-N7", () => {
+  it("N2: deadline CAS time is decisive even when all items are present; a post-deadline last item is expired and can never turn into needs_local", async () => {
+    // (a) last item arrives after the deadline -> expired late receipt, lifecycle fails the job.
+    const rig = makeRig("n2-lateitem", { bridgeFinalizingDeadlineMs: 160 });
+    const sessionId = await seedCompletedSession(rig);
+    const start = await startRunning(rig, "N2 late last item parent");
+    const reqs = [1, 2].map((n) => makeBridgeRequest(rig, start.jobId, sessionId, n, "clarify", `N2 问题 ${n}`));
+    const built = buildAvatarBridgeManifest({
+      endpointId: rig.endpointId, jobId: start.jobId, remoteSessionId: sessionId,
+      requests: reqs.map((r) => ({ requestId: r.requestId, requestHash: r.requestHash, expiresAt: r.expiresAt })),
+    });
+    const fin = rig.service.recordWorkerFinal(start.jobId, {
+      fencingToken: start.token, status: "needs_local", remoteSessionId: sessionId,
+      deferredRequestIds: built.manifest.items.map((i) => i.requestId), expectedCount: 2,
+      manifestHash: built.manifestHash, bridgeManifest: built.manifest,
+    });
+    expect(fin.ok).toBe(true);
+    expect(rig.service.getJobForRuntime(start.jobId)!.status).toBe("finalizing");
+    const beforeDeadline = rig.service.ingestBridgeRequest(rig.endpointId, reqs[0]!, { requestId: reqs[0]!.requestId });
+    expect(beforeDeadline.ok && beforeDeadline.data.request.status).toBe("pending");
+    await sleepReal(230);
+    const afterDeadline = rig.service.ingestBridgeRequest(rig.endpointId, reqs[1]!, { requestId: reqs[1]!.requestId });
+    expect(afterDeadline.ok).toBe(true);
+    if (afterDeadline.ok) {
+      expect(afterDeadline.data.request.status).toBe("expired");
+      expect(afterDeadline.data.request.orphanReason).toBe("BRIDGE_INGEST_DEADLINE");
+    }
+    const swept = rig.service.applyBridgeLifecycle();
+    expect(swept.ok && swept.data.failed).toBe(1);
+    const failed = rig.service.getJobForRuntime(start.jobId)!;
+    expect(failed.status).toBe("failed");
+    expect(failed.errorCode).toBe("BRIDGE_INGEST_DEADLINE");
+    expect(rig.service.getBridgeRequestForRuntime(reqs[0]!.requestId)!.status).toBe("expired");
+    expect(Number((rig.storage.controlDb.prepare(
+      `SELECT count(*) AS n FROM sf_avatar_outbox o JOIN sf_events e ON e.event_id=o.ref_id
+        WHERE o.topic='event_delivery' AND json_extract(e.payload,'$.jobId')=? AND json_extract(e.payload,'$.status')='needs_local'`,
+    ).get(start.jobId) as { n: number }).n)).toBe(0);
+    expect(Number((rig.storage.controlDb.prepare("SELECT count(*) AS n FROM sf_avatar_bridge_resumes").get() as { n: number }).n)).toBe(0);
+
+    // (b) all items are present in the DB before the deadline but the job was never swept before
+    // it elapsed: CAS time is now >= deadline, so the result must be failed, NOT needs_local.
+    const rig2 = makeRig("n2-allpresent", { bridgeFinalizingDeadlineMs: 240 });
+    const session2 = await seedCompletedSession(rig2);
+    const start2 = await startRunning(rig2, "N2 all present parent");
+    const req2 = makeBridgeRequest(rig2, start2.jobId, session2, 1, "clarify", "N2 all-present question");
+    const built2 = buildAvatarBridgeManifest({
+      endpointId: rig2.endpointId, jobId: start2.jobId, remoteSessionId: session2,
+      requests: [{ requestId: req2.requestId, requestHash: req2.requestHash, expiresAt: req2.expiresAt }],
+    });
+    expect(rig2.service.recordWorkerFinal(start2.jobId, {
+      fencingToken: start2.token, status: "needs_local", remoteSessionId: session2,
+      deferredRequestIds: [req2.requestId], expectedCount: 1,
+      manifestHash: built2.manifestHash, bridgeManifest: built2.manifest,
+    }).ok).toBe(true);
+    const ing2 = rig2.service.ingestBridgeRequest(rig2.endpointId, req2, { requestId: req2.requestId });
+    expect(ing2.ok && ing2.data.request.status).toBe("pending");
+    expect(rig2.service.getJobForRuntime(start2.jobId)!.status).toBe("finalizing");
+    await sleepReal(310);
+    const swept2 = rig2.service.applyBridgeLifecycle();
+    expect(swept2.ok && swept2.data.failed).toBe(1);
+    const failed2 = rig2.service.getJobForRuntime(start2.jobId)!;
+    expect(failed2.status).toBe("failed");
+    expect(failed2.errorCode).toBe("BRIDGE_INGEST_DEADLINE");
+    expect(rig2.service.getBridgeRequestForRuntime(req2.requestId)!.status).toBe("expired");
+    expect(Number((rig2.storage.controlDb.prepare("SELECT count(*) AS n FROM sf_avatar_bridge_resumes").get() as { n: number }).n)).toBe(0);
+  });
+
+  it("N2 same tick: a relay poll whose list crosses the deadline ingests the last item only as late/expired and fails the job", async () => {
+    const rr = makeBridgeRelayRig("n2-tick", { bridgeFinalizingDeadlineMs: 140 });
+    const { rig, remoteRoot, relay } = rr;
+    const sessionId = await seedCompletedSession(rig);
+    const start = await startRunning(rig, "N2 tick crossing parent");
+    const req = makeBridgeRequest(rig, start.jobId, sessionId, 1, "clarify", "N2 tick late question");
+    const built = buildAvatarBridgeManifest({
+      endpointId: rig.endpointId, jobId: start.jobId, remoteSessionId: sessionId,
+      requests: [{ requestId: req.requestId, requestHash: req.requestHash, expiresAt: req.expiresAt }],
+    });
+    expect(rig.service.recordWorkerFinal(start.jobId, {
+      fencingToken: start.token, status: "needs_local", remoteSessionId: sessionId,
+      deferredRequestIds: [req.requestId], expectedCount: 1,
+      manifestHash: built.manifestHash, bridgeManifest: built.manifest,
+    }).ok).toBe(true);
+    expect(rig.service.getJobForRuntime(start.jobId)!.status).toBe("finalizing");
+    const dir = join(remoteRoot, "station", "avatars", rig.endpointId, "state", start.jobId, "bridge");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, `${req.requestId}.req.json`), JSON.stringify(req), "utf8");
+    // list_dir resolves successfully after the wall-clock deadline (tick started before deadline).
+    rr.transport.listResolveDelayMs = 260;
+    const started = Date.now();
+    const lane = await relay.pollBridgeOnce();
+    expect(Date.now() - started).toBeGreaterThanOrEqual(200);
+    void lane;
+    const job = rig.service.getJobForRuntime(start.jobId)!;
+    expect(job.status).toBe("failed");
+    expect(job.errorCode).toBe("BRIDGE_INGEST_DEADLINE");
+    const late = rig.service.getBridgeRequestForRuntime(req.requestId)!;
+    expect(late.status).toBe("expired");
+    expect(late.orphanReason).toBe("BRIDGE_INGEST_DEADLINE");
+    expect(Number((rig.storage.controlDb.prepare(
+      `SELECT count(*) AS n FROM sf_avatar_outbox o JOIN sf_events e ON e.event_id=o.ref_id
+        WHERE o.topic='event_delivery' AND json_extract(e.payload,'$.jobId')=? AND json_extract(e.payload,'$.status')='needs_local'`,
+    ).get(start.jobId) as { n: number }).n)).toBe(0);
+    expect(Number((rig.storage.controlDb.prepare("SELECT count(*) AS n FROM sf_avatar_bridge_resumes").get() as { n: number }).n)).toBe(0);
+  });
+
+  it("N3: cancelling a finalizing job with worker-exit confirmation converges cancelled (no child/needs_local, pending bridge expired, late answer/ingest never revive)", async () => {
+    const rig = makeRig("n3-cancel", { bridgeFinalizingDeadlineMs: 60_000 });
+    const sessionId = await seedCompletedSession(rig);
+    const start = await startRunning(rig, "N3 cancel finalizing parent");
+    const req = makeBridgeRequest(rig, start.jobId, sessionId, 1, "clarify", "N3 需要取消的问题", { refs: ["n3"] });
+    const built = buildAvatarBridgeManifest({
+      endpointId: rig.endpointId, jobId: start.jobId, remoteSessionId: sessionId,
+      requests: [{ requestId: req.requestId, requestHash: req.requestHash, expiresAt: req.expiresAt }],
+    });
+    expect(rig.service.recordWorkerFinal(start.jobId, {
+      fencingToken: start.token, status: "needs_local", remoteSessionId: sessionId,
+      deferredRequestIds: [req.requestId], expectedCount: 1,
+      manifestHash: built.manifestHash, bridgeManifest: built.manifest,
+    }).ok).toBe(true);
+    expect(rig.service.getJobForRuntime(start.jobId)!.status).toBe("finalizing");
+    const ing = rig.service.ingestBridgeRequest(rig.endpointId, req, { requestId: req.requestId });
+    expect(ing.ok && ing.data.request.status).toBe("pending");
+    const jobsBefore = Number((rig.storage.controlDb.prepare("SELECT count(*) AS n FROM sf_avatar_jobs").get() as { n: number }).n);
+    const cancel = rig.service.cancelJob(rig.fx.caller, start.jobId);
+    expect(cancel.ok).toBe(true);
+    if (!cancel.ok) throw new Error(`${cancel.code}: ${cancel.message}`);
+    expect(cancel.data.pendingCancellation).toBe(false);
+    expect(cancel.data.cancelRequested).toBe(true);
+    expect(cancel.data.job.status).toBe("cancelled");
+    const jobAfter = rig.service.getJobForRuntime(start.jobId)!;
+    expect(jobAfter.status).toBe("cancelled");
+    expect(jobAfter.errorCode).toBe("CANCELLED");
+    expect(jobAfter.cancelRequested).toBe(true);
+    expect(jobAfter.finishedAt).toBeTruthy();
+    const outbox = rig.storage.controlDb.prepare(
+      "SELECT state, last_error FROM sf_avatar_outbox WHERE topic='job_dispatch' AND ref_id=?",
+    ).get(start.jobId) as { state: string; last_error: string };
+    expect(outbox.state).toBe("finalized");
+    expect(outbox.last_error).toBe("CANCELLED");
+    const reqAfter = rig.service.getBridgeRequestForRuntime(req.requestId)!;
+    expect(reqAfter.status).toBe("expired");
+    expect(reqAfter.orphanReason).toBe("JOB_CANCELLED");
+    expect(reqAfter.answerVersion).toBe(0);
+    // terminal cancelled inbox/event exists, but no needs_local event/inbox and no child/anchor.
+    const events = rig.storage.controlDb.prepare(
+      "SELECT type, payload FROM sf_events WHERE json_extract(payload,'$.jobId')=? ORDER BY seq ASC",
+    ).all(start.jobId) as Array<{ type: string; payload: string }>;
+    const types = events.map((e) => e.type);
+    expect(types).toContain("avatar.job.cancel_requested");
+    expect(types).toContain("avatar.job.cancelled");
+    expect(types).not.toContain("avatar.job.needs_local");
+    const cancelledEv = events.find((e) => e.type === "avatar.job.cancelled");
+    const cancelledPayload = JSON.parse(cancelledEv!.payload) as Record<string, any>;
+    expect(cancelledPayload.workerExitConfirmation).toMatchObject({
+      workerExited: true, workerFinalReceived: true, noActiveLease: true, noActiveExecution: true,
+      activeExecutionCount: 0,
+    });
+    expect("fencingToken" in cancelledPayload.workerExitConfirmation).toBe(true); // value is redacted by event storage
+    expect(typeof cancelledPayload.workerExitConfirmation.finalEvidenceId).toBe("string");
+    const needsLocalInbox = Number((rig.storage.controlDb.prepare(
+      `SELECT count(*) AS n FROM sf_avatar_outbox o JOIN sf_events e ON e.event_id=o.ref_id
+        WHERE o.topic='event_delivery' AND json_extract(e.payload,'$.jobId')=? AND json_extract(e.payload,'$.status')='needs_local'`,
+    ).get(start.jobId) as { n: number }).n);
+    const cancelledInbox = Number((rig.storage.controlDb.prepare(
+      `SELECT count(*) AS n FROM sf_avatar_outbox o JOIN sf_events e ON e.event_id=o.ref_id
+        WHERE o.topic='event_delivery' AND json_extract(e.payload,'$.jobId')=? AND json_extract(e.payload,'$.status')='cancelled'`,
+    ).get(start.jobId) as { n: number }).n);
+    expect(needsLocalInbox).toBe(0);
+    expect(cancelledInbox).toBe(1);
+    expect(Number((rig.storage.controlDb.prepare("SELECT count(*) AS n FROM sf_avatar_bridge_resumes").get() as { n: number }).n)).toBe(0);
+    expect(Number((rig.storage.controlDb.prepare("SELECT count(*) AS n FROM sf_avatar_jobs").get() as { n: number }).n)).toBe(jobsBefore);
+    const audits = rig.storage.controlDb.prepare(
+      "SELECT reason FROM sf_audit WHERE action='avatar.job.cancel' AND target_id=? AND decision='allow' ORDER BY rowid DESC",
+    ).all(start.jobId) as Array<{ reason: string }>;
+    expect(audits[0]!.reason).toContain("cancelled_finalizing_worker_exit_confirmed");
+    expect(audits[0]!.reason).toContain("noActiveLease=true");
+    // late owner answer and a fresh ingest for the cancelled job are rejected/expired, never revive.
+    const lateAnswer = rig.service.respondBridgeAsOwner(OWNER, { bridgeRequestId: req.requestId, answer: "too late to answer" });
+    expect(lateAnswer.ok).toBe(false);
+    if (!lateAnswer.ok) expect(lateAnswer.code).toBe("ANSWER_EXPIRED");
+    const replay = rig.service.ingestBridgeRequest(rig.endpointId, req, { requestId: req.requestId });
+    expect(replay.ok).toBe(true);
+    if (replay.ok) {
+      expect(replay.data.request.status).toBe("expired");
+      expect(replay.data.request.orphanReason).toBe("JOB_CANCELLED");
+    }
+    const lateReq = makeBridgeRequest(rig, start.jobId, sessionId, 2, "clarify", "N3 late fresh request");
+    const lateIng = rig.service.ingestBridgeRequest(rig.endpointId, lateReq, { requestId: lateReq.requestId });
+    expect(lateIng.ok).toBe(true);
+    if (lateIng.ok) expect(lateIng.data.request.status).toBe("expired");
+    expect(rig.service.getJobForRuntime(start.jobId)!.status).toBe("cancelled");
+    expect(rig.service.getBridgeRequestForRuntime(req.requestId)!.status).toBe("expired");
+    expect(Number((rig.storage.controlDb.prepare("SELECT count(*) AS n FROM sf_avatar_bridge_resumes").get() as { n: number }).n)).toBe(0);
+    expect(Number((rig.storage.controlDb.prepare("SELECT count(*) AS n FROM sf_avatar_jobs").get() as { n: number }).n)).toBe(jobsBefore);
+    void rig.service.applyBridgeLifecycle();
+    expect(rig.service.getJobForRuntime(start.jobId)!.status).toBe("cancelled");
+  });
+
+  it("N3: finalizing cancel without worker-exit confirmation stays pendingCancellation and converges only after the active lease/execution clears", async () => {
+    const rig = makeRig("n3-pending", { bridgeFinalizingDeadlineMs: 60_000 });
+    const sessionId = await seedCompletedSession(rig);
+    const start = await startRunning(rig, "N3 pending finalizing parent");
+    const req = makeBridgeRequest(rig, start.jobId, sessionId, 1, "clarify", "N3 pending question");
+    const built = buildAvatarBridgeManifest({
+      endpointId: rig.endpointId, jobId: start.jobId, remoteSessionId: sessionId,
+      requests: [{ requestId: req.requestId, requestHash: req.requestHash, expiresAt: req.expiresAt }],
+    });
+    expect(rig.service.recordWorkerFinal(start.jobId, {
+      fencingToken: start.token, status: "needs_local", remoteSessionId: sessionId,
+      deferredRequestIds: [req.requestId], expectedCount: 1,
+      manifestHash: built.manifestHash, bridgeManifest: built.manifest,
+    }).ok).toBe(true);
+    expect(rig.service.ingestBridgeRequest(rig.endpointId, req, { requestId: req.requestId }).ok).toBe(true);
+    // Another job claims the endpoint lease while the parent is finalizing (finalizing does not
+    // hold the unique execution lock), so worker exit for the endpoint cannot be confirmed yet.
+    const other = await rig.service.dispatch(
+      { hostSessionId: rig.fx.caller.hostSessionId, callId: `n3-other-${randomUUID()}` },
+      { objective: "N3 other active job" },
+    );
+    if (!other.ok) throw new Error(`${other.code}: ${other.message}`);
+    expect(rig.service.markJobSent(other.data.jobId).ok).toBe(true);
+    const ep0 = rig.service.getEndpointById(rig.endpointId)!;
+    const otherToken = ep0.fencingToken + 1;
+    expect(rig.service.claimJob(other.data.jobId, { fencingToken: otherToken, leaseOwner: "worker-n3-other" }).ok).toBe(true);
+    const pendingCancel = rig.service.cancelJob(rig.fx.caller, start.jobId);
+    expect(pendingCancel.ok).toBe(true);
+    if (!pendingCancel.ok) throw new Error(`${pendingCancel.code}: ${pendingCancel.message}`);
+    expect(pendingCancel.data.pendingCancellation).toBe(true);
+    expect(pendingCancel.data.job.status).toBe("finalizing");
+    let parent = rig.service.getJobForRuntime(start.jobId)!;
+    expect(parent.status).toBe("finalizing");
+    expect(parent.cancelRequested).toBe(true);
+    const outMid = rig.storage.controlDb.prepare(
+      "SELECT state FROM sf_avatar_outbox WHERE topic='job_dispatch' AND ref_id=?",
+    ).get(start.jobId) as { state: string };
+    expect(outMid.state).toBe("cancelling");
+    expect(rig.service.getBridgeRequestForRuntime(req.requestId)!.status).toBe("pending");
+    // Still unconfirmed: lifecycle sweep must not fake cancelled nor turn into needs_local.
+    expect(rig.service.applyBridgeLifecycle().ok).toBe(true);
+    parent = rig.service.getJobForRuntime(start.jobId)!;
+    expect(parent.status).toBe("finalizing");
+    expect(parent.cancelRequested).toBe(true);
+    // The other job completes and clears the endpoint lease/execution; now cancellation confirms.
+    expect(rig.service.recordWorkerFinal(other.data.jobId, {
+      fencingToken: otherToken, status: "completed", resultPreview: "other job done", remoteSessionId: sessionId,
+    }).ok).toBe(true);
+    expect(rig.service.applyBridgeLifecycle().ok).toBe(true);
+    parent = rig.service.getJobForRuntime(start.jobId)!;
+    expect(parent.status).toBe("cancelled");
+    expect(parent.errorCode).toBe("CANCELLED");
+    expect(rig.service.getBridgeRequestForRuntime(req.requestId)!.status).toBe("expired");
+    expect(rig.service.getBridgeRequestForRuntime(req.requestId)!.orphanReason).toBe("JOB_CANCELLED");
+    const outFinal = rig.storage.controlDb.prepare(
+      "SELECT state, last_error FROM sf_avatar_outbox WHERE topic='job_dispatch' AND ref_id=?",
+    ).get(start.jobId) as { state: string; last_error: string };
+    expect(outFinal.state).toBe("finalized");
+    expect(outFinal.last_error).toBe("CANCELLED");
+    expect(Number((rig.storage.controlDb.prepare("SELECT count(*) AS n FROM sf_avatar_bridge_resumes").get() as { n: number }).n)).toBe(0);
+    expect(rig.service.getJobForRuntime(other.data.jobId)!.status).toBe("completed");
+  });
+
+  it("N3 control: a normal finalizing job without cancel still converges needs_local and keeps its pending bridge request", async () => {
+    const rig = makeRig("n3-control", { bridgeFinalizingDeadlineMs: 60_000 });
+    const sessionId = await seedCompletedSession(rig);
+    const start = await startRunning(rig, "N3 normal finalizing parent");
+    const req = makeBridgeRequest(rig, start.jobId, sessionId, 1, "clarify", "N3 normal question");
+    const built = buildAvatarBridgeManifest({
+      endpointId: rig.endpointId, jobId: start.jobId, remoteSessionId: sessionId,
+      requests: [{ requestId: req.requestId, requestHash: req.requestHash, expiresAt: req.expiresAt }],
+    });
+    expect(rig.service.recordWorkerFinal(start.jobId, {
+      fencingToken: start.token, status: "needs_local", remoteSessionId: sessionId,
+      deferredRequestIds: [req.requestId], expectedCount: 1,
+      manifestHash: built.manifestHash, bridgeManifest: built.manifest,
+    }).ok).toBe(true);
+    expect(rig.service.getJobForRuntime(start.jobId)!.status).toBe("finalizing");
+    expect(rig.service.ingestBridgeRequest(rig.endpointId, req, { requestId: req.requestId }).ok).toBe(true);
+    const life = rig.service.applyBridgeLifecycle();
+    expect(life.ok && life.data.needsLocal).toBe(1);
+    const job = rig.service.getJobForRuntime(start.jobId)!;
+    expect(job.status).toBe("needs_local");
+    expect(job.cancelRequested).toBe(false);
+    expect(rig.service.getBridgeRequestForRuntime(req.requestId)!.status).toBe("pending");
+    expect(Number((rig.storage.controlDb.prepare(
+      `SELECT count(*) AS n FROM sf_avatar_outbox o JOIN sf_events e ON e.event_id=o.ref_id
+        WHERE o.topic='event_delivery' AND json_extract(e.payload,'$.jobId')=? AND json_extract(e.payload,'$.status')='needs_local'`,
+    ).get(start.jobId) as { n: number }).n)).toBe(1);
+  });
+
+  it("N4/N7: worker runtime verifies pinned ACK trust/binding/signature and prunes only valid request+ACK pairs", async () => {
+    const root = tempDir("n4-ack-runtime");
+    const ep = "ep-n4-runtime";
+    const cfg = makeWorkerConfig(root);
+    const kp = generateKeyPairSync("ed25519", { publicKeyEncoding: { type: "spki", format: "pem" }, privateKeyEncoding: { type: "pkcs8", format: "pem" } });
+    cfg.answerTrust = { keys: [{ keyId: "avk_runtime_n4", fingerprint: computePublicKeyFingerprint(kp.publicKey), publicKeyPem: kp.publicKey, status: "active" }] };
+    const sessionId = `session-${randomUUID()}`;
+    const req = makeBridgeRequest({ endpointId: ep } as Rig, "old-good-job", sessionId, 1, "clarify", "N4 runtime ack", { refs: ["n4"] });
+    const ack = signAvatarIngestAck(buildAvatarIngestAck(req, new Date().toISOString()), "avk_runtime_n4", kp.privateKey);
+    const goodDir = join(root, "station", "avatars", ep, "state", "old-good-job", "bridge");
+    mkdirSync(goodDir, { recursive: true });
+    writeFileSync(join(goodDir, `${req.requestId}.req.json`), JSON.stringify(req), "utf8");
+    writeFileSync(join(goodDir, `${req.requestId}.ack.json`), JSON.stringify(ack), "utf8");
+    const reqBad = makeBridgeRequest({ endpointId: ep } as Rig, "old-bad-job", sessionId, 1, "clarify", "N4 tampered ack", {});
+    const ackBadBase = signAvatarIngestAck(buildAvatarIngestAck(reqBad, new Date().toISOString()), "avk_runtime_n4", kp.privateKey);
+    const sigBuf = Buffer.from(ackBadBase.signature, "base64"); sigBuf[0] = (sigBuf[0] ?? 0) ^ 1;
+    const ackBad = { ...ackBadBase, signature: sigBuf.toString("base64") };
+    const badDir = join(root, "station", "avatars", ep, "state", "old-bad-job", "bridge");
+    mkdirSync(badDir, { recursive: true });
+    writeFileSync(join(badDir, `${reqBad.requestId}.req.json`), JSON.stringify(reqBad), "utf8");
+    writeFileSync(join(badDir, `${reqBad.requestId}.ack.json`), JSON.stringify(ackBad), "utf8");
+    // Next real worker run: runtime maintenance sees the prior job ACKs before claiming this job.
+    stageWorkerEnvelope(root, ep, makeWorkerEnvelope("job-n4-next", ep, null));
+    const sidNext = `session-${randomUUID()}`;
+    const res = await worker.runWorkerJob({
+      workDir: root, endpointId: ep, jobId: "job-n4-next", config: cfg, skipPreflight: true,
+      runner: async () => {
+        writeFakeSessionStorage(cfg, sidNext);
+        return bridgeRunResult({ finalKind: "completed", sessionId: sidNext, sessionEventId: sidNext, finalSessionId: sidNext, exitCode: 0 });
+      },
+    });
+    expect(res.result.status).toBe("completed");
+    const mnt = res.result.ackMaintenance as Record<string, any>;
+    expect(mnt).toBeTruthy();
+    expect(mnt.ok).toBe(false);
+    expect(mnt.verifiedCount).toBe(1);
+    expect(mnt.rejectedCount).toBe(1);
+    expect(mnt.verified[0]).toMatchObject({ jobId: "old-good-job", requestId: req.requestId, signerKeyId: "avk_runtime_n4" });
+    expect(mnt.rejected[0]).toMatchObject({ jobId: "old-bad-job", requestId: reqBad.requestId, code: "ANSWER_SIGNATURE_INVALID" });
+    expect(existsSync(join(goodDir, `${req.requestId}.req.json`))).toBe(false);
+    expect(existsSync(join(goodDir, `${req.requestId}.ack.json`))).toBe(false);
+    expect(existsSync(join(badDir, `${reqBad.requestId}.req.json`))).toBe(true);
+    expect(existsSync(join(badDir, `${reqBad.requestId}.ack.json`))).toBe(true);
+  });
+
+  it("N7: answer/ACK verification respects active/grace-until/revoked; trust store and preflight exclude unusable pins (no whole-set poisoning)", () => {
+    const rig = makeRig("n7-trust");
+    const k1 = rig.service.ensureAnswerKey();
+    if (!k1.ok) throw new Error(`${k1.code}: ${k1.message}`);
+    const nowMs = Date.now();
+    const now = new Date(nowMs).toISOString();
+    const km = new AvatarAnswerKeyManager(rig.storage.controlDb as never, rig.avatarRoot);
+    const k2 = km.generateNewKey(now, true, new Date(nowMs + 60_000).toISOString()); // k1 -> grace (future)
+    let store = rig.service.getAnswerTrustStore().keys;
+    expect(store.map((k) => k.keyId).sort()).toEqual([k1.data.keyId, k2.keyId].sort());
+    km.revokeKey(k1.data.keyId, now);
+    store = rig.service.getAnswerTrustStore().keys;
+    expect(store.map((k) => k.keyId)).toEqual([k2.keyId]); // revoked key not provisioned/pinned
+    expect(worker.validateAnswerTrustConfig({ answerTrust: { keys: store } }, nowMs).ok).toBe(true);
+
+    const mkPair = () => generateKeyPairSync("ed25519", { publicKeyEncoding: { type: "spki", format: "pem" }, privateKeyEncoding: { type: "pkcs8", format: "pem" } });
+    const activeKp = mkPair(); const revokedKp = mkPair(); const expiredKp = mkPair(); const graceKp = mkPair();
+    const pin = (keyId: string, kp: typeof activeKp, status: string, graceUntil: string | null = null) => ({
+      keyId, fingerprint: computePublicKeyFingerprint(kp.publicKey), publicKeyPem: kp.publicKey, status, graceUntil,
+    });
+    const activePin = pin("avk_active", activeKp, "active");
+    const revokedPin = pin("avk_revoked", revokedKp, "revoked");
+    const expiredPin = pin("avk_expired", expiredKp, "grace", new Date(nowMs - 1000).toISOString());
+    const gracePin = pin("avk_grace", graceKp, "grace", new Date(nowMs + 60_000).toISOString());
+    const mixed = worker.validateAnswerTrustConfig({ answerTrust: { keys: [activePin, revokedPin, expiredPin, gracePin] } }, nowMs);
+    expect(mixed.ok).toBe(true);
+    expect(mixed.keys.map((k: { keyId: string }) => k.keyId).sort()).toEqual(["avk_active", "avk_grace"]);
+    expect(mixed.ignoredKeyCount).toBe(2);
+    expect(worker.validateAnswerTrustConfig({ answerTrust: { keys: [revokedPin] } }, nowMs).ok).toBe(false);
+    expect(worker.validateAnswerTrustConfig({ answerTrust: { keys: [expiredPin] } }, nowMs).ok).toBe(false);
+    expect(worker.validateAnswerTrustConfig({ answerTrust: { keys: [activePin, revokedPin] } }, nowMs).ok).toBe(true);
+    // ACK signed by a pinned key: valid only while active/unexpired grace; revoked/expired-grace/unknown/wrong pin fail.
+    const ackReq = makeBridgeRequest({ endpointId: "ep-n7" } as Rig, "job-n7", `session-${randomUUID()}`, 1, "clarify", "N7 ack question");
+    const ack = signAvatarIngestAck(buildAvatarIngestAck(ackReq, now), "avk_active", activeKp.privateKey);
+    expect(worker.verifyIngestAckFile(ack, ackReq, { answerTrust: { keys: [activePin] } }, nowMs).ok).toBe(true);
+    const revokedRes = worker.verifyIngestAckFile(ack, ackReq, { answerTrust: { keys: [{ ...activePin, status: "revoked" }] } }, nowMs);
+    expect(revokedRes.ok).toBe(false);
+    if (!revokedRes.ok) expect(revokedRes.code).toBe("UNTRUSTED_KEY");
+    const expiredRes = worker.verifyIngestAckFile(ack, ackReq, { answerTrust: { keys: [{ ...activePin, status: "grace", graceUntil: new Date(nowMs - 1000).toISOString() }] } }, nowMs);
+    expect(expiredRes.ok).toBe(false);
+    if (!expiredRes.ok) expect(expiredRes.code).toBe("UNTRUSTED_KEY");
+    expect(worker.verifyIngestAckFile(ack, ackReq, { answerTrust: { keys: [{ ...activePin, status: "grace", graceUntil: new Date(nowMs + 60_000).toISOString() }] } }, nowMs).ok).toBe(true);
+    const gracePinWithExpiry = { ...activePin, status: "grace", graceUntil: new Date(nowMs - 1000).toISOString() };
+    expect(worker.verifyIngestAckFile(ack, ackReq, { answerTrust: { keys: [gracePinWithExpiry] } }, nowMs - 5000).ok).toBe(true);
+    expect(worker.verifyIngestAckFile(ack, ackReq, { answerTrust: { keys: [gracePinWithExpiry] } }, nowMs + 2000).ok).toBe(false);
+    expect(worker.verifyIngestAckFile(ack, ackReq, { answerTrust: { keys: [activePin, revokedPin] } }, nowMs).ok).toBe(true);
+    expect(validateAvatarIngestAck(ack, ackReq, [activePin], nowMs).signature).toBe(ack.signature);
+    expect(() => validateAvatarIngestAck(ack, ackReq, [{ ...activePin, status: "revoked" }], nowMs)).toThrow(/revoked/);
+    expect(() => validateAvatarIngestAck(ack, ackReq, [gracePinWithExpiry], nowMs)).toThrow(/grace window expired/);
+    const wrongFpRes = worker.verifyIngestAckFile(ack, ackReq, { answerTrust: { keys: [{ ...activePin, fingerprint: `sha256:${"f".repeat(64)}` }] } }, nowMs);
+    expect(wrongFpRes.ok).toBe(false);
+    if (!wrongFpRes.ok) expect(wrongFpRes.code).toBe("UNTRUSTED_KEY");
+  });
+});
+
 describe("profile-only R2 validation, owner overview and fair bridge lane", () => {
   it("worker validateProfileR2 pins profile-only patch shape, exact command/env allowlist, installed mcp-client/bridge/canary hashes and answer trust", async () => {
     const root = tempDir("r2");
@@ -1149,6 +1607,16 @@ describe("profile-only R2 validation, owner overview and fair bridge lane", () =
     if (!ok.ok) throw new Error(ok.errors.join("; "));
     expect(ok.details.mcpClientVersion).toBe("0.3.0-rc.4");
     expect(ok.details.answerTrustKeys).toEqual([{ keyId: "avk_test", fingerprint: fp, status: "active" }]);
+    // N7: an old revoked pin alongside the active pin must not poison preflight; only-revoked does.
+    const revokedPair = generateKeyPairSync("ed25519", { publicKeyEncoding: { type: "spki", format: "pem" }, privateKeyEncoding: { type: "pkcs8", format: "pem" } });
+    const revokedPin = { keyId: "avk_old_revoked", fingerprint: computePublicKeyFingerprint(revokedPair.publicKey), publicKeyPem: revokedPair.publicKey, status: "revoked" };
+    const cfgKeys = (cfg.answerTrust as { keys: Array<Record<string, unknown>> }).keys;
+    const withRevoked = worker.validateProfileR2({ workDir: root, endpointId: "ep-r2", config: { ...cfg, answerTrust: { keys: [...cfgKeys, revokedPin] } }, layout: L });
+    expect(withRevoked.ok).toBe(true);
+    if (!withRevoked.ok) throw new Error(withRevoked.errors.join("; "));
+    expect(withRevoked.details.answerTrustKeys).toEqual([{ keyId: "avk_test", fingerprint: fp, status: "active" }]);
+    const onlyRevoked = worker.validateProfileR2({ workDir: root, endpointId: "ep-r2", config: { ...cfg, answerTrust: { keys: [revokedPin] } }, layout: L });
+    expect(onlyRevoked.ok).toBe(false);
     // non-empty env is outside the allowlist
     writeFileSync(join(profileDir, "cordis.patch.yml"), patch.replace("        env: {}", "        env:\n          DEEPSEEK_API_KEY: injected"));
     expect(worker.validateProfileR2({ workDir: root, endpointId: "ep-r2", config: cfg, layout: L }).ok).toBe(false);

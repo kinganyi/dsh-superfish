@@ -1989,6 +1989,27 @@ export class AvatarService {
           return avatarErr("JOB_ALREADY_TERMINAL", `job 已是终态 ${job.status}，取消不会覆盖已完成/已终结结果`);
         }
         const traceId = this.trace("avatar-cancel");
+        // N3: finalizing means the worker's authoritative needs_local final was already received
+        // and the host released the endpoint execution lease in that same transaction. Cancelling
+        // before any terminal state therefore converges to cancelled ONLY when that worker-exit
+        // evidence is present and the endpoint has no active lease/execution left; otherwise the
+        // request is persisted and stays pendingCancellation (never a fake cancelled).
+        if (job.status === "finalizing") {
+          const endpoint = this.store.getEndpoint(job.endpointId);
+          if (endpoint) {
+            const confirmation = this.finalizingCancelConfirmationTx(job, endpoint, now);
+            if (confirmation.ok) {
+              const cancelled = this.cancelFinalizingJobTx(job, endpoint, now, traceId, confirmation.evidence, {
+                actorKind: "bot", actorId: membership.botId, onBehalfOf: null,
+                recordedBy: "tool:superfish_remote_avatar", delegationRef: caller.callId ?? null,
+              });
+              return avatarOk({
+                job: avatarJobSummary(cancelled.job), cancelRequested: true,
+                pendingCancellation: false, alreadyTerminal: false,
+              });
+            }
+          }
+        }
         const outbox = this.store.getJobDispatchOutbox(jobId);
         const canCancelBeforeClaim = (job.status === "queued" || job.status === "dispatched")
           && (!outbox || outbox.state === "queued" || outbox.state === "sent");
@@ -2036,7 +2057,9 @@ export class AvatarService {
           });
           return avatarOk({ job: avatarJobSummary(job2), cancelRequested: true, pendingCancellation: false, alreadyTerminal: false });
         }
-        // Running/finalizing (or claimed): persist the request; worker confirmation finalizes.
+        // Running (or finalizing whose worker exit cannot yet be confirmed): persist the request;
+        // worker confirmation finalizes running jobs, finalizing jobs converge in tryFinalize only
+        // once the confirmed no-active-lease/execution condition holds.
         if (job.cancelRequested) {
           return avatarOk({ job: avatarJobSummary(job), cancelRequested: true, pendingCancellation: true, alreadyTerminal: false });
         }
@@ -2508,11 +2531,18 @@ export class AvatarService {
   }
 
   getAnswerTrustStore(): { readonly keys: readonly { readonly keyId: string; readonly fingerprint: string; readonly publicKeyPem: string; readonly status: string; readonly graceUntil: string | null }[] } {
+    // Trust-set semantics: only active keys and grace keys still inside their window are usable
+    // pins. Revoked/expired-grace keys must never be provisioned to a station (a revoked pin
+    // would otherwise poison the whole R2 preflight) and must never verify an answer/ACK.
+    const nowMs = Date.parse(this.now());
     return {
-      keys: this.answerKeys.listRows().map((k) => ({
-        keyId: k.keyId, fingerprint: k.fingerprint, publicKeyPem: k.publicKeyPem,
-        status: k.status, graceUntil: k.graceUntil,
-      })),
+      keys: this.answerKeys.listRows()
+        .filter((k) => k.status === "active"
+          || (k.status === "grace" && (!k.graceUntil || Date.parse(k.graceUntil) > nowMs)))
+        .map((k) => ({
+          keyId: k.keyId, fingerprint: k.fingerprint, publicKeyPem: k.publicKeyPem,
+          status: k.status, graceUntil: k.graceUntil,
+        })),
     };
   }
 
@@ -2524,7 +2554,10 @@ export class AvatarService {
   private ensureEndpointKeyTx(ep: AvatarEndpointRecord, now: string): { readonly endpoint: AvatarEndpointRecord; readonly key: AvatarAnswerKeyRow } {
     if (ep.answerKeyId) {
       const key = this.answerKeys.getRow(ep.answerKeyId);
-      if (key && key.status !== "revoked" && existsSync(key.privateKeyFile)) return { endpoint: ep, key };
+      // Trust-set semantics: revoked keys and grace keys whose window has elapsed are unusable;
+      // rotate to the current active key instead of signing with a key receivers must reject.
+      const graceValid = key?.status === "grace" && (!key.graceUntil || Date.parse(key.graceUntil) > Date.parse(now));
+      if (key && (key.status === "active" || graceValid) && existsSync(key.privateKeyFile)) return { endpoint: ep, key };
     }
     const key = this.answerKeys.ensureActiveKey(now);
     const updated = this.store.updateEndpointCas(ep.endpointId, ep.rowVersion, {
@@ -3069,6 +3102,11 @@ export class AvatarService {
         if (job.status === "queued") { status = "expired"; orphanReason = "JOB_NOT_CLAIMED"; }
         else if (job.status === "finalizing") {
           if (!listed) { status = "expired"; orphanReason = "NOT_IN_FINAL_MANIFEST"; }
+          else if (job.finalizingDeadlineAt && nowMs >= Date.parse(job.finalizingDeadlineAt)) {
+            // N2: a post-deadline last item is a late receipt only; it can never be pending or
+            // turn the finalizing job into needs_local. The next lifecycle/CAS fails the job.
+            status = "expired"; orphanReason = "BRIDGE_INGEST_DEADLINE";
+          }
           else if (expMs <= nowMs) { status = "expired"; orphanReason = "EXPIRES_AT"; }
         } else if (job.status === "needs_local") {
           status = "expired"; orphanReason = listed ? "LATE_AFTER_NEEDS_LOCAL" : "NOT_IN_FINAL_MANIFEST";
@@ -3398,6 +3436,131 @@ export class AvatarService {
   }
 
   /**
+   * N3 deterministic worker-exit confirmation for a finalizing job. This is a control-plane
+   * confirmation, not an OS-level liveness probe of the remote worker daemon: the job's
+   * authoritative needs_local final evidence with the same fencing token has been received, the
+   * finalizing transition released the endpoint lease (leaseOwner/leaseExpiresAt are null), and
+   * the endpoint has no dispatched/running execution left. Only then may cancellation win.
+   */
+  private finalizingCancelConfirmationTx(
+    job: AvatarJobRecord,
+    endpoint: AvatarEndpointRecord,
+    now: string,
+  ): { readonly ok: true; readonly evidence: Record<string, unknown> } | { readonly ok: false; readonly reason: string } {
+    const finals = this.store.listFinalEvidenceByJob(job.jobId)
+      .filter((e) => e.status === "needs_local" && job.fencingToken !== null && e.fencingToken === job.fencingToken);
+    if (finals.length === 0) return { ok: false, reason: "NO_WORKER_FINAL_EVIDENCE" };
+    const activeJobs = this.store.listJobsByEndpoint(endpoint.endpointId)
+      .filter((j) => j.jobId !== job.jobId && (j.status === "dispatched" || j.status === "running"));
+    if (endpoint.leaseOwner !== null || endpoint.leaseExpiresAt !== null || activeJobs.length > 0) {
+      return { ok: false, reason: "ENDPOINT_EXECUTION_OR_LEASE_ACTIVE" };
+    }
+    return {
+      ok: true,
+      evidence: {
+        basis: "final_evidence_received_and_no_active_lease_or_execution",
+        workerExited: true,
+        workerRunExited: true,
+        workerFinalReceived: true,
+        noActiveLease: true,
+        noActiveExecution: true,
+        finalEvidenceId: finals[0]!.evidenceId,
+        finalClaimHash: finals[0]!.claimHash,
+        fencingToken: job.fencingToken,
+        endpointLeaseOwner: null,
+        endpointLeaseExpiresAt: null,
+        activeExecutionCount: 0,
+        confirmedAt: now,
+      },
+    };
+  }
+
+  /**
+   * Single-transaction deterministic cancellation of a finalizing job: events (cancel_requested
+   * when not already recorded, then cancelled with confirmation evidence), job CAS, outbox
+   * cancelling/claimed -> finalized, pending bridge requests -> expired (JOB_CANCELLED), terminal
+   * cancelled inbox delivery and audit. Never creates a child/resume or a needs_local inbox.
+   */
+  private cancelFinalizingJobTx(
+    job: AvatarJobRecord,
+    endpoint: AvatarEndpointRecord,
+    now: string,
+    traceId: string,
+    confirmation: Record<string, unknown>,
+    actor: {
+      readonly actorKind: "bot" | "plugin" | "human";
+      readonly actorId: string;
+      readonly onBehalfOf: string | null;
+      readonly recordedBy: string;
+      readonly delegationRef: string | null;
+    },
+  ): { readonly job: AvatarJobRecord; readonly endpoint: AvatarEndpointRecord; readonly eventId: string } {
+    const eventActor = { kind: actor.actorKind, id: actor.actorId };
+    let causeId = job.lastEventId;
+    if (!job.cancelRequested) {
+      const evReq = this.storage.appendEvent({
+        type: "avatar.job.cancel_requested",
+        actor: eventActor,
+        subject: { kind: "avatar_job", id: job.jobId },
+        payload: { jobId: job.jobId, endpointId: job.endpointId, status: "finalizing", cancelRequested: true, taskOrdinal: job.taskOrdinal },
+        refs: [{ kind: "avatar_job", id: job.jobId }, { kind: "avatar_endpoint", id: job.endpointId }],
+        traceId, causeEventId: causeId,
+      });
+      causeId = evReq.eventId;
+    }
+    const ev = this.storage.appendEvent({
+      type: "avatar.job.cancelled",
+      actor: eventActor,
+      subject: { kind: "avatar_job", id: job.jobId },
+      payload: {
+        jobId: job.jobId, endpointId: job.endpointId, status: "cancelled", cancelRequested: true,
+        taskOrdinal: job.taskOrdinal, errorCode: "CANCELLED", reason: "CANCELLED_FINALIZING_WORKER_EXITED",
+        workerExitConfirmation: confirmation,
+      },
+      refs: [{ kind: "avatar_job", id: job.jobId }, { kind: "avatar_endpoint", id: job.endpointId }],
+      traceId, causeEventId: causeId,
+    });
+    const cancelledBy = job.cancelledBy ?? (actor.actorKind === "bot" ? `session:${job.localSessionUid}` : "system:finalizing-cancel");
+    const job2 = this.store.updateJobCas(job.jobId, job.rowVersion, {
+      status: "cancelled", cancelRequested: true, cancelRequestedAt: job.cancelRequestedAt ?? now,
+      cancelledBy, errorCode: "CANCELLED",
+      errorDetail: "cancelled_during_finalizing_after_worker_exit_confirmed",
+      finishedAt: now, lastEventId: ev.eventId, updatedAt: now,
+    });
+    if (!job2) throw new AvatarTxError("STALE_ROW_VERSION", "job 并发修改，finalizing 取消回滚");
+    const outbox = this.store.getJobDispatchOutbox(job.jobId);
+    if (outbox && (outbox.state === "claimed" || outbox.state === "cancelling")) {
+      const out2 = this.store.updateOutboxCas(outbox.deliveryId, outbox.state, {
+        state: "finalized", finalizedAt: now, lastError: "CANCELLED", updatedAt: now,
+      });
+      if (!out2) throw new AvatarTxError("OUTBOX_INVALID_TRANSITION", "outbox 并发修改，finalizing 取消回滚");
+    }
+    const epFresh = this.store.getEndpoint(endpoint.endpointId);
+    let ep2 = epFresh ?? endpoint;
+    if (epFresh && epFresh.avatarState === "running"
+      && !this.store.listJobsByEndpoint(epFresh.endpointId).some((j) => j.status === "dispatched" || j.status === "running")) {
+      const next = this.store.countQueuedJobs(epFresh.endpointId) > 0 ? "queued" : "idle";
+      if (canTransitionAvatarEndpoint(epFresh.avatarState, next)) {
+        ep2 = this.store.updateEndpointCas(epFresh.endpointId, epFresh.rowVersion, {
+          avatarState: next, leaseOwner: null, leaseExpiresAt: null, lastError: "", updatedAt: now,
+        }) ?? epFresh;
+      }
+    }
+    for (const req of this.store.listBridgeRequestsByJob(job.jobId)) {
+      if (req.status === "pending") this.expirePendingRequestTx(req, "JOB_CANCELLED", now);
+    }
+    this.appendInboxDeliveryTx(job2, ev.eventId, "cancelled", "CANCELLED", "cancelled during finalizing; worker exit confirmed", now);
+    this.audit({
+      actorKind: actor.actorKind, actorId: actor.actorId, action: "avatar.job.cancel",
+      targetKind: "avatar_job", targetId: job.jobId, decision: "allow",
+      reason: `cancelled_finalizing_worker_exit_confirmed token=${job.fencingToken ?? ""} finalEvidence=${String(confirmation.finalEvidenceId ?? "")} noActiveLease=true`,
+      traceId, eventId: ev.eventId, onBehalfOf: actor.onBehalfOf,
+      recordedBy: actor.recordedBy, delegationRef: actor.delegationRef,
+    });
+    return { job: job2, endpoint: ep2, eventId: ev.eventId };
+  }
+
+  /**
    * Evaluates one finalizing job in the caller's transaction: converge to needs_local only when
    * every immutable manifest item is ingested with matching hash, otherwise fail at wall deadline.
    */
@@ -3406,11 +3569,48 @@ export class AvatarService {
     endpoint: AvatarEndpointRecord,
     now: string,
     traceId: string,
-  ): { readonly status: "finalizing" | "needs_local" | "failed"; readonly job: AvatarJobRecord; readonly endpoint: AvatarEndpointRecord; readonly eventId?: string } {
+  ): { readonly status: "finalizing" | "needs_local" | "failed" | "cancelled"; readonly job: AvatarJobRecord; readonly endpoint: AvatarEndpointRecord; readonly eventId?: string } {
     if (job.status !== "finalizing") return { status: job.status === "needs_local" ? "needs_local" : "failed", job, endpoint };
     try {
       if (!job.bridgeManifestHash || !job.deferredRequestIds || job.expectedCount === null || !job.finalizingDeadlineAt || !job.remoteSessionId) {
         return this.failBridgeJobTx(job, endpoint, "BRIDGE_MANIFEST_MISMATCH", "finalizing job missing manifest fields", now, traceId);
+      }
+      const nowMs = Date.parse(now);
+      const deadlineMs = Date.parse(job.finalizingDeadlineAt);
+      // N3: owner cancellation before any terminal state has priority over needs_local/deadline.
+      // Converge only on deterministic worker-exit confirmation; otherwise remain finalizing and
+      // retry on later lifecycle ticks (never a fake cancelled, never needs_local for this job).
+      if (job.cancelRequested) {
+        const confirmation = this.finalizingCancelConfirmationTx(job, endpoint, now);
+        if (!confirmation.ok) return { status: "finalizing", job, endpoint };
+        const cancelled = this.cancelFinalizingJobTx(job, endpoint, now, traceId, confirmation.evidence, {
+          actorKind: "plugin", actorId: "avatar-relay", onBehalfOf: null,
+          recordedBy: "relay:avatar", delegationRef: job.jobId,
+        });
+        return { status: "cancelled", job: cancelled.job, endpoint: cancelled.endpoint, eventId: cancelled.eventId };
+      }
+      // N2: the wall-clock CAS time is decisive even when every manifest item is already present.
+      // A last item ingested after the deadline can never be reversed into needs_local.
+      if (nowMs >= deadlineMs) {
+        const missingAtDeadline = (job.deferredRequestIds ?? [])
+          .filter((requestId) => !this.store.getBridgeRequest(requestId));
+        const res = this.failBridgeJobTx(
+          job, endpoint, "BRIDGE_INGEST_DEADLINE",
+          `bridge ingest deadline reached at ${job.finalizingDeadlineAt} (now=${now}); missing=${missingAtDeadline.join(",")}; needs_local forbidden after deadline`,
+          now, traceId,
+        );
+        this.storage.appendEvent({
+          type: "avatar.bridge.ingest_deadline",
+          actor: { kind: "plugin", id: "avatar-relay" },
+          subject: { kind: "avatar_job", id: job.jobId },
+          payload: {
+            jobId: job.jobId, endpointId: job.endpointId, finalizingDeadlineAt: job.finalizingDeadlineAt,
+            missingRequestIds: missingAtDeadline, manifestHash: job.bridgeManifestHash,
+          },
+          refs: [{ kind: "avatar_job", id: job.jobId }, { kind: "avatar_endpoint", id: job.endpointId }],
+          traceId, causeEventId: job.lastEventId,
+        });
+        return res;
       }
       const items = this.store.listBridgeManifestItems(job.jobId);
       if (items.length !== job.expectedCount || items.length !== job.deferredRequestIds.length
@@ -3440,24 +3640,7 @@ export class AvatarService {
           return this.failBridgeJobTx(job, endpoint, "BRIDGE_MANIFEST_MISMATCH", `request ${item.requestId} conflicts with immutable manifest`, now, traceId);
         }
       }
-      const nowMs = Date.parse(now);
-      const deadlineMs = Date.parse(job.finalizingDeadlineAt);
       if (missing.length > 0) {
-        if (nowMs >= deadlineMs) {
-          const res = this.failBridgeJobTx(job, endpoint, "BRIDGE_INGEST_DEADLINE", `bridge ingest deadline reached; missing=${missing.join(",")}`, now, traceId);
-          this.storage.appendEvent({
-            type: "avatar.bridge.ingest_deadline",
-            actor: { kind: "plugin", id: "avatar-relay" },
-            subject: { kind: "avatar_job", id: job.jobId },
-            payload: {
-              jobId: job.jobId, endpointId: job.endpointId, finalizingDeadlineAt: job.finalizingDeadlineAt,
-              missingRequestIds: missing, manifestHash: job.bridgeManifestHash,
-            },
-            refs: [{ kind: "avatar_job", id: job.jobId }, { kind: "avatar_endpoint", id: job.endpointId }],
-            traceId, causeEventId: job.lastEventId,
-          });
-          return res;
-        }
         return { status: "finalizing", job, endpoint };
       }
       // All immutable items are present and hash-matched: single CAS finalizing -> needs_local.
@@ -4311,7 +4494,9 @@ export class AvatarService {
         const newJobId = oldChild.jobId;
         const newSeq = this.store.getMaxBridgeSeq(newJobId) + 1;
         const newNonce = randomUUID().replaceAll("-", "");
-        const newExpiresAt = isoAfter(now, this.config.bridgeRequestTtlMs);
+        // N6: the retry request keeps the original request's question/refs/kind and expiry
+        // verbatim; only request identity/nonce/seq/hash/answer_version and retry bindings change.
+        const newExpiresAt = old.expiresAt;
         const remoteSessionId = old.remoteSessionId ?? oldChild.remoteSessionId ?? endpoint.remoteSessionId ?? "";
         if (!remoteSessionId) return avatarErr("ANSWER_NOT_REQUESTED", "旧请求缺少远端会话绑定，不能重试");
         const question = typeof old.requestJson.question === "string" ? old.requestJson.question : "";
@@ -4324,10 +4509,19 @@ export class AvatarService {
         const answerVersion = 1;
         const answerJson = { text: answerText };
         const answerHash = computeBridgeAnswerHash(newRequestId, answerVersion, answerJson);
+        const newRequestJson: Record<string, unknown> = {
+          v: "avatar-bridge-request-v1", endpointId: endpoint.endpointId, jobId: newJobId,
+          remoteSessionId, requestId: newRequestId, nonce: newNonce, seq: newSeq,
+          request_remote_seq: newSeq, kind: old.requestKind, question, refs,
+          expiresAt: newExpiresAt, deferredJobId: newJobId, manifestHash: null,
+          requestHash, bridgeInstanceId: "retry_from_bridge", mcpJsonRpcId: null,
+          ...(typeof old.requestJson.declaredExpectedCount === "number"
+            ? { declaredExpectedCount: old.requestJson.declaredExpectedCount } : {}),
+        };
         const synthetic = {
           bridgeRequestId: newRequestId, requestNonce: newNonce, requestRemoteSeq: newSeq,
           jobId: newJobId, endpointId: endpoint.endpointId, remoteSessionId, membershipId: old.membershipId,
-          requestKind: old.requestKind, requestJson: {}, requestHash,
+          requestKind: old.requestKind, requestJson: newRequestJson, requestHash,
           manifestHash: null, status: "pending", answerJson: null, answerHash: null, answerVersion: 0,
           resolutionKind: null, resolvedBy: null, deferredJobId: newJobId, resumeJobId: null,
           resumeState: "none", retrySeq: 0, parentBridgeRequestId: null, retryOfRequestId: null,
@@ -4349,7 +4543,6 @@ export class AvatarService {
           resumeState: "enqueued", retrySeq: old.retrySeq + 1, parentBridgeRequestId: old.bridgeRequestId,
           retryOfRequestId: old.bridgeRequestId, confirmationRef: confirmationHash,
           answeredAt: now, answerSignature: storedSig as unknown as Record<string, unknown>,
-          requestJson: { text: answerText, retryOf: old.bridgeRequestId, reason: typeof input.reason === "string" ? input.reason.slice(0, 500) : "" },
         };
         this.store.insertBridgeRequest(newRequest);
         this.store.insertBridgeResume({

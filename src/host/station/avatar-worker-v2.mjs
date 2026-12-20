@@ -1019,31 +1019,46 @@ function resolveMcpClientPaths(cfg) {
   return { pkgDir, pkgJson: path.join(pkgDir, "package.json"), entry: path.join(pkgDir, "lib", "index.js") };
 }
 
-export function validateAnswerTrustConfig(cfg) {
+/**
+ * Validates the pinned answer/ACK trust set. Trust-set semantics: a revoked key or a grace key
+ * whose window has elapsed is NOT a usable pin and is simply excluded (it is never allowed to
+ * verify an ACK/answer and it must not poison an otherwise valid active+revoked trust set, e.g.
+ * during rotation or when an old config still carries a retired pin). A malformed pin, duplicate
+ * keyId, or a trust set with no usable active/unexpired-grace key still fails closed.
+ */
+export function validateAnswerTrustConfig(cfg, nowMs = Date.now()) {
   const errors = [];
-  const keys = [];
+  const all = [];
   const raw = cfg?.answerTrust?.keys;
   if (!Array.isArray(raw) || raw.length === 0) {
     return { ok: false, code: "ANSWER_TRUST_UNPROVISIONED", errors: ["answerTrust.keys must pin at least one key"], keys: [] };
   }
   for (const [i, k] of raw.entries()) {
     if (!isPlainObject(k)) { errors.push(`keys[${i}] must be an object`); continue; }
-    if (typeof k.keyId !== "string" || !SAFE_ID_RE.test(k.keyId)) errors.push(`keys[${i}].keyId invalid`);
-    if (typeof k.publicKeyPem !== "string" || !k.publicKeyPem.includes("BEGIN PUBLIC KEY")) errors.push(`keys[${i}].publicKeyPem invalid`);
-    if (typeof k.fingerprint !== "string" || !SHA256_TAGGED_RE.test(k.fingerprint)) errors.push(`keys[${i}].fingerprint invalid`);
+    let valid = true;
+    const bad = (message) => { valid = false; errors.push(message); };
+    if (typeof k.keyId !== "string" || !SAFE_ID_RE.test(k.keyId)) bad(`keys[${i}].keyId invalid`);
+    if (typeof k.publicKeyPem !== "string" || !k.publicKeyPem.includes("BEGIN PUBLIC KEY")) bad(`keys[${i}].publicKeyPem invalid`);
+    if (typeof k.fingerprint !== "string" || !SHA256_TAGGED_RE.test(k.fingerprint)) bad(`keys[${i}].fingerprint invalid`);
     let derived = null;
-    try { derived = sha256Tag(crypto.createPublicKey(k.publicKeyPem).export({ type: "spki", format: "der" })); } catch { errors.push(`keys[${i}].publicKeyPem cannot be parsed`); }
-    if (derived && derived !== k.fingerprint) errors.push(`keys[${i}] fingerprint does not match pinned public key`);
-    if (k.status !== undefined && !["active", "grace", "revoked"].includes(k.status)) errors.push(`keys[${i}].status invalid`);
-    if (k.status === "revoked") errors.push(`keys[${i}] is revoked and cannot be pinned`);
-    keys.push({ keyId: k.keyId, fingerprint: k.fingerprint, publicKeyPem: k.publicKeyPem, status: k.status ?? "active", graceUntil: k.graceUntil ?? null });
+    try { derived = sha256Tag(crypto.createPublicKey(k.publicKeyPem).export({ type: "spki", format: "der" })); } catch { bad(`keys[${i}].publicKeyPem cannot be parsed`); }
+    if (derived && derived !== k.fingerprint) bad(`keys[${i}] fingerprint does not match pinned public key`);
+    if (k.status !== undefined && !["active", "grace", "revoked"].includes(k.status)) bad(`keys[${i}].status invalid`);
+    if (k.graceUntil !== undefined && k.graceUntil !== null && (typeof k.graceUntil !== "string" || !Number.isFinite(Date.parse(k.graceUntil)))) {
+      bad(`keys[${i}].graceUntil invalid`);
+    }
+    if (!valid) continue;
+    all.push({ keyId: k.keyId, fingerprint: k.fingerprint, publicKeyPem: k.publicKeyPem, status: k.status ?? "active", graceUntil: k.graceUntil ?? null });
   }
-  const active = keys.filter((k) => k.status === "active" || k.status === "grace");
-  if (active.length === 0) errors.push("answerTrust must contain at least one active/grace key");
-  if (new Set(keys.map((k) => k.keyId)).size !== keys.length) errors.push("duplicate answerTrust keyId");
-  return errors.length === 0
-    ? { ok: true, code: "ANSWER_TRUST_OK", errors: [], keys }
-    : { ok: false, code: "ANSWER_TRUST_INVALID", errors, keys };
+  if (new Set(all.map((k) => k.keyId)).size !== all.length) errors.push("duplicate answerTrust keyId");
+  const usable = all.filter((k) => k.status === "active"
+    || (k.status === "grace" && (!k.graceUntil || Date.parse(k.graceUntil) > nowMs)));
+  if (usable.length === 0) errors.push("answerTrust must contain at least one active or unexpired grace key");
+  const ok = errors.length === 0;
+  return {
+    ok, code: ok ? "ANSWER_TRUST_OK" : "ANSWER_TRUST_INVALID", errors,
+    keys: usable, ignoredKeyCount: all.length - usable.length,
+  };
 }
 
 export function validateProfileR2({ workDir, endpointId, config, layout }) {
@@ -1139,7 +1154,7 @@ export function validateProfileR2({ workDir, endpointId, config, layout }) {
   return { ok: errors.length === 0, code: errors.length === 0 ? "PROFILE_R2_OK" : "PROFILE_R2_INVALID", errors, details };
 }
 
-export function verifyIngestAckFile(rawAck, expectedRequest, cfg) {
+export function verifyIngestAckFile(rawAck, expectedRequest, cfg, nowMs = Date.now()) {
   const errors = [];
   const forbidden = ["answer", "answerText", "answerJson", "answerHash", "answerVersion", "resolutionKind", "result", "resultText", "business", "childJobId", "resumeJobId"];
   if (!isPlainObject(rawAck)) return { ok: false, code: "ACK_INVALID", errors: ["ack must be an object"] };
@@ -1161,9 +1176,10 @@ export function verifyIngestAckFile(rawAck, expectedRequest, cfg) {
   if (rawAck.fingerprint !== expectedFingerprint) errors.push("ACK fingerprint mismatch");
   if (typeof rawAck.signerKeyId !== "string" || typeof rawAck.signature !== "string") errors.push("ACK missing signerKeyId/signature");
   else {
-    const trust = validateAnswerTrustConfig(cfg);
+    const trust = validateAnswerTrustConfig(cfg, nowMs);
     const pin = trust.keys.find((k) => k.keyId === rawAck.signerKeyId);
-    if (!pin) errors.push("UNTRUSTED_KEY: ACK signer key is not pinned");
+    if (!pin) errors.push("UNTRUSTED_KEY: ACK signer key is not pinned or no longer active/grace-valid");
+    else if (!trust.ok) errors.push(`${trust.code}: ${trust.errors[0] ?? "answerTrust config invalid"}`);
     else {
       const payload = canonicalJson({
         v: "avatar-ingest-ack-signature-v1",
@@ -1179,6 +1195,105 @@ export function verifyIngestAckFile(rawAck, expectedRequest, cfg) {
     }
   }
   return errors.length === 0 ? { ok: true, code: "ACK_VALID", errors: [] } : { ok: false, code: String(errors[0]).split(":")[0], errors };
+}
+
+/**
+ * Worker runtime ACK consumer. For previously finished jobs only, read `<id>.ack.json` together
+ * with its `<id>.req.json`, verify the pinned signer key/fingerprint, request binding and canonical
+ * requestHash, and ONLY THEN treat the request as ingested and prune the pair. Missing/invalid/
+ * revoked/expired-grace ACK material is left untouched and reported (never silently "cleaned").
+ * The thin MCP bridge stays deferred-only and deliberately never reads ACKs; the worker owns this
+ * maintenance. Called by runWorkerJob before each new job and by `verify-acks` CLI.
+ */
+export function verifyAcknowledgedBridgeFiles(options = {}) {
+  const { workDir, endpointId, config: configOverride, layout, nowMs = Date.now() } = options ?? {};
+  const L = layout ?? avatarLayout(workDir, endpointId);
+  const cfg = configOverride ?? loadConfig(workDir);
+  const skip = new Set([
+    ...(typeof options.skipJobId === "string" ? [options.skipJobId] : []),
+    ...(Array.isArray(options.skipJobIds) ? options.skipJobIds.map(String) : []),
+  ]);
+  const verified = [];
+  const rejected = [];
+  const checked = [];
+  let jobIds = [];
+  try { jobIds = fs.readdirSync(L.state).filter((n) => safeId(n)).sort(); } catch (error) {
+    if (!error || error.code !== "ENOENT") throw error;
+  }
+  for (const jobId of jobIds) {
+    if (skip.has(jobId)) continue;
+    const bridgeDir = path.join(L.state, jobId, "bridge");
+    let dirStat;
+    try { dirStat = fs.lstatSync(bridgeDir); } catch (error) {
+      if (error && error.code === "ENOENT") continue;
+      throw error;
+    }
+    if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) {
+      rejected.push({ jobId, requestId: null, code: "BRIDGE_DIR_UNSAFE", errors: ["bridge directory is not a plain directory"] });
+      continue;
+    }
+    let names = [];
+    try { names = fs.readdirSync(bridgeDir).filter((n) => n.endsWith(".ack.json")).sort(); } catch { continue; }
+    for (const ackName of names) {
+      const requestId = ackName.slice(0, -".ack.json".length);
+      if (!safeId(requestId)) { rejected.push({ jobId, requestId: null, code: "ACK_FILE_UNSAFE", errors: ["unsafe ack filename"] }); continue; }
+      checked.push({ jobId, requestId });
+      const reqFile = path.join(bridgeDir, `${requestId}.req.json`);
+      const ackFile = path.join(bridgeDir, ackName);
+      let reqStat = null; let ackStat = null;
+      try { reqStat = fs.lstatSync(reqFile); ackStat = fs.lstatSync(ackFile); } catch { /* handled below */ }
+      if (!reqStat || !ackStat) {
+        rejected.push({ jobId, requestId, code: "ORPHAN_ACK", errors: ["matching request file is missing"] });
+        continue;
+      }
+      if (!reqStat.isFile() || reqStat.isSymbolicLink() || reqStat.nlink > 1 || reqStat.size > AVATAR_WORKER_LIMITS.maxBridgeRequestBytes
+        || !ackStat.isFile() || ackStat.isSymbolicLink() || ackStat.nlink > 1 || ackStat.size > AVATAR_WORKER_LIMITS.maxBridgeRequestBytes) {
+        rejected.push({ jobId, requestId, code: "ACK_FILE_UNSAFE", errors: ["request/ack file is not a plain bounded regular file"] });
+        continue;
+      }
+      let req; let ack;
+      try { req = JSON.parse(fs.readFileSync(reqFile, "utf8")); } catch { rejected.push({ jobId, requestId, code: "ACK_REQUEST_INVALID", errors: ["request JSON unreadable"] }); continue; }
+      try { ack = JSON.parse(fs.readFileSync(ackFile, "utf8")); } catch { rejected.push({ jobId, requestId, code: "ACK_INVALID", errors: ["ack JSON unreadable"] }); continue; }
+      if (!isPlainObject(req)) { rejected.push({ jobId, requestId, code: "ACK_REQUEST_INVALID", errors: ["request is not an object"] }); continue; }
+      let computedRequestHash = null;
+      try {
+        computedRequestHash = sha256Tag(canonicalJson({
+          v: "avatar-bridge-request-v1", endpointId: req.endpointId, jobId: req.jobId,
+          remoteSessionId: req.remoteSessionId, requestId: req.requestId, nonce: req.nonce,
+          seq: req.seq, kind: req.kind, question: req.question, refs: req.refs,
+          expiresAt: req.expiresAt, deferredJobId: req.deferredJobId,
+        }));
+      } catch { /* invalid shape below */ }
+      if (req.v !== "avatar-bridge-request-v1" || req.requestId !== requestId || req.endpointId !== endpointId
+        || req.jobId !== jobId || req.deferredJobId !== jobId || typeof req.remoteSessionId !== "string"
+        || typeof req.requestHash !== "string" || req.requestHash !== computedRequestHash) {
+        rejected.push({ jobId, requestId, code: "ACK_REQUEST_INVALID", errors: ["request identity or canonical requestHash mismatch"] });
+        continue;
+      }
+      const check = verifyIngestAckFile(ack, req, cfg, nowMs);
+      if (!check.ok) {
+        rejected.push({ jobId, requestId, code: check.code, errors: Array.isArray(check.errors) ? check.errors.slice(0, 8) : [] });
+        continue;
+      }
+      try {
+        fs.unlinkSync(reqFile);
+        fs.unlinkSync(ackFile);
+      } catch {
+        rejected.push({ jobId, requestId, code: "ACK_PRUNE_FAILED", errors: ["verified pair could not be removed"] });
+        continue;
+      }
+      verified.push({ jobId, requestId, signerKeyId: ack.signerKeyId, ackSha256: sha256Tag(canonicalJson(ack)) });
+    }
+  }
+  return {
+    ok: rejected.length === 0,
+    checkedCount: checked.length,
+    verifiedCount: verified.length,
+    rejectedCount: rejected.length,
+    verified: verified.slice(0, 32),
+    rejected: rejected.slice(0, 32),
+    checkedAt: new Date(nowMs).toISOString(),
+  };
 }
 
 export function inspectBridgeRequests({ bridgeDir, endpointId, jobId, remoteSessionId }) {
@@ -1870,9 +1985,21 @@ export async function runWorkerJob(options) {
   let heartbeatTimer = null;
   let runnerActiveOrUnknown = false;
   let holdLease = false;
+  let ackMaintenance = null;
   try {
     const already = existingOutboxRun(L, jobId);
     if (already) return already;
+    // N4/N7: the worker's real runtime path consumes ACKs only after verifying pinned trust,
+    // binding and signature; only verified request/ACK pairs are pruned. Invalid ACK material is
+    // left in place (reported, not silently treated as ingested) and never blocks a new job.
+    try {
+      ackMaintenance = verifyAcknowledgedBridgeFiles({ workDir, endpointId, config: cfg, layout: L, skipJobIds: [jobId] });
+    } catch (error) {
+      ackMaintenance = {
+        ok: false, checkedCount: 0, verifiedCount: 0, rejectedCount: 0, verified: [], rejected: [],
+        error: String(error?.message ?? error).slice(0, 300), checkedAt: nowIso(),
+      };
+    }
     const envelopeFile = L.inboxFile(jobId);
     let envelope;
     let normalizedLimits;
@@ -1922,6 +2049,7 @@ export async function runWorkerJob(options) {
       requestedSessionId: envelope.requestedSessionId ?? null,
       envelopeSha256: envelope.envelopeSha256,
       startedAt: nowIso(),
+      ackMaintenance,
     };
     const writeFinal = (resultInput, emitLease = lease) => {
       const finalizedAt = nowIso();
@@ -2073,6 +2201,9 @@ export async function runWorkerJob(options) {
     } catch (error) {
       rr = {
         exitCode: null, signal: null, cancelled: false, timedOut: false, killConfirmed: false,
+        // N1: a throwing runner is an UNKNOWN child state. Never treat it as a positively known
+        // exit: hold the lease and retain recorded child identity until it is proven dead.
+        killRefused: true, runnerThrew: true,
         spawnError: String(error?.message ?? error), sessionId: null, sessionEventId: null,
         finalKind: null, finalSessionId: null, finalText: "", errorMessages: [String(error?.message ?? error)],
         toolCalls: [], stdoutText: "", stderrText: "", stdoutBytes: 0, stderrBytes: 0,
@@ -2080,7 +2211,7 @@ export async function runWorkerJob(options) {
       };
     }
     if (!rr || typeof rr !== "object") throw new WorkerError("RUNNER_INVALID", "runner returned no result");
-    if (!rr.killRefused) runnerActiveOrUnknown = false;
+    if (rr.killRefused === false && rr.runnerThrew !== true) runnerActiveOrUnknown = false;
     if (rr.killRefused) holdLease = true;
     try { fs.rmSync(L.bridgeContext, { force: true }); } catch { /* next job overwrites */ }
     const cancelRequestedAfter = fs.existsSync(L.cancelFile(jobId));
@@ -2094,8 +2225,12 @@ export async function runWorkerJob(options) {
     let reason = null;
     if (rr.timedOut || rr.killRefused) {
       status = "indeterminate";
-      errorCode = rr.killRefused ? "DSH_KILL_UNVERIFIED" : "DSH_TIMEOUT";
-      errorDetail = rr.killRefused ? "process identity could not be verified; no kill was sent" : "DSH wall-clock timeout; verified process tree terminated";
+      errorCode = rr.killRefused ? (rr.runnerThrew ? "RUNNER_EXCEPTION" : "DSH_KILL_UNVERIFIED") : "DSH_TIMEOUT";
+      errorDetail = rr.killRefused
+        ? (rr.runnerThrew
+          ? "runner threw after start; child state is unknown, lease held for reconciliation"
+          : "process identity could not be verified; no kill was sent")
+        : "DSH wall-clock timeout; verified process tree terminated";
       reason = errorCode;
     } else if (rr.cancelled || cancelRequestedAfter) {
       if (rr.killRefused) {
@@ -2516,7 +2651,7 @@ async function cliMain() {
   }
   const workDir = args["work-dir"] ?? args.root;
   const endpointId = args.endpoint ?? args["endpoint-id"];
-  if (!workDir || !endpointId) throw new WorkerError("BAD_ARGS", "usage: avatar-worker-v2.mjs --work-dir <dir> --endpoint <id> <probe|run|serve|recover|cancel|inspect> [--job <id>]");
+  if (!workDir || !endpointId) throw new WorkerError("BAD_ARGS", "usage: avatar-worker-v2.mjs --work-dir <dir> --endpoint <id> <probe|run|serve|recover|cancel|inspect|verify-acks> [--job <id>]");
   if (!safeId(endpointId)) throw new WorkerError("BAD_ARGS", "invalid --endpoint");
   if (cmd === "probe") {
     const r = await runPreflight({ workDir, endpointId });
@@ -2532,6 +2667,7 @@ async function cliMain() {
       rejected: Boolean(r.rejected), code: r.code ?? null,
       status: r.result?.status ?? null, fencingToken: r.result?.fencingToken ?? null,
       outboxSha256: r.outboxSha256 ?? null, remoteSessionId: r.result?.remoteSessionId ?? null,
+      ackMaintenance: r.result?.ackMaintenance ?? null,
     }) + "\n");
     if (r.rejected) process.exitCode = 2;
     return;
@@ -2552,6 +2688,12 @@ async function cliMain() {
     const L = avatarLayout(workDir, endpointId);
     const w = writeCancelMarker(L, args.job);
     process.stdout.write(JSON.stringify({ command: "cancel", jobId: args.job, ...w }) + "\n");
+    return;
+  }
+  if (cmd === "verify-acks") {
+    const r = verifyAcknowledgedBridgeFiles({ workDir, endpointId });
+    process.stdout.write(JSON.stringify({ command: "verify-acks", ...r }) + "\n");
+    if (!r.ok) process.exitCode = 2;
     return;
   }
   if (cmd === "inspect") {
