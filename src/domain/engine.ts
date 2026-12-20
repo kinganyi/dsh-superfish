@@ -2565,25 +2565,31 @@ export class SuperfishEngine {
     if (!this.krKeyResultProjectMatches(params.projectKey, kr.projectId)) {
       return errResult("KR_NOT_FOUND", `未找到关键成果：${params.krId}`);
     }
-    // Fail-closed: the Owner branch requires the transport to explicitly verify the human caller.
-    const ownerVerified = params.humanApprovalVerified === true;
-    const ownerAuthorized =
-      attr.actorKind === "human"
-      && ownerVerified === true
-      && !attr.recordedBy.startsWith("tool:")
-      && !NON_HUMAN_ACTOR_ID_RE.test(attr.actorId);
-    if (attr.actorKind === "human" && !ownerAuthorized) {
-      const traceId = nextId("trace");
-      this.recordKrAudit(
-        attr,
-        "project.kr_delivery.submit",
-        "key_result",
-        kr.krId,
-        "deny",
-        "HUMAN_GATE_REQUIRED: 提交交付的人类身份未经 owner 验证或经工具通道伪造",
-        traceId,
+    // Fail-closed Owner branch via the kernel gate. Trusted bots fall through to derived roles.
+    // Legacy KR calls omit onBehalfOf/delegationRef, so only actorId/recordedBy are required here.
+    let ownerAuthorized = false;
+    if (attr.actorKind === "human") {
+      const ownerGate = this.assertHumanGate(
+        {
+          actorId: attr.actorId,
+          actorKind: attr.actorKind,
+          humanApprovalVerified: params.humanApprovalVerified === true,
+          attribution: attr,
+        },
+        {
+          action: "project.kr_delivery.submit",
+          targetKind: "key_result",
+          targetId: kr.krId,
+          denyCode: "HUMAN_GATE_REQUIRED",
+          denyMessage: "仅已通过身份校验的你本人可在面板提交交付；AI 请通过可信工具身份提交",
+          denyReason: "HUMAN_GATE_REQUIRED: 提交交付的人类身份未经 owner 验证或经工具通道伪造",
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef ?? undefined,
+          legacyAttributionSlots: true,
+        },
       );
-      return errResult("HUMAN_GATE_REQUIRED", "仅已通过身份校验的你本人可在面板提交交付；AI 请通过可信工具身份提交");
+      if (!ownerGate.ok) return ownerGate.result;
+      ownerAuthorized = true;
     }
     // SECURITY (R-07): NEVER trust callerRole / callerStreamId / callerIsActiveMember flags from
     // the request. Re-derive role + stream + active membership from the persisted roster and the
@@ -3092,30 +3098,50 @@ export class SuperfishEngine {
     });
     const attrCheck = validateAttributionEnvelope(attr);
     if (!attrCheck.ok) return errResult("INVALID_ATTRIBUTION", attrCheck.reason ?? "四格归属留痕校验失败");
-    const isVerifiedOwner =
-      attr.actorKind === "human"
-      && params.humanApprovalVerified === true
-      && !attr.recordedBy.startsWith("tool:")
-      && !NON_HUMAN_ACTOR_ID_RE.test(attr.actorId);
     try {
       const delivery = this.storage.getKrDelivery(params.deliveryId);
       if (!delivery || (params.krId && delivery.krId !== params.krId)) {
         return errResult("KR_DELIVERY_NOT_FOUND", `未找到交付证据：${params.deliveryId}`);
       }
-      if (!isVerifiedOwner) {
-        if (delivery.submittedByKind !== attr.actorKind || delivery.submittedById !== attr.actorId) {
-          const traceId = nextId("trace");
-          this.recordKrAudit(
+      const ownerGate = this.assertHumanGate(
+        {
+          actorId: attr.actorId,
+          actorKind: attr.actorKind,
+          humanApprovalVerified: params.humanApprovalVerified === true,
+          attribution: attr,
+        },
+        {
+          action: "project.kr_delivery.withdraw",
+          targetKind: "kr_delivery",
+          targetId: delivery.deliveryId,
+          denyCode: "POLICY_DENIED",
+          denyMessage: "仅原交付提交者本人或已通过身份校验的你本人可撤回待审交付",
+          denyReason: "仅原交付提交者本人或已通过身份校验的你本人可撤回待审交付",
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef ?? undefined,
+          legacyAttributionSlots: true,
+          skipDenyAudit: true,
+        },
+      );
+      const isVerifiedOwner = ownerGate.ok;
+      const isSubmitter =
+        delivery.submittedByKind === attr.actorKind && delivery.submittedById === attr.actorId;
+      if (!isVerifiedOwner && !isSubmitter) {
+        runAuditedControlTx(
+          this.storage,
+          {
             attr,
-            "project.kr_delivery.withdraw",
-            "kr_delivery",
-            delivery.deliveryId,
-            "deny",
-            "仅原交付提交者本人或已通过身份校验的你本人可撤回待审交付",
-            traceId,
-          );
-          return errResult("POLICY_DENIED", "仅原交付提交者本人或已通过身份校验的你本人可撤回待审交付");
-        }
+            audit: () => ({
+              action: "project.kr_delivery.withdraw",
+              targetKind: "kr_delivery",
+              targetId: delivery.deliveryId,
+              decision: "deny",
+              reason: "仅原交付提交者本人或已通过身份校验的你本人可撤回待审交付",
+            }),
+          },
+          () => true,
+        );
+        return errResult("POLICY_DENIED", "仅原交付提交者本人或已通过身份校验的你本人可撤回待审交付");
       }
       const out = runAuditedControlTx(
         this.storage,
@@ -7837,25 +7863,28 @@ export class SuperfishEngine {
       const before = beforeDetail;
       if (status !== "blocked" && status !== "deprecated" && status !== "retired") {
         if (before && before.status === "blocked") {
-          if (attr.actorKind !== "human") {
-            this.storage.appendAudit({
-              actorKind: attr.actorKind,
+          const unblockGate = this.assertHumanGate(
+            {
               actorId: attr.actorId,
+              actorKind: attr.actorKind,
+              humanApprovalVerified: attr.actorKind === "human",
+              attribution: attr,
+            },
+            {
               action: "function.unblock",
               targetKind: "function",
               targetId: functionId,
-              decision: "deny",
-              reason: `HUMAN_GATE_REQUIRED: 退化护栏解冻仅限你本人（actorKind=${attr.actorKind}）`,
-              traceId: nextId("trace"),
-              onBehalfOf: attr.onBehalfOf,
+              denyCode: "HUMAN_GATE_REQUIRED",
+              denyMessage:
+                `职能「${before.name}」当前处于熔断状态（blocked），解冻必须由你本人签字确认；非人类主体（actorKind=${attr.actorKind}）无权解除退化护栏`,
+              denyReason: `HUMAN_GATE_REQUIRED: 退化护栏解冻仅限你本人（actorKind=${attr.actorKind}）`,
               recordedBy: attr.recordedBy,
-              delegationRef: attr.delegationRef,
-            });
-            return errResult(
-              "HUMAN_GATE_REQUIRED",
-              `职能「${before.name}」当前处于熔断状态（blocked），解冻必须由你本人签字确认；非人类主体（actorKind=${attr.actorKind}）无权解除退化护栏`,
-            );
-          }
+              delegationRef: attr.delegationRef ?? undefined,
+              legacyAttributionSlots: true,
+              legacyKindOnly: true,
+            },
+          );
+          if (!unblockGate.ok) return unblockGate.result;
           const liveRevision = before.currentRevisionId
             ? (before.revisions ?? []).find((r) => r.revisionId === before.currentRevisionId)
             : undefined;
@@ -7869,19 +7898,20 @@ export class SuperfishEngine {
             ? newerRevisions.find((r) => r.revisionId === explicitId)
             : [...newerRevisions].sort((a, b) => Number(b.revision) - Number(a.revision))[0];
           if (!targetRevision) {
-            this.storage.appendAudit({
-              actorKind: attr.actorKind,
-              actorId: attr.actorId,
-              action: "function.unblock",
-              targetKind: "function",
-              targetId: functionId,
-              decision: "deny",
-              reason: `UNBLOCK_REVISION_REQUIRED: 当前 v${liveRevisionNo} 无更高版本修订`,
-              traceId: nextId("trace"),
-              onBehalfOf: attr.onBehalfOf,
-              recordedBy: attr.recordedBy,
-              delegationRef: attr.delegationRef,
-            });
+            runAuditedControlTx(
+              this.storage,
+              {
+                attr,
+                audit: () => ({
+                  action: "function.unblock",
+                  targetKind: "function",
+                  targetId: functionId,
+                  decision: "deny",
+                  reason: `UNBLOCK_REVISION_REQUIRED: 当前 v${liveRevisionNo} 无更高版本修订`,
+                }),
+              },
+              () => true,
+            );
             return errResult(
               "UNBLOCK_REVISION_REQUIRED",
               `职能「${before.name}」当前处于熔断状态（v${liveRevisionNo}），解冻前必须先创建一版高于 v${liveRevisionNo} 的修复修订并在解冻时绑定，不得未修复直接解冻`,
@@ -8916,9 +8946,27 @@ export class SuperfishEngine {
         );
       }
       // Defense in depth: even if a permissive policy were granted, only a human may erase memory.
-      if (attr.actorKind !== "human") {
-        return errResult("HUMAN_GATE_REQUIRED", "永久遗忘记忆仅限你本人执行，BOT 只能发起破坏性意向");
-      }
+      const ownerGate = this.assertHumanGate(
+        {
+          actorId: attr.actorId,
+          actorKind: attr.actorKind,
+          humanApprovalVerified: attr.actorKind === "human",
+          attribution: attr,
+        },
+        {
+          action: "memory.forget",
+          targetKind: "memory",
+          targetId: cleanId,
+          denyCode: "HUMAN_GATE_REQUIRED",
+          denyMessage: "永久遗忘记忆仅限你本人执行，BOT 只能发起破坏性意向",
+          denyReason: "HUMAN_GATE_REQUIRED: 永久遗忘记忆仅限你本人执行，BOT 只能发起破坏性意向",
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef ?? undefined,
+          legacyKindOnly: true,
+          skipDenyAudit: true,
+        },
+      );
+      if (!ownerGate.ok) return ownerGate.result;
 
       const res = this.storage.forgetMemory({ entryId: cleanId, reason: cleanReason, actorId: attr.actorId });
       if (!res.ok) return errResult(res.code, res.message);
@@ -9772,27 +9820,29 @@ export class SuperfishEngine {
     // explicit `actorKind: "human"` keep working; an explicitly `humanApprovalVerified: false`
     // caller is treated as unverified and refused.
     const admissionActorKind = attr.actorKind;
-    const admissionVerified =
-      admissionActorKind === "human" && params.humanApprovalVerified !== false;
-    if (!admissionVerified) {
-      this.storage.appendAudit({
-        actorKind: admissionActorKind,
+    const admissionGate = this.assertHumanGate(
+      {
         actorId: attr.actorId,
+        actorKind: attr.actorKind,
+        humanApprovalVerified:
+          admissionActorKind === "human" && params.humanApprovalVerified !== false,
+        attribution: attr,
+      },
+      {
         action: "mem_admission.admit",
         targetKind: "admission",
         targetId: params.proposalId,
-        decision: "deny",
-        reason: `HUMAN_GATE_REQUIRED: 跨会话记忆准入仅限你本人签字（actorKind=${admissionActorKind}）`,
-        traceId: nextId("trace"),
-        onBehalfOf: attr.onBehalfOf,
+        denyCode: "HUMAN_GATE_REQUIRED",
+        denyMessage:
+          `跨会话记忆准入（mem_admission.admit）必须由你本人签字放行；${admissionActorKind} 主体只能提案，不得自行采纳发布`,
+        denyReason: `HUMAN_GATE_REQUIRED: 跨会话记忆准入仅限你本人签字（actorKind=${admissionActorKind}）`,
         recordedBy: attr.recordedBy,
-        delegationRef: attr.delegationRef,
-      });
-      return errResult(
-        "HUMAN_GATE_REQUIRED",
-        `跨会话记忆准入（mem_admission.admit）必须由你本人签字放行；${admissionActorKind} 主体只能提案，不得自行采纳发布`,
-      );
-    }
+        delegationRef: attr.delegationRef ?? undefined,
+        legacyAttributionSlots: true,
+        legacyKindOnly: true,
+      },
+    );
+    if (!admissionGate.ok) return admissionGate.result;
     try {
       const beforeSnapshot = this.storage.getProposal(params.proposalId);
       const res = this.storage.adoptProposal({
@@ -10041,23 +10091,28 @@ export class SuperfishEngine {
       recordedBy: "panel:evolution",
       override: params.attribution,
     });
-    const admissionVerified = attr.actorKind === "human" && params.humanApprovalVerified !== false;
-    if (!admissionVerified) {
-      this.storage.appendAudit({
-        actorKind: attr.actorKind,
+    const delegateGate = this.assertHumanGate(
+      {
         actorId: attr.actorId,
+        actorKind: attr.actorKind,
+        humanApprovalVerified:
+          attr.actorKind === "human" && params.humanApprovalVerified !== false,
+        attribution: attr,
+      },
+      {
         action: "evolution.ai_delegate",
         targetKind: "admission",
         targetId: params.proposalId,
-        decision: "deny",
-        reason: `HUMAN_GATE_REQUIRED: 授权 AI 判断必须由你本人显式点击（actorKind=${attr.actorKind}）`,
-        traceId: nextId("trace"),
-        onBehalfOf: attr.onBehalfOf,
+        denyCode: "HUMAN_GATE_REQUIRED",
+        denyMessage: "只有你本人可以授权 AI 代理裁决记忆准入",
+        denyReason: `HUMAN_GATE_REQUIRED: 授权 AI 判断必须由你本人显式点击（actorKind=${attr.actorKind}）`,
         recordedBy: attr.recordedBy,
-        delegationRef: attr.delegationRef,
-      });
-      return errResult("HUMAN_GATE_REQUIRED", "只有你本人可以授权 AI 代理裁决记忆准入");
-    }
+        delegationRef: attr.delegationRef ?? undefined,
+        legacyAttributionSlots: true,
+        legacyKindOnly: true,
+      },
+    );
+    if (!delegateGate.ok) return delegateGate.result;
     try {
       this.storage.reconcilePendingAiDelegations();
       const proposal = this.storage.getProposal(params.proposalId);
@@ -10551,40 +10606,47 @@ export class SuperfishEngine {
     const attrCheck = validateAttributionEnvelope(attr, { requireAllFourSlots: true });
     if (!attrCheck.ok) return errResult("POLICY_DENIED", attrCheck.reason ?? "四格归属留痕校验失败");
     try {
-      const res = this.storage.resolveParkedAiTask(cleanId, action, attr.actorId, note);
-      if (!res.ok) return errResult(res.code, res.message);
-      const traceId = nextId("trace");
-      const eventId = this.storage.runControlTx(() => {
-        const evt = this.storage.appendEvent({
-          type: "ai_task.unparked",
-          actor: { kind: attr.actorKind, id: attr.actorId },
-          subject: { kind: "ai_task", id: cleanId },
-          payload: {
-            action,
-            resolution: res.resolution,
-            previousParkReason: null,
-            pendingClosed: res.pendingClosed,
-            note: note ?? "",
+      const failure: { current: { readonly code: string; readonly message: string } | null } = {
+        current: null,
+      };
+      let eventId = "";
+      const res = runAuditedControlTx(
+        this.storage,
+        {
+          attr,
+          audit: (resolved) => ({
+            action: `ai_task.${action}`,
+            targetKind: "ai_task",
+            targetId: cleanId,
+            reason: `${action}: ${note?.trim() || resolved.resolution}`,
+          }),
+          event: (resolved) => ({
+            type: "ai_task.unparked",
+            subject: { kind: "ai_task", id: cleanId },
+            payload: {
+              action,
+              resolution: resolved.resolution,
+              previousParkReason: null,
+              pendingClosed: resolved.pendingClosed,
+              note: note ?? "",
+            },
+            refs: [{ kind: "ai_task", id: cleanId }],
+          }),
+          additionalAudits: (_resolved, writtenEventId) => {
+            if (writtenEventId) eventId = writtenEventId;
+            return [];
           },
-          refs: [{ kind: "ai_task", id: cleanId }],
-          traceId,
-        });
-        this.storage.appendAudit({
-          actorKind: attr.actorKind,
-          actorId: attr.actorId,
-          action: `ai_task.${action}`,
-          targetKind: "ai_task",
-          targetId: cleanId,
-          decision: "allow",
-          reason: `${action}: ${note?.trim() || res.resolution}`,
-          traceId,
-          eventId: evt.eventId,
-          onBehalfOf: attr.onBehalfOf,
-          recordedBy: attr.recordedBy,
-          delegationRef: attr.delegationRef,
-        });
-        return evt.eventId;
-      });
+        },
+        () => {
+          const resolved = this.storage.resolveParkedAiTask(cleanId, action, attr.actorId, note);
+          if (!resolved.ok) {
+            failure.current = { code: resolved.code, message: resolved.message };
+            return null;
+          }
+          return resolved;
+        },
+      );
+      if (!res) return errResult(failure.current!.code, failure.current!.message);
       const effects: Effect[] =
         action === "requeue"
           ? [
@@ -10773,22 +10835,27 @@ export class SuperfishEngine {
     try {
       // Identity gate FIRST: a BOT must never be able to approve a destructive intent, even when a
       // permissive policy exists. The policy layer below is the second, independent defence.
-      if (attr.actorKind !== "human") {
-        this.storage.appendAudit({
-          actorKind: attr.actorKind,
+      const actorGate = this.assertHumanGate(
+        {
           actorId: attr.actorId,
+          actorKind: attr.actorKind,
+          humanApprovalVerified: attr.actorKind === "human",
+          attribution: attr,
+        },
+        {
           action: "destructive.intent.decide",
           targetKind: "destructive_intent",
           targetId: cleanId,
-          decision: "deny",
-          reason: `HUMAN_GATE_REQUIRED: 破坏性意向只能由你本人裁决（actorKind=${attr.actorKind}）`,
-          traceId: nextId("trace"),
-          onBehalfOf: attr.onBehalfOf,
+          denyCode: "HUMAN_GATE_REQUIRED",
+          denyMessage: "破坏性系统意向只能由你本人裁决，BOT 不得自批",
+          denyReason: `HUMAN_GATE_REQUIRED: 破坏性意向只能由你本人裁决（actorKind=${attr.actorKind}）`,
           recordedBy: attr.recordedBy,
-          delegationRef: attr.delegationRef,
-        });
-        return errResult("HUMAN_GATE_REQUIRED", "破坏性系统意向只能由你本人裁决，BOT 不得自批");
-      }
+          delegationRef: attr.delegationRef ?? undefined,
+          legacyAttributionSlots: true,
+          legacyKindOnly: true,
+        },
+      );
+      if (!actorGate.ok) return actorGate.result;
       // Four-cell attribution applies to the HUMAN decision that actually executes: no signature,
       // no destruction. (BOT callers were already refused above with HUMAN_GATE_REQUIRED.)
       const attrCheck = validateAttributionEnvelope(attr, { requireAllFourSlots: true });
@@ -10841,15 +10908,10 @@ export class SuperfishEngine {
         forgot = true;
       }
 
-      const decided = this.storage.decideDestructiveIntent({
-        intentId: cleanId,
-        decision: params.decision,
-        actorId: attr.actorId,
-        note: params.note,
-      });
-      if (!decided.ok) return errResult(decided.code, decided.message);
-
-      runAuditedControlTx(
+      const failure: { current: { readonly code: string; readonly message: string } | null } = {
+        current: null,
+      };
+      const decided = runAuditedControlTx(
         this.storage,
         {
           attr,
@@ -10860,12 +10922,12 @@ export class SuperfishEngine {
             decision: params.decision === "approve" ? "allow" : "deny",
             reason: params.note || `destructive_intent_${params.decision}`,
           }),
-          event: () => ({
+          event: (out) => ({
             type: "destructive_intent.decided",
             subject: { kind: "destructive_intent", id: cleanId },
             payload: {
               decision: params.decision,
-              phase: decided.intent.phase,
+              phase: out.intent.phase,
               subjectId: existing.subjectId,
               forgot,
               note: params.note ?? "",
@@ -10873,8 +10935,21 @@ export class SuperfishEngine {
             refs: [{ kind: "memory", id: existing.subjectId }],
           }),
         },
-        () => true,
+        () => {
+          const out = this.storage.decideDestructiveIntent({
+            intentId: cleanId,
+            decision: params.decision,
+            actorId: attr.actorId,
+            note: params.note,
+          });
+          if (!out.ok) {
+            failure.current = { code: out.code, message: out.message };
+            return null;
+          }
+          return out;
+        },
       );
+      if (!decided) return errResult(failure.current!.code, failure.current!.message);
       return okResult(
         { intent: decided.intent, forgot },
         [{ kind: "refresh_panel", scope: "memory" }],
