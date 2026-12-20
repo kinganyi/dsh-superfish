@@ -351,14 +351,13 @@ describe("Worker v2 protocol", () => {
     expect(existsSync(L.claimFile("job_live_cancel"))).toBe(true);
     worker.writeCancelMarker(L, "job_live_cancel");
     const res = await pending;
-    expect(["cancelled", "indeterminate"]).toContain(res.result.status);
-    if (res.result.status === "cancelled") {
-      expect(res.result.workerConfirmation?.confirmed).toBe(true);
-      expect(res.result.dsh.killConfirmed).toBe(true);
-      expect(worker.isPidAlive(child.pid)).toBe(false);
-    } else {
-      expect(res.result.errorCode).toBe("DSH_KILL_UNVERIFIED");
-    }
+    // Deterministic contract: this test cancels a verified own child well before the 120s task
+    // timeout. It must never be reported as a timeout or an unverified kill.
+    expect(res.result.status).toBe("cancelled");
+    expect(res.result.errorCode).toBe("CANCELLED");
+    expect(res.result.workerConfirmation?.confirmed).toBe(true);
+    expect(res.result.dsh.killConfirmed).toBe(true);
+    expect(worker.isPidAlive(child.pid)).toBe(false);
   }, 180_000);
 
   it("real child process: wall-clock timeout kills the verified tree and returns indeterminate", async () => {
