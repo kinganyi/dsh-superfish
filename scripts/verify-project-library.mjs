@@ -310,6 +310,19 @@ try {
     const replacementId = "lifecycle-review-worker-replaced";
     const replacement = value(e.upsertSession({ host: "dsh", sessionId: replacementId, botId: lifeBot,
       title: "替换后的生命周期会话", projectId: life.projectId, status: "active", streamId: lifeStream.streamId }));
+    // Same exact-membership rule for steering speech: the old session can post while its seat is
+    // bound, loses post_steering once rebound, and the newly bound session can speak.
+    const postTool = tools.get("superfish_post_steering");
+    assert.ok(postTool, "superfish_post_steering must be registered");
+    const lifeRoomId = value(e.getProjectDetail(life.key)).steeringRoom.roomId;
+    const lifeRoomCount = () => value(e.listRoomMessages(lifeRoomId, 100)).length;
+    const preRebindPost = await postTool.execute(
+      { projectKey: life.key, actor: "换绑前 Worker 会话", body: "换绑前正常留痕", mentions: ["none"] },
+      { callId: "life-post-before-rebind", agent: { id: lifeWorkerSid } },
+    );
+    assert.equal(preRebindPost.error, undefined, "bound worker session may post before the rebind");
+    assert.ok(preRebindPost.messageId, "pre-rebind post must return its message id");
+    const beforeRebindRoomCount = lifeRoomCount();
     value(e.bindMembershipSession(workerBefore.membershipId, replacement.sessionUid, "owner"));
     const workerAfter = (await lifeView()).members.find(m => m.membershipId === workerBefore.membershipId);
     assert.ok(workerAfter && workerAfter.sessionUid === replacement.sessionUid && workerAfter.sessionUid !== lifeWorkerSession.sessionUid);
@@ -318,6 +331,20 @@ try {
     const replacementSearch = await tool(replacementId, { action: "search", q: "bound-acct" });
     assert.equal(replacementSearch.ok, true, "the new session is a valid member and can search");
     assert.deepEqual(replacementSearch.results, [], "but the old session-bound grant does not transfer");
+    const oldPost = await postTool.execute(
+      { projectKey: life.key, actor: "旧 Worker 会话", body: "换绑后旧会话仍尝试发言", mentions: ["none"] },
+      { callId: "life-post-old-rebound", agent: { id: lifeWorkerSid } },
+    );
+    assert.equal(oldPost.ok, false);
+    assert.equal(oldPost.error, "MEMBERSHIP_REQUIRED", "old session with no active membership must be denied post_steering");
+    assert.equal(lifeRoomCount(), beforeRebindRoomCount, "rejected old-session post must not persist a room message");
+    const newPost = await postTool.execute(
+      { projectKey: life.key, actor: "新 Worker 会话", body: "换绑后新会话正常留痕", mentions: ["none"] },
+      { callId: "life-post-new-rebound", agent: { id: replacementId } },
+    );
+    assert.equal(newPost.error, undefined, "newly bound replacement session must be allowed to post: " + JSON.stringify(newPost).slice(0, 150));
+    assert.ok(newPost.messageId, "post-rebind post must return its message id");
+    assert.equal(lifeRoomCount(), beforeRebindRoomCount + 1, "accepted new-session post must persist one room message");
     await act(await lifeItem(boundCred.id), "grant", { projectId: life.projectId, readers: [workerAfter] });
     assert.equal((await read(replacementId, boundCred.id)).secret, boundSecret, "explicit re-grant to the new session works");
     assert.equal((await read(lifeWorkerSid, boundCred.id)).ok, false);
