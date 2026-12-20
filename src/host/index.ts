@@ -249,6 +249,23 @@ export {
   assertRoleCanPerformGovernance,
 } from "../domain/project-governance.ts";
 export {
+  matchActiveSessionMembership,
+  resolveRoomMessageMember,
+  shortHostSessionId,
+  type ActiveSessionMembershipQuery,
+  type RoomMessageMemberBasis,
+  type RoomMessageMemberResolution,
+  type RoomMessageSpeakerLike,
+  type SessionMembershipLike,
+} from "../domain/session-membership.ts";
+export {
+  resolveSessionMembership,
+  type ResolveSessionMembershipParams,
+  type SessionMembershipDenialReason,
+  type SessionMembershipEngine,
+  type SessionMembershipResolution,
+} from "./session-membership.ts";
+export {
   MAX_SESSION_TITLE_UTF8_BYTES,
   MAX_BOT_NAME_UTF8_BYTES,
   utf8ByteLength,

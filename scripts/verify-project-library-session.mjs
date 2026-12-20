@@ -190,6 +190,81 @@ const failure = await tool.execute({ action: "reveal", id: "other" }, exec);
 assert.equal(failure.ok, false);
 assert.ok(!JSON.stringify(failure).includes(secret));
 
+// One exact-membership rule for both project resources and steering speech. The same unbound
+// session is denied by both doors; adding an active worker seat opens both without changing the gate.
+{
+  let gateBound = false;
+  const gateSession = {
+    sessionUid: "u-gate", host: "dsh", sessionId: "session-gate", botId: "bot-gate", botName: "门禁验证 BOT",
+    projectId: "project-gate", projectKey: "gate-proj", streamId: "stream-gate", parentSessionUid: null,
+    hostArchived: false, status: "idle", title: "门禁一致性验证会话",
+  };
+  const gateMembership = {
+    membershipId: "mem-gate", projectId: "project-gate", streamId: "stream-gate", streamName: "门禁线",
+    botId: "bot-gate", botName: "门禁验证 BOT", runtimeNodeId: null, runtimeNodeName: null, role: "worker",
+    sessionUid: "u-gate", hostSessionId: "session-gate", sessionTitle: gateSession.title, sessionStatus: "idle",
+    presetId: "standard", title: "门禁验证", status: "active", assignedBy: "owner",
+    createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T00:00:00.000Z",
+  };
+  const gateDetail = {
+    project: { projectId: "project-gate", key: "gate-proj", name: "门禁一致性项目", status: "active" },
+    steeringRoom: { roomId: "room-gate", projectId: "project-gate" },
+    memberships: [],
+  };
+  const posted = [];
+  const gateEngine = {
+    getSessionByHostId: (host, id) => ({ ok: true, data: host === "dsh" && id === gateSession.sessionId ? gateSession : null }),
+    getProjectDetail: (key) => ({ ok: true, data: key === gateDetail.project.key || key === gateDetail.project.projectId ? gateDetail : null }),
+    listProjectMemberships: (id) => ({ ok: true, data: gateBound && id === gateDetail.project.projectId ? [gateMembership] : [] }),
+    listBots: () => ({ ok: true, data: [{ botId: gateSession.botId, name: gateMembership.botName }] }),
+    getRoomSteeringHopStats: () => ({ ok: true, data: { roomBotStreak: 0, roomMaxHop: 0, threadBotStreak: 0, threadMaxHop: 0 } }),
+    postRoomMessage: (input) => {
+      posted.push(input);
+      return { ok: true, data: { messageId: "msg-gate-1" }, effects: [] };
+    },
+    recordToolSpoofAudit: () => { throw new Error("membership denial must not write actor_spoof audit"); },
+  };
+  const gatePrincipal = {
+    projectKey: "gate-proj", projectId: "project-gate", botId: "bot-gate",
+    sessionId: "session-gate", uid: "u-gate", membershipId: "mem-gate",
+  };
+  const gateLibrary = {
+    forSession: (id) => (gateBound && id === gateSession.sessionId ? gatePrincipal : null),
+    search: (id, q) => {
+      assert.equal(id, gateSession.sessionId);
+      assert.equal(q, "");
+      return [];
+    },
+    propose: async () => ({ status: "pending" }),
+    revealForSession: async () => secret,
+  };
+  const gateDefs = buildAllSuperfishToolDefinitions({ engine: gateEngine, questionRouter: {}, library: gateLibrary });
+  const gateResource = gateDefs.find((entry) => entry.name === "superfish_project_resource");
+  const gatePost = gateDefs.find((entry) => entry.name === "superfish_post_steering");
+  assert.ok(gateResource && gatePost, "both membership-gated tools must be built");
+  const gateExec = { callId: "gate-consistency", agent: { id: gateSession.sessionId } };
+  const gateArgs = { projectKey: gateDetail.project.key, actor: "门禁验证会话", body: "一致性验证", mentions: ["none"] };
+
+  const unboundResource = await gateResource.execute({ action: "search", q: "" }, gateExec);
+  const unboundPost = await gatePost.execute(gateArgs, gateExec);
+  assert.equal(unboundResource.ok, false);
+  assert.equal(unboundResource.error, "ACCESS_DENIED");
+  assert.equal(unboundPost.ok, false);
+  assert.equal(unboundPost.error, "MEMBERSHIP_REQUIRED");
+  assert.equal(posted.length, 0, "unbound session must not persist a steering message");
+
+  gateBound = true;
+  const boundResource = await gateResource.execute({ action: "search", q: "" }, gateExec);
+  const boundPost = await gatePost.execute(gateArgs, gateExec);
+  assert.equal(boundResource.ok, true, JSON.stringify(boundResource).slice(0, 200));
+  assert.deepEqual(boundResource.results, []);
+  assert.equal(boundPost.error, undefined, JSON.stringify(boundPost).slice(0, 200));
+  assert.equal(boundPost.messageId, "msg-gate-1");
+  assert.equal(posted.length, 1, "bound worker seat opens exactly one persisted message");
+  assert.equal(posted[0].sessionUid, gateSession.sessionUid);
+  assert.equal(posted[0].botId, gateSession.botId);
+}
+
 for (const ingestMode of ["live", "file_scan"]) {
   for (const nested of [false, true]) {
     const opts = { ingestMode, toolCallCache: new Map() };

@@ -87,6 +87,7 @@ SuperFish 不运行任何外部守护进程；所有能力随 DSH 启停。
 机制：
 - 组织：项目总目标文档 → 工作线（Workstream）→ 关键成果（KR）。
 - 花名册三列（Bot 名 → 会话名 → 角色）；岗位 provisioning 为单入口，三要素（Bot、会话名、角色）全入口强校验，失败补偿回滚。
+- 身份判定内核：`src/domain/session-membership.ts` 的 `matchActiveSessionMembership` 只按「精确 `sessionUid`（或无 `sessionUid` 时精确 `hostSessionId`）+ `active` + 项目 + BOT」唯一命中，0 条或多条均返回 `null`，绝不按同 BOT 单选回退。`LibraryService.forSession` 与 `superfish_post_steering` 共用该规则；`sf_sessions.project_id/stream_id` 只表示会话归属/工作线，不等于成员席位。`resolveCallerProjectRole` 的离线/旧数据兼容回退保留，但新严格成员门不使用。
 - Bot 改名联动活跃会话标题；退休走宿主归档 + 墓碑。
 - KR 生命周期与版本：提案（四要素：交付物、可见成果、验收标准、成果位置）→ owner 认可/编辑 → 交付证据（链接或文件路径，验收前重验 SHA-256）→ owner 验收或驳回。
 - 巡检：条件派生 → 催办项状态机 `pending → urged → goal_formed | explained | closed`；负责人以新 KR 或说明回应；owner 唯一可关闭；限频防打扰。
@@ -99,7 +100,7 @@ SuperFish 不运行任何外部守护进程；所有能力随 DSH 启停。
 - **前端**：`pages/projects/SteeringConsole.tsx` 等
 
 消息流：
-1. 人在推进小组发言（默认 `broadcast`）或 BOT 经工具回帖；
+1. 人在推进小组发言（默认 `broadcast`）或 BOT 经工具回帖；BOT 的 `superfish_post_steering` 先做敏感身份解析（保留人类/已登记 BOT 冒充检查），再在取得目标项目后、计算 hop/落库/派单前校验：真实宿主会话须为 `host=dsh` 根会话、未归档、`active/idle`，目标项目为 `active`，且存在唯一绑定该精确会话、项目与 BOT 的 `active` 成员席位；否则返回 `MEMBERSHIP_REQUIRED`，不写房间消息、不递增 hop、不产生 outbox/dispatch/station task（`mentions:["none"]` 纯留痕同样拒绝），且不写 `actor_spoof` 审计（只有真正冒充身份才写）；
 2. 引擎确定接收者（角色/`@` 提及/定向）→ 生成 `dispatch_steering_message` 效果；
 3. 调度器经宿主 `ctx.sessionController.prompt` 把消息投递给对应**真实根会话**并唤醒；
 4. 送达回执如实落库：`queued` / `delivered` / `unavailable`；
@@ -221,6 +222,7 @@ SuperFish 不运行任何外部守护进程；所有能力随 DSH 启停。
 - **四格留痕**：任何有效放行裁决写齐 `actor` / `on_behalf_of` / `recorded_by` / `delegation_ref`，缺一即拒并写 `sf_audit`。
 - **小 TCB**：人门统一走 `governance-kernel.ts` 的 fail-closed `assertHumanGate`（缺失显式 `humanApprovalVerified`、非人类 provenance 或 `tool:` 通道一律拒并留 deny 审计）；受审控制写经 `runAuditedControlTx` 在一个 control 事务内落业务写入、哈希链事件与四格 allow 审计，任一步异常整体回滚。已迁入：KR 提案/定义审批/编辑/旧 KR 补审/交付提交·撤回·退回·验收·复验/退役·重开；职能发布·合并·回滚人门与 create/import/status/draft-edit/outcome 写口；记忆准入采纳/拒绝/snooze/AI 代理裁决、破坏性意向、项目根与工单结单、写作租约、设置与项目治理等控制事务；本轮又迁入 `setFunctionStatus` 熔断解冻身份门与无修复修订拒绝审计、`submitKeyResultDelivery`/`withdrawKeyResultDelivery` 的 owner/原提交者分类与拒绝审计、`adoptEvolutionProposal`/`delegateEvolutionProposalToAi` 的默认 human 信任与专用拒绝码、`decideDestructiveIntent` 身份门与裁决+事件+审计事务、`forgetMemory` 的最终人类身份门、`unparkAiTask` 四格校验后的业务写入+事件+四格审计单事务；既有隐式 human/缺省格兼容语义由 kernel 的显式兼容开关承载，新门默认仍走严格四格与 provenance 校验。残余（语义不等价，保持原样）：`createFunction`/`importFunctionPackage` 及 `setFunctionStatus` 已发布分支的六层 policy 判定本体仍走 `evaluatePolicy`（显式 DENY 优先、Layer 5 文案与错误码 `POLICY_DENIED`、以及历史“显式 allow 策略 + `humanApprovalVerified:true` 的非人类放行”不因加人门而改变）；`forgetMemory`/`adoptEvolutionProposal` 的跨库业务提交仍在 control 审计事务之外（沿用既有 memory/control 分库边界）；其余未列入本轮的非治理普通写口保持原样。
 - **物理隔离**：工具层的引擎实例经 Proxy 白名单；`EngineForTools` 中不得出现含 `approve`/`reject` 的方法名（静态检查）；程序独占区（事件链、迁移、签字位）不暴露给 AI。
+- **成员发言门（身份内核整改）**：`superfish_post_steering` 的真实宿主调用只允许精确绑定本项目 active 席位的根会话发言；自动按 cwd 挂上项目或手动归入工作线但未绑定花名册席位的普通会话，会被 `MEMBERSHIP_REQUIRED` 拒绝。绑定新席位（如为同一 BOT 在同一工作线新增 worker 席）不动原 PM/leader 席；本次不自动清理普通会话、不自动生成成员席位、不改 `claimSessionToProject`/`syncExistingHostSessions`/角色退役语义，也不新增 migration。`submit_kr_delivery` 的 `derivedActiveMember`、`respond_patrol_followup` 的空 `sessionUid` 兼容分支，以及 `remember` 的项目 scope、`notify` 的 web/project 通知等同源缺口未在本次扩面，仍按原行为/另行整改。
 - **OK 边界诚实**：六层权限是协议内治理边界，不宣称操作系统级隔离。
 
 ## 6. 构建、测试与验证
