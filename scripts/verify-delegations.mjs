@@ -3,7 +3,7 @@
  * ADR-2 thin delegation ledger verification (`scripts/verify-delegations.mjs`).
  *
  * Exercises the BUILT `lib/index.js` runtime (same artifact the host loads):
- *  D1. control migration reaches v21 / 34 SQL files (21 control + 9 memory + 4 corpus), the five
+ *  D1. control migration reaches v23 / 36 SQL files (23 control + 9 memory + 4 corpus), the five
  *      `sf_delegation*` tables exist, the built host exposes `DelegationCoordinator` and the
  *      `delegations` runtime handle, and the `sf_events` append observer exists.
  *  D2. minimal sample through the built host: 1 Owner-approved KR + 2 workstreams (dev leader,
@@ -121,19 +121,19 @@ const submit = (rig, target, supersedesDeliveryId) => ok(rig.engine.submitKeyRes
   ...(supersedesDeliveryId ? { supersedesDeliveryId } : {}),
 }), "submit delivery").delivery.deliveryId;
 
-await test("D1. built artifact: control v21 + 34 SQL files + sf_delegation* tables + exported coordinator", async () => {
+await test("D1. built artifact: control v23 + 36 SQL files + sf_delegation* tables + exported coordinator", async () => {
   assert.equal(typeof DelegationCoordinator, "function");
   assert.equal(typeof M1DelegationsStore, "function");
   const counts = {};
   for (const kind of ["control", "memory", "corpus"]) {
     counts[kind] = readdirSync(join(PLUGIN_DIR, "lib", "migrations", kind)).filter((f) => f.endsWith(".sql")).length;
   }
-  assert.deepEqual(counts, { control: 21, memory: 9, corpus: 4 });
-  assert.equal(counts.control + counts.memory + counts.corpus, 34);
+  assert.deepEqual(counts, { control: 23, memory: 9, corpus: 4 });
+  assert.equal(counts.control + counts.memory + counts.corpus, 36);
   const rig = makeHost();
   try {
     const h = ok(rig.engine.getHealth(), "health");
-    assert.equal(h.databases.control.version, 21);
+    assert.equal(h.databases.control.version, 23);
     assert.equal(h.databases.control.ok, true);
     assert.ok(rig.handle.delegations instanceof DelegationCoordinator, "runtime handle exposes delegations coordinator");
     const db = rig.handle.delegations["store"].db;

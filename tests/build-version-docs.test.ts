@@ -307,8 +307,13 @@ describe("remote-station documentation wording", () => {
     expect(arch).toContain("sf_station_tasks");
     expect(arch).toContain("dispatch:false");
     expect(arch).toContain("旧驻点一次性远程执行");
-    expect(arch).toContain("未实施业务代码，无 remote avatar 工具或迁移");
-    expect(arch).toContain("Phase0A/0B 待 owner 决策");
+    // 2.11.0 docs pinned the pre-Phase1A warning; the Phase1A core backend landed on this branch,
+    // so ARCHITECTURE.md now records the narrower implemented scope while the design doc keeps its
+    // unimplemented-design warning and the old v1 station path remains live.
+    expect(arch).toContain("Phase1A 核心后端");
+    expect(arch).toContain("feature flag `avatarEnabled`");
+    expect(arch).toContain("Worker v2 / Avatar Relay / Phase1B bridge（deferred-only）/ 完整 UI / 生产 ACL 取证尚未实施");
+    expect(arch).toContain("默认关闭");
     expect(arch).toContain("pluginVersion");
     expect(arch).toContain("buildId");
 

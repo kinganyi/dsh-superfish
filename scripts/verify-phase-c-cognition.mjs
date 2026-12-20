@@ -333,6 +333,20 @@ await test("T1. FK-Safe table-rebuild migrations (control/0006 & memory/0005) + 
       try { ctrl.exec("ALTER TABLE sf_project_memberships DROP COLUMN runtime_node_id;"); } catch { /* older fixture without membership table */ }
       ctrl.exec("DROP INDEX IF EXISTS idx_sf_bots_runtime_node;");
       ctrl.exec("ALTER TABLE sf_bots DROP COLUMN runtime_node_id;");
+      // v3.7 tool carrier (0021/0022): strip bot kind + triggers + carrier ledgers before replay.
+      ctrl.exec("DROP TRIGGER IF EXISTS trg_sf_bots_tool_carrier_not_flagship_insert;");
+      ctrl.exec("DROP TRIGGER IF EXISTS trg_sf_bots_tool_carrier_not_flagship_update;");
+      ctrl.exec("ALTER TABLE sf_bots DROP COLUMN kind;");
+      ctrl.exec("DROP TABLE IF EXISTS sf_tool_carrier_spent;");
+      ctrl.exec("DROP TABLE IF EXISTS sf_tool_carrier_audit;");
+      ctrl.exec("DROP TABLE IF EXISTS sf_tool_carrier_grants;");
+      // v3.8 Remote Avatar Phase1A (0023): strip additive avatar tables (their indexes/triggers follow).
+      ctrl.exec("DROP TABLE IF EXISTS sf_avatar_artifacts;");
+      ctrl.exec("DROP TABLE IF EXISTS sf_avatar_outbox;");
+      ctrl.exec("DROP TABLE IF EXISTS sf_avatar_bridge_resumes;");
+      ctrl.exec("DROP TABLE IF EXISTS sf_avatar_bridge_requests;");
+      ctrl.exec("DROP TABLE IF EXISTS sf_avatar_jobs;");
+      ctrl.exec("DROP TABLE IF EXISTS sf_avatar_endpoints;");
       ctrl.exec("DELETE FROM sf_migrations WHERE version >= 6;");
       // v2.8: the v5 downgrade must also strip the additive `0009_v28_session_visibility`
       // columns/index, otherwise the replayed 0009 hits "duplicate column name: host_archived".
@@ -589,8 +603,9 @@ await test("T2. Phase C1 superfish_remember closed loop, supersedes atomicity, 2
       outbox: handle.outbox,
     });
     assert.equal(all22.length, 25, `Expected 25 native tools, got ${all22.length}`);
-    assert.equal(host.registeredTools.size, 26);
+    assert.equal(host.registeredTools.size, 27);
     validateToolWithRealHost(host.registeredTools.get("superfish_project_resource"));
+    validateToolWithRealHost(host.registeredTools.get("superfish_remote_avatar"));
     assert.ok(all22.some((d) => d.name === "superfish_record_function_outcome"), "outcome tool must be present");
     assert.equal(handle.toolRegistrationErrors.length, 0);
     for (const def of all22) {

@@ -185,7 +185,7 @@ describe("persistent read-only CarrierBroker runtime", () => {
   it("runs real project.summary/system.health through SqliteStorage.toolCarrier and persists evidence/audit only", async () => {
     const clock = makeClock();
     const env = openEnv();
-    expect(env.storage.getMigrationHealth().control.version).toBe(22);
+    expect(env.storage.getMigrationHealth().control.version).toBe(23);
     expect(env.storage.controlDb.prepare(
       "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'sf_tool_carrier_%' ORDER BY name",
     ).all().map((row) => String(row.name))).toEqual([

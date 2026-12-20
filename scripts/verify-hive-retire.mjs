@@ -682,9 +682,10 @@ await test("T3. All 24 superfish_* native tools pass real DSH assertToolDefiniti
     assert.deepEqual(actualNames, expected22);
     assert.ok(actualNames.includes("superfish_record_function_outcome"), "the outcome-reporting tool must be registered");
     assert.equal(handle.toolRegistrationErrors.length, 0);
-    // The host additionally installs a library-backed, session-scoped tool.
-    assert.equal(host.registeredTools.size, 26);
+    // The host additionally installs a library-backed, session-scoped tool + the Phase1A remote avatar tool.
+    assert.equal(host.registeredTools.size, 27);
     validateToolWithRealHost(host.registeredTools.get("superfish_project_resource"));
+    validateToolWithRealHost(host.registeredTools.get("superfish_remote_avatar"));
 
     for (const def of defs) {
       assert.equal(/(approve|reject)/i.test(def.name), false, `Tool must not expose approve/reject: ${def.name}`);
