@@ -57,6 +57,7 @@ import {
   type SqlDatabase,
 } from "./sqlite-engine.ts";
 import { parseJsonSafe } from "./store-helpers.ts";
+import { ToolCarrierStore } from "./tool-carrier-store.ts";
 import {
   loadStorageLocations,
   StorageLocationManager,
@@ -168,6 +169,8 @@ export class SqliteStorage {
   private readonly m5Attention: M5AttentionStore;
   private readonly m5Corpus: M5CorpusGovernanceStore;
   private readonly m5Stations: M5RuntimeStationStore;
+  /** v3.7 tool carrier durable grant/audit/spent ledgers on the existing control handle. */
+  readonly toolCarrier: ToolCarrierStore;
   private readonly dirLock: DirLock | null;
   private corpusRelocationHooks: CorpusRelocationExternalHooks | null = null;
   private closed = false;
@@ -264,6 +267,7 @@ export class SqliteStorage {
     });
     this.m5Attention = new M5AttentionStore(this.controlDb);
     this.m5Stations = new M5RuntimeStationStore(this.controlDb);
+    this.toolCarrier = new ToolCarrierStore(this.controlDb);
     this.locationManager = new StorageLocationManager({
       dataDir,
       controlDb: this.controlDb,

@@ -835,7 +835,7 @@ interface NormalizedCall extends NormalizedBase {
   readonly oneTimeToken: string;
   readonly expiresAt: number;
   readonly bindingDigest: string;
-  readonly requestKey: string;
+  readonly requestDigest: string;
 }
 
 function snapshotCaller(value: unknown): CallerCompanionRef {
@@ -963,7 +963,7 @@ function snapshotCall(raw: unknown): NormalizedCall {
     oneTimeToken,
     expiresAt,
     bindingDigest: computeBindingDigest(base, expiresAt),
-    requestKey,
+    requestDigest: sha256Digest(requestKey),
   });
 }
 
@@ -1368,6 +1368,24 @@ interface CompletionExtras {
   readonly message?: string;
 }
 
+/**
+ * Durable-consumption hook payload. It contains only SHA-256 digests of the request key and
+ * the one-time token — never the raw token or raw caller identifiers.
+ */
+export interface ToolCarrierSpentEvent {
+  readonly requestDigest: string;
+  readonly tokenDigest: string;
+  readonly grantId: string;
+  readonly grantVersion: number;
+  readonly oneTime: boolean;
+  readonly at: number;
+}
+
+export interface ToolCarrierSpentGrantRef {
+  readonly grantId: string;
+  readonly version: number;
+}
+
 export interface ToolCarrierCoreOptions {
   readonly manifest: readonly ToolManifestEntry[];
   readonly executor: ToolExecutor;
@@ -1377,6 +1395,24 @@ export interface ToolCarrierCoreOptions {
   readonly tokenFactory?: () => string;
   /** One-time token lifetime in ms (default 60000, 1..3600000); also capped by grant.expiresAt. */
   readonly tokenTtlMs?: number;
+  /**
+   * First numeric suffix used for `audit-<n>` ids (default 1). Durable adapters continue the
+   * persisted sequence so permissionAuditId stays unique across restarts.
+   */
+  readonly auditIdStart?: number;
+  /**
+   * Replay-denial state restored from durable storage. Digests use the `sha256:<hex>` form;
+   * raw tokens and request ids are never accepted or retained here.
+   */
+  readonly initialSpentRequestDigests?: readonly string[];
+  readonly initialSpentTokenDigests?: readonly string[];
+  /** One-time grant revisions already consumed before this process started. */
+  readonly initialConsumedOneTimeGrants?: readonly ToolCarrierSpentGrantRef[];
+  /**
+   * Optional synchronous durability hook called at the atomic consumption point, before the
+   * executor runs. If it throws, the call is not executed and the invoke promise rejects.
+   */
+  readonly onSpent?: (spent: ToolCarrierSpentEvent) => void;
 }
 
 /**
@@ -1437,6 +1473,52 @@ const V1_READ_ONLY_MANIFEST: readonly ToolManifestEntry[] = [
 
 export const TOOL_CARRIER_MANIFEST_V1: readonly ToolManifestEntry[] = deepFreeze(V1_READ_ONLY_MANIFEST);
 
+const SPENT_DIGEST_PATTERN = /^sha256:[0-9a-f]{64}$/;
+
+function restoreDigestSet(value: unknown, label: string): Set<string> {
+  const set = new Set<string>();
+  if (value === undefined) return set;
+  if (!Array.isArray(value)) {
+    throw new ToolCarrierError("INVALID_OPTIONS", `${label} must be an array of sha256 digests.`);
+  }
+  for (const item of value) {
+    if (typeof item !== "string" || !SPENT_DIGEST_PATTERN.test(item)) {
+      throw new ToolCarrierError("INVALID_OPTIONS", `${label} must contain only sha256:<hex> digests.`);
+    }
+    set.add(item);
+  }
+  return set;
+}
+
+function restoreConsumedGrantSet(value: unknown): Set<string> {
+  const set = new Set<string>();
+  if (value === undefined) return set;
+  if (!Array.isArray(value)) {
+    throw new ToolCarrierError("INVALID_OPTIONS", "initialConsumedOneTimeGrants must be an array.");
+  }
+  for (const item of value) {
+    if (!isPlainObject(item)) {
+      throw new ToolCarrierError("INVALID_OPTIONS", "initialConsumedOneTimeGrants entries must be objects.");
+    }
+    const keys = Object.keys(item);
+    if (keys.length !== 2 || !Object.hasOwn(item, "grantId") || !Object.hasOwn(item, "version")) {
+      throw new ToolCarrierError("INVALID_OPTIONS", "initialConsumedOneTimeGrants entries have an invalid shape.");
+    }
+    const grantId = item.grantId;
+    const version = item.version;
+    if (!isBoundedText(grantId, MAX_ID_CHARS) || typeof version !== "number" || !Number.isSafeInteger(version) || version < 1) {
+      throw new ToolCarrierError("INVALID_OPTIONS", "initialConsumedOneTimeGrants entry is invalid.");
+    }
+    set.add(`${grantId}\u0000${String(version)}`);
+  }
+  return set;
+}
+
+/** Export the pure grant validator for durable adapters (no mutation, no host authority). */
+export function snapshotToolGrantForStorage(raw: unknown): ToolGrant {
+  return snapshotGrant(raw);
+}
+
 // ---------------------------------------------------------------------------
 // Core state machine
 // ---------------------------------------------------------------------------
@@ -1455,7 +1537,10 @@ export class ToolCarrierCore {
   readonly #tokenTtlMs: number;
   readonly #grants = new Map<string, StoredGrant>();
   readonly #tokens = new Map<string, StoredToken>();
-  readonly #usedRequests = new Set<string>();
+  readonly #usedRequests: Set<string>;
+  readonly #spentTokenDigests: Set<string>;
+  readonly #consumedOneTimeGrants: Set<string>;
+  readonly #onSpent: ((spent: ToolCarrierSpentEvent) => void) | undefined;
   readonly #audit: ToolAuditEvent[] = [];
   #auditSeq = 0;
   #tokenSeq = 0;
@@ -1473,15 +1558,27 @@ export class ToolCarrierCore {
     if (options.tokenFactory !== undefined && typeof options.tokenFactory !== "function") {
       throw new ToolCarrierError("INVALID_OPTIONS", "tokenFactory must be a function when provided.");
     }
+    if (options.onSpent !== undefined && typeof options.onSpent !== "function") {
+      throw new ToolCarrierError("INVALID_OPTIONS", "onSpent must be a function when provided.");
+    }
     const ttl = options.tokenTtlMs ?? DEFAULT_TOKEN_TTL_MS;
     if (!Number.isSafeInteger(ttl) || ttl < 1 || ttl > MAX_TOKEN_TTL_MS) {
       throw new ToolCarrierError("INVALID_OPTIONS", "tokenTtlMs must be an integer within [1, 3600000].");
+    }
+    const auditIdStart = options.auditIdStart ?? 1;
+    if (!Number.isSafeInteger(auditIdStart) || auditIdStart < 1) {
+      throw new ToolCarrierError("INVALID_OPTIONS", "auditIdStart must be a positive safe integer.");
     }
     this.#manifest = normalizeManifest(options.manifest);
     this.#executor = options.executor;
     this.#now = options.now ?? (() => Date.now());
     this.#tokenFactory = options.tokenFactory ?? (() => `tc-fixture-token-${++this.#tokenSeq}`);
     this.#tokenTtlMs = ttl;
+    this.#auditSeq = auditIdStart - 1;
+    this.#usedRequests = restoreDigestSet(options.initialSpentRequestDigests, "initialSpentRequestDigests");
+    this.#spentTokenDigests = restoreDigestSet(options.initialSpentTokenDigests, "initialSpentTokenDigests");
+    this.#consumedOneTimeGrants = restoreConsumedGrantSet(options.initialConsumedOneTimeGrants);
+    this.#onSpent = options.onSpent;
   }
 
   /**
@@ -1510,7 +1607,7 @@ export class ToolCarrierCore {
       expiresAt: snapshot.expiresAt,
       oneTime: snapshot.oneTime === true,
       revoked: false,
-      oneTimeUsed: false,
+      oneTimeUsed: this.#consumedOneTimeGrants.has(`${snapshot.grantId}\u0000${String(snapshot.version)}`),
     };
     this.#grants.set(snapshot.grantId, stored);
     return snapshot;
@@ -1655,7 +1752,12 @@ export class ToolCarrierCore {
     }
 
     const token = this.#tokens.get(snap.oneTimeToken);
-    if (!token) return this.#complete(subject, at, "denied", "TOKEN_UNKNOWN");
+    if (!token) {
+      if (this.#spentTokenDigests.has(sha256Digest(snap.oneTimeToken))) {
+        return this.#complete(subject, at, "denied", "TOKEN_REPLAY");
+      }
+      return this.#complete(subject, at, "denied", "TOKEN_UNKNOWN");
+    }
     if (token.consumed) return this.#complete(subject, at, "denied", "TOKEN_REPLAY");
     if (at >= token.expiresAt) return this.#complete(subject, at, "denied", "TOKEN_EXPIRED");
 
@@ -1664,7 +1766,7 @@ export class ToolCarrierCore {
       token.consumed = true;
       return this.#complete(subject, at, "denied", "TOKEN_MISMATCH");
     }
-    if (this.#usedRequests.has(snap.requestKey)) {
+    if (this.#usedRequests.has(snap.requestDigest)) {
       token.consumed = true;
       return this.#complete(subject, at, "denied", "REQUEST_REPLAY");
     }
@@ -1675,8 +1777,22 @@ export class ToolCarrierCore {
 
     // Atomic consumption point. No await has occurred before these mutations.
     token.consumed = true;
-    this.#usedRequests.add(snap.requestKey);
+    this.#usedRequests.add(snap.requestDigest);
+    const tokenDigest = sha256Digest(snap.oneTimeToken);
+    this.#spentTokenDigests.add(tokenDigest);
     if (grant.oneTime) grant.oneTimeUsed = true;
+    if (this.#onSpent !== undefined) {
+      // Synchronous durability hook: a throw aborts before the executor runs, and the
+      // in-process token/request/grant state is already spent (fail closed).
+      this.#onSpent(Object.freeze({
+        requestDigest: snap.requestDigest,
+        tokenDigest,
+        grantId: grant.grantId,
+        grantVersion: grant.version,
+        oneTime: grant.oneTime,
+        at,
+      }));
+    }
 
     const execCaller = Object.freeze({
       ownerId: snap.caller.ownerId,

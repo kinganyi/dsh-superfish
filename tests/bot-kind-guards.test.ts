@@ -73,8 +73,8 @@ describe("bot kind migration (0021_v37_tool_carrier_bot.sql)", () => {
     const storage = openStorage(dir);
     const health = storage.getMigrationHealth();
     expect(health.control.ok).toBe(true);
-    expect(health.control.version).toBe(21);
-    expect(Number(storage.controlDb.prepare("PRAGMA user_version").get()?.user_version)).toBe(21);
+    expect(health.control.version).toBe(22);
+    expect(Number(storage.controlDb.prepare("PRAGMA user_version").get()?.user_version)).toBe(22);
 
     const flagship = storage.getBotDetail("bot_legacy_flagship");
     const worker = storage.getBotDetail("bot_legacy_worker");
