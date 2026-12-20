@@ -312,7 +312,8 @@ describe("remote-station documentation wording", () => {
     // unimplemented-design warning and the old v1 station path remains live.
     expect(arch).toContain("Phase1A 核心后端");
     expect(arch).toContain("feature flag `avatarEnabled`");
-    expect(arch).toContain("Worker v2 / Avatar Relay / Phase1B bridge（deferred-only）/ 完整 UI / 生产 ACL 取证尚未实施");
+    expect(arch).toContain("Phase1B bridge（deferred-only）/ MCP / 签名 / 动态清单 / 完整 UI / 生产驻点 ACL 硬化与启用尚未实施");
+    expect(arch).toContain("avatar-worker-v2.mjs");
     expect(arch).toContain("默认关闭");
     expect(arch).toContain("pluginVersion");
     expect(arch).toContain("buildId");

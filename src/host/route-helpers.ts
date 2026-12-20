@@ -93,6 +93,9 @@ export interface PanelRouteDeps {
   /** v3.2 remote stations: optional so old unit-test route deps keep compiling (routes answer 503). */
   readonly stationProvisioner?: StationProvisioner;
   readonly stationRelay?: StationRelay;
+  /** Remote Avatar Phase1A runtime: optional so old unit-test route deps keep compiling. */
+  readonly avatarService?: import("../app/avatar-service.ts").AvatarService;
+  readonly avatarRelay?: import("../app/avatar-relay.ts").AvatarRelay;
   readonly channelNotifier?: ChannelNotifier;
   readonly questionRouter?: QuestionRouterController;
   readonly steeringDispatcher?: SteeringDispatcher;

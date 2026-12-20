@@ -40,8 +40,10 @@ import {
   contextRefsForHash,
   deriveAvatarIdempotencyKey,
   isTerminalAvatarJobStatus,
+  isValidAvatarRuntimeCapabilities,
   normalizeAvatarDispatchInput,
   previewText,
+  sha256Canonical,
   sha256Tag,
   type AvatarArtifactRecord,
   type AvatarContextBundleV1,
@@ -376,6 +378,15 @@ export class AvatarService {
     if (endpoint.protocolVersion < 2) {
       return { ok: false, error: avatarErr("LEGACY_REMOTE", "远端驻点协议版本低于 v2，不支持持久分身；不静默降级为旧 v1") };
     }
+    if (!isValidAvatarRuntimeCapabilities(endpoint.capabilities)) {
+      const hasVersion = typeof endpoint.capabilities?.workerVersion === "string";
+      return {
+        ok: false,
+        error: hasVersion
+          ? avatarErr("AVATAR_UNAVAILABLE", "endpoint 的 worker v2/ACL 能力探测未通过或不完整，禁止派发（不回落 v1）")
+          : avatarErr("LEGACY_REMOTE", "endpoint 尚未通过 worker v2 + ACL 能力探测，不能按 v2 持久分身派发；不静默降级 v1"),
+      };
+    }
     if (endpoint.avatarState === "retired" || endpoint.avatarState === "paused" || endpoint.avatarState === "offline"
       || endpoint.avatarState === "error" || endpoint.avatarState === "provisioning") {
       return { ok: false, error: avatarErr("AVATAR_UNAVAILABLE", `远端分身 endpoint 当前状态为 ${endpoint.avatarState}，不可派发`) };
@@ -417,6 +428,9 @@ export class AvatarService {
         const wantsEnabled = input.enabled === true;
         if (wantsEnabled && protocolVersion < 2) {
           return avatarErr("PROTOCOL_UNSUPPORTED", "只有 protocolVersion >= 2 的驻点才能启用 avatar endpoint");
+        }
+        if (wantsEnabled && !isValidAvatarRuntimeCapabilities(input.capabilities)) {
+          return avatarErr("AVATAR_UNAVAILABLE", "启用 v2 endpoint 前须通过真实 worker v2 能力与 ACL safe 探针（精确 SID allowlist）");
         }
         const endpointId = newId("ave");
         const remoteDshHome = (input.remoteDshHome ?? (node.dshHome?.trim() || join(node.workDir, "home"))).trim();
@@ -540,6 +554,9 @@ export class AvatarService {
         if (wantsEnabled && protocolVersion < 2) {
           return avatarErr("PROTOCOL_UNSUPPORTED", "只有 protocolVersion >= 2 的驻点才能启用 avatar endpoint");
         }
+        if (wantsEnabled && !isValidAvatarRuntimeCapabilities(input.capabilities)) {
+          return avatarErr("AVATAR_UNAVAILABLE", "切换并启用 v2 endpoint 前须通过真实 worker v2 能力与 ACL safe 探针（精确 SID allowlist）");
+        }
         const oldUpdated = this.store.updateEndpointCas(old.endpointId, old.rowVersion, {
           avatarState: "retired",
           leaseOwner: null,
@@ -650,6 +667,10 @@ export class AvatarService {
         const protocolVersion = options?.protocolVersion ?? ep.protocolVersion;
         if (!Number.isInteger(protocolVersion) || protocolVersion < 2) {
           return avatarErr("PROTOCOL_UNSUPPORTED", "protocolVersion 必须 >= 2 才能启用 avatar endpoint");
+        }
+        const effectiveCapabilities = options?.capabilities ?? ep.capabilities;
+        if (!isValidAvatarRuntimeCapabilities(effectiveCapabilities)) {
+          return avatarErr("AVATAR_UNAVAILABLE", "启用 v2 endpoint 前须通过真实 worker v2 能力与 ACL safe 探针（精确 SID allowlist）");
         }
         if (ep.enabled && ep.avatarState === "idle" && ep.protocolVersion === protocolVersion) {
           return avatarOk({ endpoint: ep });
@@ -1211,7 +1232,10 @@ export class AvatarService {
   async pumpDispatchOnce(limit = 1): Promise<AvatarResult<{ readonly processed: number; readonly sent: number; readonly failed: number }>> {
     if (!this.config.enabled) return avatarErr("AVATAR_UNAVAILABLE", "远端分身功能未启用");
     if (!this.relay) return avatarErr("TRANSPORT_UNAVAILABLE", "未注入 AvatarRelayPort，无法派送 outbox");
-    const rows = this.store.listOutbox({ topic: "job_dispatch", states: ["queued"], limit });
+    // Retry the SAME outbox row for queued deliveries and for `sent` rows whose dispatch was
+    // confirmed before a crash but whose worker claim never arrived. Claimed/running jobs are
+    // deliberately excluded: after claim only reconciliation is allowed, never re-delivery.
+    const rows = this.store.listOutbox({ topic: "job_dispatch", states: ["queued", "sent"], limit });
     let processed = 0;
     let sent = 0;
     let failed = 0;
@@ -1222,7 +1246,7 @@ export class AvatarService {
         failed += 1;
         continue;
       }
-      if (job.status !== "queued") continue;
+      if (job.status !== "queued" && !(job.status === "dispatched" && outbox.state === "sent")) continue;
       const endpoint = this.store.getEndpoint(job.endpointId);
       if (!endpoint) {
         this.store.updateOutboxCas(outbox.deliveryId, outbox.state, { state: "failed", lastError: "ENDPOINT_NOT_FOUND", updatedAt: this.now() });
@@ -1252,7 +1276,10 @@ export class AvatarService {
           errorDetail: res.errorMessage ?? "",
           retryable: res.retryable === true,
         });
-        if (!applied.ok || res.retryable === true) failed += 1;
+        // Count both retryable delivery failures and permanent dispatch failures. (`applied.ok`
+        // false is still a failed delivery attempt and was already logged by recordDispatchFailure.)
+        void applied;
+        failed += 1;
       }
     }
     return avatarOk({ processed, sent, failed });
@@ -1260,8 +1287,8 @@ export class AvatarService {
 
   private buildEnvelope(job: AvatarJobRecord, endpoint: AvatarEndpointRecord): AvatarJobEnvelopeV1 {
     const bundle = job.contextBundle as unknown as AvatarContextBundleV1;
-    const inputManifest = job.inputManifest as unknown as AvatarInputManifestV1;
-    return {
+      const inputManifest = job.inputManifest as unknown as AvatarInputManifestV1;
+    const base: Omit<AvatarJobEnvelopeV1, "envelopeSha256"> = {
       protocolVersion: 2,
       kind: "avatar_run",
       jobId: job.jobId,
@@ -1277,7 +1304,46 @@ export class AvatarService {
       timeoutMs: Math.max(1, Number(bundle?.task?.deadlineMs ?? AVATAR_LIMITS.defaultTimeoutSec * 1000)),
       createdAt: job.createdAt,
       idempotencyKey: job.idempotencyKey,
+      requestedSessionId: endpoint.remoteSessionId ?? null,
+      artifactPaths: [],
+      limits: {
+        maxArtifacts: 64,
+        maxArtifactBytes: 8 * 1024 * 1024,
+        maxTotalArtifactBytes: 32 * 1024 * 1024,
+      },
     };
+    return { ...base, envelopeSha256: sha256Canonical(base) };
+  }
+
+  /** Read-only runtime view (Relay runner): active jobs with their endpoints, no lease/state mutation. */
+  listActiveJobsForRuntime(): AvatarResult<{
+    readonly items: readonly { readonly job: AvatarJobRecord; readonly endpoint: AvatarEndpointRecord }[];
+  }> {
+    if (!this.config.enabled) return avatarOk({ items: [] });
+    try {
+      const items: { readonly job: AvatarJobRecord; readonly endpoint: AvatarEndpointRecord }[] = [];
+      for (const job of this.store.listJobsByStatuses(["dispatched", "running"])) {
+        const endpoint = this.store.getEndpoint(job.endpointId);
+        if (endpoint) items.push({ job, endpoint });
+      }
+      return avatarOk({ items });
+    } catch (err) {
+      return this.mapError(err);
+    }
+  }
+
+  /** Read-only endpoint lookup for owner routes; route enforces owner authentication. */
+  listAllEndpoints(): readonly AvatarEndpointRecord[] {
+    return this.store.listEndpoints();
+  }
+
+  getEndpointById(endpointId: string): AvatarEndpointRecord | null {
+    return this.store.getEndpoint(endpointId);
+  }
+
+  /** Read-only artifact metadata lookup for idempotent Relay result reconciliation. */
+  getStagedArtifactForRuntime(jobId: string, relPath: string): AvatarArtifactRecord | null {
+    return this.store.getArtifact(jobId, relPath);
   }
 
   // ── Worker v2 / Relay callbacks: fencing, claim, final, indeterminate ──────────────────────
@@ -1539,11 +1605,21 @@ export class AvatarService {
           const next = this.store.countQueuedJobs(epAfter.endpointId) > 0 ? "queued" : "idle";
           const updated = this.store.updateEndpointCas(epAfter.endpointId, epAfter.rowVersion, {
             avatarState: next, leaseOwner: null, leaseExpiresAt: null, updatedAt: now,
+            ...(remoteSessionId && remoteSessionId !== epAfter.remoteSessionId ? { remoteSessionId } : {}),
             ...(finalStatus === "needs_local" || finalStatus === "failed" ? { lastError: errorCode || finalStatus } : { lastError: "" }),
           });
           if (updated) ep2 = updated;
         } else if (epAfter) {
-          ep2 = epAfter;
+          // Even if the state CAS lost (e.g. an operator reconciliation happened concurrently),
+          // persist the authoritative remote session binding when it is new.
+          if (remoteSessionId && remoteSessionId !== epAfter.remoteSessionId) {
+            const updated = this.store.updateEndpointCas(epAfter.endpointId, epAfter.rowVersion, {
+              remoteSessionId, updatedAt: now,
+            });
+            ep2 = updated ?? epAfter;
+          } else {
+            ep2 = epAfter;
+          }
         }
         this.appendInboxDeliveryTx(job2, ev.eventId, finalStatus, errorCode, errorDetail, now);
         this.audit({

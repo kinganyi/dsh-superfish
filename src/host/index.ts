@@ -52,6 +52,9 @@ import { SessionRuntime } from "../app/session-runtime.ts";
 import { StationProvisioner } from "../app/station-provisioner.ts";
 import { StationRelay } from "../app/station-relay.ts";
 import { AvatarService } from "../app/avatar-service.ts";
+import { AvatarRelay } from "../app/avatar-relay.ts";
+import { AvatarRuntimeRunner } from "../app/avatar-runtime-runner.ts";
+import type { AvatarStationTransport } from "../app/avatar-transport.ts";
 import {
   SteeringDispatcher,
   type DshAgentPresetsLike,
@@ -84,6 +87,7 @@ import {
 } from "./external-executor-runner.ts";
 import { installL1ActionCards, installProposalReadyDispatch } from "./l1-action-cards.ts";
 import { createOpenSshTransport } from "./station-ssh.ts";
+import { createOpenSshAvatarTransport } from "./avatar-ssh.ts";
 import { installProjectRoleContext } from "./project-role-context.ts";
 import { installQuestionWaterfall, type QuestionRouterController } from "./question-waterfall.ts";
 import {
@@ -152,6 +156,9 @@ export {
 } from "../app/station-provisioner.ts";
 export { StationRelay } from "../app/station-relay.ts";
 export { AvatarService } from "../app/avatar-service.ts";
+export { AvatarRelay } from "../app/avatar-relay.ts";
+export { AvatarRuntimeRunner } from "../app/avatar-runtime-runner.ts";
+export { createOpenSshAvatarTransport } from "./avatar-ssh.ts";
 export { buildRemoteAvatarTool } from "./avatar-tool.ts";
 export { buildStationTaskPrompt, STATION_PROMPT_MAX_BYTES } from "../app/station-prompt.ts";
 export {
@@ -552,6 +559,11 @@ export interface SuperfishPluginConfig {
   readonly stationRelayOnBoot?: boolean;
   /** v3.8 Remote Avatar Phase1A core: feature flag DEFAULT OFF; when false old local/v1 behavior is unchanged. */
   readonly avatarEnabled?: boolean;
+  /** Runtime revision: inject a fake/recording AvatarStationTransport in tests (default OpenSSH). */
+  readonly avatarTransport?: AvatarStationTransport;
+  /** Runtime revision: start the Avatar runtime timer on boot (default true in production, false in applyForTest). */
+  readonly avatarRunnerOnBoot?: boolean;
+  readonly avatarRunnerIntervalMs?: number;
   /** Wave2 Y-01: bounded mem_access telemetry retention (defaults 30 days / 250k rows; false disables). */
   readonly memoryAccessRetention?: false | MemoryAccessRetentionOptions;
   /** Wave2 Y-01: periodic mem_access retention interval in ms (default 3_600_000; 0 disables timer). */
@@ -587,6 +599,9 @@ export interface SuperfishRuntimeHandle {
   readonly stationRelay: StationRelay;
   /** v3.8 Remote Avatar Phase1A core service (feature flag default off inside the service). */
   readonly avatar: AvatarService;
+  /** Runtime revision: present only when avatarEnabled=true (off means zero runtime/network). */
+  readonly avatarRelay?: AvatarRelay;
+  readonly avatarRuntimeRunner?: AvatarRuntimeRunner;
   readonly channelNotifier: ChannelNotifier;
   readonly questionRouter: QuestionRouterController;
   /** 内存中的 DSH 主会话提醒快照（供认证导出/测试读取；不落库）。 */
@@ -1028,6 +1043,34 @@ function bootRuntime(
     storage,
     config: { enabled: config.avatarEnabled === true, avatarRoot: join(dataDir, "avatar") },
   });
+  // Runtime revision: only when the flag is ON do we construct the SSH transport port / background
+  // runner. With the default OFF there is zero network, timer, or v1-path side effect.
+  let avatarRelay: AvatarRelay | undefined;
+  let avatarRuntimeRunner: AvatarRuntimeRunner | undefined;
+  if (config.avatarEnabled === true) {
+    const avatarTransport = config.avatarTransport ?? createOpenSshAvatarTransport({ logger: ctx.logger });
+    avatarRelay = new AvatarRelay({
+      service: avatarService,
+      transport: avatarTransport,
+      avatarRoot: join(dataDir, "avatar"),
+      logger: ctx.logger,
+      resolveNode: (nodeId) => {
+        const res = engine.getRuntimeNode(nodeId);
+        if (!res.ok) return null;
+        return {
+          nodeId: res.data.nodeId, host: res.data.host, sshUser: res.data.sshUser,
+          port: res.data.port, workDir: res.data.workDir, enabled: res.data.enabled,
+        };
+      },
+    });
+    avatarService.setRelay(avatarRelay);
+    avatarRuntimeRunner = new AvatarRuntimeRunner({
+      service: avatarService,
+      relay: avatarRelay,
+      logger: ctx.logger,
+      ...(typeof config.avatarRunnerIntervalMs === "number" ? { intervalMs: config.avatarRunnerIntervalMs } : {}),
+    });
+  }
 
   // ── Corpus v3 Single-Writer Client & Multi-Host Backfill Scheduler ────────
   const initialLocations = storage.getStorageLocations();
@@ -1884,6 +1927,8 @@ function bootRuntime(
     executorRunner,
     stationProvisioner,
     stationRelay,
+    avatarService,
+    ...(avatarRelay ? { avatarRelay } : {}),
     channelNotifier,
     questionRouter,
     steeringDispatcher,
@@ -2035,6 +2080,18 @@ function bootRuntime(
       );
     }
   }
+  // Remote Avatar runtime: startup reconciliation never re-runs claimed jobs; the timer is
+  // single-flight and is only started when the feature flag is ON.
+  if (avatarService.enabled) {
+    try { avatarService.recoverOnStartup(); } catch (err) {
+      ctx.logger?.warn?.(`[dsh-superfish] Avatar 启动对账失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  if (avatarRuntimeRunner && config.avatarRunnerOnBoot !== false) {
+    try { avatarRuntimeRunner.start(); } catch (err) {
+      ctx.logger?.warn?.(`[dsh-superfish] Avatar runtime 启动失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
 
   // v2.7: automatic four-tier housekeeping runs independently of the backfill switch —
   // sealing cold volumes and folding expired tool summaries are separate concerns.
@@ -2101,6 +2158,7 @@ function bootRuntime(
     try { disposeNotifyEscalated(); } catch { /* ignore */ }
     try { disposeProposalReady(); } catch { /* ignore */ }
     try { stationRelay.dispose(); } catch { /* ignore */ }
+    try { avatarRuntimeRunner?.stop(); } catch { /* ignore */ }
     try { steeringDispatcher.dispose(); } catch { /* ignore */ }
     try { disposeSessionQueryMount(); } catch { /* ignore */ }
     try { disposeSessionPersistenceMount(); } catch { /* ignore */ }
@@ -2140,7 +2198,8 @@ function bootRuntime(
     try { disposeSessionRuntime(); } catch { /* ignore */ }
     const ingestDone = corpusIngestClient.dispose().catch(() => {});
     const stationDone = stationRelay.drain().catch(() => {});
-    pendingDrainPromise = Promise.allSettled([backfillDone, tieringDone, ingestDone, stationDone, presenceDone]).then(() => undefined);
+    const avatarDone = avatarRuntimeRunner?.dispose().catch(() => {}) ?? Promise.resolve();
+    pendingDrainPromise = Promise.allSettled([backfillDone, tieringDone, ingestDone, stationDone, presenceDone, avatarDone]).then(() => undefined);
     return pendingDrainPromise;
   };
 
@@ -2193,6 +2252,8 @@ function bootRuntime(
     stationProvisioner,
     stationRelay,
     avatar: avatarService,
+    ...(avatarRelay ? { avatarRelay } : {}),
+    ...(avatarRuntimeRunner ? { avatarRuntimeRunner } : {}),
     channelNotifier,
     questionRouter,
     sessionAlerts,
@@ -2228,6 +2289,7 @@ export function applyForTest(
       strictExecutorProjectRoots: false,
       factoryPresetOnBoot: false,
       stationRelayOnBoot: false,
+      avatarRunnerOnBoot: false,
       delegationCoordinatorOnBoot: false,
       ...config,
     },

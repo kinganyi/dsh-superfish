@@ -44,6 +44,13 @@ import {
 } from "../src/domain/avatar.ts";
 
 const OWNER = { actorId: "owner", humanApprovalVerified: true } as const;
+const V2_CAPS = {
+  workerVersion: "2.0.0",
+  protocolVersion: 2,
+  capabilities: ["avatarJobs", "persistentSession", "sessionResume", "aclProbe"],
+  aclSafe: true,
+  allowedSids: ["S-1-5-18", "S-1-5-32-544", "S-1-5-21-1-2-3-1001"],
+} as const;
 const cleanups: Array<() => void> = [];
 
 afterEach(() => {
@@ -164,6 +171,7 @@ function bind(env: Env, fx: MemberFixture, service: AvatarService = env.service,
     nodeId: fx.nodeId,
     protocolVersion: 2,
     enabled: true,
+    capabilities: V2_CAPS,
     ...extra,
   });
   expect(res.ok).toBe(true);
@@ -531,7 +539,7 @@ describe("endpoint binding, uniqueness and atomic switch", () => {
     const enable = env.service.enableEndpoint(OWNER, ep.endpointId);
     expect(enable.ok).toBe(false);
     if (!enable.ok) expect(enable.code).toBe("PROTOCOL_UNSUPPORTED");
-    const enabled = env.service.enableEndpoint(OWNER, ep.endpointId, { protocolVersion: 2, capabilities: { avatarJobs: true } });
+    const enabled = env.service.enableEndpoint(OWNER, ep.endpointId, { protocolVersion: 2, capabilities: V2_CAPS });
     expect(enabled.ok).toBe(true);
     if (enabled.ok) expect(enabled.data.endpoint.avatarState).toBe("idle");
   });
@@ -550,7 +558,7 @@ describe("endpoint binding, uniqueness and atomic switch", () => {
     expect(endpointRow(env, ep1.endpointId).avatar_state).toBe("queued");
     // finish the job, then switch succeeds
     expect(env.service.cancelJob(fx.caller, job.jobId).ok).toBe(true);
-    const sw = env.service.switchEndpoint(OWNER, { membershipId: fx.membershipId, nodeId: node2.data.nodeId, protocolVersion: 2, enabled: true });
+    const sw = env.service.switchEndpoint(OWNER, { membershipId: fx.membershipId, nodeId: node2.data.nodeId, protocolVersion: 2, enabled: true, capabilities: V2_CAPS });
     expect(sw.ok).toBe(true);
     if (!sw.ok) throw new Error(sw.message);
     expect(sw.data.supersededEndpointId).toBe(ep1.endpointId);

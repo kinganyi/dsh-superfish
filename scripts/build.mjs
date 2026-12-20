@@ -131,9 +131,24 @@ function copyStationWorker() {
 const stationWorkerArtifact = copyStationWorker();
 console.log("✓ copied station worker into lib/station-worker.mjs");
 
+// Remote Avatar Phase1A runtime: independent v2 worker asset. No relative imports and no shared
+// state/protocol with the v1 station worker.
+function copyAvatarWorkerV2() {
+  const src = join(PLUGIN_DIR, "src", "host", "station", "avatar-worker-v2.mjs");
+  const dst = join(LIB, "avatar-worker-v2.mjs");
+  if (!existsSync(src) || statSync(src).size === 0) {
+    throw new Error(`build: avatar worker v2 source is missing or empty: ${src}`);
+  }
+  copyFileSync(src, dst);
+  if (statSync(dst).size === 0) throw new Error(`build: copied avatar worker v2 is 0 bytes: ${dst}`);
+  return "avatar-worker-v2.mjs";
+}
+const avatarWorkerArtifact = copyAvatarWorkerV2();
+console.log("copied avatar worker v2 into lib/avatar-worker-v2.mjs");
+
 // `test-exports.js` is a non-shipped build artifact (pure client helpers for verification
 // suites). It is fingerprinted like every other artifact so a stale test build cannot pass.
-const artifactNames = ["index.js", "client.js", "index.d.ts", "corpus-worker.js", "test-exports.js", stationWorkerArtifact, ...copiedMigrations];
+const artifactNames = ["index.js", "client.js", "index.d.ts", "corpus-worker.js", "test-exports.js", stationWorkerArtifact, avatarWorkerArtifact, ...copiedMigrations];
 const sourceFp = sourceTreeFingerprint(PLUGIN_DIR);
 const packageVersion = readPackageVersion(PLUGIN_DIR);
 const { gitCommit, gitDirty } = readGitInfo(PLUGIN_DIR);

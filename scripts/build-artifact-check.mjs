@@ -51,6 +51,7 @@ const clientPath = join(LIB, "client.js");
 const dtsPath = join(LIB, "index.d.ts");
 const corpusWorkerPath = join(LIB, "corpus-worker.js");
 const stationWorkerPath = join(LIB, "station-worker.mjs");
+const avatarWorkerPath = join(LIB, "avatar-worker-v2.mjs");
 const testExportsPath = join(LIB, "test-exports.js");
 
 check("lib/index.js exists & non-empty", sizeOf(hostPath) > 0, `size=${sizeOf(hostPath)}`);
@@ -58,6 +59,7 @@ check("lib/client.js exists & non-empty", sizeOf(clientPath) > 0, `size=${sizeOf
 check("lib/index.d.ts exists & non-empty", sizeOf(dtsPath) > 0, `size=${sizeOf(dtsPath)}`);
 check("lib/corpus-worker.js exists & non-empty", sizeOf(corpusWorkerPath) > 0, `size=${sizeOf(corpusWorkerPath)}`);
 check("lib/station-worker.mjs exists & non-empty", sizeOf(stationWorkerPath) > 0, `size=${sizeOf(stationWorkerPath)}`);
+check("lib/avatar-worker-v2.mjs exists & non-empty", sizeOf(avatarWorkerPath) > 0, `size=${sizeOf(avatarWorkerPath)}`);
 check("lib/test-exports.js (non-shipped test artifact) exists & non-empty", sizeOf(testExportsPath) > 0, `size=${sizeOf(testExportsPath)}`);
 
 // The full shipped migration set (36 SQL files / 3 databases: control 23, memory 9, corpus 4). Every one of these MUST be present
@@ -101,8 +103,8 @@ const requiredMigrations = [
   "migrations/corpus/0004_v26_perf_indexes.sql",
   "migrations/corpus/0005_v35_tool_stats_json_guard.sql",
 ];
-// The build-artifact contract is exactly: 6 build outputs (5 shipped runtime + 1 non-shipped
-// test-exports artifact) + 36 SQL migrations = 42 files.
+// The build-artifact contract is exactly: 7 build outputs (6 shipped runtime + 1 non-shipped
+// test-exports artifact) + 36 SQL migrations = 43 files.
 // `lib/build-stamp.json` (the manifest) and source maps are build metadata rather than independently
 // shipped runtime artifacts, so they stay outside this set. The generated tsconfig lives in the
 // git-ignored `.tmp/` directory (it embeds machine-specific absolute `typeRoots`), never in `lib/`.
@@ -112,12 +114,13 @@ const requiredBuildArtifacts = [
   "index.d.ts",
   "corpus-worker.js",
   "station-worker.mjs",
+  "avatar-worker-v2.mjs",
   "test-exports.js",
 ];
 const requiredArtifacts = [...requiredBuildArtifacts, ...requiredMigrations];
 check(
-  "build-artifact manifest is complete (42 files: 6 build outputs + 36 SQL migrations)",
-  requiredArtifacts.length === 42 && new Set(requiredArtifacts).size === 42,
+  "build-artifact manifest is complete (43 files: 7 build outputs + 36 SQL migrations)",
+  requiredArtifacts.length === 43 && new Set(requiredArtifacts).size === 43,
   `manifest lists ${String(requiredArtifacts.length)} entries / ${String(new Set(requiredArtifacts).size)} unique`,
 );
 check(
@@ -158,6 +161,7 @@ const clientText = existsSync(clientPath) ? readFileSync(clientPath, "utf8") : "
 const hostText = existsSync(hostPath) ? readFileSync(hostPath, "utf8") : "";
 const corpusWorkerText = existsSync(corpusWorkerPath) ? readFileSync(corpusWorkerPath, "utf8") : "";
 const stationWorkerText = existsSync(stationWorkerPath) ? readFileSync(stationWorkerPath, "utf8") : "";
+const avatarWorkerText = existsSync(avatarWorkerPath) ? readFileSync(avatarWorkerPath, "utf8") : "";
 const testExportsText = existsSync(testExportsPath) ? readFileSync(testExportsPath, "utf8") : "";
 const dtsText = existsSync(dtsPath) ? readFileSync(dtsPath, "utf8") : "";
 
@@ -201,6 +205,15 @@ check(
     && !stationWorkerText.includes("from \"../")
     && !stationWorkerText.includes("from '../"),
 );
+check(
+  "avatar-worker-v2 asset is standalone ESM with protocol 2/version/capability exports",
+  /\bexport\b/.test(avatarWorkerText)
+  && avatarWorkerText.includes("AVATAR_WORKER_PROTOCOL_VERSION")
+  && avatarWorkerText.includes("AVATAR_WORKER_V2_VERSION")
+  && avatarWorkerText.includes("AVATAR_WORKER_CAPABILITIES")
+  && !avatarWorkerText.includes("from \"../")
+  && !avatarWorkerText.includes("from '../"),
+);
 
 check(
   "lib/tsconfig.build.json is not generated (machine-specific paths stay in git-ignored .tmp/)",
@@ -228,7 +241,8 @@ check(
     ["lib/client.js", clientText],
     ["lib/index.d.ts", dtsText],
     ["lib/corpus-worker.js", corpusWorkerText],
-    ["lib/station-worker.mjs", stationWorkerText],
+  ["lib/station-worker.mjs", stationWorkerText],
+  ["lib/avatar-worker-v2.mjs", avatarWorkerText],
     ["lib/test-exports.js", testExportsText],
   ];
   const leaked = shipped
@@ -281,15 +295,19 @@ if (!existsSync(STAMP_PATH)) {
   );
   const unexpectedArtifacts = stampedKeys.filter((name) => !expectedSet.has(name)).sort();
   check(
-    "build-stamp artifact manifest equals the full 40-file build-artifact set",
+  "build-stamp artifact manifest equals the full 43-file build-artifact set",
     missingArtifacts.length === 0 && unexpectedArtifacts.length === 0 && stampedKeys.length === requiredArtifacts.length,
     `missing=[${missingArtifacts.join(", ")}] unexpected=[${unexpectedArtifacts.join(", ")}] stamped=${String(stampedKeys.length)}`,
   );
   const currentArtifacts = artifactFingerprints(LIB, requiredArtifacts);
   check(
-    "build-stamp artifact manifest includes station-worker.mjs",
-    Object.prototype.hasOwnProperty.call(stampedArtifacts, "station-worker.mjs"),
-  );
+  "build-stamp artifact manifest includes station-worker.mjs",
+  Object.prototype.hasOwnProperty.call(stampedArtifacts, "station-worker.mjs"),
+);
+check(
+  "build-stamp artifact manifest includes avatar-worker-v2.mjs",
+  Object.prototype.hasOwnProperty.call(stampedArtifacts, "avatar-worker-v2.mjs"),
+);
   for (const name of requiredArtifacts) {
     const expectedSha = stampedArtifacts[name];
     check(

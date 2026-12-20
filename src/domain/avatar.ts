@@ -224,6 +224,7 @@ export type AvatarErrorCode =
   | "STALE_ROW_VERSION"
   | "REMOTE_SESSION_BUSY"
   | "LEASE_EXPIRED"
+  | "STATION_ACL_UNSAFE"
   | "OUTBOX_INVALID_TRANSITION"
   | "INBOX_ITEM_NOT_FOUND"
   | "REPORT_REQUIRED"
@@ -710,6 +711,49 @@ export interface AvatarJobEnvelopeV1 {
   readonly timeoutMs: number;
   readonly createdAt: string;
   readonly idempotencyKey: string;
+  /** Runtime revision: server-authoritative resume intent from endpoint.remoteSessionId. */
+  readonly requestedSessionId?: string | null;
+  /** Runtime revision: empty array means collect all ordinary workspace artifacts. */
+  readonly artifactPaths?: readonly string[];
+  /** Runtime revision: worker-enforced artifact collection ceilings. */
+  readonly limits?: {
+    readonly maxArtifacts: number;
+    readonly maxArtifactBytes: number;
+    readonly maxTotalArtifactBytes: number;
+  };
+  /** Runtime revision: sha256Tag(canonicalJson(envelope without envelopeSha256)). */
+  readonly envelopeSha256?: string;
+}
+
+const RUNTIME_BROAD_SIDS: ReadonlySet<string> = new Set([
+  "S-1-1-0", "S-1-5-4", "S-1-5-11", "S-1-5-32-545", "S-1-5-32-546",
+]);
+
+/**
+ * Runtime revision capability matrix gate. A protocol-2 endpoint is dispatchable only when the
+ * owner-probed capability record proves a v2 persistent worker plus a safe ACL probe over an
+ * exact SID allowlist. Missing/mismatched capabilities are explicit legacy/unavailable states,
+ * never a silent fallback to v1.
+ */
+export function isValidAvatarRuntimeCapabilities(raw: unknown): boolean {
+  if (!isPlainRecord(raw)) return false;
+  const workerVersion = typeof raw.workerVersion === "string" ? raw.workerVersion : "";
+  const major = /^(\d+)\./.exec(workerVersion);
+  if (!major || Number(major[1]) < 2) return false;
+  if (raw.protocolVersion !== 2) return false;
+  if (!Array.isArray(raw.capabilities)) return false;
+  const caps = raw.capabilities.map((x) => String(x));
+  if (!caps.includes("avatarJobs") || !caps.includes("persistentSession")) return false;
+  if (raw.aclSafe !== true) return false;
+  const sids = Array.isArray(raw.allowedSids)
+    ? raw.allowedSids
+    : (isPlainRecord(raw.acl) && Array.isArray(raw.acl.allowedSids) ? raw.acl.allowedSids : []);
+  if (sids.length === 0 || sids.length > 8) return false;
+  for (const rawSid of sids) {
+    const sid = String(rawSid).trim().toUpperCase();
+    if (!/^S-\d+(-\d+)+$/.test(sid) || RUNTIME_BROAD_SIDS.has(sid)) return false;
+  }
+  return true;
 }
 
 /** Relay/Worker v2 injection port. Phase1B/Worker v2 implements it; Phase1A tests use a fake. */
