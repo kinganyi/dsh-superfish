@@ -417,7 +417,7 @@ export function ProjectRosterBar(props: {
             </Badge>
           )}
           <span style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
-            推进组成员 {steeringMemberCount} 位
+            推进组成员 {steeringMemberCount} 位 · 未 @ 默认发给项目经理
           </span>
         </div>
         <button

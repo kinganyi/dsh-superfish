@@ -44,6 +44,7 @@ import {
   computeAvatarContextBundleHash,
   computeAvatarInputManifestHash,
   contextRefsForHash,
+  decideAvatarEndpointUsability,
   deriveAvatarIdempotencyKey,
   isTerminalAvatarJobStatus,
   isValidAvatarRuntimeCapabilities,
@@ -54,6 +55,7 @@ import {
   type AvatarArtifactRecord,
   type AvatarContextBundleV1,
   type AvatarEndpointRecord,
+  type AvatarEndpointRouteSnapshot,
   type AvatarEndpointState,
   type AvatarEndpointSummary,
   type AvatarError,
@@ -489,35 +491,7 @@ export class AvatarService {
     member: ProjectMembershipView,
     endpoint: AvatarEndpointRecord | null,
   ): { readonly ok: true; readonly endpoint: AvatarEndpointRecord } | { readonly ok: false; readonly error: AvatarError } {
-    if (!endpoint) {
-      if (member.runtimeNodeId !== null && member.runtimeNodeId !== undefined && String(member.runtimeNodeId).trim() !== "") {
-        return { ok: false, error: avatarErr("LEGACY_REMOTE", "该成员运行位置为旧驻点，但没有已启用的 v2 avatar endpoint；旧 v1 路径保持不变，不静默降级为 v2") };
-      }
-      return { ok: false, error: avatarErr("MEMBERSHIP_NOT_REMOTE", "当前成员是本机运行位置，没有远端分身 endpoint") };
-    }
-    if (member.runtimeNodeId !== endpoint.nodeId) {
-      return { ok: false, error: avatarErr("ENDPOINT_CONFLICT", "成员 runtime_node_id 与当前 endpoint 的驻点不一致，需由 owner 重新原子切换") };
-    }
-    if (!endpoint.enabled) {
-      return { ok: false, error: avatarErr("AVATAR_UNAVAILABLE", "远端分身 endpoint 尚未启用（enabled=0）") };
-    }
-    if (endpoint.protocolVersion < 2) {
-      return { ok: false, error: avatarErr("LEGACY_REMOTE", "远端驻点协议版本低于 v2，不支持持久分身；不静默降级为旧 v1") };
-    }
-    if (!isValidAvatarRuntimeCapabilities(endpoint.capabilities)) {
-      const hasVersion = typeof endpoint.capabilities?.workerVersion === "string";
-      return {
-        ok: false,
-        error: hasVersion
-          ? avatarErr("AVATAR_UNAVAILABLE", "endpoint 的 worker v2/ACL 能力探测未通过或不完整，禁止派发（不回落 v1）")
-          : avatarErr("LEGACY_REMOTE", "endpoint 尚未通过 worker v2 + ACL 能力探测，不能按 v2 持久分身派发；不静默降级 v1"),
-      };
-    }
-    if (endpoint.avatarState === "retired" || endpoint.avatarState === "paused" || endpoint.avatarState === "offline"
-      || endpoint.avatarState === "error" || endpoint.avatarState === "provisioning") {
-      return { ok: false, error: avatarErr("AVATAR_UNAVAILABLE", `远端分身 endpoint 当前状态为 ${endpoint.avatarState}，不可派发`) };
-    }
-    return { ok: true, endpoint };
+    return decideAvatarEndpointUsability(member, endpoint);
   }
 
   // ── Owner-gated endpoint administration ──────────────────────────────────────────────────
@@ -1474,6 +1448,17 @@ export class AvatarService {
 
   getEndpointById(endpointId: string): AvatarEndpointRecord | null {
     return this.store.getEndpoint(endpointId);
+  }
+
+  /**
+   * Read-only routing snapshot for SteeringDispatcher: whether this membership has ever had a v2
+   * endpoint (including retired history) and its current non-retired endpoint, if any. Store
+   * errors propagate so the dispatcher fails closed instead of falling back to the legacy station.
+   */
+  getEndpointRoutingSnapshot(membershipId: string): AvatarEndpointRouteSnapshot {
+    const endpoints = this.store.listEndpointsForMembership(membershipId);
+    const endpoint = this.store.getActiveEndpointForMembership(membershipId);
+    return { endpoint, hasAnyEndpoint: endpoints.length > 0 || endpoint !== null };
   }
 
   /** Read-only artifact metadata lookup for idempotent Relay result reconciliation. */

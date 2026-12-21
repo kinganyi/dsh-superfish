@@ -417,7 +417,7 @@ export function SteeringConsole(props: {
                 props.onSelectRoom(id);
               }} />
             {main ? <small><span className="sf-led" data-tone={activeSteeringMembers.length ? "live" : undefined} />
-              {activeSteeringMembers.length} 位成员 · 可定向唤醒会话
+              {activeSteeringMembers.length} 位成员 · 未 @ 默认发给项目经理，可 @ 成员或角色唤醒
             </small> : <small title={room?.topic}>{room?.topic || "项目专项讨论组"}</small>}
           </div>
           <button

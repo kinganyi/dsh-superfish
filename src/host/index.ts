@@ -1770,6 +1770,7 @@ function bootRuntime(
     // ADR-2: deterministic auto-intake + event-sourced dispatch/receipt outcomes for the ledger.
     // Fire-and-record only; recipient resolution / hop limit / permissions are unchanged.
     delegationIntake: delegationCoordinator,
+    getAvatarEndpointRoute: (membershipId) => avatarService.getEndpointRoutingSnapshot(membershipId),
   });
 
   const collectAllowedProjectRoots = (): readonly string[] => {

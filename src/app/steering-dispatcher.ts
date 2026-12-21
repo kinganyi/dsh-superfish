@@ -39,6 +39,11 @@ import type { BotDetailView } from "../domain/bots-functions.ts";
 import type { RuntimeNodeView, StationTaskView } from "../domain/runtime-stations.ts";
 import type { ProjectMembershipView } from "../domain/project-governance.ts";
 import type { CallAttributionOptions } from "../domain/engine.ts";
+import {
+  decideAvatarEndpointUsability,
+  type AvatarEndpointRecord,
+  type AvatarEndpointRouteSnapshot,
+} from "../domain/avatar.ts";
 import type { EffectsOutbox } from "./effects-outbox.ts";
 import {
   persistDispatchReceipts,
@@ -159,6 +164,13 @@ export interface SteeringDispatcherOptions {
    * Fire-and-record only: it can never alter recipient resolution, hop limits or delivery.
    */
   readonly delegationIntake?: SteeringDelegationPort | null;
+  /**
+   * v2 remote-avatar routing port: read-only snapshot of a membership's endpoint state.
+   * Provided by the host (AvatarService); absent in old mocks/unit tests keeps legacy behavior.
+   * Any current or historical v2 endpoint routes the target to its local host session instead
+   * of the legacy one-shot station task. Lookup errors fail closed (never fall back to v1).
+   */
+  readonly getAvatarEndpointRoute?: (membershipId: string) => AvatarEndpointRouteSnapshot | null;
 }
 
 export interface PromptSessionParams {
@@ -547,6 +559,7 @@ export class SteeringDispatcher {
   private readonly logger: SteeringDispatcherLoggerLike | null;
   private readonly onRemoteTaskEnqueued: ((task: StationTaskView) => void) | null;
   private readonly delegationIntake: SteeringDelegationPort | null;
+  private readonly getAvatarEndpointRoute: ((membershipId: string) => AvatarEndpointRouteSnapshot | null) | null;
   private readonly activeControllers = new Set<AbortController>();
   private readonly pendingOutcomes = new Map<string, TrackedOutcome>();
   private readonly sessionActiveTurns = new Map<string, { readonly turn: number; readonly startSeq: number | null }>();
@@ -570,6 +583,7 @@ export class SteeringDispatcher {
     this.logger = options.logger ?? null;
     this.onRemoteTaskEnqueued = typeof options.onRemoteTaskEnqueued === "function" ? options.onRemoteTaskEnqueued : null;
     this.delegationIntake = options.delegationIntake ?? null;
+    this.getAvatarEndpointRoute = typeof options.getAvatarEndpointRoute === "function" ? options.getAvatarEndpointRoute : null;
     let unsubscribe: (() => void) | null = null;
     if (typeof options.subscribeSessionEvents === "function") {
       try {
@@ -588,6 +602,41 @@ export class SteeringDispatcher {
     } catch {
       /* ignore */
     }
+  }
+
+  /**
+   * Structured routing hint appended only to the local promptSession text for targets whose seat
+   * has Remote Avatar v2 endpoint history. Uses the shared pure usability check so the reason
+   * matches what AvatarService.dispatch would return. Returns null when there is no v2 history.
+   */
+  private buildAvatarRouteHint(
+    runtimeNodeId: string | null,
+    endpoint: AvatarEndpointRecord | null,
+    hasAnyEndpoint: boolean,
+  ): string | null {
+    if (endpoint) {
+      const decision = decideAvatarEndpointUsability({ runtimeNodeId }, endpoint);
+      if (decision.ok) {
+        const nodeName = endpoint.nodeNameSnapshot?.trim() || "远端驻点";
+        return [
+          "〔推进组路由提示：远端分身〕",
+          `该岗位已启用远端持久分身（驻点：${nodeName}）。本条推进组消息已投递到本机会话，由本地前台 BOT 决定直接在本机回答，或调用 superfish_remote_avatar（action:"dispatch"）把需要远端执行的部分派出。`,
+          "同一条消息只能有一个最终可见回复，避免本地与远端重复回答。",
+        ].join("\n");
+      }
+      return [
+        "〔推进组路由提示：远端分身不可用〕",
+        `该岗位存在远端分身 endpoint，但当前不可用：${decision.error.message}（${decision.error.code}）。`,
+        "请勿回退旧远程驻点；请在本机回答，或如实告知用户。",
+      ].join("\n");
+    }
+    if (hasAnyEndpoint) {
+      return [
+        "〔推进组路由提示：远端分身已退役〕",
+        "该岗位的远端分身已退役，本条走本机会话；请勿回退旧驻点，请在本机回答并提醒所有者核对运行位置/重新绑定。",
+      ].join("\n");
+    }
+    return null;
   }
 
   private async runWithoutInitiator<T>(fn: () => Promise<T>): Promise<T> {
@@ -2838,10 +2887,11 @@ export class SteeringDispatcher {
       const hostSessionId = target.hostSessionId;
       const autoSpawned = false;
 
-      // v3.3 membership-scoped remote routing: decided solely by target.membershipId's runtime_node_id
-      // and/or an already-persisted station task for this (message, membership). Sync DB only — no SSH
-      // and no await in this branch. Old mock engines without the runtime reader keep the
-      // historical local path untouched.
+      // v3.3 membership-scoped remote routing: an already-persisted station task for this
+      // (message, membership) is replayed as-is; otherwise runtime_node_id decides the legacy v1
+      // route unless the seat has Remote Avatar v2 endpoint history (checked below, routes local).
+      // Sync DB only — no SSH and no await in this branch. Old mock engines without the runtime
+      // reader keep the historical local path untouched.
       let runtimeNodeId: string | null = null;
       const hasRuntimeReader = typeof (this.engine as { getMembershipRuntimeNode?: unknown }).getMembershipRuntimeNode === "function";
       if (hasRuntimeReader) {
@@ -2878,7 +2928,37 @@ export class SteeringDispatcher {
           continue;
         }
       }
-      if (runtimeNodeId) {
+      // v2 remote avatar routing: any current/historical v2 endpoint for this seat means the
+      // message MUST reach the local host session (the local foreground BOT decides whether to
+      // call superfish_remote_avatar). Only seats with zero v2 endpoint history may still use
+      // the legacy v1 one-shot station path via runtime_node_id. A lookup error fails closed.
+      let avatarRoute: AvatarEndpointRouteSnapshot | null = null;
+      if (this.getAvatarEndpointRoute) {
+        try {
+          avatarRoute = this.getAvatarEndpointRoute(target.membershipId) ?? null;
+        } catch (err) {
+          this.warn(`avatar endpoint route lookup failed for membership ${target.membershipId}: ${err instanceof Error ? err.message : String(err)}`);
+          receipts.push({
+            membershipId: target.membershipId,
+            botId: target.botId,
+            botName: target.botName,
+            role: target.role,
+            hostSessionId: hostSessionId ?? null,
+            autoSpawned: false,
+            status: "failed",
+            code: "AVATAR_ROUTE_LOOKUP_FAILED",
+            reason: "读取成员远端分身状态失败；为避免误投旧驻点，不会改走旧远程路径",
+          });
+          continue;
+        }
+      }
+      const hasAvatarEndpointHistory =
+        avatarRoute !== null && (avatarRoute.endpoint != null || avatarRoute.hasAnyEndpoint === true);
+      const avatarRouteHint = hasAvatarEndpointHistory
+        ? this.buildAvatarRouteHint(runtimeNodeId, avatarRoute!.endpoint, avatarRoute!.hasAnyEndpoint)
+        : null;
+      const targetPromptText = avatarRouteHint ? `${promptText}\n\n${avatarRouteHint}` : promptText;
+      if (!hasAvatarEndpointHistory && runtimeNodeId) {
         receipts.push(
           this.enqueueRemoteTarget({
             msg,
@@ -2925,7 +3005,7 @@ export class SteeringDispatcher {
       tracker.accepted = true;
       const delivered = await this.promptSession({
         hostSessionId,
-        text: promptText,
+        text: targetPromptText,
         mode: deliveryMode,
         requestId,
         onPreflight: (info) => {
