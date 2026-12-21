@@ -121,19 +121,19 @@ const submit = (rig, target, supersedesDeliveryId) => ok(rig.engine.submitKeyRes
   ...(supersedesDeliveryId ? { supersedesDeliveryId } : {}),
 }), "submit delivery").delivery.deliveryId;
 
-await test("D1. built artifact: control v26 + 39 SQL files + sf_delegation* tables + exported coordinator", async () => {
+await test("D1. built artifact: control v27 + 40 SQL files + sf_delegation* tables + exported coordinator", async () => {
   assert.equal(typeof DelegationCoordinator, "function");
   assert.equal(typeof M1DelegationsStore, "function");
   const counts = {};
   for (const kind of ["control", "memory", "corpus"]) {
     counts[kind] = readdirSync(join(PLUGIN_DIR, "lib", "migrations", kind)).filter((f) => f.endsWith(".sql")).length;
   }
-  assert.deepEqual(counts, { control: 26, memory: 9, corpus: 4 });
-  assert.equal(counts.control + counts.memory + counts.corpus, 39);
+  assert.deepEqual(counts, { control: 27, memory: 9, corpus: 4 });
+  assert.equal(counts.control + counts.memory + counts.corpus, 40);
   const rig = makeHost();
   try {
     const h = ok(rig.engine.getHealth(), "health");
-    assert.equal(h.databases.control.version, 26);
+    assert.equal(h.databases.control.version, 27);
     assert.equal(h.databases.control.ok, true);
     assert.ok(rig.handle.delegations instanceof DelegationCoordinator, "runtime handle exposes delegations coordinator");
     const db = rig.handle.delegations["store"].db;

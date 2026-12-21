@@ -120,22 +120,23 @@ function propose(
   } as Parameters<CompanionSelfStore["proposeCompanionRevision"]>[0]));
 }
 
-describe("Companion self-revision migration 0025 (control v26 after 0026)", () => {
-  it("M1: ships 39 migrations, reaches control v26, and creates the partial unique active index", () => {
+describe("Companion self-revision migration 0025 (control v27 after 0027)", () => {
+  it("M1: ships 40 migrations, reaches control v27, and creates the partial unique active index", () => {
     const control = loadMigrations("control");
-    expect(control).toHaveLength(26);
-    expect(control[control.length - 2]!.name).toBe("0025_v40_companion_self.sql");
-    expect(control[control.length - 1]!.name).toBe("0026_v41_companion_action_capabilities.sql");
-    expect(control[control.length - 1]!.version).toBe(26);
+    expect(control).toHaveLength(27);
+    expect(control[control.length - 3]!.name).toBe("0025_v40_companion_self.sql");
+    expect(control[control.length - 2]!.name).toBe("0026_v41_companion_action_capabilities.sql");
+    expect(control[control.length - 1]!.name).toBe("0027_v42_companion_attempts.sql");
+    expect(control[control.length - 1]!.version).toBe(27);
     expect(loadMigrations("memory")).toHaveLength(9);
     expect(loadMigrations("corpus")).toHaveLength(4);
-    expect(control.length + loadMigrations("memory").length + loadMigrations("corpus").length).toBe(39);
+    expect(control.length + loadMigrations("memory").length + loadMigrations("corpus").length).toBe(40);
 
     const { storage } = openFixture();
     const health = storage.getMigrationHealth();
     expect(health.control.ok).toBe(true);
-    expect(health.control.version).toBe(26);
-    expect(Number(storage.controlDb.prepare("PRAGMA user_version").get()?.user_version)).toBe(26);
+    expect(health.control.version).toBe(27);
+    expect(Number(storage.controlDb.prepare("PRAGMA user_version").get()?.user_version)).toBe(27);
     const tables = storage.controlDb.prepare(
       "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('sf_companion_identity','sf_companion_self_revisions') ORDER BY name",
     ).all().map((row) => String(row.name));
@@ -183,19 +184,21 @@ describe("Companion self-revision migration 0025 (control v26 after 0026)", () =
     const legacyRecords = db.prepare("SELECT * FROM sf_companion_records").all();
 
     const upgraded = ensureMigrations(db as unknown as SqlDatabase, "control");
-    expect(upgraded).toEqual({ applied: 2, version: 26 });
+    expect(upgraded).toEqual({ applied: 3, version: 27 });
     const ledger = db.prepare("SELECT name, checksum FROM sf_migrations WHERE version=25").get() as {
       name: string; checksum: string;
     };
     expect(ledger.name).toBe("0025_v40_companion_self.sql");
-    expect(ledger.checksum).toBe(all[all.length - 2]!.checksum);
+    expect(ledger.checksum).toBe(all[all.length - 3]!.checksum);
     expect(db.prepare("SELECT name FROM sf_migrations WHERE version=26").get()?.name)
       .toBe("0026_v41_companion_action_capabilities.sql");
-    expect(Number((db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version)).toBe(26);
+    expect(db.prepare("SELECT name FROM sf_migrations WHERE version=27").get()?.name)
+      .toBe("0027_v42_companion_attempts.sql");
+    expect(Number((db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version)).toBe(27);
     db.close();
 
     const storage = openStorage(dir);
-    expect(storage.getMigrationHealth().control.version).toBe(26);
+    expect(storage.getMigrationHealth().control.version).toBe(27);
     expect(storage.controlDb.prepare("SELECT * FROM sf_companion_profile").all()).toEqual(legacyProfile);
     expect(storage.controlDb.prepare("SELECT * FROM sf_companion_messages").all()).toEqual(legacyMessages);
     expect(storage.controlDb.prepare("SELECT * FROM sf_companion_records").all()).toEqual(legacyRecords);

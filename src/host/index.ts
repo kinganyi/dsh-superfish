@@ -500,6 +500,50 @@ export type {
   ListCompanionActionCapabilitiesOptions,
   RevokeAllCompanionActionCapabilitiesResult,
 } from "../storage/companion-action-store.ts";
+// Gate1 P1-3: durable Companion attempt ledger and model-run accounting exports for later host
+// wiring. No route, service, model invocation, retry scheduler or prompt retention is wired here.
+export {
+  COMPANION_ATTEMPT_DELIVERIES,
+  COMPANION_ATTEMPT_FINISH_KINDS,
+  COMPANION_ATTEMPT_LIMITS,
+  COMPANION_ATTEMPT_REASON_CODES,
+  COMPANION_ATTEMPT_STATES,
+  COMPANION_ATTEMPT_SURFACES,
+  COMPANION_ATTEMPT_TERMINAL_STATES,
+  COMPANION_MODEL_ENGINES,
+  COMPANION_MODEL_FALLBACK_KINDS,
+  CompanionAttemptError,
+  isCompanionAttemptSuccessful,
+} from "../domain/companion-attempt.ts";
+export { CompanionAttemptStore } from "../storage/companion-attempt-store.ts";
+export type {
+  BeginCompanionAttemptInput,
+  BeginCompanionAttemptResult,
+  CompanionAttemptDelivery,
+  CompanionAttemptErrorCode,
+  CompanionAttemptFinishKind,
+  CompanionAttemptListOptions,
+  CompanionAttemptReasonCode,
+  CompanionAttemptReasonInput,
+  CompanionAttemptRecovery,
+  CompanionAttemptRouteMeta,
+  CompanionAttemptState,
+  CompanionAttemptSurface,
+  CompanionAttemptTerminalState,
+  CompanionAttemptUsage,
+  CompanionAttemptView,
+  CompanionModelEngine,
+  CompanionModelFallbackKind,
+  CompanionModelRunView,
+  ExplicitRetryCompanionAttemptInput,
+  FinalizeCompanionAttemptInput,
+  MarkCompanionAttemptReceivingInput,
+  MarkCompanionAttemptSentInput,
+  RecordCompanionModelRunInput,
+  RecoverStaleCompanionAttemptsInput,
+  RecoverStaleCompanionAttemptsResult,
+} from "../domain/companion-attempt.ts";
+export type { CompanionAttemptStoreOptions } from "../storage/companion-attempt-store.ts";
 export {
   admissionStateLookupFromEngine,
   DesktopChatError,
