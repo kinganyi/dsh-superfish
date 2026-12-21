@@ -267,7 +267,10 @@ export class CompanionStore {
         }
       }
       const now = nowIso();
-      const id = input.threadId ?? "ct_" + generateUlid();
+      const id = input.threadId
+        ?? (input.newThreadId === undefined
+          ? "ct_" + generateUlid()
+          : stringValue(input.newThreadId, 128, "对话标识"));
       if (input.threadId == null) {
         this.db.prepare("INSERT INTO sf_companion_threads(id,title,created_at,updated_at) VALUES (?,?,?,?)")
           .run(id, makeSnippet(text, 40).toWellFormed(), now, now);

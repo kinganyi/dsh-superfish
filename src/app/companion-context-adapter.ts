@@ -26,6 +26,17 @@ import { relevantRecords } from "./companion-evidence.ts";
 import { conversationWindow } from "./companion-local.ts";
 import type { CompanionInquiry } from "./companion-inquiry.ts";
 import type { CompanionSelfStore } from "../storage/companion-self-store.ts";
+import type { CompanionAttemptStore } from "../storage/companion-attempt-store.ts";
+import type {
+  CompanionAttemptRequestBinding,
+  ModelRunObserver,
+} from "./companion-attempt-runtime.ts";
+
+export type {
+  CompanionAttemptRequestBinding,
+  CompanionModelRunObservation,
+  ModelRunObserver,
+} from "./companion-attempt-runtime.ts";
 
 /** Explicit opt-in configuration for the Context V2 direct-inquiry path. */
 export interface CompanionContextV2Options {
@@ -40,6 +51,26 @@ export interface CompanionContextV2Options {
   readonly activeSelection?: (self: CompanionSelfStore) => ContextSelfSelection;
   /** Optional diagnostics receiver for the assembled manifest/budget (never model-facing). */
   readonly observe?: (assembled: AssembledContext) => void;
+  /**
+   * Optional durable attempt ledger (existing store over the control DB; never constructed or
+   * migrated here). Absent → the opt-in path behaves exactly as before and never calls `begin`.
+   * With it, the inquiry persists `begin`→`markSent` before the provider stream and settles
+   * failures itself. A successful direct `inquireCompanion` caller still owns committing its
+   * reply and calling `attemptStore.finalize` (HomeService does both); without that the attempt
+   * remains `sent` and is never promoted to success by the inquiry.
+   */
+  readonly attemptStore?: CompanionAttemptStore;
+  /**
+   * Trusted request binding for `attemptStore`; the host (HomeService) supplies the real
+   * requestId and ledger threadId. Missing while `attemptStore` is set fails closed before any
+   * model call. Never populated from model text.
+   */
+  readonly attemptRequest?: CompanionAttemptRequestBinding;
+  /**
+   * Optional observer of the actual model call (route, finish kind, timing, and usage only when
+   * the stream reported it). Diagnostics only; exceptions thrown by it are ignored.
+   */
+  readonly observeModelRun?: ModelRunObserver;
 }
 
 /** Typed model-side failures of the opt-in path. No provider exception text is included. */

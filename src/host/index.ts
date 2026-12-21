@@ -13,6 +13,10 @@
  */
 import { dirname, join, resolve } from "node:path";
 import { HomeService } from "../app/home-service.ts";
+import {
+  CompanionAttemptRuntimeError,
+  companionAttemptHttpStatus,
+} from "../app/companion-attempt-runtime.ts";
 import { LibraryService } from "../app/library-service.ts";
 import { LibraryStore } from "../storage/library-store.ts";
 import { createProjectSecretCodec } from "./project-secret.ts";
@@ -1970,6 +1974,9 @@ function bootRuntime(
               notice: turn.assistant.notice ?? null,
             };
           } catch (err) {
+            if (err instanceof CompanionAttemptRuntimeError) {
+              throw new DesktopChatError(companionAttemptHttpStatus(err.code), err.code, err.message);
+            }
             if (err instanceof CompanionError) {
               const status = err.code === "NOT_FOUND" ? 404 : err.code === "CONFLICT" ? 409 : err.code === "INVALID" ? 400 : 400;
               throw new DesktopChatError(status, err.code, err.message);

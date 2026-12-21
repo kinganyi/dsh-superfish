@@ -1,9 +1,28 @@
-import { CompanionError, type CompanionQuestion, type CompanionTurn } from "../domain/companion.ts";
+import {
+  CompanionError,
+  type CompanionQuestion,
+  type CompanionReply,
+  type CompanionTurn,
+} from "../domain/companion.ts";
+import {
+  isCompanionAttemptSuccessful,
+  type CompanionAttemptReasonCode,
+  type CompanionAttemptView,
+  type FinalizeCompanionAttemptInput,
+} from "../domain/companion-attempt.ts";
 import type { HomeSnapshot } from "../domain/home.ts";
 import type { CompanionStore } from "../storage/companion-store.ts";
+import type { CompanionAttemptStore } from "../storage/companion-attempt-store.ts";
 import { recordSource } from "./companion-evidence.ts";
 import { inquireCompanion } from "./companion-inquiry.ts";
 import type { CompanionContextV2Options } from "./companion-context-adapter.ts";
+import {
+  COMPANION_ATTEMPT_SAFE_MESSAGES,
+  CompanionAttemptRuntimeError,
+  companionAttemptThreadId,
+  recordCompanionModelRunBestEffort,
+  type CompanionModelRunObservation,
+} from "./companion-attempt-runtime.ts";
 
 type InquiryRuntime = Pick<Parameters<typeof inquireCompanion>[0], "engine" | "llm" | "agentDefaultModel" | "agents">;
 type Runtime = InquiryRuntime & {
@@ -18,6 +37,23 @@ type Runtime = InquiryRuntime & {
    */
   readonly resolveContextV2?: (threadId: string | undefined) => CompanionContextV2Options | undefined;
 };
+
+/** One idempotent retry only; `finalize` is replay-safe, and a storage outage must stay visible. */
+function finalizeAttemptWithRetry(
+  store: CompanionAttemptStore,
+  attemptId: string,
+  input: FinalizeCompanionAttemptInput,
+): boolean {
+  for (let pass = 0; pass < 2; pass += 1) {
+    try {
+      const result = store.finalize(attemptId, input);
+      if (result.ok) return isCompanionAttemptSuccessful(result.data);
+    } catch {
+      /* retry once; the persisted attempt remains the authority */
+    }
+  }
+  return false;
+}
 
 /** One owner, one active turn. Never hold a DB transaction over the network. */
 export class HomeService {
@@ -68,12 +104,142 @@ export class HomeService {
     if (this.disposed || this.active) throw new CompanionError("CONFLICT", "上一条回复正在生成，请稍候或先停止。");
   }
 
+  private contextV2For(threadId: string | undefined): CompanionContextV2Options | undefined {
+    return this.deps.resolveContextV2 ? this.deps.resolveContextV2(threadId) : this.deps.contextV2;
+  }
+
+  /**
+   * A committed conversation turn can exist while its attempt is still `sent` when finalize
+   * failed after `commitTurn`. A replay with the same requestId never calls the model: it either
+   * confirms the already-committed ids idempotently or refuses a terminal non-success attempt.
+   */
+  private reconcileReplayedAttempt(
+    store: NonNullable<CompanionContextV2Options["attemptStore"]>,
+    attempt: CompanionAttemptView,
+    prior: CompanionTurn,
+    input: CompanionQuestion,
+  ): CompanionTurn {
+    const delivery = input.delivery === "desktop-pet" ? "desktop-pet" : null;
+    const surface = delivery === "desktop-pet" ? "desktop-pet" : "home";
+    if (
+      attempt.threadId !== prior.thread.id
+      || attempt.previousMessageId !== (input.previousId ?? null)
+      || attempt.surface !== surface
+      || attempt.delivery !== delivery
+    ) {
+      throw new CompanionAttemptRuntimeError("ATTEMPT_CONFLICT", COMPANION_ATTEMPT_SAFE_MESSAGES.conflict);
+    }
+    switch (attempt.state) {
+      case "final":
+        if (attempt.assistantMessageId === prior.assistant.id && attempt.turnId === prior.user.id) return prior;
+        throw new CompanionAttemptRuntimeError("ATTEMPT_CONFLICT", COMPANION_ATTEMPT_SAFE_MESSAGES.conflict);
+      case "unknown":
+        throw new CompanionAttemptRuntimeError("ATTEMPT_UNKNOWN", COMPANION_ATTEMPT_SAFE_MESSAGES.unknown);
+      case "sent":
+      case "receiving": {
+        // Context V2 only commits a reply produced with finishKind === "stop".
+        const finalized = finalizeAttemptWithRetry(store, attempt.id, {
+          assistantMessageId: prior.assistant.id, turnId: prior.user.id, finishKind: "stop",
+        });
+        if (!finalized) {
+          throw new CompanionAttemptRuntimeError(
+            "ATTEMPT_FINALIZE_FAILED", COMPANION_ATTEMPT_SAFE_MESSAGES.finalizeFailed,
+          );
+        }
+        return prior;
+      }
+      default:
+        throw new CompanionAttemptRuntimeError("ATTEMPT_CONFLICT", COMPANION_ATTEMPT_SAFE_MESSAGES.replayTerminal);
+    }
+  }
+
+  /**
+   * Best-effort settlement after the model returned but the turn could not be committed. No
+   * user-visible success exists, so `interrupted` (never `final`) is recorded when the attempt is
+   * still non-terminal; a storage failure here simply leaves it for stale recovery.
+   */
+  private settleAttemptAfterModel(
+    store: CompanionAttemptStore,
+    requestId: string,
+    action: "interrupt" | "unknown",
+    reason: CompanionAttemptReasonCode,
+    observation: CompanionModelRunObservation | null = null,
+  ): void {
+    try {
+      const attempt = store.getByRequestId(requestId);
+      if (!attempt || (attempt.state !== "sent" && attempt.state !== "receiving")) return;
+      if (action === "interrupt") store.interrupt(attempt.id, { reasonCode: reason });
+      else store.markUnknown(attempt.id, { reasonCode: reason });
+      if (observation) {
+        recordCompanionModelRunBestEffort(store, attempt.id, observation, {
+          finishKind: observation.finishKind, errorCode: reason,
+        });
+      }
+    } catch {
+      /* The attempt stays non-terminal and remains visible to stale recovery. */
+    }
+  }
+
+  /**
+   * `final` is written only after `commitTurn` succeeded. A successful finalize is followed by a
+   * best-effort model-run accounting enrichment (usage is recorded only when actually observed).
+   * A finalize failure makes the request fail with a safe retryable code; the same requestId
+   * re-enters through `reconcileReplayedAttempt` and finalizes the committed ids without a model.
+   */
+  private finalizeCommittedAttempt(
+    store: CompanionAttemptStore,
+    requestId: string,
+    turn: CompanionTurn,
+    observation: CompanionModelRunObservation | null,
+  ): void {
+    const attempt = store.getByRequestId(requestId);
+    if (!attempt) {
+      if (!observation) return; // A local proposal/answer never entered the model/attempt path.
+      throw new CompanionAttemptRuntimeError(
+        "ATTEMPT_FINALIZE_FAILED", COMPANION_ATTEMPT_SAFE_MESSAGES.finalizeFailed,
+      );
+    }
+    if (attempt.state === "final") {
+      if (attempt.assistantMessageId === turn.assistant.id && attempt.turnId === turn.user.id) return;
+      throw new CompanionAttemptRuntimeError(
+        "ATTEMPT_FINALIZE_FAILED", COMPANION_ATTEMPT_SAFE_MESSAGES.finalizeFailed,
+      );
+    }
+    const usage = observation?.usage ?? undefined;
+    // Record actual model accounting before finalize: a finalize(usage) replay validates this
+    // same run, while a usage-less finalize still leaves the pre-recorded run intact.
+    if (observation) {
+      recordCompanionModelRunBestEffort(store, attempt.id, observation, { finishKind: "stop", errorCode: null });
+    }
+    const finalized = finalizeAttemptWithRetry(store, attempt.id, {
+      assistantMessageId: turn.assistant.id,
+      turnId: turn.user.id,
+      finishKind: "stop",
+      ...(usage ? { usage } : {}),
+    });
+    if (!finalized) {
+      throw new CompanionAttemptRuntimeError(
+        "ATTEMPT_FINALIZE_FAILED", COMPANION_ATTEMPT_SAFE_MESSAGES.finalizeFailed,
+      );
+    }
+  }
+
   async ask(input: CompanionQuestion, signal: AbortSignal): Promise<CompanionTurn> {
     this.assertIdle();
     const { threadId, originId } = input;
     const text = input.text.trim();
     const prior = this.store.replayTurn({ ...input, text });
-    if (prior) return prior;
+    if (prior) {
+      const replayV2 = this.deps.contextV2?.attemptStore || this.deps.resolveContextV2
+        ? this.contextV2For(prior.thread.id)
+        : undefined;
+      const replayAttempts = replayV2?.attemptStore;
+      if (replayAttempts) {
+        const attempt = replayAttempts.getByRequestId(input.requestId);
+        if (attempt) return this.reconcileReplayedAttempt(replayAttempts, attempt, prior, input);
+      }
+      return prior;
+    }
     // Read enough rounds for conversationWindow to still select seven usable rounds after
     // local-only/pending/revoked-source rounds are filtered out.
     const history = threadId ? this.store.messages(threadId, { limit: 40 }) : [];
@@ -89,9 +255,47 @@ export class HomeService {
     const combined = AbortSignal.any([signal, ctrl.signal, AbortSignal.timeout(70000)]);
     try {
       combined.throwIfAborted();
-      const contextV2 = this.deps.resolveContextV2
-        ? this.deps.resolveContextV2(threadId)
-        : this.deps.contextV2;
+      let contextV2 = this.contextV2For(threadId);
+      let attemptStore: CompanionAttemptStore | undefined;
+      let newThreadId: string | undefined;
+      let modelRun: CompanionModelRunObservation | null = null;
+      if (contextV2) {
+        const callerObserver = contextV2.observeModelRun;
+        if (contextV2.attemptStore) {
+          attemptStore = contextV2.attemptStore;
+          // The ledger needs a thread id before any model call. For a brand-new conversation
+          // derive the real id deterministically and hand it to commitTurn, so
+          // attempt.threadId === thread.id and same-requestId replays keep the same binding.
+          let ownerId: string;
+          try {
+            ownerId = contextV2.selfStore.getIdentity().ownerId;
+          } catch {
+            throw new CompanionAttemptRuntimeError("ATTEMPT_NOT_SENT", COMPANION_ATTEMPT_SAFE_MESSAGES.notSent);
+          }
+          const ledgerThreadId = threadId ?? companionAttemptThreadId(ownerId, input.requestId);
+          if (threadId === undefined) newThreadId = ledgerThreadId;
+          contextV2 = {
+            ...contextV2,
+            attemptRequest: {
+              requestId: input.requestId,
+              threadId: ledgerThreadId,
+              previousMessageId: input.previousId ?? null,
+            },
+            observeModelRun: (observation) => {
+              modelRun = observation;
+              try { callerObserver?.(observation); } catch { /* diagnostics only */ }
+            },
+          };
+        } else if (callerObserver) {
+          contextV2 = {
+            ...contextV2,
+            observeModelRun: (observation) => {
+              modelRun = observation;
+              try { callerObserver(observation); } catch { /* diagnostics only */ }
+            },
+          };
+        }
+      }
       const reply = await inquireCompanion({
         engine: this.deps.engine, llm: this.deps.llm, agentDefaultModel: this.deps.agentDefaultModel,
         agents: this.deps.agents, signal: combined, modelRef, allowContext, identity: { id, createdAt },
@@ -105,10 +309,57 @@ export class HomeService {
           return r ? { ...recordSource(r), done: r.done } : null;
         },
       });
-      combined.throwIfAborted();
+      if (attemptStore) {
+        try {
+          combined.throwIfAborted();
+        } catch (error) {
+          // The model returned but the caller went away before anything was committed.
+          this.settleAttemptAfterModel(
+            attemptStore, input.requestId, "unknown",
+            signal.aborted ? "client_disconnected" : ctrl.signal.aborted ? "owner_cancelled" : "provider_timeout",
+            modelRun,
+          );
+          throw error;
+        }
+      } else {
+        combined.throwIfAborted();
+      }
       // `localAnswer` marks every locally produced reply `localOnly: true`, including
       // fallbacks while a model is selected. Never derive that boundary from `modelRef`.
-      return this.store.commitTurn({ ...input, text, reply: reply.localOnly ? { ...reply, localOnly: true } : reply });
+      const commitReply: CompanionReply = reply.localOnly ? { ...reply, localOnly: true } : reply;
+      let committed: CompanionTurn;
+      try {
+        committed = this.store.commitTurn({
+          ...input, text,
+          ...(newThreadId === undefined ? {} : { newThreadId }),
+          reply: commitReply,
+        });
+      } catch (error) {
+        if (!attemptStore) throw error;
+        // `commitTurn` is transactional; only a real landed turn may proceed to finalize. If the
+        // error happened after the transaction committed, recover it via the stored requestId.
+        let landed: CompanionTurn | null = null;
+        try {
+          landed = this.store.replayTurn({ ...input, text });
+        } catch {
+          landed = null;
+        }
+        if (landed && landed.assistant.text === reply.text) {
+          committed = landed;
+        } else {
+          // The model returned, but no assistant message was committed: never final.
+          this.settleAttemptAfterModel(
+            attemptStore, input.requestId, "interrupt",
+            signal.aborted ? "client_disconnected" : ctrl.signal.aborted ? "owner_cancelled" : "result_missing",
+            modelRun,
+          );
+          throw error;
+        }
+      }
+      if (attemptStore) {
+        this.finalizeCommittedAttempt(attemptStore, input.requestId, committed, modelRun);
+      }
+      return committed;
     } finally {
       this.active = undefined;
     }

@@ -15,6 +15,7 @@ import {
   type DshAgentDefaultModelLike,
   type DshAgentsRuntimeLike,
   type DshLlmRuntimeLike,
+  type LlmStreamTextResult,
 } from "./llm-runtime-helper.ts";
 import { asksAboutSystem, gatherEvidence, relevantRecords } from "./companion-evidence.ts";
 import { conversationWindow, localAnswer, localProposal, ownerLocalLookup, pending } from "./companion-local.ts";
@@ -24,6 +25,21 @@ import {
   DESKTOP_PET_BRIEF,
   type CompanionContextV2Options,
 } from "./companion-context-adapter.ts";
+import type {
+  BeginCompanionAttemptResult,
+  CompanionAttemptReasonCode,
+} from "../domain/companion-attempt.ts";
+import {
+  COMPANION_ATTEMPT_SAFE_MESSAGES,
+  CompanionAttemptRuntimeError,
+  companionAttemptChannel,
+  companionAttemptInputDigest,
+  companionAttemptReplayError,
+  companionAttemptRuntimeErrorForCode,
+  recordCompanionModelRunBestEffort,
+  type CompanionModelRunObservation,
+  type ModelRunObserver,
+} from "./companion-attempt-runtime.ts";
 
 export interface CompanionInquiry {
   readonly engine: EngineForPanel;
@@ -193,12 +209,40 @@ async function ask(
   return null;
 }
 
+interface ContextV2CallHooks {
+  /** Runs after route/catalog validation, immediately before the real stream call. */
+  readonly beforeStream?: (route: { provider: string; model: string }) => void;
+  readonly observeModelRun?: ModelRunObserver;
+}
+
+function notifyModelRun(observer: ModelRunObserver | undefined, observation: CompanionModelRunObservation): void {
+  if (!observer) return;
+  try {
+    observer(observation);
+  } catch {
+    /* Diagnostics must never change the conversation outcome. */
+  }
+}
+
+function modelRunErrorCode(
+  reply: LlmStreamTextResult, timedOut: boolean,
+): CompanionAttemptReasonCode | null {
+  if (timedOut) return "provider_timeout";
+  if (reply.threw === true) return "transport_error";
+  if (reply.finishKind === "aborted") return "provider_aborted";
+  if (reply.finishKind === "error" || reply.finishKind === "max-tokens" || reply.finishKind === "tool-calls") {
+    return "provider_error";
+  }
+  return null;
+}
+
 async function askContextV2(
   input: CompanionInquiry,
   llm: DshLlmRuntimeLike,
   route: { provider: string; model: string },
   signal: AbortSignal,
   request: ReturnType<typeof buildCompanionContextV2Request>,
+  hooks?: ContextV2CallHooks,
 ): Promise<CompanionReply> {
   const model = route.provider + "/" + route.model;
   if (model.length > 512 || !model.isWellFormed() || /[\u0000-\u001f]/.test(model)) {
@@ -208,13 +252,29 @@ async function askContextV2(
     throw new CompanionContextV2Error("CONTEXT_MODEL_UNAVAILABLE", "所选模型不在可用目录中，本次未写入任何答复。");
   }
   signal.throwIfAborted();
+  // The attempt ledger must record `sent` before the provider stream is actually opened.
+  hooks?.beforeStream?.(route);
+  const startedAt = new Date().toISOString();
   const reply = await streamLlmText({ llm, agents: input.agents }, {
     ...route, system: request.system, prompt: request.prompt,
     signal, timeoutMs: TURN_TIMEOUT_MS, maxTokens: 3200,
   });
+  const endedAt = new Date().toISOString();
+  const timedOut = reply.timedOut === true || (signal.aborted && !input.signal.aborted);
+  notifyModelRun(hooks?.observeModelRun, {
+    engine: "direct",
+    providerRoute: route.provider,
+    modelRef: route.model,
+    startedAt,
+    endedAt,
+    finishKind: reply.finishKind,
+    timedOut,
+    threw: reply.threw === true,
+    usage: reply.usage ?? null,
+    errorCode: modelRunErrorCode(reply, timedOut),
+  });
   signal.throwIfAborted();
   if (!reply.ok || reply.finishKind !== "stop") {
-    const timedOut = reply.timedOut === true || (signal.aborted && !input.signal.aborted);
     throw timedOut
       ? new CompanionContextV2Error("CONTEXT_MODEL_TIMEOUT", "模型响应超时，本次未写入任何答复。")
       : new CompanionContextV2Error("CONTEXT_MODEL_FAILED", "所选模型未能正常回复，本次未写入任何答复。");
@@ -229,7 +289,159 @@ async function askContextV2(
   return answer;
 }
 
+function postSendFailureReason(
+  error: unknown,
+  observation: CompanionModelRunObservation | null,
+  combined: AbortSignal | undefined,
+  callerSignal: AbortSignal,
+): CompanionAttemptReasonCode {
+  if (callerSignal.aborted) return "owner_cancelled";
+  if (observation?.timedOut) return "provider_timeout";
+  if (observation?.errorCode) return observation.errorCode;
+  if (error instanceof CompanionContextV2Error) {
+    if (error.code === "CONTEXT_MODEL_TIMEOUT") return "provider_timeout";
+    if (error.code === "CONTEXT_MODEL_FAILED" || error.code === "CONTEXT_MODEL_INVALID") return "provider_error";
+  }
+  if (combined?.aborted) return "provider_timeout";
+  return "provider_error";
+}
+
+async function inquireContextV2Attempted(
+  input: CompanionInquiry,
+  options: CompanionContextV2Options,
+  attemptStore: NonNullable<CompanionContextV2Options["attemptStore"]>,
+): Promise<CompanionReply> {
+  input.signal.throwIfAborted();
+  const binding = options.attemptRequest;
+  if (!binding) {
+    throw new CompanionAttemptRuntimeError("ATTEMPT_NOT_SENT", COMPANION_ATTEMPT_SAFE_MESSAGES.notSent);
+  }
+  let ownerId: string;
+  try {
+    // Host-bound owner from the already-existing self store; never supplied by a request body.
+    ownerId = options.selfStore.getIdentity().ownerId;
+  } catch {
+    throw new CompanionAttemptRuntimeError("ATTEMPT_NOT_SENT", COMPANION_ATTEMPT_SAFE_MESSAGES.notSent);
+  }
+  const channel = companionAttemptChannel(input.delivery === "desktop-pet" ? "desktop-pet" : undefined);
+  const inputDigest = companionAttemptInputDigest({
+    text: input.text,
+    threadId: binding.threadId,
+    previousMessageId: binding.previousMessageId ?? null,
+    originId: input.origin?.id ?? null,
+    includeLocalHistory: input.includeLocalHistory === true,
+    delivery: channel.delivery,
+  });
+
+  let begun: BeginCompanionAttemptResult;
+  try {
+    const result = attemptStore.begin({
+      ownerId,
+      requestId: binding.requestId,
+      threadId: binding.threadId,
+      previousMessageId: binding.previousMessageId ?? null,
+      surface: channel.surface,
+      delivery: channel.delivery,
+      inputDigest,
+    });
+    if (!result.ok) throw companionAttemptRuntimeErrorForCode(result.code);
+    begun = result.data;
+  } catch (error) {
+    if (error instanceof CompanionAttemptRuntimeError) throw error;
+    throw new CompanionAttemptRuntimeError("ATTEMPT_STORAGE_FAILED", COMPANION_ATTEMPT_SAFE_MESSAGES.storageFailed);
+  }
+  const attempt = begun.attempt;
+  if (!begun.created) {
+    // Inquiries have no stored reply of their own: an already-final request is a safe conflict here.
+    throw companionAttemptReplayError(attempt, false)
+      ?? new CompanionAttemptRuntimeError("ATTEMPT_CONFLICT", COMPANION_ATTEMPT_SAFE_MESSAGES.replayFinal);
+  }
+
+  let sent = false;
+  let built = false;
+  // Held in one mutable cell because the observer is invoked from inside the stream helper.
+  const runState: { observation: CompanionModelRunObservation | null } = { observation: null };
+  let combined: AbortSignal | undefined;
+  let cleanup: (() => void) | undefined;
+  const callerObserver = options.observeModelRun;
+  const hooks: ContextV2CallHooks = {
+    beforeStream: (route) => {
+      const marked = attemptStore.markSent(attempt.id, {
+        routeMeta: { engine: "direct", providerRoute: route.provider, modelRef: route.model, fallbackKind: null },
+      });
+      if (!marked.ok) {
+        throw new CompanionAttemptRuntimeError("ATTEMPT_NOT_SENT", COMPANION_ATTEMPT_SAFE_MESSAGES.notSent);
+      }
+      sent = true;
+    },
+    observeModelRun: (run) => {
+      runState.observation = run;
+      notifyModelRun(callerObserver, run);
+    },
+  };
+
+  try {
+    const llm = input.llm;
+    if (!llm?.stream) {
+      throw new CompanionContextV2Error("CONTEXT_MODEL_UNAVAILABLE", "当前没有可用的对话模型，本次未写入任何答复。");
+    }
+    // Budget/counter/self/assembler errors reject here, before any model or provider call.
+    const request = buildCompanionContextV2Request(input, options);
+    built = true;
+    input.signal.throwIfAborted();
+    const combinedSignal = createCombinedAbortSignal(input.signal, TURN_TIMEOUT_MS);
+    combined = combinedSignal.signal;
+    cleanup = combinedSignal.cleanup;
+    const signal = combinedSignal.signal;
+    const result = await cancellable(signal, (async () => {
+      const route = await selectedModel(input);
+      signal.throwIfAborted();
+      if (!route) throw new CompanionContextV2Error("CONTEXT_MODEL_UNAVAILABLE", "未选择可用模型，本次未写入任何答复。");
+      return askContextV2(input, llm, route, signal, request, hooks);
+    })());
+    input.signal.throwIfAborted();
+    return result;
+  } catch (error) {
+    const callerAborted = input.signal.aborted;
+    if (!sent) {
+      // Preflight rejection / missing model / ledger markSent failure: never sent, never unknown.
+      const closed = attemptStore.cancel(attempt.id, {
+        reasonCode: callerAborted ? "owner_cancelled" : "requested_expired",
+      });
+      if (!closed.ok) {
+        throw new CompanionAttemptRuntimeError("ATTEMPT_STORAGE_FAILED", COMPANION_ATTEMPT_SAFE_MESSAGES.storageFailed);
+      }
+      if (callerAborted) input.signal.throwIfAborted();
+      if (error instanceof CompanionAttemptRuntimeError) throw error;
+      if (error instanceof CompanionContextV2Error) throw error;
+      if (!built) throw error;
+      if (combined?.aborted) throw new CompanionContextV2Error("CONTEXT_MODEL_TIMEOUT", "模型响应超时，本次未写入任何答复。");
+      throw new CompanionContextV2Error("CONTEXT_MODEL_FAILED", "所选模型未能正常回复，本次未写入任何答复。");
+    }
+    // Once `sent` was persisted, any failure leaves the outcome unknown (never cancelled/failed).
+    const observation = runState.observation;
+    const reason = postSendFailureReason(error, observation, combined, input.signal);
+    const marked = attemptStore.markUnknown(attempt.id, { reasonCode: reason });
+    if (!marked.ok) {
+      throw new CompanionAttemptRuntimeError("ATTEMPT_STORAGE_FAILED", COMPANION_ATTEMPT_SAFE_MESSAGES.storageFailed);
+    }
+    if (observation) {
+      recordCompanionModelRunBestEffort(attemptStore, attempt.id, observation, {
+        finishKind: observation.finishKind, errorCode: reason,
+      });
+    }
+    if (callerAborted) input.signal.throwIfAborted();
+    if (error instanceof CompanionContextV2Error) throw error;
+    if (error instanceof CompanionAttemptRuntimeError) throw error;
+    if (combined?.aborted) throw new CompanionContextV2Error("CONTEXT_MODEL_TIMEOUT", "模型响应超时，本次未写入任何答复。");
+    throw new CompanionContextV2Error("CONTEXT_MODEL_FAILED", "所选模型未能正常回复，本次未写入任何答复。");
+  } finally {
+    cleanup?.();
+  }
+}
+
 async function inquireContextV2(input: CompanionInquiry, options: CompanionContextV2Options): Promise<CompanionReply> {
+  if (options.attemptStore) return inquireContextV2Attempted(input, options, options.attemptStore);
   input.signal.throwIfAborted();
   const llm = input.llm;
   if (!llm?.stream) {
@@ -239,12 +451,15 @@ async function inquireContextV2(input: CompanionInquiry, options: CompanionConte
   const request = buildCompanionContextV2Request(input, options);
   input.signal.throwIfAborted();
   const { signal, cleanup } = createCombinedAbortSignal(input.signal, TURN_TIMEOUT_MS);
+  const hooks: ContextV2CallHooks | undefined = options.observeModelRun
+    ? { observeModelRun: (run) => notifyModelRun(options.observeModelRun, run) }
+    : undefined;
   try {
     const result = await cancellable(signal, (async () => {
       const route = await selectedModel(input);
       signal.throwIfAborted();
       if (!route) throw new CompanionContextV2Error("CONTEXT_MODEL_UNAVAILABLE", "未选择可用模型，本次未写入任何答复。");
-      return askContextV2(input, llm, route, signal, request);
+      return askContextV2(input, llm, route, signal, request, hooks);
     })());
     input.signal.throwIfAborted();
     return result;

@@ -14,10 +14,20 @@ import type { DeciderView } from "../domain/executors-policy.ts";
 
 export type DshFinishReasonKind = "stop" | "tool-calls" | "max-tokens" | "aborted" | "error";
 
+/** Optional per-stream token usage. Missing/null means unknown and is never defaulted to zero. */
+export interface DshLlmStreamUsage {
+  readonly inputTokens?: number | null;
+  readonly outputTokens?: number | null;
+  readonly cacheReadTokens?: number | null;
+  readonly cacheWriteTokens?: number | null;
+  readonly reasoningTokens?: number | null;
+}
+
 export interface DshLlmStreamChunk {
   readonly type: string;
   readonly text?: string;
   readonly delta?: string;
+  readonly usage?: DshLlmStreamUsage | null;
   readonly reason?: {
     readonly kind?: DshFinishReasonKind;
     readonly message?: string;
@@ -105,6 +115,40 @@ export interface LlmStreamTextResult {
   readonly errorMsg?: string;
   readonly timedOut?: boolean;
   readonly threw?: boolean;
+  /** Present only when the provider actually reported usage on a stream chunk. */
+  readonly usage?: DshLlmStreamUsage;
+}
+
+const USAGE_FIELDS = [
+  "inputTokens",
+  "outputTokens",
+  "cacheReadTokens",
+  "cacheWriteTokens",
+  "reasoningTokens",
+] as const;
+
+function sanitizeStreamUsage(value: unknown): DshLlmStreamUsage | null {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+  const raw = value as Record<string, unknown>;
+  const out: Partial<Record<(typeof USAGE_FIELDS)[number], number | null>> = {};
+  let seen = false;
+  for (const field of USAGE_FIELDS) {
+    const metric = raw[field];
+    if (metric === undefined) continue;
+    if (metric === null) {
+      out[field] = null;
+      seen = true;
+    } else if (typeof metric === "number" && Number.isSafeInteger(metric) && metric >= 0) {
+      out[field] = metric;
+      seen = true;
+    }
+  }
+  return seen ? out : null;
+}
+
+function mergeStreamUsage(previous: DshLlmStreamUsage | null, next: DshLlmStreamUsage | null): DshLlmStreamUsage | null {
+  if (!next) return previous;
+  return { ...(previous ?? {}), ...next };
 }
 
 const PLACEHOLDER_MODEL_REFS = new Set(["model:dsh-default", "dsh-default", "default", "auto"]);
@@ -607,6 +651,7 @@ export async function streamLlmText(
     let collected = "";
     let finishKind: DshFinishReasonKind = "stop";
     let errorMsg: string | undefined;
+    let usage: DshLlmStreamUsage | null = null;
 
     const iterable = deps.llm.stream!({
       provider: params.provider,
@@ -623,6 +668,8 @@ export async function streamLlmText(
     });
 
     for await (const chunk of iterable) {
+      // Usage may ride on any chunk (usually the finish chunk); only explicit numeric counters count.
+      usage = mergeStreamUsage(usage, sanitizeStreamUsage(chunk.usage));
       if (chunk.type === "text-delta" || chunk.type === "text" || chunk.type === "delta") {
         collected += chunk.delta ?? chunk.text ?? "";
       } else if (chunk.type === "finish") {
@@ -646,6 +693,7 @@ export async function streamLlmText(
       text: collected,
       finishKind,
       errorMsg,
+      ...(usage ? { usage } : {}),
     };
   };
 

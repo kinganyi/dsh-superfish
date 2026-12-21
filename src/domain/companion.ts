@@ -126,6 +126,12 @@ export type CompanionDelivery = "desktop-pet";
 
 export interface CompanionTurnInput extends CompanionQuestion {
   readonly reply: CompanionReply;
+  /**
+   * Opt-in preallocated thread id for a brand-new conversation (used by the attempt ledger so
+   * the attempt's threadId is the real committed thread id). Ignored when `threadId` is set and
+   * never part of the request hash; legacy callers leave it undefined.
+   */
+  readonly newThreadId?: string;
 }
 
 export class CompanionError extends Error {

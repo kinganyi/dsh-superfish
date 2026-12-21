@@ -1,4 +1,8 @@
 import { CompanionError, isCompanionRecordKind, type CompanionRecord, type CompanionRecordInput } from "../../domain/companion.ts";
+import {
+  CompanionAttemptRuntimeError,
+  companionAttemptHttpStatus,
+} from "../../app/companion-attempt-runtime.ts";
 import { SAFE_ID_RE, type RouteContext } from "../route-helpers.ts";
 
 function id(value: unknown): string {
@@ -89,6 +93,10 @@ export async function tryHandleHomeRoutes(ctx: RouteContext): Promise<boolean> {
     }
   } catch (err) {
     if (res.destroyed) return true;
+    if (err instanceof CompanionAttemptRuntimeError) {
+      ctx.sendJson(companionAttemptHttpStatus(err.code), false, null, { code: err.code, message: err.message });
+      return true;
+    }
     if (err instanceof CompanionError) {
       const status = err.code === "NOT_FOUND" ? 404 : err.code === "CONFLICT" ? 409 : 400;
       ctx.sendJson(status, false, null, { code: err.code, message: err.message });
