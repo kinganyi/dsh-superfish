@@ -196,4 +196,76 @@ describe("AvatarSection 准备驻点并绑定端点", () => {
     expect(screen.queryByText(/ave_internal-secret-id/)).toBeNull();
     expect(screen.queryByText(/stn_internal-id/)).toBeNull();
   });
+
+  it("lets the owner search the member menu and keeps only matching options", async () => {
+    const optionsWithTwo = {
+      ...bindOptions,
+      memberships: [
+        bindOptions.memberships[0],
+        {
+          membershipId: "mem_2", projectId: "prj_2", projectKey: "other", projectName: "另一个项目",
+          botId: "bot_2", botName: "小助手", title: "测试负责人", role: "leader",
+          sessionUid: "ses_2", sessionTitle: "", runtimeNodeId: "node_1", runtimeNodeName: "演示驻点",
+          endpointId: null, endpointState: null,
+        },
+      ],
+    };
+    stubFetch({ options: optionsWithTwo });
+    render(createElement(AvatarSection, baseProps));
+    const trigger = await screen.findByRole("button", { name: "选择要让哪个岗位开通远端分身" });
+    fireEvent.click(trigger);
+    const search = await screen.findByPlaceholderText("输入项目、助手或岗位名称搜索…");
+    fireEvent.change(search, { target: { value: "另一个" } });
+    await waitFor(() => expect(screen.queryByRole("option", { name: /演示项目/ })).toBeNull());
+    expect(screen.getByRole("option", { name: /另一个项目/ })).toBeTruthy();
+    fireEvent.click(screen.getByRole("option", { name: /另一个项目/ }));
+    await waitFor(() => expect(trigger.textContent ?? "").toContain("另一个项目 · 小助手 · 测试负责人"));
+  });
+
+  it("hides retired avatars from the main list and folds them into a closed archive section", async () => {
+    const overviewWithRetired = {
+      ...overview,
+      endpoints: [
+        {
+          endpoint: {
+            endpointId: "ave_active", membershipId: "mem_1", projectId: "prj_1", nodeId: "node_1",
+            avatarState: "idle", enabled: true, protocolVersion: 2, remoteSessionId: null, fencingToken: 1,
+          },
+          display: {
+            projectName: "在用项目", botName: "超级肥鱼", membershipTitle: "项目经理",
+            membershipRole: "pm", nodeName: "船长花园五只猫会议室",
+          },
+          displayState: "idle", enabled: true, activeJob: null, pendingBridgeCount: 0, pendingInboxCount: 0,
+        },
+        {
+          endpoint: {
+            endpointId: "ave_retired", membershipId: "mem_old", projectId: "prj_old", nodeId: "node_1",
+            avatarState: "retired", enabled: false, protocolVersion: 2, remoteSessionId: null, fencingToken: 1,
+          },
+          display: {
+            projectName: "旧项目", botName: "超级肥鱼", membershipTitle: "旧岗位",
+            membershipRole: "worker", nodeName: "船长花园五只猫会议室",
+          },
+          displayState: "retired", enabled: false, activeJob: null, pendingBridgeCount: 0, pendingInboxCount: 0,
+        },
+      ],
+    };
+    const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit): Promise<FakeResponse> => {
+      const url = String(input);
+      const method = String(init?.method ?? "GET").toUpperCase();
+      if (url === "/superfish/api/avatars/overview" && method === "GET") return Promise.resolve(jsonResponse(overviewWithRetired));
+      if (url === "/superfish/api/avatars/bind-options" && method === "GET") return Promise.resolve(jsonResponse(bindOptions));
+      throw new Error(`unexpected fetch ${method} ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(createElement(AvatarSection, baseProps));
+    expect(await screen.findByText("在用项目 · 超级肥鱼（项目经理）")).toBeTruthy();
+    const summary = screen.getByText(/已退役的分身（1）/);
+    const details = summary.closest("details") as HTMLDetailsElement | null;
+    expect(details).toBeTruthy();
+    expect(details!.open).toBe(false);
+    expect(screen.getByText("旧项目 · 超级肥鱼（旧岗位）").closest("details")).toBe(details);
+    expect(screen.queryByText(/ave_retired/)).toBeNull();
+    expect(screen.getByText(/已开通 1 个岗位/)).toBeTruthy();
+  });
 });

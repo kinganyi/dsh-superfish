@@ -25,18 +25,29 @@ export function SfSelect<T extends string = string>(props: {
   readonly disabled?: boolean;
   readonly style?: CSSProperties;
   readonly ariaLabel?: string;
+  /** Optional in-menu keyword filter (matches label, hint and value). */
+  readonly searchable?: boolean;
+  readonly searchPlaceholder?: string;
 }): ReactNode {
   const id = useId();
   const [open, setOpen] = useState(false);
   const [activeIdx, setActiveIdx] = useState(-1);
+  const [query, setQuery] = useState("");
 
   const rootRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
+  const searchRef = useRef<HTMLInputElement | null>(null);
 
   // Refs keep document listeners stable without churning on every parent re-render
   const optionsRef = useRef(props.options);
   optionsRef.current = props.options;
+  const normalizedQuery = props.searchable ? query.trim().toLowerCase() : "";
+  const visibleOptions = normalizedQuery
+    ? props.options.filter((o) => `${o.label} ${o.hint ?? ""} ${o.value}`.toLowerCase().includes(normalizedQuery))
+    : props.options;
+  const visibleRef = useRef(visibleOptions);
+  visibleRef.current = visibleOptions;
   const onChangeRef = useRef(props.onChange);
   onChangeRef.current = props.onChange;
   const activeIdxRef = useRef(activeIdx);
@@ -45,7 +56,7 @@ export function SfSelect<T extends string = string>(props: {
   const selected = props.options.find((o) => o.value === props.value);
 
   const handleMenuKeyDown = useCallback((e: KeyboardEvent): void => {
-    const opts = optionsRef.current;
+    const opts = visibleRef.current;
     const step = (from: number, delta: number): number => {
       for (let i = from + delta; i >= 0 && i < opts.length; i += delta) {
         if (!opts[i]?.disabled) return i;
@@ -77,11 +88,25 @@ export function SfSelect<T extends string = string>(props: {
     }
   }, []);
 
-  useEffect(()=>{
-    if (open) menuRef.current?.children[activeIdx]?.scrollIntoView({block:"nearest"});
+  useEffect(() => {
+    if (!open) return;
+    const el = menuRef.current?.querySelector(`[data-option-idx="${activeIdx}"]`);
+    if (el && typeof (el as HTMLElement).scrollIntoView === "function") {
+      (el as HTMLElement).scrollIntoView({ block: "nearest" });
+    }
   }, [open, activeIdx]);
 
-  const closeMenu = useCallback(() => setOpen(false), []);
+  // While searching, keep keyboard selection on the first selectable match.
+  useEffect(() => {
+    if (!open || !props.searchable) return;
+    const first = visibleRef.current.findIndex((o) => !o.disabled);
+    setActiveIdx(first);
+  }, [open, props.searchable, query]);
+
+  const closeMenu = useCallback(() => {
+    setOpen(false);
+    setQuery("");
+  }, []);
 
   const { coords, recompute } = useFloatingPopover({
     open,
@@ -99,6 +124,7 @@ export function SfSelect<T extends string = string>(props: {
 
   const openMenu = useCallback(() => {
     if (props.disabled) return;
+    setQuery("");
     recompute();
     const selectedIdx = optionsRef.current.findIndex((o) => o.value === props.value && !o.disabled);
     const firstEnabled = optionsRef.current.findIndex((o) => !o.disabled);
@@ -106,14 +132,18 @@ export function SfSelect<T extends string = string>(props: {
     setOpen(true);
   }, [props.disabled, props.value, recompute]);
 
+  useEffect(() => {
+    if (open && props.searchable) searchRef.current?.focus();
+  }, [open, props.searchable]);
+
   const toggleOpen = useCallback(() => {
     if (props.disabled) return;
     if (open) {
-      setOpen(false);
+      closeMenu();
     } else {
       openMenu();
     }
-  }, [open, openMenu, props.disabled]);
+  }, [open, openMenu, closeMenu, props.disabled]);
 
   return (
     <div
@@ -163,7 +193,53 @@ export function SfSelect<T extends string = string>(props: {
             ...(coords.bottom !== undefined ? { bottom: coords.bottom } : {}),
           }}
         >
-          {props.options.map((opt, idx) => {
+          {props.searchable && (
+            <div style={{ padding: "6px 6px 4px" }}>
+              <input
+                ref={searchRef}
+                type="search"
+                className="sf-input"
+                aria-label={props.searchPlaceholder ?? "搜索选项"}
+                placeholder={props.searchPlaceholder ?? "输入关键字搜索…"}
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (isImeComposing(e)) return;
+                  e.stopPropagation();
+                  const opts = visibleRef.current;
+                  if (e.key === "Tab") {
+                    setOpen(false);
+                    setQuery("");
+                  } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+                    e.preventDefault();
+                    const from = activeIdxRef.current;
+                    const delta = e.key === "ArrowDown" ? 1 : -1;
+                    for (let i = from + delta; i >= 0 && i < opts.length; i += delta) {
+                      if (!opts[i]?.disabled) { setActiveIdx(i); break; }
+                    }
+                  } else if (e.key === "Enter") {
+                    const cur = activeIdxRef.current;
+                    if (cur >= 0 && opts[cur] && !opts[cur].disabled) {
+                      e.preventDefault();
+                      onChangeRef.current(opts[cur]!.value);
+                      setOpen(false);
+                      setQuery("");
+                      triggerRef.current?.focus();
+                    }
+                  } else if (e.key === "Escape") {
+                    e.preventDefault();
+                    setOpen(false);
+                    setQuery("");
+                    triggerRef.current?.focus();
+                  }
+                }}
+              />
+            </div>
+          )}
+          {visibleOptions.length === 0 && (
+            <div style={{ padding: "8px 10px", fontSize: 13, color: "var(--sf-ink-3)" }}>没有找到匹配的选项</div>
+          )}
+          {visibleOptions.map((opt, idx) => {
             const isSelected = opt.value === props.value;
             const isActive = idx === activeIdx;
             const isDisabled = opt.disabled === true;
@@ -173,6 +249,7 @@ export function SfSelect<T extends string = string>(props: {
                 type="button"
                 id={id+"-"+idx}
                 role="option"
+                data-option-idx={idx}
                 aria-selected={isSelected}
                 disabled={isDisabled}
                 aria-disabled={isDisabled || undefined}
@@ -187,6 +264,7 @@ export function SfSelect<T extends string = string>(props: {
                   props.onChange(opt.value);
                   triggerRef.current?.focus();
                   setOpen(false);
+                  setQuery("");
                 }}
               >
                 <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-start", gap: 1, minWidth: 0 }}>
