@@ -5,7 +5,6 @@
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { fetchSuperfish, jsonRequestInit } from "../../api.ts";
 import { Badge } from "../../components/Primitives.tsx";
-import { SfSelect } from "../../components/SfSelect.tsx";
 
 interface AvatarEndpointDisplayDto {
   readonly projectName: string;
@@ -174,9 +173,6 @@ export function AvatarSection(props: AvatarSectionProps): ReactNode {
   const [retryPreviews, setRetryPreviews] = useState<Record<string, RetryPreviewDto>>({});
   const [retryAnswer, setRetryAnswer] = useState<Record<string, string>>({});
   const [bindOptions, setBindOptions] = useState<AvatarBindOptionsDto | null>(null);
-  const [selectedMembershipId, setSelectedMembershipId] = useState("");
-  const [selectedNodeId, setSelectedNodeId] = useState("");
-  const [provisionComponents, setProvisionComponents] = useState(true);
 
   const load = useCallback(async (): Promise<void> => {
     const res = await fetchSuperfish<AvatarOverviewDto>("/avatars/overview");
@@ -199,16 +195,6 @@ export function AvatarSection(props: AvatarSectionProps): ReactNode {
     if (props.isActive) void load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [props.isActive]);
-
-  useEffect(() => {
-    if (!bindOptions) return;
-    const memberCandidates = bindOptions.memberships.filter((m) => !m.endpointId);
-    const nodeCandidates = bindOptions.nodes.filter((n) => n.enabled);
-    setSelectedMembershipId((prev) => (prev && memberCandidates.some((m) => m.membershipId === prev)
-      ? prev : (memberCandidates[0]?.membershipId ?? "")));
-    setSelectedNodeId((prev) => (prev && nodeCandidates.some((n) => n.nodeId === prev)
-      ? prev : (nodeCandidates[0]?.nodeId ?? "")));
-  }, [bindOptions]);
 
   const call = async (key: string, path: string, body: unknown, okMessage: string): Promise<boolean> => {
     setBusyKey(key);
@@ -259,16 +245,15 @@ export function AvatarSection(props: AvatarSectionProps): ReactNode {
     }
   };
 
-  const bindEndpoint = async (): Promise<void> => {
-    if (!selectedMembershipId || !selectedNodeId) return;
-    setBusyKey("bind");
+  // For a member the owner already placed on a remote station, turning on "continuous remote
+  // conversation" is just an upgrade of that existing execution seat — never a new member/node
+  // binding or an extra avatar-use authorization step.
+  const enablePersistentFor = async (membershipId: string, nodeId: string): Promise<void> => {
+    setBusyKey(`persist:${membershipId}`);
     props.onError(null);
     props.onNotice(null);
-    // First-time install runs real SSH discovery, component upload and a DSH canary probe
-    // (~15–30s on a real device). Give it a longer allowance than ordinary interactive requests
-    // so the page does not report a false timeout while the backend completes successfully.
     const res = await fetchSuperfish<{ readonly endpoint: AvatarEndpointSummaryDto }>("/avatars/endpoints", {
-      ...jsonRequestInit({ membershipId: selectedMembershipId, nodeId: selectedNodeId, provision: provisionComponents }),
+      ...jsonRequestInit({ membershipId, nodeId, provision: true }),
       timeoutMs: 180_000,
     });
     setBusyKey(null);
@@ -276,11 +261,7 @@ export function AvatarSection(props: AvatarSectionProps): ReactNode {
       props.onError({ code: res.code, message: res.message });
       return;
     }
-    props.onNotice(provisionComponents
-      ? "开通成功：远程电脑上的运行组件已准备好，并已通过真实检查。"
-      : "已按现有远程电脑完成检查并开通。");
-    setSelectedMembershipId("");
-    setSelectedNodeId("");
+    props.onNotice("已为这个远端驻点岗位开启持续对话，它会记住之前的上下文。");
     await load();
     props.onOverviewChanged?.();
   };
@@ -288,25 +269,18 @@ export function AvatarSection(props: AvatarSectionProps): ReactNode {
   if (!data || !data.enabled) {
     return (
       <div className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-        <strong style={{ fontSize: 15 }}>远端分身</strong>
+        <strong style={{ fontSize: 15 }}>远端执行</strong>
         <div style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
-          未启用（avatarEnabled=false，默认关闭）。旧本地执行器与远程驻点任务保持不变。
+          尚未启用远端持续对话。旧的本地执行器和远程一次性任务照常运行。
         </div>
       </div>
     );
   }
 
   const retryable = data.bridges.filter((b) => b.status === "answered" && b.resolutionKind === "deferred_resume");
-  const memberships = bindOptions ? bindOptions.memberships.filter((m) => !m.endpointId) : [];
-  const nodes = bindOptions ? bindOptions.nodes.filter((n) => n.enabled) : [];
-  const memberOptions = memberships.map((m) => ({
-    value: m.membershipId,
-    label: `${m.projectName} · ${m.botName} · ${m.title || ROLE_LABEL[m.role] || m.role}`,
-  }));
-  const nodeOptions = nodes.map((n) => ({
-    value: n.nodeId,
-    label: n.name,
-  }));
+  // Only seats the owner already assigned to a remote station matter here. No member/node picker:
+  // the runtime location setting is the single place where that decision belongs.
+  const pendingRemoteMembers = (bindOptions?.memberships ?? []).filter((m) => Boolean(m.runtimeNodeId) && !m.endpointId);
   const displayByEndpoint = new Map(data.endpoints.map((e) => [e.endpoint.endpointId, endpointDisplay(e.endpoint, e.display)] as const));
   const visibleEndpoints = data.endpoints.filter((e) => e.displayState !== "retired");
   const retiredEndpoints = data.endpoints.filter((e) => e.displayState === "retired");
@@ -327,19 +301,19 @@ export function AvatarSection(props: AvatarSectionProps): ReactNode {
   };
   const bridgeSource = (endpointId: string): string => {
     const entry = data.endpoints.find((e) => e.endpoint.endpointId === endpointId);
-    if (!entry) return "远端分身";
+    if (!entry) return "远端岗位";
     const heading = endpointHeading(displayForEndpoint(entry.endpoint));
-    return heading === "未命名岗位" ? "远端分身" : heading;
+    return heading === "未命名岗位" ? "远端岗位" : heading;
   };
 
   return (
     <div className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
         <div>
-          <strong style={{ fontSize: 15 }}>远端分身</strong>
+          <strong style={{ fontSize: 15 }}>远端执行</strong>
           <div style={{ fontSize: 13, color: "var(--sf-ink-2)", marginTop: 2 }}>
-            让超级肥鱼派驻到远程电脑上替你干活，它会记住之前的对话。需要你提供信息或确认结果时，会出现在下面对应的位置。
-            已开通 {visibleEndpoints.length} 个岗位 · 等你协助 {data.pendingBridges.length} 项 · 待你查看的结果 {data.pendingInboxCount} 项
+            这个岗位在远程电脑上继续干活，会记住之前的对话。需要你提供信息或确认结果时，会出现在下面。
+            已启用 {visibleEndpoints.length} 个岗位 · 等你协助 {data.pendingBridges.length} 项 · 待你查看的结果 {data.pendingInboxCount} 项
           </div>
         </div>
         <button type="button" className="sf-btn" onClick={() => void load()}>刷新状态</button>
@@ -347,70 +321,31 @@ export function AvatarSection(props: AvatarSectionProps): ReactNode {
 
       <div style={{ display: "flex", flexDirection: "column", gap: 8, padding: "10px 12px", borderRadius: 9, border: "1px dashed var(--sf-border)" }}>
         <div>
-          <strong style={{ fontSize: 13 }}>添加一个远端分身</strong>
+          <strong style={{ fontSize: 13 }}>设为远端驻点后，会自动沿用这里的对话</strong>
           <div style={{ fontSize: 12, color: "var(--sf-ink-3)", marginTop: 2 }}>
-            先选要让超级肥鱼在哪个项目里上岗，再选替它干活的那台远程电脑。第一次开通或组件更新会自动完成，大约需要半分钟，请耐心等一会儿。
+            你已经把这个岗位的运行位置设为远端驻点，它就会在那台电脑上继续工作并记住之前的上下文，不需要再在这里选择成员、绑定或额外授权。需要你提供信息或确认结果时，会出现在下面。
           </div>
         </div>
-        {!bindOptions ? (
-          <div style={{ fontSize: 12, color: "var(--sf-ink-3)" }}>正在读取可开通的岗位和远程电脑…</div>
-        ) : (
-          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-            {memberships.length === 0 ? (
-              <div style={{ fontSize: 12, color: "var(--sf-ink-3)" }}>当前没有可开通的岗位（每个岗位只需开通一次，已经开通的岗位会显示在下面）。</div>
-            ) : (
-              <div style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12, color: "var(--sf-ink-2)" }}>
-                <span>要让谁上岗（项目 · 助手 · 岗位）</span>
-                <SfSelect
-                  ariaLabel="选择要让哪个岗位开通远端分身"
-                  value={selectedMembershipId}
-                  options={memberOptions}
-                  onChange={setSelectedMembershipId}
-                  searchable
-                  searchPlaceholder="输入项目、助手或岗位名称搜索…"
-                  style={{ minWidth: 240, width: "100%" }}
-                />
+        {pendingRemoteMembers.length > 0 ? (
+          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+            <div style={{ fontSize: 12, color: "var(--sf-ink-3)" }}>检测到这些岗位已设为远端驻点，但还没有开启持续对话：</div>
+            {pendingRemoteMembers.map((m) => (
+              <div key={m.membershipId} style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap", padding: "8px 10px", borderRadius: 7, background: "var(--sf-surface-subtle)", border: "1px solid var(--sf-border)" }}>
+                <span style={{ fontSize: 13 }}>{m.projectName} · {m.botName}（{m.title || ROLE_LABEL[m.role] || m.role}） · {m.runtimeNodeName || "远程电脑"}</span>
+                <button type="button" className="sf-btn sf-btn-primary" disabled={busyKey !== null}
+                  onClick={() => void enablePersistentFor(m.membershipId, m.runtimeNodeId!)}>
+                  {busyKey === `persist:${m.membershipId}` ? "正在准备，大约需要半分钟…" : "开启持续对话"}
+                </button>
               </div>
-            )}
-            {nodes.length === 0 ? (
-              <div style={{ fontSize: 12, color: "var(--sf-ink-3)" }}>当前没有可用的远程电脑，请先到上方“远程电脑”设置中启用一台。</div>
-            ) : (
-              <div style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12, color: "var(--sf-ink-2)" }}>
-                <span>用哪台远程电脑替它干活</span>
-                <SfSelect
-                  ariaLabel="选择替它干活的远程电脑"
-                  value={selectedNodeId}
-                  options={nodeOptions}
-                  onChange={setSelectedNodeId}
-                  searchable
-                  searchPlaceholder="输入远程电脑名称搜索…"
-                  style={{ minWidth: 240, width: "100%" }}
-                />
-              </div>
-            )}
-            <label style={{ display: "flex", alignItems: "flex-start", gap: 6, fontSize: 12, color: "var(--sf-ink-2)" }}>
-              <input type="checkbox" checked={provisionComponents}
-                onChange={(e) => setProvisionComponents(e.target.checked)} />
-              <span>自动安装或更新这台远程电脑上的运行组件（首次开通请保持勾选）</span>
-            </label>
-            <div>
-              <button type="button" className="sf-btn sf-btn-primary"
-                disabled={busyKey !== null || !selectedMembershipId || !selectedNodeId}
-                onClick={() => void bindEndpoint()}>
-                {busyKey === "bind" ? "正在准备，大约需要半分钟…" : "开通远端分身"}
-              </button>
-            </div>
-            <div style={{ fontSize: 12, color: "var(--sf-ink-3)" }}>
-              已经开通的岗位不会重复出现在这里；如果想换一台远程电脑，请先在下面退役旧的分身。
-            </div>
+            ))}
           </div>
-        )}
+        ) : null}
       </div>
 
       {visibleEndpoints.length === 0 && retiredEndpoints.length === 0 ? (
-        <div style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>还没有开通任何远端分身。可以在上方选择岗位和远程电脑后点“开通远端分身”。</div>
+        <div style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>还没有在远端驻点运行的岗位。把某个岗位的运行位置设为远端驻点后，它会自动出现在这里。</div>
       ) : visibleEndpoints.length === 0 ? (
-        <div style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>当前没有使用中的远端分身。已退役的分身收在下面的折叠区里。</div>
+        <div style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>当前没有正在使用的远端执行岗位。已退役的记录收在下面的折叠区里。</div>
       ) : (
         <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
           {visibleEndpoints.map(({ endpoint: ep, displayState, activeJob, pendingBridgeCount, pendingInboxCount }) => {
@@ -423,7 +358,7 @@ export function AvatarSection(props: AvatarSectionProps): ReactNode {
                   <Badge tone={badgeTone(displayState)}>{STATE_LABEL[displayState] ?? "状态未知"}</Badge>
                 </div>
                 <div style={{ fontSize: 12, color: "var(--sf-ink-3)" }}>
-                  派驻设备：{label.nodeName || "未知远程电脑"}
+                  所在远程电脑：{label.nodeName || "未知远程电脑"}
                   {displayState === "waiting_local" ? " · 有事情等你补充信息" : ""}
                   {pendingBridgeCount > 0 ? ` · 等你回答 ${pendingBridgeCount} 个问题` : ""}
                   {pendingInboxCount > 0 ? ` · 有 ${pendingInboxCount} 条结果待你查看` : ""}
@@ -436,19 +371,19 @@ export function AvatarSection(props: AvatarSectionProps): ReactNode {
                 <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                   {displayState === "paused" || displayState === "disabled" ? (
                     <button type="button" className="sf-btn sf-btn-primary" disabled={busyKey !== null}
-                      onClick={() => void call(`enable:${ep.endpointId}`, `/avatars/endpoints/${encodeURIComponent(ep.endpointId)}/enable`, { actor: "owner" }, "检查通过，远端分身已恢复接活。")}>
+                      onClick={() => void call(`enable:${ep.endpointId}`, `/avatars/endpoints/${encodeURIComponent(ep.endpointId)}/enable`, { actor: "owner" }, "检查通过，这个岗位已恢复接活。")}>
                       {busyKey === `enable:${ep.endpointId}` ? "正在检查…" : "恢复接活"}
                     </button>
                   ) : null}
                   {!["retired", "paused", "disabled"].includes(displayState) ? (
                     <button type="button" className="sf-btn" disabled={busyKey !== null}
-                      onClick={() => void call(`pause:${ep.endpointId}`, `/avatars/endpoints/${encodeURIComponent(ep.endpointId)}/pause`, { actor: "owner" }, "已暂停，这个分身暂时不会接新任务。")}>
+                      onClick={() => void call(`pause:${ep.endpointId}`, `/avatars/endpoints/${encodeURIComponent(ep.endpointId)}/pause`, { actor: "owner" }, "已暂停，暂时不会在远端接新任务。")}>
                       暂停
                     </button>
                   ) : null}
                   {displayState !== "retired" ? (
                     <button type="button" className="sf-btn" disabled={busyKey !== null}
-                      onClick={() => void call(`retire:${ep.endpointId}`, `/avatars/endpoints/${encodeURIComponent(ep.endpointId)}/retire`, { actor: "owner" }, "已退役，这个岗位不再使用远端分身。")}>
+                      onClick={() => void call(`retire:${ep.endpointId}`, `/avatars/endpoints/${encodeURIComponent(ep.endpointId)}/retire`, { actor: "owner" }, "已关闭，这个岗位不再使用远端持续对话。")}>
                       退役
                     </button>
                   ) : null}
@@ -462,7 +397,7 @@ export function AvatarSection(props: AvatarSectionProps): ReactNode {
       {retiredEndpoints.length > 0 ? (
         <details style={{ padding: "8px 12px", borderRadius: 9, border: "1px solid var(--sf-border)", background: "var(--sf-surface-subtle)" }}>
           <summary style={{ cursor: "pointer", fontSize: 13, color: "var(--sf-ink-3)" }}>
-            已退役的分身（{retiredEndpoints.length}），点开查看
+            已退役记录（{retiredEndpoints.length}），点开查看
           </summary>
           <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 8 }}>
             {retiredEndpoints.map(({ endpoint: ep }) => {
@@ -471,7 +406,7 @@ export function AvatarSection(props: AvatarSectionProps): ReactNode {
                 <div key={ep.endpointId} style={{ fontSize: 12, color: "var(--sf-ink-3)", display: "flex", gap: 8, flexWrap: "wrap" }}>
                   <span style={{ color: "var(--sf-ink-2)" }}>{endpointHeading(label)}</span>
                   <span>已退役</span>
-                  <span>原派驻设备：{label.nodeName || "未知远程电脑"}</span>
+                  <span>原所在远程电脑：{label.nodeName || "未知远程电脑"}</span>
                 </div>
               );
             })}

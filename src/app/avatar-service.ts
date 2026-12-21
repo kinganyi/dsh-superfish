@@ -379,6 +379,23 @@ export class AvatarService {
         scopeId: member.projectId,
         reason: action,
       });
+      if (verdict.allowed) return { allowed: verdict.allowed, reason: verdict.reason };
+      // Owner product correction: placing a member's runtime location on a remote station is
+      // itself the owner's authorization for that member to act there (including persistent
+      // remote conversations). Do not demand a second "use the avatar" grant for the same seat.
+      // Explicit policy records remain authoritative: an active deny, expired allow or revoked
+      // allow for this capability/target still blocks and never silently falls back to placement.
+      const hasRelevantPolicyRecord = policies.some((p) => {
+        if (String(p.capability ?? "").trim().toLowerCase() !== "avatar.use") return false;
+        const subjectMatches = p.subjectId === "*" || p.subjectId === member.botId;
+        const scopeMatches = p.scopeKind === "global" || p.scopeId === "*"
+          || (p.scopeKind === "project" && p.scopeId === member.projectId);
+        return subjectMatches && scopeMatches;
+      });
+      const runtimeNodeId = typeof member.runtimeNodeId === "string" ? member.runtimeNodeId.trim() : "";
+      if (!hasRelevantPolicyRecord && runtimeNodeId.length > 0) {
+        return { allowed: true, reason: "owner_runtime_placement: member is assigned to a remote station" };
+      }
       return { allowed: verdict.allowed, reason: verdict.reason };
     } catch (err) {
       return { allowed: false, reason: `policy evaluation failed: ${err instanceof Error ? err.message : String(err)}` };

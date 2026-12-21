@@ -691,22 +691,26 @@ describe("dispatch idempotency, exact membership isolation and policy", () => {
     expect(Date.now() - started).toBeLessThan(1500);
   });
 
-  it("denies by default when no avatar.use allow policy; deny policy also blocks", async () => {
+  it("owner runtime placement authorizes avatar use without a separate policy; an explicit deny still blocks", async () => {
     const env = makeEnv();
     const fx = seedMember(env, "policy", { grant: false });
     bind(env, fx);
-    const denied = await env.service.dispatch(fx.caller, { objective: "没有授权策略" });
-    expect(denied.ok).toBe(false);
-    if (!denied.ok) expect(denied.code).toBe("POLICY_DENIED");
-    expect(Number(env.storage.controlDb.prepare("SELECT count(*) AS n FROM sf_avatar_jobs").get()?.n)).toBe(0);
-    grantAvatarUse(env, fx.botId, fx.projectId);
-    env.storage.createPolicy({
-      subjectKind: "bot", subjectId: fx.botId, capability: "avatar.use", scopeKind: "project", scopeId: fx.projectId,
+    // Owner already placed this member at a remote station via runtime_node_id (synced by bind):
+    // that placement is the authorization; no second "use the avatar" grant should be required.
+    const allowed = await env.service.dispatch(fx.caller, { objective: "已由主人放到远端驻点执行" });
+    expect(allowed.ok).toBe(true);
+
+    const env2 = makeEnv();
+    const fx2 = seedMember(env2, "policy-deny", { grant: false });
+    bind(env2, fx2);
+    env2.storage.createPolicy({
+      subjectKind: "bot", subjectId: fx2.botId, capability: "avatar.use", scopeKind: "project", scopeId: fx2.projectId,
       effect: "deny", grantedBy: "owner", reason: "explicit deny wins",
     });
-    const denied2 = await env.service.dispatch(fx.caller, { objective: "显式拒绝" });
-    expect(denied2.ok).toBe(false);
-    if (!denied2.ok) expect(denied2.code).toBe("POLICY_DENIED");
+    const denied = await env2.service.dispatch(fx2.caller, { objective: "显式拒绝" });
+    expect(denied.ok).toBe(false);
+    if (!denied.ok) expect(denied.code).toBe("POLICY_DENIED");
+    expect(Number(env2.storage.controlDb.prepare("SELECT count(*) AS n FROM sf_avatar_jobs").get()?.n)).toBe(0);
   });
 
   it("rejects credentials in objective; requires trusted session/call context", async () => {
