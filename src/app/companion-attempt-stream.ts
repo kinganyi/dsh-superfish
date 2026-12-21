@@ -213,6 +213,10 @@ export function companionStreamFinalInput(
 ): CompanionTurnStreamFinishInput {
   const assistant = turn.assistant;
   return {
+    // The authoritative thread id of the committed turn, never re-derived from the request. For a
+    // brand-new conversation this is the deterministic `ct_` id the ledger already holds; for an
+    // existing conversation it is that same persisted thread id.
+    threadId: turn.thread.id,
     assistantMessageId: assistant.id,
     turnId: turn.user.id,
     finishKind,
@@ -226,7 +230,7 @@ export function companionStreamFinalInput(
 
 /**
  * Append `final` from committed ids only after the attempt ledger is already `final` and linked
- * to exactly this turn. Replays with a fresh broker do nothing (no fabricated history).
+ * to exactly this turn and thread. Replays with a fresh broker do nothing (no fabricated history).
  */
 export function publishCompanionStreamFinalBestEffort(
   broker: CompanionTurnStreamBroker | undefined,
@@ -238,6 +242,7 @@ export function publishCompanionStreamFinalBestEffort(
   try {
     const attempt = attemptStore.getByRequestId(requestId);
     if (!attempt || attempt.state !== "final") return false;
+    if (attempt.threadId !== turn.thread.id) return false;
     if (attempt.assistantMessageId !== turn.assistant.id || attempt.turnId !== turn.user.id) return false;
     const run = attemptStore.getModelRun(attempt.id);
     return appendCompanionStreamFinal(

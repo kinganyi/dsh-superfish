@@ -249,13 +249,73 @@ describe("HomeService.startStreamingAsk — opt-in streaming ask", () => {
     expect(deltaText(events)).toBe(turn.assistant.text);
     expect(events.at(-1)).toMatchObject({
       type: "final",
+      threadId: turn.thread.id,
       assistantMessageId: turn.assistant.id,
       turnId: turn.user.id,
       finishKind: "stop",
     });
+    const finalEvent = events.at(-1)!;
+    if (finalEvent.type !== "final") throw new Error("expected final");
+    expect(finalEvent.threadId).toBe(turn.thread.id);
+    expect(finalEvent.threadId).toBe(after.threadId);
+    expect(h.store.threads().map((thread) => thread.id)).toContain(finalEvent.threadId);
+    const persisted = h.storage.controlDb.prepare(
+      "SELECT thread_id FROM sf_companion_messages WHERE request_id=? ORDER BY seq",
+    ).all("stream-ok-1") as Array<{ thread_id: string }>;
+    expect(persisted.map((row) => row.thread_id)).toEqual([finalEvent.threadId, finalEvent.threadId]);
     expect(h.broker.info(attempt.id)?.state).toBe("terminal");
     expect(fake.calls).toHaveLength(1);
     expect(beginSpy).toHaveBeenCalledTimes(1);
+    expect(() => home.assertIdle()).not.toThrow();
+  });
+
+  it("W02b: a streamed follow-up on an existing thread keeps and reports the same threadId in final", async () => {
+    const h = openHarness();
+    const fake = scriptedLlm((_args, index) => (async function* () {
+      yield { type: "text-delta", delta: JSON.stringify({ text: index === 0 ? "已有会话首答" : "已有会话续答" }) };
+      yield { type: "finish", reason: { kind: "stop" } };
+    })());
+    const home = homeWith(h, fake.llm);
+    const first = await home.ask({ requestId: "stream-existing-base", text: "已有会话首问" }, SIGNAL);
+    expect(first.thread.id).toMatch(/^ct_/);
+    const threadCountBefore = countRows(h.storage, "sf_companion_threads");
+
+    const handle = home.startStreamingAsk({
+      requestId: "stream-existing-follow-1",
+      text: "已有会话续问",
+      threadId: first.thread.id,
+      previousId: first.assistant.id,
+    }, SIGNAL);
+    const attempt = h.attempts.getByRequestId("stream-existing-follow-1")!;
+    expect(attempt.threadId).toBe(first.thread.id);
+    const second = await handle.done;
+    expect(second.thread.id).toBe(first.thread.id);
+    expect(second.assistant.text).toBe("已有会话续答");
+    const after = h.attempts.getByRequestId("stream-existing-follow-1")!;
+    expect(after.state).toBe("final");
+    expect(after.threadId).toBe(first.thread.id);
+    expect(after.threadId).toBe(second.thread.id);
+    const events = eventsOf(h.broker, attempt.id);
+    const finalEvent = events.at(-1)!;
+    if (finalEvent.type !== "final") throw new Error("expected final");
+    expect(finalEvent).toMatchObject({
+      type: "final",
+      threadId: first.thread.id,
+      assistantMessageId: second.assistant.id,
+      turnId: second.user.id,
+      finishKind: "stop",
+    });
+    expect(countRows(h.storage, "sf_companion_threads")).toBe(threadCountBefore);
+    const rows = h.storage.controlDb.prepare(
+      "SELECT role, text FROM sf_companion_messages WHERE thread_id=? ORDER BY seq",
+    ).all(finalEvent.threadId) as Array<{ role: string; text: string }>;
+    expect(rows).toEqual([
+      { role: "user", text: "已有会话首问" },
+      { role: "assistant", text: "已有会话首答" },
+      { role: "user", text: "已有会话续问" },
+      { role: "assistant", text: "已有会话续答" },
+    ]);
+    expect(fake.calls).toHaveLength(2);
     expect(() => home.assertIdle()).not.toThrow();
   });
 
@@ -396,6 +456,9 @@ describe("Companion V2 Desktop stream adapter — narrow handle and TTL replay",
     const all = eventsOf(h.broker, handle.attemptId);
     expect(all[0]).toEqual({ seq: 1, type: "started" });
     expect(all.at(-1)?.type).toBe("final");
+    const final = all.at(-1)!;
+    if (final.type !== "final") throw new Error("expected final");
+    expect(final.threadId).toBe((done as CompanionTurn).thread.id);
     const firstRead = await handle.readSince(0, 128);
     expect(firstRead.events).toEqual(all);
     expect(firstRead.terminal).toBe(true);
@@ -655,12 +718,28 @@ describe("real Host wiring — default-off vs explicit local config", () => {
         expect(finalEvent).toMatchObject({ type: "final", finishKind: "stop" });
         expect(typeof finalEvent.assistantMessageId).toBe("string");
         expect(typeof finalEvent.turnId).toBe("string");
+        expect(finalEvent.threadId).toMatch(/^ct_/);
+        expect(finalEvent.threadId).toBe(finalEvent.threadId.trim());
+        expect(finalEvent.threadId).not.toMatch(/[\u0000-\u0020\u007f-\u009f]/);
+        const lastSeq = Number(finalEvent.seq);
 
         const resumed = await fetch(`${baseUrl}/v1/chat/stream/${encodeURIComponent(attemptId)}?afterSeq=0`, {
           headers: { Authorization: `Bearer ${token}` },
         });
         expect(resumed.status).toBe(200);
-        expect(parseNdjson(await resumed.text())).toEqual(frames);
+        const resumedFrames = parseNdjson(await resumed.text());
+        expect(resumedFrames).toEqual(frames);
+        const suffix = await fetch(
+          `${baseUrl}/v1/chat/stream/${encodeURIComponent(attemptId)}?afterSeq=${lastSeq - 1}`,
+          { headers: { Authorization: `Bearer ${token}` } },
+        );
+        expect(suffix.status).toBe(200);
+        const suffixFrames = parseNdjson(await suffix.text());
+        expect(suffixFrames).toHaveLength(1);
+        expect(suffixFrames[0]!.event).toMatchObject({
+          seq: lastSeq, type: "final", threadId: finalEvent.threadId,
+          assistantMessageId: finalEvent.assistantMessageId, turnId: finalEvent.turnId,
+        });
         expect(fake.calls).toHaveLength(1);
         expect(host.logs.some((entry) => JSON.stringify(entry).includes("非 provider 精确"))).toBe(true);
 
@@ -681,8 +760,14 @@ describe("real Host wiring — default-off vs explicit local config", () => {
           ).get("host-stream-ok-1") as AnyRecord;
           expect(attempt).toMatchObject({
             id: attemptId, owner_id: "owner", state: "final", error_code: null,
+            thread_id: finalEvent.threadId,
             assistant_message_id: finalEvent.assistantMessageId, turn_id: finalEvent.turnId,
           });
+          const threads = storage.controlDb.prepare(
+            "SELECT id FROM sf_companion_threads",
+          ).all() as Array<{ id: string }>;
+          expect(threads.map((row) => row.id)).toEqual([finalEvent.threadId]);
+          expect(attempt.thread_id).toBe(finalEvent.threadId);
           const messages = storage.controlDb.prepare(
             "SELECT role, text FROM sf_companion_messages WHERE thread_id=? ORDER BY seq",
           ).all(attempt.thread_id) as Array<{ role: string; text: string }>;

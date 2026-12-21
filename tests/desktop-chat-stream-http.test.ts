@@ -249,6 +249,7 @@ function makeFakeStream(attemptId: string): FakeStream {
 function finalEvent(overrides: Record<string, unknown> = {}): FakeEvent {
   return {
     type: "final",
+    threadId: "ct_stream_test_thread",
     assistantMessageId: "assistant-1",
     turnId: "turn-1",
     finishKind: "stop",
@@ -362,7 +363,11 @@ describe("desktop chat stream transport: POST NDJSON", () => {
     expect(frames.map((frame) => frame.event.seq)).toEqual([1, 2, 3]);
     expect(frames[0]!.event).toEqual({ seq: 1, type: "started" });
     expect(frames[1]!.event).toEqual({ seq: 2, type: "text-delta", delta: "你好" });
-    expect(frames[2]!.event).toMatchObject({ seq: 3, type: "final", assistantMessageId: "assistant-1", turnId: "turn-1", finishKind: "stop" });
+    expect(frames[2]!.event).toMatchObject({
+      seq: 3, type: "final", threadId: "ct_stream_test_thread",
+      assistantMessageId: "assistant-1", turnId: "turn-1", finishKind: "stop",
+    });
+    expect(frames[2]!.event.threadId).toBe("ct_stream_test_thread");
     expect(frames[2]!.event).not.toHaveProperty("apiKey");
     expect(frames[2]!.event).not.toHaveProperty("extra");
     expect(raw).not.toContain("leak-me");
@@ -375,6 +380,53 @@ describe("desktop chat stream transport: POST NDJSON", () => {
     expect(stream.readers).toHaveLength(1);
     expect(stream.readers[0]!.closed).toBe(1);
     expect(stream.cancelCalls).toEqual([]);
+  });
+
+  it("whitelists final.threadId (bounded ct_ id) and rejects missing or unsafe threadId without a pseudo-final", async () => {
+    const badThreadIds: unknown[] = [
+      undefined, "", 7, "thread-no-prefix", "ct_bad thread", "ct_bad\nthread", "ct_bad\u0000thread",
+      "ct_" + "x".repeat(126),
+    ];
+    // An invalid first page is a clean 502 JSON; nothing is guessed or forwarded.
+    for (const threadId of badThreadIds) {
+      const stream = makeFakeStream("att-bad-thread");
+      stream.append({ type: "started" });
+      stream.append({ ...finalEvent(), threadId });
+      stream.finish();
+      const p = await startPresence({ streamChat: async () => stream.handle() });
+      const got = await readJson(await postJson(p.baseUrl, "/v1/chat/stream", p.token, chatBody()));
+      expect(got.status, JSON.stringify(threadId)).toBe(502);
+      expect(got.json).toMatchObject({ ok: false, error: { code: "STREAM_UNAVAILABLE" } });
+      expect(got.text).not.toContain('"type":"event"');
+      await waitFor(() => stream.readers[0]!.closed === 1);
+      expect(stream.cancelCalls).toEqual([]);
+    }
+
+    // After headers: a bad threadId is a terminal stream-error, never emitted as an event.
+    const live = makeFakeStream("att-live-bad-thread");
+    live.append({ type: "started" });
+    const p = await startPresence({ streamChat: async () => live.handle(), streamPollIntervalMs: 5 });
+    const response = await postJson(p.baseUrl, "/v1/chat/stream", p.token, chatBody());
+    expect(response.status).toBe(200);
+    const reader = new NdjsonReader(response);
+    expect((await reader.next())?.event).toEqual({ seq: 1, type: "started" });
+    live.append(finalEvent({ threadId: "ct_forged\nthread" }));
+    live.finish();
+    const rest = await reader.rest();
+    expect(rest).toEqual([{ type: "stream-error", attemptId: "att-live-bad-thread", code: "STREAM_INVALID" }]);
+    expect(rest.some((frame) => frame.type === "event")).toBe(false);
+
+    // The 128-char bound is inclusive and the field survives whitelist reserialization.
+    const longest = "ct_" + "a".repeat(125);
+    expect(longest).toHaveLength(128);
+    const boundary = makeFakeStream("att-thread-boundary");
+    boundary.append({ type: "started" });
+    boundary.append(finalEvent({ threadId: longest }));
+    boundary.finish();
+    const pb = await startPresence({ streamChat: async () => boundary.handle() });
+    const got = await readNdjson(await postJson(pb.baseUrl, "/v1/chat/stream", pb.token, chatBody()));
+    expect(got.status).toBe(200);
+    expect(got.frames[1]!.event).toMatchObject({ type: "final", threadId: longest });
   });
 
   it("streams live events incrementally and ends only after the sticky terminal read yields no more events", async () => {
@@ -407,7 +459,10 @@ describe("desktop chat stream transport: POST NDJSON", () => {
     stream.append(finalEvent());
     stream.finish();
     stream.resolveDone();
-    expect(await reader.next()).toMatchObject({ type: "event", attemptId: "att-live", event: { seq: 4, type: "final", assistantMessageId: "assistant-1" } });
+    expect(await reader.next()).toMatchObject({
+      type: "event", attemptId: "att-live",
+      event: { seq: 4, type: "final", threadId: "ct_stream_test_thread", assistantMessageId: "assistant-1" },
+    });
     expect(await reader.next()).toBeNull();
     expect(signals[0]!.aborted).toBe(false);
     await waitFor(() => stream.readers[0]!.closed === 1);
@@ -534,7 +589,7 @@ describe("desktop chat stream transport: POST NDJSON", () => {
             events: [
               { seq: 1, type: "started" },
               { seq: 2, type: "text-delta", delta: "x" },
-              { seq: 3, type: "final", assistantMessageId: "a1", turnId: "t1", finishKind: "stop" },
+              { seq: 3, type: "final", threadId: "ct_latch_thread", assistantMessageId: "a1", turnId: "t1", finishKind: "stop" },
             ],
             nextSeq: 3,
             terminal: true,
@@ -550,6 +605,7 @@ describe("desktop chat stream transport: POST NDJSON", () => {
     const { frames } = await readNdjson(response);
     expect(frames.map((frame) => frame.event.seq)).toEqual([1, 2, 3]);
     expect(frames[2]!.event.type).toBe("final");
+    expect(frames[2]!.event.threadId).toBe("ct_latch_thread");
     expect(closed).toBe(1);
     expect(reads).toBe(2);
   });
@@ -579,7 +635,9 @@ describe("desktop chat stream transport: GET resume and gaps", () => {
     const { frames } = await readNdjson(response);
     expect(frames.map((frame) => frame.event.seq)).toEqual([3, 4]);
     expect(frames[0]!.event).toEqual({ seq: 3, type: "text-delta", delta: "b" });
-    expect(frames[1]!.event).toMatchObject({ seq: 4, type: "final", assistantMessageId: "assistant-1" });
+    expect(frames[1]!.event).toMatchObject({
+      seq: 4, type: "final", threadId: "ct_stream_test_thread", assistantMessageId: "assistant-1",
+    });
     expect(resumeArgs).toEqual([["att-resume", 2]]);
     expect(streamCalls).toBe(0);
     expect(stream.cancelCalls).toEqual([]);
@@ -759,7 +817,9 @@ describe("desktop chat stream transport: explicit cancel and registry", () => {
     b.resolveDone();
     const restB = await readerB.rest();
     expect(restB.map((frame) => frame.event.seq)).toEqual([2, 3]);
-    expect(restB[1]!.event).toMatchObject({ type: "final", assistantMessageId: "assistant-1" });
+    expect(restB[1]!.event).toMatchObject({
+      type: "final", threadId: "ct_stream_test_thread", assistantMessageId: "assistant-1",
+    });
     expect(b.cancelCalls).toEqual([]);
 
     a.append({ type: "cancelled", reasonCode: "owner_cancelled" });
@@ -941,7 +1001,9 @@ describe("desktop chat stream transport: disconnect, concurrency and cleanup", (
     const resumed = await readNdjson(resumeResponse);
     expect(resumed.frames.map((frame) => frame.event.seq)).toEqual([2, 3]);
     expect(resumed.frames[0]!.event).toEqual({ seq: 2, type: "text-delta", delta: "after-disconnect" });
-    expect(resumed.frames[1]!.event).toMatchObject({ seq: 3, type: "final", assistantMessageId: "assistant-1" });
+    expect(resumed.frames[1]!.event).toMatchObject({
+      seq: 3, type: "final", threadId: "ct_stream_test_thread", assistantMessageId: "assistant-1",
+    });
     expect(streamCalls).toBe(1);
     expect(stream.cancelCalls).toEqual(["owner_cancelled"]);
     expect(stream.readers).toHaveLength(2);
@@ -981,7 +1043,9 @@ describe("desktop chat stream transport: disconnect, concurrency and cleanup", (
     expect(restA).toEqual([{ type: "event", attemptId: "att-concurrent-a", event: { seq: 2, type: "cancelled", reasonCode: "owner_cancelled" } }]);
     expect(restB.map((frame) => frame.attemptId)).toEqual(["att-concurrent-b", "att-concurrent-b"]);
     expect(restB.map((frame) => frame.event.seq)).toEqual([2, 3]);
-    expect(restB[1]!.event).toMatchObject({ type: "final", assistantMessageId: "assistant-b" });
+    expect(restB[1]!.event).toMatchObject({
+      type: "final", threadId: "ct_stream_test_thread", assistantMessageId: "assistant-b",
+    });
     expect(JSON.stringify([...restA, ...restB])).not.toContain(p.token);
   });
 

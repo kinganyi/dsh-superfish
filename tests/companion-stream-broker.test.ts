@@ -58,6 +58,7 @@ function expectCancelCode(fn: () => unknown, code: string): Error {
 function finalEvent(overrides: Record<string, unknown> = {}): CompanionStreamEvent {
   return {
     type: "final",
+    threadId: "ct_stream_thread_01",
     assistantMessageId: "msg_01",
     turnId: "turn_01",
     finishKind: "stop",
@@ -293,9 +294,14 @@ describe("CompanionTurnStreamBroker — event validation (visible whitelist only
     const usage = { inputTokens: 12, outputTokens: null };
     const event = broker.append(attemptId, finalEvent({ sources, proposals, actionCapabilities, usage }));
     expect(event.seq).toBe(2);
-    expect(event).toMatchObject({ type: "final", assistantMessageId: "msg_01", turnId: "turn_01", finishKind: "stop" });
+    expect(event).toMatchObject({
+      type: "final", threadId: "ct_stream_thread_01", assistantMessageId: "msg_01", turnId: "turn_01", finishKind: "stop",
+    });
     const read = broker.readSince(attemptId, 0);
-    expect(read.events[1]).toEqual({ seq: 2, type: "final", assistantMessageId: "msg_01", turnId: "turn_01", finishKind: "stop", sources, proposals, actionCapabilities, usage });
+    expect(read.events[1]).toEqual({
+      seq: 2, type: "final", threadId: "ct_stream_thread_01",
+      assistantMessageId: "msg_01", turnId: "turn_01", finishKind: "stop", sources, proposals, actionCapabilities, usage,
+    });
     expect(read.terminal).toEqual({ type: "final", seq: 2, finishKind: "stop" });
 
     (source as { title: string }).title = "被改写";
@@ -333,6 +339,15 @@ describe("CompanionTurnStreamBroker — event validation (visible whitelist only
       { assistantMessageId: "x".repeat(257) },
       { turnId: undefined },
       { usage: { inputTokens: -1 } },
+      // final.threadId is required and must be a real Companion thread id (ct_...).
+      { threadId: undefined },
+      { threadId: "" },
+      { threadId: 7 },
+      { threadId: "thread_01" },
+      { threadId: "ct_bad thread" },
+      { threadId: "ct_bad\nthread" },
+      { threadId: "ct_bad\u0000thread" },
+      { threadId: "ct_" + "x".repeat(126) },
     ];
     for (const bad of badFinals) {
       const fresh = startedSession({ attemptId: "att_final_bad" });
@@ -345,6 +360,22 @@ describe("CompanionTurnStreamBroker — event validation (visible whitelist only
     const fresh = startedSession({ attemptId: "att_final_after_bad" });
     expectStreamCode(() => fresh.broker.append(fresh.attemptId, finalEvent({ token: "x" })), "STREAM_INVALID_EVENT");
     expect(fresh.broker.append(fresh.attemptId, finalEvent()).seq).toBe(2);
+
+    // The length bound is inclusive: 128 chars total is accepted, 129 rejected; threadId never leaks
+    // into started/delta events and is preserved in every replay copy.
+    const boundary = startedSession({ attemptId: "att_final_thread_boundary" });
+    const longest = "ct_" + "a".repeat(125);
+    expect(longest).toHaveLength(128);
+    const stored = boundary.broker.append(boundary.attemptId, finalEvent({ threadId: longest })) as
+      Extract<CompanionStreamEvent, { type: "final" }>;
+    expect(stored.threadId).toBe(longest);
+    expect(boundary.broker.readSince(boundary.attemptId, 0).events[1]).toMatchObject({ threadId: longest });
+    expect(boundary.broker.readSince(boundary.attemptId, 0).events[0]).toEqual({ seq: 1, type: "started" });
+    const tooLong = startedSession({ attemptId: "att_final_thread_too_long" });
+    expectStreamCode(
+      () => tooLong.broker.append(tooLong.attemptId, finalEvent({ threadId: "ct_" + "a".repeat(126) })),
+      "STREAM_INVALID_EVENT",
+    );
   });
 
   it("T08 error/cancelled use closed safe codes and reject raw detail, stack or message keys", () => {
@@ -551,17 +582,21 @@ describe("CompanionTurnStreamBroker — replay, reconnect and bounded ring", () 
     broker.append(attemptId, finalEvent());
     const info = broker.info(attemptId)!;
     expect(info.lastSeq).toBe(3);
-    expect(info.oldestSeq).toBe(2);
-    expect(info.evictedThroughSeq).toBe(1);
-    expect(info.bufferedEvents).toBeLessThan(3);
+    // The final now carries threadId, so under the 256-byte budget both earlier events are evicted
+    // and only the terminal (still within budget) stays buffered.
+    expect(info.oldestSeq).toBe(3);
+    expect(info.evictedThroughSeq).toBe(2);
+    expect(info.bufferedEvents).toBe(1);
     expect(info.bufferedBytes).toBeLessThanOrEqual(256);
 
     const gap = broker.readSince(attemptId, 0);
-    expect(gap.gap).toEqual({ code: "STREAM_GAP", oldestSeq: 2, requestedAfterSeq: 0 });
-    const tail = broker.readSince(attemptId, 1);
+    expect(gap.gap).toEqual({ code: "STREAM_GAP", oldestSeq: 3, requestedAfterSeq: 0 });
+    const partial = broker.readSince(attemptId, 1);
+    expect(partial.gap).toEqual({ code: "STREAM_GAP", oldestSeq: 3, requestedAfterSeq: 1 });
+    const tail = broker.readSince(attemptId, 2);
     expect(tail.gap).toBeNull();
-    expect(tail.events.map((event) => event.seq)).toEqual([2, 3]);
-    expect(tail.events[1]).toMatchObject({ seq: 3, type: "final" });
+    expect(tail.events.map((event) => event.seq)).toEqual([3]);
+    expect(tail.events[0]).toMatchObject({ seq: 3, type: "final", threadId: "ct_stream_thread_01" });
     expect(tail.terminal).toEqual({ type: "final", seq: 3, finishKind: "stop" });
   });
 });
@@ -833,6 +868,7 @@ describe("CompanionTurnStreamBroker — producer helper and cancellation registr
       seq: 5, type: "usage", usage: { inputTokens: 10, outputTokens: null },
     });
     const final = producer.finish({
+      threadId: "ct_producer_thread",
       assistantMessageId: "msg_01",
       turnId: "turn_01",
       finishKind: "stop",
@@ -843,7 +879,10 @@ describe("CompanionTurnStreamBroker — producer helper and cancellation registr
     });
     expect(final.seq).toBe(6);
     expect(final.type).toBe("final");
-    expect(producer.finish({ assistantMessageId: "msg_other", turnId: "turn_other", finishKind: "error" })).toBe(final);
+    expect(final).toMatchObject({ threadId: "ct_producer_thread" });
+    expect(producer.finish({
+      threadId: "ct_other_thread", assistantMessageId: "msg_other", turnId: "turn_other", finishKind: "error",
+    })).toBe(final);
     expect(broker.info(attemptId)!.lastSeq).toBe(6);
     expectStreamCode(() => producer.fail("provider_error"), "STREAM_TERMINAL");
     expectStreamCode(() => producer.cancel(), "STREAM_TERMINAL");
@@ -864,7 +903,10 @@ describe("CompanionTurnStreamBroker — producer helper and cancellation registr
     expect(a.broker.info(a.attemptId)!.terminal).toEqual({
       type: "error", seq: 3, code: "provider_timeout", phase: "streaming",
     });
-    expectStreamCode(() => pa.finish({ assistantMessageId: "m", turnId: "t", finishKind: "stop" }), "STREAM_TERMINAL");
+    expectStreamCode(
+      () => pa.finish({ threadId: "ct_t", assistantMessageId: "m", turnId: "t", finishKind: "stop" }),
+      "STREAM_TERMINAL",
+    );
 
     const b = openDefault({ attemptId: "att_prod_cancel" });
     const pb = createTurnStreamProducer(b.broker, b.attemptId);
@@ -875,14 +917,27 @@ describe("CompanionTurnStreamBroker — producer helper and cancellation registr
     const c = openDefault({ attemptId: "att_prod_recover" });
     const pc = createTurnStreamProducer(c.broker, c.attemptId);
     expectStreamCode(
-      () => pc.finish({ assistantMessageId: "", turnId: "t", finishKind: "stop" }),
+      () => pc.finish({ threadId: "ct_t", assistantMessageId: "", turnId: "t", finishKind: "stop" }),
       "STREAM_INVALID_EVENT",
     );
     expect(c.broker.info(c.attemptId)).toMatchObject({ state: "open", lastSeq: 1 });
-    const recovered = pc.finish({ assistantMessageId: "m", turnId: "t", finishKind: "stop" });
+    const recovered = pc.finish({ threadId: "ct_t", assistantMessageId: "m", turnId: "t", finishKind: "stop" });
     expect(recovered.seq).toBe(2);
-    expect(pc.finish({ assistantMessageId: "other", turnId: "other", finishKind: "stop" })).toBe(recovered);
+    expect(pc.finish({
+      threadId: "ct_other", assistantMessageId: "other", turnId: "other", finishKind: "stop",
+    })).toBe(recovered);
     expect(c.broker.info(c.attemptId)!.lastSeq).toBe(2);
+
+    // An invalid threadId from the producer is rejected without terminating the session.
+    const e = openDefault({ attemptId: "att_prod_bad_thread" });
+    const pe = createTurnStreamProducer(e.broker, e.attemptId);
+    expectStreamCode(
+      () => pe.finish({ threadId: "thread-bad", assistantMessageId: "m", turnId: "t", finishKind: "stop" }),
+      "STREAM_INVALID_EVENT",
+    );
+    expect(e.broker.info(e.attemptId)).toMatchObject({ state: "open", lastSeq: 1 });
+    expect(pe.finish({ threadId: "ct_good", assistantMessageId: "m", turnId: "t", finishKind: "stop" }))
+      .toMatchObject({ seq: 2, type: "final", threadId: "ct_good" });
 
     const d = openDefault({ attemptId: "att_prod_cancel_reason" });
     const pd = createTurnStreamProducer(d.broker, d.attemptId);
@@ -996,7 +1051,9 @@ describe("CompanionTurnStreamBroker — producer helper and cancellation registr
     const cancelled = expectStreamCode(() => {
       const other = startedSession({ attemptId: "att_safe_cancel" });
       other.broker.append(other.attemptId, { type: "cancelled", reasonCode: "owner_cancelled" });
-      other.broker.append(other.attemptId, { type: "final", assistantMessageId: "m", turnId: "t", finishKind: "stop" });
+      other.broker.append(other.attemptId, {
+        type: "final", threadId: "ct_other_thread", assistantMessageId: "m", turnId: "t", finishKind: "stop",
+      });
     }, "STREAM_TERMINAL");
     expect(cancelled.message).not.toContain("owner_cancelled");
   });

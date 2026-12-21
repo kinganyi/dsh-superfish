@@ -19,7 +19,12 @@ import {
   type CompanionAttemptReasonCode,
   type CompanionAttemptUsage,
 } from "../domain/companion-attempt.ts";
-import type { CompanionProposal, CompanionSource } from "../domain/companion.ts";
+import {
+  COMPANION_THREAD_ID_MAX_CHARS,
+  isCompanionThreadId,
+  type CompanionProposal,
+  type CompanionSource,
+} from "../domain/companion.ts";
 
 /** Fixed, closed bounds. Callers can tighten per-session limits but can never widen these. */
 export const COMPANION_STREAM_LIMITS = Object.freeze({
@@ -43,6 +48,7 @@ export const COMPANION_STREAM_LIMITS = Object.freeze({
   maxToolNameChars: 64,
   maxSafeSummaryChars: 1_024,
   maxIdChars: 256,
+  maxThreadIdChars: COMPANION_THREAD_ID_MAX_CHARS,
   maxSourceKindChars: 32,
   maxSourceIdChars: 256,
   maxSourceTitleChars: 300,
@@ -122,9 +128,14 @@ export interface CompanionStreamUsageEvent {
  * `sources` and `proposals` reuse the existing safe, user-visible domain projections.
  * `actionCapabilities` are opaque capability IDs (never bearer tokens; `cac1_` values are refused).
  * `usage` is accepted on final as well as via the standalone usage event, matching Annex B.
+ * `threadId` is the real Companion thread id of the committed turn (`ct_...`). It is required on
+ * every final so a client that started without a thread can discover the thread it was given and
+ * advance its cursor; `started`/delta/tool events never carry it. Only the final event has a
+ * committed thread to name; error/cancelled terminals carry no threadId.
  */
 export interface CompanionStreamFinalEvent {
   readonly type: "final";
+  readonly threadId: string;
   readonly assistantMessageId: string;
   readonly turnId: string;
   readonly finishKind: CompanionAttemptFinishKind;
@@ -587,9 +598,11 @@ function normalizeStreamEvent(
     case "final": {
       assertKeys(
         record,
-        ["type", "assistantMessageId", "turnId", "finishKind"],
+        ["type", "threadId", "assistantMessageId", "turnId", "finishKind"],
         ["sources", "proposals", "actionCapabilities", "usage"],
       );
+      if (!isCompanionThreadId(record.threadId)) throw invalidEvent();
+      const threadId = record.threadId;
       const assistantMessageId = singleLineString(record.assistantMessageId, COMPANION_STREAM_LIMITS.maxIdChars);
       const turnId = singleLineString(record.turnId, COMPANION_STREAM_LIMITS.maxIdChars);
       if (!isFinishKind(record.finishKind)) throw invalidEvent();
@@ -602,6 +615,7 @@ function normalizeStreamEvent(
       const usage = record.usage === undefined ? undefined : normalizeUsage(record.usage);
       const event: {
         type: "final";
+        threadId: string;
         assistantMessageId: string;
         turnId: string;
         finishKind: CompanionAttemptFinishKind;
@@ -609,7 +623,7 @@ function normalizeStreamEvent(
         proposals?: readonly CompanionProposal[];
         actionCapabilities?: readonly string[];
         usage?: CompanionAttemptUsage;
-      } = { type: "final", assistantMessageId, turnId, finishKind };
+      } = { type: "final", threadId, assistantMessageId, turnId, finishKind };
       if (sources !== undefined) event.sources = sources;
       if (proposals !== undefined) event.proposals = proposals;
       if (actionCapabilities !== undefined) event.actionCapabilities = actionCapabilities;
@@ -1191,6 +1205,7 @@ export class CompanionTurnCancellationRegistry {
 }
 
 export interface CompanionTurnStreamFinishInput {
+  readonly threadId: string;
   readonly assistantMessageId: string;
   readonly turnId: string;
   readonly finishKind: CompanionAttemptFinishKind;

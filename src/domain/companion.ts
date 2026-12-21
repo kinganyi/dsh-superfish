@@ -60,6 +60,21 @@ export interface CompanionThread {
   readonly updatedAt: string;
 }
 
+/**
+ * Structural form of a persisted Companion thread id. The Companion store mints `ct_` + ULID and
+ * the attempt runtime mints `ct_` + a deterministic hex digest, so every real thread id starts
+ * with `ct_`. This checks only the shape (single-line, bounded, no control characters); it never
+ * proves that a thread exists in storage.
+ */
+export const COMPANION_THREAD_ID_MAX_CHARS = 128;
+const COMPANION_THREAD_ID_FORMAT = /^ct_[A-Za-z0-9][A-Za-z0-9._:-]*$/;
+
+export function isCompanionThreadId(value: unknown): value is string {
+  return typeof value === "string"
+    && value.length <= COMPANION_THREAD_ID_MAX_CHARS
+    && COMPANION_THREAD_ID_FORMAT.test(value);
+}
+
 export interface CompanionTurn {
   readonly thread: CompanionThread;
   readonly user: CompanionMessage;

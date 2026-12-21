@@ -14,6 +14,7 @@ import {
   type CompanionContextV2Options,
 } from "../src/app/companion-context-adapter.ts";
 import { CompanionAttemptRuntimeError } from "../src/app/companion-attempt-runtime.ts";
+import { publishCompanionStreamFinalBestEffort } from "../src/app/companion-attempt-stream.ts";
 import {
   CompanionStreamError,
   CompanionTurnCancellationRegistry,
@@ -228,7 +229,9 @@ describe("Companion stream wiring — opt-in and successful turn", () => {
     const events = eventsOf(broker, attempt.id);
     expect(events[0]).toEqual({ seq: 1, type: "started" });
     expect(deltaText(events)).toBe("Resolver 流式答复。");
-    expect(events.at(-1)).toMatchObject({ type: "final", assistantMessageId: turn.assistant.id });
+    expect(events.at(-1)).toMatchObject({
+      type: "final", assistantMessageId: turn.assistant.id, threadId: turn.thread.id,
+    });
     const replay = await home.ask({ requestId: "resolver-stream-1", text: "问题" }, SIGNAL);
     expect(replay.assistant.id).toBe(turn.assistant.id);
     expect(fake.calls).toHaveLength(1);
@@ -288,8 +291,10 @@ describe("Companion stream wiring — opt-in and successful turn", () => {
 
     const attempt = h.attempts.getByRequestId("ok-1")!;
     expect(attempt.state).toBe("final");
+    expect(attempt.threadId).toBe(turn.thread.id);
     expect(attempt.assistantMessageId).toBe(turn.assistant.id);
     expect(attempt.turnId).toBe(turn.user.id);
+    expect(h.store.threads().map((thread) => thread.id)).toContain(turn.thread.id);
     const events = eventsOf(broker, attempt.id);
     expect(events[0]).toEqual({ seq: 1, type: "started" });
     expect(events.map((event) => event.type).filter((type) => type === "final")).toHaveLength(1);
@@ -314,6 +319,7 @@ describe("Companion stream wiring — opt-in and successful turn", () => {
       }
     }
     if (last.type !== "final") throw new Error("expected final");
+    expect(last.threadId).toBe(turn.thread.id);
     expect(last.assistantMessageId).toBe(turn.assistant.id);
     expect(last.turnId).toBe(turn.user.id);
     expect(last.finishKind).toBe("stop");
@@ -321,6 +327,41 @@ describe("Companion stream wiring — opt-in and successful turn", () => {
     expect(last.proposals).toEqual([{ kind: "memory", text: "待确认建议-NESTED" }]);
     expect(last.actionCapabilities).toEqual([]);
     expect(last.usage).toEqual(usage);
+  });
+
+  it("W31: a streamed follow-up on an existing thread carries that same persisted threadId; no fresh thread is minted", async () => {
+    const h = openHarness();
+    const broker = new CompanionTurnStreamBroker();
+    const fake = scriptedLlm((_args, index) => (async function* () {
+      yield { type: "text-delta", delta: JSON.stringify({ text: index === 0 ? "首轮答复。" : "续轮答复。" }) };
+      yield { type: "finish", reason: { kind: "stop" } };
+    })());
+    const home = homeWith(h, fake.llm, { stream: { broker } });
+    const first = await home.ask({ requestId: "existing-thread-1", text: "首轮问题" }, SIGNAL);
+    expect(first.thread.id).toMatch(/^ct_/);
+    const firstAttempt = h.attempts.getByRequestId("existing-thread-1")!;
+    const firstFinal = eventsOf(broker, firstAttempt.id).at(-1)!;
+    expect(firstFinal).toMatchObject({ type: "final", threadId: first.thread.id, turnId: first.user.id });
+
+    const second = await home.ask({
+      requestId: "existing-thread-2", text: "续轮问题", threadId: first.thread.id, previousId: first.assistant.id,
+    }, SIGNAL);
+    expect(second.thread.id).toBe(first.thread.id);
+    expect(second.assistant.text).toBe("续轮答复。");
+    const secondAttempt = h.attempts.getByRequestId("existing-thread-2")!;
+    expect(secondAttempt.state).toBe("final");
+    expect(secondAttempt.threadId).toBe(first.thread.id);
+    const secondEvents = eventsOf(broker, secondAttempt.id);
+    expect(secondEvents.at(-1)).toMatchObject({
+      type: "final", threadId: first.thread.id, turnId: second.user.id, assistantMessageId: second.assistant.id,
+    });
+    // Same real thread row, no duplicate thread minted for the second streamed turn.
+    expect(h.store.threads().map((thread) => thread.id)).toEqual([first.thread.id]);
+    expect(h.store.messages(first.thread.id).map((message) => message.text)).toEqual([
+      "首轮问题", "首轮答复。", "续轮问题", "续轮答复。",
+    ]);
+    expect(eventsOf(broker, firstAttempt.id).at(-1)).toEqual(firstFinal);
+    expect(fake.calls).toHaveLength(2);
   });
 
   it("W03: a visible delta reaches the broker while the model is still streaming (real incremental, not after full JSON)", async () => {
@@ -358,7 +399,7 @@ describe("Companion stream wiring — opt-in and successful turn", () => {
     const events = eventsOf(broker, attempt.id);
     expect(events.filter((event) => event.type === "text-delta").length).toBeGreaterThanOrEqual(2);
     expect(events.at(-1)).toMatchObject({
-      type: "final", assistantMessageId: turn.assistant.id, turnId: turn.user.id,
+      type: "final", threadId: turn.thread.id, assistantMessageId: turn.assistant.id, turnId: turn.user.id,
     });
   });
 
@@ -396,7 +437,7 @@ describe("Companion stream wiring — opt-in and successful turn", () => {
       expect(event.delta).not.toContain("text");
     }
     expect(events.at(-1)).toMatchObject({
-      type: "final", assistantMessageId: turn.assistant.id, turnId: turn.user.id,
+      type: "final", threadId: turn.thread.id, assistantMessageId: turn.assistant.id, turnId: turn.user.id,
     });
   });
 
@@ -445,7 +486,9 @@ describe("Companion stream wiring — opt-in and successful turn", () => {
     expect(deltas).toHaveLength(1);
     expect(deltas[0]!.delta).toBe("围栏答复");
     expect(JSON.stringify(events)).not.toContain("```");
-    expect(events.at(-1)).toMatchObject({ type: "final", assistantMessageId: turn.assistant.id });
+    expect(events.at(-1)).toMatchObject({
+      type: "final", threadId: turn.thread.id, assistantMessageId: turn.assistant.id,
+    });
   });
 });
 
@@ -487,7 +530,7 @@ describe("Companion stream wiring — invalid output, errors and pre-send failur
       expect(deltaText(events), testCase.requestId).not.toContain("{\"");
       // The broker refuses any further terminal after this one.
       expect(streamErrorCode(() => broker.append(attempt.id, {
-        type: "final", assistantMessageId: "m", turnId: "t", finishKind: "stop",
+        type: "final", threadId: "ct_should_not_append", assistantMessageId: "m", turnId: "t", finishKind: "stop",
       })), testCase.requestId).toBe("STREAM_TERMINAL");
     }
     expect(h.store.threads()).toHaveLength(0);
@@ -530,9 +573,11 @@ describe("Companion stream wiring — invalid output, errors and pre-send failur
     const events = eventsOf(broker, attempt.id);
     expect(events.filter((event) => event.type === "final")).toHaveLength(1);
     expect(events.at(-1)).toMatchObject({
-      type: "final", assistantMessageId: replay.assistant.id, turnId: replay.user.id, finishKind: "stop",
+      type: "final", threadId: replay.thread.id,
+      assistantMessageId: replay.assistant.id, turnId: replay.user.id, finishKind: "stop",
       sources: replay.assistant.sources ?? [],
     });
+    expect(replay.thread.id).toBe(attempt.threadId);
     expect(deltaText(events)).toBe(replay.assistant.text);
     expect(broker.info(attempt.id)!.state).toBe("terminal");
     const seqAfterFinal = broker.info(attempt.id)!.lastSeq;
@@ -541,6 +586,32 @@ describe("Companion stream wiring — invalid output, errors and pre-send failur
     expect(again.assistant.id).toBe(replay.assistant.id);
     expect(fake.calls).toHaveLength(1);
     expect(broker.info(attempt.id)!.lastSeq).toBe(seqAfterFinal);
+  });
+
+  it("W32: publishing final is refused when the turn threadId does not match the ledger-bound attempt thread", async () => {
+    const h = openHarness();
+    const broker = new CompanionTurnStreamBroker();
+    const fake = chunkLlm([JSON.stringify({ text: "已落库答复。" })]);
+    const home = homeWith(h, fake.llm);
+    const turn = await home.ask({ requestId: "thread-mismatch-1", text: "问题" }, SIGNAL);
+    const attempt = h.attempts.getByRequestId("thread-mismatch-1")!;
+    expect(attempt.state).toBe("final");
+    expect(attempt.threadId).toBe(turn.thread.id);
+    broker.open({ attemptId: attempt.id });
+    broker.append(attempt.id, { type: "started" });
+
+    // A producer that supplies an otherwise well-formed but different threadId cannot append final.
+    const forged = { ...turn, thread: { ...turn.thread, id: "ct_forged_other_thread" } };
+    expect(publishCompanionStreamFinalBestEffort(broker, h.attempts, "thread-mismatch-1", forged)).toBe(false);
+    expect(broker.info(attempt.id)).toMatchObject({ state: "open", lastSeq: 1 });
+    expect(eventsOf(broker, attempt.id).some((event) => event.type === "final")).toBe(false);
+
+    // The real committed turn (the same thread as the ledger binding) is accepted with its true id.
+    expect(publishCompanionStreamFinalBestEffort(broker, h.attempts, "thread-mismatch-1", turn)).toBe(true);
+    expect(eventsOf(broker, attempt.id).at(-1)).toMatchObject({
+      type: "final", threadId: turn.thread.id, assistantMessageId: turn.assistant.id, turnId: turn.user.id,
+    });
+    broker.close(attempt.id);
   });
 
   it("W09: commitTurn failure interrupts the attempt and appends error(result_missing, finalizing); never final", async () => {
@@ -570,7 +641,7 @@ describe("Companion stream wiring — invalid output, errors and pre-send failur
     });
     expect(deltaText(events)).toBe("模型成功但提交失败。");
     expect(streamErrorCode(() => broker.append(attempt.id, {
-      type: "final", assistantMessageId: "m", turnId: "t", finishKind: "stop",
+      type: "final", threadId: "ct_should_not_append", assistantMessageId: "m", turnId: "t", finishKind: "stop",
     }))).toBe("STREAM_TERMINAL");
   });
 
@@ -907,8 +978,13 @@ describe("Companion stream wiring — isolation, reconnect and TTL", () => {
     expect(deltaText(eventsB)).toBe("乙答复");
     expect(JSON.stringify(eventsA)).not.toContain("乙");
     expect(JSON.stringify(eventsB)).not.toContain("甲");
-    expect(eventsA.at(-1)).toMatchObject({ type: "final", assistantMessageId: turnA.assistant.id, turnId: turnA.user.id });
-    expect(eventsB.at(-1)).toMatchObject({ type: "final", assistantMessageId: turnB.assistant.id, turnId: turnB.user.id });
+    expect(eventsA.at(-1)).toMatchObject({
+      type: "final", threadId: turnA.thread.id, assistantMessageId: turnA.assistant.id, turnId: turnA.user.id,
+    });
+    expect(eventsB.at(-1)).toMatchObject({
+      type: "final", threadId: turnB.thread.id, assistantMessageId: turnB.assistant.id, turnId: turnB.user.id,
+    });
+    expect(turnA.thread.id).not.toBe(turnB.thread.id);
     expect(eventsA[0]).toEqual({ seq: 1, type: "started" });
     expect(eventsB[0]).toEqual({ seq: 1, type: "started" });
     expect(h.attempts.getByRequestId("iso-a")!.state).toBe("final");
@@ -957,6 +1033,8 @@ describe("Companion stream wiring — isolation, reconnect and TTL", () => {
     expect(afterOne.events[0]).toMatchObject({ seq: 2, type: "text-delta" });
     expect(afterOne.nextSeq).toBe(all.at(-1)!.seq);
     expect(afterOne.terminal?.type).toBe("final");
+    const lastEvent = all.at(-1)!;
+    expect(lastEvent).toMatchObject({ type: "final", threadId: turn.thread.id });
     const page = broker.readSince(attempt.id, 1, { max: 1 });
     expect(page.events).toHaveLength(1);
     expect(page.nextSeq).toBe(2);
@@ -964,6 +1042,12 @@ describe("Companion stream wiring — isolation, reconnect and TTL", () => {
     expect(tail.events).toEqual([]);
     expect(tail.nextSeq).toBe(all.at(-1)!.seq);
     expect(tail.terminal?.type).toBe("final");
+    // Resuming with the cursor just before the terminal replays the final still carrying the real threadId.
+    const finalOnly = broker.readSince(attempt.id, all.at(-1)!.seq - 1);
+    expect(finalOnly.events).toHaveLength(1);
+    expect(finalOnly.events[0]).toMatchObject({
+      seq: all.at(-1)!.seq, type: "final", threadId: turn.thread.id, turnId: turn.user.id,
+    });
     expect(fake.calls).toHaveLength(1);
 
     const seqBefore = broker.info(attempt.id)!.lastSeq;
@@ -1021,7 +1105,7 @@ describe("Companion stream wiring — broker failure isolation", () => {
     // Streaming stopped after the failed append (observation loss only), yet the final was recorded.
     expect(events.map((event) => event.type)).toEqual(["started", "final"]);
     expect(events.at(-1)).toMatchObject({
-      type: "final", assistantMessageId: turn.assistant.id, turnId: turn.user.id,
+      type: "final", threadId: turn.thread.id, assistantMessageId: turn.assistant.id, turnId: turn.user.id,
     });
     expect(dropped).toBe(1);
   });
@@ -1131,7 +1215,7 @@ describe("Companion stream wiring — broker failure isolation", () => {
     const events = eventsOf(broker, attempt.id);
     expect(deltaText(events)).toBe("订阅隔离");
     expect(events.at(-1)).toMatchObject({
-      type: "final", assistantMessageId: turn.assistant.id, turnId: turn.user.id,
+      type: "final", threadId: turn.thread.id, assistantMessageId: turn.assistant.id, turnId: turn.user.id,
     });
   });
 

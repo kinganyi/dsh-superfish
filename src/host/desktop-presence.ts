@@ -15,7 +15,9 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo, Socket } from "node:net";
 import { COMPANION_ATTEMPT_FINISH_KINDS, COMPANION_ATTEMPT_REASON_CODES } from "../domain/companion-attempt.ts";
-import { CompanionError, type CompanionDelivery, type CompanionRecord } from "../domain/companion.ts";
+import {
+  CompanionError, isCompanionThreadId, type CompanionDelivery, type CompanionRecord,
+} from "../domain/companion.ts";
 import { redactPresenceText } from "../domain/presence-redact.ts";
 import type { AttentionItemView } from "../domain/storage-port.ts";
 import { join } from "node:path";
@@ -335,10 +337,12 @@ function sanitizeDesktopStreamEvent(raw: unknown): Record<string, unknown> | nul
       return usage === null ? null : { type: "usage", usage };
     }
     case "final": {
+      if (!isCompanionThreadId(raw.threadId)) return null;
       if (typeof raw.assistantMessageId !== "string" || typeof raw.turnId !== "string"
         || typeof raw.finishKind !== "string" || !DESKTOP_STREAM_FINISH_KINDS.has(raw.finishKind)) return null;
       const event: Record<string, unknown> = {
-        type: "final", assistantMessageId: raw.assistantMessageId, turnId: raw.turnId, finishKind: raw.finishKind,
+        type: "final", threadId: raw.threadId,
+        assistantMessageId: raw.assistantMessageId, turnId: raw.turnId, finishKind: raw.finishKind,
       };
       if (raw.sources !== undefined) {
         const sources = sanitizeStreamSources(raw.sources);
