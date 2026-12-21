@@ -104,6 +104,8 @@ export interface PanelRouteDeps {
   readonly companionThreadSummaryService?: import("../app/companion-thread-summary-service.ts").CompanionThreadSummaryService;
   /** Phase II P2 owner-only forget propagation service; present only with enabled Companion V2 runtime. */
   readonly companionForgetService?: import("../app/companion-forget-service.ts").CompanionForgetService;
+  /** Phase II P3 owner-only tool-capability configuration service; present only with enabled Companion V2 runtime. */
+  readonly companionToolCapabilitiesService?: import("../app/companion-tool-capabilities-service.ts").CompanionToolCapabilitiesService;
   /** Production enable: station provisioner + current-build asset provider (injectable for tests). */
   readonly avatarProvisioner?: import("../app/avatar-provisioner.ts").AvatarStationProvisioner;
   readonly avatarAssets?: import("../app/avatar-assets.ts").AvatarStationAssetProvider;

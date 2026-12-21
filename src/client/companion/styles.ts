@@ -149,4 +149,7 @@ export const homeStyles = `
   .sf-hm-inbox {padding:12px 12px 4px;margin-bottom:18px}
   .sf-hm-suggestion-actions .sf-btn {flex:1 1 auto}
 }
+@container sf (max-width:430px) {
+  .sf-hm-tools {flex-wrap:nowrap;justify-content:flex-start;overflow-x:auto;max-width:100%;padding-bottom:2px;scrollbar-width:thin}
+}
 `;

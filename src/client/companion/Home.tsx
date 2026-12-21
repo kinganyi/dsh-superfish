@@ -14,6 +14,7 @@ import { Sea } from "./Sea.tsx";
 import { Identity } from "./Identity.tsx";
 import { CompanionSelf } from "./Self.tsx";
 import { CoreMemory } from "./CoreMemory.tsx";
+import { CapabilityCenter } from "./CapabilityCenter.tsx";
 import { Journal } from "./Journal.tsx";
 import { Conversation } from "./Conversation.tsx";
 import { ThreadSummarySheet } from "./ThreadSummarySheet.tsx";
@@ -70,6 +71,7 @@ export function Home(props:Props):ReactNode {
   const [identity,setIdentity]=useState(false);
   const [selfOpen,setSelfOpen]=useState(false);
   const [memoryOpen,setMemoryOpen]=useState(false);
+  const [capabilitiesOpen,setCapabilitiesOpen]=useState(false);
   const [summaryFor,setSummaryFor]=useState<string|null>(null);
   const [thread,setThread]=useState<CompanionThread|null>(null);
   const [items,setItems]=useState<CompanionMessage[]>([]);
@@ -107,7 +109,7 @@ export function Home(props:Props):ReactNode {
   },[setError]);
   usePolling(refresh,{enabled:visible,intervalMs:30000,immediate:true});
   useEffect(()=>()=>{controller.current?.abort();seq.current++;current.current++;},[]);
-  useEffect(()=>{ if (!visible) {setIdentity(false);setSelfOpen(false);setMemoryOpen(false);setSummaryFor(null);setSheet(null);setError(null);setNotice(null);} },[visible,setError,setNotice]);
+  useEffect(()=>{ if (!visible) {setIdentity(false);setSelfOpen(false);setMemoryOpen(false);setCapabilitiesOpen(false);setSummaryFor(null);setSheet(null);setError(null);setNotice(null);} },[visible,setError,setNotice]);
   // A summary sheet belongs to exactly one thread: switching/clearing the thread drops it.
   useEffect(()=>{ setSummaryFor(previous=>previous!==null && previous!==thread?.id ? null : previous); },[thread?.id]);
 
@@ -205,6 +207,7 @@ export function Home(props:Props):ReactNode {
     <button onClick={()=>setIdentity(true)} disabled={busy}><Glyph name="settings"/>主页对话设置</button>
     <button onClick={()=>setSelfOpen(true)} disabled={busy}><Glyph name="book"/>她的自我</button>
     <button onClick={()=>setMemoryOpen(true)} disabled={busy}><Glyph name="book"/>核心记忆</button>
+    <button onClick={()=>setCapabilitiesOpen(true)} disabled={busy}><Glyph name="settings"/>工具能力</button>
     {thread?.id && <button onClick={()=>setSummaryFor(thread.id)} disabled={busy}><Glyph name="book"/>对话摘要</button>}
   </div>;
   const composer = data && <div className="sf-hm-compose">
@@ -337,6 +340,7 @@ export function Home(props:Props):ReactNode {
       saved={()=>{setIdentity(false);setNotice("对话偏好已保存。");void refresh();}}/>}
     {selfOpen && <CompanionSelf onClose={()=>setSelfOpen(false)}/>}
     {memoryOpen && <CoreMemory onClose={()=>setMemoryOpen(false)}/>}
+    {capabilitiesOpen && <CapabilityCenter onClose={()=>setCapabilitiesOpen(false)}/>}
     {thread && summaryFor===thread.id && <ThreadSummarySheet key={thread.id} threadId={thread.id} onClose={()=>setSummaryFor(null)}/>}
   </>;
 }

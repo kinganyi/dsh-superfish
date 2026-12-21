@@ -32,6 +32,8 @@ import { CompanionCoreMemoryStore } from "../storage/companion-core-memory-store
 import { CompanionThreadSummaryStore } from "../storage/companion-thread-summary-store.ts";
 import { CompanionThreadSummaryService } from "../app/companion-thread-summary-service.ts";
 import { CompanionForgetService } from "../app/companion-forget-service.ts";
+import { CompanionCapabilityRegistryStore } from "../storage/companion-capability-registry-store.ts";
+import { CompanionToolCapabilitiesService } from "../app/companion-tool-capabilities-service.ts";
 import { createCompanionThreadSummaryGenerator } from "../app/companion-thread-summary-generator.ts";
 import {
   CompanionTurnCancellationRegistry,
@@ -514,6 +516,26 @@ export {
   resolveCompanionThreadSummaryModelRoute,
 } from "../app/companion-thread-summary-generator.ts";
 export { tryHandleCompanionThreadSummaryRoutes } from "./routes/companion-thread-summary-routes.ts";
+// Phase II P3: owner-gated tool-capability configuration (host wiring only; no manifests, no
+// discovery, no grants and no executor are created by this slice).
+export {
+  COMPANION_TOOL_CAPABILITIES_PAGE,
+  CompanionToolCapabilitiesService,
+  companionCapabilityErrorMessage,
+  companionCapabilityErrorStatus,
+} from "../app/companion-tool-capabilities-service.ts";
+export type {
+  CompanionCapabilityAuditPage,
+  CompanionCapabilityAuditView,
+  CompanionCapabilityConfigureResult,
+  CompanionCapabilityHistoryPage,
+  CompanionCapabilityOwnerConfigView,
+  CompanionCapabilityPageOptions,
+  CompanionToolCapabilitiesSnapshot,
+  CompanionToolCapabilityLimitsView,
+  CompanionToolCapabilityView,
+} from "../app/companion-tool-capabilities-service.ts";
+export { tryHandleCompanionToolCapabilitiesRoutes } from "./routes/companion-tool-capabilities-routes.ts";
 // Phase II P2: owner-triggered forget propagation (wired only with enabled Companion V2).
 export {
   COMPANION_FORGET_DEPENDENCY_WARNING,
@@ -889,6 +911,8 @@ export interface SuperfishRuntimeHandle {
   readonly companionThreadSummaryService?: CompanionThreadSummaryService;
   /** Owner-triggered forget propagation service; present only when Companion V2 is enabled. */
   readonly companionForgetService?: CompanionForgetService;
+  /** Companion tool-capability registry store; present only when Companion V2 is enabled. */
+  readonly companionCapabilityRegistry?: CompanionCapabilityRegistryStore;
   readonly toolRegistrationErrors: readonly string[];
   /** Optional local desktop-shell export; present only when SUPERFISH_DESKTOP_PRESENCE=1. */
   readonly desktopPresence?: DesktopPresenceExporter;
@@ -1199,6 +1223,10 @@ interface CompanionV2HostRuntime {
   readonly threadSummaryService: CompanionThreadSummaryService;
   /** Owner-triggered forget propagation over the same control DB / owner stores. */
   readonly forgetService: CompanionForgetService;
+  /** Tool-capability registry over the same control DB / bound owner (catalog starts empty). */
+  readonly capabilityRegistry: CompanionCapabilityRegistryStore;
+  /** Safe owner-configuration projection over the capability registry; no executor. */
+  readonly toolCapabilitiesService: CompanionToolCapabilitiesService;
   readonly stream?: {
     readonly broker: CompanionTurnStreamBroker;
     readonly cancellation: CompanionTurnCancellationRegistry;
@@ -2194,6 +2222,14 @@ function bootRuntime(
             agentDefaultModel: dynamicDefaultModel,
           }),
         });
+        // Phase II P3: capability registry + owner configuration service, created only inside the
+        // explicit opt-in V2 block over the same control DB / bound owner. The catalog starts
+        // EMPTY: this wiring registers no manifest, discovers no tools, issues no grant and starts
+        // no timer; a future Host Gateway is not connected here.
+        const capabilityRegistry = new CompanionCapabilityRegistryStore(storage.controlDb, {
+          ownerId: COMPANION_V2_OWNER_ID,
+        });
+        const toolCapabilitiesService = new CompanionToolCapabilitiesService(capabilityRegistry);
         // Phase II P2: forget propagation is wired only inside this explicit opt-in V2 block,
         // over the same control DB / owner stores already required above. Construction performs
         // no writes and starts no timers; disabled V2 never reaches this line.
@@ -2218,6 +2254,8 @@ function bootRuntime(
           threadSummaries: threadSummaryStore,
           threadSummaryService,
           forgetService,
+          capabilityRegistry,
+          toolCapabilitiesService,
           ...(stream ? { stream } : {}),
         };
         ctx.logger?.info?.(
@@ -2243,6 +2281,8 @@ function bootRuntime(
   const companionThreadSummaries = companionV2Runtime?.threadSummaries;
   const companionThreadSummaryService = companionV2Runtime?.threadSummaryService;
   const companionForgetService = companionV2Runtime?.forgetService;
+  const companionCapabilityRegistry = companionV2Runtime?.capabilityRegistry;
+  const companionToolCapabilitiesService = companionV2Runtime?.toolCapabilitiesService;
   let desktopPresence: DesktopPresenceExporter | undefined;
   if (process.env.SUPERFISH_DESKTOP_PRESENCE === "1") {
     const presenceLog = (level: "info" | "warn", event: string, fields: Record<string, unknown> = {}) => {
@@ -2325,6 +2365,7 @@ function bootRuntime(
     ...(companionCoreMemoryService ? { companionCoreMemoryService } : {}),
     ...(companionThreadSummaryService ? { companionThreadSummaryService } : {}),
     ...(companionForgetService ? { companionForgetService } : {}),
+    ...(companionToolCapabilitiesService ? { companionToolCapabilitiesService } : {}),
     prefix,
     engine: panelEngine,
     ctx,
@@ -2682,6 +2723,7 @@ function bootRuntime(
     ...(companionThreadSummaries ? { companionThreadSummaries } : {}),
     ...(companionThreadSummaryService ? { companionThreadSummaryService } : {}),
     ...(companionForgetService ? { companionForgetService } : {}),
+    ...(companionCapabilityRegistry ? { companionCapabilityRegistry } : {}),
     desktopPresence,
     toolRegistrationErrors: disposeSteeringTools.registrationErrors,
     dispose,
