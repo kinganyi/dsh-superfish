@@ -124,6 +124,7 @@ export class HomeService {
       recent: this.store.threads({ limit: 4 }),
       upcoming: this.store.records({ kind: "commitment", openOnly: true, limit: 4 }),
       due: this.store.dueCommitments(5),
+      pendingProposals: this.store.pendingProposals({ limit: 10 }),
       ready: overview.ok ? (overview.data.counts.pendingDecisions ?? overview.data.counts.readyDecisions) : null,
       projects: projects.ok ? [...projects.data].sort((a, b) =>
         Number(b.status === "active") - Number(a.status === "active") ||

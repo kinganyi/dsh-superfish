@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import type { CompanionSetting, CompanionMessage, CompanionThread, CompanionRecord, CompanionSource, CompanionRecordInput, CompanionQuestion } from "../../domain/companion.ts";
+import type { CompanionSetting, CompanionMessage, CompanionThread, CompanionRecord, CompanionSource, CompanionRecordInput, CompanionQuestion, CompanionPendingProposal } from "../../domain/companion.ts";
 import type { HomeSnapshot } from "../../domain/home.ts";
 import type { ConsoleTabId } from "../navigation.ts";
 import type { ThemeMode } from "../theme.ts";
@@ -34,6 +34,7 @@ const prompts = [
   ["history","未完成待办","还有哪些未完成的待办？"],
   ["pulse","系统状态","检查系统状态"],
 ] as const;
+const suggestionLabels = { memory: "记忆", commitment: "承诺", reflection: "反思" } as const;
 
 function Greeting({data,records,navigate}:{data:HomeSnapshot;records:(opts:Sheet)=>void;navigate:Props["onNavigate"]}) {
   const now = new Date();
@@ -74,6 +75,7 @@ export function Home(props:Props):ReactNode {
   const [origin,setOrigin]=useState<CompanionRecord|null>(null);
   const [carryLocal,setCarryLocal]=useState(false);
   const [drafts,setDrafts]=useState<Record<string,string>>({});
+  const [savingSuggestion,setSavingSuggestion]=useState<string|null>(null);
   const [pending,setPending]=useState("");
   const [reading,setReading]=useState(false);
   const controller=useRef<AbortController|null>(null);
@@ -81,6 +83,7 @@ export function Home(props:Props):ReactNode {
   const textArea=useRef<HTMLTextAreaElement>(null);
   const seq=useRef(0);
   const current=useRef(0);
+  const savingSuggestionRef=useRef<string|null>(null);
   const {notice,error,setNotice,setError}=useFeedback();
   const busy=!!pending||reading;
   const inside=!!thread||!!pending||quick;
@@ -167,6 +170,28 @@ export function Home(props:Props):ReactNode {
     setNotice("已忽略这条建议，未保存记录。");
     return true;
   };
+  const saveSuggestion=async(item:CompanionPendingProposal)=>{
+    if(busy||savingSuggestionRef.current)return;
+    savingSuggestionRef.current=item.messageId;
+    setSavingSuggestion(item.messageId);
+    setError(null);
+    try{
+      const result=await personal.proposal({messageId:item.messageId,decision:"save"});
+      if(!result.ok){setError(result);return;}
+      setData(prev=>prev?{...prev,pendingProposals:(prev.pendingProposals??[]).filter(p=>p.messageId!==item.messageId)}:prev);
+      setNotice("已保存为她确认的记忆记录");
+      void refresh();
+    }catch{
+      setError({code:"COMPANION_ERROR",message:"保存没有完成，请稍后重试。"});
+    }finally{
+      savingSuggestionRef.current=null;
+      setSavingSuggestion(null);
+    }
+  };
+  const openSuggestion=(item:CompanionPendingProposal)=>{
+    if(busy||savingSuggestionRef.current)return;
+    void open({id:item.threadId,title:item.threadTitle,createdAt:item.createdAt,updatedAt:item.createdAt});
+  };
   const controls = <div className="sf-hm-tools">
     <button onClick={()=>setSheet({shelf:"threads"})} disabled={busy}><Glyph name="history"/>历史对话</button>
     <button onClick={()=>setSheet({shelf:"memory"})} disabled={busy}><Glyph name="book"/>记录</button>
@@ -197,6 +222,7 @@ export function Home(props:Props):ReactNode {
   </div>;
   const due=data?.due??[];
   const upcoming=[...due,...(data?.upcoming??[]).filter(r=>!due.some(d=>d.id===r.id))].slice(0,3);
+  const suggestions=(data?.pendingProposals??[]).slice(0,10);
   const content = !data ? <div className="sf-hm-empty">{error ? <button className="sf-btn" onClick={()=>void refresh()}>重试</button>:"正在打开主页…"}</div>
     : inside ? <div className="sf-hm-room">
       <div className="sf-hm-head">
@@ -215,6 +241,30 @@ export function Home(props:Props):ReactNode {
         {composer}
         <div className="sf-hm-prompts">{prompts.map(([icon,title,text])=>
           <button key={icon} disabled={busy} onClick={()=>{setText(text);focus();}}><Glyph name={icon} size={15}/>{title}</button>)}</div>
+        {suggestions.length>0 && <section className="sf-hm-inbox" aria-labelledby="sf-hm-inbox-title">
+          <div className="sf-hm-inbox-head">
+            <h2 className="sf-hm-inbox-title" id="sf-hm-inbox-title"><Glyph name="book"/>待你确认的记忆建议
+              <span className="sf-hm-inbox-count" title={`${suggestions.length} 条待确认`}>{suggestions.length}</span></h2>
+            <small className="sf-hm-inbox-hint">也可以打开原对话查看全部建议。</small>
+          </div>
+          <ul className="sf-hm-inbox-list">
+            {suggestions.map(item=><li className="sf-hm-suggestion" key={item.messageId}>
+              <div className="sf-hm-suggestion-meta">
+                <span className="sf-hm-suggestion-kind" data-kind={item.kind}>{suggestionLabels[item.kind]??"建议"}</span>
+                <span className="sf-hm-suggestion-source" title={item.threadTitle}>{item.threadTitle}</span>
+                <time dateTime={item.createdAt}>{localTime(item.createdAt)}</time>
+              </div>
+              <p className="sf-hm-suggestion-text">{item.text}</p>
+              {item.kind==="commitment" && item.dueAt && <small className="sf-hm-suggestion-due">约定时间：{localTime(item.dueAt)}</small>}
+              <div className="sf-hm-row sf-hm-suggestion-actions">
+                <button type="button" className="sf-btn sf-btn-sm sf-btn-primary" disabled={busy||savingSuggestion!==null}
+                  aria-busy={savingSuggestion===item.messageId||undefined} onClick={()=>void saveSuggestion(item)}>核对并保存</button>
+                <button type="button" className="sf-btn sf-btn-sm sf-btn-ghost" disabled={busy||savingSuggestion!==null}
+                  onClick={()=>openSuggestion(item)}>查看原对话</button>
+              </div>
+            </li>)}
+          </ul>
+        </section>}
         <div className="sf-hm-desk">
           <section>
             <div className="sf-hm-row"><strong><Glyph name="history"/>最近对话</strong>

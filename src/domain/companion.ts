@@ -41,6 +41,17 @@ export interface CompanionMessage {
   readonly notice?: string;
 }
 
+/** Owner-home projection of one still-pending ordinary proposal. Whitelisted display fields only. */
+export interface CompanionPendingProposal {
+  readonly messageId: string;
+  readonly threadId: string;
+  readonly threadTitle: string;
+  readonly kind: "memory" | "commitment" | "reflection";
+  readonly text: string;
+  readonly dueAt?: string;
+  readonly createdAt: string;
+}
+
 export interface CompanionPreferences {
   /** Empty follows the selected DSH model. */
   readonly modelRef: string;

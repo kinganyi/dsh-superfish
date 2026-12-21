@@ -10,6 +10,7 @@ import {
   type CompanionArchive,
   type CompanionMessage,
   type CompanionPage,
+  type CompanionPendingProposal,
   type CompanionPreferences,
   type CompanionProfile,
   type CompanionProposal,
@@ -116,6 +117,19 @@ function proposal(value: CompanionProposal): CompanionProposal {
   if (kind === "commitment" && value.dueAt !== undefined) return { kind, text, dueAt: dueDate(value.dueAt) };
   if (kind === "memory" || kind === "reflection" || kind === "commitment") return { kind, text };
   throw new CompanionError("INVALID", "无法识别这项建议。");
+}
+
+/**
+ * Parse one stored proposal payload with the same rules used when a reply is committed.
+ * Malformed or unsupported payloads yield null so one bad row never breaks a list query.
+ */
+export function parseStoredProposal(value: unknown): CompanionProposal | null {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+  try {
+    return proposal(value as CompanionProposal);
+  } catch {
+    return null;
+  }
 }
 
 function replyDetails(reply: CompanionReply): string {
@@ -235,6 +249,54 @@ export class CompanionStore {
   getMessage(id: string): CompanionMessage | null {
     const row = this.db.prepare(messageQuery + " WHERE m.id=?").get(id);
     return row ? asMessage(row) : null;
+  }
+
+  /**
+   * Read-only owner-home list of ordinary pending proposals (memory/commitment/reflection).
+   * Settings proposals, already-saved messages, malformed details and invalid proposals are
+   * skipped. Only display fields are projected; no conversation body or source excerpts leave
+   * this query. A locally ignored proposal remains pending here because dismiss is not persisted.
+   */
+  pendingProposals(options: { readonly limit?: number } = {}): CompanionPendingProposal[] {
+    const requested = options.limit;
+    const limit = requested === undefined || !Number.isFinite(requested)
+      ? 10
+      : Math.min(50, Math.max(1, Math.trunc(requested)));
+    const rows = this.db.prepare(`
+      SELECT m.id AS message_id, m.thread_id AS thread_id, m.created_at AS created_at,
+             m.details AS details, t.title AS thread_title
+      FROM sf_companion_messages m
+      JOIN sf_companion_threads t ON t.id = m.thread_id
+      LEFT JOIN sf_companion_records r ON r.message_id = m.id AND r.current = 1
+      WHERE m.role = 'assistant'
+        AND r.id IS NULL
+        AND m.details IS NOT NULL
+        AND CASE WHEN json_valid(m.details) THEN json_extract(m.details, '$.proposal') END IS NOT NULL
+      ORDER BY m.created_at DESC, m.seq DESC
+    `).all();
+    const pending: CompanionPendingProposal[] = [];
+    for (const row of rows) {
+      if (pending.length >= limit) break;
+      let details: unknown;
+      try {
+        details = JSON.parse(String(row.details));
+      } catch {
+        continue;
+      }
+      if (typeof details !== "object" || details === null || Array.isArray(details)) continue;
+      const parsed = parseStoredProposal((details as { proposal?: unknown }).proposal);
+      if (!parsed || (parsed.kind !== "memory" && parsed.kind !== "commitment" && parsed.kind !== "reflection")) continue;
+      pending.push({
+        messageId: String(row.message_id),
+        threadId: String(row.thread_id),
+        threadTitle: String(row.thread_title),
+        kind: parsed.kind,
+        text: parsed.text,
+        ...(parsed.dueAt === undefined ? {} : { dueAt: parsed.dueAt }),
+        createdAt: String(row.created_at),
+      });
+    }
+    return pending;
   }
 
   replayTurn(input: CompanionQuestion): CompanionTurn | null {
