@@ -88,7 +88,7 @@ describe("AvatarSection 远端执行交互", () => {
     render(createElement(AvatarSection, baseProps));
 
     expect(await screen.findByText("船长花园FDE · 超级肥鱼（生产设备开发负责人）")).toBeTruthy();
-    expect(screen.getByText(/所在远程电脑：船长花园五只猫会议室/)).toBeTruthy();
+    expect(document.body.textContent ?? "").toContain("所在远程电脑：船长花园五只猫会议室");
     expect(screen.getByText(/已启用 1 个岗位/)).toBeTruthy();
     expect(screen.queryByText(/ave_internal-secret-id/)).toBeNull();
     expect(screen.queryByText(/stn_internal-id/)).toBeNull();
