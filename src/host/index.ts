@@ -31,6 +31,7 @@ import { CompanionAttemptStore } from "../storage/companion-attempt-store.ts";
 import { CompanionCoreMemoryStore } from "../storage/companion-core-memory-store.ts";
 import { CompanionThreadSummaryStore } from "../storage/companion-thread-summary-store.ts";
 import { CompanionThreadSummaryService } from "../app/companion-thread-summary-service.ts";
+import { CompanionForgetService } from "../app/companion-forget-service.ts";
 import { createCompanionThreadSummaryGenerator } from "../app/companion-thread-summary-generator.ts";
 import {
   CompanionTurnCancellationRegistry,
@@ -513,6 +514,19 @@ export {
   resolveCompanionThreadSummaryModelRoute,
 } from "../app/companion-thread-summary-generator.ts";
 export { tryHandleCompanionThreadSummaryRoutes } from "./routes/companion-thread-summary-routes.ts";
+// Phase II P2: owner-triggered forget propagation (wired only with enabled Companion V2).
+export {
+  COMPANION_FORGET_DEPENDENCY_WARNING,
+  COMPANION_FORGET_SERVICE_OWNER_ID,
+  COMPANION_FORGET_THREAD_STALE_REASON,
+  CompanionForgetService,
+} from "../app/companion-forget-service.ts";
+export type {
+  CompanionForgetErrorCode,
+  CompanionForgetOptions,
+  CompanionForgetReport,
+  CompanionForgottenThreadSummary,
+} from "../app/companion-forget-service.ts";
 export type {
   CompanionThreadSummaryGenerateContext,
   CompanionThreadSummaryGenerateInput,
@@ -873,6 +887,8 @@ export interface SuperfishRuntimeHandle {
   readonly companionThreadSummaries?: CompanionThreadSummaryStore;
   /** Owner-triggered manual summary service; present only when Companion V2 is enabled. */
   readonly companionThreadSummaryService?: CompanionThreadSummaryService;
+  /** Owner-triggered forget propagation service; present only when Companion V2 is enabled. */
+  readonly companionForgetService?: CompanionForgetService;
   readonly toolRegistrationErrors: readonly string[];
   /** Optional local desktop-shell export; present only when SUPERFISH_DESKTOP_PRESENCE=1. */
   readonly desktopPresence?: DesktopPresenceExporter;
@@ -1181,6 +1197,8 @@ interface CompanionV2HostRuntime {
   readonly coreMemoryService: CompanionCoreMemoryService;
   /** Manual owner-triggered summary orchestration over the summary/companion stores. */
   readonly threadSummaryService: CompanionThreadSummaryService;
+  /** Owner-triggered forget propagation over the same control DB / owner stores. */
+  readonly forgetService: CompanionForgetService;
   readonly stream?: {
     readonly broker: CompanionTurnStreamBroker;
     readonly cancellation: CompanionTurnCancellationRegistry;
@@ -2176,6 +2194,14 @@ function bootRuntime(
             agentDefaultModel: dynamicDefaultModel,
           }),
         });
+        // Phase II P2: forget propagation is wired only inside this explicit opt-in V2 block,
+        // over the same control DB / owner stores already required above. Construction performs
+        // no writes and starts no timers; disabled V2 never reaches this line.
+        const forgetService = new CompanionForgetService({
+          recordStore: companionStore,
+          coreMemoryStore,
+          threadSummaryStore,
+        });
         const contextV2: CompanionContextV2Options = {
           selfStore,
           coreMemoryStore,
@@ -2191,6 +2217,7 @@ function bootRuntime(
           coreMemoryService,
           threadSummaries: threadSummaryStore,
           threadSummaryService,
+          forgetService,
           ...(stream ? { stream } : {}),
         };
         ctx.logger?.info?.(
@@ -2215,6 +2242,7 @@ function bootRuntime(
   const companionCoreMemoryService = companionV2Runtime?.coreMemoryService;
   const companionThreadSummaries = companionV2Runtime?.threadSummaries;
   const companionThreadSummaryService = companionV2Runtime?.threadSummaryService;
+  const companionForgetService = companionV2Runtime?.forgetService;
   let desktopPresence: DesktopPresenceExporter | undefined;
   if (process.env.SUPERFISH_DESKTOP_PRESENCE === "1") {
     const presenceLog = (level: "info" | "warn", event: string, fields: Record<string, unknown> = {}) => {
@@ -2296,6 +2324,7 @@ function bootRuntime(
     ...(companionSelf ? { companionSelf } : {}),
     ...(companionCoreMemoryService ? { companionCoreMemoryService } : {}),
     ...(companionThreadSummaryService ? { companionThreadSummaryService } : {}),
+    ...(companionForgetService ? { companionForgetService } : {}),
     prefix,
     engine: panelEngine,
     ctx,
@@ -2652,6 +2681,7 @@ function bootRuntime(
     ...(companionCoreMemoryService ? { companionCoreMemoryService } : {}),
     ...(companionThreadSummaries ? { companionThreadSummaries } : {}),
     ...(companionThreadSummaryService ? { companionThreadSummaryService } : {}),
+    ...(companionForgetService ? { companionForgetService } : {}),
     desktopPresence,
     toolRegistrationErrors: disposeSteeringTools.registrationErrors,
     dispose,

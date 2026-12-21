@@ -1,9 +1,12 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import type { CompanionMessage, CompanionRecord, CompanionRecordInput, CompanionThread } from "../../domain/companion.ts";
 import { Glyph } from "../components/Icons.tsx";
 import { SfConfirmAction, SfGlassModal } from "../components/Primitives.tsx";
 import { SfSelect } from "../components/SfSelect.tsx";
-import { labels, localTime, personal, validUntilDate, type Kind, type Shelf } from "./client.ts";
+import {
+  labels, localTime, personal, validUntilDate,
+  type CompanionForgetReport, type Kind, type Shelf,
+} from "./client.ts";
 
 interface Props {
   readonly shelf: Shelf;
@@ -25,6 +28,26 @@ const hints = {
 const shelves: Shelf[] = ["threads", "memory", "commitment", "reflection", "origin"];
 const pageSize = 16;
 
+/** Owner-facing forget notice: only ids/counters, never record text; never claims a full wipe. */
+function forgetNotice(report: CompanionForgetReport): string {
+  const retired = Array.isArray(report.retiredCoreMemoryIds) ? report.retiredCoreMemoryIds.length : 0;
+  const summaries = Array.isArray(report.invalidatedThreads) ? report.invalidatedThreads.length : 0;
+  const rejected = Array.isArray(report.rejectedCoreMemoryProposalIds) ? report.rejectedCoreMemoryProposalIds.length : 0;
+  const warnings = Array.isArray(report.warnings) ? report.warnings.length : 0;
+  const parts: string[] = ["已遗忘这条记录"];
+  if (retired > 0 || summaries > 0) {
+    const exited = [
+      retired > 0 ? `${retired}条核心记忆` : "",
+      summaries > 0 ? `${summaries}段旧摘要` : "",
+    ].filter(Boolean).join("、");
+    parts.push(`生效中的${exited}已退出回答，不会自动恢复`);
+  }
+  if (rejected > 0) parts.push(`${rejected}条待审核心记忆提案已驳回`);
+  if (warnings > 0) parts.push("部分关联记忆或摘要未能核实，未必已退出回答");
+  if (report.partial) parts.push("部分关联记忆或摘要未能处理，未必已退出回答");
+  return parts.join("；");
+}
+
 export function Journal(props: Props): ReactNode {
   const [shelf, setShelf] = useState(props.shelf);
   const [q,setQ] = useState("");
@@ -41,6 +64,7 @@ export function Journal(props: Props): ReactNode {
   const [source,setSource] = useState<CompanionMessage | null>(null);
   const [error,setError] = useState("");
   const [notice,setNotice] = useState("");
+  const removeLock = useRef(false);
 
   useEffect(() => {
     if (draft) return;
@@ -110,13 +134,42 @@ export function Journal(props: Props): ReactNode {
     setDraft(undefined);setNotice(msg);refresh(tick+1);
   };
   const remove = async (id: string, thread = false) => {
-    setBusy(true);
-    const res = thread ? await personal.deleteThread(id) : await personal.forget(id);
-    setBusy(false);
-    if (!res.ok) return setError(res.message);
-    props.onChange(thread ? "已删除对话" : "已删除记录及修订", thread ? id : undefined, undefined, thread ? undefined : id);
-    if (props.selected) return props.onClose();
-    setSelected(undefined); refresh(tick+1);
+    // A double click before React re-renders must not fire two forget requests.
+    if (removeLock.current) return;
+    removeLock.current = true;
+    setBusy(true); setError(""); setNotice("");
+    try {
+      if (thread) {
+        const res = await personal.deleteThread(id);
+        if (!res.ok) return setError(res.message || "操作未完成，请稍后重试。");
+        if (res.data !== true) return setError("对话未能删除，请刷新后重试。");
+        props.onChange("已删除对话", id, undefined, undefined);
+        if (props.selected) return props.onClose();
+        setSelected(undefined); refresh(tick + 1);
+        return;
+      }
+      const res = await personal.forget(id);
+      if (!res.ok) return setError(res.message || "操作未完成，请稍后重试。");
+      const data = res.data;
+      let msg: string;
+      if (data === true) {
+        // Legacy/disabled host: keep the historical boolean contract and notice.
+        msg = "已删除记录及修订";
+      } else if (typeof data === "object" && data !== null && !Array.isArray(data) && data.deleted === true) {
+        msg = forgetNotice(data);
+      } else {
+        // A false boolean, deleted:false report or malformed data is never shown as success.
+        return setError("记录未能删除，未报告成功。请刷新后重试。");
+      }
+      props.onChange(msg, undefined, undefined, id);
+      if (props.selected) return props.onClose();
+      setSelected(undefined);
+      setNotice(msg);
+      refresh(tick + 1);
+    } finally {
+      removeLock.current = false;
+      setBusy(false);
+    }
   };
   const entry = history[0];
   const file = async (f: File) => {
@@ -182,7 +235,7 @@ export function Journal(props: Props): ReactNode {
         <button className="sf-btn" onClick={()=>setDraft(entry)}>修订</button>
         <SfConfirmAction label="删除" confirmLabel="永久删除全部版本" busy={busy} onConfirm={()=>remove(entry.id)}/>
       </div>
-      <p className="sf-hm-muted">删除后不影响原对话和已有备份。</p>
+      <p className="sf-hm-muted">遗忘后，相关核心记忆与旧摘要会退出回答，但不会物理清除历史留档。原对话和备份不受影响。</p>
       {source && <details><summary>查看来源消息 · {source.role==="user"?"我":"SuperFish"}</summary><p className="sf-hm-prose">{source.text}</p></details>}
       {history.slice(1).map(v=><details key={v.version}><summary>第 {v.version} 版 · {localTime(v.updatedAt)} {v.done?"已完成":localTime(v.dueAt)}{v.kind==="memory"&&v.validUntil?" · 保留至 "+localTime(v.validUntil):""}</summary><p className="sf-hm-prose">{v.text}</p>
         <button className="sf-btn sf-btn-sm" disabled={busy} onClick={()=>setDraft({...v,version:entry.version})}>用这版修订</button></details>)}

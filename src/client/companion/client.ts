@@ -9,6 +9,23 @@ export const labels = { memory: "长期记忆", commitment: "待办", reflection
 export type Kind = keyof typeof labels;
 export type Shelf = Kind | "threads";
 
+/** Host-side forget propagation report (Phase II P2, safe: ids/kinds/counters only). */
+export interface CompanionForgottenThreadSummary {
+  readonly threadId: string;
+  readonly summaryId?: string;
+  readonly version?: number;
+}
+export interface CompanionForgetReport {
+  readonly recordId: string;
+  readonly kind: Kind;
+  readonly deleted: boolean;
+  readonly retiredCoreMemoryIds: readonly string[];
+  readonly rejectedCoreMemoryProposalIds: readonly string[];
+  readonly invalidatedThreads: readonly CompanionForgottenThreadSummary[];
+  readonly warnings: readonly string[];
+  readonly partial: boolean;
+}
+
 function request<T>(path: string, body?: unknown, signal?: AbortSignal) {
   return fetchSuperfish<T>("/companion" + path, {
     ...(body ? jsonRequestInit(body) : {}), signal,
@@ -27,7 +44,8 @@ export const personal = {
   proposal: (body: { messageId: string; decision: "save" | "dismiss"; validUntil?: string | null }) =>
     request<{ readonly decision: "saved"; readonly record: CompanionRecord } | { readonly decision: "dismissed"; readonly messageId: string }>("/proposal", body),
   preferences: (body: CompanionPreferences) => request<CompanionProfile>("/preferences", body),
-  forget: (id: string) => request<boolean>("/forget", {id}),
+  // Legacy/disabled hosts return a boolean; V2-enabled hosts return a propagation report.
+  forget: (id: string) => request<boolean | CompanionForgetReport>("/forget", {id}),
   deleteThread: (id: string) => request<boolean>("/delete-thread", {id}),
   export: () => request<CompanionArchive>("/export"),
 };

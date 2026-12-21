@@ -3,8 +3,87 @@ import {
   CompanionAttemptRuntimeError,
   companionAttemptHttpStatus,
 } from "../../app/companion-attempt-runtime.ts";
+import type {
+  CompanionForgetReport,
+  CompanionForgottenThreadSummary,
+} from "../../app/companion-forget-service.ts";
 import { decideDesktopProposal, parseDesktopProposalRequest } from "../desktop-proposal.ts";
 import { SAFE_ID_RE, type RouteContext } from "../route-helpers.ts";
+
+const FORGET_ERROR_MESSAGES: Readonly<Record<string, string>> = {
+  FORGET_INVALID: "忘记请求无效，未删除任何内容。",
+  FORGET_FORBIDDEN: "忘记请求不能指定调用方身份、状态或归属，未删除任何内容。",
+  FORGET_NOT_FOUND: "记录不存在或已被删除。",
+  FORGET_CORE_MEMORY_FAILED: "相关核心记忆未能全部处理，记录未删除。",
+  FORGET_THREAD_SUMMARY_FAILED: "相关对话摘要未能失效，记录未删除。",
+  FORGET_RECORD_DELETE_FAILED: "记录未能删除。",
+  FORGET_STORAGE_FAILED: "忘记操作未能完成，未报告成功。",
+};
+const FORGET_UNKNOWN_CODE = "FORGET_STORAGE_FAILED";
+const FORGET_BODY_KEYS: ReadonlySet<string> = new Set(["id", "note"]);
+
+function forgetMessage(code: string): string {
+  return FORGET_ERROR_MESSAGES[code] ?? FORGET_ERROR_MESSAGES[FORGET_UNKNOWN_CODE]!;
+}
+
+function forgetCode(code: unknown): string {
+  return typeof code === "string" && Object.prototype.hasOwnProperty.call(FORGET_ERROR_MESSAGES, code)
+    ? code
+    : FORGET_UNKNOWN_CODE;
+}
+
+function forgetStatus(code: string, partial: boolean): number {
+  if (code === "FORGET_INVALID") return 400;
+  if (code === "FORGET_FORBIDDEN") return 403;
+  if (code === "FORGET_NOT_FOUND") return 404;
+  return partial ? 409 : 500;
+}
+
+function stringArray(value: unknown): string[] | null {
+  if (!Array.isArray(value)) return null;
+  const out: string[] = [];
+  for (const item of value) {
+    if (typeof item !== "string") return null;
+    out.push(item);
+  }
+  return out;
+}
+
+/** Rebuild the public forget report field-by-field so a faulty service can never leak extras. */
+function safeForgetReport(value: unknown): CompanionForgetReport | null {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+  const raw = value as Record<string, unknown>;
+  if (typeof raw.recordId !== "string" || !isCompanionRecordKind(raw.kind)
+    || typeof raw.deleted !== "boolean" || typeof raw.partial !== "boolean") return null;
+  const retired = stringArray(raw.retiredCoreMemoryIds);
+  const rejected = stringArray(raw.rejectedCoreMemoryProposalIds);
+  const rawWarnings = stringArray(raw.warnings);
+  if (!retired || !rejected || !rawWarnings || !Array.isArray(raw.invalidatedThreads)) return null;
+  const warnings = rawWarnings.filter(
+    (warning): warning is CompanionForgetReport["warnings"][number] => warning === "DEPENDENCY_STORE_NOT_CONFIGURED",
+  );
+  const invalidatedThreads: CompanionForgottenThreadSummary[] = [];
+  for (const entry of raw.invalidatedThreads) {
+    if (typeof entry !== "object" || entry === null || Array.isArray(entry)) return null;
+    const thread = entry as Record<string, unknown>;
+    if (typeof thread.threadId !== "string") return null;
+    invalidatedThreads.push({
+      threadId: thread.threadId,
+      ...(typeof thread.summaryId === "string" ? { summaryId: thread.summaryId } : {}),
+      ...(typeof thread.version === "number" && Number.isFinite(thread.version) ? { version: thread.version } : {}),
+    });
+  }
+  return {
+    recordId: raw.recordId,
+    kind: raw.kind,
+    deleted: raw.deleted,
+    retiredCoreMemoryIds: retired,
+    rejectedCoreMemoryProposalIds: rejected,
+    invalidatedThreads,
+    warnings,
+    partial: raw.partial,
+  };
+}
 
 function id(value: unknown): string {
   if (typeof value !== "string" || !SAFE_ID_RE.test(value)) throw new CompanionError("INVALID", "无效标识。");
@@ -97,7 +176,49 @@ export async function tryHandleHomeRoutes(ctx: RouteContext): Promise<boolean> {
         // stored assistant message and save/dismiss; text/kind/dueAt always come from the store.
         return ok(decideDesktopProposal(store, parseDesktopProposalRequest(b)));
       }
-      case "/companion/forget": return ok(store.deleteRecord(id(b.id)));
+      case "/companion/forget": {
+        const forget = deps.companionForgetService;
+        // Legacy/disabled V2: keep the historical boolean response and direct store deletion.
+        if (!forget) return ok(store.deleteRecord(id(b.id)));
+        // Enabled V2: the propagation service is the only path; never fall through to the legacy
+        // hard delete. Strict allowlist: only `id` and optional `note`; forged authority fields,
+        // unknown keys or wrong note types are rejected before the service (or any store) runs.
+        for (const key of Object.keys(b)) {
+          if (!FORGET_BODY_KEYS.has(key)) {
+            ctx.sendJson(400, false, null, { code: "FORGET_INVALID", message: forgetMessage("FORGET_INVALID") });
+            return true;
+          }
+        }
+        if (b.note !== undefined && typeof b.note !== "string") {
+          ctx.sendJson(400, false, null, { code: "FORGET_INVALID", message: forgetMessage("FORGET_INVALID") });
+          return true;
+        }
+        let result: ReturnType<typeof forget.forgetRecord>;
+        try {
+          result = forget.forgetRecord(b.id, b.note === undefined ? {} : { note: b.note });
+        } catch {
+          ctx.sendJson(500, false, null, {
+            code: FORGET_UNKNOWN_CODE, message: forgetMessage(FORGET_UNKNOWN_CODE),
+          });
+          return true;
+        }
+        if (result.ok) {
+          const report = safeForgetReport(result.data);
+          if (report && report.deleted === true) return ok(report);
+          // Never report success without a real deletion, even if a faulty service said ok.
+          ctx.sendJson(409, false, report, {
+            code: "FORGET_RECORD_DELETE_FAILED", message: forgetMessage("FORGET_RECORD_DELETE_FAILED"),
+          });
+          return true;
+        }
+        const code = forgetCode(result.code);
+        const detail = (result.detail ?? {}) as { readonly report?: unknown };
+        const report = safeForgetReport(detail.report);
+        ctx.sendJson(forgetStatus(code, report?.partial === true), false, report, {
+          code, message: forgetMessage(code),
+        });
+        return true;
+      }
       case "/companion/delete-thread": return ok(store.deleteThread(id(b.id)));
       default: return false;
     }

@@ -1,8 +1,9 @@
 # Companion 遗忘传播内核（Phase II P2）
 
 `src/app/companion-forget-service.ts` 的 `CompanionForgetService` 是宿主可信的 owner 手势，
-同步执行、不调用模型、不新增路由/UI/迁移/表。它只负责「忘记一条普通 owner-confirmed 记录
-并让已派生的宿主侧记忆不再继续复述它」。
+同步执行、不调用模型、不新增迁移/表。它只负责「忘记一条普通 owner-confirmed 记录并让已派生
+的宿主侧记忆不再继续复述它」。宿主接线、HTTP 入口与 Journal UI 已接入（见下文），但这不是
+物理擦除：核心记忆终态行、失效摘要历史、源消息/线程与 provider 侧缓存仍然保留。
 
 ## API
 
@@ -23,6 +24,57 @@ const result = service.forgetRecord(recordId, { note?: string });
   payload 只允许 `note`；出现 `ownerId`/`actor`/`role`/`author`/`status` 等伪造权威字段返回
   `FORGET_FORBIDDEN`；其它未知键或超长/空白/控制字符 `note` 返回 `FORGET_INVALID`。
 - 记录不存在（含已忘记后的重复调用）返回 `FORGET_NOT_FOUND`，不读写依赖。
+
+## 宿主接线（仅 Companion V2 enabled）
+
+- `src/host/index.ts` 在 `companionV2Config.enabled` 的既有 opt-in 分支里，于
+  `CompanionCoreMemoryStore` / `CompanionThreadSummaryStore` 构造成功之后构造
+  `CompanionForgetService({ recordStore: companionStore, coreMemoryStore, threadSummaryStore })`：
+  三者同用 `storage.controlDb`、owner 均为固定 `"owner"`（构造期校验 binding）。构造不做写入、
+  不启动计时器/模型。
+- 服务挂到运行时返回 handle 的可选字段 `companionForgetService`，并通过 `routeDeps` 的
+  `companionForgetService` 传入 home routes。`applyForTest` 返回的 handle 同样可见该字段。
+- Companion V2 未启用（或配置无效）时不构造该服务、不创建相关 binding、不迁移额外表；旧路径
+  保持原样。V2 初始化失败时整个 V2 runtime 回退到旧路径（`companionForgetService` 也不存在）。
+
+## HTTP API
+
+`POST /superfish/api/companion/forget`（沿用既有 owner 鉴权：只接受宿主认证的
+`peer.principal.kind === "owner"` 或显式本地 owner 测试 seams；配对 Bearer、pet、guest、无
+peer/无会话均为 `403 OWNER_REQUIRED`，在读取 body / 任何写入之前拒绝）。
+
+- body 严格白名单：`{ id: string, note?: string }`。`actor` / `ownerId` / `role` / `owner` /
+  `status` 等伪造权威字段、任何未知键、非字符串 `note` 均为 `400 FORGET_INVALID`，不调用
+  service、零写入。`id` 与 `note` 的格式/长度/控制字符再由 service 校验（`FORGET_INVALID`）。
+- 仅当服务存在（V2 enabled）时路由调用 `service.forgetRecord(id, { note? })`，**不会**落回
+  `CompanionStore.deleteRecord`。成功：`200 { ok:true, data: CompanionForgetReport, error:null }`，
+  响应 `cache-control: no-store` / `x-content-type-options: nosniff`；`data` 只重建以下字段，不透传
+  service 额外字段：`recordId, kind, deleted, retiredCoreMemoryIds,
+  rejectedCoreMemoryProposalIds, invalidatedThreads, warnings, partial`。
+- 失败：永不返回 `200 ok:true`。`data` 为安全重建的失败报告（若有）或 `null`，`error.code` 为
+  `FORGET_*` 固定码，`error.message` 为路由内固定文案（不采用 service/异常原始 message，避免
+  正文/SQL/异常文本泄漏）。HTTP 映射：`FORGET_INVALID → 400`、`FORGET_FORBIDDEN → 403`、
+  `FORGET_NOT_FOUND → 404`；核心记忆/摘要/删除/存储失败在 `report.partial === true` 时 `409`，
+  否则 `500`。即使故障 service 错误返回 `ok:true` 但 `deleted !== true` 也为 `409`
+  `FORGET_RECORD_DELETE_FAILED`；service 抛异常 → `500 FORGET_STORAGE_FAILED`。
+- 兼容旧路径：service 不存在（V2 disabled/旧 Host/旧单测注入）时保持原行为
+  `200 { ok:true, data: boolean }`，即 `store.deleteRecord(id)` 的 `true/false`，不做传播。
+
+## Journal UI
+
+- `src/client/companion/client.ts` 的 `personal.forget(id)` 返回 `boolean | CompanionForgetReport`
+  （新增导出类型 `CompanionForgetReport` / `CompanionForgottenThreadSummary`）；旧 Host 的
+  boolean 仍被接受。
+- `Journal.tsx` 的删除按钮仍由 owner 点击「删除 → 永久删除全部版本」两步确认触发，不自动执行、
+  不调用模型。同一时刻只允许一个 forget 请求（同步 ref 锁，重复点击只发一次）。
+- 报告成功（`deleted:true`）时：显示安全 notice（如「已遗忘这条记录；生效中的 2 条核心记忆、
+  1 段旧摘要已退出回答，不会自动恢复」，含被驳回的待审提案数；`warnings`/`partial` 明确说
+  「未能核实/未能处理，未必已退出回答」，不称全部清除）；不展示被忘正文；调用 `props.onChange`
+  让 Home 刷新最近对话/记录，Journal 自身重新拉取 records/history。
+- 旧 Host boolean `true` 兼容旧文案；boolean `false`、`deleted:false` 或畸形响应按失败处理。
+  请求失败时保留当前记录/详情与列表，不以成功文案覆盖，并显示服务端安全错误；不调用 `onChange`。
+- 详情底部文案改为：遗忘后相关核心记忆与旧摘要会退出回答，但不会物理清除历史留档；原对话和
+  备份不受影响。
 
 ### 成功报告（只含 id/kind/计数，无正文/来源/FTS token）
 
@@ -84,8 +136,14 @@ interface CompanionForgetReport {
 
 ## 明确未做 / 已知边界
 
-- 未做 SelfRevision 的遗忘传播、rollback taint 清理、通用 provenance DAG 图、数据库/provider KV
-  的物理清除、审计表、自动过期清理、摘要重新生成、任何 HTTP API/UI/宿主接线/迁移/新表。
+- 未做 SelfRevision 的遗忘传播、rollback taint 清理、通用 provenance DAG 图、数据库/provider KV/
+  模型侧映像的物理清除、审计表、自动过期清理、摘要自动重新生成；本次未新增迁移/表。
+- 摘要失效后不会自行 regeneration：需要主人通过既有线程摘要 UI（会话详情里的摘要面板 /
+  `ThreadSummarySheet` 的「更新摘要」/「生成摘要」→ `/companion/thread-summary/refresh`）
+  显式重新生成。
+- **不是「彻底删除」**：核心记忆终态行（retired/rejected）、失效摘要历史行、源消息、线程与
+  其它历史留档仍在库中；失效只保证它们不再作为 active 上下文/召回进入回答。provider 侧的
+  KV/缓存/映像不在本服务触及范围。
 - 不是「数据库全量擦除」：源消息、线程、核心记忆终态行、stale 摘要历史行及其正文仍留在库里
   （这是既有审计/历史契约）；失效保证它们不再进入 active 上下文/召回。FTS 只删除目标记录的
   当前索引行（其旧版本索引在保存时已不存在）。
@@ -103,3 +161,16 @@ interface CompanionForgetReport {
 不动、全部版本+FTS 删除、无 messageId、过期记录、四种 kind、重复忘记 NOT_FOUND、输入/伪造
 字段拒绝、可选依赖缺失 warning、各阶段失败包装器与真实 DB 触发器下的共享事务回滚、owner
 绑定不匹配、构造期无模型接缝、已逻辑过期摘要的终结。
+
+接线/入口新增：
+
+- `tests/companion-forget-host-wiring.test.ts`：V2 enabled 构造并暴露 `companionForgetService`；
+  disabled 无 service 且保持 boolean 旧行为；经 Host route 成功报告 + 真实删除/核心退役/摘要
+  stale + no-store/无正文泄漏；重复 forget 404 零额外副作用；错 id/未知键/伪造字段 400 零写；
+  pet/配对 Bearer/无 peer 403 零写；真实 SQLite 触发器导致共享事务回滚并 500，移除后重试成功。
+- `tests/companion-forget-routes.test.ts`：fake panel handler 下的报告/失败映射（400/403/404/
+  409/500）、包装器非原子失败与 partial 真值、service 谎报 `ok:true+deleted:false` 不返 200、
+  报告字段重建与异常文本脱敏、兼容 boolean、owner 门禁。
+- `tests/companion-forget-client.test.ts`：client 解析 boolean 与 report、partial 错误 detailData。
+- `tests/companion-forget-ui.test.ts`（jsdom）：Journal 确认后 notice/onChange/列表刷新、warnings
+  与 partial 不称全清、失败保留列表与安全错误、boolean 兼容、无自动调用/模型、同步双击只发一次。
