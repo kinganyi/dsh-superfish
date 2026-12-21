@@ -26,6 +26,7 @@ import { CompanionStore } from "../storage/companion-store.ts";
 import { CompanionSelfStore } from "../storage/companion-self-store.ts";
 import { CompanionActionCapabilityStore } from "../storage/companion-action-store.ts";
 import { CompanionSelfService } from "../app/companion-self-service.ts";
+import { CompanionCoreMemoryService } from "../app/companion-core-memory-service.ts";
 import { CompanionAttemptStore } from "../storage/companion-attempt-store.ts";
 import { CompanionCoreMemoryStore } from "../storage/companion-core-memory-store.ts";
 import {
@@ -480,6 +481,30 @@ export {
   isCompanionSelfCapabilityAction,
 } from "../app/companion-self-service.ts";
 export { tryHandleCompanionSelfRoutes } from "./routes/companion-self-routes.ts";
+// Phase2 P2: owner-only core-memory UI service + authenticated home routes (same opt-in V2
+// runtime gate as self routes; never reachable via desktop-presence bearer).
+export {
+  COMPANION_CORE_MEMORY_CAPABILITY_ACTIONS,
+  COMPANION_CORE_MEMORY_HISTORY_PAGE,
+  COMPANION_CORE_MEMORY_SERVICE_OWNER_ID,
+  CompanionCoreMemoryService,
+  companionCoreMemoryErrorMessage,
+  companionCoreMemoryErrorStatus,
+  isCompanionCoreMemoryCapabilityAction,
+} from "../app/companion-core-memory-service.ts";
+export { tryHandleCompanionCoreMemoryRoutes } from "./routes/companion-core-memory-routes.ts";
+export type {
+  CompanionCoreMemoryActResult,
+  CompanionCoreMemoryBindingView,
+  CompanionCoreMemoryCapabilityAction,
+  CompanionCoreMemoryEntryView,
+  CompanionCoreMemoryHistoryPageInfo,
+  CompanionCoreMemoryLimitsView,
+  CompanionCoreMemoryServiceOptions,
+  CompanionCoreMemorySnapshot,
+  CompanionCoreMemoryUsed,
+  IssuedCompanionCoreMemoryCapability,
+} from "../app/companion-core-memory-service.ts";
 export type {
   CompanionSelfActResult,
   CompanionSelfCapabilityAction,
@@ -578,8 +603,9 @@ export type {
   RecoverStaleCompanionAttemptsResult,
 } from "../domain/companion-attempt.ts";
 export type { CompanionAttemptStoreOptions } from "../storage/companion-attempt-store.ts";
-// Phase2 P2: bounded owner-approved Companion core memory contracts/store for later owner
-// service and ContextAssembler wiring. No route, service, prompt injection or model call here.
+// Phase2 P2: bounded owner-approved Companion core memory contracts/store. The owner-only API
+// service/routes below sit on the same store; effectiveForContext() is consumed by the context
+// adapter. There is no model call or migration in this export block.
 export {
   COMPANION_CORE_MEMORY_AUTHOR_KINDS,
   COMPANION_CORE_MEMORY_CATEGORIES,
@@ -802,6 +828,8 @@ export interface SuperfishRuntimeHandle {
   readonly companionSelf?: CompanionSelfService;
   /** Owner-approved standing core-memory store; present only when Companion V2 is enabled. */
   readonly companionCoreMemory?: CompanionCoreMemoryStore;
+  /** Owner-only core-memory API service; present only when Companion V2 is enabled. */
+  readonly companionCoreMemoryService?: CompanionCoreMemoryService;
   readonly toolRegistrationErrors: readonly string[];
   /** Optional local desktop-shell export; present only when SUPERFISH_DESKTOP_PRESENCE=1. */
   readonly desktopPresence?: DesktopPresenceExporter;
@@ -1104,6 +1132,8 @@ interface CompanionV2HostRuntime {
   readonly self: CompanionSelfService;
   /** Owner-approved core memory over the same control DB / owner; wired into contextV2. */
   readonly coreMemory: CompanionCoreMemoryStore;
+  /** Owner-gated read/write/capability service over the same stores. */
+  readonly coreMemoryService: CompanionCoreMemoryService;
   readonly stream?: {
     readonly broker: CompanionTurnStreamBroker;
     readonly cancellation: CompanionTurnCancellationRegistry;
@@ -2075,6 +2105,11 @@ function bootRuntime(
           ownerId: COMPANION_V2_OWNER_ID,
           companionId: profile.id,
         });
+        const coreMemoryService = new CompanionCoreMemoryService({
+          coreStore: coreMemoryStore,
+          actionStore,
+          ownerId: COMPANION_V2_OWNER_ID,
+        });
         const contextV2: CompanionContextV2Options = {
           selfStore,
           coreMemoryStore,
@@ -2082,7 +2117,13 @@ function bootRuntime(
           ...(attemptStore ? { attemptStore } : {}),
           ...(stream ? { stream: { broker: stream.broker, cancellation: stream.cancellation } } : {}),
         };
-        companionV2Runtime = { contextV2, self, coreMemory: coreMemoryStore, ...(stream ? { stream } : {}) };
+        companionV2Runtime = {
+          contextV2,
+          self,
+          coreMemory: coreMemoryStore,
+          coreMemoryService,
+          ...(stream ? { stream } : {}),
+        };
         ctx.logger?.info?.(
           `[dsh-superfish] Companion V2 已启用（attempt=${String(Boolean(attemptStore))} stream=${String(Boolean(stream))}；token 计数为确定性字符估计，非 provider 精确 tokenizer）。`,
         );
@@ -2102,6 +2143,7 @@ function bootRuntime(
   }
   const companionSelf = companionV2Runtime?.self;
   const companionCoreMemory = companionV2Runtime?.coreMemory;
+  const companionCoreMemoryService = companionV2Runtime?.coreMemoryService;
   let desktopPresence: DesktopPresenceExporter | undefined;
   if (process.env.SUPERFISH_DESKTOP_PRESENCE === "1") {
     const presenceLog = (level: "info" | "warn", event: string, fields: Record<string, unknown> = {}) => {
@@ -2181,6 +2223,7 @@ function bootRuntime(
     library,
     home,
     ...(companionSelf ? { companionSelf } : {}),
+    ...(companionCoreMemoryService ? { companionCoreMemoryService } : {}),
     prefix,
     engine: panelEngine,
     ctx,
@@ -2534,6 +2577,7 @@ function bootRuntime(
     backfillScheduler,
     ...(companionSelf ? { companionSelf } : {}),
     ...(companionCoreMemory ? { companionCoreMemory } : {}),
+    ...(companionCoreMemoryService ? { companionCoreMemoryService } : {}),
     desktopPresence,
     toolRegistrationErrors: disposeSteeringTools.registrationErrors,
     dispose,

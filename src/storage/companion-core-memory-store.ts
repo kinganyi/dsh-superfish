@@ -102,6 +102,11 @@ export interface CompanionCoreMemoryHistoryOptions {
   readonly offset?: number;
 }
 
+export interface CompanionCoreMemoryTerminalPage {
+  readonly entries: CompanionCoreMemoryEntry[];
+  readonly total: number;
+}
+
 const LIMITS = COMPANION_CORE_MEMORY_LIMITS;
 const ISO_UTC = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 /** C0/C1 controls, NUL, bidi overrides/isolates, zero-width and line/paragraph separators. */
@@ -565,6 +570,30 @@ export class CompanionCoreMemoryStore {
         `SELECT * FROM sf_companion_core_memory WHERE owner_id=? AND category=? ORDER BY ${HISTORY_ORDER} LIMIT ? OFFSET ?`,
       ).all(this.ownerId, category, limit, offset);
     return rows.map(asEntry);
+  }
+
+  /**
+   * Terminal history only (retired/rejected/withdrawn), newest first, with the total terminal
+   * row count for pagination. Active and pending rows never appear here, so a history page is
+   * stable regardless of how many live entries exist. Read-only; never changes state.
+   */
+  listTerminalPage(options: CompanionCoreMemoryHistoryOptions = {}): CompanionCoreMemoryTerminalPage {
+    if (!isPlainRecord(options)) invalid("listTerminalPage 选项必须为普通对象");
+    exactKeys(options, ["category", "limit", "offset"], "listTerminalPage options");
+    const category = options.category === undefined ? undefined : validateCategory(options.category);
+    const limit = options.limit === undefined ? 100 : integerAtLeast(options.limit, 1, "limit");
+    const offset = options.offset === undefined ? 0 : integerAtLeast(options.offset, 0, "offset");
+    if (limit > LIMITS.maxPageSize) invalid(`limit 不能超过 ${LIMITS.maxPageSize}`, { field: "limit" });
+    const where = "owner_id=? AND status IN ('retired','rejected','withdrawn')"
+      + (category === undefined ? "" : " AND category=?");
+    const params: string[] = category === undefined ? [this.ownerId] : [this.ownerId, category];
+    const totalRow = this.db.prepare(
+      `SELECT count(*) AS n FROM sf_companion_core_memory WHERE ${where}`,
+    ).get(...params);
+    const rows = this.db.prepare(
+      `SELECT * FROM sf_companion_core_memory WHERE ${where} ORDER BY ${HISTORY_ORDER} LIMIT ? OFFSET ?`,
+    ).all(...params, limit, offset);
+    return { entries: rows.map(asEntry), total: Number(totalRow?.n ?? 0) };
   }
 
   /** Active entries only, deterministic order (category, createdAt, id); no pending/retired. */
