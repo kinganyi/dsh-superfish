@@ -1959,7 +1959,12 @@ function normalizeAllowedSids(cfg) {
     }
   }
   const unique = [...new Set(sids)];
-  return { ok: true, sids: unique, ownerSid: unique.includes("S-1-5-32-544") ? "S-1-5-32-544" : unique[0], reason: null };
+  // Prefer a concrete account SID for /setowner: built-in groups (Administrators,
+  // SYSTEM) stay valid grant principals, but non-elevated station users cannot set
+  // Administrators as owner (`icacls /setowner` returns 1307 on Windows).
+  const accountSid = unique.find((sid) => !sid.startsWith("S-1-5-18") && !sid.startsWith("S-1-5-32-"));
+  const ownerSid = accountSid ?? (unique.includes("S-1-5-32-544") ? "S-1-5-32-544" : unique[0]);
+  return { ok: true, sids: unique, ownerSid, reason: null };
 }
 
 function summarizeAclProbeRoots(probe) {

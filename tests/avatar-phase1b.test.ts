@@ -1134,12 +1134,12 @@ describe("Phase1A review regressions B1-B3", () => {
         expect(extra).toBeTruthy();
         repairCalls.push({
           labels: roots.map((r) => r.label), root: roots[0]?.root ?? "",
-          owner: (c.allowedSids as string[]).includes("S-1-5-32-544") ? "S-1-5-32-544" : undefined, config: c,
+          owner: (c.allowedSids as string[]).find((sid) => !sid.startsWith("S-1-5-18") && !sid.startsWith("S-1-5-32-")), config: c,
         });
         safe = true;
         return {
           attempted: true, ok: true, commandsOk: true, repaired: true, allowedSidCount: 3,
-          ownerSid: "S-1-5-32-544", reason: "ACL_RESET_APPLIED", checkedAt: new Date().toISOString(),
+          ownerSid: "S-1-5-21-1-2-3-1001", reason: "ACL_RESET_APPLIED", checkedAt: new Date().toISOString(),
           roots: [{ label: "workspace", root: String(cfg.workspaceDir), ok: true, commands: [
             { step: 1, ok: true, exitCode: 0 }, { step: 2, ok: true, exitCode: 0 }, { step: 3, ok: true, exitCode: 0 },
           ] }],
@@ -1155,7 +1155,7 @@ describe("Phase1A review regressions B1-B3", () => {
     expect(repairCalls[0]!.config.allowedSids).toEqual(V2_CAPS.allowedSids);
     expect(res.result.workspaceAclRepair).toMatchObject({
       checked: true, verified: true, attempted: true, ok: true, repaired: true,
-      safeBefore: false, safeAfter: true, allowedSidCount: 3, ownerSid: "S-1-5-32-544", code: "OK", reason: "ACL_REPAIRED",
+      safeBefore: false, safeAfter: true, allowedSidCount: 3, ownerSid: "S-1-5-21-1-2-3-1001", code: "OK", reason: "ACL_REPAIRED",
     });
     expect(Number.isFinite(Date.parse(res.result.workspaceAclRepair.checkedAt))).toBe(true);
     expect(res.result.workspaceAclRepair.rootsBefore.find((r: { label: string }) => r.label === "workspace")).toMatchObject({ safe: false });
@@ -1205,10 +1205,10 @@ describe("Phase1A review regressions B1-B3", () => {
     expect(calls).toHaveLength(2);
     expect(calls[0]!.exe).toBe("icacls.exe");
     expect(calls[0]!.args).toEqual([resolve(cfg.workspaceDir as string), "/reset", "/Q"]);
-    expect(calls[1]!.args).toEqual([resolve(cfg.workspaceDir as string), "/setowner", "*S-1-5-32-544"]);
+    expect(calls[1]!.args).toEqual([resolve(cfg.workspaceDir as string), "/setowner", "*S-1-5-21-1-2-3-1001"]);
     expect(r).toMatchObject({
       attempted: true, ok: false, commandsOk: false, repaired: false,
-      reason: "icacls_step_2_exit_5", allowedSidCount: 3, ownerSid: "S-1-5-32-544",
+      reason: "icacls_step_2_exit_5", allowedSidCount: 3, ownerSid: "S-1-5-21-1-2-3-1001",
     });
     expect(r.roots[0]).toMatchObject({ label: "workspace", ok: false, reason: "icacls_step_2_exit_5" });
     expect(r.roots[0].commands).toEqual([
@@ -1243,7 +1243,7 @@ describe("Phase1A review regressions B1-B3", () => {
         repairCalls += 1;
         return {
           attempted: true, ok: false, commandsOk: false, repaired: false, allowedSidCount: 3,
-          ownerSid: "S-1-5-32-544", reason: "icacls_step_2_exit_5", checkedAt: new Date().toISOString(),
+          ownerSid: "S-1-5-21-1-2-3-1001", reason: "icacls_step_2_exit_5", checkedAt: new Date().toISOString(),
           roots: [{ label: "workspace", root: String(cfg.workspaceDir), ok: false, reason: "icacls_step_2_exit_5", commands: [
             { step: 1, ok: true, exitCode: 0 }, { step: 2, ok: false, exitCode: 5 },
           ] }],
