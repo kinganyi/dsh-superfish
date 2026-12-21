@@ -100,6 +100,7 @@ describe("Companion attempt integration — timeout result after sent", () => {
     expect(failedRun).toMatchObject({
       engine: "direct", providerRoute: "test", modelRef: "one", finishKind: "error",
       errorCode: "provider_timeout", inputTokens: null, outputTokens: null,
+      firstTokenAt: null, firstTokenMs: null,
     });
 
     // Replaying the same requestId is blocked with ATTEMPT_UNKNOWN and never reaches the helper.

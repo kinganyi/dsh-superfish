@@ -74,6 +74,12 @@ export interface CompanionContextV2Options {
    */
   readonly observeModelRun?: ModelRunObserver;
   /**
+   * Optional diagnostics-only monotonic clock (milliseconds) used to measure model-run duration
+   * and first-visible-token latency. Defaults to `performance.now()`; it is never used to name
+   * wall-clock timestamps. Exists so deterministic callers/tests can control elapsed time.
+   */
+  readonly monotonicNowMs?: () => number;
+  /**
    * Optional in-memory turn-stream observation (see companion-stream-broker.ts). It only has an
    * effect together with `attemptStore`: the inquiry opens one broker session per newly created
    * attempt, forwards safe visible text deltas and the caller/HomeService appends the terminal

@@ -171,10 +171,24 @@ export function companionAttemptThreadId(ownerId: string, requestId: string): st
   return "ct_" + sha256Hex(`sf-companion-attempt-thread-v1\n${ownerId}\n${requestId}`).slice(0, 26);
 }
 
+/** Monotonic milliseconds for duration measurement only; never used as a wall-clock timestamp. */
+export function companionMonotonicNowMs(): number {
+  return globalThis.performance.now();
+}
+
 /**
  * What one real model call produced. Emitted by the inquiry immediately after the stream helper
  * returns, including provider failures/timeouts; missing usage stays null and is never guessed.
- * Timing fields come from the wall clock around the stream call and only feed ledger accounting.
+ *
+ * Timing semantics:
+ *  - `startedAt` / `endedAt` are wall-clock ISO timestamps. `endedAt` is derived from the
+ *    monotonic elapsed time (`startedAt + durationMs`), so a wall-clock jump during the call can
+ *    never produce a negative or shifted duration.
+ *  - `durationMs` is the rounded monotonic elapsed time of the real provider stream call.
+ *  - `firstTokenAt` / `firstTokenMs` describe the first *visible answer text* emitted by the
+ *    Context V2 projector while the provider stream was still being consumed. Raw provider
+ *    chunks (JSON wrapper/keys/escapes, reasoning deltas, proposal/lookup text) are not tokens
+ *    for this field. Missing text, failures, cancellation and timeouts stay null.
  */
 export interface CompanionModelRunObservation {
   readonly engine: CompanionModelEngine;
@@ -182,6 +196,12 @@ export interface CompanionModelRunObservation {
   readonly modelRef: string;
   readonly startedAt: string;
   readonly endedAt: string;
+  /** Monotonic duration of the real stream call, rounded to whole milliseconds. */
+  readonly durationMs: number;
+  /** First visible answer text emission, or null when no such emission was observed. */
+  readonly firstTokenAt: string | null;
+  /** Monotonic milliseconds from stream start to the first visible answer text emission. */
+  readonly firstTokenMs: number | null;
   readonly finishKind: CompanionAttemptFinishKind;
   readonly timedOut: boolean;
   readonly threw: boolean;
@@ -208,6 +228,12 @@ export function recordCompanionModelRunBestEffort(
   } = {},
 ): void {
   try {
+    const errorCode = overrides.errorCode === undefined ? observation.errorCode : overrides.errorCode;
+    // A run that ends in an error/interrupt (including invalid output discovered after streaming
+    // began) persists NULL first-token latency even if a visible prefix was emitted. Only a
+    // successful run (errorCode null) records first_token_at/first_token_ms.
+    const firstTokenAt = errorCode === null ? observation.firstTokenAt : null;
+    const firstTokenMs = errorCode === null ? observation.firstTokenMs : null;
     store.recordModelRun({
       attemptId,
       engine: observation.engine,
@@ -215,6 +241,9 @@ export function recordCompanionModelRunBestEffort(
       modelRef: observation.modelRef,
       startedAt: observation.startedAt,
       endedAt: observation.endedAt,
+      firstTokenAt,
+      firstTokenMs,
+      durationMs: observation.durationMs,
       finishKind: overrides.finishKind ?? observation.finishKind,
       inputTokens: observation.usage?.inputTokens ?? null,
       outputTokens: observation.usage?.outputTokens ?? null,
@@ -222,7 +251,7 @@ export function recordCompanionModelRunBestEffort(
       cacheWriteTokens: observation.usage?.cacheWriteTokens ?? null,
       reasoningTokens: observation.usage?.reasoningTokens ?? null,
       fallbackKind: null,
-      errorCode: overrides.errorCode === undefined ? observation.errorCode : overrides.errorCode,
+      errorCode,
     });
   } catch {
     /* Accounting is evidence only; the attempt state remains the authority. */

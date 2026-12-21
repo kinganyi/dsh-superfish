@@ -36,6 +36,7 @@ import {
   CompanionAttemptRuntimeError,
   companionAttemptChannel,
   companionAttemptInputDigest,
+  companionMonotonicNowMs,
   companionAttemptReplayError,
   companionAttemptRuntimeErrorForCode,
   recordCompanionModelRunBestEffort,
@@ -337,6 +338,25 @@ interface ContextV2CallHooks {
   readonly observeModelRun?: ModelRunObserver;
   /** Raw provider text chunks as they arrive; only the protocol-aware projector may forward them. */
   readonly onTextChunk?: (chunk: string) => void;
+  /**
+   * Shared monotonic timing cell for one real model call. The inquiry marks a visible emission
+   * from the projector's successful text-delta handoff; `askContextV2` owns the stream start/end.
+   */
+  readonly timing?: ModelRunTimingCell;
+}
+
+interface ModelRunTimingCell {
+  startedMonoMs: number | null;
+  firstVisibleMonoMs: number | null;
+  /** Optional injected monotonic clock; defaults to `performance.now()`. */
+  readonly now?: () => number;
+}
+
+/** Record when the projector actually handed visible answer text to the stream consumer. */
+function markFirstVisibleText(timing: ModelRunTimingCell): void {
+  if (timing.startedMonoMs === null || timing.firstVisibleMonoMs !== null) return;
+  const now = timing.now ? timing.now() : companionMonotonicNowMs();
+  if (Number.isFinite(now)) timing.firstVisibleMonoMs = now;
 }
 
 function notifyModelRun(observer: ModelRunObserver | undefined, observation: CompanionModelRunObservation): void {
@@ -379,21 +399,51 @@ async function askContextV2(
   signal.throwIfAborted();
   // The attempt ledger must record `sent` before the provider stream is actually opened.
   hooks?.beforeStream?.(route);
-  const startedAt = new Date().toISOString();
+  const timing: ModelRunTimingCell = hooks?.timing ?? { startedMonoMs: null, firstVisibleMonoMs: null };
+  const monoNow = timing.now ?? companionMonotonicNowMs;
+  // Wall clock only names the call; all elapsed measurements come from the monotonic clock.
+  const startedWallMs = Date.now();
+  const startedAt = new Date(startedWallMs).toISOString();
+  const startedMonoMs = monoNow();
+  timing.startedMonoMs = startedMonoMs;
+  timing.firstVisibleMonoMs = null;
   const reply = await streamLlmText({ llm, agents: input.agents }, {
     ...route, system: request.system, prompt: request.prompt,
     signal, timeoutMs: TURN_TIMEOUT_MS, maxTokens: 3200,
     ...(hooks?.onTextChunk ? { onTextChunk: hooks.onTextChunk } : {}),
   });
-  const endedAt = new Date().toISOString();
+  const rawDurationMs = monoNow() - startedMonoMs;
+  const durationMs = Number.isFinite(rawDurationMs) && rawDurationMs > 0 ? Math.round(rawDurationMs) : 0;
+  // Derive the end timestamp from the monotonic duration so a wall-clock jump cannot skew it.
+  const endedAt = new Date(startedWallMs + durationMs).toISOString();
   // `guardSignal` also carries the cancellation registry's signal; an explicit cancel is not a timeout.
   const timedOut = reply.timedOut === true || (signal.aborted && !(guardSignal ?? input.signal).aborted);
+  // First-token is strictly a *visible answer* measurement: a provider chunk that only carries
+  // JSON wrapper/proposal/reasoning text never marks it, and failed/cancelled/timed-out calls
+  // report null rather than a misleading latency.
+  let firstTokenMs: number | null = null;
+  if (
+    timing.firstVisibleMonoMs !== null
+    && Number.isFinite(timing.firstVisibleMonoMs)
+    && reply.ok
+    && reply.finishKind === "stop"
+    && reply.threw !== true
+    && !timedOut
+    && !signal.aborted
+    && !(guardSignal?.aborted ?? false)
+  ) {
+    firstTokenMs = Math.min(durationMs, Math.max(0, Math.round(timing.firstVisibleMonoMs - startedMonoMs)));
+  }
+  const firstTokenAt = firstTokenMs === null ? null : new Date(startedWallMs + firstTokenMs).toISOString();
   notifyModelRun(hooks?.observeModelRun, {
     engine: "direct",
     providerRoute: route.provider,
     modelRef: route.model,
     startedAt,
     endedAt,
+    durationMs,
+    firstTokenAt,
+    firstTokenMs,
     finishKind: reply.finishKind,
     timedOut,
     threw: reply.threw === true,
@@ -560,7 +610,12 @@ async function inquireContextV2Attempted(
   let projector: CompanionVisibleTextProjector | null = null;
   let returned = false;
   const callerObserver = options.observeModelRun;
+  const timing: ModelRunTimingCell = {
+    startedMonoMs: null, firstVisibleMonoMs: null,
+    ...(options.monotonicNowMs ? { now: options.monotonicNowMs } : {}),
+  };
   const hooks: ContextV2CallHooks = {
+    timing,
     beforeStream: (route) => {
       const marked = attemptStore.markSent(attempt.id, {
         routeMeta: { engine: "direct", providerRoute: route.provider, modelRef: route.model, fallbackKind: null },
@@ -593,12 +648,18 @@ async function inquireContextV2Attempted(
     // Budget/counter/self/assembler errors reject here, before any model or provider call.
     const request = buildCompanionContextV2Request(input, options);
     built = true;
-    if (producer) {
+    if (producer || hooks.observeModelRun) {
       projector = createCompanionVisibleTextProjector({
         sourceCount: request.sources.length,
         // Best effort: `emit` throwing (broker append failure) makes the projector stop emitting
         // but never rejects the core reply (see createCompanionVisibleTextProjector).
-        emit: (delta) => producer.sendDelta(delta),
+        emit: (delta) => {
+          // With a broker, a delta only counts once it was accepted (a failed append throws and
+          // skips the mark). Without one, the projector still measures when visible answer text
+          // became decodable for the diagnostics observer.
+          if (producer) producer.sendDelta(delta);
+          markFirstVisibleText(timing);
+        },
       });
     }
     guardSignal.throwIfAborted();
@@ -613,7 +674,7 @@ async function inquireContextV2Attempted(
       return askContextV2(input, llm, route, signal, request, hooks, guardSignal);
     })());
     guardSignal.throwIfAborted();
-    if (projector) {
+    if (projector && producer) {
       // The final answer from the unchanged v2 parser is the authority. Incremental output is
       // reconciled against it: emit only the still-missing suffix, or the whole answer once in
       // delayed mode. A non-prefix mismatch fails closed rather than displaying unsaved text.
@@ -713,8 +774,24 @@ async function inquireContextV2(input: CompanionInquiry, options: CompanionConte
   const request = buildCompanionContextV2Request(input, options);
   input.signal.throwIfAborted();
   const { signal, cleanup } = createCombinedAbortSignal(input.signal, TURN_TIMEOUT_MS);
+  const timing: ModelRunTimingCell = {
+    startedMonoMs: null, firstVisibleMonoMs: null,
+    ...(options.monotonicNowMs ? { now: options.monotonicNowMs } : {}),
+  };
+  // Observer-only turns have no broker delta to hand off; a measurement-only projector still
+  // distinguishes raw provider chunks (JSON wrapper, proposal, reasoning) from visible answer text.
+  const measurementProjector: CompanionVisibleTextProjector | null = options.observeModelRun
+    ? createCompanionVisibleTextProjector({
+        sourceCount: request.sources.length,
+        emit: () => { markFirstVisibleText(timing); },
+      })
+    : null;
   const hooks: ContextV2CallHooks | undefined = options.observeModelRun
-    ? { observeModelRun: (run) => notifyModelRun(options.observeModelRun, run) }
+    ? {
+        observeModelRun: (run) => notifyModelRun(options.observeModelRun, run),
+        timing,
+        onTextChunk: (chunk) => { measurementProjector?.push(chunk); },
+      }
     : undefined;
   try {
     const result = await cancellable(signal, (async () => {

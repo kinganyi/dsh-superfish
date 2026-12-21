@@ -726,8 +726,14 @@ describe("Companion attempt integration — observers, accounting and concurrenc
     expect(runA).toMatchObject({
       engine: "direct", providerRoute: "test", modelRef: "one", finishKind: "stop",
       inputTokens: null, outputTokens: null, cacheReadTokens: null, cacheWriteTokens: null, reasoningTokens: null,
-      firstTokenAt: null, firstTokenMs: null, toolCallCount: null, errorCode: null,
+      toolCallCount: null, errorCode: null,
     });
+    // A successful reply with visible正文 records its first-visible-text timing even when no
+    // stream broker is attached (measurement-only projector); it does not require usage.
+    expect(runA.firstTokenAt).not.toBeNull();
+    expect(runA.firstTokenMs).not.toBeNull();
+    expect(runA.firstTokenMs!).toBeGreaterThanOrEqual(0);
+    expect(runA.durationMs!).toBeGreaterThanOrEqual(runA.firstTokenMs!);
 
     const withUsage = fakeLlm(JSON.stringify({ text: "有用量。" }), {
       usage: { inputTokens: 0, outputTokens: 9, reasoningTokens: 3 },
