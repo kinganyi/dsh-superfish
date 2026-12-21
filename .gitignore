@@ -10,3 +10,4 @@ node_modules/
 *.sqlite-wal
 *.sqlite-shm
 *.log
+experiments/p05-gateway-spike/canary-cwd/

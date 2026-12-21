@@ -1,0 +1,248 @@
+{
+  "spike": "P0-5 minimal vertical native-host/gateway/tool/approval/cancel spike",
+  "generatedAt": "2026-12-21T05:26:10.736Z",
+  "runtime": {
+    "electron": "44.11.5",
+    "node": "24.22.3",
+    "chrome": "152.0.7977.169",
+    "dshInstalledVersion": "0.3.0-rc.4",
+    "dshPackagesDir": "I:/app/DSH-Home/app/resources/app.asar/dsh/node_modules/@deepseek-ai",
+    "runMode": "Electron executable with ELECTRON_RUN_AS_NODE=1"
+  },
+  "isolation": {
+    "dshHomeRedirectedTo": "I:\\app\\dsh-superfish\\experiments\\p05-gateway-spike\\.empty-dsh-home",
+    "canaryCwd": "I:\\app\\dsh-superfish\\experiments\\p05-gateway-spike\\canary-cwd",
+    "canaries": [
+      "agents",
+      "skills",
+      "memory",
+      "mcp"
+    ],
+    "notMounted": [
+      "profile",
+      "credentials",
+      "real model adapters",
+      "llm-retry",
+      "compaction",
+      "filesystem/fs tools",
+      "network/web tools",
+      "MCP",
+      "skills",
+      "agent-instructions (AGENTS)",
+      "user-approval UI",
+      "terminal/shell",
+      "http/webserver",
+      "telemetry"
+    ],
+    "realComposition": [
+      "dsh-llm",
+      "dsh-session-store",
+      "dsh-session-data-persisted (no persistence backend => memory)",
+      "dsh-session-projection",
+      "dsh-system-prompt",
+      "dsh-tools",
+      "dsh-tool-registry-native",
+      "dsh-agent",
+      "dsh-agent-loop",
+      "dsh-token-meter"
+    ],
+    "fakeParts": [
+      "Scripted LlmAdapter",
+      "fake model script",
+      "complete system prompt text",
+      "proxy_echo declaration/body",
+      "Host Gateway worker + fake handler",
+      "test approval mediator",
+      "in-memory IPC tokens"
+    ]
+  },
+  "allPassed": true,
+  "results": [
+    {
+      "name": "normal-vertical-and-isolation",
+      "status": "PASS",
+      "ms": 635,
+      "sessionId": "p05-normal-1",
+      "attemptId": "p05-normal-1:1",
+      "callId": "call-p05-normal-1",
+      "gatewayPid": 240,
+      "gatewayEvents": [
+        "ready",
+        "handler.called"
+      ],
+      "adapterCallCount": 2,
+      "handlerCalls": 1,
+      "blockedProbeChecks": [
+        {
+          "label": "sessionId",
+          "code": "SESSION_MISMATCH"
+        },
+        {
+          "label": "callId",
+          "code": "CALL_ID_MISMATCH"
+        },
+        {
+          "label": "attemptId",
+          "code": "ATTEMPT_ID_MISMATCH"
+        },
+        {
+          "label": "tool",
+          "code": "TOOL_MISMATCH"
+        },
+        {
+          "label": "args mismatch",
+          "code": "ARGS_MISMATCH"
+        },
+        {
+          "label": "args shape",
+          "code": "INVALID_ARGS"
+        }
+      ],
+      "duplicateHandlerCalls": 1,
+      "finalText": "SPIKE_FINAL_OK",
+      "usageDurable": {
+        "first": {
+          "inputTokens": 11,
+          "outputTokens": 7,
+          "cacheReadTokens": 5,
+          "cacheWriteTokens": 3,
+          "reasoningTokens": 2,
+          "totalTokens": 26
+        },
+        "second": {
+          "inputTokens": 20,
+          "outputTokens": 4,
+          "cacheReadTokens": 70,
+          "cacheWriteTokens": 1,
+          "totalTokens": 95
+        },
+        "totals": {
+          "uncachedInputTokens": 31,
+          "outputTokens": 11,
+          "cacheReadTokens": 75,
+          "cacheWriteTokens": 4
+        },
+        "pressureTokens": 91
+      },
+      "canariesAbsent": true,
+      "mounted": [
+        "dsh-llm",
+        "dsh-session-store",
+        "dsh-session-data-persisted(memory-only)",
+        "dsh-session-projection",
+        "dsh-system-prompt",
+        "dsh-tools",
+        "dsh-tool-registry-native",
+        "dsh-agent",
+        "dsh-agent-loop",
+        "dsh-token-meter"
+      ],
+      "dshVersion": "0.3.0-rc.4",
+      "providerId": "p05-fake-provider",
+      "modelId": "p05-fake-model"
+    },
+    {
+      "name": "cancel-hung-stream",
+      "status": "PASS",
+      "ms": 447,
+      "sessionId": "p05-cancel-1",
+      "gatewayPid": 32448,
+      "adapterCallCount": 1,
+      "agentStatus": "idle",
+      "turnEndReason": {
+        "kind": "aborted",
+        "reason": {
+          "kind": "user"
+        }
+      },
+      "handlerCalls": 0,
+      "toolRequests": 0,
+      "convergenceMs": 1
+    },
+    {
+      "name": "owner-confirm-allow",
+      "status": "PASS",
+      "ms": 337,
+      "mode": "allow",
+      "sessionId": "p05-owner-allow-1",
+      "attemptId": "p05-owner-allow-1:1",
+      "gatewayPid": 17368,
+      "handlerCallsBeforeDecision": 0,
+      "pendingApprovalsBeforeDecision": 1,
+      "handlerCallsEnd": 1,
+      "approvalsAllowed": 1,
+      "approvalsDenied": 0,
+      "approvalsTimedOut": 0,
+      "toolResultIsError": false,
+      "toolResultText": "{\"ok\":true,\"handler\":\"fake:p05-echo-handler\",\"echo\":\"approval-allow\",\"callId\":\"call-p05-owner-allow-1\",\"attemptId\":\"p05-owner-allow-1:1\",\"turn\":1,\"step\":1,\"handlerCalls\":1,\"approval\":\"allowed\"}",
+      "finalText": "SPIKE_CONFIRMED_OK",
+      "gatewayEvents": [
+        "ready",
+        "approval.requested",
+        "approval.decided",
+        "handler.called"
+      ],
+      "adapterCallCount": 2
+    },
+    {
+      "name": "owner-confirm-deny",
+      "status": "PASS",
+      "ms": 253,
+      "mode": "deny",
+      "sessionId": "p05-owner-deny-1",
+      "attemptId": "p05-owner-deny-1:1",
+      "gatewayPid": 19692,
+      "handlerCallsBeforeDecision": 0,
+      "pendingApprovalsBeforeDecision": 1,
+      "handlerCallsEnd": 0,
+      "approvalsAllowed": 0,
+      "approvalsDenied": 1,
+      "approvalsTimedOut": 0,
+      "toolResultIsError": true,
+      "toolResultText": "Error: OWNER_DENIED: owner-confirm denied the proxy call; handler was not invoked",
+      "finalText": "SPIKE_DENIED_HANDLED",
+      "gatewayEvents": [
+        "ready",
+        "approval.requested",
+        "approval.decided"
+      ],
+      "adapterCallCount": 2
+    },
+    {
+      "name": "owner-confirm-timeout",
+      "status": "PASS",
+      "ms": 690,
+      "mode": "timeout",
+      "sessionId": "p05-owner-timeout-1",
+      "attemptId": "p05-owner-timeout-1:1",
+      "gatewayPid": 28568,
+      "handlerCallsBeforeDecision": 0,
+      "pendingApprovalsBeforeDecision": 1,
+      "handlerCallsEnd": 0,
+      "approvalsAllowed": 0,
+      "approvalsDenied": 0,
+      "approvalsTimedOut": 1,
+      "toolResultIsError": true,
+      "toolResultText": "Error: OWNER_APPROVAL_TIMEOUT: owner-confirm timed out; handler was not invoked",
+      "finalText": "SPIKE_TIMEOUT_HANDLED",
+      "gatewayEvents": [
+        "ready",
+        "approval.requested",
+        "approval.decided"
+      ],
+      "adapterCallCount": 2
+    },
+    {
+      "name": "usage-missing-is-unknown",
+      "status": "PASS",
+      "ms": 14,
+      "sessionId": "p05-usage-unknown-1",
+      "finalText": "SPIKE_USAGE_UNKNOWN_OK",
+      "usage": "absent",
+      "tokenUsageLast": null,
+      "tokenMeterContextPressure": {},
+      "interpretation": "missing sample represented by absence (last=null, no pressureTokens), not a fabricated measured zero",
+      "adapterCallCount": 1
+    }
+  ]
+}
