@@ -1,0 +1,549 @@
+/**
+ * Companion forget propagation (Phase II P2) — owner-trusted, synchronous, model-free.
+ *
+ * Scope: forget ONE ordinary owner-confirmed record (`sf_companion_records`, all versions and
+ * its FTS row) and propagate the fact to the host-owned derived surfaces that can still repeat
+ * it:
+ *   - active core-memory entries whose `sourceRefs` contain the record id (retired, kept as
+ *     terminal audit history by the core-memory store);
+ *   - pending core-memory proposals whose `sourceRefs` contain the record id (rejected);
+ *   - the thread summary of the thread that owns the record's source message, if any. It is
+ *     invalidated as a whole (conservatively, even when the summary's explicit source list does
+ *     not name that message) with the persisted stale reason `source_forgotten`. The summary row
+ *     and its history are retained, terminal and unusable; no text is deleted.
+ *
+ * Order: read the target and collect every dependency first, then retire active core entries,
+ * reject pending proposals, invalidate the thread summary, and only then hard-delete the record.
+ * A failure never reports success.
+ *
+ * Atomicity: the three concrete stores register their SQLite handle in an internal WeakMap
+ * (`store-database.ts`). When every configured store provably shares one underlying connection
+ * (the production control DB case), the whole operation runs inside ONE `BEGIN IMMEDIATE`
+ * transaction; the stores' own `inImmediateTx` calls become savepoints, and any failure rolls
+ * every step back before this service returns an error with `rolledBack: true` and an empty
+ * report. When a store is a wrapper/fake or lives on another connection, the service runs the
+ * same order sequentially, stops at the first failure and returns `ok:false` with the completed
+ * ids in `detail.report`, `deleted` reflecting whether the record is really gone and
+ * `partial: true` when any side effect remains. There is no compensation/un-retire: a partial
+ * failure is disclosed, not hidden; calling forget again later retries only what is still
+ * eligible because retired/rejected/stale rows are no longer listed as active/pending.
+ *
+ * Trust: the service is a host-trusted owner gesture. The owner id is the fixed literal
+ * `"owner"`; payloads carrying ownerId/actor/role/author/status or any option other than `note`
+ * are rejected. Core-memory and thread-summary store bindings are checked at construction.
+ * Results contain ids, kinds and counters only — never record/memory/summary text, sources or
+ * FTS tokens. No API route, UI, schema migration or model call is added here.
+ *
+ * Explicitly NOT implemented (out of scope): SelfRevision forget propagation, rollback taint,
+ * a general provenance DAG graph, database/provider KV blobs, an audit table, automatic expiry
+ * cleanup, physical erasure of retained history rows (core terminal rows, stale summary text
+ * and the source messages/thread), or any API/UI. Optional dependency stores that are not
+ * injected leave the record deletion working but add the warning
+ * `DEPENDENCY_STORE_NOT_CONFIGURED` because absence of derived references cannot be verified.
+ */
+import {
+  COMPANION_CORE_MEMORY_LIMITS,
+  type CompanionCoreMemoryEntry,
+} from "../domain/companion-core-memory.ts";
+import { isCompanionRecordKind, type CompanionRecord } from "../domain/companion.ts";
+import { errResult, okResult, type DomainResult } from "../domain/types.ts";
+import type { CompanionCoreMemoryStore } from "../storage/companion-core-memory-store.ts";
+import type { CompanionStore } from "../storage/companion-store.ts";
+import type { CompanionThreadSummaryStore } from "../storage/companion-thread-summary-store.ts";
+import { inImmediateTx, unwrapRawSqliteDb, type SqlDatabase } from "../storage/sqlite-engine.ts";
+import { storeDatabaseOf } from "../storage/store-database.ts";
+
+/** Fixed owner id; there is no caller-selectable owner in this API. */
+export const COMPANION_FORGET_SERVICE_OWNER_ID = "owner" as const;
+
+/** Persisted stale reason given to a thread summary invalidated by forgetting a source record. */
+export const COMPANION_FORGET_THREAD_STALE_REASON = "source_forgotten" as const;
+
+/** Warning code when core-memory or thread-summary propagation was not configured. */
+export const COMPANION_FORGET_DEPENDENCY_WARNING = "DEPENDENCY_STORE_NOT_CONFIGURED" as const;
+
+export type CompanionForgetWarning = typeof COMPANION_FORGET_DEPENDENCY_WARNING;
+
+/** Decision-note prefix written to retired/rejected core-memory rows (after normalisation). */
+const SOURCE_FORGOTTEN_PREFIX = "source forgotten: ";
+
+export type CompanionForgetErrorCode =
+  | "FORGET_INVALID"
+  | "FORGET_FORBIDDEN"
+  | "FORGET_NOT_FOUND"
+  | "FORGET_CORE_MEMORY_FAILED"
+  | "FORGET_THREAD_SUMMARY_FAILED"
+  | "FORGET_RECORD_DELETE_FAILED"
+  | "FORGET_STORAGE_FAILED";
+
+const ERROR_MESSAGES: Readonly<Record<CompanionForgetErrorCode, string>> = Object.freeze({
+  FORGET_INVALID: "忘记请求无效，未删除任何内容。",
+  FORGET_FORBIDDEN: "忘记请求不能指定调用方身份、状态或归属，未删除任何内容。",
+  FORGET_NOT_FOUND: "记录不存在或已被删除。",
+  FORGET_CORE_MEMORY_FAILED: "相关核心记忆未能全部处理，记录未删除。",
+  FORGET_THREAD_SUMMARY_FAILED: "相关对话摘要未能失效，记录未删除。",
+  FORGET_RECORD_DELETE_FAILED: "记录未能删除。",
+  FORGET_STORAGE_FAILED: "忘记操作未能完成，未报告成功。",
+});
+
+/** Where the failure happened; safe, fixed identifiers for callers/tests. */
+export type CompanionForgetStage =
+  | "load_record"
+  | "load_core_memory"
+  | "load_thread"
+  | "core_retire"
+  | "core_reject"
+  | "thread_summary_invalidate"
+  | "record_delete";
+
+export interface CompanionForgottenThreadSummary {
+  readonly threadId: string;
+  readonly summaryId?: string;
+  readonly version?: number;
+}
+
+export interface CompanionForgetReport {
+  readonly recordId: string;
+  readonly kind: CompanionRecord["kind"];
+  readonly deleted: boolean;
+  readonly retiredCoreMemoryIds: readonly string[];
+  readonly rejectedCoreMemoryProposalIds: readonly string[];
+  readonly invalidatedThreads: readonly CompanionForgottenThreadSummary[];
+  readonly warnings: readonly CompanionForgetWarning[];
+  readonly partial: boolean;
+}
+
+export interface CompanionForgetOptions {
+  /** Optional owner note stored (bounded, content-free apart from this note) on affected rows. */
+  readonly note?: string;
+}
+
+/** Narrow structural injections so tests can pass honest delegating (or failing) wrappers. */
+export type CompanionForgetRecordStore = Pick<
+  CompanionStore, "getRecord" | "deleteRecord" | "threadIdOfMessage"
+>;
+export type CompanionForgetCoreMemoryStore = Pick<
+  CompanionCoreMemoryStore, "getBinding" | "listActive" | "listPending" | "retireOwnerEntry" | "rejectProposal"
+>;
+export type CompanionForgetThreadSummaryStore = Pick<
+  CompanionThreadSummaryStore, "getBinding" | "invalidate"
+>;
+
+export interface CompanionForgetServiceOptions {
+  readonly recordStore: CompanionForgetRecordStore;
+  readonly coreMemoryStore?: CompanionForgetCoreMemoryStore;
+  readonly threadSummaryStore?: CompanionForgetThreadSummaryStore;
+}
+
+const RECORD_ID_FORMAT = /^cr_[A-Za-z0-9][A-Za-z0-9._:-]{0,124}$/;
+const RECORD_ID_MAX_CHARS = 128;
+/** C0/C1 controls, bidi overrides/isolates, zero-width and line/paragraph separators. */
+const UNSAFE_NOTE = /[\u0000-\u001F\u007F-\u009F\u061C\u200B-\u200F\u2028\u2029\u202A-\u202E\u2060\u2066-\u2069\uFEFF]/u;
+const UNICODE_SPACES = /[\u00A0\u1680\u2000-\u200A\u202F\u205F\u3000]+/gu;
+const CAUSE_CODE = /^[A-Z][A-Z0-9_]{0,63}$/;
+const FORGED_PAYLOAD_KEYS = new Set([
+  "ownerId", "owner_id", "owner", "actor", "actorId", "role", "author", "authorId",
+  "requestedBy", "status", "deleted", "version", "now", "trustedSource", "trustSource",
+]);
+const SERVICE_OPTION_KEYS = new Set(["recordStore", "coreMemoryStore", "threadSummaryStore"]);
+const OPTION_KEYS = new Set(["note"]);
+
+interface WorkState {
+  readonly recordId: string;
+  readonly kind: CompanionRecord["kind"];
+  readonly warnings: CompanionForgetWarning[];
+  readonly retired: string[];
+  readonly rejected: string[];
+  readonly invalidated: CompanionForgottenThreadSummary[];
+  deleted: boolean;
+}
+
+/** Internal control-flow sentinel: target is absent, so nothing was touched. */
+class ForgetNotFound extends Error {}
+
+/** Internal control-flow sentinel: the operation failed at a recorded stage. */
+class ForgetFailure extends Error {
+  constructor(
+    readonly code: CompanionForgetErrorCode,
+    readonly kind: CompanionRecord["kind"] | null,
+    readonly stage: CompanionForgetStage,
+    readonly state: WorkState | null,
+    readonly causeCode?: string,
+  ) {
+    super(code);
+  }
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function hasMethods(value: unknown, names: readonly string[]): boolean {
+  if ((typeof value !== "object" && typeof value !== "function") || value === null) return false;
+  return names.every((name) => typeof (value as Record<string, unknown>)[name] === "function");
+}
+
+function codePointLength(value: string): number {
+  let count = 0;
+  for (const _ of value) count += 1;
+  return count;
+}
+
+function isForgetRecordId(value: unknown): value is string {
+  return typeof value === "string"
+    && value.length <= RECORD_ID_MAX_CHARS
+    && value.isWellFormed()
+    && RECORD_ID_FORMAT.test(value);
+}
+
+function safeCauseCode(result: unknown): string | undefined {
+  if (typeof result !== "object" || result === null) return undefined;
+  const code = (result as { code?: unknown }).code;
+  return typeof code === "string" && CAUSE_CODE.test(code) ? code : undefined;
+}
+
+type ParsedOptions =
+  | { readonly ok: true; readonly note: string | null }
+  | { readonly ok: false; readonly code: "FORGET_INVALID" | "FORGET_FORBIDDEN"; readonly field: string };
+
+/** Validate the only payload option, `note`, and normalise it like the core-memory store does. */
+function parseOptions(raw: unknown): ParsedOptions {
+  if (raw === undefined) return { ok: true, note: null };
+  if (!isPlainRecord(raw)) return { ok: false, code: "FORGET_INVALID", field: "options" };
+  for (const key of Object.keys(raw)) {
+    if (!OPTION_KEYS.has(key)) {
+      return {
+        ok: false,
+        code: FORGED_PAYLOAD_KEYS.has(key) ? "FORGET_FORBIDDEN" : "FORGET_INVALID",
+        field: key,
+      };
+    }
+  }
+  const rawNote = raw.note;
+  if (rawNote === undefined) return { ok: true, note: null };
+  if (typeof rawNote !== "string" || !rawNote.isWellFormed() || UNSAFE_NOTE.test(rawNote)) {
+    return { ok: false, code: "FORGET_INVALID", field: "note" };
+  }
+  const note = rawNote.normalize("NFC").replace(UNICODE_SPACES, " ").replace(/ +/g, " ").trim();
+  if (note.length === 0) return { ok: false, code: "FORGET_INVALID", field: "note" };
+  return { ok: true, note };
+}
+
+function forgetReason(recordId: string, note: string | null): string {
+  return `${SOURCE_FORGOTTEN_PREFIX}${recordId}${note === null ? "" : ` — ${note}`}`;
+}
+
+function emptyReport(
+  recordId: string,
+  kind: CompanionRecord["kind"],
+  warnings: readonly CompanionForgetWarning[],
+): CompanionForgetReport {
+  return {
+    recordId,
+    kind,
+    deleted: false,
+    retiredCoreMemoryIds: [],
+    rejectedCoreMemoryProposalIds: [],
+    invalidatedThreads: [],
+    warnings: [...warnings],
+    partial: false,
+  };
+}
+
+function reportFromState(state: WorkState, partial: boolean): CompanionForgetReport {
+  return {
+    recordId: state.recordId,
+    kind: state.kind,
+    deleted: state.deleted,
+    retiredCoreMemoryIds: [...state.retired],
+    rejectedCoreMemoryProposalIds: [...state.rejected],
+    invalidatedThreads: state.invalidated.map((entry) => ({ ...entry })),
+    warnings: [...state.warnings],
+    partial,
+  };
+}
+
+function hasSideEffects(state: WorkState): boolean {
+  return state.deleted || state.retired.length > 0 || state.rejected.length > 0 || state.invalidated.length > 0;
+}
+
+function sourceRefsInclude(entry: CompanionCoreMemoryEntry, recordId: string): boolean {
+  return !!entry && Array.isArray(entry.sourceRefs) && entry.sourceRefs.includes(recordId);
+}
+
+function failureDetail(
+  failure: ForgetFailure,
+  report: CompanionForgetReport | undefined,
+  rolledBack: boolean,
+): Readonly<Record<string, unknown>> {
+  return {
+    ...(report ? { report } : {}),
+    rolledBack,
+    stage: failure.stage,
+    ...(failure.causeCode ? { causeCode: failure.causeCode } : {}),
+  };
+}
+
+/**
+ * Owner-trusted forget propagation service. Construction validates the injected stores and
+ * their owner bindings; `forgetRecord` is synchronous and never invokes a model, route or UI.
+ */
+export class CompanionForgetService {
+  private readonly recordStore: CompanionForgetRecordStore;
+  private readonly coreMemoryStore?: CompanionForgetCoreMemoryStore;
+  private readonly threadSummaryStore?: CompanionForgetThreadSummaryStore;
+
+  constructor(options: CompanionForgetServiceOptions) {
+    if (!isPlainRecord(options)) throw new Error("CompanionForgetService options 缺失");
+    for (const key of Object.keys(options)) {
+      if (!SERVICE_OPTION_KEYS.has(key)) throw new Error(`CompanionForgetService 不接受选项 ${key}`);
+    }
+    if (!hasMethods(options.recordStore, ["getRecord", "deleteRecord", "threadIdOfMessage"])) {
+      throw new Error("CompanionForgetService 需要可用的 recordStore");
+    }
+    if (options.coreMemoryStore !== undefined
+      && !hasMethods(options.coreMemoryStore, ["getBinding", "listActive", "listPending", "retireOwnerEntry", "rejectProposal"])) {
+      throw new Error("CompanionForgetService coreMemoryStore 缺少所需方法");
+    }
+    if (options.threadSummaryStore !== undefined
+      && !hasMethods(options.threadSummaryStore, ["getBinding", "invalidate"])) {
+      throw new Error("CompanionForgetService threadSummaryStore 缺少所需方法");
+    }
+    if (options.coreMemoryStore !== undefined) {
+      const binding = options.coreMemoryStore.getBinding();
+      if (!binding || binding.ownerId !== COMPANION_FORGET_SERVICE_OWNER_ID) {
+        throw new Error("CompanionForgetService coreMemoryStore ownerId 必须为固定主人 owner");
+      }
+    }
+    if (options.threadSummaryStore !== undefined) {
+      const binding = options.threadSummaryStore.getBinding();
+      if (!binding || binding.ownerId !== COMPANION_FORGET_SERVICE_OWNER_ID) {
+        throw new Error("CompanionForgetService threadSummaryStore ownerId 必须为固定主人 owner");
+      }
+    }
+    this.recordStore = options.recordStore;
+    this.coreMemoryStore = options.coreMemoryStore;
+    this.threadSummaryStore = options.threadSummaryStore;
+  }
+
+  /**
+   * Forget one ordinary owner-confirmed record and propagate to configured derived surfaces.
+   * Never throws for expected validation, absence or storage failures; never reports partial
+   * work as success.
+   */
+  forgetRecord(recordId: unknown, options: CompanionForgetOptions = {}): DomainResult<CompanionForgetReport> {
+    if (!isForgetRecordId(recordId)) {
+      return errResult("FORGET_INVALID", ERROR_MESSAGES.FORGET_INVALID, { field: "recordId" });
+    }
+    const parsed = parseOptions(options);
+    if (!parsed.ok) {
+      return errResult(parsed.code, ERROR_MESSAGES[parsed.code], { field: parsed.field });
+    }
+    const note = parsed.note;
+    if (codePointLength(forgetReason(recordId, note)) > COMPANION_CORE_MEMORY_LIMITS.maxDecisionNoteChars) {
+      return errResult("FORGET_INVALID", ERROR_MESSAGES.FORGET_INVALID, { field: "note" });
+    }
+    const warnings: CompanionForgetWarning[] = [];
+    if (this.coreMemoryStore === undefined || this.threadSummaryStore === undefined) {
+      warnings.push(COMPANION_FORGET_DEPENDENCY_WARNING);
+    }
+
+    const sharedDb = this.sharedDatabase();
+    if (sharedDb !== null) return this.runAtomic(sharedDb, recordId, note, warnings);
+    return this.runSequential(recordId, note, warnings);
+  }
+
+  /**
+   * The one handle all configured stores were built on, or null when they are not provably on
+   * the same underlying SQLite connection (wrappers/fakes, cross-database stores).
+   */
+  private sharedDatabase(): SqlDatabase | null {
+    const recordDb = storeDatabaseOf(this.recordStore);
+    if (recordDb === undefined) return null;
+    const raw = unwrapRawSqliteDb(recordDb);
+    for (const store of [this.coreMemoryStore, this.threadSummaryStore]) {
+      if (store === undefined) continue;
+      const db = storeDatabaseOf(store);
+      if (db === undefined || unwrapRawSqliteDb(db) !== raw) return null;
+    }
+    return recordDb;
+  }
+
+  /** Atomic path: all writes commit together or roll back together (one BEGIN IMMEDIATE). */
+  private runAtomic(
+    db: SqlDatabase,
+    recordId: string,
+    note: string | null,
+    warnings: readonly CompanionForgetWarning[],
+  ): DomainResult<CompanionForgetReport> {
+    try {
+      const report = inImmediateTx(db, () => this.execute(recordId, note, warnings));
+      return okResult(report);
+    } catch (error) {
+      if (error instanceof ForgetNotFound) {
+        return errResult("FORGET_NOT_FOUND", ERROR_MESSAGES.FORGET_NOT_FOUND, { rolledBack: true });
+      }
+      if (error instanceof ForgetFailure) {
+        const kind = error.kind ?? error.state?.kind ?? null;
+        const report = kind === null ? undefined : emptyReport(recordId, kind, warnings);
+        return errResult(error.code, ERROR_MESSAGES[error.code], failureDetail(error, report, true));
+      }
+      return errResult("FORGET_STORAGE_FAILED", ERROR_MESSAGES.FORGET_STORAGE_FAILED, { rolledBack: true });
+    }
+  }
+
+  /**
+   * Fallback path for non-shared/wrapped stores: same order, stop at the first failure, and
+   * disclose exactly what completed (ok:false, partial, ids). No compensation is attempted.
+   */
+  private runSequential(
+    recordId: string,
+    note: string | null,
+    warnings: readonly CompanionForgetWarning[],
+  ): DomainResult<CompanionForgetReport> {
+    try {
+      return okResult(this.execute(recordId, note, warnings));
+    } catch (error) {
+      if (error instanceof ForgetNotFound) {
+        return errResult("FORGET_NOT_FOUND", ERROR_MESSAGES.FORGET_NOT_FOUND, { rolledBack: false });
+      }
+      if (error instanceof ForgetFailure) {
+        const report = error.state === null ? undefined : reportFromState(error.state, hasSideEffects(error.state));
+        return errResult(error.code, ERROR_MESSAGES[error.code], failureDetail(error, report, false));
+      }
+      return errResult("FORGET_STORAGE_FAILED", ERROR_MESSAGES.FORGET_STORAGE_FAILED, { rolledBack: false });
+    }
+  }
+
+  /**
+   * Read → collect deps → retire active core → reject pending core → invalidate thread summary
+   * → hard-delete the record (all versions + FTS). Throws ForgetNotFound/ForgetFailure; the
+   * caller decides whether the surrounding transaction commits or rolls back.
+   */
+  private execute(
+    recordId: string,
+    note: string | null,
+    warnings: readonly CompanionForgetWarning[],
+  ): CompanionForgetReport {
+    let record: CompanionRecord | null;
+    try {
+      record = this.recordStore.getRecord(recordId);
+    } catch {
+      throw new ForgetFailure("FORGET_STORAGE_FAILED", null, "load_record", null);
+    }
+    if (record === null) throw new ForgetNotFound();
+    if (!record || typeof record !== "object" || !isCompanionRecordKind(record.kind)) {
+      throw new ForgetFailure("FORGET_INVALID", null, "load_record", null);
+    }
+    const kind = record.kind;
+    const state: WorkState = {
+      recordId,
+      kind,
+      warnings: [...warnings],
+      retired: [],
+      rejected: [],
+      invalidated: [],
+      deleted: false,
+    };
+    const sourceMessageId = typeof record.messageId === "string" && record.messageId.length > 0
+      ? record.messageId
+      : null;
+
+    // 1. Collect every dependency BEFORE any write. Active entries and pending proposals are
+    //    separate lifecycles; only exact `sourceRefs` membership of this record id counts.
+    let activeDeps: CompanionCoreMemoryEntry[] = [];
+    let pendingDeps: CompanionCoreMemoryEntry[] = [];
+    if (this.coreMemoryStore !== undefined) {
+      try {
+        const active = this.coreMemoryStore.listActive();
+        const pending = this.coreMemoryStore.listPending();
+        if (!Array.isArray(active) || !Array.isArray(pending)) throw new Error("non-array");
+        activeDeps = active.filter((entry) => sourceRefsInclude(entry, recordId));
+        pendingDeps = pending.filter((entry) => sourceRefsInclude(entry, recordId));
+      } catch {
+        throw new ForgetFailure("FORGET_CORE_MEMORY_FAILED", kind, "load_core_memory", state, "LIST_FAILED");
+      }
+    }
+    activeDeps.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    pendingDeps.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+
+    let threadId: string | null = null;
+    if (this.threadSummaryStore !== undefined && sourceMessageId !== null) {
+      try {
+        const found = this.recordStore.threadIdOfMessage(sourceMessageId);
+        threadId = typeof found === "string" && found.length > 0 ? found : null;
+      } catch {
+        throw new ForgetFailure("FORGET_STORAGE_FAILED", kind, "load_thread", state, "THREAD_LOOKUP_FAILED");
+      }
+    }
+
+    const reason = forgetReason(recordId, note);
+
+    // 2. Retire active core-memory entries derived from this record.
+    for (const dep of activeDeps) {
+      let result: unknown;
+      try {
+        result = this.coreMemoryStore!.retireOwnerEntry(dep.id, { reason });
+      } catch {
+        throw new ForgetFailure("FORGET_CORE_MEMORY_FAILED", kind, "core_retire", state, "STORE_THREW");
+      }
+      if (typeof result !== "object" || result === null || (result as { ok?: unknown }).ok !== true) {
+        throw new ForgetFailure("FORGET_CORE_MEMORY_FAILED", kind, "core_retire", state, safeCauseCode(result));
+      }
+      state.retired.push(dep.id);
+    }
+
+    // 3. Reject pending proposals derived from this record.
+    for (const dep of pendingDeps) {
+      let result: unknown;
+      try {
+        result = this.coreMemoryStore!.rejectProposal(dep.id, { reason });
+      } catch {
+        throw new ForgetFailure("FORGET_CORE_MEMORY_FAILED", kind, "core_reject", state, "STORE_THREW");
+      }
+      if (typeof result !== "object" || result === null || (result as { ok?: unknown }).ok !== true) {
+        throw new ForgetFailure("FORGET_CORE_MEMORY_FAILED", kind, "core_reject", state, safeCauseCode(result));
+      }
+      state.rejected.push(dep.id);
+    }
+
+    // 4. Conservatively stale the whole summary of the thread that owns the source message.
+    if (this.threadSummaryStore !== undefined && threadId !== null) {
+      let result: unknown;
+      try {
+        result = this.threadSummaryStore.invalidate(threadId, COMPANION_FORGET_THREAD_STALE_REASON);
+      } catch {
+        throw new ForgetFailure("FORGET_THREAD_SUMMARY_FAILED", kind, "thread_summary_invalidate", state, "STORE_THREW");
+      }
+      if (typeof result !== "object" || result === null || (result as { ok?: unknown }).ok !== true) {
+        throw new ForgetFailure(
+          "FORGET_THREAD_SUMMARY_FAILED", kind, "thread_summary_invalidate", state, safeCauseCode(result),
+        );
+      }
+      const data = (result as { data?: { invalidated?: unknown; summary?: unknown } }).data;
+      if (data && data.invalidated === true) {
+        const summary = data.summary as { id?: unknown; version?: unknown } | null | undefined;
+        state.invalidated.push({
+          threadId,
+          ...(summary && typeof summary.id === "string" ? { summaryId: summary.id } : {}),
+          ...(summary && typeof summary.version === "number" ? { version: summary.version } : {}),
+        });
+      }
+    }
+
+    // 5. Finally hard-delete the record itself (all versions) and its FTS row.
+    let deleted: unknown;
+    try {
+      deleted = this.recordStore.deleteRecord(recordId);
+    } catch {
+      throw new ForgetFailure("FORGET_RECORD_DELETE_FAILED", kind, "record_delete", state, "STORE_THREW");
+    }
+    if (deleted !== true) {
+      throw new ForgetFailure("FORGET_RECORD_DELETE_FAILED", kind, "record_delete", state, "DELETE_RETURNED_FALSE");
+    }
+    state.deleted = true;
+    return reportFromState(state, false);
+  }
+}

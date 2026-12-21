@@ -30,6 +30,7 @@ import { errResult, okResult, type DomainResult } from "../domain/types.ts";
 import { generateUlid, nowIso } from "../domain/ids.ts";
 import { ensureMigrations } from "./migrator.ts";
 import { inImmediateTx, type SqlDatabase } from "./sqlite-engine.ts";
+import { registerStoreDatabase } from "./store-database.ts";
 import { strOrNull } from "./store-helpers.ts";
 
 type Row = Record<string, unknown>;
@@ -299,6 +300,7 @@ export class CompanionThreadSummaryStore {
     this.now = options.now ?? (() => nowIso());
     this.newId = options.newId ?? (() => `cts_${generateUlid()}`);
     this.boundAt = this.initialize();
+    registerStoreDatabase(this, db);
   }
 
   /** Persist/verify the single owner binding; existing rows are never rewritten. */

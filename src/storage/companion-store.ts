@@ -27,6 +27,7 @@ import { generateUlid, nowIso } from "../domain/ids.ts";
 import { buildMatchPlan, tokensColumn } from "../domain/search-provenance.ts";
 import { ensureMigrations } from "./migrator.ts";
 import { inImmediateTx, type SqlDatabase } from "./sqlite-engine.ts";
+import { registerStoreDatabase } from "./store-database.ts";
 import { makeSnippet, parseJsonSafe, strOrNull } from "./store-helpers.ts";
 
 type Row = Record<string, unknown>;
@@ -237,6 +238,7 @@ export class CompanionStore {
     initialize(db);
     this.db = db;
     this.clock = clock;
+    registerStoreDatabase(this, db);
   }
 
   /** Epoch milliseconds for expiry checks; injectable so boundary tests need no sleeping. */
@@ -304,6 +306,16 @@ export class CompanionStore {
   getMessage(id: string): CompanionMessage | null {
     const row = this.db.prepare(messageQuery + " WHERE m.id=?").get(id);
     return row ? asMessage(row) : null;
+  }
+
+  /**
+   * Read-only provenance lookup: the owning thread id of a message, or null when it is gone.
+   * Returns no message text, details or sources; used by owner-trusted forget propagation.
+   */
+  threadIdOfMessage(messageId: string): string | null {
+    if (typeof messageId !== "string" || messageId.length === 0) return null;
+    const row = this.db.prepare("SELECT thread_id FROM sf_companion_messages WHERE id=?").get(messageId);
+    return row ? String(row.thread_id) : null;
   }
 
   /**
