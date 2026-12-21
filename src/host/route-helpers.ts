@@ -116,6 +116,12 @@ export interface PanelRouteDeps {
   /** Phase II P3 owner-only tool-capability configuration service; present only with enabled Companion V2 runtime. */
   readonly companionToolCapabilitiesService?: import("../app/companion-tool-capabilities-service.ts").CompanionToolCapabilitiesService;
   /**
+   * Phase II P2 owner-only change ledger: pure derived read model over the existing pending
+   * proposals, active session alerts and non-terminal attention items. Read-only, no storage of
+   * its own; reads happen only when `GET /companion/changes` is called by the owner.
+   */
+  readonly companionChangeLedger?: import("../app/companion-change-ledger-service.ts").CompanionChangeLedgerService;
+  /**
    * Phase II P3 host-internal read-only capability Gateway; present only with enabled Companion V2
    * runtime. The owner-authenticated tool-capabilities route is its only HTTP caller, and only for
    * the explicit single owner-confirmed read-only invocation (`owner/invoke-readonly`).

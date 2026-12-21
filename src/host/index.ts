@@ -32,6 +32,7 @@ import { CompanionCoreMemoryStore } from "../storage/companion-core-memory-store
 import { CompanionThreadSummaryStore } from "../storage/companion-thread-summary-store.ts";
 import { CompanionThreadSummaryService } from "../app/companion-thread-summary-service.ts";
 import { CompanionForgetService } from "../app/companion-forget-service.ts";
+import { CompanionChangeLedgerService } from "../app/companion-change-ledger-service.ts";
 import { CompanionCapabilityRegistryStore } from "../storage/companion-capability-registry-store.ts";
 import { CompanionToolCapabilitiesService } from "../app/companion-tool-capabilities-service.ts";
 import { CompanionCapabilityGateway } from "../app/companion-capability-gateway.ts";
@@ -590,6 +591,30 @@ export type {
   CompanionForgetReport,
   CompanionForgottenThreadSummary,
 } from "../app/companion-forget-service.ts";
+// Phase II P2: pure derived, read-only owner change ledger over existing pending proposals,
+// active session alerts and non-terminal attention items. No table, write, ack or UI.
+export {
+  COMPANION_CHANGE_LEDGER_DEFAULT_LIMIT,
+  COMPANION_CHANGE_LEDGER_MAX_LIMIT,
+  COMPANION_CHANGE_LEDGER_MAX_SUMMARY_CHARS,
+  COMPANION_CHANGE_LEDGER_MAX_TITLE_CHARS,
+  COMPANION_CHANGE_LEDGER_MIN_LIMIT,
+  CompanionChangeLedgerService,
+  companionChangeSnapshotCursor,
+  compareCompanionChanges,
+} from "../app/companion-change-ledger-service.ts";
+export type {
+  CompanionChange,
+  CompanionChangeAttentionSource,
+  CompanionChangeLedgerDeps,
+  CompanionChangeLedgerPage,
+  CompanionChangeLedgerQuery,
+  CompanionChangeLedgerWarning,
+  CompanionChangeOpenIntent,
+  CompanionChangePriority,
+  CompanionChangeSource,
+} from "../app/companion-change-ledger-service.ts";
+export { tryHandleCompanionChangesRoutes } from "./routes/companion-changes-routes.ts";
 export type {
   CompanionThreadSummaryGenerateContext,
   CompanionThreadSummaryGenerateInput,
@@ -952,6 +977,8 @@ export interface SuperfishRuntimeHandle {
   readonly companionThreadSummaryService?: CompanionThreadSummaryService;
   /** Owner-triggered forget propagation service; present only when Companion V2 is enabled. */
   readonly companionForgetService?: CompanionForgetService;
+  /** Pure derived, read-only owner change ledger (always present; empty when sources are empty). */
+  readonly companionChangeLedger: CompanionChangeLedgerService;
   /** Companion tool-capability registry store; present only when Companion V2 is enabled. */
   readonly companionCapabilityRegistry?: CompanionCapabilityRegistryStore;
   /** Host-internal read-only capability Gateway; present only when Companion V2 is enabled. */
@@ -2341,6 +2368,25 @@ function bootRuntime(
   const companionCapabilityRegistry = companionV2Runtime?.capabilityRegistry;
   const companionCapabilityGateway = companionV2Runtime?.capabilityGateway;
   const companionToolCapabilitiesService = companionV2Runtime?.toolCapabilitiesService;
+  // Phase II P2 change ledger: pure read-only snapshot over three existing sources. No new
+  // store/table/timer/write/model call: every provider reads the already-constructed instance
+  // only when an owner requests the route. Pending proposals come from the same CompanionStore
+  // the HomeService already holds; session alerts are the single in-memory tracker; attention
+  // uses the existing storage-forwarded M5 reader (no new store/connection is constructed).
+  const pendingProposalHome = home;
+  const CHANGE_LEDGER_ATTENTION_STATUSES = ["open", "delivered", "snoozed", "escalated"] as const;
+  const companionChangeLedger = new CompanionChangeLedgerService({
+    ...(pendingProposalHome
+      ? { pendingProposals: () => pendingProposalHome.store.pendingProposals({ limit: 50 }) }
+      : {}),
+    sessionAlerts: () => sessionAlerts.activeItems(),
+    attention: {
+      // `listAttentionItems` accepts one status filter and caps a single read at 200; query each
+      // non-terminal status separately so a busy status cannot hide another behind the cap.
+      list: () => CHANGE_LEDGER_ATTENTION_STATUSES.flatMap((status) =>
+        storage.listAttentionItems({ status, limit: 200 })),
+    },
+  });
   let desktopPresence: DesktopPresenceExporter | undefined;
   if (process.env.SUPERFISH_DESKTOP_PRESENCE === "1") {
     const presenceLog = (level: "info" | "warn", event: string, fields: Record<string, unknown> = {}) => {
@@ -2425,6 +2471,7 @@ function bootRuntime(
     ...(companionForgetService ? { companionForgetService } : {}),
     ...(companionToolCapabilitiesService ? { companionToolCapabilitiesService } : {}),
     ...(companionCapabilityGateway ? { companionCapabilityGateway } : {}),
+    companionChangeLedger,
     prefix,
     engine: panelEngine,
     ctx,
@@ -2783,6 +2830,7 @@ function bootRuntime(
     ...(companionThreadSummaries ? { companionThreadSummaries } : {}),
     ...(companionThreadSummaryService ? { companionThreadSummaryService } : {}),
     ...(companionForgetService ? { companionForgetService } : {}),
+    companionChangeLedger,
     ...(companionCapabilityRegistry ? { companionCapabilityRegistry } : {}),
     ...(companionCapabilityGateway ? { companionCapabilityGateway } : {}),
     desktopPresence,

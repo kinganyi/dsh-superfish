@@ -37,6 +37,7 @@ import { tryHandleCompanionCoreMemoryRoutes } from "./routes/companion-core-memo
 import { tryHandleCompanionThreadSummaryRoutes } from "./routes/companion-thread-summary-routes.ts";
 import { tryHandleCompanionToolCapabilitiesRoutes } from "./routes/companion-tool-capabilities-routes.ts";
 import { tryHandleCompanionSessionAlertsRoutes } from "./routes/companion-session-alerts-routes.ts";
+import { tryHandleCompanionChangesRoutes } from "./routes/companion-changes-routes.ts";
 import { tryHandleAttentionRoutes } from "./routes/attention-routes.ts";
 import { tryHandleBotsFunctionsRoutes } from "./routes/bots-functions-routes.ts";
 import { tryHandleCorpusIngestRoutes } from "./routes/corpus-ingest-routes.ts";
@@ -79,6 +80,7 @@ const DOMAIN_ROUTES: readonly DomainRouteHandler[] = [
   tryHandleCompanionThreadSummaryRoutes,
   tryHandleCompanionToolCapabilitiesRoutes,
   tryHandleCompanionSessionAlertsRoutes,
+  tryHandleCompanionChangesRoutes,
   tryHandleHomeRoutes,
   tryHandleGovernanceRoute,
   tryHandleProjectsKrRoutes,
