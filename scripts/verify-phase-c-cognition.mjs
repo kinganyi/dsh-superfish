@@ -357,6 +357,9 @@ await test("T1. FK-Safe table-rebuild migrations (control/0006 & memory/0005) + 
       ctrl.exec("DROP TABLE IF EXISTS sf_companion_self_revisions;");
       ctrl.exec("DROP TABLE IF EXISTS sf_companion_identity;");
       ctrl.exec("DROP INDEX IF EXISTS uq_sf_companion_profile_id;");
+      // Gate1 P1-1b (0026): strip additive Companion action capability + audit tables before replay.
+      ctrl.exec("DROP TABLE IF EXISTS sf_companion_action_capability_audit;");
+      ctrl.exec("DROP TABLE IF EXISTS sf_companion_action_capabilities;");
       ctrl.exec("DELETE FROM sf_migrations WHERE version >= 6;");
       // v2.8: the v5 downgrade must also strip the additive `0009_v28_session_visibility`
       // columns/index, otherwise the replayed 0009 hits "duplicate column name: host_archived".
@@ -2013,6 +2016,9 @@ await test("T10. Blind review adversarial probes: R1 readonly-POST side-effect l
         ctrl.exec("DROP TABLE IF EXISTS sf_companion_self_revisions;");
         ctrl.exec("DROP TABLE IF EXISTS sf_companion_identity;");
         ctrl.exec("DROP INDEX IF EXISTS uq_sf_companion_profile_id;");
+        // Gate1 P1-1b (0026): strip additive Companion action capability + audit tables before replay.
+        ctrl.exec("DROP TABLE IF EXISTS sf_companion_action_capability_audit;");
+        ctrl.exec("DROP TABLE IF EXISTS sf_companion_action_capabilities;");
         ctrl.exec("DELETE FROM sf_migrations WHERE version >= 6;");
         // v2.8: same additive-migration strip as T1 so the ledger truly matches a v5 schema.
         ctrl.exec("DROP INDEX IF EXISTS idx_sf_sessions_visible;");

@@ -230,23 +230,23 @@ async function dispatchClaimed(env: Env, fx: MemberFixture, extra: Record<string
 
 // ── Migration / schema ──────────────────────────────────────────────────────────────────────
 
-describe("control migration chain through 0025 (v0.9 final schema + Phase1B + Companion self)", () => {
-  it("is control v25 = 25 control + 9 memory + 4 corpus = 38 SQL files", () => {
+describe("control migration chain through 0026 (v0.9 final schema + Phase1B + Companion self + action capabilities)", () => {
+  it("is control v26 = 26 control + 9 memory + 4 corpus = 39 SQL files", () => {
     const control = loadMigrations("control");
-    expect(control).toHaveLength(25);
-    expect(control[control.length - 1]!.name).toBe("0025_v40_companion_self.sql");
-    expect(control[control.length - 1]!.version).toBe(25);
+    expect(control).toHaveLength(26);
+    expect(control[control.length - 1]!.name).toBe("0026_v41_companion_action_capabilities.sql");
+    expect(control[control.length - 1]!.version).toBe(26);
     expect(loadMigrations("memory")).toHaveLength(9);
     expect(loadMigrations("corpus")).toHaveLength(4);
-    expect(control.length + loadMigrations("memory").length + loadMigrations("corpus").length).toBe(38);
+    expect(control.length + loadMigrations("memory").length + loadMigrations("corpus").length).toBe(39);
   });
 
-  it("fresh control DB reaches v25 and creates the final tables (no legacy sf_avatar_events)", () => {
+  it("fresh control DB reaches v26 and creates the final tables (no legacy sf_avatar_events)", () => {
     const db = new DatabaseSync(":memory:");
     db.exec("PRAGMA foreign_keys = ON;");
     const res = ensureMigrations(db as unknown as SqlDatabase, "control");
-    expect(res.version).toBe(25);
-    expect(Number((db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version)).toBe(25);
+    expect(res.version).toBe(26);
+    expect(Number((db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version)).toBe(26);
     const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'sf_avatar%' ORDER BY name")
       .all().map((r) => String(r.name));
     expect(tables).toEqual([
@@ -294,17 +294,18 @@ describe("control migration chain through 0025 (v0.9 final schema + Phase1B + Co
     const beforeTables = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'sf_avatar%'").all();
     expect(beforeTables).toHaveLength(0);
     const up = ensureMigrations(db as unknown as SqlDatabase, "control");
-    expect(up).toEqual({ applied: 3, version: 25 });
+    expect(up).toEqual({ applied: 4, version: 26 });
     expect(db.prepare("SELECT name FROM sf_migrations WHERE version = 23").get()?.name).toBe("0023_v38_avatar_phase1.sql");
     expect(db.prepare("SELECT name FROM sf_migrations WHERE version = 24").get()?.name).toBe("0024_v39_avatar_phase1b.sql");
     expect(db.prepare("SELECT name FROM sf_migrations WHERE version = 25").get()?.name).toBe("0025_v40_companion_self.sql");
+    expect(db.prepare("SELECT name FROM sf_migrations WHERE version = 26").get()?.name).toBe("0026_v41_companion_action_capabilities.sql");
     // ledger checksum must equal the on-disk sha256 of the normalized SQL
-    const stored = db.prepare("SELECT checksum FROM sf_migrations WHERE version = 25").get() as { checksum: string };
+    const stored = db.prepare("SELECT checksum FROM sf_migrations WHERE version = 26").get() as { checksum: string };
     const mig = all[all.length - 1]!;
     expect(stored.checksum).toBe(mig.checksum);
     expect(stored.checksum).toBe(sha256Hex(mig.sql));
     // tampering the ledger is detected on reopen
-    db.prepare("UPDATE sf_migrations SET checksum = ? WHERE version = 25").run("0".repeat(64));
+    db.prepare("UPDATE sf_migrations SET checksum = ? WHERE version = 26").run("0".repeat(64));
     expect(() => ensureMigrations(db as unknown as SqlDatabase, "control")).toThrow(/checksum drift/i);
     db.close();
   });

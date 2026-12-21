@@ -472,6 +472,34 @@ export type {
   RollbackInput,
   WithdrawProposalInput,
 } from "../storage/companion-self-store.ts";
+// Gate1 P1-1b: narrow short-lived owner-gesture capability exports for later host wiring.
+// No route/UI/service is wired here, and nothing here grants tools, policies or permissions.
+export {
+  COMPANION_ACTION_CAPABILITIES,
+  COMPANION_ACTION_LIMITS,
+  COMPANION_ACTION_TARGET_KINDS,
+  CompanionActionCapabilityError,
+} from "../domain/companion-action.ts";
+export { CompanionActionCapabilityStore } from "../storage/companion-action-store.ts";
+export type {
+  CompanionActionCapability,
+  CompanionActionCapabilityStatus,
+  CompanionActionCapabilityView,
+  CompanionActionRevision,
+  CompanionActionTargetInput,
+  CompanionActionTargetKind,
+  CompanionActionTargetView,
+  CompanionActionTrustedOwner,
+  ConsumeCompanionActionCapabilityRequest,
+  IssueCompanionActionCapabilityInput,
+  IssueCompanionActionCapabilityResult,
+} from "../domain/companion-action.ts";
+export type {
+  CompanionActionCapabilityAuditEvent,
+  CompanionActionCapabilityStoreOptions,
+  ListCompanionActionCapabilitiesOptions,
+  RevokeAllCompanionActionCapabilitiesResult,
+} from "../storage/companion-action-store.ts";
 export {
   admissionStateLookupFromEngine,
   DesktopChatError,
