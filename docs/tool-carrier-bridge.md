@@ -2,6 +2,7 @@
 
 > 状态：仅新增 `src/host/tool-carrier-bridge.ts` 与 `tests/tool-carrier-bridge.test.ts`；未接入 `index.ts`、HTTP 路由、迁移、DSH LLM adapter 或任何生产库。
 > 组合现有 `src/host/tool-carrier.ts`（`ToolCarrierCore`）与真实 `SuperfishEngine` 的只读方法。
+> Gate0 更新：`/v1/carrier/*` 管理 HTTP 面已从 `DesktopPresenceExporter` 彻底移除（所有方法/凭据一律 404，不读请求体、零副作用）；`CarrierAdminService` 只保留为可信进程内服务，当前没有管理 UI/CLI，本桥接层仍无 HTTP 路由。
 
 ## 对外 API（均为可信宿主侧；模型只能看到 `ToolResult`）
 

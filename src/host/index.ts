@@ -101,7 +101,6 @@ import {
   admissionStateLookupFromEngine,
   filterStaleAdmissionAttention,
 } from "./desktop-presence.ts";
-import { createCarrierAdminService } from "./carrier-admin.ts";
 import { decideDesktopProposal } from "./desktop-proposal.ts";
 import { DshSessionAlerts, createDshSessionAlertsPlugin } from "./dsh-session-alerts.ts";
 import {
@@ -1836,23 +1835,10 @@ function bootRuntime(
       // Admission-sourced reminders are verified against authoritative `mem_admissions` state
       // through the engine's existing read-only SQLite facade; only terminal ones are dropped.
       const admissionStateLookup = admissionStateLookupFromEngine(engine);
-      // Carrier admin shares this loopback listener + pairing Bearer token. The service is inert
-      // until a request arrives; its runtime opens lazily only for grant/revoke/invoke.
-      const carrierAdmin = createCarrierAdminService({
-        engine,
-        storage,
-        resolveOwnerId: () => {
-          // Only the already-initialized authoritative Companion profile store is read here
-          // (read-only; no fallback store is constructed, so status never seeds/writes the DB).
-          if (home === undefined) throw new Error("companion profile store unavailable");
-          return home.store.profile().id;
-        },
-      });
       const exporter = new DesktopPresenceExporter({
         stateDirectory: join(dataDir, "desktop-presence"),
         port,
         log: presenceLog,
-        carrierAdmin,
         chat: home ? async (input, signal) => {
           try {
             const turn = await home.ask(input, signal);

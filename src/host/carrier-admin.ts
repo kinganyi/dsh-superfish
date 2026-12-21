@@ -1,9 +1,11 @@
 /**
- * Trusted host service behind the loopback DesktopPresence `/v1/carrier/*` admin channel.
+ * Trusted in-process tool-carrier administration service.
  *
- * The DesktopPresence pairing Bearer token is the only credential this channel accepts. The
- * transport (desktop-presence.ts) parses and size-limits JSON before calling these methods;
- * every method re-validates its own input as plain defense in depth.
+ * Gate0 removed the former DesktopPresence loopback admin channel: this module is NOT attached
+ * to `DesktopPresenceExporter`, has no HTTP route, and must not be wired back to any network
+ * listener. It is retained only for a future trusted owner-side process/UI to call in-process
+ * after the owner has explicitly approved that surface. Its methods assume a trusted caller and
+ * re-validate every input as defense in depth.
  *
  * Security invariants:
  *  - No runtime, grant, token or audit state is touched until a grant/revoke/invoke operation
@@ -49,7 +51,11 @@ import { ToolCarrierError, type ToolGrant, type ToolResult } from "./tool-carrie
 export const CARRIER_ADMIN_BOT_NAME = "工具载体";
 export const CARRIER_ADMIN_SCOPE_KIND = "org";
 export const CARRIER_ADMIN_SCOPE_ID = "org:default";
-/** Truthful non-human principal for the official createBot path (never claims human). */
+/**
+ * Truthful non-human principal for the official createBot path (never claims human). The
+ * `desktop-presence:*` strings are retained only so audit rows written before Gate0 stay
+ * attributable; they do not imply a live desktop-presence channel.
+ */
 export const CARRIER_ADMIN_ACTOR_ID = "desktop-presence:carrier-admin";
 export const CARRIER_ADMIN_RECORDED_BY = "desktop-presence:carrier-admin";
 export const CARRIER_ADMIN_DELEGATION_REF = "desktop-presence:paired-owner";
@@ -58,6 +64,7 @@ export const CARRIER_ADMIN_MAX_EXPIRES_IN_MS = CARRIER_RUNTIME_LIMITS.maxGrantEx
 export const CARRIER_ADMIN_AUDIT_LIMIT = 50;
 /** Store hard cap for a single listAudit call; we take the last CARRIER_ADMIN_AUDIT_LIMIT rows. */
 const AUDIT_SCAN_LIMIT = 1000;
+/** Suggested request budgets for a future owner UI adapter (not an HTTP transport limit). */
 export const CARRIER_ADMIN_BODY_LIMITS = Object.freeze({
   provision: 1024,
   grant: 16 * 1024,
@@ -85,7 +92,7 @@ export const CARRIER_ADMIN_ERROR_CODES = Object.freeze({
 // Public types
 // ---------------------------------------------------------------------------
 
-/** Safe, body-free error mapped to `{ok:false,error:{code,message}}` by the exporter. */
+/** Safe, body-free error for trusted in-process callers; no transport maps it automatically. */
 export class CarrierAdminError extends Error {
   readonly status: number;
   readonly code: string;
@@ -119,7 +126,7 @@ export interface CarrierAdminInvokeInput {
   readonly purpose?: string;
 }
 
-/** Callback contract the DesktopPresence exporter consumes when the host injects it. */
+/** Structural contract for a future trusted in-process owner UI; never exposed over HTTP. */
 export interface CarrierAdminBridge {
   status(): unknown | Promise<unknown>;
   provision(): unknown | Promise<unknown>;
@@ -274,7 +281,7 @@ function readStringList(value: unknown, label: string): string[] {
   return out;
 }
 
-/** Parse and strictly validate a `POST /v1/carrier/grant` body. */
+/** Parse and strictly validate an in-process grant request. */
 export function parseCarrierAdminGrantRequest(value: unknown): CarrierAdminGrantInput {
   const rec = requireRecord(value, "grant request");
   assertAllowedFields(rec, ["tools", "scopes", "expiresInMs", "grantId"], "grant request");
@@ -315,7 +322,7 @@ export function parseCarrierAdminGrantRequest(value: unknown): CarrierAdminGrant
   });
 }
 
-/** Parse and strictly validate a `POST /v1/carrier/revoke` body. */
+/** Parse and strictly validate an in-process revoke request. */
 export function parseCarrierAdminRevokeRequest(value: unknown): CarrierAdminRevokeInput {
   const rec = requireRecord(value, "revoke request");
   assertAllowedFields(rec, ["grantId", "version"], "revoke request");
@@ -373,7 +380,7 @@ function cloneArgValue(value: unknown, depth: number, state: { nodes: number }):
   throw invalidRequest("args must contain plain JSON data only");
 }
 
-/** Parse and strictly validate a `POST /v1/carrier/invoke` body (model-facing whitelist). */
+/** Parse and strictly validate an in-process invoke request (model-facing whitelist). */
 export function parseCarrierAdminInvokeRequest(value: unknown): CarrierAdminInvokeInput {
   const rec = requireRecord(value, "invoke request");
   assertAllowedFields(

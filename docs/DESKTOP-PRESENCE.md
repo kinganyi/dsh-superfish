@@ -29,7 +29,7 @@ $env:SUPERFISH_DESKTOP_PRESENCE = "1"
 
 ## 接口
 
-仅回环、除配对令牌外无其他鉴权；缺少/错误 Bearer 返回401。所有响应 `no-store`。
+仅回环、除配对令牌外无其他鉴权；除下文已移除的 `/v1/carrier/*` 外，缺少/错误 Bearer 返回401。所有响应 `no-store`。
 
 | 方法与路径 | 作用 |
 |---|---|
@@ -37,6 +37,12 @@ $env:SUPERFISH_DESKTOP_PRESENCE = "1"
 | `GET /v1/events?since=N&instance=ID` | SSE：`snapshot`、`upsert`、`remove`；同实例保留环可重放，旧于环/实例变了/首次连接给新快照；心跳注释 |
 | `POST /v1/receipts` | 幂等记录 `{receiptId,clientId,itemId,itemRevision,action:"shown"|"dismissed"}`；相同请求返回 `duplicate:true`，同 ID 改内容拒绝；过期修订/不存在项目拒绝 |
 | `GET /v1/receipts?clientId=<id>` | 读取该桌宠自己的展示回执账本 |
+
+### 已移除：工具载体管理 HTTP 通道（Gate0）
+
+配对监听器不再承载任何工具载体管理能力：`/v1/carrier` 及其下全部子路径（包括旧的 `status`、`provision`、`grant`、`revoke`、`invoke`）对任意 HTTP 方法都直接返回 `404 NOT_FOUND`，无论携带正确、错误还是缺失的 Bearer。该拒绝发生在鉴权与读取请求体之前，不调用任何管理回调，不读写数据库，也不产生授权、BOT、审计或任何其它状态变化。`DesktopPresenceExportOptions` 已移除 `carrierAdmin` 选项，`index.ts` 启动桌宠导出时也不再构造或注入 `createCarrierAdminService`。
+
+`src/host/carrier-admin.ts` 的 `CarrierAdminService` 仅作为可信 owner 进程内可调用的库代码保留，未接到任何 HTTP 监听器；未来若提供受信管理界面需另行经主人批准接入。旧 `scripts/carrier-admin.mjs` 已改为停用桩：不读取配对文件、不发网络请求，任何参数（含 `--legacy-unavailable`、`--help`）都以退出码 1 输出 `{ "ok": false, "error": { "code": "LEGACY_ADMIN_UNAVAILABLE", ... } }`。普通 `/v1/snapshot`、`/v1/events`、`/v1/chat`、`/v1/chat/proposal`、`/v1/receipts` 均保持不变。负例回归见 `tests/carrier-admin.test.ts`。
 
 ## 对话桥（同一配对的第二能力；fork 已有实验性消费者）
 
