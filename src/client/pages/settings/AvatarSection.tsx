@@ -308,6 +308,8 @@ export function AvatarSection(props: AvatarSectionProps): ReactNode {
     label: n.name,
   }));
   const displayByEndpoint = new Map(data.endpoints.map((e) => [e.endpoint.endpointId, endpointDisplay(e.endpoint, e.display)] as const));
+  const visibleEndpoints = data.endpoints.filter((e) => e.displayState !== "retired");
+  const retiredEndpoints = data.endpoints.filter((e) => e.displayState === "retired");
   const displayForEndpoint = (ep: AvatarEndpointSummaryDto): AvatarDisplayLabels => {
     const direct = displayByEndpoint.get(ep.endpointId);
     if (direct && (direct.projectName || direct.botName || direct.nodeName)) return direct;
@@ -337,7 +339,7 @@ export function AvatarSection(props: AvatarSectionProps): ReactNode {
           <strong style={{ fontSize: 15 }}>远端分身</strong>
           <div style={{ fontSize: 13, color: "var(--sf-ink-2)", marginTop: 2 }}>
             让超级肥鱼派驻到远程电脑上替你干活，它会记住之前的对话。需要你提供信息或确认结果时，会出现在下面对应的位置。
-            已开通 {data.endpoints.filter((e) => e.displayState !== "retired").length} 个岗位 · 等你协助 {data.pendingBridges.length} 项 · 待你查看的结果 {data.pendingInboxCount} 项
+            已开通 {visibleEndpoints.length} 个岗位 · 等你协助 {data.pendingBridges.length} 项 · 待你查看的结果 {data.pendingInboxCount} 项
           </div>
         </div>
         <button type="button" className="sf-btn" onClick={() => void load()}>刷新状态</button>
@@ -364,6 +366,8 @@ export function AvatarSection(props: AvatarSectionProps): ReactNode {
                   value={selectedMembershipId}
                   options={memberOptions}
                   onChange={setSelectedMembershipId}
+                  searchable
+                  searchPlaceholder="输入项目、助手或岗位名称搜索…"
                   style={{ minWidth: 240, width: "100%" }}
                 />
               </div>
@@ -378,6 +382,8 @@ export function AvatarSection(props: AvatarSectionProps): ReactNode {
                   value={selectedNodeId}
                   options={nodeOptions}
                   onChange={setSelectedNodeId}
+                  searchable
+                  searchPlaceholder="输入远程电脑名称搜索…"
                   style={{ minWidth: 240, width: "100%" }}
                 />
               </div>
@@ -401,11 +407,13 @@ export function AvatarSection(props: AvatarSectionProps): ReactNode {
         )}
       </div>
 
-      {data.endpoints.length === 0 ? (
+      {visibleEndpoints.length === 0 && retiredEndpoints.length === 0 ? (
         <div style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>还没有开通任何远端分身。可以在上方选择岗位和远程电脑后点“开通远端分身”。</div>
+      ) : visibleEndpoints.length === 0 ? (
+        <div style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>当前没有使用中的远端分身。已退役的分身收在下面的折叠区里。</div>
       ) : (
         <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-          {data.endpoints.map(({ endpoint: ep, displayState, activeJob, pendingBridgeCount, pendingInboxCount }) => {
+          {visibleEndpoints.map(({ endpoint: ep, displayState, activeJob, pendingBridgeCount, pendingInboxCount }) => {
             const label = displayForEndpoint(ep);
             const heading = endpointHeading(label);
             return (
@@ -450,6 +458,26 @@ export function AvatarSection(props: AvatarSectionProps): ReactNode {
           })}
         </div>
       )}
+
+      {retiredEndpoints.length > 0 ? (
+        <details style={{ padding: "8px 12px", borderRadius: 9, border: "1px solid var(--sf-border)", background: "var(--sf-surface-subtle)" }}>
+          <summary style={{ cursor: "pointer", fontSize: 13, color: "var(--sf-ink-3)" }}>
+            已退役的分身（{retiredEndpoints.length}），点开查看
+          </summary>
+          <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 8 }}>
+            {retiredEndpoints.map(({ endpoint: ep }) => {
+              const label = displayForEndpoint(ep);
+              return (
+                <div key={ep.endpointId} style={{ fontSize: 12, color: "var(--sf-ink-3)", display: "flex", gap: 8, flexWrap: "wrap" }}>
+                  <span style={{ color: "var(--sf-ink-2)" }}>{endpointHeading(label)}</span>
+                  <span>已退役</span>
+                  <span>原派驻设备：{label.nodeName || "未知远程电脑"}</span>
+                </div>
+              );
+            })}
+          </div>
+        </details>
+      ) : null}
 
       {data.pendingBridges.length > 0 ? (
         <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
