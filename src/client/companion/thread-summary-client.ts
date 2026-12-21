@@ -1,0 +1,167 @@
+import type {
+  CompanionThreadSummaryGenerationKind,
+  CompanionThreadSummaryStaleReason,
+  CompanionThreadSummaryStatus,
+} from "../../domain/companion-thread-summary.ts";
+import { fetchSuperfish, jsonRequestInit, type FetchResult } from "../api.ts";
+
+/**
+ * Owner-only Companion thread-summary client (Phase 2 P2).
+ *
+ * Both calls are same-origin `/superfish/api` requests (owner cookie/session is enforced by
+ * the host). Reading is a pure GET; only the explicit refresh POST can invoke a model and it
+ * always sends `force: false` from this UI. No response body is ever treated as HTML.
+ */
+export const THREAD_SUMMARY_HISTORY_LIMIT = 10;
+export const THREAD_SUMMARY_EMPTY_TEXT = "还没有对话摘要。摘要只用于工作上下文，不是事实记录。";
+export const THREAD_SUMMARY_MODEL_NOTICE = "会调用当前对话模型，可能产生一次模型调用；只在你点击时执行。";
+
+export interface ThreadSummaryViewDto {
+  readonly id: string;
+  readonly threadId: string;
+  readonly version: number;
+  readonly coveredStartSeq: number;
+  readonly coveredEndSeq: number;
+  readonly sourceMessageIds: readonly string[];
+  readonly text: string;
+  readonly status: CompanionThreadSummaryStatus;
+  readonly generationKind: CompanionThreadSummaryGenerationKind;
+  readonly modelRunId: string | null;
+  readonly createdAt: string;
+  readonly activatedAt: string;
+  readonly retiredAt: string | null;
+  readonly staleReason: string | null;
+}
+
+export interface ThreadSummaryHistoryPageDto {
+  readonly items: readonly ThreadSummaryViewDto[];
+  readonly limit: number;
+  readonly offset: number;
+  readonly hasMore: boolean;
+}
+
+export interface ThreadSummaryLimitsDto {
+  readonly textMaxChars: number;
+  readonly maxSourceMessages: number;
+  readonly historyDefaultLimit: number;
+  readonly historyMaxLimit: number;
+}
+
+export interface ThreadSummarySnapshotDto {
+  readonly threadId: string;
+  readonly active: ThreadSummaryViewDto | null;
+  readonly staleReason: CompanionThreadSummaryStaleReason | null;
+  readonly current: ThreadSummaryViewDto | null;
+  readonly history: ThreadSummaryHistoryPageDto;
+  readonly limits: ThreadSummaryLimitsDto;
+}
+
+export interface ThreadSummaryRefreshResultDto {
+  readonly summary: ThreadSummaryViewDto;
+  readonly generated: boolean;
+  readonly reason?: "up_to_date";
+}
+
+/** `GET /companion/thread-summary?threadId=…&limit=…&offset=…` — read-only, never model-backed. */
+export function fetchThreadSummarySnapshot(
+  threadId: string,
+  options: { readonly limit?: number; readonly offset?: number } = {},
+  signal?: AbortSignal,
+): Promise<FetchResult<ThreadSummarySnapshotDto>> {
+  const query = new URLSearchParams({
+    threadId,
+    ...(options.limit !== undefined ? { limit: String(options.limit) } : {}),
+    ...(options.offset !== undefined ? { offset: String(options.offset) } : {}),
+  });
+  return fetchSuperfish<ThreadSummarySnapshotDto>(`/companion/thread-summary?${query.toString()}`, {
+    method: "GET",
+    signal,
+    timeoutMs: 15_000,
+  });
+}
+
+/**
+ * `POST /companion/thread-summary/refresh` — manual only. `force` is always the boolean false:
+ * stale/first summaries still roll forward on the host, while an up-to-date summary is a no-op.
+ */
+export function refreshThreadSummary(
+  threadId: string,
+  signal?: AbortSignal,
+): Promise<FetchResult<ThreadSummaryRefreshResultDto>> {
+  return fetchSuperfish<ThreadSummaryRefreshResultDto>("/companion/thread-summary/refresh", {
+    ...jsonRequestInit({ threadId, force: false }),
+    signal,
+    timeoutMs: 90_000,
+  });
+}
+
+const SUMMARY_ERROR_TEXT: Readonly<Record<string, string>> = Object.freeze({
+  OWNER_REQUIRED: "仅限主人查看和更新对话摘要。",
+  FORBIDDEN: "仅限主人查看和更新对话摘要。",
+  UNAUTHORIZED: "仅限主人查看和更新对话摘要。",
+  THREAD_SUMMARY_FORBIDDEN: "仅限主人查看和更新对话摘要。",
+  HTTP_401: "仅限主人查看和更新对话摘要。",
+  HTTP_403: "仅限主人查看和更新对话摘要。",
+  THREAD_SUMMARY_NOT_FOUND: "对话不存在或已被移除。",
+  SUMMARY_THREAD_NOT_FOUND: "对话不存在，无法生成摘要。",
+  NOT_FOUND: "对话不存在或已被移除。",
+  HTTP_404: "对话不存在或已被移除。",
+  COMPANION_THREAD_SUMMARY_DISABLED: "对话摘要功能未启用。",
+  SUMMARY_INVALID: "摘要请求无效。",
+  THREAD_SUMMARY_INVALID: "摘要请求无效。",
+  HTTP_400: "摘要请求无效，请重试。",
+  THREAD_SUMMARY_CONFLICT: "摘要状态已变化，请重试。",
+  HTTP_409: "当前对话状态暂时无法生成摘要，请重试。",
+  SUMMARY_EMPTY_THREAD: "空对话不能生成摘要。",
+  SUMMARY_ROLLUP_REQUIRED: "对话消息超过单次输入上限，且没有可用的上一版摘要。",
+  SUMMARY_SOURCE_INCOMPLETE: "上一版摘要的来源消息不完整，已停止生成。",
+  SUMMARY_SOURCE_LIMIT_EXCEEDED: "摘要来源消息数量超过上限，已停止生成。",
+  SUMMARY_INPUT_TOO_LARGE: "待摘要内容超过输入上限，已停止生成。",
+  SUMMARY_MODEL_UNAVAILABLE: "当前没有可用的对话模型，未生成摘要。",
+  SUMMARY_GENERATION_FAILED: "摘要生成失败，未写入新版本。",
+  SUMMARY_GENERATION_INVALID: "摘要生成结果格式无效，未写入新版本。",
+  SUMMARY_STORAGE_FAILED: "摘要读取或保存失败，未写入新版本。",
+  THREAD_SUMMARY_STORAGE_FAILED: "摘要读取或保存失败，未写入新版本。",
+  COMPANION_THREAD_SUMMARY_ERROR: "此次对话摘要操作未完成，请稍后重试。",
+  HTTP_429: "请求过于频繁，请稍后重试。",
+  HTTP_500: "此次对话摘要操作未完成，请稍后重试。",
+  HTTP_502: "暂时无法完成摘要请求，请稍后重试。",
+  HTTP_503: "暂时无法完成摘要请求，请稍后重试。",
+  HTTP_504: "暂时无法完成摘要请求，请稍后重试。",
+  TIMEOUT: "摘要请求超时，请稍后重试。",
+  NETWORK_UNREACHABLE: "无法连接本地服务，请确认 DSH 正在运行后重试。",
+});
+
+/**
+ * Fixed, content-free copy for a failed summary request. The server/network `message` is never
+ * rendered: only this whitelist (or the generic sentence) reaches the DOM.
+ */
+export function threadSummaryErrorMessage(code?: string | null): string {
+  if (code && Object.prototype.hasOwnProperty.call(SUMMARY_ERROR_TEXT, code)) {
+    return SUMMARY_ERROR_TEXT[code]!;
+  }
+  if (code && code.endsWith("_NOT_FOUND")) return "对话不存在或已被移除。";
+  if (code && code.endsWith("_FORBIDDEN")) return "仅限主人查看和更新对话摘要。";
+  return "对话摘要操作没有完成，请稍后重试。";
+}
+
+/** Friendly copy for the host's effective-stale reason token; never shows the raw token. */
+export function threadSummaryStaleReasonText(reason: CompanionThreadSummaryStaleReason | string | null): string {
+  if (!reason) return "";
+  switch (reason) {
+    case "thread_advanced":
+      return "对话有新消息，旧摘要暂不参与下一轮回答。";
+    case "empty_thread":
+      return "对话当前没有消息，旧摘要暂不参与下一轮回答。";
+    case "thread_missing":
+      return "原对话已不存在，旧摘要暂不参与下一轮回答。";
+    case "source_missing":
+      return "旧摘要引用的来源消息已缺失，旧摘要暂不参与下一轮回答。";
+    case "range_mismatch":
+      return "旧摘要覆盖的消息范围已变化，旧摘要暂不参与下一轮回答。";
+    case "corrupt":
+      return "旧摘要未能通过校验，暂不参与下一轮回答。";
+    default:
+      return "旧摘要当前不可用，暂不参与下一轮回答。";
+  }
+}
