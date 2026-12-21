@@ -18,6 +18,12 @@ import {
 } from "./llm-runtime-helper.ts";
 import { asksAboutSystem, gatherEvidence, relevantRecords } from "./companion-evidence.ts";
 import { conversationWindow, localAnswer, localProposal, ownerLocalLookup, pending } from "./companion-local.ts";
+import {
+  buildCompanionContextV2Request,
+  CompanionContextV2Error,
+  DESKTOP_PET_BRIEF,
+  type CompanionContextV2Options,
+} from "./companion-context-adapter.ts";
 
 export interface CompanionInquiry {
   readonly engine: EngineForPanel;
@@ -41,6 +47,11 @@ export interface CompanionInquiry {
   readonly origin?: { readonly id: string; readonly text: string };
   /** Present only for the desktop-pet delivery channel; absent for regular page/default turns. */
   readonly delivery?: CompanionDelivery;
+  /**
+   * Explicit opt-in to the Context V2 path (versioned self + deterministic budgeted context).
+   * Absent → the legacy SYSTEM/prompt/history/lookup path is used unchanged.
+   */
+  readonly contextV2?: CompanionContextV2Options;
 }
 
 const MAX_ORIGIN = 24_000;
@@ -58,12 +69,6 @@ const SYSTEM = [
   "仅输出一个 JSON 对象，格式为 {\"text\":\"答复\"}。引用 evidence 中的事实时在相关语句后附 [序号]。没有证据时不标。",
   "仅在确有必要时附一个 proposal，格式 {\"kind\":\"memory|commitment|reflection\",\"text\":\"待使用者核对的简短内容\"}。所有建议都需使用者另行确认。",
   "如果 canLookup 为 true 且确需补充信息，可以先改为只输出 {\"lookup\":\"简短关键词\"}，最多补查一次。可查项目进度、工作线、进化分析、系统状态、BOT 名单及 AI 可见的公开知识。不可查私人记录、历史对话或会话。",
-].join("\n");
-
-const DESKTOP_PET_BRIEF = [
-  "本次答复经桌宠专用通道（delivery=desktop-pet）展示。在遵守以上全部规则和 JSON 格式的前提下，请优先做到简洁：",
-  "先用 2–4 个短句或最多 3 条要点直接回答；只保留关键数字、异常、待主人决定的事项与必要的来源引用 [序号]；不要输出大表格、完整名单或重复背景；细节较多时只提示主人到 SuperFish 主页查看完整内容。",
-  "简洁不得删去必要的安全、错误、待确认或待审批警告，也不得省略、改动或编造来源引用；无法确认时直接说明，不要猜测。",
 ].join("\n");
 
 function systemFor(input: CompanionInquiry): string {
@@ -188,6 +193,72 @@ async function ask(
   return null;
 }
 
+async function askContextV2(
+  input: CompanionInquiry,
+  llm: DshLlmRuntimeLike,
+  route: { provider: string; model: string },
+  signal: AbortSignal,
+  request: ReturnType<typeof buildCompanionContextV2Request>,
+): Promise<CompanionReply> {
+  const model = route.provider + "/" + route.model;
+  if (model.length > 512 || !model.isWellFormed() || /[\u0000-\u001f]/.test(model)) {
+    throw new CompanionContextV2Error("CONTEXT_MODEL_UNAVAILABLE", "模型标识无效，本次未写入任何答复。");
+  }
+  if (llm.isModelInCatalog && !(await llm.isModelInCatalog(route.provider, route.model))) {
+    throw new CompanionContextV2Error("CONTEXT_MODEL_UNAVAILABLE", "所选模型不在可用目录中，本次未写入任何答复。");
+  }
+  signal.throwIfAborted();
+  const reply = await streamLlmText({ llm, agents: input.agents }, {
+    ...route, system: request.system, prompt: request.prompt,
+    signal, timeoutMs: TURN_TIMEOUT_MS, maxTokens: 3200,
+  });
+  signal.throwIfAborted();
+  if (!reply.ok || reply.finishKind !== "stop") {
+    const timedOut = reply.timedOut === true || (signal.aborted && !input.signal.aborted);
+    throw timedOut
+      ? new CompanionContextV2Error("CONTEXT_MODEL_TIMEOUT", "模型响应超时，本次未写入任何答复。")
+      : new CompanionContextV2Error("CONTEXT_MODEL_FAILED", "所选模型未能正常回复，本次未写入任何答复。");
+  }
+  const answer = modelAnswer(reply.text, request.sources, model, false);
+  if (!answer) {
+    const lookup = extractJsonObject(reply.text)?.lookup;
+    throw new CompanionContextV2Error("CONTEXT_MODEL_INVALID", typeof lookup === "string"
+      ? "本路径为单轮回答，lookup 已禁用；模型返回的补查请求未执行，本次未写入任何答复。"
+      : "模型未返回可用的文本答复，本次未写入任何答复。");
+  }
+  return answer;
+}
+
+async function inquireContextV2(input: CompanionInquiry, options: CompanionContextV2Options): Promise<CompanionReply> {
+  input.signal.throwIfAborted();
+  const llm = input.llm;
+  if (!llm?.stream) {
+    throw new CompanionContextV2Error("CONTEXT_MODEL_UNAVAILABLE", "当前没有可用的对话模型，本次未写入任何答复。");
+  }
+  // Budget/counter/self/assembler errors reject here, before any model or provider call.
+  const request = buildCompanionContextV2Request(input, options);
+  input.signal.throwIfAborted();
+  const { signal, cleanup } = createCombinedAbortSignal(input.signal, TURN_TIMEOUT_MS);
+  try {
+    const result = await cancellable(signal, (async () => {
+      const route = await selectedModel(input);
+      signal.throwIfAborted();
+      if (!route) throw new CompanionContextV2Error("CONTEXT_MODEL_UNAVAILABLE", "未选择可用模型，本次未写入任何答复。");
+      return askContextV2(input, llm, route, signal, request);
+    })());
+    input.signal.throwIfAborted();
+    return result;
+  } catch (error) {
+    input.signal.throwIfAborted();
+    if (error instanceof CompanionContextV2Error) throw error;
+    throw signal.aborted
+      ? new CompanionContextV2Error("CONTEXT_MODEL_TIMEOUT", "模型响应超时，本次未写入任何答复。")
+      : new CompanionContextV2Error("CONTEXT_MODEL_FAILED", "所选模型未能正常回复，本次未写入任何答复。");
+  } finally {
+    cleanup();
+  }
+}
+
 export async function inquireCompanion(input: CompanionInquiry): Promise<CompanionReply> {
   input.signal.throwIfAborted();
   const proposal = input.origin ? null : localProposal(input.text);
@@ -200,6 +271,7 @@ export async function inquireCompanion(input: CompanionInquiry): Promise<Compani
   if (!input.allowContext && ownerLocalLookup(input.text)) {
     return localAnswer(input, "已关闭上下文共享，本次仅作本地查询。");
   }
+  if (input.contextV2) return inquireContextV2(input, input.contextV2);
   if (!input.llm?.stream) return localAnswer(input, "当前没有可用的对话模型，以下为本地查询。");
   const route = await selectedModel(input);
   input.signal.throwIfAborted();

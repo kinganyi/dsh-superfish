@@ -3,8 +3,21 @@ import type { HomeSnapshot } from "../domain/home.ts";
 import type { CompanionStore } from "../storage/companion-store.ts";
 import { recordSource } from "./companion-evidence.ts";
 import { inquireCompanion } from "./companion-inquiry.ts";
+import type { CompanionContextV2Options } from "./companion-context-adapter.ts";
 
-type Runtime = Pick<Parameters<typeof inquireCompanion>[0], "engine" | "llm" | "agentDefaultModel" | "agents">;
+type InquiryRuntime = Pick<Parameters<typeof inquireCompanion>[0], "engine" | "llm" | "agentDefaultModel" | "agents">;
+type Runtime = InquiryRuntime & {
+  /**
+   * Optional opt-in Context V2 configuration passed through to the inquiry. Omitting it keeps
+   * the legacy path; HomeService never constructs a CompanionSelfStore or touches migrations.
+   */
+  readonly contextV2?: CompanionContextV2Options;
+  /**
+   * Optional per-thread factory (resolved after turn/thread validation, before inquiry).
+   * When present it wins over `contextV2`; returning undefined keeps the legacy path for that turn.
+   */
+  readonly resolveContextV2?: (threadId: string | undefined) => CompanionContextV2Options | undefined;
+};
 
 /** One owner, one active turn. Never hold a DB transaction over the network. */
 export class HomeService {
@@ -76,8 +89,13 @@ export class HomeService {
     const combined = AbortSignal.any([signal, ctrl.signal, AbortSignal.timeout(70000)]);
     try {
       combined.throwIfAborted();
+      const contextV2 = this.deps.resolveContextV2
+        ? this.deps.resolveContextV2(threadId)
+        : this.deps.contextV2;
       const reply = await inquireCompanion({
-        ...this.deps, signal: combined, modelRef, allowContext, identity: { id, createdAt },
+        engine: this.deps.engine, llm: this.deps.llm, agentDefaultModel: this.deps.agentDefaultModel,
+        agents: this.deps.agents, signal: combined, modelRef, allowContext, identity: { id, createdAt },
+        ...(contextV2 ? { contextV2 } : {}),
         delivery: input.delivery,
         localRecords: () => this.store.ownerRecall(text),
         records, history, text, origin: origin ?? undefined,

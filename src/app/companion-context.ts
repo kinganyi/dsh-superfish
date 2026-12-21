@@ -1374,3 +1374,26 @@ export class ContextAssembler {
     return assembleCompanionContext(input);
   }
 }
+
+/**
+ * Counter identity for the helper below. The `estimate:` prefix is deliberate: this is a
+ * deterministic UTF-16 code-unit length proxy, not a provider tokenizer, and every
+ * ContextBudgetUsage built from it stays `accounting: "injected-counter-estimate"` with
+ * `providerExact: false`.
+ */
+export const CONTEXT_CHAR_ESTIMATE_COUNTER_ID = "estimate:utf16-code-units-v1" as const;
+
+/**
+ * Deterministic character-count estimate for tests and explicitly non-production callers.
+ * It never supplies a window, reserve or route: the caller must still pass complete
+ * ContextTokenBudget facts (contextWindowSource, window and reserves).
+ */
+export function createCharEstimateCounter(): Pick<ContextTokenBudget, "counterId" | "countTokens"> {
+  return Object.freeze({
+    counterId: CONTEXT_CHAR_ESTIMATE_COUNTER_ID,
+    countTokens: (text: string): number => {
+      if (typeof text !== "string") throw new TypeError("char estimate counter expects a string");
+      return text.length;
+    },
+  });
+}
