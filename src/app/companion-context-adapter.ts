@@ -17,6 +17,7 @@ import {
   ContextAssemblerError,
   type AssembledContext,
   type ContextAssembleInput,
+  type ContextCoreMemoryItem,
   type ContextDelivery,
   type ContextEvidenceSource,
   type ContextSelfSelection,
@@ -27,6 +28,7 @@ import { conversationWindow } from "./companion-local.ts";
 import type { CompanionInquiry } from "./companion-inquiry.ts";
 import type { CompanionSelfStore } from "../storage/companion-self-store.ts";
 import type { CompanionAttemptStore } from "../storage/companion-attempt-store.ts";
+import type { CompanionCoreMemoryStore } from "../storage/companion-core-memory-store.ts";
 import type {
   CompanionAttemptRequestBinding,
   ModelRunObserver,
@@ -44,6 +46,13 @@ export type { CompanionContextV2StreamOptions } from "./companion-attempt-stream
 export interface CompanionContextV2Options {
   /** Existing store over the control DB; never constructed or migrated by this module. */
   readonly selfStore: CompanionSelfStore;
+  /**
+   * Optional owner-approved core-memory store over the same control DB. When present, its
+   * `effectiveForContext()` active entries are injected as pinned (always standing) core memory.
+   * Pending/retired rows are never read here. Absent or empty keeps the pre-core-memory bytes.
+   * A read failure or an incomplete projection fails closed before any model call.
+   */
+  readonly coreMemoryStore?: CompanionCoreMemoryStore;
   /** Caller-owned budget/counter facts; this module never guesses a window or tokenizer. */
   readonly tokenBudget: ContextTokenBudget;
   /**
@@ -94,7 +103,8 @@ export type CompanionContextV2ErrorCode =
   | "CONTEXT_MODEL_TIMEOUT"
   | "CONTEXT_MODEL_FAILED"
   | "CONTEXT_MODEL_INVALID"
-  | "CONTEXT_MODEL_CANCELLED";
+  | "CONTEXT_MODEL_CANCELLED"
+  | "CONTEXT_CORE_MEMORY_UNAVAILABLE";
 
 export class CompanionContextV2Error extends Error {
   readonly code: CompanionContextV2ErrorCode;
@@ -108,6 +118,86 @@ export class CompanionContextV2Error extends Error {
 
 /** Version label for the non-persisted neutral-safe fallback (never a historical persona). */
 export const CONTEXT_V2_SAFE_FALLBACK_VERSION = "neutral-safe-v1" as const;
+
+const CORE_MEMORY_READ_FAILED_MESSAGE = "核心记忆读取失败，本次未调用模型，也未写入任何答复。";
+
+function coreMemoryUnavailable(): never {
+  throw new CompanionContextV2Error("CONTEXT_CORE_MEMORY_UNAVAILABLE", CORE_MEMORY_READ_FAILED_MESSAGE);
+}
+
+/**
+ * Read the active core memory projection for one opt-in turn.
+ *
+ * Every core-memory row is, by definition, standing/pinned context: no active item is optional
+ * or dynamically droppable. Store read errors and malformed projections are converted into a
+ * typed, content-free context error rather than silently continuing without memory.
+ */
+function contextV2CoreMemory(options: CompanionContextV2Options): ContextCoreMemoryItem[] {
+  const store = options.coreMemoryStore;
+  if (!store) return [];
+  let context: unknown;
+  try {
+    context = store.effectiveForContext();
+  } catch {
+    coreMemoryUnavailable();
+  }
+  if (
+    typeof context !== "object" || context === null
+    || !Array.isArray((context as { readonly items?: unknown }).items)
+  ) {
+    coreMemoryUnavailable();
+  }
+  const rawItems = (context as { readonly items: readonly unknown[] }).items;
+  const items: ContextCoreMemoryItem[] = [];
+  for (const raw of rawItems) {
+    if (typeof raw !== "object" || raw === null) coreMemoryUnavailable();
+    const item = raw as Record<string, unknown>;
+    if (
+      typeof item.id !== "string" || item.id.length === 0
+      || (typeof item.version !== "number" && typeof item.version !== "string")
+      || typeof item.text !== "string" || item.text.trim().length === 0
+    ) {
+      coreMemoryUnavailable();
+    }
+    // Field order is intentional: id, version, text, pinned. All core memory is pinned.
+    items.push({
+      id: item.id as string,
+      version: item.version as string | number,
+      text: item.text as string,
+      pinned: true,
+    });
+  }
+  return items;
+}
+
+/**
+ * The assembler treats valid pinned core memory as a required stable-prefix section. Invalid
+ * pinned entries would be recorded as dropped instead of failing, which is never acceptable for
+ * store-backed core memory: verify the projection is complete (and ordered) byte for byte.
+ */
+function verifyPinnedCoreMemory(
+  assembled: AssembledContext,
+  expected: readonly ContextCoreMemoryItem[],
+): void {
+  const actual = assembled.stablePrefix.coreMemory;
+  const pinned = assembled.manifest.stable.pinnedCoreMemory;
+  const projectionMismatch = actual.length !== expected.length
+    || pinned.length !== expected.length
+    || actual.some((item, index) => {
+      const want = expected[index]!;
+      return item.id !== want.id || item.version !== want.version || item.text !== want.text;
+    })
+    || pinned.some((item, index) => {
+      const want = expected[index]!;
+      return item.id !== want.id || item.version !== want.version;
+    });
+  if (
+    projectionMismatch
+    || assembled.manifest.dropped.some((item) => item.section === "stablePrefix")
+  ) {
+    coreMemoryUnavailable();
+  }
+}
 
 /**
  * Explicit capability fallback of this first integration: single-turn only. Lookup is not
@@ -215,7 +305,7 @@ export function buildCompanionContextV2AssemblyInput(
     constitution: COMPANION_CONSTITUTION,
     activeSelfRevision: resolveContextV2Self(options),
     toolSchemaRefs: [],
-    coreMemory: [],
+    coreMemory: contextV2CoreMemory(options),
     recentMessages: contextV2History(input),
     evidence: contextV2Evidence(input),
     delivery,
@@ -245,7 +335,9 @@ export function buildCompanionContextV2Request(
   input: CompanionInquiry,
   options: CompanionContextV2Options,
 ): CompanionContextV2Request {
-  const assembled = assembleCompanionContext(buildCompanionContextV2AssemblyInput(input, options));
+  const assemblyInput = buildCompanionContextV2AssemblyInput(input, options);
+  const assembled = assembleCompanionContext(assemblyInput);
+  verifyPinnedCoreMemory(assembled, assemblyInput.coreMemory ?? []);
   options.observe?.(assembled);
   // Resolve every reply source strictly through the assembler manifest. The model-facing
   // number n and the returned CompanionSource at index n-1 are therefore the same mapping;

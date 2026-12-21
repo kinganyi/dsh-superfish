@@ -27,6 +27,7 @@ import { CompanionSelfStore } from "../storage/companion-self-store.ts";
 import { CompanionActionCapabilityStore } from "../storage/companion-action-store.ts";
 import { CompanionSelfService } from "../app/companion-self-service.ts";
 import { CompanionAttemptStore } from "../storage/companion-attempt-store.ts";
+import { CompanionCoreMemoryStore } from "../storage/companion-core-memory-store.ts";
 import {
   CompanionTurnCancellationRegistry,
   CompanionTurnStreamBroker,
@@ -799,6 +800,8 @@ export interface SuperfishRuntimeHandle {
   readonly backfillScheduler: CorpusBackfillScheduler;
   /** Gate1 P1-1 owner-only self-revision service; absent unless Companion V2 is enabled. */
   readonly companionSelf?: CompanionSelfService;
+  /** Owner-approved standing core-memory store; present only when Companion V2 is enabled. */
+  readonly companionCoreMemory?: CompanionCoreMemoryStore;
   readonly toolRegistrationErrors: readonly string[];
   /** Optional local desktop-shell export; present only when SUPERFISH_DESKTOP_PRESENCE=1. */
   readonly desktopPresence?: DesktopPresenceExporter;
@@ -1099,6 +1102,8 @@ interface CompanionV2HostRuntime {
   readonly contextV2: CompanionContextV2Options;
   /** Gate1 P1-1 owner-only self-revision service over the same opt-in V2 stores. */
   readonly self: CompanionSelfService;
+  /** Owner-approved core memory over the same control DB / owner; wired into contextV2. */
+  readonly coreMemory: CompanionCoreMemoryStore;
   readonly stream?: {
     readonly broker: CompanionTurnStreamBroker;
     readonly cancellation: CompanionTurnCancellationRegistry;
@@ -2064,13 +2069,20 @@ function bootRuntime(
             cancellation: new CompanionTurnCancellationRegistry(),
           };
         }
+        // Created only inside the explicit opt-in V2 path. Construction uses the existing
+        // control DB migrations/binding; a read/write through it happens per turn.
+        const coreMemoryStore = new CompanionCoreMemoryStore(storage.controlDb, {
+          ownerId: COMPANION_V2_OWNER_ID,
+          companionId: profile.id,
+        });
         const contextV2: CompanionContextV2Options = {
           selfStore,
+          coreMemoryStore,
           tokenBudget: companionV2Config.tokenBudget,
           ...(attemptStore ? { attemptStore } : {}),
           ...(stream ? { stream: { broker: stream.broker, cancellation: stream.cancellation } } : {}),
         };
-        companionV2Runtime = { contextV2, self, ...(stream ? { stream } : {}) };
+        companionV2Runtime = { contextV2, self, coreMemory: coreMemoryStore, ...(stream ? { stream } : {}) };
         ctx.logger?.info?.(
           `[dsh-superfish] Companion V2 已启用（attempt=${String(Boolean(attemptStore))} stream=${String(Boolean(stream))}；token 计数为确定性字符估计，非 provider 精确 tokenizer）。`,
         );
@@ -2089,6 +2101,7 @@ function bootRuntime(
     ctx.logger?.error?.("[dsh-superfish] 个人档案初始化失败，请检查控制库状态。");
   }
   const companionSelf = companionV2Runtime?.self;
+  const companionCoreMemory = companionV2Runtime?.coreMemory;
   let desktopPresence: DesktopPresenceExporter | undefined;
   if (process.env.SUPERFISH_DESKTOP_PRESENCE === "1") {
     const presenceLog = (level: "info" | "warn", event: string, fields: Record<string, unknown> = {}) => {
@@ -2520,6 +2533,7 @@ function bootRuntime(
     corpusIngestClient,
     backfillScheduler,
     ...(companionSelf ? { companionSelf } : {}),
+    ...(companionCoreMemory ? { companionCoreMemory } : {}),
     desktopPresence,
     toolRegistrationErrors: disposeSteeringTools.registrationErrors,
     dispose,

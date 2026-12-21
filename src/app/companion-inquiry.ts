@@ -469,7 +469,9 @@ async function askContextV2(
 function preSendStreamErrorCode(error: unknown): CompanionStreamErrorEventCode {
   if (error instanceof ContextAssemblerError) return "context_invalid"; // budget/input/self assembly
   if (error instanceof CompanionContextV2Error) {
-    return error.code === "CONTEXT_MODEL_UNAVAILABLE" ? "model_unavailable" : "internal_error";
+    if (error.code === "CONTEXT_MODEL_UNAVAILABLE") return "model_unavailable";
+    if (error.code === "CONTEXT_CORE_MEMORY_UNAVAILABLE") return "context_invalid";
+    return "internal_error";
   }
   return "internal_error";
 }
@@ -645,7 +647,7 @@ async function inquireContextV2Attempted(
     if (!llm?.stream) {
       throw new CompanionContextV2Error("CONTEXT_MODEL_UNAVAILABLE", "当前没有可用的对话模型，本次未写入任何答复。");
     }
-    // Budget/counter/self/assembler errors reject here, before any model or provider call.
+    // Budget/counter/self/core-memory/assembler errors reject here, before any model or provider call.
     const request = buildCompanionContextV2Request(input, options);
     built = true;
     if (producer || hooks.observeModelRun) {
@@ -770,7 +772,7 @@ async function inquireContextV2(input: CompanionInquiry, options: CompanionConte
   if (!llm?.stream) {
     throw new CompanionContextV2Error("CONTEXT_MODEL_UNAVAILABLE", "当前没有可用的对话模型，本次未写入任何答复。");
   }
-  // Budget/counter/self/assembler errors reject here, before any model or provider call.
+  // Budget/counter/self/core-memory/assembler errors reject here, before any model or provider call.
   const request = buildCompanionContextV2Request(input, options);
   input.signal.throwIfAborted();
   const { signal, cleanup } = createCombinedAbortSignal(input.signal, TURN_TIMEOUT_MS);
