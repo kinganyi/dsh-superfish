@@ -60,6 +60,68 @@ $env:SUPERFISH_DESKTOP_PRESENCE = "1"
 
 验证：`node scripts/verify-desktop-chat.mjs`（需先 `node scripts/build.mjs`）真实宿主 bundle → HTTP `/v1/chat` → 自己的 HomeService/CompanionStore → 测试脚本模型。实测4回合：本地记忆提案0次模型调用并保持待确认；免鉴权401/虚构messageId404/非法decision400；通过 `/v1/chat/proposal` 确认时，即使调用方附加伪造 `kind/text` 也只保存 SuperFish 自己原提案的内容；重复确认幂等不新增记录或版本；已保存后再放弃409；另一条建议放弃不写记录。随后模型回合收到确认的记忆证据并引用；再下一回合同一线程带上了前序模型对话；自动重放没有重复模型调用；6条自有消息；旧 `previousId` 409。`verify:presence` 新增提案端点401/503/400断言通过。仅测试脚本替代模型，未调用任何真实模型/服务。fork 的本地实验性 `SUPERFISH_BRAIN=1` 已接上确认/放弃按钮并通过跨仓脚本模型测试（见其 `docs/superfish/BRAIN_MODE.md`），但旧 Cormini 配置/磁盘记忆/UI 与 CUA 尚未完整移除，不能把接口或实验模式说成完整换脑完成。
 
+## 流式对话传输层（可选宿主回调；Gate1 P1-4c）
+
+`DesktopPresenceExporter` 新增三条**同一回环地址 + 同一 Bearer 配对令牌**的窄路由；只有宿主主动注入回调时才可用。默认（未注入 `streamChat` / `resumeChatStream`）旧 `/v1/chat`、`/v1/chat/proposal`、快照、SSE 与回执行为完全不变：`POST /v1/chat/stream` → 501 `STREAM_UNAVAILABLE`（不调用任何回调/模型）；`GET /v1/chat/stream/:attemptId` → 404 `STREAM_NOT_FOUND`；`POST /v1/chat/cancel` → 404 `CANCEL_NOT_FOUND`。本层只做传输：**不接 `HomeService` wiring、不连 sqlite、不读写 attempt 账本、不启 UI/fork**；模型、持久化、缓冲 TTL 与终态权威仍由宿主自有。`/v1/carrier/*` 仍按 Gate0 在鉴权前一律 404。
+
+### 宿主回调合同（`src/host/desktop-presence.ts` 导出）
+
+```ts
+// DesktopPresenceExportOptions 的可选新增字段（旧字段不变）：
+streamChat?: (input: DesktopChatRequest, signal: AbortSignal) => Promise<DesktopChatStreamHandle>;
+resumeChatStream?: (attemptId: string, afterSeq: number) => DesktopChatStreamHandle | null;
+streamPollIntervalMs?: number;   // 默认 20ms，最小 1
+streamWriteTimeoutMs?: number;   // 默认 5000ms，最小 1
+
+interface DesktopChatStreamHandle {
+  readonly attemptId: string; // ^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$，与 CompanionTurnStreamBroker 一致
+  readSince(afterSeq: number, maxEvents?: number): DesktopChatStreamReadResult | Promise<DesktopChatStreamReadResult>;
+  cancel?(reasonCode?: string): unknown | Promise<unknown>;
+  done?: Promise<unknown>;
+  close?(): void;
+}
+interface DesktopChatStreamReadResult {
+  readonly events: readonly unknown[];
+  readonly nextSeq?: number;
+  readonly terminal?: boolean | null;   // 同 Broker：流已终态，不代表本页已读完；也接受 terminal info 对象
+  readonly gap?: string | { readonly code: string } | null;
+}
+```
+
+- `streamChat`：`POST /v1/chat/stream` 先用原 `parseDesktopChatRequest` 校验同一请求体（`delivery` 恒为 `"desktop-pet"`）再调用。`signal` 仅在**尚未交接出 handle** 时因客户端断开而 abort；一旦 handle 返回并校验成功，客户端断开不再 abort，也不调用 `cancel`，后台回合继续，可经 GET 续读。
+- `readSince(cursor, maxEvents)`：传输层每次请求最多 128 个事件。返回事件的 `seq` 必须严格等于 `cursor+1`（不得重复/回跳/跳号）；`nextSeq` 仅作参考，游标只按已校验的 `event.seq` 推进。`terminal` 是“流已产生终态”的粘性语义（适配 Broker 可直接映射 terminal info 是否存在）；传输层会持续排空直到一次空事件页才结束，所以多页终态历史不会被截断。`gap` 支持 `"STREAM_GAP"`、`"STREAM_EXPIRED"` 或 `{ code }`。
+- 事件仅按可见白名单重新序列化：`started`、`text-delta`、`tool-status`、`usage`、`final`、`error`、`cancelled`；未知字段（如 `token`、`authorization`、`reasoning`）全部丢弃，嵌套 `sources`/`proposals`/`usage`/`actionCapabilities` 也只复制白名单字段。缺失必需字段、错误类型或非白名单事件视为协议错误，不输出伪 final。宿主仍须保证投影内容本身是安全可见层（本层不重写正文）。
+- `close()`：只释放**本连接**的读取资源，不得取消回合或清除宿主回放缓冲；每个连接使用独立 reader handle。`done`：传输层仅监听它以把该句柄从 active-cancel registry 移除（成功/拒绝均移除），HTTP writer 不 await 它。
+- 将来桥接 `CompanionTurnStreamBroker` 时由宿主做薄适配：`readSince` 调 `broker.readSince(attemptId, afterSeq, { max: maxEvents ?? 128 })` 并附带 `terminal`（由 `info(attemptId)?.terminal` 或返回的 terminal 字段得出）；`cancel` 包装该 attempt 的取消原语；`close` 只清本 reader；`done` 可省或接宿主回合结束信号。本模块不 import Broker/sqlite。
+
+### 路由与错误码
+
+- `POST /v1/chat/stream`
+  - 顺序：Bearer 鉴权 → JSON ≤64KiB → `parseDesktopChatRequest` →（未注入 `streamChat` → 501 `STREAM_UNAVAILABLE`）→ `await streamChat(input, signal)` → 校验 handle（`attemptId` 合法、`readSince` 为函数、可选 `cancel`/`close`/`done` 类型正确；否则 502 `STREAM_UNAVAILABLE`）→ 写 200 前先做首读 `readSince(0, 128)`。
+  - 200 响应头：`Content-Type: application/x-ndjson; charset=utf-8`、`Cache-Control: no-store`、`X-Accel-Buffering: no`（沿用原安全头）。每行一帧：`{"type":"event","attemptId":"…","event":{"seq":N,"type":"…",…白名单字段}}`，无其它字段，UTF-8 JSON 转义换行，末尾 `\n`。
+  - 首读 `gap`：`STREAM_GAP`→409 `STREAM_GAP`；`STREAM_EXPIRED`→409 `STREAM_EXPIRED`；其它→404 `STREAM_NOT_FOUND`；均为原 `{ok:false,error:{code,message}}` JSON 形状，不输出 NDJSON/伪 final。首读抛错按 `STREAM_*` code 映射（`STREAM_EXPIRED`/`STREAM_GAP`/`STREAM_CONFLICT`/`STREAM_TERMINAL`→409、`STREAM_NOT_FOUND`→404、`STREAM_INVALID`→400、`STREAM_CAPACITY`/`STREAM_SLOW_CONSUMER`→503、`STREAM_EVENT_TOO_LARGE`/`STREAM_LISTENER_FAILED`→502）。
+  - `streamChat` 抛出带 `code` 的已知错误按上表映射；其它任何异常→502 `STREAM_UNAVAILABLE`。响应只给固定安全文案，绝不回显 `error.message`；日志经原 `logErrorText`（`redactPresenceText`）脱敏，不记录 token/Authorization。
+  - 200 之后的读错误或 gap 输出**终态帧** `{"type":"stream-error","attemptId":"…","code":"STREAM_GAP"|"STREAM_EXPIRED"|"STREAM_NOT_FOUND"|"STREAM_INVALID"|"STREAM_UNAVAILABLE"}` 后 end；绝不追加 `final`。重复/回跳/跳号 seq → `stream-error` `STREAM_INVALID`（首读即发现则 502，无事件行输出）。
+  - 背压：`res.write` 返回 false 时等 `drain`，超过 `streamWriteTimeoutMs` 或连接关闭则销毁本连接、清 timer、`handle.close()`；**不 `handle.cancel()`**。只在无新事件时按 `streamPollIntervalMs` 等待，有事件时立即继续读；不另建无限事件队列。
+- `GET /v1/chat/stream/:attemptId?afterSeq=N`
+  - 校验 attemptId（不合法 400 `INVALID_ATTEMPT_ID`）与 `afterSeq`（省略=0；仅十进制数字、≤16 位、非负安全整数；否则 400 `INVALID_SEQUENCE`）。未注入 `resumeChatStream` 或返回 null → 404 `STREAM_NOT_FOUND`；回调抛错按上表安全映射。
+  - 以 `afterSeq` 调 `resumeChatStream` 取 handle（`attemptId` 必须等于 URL，否则 502 `STREAM_UNAVAILABLE`）；**不调用 `streamChat`/模型**。首读与 gap 映射同 POST（409 `STREAM_GAP`/`STREAM_EXPIRED`；未知 gap→404 `STREAM_NOT_FOUND`）；成功后同 NDJSON 只推 `seq > afterSeq` 的事件。连接后 gap → 终态 `stream-error` 帧后 end。
+  - active registry 已有该 attempt 的句柄时 GET 不覆盖（取消仍作用于原 streamChat 句柄）；不存在且 resume 句柄合法时会登记（若提供 `cancel` 即可取消）。
+- `POST /v1/chat/cancel`
+  - 鉴权 + JSON ≤8KiB；正文**只接受** `{ "attemptId": "<合法 attemptId>" }`；多余键/其它类型/非法 ID→400 `INVALID_CANCEL`，坏 JSON→400 `INVALID_JSON`，超限→413 `BODY_TOO_LARGE`。
+  - 在 active registry 找到该 attempt 且 handle 有 `cancel` → `await handle.cancel("owner_cancelled")` → 200 `{ok:true}`。不调用该 handle 的其它方法，不接受客户端 `reasonCode` 或任何其它控制/管理动作。
+  - 未知/已终态/无 `cancel` 方法→404 `CANCEL_NOT_FOUND`；抛 `CANCEL_CONFLICT`→409、`CANCEL_NOT_FOUND`→404（并移除该句柄）、`CANCEL_INVALID`→400、`CANCEL_CAPACITY`→503，其它→502 `CANCEL_UNAVAILABLE`（固定文案、日志脱敏）。成功不立即移除句柄，因此重复取消会再次调用句柄的幂等 `cancel()`；`done` settle 或观察到终态后移除，之后取消→404。
+
+### Active registry 与生命周期
+
+- `streamChat` 返回且校验通过的 handle 按 `attemptId` 存入 exporter 的有界小 registry（最多 128 条；超出淘汰最旧，仅用于显式取消）。终态被观察到并排空后、`done` settle 后（按句柄身份比较，避免误删新句柄）或同 attempt 新句柄替换时移除。
+- 客户端断开只会停止本连接 writer、清 timer、调 `close()`；不调用 `cancel`，不 abort 已交接的 signal；registry 保留该 handle，所以显式取消仍可作用于它，GET 仍可经宿主的 `resumeChatStream` 从 `afterSeq` 续读。后台回合由宿主继续推进，TTL/淘汰与终态由宿主/Broker 拥有；恢复时过期或缺口返回 409/404 安全错误，不伪造 final。
+- 观察到终态后 active registry 移除（之后 cancel→404）；缓冲中的终态事件是否还能经 GET 重放完全取决于宿主的 `resumeChatStream`，与 cancel registry 解耦。`stop()` 会唤醒并停止所有活跃 writer、清空 registry（不 cancel 回合），原 SSE 清理不变。
+
+### 传输层验证（不调真实模型，不接 HomeService）
+
+`tests/desktop-chat-stream-http.test.ts`（真实回环监听 + fake handle + Node `fetch`，26 例）：401、未注入 501/404、非法/超大 body 400/413 且不调 `streamChat`、NDJSON 顺序/响应头/字段白名单、实时增量、跨 300+ 事件多读页终态排空且 seq 不重不漏、非粘性 terminal 兼容、错误安全映射、POST/GET 初始 gap（409/409/404）与连接后 `stream-error`（不伪 final）、afterSeq 续读/默认 0/越界非法值 400/未知 404、重复/跳号 seq 拒绝、显式取消仅目标/重复幂等/CANCEL_* 映射/非法请求、断开不 cancel 且 signal 不 abort、断开后 registry 仍可取消及 GET 续读、并发 attempt 隔离、carrier 仍 404 且旧 `/v1/chat` JSON 不变、慢客户端背压超时销毁连接且可续读、`stop()` 清 reader 不 cancel、交接前断开 abort signal、token 不入帧/错误/日志。仅测试 fake，不调用任何真实模型/服务。
+
 ## 实测与未完成
 
 - `node scripts/verify-desktop-presence.mjs`：投影过滤/截断/修订稳定性、admission 终态/待决/读取失败保守过滤、真实 HTTP 鉴权、回执幂等与不改源、原始 SSE 更新/移除、重启保留令牌与账本。当前 PASS。对应单测：`tests/desktop-presence-admission-freshness.test.ts`。

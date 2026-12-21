@@ -14,6 +14,7 @@ import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypt
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo, Socket } from "node:net";
+import { COMPANION_ATTEMPT_FINISH_KINDS, COMPANION_ATTEMPT_REASON_CODES } from "../domain/companion-attempt.ts";
 import { CompanionError, type CompanionDelivery, type CompanionRecord } from "../domain/companion.ts";
 import { redactPresenceText } from "../domain/presence-redact.ts";
 import type { AttentionItemView } from "../domain/storage-port.ts";
@@ -77,6 +78,22 @@ export interface DesktopPresenceExportOptions {
   readonly log?: (level: "info" | "warn", event: string, fields?: Record<string, unknown>) => void;
   /** SuperFish's own conversation service. Present only when the host attaches it. */
   readonly chat?: (input: DesktopChatRequest, signal: AbortSignal) => Promise<unknown>;
+  /**
+   * Optional opt-in streaming consultation. Absent => POST /v1/chat/stream answers 501
+   * STREAM_UNAVAILABLE and never calls a model. The returned handle reads a host-owned stream;
+   * `signal` aborts only while this call is still pending (client went away before hand-off).
+   */
+  readonly streamChat?: (input: DesktopChatRequest, signal: AbortSignal) => Promise<DesktopChatStreamHandle>;
+  /**
+   * Optional host lookup for GET /v1/chat/stream/:attemptId replay/resume. The host owns the
+   * bounded buffer and its TTL; null/undefined means unknown or no longer resumable (404).
+   * Absent => GET answers 404 STREAM_NOT_FOUND.
+   */
+  readonly resumeChatStream?: (attemptId: string, afterSeq: number) => DesktopChatStreamHandle | null;
+  /** Stream read polling interval in ms (default 20, minimum 1). */
+  readonly streamPollIntervalMs?: number;
+  /** Maximum wait for a slow client socket to drain before destroying it (default 5000 ms). */
+  readonly streamWriteTimeoutMs?: number;
   /** Owner decision for a pending proposal; accepts only its message id and save/dismiss, never free-form memory text. */
   readonly decideProposal?: (input: DesktopProposalRequest, signal: AbortSignal) => Promise<unknown>;
 }
@@ -103,6 +120,319 @@ export class DesktopChatError extends Error {
     this.status = status;
     this.code = code;
   }
+}
+
+/** Closed transport error codes emitted in the terminal `stream-error` NDJSON frame. */
+export type DesktopChatStreamErrorCode =
+  | "STREAM_GAP"
+  | "STREAM_EXPIRED"
+  | "STREAM_NOT_FOUND"
+  | "STREAM_INVALID"
+  | "STREAM_UNAVAILABLE";
+
+/**
+ * One bounded read of a host-owned turn stream. `terminal` means the stream has reached its
+ * terminal event (the same meaning as CompanionTurnStreamBroker's terminal info); it does NOT
+ * imply this page contains the last buffered event. The transport keeps reading until a read
+ * returns no events while `terminal` is true, so paged terminal histories are drained fully.
+ * `nextSeq` is informational only: the transport advances solely by validated `event.seq`.
+ * `gap` may be "STREAM_GAP", "STREAM_EXPIRED", another host code, or null.
+ */
+export interface DesktopChatStreamReadResult {
+  readonly events: readonly unknown[];
+  readonly nextSeq?: number;
+  readonly terminal?: boolean | null;
+  readonly gap?: string | { readonly code: string } | null;
+}
+
+/**
+ * Per-connection reader handle over a host-owned attempt stream.
+ * - `readSince` returns only safe visible events; each `seq` must be cursor + 1.
+ * - `cancel` is invoked ONLY by POST /v1/chat/cancel (with "owner_cancelled").
+ * - `close` releases only this connection's reader; it must not cancel the turn or drop the
+ *   host replay buffer, so a disconnected client can resume through GET.
+ * - `done`, when supplied, is observed for active-registry cleanup only (never awaited by HTTP).
+ */
+export interface DesktopChatStreamHandle {
+  readonly attemptId: string;
+  readSince(
+    afterSeq: number,
+    maxEvents?: number,
+  ): DesktopChatStreamReadResult | Promise<DesktopChatStreamReadResult>;
+  cancel?(reasonCode?: string): unknown | Promise<unknown>;
+  done?: Promise<unknown>;
+  close?(): void;
+}
+
+/** One whitelisted stored event as it appears inside an NDJSON `event` frame. */
+export interface DesktopChatStreamWireEvent {
+  readonly seq: number;
+  readonly type: string;
+  readonly [key: string]: unknown;
+}
+
+/** Wire frames of the NDJSON chat stream (`application/x-ndjson; charset=utf-8`). */
+export type DesktopChatStreamFrame =
+  | {
+      readonly type: "event";
+      readonly attemptId: string;
+      readonly event: DesktopChatStreamWireEvent;
+    }
+  | { readonly type: "stream-error"; readonly attemptId: string; readonly code: DesktopChatStreamErrorCode };
+
+const DESKTOP_STREAM_ATTEMPT_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+const DESKTOP_STREAM_READ_BATCH = 128;
+const DESKTOP_STREAM_DEFAULT_POLL_MS = 20;
+const DESKTOP_STREAM_DEFAULT_WRITE_TIMEOUT_MS = 5_000;
+const DESKTOP_STREAM_MAX_ACTIVE_HANDLES = 128;
+const DESKTOP_STREAM_USAGE_KEYS = Object.freeze([
+  "inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens", "reasoningTokens",
+] as const);
+const DESKTOP_STREAM_TOOL_STATUSES: ReadonlySet<string> = new Set(["running", "ok", "denied", "failed"]);
+const DESKTOP_STREAM_ERROR_PHASES: ReadonlySet<string> = new Set(["before-send", "after-send", "streaming", "finalizing"]);
+const DESKTOP_STREAM_ERROR_EVENT_CODES: ReadonlySet<string> = new Set([
+  ...COMPANION_ATTEMPT_REASON_CODES, "model_unavailable", "context_invalid", "invalid_output", "internal_error",
+]);
+const DESKTOP_STREAM_FINISH_KINDS: ReadonlySet<string> = new Set(COMPANION_ATTEMPT_FINISH_KINDS);
+const DESKTOP_STREAM_REASON_CODES: ReadonlySet<string> = new Set(COMPANION_ATTEMPT_REASON_CODES);
+const DESKTOP_STREAM_HTTP_ERRORS: Readonly<Record<string, { readonly status: number; readonly message: string }>> = Object.freeze({
+  STREAM_GAP: { status: 409, message: "流缓冲已覆盖旧序号，请以权威请求记录对账。" },
+  STREAM_EXPIRED: { status: 409, message: "流缓冲已过期，请以权威请求记录对账。" },
+  STREAM_NOT_FOUND: { status: 404, message: "找不到该请求的流会话，请以权威请求记录对账。" },
+  STREAM_CONFLICT: { status: 409, message: "该请求的流会话状态冲突，请稍后重试。" },
+  STREAM_TERMINAL: { status: 409, message: "该请求的流会话已经终止。" },
+  STREAM_INVALID: { status: 400, message: "流请求参数无效。" },
+  STREAM_CAPACITY: { status: 503, message: "流会话数量已达上限，请稍后重试。" },
+  STREAM_SLOW_CONSUMER: { status: 503, message: "流读取落后于有界缓冲，请重新续读。" },
+  STREAM_EVENT_TOO_LARGE: { status: 502, message: "流事件超出安全上限。" },
+  STREAM_LISTENER_FAILED: { status: 502, message: "流读取暂时不可用，请稍后再试。" },
+  STREAM_UNAVAILABLE: { status: 502, message: "SuperFish 流式对话暂时不可用，请稍后再试。" },
+  CANCEL_NOT_FOUND: { status: 404, message: "找不到可取消的请求。" },
+  CANCEL_CONFLICT: { status: 409, message: "该请求的取消状态冲突。" },
+  CANCEL_INVALID: { status: 400, message: "取消请求无效。" },
+  CANCEL_CAPACITY: { status: 503, message: "取消请求已达上限，请稍后再试。" },
+  CANCEL_UNAVAILABLE: { status: 502, message: "SuperFish 暂时无法取消该请求，请稍后再试。" },
+});
+const DESKTOP_STREAM_HTTP_CODES: ReadonlySet<string> = new Set([
+  "STREAM_GAP", "STREAM_EXPIRED", "STREAM_NOT_FOUND", "STREAM_CONFLICT", "STREAM_TERMINAL", "STREAM_INVALID",
+  "STREAM_CAPACITY", "STREAM_SLOW_CONSUMER", "STREAM_EVENT_TOO_LARGE", "STREAM_LISTENER_FAILED",
+]);
+const DESKTOP_STREAM_CANCEL_CODES: ReadonlySet<string> = new Set([
+  "CANCEL_NOT_FOUND", "CANCEL_CONFLICT", "CANCEL_INVALID", "CANCEL_CAPACITY",
+]);
+const DESKTOP_STREAM_LIVE_ERROR_CODES: ReadonlySet<string> = new Set([
+  "STREAM_GAP", "STREAM_EXPIRED", "STREAM_NOT_FOUND", "STREAM_INVALID",
+]);
+
+function codedError(error: unknown): string | null {
+  if (typeof error !== "object" || error === null) return null;
+  const code = (error as { code?: unknown }).code;
+  return typeof code === "string" ? code : null;
+}
+
+function liveStreamErrorCode(error: unknown): DesktopChatStreamErrorCode {
+  const code = codedError(error);
+  return code !== null && DESKTOP_STREAM_LIVE_ERROR_CODES.has(code)
+    ? (code as DesktopChatStreamErrorCode)
+    : "STREAM_UNAVAILABLE";
+}
+
+function liveGapErrorCode(gap: string): DesktopChatStreamErrorCode {
+  if (gap === "STREAM_EXPIRED") return "STREAM_EXPIRED";
+  if (gap === "STREAM_NOT_FOUND") return "STREAM_NOT_FOUND";
+  if (gap === "STREAM_INVALID") return "STREAM_INVALID";
+  return "STREAM_GAP";
+}
+
+function initialGapError(gap: string): DesktopChatError {
+  if (gap === "STREAM_GAP") return new DesktopChatError(409, "STREAM_GAP", DESKTOP_STREAM_HTTP_ERRORS.STREAM_GAP!.message);
+  if (gap === "STREAM_EXPIRED") return new DesktopChatError(409, "STREAM_EXPIRED", DESKTOP_STREAM_HTTP_ERRORS.STREAM_EXPIRED!.message);
+  return new DesktopChatError(404, "STREAM_NOT_FOUND", DESKTOP_STREAM_HTTP_ERRORS.STREAM_NOT_FOUND!.message);
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const prototype: unknown = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
+}
+
+function sanitizeStreamUsage(value: unknown): Record<string, number | null> | null {
+  if (!isRecord(value)) return null;
+  const usage: Record<string, number | null> = {};
+  for (const key of DESKTOP_STREAM_USAGE_KEYS) {
+    const raw = value[key];
+    if (raw === undefined) continue;
+    if (raw === null) { usage[key] = null; continue; }
+    if (typeof raw !== "number" || !Number.isSafeInteger(raw) || raw < 0) return null;
+    usage[key] = raw;
+  }
+  return usage;
+}
+
+function sanitizeStreamSources(value: unknown): Record<string, unknown>[] | null {
+  if (!Array.isArray(value)) return null;
+  const sources: Record<string, unknown>[] = [];
+  for (const item of value) {
+    if (!isRecord(item)) return null;
+    if (typeof item.kind !== "string" || typeof item.id !== "string"
+      || typeof item.title !== "string" || typeof item.excerpt !== "string") return null;
+    const source: Record<string, unknown> = { kind: item.kind, id: item.id, title: item.title, excerpt: item.excerpt };
+    if (typeof item.signature === "string") source.signature = item.signature;
+    sources.push(source);
+  }
+  return sources;
+}
+
+function sanitizeStreamProposals(value: unknown): Record<string, unknown>[] | null {
+  if (!Array.isArray(value)) return null;
+  const proposals: Record<string, unknown>[] = [];
+  for (const item of value) {
+    if (!isRecord(item)) return null;
+    if (item.kind === "theme") {
+      if ((item.theme !== "dark" && item.theme !== "light" && item.theme !== "auto") || typeof item.text !== "string") return null;
+      proposals.push({ kind: "theme", theme: item.theme, text: item.text });
+    } else if (item.kind === "quiet") {
+      if (typeof item.quiet !== "boolean" || typeof item.text !== "string") return null;
+      proposals.push({ kind: "quiet", quiet: item.quiet, text: item.text });
+    } else if (item.kind === "memory" || item.kind === "commitment" || item.kind === "reflection") {
+      if (typeof item.text !== "string") return null;
+      const proposal: Record<string, unknown> = { kind: item.kind, text: item.text };
+      if (typeof item.dueAt === "string") proposal.dueAt = item.dueAt;
+      proposals.push(proposal);
+    } else return null;
+  }
+  return proposals;
+}
+
+function sanitizeStreamCapabilities(value: unknown): string[] | null {
+  if (!Array.isArray(value)) return null;
+  const capabilities: string[] = [];
+  for (const item of value) {
+    if (typeof item !== "string" || item.startsWith("cac1_")) return null;
+    capabilities.push(item);
+  }
+  return capabilities;
+}
+
+/** Closed-key, closed-value reserialization of one visible stream event; never copies unknown keys. */
+function sanitizeDesktopStreamEvent(raw: unknown): Record<string, unknown> | null {
+  if (!isRecord(raw)) return null;
+  const type = raw.type;
+  switch (type) {
+    case "started":
+      return { type: "started" };
+    case "text-delta":
+      return typeof raw.delta === "string" ? { type: "text-delta", delta: raw.delta } : null;
+    case "tool-status": {
+      if (typeof raw.name !== "string" || typeof raw.status !== "string" || !DESKTOP_STREAM_TOOL_STATUSES.has(raw.status)) return null;
+      if (raw.safeSummary !== undefined && typeof raw.safeSummary !== "string") return null;
+      const event: Record<string, unknown> = { type: "tool-status", name: raw.name, status: raw.status };
+      if (raw.safeSummary !== undefined) event.safeSummary = raw.safeSummary;
+      return event;
+    }
+    case "usage": {
+      const usage = sanitizeStreamUsage(raw.usage);
+      return usage === null ? null : { type: "usage", usage };
+    }
+    case "final": {
+      if (typeof raw.assistantMessageId !== "string" || typeof raw.turnId !== "string"
+        || typeof raw.finishKind !== "string" || !DESKTOP_STREAM_FINISH_KINDS.has(raw.finishKind)) return null;
+      const event: Record<string, unknown> = {
+        type: "final", assistantMessageId: raw.assistantMessageId, turnId: raw.turnId, finishKind: raw.finishKind,
+      };
+      if (raw.sources !== undefined) {
+        const sources = sanitizeStreamSources(raw.sources);
+        if (sources === null) return null;
+        event.sources = sources;
+      }
+      if (raw.proposals !== undefined) {
+        const proposals = sanitizeStreamProposals(raw.proposals);
+        if (proposals === null) return null;
+        event.proposals = proposals;
+      }
+      if (raw.actionCapabilities !== undefined) {
+        const capabilities = sanitizeStreamCapabilities(raw.actionCapabilities);
+        if (capabilities === null) return null;
+        event.actionCapabilities = capabilities;
+      }
+      if (raw.usage !== undefined) {
+        const usage = sanitizeStreamUsage(raw.usage);
+        if (usage === null) return null;
+        event.usage = usage;
+      }
+      return event;
+    }
+    case "error": {
+      if (typeof raw.code !== "string" || !DESKTOP_STREAM_ERROR_EVENT_CODES.has(raw.code)) return null;
+      if (raw.phase !== undefined && (typeof raw.phase !== "string" || !DESKTOP_STREAM_ERROR_PHASES.has(raw.phase))) return null;
+      const event: Record<string, unknown> = { type: "error", code: raw.code };
+      if (raw.phase !== undefined) event.phase = raw.phase;
+      return event;
+    }
+    case "cancelled":
+      return typeof raw.reasonCode === "string" && DESKTOP_STREAM_REASON_CODES.has(raw.reasonCode)
+        ? { type: "cancelled", reasonCode: raw.reasonCode }
+        : null;
+    default:
+      return null;
+  }
+}
+
+interface DesktopStreamBatch {
+  readonly events: ReadonlyArray<Record<string, unknown>>;
+  readonly nextSeq: number;
+}
+
+interface PreparedDesktopStreamBatch extends DesktopStreamBatch {
+  readonly terminal: boolean;
+}
+
+/** Enforces seq = cursor + 1 with no duplicates/rollback, then reserializes only whitelisted fields. */
+function buildDesktopStreamBatch(events: readonly unknown[], afterSeq: number): DesktopStreamBatch | null {
+  let cursor = afterSeq;
+  const wireEvents: Record<string, unknown>[] = [];
+  for (const raw of events) {
+    if (!isRecord(raw)) return null;
+    const seq = raw.seq;
+    if (typeof seq !== "number" || !Number.isSafeInteger(seq) || seq !== cursor + 1) return null;
+    const payload = sanitizeDesktopStreamEvent(raw);
+    if (payload === null) return null;
+    wireEvents.push({ seq, ...payload });
+    cursor = seq;
+  }
+  return { events: wireEvents, nextSeq: cursor };
+}
+
+interface NormalizedDesktopStreamRead {
+  readonly events: readonly unknown[];
+  readonly terminal: boolean;
+  readonly gap: string | null;
+}
+
+function normalizeDesktopStreamRead(value: unknown): NormalizedDesktopStreamRead | null {
+  if (!isRecord(value) || !Array.isArray(value.events)) return null;
+  const rawTerminal = value.terminal;
+  if (rawTerminal !== undefined && rawTerminal !== null
+    && typeof rawTerminal !== "boolean" && typeof rawTerminal !== "object") return null;
+  let gap: string | null = null;
+  if (value.gap !== undefined && value.gap !== null) {
+    if (typeof value.gap === "string") gap = value.gap;
+    else if (isRecord(value.gap) && typeof value.gap.code === "string") gap = value.gap.code;
+    else return null;
+  }
+  return {
+    events: value.events,
+    terminal: rawTerminal === true || (typeof rawTerminal === "object" && rawTerminal !== null),
+    gap,
+  };
+}
+
+/** `afterSeq` query parsing: absent => 0; digits only, at most 16 chars, safe non-negative integer. */
+function parseDesktopStreamCursor(raw: string | null): number | null {
+  if (raw === null) return 0;
+  if (!/^\d{1,16}$/.test(raw)) return null;
+  const value = Number(raw);
+  return Number.isSafeInteger(value) ? value : null;
 }
 
 /** Only opaque ids and bounded plain conversation text cross the local bridge. */
@@ -392,6 +722,10 @@ export class DesktopPresenceExporter {
   private readonly items = new Map<string, PresenceExportItem>();
   private readonly deltas: Delta[] = [];
   private readonly clients = new Map<ServerResponse, NodeJS.Timeout>();
+  private readonly activeStreams = new Map<string, DesktopChatStreamHandle>();
+  private readonly streamWriters = new Set<() => void>();
+  private readonly streamPollIntervalMs: number;
+  private readonly streamWriteTimeoutMs: number;
   private readonly instance = randomUUID();
   private readonly receiptFile: string;
   readonly tokenFile: string;
@@ -412,6 +746,16 @@ export class DesktopPresenceExporter {
     if (!Number.isInteger(this.requestedPort) || this.requestedPort < 0 || this.requestedPort > 65535) throw new Error("invalid desktop presence port");
     const poll = opts.pollIntervalMs ?? 1000;
     if (!Number.isFinite(poll) || poll < 20) throw new Error("desktop presence poll interval must be at least 20 ms");
+    const streamPoll = opts.streamPollIntervalMs ?? DESKTOP_STREAM_DEFAULT_POLL_MS;
+    if (typeof streamPoll !== "number" || !Number.isFinite(streamPoll) || streamPoll < 1) {
+      throw new Error("desktop stream poll interval must be at least 1 ms");
+    }
+    this.streamPollIntervalMs = streamPoll;
+    const streamWriteTimeout = opts.streamWriteTimeoutMs ?? DESKTOP_STREAM_DEFAULT_WRITE_TIMEOUT_MS;
+    if (typeof streamWriteTimeout !== "number" || !Number.isFinite(streamWriteTimeout) || streamWriteTimeout < 1) {
+      throw new Error("desktop stream write timeout must be at least 1 ms");
+    }
+    this.streamWriteTimeoutMs = streamWriteTimeout;
     this.log = opts.log ?? (() => {});
     mkdirSync(opts.stateDirectory, { recursive: true });
     this.tokenFile = join(opts.stateDirectory, "presence-token");
@@ -454,6 +798,10 @@ export class DesktopPresenceExporter {
 
   async stop(): Promise<void> {
     if (this.timer) { clearInterval(this.timer); this.timer = null; }
+    const writers = [...this.streamWriters];
+    this.streamWriters.clear();
+    for (const stopWriting of writers) stopWriting();
+    this.activeStreams.clear();
     for (const [res, heartbeat] of this.clients) { clearInterval(heartbeat); res.end(); }
     this.clients.clear();
     const server = this.http;
@@ -572,6 +920,11 @@ export class DesktopPresenceExporter {
     if (req.method === "GET" && url.pathname === "/v1/snapshot") return this.reply(res, 200, this.snapshot());
     if (req.method === "GET" && url.pathname === "/v1/events") return this.events(req, res, url);
     if (req.method === "POST" && url.pathname === "/v1/chat") return await this.receiveChat(req, res);
+    if (req.method === "POST" && url.pathname === "/v1/chat/stream") return await this.receiveChatStream(req, res);
+    if (req.method === "GET" && url.pathname.startsWith("/v1/chat/stream/")) {
+      return await this.resumeChatStreamRequest(req, res, url);
+    }
+    if (req.method === "POST" && url.pathname === "/v1/chat/cancel") return await this.receiveChatCancel(req, res);
     if (req.method === "POST" && url.pathname === "/v1/chat/proposal") return await this.receiveProposal(req, res);
     if (req.method === "GET" && url.pathname === "/v1/receipts") {
       const clientId = url.searchParams.get("clientId") ?? "";
@@ -692,6 +1045,422 @@ export class DesktopPresenceExporter {
       throw error;
     } finally {
       res.off("close", onClose);
+    }
+  }
+
+  private streamErrorFor(error: unknown, scope: "stream" | "cancel"): DesktopChatError {
+    if (error instanceof DesktopChatError) return error;
+    const code = codedError(error);
+    const allowed = code !== null
+      && (scope === "stream" ? DESKTOP_STREAM_HTTP_CODES.has(code) : DESKTOP_STREAM_CANCEL_CODES.has(code));
+    if (code !== null && allowed) {
+      const entry = DESKTOP_STREAM_HTTP_ERRORS[code]!;
+      return new DesktopChatError(entry.status, code, entry.message);
+    }
+    const fallbackCode = scope === "stream" ? "STREAM_UNAVAILABLE" : "CANCEL_UNAVAILABLE";
+    const fallback = DESKTOP_STREAM_HTTP_ERRORS[fallbackCode]!;
+    return new DesktopChatError(fallback.status, fallbackCode, fallback.message);
+  }
+
+  private acceptStreamHandle(raw: unknown, expectedAttemptId: string | null): DesktopChatStreamHandle | null {
+    if (typeof raw !== "object" || raw === null) return null;
+    const candidate = raw as Record<string, unknown>;
+    const attemptId = candidate.attemptId;
+    if (typeof attemptId !== "string" || !DESKTOP_STREAM_ATTEMPT_ID.test(attemptId)) return null;
+    if (expectedAttemptId !== null && attemptId !== expectedAttemptId) return null;
+    if (typeof candidate.readSince !== "function") return null;
+    if (candidate.cancel !== undefined && typeof candidate.cancel !== "function") return null;
+    if (candidate.close !== undefined && typeof candidate.close !== "function") return null;
+    const done = candidate.done;
+    if (done !== undefined
+      && (typeof done !== "object" || done === null || typeof (done as { then?: unknown }).then !== "function")) return null;
+    return raw as DesktopChatStreamHandle;
+  }
+
+  private registerActiveStream(handle: DesktopChatStreamHandle): void {
+    const attemptId = handle.attemptId;
+    if (!this.activeStreams.has(attemptId) && this.activeStreams.size >= DESKTOP_STREAM_MAX_ACTIVE_HANDLES) {
+      const oldest = this.activeStreams.keys().next().value;
+      if (typeof oldest === "string") this.activeStreams.delete(oldest);
+    }
+    this.activeStreams.set(attemptId, handle);
+    const done = handle.done;
+    if (done) {
+      const retire = () => {
+        if (this.activeStreams.get(attemptId) === handle) this.activeStreams.delete(attemptId);
+      };
+      void Promise.resolve(done).then(retire, retire);
+    }
+  }
+
+  private retireActiveStream(attemptId: string): void {
+    this.activeStreams.delete(attemptId);
+  }
+
+  private closeStreamHandle(handle: DesktopChatStreamHandle): void {
+    try {
+      handle.close?.();
+    } catch (error) {
+      this.log("warn", "desktop-presence-chat-stream-close-failed", { error: logErrorText(error) });
+    }
+  }
+
+  private async readDesktopJson(req: IncomingMessage, limit: number, tooLargeMessage: string): Promise<unknown> {
+    let raw = "";
+    for await (const chunk of req) {
+      raw += Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk);
+      if (Buffer.byteLength(raw) > limit) throw new DesktopChatError(413, "BODY_TOO_LARGE", tooLargeMessage);
+    }
+    try {
+      return JSON.parse(raw) as unknown;
+    } catch {
+      throw new DesktopChatError(400, "INVALID_JSON", "请求正文必须是 JSON");
+    }
+  }
+
+  /** Validates the first page BEFORE any 200/NDJSON header is committed, so gap/expiry is a clean 409. */
+  private async readInitialStreamBatch(handle: DesktopChatStreamHandle, afterSeq: number): Promise<PreparedDesktopStreamBatch> {
+    let raw: unknown;
+    try {
+      raw = await handle.readSince(afterSeq, DESKTOP_STREAM_READ_BATCH);
+    } catch (error) {
+      this.log("warn", "desktop-presence-chat-stream-read-failed", { error: logErrorText(error) });
+      throw this.streamErrorFor(error, "stream");
+    }
+    const read = normalizeDesktopStreamRead(raw);
+    if (read === null) {
+      this.log("warn", "desktop-presence-chat-stream-invalid", { reason: "invalid-read-result" });
+      throw new DesktopChatError(502, "STREAM_UNAVAILABLE", DESKTOP_STREAM_HTTP_ERRORS.STREAM_UNAVAILABLE!.message);
+    }
+    if (read.gap !== null) throw initialGapError(read.gap);
+    const batch = buildDesktopStreamBatch(read.events, afterSeq);
+    if (batch === null) {
+      this.log("warn", "desktop-presence-chat-stream-invalid", { reason: "invalid-event-batch" });
+      throw new DesktopChatError(502, "STREAM_UNAVAILABLE", DESKTOP_STREAM_HTTP_ERRORS.STREAM_UNAVAILABLE!.message);
+    }
+    return { ...batch, terminal: read.terminal };
+  }
+
+  /**
+   * Writes validated events as NDJSON, polling the host reader for more until a terminal session
+   * has no further events to drain. Client disconnect only stops this writer; the handle's reader
+   * is closed but the turn is never cancelled here. A slow socket is destroyed after the bounded
+   * drain timeout. After headers, failures become one safe `stream-error` frame, never a fake final.
+   */
+  private async serveChatStream(
+    res: ServerResponse,
+    handle: DesktopChatStreamHandle,
+    attemptId: string,
+    prepared: PreparedDesktopStreamBatch,
+  ): Promise<void> {
+    let stopped = false;
+    let pollTimer: NodeJS.Timeout | null = null;
+    const stopWaiters = new Set<() => void>();
+    const stopWriter = () => {
+      if (stopped) return;
+      stopped = true;
+      if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+      for (const wake of [...stopWaiters]) wake();
+      stopWaiters.clear();
+    };
+    const onClose = () => { if (!res.writableEnded) stopWriter(); };
+    res.on("close", onClose);
+    this.streamWriters.add(stopWriter);
+    const sleep = (ms: number): Promise<void> => new Promise((resolve) => {
+      if (stopped || res.destroyed || res.writableEnded) { resolve(); return; }
+      const wake = () => {
+        if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+        stopWaiters.delete(wake);
+        resolve();
+      };
+      stopWaiters.add(wake);
+      pollTimer = setTimeout(() => { pollTimer = null; stopWaiters.delete(wake); resolve(); }, ms);
+      pollTimer.unref?.();
+    });
+    const writeFrame = async (frame: DesktopChatStreamFrame): Promise<boolean> => {
+      if (stopped || res.destroyed || res.writableEnded) return false;
+      let ok: boolean;
+      try {
+        ok = res.write(`${JSON.stringify(frame)}\n`);
+      } catch {
+        return false;
+      }
+      if (ok) return true;
+      return await new Promise<boolean>((resolve) => {
+        let settled = false;
+        let timeout: NodeJS.Timeout | null = null;
+        function finish(value: boolean): void {
+          if (settled) return;
+          settled = true;
+          if (timeout) clearTimeout(timeout);
+          res.off("drain", onDrain);
+          res.off("close", onClosed);
+          res.off("error", onClosed);
+          stopWaiters.delete(cancel);
+          resolve(value);
+        }
+        function cancel(): void { finish(false); }
+        function onDrain(): void { finish(true); }
+        function onClosed(): void { finish(false); }
+        stopWaiters.add(cancel);
+        timeout = setTimeout(() => {
+          finish(false);
+          if (!res.destroyed) res.destroy();
+        }, this.streamWriteTimeoutMs);
+        timeout.unref?.();
+        res.once("drain", onDrain);
+        res.once("close", onClosed);
+        res.once("error", onClosed);
+        if (stopped || res.destroyed) finish(false);
+      });
+    };
+    const endStream = (): void => {
+      if (res.writableEnded || res.destroyed) return;
+      try { res.end(); } catch { /* best effort */ }
+    };
+    const emitStreamError = async (code: DesktopChatStreamErrorCode): Promise<void> => {
+      await writeFrame({ type: "stream-error", attemptId, code });
+      endStream();
+    };
+    let cursor = prepared.nextSeq;
+    let terminal = prepared.terminal;
+    let events: ReadonlyArray<Record<string, unknown>> = prepared.events;
+    try {
+      res.writeHead(200, {
+        "Content-Type": "application/x-ndjson; charset=utf-8",
+        "Cache-Control": "no-store",
+        "X-Accel-Buffering": "no",
+      });
+      res.flushHeaders?.();
+      for (;;) {
+        for (const event of events) {
+          const ok = await writeFrame({ type: "event", attemptId, event: event as DesktopChatStreamWireEvent });
+          if (!ok || stopped) return;
+        }
+        if (stopped) return;
+        if (terminal && events.length === 0) {
+          this.retireActiveStream(attemptId);
+          endStream();
+          return;
+        }
+        if (events.length === 0) {
+          await sleep(this.streamPollIntervalMs);
+          if (stopped) return;
+        }
+        let rawRead: unknown;
+        try {
+          rawRead = await handle.readSince(cursor, DESKTOP_STREAM_READ_BATCH);
+        } catch (error) {
+          if (stopped) return;
+          this.log("warn", "desktop-presence-chat-stream-read-failed", { error: logErrorText(error) });
+          await emitStreamError(liveStreamErrorCode(error));
+          return;
+        }
+        if (stopped) return;
+        const read = normalizeDesktopStreamRead(rawRead);
+        if (read === null) {
+          this.log("warn", "desktop-presence-chat-stream-invalid", { reason: "invalid-read-result" });
+          await emitStreamError("STREAM_UNAVAILABLE");
+          return;
+        }
+        if (read.gap !== null) {
+          await emitStreamError(liveGapErrorCode(read.gap));
+          return;
+        }
+        const next = buildDesktopStreamBatch(read.events, cursor);
+        if (next === null) {
+          this.log("warn", "desktop-presence-chat-stream-invalid", { reason: "invalid-event-batch" });
+          await emitStreamError("STREAM_INVALID");
+          return;
+        }
+        cursor = next.nextSeq;
+        events = next.events;
+        // Latch terminal: a host adapter may report it only once, while the broker keeps it sticky.
+        // Either way, keep draining until a read returns no further events, then end.
+        terminal = terminal || read.terminal;
+      }
+    } finally {
+      stopped = true;
+      if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+      for (const wake of [...stopWaiters]) wake();
+      stopWaiters.clear();
+      this.streamWriters.delete(stopWriter);
+      res.off("close", onClose);
+      this.closeStreamHandle(handle);
+    }
+  }
+
+  /**
+   * POST /v1/chat/stream: same Bearer and body contract as POST /v1/chat, then NDJSON only.
+   * A client disconnect after hand-off stops this writer but never cancels the host turn, so
+   * GET /v1/chat/stream/:attemptId can resume it. `signal` is aborted only before hand-off.
+   */
+  private async receiveChatStream(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const abort = new AbortController();
+    let handedOff = false;
+    let clientClosed = false;
+    const onClose = () => {
+      if (res.writableEnded) return;
+      clientClosed = true;
+      if (!handedOff) abort.abort();
+    };
+    res.on("close", onClose);
+    let ownedHandle: DesktopChatStreamHandle | null = null;
+    try {
+      const body = await this.readDesktopJson(req, 64 * 1024, "对话请求过大");
+      const input = parseDesktopChatRequest(body);
+      if (!this.opts.streamChat) {
+        throw new DesktopChatError(501, "STREAM_UNAVAILABLE", "SuperFish 流式对话服务尚未连接");
+      }
+      let rawHandle: unknown;
+      try {
+        rawHandle = await this.opts.streamChat(input, abort.signal);
+      } catch (error) {
+        if (error instanceof DesktopChatError) throw error;
+        if (abort.signal.aborted) throw new DesktopChatError(499, "ABORTED", "流式对话请求已取消");
+        this.log("warn", "desktop-presence-chat-stream-failed", { error: logErrorText(error) });
+        throw this.streamErrorFor(error, "stream");
+      }
+      const handle = this.acceptStreamHandle(rawHandle, null);
+      if (!handle) {
+        this.log("warn", "desktop-presence-chat-stream-invalid", { reason: "invalid-handle" });
+        throw new DesktopChatError(502, "STREAM_UNAVAILABLE", DESKTOP_STREAM_HTTP_ERRORS.STREAM_UNAVAILABLE!.message);
+      }
+      handedOff = true;
+      ownedHandle = handle;
+      this.registerActiveStream(handle);
+      if (clientClosed || res.destroyed || res.writableEnded) return;
+      const first = await this.readInitialStreamBatch(handle, 0);
+      if (clientClosed || res.destroyed || res.writableEnded) return;
+      const streamHandle = handle;
+      ownedHandle = null;
+      await this.serveChatStream(res, streamHandle, streamHandle.attemptId, first);
+    } catch (error) {
+      if (res.headersSent) {
+        if (!res.writableEnded && !res.destroyed) {
+          try { res.end(); } catch { /* best effort */ }
+        }
+        if (!(error instanceof DesktopChatError)) {
+          this.log("warn", "desktop-presence-chat-stream-failed", { error: logErrorText(error) });
+        }
+        return;
+      }
+      if (res.destroyed || res.writableEnded) return;
+      if (error instanceof DesktopChatError) {
+        this.failure(res, error.status, error.code, error.message);
+        return;
+      }
+      this.log("warn", "desktop-presence-chat-stream-failed", { error: logErrorText(error) });
+      this.failure(res, 502, "STREAM_UNAVAILABLE", DESKTOP_STREAM_HTTP_ERRORS.STREAM_UNAVAILABLE!.message);
+    } finally {
+      res.off("close", onClose);
+      if (ownedHandle) this.closeStreamHandle(ownedHandle);
+    }
+  }
+
+  /**
+   * GET /v1/chat/stream/:attemptId?afterSeq=N: reconnect/replay from the host-owned buffer.
+   * Never calls streamChat or a model; an unknown/expired cursor is a safe failure, not a final.
+   */
+  private async resumeChatStreamRequest(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
+    const match = /^\/v1\/chat\/stream\/([^/]+)$/.exec(url.pathname);
+    if (!match) return this.failure(res, 404, "NOT_FOUND", "unknown route");
+    let attemptId: string;
+    try {
+      attemptId = decodeURIComponent(match[1]!);
+    } catch {
+      return this.failure(res, 400, "INVALID_ATTEMPT_ID", "attemptId 无效");
+    }
+    if (!DESKTOP_STREAM_ATTEMPT_ID.test(attemptId)) {
+      return this.failure(res, 400, "INVALID_ATTEMPT_ID", "attemptId 无效");
+    }
+    const afterSeq = parseDesktopStreamCursor(url.searchParams.get("afterSeq"));
+    if (afterSeq === null) return this.failure(res, 400, "INVALID_SEQUENCE", "afterSeq 必须是非负整数");
+    if (!this.opts.resumeChatStream) {
+      return this.failure(res, 404, "STREAM_NOT_FOUND", DESKTOP_STREAM_HTTP_ERRORS.STREAM_NOT_FOUND!.message);
+    }
+    let rawHandle: DesktopChatStreamHandle | null;
+    try {
+      rawHandle = this.opts.resumeChatStream(attemptId, afterSeq);
+    } catch (error) {
+      this.log("warn", "desktop-presence-chat-stream-resume-failed", { error: logErrorText(error) });
+      const mapped = this.streamErrorFor(error, "stream");
+      return this.failure(res, mapped.status, mapped.code, mapped.message);
+    }
+    if (rawHandle === null || rawHandle === undefined) {
+      return this.failure(res, 404, "STREAM_NOT_FOUND", DESKTOP_STREAM_HTTP_ERRORS.STREAM_NOT_FOUND!.message);
+    }
+    const handle = this.acceptStreamHandle(rawHandle, attemptId);
+    if (!handle) {
+      this.log("warn", "desktop-presence-chat-stream-invalid", { reason: "invalid-handle" });
+      return this.failure(res, 502, "STREAM_UNAVAILABLE", DESKTOP_STREAM_HTTP_ERRORS.STREAM_UNAVAILABLE!.message);
+    }
+    let ownedHandle: DesktopChatStreamHandle | null = handle;
+    try {
+      if (!this.activeStreams.has(attemptId)) this.registerActiveStream(handle);
+      const first = await this.readInitialStreamBatch(handle, afterSeq);
+      if (res.destroyed || res.writableEnded) return;
+      ownedHandle = null;
+      await this.serveChatStream(res, handle, attemptId, first);
+    } catch (error) {
+      if (res.headersSent) {
+        if (!res.writableEnded && !res.destroyed) {
+          try { res.end(); } catch { /* best effort */ }
+        }
+        return;
+      }
+      if (res.destroyed || res.writableEnded) return;
+      if (error instanceof DesktopChatError) {
+        this.failure(res, error.status, error.code, error.message);
+        return;
+      }
+      this.log("warn", "desktop-presence-chat-stream-resume-failed", { error: logErrorText(error) });
+      this.failure(res, 502, "STREAM_UNAVAILABLE", DESKTOP_STREAM_HTTP_ERRORS.STREAM_UNAVAILABLE!.message);
+    } finally {
+      if (ownedHandle) this.closeStreamHandle(ownedHandle);
+    }
+  }
+
+  /**
+   * POST /v1/chat/cancel: the single narrow control action on this bridge. It accepts only
+   * { attemptId }, cancels only that active attempt's host handle with "owner_cancelled", and
+   * never exposes any other handle method, reason, or administrative capability over HTTP.
+   */
+  private async receiveChatCancel(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    try {
+      const body = await this.readDesktopJson(req, 8 * 1024, "取消请求过大");
+      if (!isRecord(body) || Object.keys(body).some((key) => key !== "attemptId")) {
+        return this.failure(res, 400, "INVALID_CANCEL", "取消请求只接受 attemptId");
+      }
+      const attemptId = body.attemptId;
+      if (typeof attemptId !== "string" || !DESKTOP_STREAM_ATTEMPT_ID.test(attemptId)) {
+        return this.failure(res, 400, "INVALID_CANCEL", "attemptId 无效");
+      }
+      const handle = this.activeStreams.get(attemptId);
+      if (!handle || typeof handle.cancel !== "function") {
+        return this.failure(res, 404, "CANCEL_NOT_FOUND", DESKTOP_STREAM_HTTP_ERRORS.CANCEL_NOT_FOUND!.message);
+      }
+      try {
+        await handle.cancel("owner_cancelled");
+      } catch (error) {
+        const mapped = this.streamErrorFor(error, "cancel");
+        if (mapped.code === "CANCEL_NOT_FOUND" && this.activeStreams.get(attemptId) === handle) {
+          this.activeStreams.delete(attemptId);
+        }
+        if (!(error instanceof DesktopChatError) && mapped.code === "CANCEL_UNAVAILABLE") {
+          this.log("warn", "desktop-presence-chat-cancel-failed", { error: logErrorText(error) });
+        }
+        return this.failure(res, mapped.status, mapped.code, mapped.message);
+      }
+      return this.reply(res, 200, { ok: true });
+    } catch (error) {
+      if (error instanceof DesktopChatError) {
+        if (!res.headersSent) return this.failure(res, error.status, error.code, error.message);
+        return;
+      }
+      if (res.headersSent || res.destroyed || res.writableEnded) return;
+      this.log("warn", "desktop-presence-chat-cancel-failed", { error: logErrorText(error) });
+      return this.failure(res, 502, "CANCEL_UNAVAILABLE", DESKTOP_STREAM_HTTP_ERRORS.CANCEL_UNAVAILABLE!.message);
     }
   }
 
