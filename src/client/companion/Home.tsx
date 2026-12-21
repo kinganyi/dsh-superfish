@@ -75,6 +75,7 @@ export function Home(props:Props):ReactNode {
   const [origin,setOrigin]=useState<CompanionRecord|null>(null);
   const [carryLocal,setCarryLocal]=useState(false);
   const [drafts,setDrafts]=useState<Record<string,string>>({});
+  const [validity,setValidity]=useState<Record<string,string>>({});
   const [savingSuggestion,setSavingSuggestion]=useState<string|null>(null);
   const [pending,setPending]=useState("");
   const [reading,setReading]=useState(false);
@@ -175,11 +176,13 @@ export function Home(props:Props):ReactNode {
     savingSuggestionRef.current=item.messageId;
     setSavingSuggestion(item.messageId);
     setError(null);
+    const day=item.kind==="memory" ? (validity[item.messageId]??"").trim() : "";
     try{
-      const result=await personal.proposal({messageId:item.messageId,decision:"save"});
+      const result=await personal.proposal({messageId:item.messageId,decision:"save",...(day?{validUntil:day}:{})});
       if(!result.ok){setError(result);return;}
       setData(prev=>prev?{...prev,pendingProposals:(prev.pendingProposals??[]).filter(p=>p.messageId!==item.messageId)}:prev);
-      setNotice("已保存为她确认的记忆记录");
+      setValidity(prev=>{const next={...prev};delete next[item.messageId];return next;});
+      setNotice(day?"已保存为她确认的记忆记录（含有效期）":"已保存为她确认的记忆记录");
       void refresh();
     }catch{
       setError({code:"COMPANION_ERROR",message:"保存没有完成，请稍后重试。"});
@@ -256,6 +259,19 @@ export function Home(props:Props):ReactNode {
               </div>
               <p className="sf-hm-suggestion-text">{item.text}</p>
               {item.kind==="commitment" && item.dueAt && <small className="sf-hm-suggestion-due">约定时间：{localTime(item.dueAt)}</small>}
+              {item.kind==="memory" && <>
+                <div className="sf-hm-row sf-hm-suggestion-validity">
+                  <label htmlFor={`sf-hm-validity-${item.messageId}`}>保留至（选填）</label>
+                  <input id={`sf-hm-validity-${item.messageId}`} type="date" className="sf-input"
+                    title="按 UTC 当日 23:59:59 结束；留空表示长期有效"
+                    value={validity[item.messageId]??""} disabled={busy||savingSuggestion!==null}
+                    onChange={e=>{const value=e.target.value;setValidity(prev=>{const next={...prev};if(value)next[item.messageId]=value;else delete next[item.messageId];return next;});}}/>
+                  {validity[item.messageId] && <button type="button" className="sf-btn sf-btn-sm sf-btn-ghost"
+                    disabled={busy||savingSuggestion!==null}
+                    onClick={()=>setValidity(prev=>{const next={...prev};delete next[item.messageId];return next;})}>清除</button>}
+                </div>
+                <small className="sf-hm-muted">留空表示长期有效；过期后不再进入回答，仍可到“记录”里查看或续期。</small>
+              </>}
               <div className="sf-hm-row sf-hm-suggestion-actions">
                 <button type="button" className="sf-btn sf-btn-sm sf-btn-primary" disabled={busy||savingSuggestion!==null}
                   aria-busy={savingSuggestion===item.messageId||undefined} onClick={()=>void saveSuggestion(item)}>核对并保存</button>

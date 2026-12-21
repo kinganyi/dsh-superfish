@@ -24,7 +24,7 @@ export const personal = {
   turn: (q: CompanionQuestion, signal: AbortSignal) => request<CompanionTurn>("/ask", q, signal),
   history: (id: string) => request<CompanionRecord[]>("/history?id=" + encodeURIComponent(id)),
   save: (body: CompanionRecordInput) => request<CompanionRecord>("/save", body),
-  proposal: (body: { messageId: string; decision: "save" | "dismiss" }) =>
+  proposal: (body: { messageId: string; decision: "save" | "dismiss"; validUntil?: string | null }) =>
     request<{ readonly decision: "saved"; readonly record: CompanionRecord } | { readonly decision: "dismissed"; readonly messageId: string }>("/proposal", body),
   preferences: (body: CompanionPreferences) => request<CompanionProfile>("/preferences", body),
   forget: (id: string) => request<boolean>("/forget", {id}),
@@ -40,6 +40,12 @@ export function localTime(iso?: string | null, input = false) {
   const wall = new Date(date.getTime() - date.getTimezoneOffset() * 60000);
   const stamp = wall.toISOString().slice(0,16);
   return input ? stamp : stamp.replace("T"," ");
+}
+/** `<input type="date">` value for a stored UTC retention instant (the stored UTC calendar date). */
+export function validUntilDate(iso?: string | null) {
+  if (!iso) return "";
+  const date = new Date(iso);
+  return Number.isFinite(date.getTime()) ? date.toISOString().slice(0,10) : "";
 }
 export function modelLabel(data: HomeSnapshot) {
   const {modelRef} = data.profile;

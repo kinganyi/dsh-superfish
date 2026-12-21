@@ -201,21 +201,23 @@ function rawConfigInsert(db: SqlDatabase, overrides: Record<string, unknown> = {
 // ── Migration / manifest ─────────────────────────────────────────────────────────────────────
 
 describe("0030 capability registry migration and manifest", () => {
-  it("M1: control manifest is v30 / 43 SQL files; new tables, indexes and triggers exist alongside old tables", () => {
+  it("M1: control manifest is v31 / 44 SQL files; new tables, indexes and triggers exist alongside old tables", () => {
     const control = loadMigrations("control");
-    expect(control).toHaveLength(30);
+    expect(control).toHaveLength(31);
     expect(control[28]!.name).toBe("0029_v44_companion_thread_summaries.sql");
     expect(control[28]!.version).toBe(29);
     expect(control[29]!.name).toBe(MIGRATION_NAME);
     expect(control[29]!.version).toBe(30);
+    expect(control[30]!.name).toBe("0031_v46_companion_record_validity.sql");
+    expect(control[30]!.version).toBe(31);
     expect(loadMigrations("memory")).toHaveLength(9);
     expect(loadMigrations("corpus")).toHaveLength(4);
-    expect(control.length + 9 + 4).toBe(43);
+    expect(control.length + 9 + 4).toBe(44);
 
     const db = openSqlite(":memory:");
     cleanups.push(() => { try { db.close(); } catch { /* closed */ } });
-    expect(ensureMigrations(db, "control")).toEqual({ applied: 30, version: 30 });
-    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(30);
+    expect(ensureMigrations(db, "control")).toEqual({ applied: 31, version: 31 });
+    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(31);
     expect(db.prepare("PRAGMA integrity_check").get()?.integrity_check).toBe("ok");
     expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
 
@@ -253,7 +255,7 @@ describe("0030 capability registry migration and manifest", () => {
     ]));
   });
 
-  it("M2: a real v29 database upgrades to v30 losslessly; old companion rows stay identical and new tables start empty", () => {
+  it("M2: a real v29 database upgrades to v31 losslessly; old companion rows stay identical and new tables start empty", () => {
     const dir = tempDir("sf-cap-reg-upgrade-");
     const file = join(dir, "control.sqlite");
     const raw = openDb(file);
@@ -289,10 +291,17 @@ describe("0030 capability registry migration and manifest", () => {
     raw.close();
 
     const db = openDb(file);
-    expect(ensureMigrations(db, "control")).toEqual({ applied: 1, version: 30 });
-    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(30);
+    expect(ensureMigrations(db, "control")).toEqual({ applied: 2, version: 31 });
+    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(31);
     for (const table of tables) {
-      expect(db.prepare(`SELECT * FROM ${table}`).all()).toEqual(rowsBefore[table]);
+      if (table === "sf_companion_records") {
+        // v31 appends valid_until (NULL for every old row); all original columns stay identical.
+        expect(db.prepare(
+          "SELECT seq,id,kind,text,due_at,done,created_at,updated_at,message_id,version,current FROM sf_companion_records ORDER BY seq",
+        ).all()).toEqual(rowsBefore[table]);
+      } else {
+        expect(db.prepare(`SELECT * FROM ${table}`).all()).toEqual(rowsBefore[table]);
+      }
     }
     expect(db.prepare(
       "SELECT name, sql FROM sqlite_master WHERE name IN ('sf_companion_threads','sf_companion_messages','sf_companion_profile') ORDER BY name",
@@ -300,9 +309,12 @@ describe("0030 capability registry migration and manifest", () => {
     const ledger = db.prepare("SELECT name, checksum FROM sf_migrations WHERE version=30").get();
     expect(ledger?.name).toBe(MIGRATION_NAME);
     expect(ledger?.checksum).toBe(all[29]!.checksum);
+    const ledger31 = db.prepare("SELECT name, checksum FROM sf_migrations WHERE version=31").get();
+    expect(ledger31?.name).toBe("0031_v46_companion_record_validity.sql");
+    expect(ledger31?.checksum).toBe(all[30]!.checksum);
     expect(num(db, "SELECT COUNT(*) AS n FROM sf_companion_capability_registry")).toBe(0);
     expect(num(db, "SELECT COUNT(*) AS n FROM sf_companion_capability_owner_configs")).toBe(0);
-    expect(ensureMigrations(db, "control")).toEqual({ applied: 0, version: 30 });
+    expect(ensureMigrations(db, "control")).toEqual({ applied: 0, version: 31 });
 
     let seq = 0;
     const store = new CompanionCapabilityRegistryStore(db, {

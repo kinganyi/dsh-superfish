@@ -78,11 +78,15 @@ export async function tryHandleHomeRoutes(ctx: RouteContext): Promise<boolean> {
         return ok(store.configure({ modelRef: b.modelRef, quiet: b.quiet, allowContext: b.allowContext }));
       }
       case "/companion/save": {
+        if (b.validUntil !== undefined && b.validUntil !== null && typeof b.validUntil !== "string") {
+          throw new CompanionError("INVALID", "保留期限无效。");
+        }
         const item: CompanionRecordInput = {
           id: b.id == null ? undefined : id(b.id),
           messageId: b.messageId == null ? undefined : id(b.messageId),
           kind: kind(b.kind), text: typeof b.text === "string" ? b.text : "",
           dueAt: b.dueAt === null || typeof b.dueAt === "string" ? b.dueAt : undefined,
+          validUntil: b.validUntil === null || typeof b.validUntil === "string" ? b.validUntil : undefined,
           done: typeof b.done === "boolean" ? b.done : undefined,
           version: typeof b.version === "number" ? b.version : undefined,
         };

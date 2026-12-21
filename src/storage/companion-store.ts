@@ -107,6 +107,43 @@ function dueDate(value: string): string {
   return date.length === 10 ? date : new Date(date).toISOString();
 }
 
+const VALIDITY_DAY = /^(\d{4})-(\d{2})-(\d{2})$/;
+const VALIDITY_INSTANT = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?(Z|([+-])(\d{2}):(\d{2}))$/;
+
+function realCalendarDay(year: number, month: number, day: number): boolean {
+  if (year < 1000 || month < 1 || month > 12 || day < 1 || day > 31) return false;
+  const probe = new Date(Date.UTC(year, month - 1, day));
+  return probe.getUTCFullYear() === year && probe.getUTCMonth() === month - 1 && probe.getUTCDate() === day;
+}
+
+/**
+ * Normalize an owner-supplied "retain until" value to the stored UTC ISO-8601 instant.
+ * A calendar day (YYYY-MM-DD) means that whole UTC day: 23:59:59.999Z. An instant must carry
+ * an explicit Z or numeric offset; local wall-clock strings are rejected as ambiguous.
+ */
+export function normalizeValidUntil(value: string): string {
+  const raw = stringValue(value, 40, "保留期限");
+  const dayOnly = VALIDITY_DAY.exec(raw);
+  if (dayOnly) {
+    if (!realCalendarDay(Number(dayOnly[1]), Number(dayOnly[2]), Number(dayOnly[3]))) {
+      throw new CompanionError("INVALID", "保留期限无效。");
+    }
+    return `${raw}T23:59:59.999Z`;
+  }
+  const instant = VALIDITY_INSTANT.exec(raw);
+  if (!instant) throw new CompanionError("INVALID", "保留期限需要是 ISO 时间或 YYYY-MM-DD。");
+  const year = Number(instant[1]); const month = Number(instant[2]); const day = Number(instant[3]);
+  const hour = Number(instant[4]); const minute = Number(instant[5]); const second = instant[6] ? Number(instant[6]) : 0;
+  const offsetHour = instant[10] ? Number(instant[10]) : 0; const offsetMinute = instant[11] ? Number(instant[11]) : 0;
+  if (!realCalendarDay(year, month, day) || hour > 23 || minute > 59 || second > 59
+      || offsetHour > 23 || offsetMinute > 59) {
+    throw new CompanionError("INVALID", "保留期限无效。");
+  }
+  const parsed = Date.parse(raw);
+  if (!Number.isFinite(parsed)) throw new CompanionError("INVALID", "保留期限无效。");
+  return new Date(parsed).toISOString();
+}
+
 function proposal(value: CompanionProposal): CompanionProposal {
   const { kind } = value;
   const text = stringValue(value.text, 4000, "建议");
@@ -179,20 +216,38 @@ export interface CompanionSequencedMessage extends CompanionMessage {
   readonly seq: number;
 }
 
-function asRecord(row: Row): CompanionRecord {
+function asRecord(row: Row, nowMs: number): CompanionRecord {
+  const validUntil = strOrNull(row.valid_until);
+  const expiry = validUntil === null ? Number.NaN : Date.parse(validUntil);
   return {
     id: String(row.id), kind: row.kind as CompanionRecord["kind"], text: String(row.text),
     dueAt: strOrNull(row.due_at), done: row.done === 1, createdAt: String(row.created_at),
     updatedAt: String(row.updated_at), messageId: strOrNull(row.message_id), version: Number(row.version),
+    validUntil,
+    // Read-time projection: an unreadable stored instant fails closed for recall visibility.
+    expired: validUntil !== null && (!Number.isFinite(expiry) || expiry <= nowMs),
   };
 }
 
 export class CompanionStore {
   private readonly db: SqlDatabase;
+  private readonly clock: () => string;
 
-  constructor(db: SqlDatabase) {
+  constructor(db: SqlDatabase, clock: () => string = nowIso) {
     initialize(db);
     this.db = db;
+    this.clock = clock;
+  }
+
+  /** Epoch milliseconds for expiry checks; injectable so boundary tests need no sleeping. */
+  private nowMs(): number {
+    const parsed = Date.parse(this.clock());
+    if (!Number.isFinite(parsed)) throw new CompanionError("CONFLICT", "系统时间无效。");
+    return parsed;
+  }
+
+  private nowStamp(): string {
+    return new Date(this.nowMs()).toISOString();
   }
 
   profile(): CompanionProfile {
@@ -376,41 +431,51 @@ export class CompanionStore {
     const q = stringValue(options.q ?? "", 8000, "关键词", true).trim();
     const clauses = ["current=1"];
     const values: string[] = [];
+    const nowMs = this.nowMs();
+    const now = new Date(nowMs).toISOString();
     if (options.kind) {
       clauses.push("kind=?");
       values.push(options.kind);
     }
     if (options.openOnly) clauses.push("kind='commitment' AND done=0");
+    if (options.includeExpired === false) {
+      clauses.push("(valid_until IS NULL OR valid_until > ?)");
+      values.push(now);
+    }
     if (q) {
       clauses.push("instr(lower(text), lower(?))>0");
       values.push(q);
     }
     return this.db.prepare(`
       SELECT * FROM sf_companion_records WHERE ${clauses.join(" AND ")} ORDER BY ${options.openOnly ? "due_at IS NULL, CASE WHEN length(due_at)=10 THEN julianday(due_at,'utc') ELSE julianday(due_at) END," : ""} seq DESC LIMIT ? OFFSET ?
-    `).all(...values, ...page(options, 50)).map(asRecord);
+    `).all(...values, ...page(options, 50)).map((row) => asRecord(row, nowMs));
   }
 
   /** Absolute times use UTC; a calendar day begins at local midnight. */
   dueCommitments(limit = 8): CompanionRecord[] {
-    const now = new Date();
+    const nowMs = this.nowMs();
+    const now = new Date(nowMs);
+    const cutoff = now.toISOString();
     const day = new Date(now.valueOf() - now.getTimezoneOffset() * 60_000).toISOString().slice(0, 10);
     return this.db.prepare(`
       SELECT * FROM sf_companion_records
         WHERE current=1 AND kind='commitment' AND done=0 AND due_at IS NOT NULL
+          AND (valid_until IS NULL OR valid_until > ?)
           AND (CASE WHEN length(due_at)=10 THEN due_at<=? ELSE due_at<=? END)
         ORDER BY CASE WHEN length(due_at)=10 THEN julianday(due_at,'utc') ELSE julianday(due_at) END, seq
         LIMIT ?
-    `).all(day, nowIso(now), page({ limit }, 8)[0]).map(asRecord);
+    `).all(cutoff, day, cutoff, page({ limit }, 8)[0]).map((row) => asRecord(row, nowMs));
   }
 
   getRecord(id: string): CompanionRecord | null {
     const row = this.db.prepare("SELECT * FROM sf_companion_records WHERE id=? AND current=1").get(id);
-    return row ? asRecord(row) : null;
+    return row ? asRecord(row, this.nowMs()) : null;
   }
 
   history(id: string): CompanionRecord[] {
+    const nowMs = this.nowMs();
     return this.db.prepare("SELECT * FROM sf_companion_records WHERE id=? ORDER BY version DESC")
-      .all(id).map(asRecord);
+      .all(id).map((row) => asRecord(row, nowMs));
   }
 
   /** A suggestion never enters recall until the owner confirms it through this separate write. */
@@ -436,6 +501,22 @@ export class CompanionStore {
       }
       const deadline = dueAt === null ? null : dueDate(dueAt);
       flag(done);
+      // Validity is an ordinary-memory-only projection. `null` on any other kind is a harmless
+      // no-op (clients echo the full record while toggling a commitment); a real expiry is refused.
+      let validUntil: string | null = prev?.validUntil ?? null;
+      if (input.validUntil !== undefined) {
+        if (input.validUntil === null) {
+          validUntil = null;
+        } else if (kind !== "memory") {
+          throw new CompanionError("INVALID", "只有记忆可以设置保留期限。");
+        } else {
+          validUntil = normalizeValidUntil(input.validUntil);
+        }
+      }
+      if (kind !== "memory" && validUntil !== null) {
+        throw new CompanionError("INVALID", "只有记忆可以设置保留期限。");
+      }
+      const nowMs = this.nowMs();
       if (messageId !== null && !prev) {
         if (!this.getMessage(stringValue(messageId, 128, "消息标识"))) {
           throw new CompanionError("NOT_FOUND", "来源消息已不存在。");
@@ -443,24 +524,32 @@ export class CompanionStore {
         const source = this.db.prepare("SELECT * FROM sf_companion_records WHERE message_id=? AND current=1")
           .get(messageId);
         if (source) {
-          const existing = asRecord(source);
-          if (existing.kind === kind && existing.text === text && existing.dueAt === deadline && existing.done === done) {
+          const existing = asRecord(source, nowMs);
+          if (existing.kind === kind && existing.text === text && existing.dueAt === deadline
+              && existing.done === done && existing.validUntil === validUntil) {
             return existing;
           }
           throw new CompanionError("CONFLICT", "这条消息已保存，请编辑已有记录。");
         }
       }
       if (prev) {
-        if (prev.text === text && prev.dueAt === deadline && prev.done === done) return prev;
+        if (prev.text === text && prev.dueAt === deadline && prev.done === done && prev.validUntil === validUntil) return prev;
+        // A newly chosen expiry must be in the future; keeping an already-stored (possibly past)
+        // value while editing text is allowed. Clearing it is always allowed.
+        if (validUntil !== prev.validUntil && validUntil !== null && Date.parse(validUntil) <= nowMs) {
+          throw new CompanionError("INVALID", "保留期限需要晚于当前时间。");
+        }
         this.removeIndex(prev.id);
         this.db.prepare("UPDATE sf_companion_records SET current=0 WHERE id=? AND current=1").run(prev.id);
+      } else if (validUntil !== null && Date.parse(validUntil) <= nowMs) {
+        throw new CompanionError("INVALID", "保留期限需要晚于当前时间。");
       }
-      const now = nowIso();
+      const now = new Date(nowMs).toISOString();
       const recordId = prev?.id ?? "cr_" + generateUlid();
       const inserted = this.db.prepare(`
-        INSERT INTO sf_companion_records(id,kind,text,due_at,done,created_at,updated_at,message_id,version,current)
-        VALUES (?,?,?,?,?,?,?,?,?,1)
-      `).run(recordId, kind, text, deadline, +done, prev?.createdAt ?? now, now, messageId, (prev?.version ?? 0) + 1);
+        INSERT INTO sf_companion_records(id,kind,text,due_at,valid_until,done,created_at,updated_at,message_id,version,current)
+        VALUES (?,?,?,?,?,?,?,?,?,?,1)
+      `).run(recordId, kind, text, deadline, validUntil, +done, prev?.createdAt ?? now, now, messageId, (prev?.version ?? 0) + 1);
       if (kind !== "origin") {
         this.db.prepare("INSERT INTO sf_companion_recall(rowid,tokens) VALUES (?,?)")
           .run(inserted.lastInsertRowid, tokensColumn("", text));
@@ -495,6 +584,8 @@ export class CompanionStore {
 
   ownerRecall(q: string, limit = 40, includeDone = true): CompanionRecord[] {
     const [size] = page({ limit }, 8, 100);
+    const nowMs = this.nowMs();
+    const now = new Date(nowMs).toISOString();
     const found = new Map<string, CompanionRecord>();
     const add = (rows: CompanionRecord[]): void => {
       for (const row of rows) if (found.size < size) found.set(row.id, row);
@@ -508,34 +599,37 @@ export class CompanionStore {
         SELECT r.* FROM sf_companion_recall f JOIN sf_companion_records r ON r.seq=f.rowid
         WHERE sf_companion_recall MATCH ? AND r.current=1 AND r.kind!='origin'
           ${includeDone ? "" : "AND r.done=0"}
+          AND (r.valid_until IS NULL OR r.valid_until > ?)
         ORDER BY rank,r.seq DESC LIMIT ?
-      `).all(plan.matchExpr, size).map(asRecord));
+      `).all(plan.matchExpr, now, size).map((row) => asRecord(row, nowMs)));
     }
     if (found.size < size) add(this.dueCommitments(size));
     if (includeDone) {
       for (const kind of ["memory", "commitment", "reflection"] as const) {
-        if (found.size < size) add(this.records({kind, limit: Math.floor(size / 4) || 1}));
+        if (found.size < size) add(this.records({kind, limit: Math.floor(size / 4) || 1, includeExpired: false}));
       }
     }
     if (found.size < size) {
       add(this.db.prepare(`
         SELECT * FROM sf_companion_records WHERE current=1 AND kind!='origin' AND done=0
+          AND (valid_until IS NULL OR valid_until > ?)
         ORDER BY seq DESC LIMIT ?
-      `).all(size).map(asRecord));
+      `).all(now, size).map((row) => asRecord(row, nowMs)));
     }
     return Array.from(found.values());
   }
 
   /** No page cap here. The locked control DB has a single synchronous writer. */
   exportArchive(): CompanionArchive {
+    const nowMs = this.nowMs();
     return {
       format: "superfish-companion/1",
       exportedAt: nowIso(),
       profile: this.profile(),
       threads: this.db.prepare("SELECT * FROM sf_companion_threads ORDER BY created_at,id").all().map(asThread),
       messages: this.db.prepare("SELECT * FROM sf_companion_messages ORDER BY seq").all().map(asMessage),
-      records: this.db.prepare("SELECT * FROM sf_companion_records WHERE current=1 ORDER BY seq").all().map(asRecord),
-      revisions: this.db.prepare("SELECT * FROM sf_companion_records WHERE current=0 ORDER BY seq").all().map(asRecord),
+      records: this.db.prepare("SELECT * FROM sf_companion_records WHERE current=1 ORDER BY seq").all().map((row) => asRecord(row, nowMs)),
+      revisions: this.db.prepare("SELECT * FROM sf_companion_records WHERE current=0 ORDER BY seq").all().map((row) => asRecord(row, nowMs)),
     };
   }
 }

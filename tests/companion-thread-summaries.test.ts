@@ -221,23 +221,25 @@ function insertRaw(env: Env, patch: Record<string, unknown>, overrides: Record<s
 // ── Migration / manifest ─────────────────────────────────────────────────────────────────────
 
 describe("0029 thread-summary migration and manifest", () => {
-  it("M1: control manifest is v30 / 43 SQL files; additive tables, indexes and guards exist", () => {
+  it("M1: control manifest is v31 / 44 SQL files; additive tables, indexes and guards exist", () => {
     const control = loadMigrations("control");
-    expect(control).toHaveLength(30);
+    expect(control).toHaveLength(31);
     expect(control[27]!.name).toBe("0028_v43_companion_core_memory.sql");
     expect(control[27]!.version).toBe(28);
     expect(control[28]!.name).toBe(MIGRATION_NAME);
     expect(control[28]!.version).toBe(29);
     expect(control[29]!.name).toBe("0030_v45_companion_capability_registry.sql");
     expect(control[29]!.version).toBe(30);
+    expect(control[30]!.name).toBe("0031_v46_companion_record_validity.sql");
+    expect(control[30]!.version).toBe(31);
     expect(loadMigrations("memory")).toHaveLength(9);
     expect(loadMigrations("corpus")).toHaveLength(4);
-    expect(control.length + 9 + 4).toBe(43);
+    expect(control.length + 9 + 4).toBe(44);
 
     const db = openSqlite(":memory:");
     cleanups.push(() => { try { db.close(); } catch { /* closed */ } });
-    expect(ensureMigrations(db, "control")).toEqual({ applied: 30, version: 30 });
-    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(30);
+    expect(ensureMigrations(db, "control")).toEqual({ applied: 31, version: 31 });
+    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(31);
     expect(db.prepare("PRAGMA integrity_check").get()?.integrity_check).toBe("ok");
     expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
 
@@ -270,7 +272,7 @@ describe("0029 thread-summary migration and manifest", () => {
     expect(indexes).toContain("uq_sf_companion_thread_summaries_active");
   });
 
-  it("M2: a real v28 database upgrades to v30 losslessly; old companion rows/schema stay identical and existing threads accept summaries", () => {
+  it("M2: a real v28 database upgrades to v31 losslessly; old companion rows/schema stay identical and existing threads accept summaries", () => {
     const dir = tempDir("sf-thread-summary-upgrade-");
     const file = join(dir, "control.sqlite");
     const raw = openDb(file);
@@ -303,10 +305,17 @@ describe("0029 thread-summary migration and manifest", () => {
     raw.close();
 
     const db = openDb(file);
-    expect(ensureMigrations(db, "control")).toEqual({ applied: 2, version: 30 });
-    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(30);
+    expect(ensureMigrations(db, "control")).toEqual({ applied: 3, version: 31 });
+    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(31);
     for (const table of tables) {
-      expect(db.prepare(`SELECT * FROM ${table}`).all()).toEqual(rowsBefore[table]);
+      if (table === "sf_companion_records") {
+        // v31 appends valid_until (NULL for every old row); all original columns stay identical.
+        expect(db.prepare(
+          "SELECT seq,id,kind,text,due_at,done,created_at,updated_at,message_id,version,current FROM sf_companion_records ORDER BY seq",
+        ).all()).toEqual(rowsBefore[table]);
+      } else {
+        expect(db.prepare(`SELECT * FROM ${table}`).all()).toEqual(rowsBefore[table]);
+      }
     }
     expect(db.prepare(
       "SELECT name, sql FROM sqlite_master WHERE name IN ('sf_companion_threads','sf_companion_messages') ORDER BY name",
@@ -319,7 +328,7 @@ describe("0029 thread-summary migration and manifest", () => {
     expect(ledger30?.checksum).toBe(all[29]!.checksum);
     expect(summaryCount({ db } as Env)).toBe(0);
     expect(Number(db.prepare("SELECT COUNT(*) AS n FROM sf_companion_thread_summary_binding").get()?.n)).toBe(0);
-    expect(ensureMigrations(db, "control")).toEqual({ applied: 0, version: 30 });
+    expect(ensureMigrations(db, "control")).toEqual({ applied: 0, version: 31 });
 
     let seq = 0;
     const store = new CompanionThreadSummaryStore(db, {

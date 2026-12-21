@@ -9,6 +9,8 @@ import type { CompanionStore } from "../storage/companion-store.ts";
 export interface DesktopProposalRequest {
   readonly messageId: string;
   readonly decision: "save" | "dismiss";
+  /** Owner-chosen retention for an ordinary memory being saved; never read from the model proposal. */
+  readonly validUntil?: string | null;
 }
 
 export type DesktopProposalResult =
@@ -22,10 +24,25 @@ export function parseDesktopProposalRequest(value: unknown): DesktopProposalRequ
   const body = value as Record<string, unknown>;
   if (typeof body.messageId !== "string" || !ID.test(body.messageId)) throw new CompanionError("INVALID", "messageId 无效。");
   if (body.decision !== "save" && body.decision !== "dismiss") throw new CompanionError("INVALID", "decision 只能是 save 或 dismiss。");
-  return { messageId: body.messageId, decision: body.decision };
+  let validUntil: string | null | undefined;
+  if (body.validUntil !== undefined) {
+    if (body.decision !== "save") throw new CompanionError("INVALID", "忽略建议时不能设置保留期限。");
+    if (body.validUntil !== null
+        && (typeof body.validUntil !== "string" || !body.validUntil.trim() || body.validUntil.length > 40)) {
+      throw new CompanionError("INVALID", "保留期限无效。");
+    }
+    validUntil = body.validUntil === null ? null : body.validUntil;
+  }
+  return { messageId: body.messageId, decision: body.decision, ...(validUntil === undefined ? {} : { validUntil }) };
 }
 
 export function decideDesktopProposal(store: CompanionStore, input: DesktopProposalRequest): DesktopProposalResult {
+  if (input.decision === "dismiss" && input.validUntil !== undefined) {
+    throw new CompanionError("INVALID", "忽略建议时不能设置保留期限。");
+  }
+  if (input.validUntil !== undefined && input.validUntil !== null && typeof input.validUntil !== "string") {
+    throw new CompanionError("INVALID", "保留期限无效。");
+  }
   const message = store.getMessage(input.messageId);
   if (!message || message.role !== "assistant") throw new CompanionError("NOT_FOUND", "没有找到这条 SuperFish 回复。");
   const pending = message.proposal;
@@ -44,10 +61,14 @@ export function decideDesktopProposal(store: CompanionStore, input: DesktopPropo
     if (message.savedRecordId) throw new CompanionError("CONFLICT", "这条建议已经保存，可在 SuperFish 主页管理。");
     return { decision: "dismissed", messageId: input.messageId };
   }
+  if (pending.kind !== "memory" && input.validUntil !== undefined && input.validUntil !== null) {
+    throw new CompanionError("INVALID", "只有记忆可以设置保留期限。");
+  }
   // An already-confirmed message returns its existing record from saveRecord's messageId/idempotency check.
   const record = store.saveRecord({
     kind: pending.kind, text: pending.text, messageId: input.messageId,
     ...(pending.kind === "commitment" ? { dueAt: pending.dueAt ?? null } : {}),
+    ...(pending.kind === "memory" && input.validUntil !== undefined ? { validUntil: input.validUntil } : {}),
   });
   return { decision: "saved", record };
 }

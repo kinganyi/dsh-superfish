@@ -103,6 +103,10 @@ export interface CompanionRecord {
   readonly kind: typeof recordKinds[number];
   readonly text: string;
   readonly dueAt?: string | null;
+  /** Ordinary memory only: ISO-8601 UTC instant after which recall/local answers skip it. */
+  readonly validUntil: string | null;
+  /** Derived on read from validUntil (never stored, never changes done or deletes the row). */
+  readonly expired: boolean;
   readonly done: boolean;
   readonly createdAt: string;
   readonly updatedAt: string;
@@ -115,6 +119,11 @@ export interface CompanionRecordInput {
   readonly kind: CompanionRecord["kind"];
   readonly text: string;
   readonly dueAt?: string | null;
+  /**
+   * Ordinary memory only. Omit to keep the previous value (or null for a new record), null to
+   * clear the expiry, or supply an ISO-8601 instant / YYYY-MM-DD (UTC day end) in the future.
+   */
+  readonly validUntil?: string | null;
   readonly done?: boolean;
   readonly messageId?: string | null;
   /** Supply on edits to reject stale updates. */
@@ -130,6 +139,8 @@ export interface CompanionRecordFilter extends CompanionPage {
   readonly q?: string;
   readonly kind?: CompanionRecord["kind"];
   readonly openOnly?: boolean;
+  /** Owner lists include expired rows by default; pass false for recall-style filtering. */
+  readonly includeExpired?: boolean;
 }
 
 export interface CompanionQuestion {

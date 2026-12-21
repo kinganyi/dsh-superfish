@@ -68,6 +68,8 @@ export const homeStyles = `
 .sf-hm-suggestion-meta time {flex:none;font:11px var(--sf-font-mono);margin-left:auto}
 .sf-hm-suggestion-text {margin:0;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.7;font-size:14px;display:-webkit-box;-webkit-line-clamp:5;-webkit-box-orient:vertical;overflow:hidden}
 .sf-hm-suggestion-due {font-size:11.5px;color:var(--sf-ink-3)}
+.sf-hm-suggestion-validity {align-items:center;gap:8px;flex-wrap:wrap;font-size:12px;color:var(--sf-ink-2)}
+.sf-hm-suggestion-validity .sf-input {width:auto;min-height:32px;padding:4px 8px}
 .sf-hm-suggestion-actions {gap:8px;flex-wrap:wrap}
 .sf-hm-suggestion-actions .sf-btn {min-height:32px}
 .sf-hm-desk {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:5cqw;margin:0 3px 18px}

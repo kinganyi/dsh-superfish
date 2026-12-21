@@ -3,7 +3,7 @@ import type { CompanionMessage, CompanionRecord, CompanionRecordInput, Companion
 import { Glyph } from "../components/Icons.tsx";
 import { SfConfirmAction, SfGlassModal } from "../components/Primitives.tsx";
 import { SfSelect } from "../components/SfSelect.tsx";
-import { labels, localTime, personal, type Kind, type Shelf } from "./client.ts";
+import { labels, localTime, personal, validUntilDate, type Kind, type Shelf } from "./client.ts";
 
 interface Props {
   readonly shelf: Shelf;
@@ -35,6 +35,7 @@ export function Journal(props: Props): ReactNode {
   const [busy,setBusy] = useState(false);
   const [loading,setLoading] = useState(false);
   const [draft,setDraft] = useState<CompanionRecordInput | undefined>(props.draft);
+  const [validity,setValidity] = useState("");
   const [selected,setSelected] = useState(props.selected);
   const [history,setHistory] = useState<readonly CompanionRecord[]>([]);
   const [source,setSource] = useState<CompanionMessage | null>(null);
@@ -85,6 +86,10 @@ export function Journal(props: Props): ReactNode {
     return () => { live = false; };
   }, [draft?.messageId]);
 
+  // The date input shows the stored UTC calendar day. Changing the kind or opening another
+  // draft resets the local text; untouched existing instants stay byte-for-byte unchanged.
+  useEffect(() => { setValidity(""); }, [draft?.id, draft?.kind, draft?.validUntil, !!draft]);
+
   const close = () => {
     if (busy) return;
     if (draft && !props.draft) setDraft(undefined);
@@ -94,7 +99,9 @@ export function Journal(props: Props): ReactNode {
   };
   const save = async (input: CompanionRecordInput) => {
     setBusy(true); setError("");
-    const res = await personal.save(input);
+    const payload = {...input, text: input.text.trim()} as CompanionRecordInput & {validUntil?: string | null};
+    if (payload.kind !== "memory") delete payload.validUntil;
+    const res = await personal.save(payload);
     setBusy(false);
     if (!res.ok) return setError(res.message);
     const msg = labels[input.kind] + "已保存";
@@ -137,7 +144,7 @@ export function Journal(props: Props): ReactNode {
     {draft ? <>
       {!draft.id && draft.kind !== "origin" && <SfSelect<Kind> ariaLabel="记录类别" value={draft.kind}
         options={([ "memory","commitment","reflection" ] as const).map(value=>({value,label:labels[value]}))}
-        onChange={kind=>setDraft({...draft,kind,done:false,dueAt:null})}/>}
+        onChange={kind=>{setValidity("");setDraft({...draft,kind,done:false,dueAt:null,validUntil:undefined});}}/>}
       {draft.kind==="origin" && <label className="sf-hm-file">选择 Markdown 或文本文件
         <input type="file" accept=".md,.txt,text/plain,text/markdown" disabled={busy} onChange={e=>{const f=e.target.files?.[0];if(f) void file(f);}}/>
       </label>}
@@ -147,6 +154,17 @@ export function Journal(props: Props): ReactNode {
       {draft.kind==="commitment" && <label className="sf-hm-row">提醒时间（选填）
         <input className="sf-input" type="datetime-local" value={localTime(draft.dueAt,true)}
           onChange={e=>setDraft({...draft,dueAt:e.target.value ? new Date(e.target.value).toISOString() : null})}/></label>}
+      {draft.kind==="memory" && <>
+        <div className="sf-hm-row">
+          <label htmlFor="sf-journal-validity">保留至（选填，按 UTC 当日结束）</label>
+          <input id="sf-journal-validity" className="sf-input" type="date" disabled={busy}
+            value={validity || validUntilDate(draft.validUntil ?? null)}
+            onChange={e=>{const value=e.target.value;setValidity(value);setDraft({...draft,validUntil:value || null});}}/>
+          {(validity || validUntilDate(draft.validUntil ?? null)) && <button type="button" className="sf-btn sf-btn-sm"
+            disabled={busy} onClick={()=>{setValidity("");setDraft({...draft,validUntil:null});}}>清除</button>}
+        </div>
+        <small className="sf-hm-muted">留空表示长期有效；过期后不再进入回答，仍可在这里查看、续期或遗忘。</small>
+      </>}
       {draft.messageId && source && source.id === draft.messageId && <details className="sf-hm-evidence">
         <summary>{draft.id ? "原消息 · 修订依据" : "来源消息"} · {source.role==="user"?"我":"SuperFish"}</summary>
         <p className="sf-hm-prose">{source.text}</p>
@@ -155,6 +173,8 @@ export function Journal(props: Props): ReactNode {
       <div className="sf-hm-row"><strong>{labels[entry.kind]} · 第 {entry.version} 版</strong>
         <span className="sf-hm-muted">{localTime(entry.updatedAt)}</span>
         {entry.kind==="commitment" && <span>{entry.done?"已完成":localTime(entry.dueAt)||"未定时间"}</span>}</div>
+      {entry.kind==="memory" && entry.validUntil && <small className="sf-hm-muted">
+        {entry.expired ? "已过期" : "保留至"} · {localTime(entry.validUntil)}</small>}
       <p className="sf-hm-prose">{entry.text}</p>
       <div className="sf-hm-row">
         {entry.kind==="origin" && <button className="sf-btn sf-btn-primary" onClick={()=>props.onAttach(entry)}>附到当前对话</button>}
@@ -164,7 +184,7 @@ export function Journal(props: Props): ReactNode {
       </div>
       <p className="sf-hm-muted">删除后不影响原对话和已有备份。</p>
       {source && <details><summary>查看来源消息 · {source.role==="user"?"我":"SuperFish"}</summary><p className="sf-hm-prose">{source.text}</p></details>}
-      {history.slice(1).map(v=><details key={v.version}><summary>第 {v.version} 版 · {localTime(v.updatedAt)} {v.done?"已完成":localTime(v.dueAt)}</summary><p className="sf-hm-prose">{v.text}</p>
+      {history.slice(1).map(v=><details key={v.version}><summary>第 {v.version} 版 · {localTime(v.updatedAt)} {v.done?"已完成":localTime(v.dueAt)}{v.kind==="memory"&&v.validUntil?" · 保留至 "+localTime(v.validUntil):""}</summary><p className="sf-hm-prose">{v.text}</p>
         <button className="sf-btn sf-btn-sm" disabled={busy} onClick={()=>setDraft({...v,version:entry.version})}>用这版修订</button></details>)}
     </>) : <>
       <div className="sf-hm-row">{shelves.map(k=><button key={k} className={"sf-btn sf-btn-sm "+(shelf===k?"sf-btn-ink":"sf-btn-ghost")}
@@ -180,7 +200,7 @@ export function Journal(props: Props): ReactNode {
         {items.slice(0,pageSize).map(item=><div className="sf-hm-row" key={item.id}>
           <button className="sf-hm-item" disabled={loading||busy} onClick={()=>"title" in item ? props.onOpen(item):setSelected(item.id)}>
             <span>{"title" in item?item.title:item.text}</span>
-            <small>{"done" in item && (item.done?"已完成 · ":item.dueAt?"到期 "+localTime(item.dueAt)+" · ":"")}{localTime(item.updatedAt)}</small>
+            <small>{"done" in item && item.kind==="memory" && item.expired ? "已过期 · " : ""}{"done" in item && (item.done?"已完成 · ":item.dueAt?"到期 "+localTime(item.dueAt)+" · ":"")}{localTime(item.updatedAt)}</small>
           </button>
           {"title" in item && <SfConfirmAction label="删除" busy={busy} disabled={loading} confirmLabel="永久删除对话" onConfirm={()=>remove(item.id,true)}/>}
         </div>)}
