@@ -445,6 +445,33 @@ export { tryHandleEvolutionAnalysisRoutes } from "./routes/evolution-analysis-ro
 export { buildAnalysisToolDefinitions } from "./analysis-tools.ts";
 export { createRouteContext } from "./route-helpers.ts";
 export { CompanionStore } from "../storage/companion-store.ts";
+// Gate1 P1-1a: narrow Companion identity/self-revision authority exports for later host wiring
+// and the ContextAssembler. They do not include any tool permission, route or prompt injection.
+export {
+  COMPANION_CONSTITUTION,
+  COMPANION_CONSTITUTION_VERSION,
+  COMPANION_SAFE_FALLBACK_PERSONA,
+  CompanionSelfError,
+} from "../domain/companion-self.ts";
+export { CompanionSelfStore } from "../storage/companion-self-store.ts";
+export type {
+  CompanionIdentity,
+  CompanionSelfActor,
+  CompanionSelfContent,
+  CompanionSelfEffective,
+  CompanionSelfRevision,
+  CompanionSelfRevisionStatus,
+  CompanionSelfSourceRef,
+} from "../domain/companion-self.ts";
+export type {
+  ActivateRevisionInput,
+  CompanionSelfStoreOptions,
+  CreateOwnerRevisionInput,
+  ProposeCompanionRevisionInput,
+  ReviewProposalInput,
+  RollbackInput,
+  WithdrawProposalInput,
+} from "../storage/companion-self-store.ts";
 export {
   admissionStateLookupFromEngine,
   DesktopChatError,

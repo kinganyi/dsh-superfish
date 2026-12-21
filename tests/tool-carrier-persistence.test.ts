@@ -168,7 +168,7 @@ describe("tool carrier persistence (0022_v37_tool_carrier_grants_audit.sql)", ()
 
     const clock = makeClock();
     const first = openStorage();
-    expect(first.storage.getMigrationHealth().control.version).toBe(24);
+    expect(first.storage.getMigrationHealth().control.version).toBe(25);
     const tables = first.storage.controlDb.prepare(
       "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'sf_tool_carrier_%' ORDER BY name",
     ).all().map((row) => String(row.name));
