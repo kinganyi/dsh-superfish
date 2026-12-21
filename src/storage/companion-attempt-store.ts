@@ -470,7 +470,7 @@ export class CompanionAttemptStore {
       const surface = parseSurface(input.surface);
       const delivery = parseDelivery(input.delivery);
       if (typeof input.inputDigest !== "string" || !DIGEST.test(input.inputDigest)) {
-        invalid("inputDigest 必须为 64 位小写 SHA-256 十六进制摘要", { field: "inputDigest" });
+        invalid("inputDigest 必须为固定 64 位小写校验摘要", { field: "inputDigest" });
       }
       const inputDigest = input.inputDigest;
       const now = this.parseNow(input.now);

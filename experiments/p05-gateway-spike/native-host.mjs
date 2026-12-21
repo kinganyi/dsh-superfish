@@ -8,8 +8,8 @@ export const PROVIDER_ID = 'p05-fake-provider';
 export const MODEL_ID = 'p05-fake-model';
 export const PROXY_TOOL_NAME = 'proxy_echo';
 export const COMPLETE_SYSTEM_TEXT = 'P05_NATIVE_SYSTEM_COMPLETE: Isolated spike agent. When asked, call proxy_echo once and then answer with the final text.';
-export const DSH_PACKAGES_DIR = process.env.P05_DSH_PACKAGES_DIR
-  ?? 'I:/app/DSH-Home/app/resources/app.asar/dsh/node_modules/@deepseek-ai';
+export const DSH_PACKAGES_DIR = process.env.P05_DSH_PACKAGES_DIR;
+if (!DSH_PACKAGES_DIR) throw new Error('Set P05_DSH_PACKAGES_DIR to the installed DSH @deepseek-ai packages directory.');
 
 async function load(name) {
   return await import(pathToFileURL(`${DSH_PACKAGES_DIR}/${name}/lib/index.js`).href);

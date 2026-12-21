@@ -6,8 +6,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { clearTimeout } from 'node:timers';
 
-const ASAR = 'I:/app/DSH-Home/app/resources/app.asar/dsh/node_modules/@deepseek-ai/';
-function pkgUrl(name) { return pathToFileURL(`${ASAR}${name}/lib/index.js`).href; }
+const ASAR = process.env.P05_DSH_PACKAGES_DIR;
+if (!ASAR) throw new Error('Set P05_DSH_PACKAGES_DIR to the installed DSH @deepseek-ai packages directory.');
+function pkgUrl(name) { return pathToFileURL(`${ASAR.replace(/[\\/]$/, '')}/${name}/lib/index.js`).href; }
 async function load(name) { return await import(pkgUrl(name)); }
 
 const root = new (await load('cordis')).Context();

@@ -10,8 +10,8 @@ import assert from 'node:assert/strict';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const DSH_PACKAGES_DIR = process.env.P05_DSH_PACKAGES_DIR
-  ?? 'I:/app/DSH-Home/app/resources/app.asar/dsh/node_modules/@deepseek-ai';
+const DSH_PACKAGES_DIR = process.env.P05_DSH_PACKAGES_DIR;
+if (!DSH_PACKAGES_DIR) throw new Error('Set P05_DSH_PACKAGES_DIR to the installed DSH @deepseek-ai packages directory.');
 
 // --- Environment isolation before loading any DSH package --------------------------------
 // Redirect DSH_HOME to an empty scratch location and strip provider/profile env variables. This
@@ -596,12 +596,12 @@ const report = {
     node: process.versions.node,
     chrome: process.versions.chrome ?? null,
     dshInstalledVersion: '0.3.0-rc.4',
-    dshPackagesDir: DSH_PACKAGES_DIR,
+    dshPackagesDir: 'env:P05_DSH_PACKAGES_DIR (installed DSH packages)',
     runMode: 'Electron executable with ELECTRON_RUN_AS_NODE=1',
   },
   isolation: {
-    dshHomeRedirectedTo: EMPTY_HOME,
-    canaryCwd: CANARY_DIR,
+    dshHomeRedirectedTo: 'relative:.empty-dsh-home',
+    canaryCwd: 'relative:canary-cwd',
     canaries: Object.keys(CANARIES),
     notMounted: ['profile', 'credentials', 'real model adapters', 'llm-retry', 'compaction', 'filesystem/fs tools', 'network/web tools', 'MCP', 'skills', 'agent-instructions (AGENTS)', 'user-approval UI', 'terminal/shell', 'http/webserver', 'telemetry'],
     realComposition: ['dsh-llm', 'dsh-session-store', 'dsh-session-data-persisted (no persistence backend => memory)', 'dsh-session-projection', 'dsh-system-prompt', 'dsh-tools', 'dsh-tool-registry-native', 'dsh-agent', 'dsh-agent-loop', 'dsh-token-meter'],
