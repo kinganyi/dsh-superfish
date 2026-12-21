@@ -110,6 +110,52 @@ export interface AvatarBindOptionsPayload {
  * Owner-only read model for the "准备驻点并绑定端点" form. Deliberately summarizes only
  * displayable identifiers: no credentials, keys, worker state, probe details or node secrets.
  */
+/**
+ * Human-readable names for the owner overview. Only display metadata (project / bot / role /
+ * device name) is returned; ids, host, account, profile and workspace stay out of the payload.
+ */
+function buildAvatarDisplayLabels(engine: RouteContext["engine"]): {
+  endpoint(ep: Pick<AvatarEndpointRecord, "membershipId" | "nodeId">): {
+    readonly projectName: string;
+    readonly botName: string;
+    readonly membershipTitle: string;
+    readonly membershipRole: string;
+    readonly nodeName: string;
+  };
+} {
+  const members = new Map<string, { projectName: string; botName: string; membershipTitle: string; membershipRole: string }>();
+  const projectsRes = engine.listProjects();
+  if (projectsRes.ok) {
+    for (const project of projectsRes.data) {
+      const memRes = engine.listProjectMemberships(project.projectId, { includeInactive: true });
+      if (!memRes.ok) continue;
+      for (const m of memRes.data) {
+        members.set(m.membershipId, {
+          projectName: project.name,
+          botName: m.botName,
+          membershipTitle: m.title ?? "",
+          membershipRole: m.role ?? "",
+        });
+      }
+    }
+  }
+  const nodeNames = new Map<string, string>();
+  const nodesRes = engine.listRuntimeNodes();
+  if (nodesRes.ok) for (const n of nodesRes.data) nodeNames.set(n.nodeId, n.name);
+  return {
+    endpoint(ep) {
+      const m = members.get(ep.membershipId);
+      return {
+        projectName: m?.projectName ?? "",
+        botName: m?.botName ?? "",
+        membershipTitle: m?.membershipTitle ?? "",
+        membershipRole: m?.membershipRole ?? "",
+        nodeName: nodeNames.get(ep.nodeId) ?? "",
+      };
+    },
+  };
+}
+
 export function buildAvatarBindOptions(
   engine: RouteContext["engine"],
   endpoints: readonly AvatarEndpointRecord[],
@@ -335,7 +381,15 @@ export async function tryHandleAvatarsRoutes(rctx: RouteContext): Promise<boolea
   }
   const engine = deps.engine;
   if (seg.length === 2 && seg[1] === "overview" && method === "GET") {
-    rctx.sendJson(200, true, svc.getOwnerOverview(), null);
+    const overview = svc.getOwnerOverview();
+    const labels = buildAvatarDisplayLabels(engine);
+    // Plain-language labels for the owner settings page: never expose internal endpoint/node ids as
+    // the primary title. Missing/deleted project or membership falls back to neutral wording in UI.
+    const endpoints = overview.endpoints.map((entry) => ({
+      ...entry,
+      display: labels.endpoint(entry.endpoint),
+    }));
+    rctx.sendJson(200, true, { ...overview, endpoints }, null);
     return true;
   }
   if (seg.length === 2 && seg[1] === "bind-options" && method === "GET") {
