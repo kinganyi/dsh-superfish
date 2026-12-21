@@ -13,8 +13,13 @@ import { Home } from "../src/client/companion/Home.tsx";
 import {
   CAPABILITY_EMPTY_TEXT,
   CAPABILITY_DIALOG_NOTICE,
+  CAPABILITY_HIGH_RISK_TEST_NOTE,
+  CAPABILITY_READONLY_CONFIRM_TEXT,
   CapabilityCenter,
+  capabilityReadonlyErrorText,
+  capabilityReadonlyTestEligible,
   parseCapabilityScopes,
+  pickSafeReadonlyOutput,
 } from "../src/client/companion/CapabilityCenter.tsx";
 import { toolCapabilitiesStyles } from "../src/client/companion/tool-capabilities-styles.ts";
 import type {
@@ -28,6 +33,7 @@ import type {
 
 const CAP_PATH = "/superfish/api/companion/tool-capabilities";
 const CONFIGURE_PATH = `${CAP_PATH}/owner/configure`;
+const INVOKE_PATH = `${CAP_PATH}/owner/invoke-readonly`;
 const HISTORY_PATH = `${CAP_PATH}/history`;
 const AUDIT_PATH = `${CAP_PATH}/audit`;
 const META = { ts: "2026-12-21T00:00:02.000Z", durationMs: 1 } as const;
@@ -81,6 +87,7 @@ interface CapturedRequest {
 type ConfigureHandler = (req: CapturedRequest, body: Record<string, unknown>) => FakeResult | Promise<FakeResult>;
 type HistoryHandler = (req: CapturedRequest, query: URLSearchParams) => FakeResult | Promise<FakeResult>;
 type AuditHandler = (req: CapturedRequest, query: URLSearchParams) => FakeResult | Promise<FakeResult>;
+type InvokeHandler = (req: CapturedRequest, body: Record<string, unknown>) => FakeResult | Promise<FakeResult>;
 
 function envelope(data: unknown): unknown {
   return { ok: true, data, error: null, meta: META };
@@ -111,6 +118,7 @@ const env = {
   home: (() => homeSnapshot()) as () => HomeSnapshot,
   capabilities: (() => okReply(EMPTY_SNAPSHOT)) as () => FakeResult | Promise<FakeResult>,
   configure: ((_req, _body) => failReply(500, "UNEXPECTED_CONFIGURE")) as ConfigureHandler,
+  invoke: ((_req, _body) => failReply(500, "UNEXPECTED_INVOKE")) as InvokeHandler,
   history: ((_req, query) => okReply({
     capabilityId: query.get("capabilityId") ?? "cp_readnotes",
     items: [], limit: Number(query.get("limit") ?? "10"), offset: Number(query.get("offset") ?? "0"), hasMore: false,
@@ -125,6 +133,7 @@ function installFetch(): void {
   env.home = () => homeSnapshot();
   env.capabilities = () => okReply(EMPTY_SNAPSHOT);
   env.configure = () => failReply(500, "UNEXPECTED_CONFIGURE");
+  env.invoke = () => failReply(500, "UNEXPECTED_INVOKE");
   env.history = (_req, query) => okReply({
     capabilityId: query.get("capabilityId") ?? "cp_readnotes",
     items: [], limit: Number(query.get("limit") ?? "10"), offset: Number(query.get("offset") ?? "0"), hasMore: false,
@@ -157,6 +166,8 @@ function installFetch(): void {
       result = await env.capabilities();
     } else if (parsed.pathname === CONFIGURE_PATH && method === "POST") {
       result = await env.configure(record, (parsedBody as Record<string, unknown> | undefined) ?? {});
+    } else if (parsed.pathname === INVOKE_PATH && method === "POST") {
+      result = await env.invoke(record, (parsedBody as Record<string, unknown> | undefined) ?? {});
     } else if (parsed.pathname === HISTORY_PATH && method === "GET") {
       result = await env.history(record, parsed.searchParams);
     } else if (parsed.pathname === AUDIT_PATH && method === "GET") {
@@ -527,5 +538,222 @@ describe("Home integration — 工具能力 entry and legacy buttons", () => {
       .toEqual(["历史对话", "记录", "主页对话设置", "她的自我", "核心记忆", "工具能力", "对话摘要"]);
     expect(screen.getByRole("button", { name: "工具能力" })).toBeTruthy();
     expect(callsTo("GET", CAP_PATH)).toHaveLength(1);
+  });
+});
+
+describe("CapabilityCenter — owner-confirmed single read-only test", () => {
+  it("U12: only production-ready safe read capabilities with an enabled, unexpired config get 测试只读读取; write/unconfigured/disabled/expired get none", async () => {
+    const disabledRead: ToolCapabilityDto = {
+      ...READ_CAP, id: "cp_readdisabled", displayName: "只读禁用",
+      ownerConfig: makeOwnerConfig({ capabilityId: "cp_readdisabled", enabled: false }),
+    };
+    const expiredRead: ToolCapabilityDto = {
+      ...READ_CAP, id: "cp_readexpired", displayName: "只读过期",
+      ownerConfig: makeOwnerConfig({ capabilityId: "cp_readexpired", expiresAt: "2020-01-01T00:00:00.000Z" }),
+    };
+    const unconfiguredRead: ToolCapabilityDto = {
+      ...READ_CAP, id: "cp_readunconf", displayName: "只读未配置", ownerConfig: null,
+    };
+    const notReadyRead: ToolCapabilityDto = {
+      ...READ_CAP, id: "cp_readnotready", displayName: "只读未就绪", productionReady: false,
+    };
+    env.capabilities = () => okReply(snapshotWith(
+      READ_CAP, WRITE_CAP, disabledRead, expiredRead, unconfiguredRead, notReadyRead,
+    ));
+    const { container } = renderCenter();
+    const dialog = await openCenter();
+    await within(dialog).findByText("只读笔记");
+    const readCard = cardFor(container, READ_CAP.id);
+    expect(within(readCard).getByRole("button", { name: "测试只读读取：只读笔记" })).toBeTruthy();
+    for (const id of [WRITE_CAP.id, disabledRead.id, expiredRead.id, unconfiguredRead.id, notReadyRead.id]) {
+      const card = cardFor(container, id);
+      expect(within(card).queryByRole("button", { name: /测试只读读取/ }), id).toBeNull();
+      expect(within(card).queryByLabelText(/只读测试 scope/), id).toBeNull();
+    }
+    expect(within(cardFor(container, WRITE_CAP.id)).getByText(CAPABILITY_HIGH_RISK_TEST_NOTE, { exact: false })).toBeTruthy();
+    expect(within(dialog).queryByText(CAPABILITY_READONLY_CONFIRM_TEXT)).toBeNull();
+    expect(callsTo("POST", INVOKE_PATH)).toHaveLength(0);
+    const fixedNow = Date.parse("2026-01-01T00:00:00.000Z");
+    expect(capabilityReadonlyTestEligible(READ_CAP, fixedNow)).toBe(true);
+    expect(capabilityReadonlyTestEligible(WRITE_CAP, fixedNow)).toBe(false);
+    expect(capabilityReadonlyTestEligible(disabledRead, fixedNow)).toBe(false);
+    expect(capabilityReadonlyTestEligible(expiredRead, fixedNow)).toBe(false);
+    expect(capabilityReadonlyTestEligible(unconfiguredRead, fixedNow)).toBe(false);
+    expect(capabilityReadonlyTestEligible(notReadyRead, fixedNow)).toBe(false);
+  });
+
+  it("U13: 测试只读读取 opens an inline second confirmation; cancel sends 0 POST; the first allowed scope is prefilled and editable; a wrong scope is blocked locally", async () => {
+    const multi: ToolCapabilityDto = {
+      ...READ_CAP, ownerConfig: makeOwnerConfig({ allowedScopes: ["notes:read", "notes:write"] }),
+    };
+    env.capabilities = () => okReply(snapshotWith(multi));
+    const { container } = renderCenter();
+    const dialog = await openCenter();
+    await within(dialog).findByText("只读笔记");
+    const readCard = cardFor(container, READ_CAP.id);
+    expect(within(dialog).getByText(CAPABILITY_DIALOG_NOTICE)).toBeTruthy();
+    expect(callsTo("POST", INVOKE_PATH)).toHaveLength(0);
+
+    fireEvent.click(within(readCard).getByRole("button", { name: "测试只读读取：只读笔记" }));
+    expect(within(readCard).getByText(CAPABILITY_READONLY_CONFIRM_TEXT)).toBeTruthy();
+    expect(within(dialog).getByText(CAPABILITY_DIALOG_NOTICE)).toBeTruthy();
+    const scopeInput = within(readCard).getByLabelText("只读测试 scope：只读笔记") as HTMLInputElement;
+    expect(scopeInput.value).toBe("notes:read");
+    expect(within(readCard).getByRole("button", { name: "确认执行一次只读读取：只读笔记" })).toBeTruthy();
+    expect(callsTo("POST", INVOKE_PATH)).toHaveLength(0);
+
+    fireEvent.click(within(readCard).getByRole("button", { name: "取消只读读取：只读笔记" }));
+    expect(within(readCard).queryByText(CAPABILITY_READONLY_CONFIRM_TEXT)).toBeNull();
+    expect(within(readCard).queryByLabelText("只读测试 scope：只读笔记")).toBeNull();
+    expect(callsTo("POST", INVOKE_PATH)).toHaveLength(0);
+
+    fireEvent.click(within(readCard).getByRole("button", { name: "测试只读读取：只读笔记" }));
+    const reopened = within(readCard).getByLabelText("只读测试 scope：只读笔记") as HTMLInputElement;
+    expect(reopened.value).toBe("notes:read");
+    fireEvent.change(reopened, { target: { value: "global:read" } });
+    fireEvent.click(within(readCard).getByRole("button", { name: "确认执行一次只读读取：只读笔记" }));
+    await within(readCard).findByText("只读测试的 scope 必须是当前配置允许的精确值，未发送请求。");
+    expect(callsTo("POST", INVOKE_PATH)).toHaveLength(0);
+    expect(within(readCard).getByText(CAPABILITY_READONLY_CONFIRM_TEXT)).toBeTruthy();
+    expect((within(readCard).getByLabelText("只读测试 scope：只读笔记") as HTMLInputElement).value).toBe("global:read");
+    expect(callsTo("GET", CAP_PATH)).toHaveLength(1);
+    expect(callsTo("POST", CONFIGURE_PATH)).toHaveLength(0);
+  });
+
+  it("U14: confirm sends exactly one POST {capabilityId,scope,confirm:true}, shows busy, blocks duplicates, renders only whitelisted output safely and shows a notice", async () => {
+    const multi: ToolCapabilityDto = {
+      ...READ_CAP, ownerConfig: makeOwnerConfig({ allowedScopes: ["notes:read", "notes:write"] }),
+    };
+    env.capabilities = () => okReply(snapshotWith(multi));
+    let resolveInvoke: (value: FakeResult) => void = () => {};
+    const pending = new Promise<FakeResult>((resolve) => { resolveInvoke = resolve; });
+    let invokeBodies: Array<Record<string, unknown>> = [];
+    env.invoke = (_req, body) => { invokeBodies.push(body); return pending; };
+    const { container } = renderCenter();
+    const dialog = await openCenter();
+    await within(dialog).findByText("只读笔记");
+    const readCard = cardFor(container, READ_CAP.id);
+    fireEvent.click(within(readCard).getByRole("button", { name: "测试只读读取：只读笔记" }));
+    fireEvent.change(within(readCard).getByLabelText("只读测试 scope：只读笔记"), { target: { value: "notes:write" } });
+    fireEvent.click(within(readCard).getByRole("button", { name: "确认执行一次只读读取：只读笔记" }));
+
+    await waitFor(() => expect(callsTo("POST", INVOKE_PATH)).toHaveLength(1));
+    expect(invokeBodies).toEqual([{ capabilityId: "cp_readnotes", scope: "notes:write", confirm: true }]);
+    expect(Object.keys(callsTo("POST", INVOKE_PATH)[0]!.body as object).sort()).toEqual(["capabilityId", "confirm", "scope"]);
+    const post = callsTo("POST", INVOKE_PATH)[0]!;
+    expect(post.headers["content-type"]).toContain("application/json");
+
+    const busyBtn = within(readCard).getByRole("button", { name: "确认执行一次只读读取：只读笔记" });
+    expect(busyBtn.hasAttribute("disabled")).toBe(true);
+    expect(busyBtn.textContent).toContain("正在执行只读读取");
+    expect(within(readCard).getByRole("button", { name: "取消只读读取：只读笔记" }).hasAttribute("disabled")).toBe(true);
+    fireEvent.click(busyBtn);
+    fireEvent.click(busyBtn);
+    expect(callsTo("POST", INVOKE_PATH)).toHaveLength(1);
+
+    const hostile = '<img src=x onerror="window.__capPwned=1">';
+    resolveInvoke(okReply({
+      outcome: "executed",
+      output: {
+        service: "superfish", companion: hostile, readOnly: true,
+        token: "sk-secret-ui", html: "<script>window.__capPwned2=2</script>",
+      },
+      auditId: "ci_ui_audit_1", durationMs: 7, executedVia: "owner_confirmed",
+    }));
+    const resultRegion = await within(readCard).findByRole("region", { name: "只读读取结果：只读笔记" });
+    expect(resultRegion.textContent).toContain("主人确认（owner_confirmed）");
+    expect(resultRegion.textContent).toContain("ci_ui_audit_1");
+    expect(resultRegion.textContent).toContain("耗时 7 ms");
+    expect(resultRegion.textContent).toContain('"companion": "<img src=x onerror=');
+    expect(resultRegion.textContent).toContain("window.__capPwned=1");
+    expect(resultRegion.textContent).not.toContain("sk-secret-ui");
+    expect(resultRegion.textContent).not.toContain('"token"');
+    expect(resultRegion.textContent).not.toContain('"html"');
+    expect(container.querySelector("img")).toBeNull();
+    expect(container.querySelector("script")).toBeNull();
+    expect((window as unknown as Record<string, unknown>).__capPwned).toBeUndefined();
+    expect((window as unknown as Record<string, unknown>).__capPwned2).toBeUndefined();
+
+    await within(dialog).findByText("已由主人确认执行一次只读读取。");
+    expect(within(dialog).getByText(CAPABILITY_DIALOG_NOTICE)).toBeTruthy();
+    expect(within(readCard).queryByText(CAPABILITY_READONLY_CONFIRM_TEXT)).toBeNull();
+    await waitFor(() => expect(within(readCard).getByRole("button", { name: "测试只读读取：只读笔记" }).hasAttribute("disabled")).toBe(false));
+    expect(callsTo("POST", INVOKE_PATH)).toHaveLength(1);
+    expect(callsTo("GET", CAP_PATH)).toHaveLength(1);
+    expect(callsTo("POST", CONFIGURE_PATH)).toHaveLength(0);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(callsTo("POST", INVOKE_PATH)).toHaveLength(1);
+  });
+
+  it("U15: a failed invoke shows a fixed safe message, keeps the confirmation and edited scope, and does not retry or refetch", async () => {
+    const multi: ToolCapabilityDto = {
+      ...READ_CAP, ownerConfig: makeOwnerConfig({ allowedScopes: ["notes:read", "notes:write"] }),
+    };
+    env.capabilities = () => okReply(snapshotWith(multi));
+    let invokeCount = 0;
+    env.invoke = () => {
+      invokeCount += 1;
+      if (invokeCount === 1) {
+        return okReply({
+          outcome: "executed",
+          output: { service: "superfish", companion: "online", readOnly: true },
+          auditId: "ci_prior_success", durationMs: 2, executedVia: "owner_confirmed",
+        });
+      }
+      return failReply(429, "CAPABILITY_BUDGET_EXCEEDED", "raw-provider-error-secret <script>window.__failPwned=1</script>");
+    };
+    const { container } = renderCenter();
+    const dialog = await openCenter();
+    await within(dialog).findByText("只读笔记");
+    const readCard = cardFor(container, READ_CAP.id);
+    fireEvent.click(within(readCard).getByRole("button", { name: "测试只读读取：只读笔记" }));
+    fireEvent.change(within(readCard).getByLabelText("只读测试 scope：只读笔记"), { target: { value: "notes:write" } });
+    fireEvent.click(within(readCard).getByRole("button", { name: "确认执行一次只读读取：只读笔记" }));
+    await within(readCard).findByTestId("capability-readonly-result");
+    expect(within(readCard).getByText("ci_prior_success", { exact: false })).toBeTruthy();
+    expect(callsTo("POST", INVOKE_PATH)).toHaveLength(1);
+
+    // A second attempt that fails must clear the previous success summary and keep the form.
+    fireEvent.click(within(readCard).getByRole("button", { name: "测试只读读取：只读笔记" }));
+    fireEvent.change(within(readCard).getByLabelText("只读测试 scope：只读笔记"), { target: { value: "notes:write" } });
+    fireEvent.click(within(readCard).getByRole("button", { name: "确认执行一次只读读取：只读笔记" }));
+    await within(readCard).findByText("该能力的调用预算已用尽，请稍后再试。");
+    expect(within(readCard).queryByText(/raw-provider-error-secret/)).toBeNull();
+    expect(container.querySelector("script")).toBeNull();
+    expect((window as unknown as Record<string, unknown>).__failPwned).toBeUndefined();
+    expect(within(readCard).getByText(CAPABILITY_READONLY_CONFIRM_TEXT)).toBeTruthy();
+    expect((within(readCard).getByLabelText("只读测试 scope：只读笔记") as HTMLInputElement).value).toBe("notes:write");
+    expect(within(readCard).queryByTestId("capability-readonly-result")).toBeNull();
+    expect(within(readCard).queryByText("ci_prior_success", { exact: false })).toBeNull();
+    await waitFor(() => expect(within(readCard).getByRole("button", { name: "确认执行一次只读读取：只读笔记" }).hasAttribute("disabled")).toBe(false));
+    expect(callsTo("POST", INVOKE_PATH)).toHaveLength(2);
+    expect(callsTo("GET", CAP_PATH)).toHaveLength(1);
+    expect(capabilityReadonlyErrorText("CAPABILITY_BUDGET_EXCEEDED")).toBe("该能力的调用预算已用尽，请稍后再试。");
+    expect(capabilityReadonlyErrorText("SOME_UNKNOWN_CODE")).toBe("只读测试未完成，请稍后重试。");
+  });
+
+  it("U16: a response whose output fails the client whitelist is hidden with a fixed error, keeps the confirmation and never renders unknown fields", async () => {
+    env.capabilities = () => okReply(snapshotWith(READ_CAP));
+    env.invoke = () => okReply({
+      outcome: "executed",
+      output: { service: "superfish", readOnly: true, status: 123, secret: "sk-secret-ui", html: "<b>x</b>" },
+      auditId: "ci_bad_output", durationMs: 1, executedVia: "owner_confirmed",
+    });
+    const { container } = renderCenter();
+    const dialog = await openCenter();
+    await within(dialog).findByText("只读笔记");
+    const readCard = cardFor(container, READ_CAP.id);
+    fireEvent.click(within(readCard).getByRole("button", { name: "测试只读读取：只读笔记" }));
+    fireEvent.click(within(readCard).getByRole("button", { name: "确认执行一次只读读取：只读笔记" }));
+    await within(readCard).findByText("只读测试返回结果不符合安全约束，已隐藏。");
+    expect(within(readCard).queryByTestId("capability-readonly-result")).toBeNull();
+    expect(within(readCard).getByText(CAPABILITY_READONLY_CONFIRM_TEXT)).toBeTruthy();
+    expect(within(dialog).queryByText(/sk-secret-ui|ci_bad_output/)).toBeNull();
+    expect(callsTo("POST", INVOKE_PATH)).toHaveLength(1);
+    expect(pickSafeReadonlyOutput({ service: "other", readOnly: true })).toBeNull();
+    expect(pickSafeReadonlyOutput({ service: "superfish", readOnly: true, extra: "x" }))
+      .toEqual({ service: "superfish", readOnly: true });
+    expect(pickSafeReadonlyOutput({ service: "superfish", readOnly: true, companion: "online" }))
+      .toEqual({ service: "superfish", readOnly: true, companion: "online" });
   });
 });

@@ -104,6 +104,34 @@ export interface ToolCapabilityConfigureResultDto {
   readonly ownerConfig: ToolCapabilityOwnerConfigDto;
 }
 
+/**
+ * Safe owner-confirmed read-only Gateway DTOs. `output` is the fixed whitelist projection only;
+ * the UI must never render unknown server fields or raw HTML.
+ */
+export type ToolCapabilityExecutedViaDto = "owner_confirmed" | "auto_allowed";
+
+export interface ToolCapabilityReadonlyOutputDto {
+  readonly service: "superfish";
+  readonly companion?: string;
+  readonly status?: string;
+  readonly readOnly: true;
+  readonly version?: string;
+}
+
+export interface ToolCapabilityReadonlyInvokeRequest {
+  readonly capabilityId: string;
+  readonly scope: string;
+  readonly confirm: true;
+}
+
+export interface ToolCapabilityReadonlyInvokeResultDto {
+  readonly outcome: "executed";
+  readonly output: ToolCapabilityReadonlyOutputDto;
+  readonly auditId: string;
+  readonly durationMs: number;
+  readonly executedVia: ToolCapabilityExecutedViaDto;
+}
+
 const BASE = "/companion/tool-capabilities";
 
 export function fetchToolCapabilities(): Promise<FetchResult<ToolCapabilitiesSnapshotDto>> {
@@ -136,6 +164,16 @@ export function configureToolCapability(
   body: ToolCapabilityConfigureRequest,
 ): Promise<FetchResult<ToolCapabilityConfigureResultDto>> {
   return fetchSuperfish<ToolCapabilityConfigureResultDto>(`${BASE}/owner/configure`, {
+    ...jsonRequestInit(body),
+    timeoutMs: 15_000,
+  });
+}
+
+/** Explicit owner-confirmed single read-only execution; never called automatically or polled. */
+export function invokeToolCapabilityReadonly(
+  body: ToolCapabilityReadonlyInvokeRequest,
+): Promise<FetchResult<ToolCapabilityReadonlyInvokeResultDto>> {
+  return fetchSuperfish<ToolCapabilityReadonlyInvokeResultDto>(`${BASE}/owner/invoke-readonly`, {
     ...jsonRequestInit(body),
     timeoutMs: 15_000,
   });

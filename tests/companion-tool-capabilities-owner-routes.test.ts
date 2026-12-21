@@ -4,16 +4,22 @@
  * test-only manifests through the trusted host store entrypoint; nothing here is production
  * registration, discovery, grants or execution.
  */
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CompanionCapabilityRegistryStore } from "../src/storage/companion-capability-registry-store.ts";
+import { CompanionCapabilityInvocationStore } from "../src/storage/companion-capability-invocation-store.ts";
 import {
   CompanionToolCapabilitiesService,
   companionCapabilityErrorMessage,
   type CompanionToolCapabilitiesSnapshot,
 } from "../src/app/companion-tool-capabilities-service.ts";
+import { CompanionCapabilityGateway, type CompanionCapabilityHandler } from "../src/app/companion-capability-gateway.ts";
+import {
+  COMPANION_BUILTIN_SYSTEM_STATUS_STABLE_KEY,
+  registerCompanionBuiltinCapabilities,
+} from "../src/app/companion-capability-builtin.ts";
 import { openSqlite, type SqlDatabase } from "../src/storage/sqlite-engine.ts";
 import {
   createPanelRequestHandler,
@@ -21,7 +27,7 @@ import {
   type PanelRequestHandler,
 } from "../src/host/panel-routes.ts";
 import type { WebServerPeerLike } from "../src/host/route-helpers.ts";
-import type { DomainResult } from "../src/domain/types.ts";
+import { errResult, type DomainResult } from "../src/domain/types.ts";
 import type {
   CompanionCapabilityManifest,
   RegisterCompanionCapabilityInput,
@@ -29,11 +35,13 @@ import type {
 
 const OWNER = "owner";
 const P = "/superfish/api/companion/tool-capabilities";
+const INVOKE_PATH = `${P}/owner/invoke-readonly`;
 const OWNER_PEER: WebServerPeerLike = { id: "human-peer-1", principal: { kind: "owner", id: "human-42" } };
 const PET_PEER: WebServerPeerLike = { id: "pet-peer-1", principal: { kind: "pet", id: "pet-1" } };
 const cleanups: Array<() => void> = [];
 
 afterEach(() => {
+  vi.restoreAllMocks();
   while (cleanups.length > 0) {
     try {
       cleanups.pop()!();
@@ -67,12 +75,17 @@ interface Fixture {
   readonly handler: PanelRequestHandler;
 }
 
-function panelFor(service: CompanionToolCapabilitiesService | undefined, allowLocal = false): PanelRequestHandler {
+function panelFor(
+  service: CompanionToolCapabilitiesService | undefined,
+  allowLocal = false,
+  gateway?: CompanionCapabilityGateway,
+): PanelRequestHandler {
   return createPanelRequestHandler({
     prefix: DEFAULT_PANEL_API_PREFIX,
     engine: {} as never,
     outbox: {} as never,
     ...(service ? { companionToolCapabilitiesService: service } : {}),
+    ...(gateway ? { companionCapabilityGateway: gateway } : {}),
     allowUnauthenticatedLocalOwner: allowLocal,
   } as never);
 }
@@ -195,6 +208,45 @@ function registerRisk(f: Fixture, tag: string, riskClass: RegisterCompanionCapab
 function okHeaders(res: PanelResponse): void {
   expect(res.headers["cache-control"]).toContain("no-store");
   expect(res.headers["x-content-type-options"]).toBe("nosniff");
+}
+
+const SAFE_READ_OUTPUT = (): { service: "superfish"; companion: "online"; readOnly: true } =>
+  ({ service: "superfish", companion: "online", readOnly: true });
+
+interface InvokeFixture extends Fixture {
+  readonly builtin: CompanionCapabilityManifest;
+  readonly invocations: CompanionCapabilityInvocationStore;
+  readonly gateway: CompanionCapabilityGateway;
+  readonly readHandler: ReturnType<typeof vi.fn>;
+}
+
+/** Real built-in manifest + owner auth + host Gateway wired into the real panel handler. */
+function openInvokeFixture(
+  tag = "invoke",
+  handler: CompanionCapabilityHandler = SAFE_READ_OUTPUT,
+): InvokeFixture {
+  const dir = tempDir(tag);
+  const db = openSqlite(join(dir, "control.sqlite"));
+  cleanups.push(() => db.close());
+  const clock = makeClock();
+  const store = new CompanionCapabilityRegistryStore(db, { ownerId: OWNER, now: clock.now });
+  const registered = registerCompanionBuiltinCapabilities(store);
+  if (!registered.ok) throw new Error(`builtin register failed: ${registered.code}`);
+  const invocations = new CompanionCapabilityInvocationStore(db, { ownerId: OWNER, now: clock.now });
+  const readHandler = vi.fn(handler);
+  const gateway = new CompanionCapabilityGateway({
+    registryStore: store,
+    invocationsStore: invocations,
+    handlers: { [COMPANION_BUILTIN_SYSTEM_STATUS_STABLE_KEY]: readHandler },
+    now: clock.now,
+    monotonicNowMs: clock.nowMs,
+  });
+  const service = new CompanionToolCapabilitiesService(store);
+  return {
+    db, clock, store, service,
+    handler: panelFor(service, false, gateway),
+    builtin: registered.data, invocations, gateway, readHandler,
+  };
 }
 
 // ── GET snapshot ─────────────────────────────────────────────────────────────────────────────
@@ -613,6 +665,7 @@ describe("tool-capability routes — auth, disabled runtime and error safety", (
       ["GET", "/history?capabilityId=cp_fixture", undefined],
       ["GET", "/audit", undefined],
       ["POST", "/owner/configure", { capabilityId: "cp_fixture", enabled: true }],
+      ["POST", "/owner/invoke-readonly", { capabilityId: "cp_fixture", scope: "global:read", confirm: true }],
     ] as const) {
       const res = await invokePanel(handler, OWNER_PEER, method, `${P}${path}`, body);
       expect(res.status, `${method} ${path}`).toBe(404);
@@ -643,5 +696,335 @@ describe("tool-capability routes — auth, disabled runtime and error safety", (
     expect(post.status).toBe(500);
     expect(post.text).not.toContain(secret);
     expect(post.body.error.code).toBe("CAPABILITY_STORAGE_FAILED");
+  });
+});
+
+// ── POST /companion/tool-capabilities/owner/invoke-readonly ────────────────────────────────────
+
+function enableRead(f: InvokeFixture, overrides: Record<string, unknown> = {}): void {
+  const result = f.store.configureCapabilityOwner({
+    capabilityId: f.builtin.id,
+    enabled: true,
+    allowAuto: false,
+    allowedScopes: ["global:read"],
+    now: f.clock.now(),
+    ...overrides,
+  });
+  if (!result.ok) throw new Error(`configure failed: ${result.code}: ${result.message}`);
+}
+
+function invocationRows(f: Fixture): Array<Record<string, unknown>> {
+  return f.db.prepare("SELECT * FROM sf_companion_capability_invocations ORDER BY seq ASC").all();
+}
+
+function invokeBody(f: InvokeFixture, overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return { capabilityId: f.builtin.id, scope: "global:read", confirm: true, ...overrides };
+}
+
+describe("POST /companion/tool-capabilities/owner/invoke-readonly — explicit owner-confirmed read-only execution", () => {
+  it("I01: allowAuto=false executes the builtin once; safe DTO, no-store/nosniff and OWNER_CONFIRMED audit; allowAuto=true does not change it", async () => {
+    const f = openInvokeFixture("i01");
+    enableRead(f);
+    const res = await api(f, "POST", "/owner/invoke-readonly", invokeBody(f));
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+    expect(res.body.data).toMatchObject({
+      outcome: "executed",
+      executedVia: "owner_confirmed",
+      output: { service: "superfish", companion: "online", readOnly: true },
+    });
+    expect(typeof res.body.data.auditId).toBe("string");
+    expect(typeof res.body.data.durationMs).toBe("number");
+    expect(res.body.data.output).not.toHaveProperty("token");
+    expect(res.text).not.toMatch(/ownerId|owner_id|"owner"|global:read|token|secret/i);
+    okHeaders(res);
+    expect(f.readHandler).toHaveBeenCalledTimes(1);
+    const firstRows = invocationRows(f);
+    expect(firstRows.map((r) => `${String(r.outcome)}:${String(r.reason_code)}`)).toEqual([
+      "started:OWNER_CONFIRMED", "executed:OWNER_CONFIRMED",
+    ]);
+    expect(firstRows[0]!.config_version).toBe(1);
+    expect(firstRows[1]!.id).toBe(res.body.data.auditId);
+    expect(firstRows[1]!.attempt_id).toBe(firstRows[0]!.attempt_id);
+
+    // allowAuto=true does not change the owner-confirmed channel: same marker and channel.
+    enableRead(f, { allowAuto: true });
+    const second = await api(f, "POST", "/owner/invoke-readonly", invokeBody(f));
+    expect(second.status).toBe(200);
+    expect(second.body.data.executedVia).toBe("owner_confirmed");
+    okHeaders(second);
+    expect(f.readHandler).toHaveBeenCalledTimes(2);
+    expect(invocationRows(f).map((r) => `${String(r.outcome)}:${String(r.reason_code)}`)).toEqual([
+      "started:OWNER_CONFIRMED", "executed:OWNER_CONFIRMED",
+      "started:OWNER_CONFIRMED", "executed:OWNER_CONFIRMED",
+    ]);
+  });
+
+  it("I02: strict body — missing/false/non-boolean confirm, unknown or forged actor/owner/approval fields, wrong scope/id shapes are 400 with zero audit or handler", async () => {
+    const f = openInvokeFixture("i02");
+    enableRead(f);
+    const badObjects: unknown[] = [
+      {},
+      { capabilityId: f.builtin.id, scope: "global:read" },
+      { capabilityId: f.builtin.id, scope: "global:read", confirm: false },
+      { capabilityId: f.builtin.id, scope: "global:read", confirm: "true" },
+      { capabilityId: f.builtin.id, scope: "global:read", confirm: 1 },
+      invokeBody(f, { actor: "owner" }),
+      invokeBody(f, { ownerId: "other-owner" }),
+      invokeBody(f, { approvedBy: "owner" }),
+      invokeBody(f, { allowAuto: true }),
+      invokeBody(f, { ownerConfirmed: true }),
+      invokeBody(f, { args: { query: "x" } }),
+      invokeBody(f, { now: "2026-01-01T00:00:00.000Z" }),
+      invokeBody(f, { note: "please" }),
+      invokeBody(f, { scope: " global:read" }),
+      invokeBody(f, { scope: "global:read " }),
+      invokeBody(f, { scope: "global:*" }),
+      invokeBody(f, { scope: "" }),
+      invokeBody(f, { capabilityId: "not-an-id" }),
+      invokeBody(f, { capabilityId: "cp_missing", extra: 1 }),
+    ];
+    for (const body of badObjects) {
+      const res = await api(f, "POST", "/owner/invoke-readonly", body);
+      expect(res.status, JSON.stringify(body)).toBe(400);
+      expect(res.body.ok).toBe(false);
+      expect(res.body.error, JSON.stringify(body)).toEqual({
+        code: "CAPABILITY_INVALID",
+        message: companionCapabilityErrorMessage("CAPABILITY_INVALID"),
+      });
+      okHeaders(res);
+    }
+    for (const body of [null, [], "text", 7]) {
+      const res = await api(f, "POST", "/owner/invoke-readonly", body);
+      expect(res.status, JSON.stringify(body)).toBe(400);
+      expect(res.body.ok).toBe(false);
+      okHeaders(res);
+    }
+    expect(f.readHandler).not.toHaveBeenCalled();
+    expect(invocationRows(f)).toHaveLength(0);
+  });
+
+  it("I03: no owner (anonymous, pairing Bearer, pet peer) is 403 with zero handler and zero audit", async () => {
+    const f = openInvokeFixture("i03");
+    enableRead(f);
+    const body = invokeBody(f);
+    const anon = await invokePanel(f.handler, undefined, "POST", INVOKE_PATH, body);
+    expect(anon.status).toBe(403);
+    expect(anon.body.error.code).toBe("OWNER_REQUIRED");
+    okHeaders(anon);
+    const bearer = await invokePanel(f.handler, undefined, "POST", INVOKE_PATH, body, {
+      authorization: "Bearer sf_pairing_secret_token_123",
+    });
+    expect(bearer.status).toBe(403);
+    expect(bearer.text).not.toContain("sf_pairing_secret_token_123");
+    okHeaders(bearer);
+    const pet = await api(f, "POST", "/owner/invoke-readonly", body, PET_PEER, {
+      authorization: "Bearer sf_pairing_secret_token_123",
+    });
+    expect(pet.status).toBe(403);
+    expect(pet.body.error.code).toBe("OWNER_REQUIRED");
+    expect(pet.text).not.toContain("sf_pairing_secret_token_123");
+    okHeaders(pet);
+    expect(f.readHandler).not.toHaveBeenCalled();
+    expect(invocationRows(f)).toHaveLength(0);
+  });
+
+  it("I04: missing service or missing Gateway returns 404 COMPANION_CAPABILITY_DISABLED, zero handler", async () => {
+    const body = { capabilityId: "cp_fixture", scope: "global:read", confirm: true };
+    const disabledRes = await invokePanel(panelFor(undefined), OWNER_PEER, "POST", INVOKE_PATH, body);
+    expect(disabledRes.status).toBe(404);
+    expect(disabledRes.body.error).toEqual({
+      code: "COMPANION_CAPABILITY_DISABLED",
+      message: "工具能力配置未启用。",
+    });
+    okHeaders(disabledRes);
+    // Service present but Gateway absent (partial host wiring): the invoke path stays closed.
+    const f = openFixture("i04-gateway-absent");
+    const noGateway = await api(f, "POST", "/owner/invoke-readonly", body);
+    expect(noGateway.status).toBe(404);
+    expect(noGateway.body.error.code).toBe("COMPANION_CAPABILITY_DISABLED");
+    okHeaders(noGateway);
+    expect(rowCount(f, "sf_companion_capability_invocations")).toBe(0);
+  });
+
+  it("I05: unconfigured, disabled, expired and wrong-scope are fixed safe 403 denials with zero handler and no auto fallback", async () => {
+    const f = openInvokeFixture("i05");
+    const denied = { code: "CAPABILITY_DENIED", message: companionCapabilityErrorMessage("CAPABILITY_DENIED") };
+    let res = await api(f, "POST", "/owner/invoke-readonly", invokeBody(f));
+    expect(res.status).toBe(403);
+    expect(res.body.error).toEqual(denied);
+    okHeaders(res);
+
+    enableRead(f);
+    res = await api(f, "POST", "/owner/invoke-readonly", invokeBody(f, { scope: "project:read" }));
+    expect(res.status).toBe(403);
+    expect(res.body.error).toEqual(denied);
+    okHeaders(res);
+
+    enableRead(f, { enabled: false });
+    res = await api(f, "POST", "/owner/invoke-readonly", invokeBody(f));
+    expect(res.status).toBe(403);
+    expect(res.body.error).toEqual(denied);
+    okHeaders(res);
+
+    enableRead(f, { enabled: true, expiresAt: new Date(Date.parse(f.clock.now()) + 60_000).toISOString() });
+    f.clock.advanceSeconds(61);
+    res = await api(f, "POST", "/owner/invoke-readonly", invokeBody(f));
+    expect(res.status).toBe(403);
+    expect(res.body.error).toEqual(denied);
+    expect(res.text).not.toMatch(/DISABLED|EXPIRED|SCOPE_DENIED|reasonCode|configVersion/);
+    okHeaders(res);
+
+    expect(f.readHandler).not.toHaveBeenCalled();
+    expect(invocationRows(f).map((r) => `${String(r.outcome)}:${String(r.reason_code)}`)).toEqual([
+      "denied:DISABLED", "denied:SCOPE_DENIED", "denied:DISABLED", "denied:EXPIRED",
+    ]);
+  });
+
+  it("I06: budget max 1 / 60s — first call 200, second 429 CAPABILITY_BUDGET_EXCEEDED with zero extra handler call", async () => {
+    const f = openInvokeFixture("i06");
+    enableRead(f, { budget: { maxCallsPerWindow: 1, windowSeconds: 60 } });
+    const first = await api(f, "POST", "/owner/invoke-readonly", invokeBody(f));
+    expect(first.status).toBe(200);
+    okHeaders(first);
+    const second = await api(f, "POST", "/owner/invoke-readonly", invokeBody(f));
+    expect(second.status).toBe(429);
+    expect(second.body.error).toEqual({
+      code: "CAPABILITY_BUDGET_EXCEEDED",
+      message: companionCapabilityErrorMessage("CAPABILITY_BUDGET_EXCEEDED"),
+    });
+    expect(second.text).not.toContain('"output"');
+    okHeaders(second);
+    expect(f.readHandler).toHaveBeenCalledTimes(1);
+    expect(invocationRows(f).map((r) => `${String(r.outcome)}:${String(r.reason_code)}`)).toEqual([
+      "started:OWNER_CONFIRMED", "executed:OWNER_CONFIRMED", "budget_exceeded:BUDGET_EXCEEDED",
+    ]);
+  });
+
+  it("I07: write / egress / execute capabilities are refused with a fixed 400 and zero handler even with owner config and a handler", async () => {
+    const f = openInvokeFixture("i07");
+    const caps = [
+      registerCap(f, {
+        sourceId: "fixture.write", toolName: "invoke_write", displayName: "写入测试能力",
+        riskClass: "write", effectKind: "local_write", idempotent: false,
+      }),
+      registerCap(f, {
+        sourceId: "fixture.egress", toolName: "invoke_egress", displayName: "外发测试能力",
+        riskClass: "egress", effectKind: "network", idempotent: false,
+      }),
+      registerCap(f, {
+        sourceId: "fixture.execute", toolName: "invoke_execute", displayName: "执行测试能力",
+        riskClass: "execute", effectKind: "local_exec", idempotent: false,
+      }),
+    ];
+    const handlers: Record<string, ReturnType<typeof vi.fn>> = {};
+    const panelHandlers: Record<string, CompanionCapabilityHandler> = {};
+    for (const cap of caps) {
+      const conf = f.store.configureCapabilityOwner({
+        capabilityId: cap.id, enabled: true, allowAuto: false, allowedScopes: ["global:read"], now: f.clock.now(),
+      });
+      if (!conf.ok) throw new Error(`${cap.stableKey}: ${conf.code}`);
+      handlers[cap.stableKey] = vi.fn(SAFE_READ_OUTPUT);
+      panelHandlers[cap.stableKey] = handlers[cap.stableKey]!;
+    }
+    const gateway = new CompanionCapabilityGateway({
+      registryStore: f.store, invocationsStore: f.invocations,
+      handlers: { [f.builtin.stableKey]: f.readHandler, ...panelHandlers },
+      now: f.clock.now, monotonicNowMs: f.clock.nowMs,
+    });
+    const handler = panelFor(f.service, false, gateway);
+    for (const cap of caps) {
+      const res = await invokePanel(handler, OWNER_PEER, "POST", INVOKE_PATH, {
+        capabilityId: cap.id, scope: "global:read", confirm: true,
+      });
+      expect(res.status, cap.stableKey).toBe(400);
+      expect(res.body.error).toEqual({
+        code: "CAPABILITY_UNSUPPORTED",
+        message: companionCapabilityErrorMessage("CAPABILITY_UNSUPPORTED"),
+      });
+      expect(res.text).not.toContain("UNSUPPORTED_CAPABILITY");
+      okHeaders(res);
+      expect(handlers[cap.stableKey]).not.toHaveBeenCalled();
+    }
+    expect(f.readHandler).not.toHaveBeenCalled();
+    expect(invocationRows(f).map((r) => `${String(r.outcome)}:${String(r.reason_code)}`)).toEqual([
+      "denied:UNSUPPORTED_CAPABILITY", "denied:UNSUPPORTED_CAPABILITY", "denied:UNSUPPORTED_CAPABILITY",
+    ]);
+  });
+
+  it("I08: unknown capability -> 404; safe read capability without a handler -> fixed 400 HANDLER_NOT_FOUND audit, zero execution", async () => {
+    const f = openInvokeFixture("i08");
+    const unknown = await api(f, "POST", "/owner/invoke-readonly", {
+      capabilityId: "cp_missing", scope: "global:read", confirm: true,
+    });
+    expect(unknown.status).toBe(404);
+    expect(unknown.body.error).toEqual({
+      code: "CAPABILITY_NOT_FOUND",
+      message: companionCapabilityErrorMessage("CAPABILITY_NOT_FOUND"),
+    });
+    okHeaders(unknown);
+    expect(invocationRows(f)).toHaveLength(0);
+
+    const cap = registerCap(f, {
+      sourceId: "fixture.nohandler", toolName: "nohandler_read", displayName: "无处理器只读能力",
+    });
+    const conf = f.store.configureCapabilityOwner({
+      capabilityId: cap.id, enabled: true, allowAuto: false, allowedScopes: ["global:read"], now: f.clock.now(),
+    });
+    if (!conf.ok) throw new Error(conf.code);
+    const res = await api(f, "POST", "/owner/invoke-readonly", {
+      capabilityId: cap.id, scope: "global:read", confirm: true,
+    });
+    expect(res.status).toBe(400);
+    expect(res.body.error).toEqual({
+      code: "CAPABILITY_UNSUPPORTED",
+      message: companionCapabilityErrorMessage("CAPABILITY_UNSUPPORTED"),
+    });
+    expect(res.text).not.toMatch(/HANDLER_NOT_FOUND|reasonCode/);
+    okHeaders(res);
+    expect(f.readHandler).not.toHaveBeenCalled();
+    expect(invocationRows(f)).toHaveLength(1);
+    expect(invocationRows(f)[0]).toMatchObject({
+      outcome: "denied", reason_code: "HANDLER_NOT_FOUND", config_version: 1,
+    });
+  });
+
+  it("I09: handler exception -> fixed 500 with no raw error text/output; audit started(OWNER_CONFIRMED)+error(HANDLER_ERROR)", async () => {
+    const f = openInvokeFixture("i09", () => {
+      throw new Error("RAW_HANDLER_ERROR sk-secret123 Bearer abcdefghijkl");
+    });
+    enableRead(f);
+    const res = await api(f, "POST", "/owner/invoke-readonly", invokeBody(f));
+    expect(res.status).toBe(500);
+    expect(res.body.data).toBeNull();
+    expect(res.body.error).toEqual({
+      code: "CAPABILITY_EXECUTION_FAILED",
+      message: companionCapabilityErrorMessage("CAPABILITY_EXECUTION_FAILED"),
+    });
+    expect(res.text).not.toMatch(/RAW_HANDLER_ERROR|sk-secret123|Bearer|abcdefghijkl|HANDLER_ERROR|"output"/i);
+    okHeaders(res);
+    expect(f.readHandler).toHaveBeenCalledTimes(1);
+    expect(invocationRows(f).map((r) => `${String(r.outcome)}:${String(r.reason_code)}`)).toEqual([
+      "started:OWNER_CONFIRMED", "error:HANDLER_ERROR",
+    ]);
+  });
+
+  it("I10: started-audit failure -> fixed 500 CAPABILITY_AUDIT_FAILED, zero handler, zero audit, no injected text leaked", async () => {
+    const f = openInvokeFixture("i10");
+    enableRead(f);
+    vi.spyOn(f.invocations, "append").mockReturnValueOnce(
+      errResult("INVOCATION_STORAGE_FAILED", "injected SQLITE_ERROR secret_token_abc"),
+    );
+    const res = await api(f, "POST", "/owner/invoke-readonly", invokeBody(f));
+    expect(res.status).toBe(500);
+    expect(res.body.data).toBeNull();
+    expect(res.body.error).toEqual({
+      code: "CAPABILITY_AUDIT_FAILED",
+      message: companionCapabilityErrorMessage("CAPABILITY_AUDIT_FAILED"),
+    });
+    expect(res.text).not.toMatch(/injected|SQLITE_ERROR|secret_token_abc/i);
+    okHeaders(res);
+    expect(f.readHandler).not.toHaveBeenCalled();
+    expect(invocationRows(f)).toHaveLength(0);
   });
 });

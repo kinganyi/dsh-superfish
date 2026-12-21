@@ -12,13 +12,23 @@
  *        body { capabilityId, enabled, allowAuto?, allowedScopes?, budget?, expiresAt?, note?,
  *               expectedConfigVersion? }
  *        -> append one owner policy version; returns { capability, ownerConfig }.
+ *   POST /companion/tool-capabilities/owner/invoke-readonly
+ *        body { capabilityId, scope, confirm: true }
+ *        -> explicit owner-confirmed SINGLE read-only execution through the host Gateway.
+ *           Strict body whitelist; `confirm` must be boolean true. Any unknown key (actor, ownerId,
+ *           approvedBy, allowAuto, args, now…), missing/false confirm, malformed capabilityId or
+ *           malformed scope returns 400 CAPABILITY_INVALID before any gateway call or audit write.
+ *           Only safe read-only capabilities can execute; wrong scope / disabled / expired / budget
+ *           refusals are fixed safe errors and never fall back to automatic execution.
  *
  * Every route sits behind `requireOwner()`: the owner identity comes only from the authenticated
  * host peer (`peer.principal.kind === "owner"`) / explicit local-owner test seam. Desktop presence
  * / pairing bearer tokens never authenticate this module and the body can never choose the owner,
  * actor, risk floor, approval or version. No route registers manifests, discovers tools, issues
- * grants or invokes anything. `sendJson` sets `cache-control: no-store` and
- * `x-content-type-options: nosniff` on every response; errors carry fixed safe messages only.
+ * grants or invokes anything automatically. The single owner-confirmed read-only route above is
+ * the only HTTP execution path; no model, client or unauthenticated peer can reach it. `sendJson`
+ * sets `cache-control: no-store` and `x-content-type-options: nosniff` on every response; errors
+ * carry fixed safe messages only (never raw gateway detail, handler errors or tokens).
  */
 import {
   COMPANION_TOOL_CAPABILITIES_PAGE,
@@ -31,9 +41,13 @@ import type { DomainResult } from "../../domain/types.ts";
 import type { RouteContext } from "../route-helpers.ts";
 
 const ROUTE_PREFIX = "/companion/tool-capabilities";
+const OWNER_CONFIGURE_PATH = `${ROUTE_PREFIX}/owner/configure`;
+const OWNER_INVOKE_READONLY_PATH = `${ROUTE_PREFIX}/owner/invoke-readonly`;
 const MAX_CAPABILITY_BODY_BYTES = 16 * 1024;
 const CAPABILITY_ID_RE = /^cp_[A-Za-z0-9_-]{1,125}$/;
 const NON_NEGATIVE_INTEGER = /^(?:0|[1-9]\d{0,6})$/;
+const SCOPE_TOKEN = /^[A-Za-z0-9][A-Za-z0-9_.:@/-]{0,127}$/;
+const OWNER_INVOKE_KEYS = new Set(["capabilityId", "scope", "confirm"]);
 
 function sendResult<T>(ctx: RouteContext, result: DomainResult<T>, okStatus = 200): true {
   if (result.ok) {
@@ -53,6 +67,38 @@ function invalid(ctx: RouteContext): true {
   ctx.sendJson(400, false, null, {
     code: "CAPABILITY_INVALID",
     message: companionCapabilityErrorMessage("CAPABILITY_INVALID"),
+  });
+  return true;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+/**
+ * Strict owner-confirmed read-only invocation body: exactly `{ capabilityId, scope, confirm:true }`.
+ * Actor/owner/approval/policy/argument fields are never accepted and never reach the Gateway.
+ */
+function parseOwnerInvokeReadonlyBody(
+  body: unknown,
+): { readonly capabilityId: string; readonly scope: string } | null {
+  if (!isPlainRecord(body)) return null;
+  for (const key of Object.keys(body)) {
+    if (!OWNER_INVOKE_KEYS.has(key)) return null;
+  }
+  if (body.confirm !== true) return null;
+  const { capabilityId, scope } = body;
+  if (typeof capabilityId !== "string" || !CAPABILITY_ID_RE.test(capabilityId)) return null;
+  if (typeof scope !== "string" || !SCOPE_TOKEN.test(scope)) return null;
+  return { capabilityId, scope };
+}
+
+function disabled(ctx: RouteContext): true {
+  ctx.sendJson(404, false, null, {
+    code: "COMPANION_CAPABILITY_DISABLED",
+    message: companionCapabilityErrorMessage("COMPANION_CAPABILITY_DISABLED"),
   });
   return true;
 }
@@ -103,11 +149,7 @@ export async function tryHandleCompanionToolCapabilitiesRoutes(ctx: RouteContext
 
   const service: CompanionToolCapabilitiesService | undefined = deps.companionToolCapabilitiesService;
   if (!service) {
-    ctx.sendJson(404, false, null, {
-      code: "COMPANION_CAPABILITY_DISABLED",
-      message: companionCapabilityErrorMessage("COMPANION_CAPABILITY_DISABLED"),
-    });
-    return true;
+    return disabled(ctx);
   }
 
   try {
@@ -132,11 +174,28 @@ export async function tryHandleCompanionToolCapabilitiesRoutes(ctx: RouteContext
       return false;
     }
     if (method !== "POST") return false;
-    if (subpath !== `${ROUTE_PREFIX}/owner/configure`) return false;
-
-    const parsed = await ctx.readJsonBodyOrReply(MAX_CAPABILITY_BODY_BYTES);
-    if (!parsed) return true;
-    return sendResult(ctx, service.configure(parsed.body));
+    if (subpath === OWNER_CONFIGURE_PATH) {
+      const parsed = await ctx.readJsonBodyOrReply(MAX_CAPABILITY_BODY_BYTES);
+      if (!parsed) return true;
+      return sendResult(ctx, service.configure(parsed.body));
+    }
+    if (subpath === OWNER_INVOKE_READONLY_PATH) {
+      const gateway = deps.companionCapabilityGateway;
+      if (!gateway) return disabled(ctx);
+      const parsed = await ctx.readJsonBodyOrReply(MAX_CAPABILITY_BODY_BYTES);
+      if (!parsed) return true;
+      const invoke = parseOwnerInvokeReadonlyBody(parsed.body);
+      if (!invoke) return invalid(ctx);
+      // `confirm:true` from the authenticated owner request is mapped to fixed gateway evidence.
+      // The body's `confirm` is never forwarded as a gateway option object, and the gateway is
+      // never called in automatic mode as a fallback.
+      const result = await gateway.executeOwnerConfirmed(invoke.capabilityId, {
+        scope: invoke.scope,
+        ownerConfirmed: true,
+      });
+      return sendResult(ctx, result);
+    }
+    return false;
   } catch {
     if (!res.destroyed) {
       ctx.sendJson(500, false, null, {

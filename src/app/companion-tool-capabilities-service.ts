@@ -41,6 +41,13 @@ const ROUTE_MESSAGES: Readonly<Record<string, string>> = Object.freeze({
   CAPABILITY_STORAGE_FAILED: "工具能力配置保存失败，未写入。",
   COMPANION_CAPABILITY_DISABLED: "工具能力配置未启用。",
   COMPANION_CAPABILITY_ERROR: "工具能力操作未完成，请稍后重试。",
+  // Fixed, content-free host-Gateway execution errors (owner-confirmed read-only channel).
+  CAPABILITY_DENIED: "能力访问策略拒绝执行。",
+  CAPABILITY_UNSUPPORTED: "该能力不支持在当前宿主只读通道中执行。",
+  CAPABILITY_BUDGET_EXCEEDED: "该能力的调用预算已用尽，请稍后再试。",
+  CAPABILITY_EXECUTION_FAILED: "能力执行失败，未返回结果。",
+  CAPABILITY_OUTPUT_REJECTED: "能力输出不符合安全约束，已丢弃。",
+  CAPABILITY_AUDIT_FAILED: "能力调用审计写入失败，未执行或未返回结果。",
 });
 
 /** Fixed, content-free owner-facing message for a capability service/route error code. */
@@ -61,6 +68,12 @@ export function companionCapabilityErrorStatus(code: string): number {
       return 409;
     case "CAPABILITY_RISK_CEILING":
       return 403;
+    case "CAPABILITY_DENIED":
+      return 403;
+    case "CAPABILITY_UNSUPPORTED":
+      return 400;
+    case "CAPABILITY_BUDGET_EXCEEDED":
+      return 429;
     default:
       return 500;
   }

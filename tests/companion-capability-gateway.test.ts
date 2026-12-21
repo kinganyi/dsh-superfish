@@ -44,6 +44,7 @@ import { openSqlite, type SqlDatabase } from "../src/storage/sqlite-engine.ts";
 const OWNER = "owner-cap-gw";
 const T0 = "2026-12-22T10:00:00.000Z";
 const MIGRATION_NAME = "0032_v47_companion_capability_invocations.sql";
+const OWNER_CONFIRM_MIGRATION_NAME = "0033_v48_companion_capability_owner_confirm.sql";
 const cleanups: Array<() => void> = [];
 
 afterEach(() => {
@@ -180,28 +181,32 @@ function genericManifest(overrides: Partial<RegisterCompanionCapabilityInput> = 
 
 // ── Migration / schema ───────────────────────────────────────────────────────────────────────
 
-describe("migration 0032 (control v32) — append-only capability invocation audit", () => {
-  it("M1: manifest is control v32 / 45 SQL files with 0032 last; fresh DB migrates cleanly", () => {
+describe("migrations 0032/0033 (control v33) — append-only capability invocation audit", () => {
+  it("M1: manifest is control v33 / 46 SQL files with 0033 last; fresh DB migrates cleanly", () => {
     const control = loadMigrations("control");
-    expect(control).toHaveLength(32);
+    expect(control).toHaveLength(33);
     expect(control[31]!.name).toBe(MIGRATION_NAME);
     expect(control[31]!.version).toBe(32);
+    expect(control[32]!.name).toBe(OWNER_CONFIRM_MIGRATION_NAME);
+    expect(control[32]!.version).toBe(33);
     expect(control[30]!.name).toBe("0031_v46_companion_record_validity.sql");
     expect(loadMigrations("memory")).toHaveLength(9);
     expect(loadMigrations("corpus")).toHaveLength(4);
-    expect(control.length + 9 + 4).toBe(45);
+    expect(control.length + 9 + 4).toBe(46);
 
     const db = openSqlite(":memory:");
     cleanups.push(() => { try { db.close(); } catch { /* closed */ } });
-    expect(ensureMigrations(db, "control")).toEqual({ applied: 32, version: 32 });
-    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(32);
+    expect(ensureMigrations(db, "control")).toEqual({ applied: 33, version: 33 });
+    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(33);
     expect(db.prepare("PRAGMA integrity_check").get()?.integrity_check).toBe("ok");
     expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
     expect(db.prepare("SELECT name, checksum FROM sf_migrations WHERE version=32").get())
       .toEqual({ name: MIGRATION_NAME, checksum: control[31]!.checksum });
+    expect(db.prepare("SELECT name, checksum FROM sf_migrations WHERE version=33").get())
+      .toEqual({ name: OWNER_CONFIRM_MIGRATION_NAME, checksum: control[32]!.checksum });
   });
 
-  it("M2: a real v31 database upgrades to v32 losslessly; registry rows stay identical and audit starts empty", () => {
+  it("M2: a real v31 database upgrades to v33 losslessly; registry rows stay identical and audit starts empty", () => {
     const dir = tempDir("sf-cap-gw-upgrade");
     const file = join(dir, "control.sqlite");
     const raw = openSqlite(file);
@@ -246,8 +251,8 @@ describe("migration 0032 (control v32) — append-only capability invocation aud
 
     const db = openSqlite(file);
     cleanups.push(() => { try { db.close(); } catch { /* closed */ } });
-    expect(ensureMigrations(db, "control")).toEqual({ applied: 1, version: 32 });
-    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(32);
+    expect(ensureMigrations(db, "control")).toEqual({ applied: 2, version: 33 });
+    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(33);
     expect(db.prepare("PRAGMA integrity_check").get()?.integrity_check).toBe("ok");
     expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
     for (const table of oldTables) {
@@ -256,7 +261,9 @@ describe("migration 0032 (control v32) — append-only capability invocation aud
     expect(Number(db.prepare("SELECT COUNT(*) AS n FROM sf_companion_capability_invocations").get()?.n)).toBe(0);
     expect(db.prepare("SELECT name, checksum FROM sf_migrations WHERE version=32").get())
       .toEqual({ name: MIGRATION_NAME, checksum: all[31]!.checksum });
-    expect(ensureMigrations(db, "control")).toEqual({ applied: 0, version: 32 });
+    expect(db.prepare("SELECT name, checksum FROM sf_migrations WHERE version=33").get())
+      .toEqual({ name: OWNER_CONFIRM_MIGRATION_NAME, checksum: all[32]!.checksum });
+    expect(ensureMigrations(db, "control")).toEqual({ applied: 0, version: 33 });
   });
 
   it("M3: invocation table columns are a closed metadata whitelist; indexes and append-only triggers exist", () => {
@@ -371,6 +378,52 @@ describe("migration 0032 (control v32) — append-only capability invocation aud
     expect(listed[0]).toMatchObject({ outcome: "executed", resultBytes: 2, resultDigest: sha256Hex("{}") });
     expect(env.invocations.countExecutedInWindow(id, "2026-12-22T09:59:59.999Z", T0)).toBe(1);
     expect(env.invocations.countExecutedInWindow(id, T0, T0)).toBe(0);
+  });
+
+  it("M6: migration 0033 guard accepts OWNER_CONFIRMED started/executed rows, requires matching provenance and rejects forged reasons", () => {
+    const env = makeEnv("sf-cap-gw-confirm-guard");
+    const id = builtinId(env);
+    configure(env, id, { allowAuto: false });
+    const started = expectOk(env.invocations.append({
+      capabilityId: id, configVersion: 1, outcome: "started", reasonCode: "OWNER_CONFIRMED",
+      startedAt: T0, argsDigest: COMPANION_CAPABILITY_EMPTY_ARGS_DIGEST,
+    }));
+    // A terminal executed row must match the started row's provenance marker.
+    const mismatched = env.invocations.append({
+      attemptId: started.attemptId, capabilityId: id, configVersion: 1, outcome: "executed",
+      reasonCode: "AUTO_ALLOWED", startedAt: T0, endedAt: T0, durationMs: 0,
+      argsDigest: COMPANION_CAPABILITY_EMPTY_ARGS_DIGEST, resultDigest: sha256Hex("{}"), resultBytes: 2,
+    });
+    expect(mismatched.ok).toBe(false);
+    if (!mismatched.ok) expect(mismatched.code).toBe("INVOCATION_INVALID");
+    const executed = expectOk(env.invocations.append({
+      attemptId: started.attemptId, capabilityId: id, configVersion: 1, outcome: "executed",
+      reasonCode: "OWNER_CONFIRMED", startedAt: T0, endedAt: T0, durationMs: 0,
+      argsDigest: COMPANION_CAPABILITY_EMPTY_ARGS_DIGEST, resultDigest: sha256Hex("{}"), resultBytes: 2,
+    }));
+    expect(executed.reasonCode).toBe("OWNER_CONFIRMED");
+    // The owner-confirm marker is only a provenance marker for started/executed, never a decision.
+    for (const [outcome, reasonCode] of [
+      ["approval_required", "OWNER_CONFIRMED"],
+      ["denied", "OWNER_CONFIRMED"],
+      ["budget_exceeded", "OWNER_CONFIRMED"],
+    ] as const) {
+      const forged = env.invocations.append({
+        capabilityId: id, configVersion: 1, outcome, reasonCode, startedAt: T0, endedAt: T0, durationMs: 0,
+        argsDigest: COMPANION_CAPABILITY_EMPTY_ARGS_DIGEST,
+      } as never);
+      expect(forged.ok, `${outcome}/${reasonCode}`).toBe(false);
+    }
+    // Raw SQL cannot inject an owner-confirmed executed row without its started row.
+    expect(() => env.db.prepare(`
+      INSERT INTO sf_companion_capability_invocations(
+        id,attempt_id,capability_id,owner_id,config_version,outcome,reason_code,started_at,ended_at,duration_ms,args_digest,result_digest,result_bytes
+      ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+    `).run("ci_orphan", "ci_orphan", id, OWNER, 1, "executed", "OWNER_CONFIRMED", T0, T0, 0, "a".repeat(64), "b".repeat(64), 2))
+      .toThrow(/invalid companion capability invocation audit/i);
+    expect(rows(env).map((r) => `${String(r.outcome)}:${String(r.reason_code)}`)).toEqual([
+      "started:OWNER_CONFIRMED", "executed:OWNER_CONFIRMED",
+    ]);
   });
 });
 
@@ -1007,5 +1060,333 @@ describe("Gateway refuses non-read capabilities even when a handler and owner co
       expect(validated.bytes).toBeLessThanOrEqual(4096);
       expect(validated.canonical).toBe('{"companion":"online","readOnly":true,"service":"superfish"}');
     }
+  });
+});
+
+// ── Owner-confirmed single read-only channel ───────────────────────────────────────────────────
+
+describe("Gateway owner-confirmed single read-only execution channel", () => {
+  const confirm = (scope = "global:read") => ({ scope, ownerConfirmed: true as const });
+
+  it("OC1: allowAuto=false + enabled + exact scope executes once; safe DTO + started/executed carry OWNER_CONFIRMED; execute() stays approval_required", async () => {
+    const env = makeEnv("sf-cap-gw-oc-exec");
+    const id = builtinId(env);
+    configure(env, id, { allowAuto: false });
+    const handler = vi.fn(safeOutput);
+    const gateway = makeGateway(env, { [COMPANION_BUILTIN_SYSTEM_STATUS_STABLE_KEY]: handler });
+    const result = await gateway.executeOwnerConfirmed(id, confirm());
+    const data = expectOk(result);
+    expect(data.outcome).toBe("executed");
+    expect(data.executedVia).toBe("owner_confirmed");
+    expect(data.output).toEqual({ service: "superfish", companion: "online", readOnly: true });
+    expect(Object.isFrozen(data.output)).toBe(true);
+    expect(typeof data.auditId).toBe("string");
+    expect(handler).toHaveBeenCalledTimes(1);
+    expect(handler).toHaveBeenCalledWith();
+    const dtoText = JSON.stringify(result);
+    expect(dtoText).not.toMatch(/ownerId|owner_id|owner-cap-gw|global:read|argsDigest/i);
+    const audit = rows(env);
+    expect(audit.map((r) => `${String(r.outcome)}:${String(r.reason_code)}`)).toEqual([
+      "started:OWNER_CONFIRMED", "executed:OWNER_CONFIRMED",
+    ]);
+    expect(audit[0]).toMatchObject({
+      id: audit[0]!.attempt_id, outcome: "started", reason_code: "OWNER_CONFIRMED",
+      capability_id: id, owner_id: OWNER, config_version: 1,
+      ended_at: null, duration_ms: null, result_digest: null, result_bytes: null,
+      args_digest: COMPANION_CAPABILITY_EMPTY_ARGS_DIGEST, started_at: T0,
+    });
+    const canonical = '{"companion":"online","readOnly":true,"service":"superfish"}';
+    expect(audit[1]).toMatchObject({
+      id: data.auditId, attempt_id: audit[0]!.attempt_id, outcome: "executed", reason_code: "OWNER_CONFIRMED",
+      capability_id: id, owner_id: OWNER, config_version: 1,
+      started_at: T0, ended_at: T0, duration_ms: data.durationMs,
+      result_digest: sha256Hex(canonical), result_bytes: Buffer.byteLength(canonical, "utf8"),
+      args_digest: COMPANION_CAPABILITY_EMPTY_ARGS_DIGEST,
+    });
+    expect(audit[1]!.id).not.toBe(audit[0]!.id);
+    expect(rowText(audit)).not.toContain("online");
+    expect(rowText(audit)).not.toContain("readOnly");
+
+    const auto = expectOk(await gateway.execute(id, { scope: "global:read" }));
+    expect(auto.outcome).toBe("approval_required");
+    expect(handler).toHaveBeenCalledTimes(1);
+    expect(rows(env).map((r) => `${String(r.outcome)}:${String(r.reason_code)}`)).toEqual([
+      "started:OWNER_CONFIRMED", "executed:OWNER_CONFIRMED", "approval_required:OWNER_CONFIRM_REQUIRED",
+    ]);
+  });
+
+  it("OC2: allowAuto=true does not change the owner-confirmed channel; the auto path still records AUTO_ALLOWED", async () => {
+    const env = makeEnv("sf-cap-gw-oc-auto");
+    const id = builtinId(env);
+    configure(env, id, { allowAuto: true });
+    const handler = vi.fn(safeOutput);
+    const gateway = makeGateway(env, { [COMPANION_BUILTIN_SYSTEM_STATUS_STABLE_KEY]: handler });
+    const confirmed = expectOk(await gateway.executeOwnerConfirmed(id, confirm()));
+    expect(confirmed.outcome).toBe("executed");
+    expect(confirmed.executedVia).toBe("owner_confirmed");
+    const auto = expectOk(await gateway.execute(id, { scope: "global:read" }));
+    expect(auto.outcome).toBe("executed");
+    if (auto.outcome === "executed") expect(auto.executedVia).toBe("auto_allowed");
+    expect(handler).toHaveBeenCalledTimes(2);
+    expect(rows(env).map((r) => `${String(r.outcome)}:${String(r.reason_code)}`)).toEqual([
+      "started:OWNER_CONFIRMED", "executed:OWNER_CONFIRMED", "started:AUTO_ALLOWED", "executed:AUTO_ALLOWED",
+    ]);
+  });
+
+  it("OC3: explicit ownerConfirmed:true evidence is required; forged/unknown fields, wrong shapes and unknown ids write nothing", async () => {
+    const env = makeEnv("sf-cap-gw-oc-evidence");
+    const id = builtinId(env);
+    configure(env, id, { allowAuto: false });
+    const handler = vi.fn(safeOutput);
+    const gateway = makeGateway(env, { [COMPANION_BUILTIN_SYSTEM_STATUS_STABLE_KEY]: handler });
+    const invalidOptions: unknown[] = [
+      { scope: "global:read" },
+      { scope: "global:read", ownerConfirmed: false },
+      { scope: "global:read", ownerConfirmed: "true" },
+      { scope: "global:read", ownerConfirmed: 1 },
+      { scope: "global:read", ownerConfirmed: true, args: { secret: "sk-should-not-exist" } },
+      { scope: "global:read", ownerConfirmed: true, actor: "owner" },
+      { scope: "global:read", ownerConfirmed: true, approval: { approvedBy: "owner" } },
+      { scope: "global:read", ownerConfirmed: true, allowAuto: true },
+      { scope: "global:read", ownerConfirmed: true, now: "yesterday" },
+      { scope: 42, ownerConfirmed: true },
+      null,
+    ];
+    for (const options of invalidOptions) {
+      expectFail(await gateway.executeOwnerConfirmed(id, options as never), "CAPABILITY_INVALID");
+    }
+    expectFail(await gateway.executeOwnerConfirmed("cp_missing", confirm()), "CAPABILITY_NOT_FOUND");
+    expectFail(await gateway.executeOwnerConfirmed("not-a-capability", confirm()), "CAPABILITY_INVALID");
+    expectFail(await gateway.executeOwnerConfirmed("", confirm()), "CAPABILITY_INVALID");
+    // The automatic entrypoint still rejects ownerConfirmed evidence outright.
+    expectFail(await gateway.execute(id, { scope: "global:read", ownerConfirmed: true } as never), "CAPABILITY_INVALID");
+    expect(handler).not.toHaveBeenCalled();
+    expect(rows(env)).toHaveLength(0);
+  });
+
+  it("OC4: unconfigured and owner-disabled configs deny with zero handler and a single denied audit row", async () => {
+    const env = makeEnv("sf-cap-gw-oc-denied");
+    const id = builtinId(env);
+    const handler = vi.fn(safeOutput);
+    const gateway = makeGateway(env, { [COMPANION_BUILTIN_SYSTEM_STATUS_STABLE_KEY]: handler });
+    const unconfigured = expectFail(await gateway.executeOwnerConfirmed(id, confirm()), "CAPABILITY_DENIED");
+    expect(unconfigured.reasonCode).toBe("DISABLED");
+    configure(env, id, { allowAuto: false, enabled: false });
+    const disabled = expectFail(await gateway.executeOwnerConfirmed(id, confirm()), "CAPABILITY_DENIED");
+    expect(disabled.reasonCode).toBe("DISABLED");
+    expect(handler).not.toHaveBeenCalled();
+    const audit = rows(env);
+    expect(audit.map((r) => `${String(r.outcome)}:${String(r.reason_code)}`)).toEqual([
+      "denied:DISABLED", "denied:DISABLED",
+    ]);
+    expect(audit[0]!.config_version).toBe(0);
+    expect(audit[1]!.config_version).toBe(1);
+  });
+
+  it("OC5: an expired owner config denies with zero handler and an EXPIRED audit row", async () => {
+    const env = makeEnv("sf-cap-gw-oc-expired");
+    const id = builtinId(env);
+    configure(env, id, { allowAuto: false, expiresAt: new Date(Date.parse(T0) + 60_000).toISOString() });
+    const handler = vi.fn(safeOutput);
+    const gateway = makeGateway(env, { [COMPANION_BUILTIN_SYSTEM_STATUS_STABLE_KEY]: handler });
+    env.clock.advanceMs(60_000);
+    const detail = expectFail(await gateway.executeOwnerConfirmed(id, confirm()), "CAPABILITY_DENIED");
+    expect(detail.reasonCode).toBe("EXPIRED");
+    expect(handler).not.toHaveBeenCalled();
+    expect(rows(env)).toHaveLength(1);
+    expect(rows(env)[0]).toMatchObject({ outcome: "denied", reason_code: "EXPIRED", config_version: 1 });
+  });
+
+  it("OC6: a wrong, empty or wildcard scope denies with zero handler and a SCOPE_DENIED audit row", async () => {
+    const env = makeEnv("sf-cap-gw-oc-scope");
+    const id = builtinId(env);
+    configure(env, id, { allowAuto: false, allowedScopes: ["global:read"] });
+    const handler = vi.fn(safeOutput);
+    const gateway = makeGateway(env, { [COMPANION_BUILTIN_SYSTEM_STATUS_STABLE_KEY]: handler });
+    for (const scope of ["project:read", "", "*", "global:*", "global:read "]) {
+      const detail = expectFail(await gateway.executeOwnerConfirmed(id, confirm(scope)), "CAPABILITY_DENIED");
+      expect(detail.reasonCode).toBe("SCOPE_DENIED");
+    }
+    expect(handler).not.toHaveBeenCalled();
+    expect(rows(env)).toHaveLength(5);
+    expect(rows(env).every((r) => r.outcome === "denied" && r.reason_code === "SCOPE_DENIED")).toBe(true);
+  });
+
+  it.each([
+    { label: "write", risk: "write", effect: "local_write" },
+    { label: "egress", risk: "egress", effect: "network" },
+    { label: "execute", risk: "execute", effect: "local_exec" },
+    { label: "destructive", risk: "destructive", effect: "local_write" },
+  ] as const)("OC7-$label: $risk manifests are refused by the owner-confirmed channel with zero handler", async ({ label, risk, effect }) => {
+    const env = makeEnv(`sf-cap-gw-oc-risk-${label}`, false);
+    const reg = env.registry.registerCapability(genericManifest({
+      toolName: `fixture.oc_${label}`, displayName: `危险能力 ${label}`,
+      riskClass: risk as CompanionCapabilityRiskClass, effectKind: effect as CompanionCapabilityEffectKind,
+    }));
+    if (!reg.ok) throw new Error(reg.code);
+    configure(env, reg.data.id, { allowAuto: false });
+    const handler = vi.fn(safeOutput);
+    const gateway = makeGateway(env, { [reg.data.stableKey]: handler });
+    const detail = expectFail(await gateway.executeOwnerConfirmed(reg.data.id, confirm()), "CAPABILITY_UNSUPPORTED");
+    expect(detail.reasonCode).toBe("UNSUPPORTED_CAPABILITY");
+    expect(handler).not.toHaveBeenCalled();
+    const audit = rows(env);
+    expect(audit).toHaveLength(1);
+    expect(audit[0]).toMatchObject({
+      outcome: "denied", reason_code: "UNSUPPORTED_CAPABILITY", config_version: 1, owner_id: OWNER,
+    });
+  });
+
+  it("OC8: side-effecting read, non-idempotent read and non-production/disabled manifests are refused with zero handler", async () => {
+    const env = makeEnv("sf-cap-gw-oc-weak", false);
+    const cases: Array<{ manifest: RegisterCompanionCapabilityInput; code: string; reason: string }> = [
+      {
+        manifest: genericManifest({ toolName: "fixture.oc_effect", riskClass: "read", effectKind: "local_write" }),
+        code: "CAPABILITY_UNSUPPORTED", reason: "UNSUPPORTED_CAPABILITY",
+      },
+      {
+        manifest: genericManifest({ toolName: "fixture.oc_nonidem", riskClass: "read", effectKind: "none_read", idempotent: false }),
+        code: "CAPABILITY_UNSUPPORTED", reason: "UNSUPPORTED_CAPABILITY",
+      },
+      {
+        manifest: genericManifest({ toolName: "fixture.oc_not_ready", productionReady: false }),
+        code: "CAPABILITY_DENIED", reason: "CAPABILITY_NOT_ENABLED",
+      },
+      {
+        manifest: genericManifest({ toolName: "fixture.oc_manifest_off", enabled: false }),
+        code: "CAPABILITY_DENIED", reason: "DISABLED",
+      },
+    ];
+    for (const item of cases) {
+      const reg = env.registry.registerCapability(item.manifest);
+      if (!reg.ok) throw new Error(`${item.manifest.toolName}: ${reg.code}`);
+      configure(env, reg.data.id, { allowAuto: false });
+      const handler = vi.fn(safeOutput);
+      const gateway = makeGateway(env, { [reg.data.stableKey]: handler });
+      const detail = expectFail(await gateway.executeOwnerConfirmed(reg.data.id, confirm()), item.code);
+      expect(detail.reasonCode, item.manifest.toolName).toBe(item.reason);
+      expect(handler, item.manifest.toolName).not.toHaveBeenCalled();
+    }
+    expect(rows(env)).toHaveLength(cases.length);
+    expect(rows(env).every((r) => r.outcome === "denied")).toBe(true);
+    expect(rows(env).some((r) => r.outcome === "started" || r.outcome === "executed")).toBe(false);
+  });
+
+  it("OC9: a missing handler is refused and audited as HANDLER_NOT_FOUND with zero execution", async () => {
+    const env = makeEnv("sf-cap-gw-oc-no-handler");
+    const id = builtinId(env);
+    configure(env, id, { allowAuto: false });
+    const gateway = makeGateway(env, {});
+    const detail = expectFail(await gateway.executeOwnerConfirmed(id, confirm()), "CAPABILITY_UNSUPPORTED");
+    expect(detail.reasonCode).toBe("HANDLER_NOT_FOUND");
+    expect(rows(env)).toHaveLength(1);
+    expect(rows(env)[0]).toMatchObject({ outcome: "denied", reason_code: "HANDLER_NOT_FOUND", config_version: 1 });
+  });
+
+  it("OC10: budget max 1 / 60s — first owner-confirmed execution succeeds, second is budget_exceeded with zero handler", async () => {
+    const env = makeEnv("sf-cap-gw-oc-budget");
+    const id = builtinId(env);
+    configure(env, id, { allowAuto: false, budget: { maxCallsPerWindow: 1, windowSeconds: 60 } });
+    const handler = vi.fn(safeOutput);
+    const gateway = makeGateway(env, { [COMPANION_BUILTIN_SYSTEM_STATUS_STABLE_KEY]: handler });
+    expect(expectOk(await gateway.executeOwnerConfirmed(id, confirm())).executedVia).toBe("owner_confirmed");
+    const second = expectFail(await gateway.executeOwnerConfirmed(id, confirm()), "CAPABILITY_BUDGET_EXCEEDED");
+    expect(second.reasonCode).toBe("BUDGET_EXCEEDED");
+    expect(handler).toHaveBeenCalledTimes(1);
+    expect(rows(env).map((r) => `${String(r.outcome)}:${String(r.reason_code)}`)).toEqual([
+      "started:OWNER_CONFIRMED", "executed:OWNER_CONFIRMED", "budget_exceeded:BUDGET_EXCEEDED",
+    ]);
+  });
+
+  it("OC11: the sliding-window budget is shared across automatic and owner-confirmed executions", async () => {
+    const env = makeEnv("sf-cap-gw-oc-shared-budget");
+    const id = builtinId(env);
+    configure(env, id, { allowAuto: true, budget: { maxCallsPerWindow: 2, windowSeconds: 60 } });
+    const handler = vi.fn(safeOutput);
+    const gateway = makeGateway(env, { [COMPANION_BUILTIN_SYSTEM_STATUS_STABLE_KEY]: handler });
+    expect(expectOk(await gateway.execute(id, { scope: "global:read" })).outcome).toBe("executed");
+    expect(expectOk(await gateway.executeOwnerConfirmed(id, confirm())).executedVia).toBe("owner_confirmed");
+    const third = expectFail(await gateway.executeOwnerConfirmed(id, confirm()), "CAPABILITY_BUDGET_EXCEEDED");
+    expect(third.reasonCode).toBe("BUDGET_EXCEEDED");
+    expect(handler).toHaveBeenCalledTimes(2);
+    expect(rows(env).map((r) => `${String(r.outcome)}:${String(r.reason_code)}`)).toEqual([
+      "started:AUTO_ALLOWED", "executed:AUTO_ALLOWED",
+      "started:OWNER_CONFIRMED", "executed:OWNER_CONFIRMED",
+      "budget_exceeded:BUDGET_EXCEEDED",
+    ]);
+  });
+
+  it("OC12: a failed started audit means the handler is never called; a failed terminal audit withholds output", async () => {
+    const env = makeEnv("sf-cap-gw-oc-audit");
+    const id = builtinId(env);
+    configure(env, id, { allowAuto: false });
+    const handler = vi.fn(safeOutput);
+    const gateway = makeGateway(env, { [COMPANION_BUILTIN_SYSTEM_STATUS_STABLE_KEY]: handler });
+    const firstSpy = vi.spyOn(env.invocations, "append").mockReturnValueOnce(
+      errResult("INVOCATION_STORAGE_FAILED", "injected audit failure"),
+    );
+    const failedStart = await gateway.executeOwnerConfirmed(id, confirm());
+    expectFail(failedStart, "CAPABILITY_AUDIT_FAILED");
+    expect(JSON.stringify(failedStart)).not.toMatch(/injected|sk-|Bearer/);
+    expect(handler).not.toHaveBeenCalled();
+    expect(rows(env)).toHaveLength(0);
+    firstSpy.mockRestore();
+
+    const original = env.invocations.append.bind(env.invocations);
+    const spy = vi.spyOn(env.invocations, "append");
+    spy.mockImplementationOnce((input: AppendCompanionCapabilityInvocationInput) => original(input));
+    spy.mockImplementationOnce(() => errResult("INVOCATION_STORAGE_FAILED", "injected audit failure"));
+    const failedEnd = await gateway.executeOwnerConfirmed(id, confirm());
+    const detail = expectFail(failedEnd, "CAPABILITY_AUDIT_FAILED");
+    expect(typeof detail.startedAuditId).toBe("string");
+    expect(failedEnd.ok ? failedEnd.data : null).toBeNull();
+    expect(JSON.stringify(failedEnd)).not.toContain('"output"');
+    expect(handler).toHaveBeenCalledTimes(1);
+    expect(spy).toHaveBeenCalledTimes(2);
+    const audit = rows(env);
+    expect(audit.map((r) => `${String(r.outcome)}:${String(r.reason_code)}`)).toEqual(["started:OWNER_CONFIRMED"]);
+    expect(audit.some((r) => r.outcome === "executed")).toBe(false);
+  });
+
+  it("OC13: a handler exception writes started(OWNER_CONFIRMED)+error(HANDLER_ERROR), leaks no raw text and never executes", async () => {
+    const env = makeEnv("sf-cap-gw-oc-throw");
+    const id = builtinId(env);
+    configure(env, id, { allowAuto: false });
+    const handler = vi.fn(() => { throw new Error("RAW_HANDLER_ERROR sk-secret123 Bearer abcdefghijkl"); });
+    const gateway = makeGateway(env, { [COMPANION_BUILTIN_SYSTEM_STATUS_STABLE_KEY]: handler });
+    const result = await gateway.executeOwnerConfirmed(id, confirm());
+    const detail = expectFail(result, "CAPABILITY_EXECUTION_FAILED");
+    expect(detail.reasonCode).toBe("HANDLER_ERROR");
+    expect(typeof detail.auditId).toBe("string");
+    expect(JSON.stringify(result)).not.toMatch(/RAW_HANDLER_ERROR|sk-secret123|Bearer|abcdefghijkl/);
+    expect(handler).toHaveBeenCalledTimes(1);
+    const audit = rows(env);
+    expect(audit.map((r) => `${String(r.outcome)}:${String(r.reason_code)}`)).toEqual([
+      "started:OWNER_CONFIRMED", "error:HANDLER_ERROR",
+    ]);
+    expect(audit[1]).toMatchObject({
+      id: detail.auditId, attempt_id: audit[0]!.attempt_id, result_digest: null, result_bytes: null,
+    });
+    expect(rowText(audit)).not.toMatch(/RAW_HANDLER_ERROR|sk-secret123|Bearer|abcdefghijkl/);
+  });
+
+  it("OC14: output with unknown/secret-shaped fields is rejected with OUTPUT_INVALID, zero output returned and no executed row", async () => {
+    const env = makeEnv("sf-cap-gw-oc-output");
+    const id = builtinId(env);
+    configure(env, id, { allowAuto: false });
+    const handler = vi.fn(() => ({ service: "superfish", readOnly: true, token: "sk-secret123", html: "<script>alert(1)</script>" }));
+    const gateway = makeGateway(env, { [COMPANION_BUILTIN_SYSTEM_STATUS_STABLE_KEY]: handler });
+    const result = await gateway.executeOwnerConfirmed(id, confirm());
+    const detail = expectFail(result, "CAPABILITY_OUTPUT_REJECTED");
+    expect(detail.reasonCode).toBe("OUTPUT_INVALID");
+    expect(typeof detail.auditId).toBe("string");
+    expect(JSON.stringify(result)).not.toMatch(/sk-secret123|script|token|"output"/i);
+    expect(handler).toHaveBeenCalledTimes(1);
+    const audit = rows(env);
+    expect(audit.map((r) => `${String(r.outcome)}:${String(r.reason_code)}`)).toEqual([
+      "started:OWNER_CONFIRMED", "error:OUTPUT_INVALID",
+    ]);
+    expect(audit.some((r) => r.outcome === "executed")).toBe(false);
+    expect(rowText(audit)).not.toContain("sk-secret123");
   });
 });

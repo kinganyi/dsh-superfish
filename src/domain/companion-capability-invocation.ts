@@ -1,5 +1,6 @@
 /**
- * Companion capability invocation audit contracts (control database, migration 0032 / v47).
+ * Companion capability invocation audit contracts (control database, migration 0032 / v47;
+ * migration 0033 / v48 adds the `OWNER_CONFIRMED` execution marker to the append-only guard).
  *
  * These records are host-internal audit events for the read-only capability Gateway. They never
  * contain output bodies, raw arguments, scope, tokens or handler error text: only closed outcomes /
@@ -23,6 +24,11 @@ export type CompanionCapabilityInvocationOutcome =
  */
 export const COMPANION_CAPABILITY_INVOCATION_REASON_CODES = Object.freeze([
   "AUTO_ALLOWED",
+  /**
+   * Explicit owner-confirmed host-Gateway execution of a safe read-only capability. Written on the
+   * `started` and `executed` rows of an owner-confirmed attempt; never produced by `execute()`.
+   */
+  "OWNER_CONFIRMED",
   "OWNER_CONFIRM_REQUIRED",
   "CAPABILITY_NOT_ENABLED",
   "DISABLED",

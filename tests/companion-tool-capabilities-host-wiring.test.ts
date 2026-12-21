@@ -132,6 +132,12 @@ describe("Host opt-in wiring — CompanionCapabilityRegistryStore only with enab
       expect(res.status).toBe(404);
       expect(res.body.error).toEqual({ code: "COMPANION_CAPABILITY_DISABLED", message: "工具能力配置未启用。" });
       expect(res.headers["cache-control"]).toContain("no-store");
+      const invoke = await invokePanel(handle.panelHandler, OWNER_PEER, "POST", `${TOOL_PATH}/owner/invoke-readonly`, {
+        capabilityId: "cp_fixture", scope: "global:read", confirm: true,
+      });
+      expect(invoke.status).toBe(404);
+      expect(invoke.body.error).toEqual({ code: "COMPANION_CAPABILITY_DISABLED", message: "工具能力配置未启用。" });
+      expect(invoke.headers["x-content-type-options"]).toBe("nosniff");
       await handle.disposeAsync();
       handle = undefined;
 
@@ -246,6 +252,37 @@ describe("Host opt-in wiring — CompanionCapabilityRegistryStore only with enab
       }
       expect(store.listAudit()).toHaveLength(2); // register + owner configure
 
+      // Host wiring: the owner-authenticated invoke-readonly route reaches the real Gateway and
+      // executes the built-in through the owner-confirmed channel (its own audit marker).
+      const httpConfirmed = await invokePanel(handle.panelHandler, OWNER_PEER, "POST", `${TOOL_PATH}/owner/invoke-readonly`, {
+        capabilityId: builtinId, scope: "global:read", confirm: true,
+      });
+      expect(httpConfirmed.status).toBe(200);
+      expect(httpConfirmed.headers["cache-control"]).toContain("no-store");
+      expect(httpConfirmed.headers["x-content-type-options"]).toBe("nosniff");
+      expect(httpConfirmed.body.ok).toBe(true);
+      expect(httpConfirmed.body.data).toMatchObject({
+        outcome: "executed",
+        executedVia: "owner_confirmed",
+        output: { service: "superfish", companion: "online", readOnly: true },
+      });
+      expect(typeof httpConfirmed.body.data.auditId).toBe("string");
+      expect(JSON.stringify(httpConfirmed.body)).not.toMatch(/ownerId|global:read|token|secret/i);
+      const confirmedRows = new DatabaseSync(join(dir, "control.sqlite"));
+      try {
+        expect(count(confirmedRows, "sf_companion_capability_invocations")).toBe(5);
+        const rows = confirmedRows.prepare(
+          "SELECT outcome, reason_code FROM sf_companion_capability_invocations ORDER BY seq ASC",
+        ).all() as Array<{ outcome: string; reason_code: string }>;
+        expect(rows.map((row) => `${row.outcome}:${row.reason_code}`)).toEqual([
+          "denied:DISABLED",
+          "started:AUTO_ALLOWED", "executed:AUTO_ALLOWED",
+          "started:OWNER_CONFIRMED", "executed:OWNER_CONFIRMED",
+        ]);
+      } finally {
+        confirmedRows.close();
+      }
+
       // Test fixture only: registered through the trusted host store entrypoint (never a model tool).
       const reg = store.registerCapability({
         sourceId: "hostfixture.read", toolName: "list_notes", displayName: "只读笔记",
@@ -268,7 +305,7 @@ describe("Host opt-in wiring — CompanionCapabilityRegistryStore only with enab
       expect(store.listAudit()).toHaveLength(4); // register builtin + configure builtin + register fixture + configure fixture
       const db2 = new DatabaseSync(join(dir, "control.sqlite"));
       try {
-        expect(count(db2, "sf_companion_capability_invocations")).toBe(4); // denied + started + executed + HANDLER_NOT_FOUND denied
+        expect(count(db2, "sf_companion_capability_invocations")).toBe(6); // denied + auto started/executed + owner-confirmed started/executed + HANDLER_NOT_FOUND denied
       } finally {
         db2.close();
       }

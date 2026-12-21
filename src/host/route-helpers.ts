@@ -116,6 +116,12 @@ export interface PanelRouteDeps {
   /** Phase II P3 owner-only tool-capability configuration service; present only with enabled Companion V2 runtime. */
   readonly companionToolCapabilitiesService?: import("../app/companion-tool-capabilities-service.ts").CompanionToolCapabilitiesService;
   /**
+   * Phase II P3 host-internal read-only capability Gateway; present only with enabled Companion V2
+   * runtime. The owner-authenticated tool-capabilities route is its only HTTP caller, and only for
+   * the explicit single owner-confirmed read-only invocation (`owner/invoke-readonly`).
+   */
+  readonly companionCapabilityGateway?: import("../app/companion-capability-gateway.ts").CompanionCapabilityGateway;
+  /**
    * Phase II P4 owner-only main-panel session alerts: the host's existing in-memory
    * `DshSessionAlerts` instance (read-only accessor), injected unconditionally. Collection
    * still only attaches when the existing desktop-presence collector is enabled.

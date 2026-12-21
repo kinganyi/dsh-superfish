@@ -49,6 +49,13 @@ export const toolCapabilitiesStyles = `${selfStyles}
 .sf-cap-pager {display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between}
 .sf-cap-pager>span {font-size:12px;color:var(--sf-ink-3)}
 .sf-cap-pager>div {display:flex;gap:8px;flex-wrap:wrap;margin-left:auto}
+.sf-cap-test {display:flex;flex-direction:column;gap:9px;border-top:1px solid var(--sf-hairline);padding-top:11px;min-width:0}
+.sf-cap-test-row {display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center}
+.sf-cap-test-row .sf-cap-hint {flex:1 1 240px}
+.sf-cap-confirm {display:flex;flex-direction:column;gap:9px;border:1px solid var(--sf-zone-line);background:var(--sf-zone-soft);border-radius:10px;padding:11px 12px;min-width:0}
+.sf-cap-confirm-text {margin:0;white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px;line-height:1.65;font-weight:650;color:var(--sf-ink)}
+.sf-cap-test-result {display:flex;flex-direction:column;gap:7px;border:1px solid var(--sf-border);border-radius:10px;padding:10px 12px;background:var(--sf-surface);min-width:0}
+.sf-cap-output {margin:0;padding:9px 10px;border-radius:8px;background:var(--sf-zone-soft);color:var(--sf-ink);font-size:12px;line-height:1.6;white-space:pre-wrap;overflow-wrap:anywhere;max-height:220px;overflow:auto;font-family:ui-monospace,SFMono-Regular,Consolas,monospace}
 @media (max-width:680px) {
   .sf-cap-facts,.sf-cap-form {grid-template-columns:minmax(0,1fr)}
   .sf-cap-card {padding:12px}

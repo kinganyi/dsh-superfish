@@ -6,12 +6,14 @@ import {
   fetchToolCapabilities,
   fetchToolCapabilityAudit,
   fetchToolCapabilityHistory,
+  invokeToolCapabilityReadonly,
   type ToolCapabilitiesLimitsDto,
   type ToolCapabilitiesSnapshotDto,
   type ToolCapabilityAuditDto,
   type ToolCapabilityBudgetDto,
   type ToolCapabilityDto,
   type ToolCapabilityEffectKindDto,
+  type ToolCapabilityExecutedViaDto,
   type ToolCapabilityOwnerConfigDto,
   type ToolCapabilityRiskClassDto,
   type ToolCapabilityRiskFloorDto,
@@ -26,6 +28,33 @@ export const CAPABILITY_EMPTY_TEXT =
 /** Fixed notice shown whenever registered capability cards exist (no dialog tool loop in this version). */
 export const CAPABILITY_DIALOG_NOTICE =
   "当前版本尚未开放对话中的工具调用；以下配置用于未来受权 Gateway 的访问策略，不会让她自动调用工具。";
+
+/** Inline second-confirmation copy for the single owner-confirmed read-only host test. */
+export const CAPABILITY_READONLY_CONFIRM_TEXT =
+  "仅由你在宿主 Gateway 执行一次只读读取，不会发送给对话模型，不自动调用；计一次预算。";
+
+/** Passive note shown for non-safe capabilities (never a button for write/egress/execute). */
+export const CAPABILITY_HIGH_RISK_TEST_NOTE = "高风险能力不支持面板测试。";
+
+/** Fixed safe error copy for a failed owner-confirmed read-only test (never raw server errors). */
+export function capabilityReadonlyErrorText(code: string): string {
+  switch (code) {
+    case "CAPABILITY_INVALID":
+      return "只读测试请求无效，请检查 scope。";
+    case "CAPABILITY_NOT_FOUND":
+      return "没有找到这个工具能力。";
+    case "CAPABILITY_DENIED":
+      return "只读测试被当前访问策略拒绝，未执行。请检查启用状态、scope 与到期时间。";
+    case "CAPABILITY_UNSUPPORTED":
+      return "该能力不支持面板只读测试。";
+    case "CAPABILITY_BUDGET_EXCEEDED":
+      return "该能力的调用预算已用尽，请稍后再试。";
+    case "CAPABILITY_AUDIT_FAILED":
+      return "能力调用审计写入失败，未执行或未返回结果。";
+    default:
+      return "只读测试未完成，请稍后重试。";
+  }
+}
 
 export const CAPABILITY_SOURCE_LABEL: Readonly<Record<ToolCapabilitySourceDto, string>> = {
   native: "原生",
@@ -76,6 +105,57 @@ export function capabilityAutoEligible(cap: ToolCapabilityDto): boolean {
     && cap.idempotent
     && cap.effectKind === "none_read";
 }
+
+/**
+ * The panel test button is offered only for a production-ready, host-enabled safe read-only
+ * capability whose live owner config is enabled, has at least one exact allowed scope and is not
+ * expired. High-risk / unconfigured / disabled / expired capabilities never get a test button.
+ */
+export function capabilityReadonlyTestEligible(cap: ToolCapabilityDto, nowMs: number = Date.now()): boolean {
+  if (!capabilityAutoEligible(cap) || !cap.productionReady || !cap.manifestEnabled) return false;
+  const cfg = cap.ownerConfig;
+  if (!cfg || !cfg.enabled || cfg.allowedScopes.length === 0) return false;
+  if (cfg.expiresAt !== null) {
+    const expiresMs = Date.parse(cfg.expiresAt);
+    if (!Number.isFinite(expiresMs) || nowMs >= expiresMs) return false;
+  }
+  return true;
+}
+
+/** Only whitelisted, type-checked output fields from the current response are ever displayed. */
+export interface SafeReadonlyOutputSummary {
+  readonly service: "superfish";
+  readonly companion?: string;
+  readonly status?: string;
+  readonly readOnly: true;
+  readonly version?: string;
+}
+
+export function pickSafeReadonlyOutput(raw: unknown): SafeReadonlyOutputSummary | null {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
+  const record = raw as Record<string, unknown>;
+  if (record.service !== "superfish" || record.readOnly !== true) return null;
+  const clean: { service: "superfish"; readOnly: true; companion?: string; status?: string; version?: string } = {
+    service: "superfish",
+    readOnly: true,
+  };
+  for (const key of ["companion", "status", "version"] as const) {
+    const value = record[key];
+    if (value === undefined) continue;
+    if (typeof value !== "string" || value.length > 128) return null;
+    clean[key] = value;
+  }
+  return clean;
+}
+
+interface ReadonlyTestDisplay {
+  readonly output: SafeReadonlyOutputSummary;
+  readonly auditId: string | null;
+  readonly durationMs: number | null;
+  readonly executedVia: ToolCapabilityExecutedViaDto | null;
+}
+
+const READONLY_AUDIT_ID_RE = /^ci_[A-Za-z0-9_-]{1,125}$/;
 
 function scopeSummary(scopes: readonly string[]): string {
   return scopes.length > 0 ? scopes.join(", ") : "无（不放行任何 scope）";
@@ -222,9 +302,10 @@ interface CardProps {
   readonly limits: ToolCapabilitiesLimitsDto;
   readonly onSaved: (notice: string) => Promise<void>;
   readonly onReload: () => Promise<void>;
+  readonly onNotice: (notice: string) => void;
 }
 
-function CapabilityCard({ cap, limits, onSaved, onReload }: CardProps): ReactNode {
+function CapabilityCard({ cap, limits, onSaved, onReload, onNotice }: CardProps): ReactNode {
   const cfg = cap.ownerConfig;
   const autoEligible = capabilityAutoEligible(cap);
   const [enabled, setEnabled] = useState(cfg?.enabled ?? false);
@@ -237,7 +318,14 @@ function CapabilityCard({ cap, limits, onSaved, onReload }: CardProps): ReactNod
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [conflict, setConflict] = useState(false);
+  const [readConfirmOpen, setReadConfirmOpen] = useState(false);
+  const [readScope, setReadScope] = useState(cfg?.allowedScopes[0] ?? "");
+  const [readBusy, setReadBusy] = useState(false);
+  const [readError, setReadError] = useState("");
+  const [readResult, setReadResult] = useState<ReadonlyTestDisplay | null>(null);
+  const readBusyRef = useRef(false);
   const mounted = useRef(true);
+  const readEligible = capabilityReadonlyTestEligible(cap);
 
   useEffect(() => {
     mounted.current = true;
@@ -312,6 +400,64 @@ function CapabilityCard({ cap, limits, onSaved, onReload }: CardProps): ReactNod
       if (mounted.current) setError("暂时无法连接本地服务，请稍后重试。");
     } finally {
       if (mounted.current) setSaving(false);
+    }
+  };
+
+  const openReadonlyConfirm = (): void => {
+    if (readBusyRef.current) return;
+    setReadError("");
+    setReadScope(cfg?.allowedScopes[0] ?? "");
+    setReadConfirmOpen(true);
+  };
+
+  const submitReadonlyTest = async (): Promise<void> => {
+    if (readBusyRef.current || saving) return;
+    setReadError("");
+    if (!cfg || !cfg.enabled) {
+      setReadError("当前配置未启用，不能执行只读读取。");
+      return;
+    }
+    const scope = readScope.trim();
+    if (scope.length === 0 || !cfg.allowedScopes.includes(scope)) {
+      setReadError("只读测试的 scope 必须是当前配置允许的精确值，未发送请求。");
+      return;
+    }
+    readBusyRef.current = true;
+    setReadBusy(true);
+    // A new attempt replaces any previous summary: only the current response may be displayed.
+    setReadResult(null);
+    try {
+      const result = await invokeToolCapabilityReadonly({ capabilityId: cap.id, scope, confirm: true });
+      if (!mounted.current) return;
+      if (!result.ok) {
+        setReadError(capabilityReadonlyErrorText(result.code));
+        return;
+      }
+      const data = result.data;
+      if (!data || data.outcome !== "executed") {
+        setReadError("只读测试返回结果不符合安全约束，已隐藏。");
+        return;
+      }
+      const output = pickSafeReadonlyOutput(data.output);
+      if (!output) {
+        setReadError("只读测试返回结果不符合安全约束，已隐藏。");
+        return;
+      }
+      // Only whitelisted fields from THIS response are copied for display; everything else drops.
+      const auditId = typeof data.auditId === "string" && READONLY_AUDIT_ID_RE.test(data.auditId) ? data.auditId : null;
+      const durationMs = typeof data.durationMs === "number" && Number.isFinite(data.durationMs)
+        && data.durationMs >= 0 && data.durationMs <= 3_600_000 ? Math.round(data.durationMs) : null;
+      const executedVia = data.executedVia === "owner_confirmed" || data.executedVia === "auto_allowed"
+        ? data.executedVia : null;
+      setReadResult({ output, auditId, durationMs, executedVia });
+      setReadError("");
+      setReadConfirmOpen(false);
+      onNotice("已由主人确认执行一次只读读取。");
+    } catch {
+      if (mounted.current) setReadError("暂时无法连接本地服务，请稍后重试。");
+    } finally {
+      readBusyRef.current = false;
+      if (mounted.current) setReadBusy(false);
     }
   };
 
@@ -410,6 +556,61 @@ function CapabilityCard({ cap, limits, onSaved, onReload }: CardProps): ReactNod
         aria-label={`刷新最新配置：${cap.displayName}`} onClick={() => void onReload()}>刷新最新配置</button>}
     </div>
 
+    <section className="sf-cap-test" aria-label={`只读测试：${cap.displayName}`} aria-busy={readBusy}>
+      {readEligible
+        ? (readConfirmOpen
+          ? <div className="sf-cap-confirm" role="group" aria-label={`确认只读测试：${cap.displayName}`}>
+            <p className="sf-cap-confirm-text">{CAPABILITY_READONLY_CONFIRM_TEXT}</p>
+            <p className="sf-cap-hint">这只由你手动触发一次宿主 Gateway 只读读取，不是她发起的工具调用；不会自动重试或轮询。</p>
+            <label className="sf-cap-field">
+              <span className="sf-cap-field-label">
+                <span>本次只读测试 scope（必须与允许列表精确一致）</span>
+                <small>允许：{scopeSummary(cfg?.allowedScopes ?? [])}</small>
+              </span>
+              <input type="text" className="sf-cap-input" value={readScope} disabled={readBusy}
+                aria-label={`只读测试 scope：${cap.displayName}`} autoComplete="off" spellCheck={false}
+                onChange={(event) => setReadScope(event.target.value)} />
+            </label>
+            {readError && <div className="sf-self-error" role="alert">{readError}</div>}
+            <div className="sf-cap-actions">
+              <button type="button" className="sf-btn sf-btn-primary sf-btn-sm" disabled={readBusy}
+                aria-label={`确认执行一次只读读取：${cap.displayName}`} onClick={() => void submitReadonlyTest()}>
+                {readBusy ? "正在执行只读读取…" : "确认执行一次只读读取"}</button>
+              <button type="button" className="sf-btn sf-btn-sm" disabled={readBusy}
+                aria-label={`取消只读读取：${cap.displayName}`}
+                onClick={() => { if (!readBusyRef.current) { setReadConfirmOpen(false); setReadError(""); } }}>取消</button>
+            </div>
+          </div>
+          : <div className="sf-cap-test-row">
+            <button type="button" className="sf-btn sf-btn-sm" disabled={saving || readBusy}
+              aria-label={`测试只读读取：${cap.displayName}`} onClick={openReadonlyConfirm}>测试只读读取</button>
+            <span className="sf-cap-hint">仅由你在宿主 Gateway 手动执行一次只读读取；不会发送给对话模型，也不会自动调用。</span>
+          </div>)
+        : <p className="sf-cap-hint">
+          {capabilityAutoEligible(cap) && cap.productionReady && cap.manifestEnabled
+            ? "启用并保存有效的 scope（且未过期）后，可由你手动测试一次只读读取。"
+            : CAPABILITY_HIGH_RISK_TEST_NOTE}
+          {" "}对话中的工具调用仍未开放，这里不提供自动调用。
+        </p>}
+      {readResult && <div className="sf-cap-test-result" role="region"
+        aria-label={`只读读取结果：${cap.displayName}`} data-testid="capability-readonly-result">
+        <div className="sf-cap-history-head">
+          <strong>只读读取结果</strong>
+          <span className="sf-self-pill" data-status="active">已执行一次</span>
+          <span>执行通道：{readResult.executedVia === "owner_confirmed"
+            ? "主人确认（owner_confirmed）"
+            : readResult.executedVia === "auto_allowed" ? "自动放行（auto_allowed）" : "未提供"}</span>
+        </div>
+        <pre className="sf-cap-output">{JSON.stringify(readResult.output, null, 2)}</pre>
+        <div className="sf-cap-hint">
+          {readResult.auditId !== null ? `审计编号：${readResult.auditId}` : ""}
+          {readResult.auditId !== null && readResult.durationMs !== null ? " · " : ""}
+          {readResult.durationMs !== null ? `耗时 ${readResult.durationMs} ms` : ""}
+        </div>
+        <div className="sf-cap-hint">仅显示本次返回的白名单字段；这只由你在宿主 Gateway 手动触发，不是对话模型调用。</div>
+      </div>}
+    </section>
+
     <details className="sf-cap-details">
       <summary>配置历史（只读）</summary>
       <HistoryList capabilityId={cap.id} />
@@ -462,7 +663,7 @@ export function CapabilityCenter({ onClose }: { readonly onClose: () => void }):
   return <SfGlassModal
     open
     title="工具能力"
-    subtitle="逐项决定是否允许未来受权调用 · 这里只保存权限策略，不执行工具"
+    subtitle="逐项决定是否允许未来受权调用 · 仅安全只读能力可由你在宿主 Gateway 手动测试一次"
     width={920}
     onClose={onClose}
     headerActions={<span className="sf-self-pill">仅主人可见</span>}
@@ -496,6 +697,7 @@ export function CapabilityCenter({ onClose }: { readonly onClose: () => void }):
             limits={snap.limits}
             onSaved={onSaved}
             onReload={load}
+            onNotice={(message: string) => { setNotice(message); setError(""); }}
           />)}
         </div>
       </>}

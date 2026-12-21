@@ -542,8 +542,9 @@ export type {
   CompanionToolCapabilityView,
 } from "../app/companion-tool-capabilities-service.ts";
 export { tryHandleCompanionToolCapabilitiesRoutes } from "./routes/companion-tool-capabilities-routes.ts";
-// Phase II P3: first real read-only capability + host-internal Gateway. NOT reachable from HTTP,
-// desktop presence or any LLM tool loop; no model call, grant token or carrier is created here.
+// Phase II P3: first real read-only capability + host-internal Gateway. Only the owner-authenticated
+// tool-capabilities route may request one explicit owner-confirmed read-only execution; it is never
+// reachable from a model, desktop presence, automatic loop, grant token or carrier.
 export {
   COMPANION_BUILTIN_SYSTEM_STATUS_DESCRIPTION,
   COMPANION_BUILTIN_SYSTEM_STATUS_DISPLAY_NAME,
@@ -569,6 +570,7 @@ export type {
   CompanionCapabilityGatewayOptions,
   CompanionCapabilityGatewayOutput,
   CompanionCapabilityHandler,
+  CompanionCapabilityOwnerConfirmedExecuteOptions,
 } from "../app/companion-capability-gateway.ts";
 export { CompanionCapabilityInvocationStore } from "../storage/companion-capability-invocation-store.ts";
 export type {
@@ -2422,6 +2424,7 @@ function bootRuntime(
     ...(companionThreadSummaryService ? { companionThreadSummaryService } : {}),
     ...(companionForgetService ? { companionForgetService } : {}),
     ...(companionToolCapabilitiesService ? { companionToolCapabilitiesService } : {}),
+    ...(companionCapabilityGateway ? { companionCapabilityGateway } : {}),
     prefix,
     engine: panelEngine,
     ctx,

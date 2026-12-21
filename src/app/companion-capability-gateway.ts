@@ -1,25 +1,40 @@
 /**
  * Companion capability Gateway (Phase II P3) — host-internal, read-only, zero-egress execution.
  *
- * This is NOT a model tool loop and is not reachable from HTTP, the client, desktop presence or an
- * LLM prompt. Trusted host code constructs it and calls `execute(capabilityId, { scope, now? })`.
+ * This is NOT a model tool loop and is not callable by a model, the client or desktop presence.
+ * Trusted host code constructs it and can call two separate entrypoints:
+ *   - `execute(capabilityId, { scope, now? })`: automatic decision only. `auto_allowed` executes
+ *     with the `AUTO_ALLOWED` audit marker; an `owner_confirm` decision stays `approval_required`.
+ *   - `executeOwnerConfirmed(capabilityId, { scope, now?, ownerConfirmed: true })`: the explicit
+ *     owner-confirmed single read-only execution channel. It is only called by the
+ *     owner-authenticated host route `POST .../tool-capabilities/owner/invoke-readonly` after the
+ *     owner pressed the explicit confirmation control. It executes only safe read-only manifests
+ *     (read + idempotent + none_read + productionReady + enabled + host_gateway) whose live owner
+ *     config is enabled, unexpired and allows the exact requested scope — even when allowAuto is
+ *     false — and audits its `started` / `executed` rows with `OWNER_CONFIRMED`. A forged
+ *     `ownerConfirmed` key on `execute()` is still invalid; absent/wrong evidence on
+ *     `executeOwnerConfirmed()` is invalid before any audit write.
  *
  * Fail-closed rules, in order:
  *   1. Request shape, capability id and clock are validated (invalid requests write nothing).
  *   2. The capability must exist in the registry and `resolveCapabilityPolicy` is consulted for
  *      the exact requested scope and UTC instant (no wildcards, no implicit scopes).
  *   3. `deny` is audited as `denied` and never reaches a handler.
- *   4. Only an explicit owner `auto_allowed` decision on a read + idempotent + none_read +
- *      productionReady + enabled manifest with a host_gateway provider can proceed. There is NO
- *      in-process owner-confirm execution channel in this slice: `owner_confirm` is audited as
- *      `approval_required` and returns without running a handler. Unsafe risk classes/effects and
- *      missing handlers are audited as denied.
+ *   4. Only a read + idempotent + none_read + productionReady + enabled manifest with a
+ *      host_gateway provider can ever proceed. `execute()` additionally requires the explicit
+ *      owner `auto_allowed` decision (otherwise it audits `approval_required` and returns without
+ *      running a handler). `executeOwnerConfirmed()` requires the explicit `ownerConfirmed: true`
+ *      evidence plus a live enabled/unexpired/exact-scope owner config, and records its own
+ *      `OWNER_CONFIRMED` marker. Unsafe risk classes/effects and missing handlers are denied with
+ *      zero handler calls.
  *   5. If the owner configured a budget, executions started within the sliding window
  *      (now - windowSeconds, now] are counted from append-only audit (`executed` only). Reaching the
  *      limit writes a single `budget_exceeded` audit and runs no handler.
  *   6. Before the handler runs, a `started` audit row is appended. If that write fails the handler
  *      is NOT called. The handler is called exactly once, never retried. Success appends an
- *      `executed` row with only a SHA-256 digest and byte count of the validated safe output;
+ *      `executed` row with only a SHA-256 digest and byte count of the validated safe output
+ *      (`reason_code` `AUTO_ALLOWED` for `execute()`, `OWNER_CONFIRMED` for the owner-confirmed
+ *      channel);
  *      failure/rejected output appends an `error` row and returns a fixed error without copying
  *      handler error text. If the terminal audit write fails, no output is returned.
  *   7. Output must be a plain object with only whitelisted safe keys (`service`, `companion`,
@@ -70,6 +85,20 @@ export interface CompanionCapabilityExecuteOptions {
   readonly now?: string;
 }
 
+/**
+ * Options for the host-internal owner-confirmed read-only channel. `ownerConfirmed: true` is
+ * explicit confirmation evidence: the gateway rejects requests without it before any audit write.
+ * Only the owner-authenticated host route maps a body `confirm: true` to this evidence.
+ */
+export interface CompanionCapabilityOwnerConfirmedExecuteOptions {
+  /** Exact requested scope; must be one of the live owner config's allowedScopes. */
+  readonly scope: string;
+  /** Optional explicit UTC instant for policy expiry and budget accounting (tests only). */
+  readonly now?: string;
+  /** Fixed explicit evidence; never read from a model, capability args or an unauthenticated body. */
+  readonly ownerConfirmed: true;
+}
+
 /** Safe output whitelist shared by the validator, DTO and tests. */
 export const COMPANION_CAPABILITY_OUTPUT_ALLOWED_KEYS = Object.freeze([
   "service", "companion", "status", "readOnly", "version",
@@ -88,6 +117,8 @@ export interface CompanionCapabilityGatewayExecuted {
   readonly output: CompanionCapabilityGatewayOutput;
   readonly auditId: string;
   readonly durationMs: number;
+  /** Which host-internal channel executed: automatic policy or the explicit owner confirmation. */
+  readonly executedVia: "auto_allowed" | "owner_confirmed";
 }
 
 export interface CompanionCapabilityGatewayApprovalRequired {
@@ -363,6 +394,21 @@ export class CompanionCapabilityGateway {
       && decision.riskFloor === "auto_allowed_candidate";
   }
 
+  /**
+   * Owner-confirmed read-only gate: the manifest/handler checks and the policy resolver's exact
+   * scope + live-config checks must already have passed. Both policy outcomes are executable here
+   * (an enabled safe capability with allowAuto=false resolves to `owner_confirm`); `deny` never
+   * reaches this gate. This predicate is intentionally narrower than "not deny": it also pins the
+   * risk dimensions to the safe read-only trio.
+   */
+  private policyAllowsOwnerConfirmedReadOnly(decision: CompanionCapabilityPolicyDecision): boolean {
+    return decision.enabled === true
+      && decision.riskClass === "read"
+      && decision.effectKind === "none_read"
+      && decision.riskFloor === "auto_allowed_candidate"
+      && (decision.outcome === "auto_allowed" || decision.outcome === "owner_confirm");
+  }
+
   private withCapabilityQueue<T>(capabilityId: string, task: () => Promise<T>): Promise<T> {
     const previous = this.capabilityQueues.get(capabilityId) ?? Promise.resolve();
     const run = previous.catch(() => undefined).then(task);
@@ -375,8 +421,8 @@ export class CompanionCapabilityGateway {
   }
 
   /**
-   * Host-internal execution entrypoint. Never exposed as an HTTP route or model tool.
-   * See the module header for the exact fail-closed ordering.
+   * Host-internal automatic execution entrypoint. Never exposed as an HTTP route or model tool and
+   * never accepts owner-confirmation evidence. See the module header for the fail-closed ordering.
    */
   async execute(
     capabilityId: string,
@@ -387,21 +433,60 @@ export class CompanionCapabilityGateway {
       return errResult("CAPABILITY_INVALID", COMPANION_CAPABILITY_GATEWAY_MESSAGES.CAPABILITY_INVALID);
     }
     // Serialize per capability so two concurrent calls cannot both observe a free budget slot.
-    return this.withCapabilityQueue(capabilityId, () => this.executeQueued(capabilityId, options));
+    return this.withCapabilityQueue(capabilityId, () => this.executeQueued(capabilityId, options, "auto"));
+  }
+
+  /**
+   * Host-internal, explicit owner-confirmed single read-only execution channel. Only the
+   * owner-authenticated tool-capabilities route calls this after the owner confirms; it is never
+   * reachable from a model, a capability argument or an unauthenticated request.
+   *
+   * Unlike `execute()`, an `owner_confirm` policy decision (for example `allowAuto=false`) is
+   * executable here because the owner has explicitly confirmed this single call. It still cannot
+   * execute write / egress / execute / destructive / side-effecting capabilities, cannot bypass an
+   * owner-disabled / missing / expired config or a wrong scope, and consumes the same sliding-window
+   * budget. Its `started` and `executed` audit rows carry the `OWNER_CONFIRMED` marker.
+   */
+  async executeOwnerConfirmed(
+    capabilityId: string,
+    options: CompanionCapabilityOwnerConfirmedExecuteOptions,
+  ): Promise<DomainResult<CompanionCapabilityGatewayExecuted>> {
+    if (typeof capabilityId !== "string" || capabilityId.length > CAPABILITY_LIMITS.idMaxChars
+      || !CAPABILITY_ID_RE.test(capabilityId)) {
+      return errResult("CAPABILITY_INVALID", COMPANION_CAPABILITY_GATEWAY_MESSAGES.CAPABILITY_INVALID);
+    }
+    // The same per-capability queue as `execute()`, so budget accounting is atomic across channels.
+    const result = await this.withCapabilityQueue(
+      capabilityId,
+      () => this.executeQueued(capabilityId, options, "owner_confirmed"),
+    );
+    if (!result.ok) return result;
+    if (result.data.outcome !== "executed") {
+      // The owner-confirmed channel never returns approval_required; fail closed if that changes.
+      return errResult("CAPABILITY_UNSUPPORTED", COMPANION_CAPABILITY_GATEWAY_MESSAGES.CAPABILITY_UNSUPPORTED);
+    }
+    return okResult(result.data);
   }
 
   private async executeQueued(
     capabilityId: string,
-    options: CompanionCapabilityExecuteOptions,
+    options: CompanionCapabilityExecuteOptions | CompanionCapabilityOwnerConfirmedExecuteOptions,
+    mode: "auto" | "owner_confirmed",
   ): Promise<DomainResult<CompanionCapabilityGatewayData>> {
     const invalid = <T = never>(): DomainResult<T> =>
       errResult<T>("CAPABILITY_INVALID", COMPANION_CAPABILITY_GATEWAY_MESSAGES.CAPABILITY_INVALID);
     if (!isPlainRecord(options)) return invalid();
-    for (const key of Object.keys(options)) {
-      if (key !== "scope" && key !== "now") return invalid();
+    const rawOptions = options as unknown as Record<string, unknown>;
+    for (const key of Object.keys(rawOptions)) {
+      if (key === "scope" || key === "now") continue;
+      if (mode === "owner_confirmed" && key === "ownerConfirmed") continue;
+      return invalid();
     }
-    if (typeof options.scope !== "string" || options.scope.length > 256) return invalid();
-    const rawNow = options.now === undefined ? this.now() : options.now;
+    if (mode === "owner_confirmed" && rawOptions.ownerConfirmed !== true) {
+      return invalid();
+    }
+    if (typeof rawOptions.scope !== "string" || rawOptions.scope.length > 256) return invalid();
+    const rawNow = rawOptions.now === undefined ? this.now() : rawOptions.now;
     const start = parseIso(rawNow);
     if (!start) return invalid();
 
@@ -412,7 +497,10 @@ export class CompanionCapabilityGateway {
       if (!manifest) {
         return errResult("CAPABILITY_NOT_FOUND", COMPANION_CAPABILITY_GATEWAY_MESSAGES.CAPABILITY_NOT_FOUND);
       }
-      decision = this.registryStore.resolveCapabilityPolicy(capabilityId, { scope: options.scope, now: start.iso });
+      decision = this.registryStore.resolveCapabilityPolicy(capabilityId, {
+        scope: rawOptions.scope as string,
+        now: start.iso,
+      });
     } catch {
       return invalid();
     }
@@ -468,22 +556,44 @@ export class CompanionCapabilityGateway {
       });
     }
 
-    // 4b. Owner-confirm is a hard stop in this slice: no in-process confirmation channel exists.
-    if (!this.policyAllowsAutomaticExecution(decision)) {
+    // 4b. Automatic path: only an explicit auto_allowed decision executes; owner_confirm remains a
+    // hard stop (approval_required, zero handler). Owner-confirmed channel: the explicit evidence
+    // was validated above; a live enabled safe read-only manifest may execute even with allowAuto
+    // false. Both channels still require the narrow read + idempotent + none_read policy triple.
+    if (mode === "auto") {
+      if (!this.policyAllowsAutomaticExecution(decision)) {
+        const audit = this.singleDecision({
+          capabilityId,
+          configVersion: decision.configVersion,
+          outcome: "approval_required",
+          reasonCode: "OWNER_CONFIRM_REQUIRED",
+          at: start.iso,
+        });
+        if (!audit) return auditFailed();
+        return okResult({
+          outcome: "approval_required",
+          auditId: audit.id,
+          durationMs: 0,
+        });
+      }
+    } else if (!this.policyAllowsOwnerConfirmedReadOnly(decision)) {
+      // Defense in depth: an unexpected/non-read policy decision is denied with zero handler.
       const audit = this.singleDecision({
         capabilityId,
         configVersion: decision.configVersion,
-        outcome: "approval_required",
-        reasonCode: "OWNER_CONFIRM_REQUIRED",
+        outcome: "denied",
+        reasonCode: "UNSUPPORTED_CAPABILITY",
         at: start.iso,
       });
       if (!audit) return auditFailed();
-      return okResult({
-        outcome: "approval_required",
+      return errResult("CAPABILITY_UNSUPPORTED", COMPANION_CAPABILITY_GATEWAY_MESSAGES.CAPABILITY_UNSUPPORTED, {
+        reasonCode: "UNSUPPORTED_CAPABILITY",
         auditId: audit.id,
-        durationMs: 0,
       });
     }
+
+    const executionReason: CompanionCapabilityInvocationReasonCode =
+      mode === "owner_confirmed" ? "OWNER_CONFIRMED" : "AUTO_ALLOWED";
 
     // 5. Sliding-window budget, counting only successful (`executed`) invocations.
     if (decision.budget !== null) {
@@ -515,7 +625,7 @@ export class CompanionCapabilityGateway {
       capabilityId,
       configVersion: decision.configVersion,
       outcome: "started",
-      reasonCode: "AUTO_ALLOWED",
+      reasonCode: executionReason,
       startedAt: start.iso,
       argsDigest: COMPANION_CAPABILITY_EMPTY_ARGS_DIGEST,
       resultDigest: null,
@@ -575,7 +685,7 @@ export class CompanionCapabilityGateway {
       capabilityId,
       configVersion: decision.configVersion,
       outcome: "executed",
-      reasonCode: "AUTO_ALLOWED",
+      reasonCode: executionReason,
       startedAt: started.startedAt,
       endedAt,
       durationMs,
@@ -595,6 +705,7 @@ export class CompanionCapabilityGateway {
       output: validated.output,
       auditId: executed.id,
       durationMs: executed.durationMs ?? durationMs,
+      executedVia: mode === "owner_confirmed" ? "owner_confirmed" : "auto_allowed",
     });
   }
 }
