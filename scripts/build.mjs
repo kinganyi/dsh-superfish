@@ -162,11 +162,27 @@ const avatarBridgeMcpArtifact = copyAvatarBridgeAsset("avatar-bridge-mcp.mjs");
 const avatarCanaryAdapterArtifact = copyAvatarBridgeAsset("avatar-canary-adapter.mjs");
 console.log("copied avatar bridge MCP + canary adapter into lib/");
 
+// Remote Avatar production enable: the read-only NTFS ACL probe is a real product asset (the
+// worker invokes it by absolute path). Copy verbatim so its UTF-8 BOM survives for PowerShell 5.1.
+function copyAvatarAclProbe() {
+  const src = join(PLUGIN_DIR, "src", "host", "station", "avatar-acl-probe.ps1");
+  const dst = join(LIB, "avatar-acl-probe.ps1");
+  if (!existsSync(src) || statSync(src).size === 0) {
+    throw new Error(`build: avatar ACL probe source is missing or empty: ${src}`);
+  }
+  copyFileSync(src, dst);
+  if (statSync(dst).size === 0) throw new Error(`build: copied avatar ACL probe is 0 bytes: ${dst}`);
+  return "avatar-acl-probe.ps1";
+}
+const avatarAclProbeArtifact = copyAvatarAclProbe();
+console.log("copied avatar ACL probe into lib/avatar-acl-probe.ps1");
+
 // `test-exports.js` is a non-shipped build artifact (pure client helpers for verification
 // suites). It is fingerprinted like every other artifact so a stale test build cannot pass.
 const artifactNames = [
   "index.js", "client.js", "index.d.ts", "corpus-worker.js", "test-exports.js",
   stationWorkerArtifact, avatarWorkerArtifact, avatarBridgeMcpArtifact, avatarCanaryAdapterArtifact,
+  avatarAclProbeArtifact,
   ...copiedMigrations,
 ];
 const sourceFp = sourceTreeFingerprint(PLUGIN_DIR);

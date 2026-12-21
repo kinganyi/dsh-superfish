@@ -22,7 +22,11 @@ export type AvatarTransportOp =
   | "remove_file"
   | "probe"
   | "list_dir"
-  | "provision_key";
+  | "provision_key"
+  /** Fixed, read-only `whoami /user /fo csv /nh` on the node (SSH user SID discovery). */
+  | "whoami_sid"
+  /** Fixed, read-only version + entry SHA-256 of the installed dsh-mcp-client beside dshEntry. */
+  | "mcp_client_info";
 
 export interface AvatarTransportCallOptions {
   readonly timeoutMs?: number;
@@ -74,6 +78,7 @@ export interface AvatarStationTransport {
 
 export const AVATAR_TRANSPORT_OPS: readonly AvatarTransportOp[] = Object.freeze([
   "ping", "mkdir", "read_file", "write_file", "remove_file", "probe", "list_dir", "provision_key",
+  "whoami_sid", "mcp_client_info",
 ]);
 
 /** Relative POSIX path below the station workDir: no traversal, drive, ADS, control characters. */
