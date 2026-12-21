@@ -564,6 +564,14 @@ export class CompanionSelfStore {
     return { id: this.identity.id, createdAt: this.identity.createdAt, ownerId: this.identity.ownerId };
   }
 
+  /**
+   * Current monotonic head observed by the trusted host. Draft creation and rollback use this
+   * as their optimistic CAS input; no content or authorization decision is derived from it.
+   */
+  getHeadRevision(): number {
+    return this.currentHead();
+  }
+
   getConstitution() {
     // The built-in frozen object is the only Constitution surface: there is no update/delete.
     return COMPANION_CONSTITUTION;

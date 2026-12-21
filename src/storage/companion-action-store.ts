@@ -290,6 +290,11 @@ export class CompanionActionCapabilityStore {
     ensureMigrations(this.db, "control");
   }
 
+  /** Bound owner id (read-only). The host service verifies both stores share the "owner" actor. */
+  getOwnerId(): string {
+    return this.ownerId;
+  }
+
   private wrapWrite<T>(work: () => T): DomainResult<T> {
     try {
       return okResult(work());

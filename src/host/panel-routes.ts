@@ -32,6 +32,7 @@ import {
 } from "./route-helpers.ts";
 import { tryHandleLibraryRoutes } from "./routes/library-routes.ts";
 import { tryHandleHomeRoutes } from "./routes/home-routes.ts";
+import { tryHandleCompanionSelfRoutes } from "./routes/companion-self-routes.ts";
 import { tryHandleAttentionRoutes } from "./routes/attention-routes.ts";
 import { tryHandleBotsFunctionsRoutes } from "./routes/bots-functions-routes.ts";
 import { tryHandleCorpusIngestRoutes } from "./routes/corpus-ingest-routes.ts";
@@ -69,6 +70,7 @@ type DomainRouteHandler = (rctx: RouteContext) => Promise<boolean>;
 
 const DOMAIN_ROUTES: readonly DomainRouteHandler[] = [
   tryHandleLibraryRoutes,
+  tryHandleCompanionSelfRoutes,
   tryHandleHomeRoutes,
   tryHandleGovernanceRoute,
   tryHandleProjectsKrRoutes,

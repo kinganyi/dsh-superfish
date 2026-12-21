@@ -96,6 +96,8 @@ export interface PanelRouteDeps {
   /** Remote Avatar Phase1A runtime: optional so old unit-test route deps keep compiling. */
   readonly avatarService?: import("../app/avatar-service.ts").AvatarService;
   readonly avatarRelay?: import("../app/avatar-relay.ts").AvatarRelay;
+  /** Gate1 P1-1 owner-only self-revision UI service; present only with enabled Companion V2 runtime. */
+  readonly companionSelf?: import("../app/companion-self-service.ts").CompanionSelfService;
   /** Production enable: station provisioner + current-build asset provider (injectable for tests). */
   readonly avatarProvisioner?: import("../app/avatar-provisioner.ts").AvatarStationProvisioner;
   readonly avatarAssets?: import("../app/avatar-assets.ts").AvatarStationAssetProvider;

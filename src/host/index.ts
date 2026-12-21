@@ -24,6 +24,8 @@ import { captureLibraryMessage } from "../app/library-capture.ts";
 import { CompanionError } from "../domain/companion.ts";
 import { CompanionStore } from "../storage/companion-store.ts";
 import { CompanionSelfStore } from "../storage/companion-self-store.ts";
+import { CompanionActionCapabilityStore } from "../storage/companion-action-store.ts";
+import { CompanionSelfService } from "../app/companion-self-service.ts";
 import { CompanionAttemptStore } from "../storage/companion-attempt-store.ts";
 import {
   CompanionTurnCancellationRegistry,
@@ -458,8 +460,8 @@ export { tryHandleEvolutionAnalysisRoutes } from "./routes/evolution-analysis-ro
 export { buildAnalysisToolDefinitions } from "./analysis-tools.ts";
 export { createRouteContext } from "./route-helpers.ts";
 export { CompanionStore } from "../storage/companion-store.ts";
-// Gate1 P1-1a: narrow Companion identity/self-revision authority exports for later host wiring
-// and the ContextAssembler. They do not include any tool permission, route or prompt injection.
+// Gate1 P1-1a: narrow Companion identity/self-revision authority exports for the ContextAssembler
+// and the P1-1 owner service below. They do not include any tool permission or prompt injection.
 export {
   COMPANION_CONSTITUTION,
   COMPANION_CONSTITUTION_VERSION,
@@ -467,6 +469,24 @@ export {
   CompanionSelfError,
 } from "../domain/companion-self.ts";
 export { CompanionSelfStore } from "../storage/companion-self-store.ts";
+// Gate1 P1-1: owner-only self-revision service + authenticated home routes (wired only when
+// the opt-in Companion V2 runtime is enabled; never reachable via desktop-presence bearer).
+export {
+  COMPANION_SELF_CAPABILITY_ACTIONS,
+  COMPANION_SELF_SERVICE_OWNER_ID,
+  CompanionSelfService,
+  companionSelfErrorMessage,
+  companionSelfErrorStatus,
+  isCompanionSelfCapabilityAction,
+} from "../app/companion-self-service.ts";
+export { tryHandleCompanionSelfRoutes } from "./routes/companion-self-routes.ts";
+export type {
+  CompanionSelfActResult,
+  CompanionSelfCapabilityAction,
+  CompanionSelfServiceOptions,
+  CompanionSelfSnapshot,
+  IssuedCompanionSelfCapability,
+} from "../app/companion-self-service.ts";
 export type {
   CompanionIdentity,
   CompanionSelfActor,
@@ -485,8 +505,9 @@ export type {
   RollbackInput,
   WithdrawProposalInput,
 } from "../storage/companion-self-store.ts";
-// Gate1 P1-1b: narrow short-lived owner-gesture capability exports for later host wiring.
-// No route/UI/service is wired here, and nothing here grants tools, policies or permissions.
+// Gate1 P1-1b: narrow short-lived owner-gesture capability primitives. The P1-1 service above
+// is the only consumer for the four self_revision.* actions; the remaining actions stay unwired.
+// Nothing here grants tools, policies or permissions.
 export {
   COMPANION_ACTION_CAPABILITIES,
   COMPANION_ACTION_LIMITS,
@@ -745,6 +766,8 @@ export interface SuperfishRuntimeHandle {
   readonly panelHandler: PanelRequestHandler;
   readonly corpusIngestClient: CorpusIngestClient;
   readonly backfillScheduler: CorpusBackfillScheduler;
+  /** Gate1 P1-1 owner-only self-revision service; absent unless Companion V2 is enabled. */
+  readonly companionSelf?: CompanionSelfService;
   readonly toolRegistrationErrors: readonly string[];
   /** Optional local desktop-shell export; present only when SUPERFISH_DESKTOP_PRESENCE=1. */
   readonly desktopPresence?: DesktopPresenceExporter;
@@ -1043,6 +1066,8 @@ const COMPANION_V2_OWNER_ID = "owner";
 
 interface CompanionV2HostRuntime {
   readonly contextV2: CompanionContextV2Options;
+  /** Gate1 P1-1 owner-only self-revision service over the same opt-in V2 stores. */
+  readonly self: CompanionSelfService;
   readonly stream?: {
     readonly broker: CompanionTurnStreamBroker;
     readonly cancellation: CompanionTurnCancellationRegistry;
@@ -1993,6 +2018,14 @@ function bootRuntime(
           ? new CompanionAttemptStore(storage.controlDb, { ownerId: COMPANION_V2_OWNER_ID })
           : undefined;
         const selfStore = new CompanionSelfStore(storage.controlDb, { ownerId: COMPANION_V2_OWNER_ID });
+        const actionStore = new CompanionActionCapabilityStore(storage.controlDb, {
+          ownerId: COMPANION_V2_OWNER_ID,
+        });
+        const self = new CompanionSelfService({
+          selfStore,
+          actionStore,
+          ownerId: COMPANION_V2_OWNER_ID,
+        });
         let stream: CompanionV2HostRuntime["stream"];
         if (attemptStore && companionV2Config.config.context.stream) {
           stream = {
@@ -2006,7 +2039,7 @@ function bootRuntime(
           ...(attemptStore ? { attemptStore } : {}),
           ...(stream ? { stream: { broker: stream.broker, cancellation: stream.cancellation } } : {}),
         };
-        companionV2Runtime = { contextV2, ...(stream ? { stream } : {}) };
+        companionV2Runtime = { contextV2, self, ...(stream ? { stream } : {}) };
         ctx.logger?.info?.(
           `[dsh-superfish] Companion V2 已启用（attempt=${String(Boolean(attemptStore))} stream=${String(Boolean(stream))}；token 计数为确定性字符估计，非 provider 精确 tokenizer）。`,
         );
@@ -2024,6 +2057,7 @@ function bootRuntime(
   } catch {
     ctx.logger?.error?.("[dsh-superfish] 个人档案初始化失败，请检查控制库状态。");
   }
+  const companionSelf = companionV2Runtime?.self;
   let desktopPresence: DesktopPresenceExporter | undefined;
   if (process.env.SUPERFISH_DESKTOP_PRESENCE === "1") {
     const presenceLog = (level: "info" | "warn", event: string, fields: Record<string, unknown> = {}) => {
@@ -2114,6 +2148,7 @@ function bootRuntime(
   const routeDeps = {
     library,
     home,
+    ...(companionSelf ? { companionSelf } : {}),
     prefix,
     engine: panelEngine,
     ctx,
@@ -2465,6 +2500,7 @@ function bootRuntime(
     panelHandler,
     corpusIngestClient,
     backfillScheduler,
+    ...(companionSelf ? { companionSelf } : {}),
     desktopPresence,
     toolRegistrationErrors: disposeSteeringTools.registrationErrors,
     dispose,

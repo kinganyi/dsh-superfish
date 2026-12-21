@@ -12,6 +12,7 @@ import { Glyph } from "../components/Icons.tsx";
 import { SfGlassModal } from "../components/Primitives.tsx";
 import { Sea } from "./Sea.tsx";
 import { Identity } from "./Identity.tsx";
+import { CompanionSelf } from "./Self.tsx";
 import { Journal } from "./Journal.tsx";
 import { Conversation } from "./Conversation.tsx";
 import { localTime, modelLabel, personal, type Shelf } from "./client.ts";
@@ -64,6 +65,7 @@ export function Home(props:Props):ReactNode {
   const [data,setData]=useState<HomeSnapshot|null>(null);
   const [sheet,setSheet]=useState<Sheet|null>(null);
   const [identity,setIdentity]=useState(false);
+  const [selfOpen,setSelfOpen]=useState(false);
   const [thread,setThread]=useState<CompanionThread|null>(null);
   const [items,setItems]=useState<CompanionMessage[]>([]);
   const [more,setMore]=useState(false);
@@ -97,7 +99,7 @@ export function Home(props:Props):ReactNode {
   },[setError]);
   usePolling(refresh,{enabled:visible,intervalMs:30000,immediate:true});
   useEffect(()=>()=>{controller.current?.abort();seq.current++;current.current++;},[]);
-  useEffect(()=>{ if (!visible) {setIdentity(false);setSheet(null);setError(null);setNotice(null);} },[visible,setError,setNotice]);
+  useEffect(()=>{ if (!visible) {setIdentity(false);setSelfOpen(false);setSheet(null);setError(null);setNotice(null);} },[visible,setError,setNotice]);
 
   const begin=()=>{
     if(busy)return;
@@ -161,6 +163,7 @@ export function Home(props:Props):ReactNode {
     <button onClick={()=>setSheet({shelf:"threads"})} disabled={busy}><Glyph name="history"/>历史对话</button>
     <button onClick={()=>setSheet({shelf:"memory"})} disabled={busy}><Glyph name="book"/>记录</button>
     <button onClick={()=>setIdentity(true)} disabled={busy}><Glyph name="settings"/>主页对话设置</button>
+    <button onClick={()=>setSelfOpen(true)} disabled={busy}><Glyph name="book"/>她的自我</button>
   </div>;
   const composer = data && <div className="sf-hm-compose">
     {hasLocal && <label className="sf-hm-attachment" title="仅对本次对话生效">
@@ -252,5 +255,6 @@ export function Home(props:Props):ReactNode {
       }} onAttach={(r:CompanionRecord)=>{setSheet(null);setOrigin(r);focus();}}/>}
     {identity && data && <Identity snapshot={data} onClose={()=>setIdentity(false)}
       saved={()=>{setIdentity(false);setNotice("对话偏好已保存。");void refresh();}}/>}
+    {selfOpen && <CompanionSelf onClose={()=>setSelfOpen(false)}/>}
   </>;
 }
