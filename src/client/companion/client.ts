@@ -24,6 +24,8 @@ export const personal = {
   turn: (q: CompanionQuestion, signal: AbortSignal) => request<CompanionTurn>("/ask", q, signal),
   history: (id: string) => request<CompanionRecord[]>("/history?id=" + encodeURIComponent(id)),
   save: (body: CompanionRecordInput) => request<CompanionRecord>("/save", body),
+  proposal: (body: { messageId: string; decision: "save" | "dismiss" }) =>
+    request<{ readonly decision: "saved"; readonly record: CompanionRecord } | { readonly decision: "dismissed"; readonly messageId: string }>("/proposal", body),
   preferences: (body: CompanionPreferences) => request<CompanionProfile>("/preferences", body),
   forget: (id: string) => request<boolean>("/forget", {id}),
   deleteThread: (id: string) => request<boolean>("/delete-thread", {id}),

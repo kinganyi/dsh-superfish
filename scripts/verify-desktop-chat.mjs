@@ -60,7 +60,7 @@ try {
   const pairing = JSON.parse(readFileSync(h.desktopPresence.pairingFile, "utf8"));
   const auth = { Authorization: `Bearer ${pairing.token}`, "Content-Type": "application/json" };
   const chat = (body, headers = auth) => fetch(`${pairing.baseUrl}/v1/chat`, { method: "POST", headers, body: JSON.stringify(body) });
-  const propose = (body, headers = auth) => fetch(`${pairing.baseUrl}/v1/chat/proposal`, { method: "POST", headers, body: JSON.stringify(body) });
+  const proposeRaw = (headers, body) => fetch(`${pairing.baseUrl}/v1/chat/proposal`, { method: "POST", headers, body });
 
   assert.equal((await chat({ requestId: "chat-unauthorized", text: "你好" }, { "Content-Type": "application/json" })).status, 401);
   assert.equal((await chat({ requestId: "chat-invalid", text: "   " })).status, 400);
@@ -84,32 +84,53 @@ assert.equal(first.text, "确认保存为长期记忆？");
   assert.equal((await replayRes.json()).turn.assistantId, first.assistantId);
   assert.equal(prompts.length, 0);
 
-  // The proposal is not auto-persisted; the owner confirms it through the paired bridge without free-form write access.
+  // Gate1 P1-1b: the legacy paired-desktop proposal write endpoint is retired (410) for every
+  // caller, including the correctly paired Bearer. It must not parse the body, call home or touch
+  // the store; the pending proposal and record count remain unchanged.
   assert.deepEqual(await api("/companion/records"), []);
-  assert.equal((await propose({ messageId: first.assistantId, decision: "save" }, { "Content-Type": "application/json" })).status, 401);
-  assert.equal((await propose({ messageId: first.assistantId, decision: "write-anything" })).status, 400);
-  assert.equal((await propose({ messageId: "cm_missing", decision: "save" })).status, 404);
-  assert.deepEqual(await api("/companion/records"), []);
-  // Caller-supplied kind/text are ignored: the server saves only its own stored pending proposal.
-  const confirmedRes = await propose({ messageId: first.assistantId, decision: "save", kind: "memory", text: "伪造内容不应保存" });
-  assert.equal(confirmedRes.status, 200);
-  const confirmed = await confirmedRes.json();
-  assert.equal(confirmed.ok, true);
-  assert.equal(confirmed.result.decision, "saved");
-  const saved = confirmed.result.record;
-  assert.equal(saved.kind, "memory");
-  assert.equal(saved.text, "潮汐航标在海岸东侧");
-  assert.equal(saved.messageId, first.assistantId);
+  const wrongAuth = { Authorization: `Bearer ${pairing.token}-wrong`, "Content-Type": "application/json" };
+  for (const [label, headers, body] of [
+    ["missing Bearer", { "Content-Type": "application/json" }, JSON.stringify({ messageId: first.assistantId, decision: "save" })],
+    ["wrong Bearer", wrongAuth, JSON.stringify({ messageId: first.assistantId, decision: "save" })],
+    ["paired Bearer save", auth, JSON.stringify({ messageId: first.assistantId, decision: "save" })],
+    ["paired Bearer invalid JSON", auth, "not-json"],
+    ["paired Bearer spoofed payload", auth, JSON.stringify({ messageId: first.assistantId, decision: "save", kind: "memory", text: "伪造内容不应保存" })],
+  ]) {
+    const response = await proposeRaw(headers, body);
+    assert.equal(response.status, 410, `retired proposal endpoint must answer 410 for ${label}`);
+    const payload = await response.json();
+    assert.equal(payload.ok, false, label);
+    assert.equal(payload.error.code, "DESKTOP_PROPOSAL_WRITE_RETIRED", label);
+  }
+  assert.deepEqual(await api("/companion/records"), [], "retired bridge writes must not create records");
+  const pendingAfterRetired = await api(`/companion/messages?thread=${encodeURIComponent(first.threadId)}`);
+  assert.equal(pendingAfterRetired.length, 2);
+  assert.equal(pendingAfterRetired[1].id, first.assistantId);
+  assert.deepEqual(pendingAfterRetired[1].proposal, { kind: "memory", text: "潮汐航标在海岸东侧" });
+  assert.equal(pendingAfterRetired[1].savedRecordId, undefined);
+
+  // The trusted owner homepage session confirms the same stored proposal through its owner-gated
+  // `/companion/save` route; the retired desktop bridge above never participated.
+  const confirmed = await api("/companion/save", {
+    kind: pendingAfterRetired[1].proposal.kind, text: pendingAfterRetired[1].proposal.text,
+    dueAt: pendingAfterRetired[1].proposal.dueAt, messageId: first.assistantId,
+  });
+  assert.equal(confirmed.kind, "memory");
+  assert.equal(confirmed.text, "潮汐航标在海岸东侧");
+  assert.equal(confirmed.messageId, first.assistantId);
+  const saved = confirmed;
   const recordsAfterConfirm = await api("/companion/records");
   assert.equal(recordsAfterConfirm.length, 1);
   assert.equal(recordsAfterConfirm[0].text, "潮汐航标在海岸东侧");
-  // Network retry of confirmation is idempotent; it does not create another revision or duplicate record.
-  const retryConfirm = await (await propose({ messageId: first.assistantId, decision: "save" })).json();
-  assert.equal(retryConfirm.result.decision, "saved");
-  assert.equal(retryConfirm.result.record.id, saved.id);
-  assert.equal(retryConfirm.result.record.version, 1);
+  const savedMessages = await api(`/companion/messages?thread=${encodeURIComponent(first.threadId)}`);
+  assert.equal(savedMessages[1].savedRecordId, saved.id);
+  // Network retry of homepage confirmation is idempotent; it does not create another revision or record.
+  const retryConfirm = await api("/companion/save", {
+    kind: "memory", text: "潮汐航标在海岸东侧", messageId: first.assistantId,
+  });
+  assert.equal(retryConfirm.id, saved.id);
+  assert.equal(retryConfirm.version, 1);
   assert.equal((await api("/companion/records")).length, 1);
-  assert.equal((await propose({ messageId: first.assistantId, decision: "dismiss" })).status, 409);
   const ownMessages = await api(`/companion/messages?thread=${encodeURIComponent(first.threadId)}`);
   assert.equal(ownMessages.length, 2);
   assert.equal(ownMessages[1].id, first.assistantId);
@@ -189,21 +210,24 @@ assert.equal(first.text, "确认保存为长期记忆？");
   assert.equal(conflict.status, 409);
   assert.equal((await conflict.json()).error.code, "CONFLICT");
 
-  // Dismissing a different pending suggestion leaves SuperFish's stored memory untouched and calls no model.
+  // Homepage owner ignore is an explicit owner-gated decision that leaves the suggestion pending
+  // and writes no record (no tombstone), and the retired bridge still refuses the same attempt.
   const pendingRes = await chat({ requestId: "chat-turn-0005", text: "记住：这条只在测试里放弃" });
   assert.equal(pendingRes.status, 200);
   const pendingTurn = (await pendingRes.json()).turn;
   assert.equal(pendingTurn.proposal.kind, "memory");
-  const dismissedRes = await propose({ messageId: pendingTurn.assistantId, decision: "dismiss" });
-  assert.equal(dismissedRes.status, 200);
-  const dismissed = (await dismissedRes.json()).result;
+  assert.equal((await proposeRaw(auth, JSON.stringify({ messageId: pendingTurn.assistantId, decision: "dismiss" }))).status, 410);
+  const dismissed = await api("/companion/proposal", { messageId: pendingTurn.assistantId, decision: "dismiss" });
   assert.deepEqual(dismissed, { decision: "dismissed", messageId: pendingTurn.assistantId });
   assert.equal((await api("/companion/records")).length, 1);
+  const afterDismiss = await api(`/companion/messages?thread=${encodeURIComponent(pendingTurn.threadId)}`);
+  assert.equal(afterDismiss[1].proposal.kind, "memory");
+  assert.equal(afterDismiss[1].savedRecordId, undefined);
   assert.equal(prompts.length, 4);
 
   await h.disposeAsync();
   h = null;
-  console.log(JSON.stringify({ status: "PASS", mode: "real host bridge -> SuperFish HomeService/CompanionStore -> scripted DSH model", turns: 6, localMemoryProposalModelCalls: 0, modelBackedTurns: prompts.length, ownMessages: 10, savedOwnerMemory: saved.id, confirmChecks: "pending, spoofed text ignored, idempotent retry, dismiss", dismissed: dismissed.decision, conflictStatus: conflict.status, desktopPetBrevity: true, longReplyChars: longDesktopAnswer.length }));
+  console.log(JSON.stringify({ status: "PASS", mode: "real host bridge -> SuperFish HomeService/CompanionStore -> scripted DSH model", turns: 6, localMemoryProposalModelCalls: 0, modelBackedTurns: prompts.length, ownMessages: 10, savedOwnerMemory: saved.id, proposalRetired: 410, confirmChecks: "bridge 410 for valid/missing/wrong Bearer and invalid JSON/spoofed body; store stays pending; owner homepage /companion/save saves stored proposal; idempotent retry; owner homepage /companion/proposal dismiss", dismissed: dismissed.decision, conflictStatus: conflict.status, desktopPetBrevity: true, longReplyChars: longDesktopAnswer.length }));
 } finally {
   delete process.env.SUPERFISH_DESKTOP_PRESENCE;
   delete process.env.SUPERFISH_DESKTOP_PRESENCE_PORT;

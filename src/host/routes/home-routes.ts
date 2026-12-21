@@ -3,6 +3,7 @@ import {
   CompanionAttemptRuntimeError,
   companionAttemptHttpStatus,
 } from "../../app/companion-attempt-runtime.ts";
+import { decideDesktopProposal, parseDesktopProposalRequest } from "../desktop-proposal.ts";
 import { SAFE_ID_RE, type RouteContext } from "../route-helpers.ts";
 
 function id(value: unknown): string {
@@ -86,6 +87,11 @@ export async function tryHandleHomeRoutes(ctx: RouteContext): Promise<boolean> {
           version: typeof b.version === "number" ? b.version : undefined,
         };
         return ok(store.saveRecord(item));
+      }
+      case "/companion/proposal": {
+        // Owner-auth page decision for an ordinary pending proposal. The body may only name the
+        // stored assistant message and save/dismiss; text/kind/dueAt always come from the store.
+        return ok(decideDesktopProposal(store, parseDesktopProposalRequest(b)));
       }
       case "/companion/forget": return ok(store.deleteRecord(id(b.id)));
       case "/companion/delete-thread": return ok(store.deleteThread(id(b.id)));

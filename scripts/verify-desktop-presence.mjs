@@ -195,9 +195,22 @@ try {
   // Without a host-attached SuperFish conversation service the bridge never falls back to another model.
   assert.equal((await fetch(`${address.baseUrl}/v1/chat`, { method: "POST", headers: auth({ "Content-Type": "application/json" }), body: JSON.stringify({ requestId: "chat-unattached", text: "你好" }) })).status, 503);
   assert.equal((await fetch(`${address.baseUrl}/v1/chat`, { method: "POST", headers: auth({ "Content-Type": "application/json" }), body: JSON.stringify({ requestId: "chat-empty", text: "   " }) })).status, 400);
-  assert.equal((await fetch(`${address.baseUrl}/v1/chat/proposal`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ messageId: "cm_unattached", decision: "save" }) })).status, 401);
-  assert.equal((await fetch(`${address.baseUrl}/v1/chat/proposal`, { method: "POST", headers: auth({ "Content-Type": "application/json" }), body: JSON.stringify({ messageId: "cm_unattached", decision: "save" }) })).status, 503);
-  assert.equal((await fetch(`${address.baseUrl}/v1/chat/proposal`, { method: "POST", headers: auth({ "Content-Type": "application/json" }), body: JSON.stringify({ messageId: "cm_unattached", decision: "anything" }) })).status, 400);
+  // Gate1 P1-1b: the proposal write route is retired. Every method/credential gets the same safe
+  // 410 before auth and without body parsing, callbacks or database access.
+  for (const headers of [
+    { "Content-Type": "application/json" },
+    auth({ "Content-Type": "application/json" }),
+    { Authorization: "Bearer wrong-token", "Content-Type": "application/json" },
+  ]) {
+    const retired = await fetch(`${address.baseUrl}/v1/chat/proposal`, { method: "POST", headers, body: JSON.stringify({ messageId: "cm_unattached", decision: "save" }) });
+    assert.equal(retired.status, 410);
+    const retiredBody = await retired.json();
+    assert.equal(retiredBody.ok, false);
+    assert.equal(retiredBody.error.code, "DESKTOP_PROPOSAL_WRITE_RETIRED");
+  }
+  const retiredGet = await fetch(`${address.baseUrl}/v1/chat/proposal`, { headers: auth() });
+  assert.equal(retiredGet.status, 410);
+  assert.equal((await retiredGet.json()).error.code, "DESKTOP_PROPOSAL_WRITE_RETIRED");
   const snap = await (await fetch(`${address.baseUrl}/v1/snapshot`, { headers: auth() })).json();
   assert.equal(snap.protocolVersion, 1);
   assert.deepEqual(snap.items.map((i) => i.id).sort(), ["attention:att_review", "commitment:com_due"]);
@@ -421,7 +434,7 @@ if (!process.exitCode) {
 if (!process.exitCode) {
   console.log(JSON.stringify({
     status: "PASS",
-    checks: "projection, auth, receipts, SSE, restart, redaction(all channels), callId isolation, mutation self-proof",
+    checks: "projection, auth, proposal-retired(410), receipts, SSE, restart, redaction(all channels), callId isolation, mutation self-proof",
     tokenPersisted: true,
   }));
 }

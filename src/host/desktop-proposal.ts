@@ -1,4 +1,8 @@
-/** Owner decision for a pending SuperFish companion proposal. Text/kind/dueAt come only from the stored assistant message. */
+/**
+ * Owner decision for a pending SuperFish companion proposal. Text/kind/dueAt come only from the
+ * stored assistant message. Retained as a trusted in-process helper (pure function tests); the
+ * desktop pairing HTTP write route is retired (410) and this module must not be wired to it.
+ */
 import { CompanionError, type CompanionRecord } from "../domain/companion.ts";
 import type { CompanionStore } from "../storage/companion-store.ts";
 
@@ -34,7 +38,7 @@ export function decideDesktopProposal(store: CompanionStore, input: DesktopPropo
     throw new CompanionError("NOT_FOUND", "这条回复没有待确认的建议。");
   }
   if (pending.kind !== "memory" && pending.kind !== "commitment" && pending.kind !== "reflection") {
-    throw new CompanionError("INVALID", "这项建议会影响 SuperFish 设置，请到超级肥鱼主页确认。");
+    throw new CompanionError("INVALID", "这项建议会影响 SuperFish 设置，请使用对应的设置确认入口。");
   }
   if (input.decision === "dismiss") {
     if (message.savedRecordId) throw new CompanionError("CONFLICT", "这条建议已经保存，可在 SuperFish 主页管理。");

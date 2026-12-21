@@ -1065,6 +1065,18 @@ describe("desktop chat stream transport: disconnect, concurrency and cleanup", (
       const got = await response.json() as { ok: boolean; error: { code: string } };
       expect(got).toMatchObject({ ok: false, error: { code: "NOT_FOUND" } });
     }
+    // Gate1 P1-1b: the retired proposal write path is 410 before auth for any method/credential
+    // and never reaches the ordinary chat callback.
+    for (const [method, bearer] of [["POST", p.token], ["POST", null], ["GET", p.token]] as const) {
+      const response = await fetch(`${p.baseUrl}/v1/chat/proposal`, {
+        method,
+        headers: { "Content-Type": "application/json", ...(bearer ? authHeaders(bearer) : {}) },
+        ...(method === "POST" ? { body: JSON.stringify({ messageId: "cm_any", decision: "save" }) } : {}),
+        signal: AbortSignal.timeout(10_000),
+      });
+      expect(response.status, `${method} /v1/chat/proposal`).toBe(410);
+      expect(await response.json()).toMatchObject({ ok: false, error: { code: "DESKTOP_PROPOSAL_WRITE_RETIRED" } });
+    }
     const ordinary = await readJson(await postJson(p.baseUrl, "/v1/chat", p.token, chatBody({ requestId: "req-ordinary" })));
     expect(ordinary.status).toBe(200);
     expect(ordinary.headers.get("content-type")).toBe("application/json; charset=utf-8");

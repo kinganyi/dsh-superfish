@@ -159,6 +159,12 @@ export function Home(props:Props):ReactNode {
     else {setNotice(action.quiet?"已开启免打扰。":"已关闭免打扰。");void refresh();}
     return true;
   };
+  const dismissProposal=async(messageId:string)=>{
+    const result=await personal.proposal({messageId,decision:"dismiss"});
+    if(!result.ok) {setError(result);return false;}
+    setNotice("已忽略这条建议，未保存记录。");
+    return true;
+  };
   const controls = <div className="sf-hm-tools">
     <button onClick={()=>setSheet({shelf:"threads"})} disabled={busy}><Glyph name="history"/>历史对话</button>
     <button onClick={()=>setSheet({shelf:"memory"})} disabled={busy}><Glyph name="book"/>记录</button>
@@ -197,7 +203,7 @@ export function Home(props:Props):ReactNode {
         <button className="sf-btn sf-btn-sm" onClick={begin} disabled={busy}><Glyph name="plus"/>新对话</button>
       </div>
       <Conversation thread={key} messages={items} pending={pending} older={more}
-        load={()=>thread?open(thread,true):Promise.resolve()} save={draft=>setSheet({shelf:draft.kind,draft})}
+        load={()=>thread?open(thread,true):Promise.resolve()} save={draft=>setSheet({shelf:draft.kind,draft})} dismiss={dismissProposal}
         inspect={inspect} apply={change}/>
       {composer}
     </div> : <div className="sf-hm-page">

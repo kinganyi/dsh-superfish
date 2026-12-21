@@ -118,7 +118,6 @@ import {
 } from "./desktop-presence.ts";
 import { loadCompanionV2Config } from "./companion-v2-config.ts";
 import { createCompanionV2DesktopStreamCallbacks } from "./companion-v2-stream-adapter.ts";
-import { decideDesktopProposal } from "./desktop-proposal.ts";
 import { DshSessionAlerts, createDshSessionAlertsPlugin } from "./dsh-session-alerts.ts";
 import {
   mountOptionalService,
@@ -2110,18 +2109,6 @@ function bootRuntime(
             }
             if (signal.aborted || (err instanceof Error && err.name === "AbortError")) throw new DesktopChatError(499, "ABORTED", "对话请求已取消");
             throw new DesktopChatError(502, "CHAT_UNAVAILABLE", "SuperFish 暂时无法回答，请稍后再试");
-          }
-        } : undefined,
-        decideProposal: home ? async (input, signal) => {
-          if (signal.aborted) throw new DesktopChatError(499, "ABORTED", "确认请求已取消");
-          try {
-            return decideDesktopProposal(home.store, input);
-          } catch (err) {
-            if (err instanceof CompanionError) {
-              const status = err.code === "NOT_FOUND" ? 404 : err.code === "CONFLICT" ? 409 : 400;
-              throw new DesktopChatError(status, err.code, err.message);
-            }
-            throw new DesktopChatError(502, "PROPOSAL_UNAVAILABLE", "SuperFish 暂时无法处理这条建议，请稍后再试");
           }
         } : undefined,
         feed: () => {

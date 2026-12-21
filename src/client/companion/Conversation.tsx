@@ -13,10 +13,11 @@ interface Props {
   older: boolean;
   load: () => Promise<void>;
   save: (draft: CompanionRecordInput) => void;
+  dismiss: (messageId: string) => Promise<boolean>;
   apply: (mode: CompanionSetting) => Promise<boolean>;
   inspect: (s: CompanionSource) => void;
 }
-function Entry({item,save,apply,inspect,pending}: Pick<Props,"save"|"apply"|"inspect"|"pending">&{item:CompanionMessage}) {
+function Entry({item,save,dismiss,apply,inspect,pending}: Pick<Props,"save"|"dismiss"|"apply"|"inspect"|"pending">&{item:CompanionMessage}) {
   const user = item.role==="user";
   const p = item.savedRecordId ? undefined : item.proposal;
   const [busy, setBusy] = useState(false);
@@ -57,7 +58,10 @@ function Entry({item,save,apply,inspect,pending}: Pick<Props,"save"|"apply"|"ins
           </button>
           : <button className="sf-btn sf-btn-sm sf-btn-primary" disabled={!!pending}
             onClick={()=>save({kind:p.kind,text:p.text,dueAt:p.dueAt,messageId:item.id})}>核对并保存</button>}
-        <button className="sf-btn sf-btn-sm sf-btn-ghost" onClick={()=>setClosed(true)}>收起</button>
+        {p.kind==="theme" || p.kind==="quiet"
+          ? <button className="sf-btn sf-btn-sm sf-btn-ghost" disabled={busy} onClick={()=>setClosed(true)}>收起</button>
+          : <button className="sf-btn sf-btn-sm sf-btn-ghost" disabled={!!pending||busy} title="不保存这条建议，仅收起；之后仍可查看建议"
+              onClick={async()=>{setBusy(true);try{if(await dismiss(item.id))setClosed(true);}finally{setBusy(false);}}}>忽略</button>}
       </div>
     </div>}
     <div className="sf-hm-line">
