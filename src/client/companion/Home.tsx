@@ -269,6 +269,7 @@ export function Home(props:Props):ReactNode {
     </div> : <div className="sf-hm-page">
       <Greeting data={data} records={setSheet} navigate={onNavigate}/>
       <div className="sf-hm-body">
+        {controls}
         {composer}
         <div className="sf-hm-prompts">{prompts.map(([icon,title,text])=>
           <button key={icon} disabled={busy} onClick={()=>{setText(text);focus();}}><Glyph name={icon} size={15}/>{title}</button>)}</div>
@@ -328,7 +329,6 @@ export function Home(props:Props):ReactNode {
               </button>) : <div className="sf-hm-empty">暂无待办，可直接输入「明天九点提醒我……」</div>}
           </section>
         </div>
-        {controls}
       </div>
     </div>;
   if (!visible) return null;

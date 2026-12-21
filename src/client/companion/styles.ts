@@ -48,6 +48,7 @@ export const homeStyles = `
 .sf-hm-attachment {font-size:12px;padding:5px 8px 7px;margin-bottom:10px;border-radius:6px;background:var(--sf-zone-soft)}
 .sf-hm-attachment button {margin-left:auto}
 .sf-hm-prompts,.sf-hm-tools {justify-content:center;flex-wrap:wrap}
+.sf-hm-body > .sf-hm-tools {margin-bottom:8px}
 .sf-hm-prompts {margin:16px 0 28px;gap:10px}
 .sf-hm-prompts button {padding:7px 14px;background:var(--sf-surface);border:1px solid var(--sf-border);border-radius:24px;font-size:12.5px;color:var(--sf-ink-2)}
 .sf-hm-prompts svg,.sf-hm-desk strong svg {color:var(--sf-zone-accent)}
