@@ -8,7 +8,7 @@
  * level cordis.patch.yml, and refuses while an active/running worker lease reports busy.
  */
 import { createHash } from "node:crypto";
-import { avatarOk, type AvatarResult } from "../domain/avatar.ts";
+import { avatarErr, avatarOk, type AvatarResult } from "../domain/avatar.ts";
 import { sha256Tag } from "../domain/avatar.ts";
 import type { AvatarStationTransport, AvatarTransportTarget } from "./avatar-transport.ts";
 import { avatarRemoteRel } from "./avatar-transport.ts";
@@ -26,6 +26,8 @@ export interface AvatarStationProvisionInput {
   readonly bridgeMcpSource: string;
   readonly canaryAdapterSource: string;
   readonly workerV2Source?: string;
+  /** Read-only NTFS ACL probe copied to `<workDir>/station/tools/acl-probe.ps1`. */
+  readonly aclProbeSource: string;
   readonly answerTrust: { readonly keys: readonly { readonly keyId: string; readonly fingerprint: string; readonly publicKeyPem: string; readonly status?: string; readonly graceUntil?: string | null }[] };
   readonly mcpClientVersion?: string;
   readonly mcpClientEntrySha256?: string | null;
@@ -86,6 +88,131 @@ export function buildAvatarProfileR2Patch(input: {
   ].join("\n");
 }
 
+export const AVATAR_SYSTEM_SID = "S-1-5-18";
+export const AVATAR_ADMINISTRATORS_SID = "S-1-5-32-544";
+const AVATAR_SID_DISCOVERY_BROAD_SIDS: ReadonlySet<string> = new Set([
+  "S-1-1-0", "S-1-5-4", "S-1-5-11", "S-1-5-32-545", "S-1-5-32-546",
+]);
+const AVATAR_WHOAMI_CSV_LINE = /^"((?:[^"]|"")*)","((?:[^"]|"")*)"$/;
+
+/**
+ * Strict parser for `whoami /user /fo csv /nh`. Exactly one quoted CSV row is accepted; any extra
+ * line, wrong account (host/user mismatch) or wide/invalid SID fails closed. The SID column is
+ * the current SSH logon's user SID, never a group SID.
+ */
+export function parseAvatarWhoamiUserOutput(
+  raw: string,
+  sshUser: string,
+): AvatarResult<{ readonly account: string; readonly sid: string }> {
+  const text = typeof raw === "string" ? raw.replace(/^\uFEFF/, "").trim() : "";
+  if (!text) return avatarErr("ACL_SID_DISCOVERY_FAILED", "whoami /user 未返回任何输出");
+  const lines = text.split(/\r?\n/).map((line) => line.trim()).filter((line) => line.length > 0);
+  if (lines.length !== 1) {
+    return avatarErr("ACL_SID_DISCOVERY_FAILED", `whoami /user 返回了 ${lines.length} 行非空输出，期望恰好 1 行；拒绝额外或混杂输出`);
+  }
+  const match = AVATAR_WHOAMI_CSV_LINE.exec(lines[0]!);
+  if (!match) return avatarErr("ACL_SID_DISCOVERY_FAILED", "whoami /user 输出不是预期的两列 CSV 格式");
+  const account = match[1]!.replace(/""/g, '"').trim();
+  const sid = match[2]!.replace(/""/g, '"').trim().toUpperCase();
+  if (!account) return avatarErr("ACL_SID_DISCOVERY_FAILED", "whoami /user 输出缺少账号列");
+  const expectedUserRaw = typeof sshUser === "string" ? sshUser.trim().toLowerCase() : "";
+  const expectedUser = expectedUserRaw.includes("@")
+    ? (expectedUserRaw.split("@")[0] ?? "")
+    : ((expectedUserRaw.split("\\").pop()) ?? "");
+  const actualUser = ((account.split("\\").pop()) ?? "").trim().toLowerCase();
+  if (!expectedUser || actualUser !== expectedUser) {
+    return avatarErr("ACL_SID_DISCOVERY_FAILED", "whoami /user 返回的账号与目标 sshUser 不一致，拒绝使用该 SID");
+  }
+  if (!/^S-\d+(-\d+)+$/.test(sid)) {
+    return avatarErr("ACL_SID_DISCOVERY_FAILED", "whoami /user 未返回合法 SID");
+  }
+  if (AVATAR_SID_DISCOVERY_BROAD_SIDS.has(sid) || sid === AVATAR_SYSTEM_SID || sid === AVATAR_ADMINISTRATORS_SID) {
+    return avatarErr("ACL_SID_DISCOVERY_FAILED", "whoami /user 返回的是宽组或内置主体 SID，不能作为 sshUser 精确 SID");
+  }
+  // Accept standard local/domain user SIDs (S-1-5-21-<domain>-<rid>) and Entra ID user SIDs.
+  if (!/^S-1-5-21-\d+-\d+-\d+-\d+$/.test(sid) && !/^S-1-12-1-\d+(?:-\d+)+$/.test(sid)) {
+    return avatarErr("ACL_SID_DISCOVERY_FAILED", "whoami /user 的 SID 不是可验证的精确用户 SID");
+  }
+  return avatarOk({ account, sid });
+}
+
+/**
+ * Discover the current SSH logon's user SID over the authenticated transport and build the only
+ * allowed ACL set: SYSTEM + Administrators + that exact user SID (unique). Any transport error,
+ * unexpected/extra output, user/host mismatch or broad SID returns ACL_SID_DISCOVERY_FAILED.
+ */
+export async function discoverAllowedSids(
+  transport: AvatarStationTransport,
+  target: AvatarTransportTarget,
+): Promise<AvatarResult<{ readonly sshUserSid: string; readonly allowedSids: readonly string[]; readonly userProfile?: string }>> {
+  let res;
+  try {
+    res = await transport.call({
+      target, op: "whoami_sid", payload: {}, options: { timeoutMs: 20_000 },
+    });
+  } catch (err) {
+    return avatarErr("ACL_SID_DISCOVERY_FAILED", `SSH 当前用户 SID 探测异常：${err instanceof Error ? err.message.slice(0, 200) : String(err)}`);
+  }
+  if (!res.ok) {
+    return avatarErr("ACL_SID_DISCOVERY_FAILED", `SSH 当前用户 SID 探测失败：${res.code} ${res.message}`.slice(0, 500));
+  }
+  const raw = typeof res.data.raw === "string" ? res.data.raw : "";
+  const parsed = parseAvatarWhoamiUserOutput(raw, target.sshUser);
+  if (!parsed.ok) return parsed;
+  const allowedSids = [AVATAR_SYSTEM_SID, AVATAR_ADMINISTRATORS_SID, parsed.data.sid];
+  if (new Set(allowedSids).size !== allowedSids.length) {
+    return avatarErr("ACL_SID_DISCOVERY_FAILED", "允许 SID 列表出现重复，拒绝继续");
+  }
+  const profileRaw = typeof res.data.userProfile === "string" ? res.data.userProfile.trim() : "";
+  const userProfile = profileRaw && !profileRaw.includes("..") && /^[A-Za-z]:\\[^\r\n"<>|?*]+$/.test(profileRaw)
+    ? profileRaw.replace(/[\\/]+$/, "")
+    : undefined;
+  return avatarOk({
+    sshUserSid: parsed.data.sid,
+    allowedSids,
+    ...(userProfile ? { userProfile } : {}),
+  });
+}
+
+/**
+ * Read the installed dsh-mcp-client version and entry SHA-256 from beside the configured dshEntry.
+ * The worker validates the exact same files in validateProfileR2; a hash is never guessed or
+ * accepted from the request body.
+ */
+export async function discoverAvatarMcpClient(
+  transport: AvatarStationTransport,
+  target: AvatarTransportTarget,
+  dshEntry: string,
+): Promise<AvatarResult<{ readonly name: string; readonly version: string; readonly entrySha256: string }>> {
+  if (typeof dshEntry !== "string" || !/^[A-Za-z]:\\/.test(dshEntry) || dshEntry.includes("..") || /[\r\n"<>|?*]/.test(dshEntry)) {
+    return avatarErr("AVATAR_PROVISION_FAILED", "dshEntry 不是可用的绝对 Windows 路径，无法探测 mcp-client 入口哈希");
+  }
+  let res;
+  try {
+    res = await transport.call({
+      target, op: "mcp_client_info", payload: { dshEntry }, options: { timeoutMs: 20_000 },
+    });
+  } catch (err) {
+    return avatarErr("AVATAR_PROVISION_FAILED", `驻点 mcp-client 探测异常：${err instanceof Error ? err.message.slice(0, 200) : String(err)}`);
+  }
+  if (!res.ok) {
+    return avatarErr("AVATAR_PROVISION_FAILED", `驻点 mcp-client 版本/入口哈希探测失败：${res.code} ${res.message}`.slice(0, 500));
+  }
+  const name = typeof res.data.name === "string" ? res.data.name : "";
+  const version = typeof res.data.version === "string" ? res.data.version.trim() : "";
+  const entrySha256 = typeof res.data.entrySha256 === "string" ? res.data.entrySha256.trim().toLowerCase() : "";
+  if (name !== "@deepseek-ai/dsh-mcp-client") {
+    return avatarErr("AVATAR_PROVISION_FAILED", "驻点安装的 MCP 客户端不是 @deepseek-ai/dsh-mcp-client，拒绝继续");
+  }
+  if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(version)) {
+    return avatarErr("AVATAR_PROVISION_FAILED", "驻点 mcp-client 版本号缺失或格式不合法");
+  }
+  if (!/^sha256:[0-9a-f]{64}$/.test(entrySha256)) {
+    return avatarErr("AVATAR_PROVISION_FAILED", "驻点 mcp-client 入口哈希缺失或格式不合法");
+  }
+  return avatarOk({ name, version, entrySha256 });
+}
+
 export class AvatarStationProvisioner {
   private readonly transport: AvatarStationTransport;
   private readonly now: () => string;
@@ -93,6 +220,14 @@ export class AvatarStationProvisioner {
   constructor(options: { readonly transport: AvatarStationTransport; readonly now?: () => string }) {
     this.transport = options.transport;
     this.now = options.now ?? (() => new Date().toISOString());
+  }
+
+  async discoverAllowedSids(target: AvatarTransportTarget) {
+    return discoverAllowedSids(this.transport, target);
+  }
+
+  async discoverMcpClient(target: AvatarTransportTarget, dshEntry: string) {
+    return discoverAvatarMcpClient(this.transport, target, dshEntry);
   }
 
   private async readOptional(target: AvatarTransportTarget, relPath: string, maxBytes = 1024 * 1024): Promise<Buffer | null> {
@@ -128,6 +263,7 @@ export class AvatarStationProvisioner {
     readonly bridgeAssetSha256: string;
     readonly canaryAdapterSha256: string;
     readonly workerAssetSha256: string;
+    readonly aclProbeSha256: string;
     readonly mcpClientEntrySha256: string | null;
     readonly mcpClientVersion: string;
     readonly backups: readonly string[];
@@ -140,6 +276,7 @@ export class AvatarStationProvisioner {
     const bridgeScript = `${stationDir}\\bin\\avatar-bridge-mcp.mjs`;
     const canaryScript = `${stationDir}\\bin\\avatar-canary-adapter.mjs`;
     const workerScript = `${stationDir}\\bin\\avatar-worker-v2.mjs`;
+    const aclProbeScript = `${stationDir}\\tools\\acl-probe.ps1`;
     const stamp = this.now().replace(/[:.]/g, "-");
     const backups: string[] = [];
     try {
@@ -173,10 +310,21 @@ export class AvatarStationProvisioner {
           }
         }
       }
+      if (typeof input.aclProbeSource !== "string" || input.aclProbeSource.length === 0) {
+        return avatarErr("AVATAR_PROVISION_FAILED", "ACL 探针源资产缺失（aclProbeSource），拒绝安装不完整的驻点");
+      }
+      if (!Array.isArray(input.allowedSids) || input.allowedSids.length === 0) {
+        return avatarErr("AVATAR_PROVISION_FAILED", "allowedSids 为空，拒绝写入 ACL 白名单");
+      }
+      const allowedSids = input.allowedSids.map((sid) => String(sid).trim().toUpperCase());
+      if (new Set(allowedSids).size !== allowedSids.length || allowedSids.some((sid) => !/^S-\d+(-\d+)+$/.test(sid) || AVATAR_SID_DISCOVERY_BROAD_SIDS.has(sid))) {
+        return avatarErr("AVATAR_PROVISION_FAILED", "allowedSids 含重复、畸形或宽组 SID，拒绝写入配置");
+      }
       // Validate source assets before touching the station.
       const bridgeSha = sha256Tag(Buffer.from(input.bridgeMcpSource, "utf8"));
       const canarySha = sha256Tag(Buffer.from(input.canaryAdapterSource, "utf8"));
       const workerSha = input.workerV2Source ? sha256Tag(Buffer.from(input.workerV2Source, "utf8")) : "";
+      const aclProbeSha = sha256Tag(Buffer.from(input.aclProbeSource, "utf8"));
       const mcpVersion = input.mcpClientVersion ?? "0.3.0-rc.4";
 
       // Backup + upload standalone assets. Existing different bytes are backed up in the protected
@@ -184,9 +332,11 @@ export class AvatarStationProvisioner {
       const uploadAssets: Array<{ rel: string; content: Buffer }> = [
         { rel: "station/bin/avatar-bridge-mcp.mjs", content: Buffer.from(input.bridgeMcpSource, "utf8") },
         { rel: "station/bin/avatar-canary-adapter.mjs", content: Buffer.from(input.canaryAdapterSource, "utf8") },
+        { rel: "station/tools/acl-probe.ps1", content: Buffer.from(input.aclProbeSource, "utf8") },
       ];
       if (input.workerV2Source) uploadAssets.push({ rel: "station/bin/avatar-worker-v2.mjs", content: Buffer.from(input.workerV2Source, "utf8") });
       for (const asset of uploadAssets) {
+        const expectedSha = sha256Tag(asset.content);
         const existing = await this.readOptional(target, asset.rel, 2 * 1024 * 1024);
         if (existing && existing.equals(asset.content)) continue;
         if (existing) {
@@ -195,7 +345,9 @@ export class AvatarStationProvisioner {
         }
         await this.putReplacing(target, asset.rel, asset.content);
         const check = await this.readOptional(target, asset.rel, 2 * 1024 * 1024);
-        if (!check || !check.equals(asset.content)) throw new Error(`asset verification failed after write: ${asset.rel}`);
+        if (!check || !check.equals(asset.content) || sha256Tag(check) !== expectedSha || check.length !== asset.content.length) {
+          throw new Error(`asset verification failed after write: ${asset.rel}`);
+        }
       }
 
       // Dedicated profile only. Backup package.json + cordis.patch.yml; preserve existing session
@@ -238,8 +390,9 @@ export class AvatarStationProvisioner {
         nodeExe: input.nodeExe, dshEntry: input.dshEntry,
         dshHome: input.dshHome, agentsHome: input.agentsHome, workspaceDir: input.workspaceDir,
         profile: input.profile,
-        allowedSids: [...input.allowedSids],
-        aclProbePath: `${stationDir}\\tools\\acl-probe.ps1`,
+        allowedSids,
+        aclProbePath: aclProbeScript,
+        aclProbeSha256: aclProbeSha,
         permissionMode: input.permissionMode ?? "workspace-write",
         approvalPolicy: input.approvalPolicy ?? "never",
         timeoutMs: input.timeoutMs ?? 900_000,
@@ -262,6 +415,7 @@ export class AvatarStationProvisioner {
       return avatarOk({
         endpointId: "provisioned", profile: input.profile,
         bridgeAssetSha256: bridgeSha, canaryAdapterSha256: canarySha, workerAssetSha256: workerSha,
+        aclProbeSha256: aclProbeSha,
         mcpClientEntrySha256: (config.mcpClientEntrySha256 as string | null),
         mcpClientVersion: mcpVersion, backups, profilePatchPath: patchPath, configPath: configRel,
       });

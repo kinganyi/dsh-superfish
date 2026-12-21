@@ -1,0 +1,167 @@
+// @vitest-environment jsdom
+/**
+ * AvatarSection product-enable UI shape: member + enabled-node pickers, default-checked
+ * "install/update station components" action, POST /avatars/endpoints {membershipId,nodeId,provision:true},
+ * success refresh / error surfacing, and empty-candidate hints. Only global fetch is stubbed; the
+ * real component and fetchSuperfish transport are exercised.
+ */
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { createElement } from "react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { clearSuperfishCache } from "../src/client/cache.ts";
+import { AvatarSection } from "../src/client/pages/settings/AvatarSection.tsx";
+
+interface FakeResponse {
+  readonly ok: boolean;
+  readonly status: number;
+  text(): Promise<string>;
+}
+
+function jsonResponse(data: unknown, status = 200): FakeResponse {
+  const ok = status >= 200 && status < 300;
+  return {
+    ok,
+    status,
+    text: async () => JSON.stringify({
+      ok,
+      data: ok ? data : null,
+      error: ok ? null : { code: "AVATAR_PROVISION_FAILED", message: "驻点组件安装失败：注入错误" },
+      meta: { ts: new Date().toISOString(), durationMs: 1 },
+    }),
+  };
+}
+
+const overview = {
+  enabled: true,
+  endpoints: [],
+  bridges: [],
+  pendingBridges: [],
+  pendingInboxCount: 0,
+};
+
+const bindOptions = {
+  enabled: true,
+  memberships: [{
+    membershipId: "mem_1", projectId: "prj_1", projectKey: "demo", projectName: "演示项目",
+    botId: "bot_1", botName: "演示 BOT", title: "执行成员", role: "worker",
+    sessionUid: "ses_1", sessionTitle: "演示会话", runtimeNodeId: null, runtimeNodeName: null,
+    endpointId: null, endpointState: null,
+  }],
+  nodes: [{
+    nodeId: "node_1", name: "演示驻点", host: "10.0.0.5", sshUser: "avatar", port: 22,
+    workDir: "D:\\stations\\avatar", profile: "avatar1b", enabled: true,
+  }],
+};
+
+const baseProps = {
+  isActive: true,
+  onOverviewChanged: () => {},
+  onError: () => {},
+  onNotice: () => {},
+};
+
+type FetchMock = ReturnType<typeof vi.fn>;
+
+function stubFetch(overrides: {
+  readonly options?: typeof bindOptions;
+  readonly failPost?: boolean;
+} = {}): { fetchMock: FetchMock; posts: Array<{ url: string; method: string; body: Record<string, unknown> }>; overviewCalls: () => number } {
+  let overviewCount = 0;
+  const posts: Array<{ url: string; method: string; body: Record<string, unknown> }> = [];
+  const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit): Promise<FakeResponse> => {
+    const url = String(input);
+    const method = String(init?.method ?? "GET").toUpperCase();
+    if (url === "/superfish/api/avatars/overview" && method === "GET") {
+      overviewCount += 1;
+      return Promise.resolve(jsonResponse(overview));
+    }
+    if (url === "/superfish/api/avatars/bind-options" && method === "GET") {
+      return Promise.resolve(jsonResponse(overrides.options ?? bindOptions));
+    }
+    if (url === "/superfish/api/avatars/endpoints" && method === "POST") {
+      const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      posts.push({ url, method, body });
+      if (overrides.failPost) return Promise.resolve(jsonResponse(null, 502));
+      return Promise.resolve(jsonResponse({ endpoint: { endpointId: "ave_new" } }, 201));
+    }
+    throw new Error(`unexpected fetch ${method} ${url}`);
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  return { fetchMock, posts, overviewCalls: () => overviewCount };
+}
+
+beforeEach(() => {
+  clearSuperfishCache();
+  sessionStorage.clear();
+});
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+  sessionStorage.clear();
+});
+
+describe("AvatarSection 准备驻点并绑定端点", () => {
+  it("shows default-checked component install checkbox and posts {membershipId,nodeId,provision:true}, then refreshes overview", async () => {
+    const { posts, overviewCalls } = stubFetch();
+    const onNotice = vi.fn();
+    const onError = vi.fn();
+    const onOverviewChanged = vi.fn();
+    render(createElement(AvatarSection, { ...baseProps, onNotice, onError, onOverviewChanged }));
+
+    const memberTrigger = await screen.findByRole("button", { name: "选择要绑定的成员" });
+    const nodeTrigger = screen.getByRole("button", { name: "选择要绑定的驻点" });
+    await waitFor(() => expect(memberTrigger.textContent ?? "").toContain("演示项目 · 演示 BOT · 执行成员"));
+    expect(nodeTrigger.textContent ?? "").toContain("演示驻点 · 10.0.0.5 · avatar · avatar1b");
+    const checkbox = screen.getByRole("checkbox") as HTMLInputElement;
+    expect(checkbox.checked).toBe(true);
+    expect(screen.getByText(/安装\/更新驻点组件（R2 \/ MCP 桥 \/ ACL 探针 \/ 公钥信任）/)).toBeTruthy();
+
+    const submit = await screen.findByRole("button", { name: "准备驻点并绑定端点" }) as HTMLButtonElement;
+    await waitFor(() => expect(submit.disabled).toBe(false));
+    fireEvent.click(submit);
+    await waitFor(() => expect(posts).toHaveLength(1));
+    expect(posts[0]!.url).toBe("/superfish/api/avatars/endpoints");
+    expect(posts[0]!.method).toBe("POST");
+    expect(posts[0]!.body).toEqual({ membershipId: "mem_1", nodeId: "node_1", provision: true });
+    await waitFor(() => expect(onNotice).toHaveBeenCalledWith(expect.stringContaining("绑定")));
+    await waitFor(() => expect(overviewCalls()).toBeGreaterThanOrEqual(2));
+    expect(onError.mock.calls.every((args) => args[0] === null)).toBe(true);
+    expect(onOverviewChanged).toHaveBeenCalledTimes(1);
+  });
+
+  it("unchecking component install still sends provision:false for the legacy probe+bind path", async () => {
+    const { posts } = stubFetch();
+    render(createElement(AvatarSection, baseProps));
+    const checkbox = await screen.findByRole("checkbox") as HTMLInputElement;
+    fireEvent.click(checkbox);
+    expect(checkbox.checked).toBe(false);
+    const submit = screen.getByRole("button", { name: "仅探测并绑定端点" }) as HTMLButtonElement;
+    await waitFor(() => expect(submit.disabled).toBe(false));
+    fireEvent.click(submit);
+    await waitFor(() => expect(posts).toHaveLength(1));
+    expect(posts[0]!.body).toEqual({ membershipId: "mem_1", nodeId: "node_1", provision: false });
+  });
+
+  it("surfaces the server error to onError when provisioning fails", async () => {
+    const { posts } = stubFetch({ failPost: true });
+    const onError = vi.fn();
+    render(createElement(AvatarSection, { ...baseProps, onError }));
+    const submit = await screen.findByRole("button", { name: "准备驻点并绑定端点" }) as HTMLButtonElement;
+    await waitFor(() => expect(submit.disabled).toBe(false));
+    fireEvent.click(submit);
+    await waitFor(() => expect(posts).toHaveLength(1));
+    await waitFor(() => expect(onError).toHaveBeenCalledWith({
+      code: "AVATAR_PROVISION_FAILED", message: "驻点组件安装失败：注入错误",
+    }));
+  });
+
+  it("shows explicit empty-candidate hints and disables submit when no member/node is available", async () => {
+    stubFetch({ options: { enabled: true, memberships: [], nodes: [] } });
+    render(createElement(AvatarSection, baseProps));
+    expect(await screen.findByText(/暂无可用成员/)).toBeTruthy();
+    expect(screen.getByText(/暂无可用驻点/)).toBeTruthy();
+    const button = screen.getByRole("button", { name: "准备驻点并绑定端点" }) as HTMLButtonElement;
+    expect(button.disabled).toBe(true);
+  });
+});

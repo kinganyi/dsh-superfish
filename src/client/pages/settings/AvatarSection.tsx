@@ -5,6 +5,7 @@
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { fetchSuperfish, jsonRequestInit } from "../../api.ts";
 import { Badge } from "../../components/Primitives.tsx";
+import { SfSelect } from "../../components/SfSelect.tsx";
 
 interface AvatarEndpointSummaryDto {
   readonly endpointId: string;
@@ -70,6 +71,40 @@ interface RetryPreviewDto {
   readonly oldChildJobId: string;
 }
 
+interface AvatarBindMembershipDto {
+  readonly membershipId: string;
+  readonly projectId: string;
+  readonly projectKey: string;
+  readonly projectName: string;
+  readonly botId: string;
+  readonly botName: string;
+  readonly title: string;
+  readonly role: string;
+  readonly sessionUid: string;
+  readonly sessionTitle: string;
+  readonly runtimeNodeId: string | null;
+  readonly runtimeNodeName: string | null;
+  readonly endpointId: string | null;
+  readonly endpointState: string | null;
+}
+
+interface AvatarBindNodeDto {
+  readonly nodeId: string;
+  readonly name: string;
+  readonly host: string;
+  readonly sshUser: string;
+  readonly port: number;
+  readonly workDir: string;
+  readonly profile: string;
+  readonly enabled: boolean;
+}
+
+interface AvatarBindOptionsDto {
+  readonly enabled: boolean;
+  readonly memberships: readonly AvatarBindMembershipDto[];
+  readonly nodes: readonly AvatarBindNodeDto[];
+}
+
 const STATE_LABEL: Readonly<Record<string, string>> = {
   idle: "空闲", running: "运行中", waiting_local: "等待本地协作", paused: "已暂停",
   offline: "离线", error: "错误", retired: "已退役", disabled: "未启用",
@@ -96,21 +131,42 @@ export function AvatarSection(props: AvatarSectionProps): ReactNode {
   const [answerText, setAnswerText] = useState<Record<string, string>>({});
   const [retryPreviews, setRetryPreviews] = useState<Record<string, RetryPreviewDto>>({});
   const [retryAnswer, setRetryAnswer] = useState<Record<string, string>>({});
+  const [bindOptions, setBindOptions] = useState<AvatarBindOptionsDto | null>(null);
+  const [selectedMembershipId, setSelectedMembershipId] = useState("");
+  const [selectedNodeId, setSelectedNodeId] = useState("");
+  const [provisionComponents, setProvisionComponents] = useState(true);
 
   const load = useCallback(async (): Promise<void> => {
     const res = await fetchSuperfish<AvatarOverviewDto>("/avatars/overview");
     if (!res.ok) {
       if (res.code !== "AVATAR_UNAVAILABLE") props.onError({ code: res.code, message: res.message });
       setData(null);
+      setBindOptions(null);
       return;
     }
     setData(res.data);
+    if (!res.data.enabled) {
+      setBindOptions(null);
+      return;
+    }
+    const optionsRes = await fetchSuperfish<AvatarBindOptionsDto>("/avatars/bind-options");
+    setBindOptions(optionsRes.ok ? optionsRes.data : null);
   }, [props]);
 
   useEffect(() => {
     if (props.isActive) void load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [props.isActive]);
+
+  useEffect(() => {
+    if (!bindOptions) return;
+    const memberCandidates = bindOptions.memberships.filter((m) => !m.endpointId);
+    const nodeCandidates = bindOptions.nodes.filter((n) => n.enabled);
+    setSelectedMembershipId((prev) => (prev && memberCandidates.some((m) => m.membershipId === prev)
+      ? prev : (memberCandidates[0]?.membershipId ?? "")));
+    setSelectedNodeId((prev) => (prev && nodeCandidates.some((n) => n.nodeId === prev)
+      ? prev : (nodeCandidates[0]?.nodeId ?? "")));
+  }, [bindOptions]);
 
   const call = async (key: string, path: string, body: unknown, okMessage: string): Promise<boolean> => {
     setBusyKey(key);
@@ -161,6 +217,28 @@ export function AvatarSection(props: AvatarSectionProps): ReactNode {
     }
   };
 
+  const bindEndpoint = async (): Promise<void> => {
+    if (!selectedMembershipId || !selectedNodeId) return;
+    setBusyKey("bind");
+    props.onError(null);
+    props.onNotice(null);
+    const res = await fetchSuperfish<{ readonly endpoint: AvatarEndpointSummaryDto }>("/avatars/endpoints", jsonRequestInit({
+      membershipId: selectedMembershipId, nodeId: selectedNodeId, provision: provisionComponents,
+    }));
+    setBusyKey(null);
+    if (!res.ok) {
+      props.onError({ code: res.code, message: res.message });
+      return;
+    }
+    props.onNotice(provisionComponents
+      ? "驻点组件已安装或更新，真实探测通过并完成端点绑定。"
+      : "已按现有驻点完成真实探测并绑定端点。");
+    setSelectedMembershipId("");
+    setSelectedNodeId("");
+    await load();
+    props.onOverviewChanged?.();
+  };
+
   if (!data || !data.enabled) {
     return (
       <div className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 6 }}>
@@ -173,6 +251,16 @@ export function AvatarSection(props: AvatarSectionProps): ReactNode {
   }
 
   const retryable = data.bridges.filter((b) => b.status === "answered" && b.resolutionKind === "deferred_resume");
+  const memberships = bindOptions ? bindOptions.memberships.filter((m) => !m.endpointId) : [];
+  const nodes = bindOptions ? bindOptions.nodes.filter((n) => n.enabled) : [];
+  const memberOptions = memberships.map((m) => ({
+    value: m.membershipId,
+    label: `${m.projectName} · ${m.botName} · ${m.title || m.role}（${m.sessionTitle || m.sessionUid}）`,
+  }));
+  const nodeOptions = nodes.map((n) => ({
+    value: n.nodeId,
+    label: `${n.name} · ${n.host} · ${n.sshUser} · ${n.profile}`,
+  }));
 
   return (
     <div className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
@@ -186,8 +274,66 @@ export function AvatarSection(props: AvatarSectionProps): ReactNode {
         <button type="button" className="sf-btn" onClick={() => void load()}>刷新状态</button>
       </div>
 
+      <div style={{ display: "flex", flexDirection: "column", gap: 8, padding: "10px 12px", borderRadius: 9, border: "1px dashed var(--sf-border)" }}>
+        <div>
+          <strong style={{ fontSize: 13 }}>准备驻点并绑定端点</strong>
+          <div style={{ fontSize: 12, color: "var(--sf-ink-3)", marginTop: 2 }}>
+            选择 active 成员与已启用的 SSH 驻点。勾选后将安装或更新驻点组件并写入当前 answer 公钥信任，真实探测通过后才绑定。
+          </div>
+        </div>
+        {!bindOptions ? (
+          <div style={{ fontSize: 12, color: "var(--sf-ink-3)" }}>正在读取可用成员与驻点…</div>
+        ) : (
+          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            {memberships.length === 0 ? (
+              <div style={{ fontSize: 12, color: "var(--sf-ink-3)" }}>暂无可用成员（需要已绑定本地会话且未绑定端点的 active 成员席位）。</div>
+            ) : (
+              <div style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12, color: "var(--sf-ink-2)" }}>
+                <span>成员</span>
+                <SfSelect
+                  ariaLabel="选择要绑定的成员"
+                  value={selectedMembershipId}
+                  options={memberOptions}
+                  onChange={setSelectedMembershipId}
+                  style={{ minWidth: 240, width: "100%" }}
+                />
+              </div>
+            )}
+            {nodes.length === 0 ? (
+              <div style={{ fontSize: 12, color: "var(--sf-ink-3)" }}>暂无可用驻点（需要先启用 SSH 驻点节点）。</div>
+            ) : (
+              <div style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12, color: "var(--sf-ink-2)" }}>
+                <span>驻点</span>
+                <SfSelect
+                  ariaLabel="选择要绑定的驻点"
+                  value={selectedNodeId}
+                  options={nodeOptions}
+                  onChange={setSelectedNodeId}
+                  style={{ minWidth: 240, width: "100%" }}
+                />
+              </div>
+            )}
+            <label style={{ display: "flex", alignItems: "flex-start", gap: 6, fontSize: 12, color: "var(--sf-ink-2)" }}>
+              <input type="checkbox" checked={provisionComponents}
+                onChange={(e) => setProvisionComponents(e.target.checked)} />
+              <span>安装/更新驻点组件（R2 / MCP 桥 / ACL 探针 / 公钥信任）</span>
+            </label>
+            <div>
+              <button type="button" className="sf-btn sf-btn-primary"
+                disabled={busyKey !== null || !selectedMembershipId || !selectedNodeId}
+                onClick={() => void bindEndpoint()}>
+                {busyKey === "bind" ? "安装并探测中…" : (provisionComponents ? "准备驻点并绑定端点" : "仅探测并绑定端点")}
+              </button>
+            </div>
+            <div style={{ fontSize: 12, color: "var(--sf-ink-3)" }}>
+              已有端点的成员不在候选列表；切换驻点请使用现有端点操作。
+            </div>
+          </div>
+        )}
+      </div>
+
       {data.endpoints.length === 0 ? (
-        <div style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>尚未绑定远端分身 endpoint。可先由所有者通过接口或驻点配置完成绑定。</div>
+        <div style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>尚未绑定远端分身 endpoint。可在上方选择成员与驻点，准备驻点并绑定端点。</div>
       ) : (
         <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
           {data.endpoints.map(({ endpoint: ep, displayState, activeJob, pendingBridgeCount, pendingInboxCount }) => (

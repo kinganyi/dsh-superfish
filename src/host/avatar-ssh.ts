@@ -84,6 +84,35 @@ try {
   $work = [IO.Path]::GetFullPath($rawWork).TrimEnd('\')
   if ($work.Length -lt 4) { throw 'UNSAFE_WORK_DIR' }
   $op = [string]$req.op
+  if ($op -eq 'whoami_sid') {
+    try {
+      $who = Join-Path ([string]$env:SystemRoot) 'System32\whoami.exe'
+      if (-not (Test-Path -LiteralPath $who -PathType Leaf)) { Emit @{ ok = $false; code = 'ACL_SID_DISCOVERY_FAILED'; message = 'whoami.exe missing' }; exit 0 }
+      $out = @(& $who /user /fo csv /nh 2>$null)
+      if ($LASTEXITCODE -ne 0) { Emit @{ ok = $false; code = 'ACL_SID_DISCOVERY_FAILED'; message = 'whoami /user failed' }; exit 0 }
+      Emit @{ ok = $true; data = @{ raw = ((@($out) -join [Environment]::NewLine).Trim()); userProfile = [string]$env:USERPROFILE } }
+    } catch { Emit @{ ok = $false; code = 'ACL_SID_DISCOVERY_FAILED'; message = 'whoami /user failed' } }
+    exit 0
+  }
+  if ($op -eq 'mcp_client_info') {
+    try {
+      $entryDsh = [string]$req.dshEntry
+      if ($entryDsh -notmatch '^[A-Za-z]:\\' -or $entryDsh.Contains('..')) { Emit @{ ok = $false; code = 'AVATAR_PROVISION_FAILED'; message = 'invalid dshEntry' }; exit 0 }
+      $cliDir = Split-Path -Parent (Split-Path -Parent $entryDsh)
+      $pkgDir = Join-Path (Join-Path $cliDir 'node_modules') '@deepseek-ai\dsh-mcp-client'
+      $pkgFile = Join-Path $pkgDir 'package.json'
+      $mcpEntry = Join-Path $pkgDir 'lib\index.js'
+      if (-not (Test-Path -LiteralPath $pkgFile -PathType Leaf) -or -not (Test-Path -LiteralPath $mcpEntry -PathType Leaf)) { Emit @{ ok = $false; code = 'AVATAR_PROVISION_FAILED'; message = 'installed @deepseek-ai/dsh-mcp-client package/entry missing' }; exit 0 }
+      $pkg = Get-Content -LiteralPath $pkgFile -Raw -Encoding UTF8 | ConvertFrom-Json
+      if ([string]$pkg.name -ne '@deepseek-ai/dsh-mcp-client') { Emit @{ ok = $false; code = 'AVATAR_PROVISION_FAILED'; message = 'unexpected mcp-client package name' }; exit 0 }
+      $pkgVersion = [string]$pkg.version
+      if ([string]::IsNullOrWhiteSpace($pkgVersion)) { Emit @{ ok = $false; code = 'AVATAR_PROVISION_FAILED'; message = 'mcp-client version missing' }; exit 0 }
+      $sha = [Security.Cryptography.SHA256]::Create()
+      try { $hex = ([BitConverter]::ToString($sha.ComputeHash([IO.File]::ReadAllBytes($mcpEntry))).Replace('-', '').ToLowerInvariant()) } finally { $sha.Dispose() }
+      Emit @{ ok = $true; data = @{ name = [string]$pkg.name; version = $pkgVersion; entryPath = $mcpEntry; entrySha256 = ('sha256:' + $hex) } }
+    } catch { Emit @{ ok = $false; code = 'AVATAR_PROVISION_FAILED'; message = 'mcp-client discovery failed' } }
+    exit 0
+  }
   if ($op -eq 'ping') { Emit @{ ok = $true; data = @{ pong = $true } }; exit 0 }
   if ($op -eq 'probe') {
     $cfgPath = Join-Path $work 'station\avatars\config.json'
@@ -447,13 +476,20 @@ export function createOpenSshAvatarTransport(options: OpenSshAvatarTransportOpti
       return { ok: false, code: "SSH_INVALID_TARGET", message: "未知的 Avatar 传输操作", retryable: false };
     }
     const payload = { ...(input.payload ?? {}) };
-    if (input.op !== "ping" && input.op !== "probe" && input.op !== "provision_key") {
+    if (input.op !== "ping" && input.op !== "probe" && input.op !== "provision_key"
+      && input.op !== "whoami_sid" && input.op !== "mcp_client_info") {
       if (!isSafeAvatarRelPath(payload.relPath)) {
         return { ok: false, code: "AVATAR_PATH_UNSAFE", message: "relPath 不合法", retryable: false };
       }
     }
     if (input.op === "probe" && (typeof payload.endpointId !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(payload.endpointId))) {
       return { ok: false, code: "INVALID_ARGUMENT", message: "invalid probe endpointId", retryable: false };
+    }
+    if (input.op === "mcp_client_info") {
+      const dshEntry = payload.dshEntry;
+      if (typeof dshEntry !== "string" || !/^[A-Za-z]:\\/.test(dshEntry) || dshEntry.includes("..") || /[\r\n"<>|?*]/.test(dshEntry)) {
+        return { ok: false, code: "INVALID_ARGUMENT", message: "invalid dshEntry for mcp_client_info", retryable: false };
+      }
     }
     return await invoke(input.target, input.op, payload, input.options);
   }

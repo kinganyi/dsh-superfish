@@ -54,6 +54,8 @@ import { StationRelay } from "../app/station-relay.ts";
 import { AvatarService } from "../app/avatar-service.ts";
 import { AvatarRelay } from "../app/avatar-relay.ts";
 import { AvatarRuntimeRunner } from "../app/avatar-runtime-runner.ts";
+import { AvatarStationProvisioner } from "../app/avatar-provisioner.ts";
+import { resolveAvatarStationAssets, type AvatarStationAssetProvider } from "../app/avatar-assets.ts";
 import type { AvatarStationTransport } from "../app/avatar-transport.ts";
 import {
   SteeringDispatcher,
@@ -560,6 +562,11 @@ export interface SuperfishPluginConfig {
   readonly avatarEnabled?: boolean;
   /** Runtime revision: inject a fake/recording AvatarStationTransport in tests (default OpenSSH). */
   readonly avatarTransport?: AvatarStationTransport;
+  /** Production enable: optional injected provisioner / build asset provider (tests). */
+  readonly avatarProvisioner?: AvatarStationProvisioner;
+  readonly avatarAssets?: AvatarStationAssetProvider;
+  /** Override the default asset directory (dirname(import.meta.url) of the running bundle). */
+  readonly avatarAssetRoot?: string;
   /** Runtime revision: start the Avatar runtime timer on boot (default true in production, false in applyForTest). */
   readonly avatarRunnerOnBoot?: boolean;
   readonly avatarRunnerIntervalMs?: number;
@@ -1046,8 +1053,16 @@ function bootRuntime(
   // runner. With the default OFF there is zero network, timer, or v1-path side effect.
   let avatarRelay: AvatarRelay | undefined;
   let avatarRuntimeRunner: AvatarRuntimeRunner | undefined;
+  let avatarProvisioner: AvatarStationProvisioner | undefined;
+  let avatarAssets: AvatarStationAssetProvider | undefined;
   if (config.avatarEnabled === true) {
     const avatarTransport = config.avatarTransport ?? createOpenSshAvatarTransport({ logger: ctx.logger });
+    avatarProvisioner = config.avatarProvisioner ?? new AvatarStationProvisioner({ transport: avatarTransport });
+    avatarAssets = config.avatarAssets ?? (() => resolveAvatarStationAssets(
+      typeof config.avatarAssetRoot === "string" && config.avatarAssetRoot.trim()
+        ? { assetRoot: config.avatarAssetRoot }
+        : undefined,
+    ));
     avatarRelay = new AvatarRelay({
       service: avatarService,
       transport: avatarTransport,
@@ -1915,6 +1930,8 @@ function bootRuntime(
     stationRelay,
     avatarService,
     ...(avatarRelay ? { avatarRelay } : {}),
+    ...(avatarProvisioner ? { avatarProvisioner } : {}),
+    ...(avatarAssets ? { avatarAssets } : {}),
     channelNotifier,
     questionRouter,
     steeringDispatcher,

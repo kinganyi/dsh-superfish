@@ -2546,6 +2546,34 @@ export class AvatarService {
     };
   }
 
+  /**
+   * Owner-gated four-slot audit for the pre-bind station provisioning step. Bind/enable/pause
+   * audits remain the state-change evidence; this records the privileged provisioning attempt or
+   * outcome without mutating any endpoint row.
+   */
+  recordOwnerProvisionAudit(
+    actor: AvatarOwnerAction,
+    input: { readonly membershipId?: unknown; readonly nodeId?: unknown; readonly outcome?: unknown; readonly reason?: unknown },
+  ): AvatarResult<{ readonly recorded: true }> {
+    if (!this.config.enabled) return avatarErr("AVATAR_UNAVAILABLE", "远端分身功能未启用（avatarEnabled=false）");
+    const membershipId = typeof input?.membershipId === "string" ? input.membershipId.trim() : "";
+    const nodeId = typeof input?.nodeId === "string" ? input.nodeId.trim() : "";
+    if (!membershipId || !nodeId) return avatarErr("INVALID_ARGUMENT", "membershipId 与 nodeId 必填");
+    const gate = this.ownerGate(actor, "avatar.endpoint.provision", "runtime_node", nodeId);
+    if (!gate.ok) return gate.error;
+    const decision: "allow" | "deny" = input?.outcome === "deny" ? "deny" : "allow";
+    const detail = typeof input?.reason === "string" ? input.reason.trim().slice(0, 300) : "";
+    this.audit({
+      actorKind: gate.attr.actorKind, actorId: gate.attr.actorId,
+      action: "avatar.endpoint.provision", targetKind: "runtime_node", targetId: nodeId,
+      decision,
+      reason: `membership=${membershipId} node=${nodeId}${detail ? ` ${detail}` : ""}`.slice(0, 500),
+      traceId: this.trace("avatar-provision"), eventId: null,
+      onBehalfOf: gate.attr.onBehalfOf, recordedBy: gate.attr.recordedBy, delegationRef: gate.attr.delegationRef,
+    });
+    return avatarOk({ recorded: true });
+  }
+
   private mapBridgeError(err: unknown): AvatarError {
     if (err instanceof BridgeValidationError) return avatarErr(err.code as AvatarErrorCode, err.message);
     return this.mapError(err);

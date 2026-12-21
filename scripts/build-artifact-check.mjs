@@ -54,6 +54,7 @@ const stationWorkerPath = join(LIB, "station-worker.mjs");
 const avatarWorkerPath = join(LIB, "avatar-worker-v2.mjs");
 const avatarBridgePath = join(LIB, "avatar-bridge-mcp.mjs");
 const avatarCanaryPath = join(LIB, "avatar-canary-adapter.mjs");
+const avatarAclProbePath = join(LIB, "avatar-acl-probe.ps1");
 const testExportsPath = join(LIB, "test-exports.js");
 
 check("lib/index.js exists & non-empty", sizeOf(hostPath) > 0, `size=${sizeOf(hostPath)}`);
@@ -64,6 +65,7 @@ check("lib/station-worker.mjs exists & non-empty", sizeOf(stationWorkerPath) > 0
 check("lib/avatar-worker-v2.mjs exists & non-empty", sizeOf(avatarWorkerPath) > 0, `size=${sizeOf(avatarWorkerPath)}`);
 check("lib/avatar-bridge-mcp.mjs exists & non-empty", sizeOf(avatarBridgePath) > 0, `size=${sizeOf(avatarBridgePath)}`);
 check("lib/avatar-canary-adapter.mjs exists & non-empty", sizeOf(avatarCanaryPath) > 0, `size=${sizeOf(avatarCanaryPath)}`);
+check("lib/avatar-acl-probe.ps1 exists & non-empty", sizeOf(avatarAclProbePath) > 0, `size=${sizeOf(avatarAclProbePath)}`);
 check("lib/test-exports.js (non-shipped test artifact) exists & non-empty", sizeOf(testExportsPath) > 0, `size=${sizeOf(testExportsPath)}`);
 
 // The full shipped migration set (37 SQL files / 3 databases: control 24, memory 9, corpus 4). Every one of these MUST be present
@@ -108,8 +110,8 @@ const requiredMigrations = [
   "migrations/corpus/0004_v26_perf_indexes.sql",
   "migrations/corpus/0005_v35_tool_stats_json_guard.sql",
 ];
-// The build-artifact contract is exactly: 9 build outputs (8 shipped runtime + 1 non-shipped
-// test-exports artifact) + 37 SQL migrations = 46 files.
+// The build-artifact contract is exactly: 10 build outputs (9 shipped runtime + 1 non-shipped
+// test-exports artifact) + 37 SQL migrations = 47 files.
 // `lib/build-stamp.json` (the manifest) and source maps are build metadata rather than independently
 // shipped runtime artifacts, so they stay outside this set. The generated tsconfig lives in the
 // git-ignored `.tmp/` directory (it embeds machine-specific absolute `typeRoots`), never in `lib/`.
@@ -122,12 +124,13 @@ const requiredBuildArtifacts = [
   "avatar-worker-v2.mjs",
   "avatar-bridge-mcp.mjs",
   "avatar-canary-adapter.mjs",
+  "avatar-acl-probe.ps1",
   "test-exports.js",
 ];
 const requiredArtifacts = [...requiredBuildArtifacts, ...requiredMigrations];
 check(
-  "build-artifact manifest is complete (46 files: 9 build outputs + 37 SQL migrations)",
-  requiredArtifacts.length === 46 && new Set(requiredArtifacts).size === 46,
+  "build-artifact manifest is complete (47 files: 10 build outputs + 37 SQL migrations)",
+  requiredArtifacts.length === 47 && new Set(requiredArtifacts).size === 47,
   `manifest lists ${String(requiredArtifacts.length)} entries / ${String(new Set(requiredArtifacts).size)} unique`,
 );
 check(
@@ -171,6 +174,8 @@ const stationWorkerText = existsSync(stationWorkerPath) ? readFileSync(stationWo
 const avatarWorkerText = existsSync(avatarWorkerPath) ? readFileSync(avatarWorkerPath, "utf8") : "";
 const avatarBridgeText = existsSync(avatarBridgePath) ? readFileSync(avatarBridgePath, "utf8") : "";
 const avatarCanaryText = existsSync(avatarCanaryPath) ? readFileSync(avatarCanaryPath, "utf8") : "";
+const avatarAclProbeBuf = existsSync(avatarAclProbePath) ? readFileSync(avatarAclProbePath) : Buffer.alloc(0);
+const avatarAclProbeText = avatarAclProbeBuf.toString("utf8");
 const testExportsText = existsSync(testExportsPath) ? readFileSync(testExportsPath, "utf8") : "";
 const dtsText = existsSync(dtsPath) ? readFileSync(dtsPath, "utf8") : "";
 
@@ -195,6 +200,17 @@ check(
   && avatarCanaryText.includes("SF_AVATAR_CANARY_OK")
   && avatarCanaryText.includes("mcp__ask_local__ask_local")
   && !/from\s+["']\.\.?\//.test(avatarCanaryText),
+);
+check(
+  "avatar-acl-probe asset is the UTF-8 BOM read-only NTFS ACL probe (PowerShell 5.1 safe)",
+  avatarAclProbeBuf.length > 0
+  && avatarAclProbeBuf[0] === 0xef && avatarAclProbeBuf[1] === 0xbb && avatarAclProbeBuf[2] === 0xbf
+  && avatarAclProbeText.includes("Read-only NTFS ACL probe")
+  && avatarAclProbeText.includes("AllowedSid")
+  && avatarAclProbeText.includes("reasonCodes")
+  && avatarAclProbeText.includes("unverifiable")
+  && !avatarAclProbeText.includes("Set-Acl")
+  && !avatarAclProbeText.includes("icacls"),
 );
 check(
   "client bundle is CJS factory (no top-level ESM export)",
@@ -270,6 +286,7 @@ check(
     ["lib/avatar-worker-v2.mjs", avatarWorkerText],
     ["lib/avatar-bridge-mcp.mjs", avatarBridgeText],
     ["lib/avatar-canary-adapter.mjs", avatarCanaryText],
+    ["lib/avatar-acl-probe.ps1", avatarAclProbeText],
     ["lib/test-exports.js", testExportsText],
   ];
   const leaked = shipped
@@ -322,7 +339,7 @@ if (!existsSync(STAMP_PATH)) {
   );
   const unexpectedArtifacts = stampedKeys.filter((name) => !expectedSet.has(name)).sort();
   check(
-  "build-stamp artifact manifest equals the full 46-file build-artifact set",
+  "build-stamp artifact manifest equals the full 47-file build-artifact set",
     missingArtifacts.length === 0 && unexpectedArtifacts.length === 0 && stampedKeys.length === requiredArtifacts.length,
     `missing=[${missingArtifacts.join(", ")}] unexpected=[${unexpectedArtifacts.join(", ")}] stamped=${String(stampedKeys.length)}`,
   );
@@ -342,6 +359,10 @@ check(
 check(
   "build-stamp artifact manifest includes avatar-canary-adapter.mjs",
   Object.prototype.hasOwnProperty.call(stampedArtifacts, "avatar-canary-adapter.mjs"),
+);
+check(
+  "build-stamp artifact manifest includes avatar-acl-probe.ps1",
+  Object.prototype.hasOwnProperty.call(stampedArtifacts, "avatar-acl-probe.ps1"),
 );
   for (const name of requiredArtifacts) {
     const expectedSha = stampedArtifacts[name];
