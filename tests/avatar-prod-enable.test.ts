@@ -150,6 +150,10 @@ class MemoryAvatarTransport implements AvatarStationTransport {
       return { ok: true, op, data: { provisioned: true, keyCount: trust?.keys?.length ?? 0 } };
     }
     const rel = typeof payload.relPath === "string" ? payload.relPath : "";
+    if (op === "mkdir") {
+      this.emit(op, rel);
+      return { ok: true, op, data: { created: true } };
+    }
     if (op === "list_dir") {
       this.emit(op, rel);
       return { ok: true, op, data: { entries: [], count: 0, truncated: false } };
@@ -263,6 +267,12 @@ describe("avatar product assets + provisioner upload", () => {
     });
     expect((cfg?.answerTrust as { keys: Array<{ keyId: string }> }).keys.map((k) => k.keyId)).toEqual(["avk_direct"]);
     expect(transport.events).toContain("op:write_file:station/tools/acl-probe.ps1");
+    // Existing v1 stations lack `agents`; provisioning must ensure every preflight root exists
+    // before writing assets (the production failure was: required path missing ... agents ...).
+    for (const relDir of ["home", "workspace", "agents", "station", "station/bin", "station/tools", "station/avatars"]) {
+      expect(transport.events).toContain(`op:mkdir:${relDir}`);
+    }
+    expect(transport.events.indexOf("op:mkdir:agents")).toBeLessThan(transport.events.indexOf("op:write_file:station/bin/avatar-worker-v2.mjs"));
 
     // A write that reads back different bytes must fail verification (never silently accepted).
     const badTransport = new MemoryAvatarTransport();

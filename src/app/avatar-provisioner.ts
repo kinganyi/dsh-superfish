@@ -245,6 +245,13 @@ export class AvatarStationProvisioner {
     if (!res.ok) throw new Error(`write ${relPath} failed: ${res.code} ${res.message}`);
   }
 
+  private async ensureDir(target: AvatarTransportTarget, relPath: string): Promise<void> {
+    const res = await this.transport.call({
+      target, op: "mkdir", payload: { relPath }, options: { timeoutMs: 20_000 },
+    });
+    if (!res.ok) throw new Error(`ensure dir ${relPath} failed: ${res.code} ${res.message}`);
+  }
+
   private async backupIfExists(target: AvatarTransportTarget, relPath: string, stamp: string): Promise<string | null> {
     const existing = await this.readOptional(target, relPath, 1024 * 1024);
     if (!existing) return null;
@@ -319,6 +326,13 @@ export class AvatarStationProvisioner {
       const allowedSids = input.allowedSids.map((sid) => String(sid).trim().toUpperCase());
       if (new Set(allowedSids).size !== allowedSids.length || allowedSids.some((sid) => !/^S-\d+(-\d+)+$/.test(sid) || AVATAR_SID_DISCOVERY_BROAD_SIDS.has(sid))) {
         return avatarErr("AVATAR_PROVISION_FAILED", "allowedSids 含重复、畸形或宽组 SID，拒绝写入配置");
+      }
+      // Worker v2 preflight requires workDir/home/workspace/agents/station to exist. Older v1
+      // stations never created `agents`; ensure the standard station directories before installing
+      // assets or checking busy leases. Existing directories are left untouched (mkdir is idempotent
+      // and never changes ACLs); ACL hardening remains an explicit owner pre-step.
+      for (const relDir of ["home", "workspace", "agents", "station", "station/bin", "station/tools", "station/avatars"]) {
+        await this.ensureDir(target, relDir);
       }
       // Validate source assets before touching the station.
       const bridgeSha = sha256Tag(Buffer.from(input.bridgeMcpSource, "utf8"));
