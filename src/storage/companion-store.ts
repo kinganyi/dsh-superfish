@@ -160,6 +160,11 @@ function asMessage(row: Row): CompanionMessage {
   };
 }
 
+/** Existing owner-private message projection plus its persisted control-database sequence. */
+export interface CompanionSequencedMessage extends CompanionMessage {
+  readonly seq: number;
+}
+
 function asRecord(row: Row): CompanionRecord {
   return {
     id: String(row.id), kind: row.kind as CompanionRecord["kind"], text: String(row.text),
@@ -215,6 +220,16 @@ export class CompanionStore {
     return this.db.prepare(`
       ${messageQuery} WHERE m.thread_id=? ORDER BY m.seq DESC LIMIT ? OFFSET ?
     `).all(threadId, ...page(options, 40)).reverse().map(asMessage);
+  }
+
+  /**
+   * Read-only service projection that exposes the persisted message sequence required for
+   * explicit summary coverage. Keeps the legacy `messages()` shape (and its page cap) unchanged.
+   */
+  messagesWithSeq(threadId: string): CompanionSequencedMessage[] {
+    return this.db.prepare(
+      `${messageQuery} WHERE m.thread_id=? ORDER BY m.seq ASC`,
+    ).all(threadId).map((row) => ({ ...asMessage(row), seq: Number(row.seq) }));
   }
 
   getMessage(id: string): CompanionMessage | null {
