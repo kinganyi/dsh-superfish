@@ -47,6 +47,7 @@ import { sha256Hex } from "../domain/hashing.ts";
 import { ensureMigrations } from "./migrator.ts";
 import { inImmediateTx, type SqlDatabase } from "./sqlite-engine.ts";
 import { strOrNull } from "./store-helpers.ts";
+import { registerStoreDatabase } from "./store-database.ts";
 
 type Row = Record<string, unknown>;
 
@@ -485,6 +486,7 @@ export class CompanionCapabilityRegistryStore {
     this.now = options.now ?? (() => nowIso());
     this.newId = options.newId ?? (() => `cp_${generateUlid()}`);
     this.boundAt = this.initialize();
+    registerStoreDatabase(this, db);
   }
 
   /** Persist/verify the single owner binding; existing binding rows are never rewritten. */

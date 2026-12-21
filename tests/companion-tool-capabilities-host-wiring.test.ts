@@ -1,9 +1,9 @@
 /**
- * Phase II P3 host wiring: the Companion capability registry store + owner configuration service
- * exist only inside the explicit opt-in Companion V2 block. Disabled boots never construct the
- * store or write its owner binding; enabled boots expose an EMPTY production catalog (test
- * fixtures register afterwards only through the trusted host store entrypoint). No Gateway,
- * executor, model call or real tool is involved.
+ * Phase II P3 host wiring: the Companion capability registry store, owner configuration service,
+ * first built-in read-only manifest and host-internal Gateway exist only inside the explicit
+ * opt-in Companion V2 block. Disabled boots construct none of them and write no owner binding or
+ * manifest; enabled boots register the single built-in manifest idempotently. No HTTP execute
+ * route, LLM tool loop, model call or external effect is involved.
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -126,6 +126,7 @@ describe("Host opt-in wiring — CompanionCapabilityRegistryStore only with enab
         dataDir: dir, aiWorkerEnabled: false, corpusBackfillOnBoot: false, stationRelayOnBoot: false,
       });
       expect(handle.companionCapabilityRegistry).toBeUndefined();
+      expect(handle.companionCapabilityGateway).toBeUndefined();
       expect(handle.companionCoreMemory).toBeUndefined();
       const res = await invokePanel(handle.panelHandler, OWNER_PEER, "GET", TOOL_PATH);
       expect(res.status).toBe(404);
@@ -140,6 +141,7 @@ describe("Host opt-in wiring — CompanionCapabilityRegistryStore only with enab
         expect(count(db, "sf_companion_capability_registry")).toBe(0);
         expect(count(db, "sf_companion_capability_owner_configs")).toBe(0);
         expect(count(db, "sf_companion_capability_audit")).toBe(0);
+        expect(count(db, "sf_companion_capability_invocations")).toBe(0);
       } finally {
         db.close();
       }
@@ -148,7 +150,7 @@ describe("Host opt-in wiring — CompanionCapabilityRegistryStore only with enab
     }
   }, 30_000);
 
-  it("H2: enabled V2 Host constructs the store over controlDb/owner with an EMPTY catalog; only a later trusted fixture registration appears", async () => {
+  it("H2: enabled V2 Host registers exactly one built-in manifest; owner must configure it before the internal Gateway can execute", async () => {
     const dir = tempDir("on");
     writeFileSync(join(dir, "companion-v2.json"), JSON.stringify(enabledHostConfig()), "utf8");
     const host = hostContext();
@@ -158,11 +160,25 @@ describe("Host opt-in wiring — CompanionCapabilityRegistryStore only with enab
         dataDir: dir, aiWorkerEnabled: false, corpusBackfillOnBoot: false, stationRelayOnBoot: false,
       });
       expect(handle.companionCapabilityRegistry).toBeDefined();
+      expect(handle.companionCapabilityGateway).toBeDefined();
       const store = handle.companionCapabilityRegistry!;
       expect(store.getBinding()).toMatchObject({ ownerId: OWNER });
-      expect(store.listCapabilities()).toEqual([]);
+      const initial = store.listCapabilities();
+      expect(initial).toHaveLength(1);
+      expect(initial[0]).toMatchObject({
+        stableKey: "superfish:builtin.system_status.v1",
+        displayName: "SuperFish 运行状态（只读）",
+        description: "读取SuperFish本机安全状态摘要，不查询项目/聊天正文、不访问网络",
+        source: "superfish", sourceRef: "builtin://system-status",
+        riskClass: "read", effectKind: "none_read", idempotent: true,
+        productionReady: true, enabled: true, riskFloor: "auto_allowed_candidate",
+        toolProvider: "host_gateway",
+        inputSchema: { type: "object", properties: {}, additionalProperties: false },
+      });
+      const builtinId = initial[0]!.id;
       expect(store.listOwnerConfigs()).toEqual([]);
-      expect(store.listAudit()).toEqual([]);
+      expect(store.listAudit()).toHaveLength(1);
+      expect(store.listAudit()[0]).toMatchObject({ action: "register", capabilityId: builtinId, targetVersion: 1 });
 
       const db = new DatabaseSync(join(dir, "control.sqlite"));
       try {
@@ -170,24 +186,65 @@ describe("Host opt-in wiring — CompanionCapabilityRegistryStore only with enab
           "SELECT owner_id FROM sf_companion_capability_owner_binding WHERE singleton=1",
         ).get() as { owner_id: string } | undefined;
         expect(binding?.owner_id).toBe(OWNER);
-        expect(count(db, "sf_companion_capability_registry")).toBe(0);
+        expect(count(db, "sf_companion_capability_registry")).toBe(1);
         expect(count(db, "sf_companion_capability_owner_configs")).toBe(0);
-        expect(count(db, "sf_companion_capability_audit")).toBe(0);
+        expect(count(db, "sf_companion_capability_audit")).toBe(1);
+        expect(count(db, "sf_companion_capability_invocations")).toBe(0);
       } finally {
         db.close();
       }
 
-      // Production-style empty state: owner GET succeeds with zero capabilities and nothing is registered.
-      const empty = await invokePanel(handle.panelHandler, OWNER_PEER, "GET", TOOL_PATH);
-      expect(empty.status).toBe(200);
-      expect(empty.body.ok).toBe(true);
-      expect(empty.body.data.capabilities).toEqual([]);
-      expect(empty.headers["x-content-type-options"]).toBe("nosniff");
+      // Owner UI sees exactly the one built-in capability, unconfigured (default deny).
+      const listedBefore = await invokePanel(handle.panelHandler, OWNER_PEER, "GET", TOOL_PATH);
+      expect(listedBefore.status).toBe(200);
+      expect(listedBefore.body.ok).toBe(true);
+      expect(listedBefore.body.data.capabilities).toHaveLength(1);
+      expect(listedBefore.body.data.capabilities[0]).toMatchObject({
+        id: builtinId, displayName: "SuperFish 运行状态（只读）", ownerConfig: null,
+      });
+      expect(listedBefore.headers["x-content-type-options"]).toBe("nosniff");
+      expect(JSON.stringify(listedBefore.body)).not.toMatch(/inputSchema|ownerId|configuredById|token/i);
+
+      // Unconfigured: the internal Gateway denies and audits denied, zero execution.
+      const denied = await handle.companionCapabilityGateway!.execute(builtinId, { scope: "global:read" });
+      expect(denied.ok).toBe(false);
+      if (!denied.ok) {
+        expect(denied.code).toBe("CAPABILITY_DENIED");
+        expect(denied.detail).toMatchObject({ reasonCode: "DISABLED" });
+      }
+
+      // No HTTP execute route exists; the internal Gateway is not reachable from a request.
+      const httpExecute = await invokePanel(handle.panelHandler, OWNER_PEER, "POST", `${TOOL_PATH}/execute`, {
+        capabilityId: builtinId, scope: "global:read",
+      });
+      expect(httpExecute.status).toBe(404);
+
       const unknown = await invokePanel(handle.panelHandler, OWNER_PEER, "POST", `${TOOL_PATH}/owner/configure`, {
         capabilityId: "cp_missing", enabled: true, expectedConfigVersion: 0,
       });
       expect(unknown.status).toBe(404);
       expect(unknown.body.error.code).toBe("CAPABILITY_NOT_FOUND");
+
+      // Owner explicitly configures auto-allow + exact scope via the existing owner route.
+      const configured = await invokePanel(handle.panelHandler, OWNER_PEER, "POST", `${TOOL_PATH}/owner/configure`, {
+        capabilityId: builtinId, enabled: true, allowAuto: true, allowedScopes: ["global:read"], expectedConfigVersion: 0,
+      });
+      expect(configured.status).toBe(200);
+      expect(configured.body.data.ownerConfig).toMatchObject({
+        configVersion: 1, enabled: true, allowAuto: true, allowedScopes: ["global:read"],
+      });
+      // The trusted host-internal Gateway is the only execute entrypoint.
+      const executed = await handle.companionCapabilityGateway!.execute(builtinId, { scope: "global:read" });
+      expect(executed.ok).toBe(true);
+      if (executed.ok) {
+        expect(executed.data.outcome).toBe("executed");
+        if (executed.data.outcome === "executed") {
+          expect(executed.data.output).toEqual({ service: "superfish", companion: "online", readOnly: true });
+          expect(typeof executed.data.auditId).toBe("string");
+          expect("ownerId" in executed.data).toBe(false);
+        }
+      }
+      expect(store.listAudit()).toHaveLength(2); // register + owner configure
 
       // Test fixture only: registered through the trusted host store entrypoint (never a model tool).
       const reg = store.registerCapability({
@@ -197,19 +254,76 @@ describe("Host opt-in wiring — CompanionCapabilityRegistryStore only with enab
         inputSchema: { type: "object", properties: { query: { type: "string" } } }, productionReady: true,
       });
       if (!reg.ok) throw new Error(reg.code);
-      const listed = await invokePanel(handle.panelHandler, OWNER_PEER, "GET", TOOL_PATH);
-      expect(listed.body.data.capabilities).toHaveLength(1);
-      expect(listed.body.data.capabilities[0]).toMatchObject({ id: reg.data.id, displayName: "只读笔记", ownerConfig: null });
-      const configured = await invokePanel(handle.panelHandler, OWNER_PEER, "POST", `${TOOL_PATH}/owner/configure`, {
-        capabilityId: reg.data.id, enabled: true, allowAuto: false, allowedScopes: ["notes:read"], expectedConfigVersion: 0,
+      const listedAfter = await invokePanel(handle.panelHandler, OWNER_PEER, "GET", TOOL_PATH);
+      expect(listedAfter.body.data.capabilities).toHaveLength(2);
+      expect(listedAfter.body.data.capabilities.map((c: any) => c.id).sort()).toEqual([builtinId, reg.data.id].sort());
+      // Fixture has no handler: even an explicit auto config cannot execute through the Gateway.
+      const fixtureConfigure = await invokePanel(handle.panelHandler, OWNER_PEER, "POST", `${TOOL_PATH}/owner/configure`, {
+        capabilityId: reg.data.id, enabled: true, allowAuto: true, allowedScopes: ["notes:read"], expectedConfigVersion: 0,
       });
-      expect(configured.status).toBe(200);
-      expect(configured.body.data.ownerConfig).toMatchObject({ configVersion: 1, enabled: true, allowedScopes: ["notes:read"] });
-      expect(store.listAudit()).toHaveLength(2);
+      expect(fixtureConfigure.status).toBe(200);
+      const noHandler = await handle.companionCapabilityGateway!.execute(reg.data.id, { scope: "notes:read" });
+      expect(noHandler.ok).toBe(false);
+      if (!noHandler.ok) expect(noHandler.detail).toMatchObject({ reasonCode: "HANDLER_NOT_FOUND" });
+      expect(store.listAudit()).toHaveLength(4); // register builtin + configure builtin + register fixture + configure fixture
+      const db2 = new DatabaseSync(join(dir, "control.sqlite"));
+      try {
+        expect(count(db2, "sf_companion_capability_invocations")).toBe(4); // denied + started + executed + HANDLER_NOT_FOUND denied
+      } finally {
+        db2.close();
+      }
       await handle.disposeAsync();
       handle = undefined;
     } finally {
       try { await handle?.disposeAsync(); } catch { /* best effort */ }
+    }
+  }, 30_000);
+
+  it("H3: restarting an enabled Host re-registers idempotently (still one manifest, one register audit) and keeps owner policy + audit", async () => {
+    const dir = tempDir("restart");
+    writeFileSync(join(dir, "companion-v2.json"), JSON.stringify(enabledHostConfig()), "utf8");
+    const host = hostContext();
+    let first: SuperfishRuntimeHandle | undefined;
+    let second: SuperfishRuntimeHandle | undefined;
+    try {
+      first = applyForTest(host.ctx as never, {
+        dataDir: dir, aiWorkerEnabled: false, corpusBackfillOnBoot: false, stationRelayOnBoot: false,
+      });
+      const id = first.companionCapabilityRegistry!.listCapabilities()[0]!.id;
+      const saved = first.companionCapabilityRegistry!.configureCapabilityOwner({
+        capabilityId: id, enabled: true, allowAuto: true, allowedScopes: ["global:read"], expectedConfigVersion: 0,
+      });
+      expect(saved.ok).toBe(true);
+      const run1 = await first.companionCapabilityGateway!.execute(id, { scope: "global:read" });
+      expect(run1.ok && run1.data.outcome).toBe("executed");
+      await first.disposeAsync();
+      first = undefined;
+
+      second = applyForTest(host.ctx as never, {
+        dataDir: dir, aiWorkerEnabled: false, corpusBackfillOnBoot: false, stationRelayOnBoot: false,
+      });
+      const store = second.companionCapabilityRegistry!;
+      expect(store.listCapabilities()).toHaveLength(1);
+      expect(store.listCapabilities()[0]!.id).toBe(id);
+      expect(store.listAudit().filter((e) => e.action === "register")).toHaveLength(1);
+      expect(store.listAudit()).toHaveLength(2); // one register + one owner configure
+      expect(store.getOwnerConfig(id)).toMatchObject({ configVersion: 1, enabled: true, allowAuto: true, allowedScopes: ["global:read"] });
+      const run2 = await second.companionCapabilityGateway!.execute(id, { scope: "global:read" });
+      expect(run2.ok && run2.data.outcome).toBe("executed");
+      // First run: started+executed; second run: started+executed. No extra register rows/timers/Writes on reboot.
+      const db = new DatabaseSync(join(dir, "control.sqlite"));
+      try {
+        expect(count(db, "sf_companion_capability_registry")).toBe(1);
+        expect(count(db, "sf_companion_capability_audit")).toBe(2);
+        expect(count(db, "sf_companion_capability_invocations")).toBe(4);
+      } finally {
+        db.close();
+      }
+      await second.disposeAsync();
+      second = undefined;
+    } finally {
+      try { await first?.disposeAsync(); } catch { /* best effort */ }
+      try { await second?.disposeAsync(); } catch { /* best effort */ }
     }
   }, 30_000);
 });

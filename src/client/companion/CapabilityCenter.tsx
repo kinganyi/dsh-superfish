@@ -23,6 +23,10 @@ import { toolCapabilitiesStyles } from "./tool-capabilities-styles.ts";
 export const CAPABILITY_EMPTY_TEXT =
   "还没有接入任何工具能力。她当前没有可调用的工具；接入安全只读能力后会显示在这里，由你启用配置。";
 
+/** Fixed notice shown whenever registered capability cards exist (no dialog tool loop in this version). */
+export const CAPABILITY_DIALOG_NOTICE =
+  "当前版本尚未开放对话中的工具调用；以下配置用于未来受权 Gateway 的访问策略，不会让她自动调用工具。";
+
 export const CAPABILITY_SOURCE_LABEL: Readonly<Record<ToolCapabilitySourceDto, string>> = {
   native: "原生",
   plugin: "插件",
@@ -319,6 +323,7 @@ function CapabilityCard({ cap, limits, onSaved, onReload }: CardProps): ReactNod
       </span>
       {!cap.productionReady && <span className="sf-self-pill">尚未生产就绪</span>}
       {!cap.manifestEnabled && <span className="sf-self-pill">清单已停用（宿主）</span>}
+      <span className="sf-self-pill" data-status="draft">仅宿主只读通道 · 对话未接入</span>
     </div>
     {cap.description.length > 0 && <p className="sf-cap-desc">{cap.description}</p>}
     <dl className="sf-cap-facts">
@@ -349,7 +354,7 @@ function CapabilityCard({ cap, limits, onSaved, onReload }: CardProps): ReactNod
                 onChange={(event) => setAllowAuto(event.target.checked)} />
               <span><strong>允许自动放行</strong>：只读、幂等、无副作用的能力才可配置；仍需精确 scope 匹配且在有效期内。</span>
             </label>
-            <span className="sf-cap-hint">这只是权限策略候选；本页不会执行任何工具，实际调用由宿主网关按最新配置判断。</span>
+            <span className="sf-cap-hint">这只是权限策略候选；本页不会执行任何工具，当前版本也未接入对话工具循环，实际调用只可能来自宿主内部受权只读通道。</span>
           </>
           : <label className="sf-cap-check">
             <input type="checkbox" checked={false} disabled aria-label={`允许自动放行：${cap.displayName}`} />
@@ -457,7 +462,7 @@ export function CapabilityCenter({ onClose }: { readonly onClose: () => void }):
   return <SfGlassModal
     open
     title="工具能力"
-    subtitle="逐项决定她可以调用哪些工具 · 这里只保存权限策略，不执行工具"
+    subtitle="逐项决定是否允许未来受权调用 · 这里只保存权限策略，不执行工具"
     width={920}
     onClose={onClose}
     headerActions={<span className="sf-self-pill">仅主人可见</span>}
@@ -480,6 +485,9 @@ export function CapabilityCenter({ onClose }: { readonly onClose: () => void }):
         <p className="sf-self-muted">这里不会自动注册工具，也不提供示例或假工具。只有受信任的宿主代码接入清单后，能力才会显示在这里。</p>
       </section>}
       {snap && snap.capabilities.length > 0 && <>
+        <div className="sf-cap-notice" role="note" data-testid="capability-dialog-notice">
+          {CAPABILITY_DIALOG_NOTICE}
+        </div>
         <p className="sf-self-muted">逐项确认是否启用，并填写允许的 scope、预算、到期时间与备注。停用即撤销；每次保存都会生成一个新的只读配置版本。</p>
         <div className="sf-cap-list">
           {snap.capabilities.map((cap) => <CapabilityCard

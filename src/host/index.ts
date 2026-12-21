@@ -34,6 +34,12 @@ import { CompanionThreadSummaryService } from "../app/companion-thread-summary-s
 import { CompanionForgetService } from "../app/companion-forget-service.ts";
 import { CompanionCapabilityRegistryStore } from "../storage/companion-capability-registry-store.ts";
 import { CompanionToolCapabilitiesService } from "../app/companion-tool-capabilities-service.ts";
+import { CompanionCapabilityGateway } from "../app/companion-capability-gateway.ts";
+import {
+  COMPANION_BUILTIN_SYSTEM_STATUS_STABLE_KEY,
+  readCompanionBuiltinSystemStatus,
+  registerCompanionBuiltinCapabilities,
+} from "../app/companion-capability-builtin.ts";
 import { createCompanionThreadSummaryGenerator } from "../app/companion-thread-summary-generator.ts";
 import {
   CompanionTurnCancellationRegistry,
@@ -536,6 +542,39 @@ export type {
   CompanionToolCapabilityView,
 } from "../app/companion-tool-capabilities-service.ts";
 export { tryHandleCompanionToolCapabilitiesRoutes } from "./routes/companion-tool-capabilities-routes.ts";
+// Phase II P3: first real read-only capability + host-internal Gateway. NOT reachable from HTTP,
+// desktop presence or any LLM tool loop; no model call, grant token or carrier is created here.
+export {
+  COMPANION_BUILTIN_SYSTEM_STATUS_DESCRIPTION,
+  COMPANION_BUILTIN_SYSTEM_STATUS_DISPLAY_NAME,
+  COMPANION_BUILTIN_SYSTEM_STATUS_INPUT_SCHEMA,
+  COMPANION_BUILTIN_SYSTEM_STATUS_MANIFEST,
+  COMPANION_BUILTIN_SYSTEM_STATUS_OUTPUT,
+  COMPANION_BUILTIN_SYSTEM_STATUS_STABLE_KEY,
+  readCompanionBuiltinSystemStatus,
+  registerCompanionBuiltinCapabilities,
+} from "../app/companion-capability-builtin.ts";
+export {
+  COMPANION_CAPABILITY_EMPTY_ARGS_DIGEST,
+  COMPANION_CAPABILITY_GATEWAY_MESSAGES,
+  COMPANION_CAPABILITY_OUTPUT_ALLOWED_KEYS,
+  CompanionCapabilityGateway,
+  validateCompanionCapabilityOutput,
+} from "../app/companion-capability-gateway.ts";
+export type {
+  CompanionCapabilityExecuteOptions,
+  CompanionCapabilityGatewayApprovalRequired,
+  CompanionCapabilityGatewayData,
+  CompanionCapabilityGatewayExecuted,
+  CompanionCapabilityGatewayOptions,
+  CompanionCapabilityGatewayOutput,
+  CompanionCapabilityHandler,
+} from "../app/companion-capability-gateway.ts";
+export { CompanionCapabilityInvocationStore } from "../storage/companion-capability-invocation-store.ts";
+export type {
+  CompanionCapabilityInvocationStoreOptions,
+  ListCompanionCapabilityInvocationsOptions,
+} from "../storage/companion-capability-invocation-store.ts";
 // Phase II P2: owner-triggered forget propagation (wired only with enabled Companion V2).
 export {
   COMPANION_FORGET_DEPENDENCY_WARNING,
@@ -913,6 +952,8 @@ export interface SuperfishRuntimeHandle {
   readonly companionForgetService?: CompanionForgetService;
   /** Companion tool-capability registry store; present only when Companion V2 is enabled. */
   readonly companionCapabilityRegistry?: CompanionCapabilityRegistryStore;
+  /** Host-internal read-only capability Gateway; present only when Companion V2 is enabled. */
+  readonly companionCapabilityGateway?: CompanionCapabilityGateway;
   readonly toolRegistrationErrors: readonly string[];
   /** Optional local desktop-shell export; present only when SUPERFISH_DESKTOP_PRESENCE=1. */
   readonly desktopPresence?: DesktopPresenceExporter;
@@ -1227,6 +1268,8 @@ interface CompanionV2HostRuntime {
   readonly capabilityRegistry: CompanionCapabilityRegistryStore;
   /** Safe owner-configuration projection over the capability registry; no executor. */
   readonly toolCapabilitiesService: CompanionToolCapabilitiesService;
+  /** Host-internal read-only Gateway over the registry; never wired to HTTP or a model loop. */
+  readonly capabilityGateway: CompanionCapabilityGateway;
   readonly stream?: {
     readonly broker: CompanionTurnStreamBroker;
     readonly cancellation: CompanionTurnCancellationRegistry;
@@ -2229,6 +2272,17 @@ function bootRuntime(
         const capabilityRegistry = new CompanionCapabilityRegistryStore(storage.controlDb, {
           ownerId: COMPANION_V2_OWNER_ID,
         });
+        // Phase II P3: register the single built-in, zero-egress read-only manifest idempotently,
+        // then construct the host-internal Gateway with the fixed safe reader. No owner policy is
+        // auto-enabled: without an explicit owner config the resolver denies and nothing executes.
+        const builtinRegistration = registerCompanionBuiltinCapabilities(capabilityRegistry);
+        if (!builtinRegistration.ok) throw new Error("builtin companion capability registration failed");
+        const capabilityGateway = new CompanionCapabilityGateway({
+          registryStore: capabilityRegistry,
+          handlers: {
+            [COMPANION_BUILTIN_SYSTEM_STATUS_STABLE_KEY]: readCompanionBuiltinSystemStatus,
+          },
+        });
         const toolCapabilitiesService = new CompanionToolCapabilitiesService(capabilityRegistry);
         // Phase II P2: forget propagation is wired only inside this explicit opt-in V2 block,
         // over the same control DB / owner stores already required above. Construction performs
@@ -2255,6 +2309,7 @@ function bootRuntime(
           threadSummaryService,
           forgetService,
           capabilityRegistry,
+          capabilityGateway,
           toolCapabilitiesService,
           ...(stream ? { stream } : {}),
         };
@@ -2282,6 +2337,7 @@ function bootRuntime(
   const companionThreadSummaryService = companionV2Runtime?.threadSummaryService;
   const companionForgetService = companionV2Runtime?.forgetService;
   const companionCapabilityRegistry = companionV2Runtime?.capabilityRegistry;
+  const companionCapabilityGateway = companionV2Runtime?.capabilityGateway;
   const companionToolCapabilitiesService = companionV2Runtime?.toolCapabilitiesService;
   let desktopPresence: DesktopPresenceExporter | undefined;
   if (process.env.SUPERFISH_DESKTOP_PRESENCE === "1") {
@@ -2724,6 +2780,7 @@ function bootRuntime(
     ...(companionThreadSummaryService ? { companionThreadSummaryService } : {}),
     ...(companionForgetService ? { companionForgetService } : {}),
     ...(companionCapabilityRegistry ? { companionCapabilityRegistry } : {}),
+    ...(companionCapabilityGateway ? { companionCapabilityGateway } : {}),
     desktopPresence,
     toolRegistrationErrors: disposeSteeringTools.registrationErrors,
     dispose,

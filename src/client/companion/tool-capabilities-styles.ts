@@ -8,6 +8,7 @@ import { selfStyles } from "./self-styles.ts";
 export const toolCapabilitiesStyles = `${selfStyles}
 .sf-cap {display:flex;flex-direction:column;gap:14px;min-width:0}
 .sf-cap-empty-text {margin:0;white-space:pre-wrap;overflow-wrap:anywhere;font-size:13.5px;line-height:1.75;color:var(--sf-ink)}
+.sf-cap-notice {box-sizing:border-box;border:1px solid var(--sf-zone-line);background:var(--sf-zone-soft);border-radius:10px;padding:10px 12px;white-space:pre-wrap;overflow-wrap:anywhere;font-size:12.5px;line-height:1.65;font-weight:600;color:var(--sf-ink)}
 .sf-cap-list {display:flex;flex-direction:column;gap:14px;min-width:0}
 .sf-cap-card {display:flex;flex-direction:column;gap:11px;border:1px solid var(--sf-border);border-radius:12px;padding:14px 16px;background:var(--sf-surface);min-width:0}
 .sf-cap-title-row {display:flex;flex-wrap:wrap;align-items:center;gap:6px 9px}

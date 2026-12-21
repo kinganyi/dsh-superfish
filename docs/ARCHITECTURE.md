@@ -188,6 +188,8 @@ SuperFish 不运行任何外部守护进程；所有能力随 DSH 启停。
 
 机制：owner-only 路由、no-store、请求体上限 256 KiB、`requestId + previousId` 幂等与 409 陈旧写入保护；本机查询（不调模型、不发资料）走整句锚定的本地检索；带上下文需显式开关并显示来源；记录修订保留版本，删除即清索引。
 
+Phase II P3 起，enabled 的 Companion V2 会幂等注册一条宿主只读能力「SuperFish 运行状态（只读）」并提供宿主内部 `CompanionCapabilityGateway`（control v32 调用审计、显式 owner 自动放行策略、滑动窗口预算、0 外发）。**对话工具循环尚未接入，未创建真实载体或 grant token**；详见[首条只读能力与宿主 Gateway](./COMPANION-CAPABILITY-GATEWAY.md)。
+
 ### 项目资料与凭据
 
 - `src/domain/library.ts` 定义条目、来源、权限和操作。应用层 `LibraryService` 处理来源解析、查重、版本校验、项目共享和会话授权。权限层复用 `policyVeto` 处理身份和显式拒绝，另行要求花名册和条目授权。

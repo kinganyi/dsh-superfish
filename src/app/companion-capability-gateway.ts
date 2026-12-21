@@ -1,0 +1,603 @@
+/**
+ * Companion capability Gateway (Phase II P3) — host-internal, read-only, zero-egress execution.
+ *
+ * This is NOT a model tool loop and is not reachable from HTTP, the client, desktop presence or an
+ * LLM prompt. Trusted host code constructs it and calls `execute(capabilityId, { scope, now? })`.
+ *
+ * Fail-closed rules, in order:
+ *   1. Request shape, capability id and clock are validated (invalid requests write nothing).
+ *   2. The capability must exist in the registry and `resolveCapabilityPolicy` is consulted for
+ *      the exact requested scope and UTC instant (no wildcards, no implicit scopes).
+ *   3. `deny` is audited as `denied` and never reaches a handler.
+ *   4. Only an explicit owner `auto_allowed` decision on a read + idempotent + none_read +
+ *      productionReady + enabled manifest with a host_gateway provider can proceed. There is NO
+ *      in-process owner-confirm execution channel in this slice: `owner_confirm` is audited as
+ *      `approval_required` and returns without running a handler. Unsafe risk classes/effects and
+ *      missing handlers are audited as denied.
+ *   5. If the owner configured a budget, executions started within the sliding window
+ *      (now - windowSeconds, now] are counted from append-only audit (`executed` only). Reaching the
+ *      limit writes a single `budget_exceeded` audit and runs no handler.
+ *   6. Before the handler runs, a `started` audit row is appended. If that write fails the handler
+ *      is NOT called. The handler is called exactly once, never retried. Success appends an
+ *      `executed` row with only a SHA-256 digest and byte count of the validated safe output;
+ *      failure/rejected output appends an `error` row and returns a fixed error without copying
+ *      handler error text. If the terminal audit write fails, no output is returned.
+ *   7. Output must be a plain object with only whitelisted safe keys (`service`, `companion`,
+ *      `status`, `readOnly`, `version`), primitive values, no secret-like text, at most 4096
+ *      UTF-8 bytes of canonical JSON. No raw output is ever stored in audit rows or returned on an
+ *      error path.
+ */
+import {
+  COMPANION_CAPABILITY_INVOCATION_LIMITS,
+  type AppendCompanionCapabilityInvocationInput,
+  type CompanionCapabilityInvocationOutcome,
+  type CompanionCapabilityInvocationReasonCode,
+  type CompanionCapabilityInvocationRecord,
+} from "../domain/companion-capability-invocation.ts";
+import {
+  COMPANION_CAPABILITY_LIMITS as CAPABILITY_LIMITS,
+  type CompanionCapabilityManifest,
+  type CompanionCapabilityPolicyDecision,
+} from "../domain/companion-capability-registry.ts";
+import { errResult, okResult, type DomainResult } from "../domain/types.ts";
+import { sha256Hex } from "../domain/hashing.ts";
+import type { CompanionCapabilityInvocationStore } from "../storage/companion-capability-invocation-store.ts";
+import { CompanionCapabilityInvocationStore as InvocationStore } from "../storage/companion-capability-invocation-store.ts";
+import type { CompanionCapabilityRegistryStore } from "../storage/companion-capability-registry-store.ts";
+import { storeDatabaseOf } from "../storage/store-database.ts";
+
+export type CompanionCapabilityHandler = () => unknown | Promise<unknown>;
+
+export interface CompanionCapabilityGatewayOptions {
+  readonly registryStore: CompanionCapabilityRegistryStore;
+  /**
+   * Optional; when omitted the Gateway opens an InvocationStore on the registry store's SQLite
+   * handle (available only for the concrete registry store, not wrappers/fakes).
+   */
+  readonly invocationsStore?: CompanionCapabilityInvocationStore;
+  /** Trusted host handler map keyed by capability stableKey or capability id. */
+  readonly handlers: Readonly<Record<string, CompanionCapabilityHandler>>;
+  /** ISO clock used for policy expiry, budget windows and audit timestamps. Injectable for tests. */
+  readonly now?: () => string;
+  /** Monotonic-ish millisecond clock for durationMs measurement. Injectable for tests. */
+  readonly monotonicNowMs?: () => number;
+}
+
+export interface CompanionCapabilityExecuteOptions {
+  /** Exact requested scope; empty or wildcard values never match a configured scope. */
+  readonly scope: string;
+  /** Optional explicit UTC instant for policy expiry and budget accounting. */
+  readonly now?: string;
+}
+
+/** Safe output whitelist shared by the validator, DTO and tests. */
+export const COMPANION_CAPABILITY_OUTPUT_ALLOWED_KEYS = Object.freeze([
+  "service", "companion", "status", "readOnly", "version",
+] as const);
+
+export interface CompanionCapabilityGatewayOutput {
+  readonly service: "superfish";
+  readonly companion?: string;
+  readonly status?: string;
+  readonly readOnly: true;
+  readonly version?: string;
+}
+
+export interface CompanionCapabilityGatewayExecuted {
+  readonly outcome: "executed";
+  readonly output: CompanionCapabilityGatewayOutput;
+  readonly auditId: string;
+  readonly durationMs: number;
+}
+
+export interface CompanionCapabilityGatewayApprovalRequired {
+  readonly outcome: "approval_required";
+  readonly auditId: string;
+  readonly durationMs: number;
+}
+
+export type CompanionCapabilityGatewayData =
+  | CompanionCapabilityGatewayExecuted
+  | CompanionCapabilityGatewayApprovalRequired;
+
+export const COMPANION_CAPABILITY_GATEWAY_MESSAGES = Object.freeze({
+  CAPABILITY_INVALID: "能力调用请求无效。",
+  CAPABILITY_NOT_FOUND: "没有找到这个工具能力。",
+  CAPABILITY_DENIED: "能力访问策略拒绝执行。",
+  CAPABILITY_UNSUPPORTED: "该能力不支持在当前宿主只读通道中执行。",
+  CAPABILITY_BUDGET_EXCEEDED: "该能力的调用预算已用尽，请稍后再试。",
+  CAPABILITY_EXECUTION_FAILED: "能力执行失败，未返回结果。",
+  CAPABILITY_OUTPUT_REJECTED: "能力输出不符合安全约束，已丢弃。",
+  CAPABILITY_AUDIT_FAILED: "能力调用审计写入失败，未执行或未返回结果。",
+});
+
+/** Fixed digest of the empty argument object; the Gateway accepts no capability arguments. */
+export const COMPANION_CAPABILITY_EMPTY_ARGS_DIGEST = sha256Hex("{}");
+
+const CAPABILITY_ID_RE = /^cp_[A-Za-z0-9_-]{1,125}$/;
+const ISO_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
+const CONTROL_RE = /[\u0000-\u001F\u007F-\u009F\u2028\u2029]/u;
+const SECRET_SHAPES: readonly RegExp[] = [
+  /\bsk-[A-Za-z0-9_-]{4,}\b/,
+  /\bBearer\s+\S{3,}/i,
+  /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{8,}\b/,
+  /\bxox[baprs]-[A-Za-z0-9-]{8,}\b/i,
+  /\bAKIA[0-9A-Z]{12,}\b/,
+  /(?:access[_-]?token|refresh[_-]?token|api[_-]?key|client[_-]?secret|password|passwd|secret)\s*[:=]/i,
+];
+const MAX_FIELD_LENGTH: Readonly<Record<string, number>> = Object.freeze({
+  companion: 64,
+  status: 64,
+  version: 128,
+});
+
+type ValidationResult =
+  | {
+      readonly ok: true;
+      readonly output: CompanionCapabilityGatewayOutput;
+      readonly canonical: string;
+      readonly digest: string;
+      readonly bytes: number;
+    }
+  | { readonly ok: false; readonly reasonCode: "OUTPUT_INVALID" | "OUTPUT_TOO_LARGE" };
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function parseIso(value: unknown): { readonly iso: string; readonly ms: number } | null {
+  if (typeof value !== "string" || value.length === 0 || value.length > 64 || !value.isWellFormed()
+    || CONTROL_RE.test(value) || !ISO_TIMESTAMP.test(value)) return null;
+  const ms = Date.parse(value);
+  if (!Number.isFinite(ms)) return null;
+  try {
+    return { iso: new Date(ms).toISOString(), ms };
+  } catch {
+    return null;
+  }
+}
+
+function utf8Length(text: string): number {
+  return new TextEncoder().encode(text).length;
+}
+
+function canonicalOutputJson(output: Readonly<Record<string, string | boolean>>): string {
+  const keys = Object.keys(output).sort();
+  return `{${keys.map((key) => `${JSON.stringify(key)}:${JSON.stringify(output[key])}`).join(",")}}`;
+}
+
+/**
+ * Validate and copy a handler output. Never mutates or serialises non-whitelisted fields; unknown
+ * keys are rejected before any output is hashed or returned.
+ */
+export function validateCompanionCapabilityOutput(raw: unknown): ValidationResult {
+  if (!isPlainRecord(raw)) return { ok: false, reasonCode: "OUTPUT_INVALID" };
+  const allowed = new Set<string>(COMPANION_CAPABILITY_OUTPUT_ALLOWED_KEYS);
+  for (const key of Object.keys(raw)) {
+    if (!allowed.has(key)) return { ok: false, reasonCode: "OUTPUT_INVALID" };
+  }
+  if (raw.service !== "superfish" || raw.readOnly !== true) return { ok: false, reasonCode: "OUTPUT_INVALID" };
+  const clean: { service: "superfish"; companion?: string; status?: string; readOnly: true; version?: string } = {
+    service: "superfish",
+    readOnly: true,
+  };
+  for (const key of ["companion", "status", "version"] as const) {
+    const value = raw[key];
+    if (value === undefined) continue;
+    if (typeof value !== "string") return { ok: false, reasonCode: "OUTPUT_INVALID" };
+    clean[key] = value;
+  }
+  const canonical = canonicalOutputJson(clean);
+  const bytes = utf8Length(canonical);
+  if (bytes > COMPANION_CAPABILITY_INVOCATION_LIMITS.maxOutputBytes) {
+    return { ok: false, reasonCode: "OUTPUT_TOO_LARGE" };
+  }
+  for (const key of ["companion", "status", "version"] as const) {
+    const value = clean[key];
+    if (value === undefined) continue;
+    if (!value.isWellFormed() || CONTROL_RE.test(value) || value.trim().length === 0
+      || value.length > MAX_FIELD_LENGTH[key]! || SECRET_SHAPES.some((pattern) => pattern.test(value))) {
+      return { ok: false, reasonCode: "OUTPUT_INVALID" };
+    }
+  }
+  return {
+    ok: true,
+    output: Object.freeze(clean),
+    canonical,
+    digest: sha256Hex(canonical),
+    bytes,
+  };
+}
+
+export class CompanionCapabilityGateway {
+  private readonly registryStore: CompanionCapabilityRegistryStore;
+  private readonly invocationsStore: CompanionCapabilityInvocationStore;
+  private readonly handlers: ReadonlyMap<string, CompanionCapabilityHandler>;
+  private readonly now: () => string;
+  private readonly monotonicNowMs: () => number;
+  /** Per-capability host-side queue: makes budget check → `started` → handler atomic per key. */
+  private readonly capabilityQueues = new Map<string, Promise<void>>();
+
+  constructor(options: CompanionCapabilityGatewayOptions) {
+    if (!isPlainRecord(options)) throw new TypeError("CompanionCapabilityGateway options are required");
+    const registry = options.registryStore as unknown;
+    if (typeof registry !== "object" || registry === null
+      || typeof (registry as CompanionCapabilityRegistryStore).getCapability !== "function"
+      || typeof (registry as CompanionCapabilityRegistryStore).resolveCapabilityPolicy !== "function"
+      || typeof (registry as CompanionCapabilityRegistryStore).getBinding !== "function") {
+      throw new TypeError("CompanionCapabilityGateway requires a registry store");
+    }
+    if (options.now !== undefined && typeof options.now !== "function") throw new TypeError("now must be a function");
+    if (options.monotonicNowMs !== undefined && typeof options.monotonicNowMs !== "function") {
+      throw new TypeError("monotonicNowMs must be a function");
+    }
+    if (!isPlainRecord(options.handlers)) throw new TypeError("handlers must be a plain object");
+    const handlers = new Map<string, CompanionCapabilityHandler>();
+    for (const [key, value] of Object.entries(options.handlers)) {
+      if (typeof value !== "function") throw new TypeError("every capability handler must be a function");
+      if (key.length === 0 || key.length > CAPABILITY_LIMITS.stableKeyMaxChars) {
+        throw new TypeError("capability handler key is invalid");
+      }
+      handlers.set(key, value);
+    }
+    this.registryStore = options.registryStore;
+    this.handlers = handlers;
+    this.now = options.now ?? (() => new Date().toISOString());
+    this.monotonicNowMs = options.monotonicNowMs ?? (() => Date.now());
+    const ownerId = options.registryStore.getBinding().ownerId;
+    if (options.invocationsStore !== undefined) {
+      const supplied = options.invocationsStore as unknown;
+      if (typeof supplied !== "object" || supplied === null
+        || typeof (supplied as CompanionCapabilityInvocationStore).append !== "function"
+        || typeof (supplied as CompanionCapabilityInvocationStore).countExecutedInWindow !== "function"
+        || typeof (supplied as CompanionCapabilityInvocationStore).getBinding !== "function") {
+        throw new TypeError("invocationsStore is invalid");
+      }
+      const bound = options.invocationsStore.getBinding();
+      if (!bound || bound.ownerId !== ownerId) {
+        throw new TypeError("invocationsStore owner does not match the capability registry owner");
+      }
+      this.invocationsStore = options.invocationsStore;
+    } else {
+      const db = storeDatabaseOf(options.registryStore);
+      if (!db) throw new TypeError("invocationsStore is required for a registry store without a bound SQLite handle");
+      this.invocationsStore = new InvocationStore(db, { ownerId, now: this.now });
+    }
+  }
+
+  private appendAudit(input: AppendCompanionCapabilityInvocationInput): CompanionCapabilityInvocationRecord | null {
+    try {
+      const result = this.invocationsStore.append(input);
+      return result.ok ? result.data : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private endTimestamp(startIso: string, startMs: number): string {
+    let endMs = startMs;
+    try {
+      const parsed = parseIso(this.now());
+      if (parsed && parsed.ms > startMs) endMs = parsed.ms;
+    } catch {
+      /* keep the invocation start as the deterministic fallback */
+    }
+    return new Date(endMs).toISOString();
+  }
+
+  private measuredDuration(startMonoMs: number): number {
+    let end = startMonoMs;
+    try {
+      end = this.monotonicNowMs();
+    } catch {
+      /* keep zero duration */
+    }
+    const elapsed = Number.isFinite(end) && Number.isFinite(startMonoMs) ? end - startMonoMs : 0;
+    return Math.max(0, Math.min(COMPANION_CAPABILITY_INVOCATION_LIMITS.maxDurationMs, Math.round(elapsed)));
+  }
+
+  private singleDecision(input: {
+    readonly capabilityId: string;
+    readonly configVersion: number;
+    readonly outcome: "denied" | "approval_required" | "budget_exceeded";
+    readonly reasonCode: CompanionCapabilityInvocationReasonCode;
+    readonly at: string;
+  }): CompanionCapabilityInvocationRecord | null {
+    return this.appendAudit({
+      capabilityId: input.capabilityId,
+      configVersion: input.configVersion,
+      outcome: input.outcome,
+      reasonCode: input.reasonCode,
+      startedAt: input.at,
+      endedAt: input.at,
+      durationMs: 0,
+      argsDigest: COMPANION_CAPABILITY_EMPTY_ARGS_DIGEST,
+      resultDigest: null,
+      resultBytes: null,
+    });
+  }
+
+  private terminalErrorAudit(input: {
+    readonly attemptId: string;
+    readonly capabilityId: string;
+    readonly configVersion: number;
+    readonly reasonCode: "HANDLER_ERROR" | "OUTPUT_INVALID" | "OUTPUT_TOO_LARGE";
+    readonly startedAt: string;
+    readonly endedAt: string;
+    readonly durationMs: number;
+  }): CompanionCapabilityInvocationRecord | null {
+    return this.appendAudit({
+      attemptId: input.attemptId,
+      capabilityId: input.capabilityId,
+      configVersion: input.configVersion,
+      outcome: "error",
+      reasonCode: input.reasonCode,
+      startedAt: input.startedAt,
+      endedAt: input.endedAt,
+      durationMs: input.durationMs,
+      argsDigest: COMPANION_CAPABILITY_EMPTY_ARGS_DIGEST,
+      resultDigest: null,
+      resultBytes: null,
+    });
+  }
+
+  private safeManifestForReadOnly(manifest: CompanionCapabilityManifest): boolean {
+    return manifest.enabled === true
+      && manifest.productionReady === true
+      && manifest.toolProvider === "host_gateway"
+      && manifest.riskClass === "read"
+      && manifest.idempotent === true
+      && manifest.effectKind === "none_read"
+      && manifest.riskFloor === "auto_allowed_candidate";
+  }
+
+  private policyAllowsAutomaticExecution(decision: CompanionCapabilityPolicyDecision): boolean {
+    return decision.outcome === "auto_allowed"
+      && decision.autoAllowed === true
+      && decision.approvalRequired === false
+      && decision.enabled === true
+      && decision.riskClass === "read"
+      && decision.effectKind === "none_read"
+      && decision.riskFloor === "auto_allowed_candidate";
+  }
+
+  private withCapabilityQueue<T>(capabilityId: string, task: () => Promise<T>): Promise<T> {
+    const previous = this.capabilityQueues.get(capabilityId) ?? Promise.resolve();
+    const run = previous.catch(() => undefined).then(task);
+    const tail = run.then(() => undefined, () => undefined);
+    this.capabilityQueues.set(capabilityId, tail);
+    void tail.finally(() => {
+      if (this.capabilityQueues.get(capabilityId) === tail) this.capabilityQueues.delete(capabilityId);
+    });
+    return run;
+  }
+
+  /**
+   * Host-internal execution entrypoint. Never exposed as an HTTP route or model tool.
+   * See the module header for the exact fail-closed ordering.
+   */
+  async execute(
+    capabilityId: string,
+    options: CompanionCapabilityExecuteOptions,
+  ): Promise<DomainResult<CompanionCapabilityGatewayData>> {
+    if (typeof capabilityId !== "string" || capabilityId.length > CAPABILITY_LIMITS.idMaxChars
+      || !CAPABILITY_ID_RE.test(capabilityId)) {
+      return errResult("CAPABILITY_INVALID", COMPANION_CAPABILITY_GATEWAY_MESSAGES.CAPABILITY_INVALID);
+    }
+    // Serialize per capability so two concurrent calls cannot both observe a free budget slot.
+    return this.withCapabilityQueue(capabilityId, () => this.executeQueued(capabilityId, options));
+  }
+
+  private async executeQueued(
+    capabilityId: string,
+    options: CompanionCapabilityExecuteOptions,
+  ): Promise<DomainResult<CompanionCapabilityGatewayData>> {
+    const invalid = <T = never>(): DomainResult<T> =>
+      errResult<T>("CAPABILITY_INVALID", COMPANION_CAPABILITY_GATEWAY_MESSAGES.CAPABILITY_INVALID);
+    if (!isPlainRecord(options)) return invalid();
+    for (const key of Object.keys(options)) {
+      if (key !== "scope" && key !== "now") return invalid();
+    }
+    if (typeof options.scope !== "string" || options.scope.length > 256) return invalid();
+    const rawNow = options.now === undefined ? this.now() : options.now;
+    const start = parseIso(rawNow);
+    if (!start) return invalid();
+
+    let manifest: CompanionCapabilityManifest | null;
+    let decision: CompanionCapabilityPolicyDecision;
+    try {
+      manifest = this.registryStore.getCapability(capabilityId);
+      if (!manifest) {
+        return errResult("CAPABILITY_NOT_FOUND", COMPANION_CAPABILITY_GATEWAY_MESSAGES.CAPABILITY_NOT_FOUND);
+      }
+      decision = this.registryStore.resolveCapabilityPolicy(capabilityId, { scope: options.scope, now: start.iso });
+    } catch {
+      return invalid();
+    }
+
+    const auditFailed = <T = never>(): DomainResult<T> =>
+      errResult<T>("CAPABILITY_AUDIT_FAILED", COMPANION_CAPABILITY_GATEWAY_MESSAGES.CAPABILITY_AUDIT_FAILED);
+
+    // 3. Policy deny: audited as denied, no handler.
+    if (decision.outcome === "deny") {
+      const audit = this.singleDecision({
+        capabilityId,
+        configVersion: decision.configVersion,
+        outcome: "denied",
+        reasonCode: decision.reasonCode,
+        at: start.iso,
+      });
+      if (!audit) return auditFailed();
+      return errResult("CAPABILITY_DENIED", COMPANION_CAPABILITY_GATEWAY_MESSAGES.CAPABILITY_DENIED, {
+        reasonCode: decision.reasonCode,
+        auditId: audit.id,
+      });
+    }
+
+    // 4a. Only safe read-only manifests can ever be executed by this Gateway.
+    if (!this.safeManifestForReadOnly(manifest)) {
+      const audit = this.singleDecision({
+        capabilityId,
+        configVersion: decision.configVersion,
+        outcome: "denied",
+        reasonCode: "UNSUPPORTED_CAPABILITY",
+        at: start.iso,
+      });
+      if (!audit) return auditFailed();
+      return errResult("CAPABILITY_UNSUPPORTED", COMPANION_CAPABILITY_GATEWAY_MESSAGES.CAPABILITY_UNSUPPORTED, {
+        reasonCode: "UNSUPPORTED_CAPABILITY",
+        auditId: audit.id,
+      });
+    }
+
+    const handler = this.handlers.get(manifest.stableKey) ?? this.handlers.get(manifest.id);
+    if (!handler) {
+      const audit = this.singleDecision({
+        capabilityId,
+        configVersion: decision.configVersion,
+        outcome: "denied",
+        reasonCode: "HANDLER_NOT_FOUND",
+        at: start.iso,
+      });
+      if (!audit) return auditFailed();
+      return errResult("CAPABILITY_UNSUPPORTED", COMPANION_CAPABILITY_GATEWAY_MESSAGES.CAPABILITY_UNSUPPORTED, {
+        reasonCode: "HANDLER_NOT_FOUND",
+        auditId: audit.id,
+      });
+    }
+
+    // 4b. Owner-confirm is a hard stop in this slice: no in-process confirmation channel exists.
+    if (!this.policyAllowsAutomaticExecution(decision)) {
+      const audit = this.singleDecision({
+        capabilityId,
+        configVersion: decision.configVersion,
+        outcome: "approval_required",
+        reasonCode: "OWNER_CONFIRM_REQUIRED",
+        at: start.iso,
+      });
+      if (!audit) return auditFailed();
+      return okResult({
+        outcome: "approval_required",
+        auditId: audit.id,
+        durationMs: 0,
+      });
+    }
+
+    // 5. Sliding-window budget, counting only successful (`executed`) invocations.
+    if (decision.budget !== null) {
+      let used: number;
+      try {
+        const windowStart = new Date(start.ms - decision.budget.windowSeconds * 1000).toISOString();
+        used = this.invocationsStore.countExecutedInWindow(capabilityId, windowStart, start.iso);
+      } catch {
+        return errResult("CAPABILITY_AUDIT_FAILED", COMPANION_CAPABILITY_GATEWAY_MESSAGES.CAPABILITY_AUDIT_FAILED);
+      }
+      if (used >= decision.budget.maxCallsPerWindow) {
+        const audit = this.singleDecision({
+          capabilityId,
+          configVersion: decision.configVersion,
+          outcome: "budget_exceeded",
+          reasonCode: "BUDGET_EXCEEDED",
+          at: start.iso,
+        });
+        if (!audit) return auditFailed();
+        return errResult("CAPABILITY_BUDGET_EXCEEDED", COMPANION_CAPABILITY_GATEWAY_MESSAGES.CAPABILITY_BUDGET_EXCEEDED, {
+          reasonCode: "BUDGET_EXCEEDED",
+          auditId: audit.id,
+        });
+      }
+    }
+
+    // 6. Append `started` BEFORE invoking the handler. If this fails, zero handler calls.
+    const started = this.appendAudit({
+      capabilityId,
+      configVersion: decision.configVersion,
+      outcome: "started",
+      reasonCode: "AUTO_ALLOWED",
+      startedAt: start.iso,
+      argsDigest: COMPANION_CAPABILITY_EMPTY_ARGS_DIGEST,
+      resultDigest: null,
+      resultBytes: null,
+    });
+    if (!started) return auditFailed();
+
+    const monoStart = this.monotonicNowMs();
+    let rawOutput: unknown;
+    let handlerThrew = false;
+    try {
+      rawOutput = await handler();
+    } catch {
+      handlerThrew = true;
+    }
+    const durationMs = this.measuredDuration(monoStart);
+    const endedAt = this.endTimestamp(start.iso, start.ms);
+
+    if (handlerThrew) {
+      const errorAudit = this.terminalErrorAudit({
+        attemptId: started.attemptId,
+        capabilityId,
+        configVersion: decision.configVersion,
+        reasonCode: "HANDLER_ERROR",
+        startedAt: started.startedAt,
+        endedAt,
+        durationMs,
+      });
+      if (!errorAudit) return auditFailed();
+      return errResult("CAPABILITY_EXECUTION_FAILED", COMPANION_CAPABILITY_GATEWAY_MESSAGES.CAPABILITY_EXECUTION_FAILED, {
+        reasonCode: "HANDLER_ERROR",
+        auditId: errorAudit.id,
+      });
+    }
+
+    const validated = validateCompanionCapabilityOutput(rawOutput);
+    if (!validated.ok) {
+      const errorAudit = this.terminalErrorAudit({
+        attemptId: started.attemptId,
+        capabilityId,
+        configVersion: decision.configVersion,
+        reasonCode: validated.reasonCode,
+        startedAt: started.startedAt,
+        endedAt,
+        durationMs,
+      });
+      if (!errorAudit) return auditFailed();
+      return errResult("CAPABILITY_OUTPUT_REJECTED", COMPANION_CAPABILITY_GATEWAY_MESSAGES.CAPABILITY_OUTPUT_REJECTED, {
+        reasonCode: validated.reasonCode,
+        auditId: errorAudit.id,
+      });
+    }
+
+    // 7. Append `executed` with digest + byte count only. A failed write must not return output.
+    const executed = this.appendAudit({
+      attemptId: started.attemptId,
+      capabilityId,
+      configVersion: decision.configVersion,
+      outcome: "executed",
+      reasonCode: "AUTO_ALLOWED",
+      startedAt: started.startedAt,
+      endedAt,
+      durationMs,
+      argsDigest: COMPANION_CAPABILITY_EMPTY_ARGS_DIGEST,
+      resultDigest: validated.digest,
+      resultBytes: validated.bytes,
+    });
+    if (!executed) {
+      return errResult("CAPABILITY_AUDIT_FAILED", COMPANION_CAPABILITY_GATEWAY_MESSAGES.CAPABILITY_AUDIT_FAILED, {
+        outcome: "error",
+        reasonCode: "AUDIT_WRITE_FAILED",
+        startedAuditId: started.id,
+      });
+    }
+    return okResult({
+      outcome: "executed",
+      output: validated.output,
+      auditId: executed.id,
+      durationMs: executed.durationMs ?? durationMs,
+    });
+  }
+}
+
+/** Exposed for type-level tests: outcome values accepted by audit inputs. */
+export type CompanionCapabilityAuditedOutcome = CompanionCapabilityInvocationOutcome;

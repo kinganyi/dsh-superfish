@@ -12,6 +12,7 @@ import { FeedbackLayer } from "../src/client/components/Feedback.tsx";
 import { Home } from "../src/client/companion/Home.tsx";
 import {
   CAPABILITY_EMPTY_TEXT,
+  CAPABILITY_DIALOG_NOTICE,
   CapabilityCenter,
   parseCapabilityScopes,
 } from "../src/client/companion/CapabilityCenter.tsx";
@@ -208,6 +209,8 @@ describe("CapabilityCenter — empty state and safe rendering", () => {
     const dialog = await openCenter();
     await within(dialog).findByText(CAPABILITY_EMPTY_TEXT);
     expect(within(dialog).getByText("尚未接入")).toBeTruthy();
+    expect(within(dialog).queryByText(CAPABILITY_DIALOG_NOTICE)).toBeNull();
+    expect(within(dialog).queryByTestId("capability-dialog-notice")).toBeNull();
     expect(within(dialog).queryByRole("button", { name: /添加|新增|运行|执行|测试/ })).toBeNull();
     expect(callsTo("GET", CAP_PATH)).toHaveLength(1);
     expect(callsTo("POST", CONFIGURE_PATH)).toHaveLength(0);
@@ -224,6 +227,11 @@ describe("CapabilityCenter — empty state and safe rendering", () => {
     await within(dialog).findByText("只读笔记");
     const readCard = cardFor(container, "cp_readnotes");
     const writeCard = cardFor(container, "cp_writenote");
+
+    expect(within(dialog).getByTestId("capability-dialog-notice").textContent).toBe(CAPABILITY_DIALOG_NOTICE);
+    expect(within(dialog).getByText(CAPABILITY_DIALOG_NOTICE)).toBeTruthy();
+    expect(within(dialog).getAllByText("仅宿主只读通道 · 对话未接入").length).toBeGreaterThanOrEqual(2);
+    expect(within(dialog).queryByRole("button", { name: /运行|执行|调用|测试工具/ })).toBeNull();
 
     expect(within(readCard).getByText("读取示例笔记。 第二行描述。")).toBeTruthy();
     expect(within(readCard).getByText("插件 · fixture://read")).toBeTruthy();

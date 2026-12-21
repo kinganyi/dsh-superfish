@@ -195,22 +195,23 @@ function insertRawCapability(db: SqlDatabase, overrides: Partial<typeof BASE_RAW
   return id;
 }
 
-describe("migration 0026 (control v31 after 0031) and manifest", () => {
-  it("M1: ships 44 migrations, includes 0026 before v30, and creates closed capability + audit schema", () => {
+describe("migration 0026 (control v32 after 0032) and manifest", () => {
+  it("M1: ships 45 migrations, includes 0026 before v30, and creates closed capability + audit schema", () => {
     const control = loadMigrations("control");
-    expect(control).toHaveLength(31);
+    expect(control).toHaveLength(32);
     const older = ["0027_v42_companion_attempts.sql", "0028_v43_companion_core_memory.sql",
       "0029_v44_companion_thread_summaries.sql", "0030_v45_companion_capability_registry.sql",
-      "0031_v46_companion_record_validity.sql"];
-    expect(control.slice(-6).map((m) => m.name)).toEqual([MIGRATION_NAME, ...older]);
+      "0031_v46_companion_record_validity.sql", "0032_v47_companion_capability_invocations.sql"];
+    expect(control.slice(-7).map((m) => m.name)).toEqual([MIGRATION_NAME, ...older]);
     expect(control[25]!.version).toBe(26);
     expect(control[30]!.version).toBe(31);
+    expect(control[31]!.version).toBe(32);
     expect(loadMigrations("memory")).toHaveLength(9);
     expect(loadMigrations("corpus")).toHaveLength(4);
-    expect(control.length + loadMigrations("memory").length + loadMigrations("corpus").length).toBe(44);
+    expect(control.length + loadMigrations("memory").length + loadMigrations("corpus").length).toBe(45);
 
     const { db } = openControl(tempDir());
-    expect(ensureMigrations(db, "control").version).toBe(31);
+    expect(ensureMigrations(db, "control").version).toBe(32);
     const tables = db.prepare(
       "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'sf_companion_action_%' ORDER BY name",
     ).all().map((row) => String(row.name));
@@ -273,13 +274,13 @@ describe("migration 0026 (control v31 after 0031) and manifest", () => {
     raw.close();
 
     const { db } = openControl(dir);
-    expect(ensureMigrations(db, "control")).toEqual({ applied: 6, version: 31 });
+    expect(ensureMigrations(db, "control")).toEqual({ applied: 7, version: 32 });
     const ledger = db.prepare("SELECT name, checksum FROM sf_migrations WHERE version=26").get() as {
       name: string; checksum: string;
     };
     expect(ledger.name).toBe(MIGRATION_NAME);
-    expect(ledger.checksum).toBe(all[all.length - 6]!.checksum);
-    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(31);
+    expect(ledger.checksum).toBe(all[all.length - 7]!.checksum);
+    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(32);
     expect(db.prepare("SELECT * FROM sf_companion_profile").all()).toEqual(profileBefore);
     expect(db.prepare("SELECT * FROM sf_companion_identity").all()).toEqual(identityBefore);
     expect(db.prepare("SELECT * FROM sf_companion_self_revisions").all()).toEqual(selfBefore);

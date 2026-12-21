@@ -95,20 +95,22 @@ function ftsMatches(db: SqlDatabase, query: string): number[] {
     .all(plan.matchExpr).map((row) => Number(row.rowid));
 }
 
-describe("migration 0031 (control v31) — companion record validity", () => {
-  it("M1: manifest is control v31 / 44 SQL files with the additive 0031 migration last", () => {
+describe("migration 0031 (control v31; chain now v32) — companion record validity", () => {
+  it("M1: manifest is control v32 / 45 SQL files with additive 0031 and 0032 migrations after 0030", () => {
     const control = loadMigrations("control");
-    expect(control).toHaveLength(31);
+    expect(control).toHaveLength(32);
     expect(control[30]!.name).toBe(MIGRATION_NAME);
     expect(control[30]!.version).toBe(31);
+    expect(control[31]!.name).toBe("0032_v47_companion_capability_invocations.sql");
+    expect(control[31]!.version).toBe(32);
     expect(control[29]!.name).toBe("0030_v45_companion_capability_registry.sql");
     expect(loadMigrations("memory")).toHaveLength(9);
     expect(loadMigrations("corpus")).toHaveLength(4);
-    expect(control.length + 9 + 4).toBe(44);
+    expect(control.length + 9 + 4).toBe(45);
 
     const db = openDb(":memory:");
-    expect(ensureMigrations(db, "control")).toEqual({ applied: 31, version: 31 });
-    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(31);
+    expect(ensureMigrations(db, "control")).toEqual({ applied: 32, version: 32 });
+    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(32);
     expect(db.prepare("PRAGMA integrity_check").get()?.integrity_check).toBe("ok");
     expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
     const columns = db.prepare("PRAGMA table_info(sf_companion_records)").all().map((row) => String(row.name));
@@ -147,7 +149,7 @@ describe("migration 0031 (control v31) — companion record validity", () => {
       .toEqual({ kind: "memory", valid_until: FUTURE });
   });
 
-  it("M3: a real v30 database upgrades to v31 losslessly; old records/history/FTS stay intact with validUntil=null", () => {
+  it("M3: a real v30 database upgrades to v32 losslessly; old records/history/FTS stay intact with validUntil=null", () => {
     const dir = tempDir();
     const file = join(dir, "control.sqlite");
     const raw = openDb(file);
@@ -180,8 +182,8 @@ describe("migration 0031 (control v31) — companion record validity", () => {
     expect(Number(raw.prepare("PRAGMA user_version").get()?.user_version)).toBe(30);
 
     const resumed = openDb(file);
-    expect(ensureMigrations(resumed, "control")).toEqual({ applied: 1, version: 31 });
-    expect(Number(resumed.prepare("PRAGMA user_version").get()?.user_version)).toBe(31);
+    expect(ensureMigrations(resumed, "control")).toEqual({ applied: 2, version: 32 });
+    expect(Number(resumed.prepare("PRAGMA user_version").get()?.user_version)).toBe(32);
     expect(resumed.prepare("PRAGMA integrity_check").get()?.integrity_check).toBe("ok");
     expect(resumed.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
     expect(resumed.prepare(`SELECT ${oldCols} FROM sf_companion_records ORDER BY seq`).all()).toEqual(beforeRecords);
@@ -192,7 +194,7 @@ describe("migration 0031 (control v31) — companion record validity", () => {
     }
     expect(resumed.prepare("SELECT rowid, tokens FROM sf_companion_recall ORDER BY rowid").all()).toEqual(beforeFts);
     expect(ftsMatches(resumed, "旧记录")).toEqual([Number(current.lastInsertRowid)]);
-    expect(ensureMigrations(resumed, "control")).toEqual({ applied: 0, version: 31 });
+    expect(ensureMigrations(resumed, "control")).toEqual({ applied: 0, version: 32 });
 
     const store = new CompanionStore(resumed, () => T0);
     const listed = store.records();
