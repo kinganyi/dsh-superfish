@@ -308,9 +308,26 @@ export function AvatarSection(props: AvatarSectionProps): ReactNode {
     label: n.name,
   }));
   const displayByEndpoint = new Map(data.endpoints.map((e) => [e.endpoint.endpointId, endpointDisplay(e.endpoint, e.display)] as const));
+  const displayForEndpoint = (ep: AvatarEndpointSummaryDto): AvatarDisplayLabels => {
+    const direct = displayByEndpoint.get(ep.endpointId);
+    if (direct && (direct.projectName || direct.botName || direct.nodeName)) return direct;
+    // Fallback for a host process that predates enriched overview labels: the bind-options
+    // payload already carries the same friendly project/bot/role/device names.
+    const member = bindOptions?.memberships.find((m) => m.membershipId === ep.membershipId);
+    const node = bindOptions?.nodes.find((n) => n.nodeId === ep.nodeId);
+    return {
+      projectName: member?.projectName ?? "",
+      botName: member?.botName ?? "",
+      membershipTitle: member?.title ?? "",
+      membershipRole: member?.role ?? "",
+      nodeName: node?.name ?? member?.runtimeNodeName ?? "",
+    };
+  };
   const bridgeSource = (endpointId: string): string => {
-    const display = displayByEndpoint.get(endpointId);
-    return display ? endpointHeading(display) : "远端分身";
+    const entry = data.endpoints.find((e) => e.endpoint.endpointId === endpointId);
+    if (!entry) return "远端分身";
+    const heading = endpointHeading(displayForEndpoint(entry.endpoint));
+    return heading === "未命名岗位" ? "远端分身" : heading;
   };
 
   return (
@@ -388,8 +405,8 @@ export function AvatarSection(props: AvatarSectionProps): ReactNode {
         <div style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>还没有开通任何远端分身。可以在上方选择岗位和远程电脑后点“开通远端分身”。</div>
       ) : (
         <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-          {data.endpoints.map(({ endpoint: ep, display, displayState, activeJob, pendingBridgeCount, pendingInboxCount }) => {
-            const label = endpointDisplay(ep, display);
+          {data.endpoints.map(({ endpoint: ep, displayState, activeJob, pendingBridgeCount, pendingInboxCount }) => {
+            const label = displayForEndpoint(ep);
             const heading = endpointHeading(label);
             return (
               <div key={ep.endpointId} style={{ padding: "10px 12px", borderRadius: 9, border: "1px solid var(--sf-border)", background: "var(--sf-surface-subtle)", display: "flex", flexDirection: "column", gap: 6 }}>
