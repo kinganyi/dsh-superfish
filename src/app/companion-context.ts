@@ -1381,7 +1381,7 @@ export class ContextAssembler {
  * ContextBudgetUsage built from it stays `accounting: "injected-counter-estimate"` with
  * `providerExact: false`.
  */
-export const CONTEXT_CHAR_ESTIMATE_COUNTER_ID = "estimate:utf16-code-units-v1" as const;
+export const CONTEXT_CHAR_ESTIMATE_COUNTER_ID = "estimate:utf-16-code-units-v1" as const;
 
 /**
  * Deterministic character-count estimate for tests and explicitly non-production callers.

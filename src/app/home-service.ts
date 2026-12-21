@@ -1,5 +1,7 @@
 import {
   CompanionError,
+  type CompanionMessage,
+  type CompanionRecord,
   type CompanionQuestion,
   type CompanionReply,
   type CompanionTurn,
@@ -14,7 +16,12 @@ import type { HomeSnapshot } from "../domain/home.ts";
 import type { CompanionStore } from "../storage/companion-store.ts";
 import type { CompanionAttemptStore } from "../storage/companion-attempt-store.ts";
 import { recordSource } from "./companion-evidence.ts";
-import { inquireCompanion } from "./companion-inquiry.ts";
+import {
+  inquireCompanion,
+  isLocalCompanionInquiry,
+  startCompanionContextV2Attempt,
+  type CompanionPrestartedContextV2Attempt,
+} from "./companion-inquiry.ts";
 import type { CompanionContextV2Options } from "./companion-context-adapter.ts";
 import {
   COMPANION_ATTEMPT_SAFE_MESSAGES,
@@ -44,6 +51,32 @@ type Runtime = InquiryRuntime & {
    */
   readonly resolveContextV2?: (threadId: string | undefined) => CompanionContextV2Options | undefined;
 };
+
+/** Public handle for one background streaming ask; `done` settles exactly like `ask`. */
+export interface CompanionStreamingAskHandle {
+  readonly attemptId: string;
+  readonly done: Promise<CompanionTurn>;
+  /** Aborts only this attempt (through the registry when present). True when newly cancelled. */
+  cancel(reasonCode?: CompanionAttemptReasonCode): boolean;
+}
+
+interface StreamingAskReservation {
+  readonly active: AbortController;
+  readonly contextV2: CompanionContextV2Options;
+  readonly ledgerThreadId: string;
+  readonly prestarted: CompanionPrestartedContextV2Attempt;
+  readonly prepared: PreparedCompanionAsk;
+}
+
+interface PreparedCompanionAsk {
+  readonly history: CompanionMessage[];
+  readonly origin: CompanionRecord | null;
+  readonly modelRef: string;
+  readonly allowContext: boolean;
+  readonly id: string;
+  readonly createdAt: string;
+  readonly records: CompanionRecord[];
+}
 
 /** One idempotent retry only; `finalize` is replay-safe, and a storage outage must stay visible. */
 function finalizeAttemptWithRetry(
@@ -270,9 +303,127 @@ export class HomeService {
     }
   }
 
-  async ask(input: CompanionQuestion, signal: AbortSignal): Promise<CompanionTurn> {
-    this.assertIdle();
+  private prepareNewAsk(input: CompanionQuestion, text: string): PreparedCompanionAsk {
     const { threadId, originId } = input;
+    // Read enough rounds for conversationWindow to still select seven usable rounds after
+    // local-only/pending/revoked-source rounds are filtered out.
+    const history = threadId ? this.store.messages(threadId, { limit: 40 }) : [];
+    if (threadId && !history.length) throw new CompanionError("NOT_FOUND", "对话不存在或已被删除。");
+    if (input.previousId !== history.at(-1)?.id) {
+      throw new CompanionError("CONFLICT", "这段对话已在别处更新，请重新打开后继续。");
+    }
+    const origin = originId ? this.store.getRecord(originId) : null;
+    if (originId && origin?.kind !== "origin") throw new CompanionError("NOT_FOUND", "未找到该背景资料。");
+    const { modelRef, allowContext, id, createdAt } = this.store.profile();
+    const records = modelRef === "local" || !this.deps.llm?.stream ? [] : this.store.recall(text, 14);
+    return { history, origin, modelRef, allowContext, id, createdAt, records };
+  }
+
+  async ask(input: CompanionQuestion, signal: AbortSignal): Promise<CompanionTurn> {
+    return this.askCore(input, signal);
+  }
+
+  /**
+   * Start the same turn as `ask` in the background and return its already-open attempt stream
+   * identity synchronously. Available only when the resolved Context V2 config has both an
+   * attempt ledger and an in-memory stream broker. The attempt row and broker session are
+   * claimed before return; the inquiry adopts that exact attempt (never begins twice).
+   *
+   * Replaying a committed request returns the stored turn and existing attempt id without
+   * opening a new broker session or calling the model. Local/pending short-circuit answers are
+   * not model attempts, so they are refused here before any attempt row is created.
+   */
+  startStreamingAsk(input: CompanionQuestion, signal: AbortSignal): CompanionStreamingAskHandle {
+    this.assertIdle();
+    const text = input.text.trim();
+    const prior = this.store.replayTurn({ ...input, text });
+    if (prior) {
+      const replayV2 = this.contextV2For(prior.thread.id);
+      if (!replayV2?.attemptStore || !replayV2.stream?.broker) {
+        throw new CompanionError("INVALID", "流式对话未启用。");
+      }
+      const attempt = replayV2.attemptStore.getByRequestId(input.requestId);
+      if (!attempt) {
+        throw new CompanionAttemptRuntimeError("ATTEMPT_CONFLICT", COMPANION_ATTEMPT_SAFE_MESSAGES.conflict);
+      }
+      const cancellation = replayV2.stream?.cancellation;
+      return {
+        attemptId: attempt.id,
+        done: this.askCore(input, signal),
+        cancel: (reasonCode: CompanionAttemptReasonCode = "owner_cancelled"): boolean => {
+          if (!cancellation) return false;
+          try {
+            return cancellation.cancel(attempt.id, reasonCode).cancelled;
+          } catch {
+            return false;
+          }
+        },
+      };
+    }
+
+    const prepared = this.prepareNewAsk(input, text);
+    const contextV2 = this.contextV2For(input.threadId);
+    if (!contextV2?.attemptStore || !contextV2.stream?.broker) {
+      throw new CompanionError("INVALID", "流式对话未启用。");
+    }
+    signal.throwIfAborted();
+    if (isLocalCompanionInquiry({
+      text,
+      origin: prepared.origin ?? undefined,
+      modelRef: prepared.modelRef,
+      allowContext: prepared.allowContext,
+    })) {
+      throw new CompanionAttemptRuntimeError("ATTEMPT_NOT_SENT", COMPANION_ATTEMPT_SAFE_MESSAGES.notSent);
+    }
+
+    let ownerId: string;
+    try {
+      ownerId = contextV2.selfStore.getIdentity().ownerId;
+    } catch {
+      throw new CompanionAttemptRuntimeError("ATTEMPT_NOT_SENT", COMPANION_ATTEMPT_SAFE_MESSAGES.notSent);
+    }
+    const ledgerThreadId = input.threadId ?? companionAttemptThreadId(ownerId, input.requestId);
+    const prestarted = startCompanionContextV2Attempt(
+      contextV2,
+      { requestId: input.requestId, threadId: ledgerThreadId, previousMessageId: input.previousId ?? null },
+      {
+        text,
+        originId: prepared.origin?.id ?? null,
+        includeLocalHistory: input.includeLocalHistory === true,
+        delivery: input.delivery ?? null,
+      },
+    );
+    const active = new AbortController();
+    this.active = active;
+    const done = this.askCore(input, signal, { active, contextV2, ledgerThreadId, prestarted, prepared });
+    void done.catch(() => {
+      if (this.active === active) this.active = undefined;
+    });
+    return {
+      attemptId: prestarted.attemptId,
+      done,
+      cancel: (reasonCode: CompanionAttemptReasonCode = "owner_cancelled"): boolean => {
+        if (prestarted.cancelHandle) {
+          try {
+            return prestarted.cancelHandle.cancel(reasonCode).cancelled;
+          } catch {
+            return false;
+          }
+        }
+        if (active.signal.aborted) return false;
+        active.abort(reasonCode);
+        return true;
+      },
+    };
+  }
+
+  private async askCore(
+    input: CompanionQuestion,
+    signal: AbortSignal,
+    reservation?: StreamingAskReservation,
+  ): Promise<CompanionTurn> {
+    if (!reservation) this.assertIdle();
+    const { threadId } = input;
     const text = input.text.trim();
     const prior = this.store.replayTurn({ ...input, text });
     if (prior) {
@@ -286,23 +437,14 @@ export class HomeService {
       }
       return prior;
     }
-    // Read enough rounds for conversationWindow to still select seven usable rounds after
-    // local-only/pending/revoked-source rounds are filtered out.
-    const history = threadId ? this.store.messages(threadId, { limit: 40 }) : [];
-    if (threadId && !history.length) throw new CompanionError("NOT_FOUND", "对话不存在或已被删除。");
-    if (input.previousId !== history.at(-1)?.id) {
-      throw new CompanionError("CONFLICT", "这段对话已在别处更新，请重新打开后继续。");
-    }
-    const origin = originId ? this.store.getRecord(originId) : null;
-    if (originId && origin?.kind !== "origin") throw new CompanionError("NOT_FOUND", "未找到该背景资料。");
-    const { modelRef, allowContext, id, createdAt } = this.store.profile();
-    const records = modelRef === "local" || !this.deps.llm?.stream ? [] : this.store.recall(text, 14);
-    const ctrl = this.active = new AbortController();
+    const { history, origin, modelRef, allowContext, id, createdAt, records } =
+      reservation?.prepared ?? this.prepareNewAsk(input, text);
+    const ctrl = reservation?.active ?? (this.active = new AbortController());
     const combined = AbortSignal.any([signal, ctrl.signal, AbortSignal.timeout(70000)]);
     let stream: CompanionContextV2StreamOptions | undefined;
     try {
       combined.throwIfAborted();
-      let contextV2 = this.contextV2For(threadId);
+      let contextV2 = reservation?.contextV2 ?? this.contextV2For(threadId);
       stream = contextV2?.stream;
       let attemptStore: CompanionAttemptStore | undefined;
       let newThreadId: string | undefined;
@@ -320,7 +462,8 @@ export class HomeService {
           } catch {
             throw new CompanionAttemptRuntimeError("ATTEMPT_NOT_SENT", COMPANION_ATTEMPT_SAFE_MESSAGES.notSent);
           }
-          const ledgerThreadId = threadId ?? companionAttemptThreadId(ownerId, input.requestId);
+          const ledgerThreadId = reservation?.ledgerThreadId
+            ?? (threadId ?? companionAttemptThreadId(ownerId, input.requestId));
           if (threadId === undefined) newThreadId = ledgerThreadId;
           contextV2 = {
             ...contextV2,
@@ -348,6 +491,7 @@ export class HomeService {
         engine: this.deps.engine, llm: this.deps.llm, agentDefaultModel: this.deps.agentDefaultModel,
         agents: this.deps.agents, signal: combined, modelRef, allowContext, identity: { id, createdAt },
         ...(contextV2 ? { contextV2 } : {}),
+        ...(reservation ? { prestartedContextV2Attempt: reservation.prestarted } : {}),
         delivery: input.delivery,
         localRecords: () => this.store.ownerRecall(text),
         records, history, text, origin: origin ?? undefined,
@@ -421,7 +565,7 @@ export class HomeService {
       return committed;
     } finally {
       sweepCompanionStreamsBestEffort(stream?.broker);
-      this.active = undefined;
+      if (this.active === ctrl) this.active = undefined;
     }
   }
 }

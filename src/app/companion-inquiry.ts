@@ -29,6 +29,7 @@ import { ContextAssemblerError } from "./companion-context.ts";
 import type {
   BeginCompanionAttemptResult,
   CompanionAttemptReasonCode,
+  CompanionAttemptView,
 } from "../domain/companion-attempt.ts";
 import {
   COMPANION_ATTEMPT_SAFE_MESSAGES,
@@ -38,6 +39,7 @@ import {
   companionAttemptReplayError,
   companionAttemptRuntimeErrorForCode,
   recordCompanionModelRunBestEffort,
+  type CompanionAttemptRequestBinding,
   type CompanionModelRunObservation,
   type ModelRunObserver,
 } from "./companion-attempt-runtime.ts";
@@ -50,8 +52,10 @@ import {
   registerCompanionCancellationBestEffort,
 } from "./companion-attempt-stream.ts";
 import type {
+  CompanionTurnCancellationHandle,
   CompanionStreamErrorEventCode,
   CompanionStreamErrorPhase,
+  CompanionTurnStreamProducer,
 } from "./companion-stream-broker.ts";
 import {
   createCompanionVisibleTextProjector,
@@ -85,6 +89,107 @@ export interface CompanionInquiry {
    * Absent → the legacy SYSTEM/prompt/history/lookup path is used unchanged.
    */
   readonly contextV2?: CompanionContextV2Options;
+  /**
+   * Internal HomeService hand-off for `startStreamingAsk`: the attempt row and broker session
+   * were already claimed synchronously before the background ask started. Never accepted from a
+   * request body or model output; validated against the trusted binding and input digest.
+   */
+  readonly prestartedContextV2Attempt?: CompanionPrestartedContextV2Attempt;
+}
+
+export interface CompanionContextV2AttemptFacts {
+  readonly text: string;
+  readonly originId?: string | null;
+  readonly includeLocalHistory?: boolean;
+  readonly delivery?: CompanionDelivery | null;
+}
+
+export interface CompanionPrestartedContextV2Attempt {
+  readonly attemptId: string;
+  readonly requestId: string;
+  readonly threadId: string;
+  readonly inputDigest: string;
+  readonly producer: CompanionTurnStreamProducer | null;
+  readonly cancelHandle?: CompanionTurnCancellationHandle;
+}
+
+function contextV2AttemptBindingFacts(
+  binding: CompanionAttemptRequestBinding,
+  facts: CompanionContextV2AttemptFacts,
+): {
+  readonly surface: ReturnType<typeof companionAttemptChannel>["surface"];
+  readonly delivery: ReturnType<typeof companionAttemptChannel>["delivery"];
+  readonly inputDigest: string;
+} {
+  const channel = companionAttemptChannel(facts.delivery === "desktop-pet" ? "desktop-pet" : undefined);
+  return {
+    ...channel,
+    inputDigest: companionAttemptInputDigest({
+      text: facts.text,
+      threadId: binding.threadId,
+      previousMessageId: binding.previousMessageId ?? null,
+      originId: facts.originId ?? null,
+      includeLocalHistory: facts.includeLocalHistory === true,
+      delivery: channel.delivery,
+    }),
+  };
+}
+
+/**
+ * Synchronously claim the attempt + broker session for a streaming ask. The returned token is
+ * bound to the exact trusted request facts and is adopted once by `inquireContextV2Attempted`
+ * (which verifies the digest and persisted row before touching the model); `begin` never runs
+ * twice. Opening the observation buffer remains best effort, matching non-streaming asks.
+ */
+export function startCompanionContextV2Attempt(
+  options: CompanionContextV2Options,
+  binding: CompanionAttemptRequestBinding,
+  facts: CompanionContextV2AttemptFacts,
+): CompanionPrestartedContextV2Attempt {
+  const attemptStore = options.attemptStore;
+  if (!attemptStore) {
+    throw new CompanionAttemptRuntimeError("ATTEMPT_NOT_SENT", COMPANION_ATTEMPT_SAFE_MESSAGES.notSent);
+  }
+  let ownerId: string;
+  try {
+    ownerId = options.selfStore.getIdentity().ownerId;
+  } catch {
+    throw new CompanionAttemptRuntimeError("ATTEMPT_NOT_SENT", COMPANION_ATTEMPT_SAFE_MESSAGES.notSent);
+  }
+  const channel = contextV2AttemptBindingFacts(binding, facts);
+  let begun: BeginCompanionAttemptResult;
+  try {
+    const result = attemptStore.begin({
+      ownerId,
+      requestId: binding.requestId,
+      threadId: binding.threadId,
+      previousMessageId: binding.previousMessageId ?? null,
+      surface: channel.surface,
+      delivery: channel.delivery,
+      inputDigest: channel.inputDigest,
+    });
+    if (!result.ok) throw companionAttemptRuntimeErrorForCode(result.code);
+    begun = result.data;
+  } catch (error) {
+    if (error instanceof CompanionAttemptRuntimeError) throw error;
+    throw new CompanionAttemptRuntimeError("ATTEMPT_STORAGE_FAILED", COMPANION_ATTEMPT_SAFE_MESSAGES.storageFailed);
+  }
+  const attempt = begun.attempt;
+  if (!begun.created) {
+    throw companionAttemptReplayError(attempt, false)
+      ?? new CompanionAttemptRuntimeError("ATTEMPT_CONFLICT", COMPANION_ATTEMPT_SAFE_MESSAGES.replayFinal);
+  }
+  const stream = options.stream;
+  const producer = openCompanionAttemptStream(stream, attempt.id);
+  const cancelHandle = registerCompanionCancellationBestEffort(stream?.cancellation, attempt.id);
+  return Object.freeze({
+    attemptId: attempt.id,
+    requestId: binding.requestId,
+    threadId: binding.threadId,
+    inputDigest: channel.inputDigest,
+    producer,
+    ...(cancelHandle ? { cancelHandle } : {}),
+  });
 }
 
 const MAX_ORIGIN = 24_000;
@@ -354,7 +459,10 @@ async function inquireContextV2Attempted(
   options: CompanionContextV2Options,
   attemptStore: NonNullable<CompanionContextV2Options["attemptStore"]>,
 ): Promise<CompanionReply> {
-  input.signal.throwIfAborted();
+  const prestarted = input.prestartedContextV2Attempt;
+  // A prestarted attempt still needs its in-try abort settlement below, so only the normal
+  // inquiry fast-fails before claiming anything.
+  if (!prestarted) input.signal.throwIfAborted();
   const binding = options.attemptRequest;
   if (!binding) {
     throw new CompanionAttemptRuntimeError("ATTEMPT_NOT_SENT", COMPANION_ATTEMPT_SAFE_MESSAGES.notSent);
@@ -366,47 +474,79 @@ async function inquireContextV2Attempted(
   } catch {
     throw new CompanionAttemptRuntimeError("ATTEMPT_NOT_SENT", COMPANION_ATTEMPT_SAFE_MESSAGES.notSent);
   }
-  const channel = companionAttemptChannel(input.delivery === "desktop-pet" ? "desktop-pet" : undefined);
-  const inputDigest = companionAttemptInputDigest({
+  const channel = contextV2AttemptBindingFacts(binding, {
     text: input.text,
-    threadId: binding.threadId,
-    previousMessageId: binding.previousMessageId ?? null,
     originId: input.origin?.id ?? null,
     includeLocalHistory: input.includeLocalHistory === true,
-    delivery: channel.delivery,
+    delivery: input.delivery,
   });
-
-  let begun: BeginCompanionAttemptResult;
-  try {
-    const result = attemptStore.begin({
-      ownerId,
-      requestId: binding.requestId,
-      threadId: binding.threadId,
-      previousMessageId: binding.previousMessageId ?? null,
-      surface: channel.surface,
-      delivery: channel.delivery,
-      inputDigest,
-    });
-    if (!result.ok) throw companionAttemptRuntimeErrorForCode(result.code);
-    begun = result.data;
-  } catch (error) {
-    if (error instanceof CompanionAttemptRuntimeError) throw error;
-    throw new CompanionAttemptRuntimeError("ATTEMPT_STORAGE_FAILED", COMPANION_ATTEMPT_SAFE_MESSAGES.storageFailed);
-  }
-  const attempt = begun.attempt;
-  if (!begun.created) {
-    // Inquiries have no stored reply of their own: an already-final request is a safe conflict here.
-    throw companionAttemptReplayError(attempt, false)
-      ?? new CompanionAttemptRuntimeError("ATTEMPT_CONFLICT", COMPANION_ATTEMPT_SAFE_MESSAGES.replayFinal);
-  }
-
-  // Optional in-memory visibility buffer + cancellation primitive. Both are best effort and are
-  // keyed to this freshly created attempt; the attempt ledger and TurnStore stay authoritative.
-  // A pre-existing/replayed attempt above never reaches this point: no session is recreated.
   const stream = options.stream;
   const broker = stream?.broker;
-  const producer = openCompanionAttemptStream(stream, attempt.id);
-  const cancelHandle = registerCompanionCancellationBestEffort(stream?.cancellation, attempt.id);
+  let attempt: CompanionAttemptView;
+  let producer: CompanionTurnStreamProducer | null;
+  let cancelHandle: CompanionTurnCancellationHandle | undefined;
+  if (prestarted) {
+    // Adoption is internal-only and exactly bound to the trusted request facts. It never calls
+    // `begin` or `open` again; a mismatched token fails closed before any model/provider call.
+    if (
+      prestarted.requestId !== binding.requestId
+      || prestarted.threadId !== binding.threadId
+      || prestarted.inputDigest !== channel.inputDigest
+    ) {
+      throw new CompanionAttemptRuntimeError("ATTEMPT_CONFLICT", COMPANION_ATTEMPT_SAFE_MESSAGES.conflict);
+    }
+    let persisted: CompanionAttemptView | null;
+    try {
+      persisted = attemptStore.get(prestarted.attemptId);
+    } catch {
+      throw new CompanionAttemptRuntimeError("ATTEMPT_STORAGE_FAILED", COMPANION_ATTEMPT_SAFE_MESSAGES.storageFailed);
+    }
+    if (
+      !persisted
+      || persisted.ownerId !== ownerId
+      || persisted.requestId !== binding.requestId
+      || persisted.threadId !== binding.threadId
+    ) {
+      throw new CompanionAttemptRuntimeError("ATTEMPT_CONFLICT", COMPANION_ATTEMPT_SAFE_MESSAGES.conflict);
+    }
+    if (persisted.state !== "requested") {
+      throw companionAttemptReplayError(persisted, false)
+        ?? new CompanionAttemptRuntimeError("ATTEMPT_CONFLICT", COMPANION_ATTEMPT_SAFE_MESSAGES.replayFinal);
+    }
+    attempt = persisted;
+    producer = prestarted.producer;
+    cancelHandle = prestarted.cancelHandle;
+  } else {
+    let begun: BeginCompanionAttemptResult;
+    try {
+      const result = attemptStore.begin({
+        ownerId,
+        requestId: binding.requestId,
+        threadId: binding.threadId,
+        previousMessageId: binding.previousMessageId ?? null,
+        surface: channel.surface,
+        delivery: channel.delivery,
+        inputDigest: channel.inputDigest,
+      });
+      if (!result.ok) throw companionAttemptRuntimeErrorForCode(result.code);
+      begun = result.data;
+    } catch (error) {
+      if (error instanceof CompanionAttemptRuntimeError) throw error;
+      throw new CompanionAttemptRuntimeError("ATTEMPT_STORAGE_FAILED", COMPANION_ATTEMPT_SAFE_MESSAGES.storageFailed);
+    }
+    attempt = begun.attempt;
+    if (!begun.created) {
+      // Inquiries have no stored reply of their own: an already-final request is a safe conflict here.
+      throw companionAttemptReplayError(attempt, false)
+        ?? new CompanionAttemptRuntimeError("ATTEMPT_CONFLICT", COMPANION_ATTEMPT_SAFE_MESSAGES.replayFinal);
+    }
+
+    // Optional in-memory visibility buffer + cancellation primitive. Both are best effort and are
+    // keyed to this freshly created attempt; the attempt ledger and TurnStore stay authoritative.
+    // A pre-existing/replayed attempt above never reaches this point: no session is recreated.
+    producer = openCompanionAttemptStream(stream, attempt.id);
+    cancelHandle = registerCompanionCancellationBestEffort(stream?.cancellation, attempt.id);
+  }
   const cancelSignal = cancelHandle?.signal;
   // `input.signal` stays separate so its original abort reason is rethrown unchanged below.
   const guardSignal = cancelSignal ? AbortSignal.any([input.signal, cancelSignal]) : input.signal;
@@ -594,6 +734,19 @@ async function inquireContextV2(input: CompanionInquiry, options: CompanionConte
   } finally {
     cleanup();
   }
+}
+
+/**
+ * True when the existing inquiry short-circuits locally before the model/Context V2 path
+ * (pending proposal, `modelRef==="local"`, or an owner lookup with context sharing off).
+ * Streaming API callers use this to avoid claiming a model attempt for a local answer.
+ */
+export function isLocalCompanionInquiry(
+  input: Pick<CompanionInquiry, "text" | "origin" | "modelRef" | "allowContext">,
+): boolean {
+  return (input.origin ? false : localProposal(input.text) !== null)
+    || input.modelRef === "local"
+    || (!input.allowContext && ownerLocalLookup(input.text));
 }
 
 export async function inquireCompanion(input: CompanionInquiry): Promise<CompanionReply> {

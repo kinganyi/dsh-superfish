@@ -23,6 +23,13 @@ import { createProjectSecretCodec } from "./project-secret.ts";
 import { captureLibraryMessage } from "../app/library-capture.ts";
 import { CompanionError } from "../domain/companion.ts";
 import { CompanionStore } from "../storage/companion-store.ts";
+import { CompanionSelfStore } from "../storage/companion-self-store.ts";
+import { CompanionAttemptStore } from "../storage/companion-attempt-store.ts";
+import {
+  CompanionTurnCancellationRegistry,
+  CompanionTurnStreamBroker,
+} from "../app/companion-stream-broker.ts";
+import type { CompanionContextV2Options } from "../app/companion-context-adapter.ts";
 import { AiTaskWorker } from "../app/ai-task-worker.ts";
 import { AnalysisRunner } from "../app/analysis-runner.ts";
 import { AnalysisAutoRunner } from "../app/analysis-auto-runner.ts";
@@ -107,6 +114,8 @@ import {
   admissionStateLookupFromEngine,
   filterStaleAdmissionAttention,
 } from "./desktop-presence.ts";
+import { loadCompanionV2Config } from "./companion-v2-config.ts";
+import { createCompanionV2DesktopStreamCallbacks } from "./companion-v2-stream-adapter.ts";
 import { decideDesktopProposal } from "./desktop-proposal.ts";
 import { DshSessionAlerts, createDshSessionAlertsPlugin } from "./dsh-session-alerts.ts";
 import {
@@ -611,6 +620,24 @@ export {
   STATION_TEMP_QUERY_POWERSHELL,
   STATION_DELETE_POWERSHELL,
 } from "./station-script.ts";
+export {
+  COMPANION_V2_CONFIG_FILENAME,
+  COMPANION_V2_ESTIMATE_COUNTER_ID,
+  COMPANION_V2_DEFAULT_WINDOW_SOURCE,
+  loadCompanionV2Config,
+  type CompanionV2ConfigErrorCode,
+  type CompanionV2ConfigLoadResult,
+  type CompanionV2ContextConfig,
+  type CompanionV2DisabledLoadResult,
+  type CompanionV2EnabledConfig,
+  type CompanionV2EnabledLoadResult,
+  type LoadCompanionV2ConfigOptions,
+} from "./companion-v2-config.ts";
+export {
+  createCompanionV2DesktopStreamCallbacks,
+  type CompanionV2DesktopStreamAdapterOptions,
+  type CompanionV2DesktopStreamCallbacks,
+} from "./companion-v2-stream-adapter.ts";
 
 export const name = "dsh-superfish";
 
@@ -1011,12 +1038,31 @@ export function resolveDefaultDataDir(explicit?: string): string {
   return join(dirname(resolveDshHomeDir()), ".dsh-data", "superfish");
 }
 
+/** Existing host-authenticated human actor id used by the MIT app elsewhere. */
+const COMPANION_V2_OWNER_ID = "owner";
+
+interface CompanionV2HostRuntime {
+  readonly contextV2: CompanionContextV2Options;
+  readonly stream?: {
+    readonly broker: CompanionTurnStreamBroker;
+    readonly cancellation: CompanionTurnCancellationRegistry;
+  };
+}
+
 function bootRuntime(
   ctx: HostContextLike,
   config: SuperfishPluginConfig = {},
   defaultAllowLocalOwner: boolean = false,
 ): SuperfishRuntimeHandle {
   const dataDir = resolveDefaultDataDir(config.dataDir);
+  // Default OFF: a missing / disabled / invalid local file leaves the legacy runtime byte-code
+  // path untouched. Warnings carry only a fixed code, never raw file text or the file path.
+  const companionV2Config = loadCompanionV2Config(dataDir);
+  if (!companionV2Config.enabled && companionV2Config.reason === "invalid") {
+    ctx.logger?.warn?.(
+      `[dsh-superfish] Companion V2 本地配置无效（${companionV2Config.code ?? "invalid"}），已保持旧路径。`,
+    );
+  }
   const prefix = config.panelApiPrefix ?? DEFAULT_PANEL_API_PREFIX;
   // Wave2 outbox reconciliation boundary: only rows created before this boot can be orphans.
   const outboxBootIso = new Date().toISOString();
@@ -1934,9 +1980,46 @@ function bootRuntime(
 
   // A damaged optional journal must not take down project and memory management.
   let home: HomeService | undefined;
+  let companionV2Runtime: CompanionV2HostRuntime | undefined;
   try {
-    home = new HomeService(new CompanionStore(storage.controlDb), {
+    const companionStore = new CompanionStore(storage.controlDb);
+    if (companionV2Config.enabled) {
+      try {
+        const profile = companionStore.profile();
+        if (profile.id === COMPANION_V2_OWNER_ID) throw new Error("companion-v2 owner conflicts with profile");
+        // The attempt store performs no data writes on construction; create it before binding the
+        // self identity so a failure cannot leave a partial opt-in setup behind.
+        const attemptStore = companionV2Config.config.attempt
+          ? new CompanionAttemptStore(storage.controlDb, { ownerId: COMPANION_V2_OWNER_ID })
+          : undefined;
+        const selfStore = new CompanionSelfStore(storage.controlDb, { ownerId: COMPANION_V2_OWNER_ID });
+        let stream: CompanionV2HostRuntime["stream"];
+        if (attemptStore && companionV2Config.config.context.stream) {
+          stream = {
+            broker: new CompanionTurnStreamBroker(),
+            cancellation: new CompanionTurnCancellationRegistry(),
+          };
+        }
+        const contextV2: CompanionContextV2Options = {
+          selfStore,
+          tokenBudget: companionV2Config.tokenBudget,
+          ...(attemptStore ? { attemptStore } : {}),
+          ...(stream ? { stream: { broker: stream.broker, cancellation: stream.cancellation } } : {}),
+        };
+        companionV2Runtime = { contextV2, ...(stream ? { stream } : {}) };
+        ctx.logger?.info?.(
+          `[dsh-superfish] Companion V2 已启用（attempt=${String(Boolean(attemptStore))} stream=${String(Boolean(stream))}；token 计数为确定性字符估计，非 provider 精确 tokenizer）。`,
+        );
+      } catch {
+        // Never expose file content, paths or raw store errors; leave the legacy path intact.
+        companionV2Runtime = undefined;
+        ctx.logger?.warn?.("[dsh-superfish] Companion V2 初始化失败，已保持旧路径。");
+      }
+    }
+    const contextV2Runtime = companionV2Runtime;
+    home = new HomeService(companionStore, {
       engine: panelEngine, llm: dynamicLlm, agentDefaultModel: dynamicDefaultModel, agents: agentsSvc,
+      ...(contextV2Runtime ? { resolveContextV2: () => contextV2Runtime.contextV2 } : {}),
     });
   } catch {
     ctx.logger?.error?.("[dsh-superfish] 个人档案初始化失败，请检查控制库状态。");
@@ -1953,9 +2036,19 @@ function bootRuntime(
       // Admission-sourced reminders are verified against authoritative `mem_admissions` state
       // through the engine's existing read-only SQLite facade; only terminal ones are dropped.
       const admissionStateLookup = admissionStateLookupFromEngine(engine);
+      const streamCallbacks = home && companionV2Runtime?.stream
+        ? createCompanionV2DesktopStreamCallbacks({
+            home,
+            broker: companionV2Runtime.stream.broker,
+            cancellation: companionV2Runtime.stream.cancellation,
+          })
+        : undefined;
       const exporter = new DesktopPresenceExporter({
         stateDirectory: join(dataDir, "desktop-presence"),
         port,
+        ...(streamCallbacks
+          ? { streamChat: streamCallbacks.streamChat, resumeChatStream: streamCallbacks.resumeChatStream }
+          : {}),
         log: presenceLog,
         chat: home ? async (input, signal) => {
           try {
@@ -2260,6 +2353,9 @@ function bootRuntime(
     disposeDelegationEventObserver = null;
     try { delegationCoordinator.dispose(); } catch { /* ignore */ }
     home?.dispose();
+    // In-memory replay buffers have no timer; expire and remove every known session at teardown.
+    // Active inquiries observe the HomeService abort above and unregister their cancel handles.
+    try { companionV2Runtime?.stream?.broker.sweep(Number.MAX_SAFE_INTEGER); } catch { /* ignore */ }
     try { sessionSyncAbort.abort(); } catch { /* ignore */ }
     try { disposeRoutes(); } catch { /* ignore */ }
     try { disposeScheduleAiTask(); } catch { /* ignore */ }
