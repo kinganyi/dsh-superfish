@@ -25,6 +25,7 @@ import {
   DESKTOP_PET_BRIEF,
   type CompanionContextV2Options,
 } from "./companion-context-adapter.ts";
+import { ContextAssemblerError } from "./companion-context.ts";
 import type {
   BeginCompanionAttemptResult,
   CompanionAttemptReasonCode,
@@ -40,6 +41,22 @@ import {
   type CompanionModelRunObservation,
   type ModelRunObserver,
 } from "./companion-attempt-runtime.ts";
+import {
+  appendCompanionStreamCancelled,
+  appendCompanionStreamError,
+  closeCompanionAttemptStreamBestEffort,
+  companionCancellationReason,
+  openCompanionAttemptStream,
+  registerCompanionCancellationBestEffort,
+} from "./companion-attempt-stream.ts";
+import type {
+  CompanionStreamErrorEventCode,
+  CompanionStreamErrorPhase,
+} from "./companion-stream-broker.ts";
+import {
+  createCompanionVisibleTextProjector,
+  type CompanionVisibleTextProjector,
+} from "./companion-visible-text.ts";
 
 export interface CompanionInquiry {
   readonly engine: EngineForPanel;
@@ -213,6 +230,8 @@ interface ContextV2CallHooks {
   /** Runs after route/catalog validation, immediately before the real stream call. */
   readonly beforeStream?: (route: { provider: string; model: string }) => void;
   readonly observeModelRun?: ModelRunObserver;
+  /** Raw provider text chunks as they arrive; only the protocol-aware projector may forward them. */
+  readonly onTextChunk?: (chunk: string) => void;
 }
 
 function notifyModelRun(observer: ModelRunObserver | undefined, observation: CompanionModelRunObservation): void {
@@ -243,6 +262,7 @@ async function askContextV2(
   signal: AbortSignal,
   request: ReturnType<typeof buildCompanionContextV2Request>,
   hooks?: ContextV2CallHooks,
+  guardSignal?: AbortSignal,
 ): Promise<CompanionReply> {
   const model = route.provider + "/" + route.model;
   if (model.length > 512 || !model.isWellFormed() || /[\u0000-\u001f]/.test(model)) {
@@ -258,9 +278,11 @@ async function askContextV2(
   const reply = await streamLlmText({ llm, agents: input.agents }, {
     ...route, system: request.system, prompt: request.prompt,
     signal, timeoutMs: TURN_TIMEOUT_MS, maxTokens: 3200,
+    ...(hooks?.onTextChunk ? { onTextChunk: hooks.onTextChunk } : {}),
   });
   const endedAt = new Date().toISOString();
-  const timedOut = reply.timedOut === true || (signal.aborted && !input.signal.aborted);
+  // `guardSignal` also carries the cancellation registry's signal; an explicit cancel is not a timeout.
+  const timedOut = reply.timedOut === true || (signal.aborted && !(guardSignal ?? input.signal).aborted);
   notifyModelRun(hooks?.observeModelRun, {
     engine: "direct",
     providerRoute: route.provider,
@@ -287,6 +309,27 @@ async function askContextV2(
       : "模型未返回可用的文本答复，本次未写入任何答复。");
   }
   return answer;
+}
+
+function preSendStreamErrorCode(error: unknown): CompanionStreamErrorEventCode {
+  if (error instanceof ContextAssemblerError) return "context_invalid"; // budget/input/self assembly
+  if (error instanceof CompanionContextV2Error) {
+    return error.code === "CONTEXT_MODEL_UNAVAILABLE" ? "model_unavailable" : "internal_error";
+  }
+  return "internal_error";
+}
+
+function postSendStreamErrorCode(
+  error: unknown,
+  reason: CompanionAttemptReasonCode,
+): CompanionStreamErrorEventCode {
+  if (error instanceof CompanionContextV2Error && error.code === "CONTEXT_MODEL_INVALID") return "invalid_output";
+  return reason;
+}
+
+function postSendStreamErrorPhase(error: unknown): CompanionStreamErrorPhase {
+  if (error instanceof CompanionContextV2Error && error.code === "CONTEXT_MODEL_INVALID") return "after-send";
+  return "streaming";
 }
 
 function postSendFailureReason(
@@ -357,12 +400,25 @@ async function inquireContextV2Attempted(
       ?? new CompanionAttemptRuntimeError("ATTEMPT_CONFLICT", COMPANION_ATTEMPT_SAFE_MESSAGES.replayFinal);
   }
 
+  // Optional in-memory visibility buffer + cancellation primitive. Both are best effort and are
+  // keyed to this freshly created attempt; the attempt ledger and TurnStore stay authoritative.
+  // A pre-existing/replayed attempt above never reaches this point: no session is recreated.
+  const stream = options.stream;
+  const broker = stream?.broker;
+  const producer = openCompanionAttemptStream(stream, attempt.id);
+  const cancelHandle = registerCompanionCancellationBestEffort(stream?.cancellation, attempt.id);
+  const cancelSignal = cancelHandle?.signal;
+  // `input.signal` stays separate so its original abort reason is rethrown unchanged below.
+  const guardSignal = cancelSignal ? AbortSignal.any([input.signal, cancelSignal]) : input.signal;
+
   let sent = false;
   let built = false;
   // Held in one mutable cell because the observer is invoked from inside the stream helper.
   const runState: { observation: CompanionModelRunObservation | null } = { observation: null };
   let combined: AbortSignal | undefined;
   let cleanup: (() => void) | undefined;
+  let projector: CompanionVisibleTextProjector | null = null;
+  let returned = false;
   const callerObserver = options.observeModelRun;
   const hooks: ContextV2CallHooks = {
     beforeStream: (route) => {
@@ -378,6 +434,15 @@ async function inquireContextV2Attempted(
       runState.observation = run;
       notifyModelRun(callerObserver, run);
     },
+    onTextChunk: (chunk) => {
+      // Raw provider chunks (JSON wrapper, keys, escapes, proposal, ...) are mapped by the
+      // protocol-aware projector; only its visible output becomes a broker text-delta. After a
+      // cancel/abort no further chunk is forwarded, and after a terminal the producer append
+      // throws inside emit(); the projector stops without touching the core reply, so a late
+      // chunk from an aborted provider can never corrupt anything.
+      if (guardSignal.aborted) return;
+      projector?.push(chunk);
+    },
   };
 
   try {
@@ -388,8 +453,16 @@ async function inquireContextV2Attempted(
     // Budget/counter/self/assembler errors reject here, before any model or provider call.
     const request = buildCompanionContextV2Request(input, options);
     built = true;
-    input.signal.throwIfAborted();
-    const combinedSignal = createCombinedAbortSignal(input.signal, TURN_TIMEOUT_MS);
+    if (producer) {
+      projector = createCompanionVisibleTextProjector({
+        sourceCount: request.sources.length,
+        // Best effort: `emit` throwing (broker append failure) makes the projector stop emitting
+        // but never rejects the core reply (see createCompanionVisibleTextProjector).
+        emit: (delta) => producer.sendDelta(delta),
+      });
+    }
+    guardSignal.throwIfAborted();
+    const combinedSignal = createCombinedAbortSignal(guardSignal, TURN_TIMEOUT_MS);
     combined = combinedSignal.signal;
     cleanup = combinedSignal.cleanup;
     const signal = combinedSignal.signal;
@@ -397,21 +470,44 @@ async function inquireContextV2Attempted(
       const route = await selectedModel(input);
       signal.throwIfAborted();
       if (!route) throw new CompanionContextV2Error("CONTEXT_MODEL_UNAVAILABLE", "未选择可用模型，本次未写入任何答复。");
-      return askContextV2(input, llm, route, signal, request, hooks);
+      return askContextV2(input, llm, route, signal, request, hooks, guardSignal);
     })());
-    input.signal.throwIfAborted();
+    guardSignal.throwIfAborted();
+    if (projector) {
+      // The final answer from the unchanged v2 parser is the authority. Incremental output is
+      // reconciled against it: emit only the still-missing suffix, or the whole answer once in
+      // delayed mode. A non-prefix mismatch fails closed rather than displaying unsaved text.
+      const outcome = projector.complete(result.text);
+      if (outcome === "mismatch") {
+        throw new CompanionContextV2Error("CONTEXT_MODEL_INVALID", "模型返回的文本无法安全流式传输，本次未写入任何答复。");
+      }
+    }
+    // The broker session stays OPEN on success: HomeService appends `final` only after
+    // commitTurn and attempt finalize succeed.
+    returned = true;
     return result;
   } catch (error) {
     const callerAborted = input.signal.aborted;
+    const cancelCode = companionCancellationReason(cancelHandle);
+    // Explicit registry cancellation is reported as the same safe reason the caller passed;
+    // an aborted caller signal keeps the pre-existing owner_cancelled classification.
+    const abortReason: CompanionAttemptReasonCode | null = callerAborted ? "owner_cancelled" : cancelCode;
     if (!sent) {
       // Preflight rejection / missing model / ledger markSent failure: never sent, never unknown.
-      const closed = attemptStore.cancel(attempt.id, {
-        reasonCode: callerAborted ? "owner_cancelled" : "requested_expired",
-      });
+      const reasonCode: CompanionAttemptReasonCode = abortReason ?? "requested_expired";
+      const closed = attemptStore.cancel(attempt.id, { reasonCode });
+      if (abortReason) {
+        appendCompanionStreamCancelled(broker, attempt.id, abortReason);
+      } else {
+        appendCompanionStreamError(broker, attempt.id, preSendStreamErrorCode(error), "before-send");
+      }
       if (!closed.ok) {
         throw new CompanionAttemptRuntimeError("ATTEMPT_STORAGE_FAILED", COMPANION_ATTEMPT_SAFE_MESSAGES.storageFailed);
       }
       if (callerAborted) input.signal.throwIfAborted();
+      if (cancelCode) {
+        throw new CompanionContextV2Error("CONTEXT_MODEL_CANCELLED", "本次请求已取消，未写入任何答复。");
+      }
       if (error instanceof CompanionAttemptRuntimeError) throw error;
       if (error instanceof CompanionContextV2Error) throw error;
       if (!built) throw error;
@@ -419,9 +515,21 @@ async function inquireContextV2Attempted(
       throw new CompanionContextV2Error("CONTEXT_MODEL_FAILED", "所选模型未能正常回复，本次未写入任何答复。");
     }
     // Once `sent` was persisted, any failure leaves the outcome unknown (never cancelled/failed).
+    // Existing lifecycle rule: explicit cancellation after send is `unknown(owner_cancelled)` in
+    // the ledger; the stream reports it as a `cancelled` terminal with the same safe reason.
     const observation = runState.observation;
-    const reason = postSendFailureReason(error, observation, combined, input.signal);
+    const reason = abortReason ?? postSendFailureReason(error, observation, combined, input.signal);
     const marked = attemptStore.markUnknown(attempt.id, { reasonCode: reason });
+    if (abortReason) {
+      appendCompanionStreamCancelled(broker, attempt.id, abortReason);
+    } else {
+      appendCompanionStreamError(
+        broker,
+        attempt.id,
+        postSendStreamErrorCode(error, reason),
+        postSendStreamErrorPhase(error),
+      );
+    }
     if (!marked.ok) {
       throw new CompanionAttemptRuntimeError("ATTEMPT_STORAGE_FAILED", COMPANION_ATTEMPT_SAFE_MESSAGES.storageFailed);
     }
@@ -431,12 +539,26 @@ async function inquireContextV2Attempted(
       });
     }
     if (callerAborted) input.signal.throwIfAborted();
+    if (cancelCode) {
+      throw new CompanionContextV2Error("CONTEXT_MODEL_CANCELLED", "本次请求已取消，未写入任何答复。");
+    }
     if (error instanceof CompanionContextV2Error) throw error;
     if (error instanceof CompanionAttemptRuntimeError) throw error;
     if (combined?.aborted) throw new CompanionContextV2Error("CONTEXT_MODEL_TIMEOUT", "模型响应超时，本次未写入任何答复。");
     throw new CompanionContextV2Error("CONTEXT_MODEL_FAILED", "所选模型未能正常回复，本次未写入任何答复。");
   } finally {
     cleanup?.();
+    try {
+      cancelHandle?.unregister();
+    } catch {
+      /* Registry cleanup is best effort; entry count stays bounded by the registry. */
+    }
+    if (!returned) {
+      // Failure paths above appended their terminal; this last-resort close handles unexpected
+      // throws so no open session is left behind. The success path keeps the session open for
+      // HomeService to append `final` after commitTurn + attempt finalize.
+      closeCompanionAttemptStreamBestEffort(broker, attempt.id);
+    }
   }
 }
 

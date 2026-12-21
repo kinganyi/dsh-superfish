@@ -23,6 +23,13 @@ import {
   recordCompanionModelRunBestEffort,
   type CompanionModelRunObservation,
 } from "./companion-attempt-runtime.ts";
+import {
+  appendCompanionStreamCancelled,
+  appendCompanionStreamError,
+  publishCompanionStreamFinalBestEffort,
+  sweepCompanionStreamsBestEffort,
+  type CompanionContextV2StreamOptions,
+} from "./companion-attempt-stream.ts";
 
 type InquiryRuntime = Pick<Parameters<typeof inquireCompanion>[0], "engine" | "llm" | "agentDefaultModel" | "agents">;
 type Runtime = InquiryRuntime & {
@@ -118,6 +125,7 @@ export class HomeService {
     attempt: CompanionAttemptView,
     prior: CompanionTurn,
     input: CompanionQuestion,
+    stream?: CompanionContextV2StreamOptions,
   ): CompanionTurn {
     const delivery = input.delivery === "desktop-pet" ? "desktop-pet" : null;
     const surface = delivery === "desktop-pet" ? "desktop-pet" : "home";
@@ -131,7 +139,11 @@ export class HomeService {
     }
     switch (attempt.state) {
       case "final":
-        if (attempt.assistantMessageId === prior.assistant.id && attempt.turnId === prior.user.id) return prior;
+        if (attempt.assistantMessageId === prior.assistant.id && attempt.turnId === prior.user.id) {
+          // A replay never recreates a broker session; this only finishes an already-open one.
+          publishCompanionStreamFinalBestEffort(stream?.broker, store, input.requestId, prior);
+          return prior;
+        }
         throw new CompanionAttemptRuntimeError("ATTEMPT_CONFLICT", COMPANION_ATTEMPT_SAFE_MESSAGES.conflict);
       case "unknown":
         throw new CompanionAttemptRuntimeError("ATTEMPT_UNKNOWN", COMPANION_ATTEMPT_SAFE_MESSAGES.unknown);
@@ -146,6 +158,8 @@ export class HomeService {
             "ATTEMPT_FINALIZE_FAILED", COMPANION_ATTEMPT_SAFE_MESSAGES.finalizeFailed,
           );
         }
+        // The committed ids are now confirmed final in the ledger; close an open buffer truthfully.
+        publishCompanionStreamFinalBestEffort(stream?.broker, store, input.requestId, prior);
         return prior;
       }
       default:
@@ -178,6 +192,38 @@ export class HomeService {
     } catch {
       /* The attempt stays non-terminal and remains visible to stale recovery. */
     }
+  }
+
+  /**
+   * Best-effort broker terminal after a post-model failure (abort before commit, commit failure).
+   * Only appends after the ledger actually reached a non-success terminal state, using the same
+   * safe reason code; an explicit owner cancellation is reported as `cancelled`. Broker errors
+   * never alter the thrown core error.
+   */
+  private settleStreamAfterModel(
+    stream: CompanionContextV2StreamOptions | undefined,
+    store: CompanionAttemptStore,
+    requestId: string,
+    fallbackReason: CompanionAttemptReasonCode,
+  ): void {
+    const broker = stream?.broker;
+    if (!broker) return;
+    let attempt: CompanionAttemptView | null = null;
+    try {
+      attempt = store.getByRequestId(requestId);
+    } catch {
+      attempt = null;
+    }
+    if (!attempt) return;
+    if (attempt.state === "requested" || attempt.state === "sent" || attempt.state === "receiving" || attempt.state === "final") {
+      return;
+    }
+    const reason = attempt.errorCode ?? fallbackReason;
+    if (reason === "owner_cancelled") {
+      appendCompanionStreamCancelled(broker, attempt.id, reason);
+      return;
+    }
+    appendCompanionStreamError(broker, attempt.id, reason, "finalizing");
   }
 
   /**
@@ -236,7 +282,7 @@ export class HomeService {
       const replayAttempts = replayV2?.attemptStore;
       if (replayAttempts) {
         const attempt = replayAttempts.getByRequestId(input.requestId);
-        if (attempt) return this.reconcileReplayedAttempt(replayAttempts, attempt, prior, input);
+        if (attempt) return this.reconcileReplayedAttempt(replayAttempts, attempt, prior, input, replayV2?.stream);
       }
       return prior;
     }
@@ -253,9 +299,11 @@ export class HomeService {
     const records = modelRef === "local" || !this.deps.llm?.stream ? [] : this.store.recall(text, 14);
     const ctrl = this.active = new AbortController();
     const combined = AbortSignal.any([signal, ctrl.signal, AbortSignal.timeout(70000)]);
+    let stream: CompanionContextV2StreamOptions | undefined;
     try {
       combined.throwIfAborted();
       let contextV2 = this.contextV2For(threadId);
+      stream = contextV2?.stream;
       let attemptStore: CompanionAttemptStore | undefined;
       let newThreadId: string | undefined;
       let modelRun: CompanionModelRunObservation | null = null;
@@ -319,6 +367,10 @@ export class HomeService {
             signal.aborted ? "client_disconnected" : ctrl.signal.aborted ? "owner_cancelled" : "provider_timeout",
             modelRun,
           );
+          this.settleStreamAfterModel(
+            stream, attemptStore, input.requestId,
+            signal.aborted ? "client_disconnected" : ctrl.signal.aborted ? "owner_cancelled" : "provider_timeout",
+          );
           throw error;
         }
       } else {
@@ -353,14 +405,22 @@ export class HomeService {
             signal.aborted ? "client_disconnected" : ctrl.signal.aborted ? "owner_cancelled" : "result_missing",
             modelRun,
           );
+          this.settleStreamAfterModel(
+            stream, attemptStore, input.requestId,
+            signal.aborted ? "client_disconnected" : ctrl.signal.aborted ? "owner_cancelled" : "result_missing",
+          );
           throw error;
         }
       }
       if (attemptStore) {
         this.finalizeCommittedAttempt(attemptStore, input.requestId, committed, modelRun);
+        // Success path: `final` is appended only now, after commitTurn + ledger finalize both
+        // succeeded. `publish…` best effort: a broker failure cannot undo the committed reply.
+        publishCompanionStreamFinalBestEffort(stream?.broker, attemptStore, input.requestId, committed);
       }
       return committed;
     } finally {
+      sweepCompanionStreamsBestEffort(stream?.broker);
       this.active = undefined;
     }
   }

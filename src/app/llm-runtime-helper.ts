@@ -643,6 +643,12 @@ export async function streamLlmText(
     readonly maxTokens?: number;
     readonly defaultFinishErrorMsg?: string;
     readonly defaultStreamErrorMsg?: string;
+    /**
+     * Observation of each raw provider text chunk as it arrives (the exact strings appended to
+     * the result text). Protocol parsing stays with the caller; a throwing observer is ignored
+     * and can never alter the collected text/finish result.
+     */
+    readonly onTextChunk?: (chunk: string) => void;
   },
 ): Promise<LlmStreamTextResult> {
   const { signal: combinedSignal, cleanup } = createCombinedAbortSignal(params.signal, params.timeoutMs);
@@ -671,7 +677,15 @@ export async function streamLlmText(
       // Usage may ride on any chunk (usually the finish chunk); only explicit numeric counters count.
       usage = mergeStreamUsage(usage, sanitizeStreamUsage(chunk.usage));
       if (chunk.type === "text-delta" || chunk.type === "text" || chunk.type === "delta") {
-        collected += chunk.delta ?? chunk.text ?? "";
+        const delta = chunk.delta ?? chunk.text ?? "";
+        collected += delta;
+        if (delta.length > 0 && params.onTextChunk) {
+          try {
+            params.onTextChunk(delta);
+          } catch {
+            /* Stream observation is best effort and must not change the model result. */
+          }
+        }
       } else if (chunk.type === "finish") {
         finishKind = chunk.reason?.kind ?? "stop";
         if (finishKind === "error") {

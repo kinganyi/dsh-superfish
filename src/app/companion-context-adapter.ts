@@ -31,12 +31,14 @@ import type {
   CompanionAttemptRequestBinding,
   ModelRunObserver,
 } from "./companion-attempt-runtime.ts";
+import type { CompanionContextV2StreamOptions } from "./companion-attempt-stream.ts";
 
 export type {
   CompanionAttemptRequestBinding,
   CompanionModelRunObservation,
   ModelRunObserver,
 } from "./companion-attempt-runtime.ts";
+export type { CompanionContextV2StreamOptions } from "./companion-attempt-stream.ts";
 
 /** Explicit opt-in configuration for the Context V2 direct-inquiry path. */
 export interface CompanionContextV2Options {
@@ -71,6 +73,13 @@ export interface CompanionContextV2Options {
    * the stream reported it). Diagnostics only; exceptions thrown by it are ignored.
    */
   readonly observeModelRun?: ModelRunObserver;
+  /**
+   * Optional in-memory turn-stream observation (see companion-stream-broker.ts). It only has an
+   * effect together with `attemptStore`: the inquiry opens one broker session per newly created
+   * attempt, forwards safe visible text deltas and the caller/HomeService appends the terminal
+   * after the attempt ledger and TurnStore have settled. Absent → behavior is unchanged.
+   */
+  readonly stream?: CompanionContextV2StreamOptions;
 }
 
 /** Typed model-side failures of the opt-in path. No provider exception text is included. */
@@ -78,7 +87,8 @@ export type CompanionContextV2ErrorCode =
   | "CONTEXT_MODEL_UNAVAILABLE"
   | "CONTEXT_MODEL_TIMEOUT"
   | "CONTEXT_MODEL_FAILED"
-  | "CONTEXT_MODEL_INVALID";
+  | "CONTEXT_MODEL_INVALID"
+  | "CONTEXT_MODEL_CANCELLED";
 
 export class CompanionContextV2Error extends Error {
   readonly code: CompanionContextV2ErrorCode;
