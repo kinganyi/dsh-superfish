@@ -195,24 +195,26 @@ function insertRawCapability(db: SqlDatabase, overrides: Partial<typeof BASE_RAW
   return id;
 }
 
-describe("migration 0026 (control v29 after 0029) and manifest", () => {
-  it("M1: ships 42 migrations, includes 0026 before v29, and creates closed capability + audit schema", () => {
+describe("migration 0026 (control v30 after 0030) and manifest", () => {
+  it("M1: ships 43 migrations, includes 0026 before v30, and creates closed capability + audit schema", () => {
     const control = loadMigrations("control");
-    expect(control).toHaveLength(29);
-    expect(control[control.length - 4]!.name).toBe(MIGRATION_NAME);
-    expect(control[control.length - 4]!.version).toBe(26);
-    expect(control[control.length - 3]!.name).toBe("0027_v42_companion_attempts.sql");
-    expect(control[control.length - 3]!.version).toBe(27);
-    expect(control[control.length - 2]!.name).toBe("0028_v43_companion_core_memory.sql");
-    expect(control[control.length - 2]!.version).toBe(28);
-    expect(control[control.length - 1]!.name).toBe("0029_v44_companion_thread_summaries.sql");
-    expect(control[control.length - 1]!.version).toBe(29);
+    expect(control).toHaveLength(30);
+    expect(control[control.length - 5]!.name).toBe(MIGRATION_NAME);
+    expect(control[control.length - 5]!.version).toBe(26);
+    expect(control[control.length - 4]!.name).toBe("0027_v42_companion_attempts.sql");
+    expect(control[control.length - 4]!.version).toBe(27);
+    expect(control[control.length - 3]!.name).toBe("0028_v43_companion_core_memory.sql");
+    expect(control[control.length - 3]!.version).toBe(28);
+    expect(control[control.length - 2]!.name).toBe("0029_v44_companion_thread_summaries.sql");
+    expect(control[control.length - 2]!.version).toBe(29);
+    expect(control[control.length - 1]!.name).toBe("0030_v45_companion_capability_registry.sql");
+    expect(control[control.length - 1]!.version).toBe(30);
     expect(loadMigrations("memory")).toHaveLength(9);
     expect(loadMigrations("corpus")).toHaveLength(4);
-    expect(control.length + loadMigrations("memory").length + loadMigrations("corpus").length).toBe(42);
+    expect(control.length + loadMigrations("memory").length + loadMigrations("corpus").length).toBe(43);
 
     const { db } = openControl(tempDir());
-    expect(ensureMigrations(db, "control").version).toBe(29);
+    expect(ensureMigrations(db, "control").version).toBe(30);
     const tables = db.prepare(
       "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'sf_companion_action_%' ORDER BY name",
     ).all().map((row) => String(row.name));
@@ -275,13 +277,13 @@ describe("migration 0026 (control v29 after 0029) and manifest", () => {
     raw.close();
 
     const { db } = openControl(dir);
-    expect(ensureMigrations(db, "control")).toEqual({ applied: 4, version: 29 });
+    expect(ensureMigrations(db, "control")).toEqual({ applied: 5, version: 30 });
     const ledger = db.prepare("SELECT name, checksum FROM sf_migrations WHERE version=26").get() as {
       name: string; checksum: string;
     };
     expect(ledger.name).toBe(MIGRATION_NAME);
-    expect(ledger.checksum).toBe(all[all.length - 4]!.checksum);
-    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(29);
+    expect(ledger.checksum).toBe(all[all.length - 5]!.checksum);
+    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(30);
     expect(db.prepare("SELECT * FROM sf_companion_profile").all()).toEqual(profileBefore);
     expect(db.prepare("SELECT * FROM sf_companion_identity").all()).toEqual(identityBefore);
     expect(db.prepare("SELECT * FROM sf_companion_self_revisions").all()).toEqual(selfBefore);

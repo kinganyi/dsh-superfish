@@ -230,27 +230,29 @@ async function dispatchClaimed(env: Env, fx: MemberFixture, extra: Record<string
 
 // ── Migration / schema ──────────────────────────────────────────────────────────────────────
 
-describe("control migration chain through 0029 (v0.9 final schema + Phase1B + Companion self + capabilities + attempts + core memory + thread summaries)", () => {
-  it("is control v29 = 29 control + 9 memory + 4 corpus = 42 SQL files", () => {
+describe("control migration chain through 0030 (v0.9 final schema + Phase1B + Companion self + capabilities + attempts + core memory + thread summaries + capability registry)", () => {
+  it("is control v30 = 30 control + 9 memory + 4 corpus = 43 SQL files", () => {
     const control = loadMigrations("control");
-    expect(control).toHaveLength(29);
-    expect(control[control.length - 3]!.name).toBe("0027_v42_companion_attempts.sql");
-    expect(control[control.length - 3]!.version).toBe(27);
-    expect(control[control.length - 2]!.name).toBe("0028_v43_companion_core_memory.sql");
-    expect(control[control.length - 2]!.version).toBe(28);
-    expect(control[control.length - 1]!.name).toBe("0029_v44_companion_thread_summaries.sql");
-    expect(control[control.length - 1]!.version).toBe(29);
+    expect(control).toHaveLength(30);
+    expect(control[control.length - 4]!.name).toBe("0027_v42_companion_attempts.sql");
+    expect(control[control.length - 4]!.version).toBe(27);
+    expect(control[control.length - 3]!.name).toBe("0028_v43_companion_core_memory.sql");
+    expect(control[control.length - 3]!.version).toBe(28);
+    expect(control[control.length - 2]!.name).toBe("0029_v44_companion_thread_summaries.sql");
+    expect(control[control.length - 2]!.version).toBe(29);
+    expect(control[control.length - 1]!.name).toBe("0030_v45_companion_capability_registry.sql");
+    expect(control[control.length - 1]!.version).toBe(30);
     expect(loadMigrations("memory")).toHaveLength(9);
     expect(loadMigrations("corpus")).toHaveLength(4);
-    expect(control.length + loadMigrations("memory").length + loadMigrations("corpus").length).toBe(42);
+    expect(control.length + loadMigrations("memory").length + loadMigrations("corpus").length).toBe(43);
   });
 
-  it("fresh control DB reaches v29 and creates the final tables (no legacy sf_avatar_events)", () => {
+  it("fresh control DB reaches v30 and creates the final tables (no legacy sf_avatar_events)", () => {
     const db = new DatabaseSync(":memory:");
     db.exec("PRAGMA foreign_keys = ON;");
     const res = ensureMigrations(db as unknown as SqlDatabase, "control");
-    expect(res.version).toBe(29);
-    expect(Number((db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version)).toBe(29);
+    expect(res.version).toBe(30);
+    expect(Number((db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version)).toBe(30);
     const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'sf_avatar%' ORDER BY name")
       .all().map((r) => String(r.name));
     expect(tables).toEqual([
@@ -298,7 +300,7 @@ describe("control migration chain through 0029 (v0.9 final schema + Phase1B + Co
     const beforeTables = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'sf_avatar%'").all();
     expect(beforeTables).toHaveLength(0);
     const up = ensureMigrations(db as unknown as SqlDatabase, "control");
-    expect(up).toEqual({ applied: 7, version: 29 });
+    expect(up).toEqual({ applied: 8, version: 30 });
     expect(db.prepare("SELECT name FROM sf_migrations WHERE version = 23").get()?.name).toBe("0023_v38_avatar_phase1.sql");
     expect(db.prepare("SELECT name FROM sf_migrations WHERE version = 24").get()?.name).toBe("0024_v39_avatar_phase1b.sql");
     expect(db.prepare("SELECT name FROM sf_migrations WHERE version = 25").get()?.name).toBe("0025_v40_companion_self.sql");
@@ -306,13 +308,14 @@ describe("control migration chain through 0029 (v0.9 final schema + Phase1B + Co
     expect(db.prepare("SELECT name FROM sf_migrations WHERE version = 27").get()?.name).toBe("0027_v42_companion_attempts.sql");
     expect(db.prepare("SELECT name FROM sf_migrations WHERE version = 28").get()?.name).toBe("0028_v43_companion_core_memory.sql");
     expect(db.prepare("SELECT name FROM sf_migrations WHERE version = 29").get()?.name).toBe("0029_v44_companion_thread_summaries.sql");
+    expect(db.prepare("SELECT name FROM sf_migrations WHERE version = 30").get()?.name).toBe("0030_v45_companion_capability_registry.sql");
     // ledger checksum must equal the on-disk sha256 of the normalized SQL
-    const stored = db.prepare("SELECT checksum FROM sf_migrations WHERE version = 29").get() as { checksum: string };
+    const stored = db.prepare("SELECT checksum FROM sf_migrations WHERE version = 30").get() as { checksum: string };
     const mig = all[all.length - 1]!;
     expect(stored.checksum).toBe(mig.checksum);
     expect(stored.checksum).toBe(sha256Hex(mig.sql));
     // tampering the ledger is detected on reopen
-    db.prepare("UPDATE sf_migrations SET checksum = ? WHERE version = 29").run("0".repeat(64));
+    db.prepare("UPDATE sf_migrations SET checksum = ? WHERE version = 30").run("0".repeat(64));
     expect(() => ensureMigrations(db as unknown as SqlDatabase, "control")).toThrow(/checksum drift/i);
     db.close();
   });

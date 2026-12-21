@@ -249,7 +249,7 @@ await test("T1. 3 index-heavy migrations (control v19 / memory v9 / corpus v5) +
     // moving control 17 -> 19. ADR-2 added `0020_v36_delegations.sql` (thin delegation ledger +
     // wakeup/transition/cursor/budget tables), moving control 19 -> 20. v3.7 added
     // `0021_v37_tool_carrier_bot.sql` (sf_bots.kind + carrier/flagship triggers), moving 20 -> 21.
-  assert.equal(health.control.version, 29, `control must be exactly v29 (0017 root + 0018 indexes + 0019 store adoption + 0020 delegations + 0021 bot kind + 0022 tool carrier grants + 0023 avatar phase1a + 0024 avatar phase1b + 0025 companion self + 0026 companion action capabilities + 0027 companion attempts + 0028 companion core memory + 0029 companion thread summaries), got ${health.control.version}`);
+  assert.equal(health.control.version, 30, `control must be exactly v30 (0017 root + 0018 indexes + 0019 store adoption + 0020 delegations + 0021 bot kind + 0022 tool carrier grants + 0023 avatar phase1a + 0024 avatar phase1b + 0025 companion self + 0026 companion action capabilities + 0027 companion attempts + 0028 companion core memory + 0029 companion thread summaries + 0030 companion capability registry), got ${health.control.version}`);
     // v3.1 vault editor added `memory/0008_v31_vault_trash.sql` (vault_trash / vault_trash_versions),
     // moving memory 7 -> 8. Corpus is unchanged by that line.
     // Wave2 added `memory/0009_v35_mem_access_retention.sql` (idx_mem_access_ts + rollup tables),

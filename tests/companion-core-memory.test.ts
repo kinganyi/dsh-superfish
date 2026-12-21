@@ -244,22 +244,24 @@ async function runRace(file: string, actions: readonly Record<string, unknown>[]
 // ── Migration / manifest ─────────────────────────────────────────────────────────────────────
 
 describe("0028 core memory migration and manifest", () => {
-  it("M1: manifest is control v29 / 42 SQL files; additive tables, indexes and guards are present", () => {
+  it("M1: manifest is control v30 / 43 SQL files; additive tables, indexes and guards are present", () => {
     const control = loadMigrations("control");
-    expect(control).toHaveLength(29);
+    expect(control).toHaveLength(30);
     expect(control[26]!.name).toBe("0027_v42_companion_attempts.sql");
     expect(control[26]!.version).toBe(27);
     expect(control[27]!.name).toBe(MIGRATION_NAME);
     expect(control[27]!.version).toBe(28);
     expect(control[28]!.name).toBe("0029_v44_companion_thread_summaries.sql");
     expect(control[28]!.version).toBe(29);
+    expect(control[29]!.name).toBe("0030_v45_companion_capability_registry.sql");
+    expect(control[29]!.version).toBe(30);
     expect(loadMigrations("memory")).toHaveLength(9);
     expect(loadMigrations("corpus")).toHaveLength(4);
-    expect(control.length + 9 + 4).toBe(42);
+    expect(control.length + 9 + 4).toBe(43);
 
     const db = memoryDb();
-    expect(ensureMigrations(db, "control")).toEqual({ applied: 29, version: 29 });
-    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(29);
+    expect(ensureMigrations(db, "control")).toEqual({ applied: 30, version: 30 });
+    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(30);
     expect(db.prepare("PRAGMA integrity_check").get()?.integrity_check).toBe("ok");
     expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
 
@@ -317,7 +319,7 @@ describe("0028 core memory migration and manifest", () => {
     expect(LIMITS).toMatchObject({ textMaxChars: 500, maxActiveEntries: 32, maxActiveTextChars: 6000, maxPendingProposals: 16, maxSourceRefs: 8, maxSourceRefChars: 160 });
   });
 
-  it("M2: a real v27 database upgrades to v29 losslessly with all older companion tables byte-identical", () => {
+  it("M2: a real v27 database upgrades to v30 losslessly with all older companion tables byte-identical", () => {
     const dir = tempDir("sf-core-upgrade-");
     const file = join(dir, "control.sqlite");
     const raw = openDb(file);
@@ -372,8 +374,8 @@ describe("0028 core memory migration and manifest", () => {
     raw.close();
 
     const db = openDb(file);
-    expect(ensureMigrations(db, "control")).toEqual({ applied: 2, version: 29 });
-    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(29);
+    expect(ensureMigrations(db, "control")).toEqual({ applied: 3, version: 30 });
+    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(30);
     for (const table of tables) {
       expect(db.prepare(`SELECT * FROM ${table}`).all()).toEqual(before[table]);
     }
@@ -382,14 +384,14 @@ describe("0028 core memory migration and manifest", () => {
     expect(ledger?.checksum).toBe(all[27]!.checksum);
     expect(countRows(db, "1=1")).toBe(0);
     expect(Number(db.prepare("SELECT count(*) AS n FROM sf_companion_core_memory_binding").get()?.n)).toBe(0);
-    expect(ensureMigrations(db, "control")).toEqual({ applied: 0, version: 29 });
+    expect(ensureMigrations(db, "control")).toEqual({ applied: 0, version: 30 });
 
     const clock = makeClock();
     const store = new CompanionCoreMemoryStore(db, { ownerId: OWNER, companionId: COMPANION, now: clock.now });
     const entry = create(store, "升级后新增的核心记忆", "agreement");
     expect(entry.status).toBe("active");
     expect(db.prepare("SELECT text FROM sf_companion_records WHERE id='cr_old'").get()?.text).toBe("旧记录正文");
-    expect(ensureMigrations(db, "control")).toEqual({ applied: 0, version: 29 });
+    expect(ensureMigrations(db, "control")).toEqual({ applied: 0, version: 30 });
   });
 
   it("R1: reopening persists entries; a different ownerId or Companion identity binding is rejected", () => {
