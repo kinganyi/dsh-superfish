@@ -29,6 +29,7 @@ import { CompanionSelfService } from "../app/companion-self-service.ts";
 import { CompanionCoreMemoryService } from "../app/companion-core-memory-service.ts";
 import { CompanionAttemptStore } from "../storage/companion-attempt-store.ts";
 import { CompanionCoreMemoryStore } from "../storage/companion-core-memory-store.ts";
+import { CompanionThreadSummaryStore } from "../storage/companion-thread-summary-store.ts";
 import {
   CompanionTurnCancellationRegistry,
   CompanionTurnStreamBroker,
@@ -830,6 +831,8 @@ export interface SuperfishRuntimeHandle {
   readonly companionCoreMemory?: CompanionCoreMemoryStore;
   /** Owner-only core-memory API service; present only when Companion V2 is enabled. */
   readonly companionCoreMemoryService?: CompanionCoreMemoryService;
+  /** Host-written thread-summary store; present only when Companion V2 is enabled. */
+  readonly companionThreadSummaries?: CompanionThreadSummaryStore;
   readonly toolRegistrationErrors: readonly string[];
   /** Optional local desktop-shell export; present only when SUPERFISH_DESKTOP_PRESENCE=1. */
   readonly desktopPresence?: DesktopPresenceExporter;
@@ -1132,6 +1135,8 @@ interface CompanionV2HostRuntime {
   readonly self: CompanionSelfService;
   /** Owner-approved core memory over the same control DB / owner; wired into contextV2. */
   readonly coreMemory: CompanionCoreMemoryStore;
+  /** Host-written thread summaries over the same control DB / owner; wired into contextV2. */
+  readonly threadSummaries: CompanionThreadSummaryStore;
   /** Owner-gated read/write/capability service over the same stores. */
   readonly coreMemoryService: CompanionCoreMemoryService;
   readonly stream?: {
@@ -2105,6 +2110,12 @@ function bootRuntime(
           ownerId: COMPANION_V2_OWNER_ID,
           companionId: profile.id,
         });
+        // Host-written thread summaries, created only inside the explicit opt-in V2 path over
+        // the same control DB / owner. No summary is generated here; the store is injected so
+        // Context V2 can read the usable active summary for a real thread before each model call.
+        const threadSummaryStore = new CompanionThreadSummaryStore(storage.controlDb, {
+          ownerId: COMPANION_V2_OWNER_ID,
+        });
         const coreMemoryService = new CompanionCoreMemoryService({
           coreStore: coreMemoryStore,
           actionStore,
@@ -2113,6 +2124,7 @@ function bootRuntime(
         const contextV2: CompanionContextV2Options = {
           selfStore,
           coreMemoryStore,
+          threadSummaryStore,
           tokenBudget: companionV2Config.tokenBudget,
           ...(attemptStore ? { attemptStore } : {}),
           ...(stream ? { stream: { broker: stream.broker, cancellation: stream.cancellation } } : {}),
@@ -2122,6 +2134,7 @@ function bootRuntime(
           self,
           coreMemory: coreMemoryStore,
           coreMemoryService,
+          threadSummaries: threadSummaryStore,
           ...(stream ? { stream } : {}),
         };
         ctx.logger?.info?.(
@@ -2144,6 +2157,7 @@ function bootRuntime(
   const companionSelf = companionV2Runtime?.self;
   const companionCoreMemory = companionV2Runtime?.coreMemory;
   const companionCoreMemoryService = companionV2Runtime?.coreMemoryService;
+  const companionThreadSummaries = companionV2Runtime?.threadSummaries;
   let desktopPresence: DesktopPresenceExporter | undefined;
   if (process.env.SUPERFISH_DESKTOP_PRESENCE === "1") {
     const presenceLog = (level: "info" | "warn", event: string, fields: Record<string, unknown> = {}) => {
@@ -2578,6 +2592,7 @@ function bootRuntime(
     ...(companionSelf ? { companionSelf } : {}),
     ...(companionCoreMemory ? { companionCoreMemory } : {}),
     ...(companionCoreMemoryService ? { companionCoreMemoryService } : {}),
+    ...(companionThreadSummaries ? { companionThreadSummaries } : {}),
     desktopPresence,
     toolRegistrationErrors: disposeSteeringTools.registrationErrors,
     dispose,

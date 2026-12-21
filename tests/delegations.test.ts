@@ -248,7 +248,7 @@ describe("ADR-2 thin delegation ledger", () => {
     ]);
     const health = expectOk(rig.handle.engine.getHealth(), "health") as { databases: { control: { ok: boolean; version: number } } };
     expect(health.databases.control.ok).toBe(true);
-    expect(health.databases.control.version).toBe(28);
+    expect(health.databases.control.version).toBe(29);
     // Fresh DB: the cursor is seeded at 0 (empty event log). The first tick starts consuming.
     expect(rig.store.getEventCursor()).toBe(0);
     await tick(rig);
@@ -283,7 +283,7 @@ describe("ADR-2 thin delegation ledger", () => {
     rig.handle.dispose();
     const reopenedStorage = SqliteStorage.open({ dataDir: dir, memoryAccessRetention: false });
     try {
-    expect(reopenedStorage.getMigrationHealth().control.version).toBe(28);
+    expect(reopenedStorage.getMigrationHealth().control.version).toBe(29);
       const reopenedStore = new M1DelegationsStore(reopenedStorage.controlDb);
       expect(reopenedStore.getEventCursor()).toBe(maxSeq);
       const applied = reopenedStorage.controlDb.prepare("SELECT COUNT(*) AS n FROM sf_migrations WHERE version = 20").get();

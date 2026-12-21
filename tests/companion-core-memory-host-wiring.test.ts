@@ -171,7 +171,7 @@ describe("Host opt-in wiring — CompanionCoreMemoryStore exists only with enabl
 
       const db = new DatabaseSync(join(dir, "control.sqlite"));
       try {
-        // v28 schema is loaded by the existing migration runner; no store was constructed.
+        // v29 schema is loaded by the existing migration runner; no store was constructed.
         expect(countInDb(db, "SELECT COUNT(*) AS n FROM sf_migrations WHERE version=28")).toBe(1);
         expect(countInDb(db, "SELECT COUNT(*) AS n FROM sf_companion_core_memory_binding")).toBe(0);
         expect(countInDb(db, "SELECT COUNT(*) AS n FROM sf_companion_core_memory")).toBe(0);

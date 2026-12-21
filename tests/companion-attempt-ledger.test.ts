@@ -177,23 +177,25 @@ function usage() {
   return { inputTokens: 11, outputTokens: 22, cacheReadTokens: 3, cacheWriteTokens: 4, reasoningTokens: 5 };
 }
 
-describe("0027 control migration: schema, constraints and v26→v28 preservation", () => {
-  it("M1: manifest is control v28 / 41 SQL files; additive schema has safe columns, indexes and triggers", () => {
+describe("0027 control migration: schema, constraints and v26→v29 preservation", () => {
+  it("M1: manifest is control v29 / 42 SQL files; additive schema has safe columns, indexes and triggers", () => {
     const control = loadMigrations("control");
-    expect(control).toHaveLength(28);
+    expect(control).toHaveLength(29);
     expect(control[25]!.version).toBe(26);
     expect(control[25]!.name).toBe("0026_v41_companion_action_capabilities.sql");
     expect(control[26]!.version).toBe(27);
     expect(control[26]!.name).toBe(MIGRATION_NAME);
     expect(control[27]!.version).toBe(28);
     expect(control[27]!.name).toBe("0028_v43_companion_core_memory.sql");
+    expect(control[28]!.version).toBe(29);
+    expect(control[28]!.name).toBe("0029_v44_companion_thread_summaries.sql");
     expect(loadMigrations("memory")).toHaveLength(9);
     expect(loadMigrations("corpus")).toHaveLength(4);
-    expect(control.length + 9 + 4).toBe(41);
+    expect(control.length + 9 + 4).toBe(42);
 
     const db = memoryDb();
-    expect(ensureMigrations(db, "control")).toEqual({ applied: 28, version: 28 });
-    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(28);
+    expect(ensureMigrations(db, "control")).toEqual({ applied: 29, version: 29 });
+    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(29);
     expect(db.prepare("PRAGMA integrity_check").get()?.integrity_check).toBe("ok");
     expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
 
@@ -247,7 +249,7 @@ describe("0027 control migration: schema, constraints and v26→v28 preservation
     expect(Number(turnIdx?.partial)).toBe(1);
   });
 
-  it("M2: a real v26 database upgrades to v28 losslessly; old profile/thread/message/record/capability stay byte-identical", () => {
+  it("M2: a real v26 database upgrades to v29 losslessly; old profile/thread/message/record/capability stay byte-identical", () => {
     const dir = tempDir("sf-attempt-upgrade-");
     const file = join(dir, "control.sqlite");
     const raw = new DatabaseSync(file);
@@ -286,8 +288,8 @@ describe("0027 control migration: schema, constraints and v26→v28 preservation
     raw.close();
 
     const db = openFileDb(file);
-    expect(ensureMigrations(db, "control")).toEqual({ applied: 2, version: 28 });
-    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(28);
+    expect(ensureMigrations(db, "control")).toEqual({ applied: 3, version: 29 });
+    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(29);
     for (const table of tables) {
       expect(db.prepare(`SELECT * FROM ${table}`).all()).toEqual(before[table]);
     }
@@ -1127,7 +1129,8 @@ describe("safe reads, restart recovery and owner isolation", () => {
     expect(store2.getModelRun(finalAttempt.id)).toEqual(runBefore);
     expect(store2.get(cancelled.id)).toMatchObject({ state: "cancelled", errorCode: "owner_cancelled", version: 2 });
     expect(count(second, "sf_migrations", "version=28")).toBe(1);
-    expect(count(second, "sf_migrations")).toBe(28);
+    expect(count(second, "sf_migrations", "version=29")).toBe(1);
+    expect(count(second, "sf_migrations")).toBe(29);
     expectFail(store2.cancel(finalAttempt.id, { reasonCode: "owner_cancelled" }), "INVALID_STATE");
     expectFail(store2.markSent(finalAttempt.id), "INVALID_STATE");
     expectFail(store2.markSent(cancelled.id), "INVALID_STATE");

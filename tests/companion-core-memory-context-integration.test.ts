@@ -189,7 +189,7 @@ function stableFrom(system: string): Record<string, any> {
   return JSON.parse(system.slice(0, cut)) as Record<string, any>;
 }
 
-describe("Companion core memory → Context V2 integration (real SQLite v28 + real assembler)", () => {
+describe("Companion core memory → Context V2 integration (real SQLite v29 + real assembler)", () => {
   it("CM01: owner-created active core memory is pinned in the stable system prefix and manifest, never in the volatile prompt", async () => {
     const h = openHarness();
     const migration = h.storage.controlDb.prepare(

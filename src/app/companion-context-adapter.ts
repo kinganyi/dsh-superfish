@@ -21,6 +21,7 @@ import {
   type ContextDelivery,
   type ContextEvidenceSource,
   type ContextSelfSelection,
+  type ContextThreadSummary,
   type ContextTokenBudget,
 } from "./companion-context.ts";
 import { relevantRecords } from "./companion-evidence.ts";
@@ -29,6 +30,7 @@ import type { CompanionInquiry } from "./companion-inquiry.ts";
 import type { CompanionSelfStore } from "../storage/companion-self-store.ts";
 import type { CompanionAttemptStore } from "../storage/companion-attempt-store.ts";
 import type { CompanionCoreMemoryStore } from "../storage/companion-core-memory-store.ts";
+import type { CompanionThreadSummaryStore } from "../storage/companion-thread-summary-store.ts";
 import type {
   CompanionAttemptRequestBinding,
   ModelRunObserver,
@@ -53,6 +55,14 @@ export interface CompanionContextV2Options {
    * A read failure or an incomplete projection fails closed before any model call.
    */
   readonly coreMemoryStore?: CompanionCoreMemoryStore;
+  /**
+   * Optional host-written thread-summary store over the same control DB / owner. When present,
+   * the usable active summary for the real thread id is mapped into dynamic workContext
+   * (`threadSummary`), never into the stable system prefix. No summary / no thread → bytes stay
+   * identical to the pre-summary path. A store read failure or malformed projection fails closed
+   * with CONTEXT_SUMMARY_UNAVAILABLE before any model call.
+   */
+  readonly threadSummaryStore?: CompanionThreadSummaryStore;
   /** Caller-owned budget/counter facts; this module never guesses a window or tokenizer. */
   readonly tokenBudget: ContextTokenBudget;
   /**
@@ -104,7 +114,8 @@ export type CompanionContextV2ErrorCode =
   | "CONTEXT_MODEL_FAILED"
   | "CONTEXT_MODEL_INVALID"
   | "CONTEXT_MODEL_CANCELLED"
-  | "CONTEXT_CORE_MEMORY_UNAVAILABLE";
+  | "CONTEXT_CORE_MEMORY_UNAVAILABLE"
+  | "CONTEXT_SUMMARY_UNAVAILABLE";
 
 export class CompanionContextV2Error extends Error {
   readonly code: CompanionContextV2ErrorCode;
@@ -120,9 +131,14 @@ export class CompanionContextV2Error extends Error {
 export const CONTEXT_V2_SAFE_FALLBACK_VERSION = "neutral-safe-v1" as const;
 
 const CORE_MEMORY_READ_FAILED_MESSAGE = "核心记忆读取失败，本次未调用模型，也未写入任何答复。";
+const SUMMARY_READ_FAILED_MESSAGE = "线程摘要读取失败，本次未调用模型，也未写入任何答复。";
 
 function coreMemoryUnavailable(): never {
   throw new CompanionContextV2Error("CONTEXT_CORE_MEMORY_UNAVAILABLE", CORE_MEMORY_READ_FAILED_MESSAGE);
+}
+
+function summaryUnavailable(): never {
+  throw new CompanionContextV2Error("CONTEXT_SUMMARY_UNAVAILABLE", SUMMARY_READ_FAILED_MESSAGE);
 }
 
 /**
@@ -197,6 +213,24 @@ function verifyPinnedCoreMemory(
   ) {
     coreMemoryUnavailable();
   }
+}
+
+/**
+ * Store-backed summary must either be present with the exact id/version the store returned, or
+ * have been omitted whole for budget. Any other omission (invalid/missing) fails closed instead
+ * of silently pretending there was no summary.
+ */
+function verifyThreadSummary(
+  assembled: AssembledContext,
+  expected: ContextThreadSummary | undefined,
+): void {
+  if (!expected) return;
+  const summary = assembled.manifest.summary;
+  if (summary.included) {
+    if (summary.id !== expected.id || summary.version !== expected.version) summaryUnavailable();
+    return;
+  }
+  if (summary.reason !== "budget") summaryUnavailable();
 }
 
 /**
@@ -295,17 +329,86 @@ function contextV2History(input: CompanionInquiry): CompanionMessage[] {
   return conversationWindow(input.history, input);
 }
 
+/**
+ * Determine the REAL thread id for summary lookup. The trusted attempt binding wins when
+ * present (HomeService derives a new thread id only through the attempt ledger); otherwise the
+ * id is taken from the already-loaded history only when every message agrees on one thread id.
+ * A new conversation or a mixed/unknown history yields null → no summary, never a fabricated id.
+ */
+function contextV2SummaryThreadId(
+  input: CompanionInquiry,
+  options: CompanionContextV2Options,
+): string | null {
+  if (options.attemptRequest) {
+    const bound = options.attemptRequest.threadId;
+    return typeof bound === "string" && bound.length > 0 ? bound : null;
+  }
+  let derived: string | null = null;
+  for (const message of input.history) {
+    const threadId = message.threadId;
+    if (typeof threadId !== "string" || threadId.length === 0) return null;
+    if (derived === null) derived = threadId;
+    else if (derived !== threadId) return null;
+  }
+  return derived;
+}
+
+/**
+ * Read the usable active summary for this turn. Store failures and malformed projections fail
+ * closed before the model. No active row (or a stale row whose coverage is no longer current)
+ * returns undefined so the pre-summary bytes are preserved exactly.
+ */
+function contextV2ThreadSummary(
+  input: CompanionInquiry,
+  options: CompanionContextV2Options,
+): ContextThreadSummary | undefined {
+  const store = options.threadSummaryStore;
+  if (!store) return undefined;
+  const threadId = contextV2SummaryThreadId(input, options);
+  if (threadId === null) return undefined;
+  let active: unknown;
+  try {
+    active = store.getActive(threadId);
+  } catch {
+    summaryUnavailable();
+  }
+  if (typeof active !== "object" || active === null) summaryUnavailable();
+  const record = active as Record<string, unknown>;
+  if (!("summary" in record)) summaryUnavailable();
+  if (record.summary === null) return undefined;
+  const raw = record.summary;
+  if (typeof raw !== "object" || raw === null) summaryUnavailable();
+  const s = raw as Record<string, unknown>;
+  if (
+    typeof s.id !== "string" || s.id.length === 0
+    || typeof s.version !== "number" || !Number.isSafeInteger(s.version) || s.version < 1
+    || typeof s.coveredStartSeq !== "number" || !Number.isSafeInteger(s.coveredStartSeq) || s.coveredStartSeq < 1
+    || typeof s.coveredEndSeq !== "number" || !Number.isSafeInteger(s.coveredEndSeq) || s.coveredEndSeq < s.coveredStartSeq
+    || typeof s.text !== "string" || s.text.trim().length === 0
+  ) summaryUnavailable();
+  if (typeof s.threadId === "string" && s.threadId !== threadId) summaryUnavailable();
+  if (typeof s.status === "string" && s.status !== "active") summaryUnavailable();
+  return {
+    id: s.id,
+    version: s.version,
+    coveredRange: `seq:${s.coveredStartSeq}-${s.coveredEndSeq}`,
+    text: s.text,
+  };
+}
+
 /** Build the pure ContextAssembleInput for one opt-in turn. */
 export function buildCompanionContextV2AssemblyInput(
   input: CompanionInquiry,
   options: CompanionContextV2Options,
 ): ContextAssembleInput {
   const delivery: ContextDelivery = input.delivery === "desktop-pet" ? "desktop-pet" : "home";
+  const threadSummary = contextV2ThreadSummary(input, options);
   return {
     constitution: COMPANION_CONSTITUTION,
     activeSelfRevision: resolveContextV2Self(options),
     toolSchemaRefs: [],
     coreMemory: contextV2CoreMemory(options),
+    ...(threadSummary ? { threadSummary } : {}),
     recentMessages: contextV2History(input),
     evidence: contextV2Evidence(input),
     delivery,
@@ -338,6 +441,7 @@ export function buildCompanionContextV2Request(
   const assemblyInput = buildCompanionContextV2AssemblyInput(input, options);
   const assembled = assembleCompanionContext(assemblyInput);
   verifyPinnedCoreMemory(assembled, assemblyInput.coreMemory ?? []);
+  verifyThreadSummary(assembled, assemblyInput.threadSummary);
   options.observe?.(assembled);
   // Resolve every reply source strictly through the assembler manifest. The model-facing
   // number n and the returned CompanionSource at index n-1 are therefore the same mapping;
