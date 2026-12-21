@@ -24,13 +24,19 @@
 import {
   COMPANION_THREAD_SUMMARY_LIMITS,
   type CompanionThreadSummary,
+  type CompanionThreadSummaryStaleReason,
+  type CompanionThreadSummaryStatus,
 } from "../domain/companion-thread-summary.ts";
 import { errResult, okResult, type DomainResult } from "../domain/types.ts";
 import type {
   CompanionSequencedMessage,
   CompanionStore,
 } from "../storage/companion-store.ts";
-import type { CompanionThreadSummaryStore } from "../storage/companion-thread-summary-store.ts";
+import type {
+  CompanionThreadSummaryHistoryOptions,
+  CompanionThreadSummaryStore,
+} from "../storage/companion-thread-summary-store.ts";
+import { CompanionThreadSummaryGenerationError } from "./companion-thread-summary-generator.ts";
 
 export const COMPANION_THREAD_SUMMARY_SERVICE_DEFAULTS = Object.freeze({
   maxInputMessages: 80,
@@ -65,6 +71,11 @@ export interface CompanionThreadSummaryGenerateOutput {
   readonly modelRunId?: string | null;
 }
 
+/** Per-call context; the request abort signal is forwarded so cancelled work never writes. */
+export interface CompanionThreadSummaryGenerateContext {
+  readonly signal?: AbortSignal;
+}
+
 export interface CompanionThreadSummaryServiceOptions {
   readonly summaryStore: Pick<
     CompanionThreadSummaryStore, "getActive" | "listHistory" | "recordGenerated"
@@ -72,6 +83,7 @@ export interface CompanionThreadSummaryServiceOptions {
   readonly companionStore: Pick<CompanionStore, "getThread" | "messagesWithSeq">;
   readonly generate: (
     input: CompanionThreadSummaryGenerateInput,
+    context?: CompanionThreadSummaryGenerateContext,
   ) => Promise<CompanionThreadSummaryGenerateOutput>;
   /** Optional clock; per-call `now` wins. Invalid or throwing clocks never write. */
   readonly now?: () => string;
@@ -86,6 +98,8 @@ export interface CompanionThreadSummaryServiceOptions {
 export interface CompanionThreadSummaryRunOptions {
   readonly force?: boolean;
   readonly now?: string;
+  /** Optional caller abort signal (HTTP disconnect). Aborted runs return a failure, never write. */
+  readonly signal?: AbortSignal;
 }
 
 export type CompanionThreadSummaryNoopReason = "up_to_date";
@@ -104,6 +118,7 @@ export type CompanionThreadSummaryServiceErrorCode =
   | "SUMMARY_SOURCE_INCOMPLETE"
   | "SUMMARY_SOURCE_LIMIT_EXCEEDED"
   | "SUMMARY_INPUT_TOO_LARGE"
+  | "SUMMARY_MODEL_UNAVAILABLE"
   | "SUMMARY_GENERATION_FAILED"
   | "SUMMARY_GENERATION_INVALID"
   | "SUMMARY_STORAGE_FAILED";
@@ -116,10 +131,93 @@ const ERROR_MESSAGES: Readonly<Record<CompanionThreadSummaryServiceErrorCode, st
   SUMMARY_SOURCE_INCOMPLETE: "上一版摘要的来源消息不完整，已停止生成。",
   SUMMARY_SOURCE_LIMIT_EXCEEDED: "摘要来源消息数量超过上限，已停止生成。",
   SUMMARY_INPUT_TOO_LARGE: "待摘要内容超过输入上限，已停止生成。",
+  SUMMARY_MODEL_UNAVAILABLE: "当前没有可用的对话模型，未生成摘要。",
   SUMMARY_GENERATION_FAILED: "摘要生成失败，未写入新版本。",
   SUMMARY_GENERATION_INVALID: "摘要生成结果格式无效，未写入新版本。",
   SUMMARY_STORAGE_FAILED: "摘要读取或保存失败，未写入新版本。",
 });
+
+const ROUTE_MESSAGES: Readonly<Record<string, string>> = Object.freeze({
+  ...ERROR_MESSAGES,
+  COMPANION_THREAD_SUMMARY_DISABLED: "对话摘要功能未启用。",
+  COMPANION_THREAD_SUMMARY_ERROR: "此次对话摘要操作未完成，请稍后重试。",
+});
+
+/** Fixed, content-free message for a summary service/route error code. */
+export function companionThreadSummaryErrorMessage(code: string): string {
+  return ROUTE_MESSAGES[code] ?? ROUTE_MESSAGES.COMPANION_THREAD_SUMMARY_ERROR!;
+}
+
+/** Safe HTTP status mapping for manual thread-summary routes. */
+export function companionThreadSummaryErrorStatus(code: string): number {
+  switch (code) {
+    case "SUMMARY_INVALID":
+    case "SUMMARY_INPUT_TOO_LARGE":
+      return 400;
+    case "SUMMARY_THREAD_NOT_FOUND":
+    case "COMPANION_THREAD_SUMMARY_DISABLED":
+      return 404;
+    case "SUMMARY_EMPTY_THREAD":
+    case "SUMMARY_ROLLUP_REQUIRED":
+    case "SUMMARY_SOURCE_INCOMPLETE":
+    case "SUMMARY_SOURCE_LIMIT_EXCEEDED":
+      return 409;
+    case "SUMMARY_MODEL_UNAVAILABLE":
+      return 503;
+    case "SUMMARY_GENERATION_FAILED":
+    case "SUMMARY_GENERATION_INVALID":
+      return 502;
+    default:
+      return 500;
+  }
+}
+
+export const COMPANION_THREAD_SUMMARY_HISTORY_PAGE = Object.freeze({
+  defaultLimit: 10,
+  maxLimit: 20,
+} as const);
+
+/** Safe owner-facing summary view: never includes the internal owner id or DB row fields. */
+export interface CompanionThreadSummaryView {
+  readonly id: string;
+  readonly threadId: string;
+  readonly version: number;
+  readonly coveredStartSeq: number;
+  readonly coveredEndSeq: number;
+  readonly sourceMessageIds: readonly string[];
+  readonly text: string;
+  readonly status: CompanionThreadSummaryStatus;
+  readonly generationKind: CompanionThreadSummary["generationKind"];
+  readonly modelRunId: string | null;
+  readonly createdAt: string;
+  readonly activatedAt: string;
+  readonly retiredAt: string | null;
+  readonly staleReason: string | null;
+}
+
+export interface CompanionThreadSummaryHistoryPage {
+  readonly items: readonly CompanionThreadSummaryView[];
+  readonly limit: number;
+  readonly offset: number;
+  readonly hasMore: boolean;
+}
+
+export interface CompanionThreadSummarySnapshot {
+  readonly threadId: string;
+  /** Usable active summary (null when there is none or the raw active row is stale). */
+  readonly active: CompanionThreadSummaryView | null;
+  /** Why the raw active row is unusable right now; null when active is usable or absent. */
+  readonly staleReason: CompanionThreadSummaryStaleReason | null;
+  /** Latest row regardless of status; a logically stale active row is shown with status "stale". */
+  readonly current: CompanionThreadSummaryView | null;
+  readonly history: CompanionThreadSummaryHistoryPage;
+  readonly limits: {
+    readonly textMaxChars: number;
+    readonly maxSourceMessages: number;
+    readonly historyDefaultLimit: number;
+    readonly historyMaxLimit: number;
+  };
+}
 
 const UNSAFE_ID = /[\u0000-\u0020\u007F-\u009F\u061C\u200B-\u200F\u2028\u2029\u202A-\u202E\u2060\u2066-\u2069\uFEFF]/u;
 const ISO_UTC = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
@@ -178,6 +276,39 @@ function projectMessage(message: CompanionSequencedMessage): CompanionThreadSumm
     text: message.text,
     createdAt: message.createdAt,
   };
+}
+
+function projectSummaryForView(
+  summary: CompanionThreadSummary,
+  active: { readonly summary: CompanionThreadSummary | null; readonly staleReason: CompanionThreadSummaryStaleReason | null },
+): CompanionThreadSummaryView {
+  // `getActive` is a pure read: a raw active row whose coverage is no longer current is reported
+  // as logically stale. Expose that effective state without rewriting the persisted row.
+  const effectivelyStale = summary.status === "active" && active.summary === null;
+  return {
+    id: summary.id,
+    threadId: summary.threadId,
+    version: summary.version,
+    coveredStartSeq: summary.coveredStartSeq,
+    coveredEndSeq: summary.coveredEndSeq,
+    sourceMessageIds: [...summary.sourceMessageIds],
+    text: summary.text,
+    status: effectivelyStale ? "stale" : summary.status,
+    generationKind: summary.generationKind,
+    modelRunId: summary.modelRunId,
+    createdAt: summary.createdAt,
+    activatedAt: summary.activatedAt,
+    retiredAt: summary.retiredAt,
+    staleReason: effectivelyStale ? (active.staleReason ?? "corrupt") : summary.staleReason,
+  };
+}
+
+function isAbortSignalLike(value: unknown): value is AbortSignal {
+  if (typeof value !== "object" || value === null) return false;
+  const signal = value as Partial<AbortSignal>;
+  return typeof signal.aborted === "boolean"
+    && typeof signal.addEventListener === "function"
+    && typeof signal.removeEventListener === "function";
 }
 
 interface PreviousAnalysis {
@@ -239,13 +370,64 @@ export class CompanionThreadSummaryService {
     if (!isCanonicalId(threadId)) return fail("SUMMARY_INVALID");
     if (!isPlainRecord(options)) return fail("SUMMARY_INVALID");
     for (const key of Object.keys(options)) {
-      if (key !== "force" && key !== "now") return fail("SUMMARY_INVALID");
+      if (key !== "force" && key !== "now" && key !== "signal") return fail("SUMMARY_INVALID");
     }
     if (options.force !== undefined && typeof options.force !== "boolean") return fail("SUMMARY_INVALID");
     if (options.now !== undefined && !isCanonicalIso(options.now)) return fail("SUMMARY_INVALID");
+    if (options.signal !== undefined && !isAbortSignalLike(options.signal)) return fail("SUMMARY_INVALID");
     const force = options.force === true;
     const explicitNow = options.now;
-    return this.serialize(threadId, () => this.runLocked(threadId, force, explicitNow));
+    const signal: AbortSignal | undefined = isAbortSignalLike(options.signal) ? options.signal : undefined;
+    return this.serialize(threadId, () => this.runLocked(threadId, force, explicitNow, signal));
+  }
+
+  /**
+   * Owner-facing read projection: usable active summary, effective stale/current state and a
+   * newest-first history page. Pure read; unknown thread ids return SUMMARY_THREAD_NOT_FOUND.
+   */
+  snapshot(
+    threadId: string,
+    options: CompanionThreadSummaryHistoryOptions = {},
+  ): DomainResult<CompanionThreadSummarySnapshot> {
+    if (!isCanonicalId(threadId)) return fail("SUMMARY_INVALID");
+    if (!isPlainRecord(options)) return fail("SUMMARY_INVALID");
+    for (const key of Object.keys(options)) {
+      if (key !== "limit" && key !== "offset") return fail("SUMMARY_INVALID");
+    }
+    const limit = options.limit ?? COMPANION_THREAD_SUMMARY_HISTORY_PAGE.defaultLimit;
+    const offset = options.offset ?? 0;
+    if (
+      typeof limit !== "number" || !Number.isSafeInteger(limit)
+      || limit < 1 || limit > COMPANION_THREAD_SUMMARY_HISTORY_PAGE.maxLimit
+    ) return fail("SUMMARY_INVALID");
+    if (typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0) {
+      return fail("SUMMARY_INVALID");
+    }
+    try {
+      if (!this.companionStore.getThread(threadId)) return fail("SUMMARY_THREAD_NOT_FOUND");
+      const active = this.summaryStore.getActive(threadId);
+      const rows = this.summaryStore.listHistory(threadId, { limit: limit + 1, offset });
+      const hasMore = rows.length > limit;
+      const items = rows.slice(0, limit).map((row) => projectSummaryForView(row, active));
+      const latestRow = offset === 0
+        ? (rows[0] ?? null)
+        : (this.summaryStore.listHistory(threadId, { limit: 1, offset: 0 })[0] ?? null);
+      return okResult({
+        threadId,
+        active: active.summary ? projectSummaryForView(active.summary, active) : null,
+        staleReason: active.staleReason,
+        current: latestRow ? projectSummaryForView(latestRow, active) : null,
+        history: { items, limit, offset, hasMore },
+        limits: {
+          textMaxChars: COMPANION_THREAD_SUMMARY_LIMITS.textMaxChars,
+          maxSourceMessages: COMPANION_THREAD_SUMMARY_LIMITS.maxSourceMessages,
+          historyDefaultLimit: COMPANION_THREAD_SUMMARY_HISTORY_PAGE.defaultLimit,
+          historyMaxLimit: COMPANION_THREAD_SUMMARY_HISTORY_PAGE.maxLimit,
+        },
+      });
+    } catch {
+      return fail("SUMMARY_STORAGE_FAILED");
+    }
   }
 
   private async serialize<T>(threadId: string, work: () => Promise<T>): Promise<T> {
@@ -267,8 +449,10 @@ export class CompanionThreadSummaryService {
     threadId: string,
     force: boolean,
     explicitNow: string | undefined,
+    signal: AbortSignal | undefined,
   ): Promise<DomainResult<CompanionThreadSummaryRunResult>> {
     try {
+      if (signal?.aborted) return fail("SUMMARY_GENERATION_FAILED");
       const thread = this.companionStore.getThread(threadId);
       if (!thread) return fail("SUMMARY_THREAD_NOT_FOUND");
       const messages = this.loadMessages(threadId);
@@ -323,10 +507,16 @@ export class CompanionThreadSummaryService {
       };
       let generated: unknown;
       try {
-        generated = await this.generate(generatorInput);
-      } catch {
+        generated = await this.generate(generatorInput, signal ? { signal } : undefined);
+      } catch (error) {
+        if (error instanceof CompanionThreadSummaryGenerationError) {
+          if (error.code === "SUMMARY_MODEL_UNAVAILABLE") return fail("SUMMARY_MODEL_UNAVAILABLE");
+          if (error.code === "SUMMARY_GENERATION_INVALID") return fail("SUMMARY_GENERATION_INVALID");
+        }
         return fail("SUMMARY_GENERATION_FAILED");
       }
+      // A request cancelled while the generator was awaiting must never be persisted as success.
+      if (signal?.aborted) return fail("SUMMARY_GENERATION_FAILED");
       if (!isPlainRecord(generated) || typeof generated.text !== "string") {
         return fail("SUMMARY_GENERATION_INVALID");
       }

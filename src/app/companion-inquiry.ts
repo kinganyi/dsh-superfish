@@ -9,14 +9,13 @@ import type { EngineForPanel } from "../domain/engine.ts";
 import {
   createCombinedAbortSignal,
   extractJsonObject,
-  listNormalizedLlmCatalog,
-  splitProviderModelRef,
   streamLlmText,
   type DshAgentDefaultModelLike,
   type DshAgentsRuntimeLike,
   type DshLlmRuntimeLike,
   type LlmStreamTextResult,
 } from "./llm-runtime-helper.ts";
+import { COMPANION_MODEL_TURN_TIMEOUT_MS, selectCompanionModelRoute } from "./companion-model-route.ts";
 import { asksAboutSystem, gatherEvidence, relevantRecords } from "./companion-evidence.ts";
 import { conversationWindow, localAnswer, localProposal, ownerLocalLookup, pending } from "./companion-local.ts";
 import {
@@ -195,7 +194,7 @@ export function startCompanionContextV2Attempt(
 
 const MAX_ORIGIN = 24_000;
 const MAX_REFS = 14;
-const TURN_TIMEOUT_MS = 55_000;
+const TURN_TIMEOUT_MS = COMPANION_MODEL_TURN_TIMEOUT_MS;
 
 const SYSTEM = [
   "你是 SuperFish 主页助手，与使用者长期对话。你的回答独立于本次使用的模型、默认 BOT 与项目。",
@@ -212,19 +211,6 @@ const SYSTEM = [
 
 function systemFor(input: CompanionInquiry): string {
   return input.delivery === "desktop-pet" ? SYSTEM + "\n" + DESKTOP_PET_BRIEF : SYSTEM;
-}
-
-async function selectedModel(input: CompanionInquiry): Promise<{ provider: string; model: string } | null> {
-  // resolveLlmRoute intentionally falls back to other providers for background jobs.
-  // This private conversation must stop at the explicit choice or the live DSH default.
-  const ref = input.modelRef.trim();
-  if (ref) {
-    const { provider, model } = splitProviderModelRef(ref);
-    return provider && model ? { provider, model } : null;
-  }
-  return (await listNormalizedLlmCatalog({
-    llm: null, agentDefaultModel: input.agentDefaultModel ?? null,
-  })).defaultSelection;
 }
 
 /** Some providers ignore AbortSignal while waiting for their first chunk. */
@@ -670,7 +656,7 @@ async function inquireContextV2Attempted(
     cleanup = combinedSignal.cleanup;
     const signal = combinedSignal.signal;
     const result = await cancellable(signal, (async () => {
-      const route = await selectedModel(input);
+      const route = await selectCompanionModelRoute(input);
       signal.throwIfAborted();
       if (!route) throw new CompanionContextV2Error("CONTEXT_MODEL_UNAVAILABLE", "未选择可用模型，本次未写入任何答复。");
       return askContextV2(input, llm, route, signal, request, hooks, guardSignal);
@@ -797,7 +783,7 @@ async function inquireContextV2(input: CompanionInquiry, options: CompanionConte
     : undefined;
   try {
     const result = await cancellable(signal, (async () => {
-      const route = await selectedModel(input);
+      const route = await selectCompanionModelRoute(input);
       signal.throwIfAborted();
       if (!route) throw new CompanionContextV2Error("CONTEXT_MODEL_UNAVAILABLE", "未选择可用模型，本次未写入任何答复。");
       return askContextV2(input, llm, route, signal, request, hooks);
@@ -842,7 +828,7 @@ export async function inquireCompanion(input: CompanionInquiry): Promise<Compani
   }
   if (input.contextV2) return inquireContextV2(input, input.contextV2);
   if (!input.llm?.stream) return localAnswer(input, "当前没有可用的对话模型，以下为本地查询。");
-  const route = await selectedModel(input);
+  const route = await selectCompanionModelRoute(input);
   input.signal.throwIfAborted();
   if (!route) return localAnswer(input, "未选择可用模型，以下为本地查询。");
   const { signal, cleanup } = createCombinedAbortSignal(input.signal, TURN_TIMEOUT_MS);

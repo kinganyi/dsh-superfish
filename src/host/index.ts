@@ -30,6 +30,8 @@ import { CompanionCoreMemoryService } from "../app/companion-core-memory-service
 import { CompanionAttemptStore } from "../storage/companion-attempt-store.ts";
 import { CompanionCoreMemoryStore } from "../storage/companion-core-memory-store.ts";
 import { CompanionThreadSummaryStore } from "../storage/companion-thread-summary-store.ts";
+import { CompanionThreadSummaryService } from "../app/companion-thread-summary-service.ts";
+import { createCompanionThreadSummaryGenerator } from "../app/companion-thread-summary-generator.ts";
 import {
   CompanionTurnCancellationRegistry,
   CompanionTurnStreamBroker,
@@ -494,6 +496,42 @@ export {
   isCompanionCoreMemoryCapabilityAction,
 } from "../app/companion-core-memory-service.ts";
 export { tryHandleCompanionCoreMemoryRoutes } from "./routes/companion-core-memory-routes.ts";
+// Phase2 P2: manual owner-triggered thread summaries (real model adapter + owner-gated routes).
+// No automatic trigger, no UI, no background ModelRun ledger write in this slice.
+export {
+  COMPANION_THREAD_SUMMARY_HISTORY_PAGE,
+  CompanionThreadSummaryService,
+  companionThreadSummaryErrorMessage,
+  companionThreadSummaryErrorStatus,
+} from "../app/companion-thread-summary-service.ts";
+export {
+  COMPANION_THREAD_SUMMARY_GENERATOR_DEFAULTS,
+  COMPANION_THREAD_SUMMARY_SYSTEM_PROMPT,
+  CompanionThreadSummaryGenerationError,
+  buildCompanionThreadSummaryPrompt,
+  createCompanionThreadSummaryGenerator,
+  resolveCompanionThreadSummaryModelRoute,
+} from "../app/companion-thread-summary-generator.ts";
+export { tryHandleCompanionThreadSummaryRoutes } from "./routes/companion-thread-summary-routes.ts";
+export type {
+  CompanionThreadSummaryGenerateContext,
+  CompanionThreadSummaryGenerateInput,
+  CompanionThreadSummaryGenerateMessage,
+  CompanionThreadSummaryGenerateOutput,
+  CompanionThreadSummaryHistoryPage,
+  CompanionThreadSummaryPreviousSummary,
+  CompanionThreadSummaryRunOptions,
+  CompanionThreadSummaryRunResult,
+  CompanionThreadSummaryServiceErrorCode,
+  CompanionThreadSummaryServiceOptions,
+  CompanionThreadSummarySnapshot,
+  CompanionThreadSummaryView,
+} from "../app/companion-thread-summary-service.ts";
+export type {
+  CompanionThreadSummaryGenerationErrorCode,
+  CompanionThreadSummaryGenerator,
+  CompanionThreadSummaryGeneratorOptions,
+} from "../app/companion-thread-summary-generator.ts";
 export type {
   CompanionCoreMemoryActResult,
   CompanionCoreMemoryBindingView,
@@ -833,6 +871,8 @@ export interface SuperfishRuntimeHandle {
   readonly companionCoreMemoryService?: CompanionCoreMemoryService;
   /** Host-written thread-summary store; present only when Companion V2 is enabled. */
   readonly companionThreadSummaries?: CompanionThreadSummaryStore;
+  /** Owner-triggered manual summary service; present only when Companion V2 is enabled. */
+  readonly companionThreadSummaryService?: CompanionThreadSummaryService;
   readonly toolRegistrationErrors: readonly string[];
   /** Optional local desktop-shell export; present only when SUPERFISH_DESKTOP_PRESENCE=1. */
   readonly desktopPresence?: DesktopPresenceExporter;
@@ -1139,6 +1179,8 @@ interface CompanionV2HostRuntime {
   readonly threadSummaries: CompanionThreadSummaryStore;
   /** Owner-gated read/write/capability service over the same stores. */
   readonly coreMemoryService: CompanionCoreMemoryService;
+  /** Manual owner-triggered summary orchestration over the summary/companion stores. */
+  readonly threadSummaryService: CompanionThreadSummaryService;
   readonly stream?: {
     readonly broker: CompanionTurnStreamBroker;
     readonly cancellation: CompanionTurnCancellationRegistry;
@@ -2122,6 +2164,18 @@ function bootRuntime(
           actionStore,
           ownerId: COMPANION_V2_OWNER_ID,
         });
+        // Manual-only real model adapter: constructed only inside the explicit opt-in V2 path.
+        // No generation runs here; ask/commit never call this service. Live llm/default model
+        // getters are used so a later-mounted DSH llm becomes available without a reboot.
+        const threadSummaryService = new CompanionThreadSummaryService({
+          summaryStore: threadSummaryStore,
+          companionStore,
+          generate: createCompanionThreadSummaryGenerator({
+            llm: dynamicLlm,
+            agents: agentsSvc,
+            agentDefaultModel: dynamicDefaultModel,
+          }),
+        });
         const contextV2: CompanionContextV2Options = {
           selfStore,
           coreMemoryStore,
@@ -2136,6 +2190,7 @@ function bootRuntime(
           coreMemory: coreMemoryStore,
           coreMemoryService,
           threadSummaries: threadSummaryStore,
+          threadSummaryService,
           ...(stream ? { stream } : {}),
         };
         ctx.logger?.info?.(
@@ -2159,6 +2214,7 @@ function bootRuntime(
   const companionCoreMemory = companionV2Runtime?.coreMemory;
   const companionCoreMemoryService = companionV2Runtime?.coreMemoryService;
   const companionThreadSummaries = companionV2Runtime?.threadSummaries;
+  const companionThreadSummaryService = companionV2Runtime?.threadSummaryService;
   let desktopPresence: DesktopPresenceExporter | undefined;
   if (process.env.SUPERFISH_DESKTOP_PRESENCE === "1") {
     const presenceLog = (level: "info" | "warn", event: string, fields: Record<string, unknown> = {}) => {
@@ -2239,6 +2295,7 @@ function bootRuntime(
     home,
     ...(companionSelf ? { companionSelf } : {}),
     ...(companionCoreMemoryService ? { companionCoreMemoryService } : {}),
+    ...(companionThreadSummaryService ? { companionThreadSummaryService } : {}),
     prefix,
     engine: panelEngine,
     ctx,
@@ -2594,6 +2651,7 @@ function bootRuntime(
     ...(companionCoreMemory ? { companionCoreMemory } : {}),
     ...(companionCoreMemoryService ? { companionCoreMemoryService } : {}),
     ...(companionThreadSummaries ? { companionThreadSummaries } : {}),
+    ...(companionThreadSummaryService ? { companionThreadSummaryService } : {}),
     desktopPresence,
     toolRegistrationErrors: disposeSteeringTools.registrationErrors,
     dispose,
