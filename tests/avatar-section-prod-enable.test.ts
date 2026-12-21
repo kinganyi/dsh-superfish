@@ -109,22 +109,24 @@ describe("AvatarSection 准备驻点并绑定端点", () => {
     const onOverviewChanged = vi.fn();
     render(createElement(AvatarSection, { ...baseProps, onNotice, onError, onOverviewChanged }));
 
-    const memberTrigger = await screen.findByRole("button", { name: "选择要绑定的成员" });
-    const nodeTrigger = screen.getByRole("button", { name: "选择要绑定的驻点" });
+    const memberTrigger = await screen.findByRole("button", { name: "选择要让哪个岗位开通远端分身" });
+    const nodeTrigger = screen.getByRole("button", { name: "选择替它干活的远程电脑" });
     await waitFor(() => expect(memberTrigger.textContent ?? "").toContain("演示项目 · 演示 BOT · 执行成员"));
-    expect(nodeTrigger.textContent ?? "").toContain("演示驻点 · 10.0.0.5 · avatar · avatar1b");
+    expect(nodeTrigger.textContent ?? "").toBe("演示驻点");
+    expect(nodeTrigger.textContent ?? "").not.toContain("10.0.0.5");
+    expect(nodeTrigger.textContent ?? "").not.toContain("avatar1b");
     const checkbox = screen.getByRole("checkbox") as HTMLInputElement;
     expect(checkbox.checked).toBe(true);
-    expect(screen.getByText(/安装\/更新驻点组件（R2 \/ MCP 桥 \/ ACL 探针 \/ 公钥信任）/)).toBeTruthy();
+    expect(screen.getByText(/自动安装或更新这台远程电脑上的运行组件/)).toBeTruthy();
 
-    const submit = await screen.findByRole("button", { name: "准备驻点并绑定端点" }) as HTMLButtonElement;
+    const submit = await screen.findByRole("button", { name: "开通远端分身" }) as HTMLButtonElement;
     await waitFor(() => expect(submit.disabled).toBe(false));
     fireEvent.click(submit);
     await waitFor(() => expect(posts).toHaveLength(1));
     expect(posts[0]!.url).toBe("/superfish/api/avatars/endpoints");
     expect(posts[0]!.method).toBe("POST");
     expect(posts[0]!.body).toEqual({ membershipId: "mem_1", nodeId: "node_1", provision: true });
-    await waitFor(() => expect(onNotice).toHaveBeenCalledWith(expect.stringContaining("绑定")));
+    await waitFor(() => expect(onNotice).toHaveBeenCalledWith(expect.stringContaining("开通成功")));
     await waitFor(() => expect(overviewCalls()).toBeGreaterThanOrEqual(2));
     expect(onError.mock.calls.every((args) => args[0] === null)).toBe(true);
     expect(onOverviewChanged).toHaveBeenCalledTimes(1);
@@ -136,7 +138,7 @@ describe("AvatarSection 准备驻点并绑定端点", () => {
     const checkbox = await screen.findByRole("checkbox") as HTMLInputElement;
     fireEvent.click(checkbox);
     expect(checkbox.checked).toBe(false);
-    const submit = screen.getByRole("button", { name: "仅探测并绑定端点" }) as HTMLButtonElement;
+    const submit = screen.getByRole("button", { name: "开通远端分身" }) as HTMLButtonElement;
     await waitFor(() => expect(submit.disabled).toBe(false));
     fireEvent.click(submit);
     await waitFor(() => expect(posts).toHaveLength(1));
@@ -147,7 +149,7 @@ describe("AvatarSection 准备驻点并绑定端点", () => {
     const { posts } = stubFetch({ failPost: true });
     const onError = vi.fn();
     render(createElement(AvatarSection, { ...baseProps, onError }));
-    const submit = await screen.findByRole("button", { name: "准备驻点并绑定端点" }) as HTMLButtonElement;
+    const submit = await screen.findByRole("button", { name: "开通远端分身" }) as HTMLButtonElement;
     await waitFor(() => expect(submit.disabled).toBe(false));
     fireEvent.click(submit);
     await waitFor(() => expect(posts).toHaveLength(1));
@@ -159,9 +161,39 @@ describe("AvatarSection 准备驻点并绑定端点", () => {
   it("shows explicit empty-candidate hints and disables submit when no member/node is available", async () => {
     stubFetch({ options: { enabled: true, memberships: [], nodes: [] } });
     render(createElement(AvatarSection, baseProps));
-    expect(await screen.findByText(/暂无可用成员/)).toBeTruthy();
-    expect(screen.getByText(/暂无可用驻点/)).toBeTruthy();
-    const button = screen.getByRole("button", { name: "准备驻点并绑定端点" }) as HTMLButtonElement;
+    expect(await screen.findByText(/当前没有可开通的岗位/)).toBeTruthy();
+    expect(screen.getByText(/当前没有可用的远程电脑/)).toBeTruthy();
+    const button = screen.getByRole("button", { name: "开通远端分身" }) as HTMLButtonElement;
     expect(button.disabled).toBe(true);
+  });
+
+  it("shows friendly project/role/device names on bound cards and hides internal ids", async () => {
+    const overviewWithEndpoint = {
+      ...overview,
+      endpoints: [{
+        endpoint: {
+          endpointId: "ave_internal-secret-id", membershipId: "mem_1", projectId: "prj_1", nodeId: "stn_internal-id",
+          avatarState: "idle", enabled: true, protocolVersion: 2, remoteSessionId: null, fencingToken: 1,
+        },
+        display: {
+          projectName: "言纹", botName: "超级肥鱼", membershipTitle: "项目经理",
+          membershipRole: "pm", nodeName: "船长花园五只猫会议室",
+        },
+        displayState: "idle", enabled: true, activeJob: null, pendingBridgeCount: 0, pendingInboxCount: 0,
+      }],
+    };
+    const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit): Promise<FakeResponse> => {
+      const url = String(input);
+      const method = String(init?.method ?? "GET").toUpperCase();
+      if (url === "/superfish/api/avatars/overview" && method === "GET") return Promise.resolve(jsonResponse(overviewWithEndpoint));
+      if (url === "/superfish/api/avatars/bind-options" && method === "GET") return Promise.resolve(jsonResponse(bindOptions));
+      throw new Error(`unexpected fetch ${method} ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(createElement(AvatarSection, baseProps));
+    expect(await screen.findByText("言纹 · 超级肥鱼（项目经理）")).toBeTruthy();
+    expect(screen.getByText(/派驻设备：船长花园五只猫会议室/)).toBeTruthy();
+    expect(screen.queryByText(/ave_internal-secret-id/)).toBeNull();
+    expect(screen.queryByText(/stn_internal-id/)).toBeNull();
   });
 });
