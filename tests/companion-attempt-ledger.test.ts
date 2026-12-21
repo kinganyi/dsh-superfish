@@ -177,21 +177,23 @@ function usage() {
   return { inputTokens: 11, outputTokens: 22, cacheReadTokens: 3, cacheWriteTokens: 4, reasoningTokens: 5 };
 }
 
-describe("0027 control migration: schema, constraints and v26→v27 preservation", () => {
-  it("M1: manifest is control v27 / 40 SQL files; additive schema has safe columns, indexes and triggers", () => {
+describe("0027 control migration: schema, constraints and v26→v28 preservation", () => {
+  it("M1: manifest is control v28 / 41 SQL files; additive schema has safe columns, indexes and triggers", () => {
     const control = loadMigrations("control");
-    expect(control).toHaveLength(27);
+    expect(control).toHaveLength(28);
     expect(control[25]!.version).toBe(26);
     expect(control[25]!.name).toBe("0026_v41_companion_action_capabilities.sql");
     expect(control[26]!.version).toBe(27);
     expect(control[26]!.name).toBe(MIGRATION_NAME);
+    expect(control[27]!.version).toBe(28);
+    expect(control[27]!.name).toBe("0028_v43_companion_core_memory.sql");
     expect(loadMigrations("memory")).toHaveLength(9);
     expect(loadMigrations("corpus")).toHaveLength(4);
-    expect(control.length + 9 + 4).toBe(40);
+    expect(control.length + 9 + 4).toBe(41);
 
     const db = memoryDb();
-    expect(ensureMigrations(db, "control")).toEqual({ applied: 27, version: 27 });
-    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(27);
+    expect(ensureMigrations(db, "control")).toEqual({ applied: 28, version: 28 });
+    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(28);
     expect(db.prepare("PRAGMA integrity_check").get()?.integrity_check).toBe("ok");
     expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
 
@@ -245,7 +247,7 @@ describe("0027 control migration: schema, constraints and v26→v27 preservation
     expect(Number(turnIdx?.partial)).toBe(1);
   });
 
-  it("M2: a real v26 database upgrades to v27 losslessly; old profile/thread/message/record/capability stay byte-identical", () => {
+  it("M2: a real v26 database upgrades to v28 losslessly; old profile/thread/message/record/capability stay byte-identical", () => {
     const dir = tempDir("sf-attempt-upgrade-");
     const file = join(dir, "control.sqlite");
     const raw = new DatabaseSync(file);
@@ -284,16 +286,20 @@ describe("0027 control migration: schema, constraints and v26→v27 preservation
     raw.close();
 
     const db = openFileDb(file);
-    expect(ensureMigrations(db, "control")).toEqual({ applied: 1, version: 27 });
-    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(27);
+    expect(ensureMigrations(db, "control")).toEqual({ applied: 2, version: 28 });
+    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(28);
     for (const table of tables) {
       expect(db.prepare(`SELECT * FROM ${table}`).all()).toEqual(before[table]);
     }
     const ledger = db.prepare("SELECT name, checksum FROM sf_migrations WHERE version=27").get();
     expect(ledger?.name).toBe(MIGRATION_NAME);
     expect(ledger?.checksum).toBe(all[26]!.checksum);
+    const ledger28 = db.prepare("SELECT name, checksum FROM sf_migrations WHERE version=28").get();
+    expect(ledger28?.name).toBe("0028_v43_companion_core_memory.sql");
+    expect(ledger28?.checksum).toBe(all[27]!.checksum);
     expect(count(db, "sf_companion_attempts")).toBe(0);
     expect(count(db, "sf_companion_model_runs")).toBe(0);
+    expect(count(db, "sf_companion_core_memory")).toBe(0);
     expect(new CompanionStore(db).getMessage("cm_old")?.text).toBe("旧消息正文");
     const clock = makeClock(BASE);
     const store = openStore(db, clock);
@@ -1120,8 +1126,8 @@ describe("safe reads, restart recovery and owner isolation", () => {
     expect(store2.get(finalAttempt.id)).toEqual(finalBefore);
     expect(store2.getModelRun(finalAttempt.id)).toEqual(runBefore);
     expect(store2.get(cancelled.id)).toMatchObject({ state: "cancelled", errorCode: "owner_cancelled", version: 2 });
-    expect(count(second, "sf_migrations", "version=27")).toBe(1);
-    expect(count(second, "sf_migrations")).toBe(27);
+    expect(count(second, "sf_migrations", "version=28")).toBe(1);
+    expect(count(second, "sf_migrations")).toBe(28);
     expectFail(store2.cancel(finalAttempt.id, { reasonCode: "owner_cancelled" }), "INVALID_STATE");
     expectFail(store2.markSent(finalAttempt.id), "INVALID_STATE");
     expectFail(store2.markSent(cancelled.id), "INVALID_STATE");

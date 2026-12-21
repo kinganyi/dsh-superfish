@@ -157,9 +157,9 @@ await test("R09-1 FK violation rolls back 0017 atomically, reports structured er
       const out = ensureMigrations(db, "control");
       // 0017 now passes, then Wave2's additive 0018 (indexes), 0019 (store-schema adoption),
       // ADR-2's 0020 (thin delegation ledger) and 0021 (BOT kind) follow in the same forward pass.
-      assert.equal(out.version, 27);
-      // 0017..0027 inclusive = 11 forward migrations applied in this pass.
-      assert.equal(out.applied, 11);
+      assert.equal(out.version, 28);
+      // 0017..0028 inclusive = 12 forward migrations applied in this pass.
+      assert.equal(out.applied, 12);
       assert.equal(verifyMigrations(db, "control").ok, true);
       assert.equal(db.prepare("PRAGMA foreign_key_check").all().length, 0);
       const rootFk = db.prepare("PRAGMA foreign_key_list(sf_kr_deliveries)").all().find((r) => r.from === "root_id");
@@ -214,7 +214,7 @@ await test("R09-1b SQL failure mid 0017 rolls back DDL/ledger and restores conne
     db = openSqlite(join(dir2, "control.sqlite"));
     try {
       db.exec("PRAGMA foreign_keys = OFF;");
-  assert.equal(ensureMigrations(db, "control").version, 27);
+      assert.equal(ensureMigrations(db, "control").version, 28);
       assert.equal(Number(db.prepare("PRAGMA foreign_keys").get().foreign_keys), 0, "caller's original FK OFF mode is preserved, not silently switched ON");
     } finally { db.close(); }
   } finally { safeRm(dir2); }

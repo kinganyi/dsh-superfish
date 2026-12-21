@@ -577,6 +577,38 @@ export type {
   RecoverStaleCompanionAttemptsResult,
 } from "../domain/companion-attempt.ts";
 export type { CompanionAttemptStoreOptions } from "../storage/companion-attempt-store.ts";
+// Phase2 P2: bounded owner-approved Companion core memory contracts/store for later owner
+// service and ContextAssembler wiring. No route, service, prompt injection or model call here.
+export {
+  COMPANION_CORE_MEMORY_AUTHOR_KINDS,
+  COMPANION_CORE_MEMORY_CATEGORIES,
+  COMPANION_CORE_MEMORY_LIMITS,
+  COMPANION_CORE_MEMORY_STATUSES,
+  CompanionCoreMemoryError,
+  isCompanionCoreMemoryCategory,
+  isCompanionCoreMemoryStatus,
+} from "../domain/companion-core-memory.ts";
+export { CompanionCoreMemoryStore } from "../storage/companion-core-memory-store.ts";
+export type {
+  CompanionCoreMemoryAuthorKind,
+  CompanionCoreMemoryCategory,
+  CompanionCoreMemoryContext,
+  CompanionCoreMemoryContextItem,
+  CompanionCoreMemoryEntry,
+  CompanionCoreMemoryErrorCode,
+  CompanionCoreMemoryStatus,
+} from "../domain/companion-core-memory.ts";
+export type {
+  ApproveCoreMemoryProposalOptions,
+  CompanionCoreMemoryHistoryOptions,
+  CompanionCoreMemoryListOptions,
+  CompanionCoreMemoryStoreOptions,
+  CreateOwnerCoreMemoryInput,
+  ProposeCompanionCoreMemoryInput,
+  RejectCoreMemoryProposalOptions,
+  RetireCoreMemoryEntryOptions,
+  WithdrawCoreMemoryProposalOptions,
+} from "../storage/companion-core-memory-store.ts";
 export {
   admissionStateLookupFromEngine,
   DesktopChatError,

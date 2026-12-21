@@ -468,7 +468,7 @@ await test("T1. fresh control schema v23 + schema_edition v3.2-unified + members
   const st = SqliteStorage.open({ dataDir: dir });
   try {
     const h = st.getMigrationHealth();
-  eq(h.control.version, 27, "control schema version = 27");
+  eq(h.control.version, 28, "control schema version = 28");
     eq(String(st.controlDb.prepare("SELECT value FROM sf_meta WHERE key = 'schema_edition'").get()?.value ?? ""), "v3.2-unified");
     const tables = st.controlDb
       .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('sf_runtime_nodes','sf_station_tasks') ORDER BY name")
@@ -503,7 +503,7 @@ await test("T1. fresh control schema v23 + schema_edition v3.2-unified + members
   }
   const st2 = SqliteStorage.open({ dataDir: dir });
   try {
-  eq(st2.getMigrationHealth().control.version, 27, "reopen stays v27");
+  eq(st2.getMigrationHealth().control.version, 28, "reopen stays v28");
   } finally {
     st2.close();
   }
