@@ -31,6 +31,7 @@ import type { ActorKind } from "../domain/executors-policy.ts";
 import { nowIso } from "../domain/ids.ts";
 import type { DomainResult } from "../domain/types.ts";
 import type { ChannelNotifier } from "./channel-notifier.ts";
+import type { SessionAlert } from "./dsh-session-alerts.ts";
 import type { ExternalExecutorRunner } from "./external-executor-runner.ts";
 import type { HostContextLike } from "./host-ctx.ts";
 import type { QuestionRouterController } from "./question-waterfall.ts";
@@ -60,6 +61,14 @@ export interface WebServerLike {
     handler: (req: IncomingMessage, res: ServerResponse, peer?: WebServerPeerLike) => void | Promise<void>;
     auth?: "anonymous" | "required" | "deny";
   }): () => void;
+}
+
+/**
+ * Phase II P4: read-only view of the host's single in-memory DSH session-alert tracker.
+ * Routes may only take `activeItems()` snapshots; they never resolve, clear or ack alerts.
+ */
+export interface SessionAlertsReadSource {
+  activeItems(): readonly SessionAlert[];
 }
 
 export interface ApiEnvelope<T = unknown> {
@@ -106,6 +115,12 @@ export interface PanelRouteDeps {
   readonly companionForgetService?: import("../app/companion-forget-service.ts").CompanionForgetService;
   /** Phase II P3 owner-only tool-capability configuration service; present only with enabled Companion V2 runtime. */
   readonly companionToolCapabilitiesService?: import("../app/companion-tool-capabilities-service.ts").CompanionToolCapabilitiesService;
+  /**
+   * Phase II P4 owner-only main-panel session alerts: the host's existing in-memory
+   * `DshSessionAlerts` instance (read-only accessor), injected unconditionally. Collection
+   * still only attaches when the existing desktop-presence collector is enabled.
+   */
+  readonly sessionAlerts?: SessionAlertsReadSource;
   /** Production enable: station provisioner + current-build asset provider (injectable for tests). */
   readonly avatarProvisioner?: import("../app/avatar-provisioner.ts").AvatarStationProvisioner;
   readonly avatarAssets?: import("../app/avatar-assets.ts").AvatarStationAssetProvider;

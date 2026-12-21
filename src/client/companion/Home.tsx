@@ -18,6 +18,11 @@ import { CapabilityCenter } from "./CapabilityCenter.tsx";
 import { Journal } from "./Journal.tsx";
 import { Conversation } from "./Conversation.tsx";
 import { ThreadSummarySheet } from "./ThreadSummarySheet.tsx";
+import { SessionAlertsCenter } from "./SessionAlertsCenter.tsx";
+import { fetchSessionAlerts } from "./session-alerts-client.ts";
+import { normalizeSessionAlertViews, type SessionAlertView } from "../../domain/session-alert-view.ts";
+import type { FetchResult } from "../api.ts";
+import type { OpenSessionHandler } from "../utils/sessionOpen.ts";
 import { localTime, modelLabel, personal, type Shelf } from "./client.ts";
 import { homeStyles } from "./styles.ts";
 
@@ -28,6 +33,7 @@ interface Props {
   onTheme: (t: ThemeMode) => void;
   onNavigate: (tab: ConsoleTabId,key?:string) => void;
   onSource: (kind:string,id:string) => void;
+  openSession?: OpenSessionHandler;
 }
 type Sheet = {shelf: Shelf; draft?: CompanionRecordInput; selected?: string};
 const prompts = [
@@ -67,6 +73,7 @@ export function Home(props:Props):ReactNode {
   const {active,quick,onClose,onNavigate,onTheme,onSource}=props;
   const visible=active||quick;
   const [data,setData]=useState<HomeSnapshot|null>(null);
+  const [sessionAlerts,setSessionAlerts]=useState<readonly SessionAlertView[]>([]);
   const [sheet,setSheet]=useState<Sheet|null>(null);
   const [identity,setIdentity]=useState(false);
   const [selfOpen,setSelfOpen]=useState(false);
@@ -102,7 +109,20 @@ export function Home(props:Props):ReactNode {
 
   const refresh=useCallback(async()=>{
     const token=++seq.current;
-    const result=await personal.home();
+    // Alerts ride on Home's existing 30 s refresh, in parallel with the home snapshot. A slow,
+    // failing or missing alerts source never blocks or fails the home page; nothing auto-opens.
+    void (async()=>{
+      try{
+        const alertsResult=await fetchSessionAlerts();
+        if(token!==seq.current)return;
+        setSessionAlerts(alertsResult.ok?normalizeSessionAlertViews(alertsResult.data):[]);
+      }catch{
+        if(token===seq.current)setSessionAlerts([]);
+      }
+    })();
+    let result:FetchResult<HomeSnapshot>;
+    try{ result=await personal.home(); }
+    catch{ result={ok:false,code:"COMPANION_ERROR",message:"主页暂时无法打开，请稍后重试。"}; }
     if(token!==seq.current) return;
     if(result.ok) setData(result.data);
     else setError(result);
@@ -289,6 +309,7 @@ export function Home(props:Props):ReactNode {
             </li>)}
           </ul>
         </section>}
+        <SessionAlertsCenter alerts={sessionAlerts} openSession={props.openSession}/>
         <div className="sf-hm-desk">
           <section>
             <div className="sf-hm-row"><strong><Glyph name="history"/>最近对话</strong>

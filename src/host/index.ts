@@ -2441,6 +2441,7 @@ function bootRuntime(
     ...(avatarAssets ? { avatarAssets } : {}),
     channelNotifier,
     questionRouter,
+    sessionAlerts,
     steeringDispatcher,
     getWorkspaceRegistry,
     corpusIngestClient,

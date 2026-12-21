@@ -404,7 +404,7 @@ export function SuperfishMainPanel(props: {
         {/* Keep-Alive: a visited tab stays mounted and is toggled by `display`,
             so re-entry is instant (state, scroll, selected rows and drafts all
             survive) while `isActive` gates polling and hidden requests. */}
-        <Home active={activeTab === "home"} quick={quick} onClose={() => setQuick(false)}
+        <Home active={activeTab === "home"} quick={quick} onClose={() => setQuick(false)} openSession={props.openSession}
           onTheme={setThemeMode} onNavigate={(tab, key) => {
             if (tab === "projects" && key) setRequestedProject({ key });
             activateTab(tab);

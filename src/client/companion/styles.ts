@@ -72,6 +72,21 @@ export const homeStyles = `
 .sf-hm-suggestion-validity .sf-input {width:auto;min-height:32px;padding:4px 8px}
 .sf-hm-suggestion-actions {gap:8px;flex-wrap:wrap}
 .sf-hm-suggestion-actions .sf-btn {min-height:32px}
+.sf-hm-alerts {margin:0 3px 24px;padding:14px 16px 6px;border:1px solid var(--sf-border);border-radius:14px;background:var(--sf-surface);box-shadow:0 6px 18px #12313a0b;min-width:0}
+.sf-hm-alert-list {list-style:none;margin:0;padding:0}
+.sf-hm-alert {display:flex;align-items:center;gap:12px;padding:11px 2px;min-width:0}
+.sf-hm-alert+.sf-hm-alert {border-top:1px solid var(--sf-hairline)}
+.sf-hm-alert-main {display:flex;flex:1;flex-direction:column;gap:5px;min-width:0}
+.sf-hm-alert-meta {display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;font-size:11.5px;color:var(--sf-ink-3)}
+.sf-hm-alert-kind {flex:none;padding:1px 8px;border-radius:999px;background:var(--sf-zone-soft);color:var(--sf-accent);font-size:11px;font-weight:650}
+.sf-hm-alert[data-kind=error] .sf-hm-alert-kind {color:var(--sf-danger)}
+.sf-hm-alert[data-kind=waiting_approval] .sf-hm-alert-kind {color:var(--sf-warn)}
+.sf-hm-alert-priority {flex:none}
+.sf-hm-alert-meta time {flex:none;font:11px var(--sf-font-mono)}
+.sf-hm-alert-title {margin:0;font-size:13.5px;font-weight:560;line-height:1.55;overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.sf-hm-alert>.sf-btn {flex:none;min-height:32px}
+.sf-hm-alert-muted {flex:none;font-size:11.5px;color:var(--sf-ink-3)}
+.sf-hm-alert-error {margin:6px 0 8px;font-size:12px;color:var(--sf-danger)}
 .sf-hm-desk {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:5cqw;margin:0 3px 18px}
 .sf-hm-desk section {min-width:0}
 .sf-hm-desk .sf-hm-row {justify-content:space-between;padding-bottom:9px;border-bottom:1px solid var(--sf-border)}
@@ -148,6 +163,9 @@ export const homeStyles = `
   .sf-hm-item small {font-size:10px}
   .sf-hm-inbox {padding:12px 12px 4px;margin-bottom:18px}
   .sf-hm-suggestion-actions .sf-btn {flex:1 1 auto}
+  .sf-hm-alerts {padding:12px 12px 4px;margin-bottom:18px}
+  .sf-hm-alert {align-items:flex-start;flex-wrap:wrap}
+  .sf-hm-alert>.sf-btn {margin-left:auto}
 }
 @container sf (max-width:430px) {
   .sf-hm-tools {flex-wrap:nowrap;justify-content:flex-start;overflow-x:auto;max-width:100%;padding-bottom:2px;scrollbar-width:thin}
