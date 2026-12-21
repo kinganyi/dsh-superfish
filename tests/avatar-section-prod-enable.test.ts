@@ -109,15 +109,15 @@ describe("AvatarSection 准备驻点并绑定端点", () => {
     const onOverviewChanged = vi.fn();
     render(createElement(AvatarSection, { ...baseProps, onNotice, onError, onOverviewChanged }));
 
-    const memberSelect = await screen.findByLabelText("选择要绑定的成员") as HTMLSelectElement;
-    const nodeSelect = screen.getByLabelText("选择要绑定的驻点") as HTMLSelectElement;
-    await waitFor(() => expect(memberSelect.value).toBe("mem_1"));
-    expect(nodeSelect.value).toBe("node_1");
+    const memberTrigger = await screen.findByRole("button", { name: "选择要绑定的成员" });
+    const nodeTrigger = screen.getByRole("button", { name: "选择要绑定的驻点" });
+    await waitFor(() => expect(memberTrigger.textContent ?? "").toContain("演示项目 · 演示 BOT · 执行成员"));
+    expect(nodeTrigger.textContent ?? "").toContain("演示驻点 · 10.0.0.5 · avatar · avatar1b");
     const checkbox = screen.getByRole("checkbox") as HTMLInputElement;
     expect(checkbox.checked).toBe(true);
     expect(screen.getByText(/安装\/更新驻点组件（R2 \/ MCP 桥 \/ ACL 探针 \/ 公钥信任）/)).toBeTruthy();
 
-    const submit = screen.getByRole("button", { name: "准备驻点并绑定端点" }) as HTMLButtonElement;
+    const submit = await screen.findByRole("button", { name: "准备驻点并绑定端点" }) as HTMLButtonElement;
     await waitFor(() => expect(submit.disabled).toBe(false));
     fireEvent.click(submit);
     await waitFor(() => expect(posts).toHaveLength(1));
@@ -134,7 +134,6 @@ describe("AvatarSection 准备驻点并绑定端点", () => {
     const { posts } = stubFetch();
     render(createElement(AvatarSection, baseProps));
     const checkbox = await screen.findByRole("checkbox") as HTMLInputElement;
-    await waitFor(() => expect((screen.getByLabelText("选择要绑定的成员") as HTMLSelectElement).value).toBe("mem_1"));
     fireEvent.click(checkbox);
     expect(checkbox.checked).toBe(false);
     const submit = screen.getByRole("button", { name: "仅探测并绑定端点" }) as HTMLButtonElement;
@@ -148,8 +147,7 @@ describe("AvatarSection 准备驻点并绑定端点", () => {
     const { posts } = stubFetch({ failPost: true });
     const onError = vi.fn();
     render(createElement(AvatarSection, { ...baseProps, onError }));
-    await waitFor(() => expect((screen.getByLabelText("选择要绑定的成员") as HTMLSelectElement).value).toBe("mem_1"));
-    const submit = screen.getByRole("button", { name: "准备驻点并绑定端点" }) as HTMLButtonElement;
+    const submit = await screen.findByRole("button", { name: "准备驻点并绑定端点" }) as HTMLButtonElement;
     await waitFor(() => expect(submit.disabled).toBe(false));
     fireEvent.click(submit);
     await waitFor(() => expect(posts).toHaveLength(1));

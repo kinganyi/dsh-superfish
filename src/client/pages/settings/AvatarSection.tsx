@@ -5,6 +5,7 @@
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { fetchSuperfish, jsonRequestInit } from "../../api.ts";
 import { Badge } from "../../components/Primitives.tsx";
+import { SfSelect } from "../../components/SfSelect.tsx";
 
 interface AvatarEndpointSummaryDto {
   readonly endpointId: string;
@@ -252,6 +253,14 @@ export function AvatarSection(props: AvatarSectionProps): ReactNode {
   const retryable = data.bridges.filter((b) => b.status === "answered" && b.resolutionKind === "deferred_resume");
   const memberships = bindOptions ? bindOptions.memberships.filter((m) => !m.endpointId) : [];
   const nodes = bindOptions ? bindOptions.nodes.filter((n) => n.enabled) : [];
+  const memberOptions = memberships.map((m) => ({
+    value: m.membershipId,
+    label: `${m.projectName} · ${m.botName} · ${m.title || m.role}（${m.sessionTitle || m.sessionUid}）`,
+  }));
+  const nodeOptions = nodes.map((n) => ({
+    value: n.nodeId,
+    label: `${n.name} · ${n.host} · ${n.sshUser} · ${n.profile}`,
+  }));
 
   return (
     <div className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
@@ -279,32 +288,30 @@ export function AvatarSection(props: AvatarSectionProps): ReactNode {
             {memberships.length === 0 ? (
               <div style={{ fontSize: 12, color: "var(--sf-ink-3)" }}>暂无可用成员（需要已绑定本地会话且未绑定端点的 active 成员席位）。</div>
             ) : (
-              <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12, color: "var(--sf-ink-2)" }}>
-                成员
-                <select className="sf-input" aria-label="选择要绑定的成员" value={selectedMembershipId}
-                  onChange={(e) => setSelectedMembershipId(e.target.value)}>
-                  {memberships.map((m) => (
-                    <option key={m.membershipId} value={m.membershipId}>
-                      {m.projectName} · {m.botName} · {m.title || m.role}（{m.sessionTitle || m.sessionUid}）
-                    </option>
-                  ))}
-                </select>
-              </label>
+              <div style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12, color: "var(--sf-ink-2)" }}>
+                <span>成员</span>
+                <SfSelect
+                  ariaLabel="选择要绑定的成员"
+                  value={selectedMembershipId}
+                  options={memberOptions}
+                  onChange={setSelectedMembershipId}
+                  style={{ minWidth: 240, width: "100%" }}
+                />
+              </div>
             )}
             {nodes.length === 0 ? (
               <div style={{ fontSize: 12, color: "var(--sf-ink-3)" }}>暂无可用驻点（需要先启用 SSH 驻点节点）。</div>
             ) : (
-              <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12, color: "var(--sf-ink-2)" }}>
-                驻点
-                <select className="sf-input" aria-label="选择要绑定的驻点" value={selectedNodeId}
-                  onChange={(e) => setSelectedNodeId(e.target.value)}>
-                  {nodes.map((n) => (
-                    <option key={n.nodeId} value={n.nodeId}>
-                      {n.name} · {n.host} · {n.sshUser} · {n.profile}
-                    </option>
-                  ))}
-                </select>
-              </label>
+              <div style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12, color: "var(--sf-ink-2)" }}>
+                <span>驻点</span>
+                <SfSelect
+                  ariaLabel="选择要绑定的驻点"
+                  value={selectedNodeId}
+                  options={nodeOptions}
+                  onChange={setSelectedNodeId}
+                  style={{ minWidth: 240, width: "100%" }}
+                />
+              </div>
             )}
             <label style={{ display: "flex", alignItems: "flex-start", gap: 6, fontSize: 12, color: "var(--sf-ink-2)" }}>
               <input type="checkbox" checked={provisionComponents}
