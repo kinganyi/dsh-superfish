@@ -123,6 +123,8 @@ export interface PanelRouteDeps {
   readonly companionForgetService?: import("../app/companion-forget-service.ts").CompanionForgetService;
   /** Phase II P2 owner-only read access to the append-only forget audit (ids/counts/codes only). */
   readonly companionForgetAuditStore?: import("../storage/companion-forget-audit-store.ts").CompanionForgetAuditStore;
+  /** Phase II P2 S2 owner-only read-only provenance view; present only with enabled Companion V2 runtime. */
+  readonly companionProvenanceView?: import("../app/companion-provenance-view.ts").CompanionProvenanceView;
   /** Phase II P3 owner-only tool-capability configuration service; present only with enabled Companion V2 runtime. */
   readonly companionToolCapabilitiesService?: import("../app/companion-tool-capabilities-service.ts").CompanionToolCapabilitiesService;
   /**

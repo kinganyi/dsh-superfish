@@ -141,6 +141,8 @@ interface CompanionForgetReport {
 - 后续（2026-12-22 S1）：append-only `sf_companion_forget_audit` 审计表已由
   `COMPANION-FORGET-AUDIT.md` 接续补上（control v55 / `0040_v55_companion_forget_audit.sql`）；
   它只记 ids/counts/codes，不改本页的 forget 语义。
+- 后续（2026-12-22 S2）：只读 `CompanionProvenanceView` 已由 `COMPANION-PROVENANCE-VIEW.md`
+  接续（owner-only GET 只读汇总，不改 forget 行为，无新 migration）。
 - 未做 SelfRevision 的遗忘传播、rollback taint 清理、通用 provenance DAG 图、数据库/provider KV/
   模型侧映像的物理清除、审计表、自动过期清理、摘要自动重新生成；本次未新增迁移/表。
 - 摘要失效后不会自行 regeneration：需要主人通过既有线程摘要 UI（会话详情里的摘要面板 /

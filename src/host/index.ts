@@ -45,6 +45,7 @@ import {
 } from "../app/companion-summary-auto-scheduler.ts";
 import { CompanionForgetService } from "../app/companion-forget-service.ts";
 import { CompanionForgetAuditStore } from "../storage/companion-forget-audit-store.ts";
+import { CompanionProvenanceView } from "../app/companion-provenance-view.ts";
 import { CompanionChangeLedgerService } from "../app/companion-change-ledger-service.ts";
 import { CompanionCapabilityRegistryStore } from "../storage/companion-capability-registry-store.ts";
 import { CompanionToolCapabilitiesService } from "../app/companion-tool-capabilities-service.ts";
@@ -742,6 +743,21 @@ export type {
   CompanionForgetAuditStoreOptions,
   CompanionForgetAuditThreadRef,
 } from "../storage/companion-forget-audit-store.ts";
+export { CompanionProvenanceView } from "../app/companion-provenance-view.ts";
+export type {
+  CompanionProvenanceAcceptedCandidateLink,
+  CompanionProvenanceAcceptedSuggestionLink,
+  CompanionProvenanceCounts,
+  CompanionProvenanceEdge,
+  CompanionProvenanceForgottenMessage,
+  CompanionProvenanceNode,
+  CompanionProvenanceNodeKind,
+  CompanionProvenanceRecordMeta,
+  CompanionProvenanceSelfTaint,
+  CompanionProvenanceStaleSummary,
+  CompanionProvenanceViewOptions,
+  CompanionProvenanceViewResult,
+} from "../app/companion-provenance-view.ts";
 // Phase II P2: pure derived, read-only owner change ledger over existing pending proposals,
 // active session alerts and non-terminal attention items. No table, write, ack or UI.
 export {
@@ -1142,6 +1158,8 @@ export interface SuperfishRuntimeHandle {
   readonly companionForgetService?: CompanionForgetService;
   /** Append-only forget audit store; present only when Companion V2 is enabled. */
   readonly companionForgetAuditStore?: CompanionForgetAuditStore;
+  /** Read-only provenance view; present only when Companion V2 is enabled. */
+  readonly companionProvenanceView?: CompanionProvenanceView;
   /** Pure derived, read-only owner change ledger (always present; empty when sources are empty). */
   readonly companionChangeLedger: CompanionChangeLedgerService;
   /** Companion tool-capability registry store; present only when Companion V2 is enabled. */
@@ -1480,6 +1498,8 @@ interface CompanionV2HostRuntime {
   readonly forgetService: CompanionForgetService;
   /** Append-only forget audit (ids/counts/codes only) over the same control DB. */
   readonly forgetAuditStore: CompanionForgetAuditStore;
+  /** Read-only provenance view over the same control DB (no writes, no migration). */
+  readonly provenanceView: CompanionProvenanceView;
   /** Tool-capability registry over the same control DB / bound owner (catalog starts empty). */
   readonly capabilityRegistry: CompanionCapabilityRegistryStore;
   /** Safe owner-configuration projection over the capability registry; no executor. */
@@ -2553,6 +2573,7 @@ function bootRuntime(
         // over the same control DB / owner stores already required above. Construction performs
         // no writes and starts no timers; disabled V2 never reaches this line.
         const forgetAuditStore = new CompanionForgetAuditStore(storage.controlDb);
+        const provenanceView = new CompanionProvenanceView(storage.controlDb);
         const forgetService = new CompanionForgetService({
           recordStore: companionStore,
           coreMemoryStore,
@@ -2585,6 +2606,7 @@ function bootRuntime(
           summaryAutoScheduler,
           forgetService,
           forgetAuditStore,
+          provenanceView,
           capabilityRegistry,
           capabilityGateway,
           toolCapabilitiesService,
@@ -2620,6 +2642,7 @@ function bootRuntime(
   const companionSummaryAutoScheduler = companionV2Runtime?.summaryAutoScheduler;
   const companionForgetService = companionV2Runtime?.forgetService;
   const companionForgetAuditStore = companionV2Runtime?.forgetAuditStore;
+  const companionProvenanceView = companionV2Runtime?.provenanceView;
   const companionCapabilityRegistry = companionV2Runtime?.capabilityRegistry;
   const companionCapabilityGateway = companionV2Runtime?.capabilityGateway;
   const companionToolCapabilitiesService = companionV2Runtime?.toolCapabilitiesService;
@@ -2807,6 +2830,7 @@ function bootRuntime(
       : {}),
     ...(companionForgetService ? { companionForgetService } : {}),
     ...(companionForgetAuditStore ? { companionForgetAuditStore } : {}),
+    ...(companionProvenanceView ? { companionProvenanceView } : {}),
     ...(companionToolCapabilitiesService ? { companionToolCapabilitiesService } : {}),
     ...(companionCapabilityGateway ? { companionCapabilityGateway } : {}),
     companionChangeLedger,
@@ -3178,6 +3202,7 @@ function bootRuntime(
     ...(companionSummaryAutoScheduler ? { companionSummaryAutoScheduler } : {}),
     ...(companionForgetService ? { companionForgetService } : {}),
     ...(companionForgetAuditStore ? { companionForgetAuditStore } : {}),
+    ...(companionProvenanceView ? { companionProvenanceView } : {}),
     companionChangeLedger,
     ...(companionCapabilityRegistry ? { companionCapabilityRegistry } : {}),
     ...(companionCapabilityGateway ? { companionCapabilityGateway } : {}),

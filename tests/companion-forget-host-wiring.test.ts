@@ -170,6 +170,7 @@ async function seedEnabledHost(tag: string): Promise<EnabledSeed> {
   appendCleanups(handle);
 
   expect(handle.companionForgetService).toBeInstanceOf(CompanionForgetService);
+  expect(handle.companionProvenanceView).toBeDefined();
   expect(handle.companionCoreMemory).toBeDefined();
   expect(handle.companionThreadSummaries).toBeDefined();
 
@@ -239,6 +240,7 @@ describe("Host opt-in wiring — CompanionForgetService only with enabled Compan
     });
     appendCleanups(handle);
     expect(handle.companionForgetService).toBeUndefined();
+    expect(handle.companionProvenanceView).toBeUndefined();
     expect(handle.companionCoreMemory).toBeUndefined();
     expect(handle.companionThreadSummaries).toBeUndefined();
 
@@ -444,6 +446,29 @@ describe("Host opt-in wiring — CompanionForgetService only with enabled Compan
     expect(handle.companionSelf!.snapshot().taintedRevisionIds).toEqual([revId]);
     expect(handle.companionSelf!.snapshot().activeRevisionId).toBe(revId);
     expect(handle.companionSelf!.snapshot().activeRevision?.status).toBe("active");
+    expect(seed.calls).toHaveLength(1);
+  }, 30_000);
+
+  it("HF07 enabled V2 Host exposes the owner-only read-only provenance route: 200 before and after forget, 403 for pet", async () => {
+    const seed = await seedEnabledHost("prov");
+    const { handle, recordId } = seed;
+    const url = `/superfish/api/companion/provenance?recordId=${encodeURIComponent(recordId)}`;
+    const before = await invokePanel(handle.panelHandler, OWNER_PEER, "GET", url);
+    expect(before.status).toBe(200);
+    expect(before.body.data.record.id).toBe(recordId);
+    expect(before.text).not.toContain(SECRET_RECORD);
+    expect(before.text).not.toContain(SECRET_SUMMARY);
+    const denied = await invokePanel(handle.panelHandler, PET_PEER, "GET", url);
+    expect(denied.status).toBe(403);
+    const forgotten = await invokePanel(handle.panelHandler, OWNER_PEER, "POST", FORGET, { id: recordId });
+    expect(forgotten.status).toBe(200);
+    const after = await invokePanel(handle.panelHandler, OWNER_PEER, "GET", url);
+    expect(after.status).toBe(200);
+    expect(after.body.data.record).toBeNull();
+    expect(after.body.data.forgottenMessages.map((m: any) => m.messageId)).toContain(seed.assistantId);
+    expect(after.body.data.forgetAudits.length).toBe(1);
+    expect(after.text).not.toContain(SECRET_RECORD);
+    expect(after.text).not.toContain(SECRET_SUMMARY);
     expect(seed.calls).toHaveLength(1);
   }, 30_000);
 });

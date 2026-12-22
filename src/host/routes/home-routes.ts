@@ -123,6 +123,21 @@ export async function tryHandleHomeRoutes(ctx: RouteContext): Promise<boolean> {
       const q = sp.get("q")?.trim().slice(0, 160).toWellFormed();
       switch (subpath) {
         case "/companion": return ok(home.snapshot());
+        case "/companion/provenance": {
+          const view = deps.companionProvenanceView;
+          if (!view) return false;
+          const recordId = sp.get("recordId");
+          if (recordId === null || !SAFE_ID_RE.test(recordId)) {
+            ctx.sendJson(400, false, null, { code: "PROVENANCE_INVALID", message: "来源查询的记录标识无效。" });
+            return true;
+          }
+          const result = view.read(recordId);
+          if (result === null) {
+            ctx.sendJson(404, false, null, { code: "PROVENANCE_NOT_FOUND", message: "未找到该记录的来源信息。" });
+            return true;
+          }
+          return ok(result);
+        }
         case "/companion/forget/audit": {
           const audit = deps.companionForgetAuditStore;
           if (!audit) return false;
