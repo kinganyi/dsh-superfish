@@ -183,7 +183,7 @@ describe("migration 0036 — forgotten-message tombstones", () => {
 
     const db = openSqlite(file, { busyTimeoutMs: 5000 });
     cleanups.push(() => { try { db.close(); } catch { /* closed */ } });
-    expect(ensureMigrations(db, "control")).toEqual({ applied: 0, version: 36 });
+    expect(ensureMigrations(db, "control")).toEqual({ applied: 1, version: 36 });
     expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(36);
     expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
     expect(JSON.stringify({
