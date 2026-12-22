@@ -54,6 +54,7 @@ import { CompanionCapabilityGateway } from "../app/companion-capability-gateway.
 import { CompanionCapabilityGrantStore } from "../storage/companion-capability-grant-store.ts";
 import { CompanionCapabilityGrantRequestStore } from "../storage/companion-capability-grant-request-store.ts";
 import { CompanionCapabilityGrantRequestService } from "../app/companion-capability-grant-request-service.ts";
+import { createCompanionToolLoop, type CompanionToolLoop } from "../app/companion-tool-loop.ts";
 import {
   COMPANION_BUILTIN_SYSTEM_STATUS_STABLE_KEY,
   readCompanionBuiltinSystemStatus,
@@ -1093,6 +1094,7 @@ export {
   type CompanionV2DisabledLoadResult,
   type CompanionV2EnabledConfig,
   type CompanionV2EnabledLoadResult,
+  type CompanionV2ToolLoopConfig,
   type LoadCompanionV2ConfigOptions,
 } from "./companion-v2-config.ts";
 export {
@@ -1245,6 +1247,8 @@ export interface SuperfishRuntimeHandle {
   readonly companionCapabilityGateway?: CompanionCapabilityGateway;
   /** Owner-approval request service (pending capability grant requests); present only when Companion V2 is enabled. */
   readonly companionCapabilityGrantRequestService?: CompanionCapabilityGrantRequestService;
+  /** Companion read-only tool loop; present only when Companion V2 and companion-v2.json toolLoop.enabled are both true. */
+  readonly companionToolLoop?: CompanionToolLoop;
   readonly toolRegistrationErrors: readonly string[];
   /** Optional local desktop-shell export; present only when SUPERFISH_DESKTOP_PRESENCE=1. */
   readonly desktopPresence?: DesktopPresenceExporter;
@@ -1593,6 +1597,8 @@ interface CompanionV2HostRuntime {
   readonly capabilityGrantRequestStore: CompanionCapabilityGrantRequestStore;
   /** Owner-approval request service; the only submit/decide/redeem orchestrator for grant requests. */
   readonly capabilityGrantRequestService: CompanionCapabilityGrantRequestService;
+  /** Optional read-only tool loop; constructed only when companion-v2.json sets toolLoop.enabled:true. */
+  readonly companionToolLoop?: CompanionToolLoop;
   readonly stream?: {
     readonly broker: CompanionTurnStreamBroker;
     readonly cancellation: CompanionTurnCancellationRegistry;
@@ -2679,6 +2685,20 @@ function bootRuntime(
           registryStore: capabilityRegistry,
           gateway: capabilityGateway,
         });
+        // Phase II P3 接续: default-off host wiring for the read-only companion tool loop.
+        // The loop is constructed only when the explicit `toolLoop.enabled === true` config switch
+        // is present inside an enabled Companion V2 document (absent/false never reaches here).
+        // It reuses the existing gateway / grant-request service / registry; nothing is written,
+        // no timer starts, no model/provider is called, and no route, host hook or owner policy is
+        // auto-enabled. The returned handle is only reachable to a host caller.
+        const companionToolLoop = companionV2Config.config.toolLoop.enabled
+          ? createCompanionToolLoop({
+            enabled: true,
+            gateway: capabilityGateway,
+            grantRequestService: capabilityGrantRequestService,
+            registryStore: capabilityRegistry,
+          })
+          : undefined;
         // Phase II P2: forget propagation is wired only inside this explicit opt-in V2 block,
         // over the same control DB / owner stores already required above. Construction performs
         // no writes and starts no timers; disabled V2 never reaches this line.
@@ -2724,10 +2744,11 @@ function bootRuntime(
           capabilityGrantRequestStore,
           capabilityGrantRequestService,
           toolCapabilitiesService,
+          ...(companionToolLoop ? { companionToolLoop } : {}),
           ...(stream ? { stream } : {}),
         };
         ctx.logger?.info?.(
-          `[dsh-superfish] Companion V2 已启用（attempt=${String(Boolean(attemptStore))} stream=${String(Boolean(stream))}；token 计数为确定性字符估计，非 provider 精确 tokenizer）。`,
+          `[dsh-superfish] Companion V2 已启用（attempt=${String(Boolean(attemptStore))} stream=${String(Boolean(stream))} toolLoop=${String(Boolean(companionToolLoop))}；token 计数为确定性字符估计，非 provider 精确 tokenizer）。`,
         );
       } catch {
         // Never expose file content, paths or raw store errors; leave the legacy path intact.
@@ -2762,6 +2783,7 @@ function bootRuntime(
   const companionCapabilityGateway = companionV2Runtime?.capabilityGateway;
   const companionCapabilityGrantRequestService = companionV2Runtime?.capabilityGrantRequestService;
   const companionToolCapabilitiesService = companionV2Runtime?.toolCapabilitiesService;
+  const companionToolLoop = companionV2Runtime?.companionToolLoop;
   // Opt-in auto-summary timer lifecycle: only a stored owner policy with enabled=true starts an
   // interval. Disabled/default (no row) allocates no timer at all. A successful owner POST
   // invokes the refresh hook; a disabled tick also clears the timer. It is unref'ed and cleared
@@ -3197,6 +3219,7 @@ function bootRuntime(
     // In-memory replay buffers have no timer; expire and remove every known session at teardown.
     // Active inquiries observe the HomeService abort above and unregister their cancel handles.
     try { companionV2Runtime?.stream?.broker.sweep(Number.MAX_SAFE_INTEGER); } catch { /* ignore */ }
+    try { companionV2Runtime?.companionToolLoop?.dispose(); } catch { /* ignore */ }
     try { sessionSyncAbort.abort(); } catch { /* ignore */ }
     try { disposeRoutes(); } catch { /* ignore */ }
     try { disposeScheduleAiTask(); } catch { /* ignore */ }
@@ -3326,6 +3349,7 @@ function bootRuntime(
     ...(companionCapabilityRegistry ? { companionCapabilityRegistry } : {}),
     ...(companionCapabilityGateway ? { companionCapabilityGateway } : {}),
     ...(companionCapabilityGrantRequestService ? { companionCapabilityGrantRequestService } : {}),
+    ...(companionToolLoop ? { companionToolLoop } : {}),
     desktopPresence,
     ...(sessionOpenTickets ? { sessionOpenTickets } : {}),
     toolRegistrationErrors: disposeSteeringTools.registrationErrors,

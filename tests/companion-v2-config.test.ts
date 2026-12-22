@@ -249,4 +249,56 @@ describe("Companion V2 local config — default off and strict validation", () =
       enabled: false, reason: "invalid", code: "not_a_file",
     });
   });
+
+  it("C16: toolLoop is optional and normalizes to disabled when absent", () => {
+    const result = loadCompanionV2Config(configDir(enabled()));
+    expect(result.enabled).toBe(true);
+    if (!result.enabled) throw new Error("expected enabled result");
+    expect(result.config.toolLoop).toEqual({ enabled: false });
+  });
+
+  it("C17: toolLoop.enabled true round-trips; false and empty object normalize to disabled", () => {
+    const cases: Array<[Record<string, unknown>, boolean]> = [
+      [{ enabled: true }, true],
+      [{ enabled: false }, false],
+      [{}, false],
+    ];
+    for (const [toolLoop, expected] of cases) {
+      const result = loadCompanionV2Config(configDir({ ...enabled(), toolLoop }));
+      expect(result.enabled).toBe(true);
+      if (!result.enabled) throw new Error("expected enabled result");
+      expect(result.config.toolLoop.enabled).toBe(expected);
+    }
+  });
+
+  it("C18: non-object toolLoop values reject the whole document with invalid_tool_loop", () => {
+    for (const toolLoop of [null, [], "true", 1, true]) {
+      expect(loadCompanionV2Config(configDir({ ...enabled(), toolLoop }))).toEqual({
+        enabled: false, reason: "invalid", code: "invalid_tool_loop",
+      });
+    }
+  });
+
+  it("C19: toolLoop only accepts the enabled key and never accepts a non-boolean enabled", () => {
+    expect(loadCompanionV2Config(configDir({
+      ...enabled(), toolLoop: { enabled: true, model: "x" },
+    }))).toEqual({ enabled: false, reason: "invalid", code: "unknown_key" });
+    for (const value of ["true", 1, null]) {
+      expect(loadCompanionV2Config(configDir({ ...enabled(), toolLoop: { enabled: value } }))).toEqual({
+        enabled: false, reason: "invalid", code: "invalid_type",
+      });
+    }
+  });
+
+  it("C20: a disabled document ignores an arbitrary toolLoop value (never parsed or enabled)", () => {
+    expect(loadCompanionV2Config(configDir({ enabled: false, toolLoop: "whatever" }))).toEqual({
+      enabled: false, reason: "disabled",
+    });
+  });
+
+  it("C21: a toolLoop-enabled document still requires the full valid enabled context", () => {
+    expect(loadCompanionV2Config(configDir({ enabled: true, toolLoop: { enabled: true } }))).toEqual({
+      enabled: false, reason: "invalid", code: "invalid_context",
+    });
+  });
 });

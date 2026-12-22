@@ -6,6 +6,11 @@
 
 本文记录 Companion 只读工具循环的**最小、默认关闭**模块：`src/app/companion-tool-loop.ts`，
 配套 fake-LLM 单测 `tests/companion-tool-loop.test.ts`（44 个 `it`）。
+2026-12-23 Phase II P3 接续补上 Host 可选接线（默认关闭）：`src/host/companion-v2-config.ts`
+新增 `companionV2.toolLoop.enabled`（即 `companion-v2.json` 的 `toolLoop: { enabled: boolean }`，
+缺省 false），`src/host/index.ts` 在同时显式开启时构造 `CompanionToolLoop` 并挂在可选句柄
+`SuperfishRuntimeHandle.companionToolLoop`；配套 `tests/companion-tool-loop-host-wiring.test.ts`
+（12 个 `it`）。详见 §5.1。
 
 它把已经存在、尚未互相接线的积木接成一条可测的端到端链：
 
@@ -15,12 +20,16 @@ DSH AgentLoop / Tools → 只读 capability（superfish_system_status）
   → tool result → final
 ```
 
-**本批不接生产宿主。** `src/host/index.ts` 只追加 26 行 re-export（导出本模块的符号/类型，无
-任何调用、无构造、无行为变化）；没有在 `bootRuntime`/`companionV2Runtime` 构造，没有改
-`src/host/companion-v2-config.ts`，没有新增 config 字段、环境变量、HTTP 路由或 UI。模块只能被显式
-`createCompanionToolLoop({ enabled: true, ... })` 唤起；`enabled` 缺省、`false` 或任何非字面
-`true` 都直接返回 `null`（见 §1）。因此现有 Companion 对话、Direct/V2 与 `streamLlmText` 的默认
-路径完全不变（未改 `llm-runtime-helper.ts`）。
+**Phase II P3 接续已完成 Host 可选接线，但默认仍关闭。** `src/host/companion-v2-config.ts` 的
+`CompanionV2EnabledConfig` 新增 `toolLoop: { enabled: boolean }`，缺省归一为 `{ enabled: false }`；
+只有 `companion-v2.json` 根 `enabled:true` 且 `toolLoop.enabled === true` 时，`src/host/index.ts`
+的 `bootRuntime` 才在既有 Companion V2 block 内用已有 `capabilityGateway` /
+`capabilityGrantRequestService` / `capabilityRegistry` 调 `createCompanionToolLoop({ enabled: true,
+... })`，并把实例挂在可选句柄 `SuperfishRuntimeHandle.companionToolLoop`。默认/缺省/false/整个 V2
+未启用时**不调用 `createCompanionToolLoop`，句柄为 `undefined`，零构造零效果**。接线边界见 §5.1：
+不调用 `installCompanionToolLoop`、不注册工具或 host hook、不改 agent setup、不增 route/UI、
+不接 model/provider、也不自动启用任何 owner policy。现有 Companion 对话、Direct/V2 与
+`streamLlmText` 的默认路径完全不变（未改 `llm-runtime-helper.ts`）。
 
 **不接真实 provider / 不写生产。** 没有真实模型调用、网络、profile、生产 DB、真实 DSH 包导入；
 测试全部是 `:memory:` SQLite + 脚本化 fake LLM + 内存里的 DSH 合约形状 harness。真实 rc.4
@@ -205,15 +214,60 @@ node <dsh-root>/node_modules/vitest/vitest.mjs run --root . tests/companion-tool
 # 全量：node scripts/verify-vitest.mjs
 ```
 
-本批实测：`typecheck` PASS (0 errors)；`tests/companion-tool-loop.test.ts` **44 passed (44)**。
+本轮实测（Phase II P3 接续后）：`typecheck` PASS (0 errors)；`tests/companion-tool-loop.test.ts`
+**44 passed (44)**；`tests/companion-tool-loop-host-wiring.test.ts` **12 passed (12)**；
+`tests/companion-v2-config.test.ts` **21 passed (21)**。
+本轮 gates：`build` + `build-artifact-check` PASS；`boundary-check` / `copy-lint` / `privacy-check`
+/ `host-upgrade-check` 全 PASS；`verify-vitest` 114 files / 1817 tests PASS；`verify-all --only`
+6/6 静态门 PASS（子集，非全量）。
 
-## 5. 没做 / 留给接线
+## 5. 首版没做 / 留给接线（§5.1 已接续 Host 可选接线）
 
-- **无 host 接线**：没有在 `bootRuntime`/`companionV2Runtime` 构造；没有新 `companion-v2.json`
-  字段/开关读取器；没有 `ctx.on("tools/pre-execute")` / `approval/request` 的真实注册调用。
+- **首版无 host 接线（§5.1 已补默认关闭的可选句柄）**：首版没有在
+  `bootRuntime`/`companionV2Runtime` 构造、没有新 config 字段/开关读取器；§5.1 现在只补
+  config 读取 + 可选对象构造 + `companionToolLoop` 句柄。仍没有
+  `ctx.on("tools/pre-execute")` / `approval/request` 的真实注册调用、没有 `host.tools.register`。
 - **无真实 DSH 包 import**：全部 structural；不声明已经跑过真实 rc.4 AgentLoop（P3.1 Spike
   的 13/13 是它自己的隔离证据，不能算本模块）。
 - **无真实 provider / 生产 DB / 网络 / UI**：不写 control.sqlite；无迁移。
-- **后续才能做**：把这些方法接进 host（需要先定 session 归属/隐藏契约）、把 `enabled` 读成
-  真正默认关闭 config、补 prompt 文字与 owner 路由的 pending 展示联动、真 provider 小流量
-  验收。这些不在本批。
+- **后续才能做**：把 loop 真正挂到 DSH tool/approval 事件与 agent setup（需要先定 session
+  归属/隐藏契约）、补 prompt 文字与 owner 路由的 pending 展示联动、真 provider 小流量验收。
+  这些不在 §5.1。
+
+## 5.1 Phase II P3 接续：Host 默认关闭的可选接线（2026-12-23）
+
+**配置（`companion-v2.json`，仅根 `enabled:true` 的文档才解析 `toolLoop`）**：
+
+```json
+{
+  "enabled": true,
+  "context": { "...": "原有字段不变" },
+  "attempt": false,
+  "toolLoop": { "enabled": true }
+}
+```
+
+- `toolLoop` 可省略：归一为 `{ "enabled": false }`；`toolLoop: {}` 同为 false；`enabled` 只认
+  boolean 字面 `true`。只有根 `enabled:true` 且 `toolLoop.enabled === true` 才构造。
+- 非法文档 fail-closed：`toolLoop` 不是普通对象 → `invalid_tool_loop`；有未知键 → `unknown_key`；
+  `enabled` 非 boolean → `invalid_type`，整份 enabled 文档 invalid、保持旧路径。根
+  `enabled:false` 时不解析 `toolLoop`（随便写也仍 disabled）。
+- 关闭（缺省/`toolLoop` 缺失/`enabled:false`/整个 V2 未启用）时 **不调用
+  `createCompanionToolLoop`**，`SuperfishRuntimeHandle.companionToolLoop === undefined`，无对象、
+  无写入、无计时器、无模型调用。
+- 开启时 `bootRuntime` 在既有 `if (companionV2Config.enabled)` block 内、既有
+  `capabilityGateway` / `capabilityGrantRequestService` / `capabilityRegistry` 建好后调
+  `createCompanionToolLoop({ enabled: true, gateway: capabilityGateway,
+  grantRequestService: capabilityGrantRequestService, registryStore: capabilityRegistry })`。
+  复用现有实例，不新建 store，不传 `invocationsStore`（可省；Gateway 的滑动窗口预算仍兜底）。
+  `companionV2Runtime.companionToolLoop` → 对外可选 `SuperfishRuntimeHandle.companionToolLoop:
+  CompanionToolLoop`；`teardownServicesSync` 调它的 `dispose()`。
+- **没有做**：没调用 `installCompanionToolLoop`；没有 `host.tools.register`、`tools/pre-execute`、
+  `approval/request` 挂载；没改 agent `setup(agentCtx)` / `restrictAgentTools`；没增
+  route/UI/迁移/环境变量；没接模型/provider；不自动启用 owner 配置（`listOwnerConfigs()` 仍
+  `[]`，`preExecute` 默认返回 `CAPABILITY_POLICY_DENIED:DISABLED`）。这个句柄只是“宿主可达的
+  对象”，不是已注入模型的工具环。
+- 测试：`tests/companion-tool-loop-host-wiring.test.ts` 12 个 `it`（TLH01–TLH12）覆盖默认关闭
+  零构造、显式 false、显式 true 的句柄可达/依赖是既有实例、默认 deny、owner 显式 allowAuto
+  后的 shared Gateway 调用、owner_confirm ask、dispose、非法配置 fail-closed、default ask 不变、
+  根 disabled 忽略、无新路由；`tests/companion-v2-config.test.ts` 增 C16–C21 共 6 个 `it`。

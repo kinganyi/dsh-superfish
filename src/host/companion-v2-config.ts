@@ -34,6 +34,7 @@ export type CompanionV2ConfigErrorCode =
   | "invalid_enabled"
   | "unknown_key"
   | "invalid_context"
+  | "invalid_tool_loop"
   | "invalid_type"
   | "invalid_range"
   | "reserves_exhaust_window"
@@ -54,10 +55,17 @@ export interface CompanionV2ContextConfig {
   readonly windowSource: string;
 }
 
+/** Optional host wiring switch for the read-only companion tool loop. Default false. */
+export interface CompanionV2ToolLoopConfig {
+  readonly enabled: boolean;
+}
+
 export interface CompanionV2EnabledConfig {
   readonly enabled: true;
   readonly context: CompanionV2ContextConfig;
   readonly attempt: boolean;
+  /** Normalized to `{ enabled: false }` unless the owner explicitly sets `toolLoop.enabled: true`. */
+  readonly toolLoop: CompanionV2ToolLoopConfig;
 }
 
 export interface CompanionV2EnabledLoadResult {
@@ -150,9 +158,18 @@ export function loadCompanionV2Config(
   if (parsed.enabled !== true) return invalid("invalid_enabled");
 
   // Strict validation applies only to an explicitly enabled document.
-  if (!onlyKeys(parsed, ["enabled", "context", "attempt"])) return invalid("unknown_key");
+  if (!onlyKeys(parsed, ["enabled", "context", "attempt", "toolLoop"])) return invalid("unknown_key");
   if (parsed.attempt !== undefined && typeof parsed.attempt !== "boolean") return invalid("invalid_type");
   const attempt = parsed.attempt === true;
+  let toolLoop: CompanionV2ToolLoopConfig = Object.freeze({ enabled: false });
+  if (parsed.toolLoop !== undefined) {
+    if (!isPlainRecord(parsed.toolLoop)) return invalid("invalid_tool_loop");
+    if (!onlyKeys(parsed.toolLoop, ["enabled"])) return invalid("unknown_key");
+    if (parsed.toolLoop.enabled !== undefined && typeof parsed.toolLoop.enabled !== "boolean") {
+      return invalid("invalid_type");
+    }
+    toolLoop = Object.freeze({ enabled: parsed.toolLoop.enabled === true });
+  }
   if (!isPlainRecord(parsed.context)) return invalid("invalid_context");
   const context = parsed.context;
   if (!onlyKeys(context, [
@@ -211,7 +228,7 @@ export function loadCompanionV2Config(
   });
   return Object.freeze({
     enabled: true,
-    config: Object.freeze({ enabled: true, context: normalizedContext, attempt }),
+    config: Object.freeze({ enabled: true, context: normalizedContext, attempt, toolLoop }),
     tokenBudget,
     providerExact: false,
   });

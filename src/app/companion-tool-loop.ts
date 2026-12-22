@@ -12,10 +12,15 @@
  *     -> CompanionCapabilityGateway.executeWithOwnerGrant()
  *     -> tool result -> next model step -> final text
  *
- * It is NOT wired into the Host plugin entry, no config file / env / HTTP route / UI is added,
- * no provider is called, and no real DSH package is imported (structural DSH-shaped types only).
+ * Phase II P3 接续 (Host wiring): `src/host/index.ts` constructs this loop only when the optional
+ * `companion-v2.json` `toolLoop.enabled` switch is the literal true inside an enabled Companion V2
+ * document, and exposes it as the optional runtime handle `companionToolLoop`. That wiring only
+ * constructs the object: it does not call `installCompanionToolLoop`, register a tool or hook,
+ * modify an agent setup, add an HTTP route/UI, or call any model/provider. The default stays OFF.
+ * No config field / env / HTTP route / UI is added here, no provider is called, and no real DSH
+ * package is imported (structural DSH-shaped types only).
  * `createCompanionToolLoop()` returns null unless `enabled === true` is passed explicitly: the
- * whole module is default-off and safe to keep unconstructed. The only unit tests are fake-LLM
+ * whole module is default-off and safe to keep unconstructed. The unit tests are fake-LLM
  * in-memory tests (`tests/companion-tool-loop.test.ts`); the existing `streamLlmText` path is
  * untouched and never used here.
  *
