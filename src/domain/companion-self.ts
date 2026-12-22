@@ -197,11 +197,33 @@ export interface CompanionSelfEffective {
   readonly version: number | null;
 }
 
+/**
+ * Append-only provenance taint: a self revision whose sourceRefs named a forgotten record can
+ * never again be the active context or an activation/rollback candidate. The row is keyed by
+ * revision id and carries only ids/time/reason — never self content.
+ */
+export interface CompanionSelfSourceTaint {
+  readonly revisionId: string;
+  readonly recordId: string;
+  readonly taintedAt: string;
+  readonly reason: string;
+}
+
+/** Result of one owner-internal taintByRecord pass. Ids only, no content. */
+export interface CompanionSelfTaintReport {
+  readonly recordId: string;
+  /** Every revision currently tainted by this record (existing and newly inserted). */
+  readonly taintedRevisionIds: readonly string[];
+  /** The subset inserted by this call. */
+  readonly newlyTaintedRevisionIds: readonly string[];
+}
+
 export type CompanionSelfErrorCode =
   | "SELF_INVALID"
   | "SELF_FORBIDDEN"
   | "SELF_NOT_FOUND"
-  | "SELF_CONFLICT";
+  | "SELF_CONFLICT"
+  | "SELF_TAINTED";
 
 export class CompanionSelfError extends Error {
   readonly code: CompanionSelfErrorCode;

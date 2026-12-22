@@ -78,6 +78,8 @@ export interface CompanionSelfSnapshot {
   readonly revisions: readonly CompanionSelfRevision[];
   readonly pendingDrafts: readonly CompanionSelfRevision[];
   readonly pendingProposals: readonly CompanionSelfRevision[];
+  /** Ids with an append-only source taint; their status is unchanged and still shown below. */
+  readonly taintedRevisionIds: readonly string[];
   readonly capabilities: readonly CompanionSelfCapabilityAction[];
   readonly fieldLimits: typeof COMPANION_SELF_FIELD_LIMITS;
 }
@@ -107,6 +109,7 @@ const SAFE_MESSAGES: Readonly<Record<string, string>> = Object.freeze({
   SELF_FORBIDDEN: "当前身份无权执行此操作。",
   SELF_NOT_FOUND: "该自我修订版本不存在。",
   SELF_CONFLICT: "版本或生效状态已变化，请刷新后重新确认。",
+  SELF_TAINTED: "该自我修订引用的来源已被遗忘，不能生效。",
   SELF_STORAGE_FAILED: "自我修订暂时无法保存，请稍后重试。",
   CAPABILITY_INVALID: "确认请求无效。",
   CAPABILITY_FORBIDDEN: "无权使用该确认。",
@@ -143,6 +146,7 @@ export function companionSelfErrorStatus(code: string): number {
     case "COMPANION_SELF_DISABLED":
       return 404;
     case "SELF_CONFLICT":
+    case "SELF_TAINTED":
     case "CAPABILITY_CONFLICT":
       return 409;
     case "CAPABILITY_EXPIRED":
@@ -222,6 +226,7 @@ export class CompanionSelfService {
       revisions,
       pendingDrafts: revisions.filter((revision) => revision.status === "draft"),
       pendingProposals: revisions.filter((revision) => revision.status === "proposed"),
+      taintedRevisionIds: this.selfStore.listTainted().map((entry) => entry.revisionId),
       capabilities: [...COMPANION_SELF_CAPABILITY_ACTIONS],
       fieldLimits: COMPANION_SELF_FIELD_LIMITS,
     };

@@ -11,6 +11,9 @@
  *     invalidated as a whole (conservatively, even when the summary's explicit source list does
  *     not name that message) with the persisted stale reason `source_forgotten`. The summary row
  *     and its history are retained, terminal and unusable; no text is deleted.
+ *   - every SelfRevision whose sourceRefs contains this record id is source-tainted (append-only
+ *     `sf_companion_self_source_taints`, ids only). A tainted revision can never be active
+ *     context and can never be activated or rolled back; its stored status is not rewritten.
  *   - the record's source message gets a durable append-only tombstone
  *     (`sf_companion_forgotten_messages`). The owner's chat message stays visible with its
  *     original text/sources/copy, but it is excluded from model history (legacy and Context V2),
@@ -39,8 +42,8 @@
  * Results contain ids, kinds and counters only — never record/memory/summary text, sources or
  * FTS tokens. No API route, UI, schema migration or model call is added here.
  *
- * Explicitly NOT implemented (out of scope): SelfRevision forget propagation, rollback taint,
- * a general provenance DAG graph, database/provider KV blobs, an audit table, automatic expiry
+ * Explicitly NOT implemented (out of scope): a general provenance DAG graph,
+ * database/provider KV blobs, an audit table, automatic expiry
  * cleanup, physical erasure of retained history rows (core terminal rows, stale summary text
  * and the source messages/thread — the source message is tombstoned for model-facing paths, not
  * removed), or any API/UI. Optional dependency stores that are not
@@ -55,6 +58,7 @@ import { isCompanionRecordKind, type CompanionRecord } from "../domain/companion
 import { errResult, okResult, type DomainResult } from "../domain/types.ts";
 import type { CompanionCoreMemoryStore } from "../storage/companion-core-memory-store.ts";
 import type { CompanionStore } from "../storage/companion-store.ts";
+import type { CompanionSelfStore } from "../storage/companion-self-store.ts";
 import type { CompanionThreadSummaryStore } from "../storage/companion-thread-summary-store.ts";
 import { inImmediateTx, unwrapRawSqliteDb, type SqlDatabase } from "../storage/sqlite-engine.ts";
 import { storeDatabaseOf } from "../storage/store-database.ts";
@@ -79,6 +83,7 @@ export type CompanionForgetErrorCode =
   | "FORGET_NOT_FOUND"
   | "FORGET_CORE_MEMORY_FAILED"
   | "FORGET_THREAD_SUMMARY_FAILED"
+  | "FORGET_SELF_REVISION_FAILED"
   | "FORGET_RECORD_DELETE_FAILED"
   | "FORGET_STORAGE_FAILED";
 
@@ -88,6 +93,7 @@ const ERROR_MESSAGES: Readonly<Record<CompanionForgetErrorCode, string>> = Objec
   FORGET_NOT_FOUND: "记录不存在或已被删除。",
   FORGET_CORE_MEMORY_FAILED: "相关核心记忆未能全部处理，记录未删除。",
   FORGET_THREAD_SUMMARY_FAILED: "相关对话摘要未能失效，记录未删除。",
+  FORGET_SELF_REVISION_FAILED: "相关自我修订未能全部处理，记录未删除。",
   FORGET_RECORD_DELETE_FAILED: "记录未能删除。",
   FORGET_STORAGE_FAILED: "忘记操作未能完成，未报告成功。",
 });
@@ -101,6 +107,7 @@ export type CompanionForgetStage =
   | "core_reject"
   | "message_tombstone"
   | "thread_summary_invalidate"
+  | "self_revision_taint"
   | "record_delete";
 
 export interface CompanionForgottenThreadSummary {
@@ -117,6 +124,8 @@ export interface CompanionForgetReport {
   readonly rejectedCoreMemoryProposalIds: readonly string[];
   /** Source messages that received a durable forget tombstone during this call (ids only). */
   readonly forgottenMessageIds: readonly string[];
+  /** Self revisions source-tainted by this call (ids only; their stored status is unchanged). */
+  readonly taintedSelfRevisionIds: readonly string[];
   readonly invalidatedThreads: readonly CompanionForgottenThreadSummary[];
   readonly warnings: readonly CompanionForgetWarning[];
   readonly partial: boolean;
@@ -137,11 +146,16 @@ export type CompanionForgetCoreMemoryStore = Pick<
 export type CompanionForgetThreadSummaryStore = Pick<
   CompanionThreadSummaryStore, "getBinding" | "invalidate"
 >;
+export type CompanionForgetSelfRevisionStore = Pick<
+  CompanionSelfStore, "getIdentity" | "taintByRecord"
+>;
 
 export interface CompanionForgetServiceOptions {
   readonly recordStore: CompanionForgetRecordStore;
   readonly coreMemoryStore?: CompanionForgetCoreMemoryStore;
   readonly threadSummaryStore?: CompanionForgetThreadSummaryStore;
+  /** Optional SelfRevision taint store; absent skips SelfRevision propagation with a warning. */
+  readonly selfRevisionStore?: CompanionForgetSelfRevisionStore;
 }
 
 const RECORD_ID_FORMAT = /^cr_[A-Za-z0-9][A-Za-z0-9._:-]{0,124}$/;
@@ -154,7 +168,7 @@ const FORGED_PAYLOAD_KEYS = new Set([
   "ownerId", "owner_id", "owner", "actor", "actorId", "role", "author", "authorId",
   "requestedBy", "status", "deleted", "version", "now", "trustedSource", "trustSource",
 ]);
-const SERVICE_OPTION_KEYS = new Set(["recordStore", "coreMemoryStore", "threadSummaryStore"]);
+const SERVICE_OPTION_KEYS = new Set(["recordStore", "coreMemoryStore", "threadSummaryStore", "selfRevisionStore"]);
 const OPTION_KEYS = new Set(["note"]);
 
 interface WorkState {
@@ -164,6 +178,7 @@ interface WorkState {
   readonly retired: string[];
   readonly rejected: string[];
   readonly forgotten: string[];
+  readonly tainted: string[];
   readonly invalidated: CompanionForgottenThreadSummary[];
   deleted: boolean;
 }
@@ -257,6 +272,7 @@ function emptyReport(
     retiredCoreMemoryIds: [],
     rejectedCoreMemoryProposalIds: [],
     forgottenMessageIds: [],
+    taintedSelfRevisionIds: [],
     invalidatedThreads: [],
     warnings: [...warnings],
     partial: false,
@@ -271,6 +287,7 @@ function reportFromState(state: WorkState, partial: boolean): CompanionForgetRep
     retiredCoreMemoryIds: [...state.retired],
     rejectedCoreMemoryProposalIds: [...state.rejected],
     forgottenMessageIds: [...state.forgotten],
+    taintedSelfRevisionIds: [...state.tainted],
     invalidatedThreads: state.invalidated.map((entry) => ({ ...entry })),
     warnings: [...state.warnings],
     partial,
@@ -279,7 +296,7 @@ function reportFromState(state: WorkState, partial: boolean): CompanionForgetRep
 
 function hasSideEffects(state: WorkState): boolean {
   return state.deleted || state.retired.length > 0 || state.rejected.length > 0
-    || state.forgotten.length > 0 || state.invalidated.length > 0;
+    || state.forgotten.length > 0 || state.tainted.length > 0 || state.invalidated.length > 0;
 }
 
 function sourceRefsInclude(entry: CompanionCoreMemoryEntry, recordId: string): boolean {
@@ -307,6 +324,7 @@ export class CompanionForgetService {
   private readonly recordStore: CompanionForgetRecordStore;
   private readonly coreMemoryStore?: CompanionForgetCoreMemoryStore;
   private readonly threadSummaryStore?: CompanionForgetThreadSummaryStore;
+  private readonly selfRevisionStore?: CompanionForgetSelfRevisionStore;
 
   constructor(options: CompanionForgetServiceOptions) {
     if (!isPlainRecord(options)) throw new Error("CompanionForgetService options 缺失");
@@ -324,6 +342,10 @@ export class CompanionForgetService {
       && !hasMethods(options.threadSummaryStore, ["getBinding", "invalidate"])) {
       throw new Error("CompanionForgetService threadSummaryStore 缺少所需方法");
     }
+    if (options.selfRevisionStore !== undefined
+      && !hasMethods(options.selfRevisionStore, ["getIdentity", "taintByRecord"])) {
+      throw new Error("CompanionForgetService selfRevisionStore 缺少所需方法");
+    }
     if (options.coreMemoryStore !== undefined) {
       const binding = options.coreMemoryStore.getBinding();
       if (!binding || binding.ownerId !== COMPANION_FORGET_SERVICE_OWNER_ID) {
@@ -336,9 +358,16 @@ export class CompanionForgetService {
         throw new Error("CompanionForgetService threadSummaryStore ownerId 必须为固定主人 owner");
       }
     }
+    if (options.selfRevisionStore !== undefined) {
+      const identity = options.selfRevisionStore.getIdentity();
+      if (!identity || identity.ownerId !== COMPANION_FORGET_SERVICE_OWNER_ID) {
+        throw new Error("CompanionForgetService selfRevisionStore ownerId 必须为固定主人 owner");
+      }
+    }
     this.recordStore = options.recordStore;
     this.coreMemoryStore = options.coreMemoryStore;
     this.threadSummaryStore = options.threadSummaryStore;
+    this.selfRevisionStore = options.selfRevisionStore;
   }
 
   /**
@@ -359,7 +388,8 @@ export class CompanionForgetService {
       return errResult("FORGET_INVALID", ERROR_MESSAGES.FORGET_INVALID, { field: "note" });
     }
     const warnings: CompanionForgetWarning[] = [];
-    if (this.coreMemoryStore === undefined || this.threadSummaryStore === undefined) {
+    if (this.coreMemoryStore === undefined || this.threadSummaryStore === undefined
+      || this.selfRevisionStore === undefined) {
       warnings.push(COMPANION_FORGET_DEPENDENCY_WARNING);
     }
 
@@ -376,7 +406,7 @@ export class CompanionForgetService {
     const recordDb = storeDatabaseOf(this.recordStore);
     if (recordDb === undefined) return null;
     const raw = unwrapRawSqliteDb(recordDb);
-    for (const store of [this.coreMemoryStore, this.threadSummaryStore]) {
+    for (const store of [this.coreMemoryStore, this.threadSummaryStore, this.selfRevisionStore]) {
       if (store === undefined) continue;
       const db = storeDatabaseOf(store);
       if (db === undefined || unwrapRawSqliteDb(db) !== raw) return null;
@@ -458,6 +488,7 @@ export class CompanionForgetService {
       retired: [],
       rejected: [],
       forgotten: [],
+      tainted: [],
       invalidated: [],
       deleted: false,
     };
@@ -542,7 +573,35 @@ export class CompanionForgetService {
       state.forgotten.push(sourceMessageId);
     }
 
-    // 5. Conservatively stale the whole summary of the thread that owns the source message.
+    // 5. Source-taint every SelfRevision whose sourceRefs names this record (ids only; the
+    //    stored status is not rewritten and an active tainted revision stops being context).
+    if (this.selfRevisionStore !== undefined) {
+      let result: unknown;
+      try {
+        result = this.selfRevisionStore.taintByRecord(recordId);
+      } catch {
+        throw new ForgetFailure(
+          "FORGET_SELF_REVISION_FAILED", kind, "self_revision_taint", state, "STORE_THREW",
+        );
+      }
+      if (typeof result !== "object" || result === null || (result as { ok?: unknown }).ok !== true) {
+        throw new ForgetFailure(
+          "FORGET_SELF_REVISION_FAILED", kind, "self_revision_taint", state, safeCauseCode(result),
+        );
+      }
+      const data = (result as { data?: { taintedRevisionIds?: unknown } }).data;
+      const ids = data?.taintedRevisionIds;
+      if (!Array.isArray(ids) || ids.some((entry) => typeof entry !== "string")) {
+        throw new ForgetFailure(
+          "FORGET_SELF_REVISION_FAILED", kind, "self_revision_taint", state, "MALFORMED_REPORT",
+        );
+      }
+      for (const id of ids as string[]) {
+        if (!state.tainted.includes(id)) state.tainted.push(id);
+      }
+    }
+
+    // 6. Conservatively stale the whole summary of the thread that owns the source message.
     if (this.threadSummaryStore !== undefined && threadId !== null) {
       let result: unknown;
       try {
@@ -566,7 +625,7 @@ export class CompanionForgetService {
       }
     }
 
-    // 6. Finally hard-delete the record itself (all versions) and its FTS row.
+    // 7. Finally hard-delete the record itself (all versions) and its FTS row.
     let deleted: unknown;
     try {
       deleted = this.recordStore.deleteRecord(recordId);

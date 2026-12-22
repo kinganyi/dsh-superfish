@@ -16,6 +16,7 @@ const FORGET_ERROR_MESSAGES: Readonly<Record<string, string>> = {
   FORGET_NOT_FOUND: "记录不存在或已被删除。",
   FORGET_CORE_MEMORY_FAILED: "相关核心记忆未能全部处理，记录未删除。",
   FORGET_THREAD_SUMMARY_FAILED: "相关对话摘要未能失效，记录未删除。",
+  FORGET_SELF_REVISION_FAILED: "相关自我修订未能全部处理，记录未删除。",
   FORGET_RECORD_DELETE_FAILED: "记录未能删除。",
   FORGET_STORAGE_FAILED: "忘记操作未能完成，未报告成功。",
 };
@@ -58,8 +59,9 @@ function safeForgetReport(value: unknown): CompanionForgetReport | null {
   const retired = stringArray(raw.retiredCoreMemoryIds);
   const rejected = stringArray(raw.rejectedCoreMemoryProposalIds);
   const forgotten = stringArray(raw.forgottenMessageIds);
+  const tainted = raw.taintedSelfRevisionIds === undefined ? [] : stringArray(raw.taintedSelfRevisionIds);
   const rawWarnings = stringArray(raw.warnings);
-  if (!retired || !rejected || !forgotten || !rawWarnings || !Array.isArray(raw.invalidatedThreads)) return null;
+  if (!retired || !rejected || !forgotten || !tainted || !rawWarnings || !Array.isArray(raw.invalidatedThreads)) return null;
   const warnings = rawWarnings.filter(
     (warning): warning is CompanionForgetReport["warnings"][number] => warning === "DEPENDENCY_STORE_NOT_CONFIGURED",
   );
@@ -81,6 +83,7 @@ function safeForgetReport(value: unknown): CompanionForgetReport | null {
     retiredCoreMemoryIds: retired,
     rejectedCoreMemoryProposalIds: rejected,
     forgottenMessageIds: forgotten,
+    taintedSelfRevisionIds: tainted,
     invalidatedThreads,
     warnings,
     partial: raw.partial,

@@ -2384,6 +2384,7 @@ function bootRuntime(
           recordStore: companionStore,
           coreMemoryStore,
           threadSummaryStore,
+          selfRevisionStore: selfStore,
         });
         const contextV2: CompanionContextV2Options = {
           selfStore,

@@ -202,18 +202,20 @@ function makeHandler(store: CompanionStore) {
 describe("migration 0034 (control v35 after 0035) — companion proposal dismissals", () => {
   it("M1: manifests control v35 / 48 SQL files with 0035 last; fresh DB migrates cleanly", () => {
     const control = loadMigrations("control");
-    expect(control).toHaveLength(36);
+    expect(control).toHaveLength(37);
     expect(control[33]!.name).toBe(MIGRATION);
     expect(control[33]!.version).toBe(34);
     expect(control[34]!.name).toBe("0035_v50_companion_summary_auto_policy.sql");
     expect(control[35]!.name).toBe("0036_v51_companion_forgotten_messages.sql");
+    expect(control[36]!.name).toBe("0037_v52_companion_self_taints.sql");
     expect(control[35]!.version).toBe(36);
+    expect(control[36]!.version).toBe(37);
     expect(control[34]!.version).toBe(35);
-    expect(control.length + loadMigrations("memory").length + loadMigrations("corpus").length).toBe(49);
+    expect(control.length + loadMigrations("memory").length + loadMigrations("corpus").length).toBe(50);
 
     const db = openDb();
-    expect(ensureMigrations(db, "control")).toEqual({ applied: 36, version: 36 });
-    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(36);
+    expect(ensureMigrations(db, "control")).toEqual({ applied: 37, version: 37 });
+    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(37);
     expect(db.prepare("PRAGMA integrity_check").get()?.integrity_check).toBe("ok");
     expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
     const columns = db.prepare("PRAGMA table_info(sf_companion_proposal_dismissals)").all();
@@ -269,15 +271,15 @@ describe("migration 0034 (control v35 after 0035) — companion proposal dismiss
     raw.close();
 
     const upgraded = openDb(file);
-    expect(ensureMigrations(upgraded, "control")).toEqual({ applied: 3, version: 36 });
-    expect(Number(upgraded.prepare("PRAGMA user_version").get()?.user_version)).toBe(36);
+    expect(ensureMigrations(upgraded, "control")).toEqual({ applied: 4, version: 37 });
+    expect(Number(upgraded.prepare("PRAGMA user_version").get()?.user_version)).toBe(37);
     expect(upgraded.prepare("PRAGMA integrity_check").get()?.integrity_check).toBe("ok");
     expect(upgraded.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
     expect(count(upgraded, "sf_companion_proposal_dismissals")).toBe(0);
     for (const table of tables) {
       expect(upgraded.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all()).toEqual(before[table]);
     }
-    expect(ensureMigrations(upgraded, "control")).toEqual({ applied: 0, version: 36 });
+    expect(ensureMigrations(upgraded, "control")).toEqual({ applied: 0, version: 37 });
   });
 
   it("M3: dismissal persists across close/reopen (and a second reopen), hiding only that pending item", () => {
@@ -301,7 +303,7 @@ describe("migration 0034 (control v35 after 0035) — companion proposal dismiss
     expect(String(second.db.prepare("SELECT details FROM sf_companion_messages WHERE id=?").get(memory.assistant.id)!.details)).toBe(beforeDetails);
     expect(dismissals(second.db)).toEqual([{ message_id: memory.assistant.id, dismissed_at: T0, note: "不再提示" }]);
     expect(count(second.db, "sf_companion_records")).toBe(0);
-    expect(ensureMigrations(second.db, "control")).toEqual({ applied: 0, version: 36 });
+    expect(ensureMigrations(second.db, "control")).toEqual({ applied: 0, version: 37 });
     second.db.close();
 
     const third = openStore(file);

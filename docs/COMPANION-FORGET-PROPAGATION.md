@@ -136,6 +136,8 @@ interface CompanionForgetReport {
 
 ## 明确未做 / 已知边界
 
+- 后续（2026-12-22）：SelfRevision 的 source taint 已由 `COMPANION-SELF-TAINT.md` 接续补上；
+  本条以下关于 SelfRevision 的“未做”是当时原文，保留为历史记录。
 - 未做 SelfRevision 的遗忘传播、rollback taint 清理、通用 provenance DAG 图、数据库/provider KV/
   模型侧映像的物理清除、审计表、自动过期清理、摘要自动重新生成；本次未新增迁移/表。
 - 摘要失效后不会自行 regeneration：需要主人通过既有线程摘要 UI（会话详情里的摘要面板 /

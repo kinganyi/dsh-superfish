@@ -282,13 +282,14 @@ describe("Host opt-in wiring — CompanionForgetService only with enabled Compan
       retiredCoreMemoryIds: [seed.activeCoreId],
       rejectedCoreMemoryProposalIds: [seed.pendingCoreId],
       forgottenMessageIds: [seed.assistantId],
+      taintedSelfRevisionIds: [],
       invalidatedThreads: [{ threadId: seed.threadId, summaryId: seed.summaryId, version: 1 }],
       warnings: [],
       partial: false,
     });
     expect(Object.keys(res.body.data).sort()).toEqual([
       "deleted", "forgottenMessageIds", "invalidatedThreads", "kind", "partial", "recordId", "rejectedCoreMemoryProposalIds",
-      "retiredCoreMemoryIds", "warnings",
+      "retiredCoreMemoryIds", "taintedSelfRevisionIds", "warnings",
     ]);
     for (const secret of [SECRET_RECORD, SECRET_OLD, SECRET_CORE, SECRET_PENDING, SECRET_SUMMARY, "sf_companion_"]) {
       expect(res.text).not.toContain(secret);
@@ -408,6 +409,38 @@ describe("Host opt-in wiring — CompanionForgetService only with enabled Compan
       rejectedCoreMemoryProposalIds: [seed.pendingCoreId],
     });
     expect(handle.companionCoreMemory!.get(seed.activeCoreId)!.status).toBe("retired");
+    expect(seed.calls).toHaveLength(1);
+  }, 30_000);
+
+  it("HF06 enabled V2 Host passes the real selfStore: forget returns taintedSelfRevisionIds and the snapshot still shows the tainted active", async () => {
+    const seed = await seedEnabledHost("selftaint");
+    const { handle, dir, recordId } = seed;
+    const identity = handle.companionSelf!.snapshot().identity.id;
+    const revId = "self_host_taint_1";
+    readDb(dir, (db) => {
+      db.prepare(
+        "INSERT INTO sf_companion_self_revisions("
+        + "id, companion_id, revision, status, author_kind, proposed_by, approved_by, reviewed_by, "
+        + "decision_note, expression, personality, work_principles, relationship_boundaries, "
+        + "parent_revision_id, rollback_of_revision_id, source_refs_json, created_at, updated_at, "
+        + "activated_at, retired_at, reviewed_at, version) VALUES (?, ?, 1, 'active', 'owner', 'owner', "
+        + "'owner', 'owner', NULL, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, NULL, ?, 1)",
+      ).run(
+        revId, identity, "主机自我表达", "主机自我性格", "主机自我原则", "主机自我边界",
+        JSON.stringify([{ kind: "record", id: recordId }]),
+        "2026-12-22T18:00:00.000Z", "2026-12-22T18:00:00.000Z",
+        "2026-12-22T18:00:00.000Z", "2026-12-22T18:00:00.000Z",
+      );
+    });
+    expect(handle.companionSelf!.snapshot().activeRevisionId).toBe(revId);
+    expect(handle.companionSelf!.snapshot().taintedRevisionIds).toEqual([]);
+    const res = await invokePanel(handle.panelHandler, OWNER_PEER, "POST", FORGET, { id: recordId });
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+    expect(res.body.data.taintedSelfRevisionIds).toEqual([revId]);
+    expect(handle.companionSelf!.snapshot().taintedRevisionIds).toEqual([revId]);
+    expect(handle.companionSelf!.snapshot().activeRevisionId).toBe(revId);
+    expect(handle.companionSelf!.snapshot().activeRevision?.status).toBe("active");
     expect(seed.calls).toHaveLength(1);
   }, 30_000);
 });

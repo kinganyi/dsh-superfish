@@ -19,6 +19,7 @@ import type { CompanionRecord, CompanionRecordInput } from "../src/domain/compan
 import type { CompanionThreadSummary } from "../src/domain/companion-thread-summary.ts";
 import type { DomainResult } from "../src/domain/types.ts";
 import { CompanionCoreMemoryStore } from "../src/storage/companion-core-memory-store.ts";
+import { CompanionSelfStore } from "../src/storage/companion-self-store.ts";
 import {
   CompanionStore,
   type CompanionSequencedMessage,
@@ -67,6 +68,7 @@ interface Env {
   readonly companion: CompanionStore;
   readonly core: CompanionCoreMemoryStore | null;
   readonly summary: CompanionThreadSummaryStore | null;
+  readonly self: CompanionSelfStore;
   readonly service: CompanionForgetService;
 }
 
@@ -101,12 +103,14 @@ function openEnv(options: {
       now: clock.now,
       newId: () => `cts_${String(summarySeq++).padStart(4, "0")}`,
     });
+  const self = new CompanionSelfStore(storage.controlDb, { ownerId: OWNER, now: clock.now });
   const service = new CompanionForgetService({
     recordStore: companion,
     ...(core ? { coreMemoryStore: core } : {}),
     ...(summary ? { threadSummaryStore: summary } : {}),
+    selfRevisionStore: self,
   });
-  return { dir, storage, db: storage.controlDb, clock, companion, core, summary, service };
+  return { dir, storage, db: storage.controlDb, clock, companion, core, summary, self, service };
 }
 
 let coreSeq = 0;
@@ -296,6 +300,7 @@ describe("CompanionForgetService — full propagation", () => {
       retiredCoreMemoryIds: [activeA.id, activeB.id].sort(),
       rejectedCoreMemoryProposalIds: [pendingA.id],
       forgottenMessageIds: [threadA.assistantId],
+      taintedSelfRevisionIds: [],
       invalidatedThreads: [{ threadId: threadA.threadId, summaryId: summaryA.id, version: 1 }],
       warnings: [],
       partial: false,
@@ -309,7 +314,7 @@ describe("CompanionForgetService — full propagation", () => {
     }
     expect(Object.keys(report).sort()).toEqual([
       "deleted", "forgottenMessageIds", "invalidatedThreads", "kind", "partial", "recordId", "rejectedCoreMemoryProposalIds",
-      "retiredCoreMemoryIds", "warnings",
+      "retiredCoreMemoryIds", "taintedSelfRevisionIds", "warnings",
     ]);
 
     // Record: all versions and the FTS row are gone; the old message itself stays.
@@ -599,6 +604,7 @@ describe("CompanionForgetService — failures are never reported as success", ()
     });
     const svc = new CompanionForgetService({
       recordStore: env.companion, coreMemoryStore: wrapper, threadSummaryStore: env.summary!,
+      selfRevisionStore: env.self,
     });
 
     const failed = expectFail(svc.forgetRecord(target.id), "FORGET_CORE_MEMORY_FAILED");
@@ -610,6 +616,7 @@ describe("CompanionForgetService — failures are never reported as success", ()
     expect(detail.report).toEqual({
       recordId: target.id, kind: "memory", deleted: false,
       retiredCoreMemoryIds: [firstId], rejectedCoreMemoryProposalIds: [], forgottenMessageIds: [],
+      taintedSelfRevisionIds: [],
       invalidatedThreads: [],
       warnings: [], partial: true,
     });
@@ -657,6 +664,7 @@ describe("CompanionForgetService — failures are never reported as success", ()
     });
     const svc = new CompanionForgetService({
       recordStore: env.companion, coreMemoryStore: wrapper, threadSummaryStore: env.summary!,
+      selfRevisionStore: env.self,
     });
 
     const failed = expectFail(svc.forgetRecord(target.id), "FORGET_CORE_MEMORY_FAILED");
@@ -666,6 +674,7 @@ describe("CompanionForgetService — failures are never reported as success", ()
       recordId: target.id, kind: "memory", deleted: false,
       retiredCoreMemoryIds: [active.id], rejectedCoreMemoryProposalIds: [firstPending],
       forgottenMessageIds: [],
+      taintedSelfRevisionIds: [],
       invalidatedThreads: [], warnings: [], partial: true,
     });
     expect(rejectCalls).toEqual([firstPending, secondPending]);
@@ -692,6 +701,7 @@ describe("CompanionForgetService — failures are never reported as success", ()
     });
     const svc = new CompanionForgetService({
       recordStore: env.companion, coreMemoryStore: env.core!, threadSummaryStore: wrapper,
+      selfRevisionStore: env.self,
     });
 
     const failed = expectFail(svc.forgetRecord(target.id), "FORGET_THREAD_SUMMARY_FAILED");
@@ -701,6 +711,7 @@ describe("CompanionForgetService — failures are never reported as success", ()
       recordId: target.id, kind: "memory", deleted: false,
       retiredCoreMemoryIds: [active.id], rejectedCoreMemoryProposalIds: [pending.id],
       forgottenMessageIds: [thread.assistantId],
+      taintedSelfRevisionIds: [],
       invalidatedThreads: [], warnings: [], partial: true,
     });
     expect(env.companion.getRecord(target.id)).not.toBeNull();
@@ -731,6 +742,7 @@ describe("CompanionForgetService — failures are never reported as success", ()
     });
     const svc = new CompanionForgetService({
       recordStore: wrapper, coreMemoryStore: env.core!, threadSummaryStore: env.summary!,
+      selfRevisionStore: env.self,
     });
 
     const failed = expectFail(svc.forgetRecord(target.id), "FORGET_RECORD_DELETE_FAILED");
@@ -740,6 +752,7 @@ describe("CompanionForgetService — failures are never reported as success", ()
       recordId: target.id, kind: "memory", deleted: false,
       retiredCoreMemoryIds: [active.id], rejectedCoreMemoryProposalIds: [pending.id],
       forgottenMessageIds: [thread.assistantId],
+      taintedSelfRevisionIds: [],
       invalidatedThreads: [{ threadId: thread.threadId, summaryId: summary.id, version: 1 }],
       warnings: [], partial: true,
     });
@@ -755,6 +768,7 @@ describe("CompanionForgetService — failures are never reported as success", ()
     expect(retry).toMatchObject({
       deleted: true, retiredCoreMemoryIds: [], rejectedCoreMemoryProposalIds: [],
       forgottenMessageIds: [thread.assistantId],
+      taintedSelfRevisionIds: [],
       invalidatedThreads: [], partial: false,
     });
     expect(env.companion.getRecord(target.id)).toBeNull();
@@ -773,6 +787,7 @@ describe("CompanionForgetService — failures are never reported as success", ()
     });
     const svc = new CompanionForgetService({
       recordStore: wrapper, coreMemoryStore: env.core!, threadSummaryStore: env.summary!,
+      selfRevisionStore: env.self,
     });
 
     const failed = expectFail(svc.forgetRecord(target.id), "FORGET_RECORD_DELETE_FAILED");
@@ -784,6 +799,7 @@ describe("CompanionForgetService — failures are never reported as success", ()
       recordId: target.id, kind: "memory", deleted: false,
       retiredCoreMemoryIds: [active.id], rejectedCoreMemoryProposalIds: [],
       forgottenMessageIds: [thread.assistantId],
+      taintedSelfRevisionIds: [],
       invalidatedThreads: [{ threadId: thread.threadId, summaryId: summary.id, version: 1 }],
       warnings: [], partial: true,
     });
@@ -806,6 +822,7 @@ describe("CompanionForgetService — failures are never reported as success", ()
     });
     const svc = new CompanionForgetService({
       recordStore: env.companion, coreMemoryStore: wrapper, threadSummaryStore: env.summary!,
+      selfRevisionStore: env.self,
     });
 
     const failed = expectFail(svc.forgetRecord(target.id), "FORGET_CORE_MEMORY_FAILED");
@@ -816,6 +833,7 @@ describe("CompanionForgetService — failures are never reported as success", ()
     expect(detail.report).toEqual({
       recordId: target.id, kind: "memory", deleted: false,
       retiredCoreMemoryIds: [], rejectedCoreMemoryProposalIds: [], forgottenMessageIds: [],
+      taintedSelfRevisionIds: [],
       invalidatedThreads: [],
       warnings: [], partial: false,
     });
@@ -850,6 +868,7 @@ describe("CompanionForgetService — shared SQLite transaction atomicity", () =>
     expect(detail.report).toEqual({
       recordId: target.id, kind: "memory", deleted: false,
       retiredCoreMemoryIds: [], rejectedCoreMemoryProposalIds: [], forgottenMessageIds: [],
+      taintedSelfRevisionIds: [],
       invalidatedThreads: [],
       warnings: [], partial: false,
     });
@@ -911,6 +930,7 @@ describe("CompanionForgetService — shared SQLite transaction atomicity", () =>
     expect(detail.report).toEqual({
       recordId: target.id, kind: "memory", deleted: false,
       retiredCoreMemoryIds: [], rejectedCoreMemoryProposalIds: [], forgottenMessageIds: [],
+      taintedSelfRevisionIds: [],
       invalidatedThreads: [],
       warnings: [], partial: false,
     });
@@ -951,6 +971,7 @@ describe("CompanionForgetService — shared SQLite transaction atomicity", () =>
     expect(detail.report).toEqual({
       recordId: target.id, kind: "memory", deleted: false,
       retiredCoreMemoryIds: [], rejectedCoreMemoryProposalIds: [], forgottenMessageIds: [],
+      taintedSelfRevisionIds: [],
       invalidatedThreads: [],
       warnings: [], partial: false,
     });

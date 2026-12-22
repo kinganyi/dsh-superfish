@@ -223,7 +223,7 @@ function insertRaw(env: Env, patch: Record<string, unknown>, overrides: Record<s
 describe("0029 thread-summary migration and manifest", () => {
   it("M1: control manifest is v35 / 48 SQL files; additive tables, indexes and guards exist", () => {
     const control = loadMigrations("control");
-    expect(control).toHaveLength(36);
+    expect(control).toHaveLength(37);
     expect(control[27]!.name).toBe("0028_v43_companion_core_memory.sql");
     expect(control[27]!.version).toBe(28);
     expect(control[28]!.name).toBe(MIGRATION_NAME);
@@ -240,16 +240,18 @@ describe("0029 thread-summary migration and manifest", () => {
     expect(control[33]!.version).toBe(34);
     expect(control[34]!.name).toBe("0035_v50_companion_summary_auto_policy.sql");
     expect(control[35]!.name).toBe("0036_v51_companion_forgotten_messages.sql");
+    expect(control[36]!.name).toBe("0037_v52_companion_self_taints.sql");
     expect(control[35]!.version).toBe(36);
+    expect(control[36]!.version).toBe(37);
     expect(control[34]!.version).toBe(35);
     expect(loadMigrations("memory")).toHaveLength(9);
     expect(loadMigrations("corpus")).toHaveLength(4);
-    expect(control.length + 9 + 4).toBe(49);
+    expect(control.length + 9 + 4).toBe(50);
 
     const db = openSqlite(":memory:");
     cleanups.push(() => { try { db.close(); } catch { /* closed */ } });
-    expect(ensureMigrations(db, "control")).toEqual({ applied: 36, version: 36 });
-    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(36);
+    expect(ensureMigrations(db, "control")).toEqual({ applied: 37, version: 37 });
+    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(37);
     expect(db.prepare("PRAGMA integrity_check").get()?.integrity_check).toBe("ok");
     expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
 
@@ -315,8 +317,8 @@ describe("0029 thread-summary migration and manifest", () => {
     raw.close();
 
     const db = openDb(file);
-    expect(ensureMigrations(db, "control")).toEqual({ applied: 8, version: 36 });
-    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(36);
+    expect(ensureMigrations(db, "control")).toEqual({ applied: 9, version: 37 });
+    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(37);
     for (const table of tables) {
       if (table === "sf_companion_records") {
         // v31 appends valid_until (NULL for every old row); all original columns stay identical.
@@ -338,7 +340,7 @@ describe("0029 thread-summary migration and manifest", () => {
     expect(ledger30?.checksum).toBe(all[29]!.checksum);
     expect(summaryCount({ db } as Env)).toBe(0);
     expect(Number(db.prepare("SELECT COUNT(*) AS n FROM sf_companion_thread_summary_binding").get()?.n)).toBe(0);
-    expect(ensureMigrations(db, "control")).toEqual({ applied: 0, version: 36 });
+    expect(ensureMigrations(db, "control")).toEqual({ applied: 0, version: 37 });
 
     let seq = 0;
     const store = new CompanionThreadSummaryStore(db, {

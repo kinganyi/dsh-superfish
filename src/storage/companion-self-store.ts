@@ -26,12 +26,15 @@ import {
   type CompanionSelfListOptions,
   type CompanionSelfRevision,
   type CompanionSelfRevisionStatus,
+  type CompanionSelfSourceTaint,
+  type CompanionSelfTaintReport,
   type CompanionSelfSourceRef,
 } from "../domain/companion-self.ts";
 import { errResult, okResult, type DomainResult } from "../domain/types.ts";
 import { generateUlid, nowIso } from "../domain/ids.ts";
 import { ensureMigrations } from "./migrator.ts";
 import { inImmediateTx, type SqlDatabase } from "./sqlite-engine.ts";
+import { registerStoreDatabase } from "./store-database.ts";
 import { strOrNull } from "./store-helpers.ts";
 
 type Row = Record<string, unknown>;
@@ -112,7 +115,20 @@ export interface RollbackInput {
 
 const UNSAFE_TEXT = /[\u0000-\u001F\u007F-\u009F\u061C\u202A-\u202E\u2066-\u2069]/u;
 const SOURCE_REF_KIND = /^[a-z][a-z0-9_.-]{0,31}$/;
+const TAINT_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
+const DEFAULT_TAINT_REASON = "source_record_forgotten";
 const MAX_PAGE = 500;
+
+export interface TaintByRecordOptions {
+  /** UTC timestamp; defaults to the store's clock. Must be `YYYY-MM-DDTHH:mm:ss.sssZ`. */
+  readonly now?: string;
+  /** Short content-free reason label; defaults to `source_record_forgotten`. */
+  readonly reason?: string;
+}
+
+export interface CompanionSelfRevisionTaintView extends CompanionSelfRevision {
+  readonly tainted: boolean;
+}
 
 function invalid(message: string, detail?: Readonly<Record<string, unknown>>): never {
   throw new CompanionSelfError("SELF_INVALID", message, detail);
@@ -317,6 +333,7 @@ export class CompanionSelfStore {
     this.ownerId = canonicalId(options.ownerId, "ownerId");
     this.now = options.now ?? nowIso;
     this.newId = options.newId ?? (() => `self_${generateUlid()}`);
+    registerStoreDatabase(this, db);
     this.identity = this.initialize();
   }
 
@@ -527,6 +544,11 @@ export class CompanionSelfStore {
     if (status !== "draft" && status !== "proposed") {
       conflict("只有 draft 或 proposed 版本可以激活", { revisionId: String(row.id), status });
     }
+    if (this.isTainted(String(row.id))) {
+      throw new CompanionSelfError("SELF_TAINTED", "该自我修订的来源已被遗忘，不能激活。", {
+        revisionId: String(row.id),
+      });
+    }
     if (Number(row.version) !== expectedVersion) {
       conflict("自我修订行版本已变化，请刷新后重试", {
         expectedVersion,
@@ -589,12 +611,170 @@ export class CompanionSelfStore {
   }
 
   /**
+   * Context-facing active self. A tainted active revision is not usable as context (returns
+   * null); the caller's existing neutral-safe fallback applies unchanged. `getActive()` keeps
+   * returning the raw active row so the owner can still see what state the record is in.
+   */
+  getActiveForContext(): CompanionSelfRevision | null {
+    const active = this.getActive();
+    if (!active) return null;
+    return this.isTainted(active.id) ? null : active;
+  }
+
+  /** True when this revision id has an append-only source taint row. */
+  isTainted(revisionId: string): boolean {
+    const id = canonicalId(revisionId, "revisionId");
+    const row = this.db.prepare(
+      "SELECT 1 AS hit FROM sf_companion_self_source_taints WHERE revision_id=?",
+    ).get(id);
+    return row !== undefined;
+  }
+
+  /** All source taint rows for this Companion, oldest revision first; optional record filter. */
+  listTainted(recordId?: string): CompanionSelfSourceTaint[] {
+    let rows: Row[];
+    if (recordId === undefined) {
+      rows = this.db.prepare(
+        "SELECT t.revision_id, t.record_id, t.tainted_at, t.reason "
+        + "FROM sf_companion_self_source_taints t JOIN sf_companion_self_revisions r ON r.id=t.revision_id "
+        + "WHERE r.companion_id=? ORDER BY r.revision ASC, t.revision_id ASC",
+      ).all(this.identity.id);
+    } else {
+      const record = canonicalId(recordId, "recordId");
+      rows = this.db.prepare(
+        "SELECT t.revision_id, t.record_id, t.tainted_at, t.reason "
+        + "FROM sf_companion_self_source_taints t JOIN sf_companion_self_revisions r ON r.id=t.revision_id "
+        + "WHERE r.companion_id=? AND t.record_id=? ORDER BY r.revision ASC, t.revision_id ASC",
+      ).all(this.identity.id, record);
+    }
+    return rows.map((row) => ({
+      revisionId: String(row.revision_id),
+      recordId: String(row.record_id),
+      taintedAt: String(row.tainted_at),
+      reason: String(row.reason),
+    }));
+  }
+
+  /** Owner-list view: the ordinary list rows plus a non-persisted `tainted` boolean. */
+  listWithTaint(options: CompanionSelfListOptions = {}): CompanionSelfRevisionTaintView[] {
+    const tainted = new Set(this.listTainted().map((entry) => entry.revisionId));
+    return this.list(options).map((revision) => ({ ...revision, tainted: tainted.has(revision.id) }));
+  }
+
+  /**
+   * Conservative lineage check used by rollback: the target, any `parentRevisionId` ancestor
+   * or any `rollbackOfRevisionId` ancestor that is tainted blocks the rollback. The graph is
+   * acyclic for rows created through this store; a visited set still guards malformed data.
+   */
+  hasTaintedLineage(revisionId: string): boolean {
+    const start = canonicalId(revisionId, "revisionId");
+    const seen = new Set<string>();
+    const queue: string[] = [start];
+    while (queue.length > 0) {
+      const id = queue.pop()!;
+      if (seen.has(id)) continue;
+      seen.add(id);
+      if (this.isTainted(id)) return true;
+      const row = this.revisionRow(id);
+      if (!row) continue;
+      const parent = strOrNull(row.parent_revision_id);
+      const rollbackOf = strOrNull(row.rollback_of_revision_id);
+      if (parent !== null) queue.push(parent);
+      if (rollbackOf !== null) queue.push(rollbackOf);
+    }
+    return false;
+  }
+
+  private assertSourceRefsNotTainted(sourceRefs: readonly CompanionSelfSourceRef[]): void {
+    for (const ref of sourceRefs) {
+      const hit = this.db.prepare(
+        "SELECT 1 AS hit FROM sf_companion_self_source_taints WHERE record_id=? LIMIT 1",
+      ).get(ref.id);
+      if (hit !== undefined) {
+        throw new CompanionSelfError("SELF_TAINTED", "该自我修订引用的来源已被遗忘，不能提交。", {
+          recordId: ref.id,
+        });
+      }
+    }
+  }
+
+  /**
+   * Owner-internal forget hook: append a taint row for every self revision (any status,
+   * including active/draft/proposed/retired) whose sourceRefs contains exactly this record id.
+   * Idempotent: repeated calls insert nothing new and return the same id set. Returns ids only.
+   */
+  taintByRecord(recordId: string, options: TaintByRecordOptions = {}): DomainResult<CompanionSelfTaintReport> {
+    return this.wrapWrite(() => {
+      const targetRecordId = canonicalId(recordId, "recordId");
+      if (!isPlainRecord(options)) invalid("taintByRecord options 必须为普通对象");
+      exactKeys(options, ["now", "reason"], "taintByRecord options");
+      const reason = options.reason === undefined
+        ? DEFAULT_TAINT_REASON
+        : text(options.reason, 200, "reason");
+      const when = options.now === undefined ? this.now() : text(options.now, 64, "now", { canonical: true });
+      if (!TAINT_TIME.test(when)) invalid("now 必须为 UTC 时间（YYYY-MM-DDTHH:mm:ss.sssZ）", { field: "now" });
+      return inImmediateTx(this.db, () => {
+        const rows = this.db.prepare(
+          "SELECT * FROM sf_companion_self_revisions WHERE companion_id=? ORDER BY revision ASC",
+        ).all(this.identity.id);
+        const matched = rows
+          .map((row) => asRevision(row))
+          .filter((revision) => revision.sourceRefs.some((ref) => ref.id === targetRecordId))
+          .map((revision) => revision.id);
+        const already = new Set(this.listTainted(targetRecordId).map((entry) => entry.revisionId));
+        const newly: string[] = [];
+        for (const revisionId of matched) {
+          if (already.has(revisionId)) continue;
+          this.db.prepare(
+            "INSERT INTO sf_companion_self_source_taints(revision_id, record_id, tainted_at, reason) VALUES (?,?,?,?)",
+          ).run(revisionId, targetRecordId, when, reason);
+          newly.push(revisionId);
+        }
+        const all = this.listTainted(targetRecordId).map((entry) => entry.revisionId);
+        return {
+          recordId: targetRecordId,
+          taintedRevisionIds: all,
+          newlyTaintedRevisionIds: newly,
+        };
+      });
+    });
+  }
+
+  /**
    * Current effective self: the active revision, or a minimal non-persisted neutral persona
-   * when none exists. Taint revalidation and selection of the newest clean historical revision
-   * belong to the later dependency/forgetting pass; this method never resurrects a retired row.
+   * when none exists. This is the owner-facing projection: a tainted active row still shows
+   * here (status is not rewritten). Context-facing callers use `effectiveForContext()`.
    */
   effectiveFallback(): CompanionSelfEffective {
     const active = this.getActive();
+    const constitutionVersion = COMPANION_CONSTITUTION_VERSION;
+    if (active) {
+      return {
+        source: "active",
+        constitutionVersion,
+        constitution: COMPANION_CONSTITUTION,
+        revision: active,
+        content: contentOf(active),
+        activeRevisionId: active.id,
+        activeRevision: active.revision,
+        version: active.version,
+      };
+    }
+    return {
+      source: "safe_fallback",
+      constitutionVersion,
+      constitution: COMPANION_CONSTITUTION,
+      revision: null,
+      content: COMPANION_SAFE_FALLBACK_PERSONA,
+      activeRevisionId: null,
+      activeRevision: null,
+      version: null,
+    };
+  }
+
+  /** Context-facing projection: a tainted active revision yields the neutral-safe fallback. */
+  effectiveForContext(): CompanionSelfEffective {
+    const active = this.getActiveForContext();
     const constitutionVersion = COMPANION_CONSTITUTION_VERSION;
     if (active) {
       return {
@@ -670,6 +850,7 @@ export class CompanionSelfStore {
         if (expectedActive !== undefined) this.assertActiveCas(expectedActive, active);
         const parentRevisionId = parentInput !== undefined ? parentInput : active ? String(active.id) : null;
         this.assertParentExists(parentRevisionId);
+        this.assertSourceRefsNotTainted(sourceRefs);
         const id = this.nextRevisionId();
         const now = this.now();
         const nextRevision = head + 1;
@@ -709,6 +890,7 @@ export class CompanionSelfStore {
         const active = this.activeRow();
         const parentRevisionId = parentInput !== undefined ? parentInput : active ? String(active.id) : null;
         this.assertParentExists(parentRevisionId);
+        this.assertSourceRefsNotTainted(sourceRefs);
         const id = this.nextRevisionId();
         const now = this.now();
         return this.insertRow({
@@ -845,6 +1027,11 @@ export class CompanionSelfStore {
         this.assertActiveCas(expectedActive, active);
         const targetRow = this.revisionRow(targetId);
         if (!targetRow) throw new CompanionSelfError("SELF_NOT_FOUND", "回滚目标版本不存在", { targetRevisionId: targetId });
+        if (this.hasTaintedLineage(targetId)) {
+          throw new CompanionSelfError("SELF_TAINTED", "回滚目标的来源已被遗忘，不能恢复。", {
+            targetRevisionId: targetId,
+          });
+        }
         if (targetRow.status !== "retired") {
           conflict("只能回滚到已退役（曾生效）的版本；当前生效版本无需回滚", {
             targetRevisionId: targetId, status: String(targetRow.status),

@@ -263,14 +263,15 @@ export const CONTEXT_V2_PROTOCOL_INSTRUCTION = [
 
 /**
  * Resolve the self selection from the current store state. The default reads
- * `CompanionSelfStore.effectiveFallback()` fresh on every turn: an active revision wins,
- * otherwise only the built-in neutral-safe fallback is used — never a retired row or an
- * external/legacy persona file. The Constitution is always the built-in constant.
+ * `CompanionSelfStore.effectiveForContext()` fresh on every turn: an untainted active revision
+ * wins, otherwise only the built-in neutral-safe fallback is used — never a tainted active
+ * value, never a retired row and never an external/legacy persona file. The Constitution is
+ * always the built-in constant.
  */
 export function resolveContextV2Self(
   options: Pick<CompanionContextV2Options, "selfStore" | "activeSelection">,
 ): ContextSelfSelection {
-  const effective = options.selfStore.effectiveFallback();
+  const effective = options.selfStore.effectiveForContext();
   if (effective.constitutionVersion !== COMPANION_CONSTITUTION_VERSION) {
     throw new ContextAssemblerError("CONTEXT_INPUT_INVALID", "Companion self constitution is unavailable.", {
       field: "constitutionVersion",

@@ -24,6 +24,7 @@ import {
 } from "../src/host/panel-routes.ts";
 import type { WebServerPeerLike } from "../src/host/route-helpers.ts";
 import { CompanionCoreMemoryStore } from "../src/storage/companion-core-memory-store.ts";
+import { CompanionSelfStore } from "../src/storage/companion-self-store.ts";
 import { CompanionStore } from "../src/storage/companion-store.ts";
 import { CompanionThreadSummaryStore } from "../src/storage/companion-thread-summary-store.ts";
 import { SqliteStorage } from "../src/storage/sqlite-storage.ts";
@@ -58,6 +59,7 @@ interface Env {
   readonly companion: CompanionStore;
   readonly core: CompanionCoreMemoryStore;
   readonly summary: CompanionThreadSummaryStore;
+  readonly self: CompanionSelfStore;
   readonly service: CompanionForgetService;
 }
 
@@ -71,8 +73,11 @@ function openEnv(): Env {
     ownerId: "owner", companionId: companion.profile().id,
   });
   const summary = new CompanionThreadSummaryStore(storage.controlDb, { ownerId: "owner" });
-  const service = new CompanionForgetService({ recordStore: companion, coreMemoryStore: core, threadSummaryStore: summary });
-  return { dir, storage, companion, core, summary, service };
+  const self = new CompanionSelfStore(storage.controlDb, { ownerId: "owner" });
+  const service = new CompanionForgetService({
+    recordStore: companion, coreMemoryStore: core, threadSummaryStore: summary, selfRevisionStore: self,
+  });
+  return { dir, storage, companion, core, summary, self, service };
 }
 
 function panelFor(companion: CompanionStore, service?: unknown): PanelRequestHandler {
@@ -219,12 +224,13 @@ describe("/companion/forget — V2 service route", () => {
       retiredCoreMemoryIds: [s.activeId],
       rejectedCoreMemoryProposalIds: [s.pendingId],
       forgottenMessageIds: [s.assistantId],
+      taintedSelfRevisionIds: [],
       invalidatedThreads: [{ threadId: s.threadId, summaryId: s.summaryId, version: 1 }],
       warnings: [], partial: false,
     });
     expect(Object.keys(res.body.data).sort()).toEqual([
       "deleted", "forgottenMessageIds", "invalidatedThreads", "kind", "partial", "recordId", "rejectedCoreMemoryProposalIds",
-      "retiredCoreMemoryIds", "warnings",
+      "retiredCoreMemoryIds", "taintedSelfRevisionIds", "warnings",
     ]);
     expectNoSecrets(res.text, ["sf_companion_"]);
     expect(env.companion.getRecord(s.recordId)).toBeNull();
@@ -264,6 +270,7 @@ describe("/companion/forget — V2 service route", () => {
     });
     const service = new CompanionForgetService({
       recordStore: env.companion, coreMemoryStore: wrapper, threadSummaryStore: env.summary,
+      selfRevisionStore: env.self,
     });
     const res = await invoke(panelFor(env.companion, service), OWNER_PEER, "POST", FORGET, { id: s.recordId });
     expect(res.status).toBe(500);
@@ -273,6 +280,7 @@ describe("/companion/forget — V2 service route", () => {
     expect(res.body.data).toEqual({
       recordId: s.recordId, kind: "memory", deleted: false,
       retiredCoreMemoryIds: [], rejectedCoreMemoryProposalIds: [], forgottenMessageIds: [],
+      taintedSelfRevisionIds: [],
       invalidatedThreads: [],
       warnings: [], partial: false,
     });
@@ -290,6 +298,7 @@ describe("/companion/forget — V2 service route", () => {
     });
     const service = new CompanionForgetService({
       recordStore: env.companion, coreMemoryStore: env.core, threadSummaryStore: wrapper,
+      selfRevisionStore: env.self,
     });
     const res = await invoke(panelFor(env.companion, service), OWNER_PEER, "POST", FORGET, { id: s.recordId });
     expect(res.status).toBe(409);
@@ -299,6 +308,7 @@ describe("/companion/forget — V2 service route", () => {
       recordId: s.recordId, kind: "memory", deleted: false,
       retiredCoreMemoryIds: [s.activeId], rejectedCoreMemoryProposalIds: [s.pendingId],
       forgottenMessageIds: [s.assistantId],
+      taintedSelfRevisionIds: [],
       invalidatedThreads: [], warnings: [], partial: true,
     });
     expectNoSecrets(res.text, ["SQLSECRET"]);
@@ -317,6 +327,7 @@ describe("/companion/forget — V2 service route", () => {
         data: {
           recordId: "cr_never_deleted", kind: "memory", deleted: false,
           retiredCoreMemoryIds: ["cm_fake"], rejectedCoreMemoryProposalIds: [], forgottenMessageIds: [],
+          taintedSelfRevisionIds: [],
           invalidatedThreads: [],
           warnings: [], partial: true,
         },
@@ -338,6 +349,7 @@ describe("/companion/forget — V2 service route", () => {
         data: {
           recordId: "cr_sanitized", kind: "memory", deleted: true,
           retiredCoreMemoryIds: ["cm_1"], rejectedCoreMemoryProposalIds: [], forgottenMessageIds: ["cm_2"],
+          taintedSelfRevisionIds: [],
           invalidatedThreads: [
             { threadId: "ct_1", summaryId: "cts_1", version: 1, text: "FAKESECRET summary text" },
           ],
@@ -354,6 +366,7 @@ describe("/companion/forget — V2 service route", () => {
     expect(res.body.data).toEqual({
       recordId: "cr_sanitized", kind: "memory", deleted: true,
       retiredCoreMemoryIds: ["cm_1"], rejectedCoreMemoryProposalIds: [], forgottenMessageIds: ["cm_2"],
+      taintedSelfRevisionIds: [],
       invalidatedThreads: [{ threadId: "ct_1", summaryId: "cts_1", version: 1 }],
       warnings: ["DEPENDENCY_STORE_NOT_CONFIGURED"], partial: false,
     });
@@ -471,6 +484,7 @@ describe("/companion/forget — V2 service route", () => {
     const partialReport: CompanionForgetReport = {
       recordId: "cr_x", kind: "memory", deleted: false,
       retiredCoreMemoryIds: ["cm_1"], rejectedCoreMemoryProposalIds: [], forgottenMessageIds: [],
+      taintedSelfRevisionIds: [],
       invalidatedThreads: [],
       warnings: [], partial: true,
     };
