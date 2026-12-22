@@ -132,3 +132,31 @@ enabled 的 Companion V2 块里构造 `CompanionCapabilityGrantStore` 并通过 
 不做：接真实 provider / LLM / AgentLoop；注册新能力或真实工具；网络/外发；生产 DB；
 改 0042 的 trigger/CHECK；把 requestId 当凭证；给 requestId 做授权；改 `executeOwnerConfirmed`
 或给它加 fallback。
+
+## 6. Owner UI：工具能力页「待你确认的一次性工具授权（N）」
+
+`src/client/companion/CapabilityGrantRequests.tsx` 的 `CapabilityGrantRequestsSection` 挂在
+`CapabilityCenter.tsx`「工具能力」页顶部。打开页面时只发一次
+`GET /companion/tool-capabilities/owner/requests?state=pending&limit=50`（仍是 owner-only
+`requireOwner()`）：返回 `{pendingCount, items}`，`pendingCount>0` 才显示区块，标题
+「待你确认的一次性工具授权（N）」（N 为当前可见待确认条数）；空列表整节隐藏。
+
+每项显示 capability 显示名（取自当前 snapshot，找不到回退 capabilityId）/ capabilityId /
+exact scope / callId / agentId / sessionId / `expiresAt` 的本地倒计时（`剩余 N 秒`）。倒计时
+只由已加载 view 的 `expiresAt` 与本地时钟计算，不生成新时间；到 0 该行（空则整节）自动隐藏，
+不发任何请求——服务端 TTL 与 `expireDue` 仍是唯一权威。视图只认 `RequestView` 的 12 键
+白名单（`pickToolCapabilityGrantRequest` 逐字段拷贝，未知字段如 token/grantId 被丢弃）；
+不显示 secret/token。
+
+三个按钮：「允许一次」先展开 inline 本地确认（`CAPABILITY_GRANT_ALLOW_CONFIRM_TEXT`，
+「仅这一次、不自动调用」）；点「取消确认」零 POST，点「确认允许一次」才 POST
+`.../owner/requests/:requestId/allow`，body 恰好 `{confirm:true}`，200 allowed 后该行移出
+待确认列表并提示「一次性授权 grant 已发放」（`CAPABILITY_GRANT_ALLOWED_NOTICE`）。
+「拒绝」「取消」直接 POST `.../deny` / `.../cancel`，body 同 `{confirm:true}`。无自动批准、
+无 auto-grant、无自动轮询、无自动重试（倒计时仅是本地 `setInterval` 刷新 now）。
+加载/操作失败只显示固定文案（`capabilityGrantRequestErrorText`）的 inline `role=alert`，
+不弹 modal，不回显 raw server text。
+
+测试：`tests/companion-capability-grant-request-ui.test.ts`（13 条 jsdom：假 fetch 挂真实
+CapabilityCenter / fetchSuperfish）；`tests/companion-tool-capabilities-ui.test.ts` 既有 16 条
+回归照跑（该 fake fetch 补了默认空 `owner/requests` 响应）。

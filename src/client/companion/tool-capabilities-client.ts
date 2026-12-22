@@ -178,3 +178,55 @@ export function invokeToolCapabilityReadonly(
     timeoutMs: 15_000,
   });
 }
+
+/**
+ * Owner-only pending capability-grant request DTOs (control v58). The host view is a strict
+ * 12-key whitelist (ids / state / times only): no ownerId, no grantRef, no token.
+ */
+export type ToolCapabilityGrantRequestStateDto =
+  | "pending"
+  | "allowed"
+  | "denied"
+  | "cancelled"
+  | "expired"
+  | "consumed";
+
+export interface ToolCapabilityGrantRequestDto {
+  readonly requestId: string;
+  readonly capabilityId: string;
+  readonly scope: string;
+  readonly callId: string;
+  readonly agentId: string;
+  readonly sessionId: string;
+  readonly requestedAt: string;
+  readonly expiresAt: string;
+  readonly state: ToolCapabilityGrantRequestStateDto;
+  readonly decidedAt: string | null;
+  readonly grantExpiresAt: string | null;
+  readonly consumedAt: string | null;
+}
+
+export interface ToolCapabilityGrantRequestListDto {
+  readonly pendingCount: number;
+  readonly items: readonly ToolCapabilityGrantRequestDto[];
+}
+
+export type ToolCapabilityGrantRequestDecision = "allow" | "deny" | "cancel";
+
+/** GET owner/requests (default state=pending, newest due first). Only ever called on load. */
+export function fetchToolCapabilityGrantRequests(): Promise<FetchResult<ToolCapabilityGrantRequestListDto>> {
+  return fetchSuperfish<ToolCapabilityGrantRequestListDto>(`${BASE}/owner/requests?state=pending&limit=50`, {
+    timeoutMs: 15_000,
+  });
+}
+
+/** POST owner/requests/:requestId/{allow,deny,cancel} — the body is exactly {confirm:true}. */
+export function decideToolCapabilityGrantRequest(
+  requestId: string,
+  decision: ToolCapabilityGrantRequestDecision,
+): Promise<FetchResult<ToolCapabilityGrantRequestDto>> {
+  return fetchSuperfish<ToolCapabilityGrantRequestDto>(
+    `${BASE}/owner/requests/${encodeURIComponent(requestId)}/${decision}`,
+    { ...jsonRequestInit({ confirm: true }), timeoutMs: 15_000 },
+  );
+}

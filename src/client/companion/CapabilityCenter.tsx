@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { SfGlassModal } from "../components/Primitives.tsx";
 import { localTime } from "./client.ts";
+import { CapabilityGrantRequestsSection } from "./CapabilityGrantRequests.tsx";
 import {
   configureToolCapability,
   fetchToolCapabilities,
@@ -672,6 +673,10 @@ export function CapabilityCenter({ onClose }: { readonly onClose: () => void }):
     <div className="sf-self sf-cap" aria-busy={loading} data-testid="capability-center">
       {error && <div className="sf-self-error" role="alert">{error}</div>}
       {notice && <div className="sf-self-notice" role="status">{notice}</div>}
+      <CapabilityGrantRequestsSection
+        capabilities={snap?.capabilities ?? []}
+        onNotice={(message: string) => { setNotice(message); setError(""); }}
+      />
       {!snap && loading && <div className="sf-self-loading">正在读取工具能力…</div>}
       {!snap && !loading && <div className="sf-self-actions">
         <button type="button" className="sf-btn sf-btn-sm" onClick={retryLoad}>重试</button>

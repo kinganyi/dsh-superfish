@@ -36,6 +36,7 @@ const CONFIGURE_PATH = `${CAP_PATH}/owner/configure`;
 const INVOKE_PATH = `${CAP_PATH}/owner/invoke-readonly`;
 const HISTORY_PATH = `${CAP_PATH}/history`;
 const AUDIT_PATH = `${CAP_PATH}/audit`;
+const GRANT_REQUESTS_PATH = `${CAP_PATH}/owner/requests`;
 const META = { ts: "2026-12-21T00:00:02.000Z", durationMs: 1 } as const;
 
 const LIMITS: ToolCapabilitiesLimitsDto = {
@@ -88,6 +89,7 @@ type ConfigureHandler = (req: CapturedRequest, body: Record<string, unknown>) =>
 type HistoryHandler = (req: CapturedRequest, query: URLSearchParams) => FakeResult | Promise<FakeResult>;
 type AuditHandler = (req: CapturedRequest, query: URLSearchParams) => FakeResult | Promise<FakeResult>;
 type InvokeHandler = (req: CapturedRequest, body: Record<string, unknown>) => FakeResult | Promise<FakeResult>;
+type GrantRequestsHandler = (req: CapturedRequest, query: URLSearchParams) => FakeResult | Promise<FakeResult>;
 
 function envelope(data: unknown): unknown {
   return { ok: true, data, error: null, meta: META };
@@ -126,6 +128,7 @@ const env = {
   audit: ((_req, query) => okReply({
     capabilityId: null, items: [], limit: Number(query.get("limit") ?? "10"), offset: Number(query.get("offset") ?? "0"), hasMore: false,
   })) as AuditHandler,
+  grantRequests: ((_req, _query) => okReply({ pendingCount: 0, items: [] })) as GrantRequestsHandler,
 };
 
 function installFetch(): void {
@@ -141,6 +144,7 @@ function installFetch(): void {
   env.audit = (_req, query) => okReply({
     capabilityId: null, items: [], limit: Number(query.get("limit") ?? "10"), offset: Number(query.get("offset") ?? "0"), hasMore: false,
   });
+  env.grantRequests = () => okReply({ pendingCount: 0, items: [] });
   const fake = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
     const method = (init?.method ?? "GET").toUpperCase();
@@ -172,6 +176,8 @@ function installFetch(): void {
       result = await env.history(record, parsed.searchParams);
     } else if (parsed.pathname === AUDIT_PATH && method === "GET") {
       result = await env.audit(record, parsed.searchParams);
+    } else if (parsed.pathname === GRANT_REQUESTS_PATH && method === "GET") {
+      result = await env.grantRequests(record, parsed.searchParams);
     } else {
       result = failReply(404, "TEST_UNHANDLED", "unexpected fetch " + url);
     }
