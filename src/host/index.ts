@@ -12,6 +12,7 @@
  *  - `applyForTest()` is exported separately for deterministic in-process tests.
  */
 import { dirname, join, resolve } from "node:path";
+import { randomUUID } from "node:crypto";
 import { HomeService } from "../app/home-service.ts";
 import {
   CompanionAttemptRuntimeError,
@@ -136,6 +137,7 @@ import {
 import { loadCompanionV2Config } from "./companion-v2-config.ts";
 import { createCompanionV2DesktopStreamCallbacks } from "./companion-v2-stream-adapter.ts";
 import { DshSessionAlerts, createDshSessionAlertsPlugin } from "./dsh-session-alerts.ts";
+import { SessionOpenTicketStore } from "./session-open-tickets.ts";
 import {
   mountOptionalService,
   readArchivedSessionSet,
@@ -423,6 +425,7 @@ export { AnalysisAutoRunner } from "../app/analysis-auto-runner.ts";
 export { installL1ActionCards, SUPERFISH_DECISION_ACTION } from "./l1-action-cards.ts";
 export { installQuestionWaterfall, QuestionRouterController } from "./question-waterfall.ts";
 export { DshSessionAlerts, createDshSessionAlertsPlugin } from "./dsh-session-alerts.ts";
+export { SessionOpenTicketStore } from "./session-open-tickets.ts";
 export { installSteeringTools, buildSteeringToolDefinitions, resolveTrustedToolActor } from "./steering-tools.ts";
 export { installSuperfishTools, buildAllSuperfishToolDefinitions } from "./tool-registry.ts";
 export {
@@ -1020,6 +1023,8 @@ export interface SuperfishRuntimeHandle {
   readonly toolRegistrationErrors: readonly string[];
   /** Optional local desktop-shell export; present only when SUPERFISH_DESKTOP_PRESENCE=1. */
   readonly desktopPresence?: DesktopPresenceExporter;
+  /** Phase II P4 in-memory session-open ticket store; present only with desktopPresence. */
+  readonly sessionOpenTickets?: SessionOpenTicketStore;
   dispose(): void;
   disposeAsync(): Promise<void>;
 }
@@ -2492,6 +2497,7 @@ function bootRuntime(
     },
   });
   let desktopPresence: DesktopPresenceExporter | undefined;
+  let sessionOpenTickets: SessionOpenTicketStore | undefined;
   if (process.env.SUPERFISH_DESKTOP_PRESENCE === "1") {
     const presenceLog = (level: "info" | "warn", event: string, fields: Record<string, unknown> = {}) => {
       if (level === "info") ctx.logger?.info?.(`[dsh-superfish] ${event}`, fields);
@@ -2510,9 +2516,25 @@ function bootRuntime(
             cancellation: companionV2Runtime.stream.cancellation,
           })
         : undefined;
+      // Phase II P4: one in-memory ticket store shared by the presence projection (issuer) and
+      // the owner-only renderer bridge routes. No DB/table: a host restart forgets all tickets.
+      const sessionOpenInstanceId = randomUUID();
+      const openTickets = new SessionOpenTicketStore({
+        serverInstanceId: sessionOpenInstanceId,
+        isAlertCurrent: (ticket) => {
+          const alert = sessionAlerts.getAlert(ticket.alertId);
+          return alert !== undefined && alert.status === "active" && alert.revision === ticket.alertRevision;
+        },
+        isSessionArchived: (sessionId) => {
+          const archived = getWorkspaceRegistry()?.archivedSessionIds;
+          return Array.isArray(archived) && archived.includes(sessionId);
+        },
+      });
       const exporter = new DesktopPresenceExporter({
         stateDirectory: join(dataDir, "desktop-presence"),
         port,
+        serverInstanceId: sessionOpenInstanceId,
+        sessionOpenTickets: openTickets,
         ...(streamCallbacks
           ? { streamChat: streamCallbacks.streamChat, resumeChatStream: streamCallbacks.resumeChatStream }
           : {}),
@@ -2555,14 +2577,19 @@ function bootRuntime(
         },
       });
       desktopPresence = exporter;
+      sessionOpenTickets = openTickets;
       void exporter.start().then((address) => {
         ctx.logger?.info?.(`[dsh-superfish] 桌宠提醒导出已启动：${address.baseUrl}；配对文件 ${exporter.pairingFile}`);
       }).catch((err: unknown) => {
-        if (desktopPresence === exporter) desktopPresence = undefined;
+        if (desktopPresence === exporter) {
+          desktopPresence = undefined;
+          sessionOpenTickets = undefined;
+        }
         ctx.logger?.warn?.(`[dsh-superfish] 桌宠提醒导出启动失败：${err instanceof Error ? err.message : String(err)}`);
       });
     } catch (err) {
       desktopPresence = undefined;
+      sessionOpenTickets = undefined;
       presenceLog("warn", "桌面提醒导出未启动", { error: err instanceof Error ? err.message : String(err) });
     }
   }
@@ -2600,6 +2627,7 @@ function bootRuntime(
     channelNotifier,
     questionRouter,
     sessionAlerts,
+    ...(sessionOpenTickets ? { sessionOpenTickets } : {}),
     steeringDispatcher,
     getWorkspaceRegistry,
     corpusIngestClient,
@@ -2845,6 +2873,7 @@ function bootRuntime(
     try { questionRouter.dispose(); } catch { /* ignore */ }
     try { sessionAlertsPlugin?.dispose(); } catch { /* ignore */ }
     try { sessionAlerts.clear(); } catch { /* ignore */ }
+    try { sessionOpenTickets?.clear(); } catch { /* ignore */ }
     try { disposeActionCards(); } catch { /* ignore */ }
     try { disposeSkills(); } catch { /* ignore */ }
     try { disposeProjectRoleContext(); } catch { /* ignore */ }
@@ -2945,6 +2974,7 @@ function bootRuntime(
     ...(companionCapabilityRegistry ? { companionCapabilityRegistry } : {}),
     ...(companionCapabilityGateway ? { companionCapabilityGateway } : {}),
     desktopPresence,
+    ...(sessionOpenTickets ? { sessionOpenTickets } : {}),
     toolRegistrationErrors: disposeSteeringTools.registrationErrors,
     dispose,
     disposeAsync,

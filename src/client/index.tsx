@@ -16,6 +16,7 @@ import {
   SuperfishSidebarBadge,
   type ActionCardBodyProps,
 } from "./l1-slots.tsx";
+import { startSessionOpenBridge } from "./companion/session-open-bridge.ts";
 
 export const name = "dsh-superfish";
 export const inject: readonly string[] = ["slots"];
@@ -214,5 +215,19 @@ export function apply(ctx: ClientContext): void {
     ctx.inject(["actionCards"], (inner) => registerDecisionCardBody(inner));
   } else {
     registerDecisionCardBody(ctx);
+  }
+
+  // Phase II P4: DSH renderer half of the session-open bridge. A non-blocking long-poll that
+  // receives one pending open request at a time, verifies it against the session list, calls
+  // the existing uiWorkspace.openSession() and reports one fixed outcome. Started only here
+  // (the client plugin is loaded in the same owner page); failures never block panel activation.
+  try {
+    if (typeof ctx.effect === "function") {
+      ctx.effect(() => startSessionOpenBridge(ctx), "dsh-superfish: session-open bridge");
+    } else {
+      startSessionOpenBridge(ctx);
+    }
+  } catch {
+    // The bridge is optional; never let it break the SuperFish panel.
   }
 }

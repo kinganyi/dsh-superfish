@@ -19,12 +19,16 @@ import type { AddressInfo, Socket } from "node:net";
 import { COMPANION_ATTEMPT_FINISH_KINDS, COMPANION_ATTEMPT_REASON_CODES } from "../domain/companion-attempt.ts";
 import { isCompanionThreadId, type CompanionDelivery, type CompanionRecord } from "../domain/companion.ts";
 import { redactPresenceText } from "../domain/presence-redact.ts";
+import { isSafeHostSessionId } from "../domain/session-alert-view.ts";
 import type { AttentionItemView } from "../domain/storage-port.ts";
 import { join } from "node:path";
 import type { SessionAlert, SessionAlertKind } from "./dsh-session-alerts.ts";
+import { SESSION_OPEN_NONCE_RE, type SessionOpenTicketStore } from "./session-open-tickets.ts";
 
 export type PresenceKind = "question" | "approval" | "reminder" | "commitment" | "attention";
 export type ReceiptAction = "shown" | "dismissed";
+/** The pairing file's clientId (it is a role name, not an identity; see serverInstanceId). */
+export const DESKTOP_PRESENCE_CLIENT_ID = "desktop-pet";
 
 export interface PresenceExportItem {
   readonly id: string;
@@ -37,6 +41,11 @@ export interface PresenceExportItem {
   readonly dueAt: string | null;
   readonly expiresAt: string | null;
   readonly openTarget: string | null;
+  /**
+   * Phase II P4: opaque one-time session-open ticket, carried ONLY on active session-alert items
+   * in the pairing-bearer presence snapshot/SSE. Never part of an owner-panel DTO.
+   */
+  readonly openTicket?: string;
 }
 
 export interface PresenceSnapshot {
@@ -95,6 +104,16 @@ export interface DesktopPresenceExportOptions {
   readonly streamPollIntervalMs?: number;
   /** Maximum wait for a slow client socket to drain before destroying it (default 5000 ms). */
   readonly streamWriteTimeoutMs?: number;
+  /**
+   * Phase II P4: one-time session-open ticket store. When supplied, active session-alert presence
+   * items gain `openTicket` and `POST /v1/session-open` redeems it for a pending renderer request.
+   * Absent => no openTicket field and the route does not exist (behaviour unchanged).
+   */
+  readonly sessionOpenTickets?: SessionOpenTicketStore;
+  /** Per-clientId attempts allowed per minute on POST /v1/session-open (default 10). */
+  readonly sessionOpenRateLimitPerMinute?: number;
+  /** Override the snapshot serverInstanceId (tests); defaults to a fresh random UUID. */
+  readonly serverInstanceId?: string;
 }
 
 export interface DesktopChatRequest {
@@ -661,7 +680,20 @@ function safeId(prefix: string, raw: string): string | null {
  * Projects only human-owner, immediately deliverable attention in a still-pending state and due,
  * unfinished commitments. Silent/digest delivery and non-actionable kinds never become pet reminders.
  */
-export function projectPresenceFeed(feed: PresenceFeed, now = Date.now()): PresenceExportItem[] {
+export interface PresenceProjectionOptions {
+  /**
+   * Phase II P4: optional open-ticket source called for each active session-alert item.
+   * Returning a non-empty string adds `openTicket` to that item only. The callback is the
+   * host's SessionOpenTicketStore wiring; absent means the pure projection stays ticket-free.
+   */
+  readonly openTicketFor?: (alert: SessionAlert, item: PresenceExportItem) => string | undefined;
+}
+
+export function projectPresenceFeed(
+  feed: PresenceFeed,
+  now = Date.now(),
+  options: PresenceProjectionOptions = {},
+): PresenceExportItem[] {
   const out = new Map<string, PresenceExportItem>();
   for (const row of feed.attention ?? []) {
     if (row.targetKind !== "human" || row.targetId !== "owner" || row.deliveryMode !== "immediate") continue;
@@ -698,7 +730,14 @@ export function projectPresenceFeed(feed: PresenceFeed, now = Date.now()): Prese
   for (const alert of feed.sessionAlerts ?? []) {
     if (alert.status !== "active") continue;
     const item = mapSessionAlert(alert, now);
-    if (item) out.set(item.id, item);
+    if (!item) continue;
+    let ticket: string | undefined;
+    try {
+      ticket = options.openTicketFor?.(alert, item);
+    } catch {
+      ticket = undefined;
+    }
+    out.set(item.id, ticket ? Object.freeze({ ...item, openTicket: ticket }) : item);
   }
   return [...out.values()];
 }
@@ -727,7 +766,10 @@ export class DesktopPresenceExporter {
   private readonly streamWriters = new Set<() => void>();
   private readonly streamPollIntervalMs: number;
   private readonly streamWriteTimeoutMs: number;
-  private readonly instance = randomUUID();
+  private readonly instance: string;
+  private readonly sessionOpenTickets: SessionOpenTicketStore | undefined;
+  private readonly sessionOpenRateLimit: number;
+  private readonly sessionOpenAttempts = new Map<string, { windowStart: number; count: number }>();
   private readonly receiptFile: string;
   readonly tokenFile: string;
   readonly pairingFile: string;
@@ -741,6 +783,7 @@ export class DesktopPresenceExporter {
   constructor(opts: DesktopPresenceExportOptions) {
     this.opts = opts;
     this.clock = opts.now ?? Date.now;
+    this.instance = opts.serverInstanceId ?? randomUUID();
     this.host = opts.host ?? "127.0.0.1";
     if (this.host !== "127.0.0.1" && this.host !== "::1") throw new Error("desktop presence exporter only binds loopback");
     this.requestedPort = opts.port ?? 0;
@@ -757,6 +800,9 @@ export class DesktopPresenceExporter {
       throw new Error("desktop stream write timeout must be at least 1 ms");
     }
     this.streamWriteTimeoutMs = streamWriteTimeout;
+    this.sessionOpenTickets = opts.sessionOpenTickets;
+    const sessionOpenLimit = opts.sessionOpenRateLimitPerMinute ?? 10;
+    this.sessionOpenRateLimit = Number.isFinite(sessionOpenLimit) && sessionOpenLimit >= 1 ? Math.floor(sessionOpenLimit) : 10;
     this.log = opts.log ?? (() => {});
     mkdirSync(opts.stateDirectory, { recursive: true });
     this.tokenFile = join(opts.stateDirectory, "presence-token");
@@ -769,6 +815,11 @@ export class DesktopPresenceExporter {
     if (!this.listening || !this.http) return null;
     const info = this.http.address() as AddressInfo;
     return { baseUrl: this.baseUrl, host: this.host, port: info.port };
+  }
+
+  /** Snapshot serverInstanceId; a ticket minted by this exporter is bound to it. */
+  get serverInstanceId(): string {
+    return this.instance;
   }
 
   async start(): Promise<{ readonly baseUrl: string; readonly host: string; readonly port: number }> {
@@ -792,7 +843,7 @@ export class DesktopPresenceExporter {
     this.timer = setInterval(() => this.refresh(), this.opts.pollIntervalMs ?? 1000);
     this.timer.unref();
     this.writePrivate(this.pairingFile, `${JSON.stringify({
-      version: 1, protocolVersion: 1, baseUrl: this.baseUrl, token: this.token, clientId: "desktop-pet",
+      version: 1, protocolVersion: 1, baseUrl: this.baseUrl, token: this.token, clientId: DESKTOP_PRESENCE_CLIENT_ID,
     }, null, 2)}\n`);
     return this.address!;
   }
@@ -816,7 +867,11 @@ export class DesktopPresenceExporter {
   refresh(): void {
     let next: Map<string, PresenceExportItem>;
     try {
-      next = new Map(projectPresenceFeed(this.opts.feed(), this.clock()).map((item) => [item.id, item]));
+      const projection = this.sessionOpenTickets
+        ? { openTicketFor: (alert: SessionAlert, item: PresenceExportItem): string | undefined =>
+            this.sessionOpenTicketFor(alert, item) }
+        : undefined;
+      next = new Map(projectPresenceFeed(this.opts.feed(), this.clock(), projection).map((item) => [item.id, item]));
     } catch (error) {
       this.log("warn", "desktop-presence-source-failed", { error: logErrorText(error) });
       return;
@@ -831,6 +886,24 @@ export class DesktopPresenceExporter {
       this.items.set(id, item);
       this.emit({ type: "upsert", sequence: ++this.sequence, item });
     }
+  }
+
+  /**
+   * Phase II P4 ticket for one presence item: only an ACTIVE session alert with a safe host
+   * session id gets one. The slot is `alertId:revision`, so ordinary refreshes keep the same
+   * ticket (byte-stable snapshot) until the store renews it near expiry.
+   */
+  private sessionOpenTicketFor(alert: SessionAlert, item: PresenceExportItem): string | undefined {
+    const store = this.sessionOpenTickets;
+    if (!store || alert.status !== "active" || !isSafeHostSessionId(alert.sessionId)) return undefined;
+    const lease = store.issueForSlot(`session-open:${alert.id}:${alert.revision}`, {
+      sessionId: alert.sessionId,
+      alertId: alert.id,
+      alertRevision: alert.revision,
+      sourceRevision: item.sourceRevision,
+      clientId: DESKTOP_PRESENCE_CLIENT_ID,
+    });
+    return lease.ticket;
   }
 
   private emit(delta: Delta): void {
@@ -921,6 +994,18 @@ export class DesktopPresenceExporter {
     if (url.pathname === "/v1/chat/proposal") {
       return this.failure(res, 410, "DESKTOP_PROPOSAL_WRITE_RETIRED", "桌宠配对桥已停用提案确认，请到 SuperFish 主页确认或忽略。");
     }
+    // Phase II P4: the one-time session-open redemption endpoint is the only presence route with
+    // the browser-trust fence. Host and (when attached) Origin must be this loopback listener and
+    // a cross-site fetch marker is refused before the body is read or any state is touched.
+    if (url.pathname === "/v1/session-open" || url.pathname.startsWith("/v1/session-open/")) {
+      if (!this.sessionOpenRequestTrusted(req)) return this.failure(res, 403, "FORBIDDEN_ORIGIN", "request source is not trusted");
+      if (!this.authorized(req)) {
+        res.setHeader("WWW-Authenticate", "Bearer");
+        return this.failure(res, 401, "UNAUTHORIZED", "missing or invalid token");
+      }
+      if (req.method === "POST" && url.pathname === "/v1/session-open") return await this.receiveSessionOpen(req, res);
+      return this.failure(res, 404, "NOT_FOUND", "unknown route");
+    }
     if (!this.authorized(req)) {
       res.setHeader("WWW-Authenticate", "Bearer");
       return this.failure(res, 401, "UNAUTHORIZED", "missing or invalid token");
@@ -940,6 +1025,112 @@ export class DesktopPresenceExporter {
     }
     if (req.method === "POST" && url.pathname === "/v1/receipts") return await this.receiveReceipt(req, res);
     return this.failure(res, 404, "NOT_FOUND", "unknown route");
+  }
+
+  /**
+   * Browser-trust fence for POST /v1/session-open only (same policy as DSH's
+   * `isTrustedApiRequest`): Host must name this loopback listener; an attached Origin must be
+   * exactly this authority and `sec-fetch-site: cross-site` is always refused. Non-browser
+   * callers without an Origin pass via the Host fence, exactly like DSH routes.
+   */
+  private sessionOpenRequestTrusted(req: IncomingMessage): boolean {
+    const address = this.address;
+    if (!address) return false;
+    const hostHeader = req.headers.host;
+    if (typeof hostHeader !== "string" || hostHeader.length === 0 || hostHeader.length > 255) return false;
+    let hostUrl: URL;
+    try {
+      hostUrl = new URL(`http://${hostHeader}`);
+    } catch {
+      return false;
+    }
+    if (hostUrl.username !== "" || hostUrl.password !== "" || hostUrl.pathname !== "/" || hostUrl.search !== "" || hostUrl.hash !== "") {
+      return false;
+    }
+    if (hostUrl.hostname !== "127.0.0.1" && hostUrl.hostname !== "[::1]" && hostUrl.hostname !== "localhost") return false;
+    if (hostUrl.port !== String(address.port)) return false;
+    if (req.headers["sec-fetch-site"] === "cross-site") return false;
+    const origin = req.headers.origin;
+    if (origin === undefined) return true;
+    try {
+      const originUrl = new URL(origin);
+      if (originUrl.protocol !== "http:" && originUrl.protocol !== "https:") return false;
+      return originUrl.host === hostUrl.host;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Fixed-window per-clientId throttle for the redemption endpoint (default 10/min). */
+  private allowSessionOpenAttempt(clientId: string): boolean {
+    const now = this.clock();
+    const current = this.sessionOpenAttempts.get(clientId);
+    if (!current || now - current.windowStart >= 60_000 || current.windowStart > now) {
+      this.sessionOpenAttempts.set(clientId, { windowStart: now, count: 1 });
+      return this.sessionOpenRateLimit >= 1;
+    }
+    if (current.count >= this.sessionOpenRateLimit) return false;
+    current.count += 1;
+    return true;
+  }
+
+  /**
+   * Phase II P4 POST /v1/session-open. Strict body: exactly `{ticket, clientId, nonce}` and no
+   * other key. The only successful answer is `{ok:true,requestId,status}` — never the session id,
+   * the ticket or any free text. Errors are fixed codes; the ticket never appears in a log or
+   * response message. No session state, database row or model call is involved.
+   */
+  private async receiveSessionOpen(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const store = this.sessionOpenTickets;
+    if (!store) return this.failure(res, 404, "NOT_FOUND", "unknown route");
+    let raw = "";
+    for await (const chunk of req) {
+      raw += Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk);
+      if (Buffer.byteLength(raw) > 2 * 1024) return this.failure(res, 413, "BODY_TOO_LARGE", "session-open request body too large");
+    }
+    let value: unknown;
+    try {
+      value = JSON.parse(raw);
+    } catch {
+      return this.failure(res, 400, "BAD_REQUEST", "body must be JSON");
+    }
+    if (value === null || typeof value !== "object" || Array.isArray(value)) {
+      return this.failure(res, 400, "BAD_REQUEST", "body must be an object");
+    }
+    const body = value as Record<string, unknown>;
+    const keys = Object.keys(body);
+    if (keys.length !== 3 || !keys.includes("ticket") || !keys.includes("clientId") || !keys.includes("nonce")) {
+      return this.failure(res, 400, "BAD_REQUEST", "body must contain exactly ticket, clientId, nonce");
+    }
+    const { ticket, clientId, nonce } = body;
+    if (typeof ticket !== "string" || ticket.length < 16 || ticket.length > 128 || !/^[A-Za-z0-9_-]+$/.test(ticket)) {
+      return this.failure(res, 400, "BAD_REQUEST", "invalid ticket");
+    }
+    if (typeof clientId !== "string" || !ITEM_ID.test(clientId)) {
+      return this.failure(res, 400, "BAD_REQUEST", "invalid clientId");
+    }
+    if (typeof nonce !== "string" || !SESSION_OPEN_NONCE_RE.test(nonce)) {
+      return this.failure(res, 400, "BAD_REQUEST", "invalid nonce");
+    }
+    if (!this.allowSessionOpenAttempt(clientId)) return this.failure(res, 429, "RATE_LIMITED", "too many session-open attempts");
+    const result = store.redeem({ ticket, clientId, nonce });
+    if (result.ok) return this.reply(res, 202, { ok: true, requestId: result.requestId, status: result.status });
+    switch (result.code) {
+      case "TICKET_UNKNOWN":
+        return this.failure(res, 404, "TICKET_UNKNOWN", "会话打开票据无效。");
+      case "TICKET_EXPIRED":
+        return this.failure(res, 410, "TICKET_EXPIRED", "会话打开票据已过期。");
+      case "TICKET_USED":
+        return this.failure(res, 409, "TICKET_USED", "会话打开票据已使用。");
+      case "CLIENT_MISMATCH":
+        return this.failure(res, 403, "CLIENT_MISMATCH", "会话打开票据不属于该客户端。");
+      case "STALE_REVISION":
+        return this.failure(res, 409, "STALE_REVISION", "该会话提醒已更新，请重新打开提醒。");
+      case "SESSION_ARCHIVED":
+        return this.failure(res, 409, "SESSION_ARCHIVED", "该会话已归档。");
+      case "QUEUE_FULL":
+        return this.failure(res, 503, "QUEUE_FULL", "待处理的打开请求过多，请稍后再试。");
+    }
   }
 
   private events(req: IncomingMessage, res: ServerResponse, url: URL): void {

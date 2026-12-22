@@ -137,6 +137,11 @@ export interface PanelRouteDeps {
    * still only attaches when the existing desktop-presence collector is enabled.
    */
   readonly sessionAlerts?: SessionAlertsReadSource;
+  /**
+   * Phase II P4 owner-only session-open renderer bridge: the same in-memory ticket store the
+   * desktop-presence exporter uses. Present only when the desktop presence switch is on.
+   */
+  readonly sessionOpenTickets?: import("./session-open-tickets.ts").SessionOpenTicketStore;
   /** Production enable: station provisioner + current-build asset provider (injectable for tests). */
   readonly avatarProvisioner?: import("../app/avatar-provisioner.ts").AvatarStationProvisioner;
   readonly avatarAssets?: import("../app/avatar-assets.ts").AvatarStationAssetProvider;
