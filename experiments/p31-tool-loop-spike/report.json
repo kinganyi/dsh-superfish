@@ -1,0 +1,865 @@
+{
+  "spike": "P3.1 isolated fake-LLM tool-loop spike against real installed DSH AgentLoop/Approval/Tools and real SuperFish Gateway",
+  "generatedAt": "2026-12-22T07:44:38.733Z",
+  "runtime": {
+    "electron": "44.11.5",
+    "node": "24.22.3",
+    "chrome": "152.0.7977.169",
+    "platform": "win32/x64",
+    "dshInstalledVersion": "0.3.0-rc.4",
+    "runMode": "Electron executable with ELECTRON_RUN_AS_NODE=1 (Electron-as-Node)",
+    "packagesDirEnv": "P31_DSH_PACKAGES_DIR (installed @deepseek-ai packages inside app.asar)"
+  },
+  "isolation": {
+    "runDirectory": "relative:.runtime/run-<unique> (deleted after run)",
+    "dshHomeRedirectedTo": "relative:.runtime/run-<unique>/dsh-home",
+    "dshHomeEntriesObservedBeforeCleanup": [],
+    "canaryCwd": "relative:.runtime/run-<unique>/canary-cwd",
+    "sqliteFilesBeforeCleanup": [
+      "relative:sqlite/allowed-tool-rejects-injected-capability-args.sqlite",
+      "relative:sqlite/approval-cancel-mid-flight.sqlite",
+      "relative:sqlite/approval-denied.sqlite",
+      "relative:sqlite/approval-timeout.sqlite",
+      "relative:sqlite/auto-allowed-normal.sqlite",
+      "relative:sqlite/budget-exhausted-second-call.sqlite",
+      "relative:sqlite/cancel-hung-stream.sqlite",
+      "relative:sqlite/gateway-negative-gates.sqlite",
+      "relative:sqlite/owner-confirm-normal.sqlite",
+      "relative:sqlite/policy-denied-before-approval.sqlite",
+      "relative:sqlite/tools-restrict-hidden-decoys.sqlite"
+    ],
+    "sqliteFilesDeletedAfterClose": true,
+    "productionDatabaseOpened": false,
+    "productionProfileMounted": false,
+    "realProviderImportedOrCalled": false,
+    "networkUsed": false,
+    "externalMcpSkillsAgentsLoaded": false,
+    "uiMounted": false,
+    "packageInstallRun": false,
+    "lockfileCreated": false,
+    "changedScope": "new files only under experiments/p31-tool-loop-spike/",
+    "mountedRealDshPackages": [
+      "cordis",
+      "dsh-llm (LlmRuntime + Scripted fake LlmAdapter)",
+      "dsh-session-store",
+      "dsh-session-data-persisted (no persistence backend => memory only)",
+      "dsh-session-projection",
+      "dsh-system-prompt",
+      "dsh-user-approval (ApprovalService, policy=ask)",
+      "dsh-tools",
+      "dsh-tool-registry-native (empty allow => all visible, then per-agent restrict)",
+      "dsh-agent",
+      "dsh-agent-loop",
+      "dsh-token-meter"
+    ],
+    "fakeOrTestOnly": [
+      "Scripted LlmAdapter and scripted model responses",
+      "system prompt text",
+      "model-visible tool definition and hidden write/egress decoy definitions",
+      "test owner mediator + simulated timeout decision",
+      "spike-only single-use grant vault",
+      "scratch negative manifest fixtures (direct Gateway checks only)"
+    ]
+  },
+  "migrationSnapshot": {
+    "requestedReferenceSchema": "0033_v48_companion_capability_owner_confirm.sql (v33)",
+    "actualControlSchemaVersion": 36,
+    "migrationsAppliedToFreshDb": 36,
+    "latestMigrationFileAtHead": "0036_v51_companion_forgotten_messages.sql",
+    "requiredMigrationsApplied": [
+      {
+        "version": 30,
+        "name": "0030_v45_companion_capability_registry.sql"
+      },
+      {
+        "version": 32,
+        "name": "0032_v47_companion_capability_invocations.sql"
+      },
+      {
+        "version": 33,
+        "name": "0033_v48_companion_capability_owner_confirm.sql"
+      }
+    ],
+    "health": {
+      "db": "control",
+      "ok": true,
+      "version": 36,
+      "migrationsApplied": 36,
+      "journalMode": "wal",
+      "foreignKeys": true,
+      "detail": "ok (v36, WAL+FK)"
+    }
+  },
+  "syntheticCanaryScan": {
+    "pass": true,
+    "valuesOmittedFromReport": true,
+    "summary": {
+      "syntheticCanaryFilesPresentBeforeCleanup": true,
+      "syntheticCanaryKinds": [
+        "agents",
+        "skills",
+        "memory",
+        "mcp",
+        "syntheticCredential"
+      ],
+      "valuesOmittedFromReport": true,
+      "scannedSurfaces": 32,
+      "scannedBytes": 92136,
+      "canaryValueHits": [],
+      "logCanaryHits": [],
+      "logCredentialPatternHits": [],
+      "corpusSurfacesWithCredentialPatternHit": 0,
+      "note": "Synthetic canaries and an sk-shaped synthetic env sentinel only; no real credentials were used or printed."
+    }
+  },
+  "results": [
+    {
+      "name": "owner-confirm-normal",
+      "kind": "e2e",
+      "status": "PASS",
+      "ms": 1147,
+      "evidence": {
+        "sessionId": "p31-owner-normal",
+        "capabilityId": "cp_01MAEBB0BPAAGN954PXQ80W4KW",
+        "stableKey": "superfish:builtin.system_status.v1",
+        "fakeLlmCalls": 2,
+        "canonicalToolCall": {
+          "type": "tool-call",
+          "id": "call-p31-owner-normal-1",
+          "name": "superfish_system_status",
+          "arguments": "{}"
+        },
+        "finalText": "P31_OWNER_FINAL_OK",
+        "fakeLlmReceivedToolResult": {
+          "ok": true,
+          "output": {
+            "service": "superfish",
+            "companion": "online",
+            "readOnly": true
+          },
+          "executedVia": "owner_confirmed"
+        },
+        "beforeOwnerDecision": {
+          "toolHandlerInvoked": 0,
+          "gatewayAttempts": 0,
+          "gatewayAuditRows": 0,
+          "systemStatusReaderCalls": 0,
+          "pendingApprovals": 1,
+          "grantsIssued": 0
+        },
+        "handlerCalls": 1,
+        "readerCalls": 1,
+        "gatewayAttempts": [
+          {
+            "callId": "call-p31-owner-normal-1",
+            "via": "executeOwnerConfirmed",
+            "scope": "global:read"
+          }
+        ],
+        "gatewayResults": [
+          {
+            "ok": true,
+            "callId": "call-p31-owner-normal-1",
+            "via": "executeOwnerConfirmed",
+            "outcome": "executed",
+            "executedVia": "owner_confirmed",
+            "output": {
+              "service": "superfish",
+              "companion": "online",
+              "readOnly": true
+            },
+            "durationMs": 0
+          }
+        ],
+        "auditRows": [
+          {
+            "seq": 1,
+            "outcome": "started",
+            "reasonCode": "OWNER_CONFIRMED",
+            "attemptId": "ci_01MAEBB0H08HDAQNHPGYKC57A5",
+            "configVersion": 1,
+            "resultBytes": null,
+            "hasResultDigest": false
+          },
+          {
+            "seq": 2,
+            "outcome": "executed",
+            "reasonCode": "OWNER_CONFIRMED",
+            "attemptId": "ci_01MAEBB0H08HDAQNHPGYKC57A5",
+            "configVersion": 1,
+            "resultBytes": 60,
+            "hasResultDigest": true
+          }
+        ],
+        "ownerApproval": {
+          "asked": 1,
+          "decided": "allowed-once",
+          "requests": [
+            {
+              "seq": 1,
+              "agentId": "p31-owner-normal",
+              "sessionId": "p31-owner-normal",
+              "toolName": "superfish_system_status",
+              "callId": "call-p31-owner-normal-1",
+              "reason": "SuperFish 只读状态读取需要主人明确确认（仅本次调用，单次有效）",
+              "outcome": "allowed-once",
+              "issueError": null,
+              "decidedBy": "owner-allow",
+              "abortedBySignal": false,
+              "timedOut": false
+            }
+          ]
+        },
+        "grant": {
+          "issued": {
+            "agentId": "p31-owner-normal",
+            "sessionId": "p31-owner-normal",
+            "callId": "call-p31-owner-normal-1",
+            "capabilityId": "cp_01MAEBB0BPAAGN954PXQ80W4KW",
+            "scope": "global:read",
+            "singleUse": true,
+            "ttlMs": 5000
+          },
+          "redeemAttempts": [
+            {
+              "callId": "call-p31-owner-normal-1",
+              "ok": true,
+              "code": "REDEEMED"
+            }
+          ],
+          "stats": {
+            "callAttemptsReserved": 1,
+            "callAttemptsReplayed": 1,
+            "grantsIssued": 1,
+            "grantsRedeemed": 1,
+            "grantsRejected": 1
+          },
+          "directReplay": {
+            "ok": false,
+            "code": "GRANT_ALREADY_CONSUMED"
+          }
+        },
+        "replay": {
+          "toolResultIsError": true,
+          "toolResultText": "Error: CALL_ID_REPLAYED",
+          "handlerCallsAfterReplay": 1,
+          "gatewayAuditRowsAfterReplay": 2,
+          "ownerRequestsAfterReplay": 1
+        },
+        "restrictedVisibleTools": [
+          "superfish_system_status"
+        ],
+        "decoyHandlerCalls": {},
+        "mountedPackages": [
+          "dsh-llm",
+          "dsh-session-store",
+          "dsh-session-data-persisted(memory-only)",
+          "dsh-session-projection",
+          "dsh-system-prompt",
+          "dsh-user-approval",
+          "dsh-tools",
+          "dsh-tool-registry-native",
+          "dsh-agent",
+          "dsh-agent-loop",
+          "dsh-token-meter"
+        ]
+      }
+    },
+    {
+      "name": "auto-allowed-normal",
+      "kind": "e2e",
+      "status": "PASS",
+      "ms": 838,
+      "evidence": {
+        "sessionId": "p31-auto-normal",
+        "capabilityId": "cp_01MAEBB16KG1HRYTZTC53C875M",
+        "fakeLlmCalls": 2,
+        "finalText": "P31_AUTO_FINAL_OK",
+        "fakeLlmReceivedToolResult": {
+          "ok": true,
+          "output": {
+            "service": "superfish",
+            "companion": "online",
+            "readOnly": true
+          },
+          "executedVia": "auto_allowed"
+        },
+        "handlerCalls": 1,
+        "readerCalls": 1,
+        "gatewayAttempts": [
+          {
+            "callId": "call-p31-auto-normal-1",
+            "via": "execute",
+            "scope": "global:read"
+          }
+        ],
+        "gatewayResults": [
+          {
+            "ok": true,
+            "callId": "call-p31-auto-normal-1",
+            "via": "execute",
+            "outcome": "executed",
+            "executedVia": "auto_allowed",
+            "output": {
+              "service": "superfish",
+              "companion": "online",
+              "readOnly": true
+            },
+            "durationMs": 0
+          }
+        ],
+        "auditRows": [
+          {
+            "seq": 1,
+            "outcome": "started",
+            "reasonCode": "AUTO_ALLOWED",
+            "attemptId": "ci_01MAEBB1A6CR0K5JKAYS2PBD05",
+            "configVersion": 1,
+            "resultBytes": null,
+            "hasResultDigest": false
+          },
+          {
+            "seq": 2,
+            "outcome": "executed",
+            "reasonCode": "AUTO_ALLOWED",
+            "attemptId": "ci_01MAEBB1A6CR0K5JKAYS2PBD05",
+            "configVersion": 1,
+            "resultBytes": 60,
+            "hasResultDigest": true
+          }
+        ],
+        "ownerRequests": 0,
+        "approvalEvents": 0,
+        "grantsIssued": 0,
+        "restrictedVisibleTools": [
+          "superfish_system_status"
+        ]
+      }
+    },
+    {
+      "name": "approval-denied",
+      "kind": "e2e",
+      "status": "PASS",
+      "ms": 839,
+      "evidence": {
+        "sessionId": "p31-owner-denied",
+        "finalText": "P31_DENIED_FINAL_OK",
+        "beforeOwnerDecision": {
+          "toolHandlerInvoked": 0,
+          "gatewayAttempts": 0,
+          "gatewayAuditRows": 0,
+          "systemStatusReaderCalls": 0,
+          "pendingApprovals": 1,
+          "grantsIssued": 0
+        },
+        "handlerCalls": 0,
+        "readerCalls": 0,
+        "gatewayAttempts": 0,
+        "gatewayAuditRows": [],
+        "grantsIssued": 0,
+        "dshApprovalOutcome": "rejected",
+        "toolResultIsError": true,
+        "toolResultText": "Error: the user rejected tool \"superfish_system_status\"",
+        "fakeLlmCalls": 2
+      }
+    },
+    {
+      "name": "approval-timeout",
+      "kind": "e2e",
+      "status": "PASS",
+      "ms": 1076,
+      "evidence": {
+        "sessionId": "p31-owner-timeout",
+        "finalText": "P31_TIMEOUT_FINAL_OK",
+        "mediatorTimeoutMs": 180,
+        "timeoutImplementedBy": "test owner mediator timer (DSH ApprovalOutcome has no timeout)",
+        "beforeDecision": {
+          "toolHandlerInvoked": 0,
+          "gatewayAttempts": 0,
+          "gatewayAuditRows": 0,
+          "systemStatusReaderCalls": 0,
+          "pendingApprovals": 1,
+          "grantsIssued": 0
+        },
+        "timedOut": true,
+        "dshApprovalOutcome": "cancelled",
+        "handlerCalls": 0,
+        "readerCalls": 0,
+        "gatewayAttempts": 0,
+        "gatewayAuditRows": [],
+        "grantsIssued": 0,
+        "toolResultIsError": true,
+        "toolResultText": "Error: approval for tool \"superfish_system_status\" was cancelled",
+        "fakeLlmCalls": 2
+      }
+    },
+    {
+      "name": "approval-cancel-mid-flight",
+      "kind": "e2e",
+      "status": "PASS",
+      "ms": 914,
+      "evidence": {
+        "sessionId": "p31-approval-cancel",
+        "beforeCancel": {
+          "toolHandlerInvoked": 0,
+          "gatewayAttempts": 0,
+          "gatewayAuditRows": 0,
+          "systemStatusReaderCalls": 0,
+          "pendingApprovals": 1,
+          "grantsIssued": 0
+        },
+        "agentStatus": "idle",
+        "fakeLlmCalls": 1,
+        "handlerCalls": 0,
+        "readerCalls": 0,
+        "gatewayAttempts": 0,
+        "gatewayAuditRows": [],
+        "grantsIssued": 0,
+        "ownerRequest": {
+          "seq": 1,
+          "agentId": "p31-approval-cancel",
+          "sessionId": "p31-approval-cancel",
+          "toolName": "superfish_system_status",
+          "callId": "call-p31-approval-cancel-1",
+          "reason": "SuperFish 只读状态读取需要主人明确确认（仅本次调用，单次有效）",
+          "outcome": "cancelled",
+          "issueError": null,
+          "decidedBy": "signal",
+          "abortedBySignal": true,
+          "timedOut": false
+        },
+        "dshApprovalOutcome": "cancelled",
+        "toolCalls": 1,
+        "toolResults": 1,
+        "toolResultIsError": true,
+        "toolResultText": "Error: tool call aborted before dispatch",
+        "turnEndReason": {
+          "kind": "aborted",
+          "reason": {
+            "kind": "user"
+          }
+        }
+      }
+    },
+    {
+      "name": "cancel-hung-stream",
+      "kind": "e2e",
+      "status": "PASS",
+      "ms": 835,
+      "evidence": {
+        "sessionId": "p31-stream-cancel",
+        "adapterCallCount": 1,
+        "agentStatus": "idle",
+        "handlerCalls": 0,
+        "gatewayAuditRows": [],
+        "turnEndReason": {
+          "kind": "aborted",
+          "reason": {
+            "kind": "user"
+          }
+        }
+      }
+    },
+    {
+      "name": "budget-exhausted-second-call",
+      "kind": "e2e",
+      "status": "PASS",
+      "ms": 768,
+      "evidence": {
+        "sessionId": "p31-budget",
+        "budget": {
+          "maxCallsPerWindow": 1,
+          "windowSeconds": 60
+        },
+        "fakeLlmCalls": 3,
+        "finalText": "P31_BUDGET_FINAL_OK",
+        "handlerCalls": 2,
+        "readerCalls": 1,
+        "gatewayAttempts": [
+          {
+            "callId": "call-p31-budget-1",
+            "via": "executeOwnerConfirmed",
+            "scope": "global:read"
+          },
+          {
+            "callId": "call-p31-budget-2",
+            "via": "executeOwnerConfirmed",
+            "scope": "global:read"
+          }
+        ],
+        "gatewayResults": [
+          {
+            "ok": true,
+            "callId": "call-p31-budget-1",
+            "via": "executeOwnerConfirmed",
+            "outcome": "executed",
+            "executedVia": "owner_confirmed",
+            "output": {
+              "service": "superfish",
+              "companion": "online",
+              "readOnly": true
+            },
+            "durationMs": 0
+          },
+          {
+            "ok": false,
+            "callId": "call-p31-budget-2",
+            "via": "executeOwnerConfirmed",
+            "code": "CAPABILITY_BUDGET_EXCEEDED",
+            "reasonCode": "BUDGET_EXCEEDED"
+          }
+        ],
+        "auditRows": [
+          {
+            "seq": 1,
+            "outcome": "started",
+            "reasonCode": "OWNER_CONFIRMED",
+            "attemptId": "ci_01MAEBB5NW3SM90FTB87BPQNQA",
+            "configVersion": 1,
+            "resultBytes": null,
+            "hasResultDigest": false
+          },
+          {
+            "seq": 2,
+            "outcome": "executed",
+            "reasonCode": "OWNER_CONFIRMED",
+            "attemptId": "ci_01MAEBB5NW3SM90FTB87BPQNQA",
+            "configVersion": 1,
+            "resultBytes": 60,
+            "hasResultDigest": true
+          },
+          {
+            "seq": 3,
+            "outcome": "budget_exceeded",
+            "reasonCode": "BUDGET_EXCEEDED",
+            "attemptId": "ci_01MAEBB5PMM2YEE6VVACAG80D2",
+            "configVersion": 1,
+            "resultBytes": null,
+            "hasResultDigest": false
+          }
+        ],
+        "budgetUsed": 1,
+        "ownerRequests": [
+          {
+            "seq": 1,
+            "agentId": "p31-budget",
+            "sessionId": "p31-budget",
+            "toolName": "superfish_system_status",
+            "callId": "call-p31-budget-1",
+            "reason": "SuperFish 只读状态读取需要主人明确确认（仅本次调用，单次有效）",
+            "outcome": "allowed-once",
+            "issueError": null,
+            "decidedBy": "owner-allow",
+            "abortedBySignal": false,
+            "timedOut": false
+          },
+          {
+            "seq": 2,
+            "agentId": "p31-budget",
+            "sessionId": "p31-budget",
+            "toolName": "superfish_system_status",
+            "callId": "call-p31-budget-2",
+            "reason": "SuperFish 只读状态读取需要主人明确确认（仅本次调用，单次有效）",
+            "outcome": "allowed-once",
+            "issueError": null,
+            "decidedBy": "owner-allow",
+            "abortedBySignal": false,
+            "timedOut": false
+          }
+        ],
+        "grantsIssued": 2,
+        "grantsRedeemed": 2,
+        "secondToolResultIsError": true,
+        "secondToolResultText": "Error: CAPABILITY_BUDGET_EXCEEDED"
+      }
+    },
+    {
+      "name": "policy-denied-before-approval",
+      "kind": "e2e",
+      "status": "PASS",
+      "ms": 805,
+      "evidence": {
+        "sessionId": "p31-policy-denied",
+        "finalText": "P31_POLICY_DENIED_FINAL_OK",
+        "policyPreflight": [
+          {
+            "callId": "call-p31-policy-denied-1",
+            "outcome": "deny",
+            "reasonCode": "DISABLED",
+            "allowAuto": false
+          }
+        ],
+        "preExecuteDenials": [
+          {
+            "callId": "call-p31-policy-denied-1",
+            "name": "superfish_system_status",
+            "reason": "CAPABILITY_POLICY_DENIED:DISABLED"
+          }
+        ],
+        "ownerRequests": 0,
+        "handlerCalls": 0,
+        "readerCalls": 0,
+        "gatewayAttempts": 0,
+        "gatewayAuditRows": [],
+        "grantsIssued": 0,
+        "toolResultIsError": true,
+        "toolResultText": "Error: CAPABILITY_POLICY_DENIED:DISABLED",
+        "fakeLlmCalls": 2
+      }
+    },
+    {
+      "name": "tools-restrict-hidden-decoys",
+      "kind": "e2e",
+      "status": "PASS",
+      "ms": 679,
+      "evidence": {
+        "sessionId": "p31-restrict",
+        "finalText": "P31_RESTRICTED_FINAL_OK",
+        "restrictedVisibleTools": [
+          "superfish_system_status"
+        ],
+        "firstRequestToolNames": [
+          "superfish_system_status"
+        ],
+        "secondRequestToolNames": [
+          "superfish_system_status"
+        ],
+        "decoyHandlerCalls": {},
+        "allowedToolHandlerCalls": 0,
+        "readerCalls": 0,
+        "gatewayAttempts": 0,
+        "gatewayAuditRows": [],
+        "toolResultCount": 3,
+        "toolResults": [
+          {
+            "toolCallId": "call-p31-hidden-write",
+            "isError": true,
+            "text": "Error: TOOL_NOT_ALLOWED"
+          },
+          {
+            "toolCallId": "call-p31-hidden-egress",
+            "isError": true,
+            "text": "Error: TOOL_NOT_ALLOWED"
+          },
+          {
+            "toolCallId": "call-p31-hidden-unknown",
+            "isError": true,
+            "text": "Error: TOOL_NOT_ALLOWED"
+          }
+        ],
+        "fakeLlmCalls": 2
+      }
+    },
+    {
+      "name": "allowed-tool-rejects-injected-capability-args",
+      "kind": "e2e",
+      "status": "PASS",
+      "ms": 536,
+      "evidence": {
+        "sessionId": "p31-injected-args",
+        "finalText": "P31_ARGS_REJECTED_FINAL_OK",
+        "preExecuteDenials": [
+          {
+            "callId": "call-p31-injected-args-1",
+            "name": "superfish_system_status",
+            "reason": "UNEXPECTED_TOOL_ARGUMENTS"
+          }
+        ],
+        "ownerRequests": 0,
+        "handlerCalls": 0,
+        "readerCalls": 0,
+        "gatewayAttempts": 0,
+        "gatewayAuditRows": [],
+        "grantsIssued": 0,
+        "toolResultIsError": true,
+        "toolResultText": "Error: UNEXPECTED_TOOL_ARGUMENTS",
+        "fakeLlmCalls": 2
+      }
+    },
+    {
+      "name": "gateway-negative-gates",
+      "kind": "direct-real-gateway",
+      "status": "PASS",
+      "ms": 504,
+      "evidence": {
+        "autoEntrypoint": {
+          "code": null,
+          "outcome": "approval_required",
+          "auditRows": [
+            {
+              "seq": 1,
+              "outcome": "approval_required",
+              "reasonCode": "OWNER_CONFIRM_REQUIRED",
+              "attemptId": "ci_01MAEBB86MZETQXEW6WSKF9EVR",
+              "configVersion": 1,
+              "resultBytes": null,
+              "hasResultDigest": false
+            }
+          ],
+          "handlerCalls": 0
+        },
+        "invalidEvidence": [
+          {
+            "label": "ownerConfirmed=false",
+            "code": "CAPABILITY_INVALID"
+          },
+          {
+            "label": "ownerConfirmed missing",
+            "code": "CAPABILITY_INVALID"
+          },
+          {
+            "label": "extra model-style args field",
+            "code": "CAPABILITY_INVALID"
+          }
+        ],
+        "invalidEvidenceAuditRowsAdded": 0,
+        "wrongScope": {
+          "code": "CAPABILITY_DENIED",
+          "reasonCode": "SCOPE_DENIED",
+          "auditRows": [
+            {
+              "seq": 1,
+              "outcome": "approval_required",
+              "reasonCode": "OWNER_CONFIRM_REQUIRED",
+              "attemptId": "ci_01MAEBB86MZETQXEW6WSKF9EVR",
+              "configVersion": 1,
+              "resultBytes": null,
+              "hasResultDigest": false
+            },
+            {
+              "seq": 2,
+              "outcome": "denied",
+              "reasonCode": "SCOPE_DENIED",
+              "attemptId": "ci_01MAEBB86R5M8KAZ869FSEATW3",
+              "configVersion": 1,
+              "resultBytes": null,
+              "hasResultDigest": false
+            }
+          ],
+          "handlerCalls": 0
+        },
+        "scratchNegativeFixtures": {
+          "note": "Scratch-only negative manifests; never registered as model tools or production capabilities.",
+          "write": {
+            "stableKey": "p31test:write_file.v1",
+            "riskClass": "write",
+            "effectKind": "local_write",
+            "riskFloor": "owner_confirm",
+            "resultCode": "CAPABILITY_UNSUPPORTED",
+            "reasonCode": "UNSUPPORTED_CAPABILITY",
+            "auditRows": [
+              {
+                "seq": 3,
+                "outcome": "denied",
+                "reasonCode": "UNSUPPORTED_CAPABILITY",
+                "attemptId": "ci_01MAEBB86W8KCT7BG3DW7H2PNY",
+                "configVersion": 1,
+                "resultBytes": null,
+                "hasResultDigest": false
+              }
+            ],
+            "handlerCalls": 0
+          },
+          "egress": {
+            "stableKey": "p31test:network_fetch.v1",
+            "riskClass": "egress",
+            "effectKind": "network",
+            "riskFloor": "owner_confirm",
+            "resultCode": "CAPABILITY_UNSUPPORTED",
+            "reasonCode": "UNSUPPORTED_CAPABILITY",
+            "auditRows": [
+              {
+                "seq": 4,
+                "outcome": "denied",
+                "reasonCode": "UNSUPPORTED_CAPABILITY",
+                "attemptId": "ci_01MAEBB870SHZP2WRQQDJZBJZ7",
+                "configVersion": 1,
+                "resultBytes": null,
+                "hasResultDigest": false
+              }
+            ],
+            "handlerCalls": 0
+          }
+        },
+        "unknownCapability": {
+          "resultCode": "CAPABILITY_NOT_FOUND",
+          "auditRows": [],
+          "handlerCalls": 0
+        },
+        "allHandlersStillZero": true
+      }
+    },
+    {
+      "name": "grant-vault-single-use-binding-expiry",
+      "kind": "spike-unit",
+      "status": "PASS",
+      "ms": 2,
+      "evidence": {
+        "note": "Spike-only single-use grant vault; real CompanionCapabilityGateway currently exposes no grant/redemption API.",
+        "issuedBinding": {
+          "agentId": "agent-p31",
+          "sessionId": "session-p31",
+          "callId": "call-vault-1",
+          "capabilityId": "cp_p31",
+          "scope": "global:read",
+          "singleUse": true,
+          "ttlMs": 50
+        },
+        "checks": {
+          "issueWithoutReservedCall": "CALL_NOT_RESERVED",
+          "duplicateCall": "CALL_ID_REPLAYED",
+          "firstRedeemSucceeded": true,
+          "sameGrantReplay": "GRANT_ALREADY_CONSUMED",
+          "expiredGrant": "GRANT_EXPIRED",
+          "bindingMismatch": "GRANT_BINDING_MISMATCH",
+          "retryAfterMismatch": "GRANT_ALREADY_CONSUMED"
+        },
+        "stats": {
+          "callAttemptsReserved": 3,
+          "callAttemptsReplayed": 1,
+          "grantsIssued": 3,
+          "grantsRedeemed": 1,
+          "grantsRejected": 4
+        }
+      }
+    },
+    {
+      "name": "canary-and-log-scan",
+      "kind": "isolation",
+      "status": "PASS",
+      "ms": 0,
+      "evidence": {
+        "syntheticCanaryFilesPresentBeforeCleanup": true,
+        "syntheticCanaryKinds": [
+          "agents",
+          "skills",
+          "memory",
+          "mcp",
+          "syntheticCredential"
+        ],
+        "valuesOmittedFromReport": true,
+        "scannedSurfaces": 32,
+        "scannedBytes": 92136,
+        "canaryValueHits": [],
+        "logCanaryHits": [],
+        "logCredentialPatternHits": [],
+        "corpusSurfacesWithCredentialPatternHit": 0,
+        "note": "Synthetic canaries and an sk-shaped synthetic env sentinel only; no real credentials were used or printed."
+      }
+    }
+  ],
+  "summary": {
+    "total": 13,
+    "passed": 13,
+    "failed": 0,
+    "e2eScenarios": 10,
+    "directRealGatewayScenarios": 1,
+    "runtimeDirectoryDeleted": true
+  },
+  "allPassed": true,
+  "reportSelfScan": {
+    "pass": true,
+    "canaryKinds": [],
+    "credentialPatterns": []
+  }
+}
