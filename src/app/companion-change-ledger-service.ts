@@ -236,6 +236,7 @@ function priorityFromAttention(priority: number): CompanionChangePriority {
 function projectMemorySuggestion(raw: unknown): CompanionChange | undefined {
   if (!isRecord(raw)) return undefined;
   if (read(raw, "proposalDismissed") === true) return undefined;
+  if (read(raw, "proposalForgotten") === true || read(raw, "forgotten") === true) return undefined;
   const sourceId = safeSourceId(read(raw, "messageId"));
   if (sourceId === undefined) return undefined;
   const proposalKind = read(raw, "kind");

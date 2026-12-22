@@ -66,6 +66,7 @@ export type CompanionThreadSummaryStaleReason =
   | "empty_thread"
   | "thread_advanced"
   | "source_missing"
+  | "source_forgotten"
   | "range_mismatch"
   | "corrupt";
 

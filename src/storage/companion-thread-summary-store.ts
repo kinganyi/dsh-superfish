@@ -16,6 +16,16 @@
  * message seq. Gaps are allowed (the array is the explicit set of sources the summary used).
  * `coveredStartSeq`/`coveredEndSeq` must equal the min/max source seq, and `coveredEndSeq` must
  * equal the thread's latest seq when recorded — a freshly recorded summary is immediately valid.
+ *
+ * Forget tombstones (migration 0036): a summary whose explicit source list contains a message
+ * with a durable `sf_companion_forgotten_messages` row that is NEWER than the summary's own
+ * activation time is never usable as active context (`getActive` reports `source_forgotten`
+ * instead of returning it). A full rebuild of a short thread may still record a new summary
+ * that names a tombstoned message as a source: the service masks that message's text in the
+ * generator input and re-checks tombstones after the model await, so a summary activated at or
+ * after the tombstone time cannot quote the forgotten prose. Rolling from an old summary whose
+ * sources include a tombstone is refused by the service (SUMMARY_SOURCE_FORGOTTEN) rather than
+ * sending or writing that old text.
  */
 import {
   COMPANION_THREAD_SUMMARY_GENERATION_KIND,
@@ -280,9 +290,21 @@ function assessFreshness(
   summary: CompanionThreadSummary,
   threadExists: boolean,
   messages: readonly MessagePointer[],
+  forgottenAt: ReadonlyMap<string, string> = new Map(),
 ): Freshness {
   if (!threadExists) return { ok: false, reason: "thread_missing" };
   if (messages.length === 0) return { ok: false, reason: "empty_thread" };
+  // A tombstone newer than this summary takes precedence over ordinary freshness reasons: the
+  // stored prose may quote content the owner has since forgotten.
+  const activatedMs = Date.parse(summary.activatedAt);
+  for (const id of summary.sourceMessageIds) {
+    const tombstonedAt = forgottenAt.get(id);
+    // A summary activated at/before the tombstone may quote forgotten prose. A later summary
+    // rebuilt from the masked projection is allowed (its source list keeps the id for coverage).
+    if (tombstonedAt !== undefined && Date.parse(tombstonedAt) >= activatedMs) {
+      return { ok: false, reason: "source_forgotten" };
+    }
+  }
   const latest = messages[messages.length - 1]!.seq;
   if (latest > summary.coveredEndSeq) return { ok: false, reason: "thread_advanced" };
   if (latest < summary.coveredEndSeq) return { ok: false, reason: "source_missing" };
@@ -370,6 +392,14 @@ export class CompanionThreadSummaryStore {
     ).all(threadId).map((row) => ({ seq: Number(row.seq), id: String(row.id) }));
   }
 
+  /** Tombstoned message ids in this thread mapped to their forget time (ids/timestamps only). */
+  private forgottenAtOf(threadId: string): Map<string, string> {
+    return new Map(this.db.prepare(`
+      SELECT f.message_id AS message_id, f.forgotten_at AS forgotten_at FROM sf_companion_forgotten_messages f
+      JOIN sf_companion_messages m ON m.id=f.message_id WHERE m.thread_id=?
+    `).all(threadId).map((row) => [String(row.message_id), String(row.forgotten_at)] as const));
+  }
+
   private threadExists(threadId: string): boolean {
     return !!this.db.prepare("SELECT 1 AS ok FROM sf_companion_threads WHERE id=?").get(threadId);
   }
@@ -451,7 +481,7 @@ export class CompanionThreadSummaryStore {
         if (nowMs < Date.parse(old.activatedAt)) {
           invalid("now 不能早于上一条摘要的激活时间。", { field: "now" });
         }
-        const fresh = assessFreshness(old, exists, messages);
+        const fresh = assessFreshness(old, exists, messages, this.forgottenAtOf(validated.threadId));
         const nextStatus: CompanionThreadSummaryStatus = fresh.ok ? "retired" : "stale";
         const reason = fresh.ok ? null : fresh.reason;
         const updated = this.db.prepare(
@@ -495,7 +525,7 @@ export class CompanionThreadSummaryStore {
     const summary = asSummary(row);
     const exists = this.threadExists(id);
     const messages = exists ? this.messagesOf(id) : [];
-    const fresh = assessFreshness(summary, exists, messages);
+    const fresh = assessFreshness(summary, exists, messages, exists ? this.forgottenAtOf(id) : new Map());
     return fresh.ok ? { summary, staleReason: null } : { summary: null, staleReason: fresh.reason };
   }
 

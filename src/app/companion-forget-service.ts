@@ -11,6 +11,11 @@
  *     invalidated as a whole (conservatively, even when the summary's explicit source list does
  *     not name that message) with the persisted stale reason `source_forgotten`. The summary row
  *     and its history are retained, terminal and unusable; no text is deleted.
+ *   - the record's source message gets a durable append-only tombstone
+ *     (`sf_companion_forgotten_messages`). The owner's chat message stays visible with its
+ *     original text/sources/copy, but it is excluded from model history (legacy and Context V2),
+ *     from thread-summary generator input/rolling, from pending proposals and from saving or
+ *     dismissing a proposal from that source. A tombstone carries ids/timestamp only, no text.
  *
  * Order: read the target and collect every dependency first, then retire active core entries,
  * reject pending proposals, invalidate the thread summary, and only then hard-delete the record.
@@ -37,7 +42,8 @@
  * Explicitly NOT implemented (out of scope): SelfRevision forget propagation, rollback taint,
  * a general provenance DAG graph, database/provider KV blobs, an audit table, automatic expiry
  * cleanup, physical erasure of retained history rows (core terminal rows, stale summary text
- * and the source messages/thread), or any API/UI. Optional dependency stores that are not
+ * and the source messages/thread — the source message is tombstoned for model-facing paths, not
+ * removed), or any API/UI. Optional dependency stores that are not
  * injected leave the record deletion working but add the warning
  * `DEPENDENCY_STORE_NOT_CONFIGURED` because absence of derived references cannot be verified.
  */
@@ -93,6 +99,7 @@ export type CompanionForgetStage =
   | "load_thread"
   | "core_retire"
   | "core_reject"
+  | "message_tombstone"
   | "thread_summary_invalidate"
   | "record_delete";
 
@@ -108,6 +115,8 @@ export interface CompanionForgetReport {
   readonly deleted: boolean;
   readonly retiredCoreMemoryIds: readonly string[];
   readonly rejectedCoreMemoryProposalIds: readonly string[];
+  /** Source messages that received a durable forget tombstone during this call (ids only). */
+  readonly forgottenMessageIds: readonly string[];
   readonly invalidatedThreads: readonly CompanionForgottenThreadSummary[];
   readonly warnings: readonly CompanionForgetWarning[];
   readonly partial: boolean;
@@ -120,7 +129,7 @@ export interface CompanionForgetOptions {
 
 /** Narrow structural injections so tests can pass honest delegating (or failing) wrappers. */
 export type CompanionForgetRecordStore = Pick<
-  CompanionStore, "getRecord" | "deleteRecord" | "threadIdOfMessage"
+  CompanionStore, "getRecord" | "deleteRecord" | "threadIdOfMessage" | "markMessageForgotten"
 >;
 export type CompanionForgetCoreMemoryStore = Pick<
   CompanionCoreMemoryStore, "getBinding" | "listActive" | "listPending" | "retireOwnerEntry" | "rejectProposal"
@@ -154,6 +163,7 @@ interface WorkState {
   readonly warnings: CompanionForgetWarning[];
   readonly retired: string[];
   readonly rejected: string[];
+  readonly forgotten: string[];
   readonly invalidated: CompanionForgottenThreadSummary[];
   deleted: boolean;
 }
@@ -246,6 +256,7 @@ function emptyReport(
     deleted: false,
     retiredCoreMemoryIds: [],
     rejectedCoreMemoryProposalIds: [],
+    forgottenMessageIds: [],
     invalidatedThreads: [],
     warnings: [...warnings],
     partial: false,
@@ -259,6 +270,7 @@ function reportFromState(state: WorkState, partial: boolean): CompanionForgetRep
     deleted: state.deleted,
     retiredCoreMemoryIds: [...state.retired],
     rejectedCoreMemoryProposalIds: [...state.rejected],
+    forgottenMessageIds: [...state.forgotten],
     invalidatedThreads: state.invalidated.map((entry) => ({ ...entry })),
     warnings: [...state.warnings],
     partial,
@@ -266,7 +278,8 @@ function reportFromState(state: WorkState, partial: boolean): CompanionForgetRep
 }
 
 function hasSideEffects(state: WorkState): boolean {
-  return state.deleted || state.retired.length > 0 || state.rejected.length > 0 || state.invalidated.length > 0;
+  return state.deleted || state.retired.length > 0 || state.rejected.length > 0
+    || state.forgotten.length > 0 || state.invalidated.length > 0;
 }
 
 function sourceRefsInclude(entry: CompanionCoreMemoryEntry, recordId: string): boolean {
@@ -300,7 +313,7 @@ export class CompanionForgetService {
     for (const key of Object.keys(options)) {
       if (!SERVICE_OPTION_KEYS.has(key)) throw new Error(`CompanionForgetService 不接受选项 ${key}`);
     }
-    if (!hasMethods(options.recordStore, ["getRecord", "deleteRecord", "threadIdOfMessage"])) {
+    if (!hasMethods(options.recordStore, ["getRecord", "deleteRecord", "threadIdOfMessage", "markMessageForgotten"])) {
       throw new Error("CompanionForgetService 需要可用的 recordStore");
     }
     if (options.coreMemoryStore !== undefined
@@ -444,6 +457,7 @@ export class CompanionForgetService {
       warnings: [...warnings],
       retired: [],
       rejected: [],
+      forgotten: [],
       invalidated: [],
       deleted: false,
     };
@@ -510,6 +524,25 @@ export class CompanionForgetService {
     }
 
     // 4. Conservatively stale the whole summary of the thread that owns the source message.
+    //    The durable message tombstone is written first so that no later regeneration (short
+    //    rebuild or rolling) can re-read the forgotten source text, even if a summary row was
+    //    already missing or a reader raced this transaction.
+    if (sourceMessageId !== null) {
+      let marked: unknown;
+      try {
+        marked = this.recordStore.markMessageForgotten(sourceMessageId, {
+          recordId, reason: "record_forgotten",
+        });
+      } catch {
+        throw new ForgetFailure("FORGET_STORAGE_FAILED", kind, "message_tombstone", state, "STORE_THREW");
+      }
+      if (marked !== true) {
+        throw new ForgetFailure("FORGET_STORAGE_FAILED", kind, "message_tombstone", state, "TOMBSTONE_FAILED");
+      }
+      state.forgotten.push(sourceMessageId);
+    }
+
+    // 5. Conservatively stale the whole summary of the thread that owns the source message.
     if (this.threadSummaryStore !== undefined && threadId !== null) {
       let result: unknown;
       try {
@@ -533,7 +566,7 @@ export class CompanionForgetService {
       }
     }
 
-    // 5. Finally hard-delete the record itself (all versions) and its FTS row.
+    // 6. Finally hard-delete the record itself (all versions) and its FTS row.
     let deleted: unknown;
     try {
       deleted = this.recordStore.deleteRecord(recordId);

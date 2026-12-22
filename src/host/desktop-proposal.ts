@@ -57,6 +57,9 @@ export function decideDesktopProposal(store: CompanionStore, input: DesktopPropo
   if (pending.kind !== "memory" && pending.kind !== "commitment" && pending.kind !== "reflection") {
     throw new CompanionError("INVALID", "这项建议会影响 SuperFish 设置，请使用对应的设置确认入口。");
   }
+  if (message.forgotten === true) {
+    throw new CompanionError("CONFLICT", "这条消息的内容已被遗忘，不能再处理其中的建议。");
+  }
   if (input.decision === "dismiss") {
     if (message.savedRecordId) throw new CompanionError("CONFLICT", "这条建议已经保存，可在 SuperFish 主页管理。");
     const dismissed = store.dismissPendingProposal(input.messageId);

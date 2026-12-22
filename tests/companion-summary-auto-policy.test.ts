@@ -21,8 +21,9 @@ import {
   type CompanionSummaryAutoSchedulerOptions,
   type CompanionSummaryAutoTickResult,
 } from "../src/app/companion-summary-auto-scheduler.ts";
-import type {
-  CompanionThreadSummaryRunResult,
+import {
+  CompanionThreadSummaryService,
+  type CompanionThreadSummaryRunResult,
 } from "../src/app/companion-thread-summary-service.ts";
 import {
   CompanionSummaryAutoPolicyStore,
@@ -159,21 +160,23 @@ function fakeRunResult(
 
 // ── Migration & manifest ────────────────────────────────────────────────────────────────────
 
-describe("migration 0035 — auto-summary policy schema (control v35)", () => {
-  it("M1: control v35 manifest is additive (35 control + 9 memory + 4 corpus = 48 SQL files), fresh DB applies v35 with NO seeded policy row", () => {
+describe("migration 0035 — auto-summary policy schema (control v36 after 0036)", () => {
+  it("M1: control v36 manifest is additive (36 control + 9 memory + 4 corpus = 49 SQL files), fresh DB applies v36 with NO seeded policy row", () => {
     const control = loadMigrations("control");
-    expect(control).toHaveLength(35);
+    expect(control).toHaveLength(36);
     expect(control[33]!.name).toBe("0034_v49_companion_proposal_dismissals.sql");
     expect(control[33]!.version).toBe(34);
     expect(control[34]!.name).toBe(MIGRATION_NAME);
     expect(control[34]!.version).toBe(35);
+    expect(control[35]!.name).toBe("0036_v51_companion_forgotten_messages.sql");
+    expect(control[35]!.version).toBe(36);
     expect(loadMigrations("memory")).toHaveLength(9);
     expect(loadMigrations("corpus")).toHaveLength(4);
-    expect(control.length + 9 + 4).toBe(48);
+    expect(control.length + 9 + 4).toBe(49);
 
     const db = freshDb("manifest");
-    expect(ensureMigrations(db, "control")).toEqual({ applied: 35, version: 35 });
-    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(35);
+    expect(ensureMigrations(db, "control")).toEqual({ applied: 36, version: 36 });
+    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(36);
     expect(db.prepare("PRAGMA integrity_check").get()?.integrity_check).toBe("ok");
     expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
     const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name=?").all(POLICY_TABLE);
@@ -186,7 +189,7 @@ describe("migration 0035 — auto-summary policy schema (control v35)", () => {
       "trg_sf_companion_summary_auto_policy_update_guard",
     ]));
     expect(countPolicyRows(db)).toBe(0);
-    expect(ensureMigrations(db, "control")).toEqual({ applied: 0, version: 35 });
+    expect(ensureMigrations(db, "control")).toEqual({ applied: 0, version: 36 });
   });
 
   it("M2: a real v34 database upgrades to v35 losslessly; legacy companion rows stay identical and no policy row is seeded", () => {
@@ -210,14 +213,14 @@ describe("migration 0035 — auto-summary policy schema (control v35)", () => {
     raw.close();
 
     const db = openDb(file);
-    expect(ensureMigrations(db, "control")).toEqual({ applied: 1, version: 35 });
-    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(35);
+    expect(ensureMigrations(db, "control")).toEqual({ applied: 2, version: 36 });
+    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(36);
     expect(db.prepare("SELECT * FROM sf_companion_threads ORDER BY id").all()).toEqual(beforeThreads);
     expect(db.prepare("SELECT * FROM sf_companion_messages ORDER BY seq").all()).toEqual(beforeMessages);
     expect(db.prepare("SELECT name, checksum FROM sf_migrations WHERE version=35").get())
       .toEqual({ name: MIGRATION_NAME, checksum: all[34]!.checksum });
     expect(countPolicyRows(db)).toBe(0);
-    expect(ensureMigrations(db, "control")).toEqual({ applied: 0, version: 35 });
+    expect(ensureMigrations(db, "control")).toEqual({ applied: 0, version: 36 });
   });
 
   it("M3: SQL guards reject DELETE, non-advancing update, forged updated_by and out-of-range values", () => {
@@ -402,7 +405,12 @@ function schedulerFixture(tag: string): SchedulerFixture {
 function testingScheduler(
   overrides: Partial<CompanionSummaryAutoSchedulerOptions> & Pick<CompanionSummaryAutoSchedulerOptions, "policyStore" | "threadSummaryStore" | "listThreads">,
 ): CompanionSummaryAutoScheduler {
-  return new CompanionSummaryAutoScheduler(overrides);
+  // Existing behavioural fixtures model the owner's explicit context opt-in; the privacy-gate
+  // tests below override `profile` explicitly (or omit it to prove fail-closed behaviour).
+  return new CompanionSummaryAutoScheduler({
+    profile: () => ({ allowContext: true, quiet: false }),
+    ...overrides,
+  });
 }
 
 describe("CompanionSummaryAutoScheduler — default off, single-flight, thresholds, cooldown", () => {
@@ -1128,5 +1136,105 @@ describe("Host wiring — opt-in auto policy only with explicit V2 config, defau
     } finally {
       try { await handle?.disposeAsync(); } catch { /* best effort */ }
     }
+  });
+});
+
+describe("F1-1 — auto summary respects the live owner privacy switches (allowContext / quiet)", () => {
+  it("G1: enabled policy + profile.allowContext=false → skipped context_disabled, 0 model calls, no listThreads/generator", async () => {
+    const f = schedulerFixture("gate-context");
+    expectOk(f.policyStore.configure({ enabled: true, minNewMessages: 1, cooldownSeconds: 30, expectedVersion: 0 }));
+    f.addTurn(undefined, "PRIVATE-USER", "PRIVATE-ASSISTANT");
+    const listThreads = vi.fn(() => f.companion.threads({ limit: 100 }));
+    const generate = vi.fn(async () => fakeRunResult());
+    const scheduler = testingScheduler({
+      policyStore: f.policyStore,
+      threadSummaryStore: f.summaryStore,
+      listThreads,
+      generate,
+      profile: () => ({ allowContext: false, quiet: false }),
+      now: () => 1_000_000,
+    });
+    expect(await scheduler.tick()).toEqual({ modelCalls: 0, skipped: "context_disabled" });
+    expect(listThreads).not.toHaveBeenCalled();
+    expect(generate).not.toHaveBeenCalled();
+    expect(f.policyStore.get()).toMatchObject({ enabled: true, version: 1 });
+    expect(f.summaryStore.listHistory(f.companion.threads()[0]!.id)).toEqual([]);
+  });
+
+  it("G2: enabled policy + profile.quiet=true → skipped quiet, 0 model calls, no listThreads/generator", async () => {
+    const f = schedulerFixture("gate-quiet");
+    expectOk(f.policyStore.configure({ enabled: true, minNewMessages: 1, cooldownSeconds: 30, expectedVersion: 0 }));
+    f.addTurn(undefined, "QUIET-USER", "QUIET-ASSISTANT");
+    const listThreads = vi.fn(() => f.companion.threads({ limit: 100 }));
+    const generate = vi.fn(async () => fakeRunResult());
+    const scheduler = testingScheduler({
+      policyStore: f.policyStore, threadSummaryStore: f.summaryStore, listThreads, generate,
+      profile: () => ({ allowContext: true, quiet: true }), now: () => 1_000_000,
+    });
+    expect(await scheduler.tick()).toEqual({ modelCalls: 0, skipped: "quiet" });
+    expect(listThreads).not.toHaveBeenCalled();
+    expect(generate).not.toHaveBeenCalled();
+  });
+
+  it("G3: a throwing profile provider fails closed with a safe failure and zero thread/model access", async () => {
+    const f = schedulerFixture("gate-throw");
+    expectOk(f.policyStore.configure({ enabled: true, minNewMessages: 1, cooldownSeconds: 30, expectedVersion: 0 }));
+    f.addTurn();
+    const listThreads = vi.fn(() => f.companion.threads({ limit: 100 }));
+    const generate = vi.fn(async () => fakeRunResult());
+    const scheduler = testingScheduler({
+      policyStore: f.policyStore, threadSummaryStore: f.summaryStore, listThreads, generate,
+      profile: () => { throw new Error("profile read secret detail"); }, now: () => 1_000_000,
+    });
+    expect(await scheduler.tick()).toEqual({ modelCalls: 0, skipped: "failed", errors: 1 });
+    expect(listThreads).not.toHaveBeenCalled();
+    expect(generate).not.toHaveBeenCalled();
+  });
+
+  it("G4: missing or non-object profile fails closed before listing; malformed values are never treated as allowed", async () => {
+    const f = schedulerFixture("gate-malformed");
+    expectOk(f.policyStore.configure({ enabled: true, minNewMessages: 1, cooldownSeconds: 30, expectedVersion: 0 }));
+    f.addTurn();
+    const listThreads = vi.fn(() => f.companion.threads({ limit: 100 }));
+    const generate = vi.fn(async () => fakeRunResult());
+    const base = {
+      policyStore: f.policyStore, threadSummaryStore: f.summaryStore, listThreads, generate, now: () => 1_000_000,
+    };
+    const noProvider = new CompanionSummaryAutoScheduler(base);
+    expect(await noProvider.tick()).toEqual({ modelCalls: 0, skipped: "context_disabled" });
+    const nullProfile = testingScheduler({ ...base, profile: () => null });
+    expect(await nullProfile.tick()).toEqual({ modelCalls: 0, skipped: "failed", errors: 1 });
+    const stringAllow = testingScheduler({ ...base, profile: () => ({ allowContext: "true", quiet: false }) });
+    expect(await stringAllow.tick()).toEqual({ modelCalls: 0, skipped: "context_disabled" });
+    expect(listThreads).not.toHaveBeenCalled();
+    expect(generate).not.toHaveBeenCalled();
+  });
+
+  it("G5: switches are re-read on every tick — a live allowContext=false or quiet=true blocks the next automatic summary immediately", async () => {
+    const f = schedulerFixture("gate-live");
+    expectOk(f.policyStore.configure({ enabled: true, minNewMessages: 1, cooldownSeconds: 30, expectedVersion: 0 }));
+    const first = f.addTurn(undefined, "LIVE-USER-1", "LIVE-ASSISTANT-1");
+    const seen: string[] = [];
+    const service = new CompanionThreadSummaryService({
+      summaryStore: f.summaryStore, companionStore: f.companion,
+      generate: async (input) => { seen.push(input.threadId); return { text: "LIVE-SAFE-SUMMARY" }; },
+    });
+    const scheduler = testingScheduler({
+      policyStore: f.policyStore, threadSummaryStore: f.summaryStore, summaryService: service,
+      listThreads: () => f.companion.threads({ limit: 100 }),
+      profile: () => f.companion.profile(), now: () => 1_000_000,
+    });
+    expect(await scheduler.tick()).toMatchObject({ modelCalls: 1, skipped: null, generated: { threadId: first.threadId, version: 1 } });
+    expect(seen).toHaveLength(1);
+    f.addTurn(first.threadId, "LIVE-USER-2", "LIVE-ASSISTANT-2");
+    f.companion.configure({ allowContext: false, quiet: false });
+    expect(await scheduler.tick(1_000_000 + 31_000)).toEqual({ modelCalls: 0, skipped: "context_disabled" });
+    expect(seen).toHaveLength(1);
+    f.companion.configure({ allowContext: true, quiet: true });
+    expect(await scheduler.tick(1_000_000 + 62_000)).toEqual({ modelCalls: 0, skipped: "quiet" });
+    expect(seen).toHaveLength(1);
+    f.companion.configure({ allowContext: true, quiet: false });
+    expect(await scheduler.tick(1_000_000 + 93_000)).toMatchObject({ modelCalls: 1, skipped: null, generated: { threadId: first.threadId, version: 2 } });
+    expect(seen).toHaveLength(2);
   });
 });

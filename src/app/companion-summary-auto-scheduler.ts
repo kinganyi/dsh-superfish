@@ -8,6 +8,9 @@
  * Guarantees:
  *  - Disabled policy (the default with no row) returns immediately with zero model calls, zero
  *    `summaryService.summarizeThread` calls and without even listing threads.
+ *  - Enabled policy is still gated on the live owner profile BEFORE any thread listing or model
+ *    work: `profile.allowContext !== true` -> skipped `context_disabled`; `profile.quiet === true`
+ *    -> skipped `quiet`. A missing/throwing profile fails closed with zero calls and no listing.
  *  - A tick generates AT MOST ONE summary. Overlapping ticks return `{skipped:"busy"}`; there is
  *    no queue and no automatic retry/loop over all eligible threads.
  *  - Eligibility: non-empty thread, remaining new messages >= `minNewMessages`, no usable fresh
@@ -34,6 +37,8 @@ export interface CompanionSummaryAutoThreadRef {
 
 export type CompanionSummaryAutoSkipReason =
   | "disabled"
+  | "context_disabled"
+  | "quiet"
   | "busy"
   | "no_candidate"
   | "cooldown"
@@ -66,6 +71,11 @@ export interface CompanionSummaryAutoSchedulerOptions {
   ) => Promise<DomainResult<CompanionThreadSummaryRunResult>>;
   /** Thread listing seam (host passes `CompanionStore.threads`). Called only when enabled. */
   readonly listThreads: () => readonly CompanionSummaryAutoThreadRef[];
+  /**
+   * Live owner privacy switches (host passes `CompanionStore.profile`). Required for any model
+   * access: a missing provider, a throw or a non-object result fails closed before listing.
+   */
+  readonly profile?: () => { readonly allowContext?: unknown; readonly quiet?: unknown } | null;
   /** Epoch milliseconds clock; `tick(now)` overrides it. */
   readonly now?: () => number;
 }
@@ -84,6 +94,7 @@ export class CompanionSummaryAutoScheduler {
   private readonly policyStore: CompanionSummaryAutoSchedulerOptions["policyStore"];
   private readonly threadSummaryStore: CompanionSummaryAutoSchedulerOptions["threadSummaryStore"];
   private readonly listThreads: CompanionSummaryAutoSchedulerOptions["listThreads"];
+  private readonly profile: CompanionSummaryAutoSchedulerOptions["profile"];
   private readonly now: (() => number) | undefined;
   private readonly runner: GenerationRunner | null;
   private readonly lastAttemptAt = new Map<string, number>();
@@ -105,6 +116,9 @@ export class CompanionSummaryAutoScheduler {
     if (options.now !== undefined && typeof options.now !== "function") {
       throw new TypeError("CompanionSummaryAutoScheduler now 必须为函数");
     }
+    if (options.profile !== undefined && typeof options.profile !== "function") {
+      throw new TypeError("CompanionSummaryAutoScheduler profile 必须为函数");
+    }
     if (options.generate !== undefined && typeof options.generate !== "function") {
       throw new TypeError("CompanionSummaryAutoScheduler generate 必须为函数");
     }
@@ -118,6 +132,7 @@ export class CompanionSummaryAutoScheduler {
     this.policyStore = options.policyStore;
     this.threadSummaryStore = options.threadSummaryStore;
     this.listThreads = options.listThreads;
+    this.profile = options.profile;
     this.now = options.now;
     if (options.generate) {
       const generate = options.generate;
@@ -167,6 +182,21 @@ export class CompanionSummaryAutoScheduler {
       !Number.isSafeInteger(policy.minNewMessages) || policy.minNewMessages < 1 || policy.minNewMessages > 50
       || !Number.isSafeInteger(policy.cooldownSeconds) || policy.cooldownSeconds < 30 || policy.cooldownSeconds > 86_400
     ) return safeFailure(0);
+
+    // Owner privacy gate: the same `allowContext` / `quiet` switches that gate model-facing
+    // recall also gate automatic summaries. Checked before clock/listThreads/state/model work,
+    // on every tick (switching either off takes effect immediately, without a restart).
+    if (typeof this.profile !== "function") return { modelCalls: 0, skipped: "context_disabled" };
+    let profile: unknown;
+    try {
+      profile = this.profile();
+    } catch {
+      return safeFailure(0);
+    }
+    if (typeof profile !== "object" || profile === null) return safeFailure(0);
+    const switches = profile as { readonly allowContext?: unknown; readonly quiet?: unknown };
+    if (switches.allowContext !== true) return { modelCalls: 0, skipped: "context_disabled" };
+    if (switches.quiet === true) return { modelCalls: 0, skipped: "quiet" };
 
     let nowMs: number;
     try {

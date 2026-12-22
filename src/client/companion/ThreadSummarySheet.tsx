@@ -479,6 +479,17 @@ export function ThreadSummarySheet({ threadId, onClose }: {
       return;
     }
     setAutoError("");
+    if (!snap) {
+      // Snapshot read failed while the policy is still reachable. Turning an enabled policy OFF
+      // must always work; enabling or changing thresholds requires a healthy snapshot first.
+      if (autoPolicy.enabled && !autoEnabledDraft) {
+        void submitAutoPolicy(false, drafts.min, drafts.cooldown);
+        return;
+      }
+      setAutoConfirming(false);
+      setAutoError("对话摘要暂时无法读取：暂时不能开启或修改自动摘要；如已开启，请取消勾选并保存来关闭。");
+      return;
+    }
     if (autoEnabledDraft) {
       // Enabling (or saving while enabled) always requires a separate explicit confirmation;
       // no POST is sent until "确认开启" is clicked.
@@ -491,6 +502,11 @@ export function ThreadSummarySheet({ threadId, onClose }: {
 
   const confirmAutoEnable = (): void => {
     if (autoBusy.current || autoSaving || !autoPolicy) return;
+    if (!snap) {
+      setAutoConfirming(false);
+      setAutoError("对话摘要暂时无法读取：不能开启或修改自动摘要，只能先取消勾选并保存来关闭。");
+      return;
+    }
     const drafts = autoDrafts();
     if (!drafts) {
       setAutoConfirming(false);
@@ -581,6 +597,14 @@ export function ThreadSummarySheet({ threadId, onClose }: {
           </div>}
         </section>}
 
+      </>}
+
+      {!snap && !loading && <div className="sf-ts-auto-unavailable" data-testid="thread-summary-auto-snapshot-note">
+        <p className="sf-ts-auto-note">
+          对话摘要暂时无法读取：仍可关闭已开启的自动摘要，暂时不能开启或修改阈值。
+        </p>
+      </div>}
+
         <details className="sf-ts-auto" data-testid="thread-summary-auto-policy">
           <summary>
             <span>自动摘要（实验）</span>
@@ -612,7 +636,7 @@ export function ThreadSummarySheet({ threadId, onClose }: {
                 <input
                   type="checkbox"
                   checked={autoEnabledDraft}
-                  disabled={autoSaving}
+                  disabled={autoSaving || (!snap && !autoEnabledDraft)}
                   onChange={(event) => {
                     if (autoBusy.current || autoSaving) return;
                     setAutoEnabledDraft(event.target.checked);
@@ -632,7 +656,7 @@ export function ThreadSummarySheet({ threadId, onClose }: {
                     max={THREAD_SUMMARY_AUTO_LIMITS.minNewMessages.max}
                     step={1}
                     value={autoMinDraft}
-                    disabled={autoSaving}
+                    disabled={autoSaving || !snap}
                     aria-label="新增消息条数阈值"
                     onChange={(event) => {
                       if (autoBusy.current || autoSaving) return;
@@ -652,7 +676,7 @@ export function ThreadSummarySheet({ threadId, onClose }: {
                     max={THREAD_SUMMARY_AUTO_LIMITS.cooldownSeconds.max}
                     step={1}
                     value={autoCooldownDraft}
-                    disabled={autoSaving}
+                    disabled={autoSaving || !snap}
                     aria-label="冷却秒数"
                     onChange={(event) => {
                       if (autoBusy.current || autoSaving) return;
@@ -696,7 +720,7 @@ export function ThreadSummarySheet({ threadId, onClose }: {
           </div>
         </details>
 
-        <section className="sf-self-section sf-ts-action" aria-label="手动摘要">
+      {snap && <section className="sf-self-section sf-ts-action" aria-label="手动摘要">
           <div className="sf-self-section-head">
             <h3>{primaryLabel}</h3>
             <span className="sf-self-muted">不会自动生成</span>
@@ -708,8 +732,7 @@ export function ThreadSummarySheet({ threadId, onClose }: {
               {busy ? "正在生成…" : primaryLabel}
             </button>
           </div>
-        </section>
-      </>}
+        </section>}
     </div>
   </SfGlassModal>;
 }

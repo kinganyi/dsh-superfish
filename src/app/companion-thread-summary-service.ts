@@ -16,6 +16,13 @@
  *    reordered or range-mismatched previous source returns SUMMARY_SOURCE_INCOMPLETE. An active
  *    summary with broken sources is never silently replaced by a summary of a shortened thread.
  *  - A terminal (`stale` or `retired`) row is not a rollup base; it is kept in history.
+ *  - Forget tombstones are durable: a short full rebuild keeps seq coverage but replaces every
+ *    tombstoned message's text with the fixed placeholder `[已遗忘]` (its id stays only in
+ *    sourceMessageIds; original text is never sent). Rolling from a previous active summary
+ *    whose explicit sources include a tombstone is refused with SUMMARY_SOURCE_FORGOTTEN.
+ *    Tombstones are re-read after the generator resolves and before recordGenerated: a newly
+ *    added tombstone covering any source makes the run fail with SUMMARY_SOURCE_FORGOTTEN and
+ *    write nothing (the old active row stays exactly as it was — usually stale after forget).
  *
  * Input policy: generator messages are text-only projections (id, seq, role, text, createdAt).
  * Per-message and total text limits are rejected with SUMMARY_INPUT_TOO_LARGE; text is never
@@ -80,7 +87,8 @@ export interface CompanionThreadSummaryServiceOptions {
   readonly summaryStore: Pick<
     CompanionThreadSummaryStore, "getActive" | "listHistory" | "recordGenerated"
   >;
-  readonly companionStore: Pick<CompanionStore, "getThread" | "messagesWithSeq">;
+  readonly companionStore: Pick<CompanionStore, "getThread" | "messagesWithSeq">
+    & Partial<Pick<CompanionStore, "forgottenMessageIds">>;
   readonly generate: (
     input: CompanionThreadSummaryGenerateInput,
     context?: CompanionThreadSummaryGenerateContext,
@@ -116,6 +124,7 @@ export type CompanionThreadSummaryServiceErrorCode =
   | "SUMMARY_EMPTY_THREAD"
   | "SUMMARY_ROLLUP_REQUIRED"
   | "SUMMARY_SOURCE_INCOMPLETE"
+  | "SUMMARY_SOURCE_FORGOTTEN"
   | "SUMMARY_SOURCE_LIMIT_EXCEEDED"
   | "SUMMARY_INPUT_TOO_LARGE"
   | "SUMMARY_MODEL_UNAVAILABLE"
@@ -129,6 +138,7 @@ const ERROR_MESSAGES: Readonly<Record<CompanionThreadSummaryServiceErrorCode, st
   SUMMARY_EMPTY_THREAD: "空对话不能生成摘要。",
   SUMMARY_ROLLUP_REQUIRED: "对话消息超过单次输入上限，且没有可用的上一版摘要。",
   SUMMARY_SOURCE_INCOMPLETE: "上一版摘要的来源消息不完整，已停止生成。",
+  SUMMARY_SOURCE_FORGOTTEN: "部分来源消息已被遗忘，未写入新摘要。",
   SUMMARY_SOURCE_LIMIT_EXCEEDED: "摘要来源消息数量超过上限，已停止生成。",
   SUMMARY_INPUT_TOO_LARGE: "待摘要内容超过输入上限，已停止生成。",
   SUMMARY_MODEL_UNAVAILABLE: "当前没有可用的对话模型，未生成摘要。",
@@ -160,6 +170,7 @@ export function companionThreadSummaryErrorStatus(code: string): number {
     case "SUMMARY_EMPTY_THREAD":
     case "SUMMARY_ROLLUP_REQUIRED":
     case "SUMMARY_SOURCE_INCOMPLETE":
+    case "SUMMARY_SOURCE_FORGOTTEN":
     case "SUMMARY_SOURCE_LIMIT_EXCEEDED":
       return 409;
     case "SUMMARY_MODEL_UNAVAILABLE":
@@ -268,12 +279,15 @@ function fail<T = never>(
   return errResult<T>(code, ERROR_MESSAGES[code], detail);
 }
 
+/** Fixed, content-free stand-in sent to the generator for a tombstoned source message. */
+export const COMPANION_THREAD_SUMMARY_FORGOTTEN_PLACEHOLDER = "[已遗忘]";
+
 function projectMessage(message: CompanionSequencedMessage): CompanionThreadSummaryGenerateMessage {
   return {
     id: message.id,
     seq: message.seq,
     role: message.role,
-    text: message.text,
+    text: message.forgotten === true ? COMPANION_THREAD_SUMMARY_FORGOTTEN_PLACEHOLDER : message.text,
     createdAt: message.createdAt,
   };
 }
@@ -334,6 +348,10 @@ export class CompanionThreadSummaryService {
     }
     if (!hasMethods(options.companionStore, ["getThread", "messagesWithSeq"])) {
       throw new Error("CompanionThreadSummaryService 需要 companionStore（含 messagesWithSeq）");
+    }
+    if (options.companionStore.forgottenMessageIds !== undefined
+      && typeof options.companionStore.forgottenMessageIds !== "function") {
+      throw new Error("CompanionThreadSummaryService companionStore.forgottenMessageIds 必须为函数");
     }
     if (typeof options.generate !== "function") throw new Error("CompanionThreadSummaryService 需要 generate");
     if (options.now !== undefined && typeof options.now !== "function") {
@@ -457,6 +475,9 @@ export class CompanionThreadSummaryService {
       if (!thread) return fail("SUMMARY_THREAD_NOT_FOUND");
       const messages = this.loadMessages(threadId);
       if (messages.length === 0) return fail("SUMMARY_EMPTY_THREAD");
+      // Snapshot the durable forget state together with the loaded messages. This snapshot is
+      // compared with a fresh read after the model await (A2 TOCTOU guard).
+      const forgottenAtStart = this.forgottenSet(threadId, messages);
 
       const active = this.summaryStore.getActive(threadId).summary;
       if (active && !force) {
@@ -481,6 +502,11 @@ export class CompanionThreadSummaryService {
         sourceMessages = messages;
       } else {
         if (!previous) return fail("SUMMARY_ROLLUP_REQUIRED");
+        // Never send an old summary that may quote forgotten content back to the model, and
+        // never roll its source list forward into a new active row.
+        if (previous.sourceMessageIds.some((id) => forgottenAtStart.has(id))) {
+          return fail("SUMMARY_SOURCE_FORGOTTEN");
+        }
         const analyzed = this.analyzePrevious(previous, messages);
         if (!analyzed) return fail("SUMMARY_SOURCE_INCOMPLETE");
         selectedMessages = [...analyzed.newMessages];
@@ -524,6 +550,24 @@ export class CompanionThreadSummaryService {
       if (generated.modelRunId !== undefined && generated.modelRunId !== null) {
         if (typeof generated.modelRunId !== "string") return fail("SUMMARY_GENERATION_INVALID");
         modelRunId = generated.modelRunId;
+      }
+
+      // Re-read tombstones immediately before the write. A forget that landed while the model
+      // was running must never be undone by persisting the content it was asked to forget.
+      let afterMessages: CompanionSequencedMessage[];
+      try {
+        afterMessages = this.loadMessages(threadId);
+      } catch {
+        return fail("SUMMARY_STORAGE_FAILED");
+      }
+      let afterForgotten: ReadonlySet<string>;
+      try {
+        afterForgotten = this.forgottenSet(threadId, afterMessages);
+      } catch {
+        return fail("SUMMARY_STORAGE_FAILED");
+      }
+      if (sourceMessageIds.some((id) => afterForgotten.has(id) && !forgottenAtStart.has(id))) {
+        return fail("SUMMARY_SOURCE_FORGOTTEN");
       }
 
       let now = explicitNow;
@@ -570,6 +614,26 @@ export class CompanionThreadSummaryService {
   }
 
   /**
+   * Durable forget tombstones for one thread. Uses the store's read-only helper when available
+   * (the real CompanionStore) and otherwise falls back to the `forgotten` flag on messages.
+   */
+  private forgottenSet(
+    threadId: string,
+    messages?: readonly CompanionSequencedMessage[],
+  ): ReadonlySet<string> {
+    const store = this.companionStore;
+    if (typeof store.forgottenMessageIds === "function") {
+      const ids: unknown = store.forgottenMessageIds(threadId);
+      if (!Array.isArray(ids) || ids.some((id) => typeof id !== "string")) {
+        throw new Error("forgottenMessageIds returned invalid data");
+      }
+      return new Set(ids as string[]);
+    }
+    const rows = messages ?? this.loadMessages(threadId);
+    return new Set(rows.filter((message) => message.forgotten === true).map((message) => message.id));
+  }
+
+  /**
    * Validate that the raw active row's explicit sources still exist in ascending seq order and
    * exactly span its recorded range. New messages are strictly after coveredEndSeq.
    */
@@ -605,7 +669,8 @@ export class CompanionThreadSummaryService {
   ): boolean {
     let total = 0;
     for (const message of messages) {
-      const chars = codePointLength(message.text);
+      const text = message.forgotten === true ? COMPANION_THREAD_SUMMARY_FORGOTTEN_PLACEHOLDER : message.text;
+      const chars = codePointLength(text);
       if (chars > this.maxMessageChars) return false;
       total += chars;
       if (total > this.maxInputChars) return false;

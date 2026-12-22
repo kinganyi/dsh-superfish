@@ -218,11 +218,12 @@ describe("/companion/forget — V2 service route", () => {
       recordId: s.recordId, kind: "memory", deleted: true,
       retiredCoreMemoryIds: [s.activeId],
       rejectedCoreMemoryProposalIds: [s.pendingId],
+      forgottenMessageIds: [s.assistantId],
       invalidatedThreads: [{ threadId: s.threadId, summaryId: s.summaryId, version: 1 }],
       warnings: [], partial: false,
     });
     expect(Object.keys(res.body.data).sort()).toEqual([
-      "deleted", "invalidatedThreads", "kind", "partial", "recordId", "rejectedCoreMemoryProposalIds",
+      "deleted", "forgottenMessageIds", "invalidatedThreads", "kind", "partial", "recordId", "rejectedCoreMemoryProposalIds",
       "retiredCoreMemoryIds", "warnings",
     ]);
     expectNoSecrets(res.text, ["sf_companion_"]);
@@ -230,6 +231,7 @@ describe("/companion/forget — V2 service route", () => {
     expect(env.companion.history(s.recordId)).toEqual([]);
     expect(env.core.get(s.activeId)!.status).toBe("retired");
     expect(env.core.get(s.pendingId)!.status).toBe("rejected");
+    expect(env.companion.isMessageForgotten(s.assistantId)).toBe(true);
     expect(env.summary.getActive(s.threadId).summary).toBeNull();
     expect(env.summary.listHistory(s.threadId)[0]).toMatchObject({
       id: s.summaryId, status: "stale", staleReason: "source_forgotten",
@@ -270,7 +272,8 @@ describe("/companion/forget — V2 service route", () => {
     expect(res.body.error.message).not.toContain("SQLSECRET");
     expect(res.body.data).toEqual({
       recordId: s.recordId, kind: "memory", deleted: false,
-      retiredCoreMemoryIds: [], rejectedCoreMemoryProposalIds: [], invalidatedThreads: [],
+      retiredCoreMemoryIds: [], rejectedCoreMemoryProposalIds: [], forgottenMessageIds: [],
+      invalidatedThreads: [],
       warnings: [], partial: false,
     });
     expectNoSecrets(res.text, ["SQLSECRET", "CORE_MEMORY_STORAGE_FAILED"]);
@@ -295,13 +298,15 @@ describe("/companion/forget — V2 service route", () => {
     expect(res.body.data).toEqual({
       recordId: s.recordId, kind: "memory", deleted: false,
       retiredCoreMemoryIds: [s.activeId], rejectedCoreMemoryProposalIds: [s.pendingId],
+      forgottenMessageIds: [s.assistantId],
       invalidatedThreads: [], warnings: [], partial: true,
     });
     expectNoSecrets(res.text, ["SQLSECRET"]);
     expect(env.companion.getRecord(s.recordId)).not.toBeNull();
     expect(env.core.get(s.activeId)!.status).toBe("retired");
     expect(env.core.get(s.pendingId)!.status).toBe("rejected");
-    expect(env.summary.getActive(s.threadId).summary?.id).toBe(s.summaryId);
+    expect(env.summary.getActive(s.threadId)).toEqual({ summary: null, staleReason: "source_forgotten" });
+    expect(env.summary.listHistory(s.threadId)[0]!.status).toBe("active");
   });
 
   it("FR05 a faulty service returning ok:true with deleted:false is never answered as 200 success", async () => {
@@ -311,7 +316,8 @@ describe("/companion/forget — V2 service route", () => {
         ok: true,
         data: {
           recordId: "cr_never_deleted", kind: "memory", deleted: false,
-          retiredCoreMemoryIds: ["cm_fake"], rejectedCoreMemoryProposalIds: [], invalidatedThreads: [],
+          retiredCoreMemoryIds: ["cm_fake"], rejectedCoreMemoryProposalIds: [], forgottenMessageIds: [],
+          invalidatedThreads: [],
           warnings: [], partial: true,
         },
         effects: [],
@@ -331,7 +337,8 @@ describe("/companion/forget — V2 service route", () => {
         ok: true,
         data: {
           recordId: "cr_sanitized", kind: "memory", deleted: true,
-          retiredCoreMemoryIds: ["cm_1"], rejectedCoreMemoryProposalIds: [], invalidatedThreads: [
+          retiredCoreMemoryIds: ["cm_1"], rejectedCoreMemoryProposalIds: [], forgottenMessageIds: ["cm_2"],
+          invalidatedThreads: [
             { threadId: "ct_1", summaryId: "cts_1", version: 1, text: "FAKESECRET summary text" },
           ],
           warnings: ["DEPENDENCY_STORE_NOT_CONFIGURED", "SQLSECRET warning"],
@@ -346,7 +353,7 @@ describe("/companion/forget — V2 service route", () => {
     expect(res.body.ok).toBe(true);
     expect(res.body.data).toEqual({
       recordId: "cr_sanitized", kind: "memory", deleted: true,
-      retiredCoreMemoryIds: ["cm_1"], rejectedCoreMemoryProposalIds: [],
+      retiredCoreMemoryIds: ["cm_1"], rejectedCoreMemoryProposalIds: [], forgottenMessageIds: ["cm_2"],
       invalidatedThreads: [{ threadId: "ct_1", summaryId: "cts_1", version: 1 }],
       warnings: ["DEPENDENCY_STORE_NOT_CONFIGURED"], partial: false,
     });
@@ -463,7 +470,8 @@ describe("/companion/forget — V2 service route", () => {
 
     const partialReport: CompanionForgetReport = {
       recordId: "cr_x", kind: "memory", deleted: false,
-      retiredCoreMemoryIds: ["cm_1"], rejectedCoreMemoryProposalIds: [], invalidatedThreads: [],
+      retiredCoreMemoryIds: ["cm_1"], rejectedCoreMemoryProposalIds: [], forgottenMessageIds: [],
+      invalidatedThreads: [],
       warnings: [], partial: true,
     };
     const partial = await invoke(

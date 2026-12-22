@@ -20,7 +20,10 @@ interface Props {
 function Entry({item,save,dismiss,apply,inspect,pending}: Pick<Props,"save"|"dismiss"|"apply"|"inspect"|"pending">&{item:CompanionMessage}) {
   const user = item.role==="user";
   const [dismissed,setDismissed] = useState(false);
-  const p = item.savedRecordId || item.proposalDismissed || dismissed ? undefined : item.proposal;
+  // A forgotten source message hides the proposal actions entirely (no ignore / save / save-as-record);
+  // its original reply text, sources and copy button stay visible and unchanged.
+  const forgotten = item.forgotten === true;
+  const p = item.savedRecordId || item.proposalDismissed || dismissed || forgotten ? undefined : item.proposal;
   const [busy, setBusy] = useState(false);
   const [closed,setClosed] = useState(false);
   const change = async (mode: CompanionSetting) => {
@@ -70,7 +73,7 @@ function Entry({item,save,dismiss,apply,inspect,pending}: Pick<Props,"save"|"dis
       {p && closed && <button className="sf-btn sf-btn-sm sf-btn-ghost" onClick={()=>setClosed(false)}>查看建议</button>}
       {item.savedRecordId && <button className="sf-btn sf-btn-sm sf-btn-ghost" onClick={()=>
         inspect({kind:"record",id:item.savedRecordId!,title:"已存记录",excerpt:""})}>查看已存记录 <Glyph name="go" size={13}/></button>}
-      {!p && !item.savedRecordId && !item.proposalDismissed && !dismissed && <button className="sf-btn sf-btn-sm sf-btn-ghost" disabled={!!pending}
+      {!p && !item.savedRecordId && !item.proposalDismissed && !dismissed && !forgotten && <button className="sf-btn sf-btn-sm sf-btn-ghost" disabled={!!pending}
         title={item.text.length > 4000 ? "超过 4000 字将自动截断" : undefined}
         onClick={()=>save({kind:user?"memory":"reflection",text:recordText,messageId:item.id})}>
         存为记录

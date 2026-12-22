@@ -655,7 +655,10 @@ export async function streamLlmText(
 
   const runStream = async (): Promise<LlmStreamTextResult> => {
     let collected = "";
-    let finishKind: DshFinishReasonKind = "stop";
+    // No finish chunk has been observed yet. A clean end-of-stream without an explicit finish
+    // must NOT be treated as a complete "stop" answer: providers/transports can end a truncated
+    // stream this way (including after our internal timeout). See the null check below.
+    let finishKind: DshFinishReasonKind | null = null;
     let errorMsg: string | undefined;
     let usage: DshLlmStreamUsage | null = null;
 
@@ -702,6 +705,18 @@ export async function streamLlmText(
       }
     }
 
+    if (finishKind === null) {
+      const timedOut = combinedSignal.aborted && !params.signal.aborted;
+      return {
+        ok: false,
+        text: collected,
+        finishKind: params.signal.aborted ? "aborted" : "error",
+        ...(timedOut ? { timedOut: true } : {}),
+        errorMsg: timedOut
+          ? (params.defaultStreamErrorMsg ?? "llm_stream_timeout_before_finish")
+          : (params.defaultFinishErrorMsg ?? "llm_finish_missing"),
+      };
+    }
     return {
       ok: finishKind === "stop" || finishKind === "tool-calls",
       text: collected,

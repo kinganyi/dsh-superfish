@@ -31,6 +31,11 @@ export interface CompanionMessage {
   readonly savedRecordId?: string;
   /** A persisted owner dismissal hides the proposal UI; text, sources and details stay intact. */
   readonly proposalDismissed: boolean;
+  /**
+   * A durable forget tombstone: the owner's own message text/sources/copy stay intact, but the
+   * message is excluded from model context, summary input and proposal save/dismiss surfaces.
+   */
+  readonly forgotten?: boolean;
   readonly id: string;
   readonly threadId: string;
   readonly role: "user" | "assistant";

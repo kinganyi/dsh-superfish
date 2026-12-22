@@ -57,8 +57,9 @@ function safeForgetReport(value: unknown): CompanionForgetReport | null {
     || typeof raw.deleted !== "boolean" || typeof raw.partial !== "boolean") return null;
   const retired = stringArray(raw.retiredCoreMemoryIds);
   const rejected = stringArray(raw.rejectedCoreMemoryProposalIds);
+  const forgotten = stringArray(raw.forgottenMessageIds);
   const rawWarnings = stringArray(raw.warnings);
-  if (!retired || !rejected || !rawWarnings || !Array.isArray(raw.invalidatedThreads)) return null;
+  if (!retired || !rejected || !forgotten || !rawWarnings || !Array.isArray(raw.invalidatedThreads)) return null;
   const warnings = rawWarnings.filter(
     (warning): warning is CompanionForgetReport["warnings"][number] => warning === "DEPENDENCY_STORE_NOT_CONFIGURED",
   );
@@ -79,6 +80,7 @@ function safeForgetReport(value: unknown): CompanionForgetReport | null {
     deleted: raw.deleted,
     retiredCoreMemoryIds: retired,
     rejectedCoreMemoryProposalIds: rejected,
+    forgottenMessageIds: forgotten,
     invalidatedThreads,
     warnings,
     partial: raw.partial,

@@ -2350,6 +2350,8 @@ function bootRuntime(
           threadSummaryStore,
           summaryService: threadSummaryService,
           listThreads: () => companionStore.threads({ limit: 100 }),
+          // Live owner privacy switches: an enabled policy never overrides allowContext/quiet.
+          profile: () => companionStore.profile(),
         });
         // Phase II P3: capability registry + owner configuration service, created only inside the
         // explicit opt-in V2 block over the same control DB / bound owner. The catalog starts

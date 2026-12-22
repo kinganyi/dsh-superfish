@@ -281,12 +281,13 @@ describe("Host opt-in wiring — CompanionForgetService only with enabled Compan
       deleted: true,
       retiredCoreMemoryIds: [seed.activeCoreId],
       rejectedCoreMemoryProposalIds: [seed.pendingCoreId],
+      forgottenMessageIds: [seed.assistantId],
       invalidatedThreads: [{ threadId: seed.threadId, summaryId: seed.summaryId, version: 1 }],
       warnings: [],
       partial: false,
     });
     expect(Object.keys(res.body.data).sort()).toEqual([
-      "deleted", "invalidatedThreads", "kind", "partial", "recordId", "rejectedCoreMemoryProposalIds",
+      "deleted", "forgottenMessageIds", "invalidatedThreads", "kind", "partial", "recordId", "rejectedCoreMemoryProposalIds",
       "retiredCoreMemoryIds", "warnings",
     ]);
     for (const secret of [SECRET_RECORD, SECRET_OLD, SECRET_CORE, SECRET_PENDING, SECRET_SUMMARY, "sf_companion_"]) {
@@ -302,6 +303,9 @@ describe("Host opt-in wiring — CompanionForgetService only with enabled Compan
     expect(handle.companionThreadSummaries!.getActive(seed.threadId).summary).toBeNull();
     const history = handle.companionThreadSummaries!.listHistory(seed.threadId);
     expect(history[0]).toMatchObject({ id: seed.summaryId, status: "stale", staleReason: "source_forgotten" });
+    expect(readDb(dir, (db) => Number((db.prepare(
+      "SELECT COUNT(*) AS n FROM sf_companion_forgotten_messages WHERE message_id=?",
+    ).get(seed.assistantId) as { n: number }).n))).toBe(1);
     expect(readDb(dir, (db) => (
       Number((db.prepare("SELECT COUNT(*) AS n FROM sf_companion_records WHERE id=?").get(recordId) as { n: number }).n)
     ))).toBe(0);

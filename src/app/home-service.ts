@@ -317,7 +317,11 @@ export class HomeService {
     if (originId && origin?.kind !== "origin") throw new CompanionError("NOT_FOUND", "未找到该背景资料。");
     const { modelRef, allowContext, id, createdAt } = this.store.profile();
     const records = modelRef === "local" || !this.deps.llm?.stream ? [] : this.store.recall(text, 14);
-    return { history, origin, modelRef, allowContext, id, createdAt, records };
+    // Durable forget tombstones: the owner's own chat history stays intact above (previousId
+    // validation uses the unfiltered list), but the model-facing projection sent through both
+    // the legacy prompt and Context V2 must never include a forgotten message's text.
+    const modelHistory = history.filter((message) => message.forgotten !== true);
+    return { history: modelHistory, origin, modelRef, allowContext, id, createdAt, records };
   }
 
   async ask(input: CompanionQuestion, signal: AbortSignal): Promise<CompanionTurn> {

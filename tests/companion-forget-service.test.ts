@@ -228,6 +228,7 @@ function wrapRecordHideDb(
     getRecord: (id) => companion.getRecord(id),
     deleteRecord: (id) => companion.deleteRecord(id),
     threadIdOfMessage: (id) => companion.threadIdOfMessage(id),
+    markMessageForgotten: (id, options) => companion.markMessageForgotten(id, options),
     ...overrides,
   };
 }
@@ -294,6 +295,7 @@ describe("CompanionForgetService — full propagation", () => {
       deleted: true,
       retiredCoreMemoryIds: [activeA.id, activeB.id].sort(),
       rejectedCoreMemoryProposalIds: [pendingA.id],
+      forgottenMessageIds: [threadA.assistantId],
       invalidatedThreads: [{ threadId: threadA.threadId, summaryId: summaryA.id, version: 1 }],
       warnings: [],
       partial: false,
@@ -306,7 +308,7 @@ describe("CompanionForgetService — full propagation", () => {
       expect(serialized).not.toContain(secret);
     }
     expect(Object.keys(report).sort()).toEqual([
-      "deleted", "invalidatedThreads", "kind", "partial", "recordId", "rejectedCoreMemoryProposalIds",
+      "deleted", "forgottenMessageIds", "invalidatedThreads", "kind", "partial", "recordId", "rejectedCoreMemoryProposalIds",
       "retiredCoreMemoryIds", "warnings",
     ]);
 
@@ -320,6 +322,10 @@ describe("CompanionForgetService — full propagation", () => {
     expect(env.companion.getMessage(threadA.assistantId)).not.toBeNull();
     expect(env.companion.getMessage(threadA.assistantId)?.savedRecordId).toBeUndefined();
     expect(env.companion.getThread(threadA.threadId)).not.toBeNull();
+    expect(env.companion.getMessage(threadA.assistantId)?.forgotten).toBe(true);
+    expect(env.companion.messagesWithSeq(threadA.threadId).find((m) => m.id === threadA.assistantId)?.forgotten).toBe(true);
+    expect(env.companion.isMessageForgotten(threadA.assistantId)).toBe(true);
+    expect(env.companion.forgottenMessageIds(threadA.threadId)).toEqual([threadA.assistantId]);
 
     // Core memory: only exact sourceRefs dependencies move; terminal audit rows are retained.
     const activeIds = env.core!.listActive().map((entry) => entry.id);
@@ -512,7 +518,10 @@ describe("CompanionForgetService — optional dependencies", () => {
     // Without the stores the service cannot and must not touch them.
     expect(env.core!.get(dep.id)!.status).toBe("active");
     expect(env.core!.get(pending.id)!.status).toBe("proposed");
-    expect(env.summary!.getActive(thread.threadId).summary?.id).toBe(summary.id);
+    // The summary store was not injected, so the raw row is untouched; the durable tombstone
+    // still makes it unusable for model context on read.
+    expect(env.summary!.getActive(thread.threadId)).toEqual({ summary: null, staleReason: "source_forgotten" });
+    expect(env.summary!.listHistory(thread.threadId)[0]).toMatchObject({ id: summary.id, status: "active" });
   });
 
   it("F08a with only core memory configured: propagates core refs, leaves the summary untouched and warns", () => {
@@ -535,7 +544,8 @@ describe("CompanionForgetService — optional dependencies", () => {
     expect(report.partial).toBe(false);
     expect(env.core!.get(dep.id)!.status).toBe("retired");
     expect(env.core!.get(pending.id)!.status).toBe("rejected");
-    expect(env.summary!.getActive(thread.threadId).summary?.id).toBe(summary.id);
+    expect(env.summary!.getActive(thread.threadId)).toEqual({ summary: null, staleReason: "source_forgotten" });
+    expect(env.summary!.listHistory(thread.threadId)[0]).toMatchObject({ id: summary.id, status: "active" });
   });
 
   it("F08b with only thread summaries configured: invalidates the thread, leaves core refs untouched and warns", () => {
@@ -599,7 +609,8 @@ describe("CompanionForgetService — failures are never reported as success", ()
     expect(detail.causeCode).toBe("CORE_MEMORY_STORAGE_FAILED");
     expect(detail.report).toEqual({
       recordId: target.id, kind: "memory", deleted: false,
-      retiredCoreMemoryIds: [firstId], rejectedCoreMemoryProposalIds: [], invalidatedThreads: [],
+      retiredCoreMemoryIds: [firstId], rejectedCoreMemoryProposalIds: [], forgottenMessageIds: [],
+      invalidatedThreads: [],
       warnings: [], partial: true,
     });
     expect(JSON.stringify(detail)).not.toContain("COREFAIL-TARGET");
@@ -654,6 +665,7 @@ describe("CompanionForgetService — failures are never reported as success", ()
     expect(detail.report).toEqual({
       recordId: target.id, kind: "memory", deleted: false,
       retiredCoreMemoryIds: [active.id], rejectedCoreMemoryProposalIds: [firstPending],
+      forgottenMessageIds: [],
       invalidatedThreads: [], warnings: [], partial: true,
     });
     expect(rejectCalls).toEqual([firstPending, secondPending]);
@@ -688,13 +700,17 @@ describe("CompanionForgetService — failures are never reported as success", ()
     expect(detail.report).toEqual({
       recordId: target.id, kind: "memory", deleted: false,
       retiredCoreMemoryIds: [active.id], rejectedCoreMemoryProposalIds: [pending.id],
+      forgottenMessageIds: [thread.assistantId],
       invalidatedThreads: [], warnings: [], partial: true,
     });
     expect(env.companion.getRecord(target.id)).not.toBeNull();
     expect(env.core!.get(active.id)!.status).toBe("retired");
     expect(env.core!.get(pending.id)!.status).toBe("rejected");
-    expect(env.summary!.getActive(thread.threadId).summary?.id).toBe(summary.id);
+    // The summary row itself is still raw-active (invalidation failed), but the tombstone written
+    // earlier in the same sequential attempt already makes it unusable for model context.
+    expect(env.summary!.getActive(thread.threadId)).toEqual({ summary: null, staleReason: "source_forgotten" });
     expect(env.summary!.listHistory(thread.threadId)[0]!.status).toBe("active");
+    expect(env.companion.isMessageForgotten(thread.assistantId)).toBe(true);
   });
 
   it("F12 a deleteRecord=false after completed dependencies reports deleted:false and partial:true with every completed id", () => {
@@ -723,6 +739,7 @@ describe("CompanionForgetService — failures are never reported as success", ()
     expect(detail.report).toEqual({
       recordId: target.id, kind: "memory", deleted: false,
       retiredCoreMemoryIds: [active.id], rejectedCoreMemoryProposalIds: [pending.id],
+      forgottenMessageIds: [thread.assistantId],
       invalidatedThreads: [{ threadId: thread.threadId, summaryId: summary.id, version: 1 }],
       warnings: [], partial: true,
     });
@@ -737,6 +754,7 @@ describe("CompanionForgetService — failures are never reported as success", ()
     const retry = expectOk(env.service.forgetRecord(target.id));
     expect(retry).toMatchObject({
       deleted: true, retiredCoreMemoryIds: [], rejectedCoreMemoryProposalIds: [],
+      forgottenMessageIds: [thread.assistantId],
       invalidatedThreads: [], partial: false,
     });
     expect(env.companion.getRecord(target.id)).toBeNull();
@@ -765,6 +783,7 @@ describe("CompanionForgetService — failures are never reported as success", ()
     expect(detail.report).toEqual({
       recordId: target.id, kind: "memory", deleted: false,
       retiredCoreMemoryIds: [active.id], rejectedCoreMemoryProposalIds: [],
+      forgottenMessageIds: [thread.assistantId],
       invalidatedThreads: [{ threadId: thread.threadId, summaryId: summary.id, version: 1 }],
       warnings: [], partial: true,
     });
@@ -796,7 +815,8 @@ describe("CompanionForgetService — failures are never reported as success", ()
     expect(detail).toMatchObject({ rolledBack: false, stage: "load_core_memory" });
     expect(detail.report).toEqual({
       recordId: target.id, kind: "memory", deleted: false,
-      retiredCoreMemoryIds: [], rejectedCoreMemoryProposalIds: [], invalidatedThreads: [],
+      retiredCoreMemoryIds: [], rejectedCoreMemoryProposalIds: [], forgottenMessageIds: [],
+      invalidatedThreads: [],
       warnings: [], partial: false,
     });
     expect(env.companion.getRecord(target.id)).not.toBeNull();
@@ -829,7 +849,8 @@ describe("CompanionForgetService — shared SQLite transaction atomicity", () =>
     expect(detail).toMatchObject({ rolledBack: true, stage: "record_delete" });
     expect(detail.report).toEqual({
       recordId: target.id, kind: "memory", deleted: false,
-      retiredCoreMemoryIds: [], rejectedCoreMemoryProposalIds: [], invalidatedThreads: [],
+      retiredCoreMemoryIds: [], rejectedCoreMemoryProposalIds: [], forgottenMessageIds: [],
+      invalidatedThreads: [],
       warnings: [], partial: false,
     });
 
@@ -850,12 +871,15 @@ describe("CompanionForgetService — shared SQLite transaction atomicity", () =>
     const history = env.summary!.listHistory(thread.threadId);
     expect(history).toHaveLength(1);
     expect(history[0]).toMatchObject({ status: "active", staleReason: null, retiredAt: null });
+    expect(env.companion.isMessageForgotten(thread.assistantId)).toBe(false);
+    expect(env.companion.forgottenMessageIds(thread.threadId)).toEqual([]);
 
     env.db.exec("DROP TRIGGER trg_test_block_forget_delete");
     const report = expectOk(env.service.forgetRecord(target.id));
     expect(report.deleted).toBe(true);
     expect(report.retiredCoreMemoryIds).toEqual([active.id]);
     expect(report.rejectedCoreMemoryProposalIds).toEqual([pending.id]);
+    expect(report.forgottenMessageIds).toEqual([thread.assistantId]);
     expect(report.invalidatedThreads).toEqual([
       { threadId: thread.threadId, summaryId: summary.id, version: 1 },
     ]);
@@ -886,7 +910,8 @@ describe("CompanionForgetService — shared SQLite transaction atomicity", () =>
     expect(detail.stage).toBe("core_retire");
     expect(detail.report).toEqual({
       recordId: target.id, kind: "memory", deleted: false,
-      retiredCoreMemoryIds: [], rejectedCoreMemoryProposalIds: [], invalidatedThreads: [],
+      retiredCoreMemoryIds: [], rejectedCoreMemoryProposalIds: [], forgottenMessageIds: [],
+      invalidatedThreads: [],
       warnings: [], partial: false,
     });
     expect(env.companion.getRecord(target.id)).not.toBeNull();
@@ -925,7 +950,8 @@ describe("CompanionForgetService — shared SQLite transaction atomicity", () =>
     expect(detail).toMatchObject({ rolledBack: true, stage: "thread_summary_invalidate" });
     expect(detail.report).toEqual({
       recordId: target.id, kind: "memory", deleted: false,
-      retiredCoreMemoryIds: [], rejectedCoreMemoryProposalIds: [], invalidatedThreads: [],
+      retiredCoreMemoryIds: [], rejectedCoreMemoryProposalIds: [], forgottenMessageIds: [],
+      invalidatedThreads: [],
       warnings: [], partial: false,
     });
     expect(env.companion.getRecord(target.id)).not.toBeNull();
@@ -934,6 +960,7 @@ describe("CompanionForgetService — shared SQLite transaction atomicity", () =>
     expect(env.core!.get(pending.id)!.status).toBe("proposed");
     expect(env.summary!.getActive(thread.threadId).summary?.id).toBe(summary.id);
     expect(env.summary!.listHistory(thread.threadId)[0]!.status).toBe("active");
+    expect(env.companion.isMessageForgotten(thread.assistantId)).toBe(false);
 
     env.db.exec("DROP TRIGGER trg_test_block_forget_summary");
     const retry = expectOk(env.service.forgetRecord(target.id));
@@ -943,6 +970,8 @@ describe("CompanionForgetService — shared SQLite transaction atomicity", () =>
     expect(retry.invalidatedThreads).toEqual([
       { threadId: thread.threadId, summaryId: summary.id, version: 1 },
     ]);
+    expect(retry.forgottenMessageIds).toEqual([thread.assistantId]);
+    expect(env.companion.isMessageForgotten(thread.assistantId)).toBe(true);
   });
 });
 

@@ -222,9 +222,11 @@ function asThread(row: Row): CompanionThread {
 }
 
 const messageQuery = `
-  SELECT m.*, r.id AS saved_record_id, d.dismissed_at AS proposal_dismissed_at FROM sf_companion_messages m
+  SELECT m.*, r.id AS saved_record_id, d.dismissed_at AS proposal_dismissed_at,
+         f.forgotten_at AS forgotten_at FROM sf_companion_messages m
   LEFT JOIN sf_companion_records r ON r.message_id=m.id AND r.current=1
   LEFT JOIN sf_companion_proposal_dismissals d ON d.message_id=m.id
+  LEFT JOIN sf_companion_forgotten_messages f ON f.message_id=m.id
 `;
 
 function asMessage(row: Row): CompanionMessage {
@@ -232,8 +234,25 @@ function asMessage(row: Row): CompanionMessage {
     ...parseJsonSafe<Partial<CompanionReply>>(row.details, {}),
     ...(row.saved_record_id ? { savedRecordId: String(row.saved_record_id) } : {}),
     proposalDismissed: row.proposal_dismissed_at != null,
+    forgotten: row.forgotten_at != null,
     id: String(row.id), threadId: String(row.thread_id), role: row.role === "user" ? "user" : "assistant",
     createdAt: String(row.created_at), text: String(row.text),
+  };
+}
+
+export interface CompanionForgottenMessage {
+  readonly messageId: string;
+  readonly forgottenAt: string;
+  readonly recordId: string | null;
+  readonly reason: string | null;
+}
+
+function asForgotten(row: Row): CompanionForgottenMessage {
+  return {
+    messageId: String(row.message_id),
+    forgottenAt: String(row.forgotten_at),
+    recordId: strOrNull(row.record_id),
+    reason: strOrNull(row.reason),
   };
 }
 
@@ -249,6 +268,8 @@ function asDismissal(row: Row): CompanionProposalDismissal {
 /** Existing owner-private message projection plus its persisted control-database sequence. */
 export interface CompanionSequencedMessage extends CompanionMessage {
   readonly seq: number;
+  /** True when a durable forget tombstone exists for this message (never erases the text). */
+  readonly forgotten: boolean;
 }
 
 function asRecord(row: Row, nowMs: number): CompanionRecord {
@@ -334,12 +355,87 @@ export class CompanionStore {
   messagesWithSeq(threadId: string): CompanionSequencedMessage[] {
     return this.db.prepare(
       `${messageQuery} WHERE m.thread_id=? ORDER BY m.seq ASC`,
-    ).all(threadId).map((row) => ({ ...asMessage(row), seq: Number(row.seq) }));
+    ).all(threadId).map((row) => ({
+      ...asMessage(row), forgotten: row.forgotten_at != null, seq: Number(row.seq),
+    }));
   }
 
   getMessage(id: string): CompanionMessage | null {
     const row = this.db.prepare(messageQuery + " WHERE m.id=?").get(id);
     return row ? asMessage(row) : null;
+  }
+
+  /**
+   * Read-only provenance lookup: true when the message has a durable owner-forget tombstone.
+   * The original message row/text/details are never modified or deleted by this fact.
+   */
+  isMessageForgotten(messageId: string): boolean {
+    if (typeof messageId !== "string" || messageId.length === 0) return false;
+    return !!this.db.prepare(
+      "SELECT 1 AS forgotten FROM sf_companion_forgotten_messages WHERE message_id=?",
+    ).get(messageId);
+  }
+
+  /**
+   * Read-only list of tombstoned message ids, optionally restricted to one thread. Ordered by
+   * message seq (then id) so callers get a deterministic, content-free projection.
+   */
+  forgottenMessageIds(threadId?: string): string[] {
+    if (threadId !== undefined) {
+      return this.db.prepare(`
+        SELECT f.message_id AS message_id FROM sf_companion_forgotten_messages f
+        JOIN sf_companion_messages m ON m.id=f.message_id
+        WHERE m.thread_id=? ORDER BY m.seq ASC, f.message_id ASC
+      `).all(threadId).map((row) => String(row.message_id));
+    }
+    return this.db.prepare(`
+      SELECT f.message_id AS message_id FROM sf_companion_forgotten_messages f
+      LEFT JOIN sf_companion_messages m ON m.id=f.message_id
+      ORDER BY m.thread_id ASC, m.seq ASC, f.message_id ASC
+    `).all().map((row) => String(row.message_id));
+  }
+
+  /**
+   * Owner-trusted store API: persist an append-only forget tombstone for one existing message.
+   * Idempotent (an existing tombstone is returned unchanged); repeated calls never rewrite the
+   * original timestamp/record. The message body is never read, copied or modified. Returns
+   * `true` once the tombstone exists; throws for invalid input or storage failures.
+   */
+  markMessageForgotten(
+    messageId: string,
+    options: { readonly recordId?: string | null; readonly reason?: string | null; readonly now?: string } = {},
+  ): boolean {
+    const id = dismissalMessageId(messageId);
+    if (typeof options !== "object" || options === null || Array.isArray(options)) {
+      throw new CompanionError("INVALID", "遗忘消息请求格式无效。");
+    }
+    const rawRecordId = options.recordId;
+    if (rawRecordId !== undefined && rawRecordId !== null
+        && (typeof rawRecordId !== "string" || rawRecordId.length === 0 || rawRecordId.length > 128
+          || rawRecordId.includes("\0") || !rawRecordId.isWellFormed())) {
+      throw new CompanionError("INVALID", "遗忘来源标识无效。");
+    }
+    const rawReason = options.reason;
+    if (rawReason !== undefined && rawReason !== null
+        && (typeof rawReason !== "string" || rawReason.length === 0 || rawReason.length > 200
+          || rawReason.includes("\0") || !rawReason.isWellFormed())) {
+      throw new CompanionError("INVALID", "遗忘原因无效。");
+    }
+    const now = options.now === undefined ? this.nowStamp() : dismissalStamp(options.now);
+    return inImmediateTx(this.db, () => {
+      const existing = this.db.prepare(
+        "SELECT 1 AS ok FROM sf_companion_forgotten_messages WHERE message_id=?",
+      ).get(id);
+      if (existing) return true;
+      if (!this.db.prepare("SELECT 1 AS ok FROM sf_companion_messages WHERE id=?").get(id)) {
+        throw new CompanionError("NOT_FOUND", "来源消息已不存在。");
+      }
+      this.db.prepare(`
+        INSERT INTO sf_companion_forgotten_messages(message_id,forgotten_at,record_id,reason)
+        VALUES (?,?,?,?)
+      `).run(id, now, rawRecordId ?? null, rawReason ?? null);
+      return true;
+    });
   }
 
   /**
@@ -394,6 +490,9 @@ export class CompanionStore {
         "SELECT id FROM sf_companion_records WHERE message_id=? AND current=1",
       ).get(id);
       if (saved) throw new CompanionError("CONFLICT", "这条建议已经保存，可在 SuperFish 主页管理。");
+      if (this.isMessageForgotten(id)) {
+        throw new CompanionError("CONFLICT", "这条消息的内容已被遗忘，不能再保存或忽略其中的建议。");
+      }
       this.db.prepare(
         "INSERT INTO sf_companion_proposal_dismissals(message_id,dismissed_at,note) VALUES (?,?,?)",
       ).run(id, now, note);
@@ -431,9 +530,11 @@ export class CompanionStore {
       JOIN sf_companion_threads t ON t.id = m.thread_id
       LEFT JOIN sf_companion_records r ON r.message_id = m.id AND r.current = 1
       LEFT JOIN sf_companion_proposal_dismissals d ON d.message_id = m.id
+      LEFT JOIN sf_companion_forgotten_messages f ON f.message_id = m.id
       WHERE m.role = 'assistant'
         AND r.id IS NULL
         AND d.message_id IS NULL
+        AND f.message_id IS NULL
         AND m.details IS NOT NULL
         AND CASE WHEN json_valid(m.details) THEN json_extract(m.details, '$.proposal') END IS NOT NULL
       ORDER BY m.created_at DESC, m.seq DESC
@@ -604,6 +705,9 @@ export class CompanionStore {
       const { messageId = prev?.messageId ?? null, dueAt = prev?.dueAt ?? null, done = prev?.done ?? false } = input;
       if (prev && (prev.kind !== kind || prev.messageId !== messageId)) {
         throw new CompanionError("INVALID", "不能更改记录类型或原始消息。");
+      }
+      if (typeof messageId === "string" && this.isMessageForgotten(messageId)) {
+        throw new CompanionError("CONFLICT", "这条消息的内容已被遗忘，不能保存为记录。");
       }
       if (kind !== "commitment" && (dueAt !== null || done)) {
         throw new CompanionError("INVALID", "只有约定可以设置到期时间或完成状态。");

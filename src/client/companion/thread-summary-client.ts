@@ -174,6 +174,7 @@ const SUMMARY_ERROR_TEXT: Readonly<Record<string, string>> = Object.freeze({
   SUMMARY_EMPTY_THREAD: "空对话不能生成摘要。",
   SUMMARY_ROLLUP_REQUIRED: "对话消息超过单次输入上限，且没有可用的上一版摘要。",
   SUMMARY_SOURCE_INCOMPLETE: "上一版摘要的来源消息不完整，已停止生成。",
+  SUMMARY_SOURCE_FORGOTTEN: "部分来源消息已被遗忘，未写入新摘要。",
   SUMMARY_SOURCE_LIMIT_EXCEEDED: "摘要来源消息数量超过上限，已停止生成。",
   SUMMARY_INPUT_TOO_LARGE: "待摘要内容超过输入上限，已停止生成。",
   SUMMARY_MODEL_UNAVAILABLE: "当前没有可用的对话模型，未生成摘要。",
@@ -216,6 +217,8 @@ export function threadSummaryStaleReasonText(reason: CompanionThreadSummaryStale
       return "原对话已不存在，旧摘要暂不参与下一轮回答。";
     case "source_missing":
       return "旧摘要引用的来源消息已缺失，旧摘要暂不参与下一轮回答。";
+    case "source_forgotten":
+      return "旧摘要引用的来源消息已被遗忘，旧摘要暂不参与下一轮回答。";
     case "range_mismatch":
       return "旧摘要覆盖的消息范围已变化，旧摘要暂不参与下一轮回答。";
     case "corrupt":
