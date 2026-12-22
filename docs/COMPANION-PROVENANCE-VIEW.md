@@ -48,8 +48,9 @@ thread 当可传递节点。节点按 `(kind,id)` 排序、边按全键排序，
 
 forget 后 record 行已删：`forgotten_messages` 的 message id 仍作种子（`status:'forgotten'`），
 所以 message→同 thread summary（stale）仍可达；`selfTaints` / `forgetAudits` 按 record_id
-直读，`acceptedCandidateLinks` 按 `accepted_record_id` 仍可回查。view 不修 H1/H2/H3，也不
-替 forget 做任何写：H2 的 thread_summary sourceRefs 不产生 taint 行，view 只如实列出已有行。
+直读，`acceptedCandidateLinks` 按 `accepted_record_id` 仍可回查。view 自身不写；S3 之后
+forget 按 H1/H2/H3 补闭包（accepted candidate 反查 thread、thread_summary sourceRefs taint），
+view 如实列出已有证据。详见 `docs/COMPANION-PURGE.md` 的 S3 说明。
 
 ## 路由 / 权限 / 存在性
 
@@ -80,5 +81,5 @@ T25c maxNodes 超限 `truncated:true`；owner 200（无 secret）、pet/无 peer
 `node scripts/build.mjs` 门禁。`tests/companion-forget-host-wiring.test.ts` 的 HF07 还验
 enabled V2 Host 的 owner-only 路由前后 200、pet 403。
 
-不做：新表/新 migration、写路径、UI、模型、改 forget 语义、修 H1–H4 缺口、物理 purge。
-参见 `docs/COMPANION-FORGET-AUDIT.md`（S1 审计表）、`docs/COMPANION-SELF-TAINT.md`。
+本文件（S2）不做：新表/新 migration、写路径、UI、模型、改 forget 语义。S3/S4 另见
+`docs/COMPANION-PURGE.md`；参见 `docs/COMPANION-FORGET-AUDIT.md`（S1 审计表）、`docs/COMPANION-SELF-TAINT.md`。

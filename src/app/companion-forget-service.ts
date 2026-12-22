@@ -44,11 +44,16 @@
  * written to sf_companion_forget_audit (migration 0040 / v55) best-effort; an audit failure
  * never changes ok/deleted/partial (auditId:null + FORGET_AUDIT_NOT_RECORDED only).
  *
+ * S3 closure (in scope here): an accepted summary candidate is saved with messageId=null, so
+ * candidateForRecord(recordId) supplies its thread (H1); every SelfRevision whose sourceRefs
+ * names an invalidated thread_summary is tainted through taintByThreadSummary (H2), which also
+ * covers the accepted self-suggestion draft (H3).
+ *
  * Explicitly NOT implemented (out of scope): a general provenance DAG graph,
  * database/provider KV blobs, automatic expiry
- * cleanup, physical erasure of retained history rows (core terminal rows, stale summary text
- * and the source messages/thread — the source message is tombstoned for model-facing paths, not
- * removed), or any API/UI. Optional dependency stores that are not
+ * cleanup, physical erasure of retained history rows (the separate companion-purge-service
+ * core, not this API — the source message is tombstoned for model-facing paths, not
+ * removed), or any HTTP API/UI. Optional dependency stores that are not
  * injected leave the record deletion working but add the warning
  * `DEPENDENCY_STORE_NOT_CONFIGURED` because absence of derived references cannot be verified.
  */
@@ -160,7 +165,10 @@ export type CompanionForgetThreadSummaryStore = Pick<
 >;
 export type CompanionForgetSelfRevisionStore = Pick<
   CompanionSelfStore, "getIdentity" | "taintByRecord"
->;
+> & Partial<Pick<CompanionSelfStore, "taintByThreadSummary">>;
+export type CompanionForgetSummaryCandidateStore = Pick<
+  CompanionSummaryCandidateStore, "invalidateByThread"
+> & Partial<Pick<CompanionSummaryCandidateStore, "candidateForRecord">>;
 
 export interface CompanionForgetServiceOptions {
   readonly recordStore: CompanionForgetRecordStore;
@@ -169,7 +177,7 @@ export interface CompanionForgetServiceOptions {
   /** Optional SelfRevision taint store; absent skips SelfRevision propagation with a warning. */
   readonly selfRevisionStore?: CompanionForgetSelfRevisionStore;
   /** Optional summary-candidate store; absent means read-time candidate invalidation still applies. */
-  readonly summaryCandidateStore?: Pick<CompanionSummaryCandidateStore, "invalidateByThread">;
+  readonly summaryCandidateStore?: CompanionForgetSummaryCandidateStore;
   /** Optional self-revision-suggestion store; absent means read-time suggestion invalidation still applies. */
   readonly selfSuggestionStore?: Pick<CompanionSelfSuggestionStore, "invalidateByThread">;
   /** Optional append-only audit sink; absent = no audit row (never a gate on forget). */
@@ -354,7 +362,7 @@ export class CompanionForgetService {
   private readonly coreMemoryStore?: CompanionForgetCoreMemoryStore;
   private readonly threadSummaryStore?: CompanionForgetThreadSummaryStore;
   private readonly selfRevisionStore?: CompanionForgetSelfRevisionStore;
-  private readonly summaryCandidateStore?: Pick<CompanionSummaryCandidateStore, "invalidateByThread">;
+  private readonly summaryCandidateStore?: CompanionForgetSummaryCandidateStore;
   private readonly selfSuggestionStore?: Pick<CompanionSelfSuggestionStore, "invalidateByThread">;
   private readonly auditStore?: CompanionForgetAuditSink;
 
@@ -700,13 +708,41 @@ export class CompanionForgetService {
     activeDeps.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
     pendingDeps.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 
-    let threadId: string | null = null;
+    const threadIds: string[] = [];
     if (this.threadSummaryStore !== undefined && sourceMessageId !== null) {
       try {
         const found = this.recordStore.threadIdOfMessage(sourceMessageId);
-        threadId = typeof found === "string" && found.length > 0 ? found : null;
+        if (typeof found === "string" && found.length > 0 && !threadIds.includes(found)) threadIds.push(found);
       } catch {
         throw new ForgetFailure("FORGET_STORAGE_FAILED", kind, "load_thread", state, "THREAD_LOOKUP_FAILED");
+      }
+    }
+
+    // H1 — an accepted summary candidate is saved as a record with messageId=null, so the
+    // message→thread lookup above is empty. accepted_record_id is its only reverse pointer:
+    // follow it (candidateForRecord) to the candidate's thread so the thread-level invalidation
+    // and the summary-sourced self taint (H2) still happen.
+    let candidateSummary: { readonly id: string; readonly version: number } | null = null;
+    if (this.summaryCandidateStore !== undefined
+      && typeof this.summaryCandidateStore.candidateForRecord === "function") {
+      let candidate: ReturnType<CompanionSummaryCandidateStore["candidateForRecord"]>;
+      try {
+        candidate = this.summaryCandidateStore.candidateForRecord(recordId);
+      } catch {
+        throw new ForgetFailure(
+          "FORGET_THREAD_SUMMARY_FAILED", kind, "load_thread", state, "CANDIDATE_LOOKUP_FAILED",
+        );
+      }
+      if (candidate !== null && candidate !== undefined) {
+        const candidateThreadId = candidate.threadId;
+        if (typeof candidateThreadId === "string" && candidateThreadId.length > 0
+          && !threadIds.includes(candidateThreadId)) {
+          threadIds.push(candidateThreadId);
+        }
+        if (typeof candidate.sourceSummaryId === "string" && candidate.sourceSummaryId.length > 0
+          && typeof candidate.sourceSummaryVersion === "number") {
+          candidateSummary = { id: candidate.sourceSummaryId, version: candidate.sourceSummaryVersion };
+        }
       }
     }
 
@@ -787,61 +823,116 @@ export class CompanionForgetService {
       }
     }
 
-    // 6. Conservatively stale the whole summary of the thread that owns the source message.
-    if (this.threadSummaryStore !== undefined && threadId !== null) {
-      let result: unknown;
-      try {
-        result = this.threadSummaryStore.invalidate(threadId, COMPANION_FORGET_THREAD_STALE_REASON);
-      } catch {
-        throw new ForgetFailure("FORGET_THREAD_SUMMARY_FAILED", kind, "thread_summary_invalidate", state, "STORE_THREW");
+    // 6. Conservatively stale the whole summary of every affected thread (the source message's
+    //    thread and, for H1, the accepted candidate's thread).
+    const invalidatedSummaries: Array<{ readonly id: string; readonly version: number | null }> = [];
+    if (this.threadSummaryStore !== undefined) {
+      for (const threadId of threadIds) {
+        let result: unknown;
+        try {
+          result = this.threadSummaryStore.invalidate(threadId, COMPANION_FORGET_THREAD_STALE_REASON);
+        } catch {
+          throw new ForgetFailure("FORGET_THREAD_SUMMARY_FAILED", kind, "thread_summary_invalidate", state, "STORE_THREW");
+        }
+        if (typeof result !== "object" || result === null || (result as { ok?: unknown }).ok !== true) {
+          throw new ForgetFailure(
+            "FORGET_THREAD_SUMMARY_FAILED", kind, "thread_summary_invalidate", state, safeCauseCode(result),
+          );
+        }
+        const data = (result as { data?: { invalidated?: unknown; summary?: unknown } }).data;
+        if (data && data.invalidated === true) {
+          const summary = data.summary as { id?: unknown; version?: unknown } | null | undefined;
+          state.invalidated.push({
+            threadId,
+            ...(summary && typeof summary.id === "string" ? { summaryId: summary.id } : {}),
+            ...(summary && typeof summary.version === "number" ? { version: summary.version } : {}),
+          });
+          if (summary && typeof summary.id === "string") {
+            invalidatedSummaries.push({
+              id: summary.id,
+              version: typeof summary.version === "number" ? summary.version : null,
+            });
+          }
+        }
       }
-      if (typeof result !== "object" || result === null || (result as { ok?: unknown }).ok !== true) {
-        throw new ForgetFailure(
-          "FORGET_THREAD_SUMMARY_FAILED", kind, "thread_summary_invalidate", state, safeCauseCode(result),
-        );
+    }
+
+    // H2 — a SelfRevision whose sourceRefs names the invalidated thread_summary cannot be
+    // reached by taintByRecord (that only compares record ids). Taint it via the summary edge,
+    // exactly like a direct record ref: the revision can never be active context again.
+    // H3's accepted suggestion → accepted_revision → draft is covered by the same edge.
+    if (this.selfRevisionStore !== undefined
+      && typeof this.selfRevisionStore.taintByThreadSummary === "function") {
+      const summariesToTaint = new Map<string, number | null>();
+      for (const entry of invalidatedSummaries) summariesToTaint.set(entry.id, entry.version);
+      if (candidateSummary !== null && !summariesToTaint.has(candidateSummary.id)) {
+        summariesToTaint.set(candidateSummary.id, candidateSummary.version);
       }
-      const data = (result as { data?: { invalidated?: unknown; summary?: unknown } }).data;
-      if (data && data.invalidated === true) {
-        const summary = data.summary as { id?: unknown; version?: unknown } | null | undefined;
-        state.invalidated.push({
-          threadId,
-          ...(summary && typeof summary.id === "string" ? { summaryId: summary.id } : {}),
-          ...(summary && typeof summary.version === "number" ? { version: summary.version } : {}),
-        });
+      for (const [summaryId, summaryVersion] of summariesToTaint) {
+        let result: unknown;
+        try {
+          result = this.selfRevisionStore.taintByThreadSummary(summaryId, {
+            recordId,
+            ...(summaryVersion !== null ? { summaryVersion } : {}),
+          });
+        } catch {
+          throw new ForgetFailure(
+            "FORGET_SELF_REVISION_FAILED", kind, "self_revision_taint", state, "STORE_THREW",
+          );
+        }
+        if (typeof result !== "object" || result === null || (result as { ok?: unknown }).ok !== true) {
+          throw new ForgetFailure(
+            "FORGET_SELF_REVISION_FAILED", kind, "self_revision_taint", state, safeCauseCode(result),
+          );
+        }
+        const data = (result as { data?: { taintedRevisionIds?: unknown } }).data;
+        const ids = data?.taintedRevisionIds;
+        if (!Array.isArray(ids) || ids.some((entry) => typeof entry !== "string")) {
+          throw new ForgetFailure(
+            "FORGET_SELF_REVISION_FAILED", kind, "self_revision_taint", state, "MALFORMED_REPORT",
+          );
+        }
+        for (const id of ids as string[]) {
+          if (!state.tainted.includes(id)) state.tainted.push(id);
+        }
       }
     }
 
     // 6b. Invalidate every pending summary candidate for the same thread in the same transaction.
     // Read-time reconciliation would also hide them; this durable write makes it immediate.
-    if (this.summaryCandidateStore !== undefined && threadId !== null) {
-      try {
-        const result: unknown = this.summaryCandidateStore.invalidateByThread(threadId, "source_summary_forgotten");
-        if (typeof result !== "object" || result === null || (result as { ok?: unknown }).ok !== true) {
-          throw new Error("candidate invalidation failed");
+    if (this.summaryCandidateStore !== undefined) {
+      for (const threadId of threadIds) {
+        try {
+          const result: unknown = this.summaryCandidateStore.invalidateByThread(threadId, "source_summary_forgotten");
+          if (typeof result !== "object" || result === null || (result as { ok?: unknown }).ok !== true) {
+            throw new Error("candidate invalidation failed");
+          }
+          const data = (result as { data?: { invalidated?: unknown } }).data;
+          if (data && typeof data.invalidated === "number" && Number.isSafeInteger(data.invalidated) && data.invalidated >= 0) {
+            state.invalidatedSummaryCandidateCount += data.invalidated;
+          }
+        } catch {
+          throw new ForgetFailure("FORGET_THREAD_SUMMARY_FAILED", kind, "thread_summary_invalidate", state, "CANDIDATE_INVALIDATE_FAILED");
         }
-        const data = (result as { data?: { invalidated?: unknown } }).data;
-        if (data && typeof data.invalidated === "number" && Number.isSafeInteger(data.invalidated) && data.invalidated >= 0) {
-          state.invalidatedSummaryCandidateCount = data.invalidated;
-        }
-      } catch {
-        throw new ForgetFailure("FORGET_THREAD_SUMMARY_FAILED", kind, "thread_summary_invalidate", state, "CANDIDATE_INVALIDATE_FAILED");
       }
     }
 
     // 6c. Invalidate every pending self-revision suggestion for the same thread in the same
     // transaction. Read-time reconciliation would also hide them; this makes it immediate.
-    if (this.selfSuggestionStore !== undefined && threadId !== null) {
-      try {
-        const result: unknown = this.selfSuggestionStore.invalidateByThread(threadId, "source_summary_forgotten");
-        if (typeof result !== "object" || result === null || (result as { ok?: unknown }).ok !== true) {
-          throw new Error("self suggestion invalidation failed");
+    if (this.selfSuggestionStore !== undefined) {
+      for (const threadId of threadIds) {
+        try {
+          const result: unknown = this.selfSuggestionStore.invalidateByThread(threadId, "source_summary_forgotten");
+          if (typeof result !== "object" || result === null || (result as { ok?: unknown }).ok !== true) {
+            throw new Error("self suggestion invalidation failed");
+          }
+          const data = (result as { data?: { invalidated?: unknown } }).data;
+          if (data && typeof data.invalidated === "number" && Number.isSafeInteger(data.invalidated) && data.invalidated >= 0) {
+            state.invalidatedSelfSuggestionCount += data.invalidated;
+          }
+        } catch {
+          throw new ForgetFailure("FORGET_THREAD_SUMMARY_FAILED", kind, "thread_summary_invalidate", state, "SELF_SUGGESTION_INVALIDATE_FAILED");
         }
-        const data = (result as { data?: { invalidated?: unknown } }).data;
-        if (data && typeof data.invalidated === "number" && Number.isSafeInteger(data.invalidated) && data.invalidated >= 0) {
-          state.invalidatedSelfSuggestionCount = data.invalidated;
-        }
-      } catch {
-        throw new ForgetFailure("FORGET_THREAD_SUMMARY_FAILED", kind, "thread_summary_invalidate", state, "SELF_SUGGESTION_INVALIDATE_FAILED");
       }
     }
 

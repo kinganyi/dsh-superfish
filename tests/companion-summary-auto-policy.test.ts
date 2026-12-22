@@ -163,7 +163,7 @@ function fakeRunResult(
 describe("migration 0035 — auto-summary policy schema (control v36 after 0036)", () => {
   it("M1: control v36 manifest is additive (36 control + 9 memory + 4 corpus = 49 SQL files), fresh DB applies v36 with NO seeded policy row", () => {
     const control = loadMigrations("control");
-    expect(control).toHaveLength(43);
+    expect(control).toHaveLength(44);
     expect(control[33]!.name).toBe("0034_v49_companion_proposal_dismissals.sql");
     expect(control[33]!.version).toBe(34);
     expect(control[34]!.name).toBe(MIGRATION_NAME);
@@ -178,11 +178,11 @@ describe("migration 0035 — auto-summary policy schema (control v36 after 0036)
     expect(control[37]!.version).toBe(38);
     expect(loadMigrations("memory")).toHaveLength(9);
     expect(loadMigrations("corpus")).toHaveLength(4);
-    expect(control.length + 9 + 4).toBe(56);
+    expect(control.length + 9 + 4).toBe(57);
 
     const db = freshDb("manifest");
-    expect(ensureMigrations(db, "control")).toEqual({ applied: 43, version: 43 });
-    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(43);
+    expect(ensureMigrations(db, "control")).toEqual({ applied: 44, version: 44 });
+    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(44);
     expect(db.prepare("PRAGMA integrity_check").get()?.integrity_check).toBe("ok");
     expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
     const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name=?").all(POLICY_TABLE);
@@ -195,7 +195,7 @@ describe("migration 0035 — auto-summary policy schema (control v36 after 0036)
       "trg_sf_companion_summary_auto_policy_update_guard",
     ]));
     expect(countPolicyRows(db)).toBe(0);
-    expect(ensureMigrations(db, "control")).toEqual({ applied: 0, version: 43 });
+    expect(ensureMigrations(db, "control")).toEqual({ applied: 0, version: 44 });
   });
 
   it("M2: a real v34 database upgrades to v35 losslessly; legacy companion rows stay identical and no policy row is seeded", () => {
@@ -219,14 +219,14 @@ describe("migration 0035 — auto-summary policy schema (control v36 after 0036)
     raw.close();
 
     const db = openDb(file);
-    expect(ensureMigrations(db, "control")).toEqual({ applied: 9, version: 43 });
-    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(43);
+    expect(ensureMigrations(db, "control")).toEqual({ applied: 10, version: 44 });
+    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(44);
     expect(db.prepare("SELECT * FROM sf_companion_threads ORDER BY id").all()).toEqual(beforeThreads);
     expect(db.prepare("SELECT * FROM sf_companion_messages ORDER BY seq").all()).toEqual(beforeMessages);
     expect(db.prepare("SELECT name, checksum FROM sf_migrations WHERE version=35").get())
       .toEqual({ name: MIGRATION_NAME, checksum: all[34]!.checksum });
     expect(countPolicyRows(db)).toBe(0);
-    expect(ensureMigrations(db, "control")).toEqual({ applied: 0, version: 43 });
+    expect(ensureMigrations(db, "control")).toEqual({ applied: 0, version: 44 });
   });
 
   it("M3: SQL guards reject DELETE, non-advancing update, forged updated_by and out-of-range values", () => {

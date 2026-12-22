@@ -64,6 +64,8 @@ export interface CompanionSummaryCandidate {
  */
 export interface CompanionSummaryCandidateView {
   readonly id: string;
+  /** The thread this candidate belongs to (id only; not prose). */
+  readonly threadId: string;
   readonly kind: CompanionSummaryCandidateKind;
   readonly text: string;
   readonly proposedAt: string;

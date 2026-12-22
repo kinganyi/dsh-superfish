@@ -129,6 +129,7 @@ function parseIds(raw: unknown): string[] {
 function asView(row: Row): CompanionSummaryCandidateView {
   return {
     id: String(row.id),
+    threadId: String(row.thread_id),
     kind: String(row.kind) as CompanionSummaryCandidateKind,
     text: String(row.text),
     proposedAt: String(row.proposed_at),

@@ -203,18 +203,18 @@ function insertRawGrant(db: SqlDatabase, row: Record<string, unknown>): void {
 describe("migration 0042 (control v42, now in a 43-control chain) — single-use capability grant ledger", () => {
   it("G01: manifest is control v43 / 56 SQL files with 0042 present; fresh DB migrates cleanly", () => {
     const control = loadMigrations("control");
-    expect(control).toHaveLength(43);
+    expect(control).toHaveLength(44);
     expect(control[41]!.name).toBe(GRANT_MIGRATION);
     expect(control[41]!.version).toBe(42);
     expect(control[40]!.name).toBe("0041_v56_companion_model_call_audit.sql");
     expect(loadMigrations("memory")).toHaveLength(9);
     expect(loadMigrations("corpus")).toHaveLength(4);
-    expect(control.length + 9 + 4).toBe(56);
+    expect(control.length + 9 + 4).toBe(57);
 
     const db = openSqlite(":memory:");
     cleanups.push(() => { try { db.close(); } catch { /* closed */ } });
-    expect(ensureMigrations(db, "control")).toEqual({ applied: 43, version: 43 });
-    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(43);
+    expect(ensureMigrations(db, "control")).toEqual({ applied: 44, version: 44 });
+    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(44);
     expect(db.prepare("PRAGMA integrity_check").get()?.integrity_check).toBe("ok");
     expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
     expect(db.prepare("SELECT name, checksum FROM sf_migrations WHERE version=42").get())
@@ -238,16 +238,16 @@ describe("migration 0042 (control v42, now in a 43-control chain) — single-use
       "SELECT COUNT(*) AS n FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
     ).get()?.n);
     const up = ensureMigrations(old, "control");
-    expect(up).toEqual({ applied: 2, version: 43 });
-    expect(Number(old.prepare("PRAGMA user_version").get()?.user_version)).toBe(43);
+    expect(up).toEqual({ applied: 3, version: 44 });
+    expect(Number(old.prepare("PRAGMA user_version").get()?.user_version)).toBe(44);
     expect(old.prepare("SELECT owner_id FROM sf_companion_capability_owner_binding WHERE singleton=1").get())
       .toEqual({ owner_id: OWNER });
     const tableCountAfter = Number(old.prepare(
       "SELECT COUNT(*) AS n FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
     ).get()?.n);
-    expect(tableCountAfter).toBe(tableCountBefore + 2);
-    expect(old.prepare("SELECT COUNT(*) AS n FROM sf_migrations").get()?.n).toBe(43);
-    expect(ensureMigrations(old, "control")).toEqual({ applied: 0, version: 43 });
+    expect(tableCountAfter).toBe(tableCountBefore + 4);
+    expect(old.prepare("SELECT COUNT(*) AS n FROM sf_migrations").get()?.n).toBe(44);
+    expect(ensureMigrations(old, "control")).toEqual({ applied: 0, version: 44 });
   });
 
   it("G03: grant table columns are the fixed metadata whitelist — token_hash only, no raw token", () => {

@@ -756,6 +756,32 @@ export type {
   CompanionCapabilityGrantRequestCloseReason,
   CompanionCapabilityGrantRequestRecord,
 } from "../domain/companion-capability-grant-request.ts";
+export {
+  COMPANION_TOOL_LOOP_ASK_REASON,
+  COMPANION_TOOL_LOOP_DEFAULT_APPROVAL_TIMEOUT_MS,
+  COMPANION_TOOL_LOOP_DEFAULT_POLL_INTERVAL_MS,
+  COMPANION_TOOL_LOOP_DEFAULT_REQUEST_TTL_MS,
+  COMPANION_TOOL_LOOP_ERROR_CODES,
+  COMPANION_TOOL_LOOP_SCOPE,
+  COMPANION_TOOL_LOOP_TOOL_DESCRIPTION,
+  COMPANION_TOOL_LOOP_TOOL_NAME,
+  CompanionToolLoop,
+  createCompanionToolLoop,
+  installCompanionToolLoop,
+  isCompanionToolLoopEmptyArgs,
+} from "../app/companion-tool-loop.ts";
+export type {
+  CompanionToolLoopApprovalOutcome,
+  CompanionToolLoopApprovalRequest,
+  CompanionToolLoopDiagnostics,
+  CompanionToolLoopHostLike,
+  CompanionToolLoopOptions,
+  CompanionToolLoopPendingApproval,
+  CompanionToolLoopPreToolDecision,
+  CompanionToolLoopToolDefinition,
+  CompanionToolLoopToolExecContext,
+  CompanionToolLoopToolValue,
+} from "../app/companion-tool-loop.ts";
 export { CompanionCapabilityInvocationStore } from "../storage/companion-capability-invocation-store.ts";
 export type {
   CompanionCapabilityInvocationStoreOptions,

@@ -126,6 +126,17 @@ export interface TaintByRecordOptions {
   readonly reason?: string;
 }
 
+export interface TaintByThreadSummaryOptions {
+  /** The forgotten record whose summary invalidation caused this taint. */
+  readonly recordId: string;
+  /** When set, a sourceRef with a `revision` field must match it; absent revision is matched conservatively. */
+  readonly summaryVersion?: number;
+  /** UTC timestamp; defaults to the store's clock. Must be `YYYY-MM-DDTHH:mm:ss.sssZ`. */
+  readonly now?: string;
+  /** Short content-free reason label; defaults to `source_summary_forgotten`. */
+  readonly reason?: string;
+}
+
 export interface CompanionSelfRevisionTaintView extends CompanionSelfRevision {
   readonly tainted: boolean;
 }
@@ -734,6 +745,62 @@ export class CompanionSelfStore {
         return {
           recordId: targetRecordId,
           taintedRevisionIds: all,
+          newlyTaintedRevisionIds: newly,
+        };
+      });
+    });
+  }
+
+  /**
+   * Owner-internal forget hook (H2): a SelfRevision whose sourceRefs names a thread_summary that
+   * was invalidated by a record forget is source-tainted exactly like a direct record ref.
+   * `recordId` is the forgotten record that caused the summary invalidation and is stored in
+   * the append-only taint row's record_id column (ids/time only; no new column).
+   * Matching is exact on `{kind:'thread_summary', id}`; when the ref carries `revision` it must
+   * equal summaryVersion (a missing revision is matched conservatively). Idempotent.
+   */
+  taintByThreadSummary(summaryId: string, options: TaintByThreadSummaryOptions): DomainResult<CompanionSelfTaintReport> {
+    return this.wrapWrite(() => {
+      const targetSummaryId = canonicalId(summaryId, "summaryId");
+      if (!isPlainRecord(options)) invalid("taintByThreadSummary options 必须为普通对象");
+      exactKeys(options, ["recordId", "summaryVersion", "now", "reason"], "taintByThreadSummary options");
+      const causeRecordId = canonicalId(options.recordId, "recordId");
+      if (options.summaryVersion !== undefined
+        && (typeof options.summaryVersion !== "number" || !Number.isSafeInteger(options.summaryVersion) || options.summaryVersion < 1)) {
+        invalid("summaryVersion 必须是正整数", { field: "summaryVersion" });
+      }
+      const reason = options.reason === undefined
+        ? "source_summary_forgotten"
+        : text(options.reason, 200, "reason");
+      const when = options.now === undefined ? this.now() : text(options.now, 64, "now", { canonical: true });
+      if (!TAINT_TIME.test(when)) invalid("now 必须为 UTC 时间（YYYY-MM-DDTHH:mm:ss.sssZ）", { field: "now" });
+      return inImmediateTx(this.db, () => {
+        const rows = this.db.prepare(
+          "SELECT * FROM sf_companion_self_revisions WHERE companion_id=? ORDER BY revision ASC",
+        ).all(this.identity.id);
+        const matched = rows
+          .map((row) => asRevision(row))
+          .filter((revision) => revision.sourceRefs.some((ref) => {
+            if (ref.kind !== "thread_summary" || ref.id !== targetSummaryId) return false;
+            if (options.summaryVersion === undefined || ref.revision === undefined || ref.revision === null) return true;
+            return String(ref.revision) === String(options.summaryVersion);
+          }))
+          .map((revision) => revision.id);
+        const already = new Set(
+          this.db.prepare("SELECT revision_id FROM sf_companion_self_source_taints").all()
+            .map((row) => String(row.revision_id)),
+        );
+        const newly: string[] = [];
+        for (const revisionId of matched) {
+          if (already.has(revisionId)) continue;
+          this.db.prepare(
+            "INSERT INTO sf_companion_self_source_taints(revision_id, record_id, tainted_at, reason) VALUES (?,?,?,?)",
+          ).run(revisionId, causeRecordId, when, reason);
+          newly.push(revisionId);
+        }
+        return {
+          recordId: causeRecordId,
+          taintedRevisionIds: matched,
           newlyTaintedRevisionIds: newly,
         };
       });

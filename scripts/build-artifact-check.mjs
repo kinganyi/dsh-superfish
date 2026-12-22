@@ -68,7 +68,7 @@ check("lib/avatar-canary-adapter.mjs exists & non-empty", sizeOf(avatarCanaryPat
 check("lib/avatar-acl-probe.ps1 exists & non-empty", sizeOf(avatarAclProbePath) > 0, `size=${sizeOf(avatarAclProbePath)}`);
 check("lib/test-exports.js (non-shipped test artifact) exists & non-empty", sizeOf(testExportsPath) > 0, `size=${sizeOf(testExportsPath)}`);
 
-// The full shipped migration set (56 SQL files / 3 databases: control 43, memory 9, corpus 4). Every one of these MUST be present
+// The full shipped migration set (57 SQL files / 3 databases: control 44, memory 9, corpus 4). Every one of these MUST be present
 // in `lib/migrations/` — a missing file silently degrades a fresh install to an older schema, so
 // this list is part of the artifact fingerprint contract, not a convenience.
 const requiredMigrations = [
@@ -115,6 +115,7 @@ const requiredMigrations = [
   "migrations/control/0041_v56_companion_model_call_audit.sql",
   "migrations/control/0042_v57_companion_capability_grants.sql",
   "migrations/control/0043_v58_companion_capability_grant_requests.sql",
+  "migrations/control/0044_v59_companion_purge.sql",
   "migrations/memory/0001_v21_memory.sql",
   "migrations/memory/0002_v23_memory_hardening.sql",
   "migrations/memory/0003_v24_memory_sharing.sql",
@@ -130,7 +131,7 @@ const requiredMigrations = [
   "migrations/corpus/0005_v35_tool_stats_json_guard.sql",
 ];
 // The build-artifact contract is exactly: 10 build outputs (9 shipped runtime + 1 non-shipped
-// test-exports artifact) + 56 SQL migrations = 66 files.
+// test-exports artifact) + 57 SQL migrations = 67 files.
 // `lib/build-stamp.json` (the manifest) and source maps are build metadata rather than independently
 // shipped runtime artifacts, so they stay outside this set. The generated tsconfig lives in the
 // git-ignored `.tmp/` directory (it embeds machine-specific absolute `typeRoots`), never in `lib/`.
@@ -148,14 +149,14 @@ const requiredBuildArtifacts = [
 ];
 const requiredArtifacts = [...requiredBuildArtifacts, ...requiredMigrations];
 check(
-  "build-artifact manifest is complete (66 files: 10 build outputs + 56 SQL migrations)",
-  requiredArtifacts.length === 66 && new Set(requiredArtifacts).size === 66,
+  "build-artifact manifest is complete (67 files: 10 build outputs + 57 SQL migrations)",
+  requiredArtifacts.length === 67 && new Set(requiredArtifacts).size === 67,
   `manifest lists ${String(requiredArtifacts.length)} entries / ${String(new Set(requiredArtifacts).size)} unique`,
 );
 check(
-  "shipped migration manifest is complete (56 SQL files)",
-  requiredMigrations.length === 56,
-  `expected 56 migrations, manifest lists ${String(requiredMigrations.length)}`,
+  "shipped migration manifest is complete (57 SQL files)",
+  requiredMigrations.length === 57,
+  `expected 57 migrations, manifest lists ${String(requiredMigrations.length)}`,
 );
 for (const m of requiredMigrations) {
   check(`lib/${m} exists & non-empty`, sizeOf(join(LIB, m)) > 0);
@@ -358,7 +359,7 @@ if (!existsSync(STAMP_PATH)) {
   );
   const unexpectedArtifacts = stampedKeys.filter((name) => !expectedSet.has(name)).sort();
   check(
-  "build-stamp artifact manifest equals the full 66-file build-artifact set",
+  "build-stamp artifact manifest equals the full 67-file build-artifact set",
     missingArtifacts.length === 0 && unexpectedArtifacts.length === 0 && stampedKeys.length === requiredArtifacts.length,
     `missing=[${missingArtifacts.join(", ")}] unexpected=[${unexpectedArtifacts.join(", ")}] stamped=${String(stampedKeys.length)}`,
   );

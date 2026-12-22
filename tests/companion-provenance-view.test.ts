@@ -386,7 +386,7 @@ describe("T22–T23 — after forget the evidence layer remains readable", () =>
     for (const m of view.forgottenMessages) expect(m.forgottenAt).toMatch(/^\d{4}-\d{2}-\d{2}T/);
     expect(view.staleSummaries.some((x) => x.summaryId === s.summaryId && x.status === "stale")).toBe(true);
     expect(view.selfTaints.some((t) => t.revisionId === direct)).toBe(true);
-    expect(view.selfTaints.some((t) => t.revisionId === summaryRev)).toBe(false); // H2 remains unfixed: no summary taint write
+    expect(view.selfTaints.some((t) => t.revisionId === summaryRev)).toBe(true); // H2 closed: summary-source taint written
     expect(view.forgetAudits.length).toBeGreaterThan(0);
     const row = view.forgetAudits[0]!;
     expect(row.outcome).toBe("ok");
@@ -394,6 +394,7 @@ describe("T22–T23 — after forget the evidence layer remains readable", () =>
     expect(row.recordId).toBe(s.recordId);
     expect(row.forgottenMessageIds).toContain(s.assistantId);
     expect(row.taintedSelfRevisionIds).toContain(direct);
+    expect(row.taintedSelfRevisionIds).toContain(summaryRev);
     expect(view.acceptedCandidateLinks.some((l) => l.candidateId === candidateId)).toBe(true);
     assertNoSecrets(view);
   });

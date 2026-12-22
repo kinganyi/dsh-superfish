@@ -137,17 +137,17 @@ function taintedId(env: Env, recordId: string): void {
 describe("migration 0037 — Companion self source taints", () => {
   it("MT1: fresh control DB reaches v37 with the additive taint table, PK/FK cascade, record index and append-only guards", () => {
     const control = loadMigrations("control");
-    expect(control).toHaveLength(43);
+    expect(control).toHaveLength(44);
     expect(control[36]!.name).toBe("0037_v52_companion_self_taints.sql");
     expect(control[37]!.name).toBe("0038_v53_companion_summary_candidates.sql");
     expect(control[37]!.name).toBe("0038_v53_companion_summary_candidates.sql");
     expect(control[36]!.version).toBe(37);
     expect(control[37]!.version).toBe(38);
     expect(control[37]!.version).toBe(38);
-    expect(control.length + loadMigrations("memory").length + loadMigrations("corpus").length).toBe(56);
+    expect(control.length + loadMigrations("memory").length + loadMigrations("corpus").length).toBe(57);
     const db = openSqlite(":memory:");
     cleanups.push(() => { try { db.close(); } catch { /* closed */ } });
-    expect(ensureMigrations(db, "control")).toEqual({ applied: 43, version: 43 });
+    expect(ensureMigrations(db, "control")).toEqual({ applied: 44, version: 44 });
     const cols = db.prepare("PRAGMA table_info(sf_companion_self_source_taints)").all()
       .map((row) => String(row.name));
     expect(cols).toEqual(["revision_id", "record_id", "tainted_at", "reason"]);
@@ -187,14 +187,14 @@ describe("migration 0037 — Companion self source taints", () => {
     raw.close();
     const db = openSqlite(file);
     cleanups.push(() => { try { db.close(); } catch { /* closed */ } });
-    expect(ensureMigrations(db, "control")).toEqual({ applied: 7, version: 43 });
-    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(43);
+    expect(ensureMigrations(db, "control")).toEqual({ applied: 8, version: 44 });
+    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(44);
     expect(db.prepare("SELECT x FROM before_v37_probe").get()?.x).toBe(7);
     expect(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='sf_companion_self_source_taints'").get()?.name)
       .toBe("sf_companion_self_source_taints");
     expect(db.prepare("SELECT name, checksum FROM sf_migrations WHERE version=37").get())
       .toEqual({ name: all[36]!.name, checksum: all[36]!.checksum });
-    expect(ensureMigrations(db, "control")).toEqual({ applied: 0, version: 43 });
+    expect(ensureMigrations(db, "control")).toEqual({ applied: 0, version: 44 });
     expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
   });
 });
