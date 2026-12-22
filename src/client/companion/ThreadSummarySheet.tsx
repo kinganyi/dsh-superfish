@@ -3,11 +3,15 @@ import type { CompanionThreadSummaryStatus } from "../../domain/companion-thread
 import { SfGlassModal } from "../components/Primitives.tsx";
 import { localTime } from "./client.ts";
 import {
+  extractThreadSummaryCandidates,
   fetchThreadSummaryAutoPolicy,
+  fetchThreadSummaryCandidates,
   fetchThreadSummarySnapshot,
   refreshThreadSummary,
+  reviewThreadSummaryCandidate,
   saveThreadSummaryAutoPolicy,
   threadSummaryAutoPolicyErrorMessage,
+  threadSummaryCandidateErrorMessage,
   threadSummaryErrorMessage,
   threadSummaryStaleReasonText,
   THREAD_SUMMARY_AUTO_LIMITS,
@@ -17,6 +21,7 @@ import {
   THREAD_SUMMARY_HISTORY_LIMIT,
   THREAD_SUMMARY_MODEL_NOTICE,
   type ThreadSummaryAutoPolicyDto,
+  type ThreadSummaryCandidateViewDto,
   type ThreadSummarySnapshotDto,
   type ThreadSummaryViewDto,
 } from "./thread-summary-client.ts";
@@ -62,6 +67,32 @@ function validAutoPolicy(data: unknown): ThreadSummaryAutoPolicyDto | null {
     version: row.version,
     ...(typeof row.updatedAt === "string" ? { updatedAt: row.updatedAt } : {}),
   };
+}
+
+/** Keep only well-formed candidate rows from a list response; anything malformed is ignored. */
+function validCandidateItems(data: unknown): ThreadSummaryCandidateViewDto[] {
+  if (!Array.isArray(data)) return [];
+  const out: ThreadSummaryCandidateViewDto[] = [];
+  for (const raw of data) {
+    if (typeof raw !== "object" || raw === null) continue;
+    const row = raw as Record<string, unknown>;
+    if (typeof row.id !== "string" || typeof row.text !== "string") continue;
+    if (row.kind !== "memory" && row.kind !== "reflection") continue;
+    out.push({
+      id: row.id,
+      kind: row.kind,
+      text: row.text,
+      proposedAt: typeof row.proposedAt === "string" ? row.proposedAt : "",
+      sourceSummaryId: typeof row.sourceSummaryId === "string" ? row.sourceSummaryId : "",
+      sourceSummaryVersion: typeof row.sourceSummaryVersion === "number" ? row.sourceSummaryVersion : 0,
+      sourceCoveredStartSeq: typeof row.sourceCoveredStartSeq === "number" ? row.sourceCoveredStartSeq : 0,
+      sourceCoveredEndSeq: typeof row.sourceCoveredEndSeq === "number" ? row.sourceCoveredEndSeq : 0,
+      sourceMessageIds: Array.isArray(row.sourceMessageIds)
+        ? row.sourceMessageIds.filter((id): id is string => typeof id === "string")
+        : [],
+    });
+  }
+  return out;
 }
 
 /**
@@ -122,9 +153,14 @@ export function ThreadSummarySheet({ threadId, onClose }: {
   const moreAbort = useRef<AbortController | null>(null);
   const autoLoadAbort = useRef<AbortController | null>(null);
   const autoSaveAbort = useRef<AbortController | null>(null);
+  const candidateLoadAbort = useRef<AbortController | null>(null);
+  const candidateExtractAbort = useRef<AbortController | null>(null);
+  const candidateReviewAbort = useRef<AbortController | null>(null);
   const refreshing = useRef(false);
   const moreBusy = useRef(false);
   const autoBusy = useRef(false);
+  const candidateExtractBusy = useRef(false);
+  const candidateReviewBusy = useRef(false);
   const [reloadKey, setReloadKey] = useState(0);
   const [autoReloadKey, setAutoReloadKey] = useState(0);
   const [snap, setSnap] = useState<ThreadSummarySnapshotDto | null>(null);
@@ -148,6 +184,15 @@ export function ThreadSummarySheet({ threadId, onClose }: {
   const [autoSaving, setAutoSaving] = useState(false);
   const [autoError, setAutoError] = useState("");
   const [autoNotice, setAutoNotice] = useState("");
+  const [candidateItems, setCandidateItems] = useState<readonly ThreadSummaryCandidateViewDto[]>([]);
+  const [candidateCount, setCandidateCount] = useState(0);
+  const [candidateLoading, setCandidateLoading] = useState(true);
+  const [candidateUnavailable, setCandidateUnavailable] = useState(false);
+  const [candidateExtracting, setCandidateExtracting] = useState(false);
+  const [candidateBusyId, setCandidateBusyId] = useState<string | null>(null);
+  const [candidateError, setCandidateError] = useState("");
+  const [candidateNotice, setCandidateNotice] = useState("");
+  const [candidateReloadKey, setCandidateReloadKey] = useState(0);
 
   useEffect(() => {
     mounted.current = true;
@@ -157,13 +202,21 @@ export function ThreadSummarySheet({ threadId, onClose }: {
     moreAbort.current?.abort();
     autoLoadAbort.current?.abort();
     autoSaveAbort.current?.abort();
+    candidateLoadAbort.current?.abort();
+    candidateExtractAbort.current?.abort();
+    candidateReviewAbort.current?.abort();
     refreshAbort.current = null;
     moreAbort.current = null;
     autoLoadAbort.current = null;
     autoSaveAbort.current = null;
+    candidateLoadAbort.current = null;
+    candidateExtractAbort.current = null;
+    candidateReviewAbort.current = null;
     refreshing.current = false;
     moreBusy.current = false;
     autoBusy.current = false;
+    candidateExtractBusy.current = false;
+    candidateReviewBusy.current = false;
     const controller = new AbortController();
     loadAbort.current = controller;
     setSnap(null);
@@ -187,6 +240,14 @@ export function ThreadSummarySheet({ threadId, onClose }: {
     setAutoSaving(false);
     setAutoError("");
     setAutoNotice("");
+    setCandidateItems([]);
+    setCandidateCount(0);
+    setCandidateLoading(true);
+    setCandidateUnavailable(false);
+    setCandidateExtracting(false);
+    setCandidateBusyId(null);
+    setCandidateError("");
+    setCandidateNotice("");
 
     void (async () => {
       let result: Awaited<ReturnType<typeof fetchThreadSummarySnapshot>> | null = null;
@@ -222,13 +283,21 @@ export function ThreadSummarySheet({ threadId, onClose }: {
       moreAbort.current?.abort();
       autoLoadAbort.current?.abort();
       autoSaveAbort.current?.abort();
+      candidateLoadAbort.current?.abort();
+      candidateExtractAbort.current?.abort();
+      candidateReviewAbort.current?.abort();
       refreshAbort.current = null;
       moreAbort.current = null;
       autoLoadAbort.current = null;
       autoSaveAbort.current = null;
+      candidateLoadAbort.current = null;
+      candidateExtractAbort.current = null;
+      candidateReviewAbort.current = null;
       refreshing.current = false;
       moreBusy.current = false;
       autoBusy.current = false;
+      candidateExtractBusy.current = false;
+      candidateReviewBusy.current = false;
     };
   }, [threadId, reloadKey]);
 
@@ -288,6 +357,54 @@ export function ThreadSummarySheet({ threadId, onClose }: {
       if (autoLoadAbort.current === controller) autoLoadAbort.current = null;
     };
   }, [threadId, autoReloadKey]);
+
+  // Candidate area: one read-only GET per open/thread (same contract as the summary snapshot).
+  // A 404/403/network failure only marks this area unavailable; the summary surface stays intact.
+  useEffect(() => {
+    const myEpoch = epoch.current;
+    candidateExtractAbort.current?.abort();
+    candidateReviewAbort.current?.abort();
+    candidateExtractAbort.current = null;
+    candidateReviewAbort.current = null;
+    candidateExtractBusy.current = false;
+    candidateReviewBusy.current = false;
+    setCandidateItems([]);
+    setCandidateCount(0);
+    setCandidateLoading(true);
+    setCandidateUnavailable(false);
+    setCandidateExtracting(false);
+    setCandidateBusyId(null);
+    setCandidateError("");
+    setCandidateNotice("");
+    const controller = new AbortController();
+    candidateLoadAbort.current = controller;
+    void (async () => {
+      let result: Awaited<ReturnType<typeof fetchThreadSummaryCandidates>> | null = null;
+      try {
+        result = await fetchThreadSummaryCandidates(threadId, {}, controller.signal);
+      } catch {
+        result = null;
+      }
+      if (!mounted.current || myEpoch !== epoch.current) return;
+      if (candidateLoadAbort.current === controller) candidateLoadAbort.current = null;
+      setCandidateLoading(false);
+      if (!result || !result.ok) {
+        if (!result || result.code !== "ABORTED") setCandidateUnavailable(true);
+        return;
+      }
+      const list = validCandidateItems(result.data?.items);
+      setCandidateItems(list);
+      setCandidateCount(typeof result.data?.pendingCount === "number" ? result.data.pendingCount : list.length);
+    })().catch(() => {
+      if (!mounted.current || myEpoch !== epoch.current) return;
+      setCandidateLoading(false);
+      setCandidateUnavailable(true);
+    });
+    return () => {
+      controller.abort();
+      if (candidateLoadAbort.current === controller) candidateLoadAbort.current = null;
+    };
+  }, [threadId, candidateReloadKey, reloadKey]);
 
   const loadMore = async (): Promise<void> => {
     if (moreBusy.current || refreshing.current || loading || !snap || !hasMore) return;
@@ -396,6 +513,91 @@ export function ThreadSummarySheet({ threadId, onClose }: {
         if (refreshAbort.current === controller) refreshAbort.current = null;
         setBusy(false);
       }
+    }
+  };
+
+  const extractCandidates = async (): Promise<void> => {
+    if (candidateExtractBusy.current || loading || !snap?.active) return;
+    const myEpoch = epoch.current;
+    const targetThreadId = threadId;
+    candidateExtractBusy.current = true;
+    setCandidateExtracting(true);
+    setCandidateError("");
+    setCandidateNotice("");
+    const controller = new AbortController();
+    candidateExtractAbort.current = controller;
+    try {
+      const result = await extractThreadSummaryCandidates(targetThreadId, controller.signal);
+      if (!mounted.current || myEpoch !== epoch.current) return;
+      if (!result.ok) {
+        if (result.code !== "ABORTED") setCandidateError(threadSummaryCandidateErrorMessage(result.code));
+        return;
+      }
+      const created = typeof result.data?.created === "number" ? result.data.created : 0;
+      if (created > 0) setCandidateCount((previous) => previous + created);
+      if (result.data?.skipped === "busy") {
+        setCandidateNotice("正在提取，请稍候再试。");
+        return;
+      }
+      // Authoritative read after the explicit POST so the list and count reflect the host state.
+      let reloaded: Awaited<ReturnType<typeof fetchThreadSummaryCandidates>> | null = null;
+      try {
+        reloaded = await fetchThreadSummaryCandidates(targetThreadId, {}, controller.signal);
+      } catch {
+        reloaded = null;
+      }
+      if (!mounted.current || myEpoch !== epoch.current) return;
+      if (reloaded && reloaded.ok) {
+        const list = validCandidateItems(reloaded.data?.items);
+        setCandidateItems(list);
+        setCandidateCount(typeof reloaded.data?.pendingCount === "number" ? reloaded.data.pendingCount : list.length);
+      }
+      setCandidateNotice(created > 0 ? `已提取 ${created} 条候选，请逐条确认。` : "没有新的候选。");
+    } catch {
+      if (mounted.current && myEpoch === epoch.current) {
+        setCandidateError(threadSummaryCandidateErrorMessage(""));
+      }
+    } finally {
+      if (mounted.current && myEpoch === epoch.current) {
+        candidateExtractBusy.current = false;
+        setCandidateExtracting(false);
+        if (candidateExtractAbort.current === controller) candidateExtractAbort.current = null;
+      }
+    }
+  };
+
+  const reviewCandidateAction = async (
+    item: ThreadSummaryCandidateViewDto,
+    decision: "accept" | "reject",
+  ): Promise<void> => {
+    if (candidateReviewBusy.current) return;
+    const myEpoch = epoch.current;
+    candidateReviewBusy.current = true;
+    setCandidateBusyId(item.id);
+    setCandidateError("");
+    setCandidateNotice("");
+    const controller = new AbortController();
+    candidateReviewAbort.current = controller;
+    try {
+      const result = await reviewThreadSummaryCandidate(item.id, decision, controller.signal);
+      if (!mounted.current || myEpoch !== epoch.current) return;
+      if (!result.ok) {
+        if (result.code !== "ABORTED") setCandidateError(threadSummaryCandidateErrorMessage(result.code));
+        return;
+      }
+      setCandidateItems((previous) => previous.filter((candidate) => candidate.id !== item.id));
+      setCandidateCount((previous) => Math.max(0, previous - 1));
+      setCandidateNotice(decision === "accept"
+        ? "已保存为普通记录，可在「记录」里查看或修改"
+        : "已忽略，不再提示");
+    } catch {
+      if (mounted.current && myEpoch === epoch.current) {
+        setCandidateError(threadSummaryCandidateErrorMessage(""));
+      }
+    } finally {
+      candidateReviewBusy.current = false;
+      if (candidateReviewAbort.current === controller) candidateReviewAbort.current = null;
+      if (mounted.current && myEpoch === epoch.current) setCandidateBusyId(null);
     }
   };
 
@@ -532,6 +734,8 @@ export function ThreadSummarySheet({ threadId, onClose }: {
   const olderItems = items.filter((item) => !shownIds.has(item.id));
   const primaryLabel = active || stale ? "更新摘要" : "生成摘要";
   const showHistory = olderItems.length > 0 || hasMore || loadingMore || moreError !== "";
+  const showCandidateArea = active !== null || candidateLoading || candidateUnavailable
+    || candidateItems.length > 0 || candidateCount > 0 || candidateError !== "" || candidateNotice !== "";
 
   return <SfGlassModal
     open
@@ -574,6 +778,50 @@ export function ThreadSummarySheet({ threadId, onClose }: {
         </details>}
 
         {!active && !stale && <div className="sf-self-empty" role="note">{THREAD_SUMMARY_EMPTY_TEXT}</div>}
+
+        {showCandidateArea && <section className="sf-self-section sf-ts-candidates" data-testid="thread-summary-candidates" aria-label="可能值得记住的候选">
+          <div className="sf-self-section-head">
+            <h3>可能值得记住的候选（{candidateCount}）</h3>
+            <span className="sf-self-muted">待你确认</span>
+          </div>
+          <p className="sf-ts-disclaimer">从摘要提出的待确认建议，不是事实，确认前不会进入回答</p>
+          {candidateLoading && <div className="sf-self-loading" role="status">正在读取候选…</div>}
+          {!candidateLoading && candidateUnavailable && <div className="sf-ts-error" role="alert">
+            <span>候选暂时无法读取。</span>
+            <button type="button" className="sf-btn sf-btn-sm" onClick={() => setCandidateReloadKey((value) => value + 1)}>重试读取候选</button>
+          </div>}
+          {!candidateLoading && !candidateUnavailable && candidateItems.length === 0 && <p className="sf-self-muted">还没有候选。</p>}
+          {candidateItems.length > 0 && <ul className="sf-ts-candidate-list" style={{ listStyle: "none", padding: 0, margin: 0 }}>
+            {candidateItems.map((item) => <li key={item.id} data-candidate-id={item.id} className="sf-ts-candidate-item">
+              <div className="sf-ts-candidate-meta">
+                <span className="sf-ts-pill">{item.kind === "memory" ? "记忆" : "反思"}</span>
+                <span>来自摘要 v{item.sourceSummaryVersion} · 覆盖 seq {item.sourceCoveredStartSeq}–{item.sourceCoveredEndSeq}</span>
+                <time dateTime={item.proposedAt || undefined}>{summaryTime(item.proposedAt)}</time>
+              </div>
+              <p className="sf-ts-text">{item.text}</p>
+              <div className="sf-self-actions sf-ts-actions">
+                <button type="button" className="sf-btn sf-btn-primary sf-btn-sm"
+                  disabled={candidateBusyId === item.id}
+                  aria-busy={candidateBusyId === item.id || undefined}
+                  onClick={() => void reviewCandidateAction(item, "accept")}>保存为记录</button>
+                <button type="button" className="sf-btn sf-btn-sm"
+                  disabled={candidateBusyId === item.id}
+                  onClick={() => void reviewCandidateAction(item, "reject")}>忽略</button>
+              </div>
+            </li>)}
+          </ul>}
+          {candidateError && <div className="sf-ts-error" role="alert"><span>{candidateError}</span></div>}
+          {candidateNotice && <div className="sf-self-notice" role="status">{candidateNotice}</div>}
+          {active !== null && <div className="sf-self-actions sf-ts-actions">
+            <button type="button" className="sf-btn sf-btn-sm"
+              disabled={candidateExtracting}
+              aria-busy={candidateExtracting || undefined}
+              onClick={() => void extractCandidates()}>
+              {candidateExtracting ? "正在提取候选…" : "从摘要提取候选"}
+            </button>
+            <span className="sf-self-muted">将调用当前对话模型 1 次，可能产生费用</span>
+          </div>}
+        </section>}
 
         {showHistory && <section className="sf-self-section" aria-label="历史版本（只读）">
           <div className="sf-self-section-head">

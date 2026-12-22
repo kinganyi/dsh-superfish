@@ -32,6 +32,9 @@ import { CompanionAttemptStore } from "../storage/companion-attempt-store.ts";
 import { CompanionCoreMemoryStore } from "../storage/companion-core-memory-store.ts";
 import { CompanionThreadSummaryStore } from "../storage/companion-thread-summary-store.ts";
 import { CompanionThreadSummaryService } from "../app/companion-thread-summary-service.ts";
+import { CompanionSummaryCandidateStore } from "../storage/companion-summary-candidate-store.ts";
+import { CompanionSummaryCandidateService } from "../app/companion-summary-candidate-service.ts";
+import { createCompanionSummaryCandidateGenerator } from "../app/companion-summary-candidate-generator.ts";
 import { CompanionSummaryAutoPolicyStore } from "../storage/companion-summary-auto-policy-store.ts";
 import {
   COMPANION_SUMMARY_AUTO_DEFAULT_TIMEOUT_MS,
@@ -531,6 +534,55 @@ export {
   resolveCompanionThreadSummaryModelRoute,
 } from "../app/companion-thread-summary-generator.ts";
 export { tryHandleCompanionThreadSummaryRoutes } from "./routes/companion-thread-summary-routes.ts";
+// Phase II P2 episodic summary growth: owner-manual pending summary candidates (side table only).
+export {
+  COMPANION_SUMMARY_CANDIDATE_INVALID_REASONS,
+  COMPANION_SUMMARY_CANDIDATE_KINDS,
+  COMPANION_SUMMARY_CANDIDATE_LIMITS,
+  COMPANION_SUMMARY_CANDIDATE_REVIEW_STATUSES,
+  CompanionSummaryCandidateError,
+  canonicalSummaryCandidateText,
+  companionSummaryCandidateErrorMessage,
+  companionSummaryCandidateErrorStatus,
+  normalizeSummaryCandidateText,
+  summaryCandidateDedupeKey,
+} from "../domain/companion-summary-candidate.ts";
+export type {
+  CompanionSummaryCandidate,
+  CompanionSummaryCandidateErrorCode,
+  CompanionSummaryCandidateInvalidReason,
+  CompanionSummaryCandidateKind,
+  CompanionSummaryCandidateReviewStatus,
+  CompanionSummaryCandidateView,
+} from "../domain/companion-summary-candidate.ts";
+export { CompanionSummaryCandidateStore } from "../storage/companion-summary-candidate-store.ts";
+export {
+  CompanionSummaryCandidateService,
+  parseCompanionSummaryCandidateOutput,
+} from "../app/companion-summary-candidate-service.ts";
+export type {
+  CompanionSummaryCandidateExtractOptions,
+  CompanionSummaryCandidateExtractResult,
+  CompanionSummaryCandidateGenerateContext,
+  CompanionSummaryCandidateGenerateInput,
+  CompanionSummaryCandidateGenerateOutput,
+  CompanionSummaryCandidateListResult,
+  CompanionSummaryCandidateReviewResult,
+  CompanionSummaryCandidateServiceOptions,
+} from "../app/companion-summary-candidate-service.ts";
+export {
+  COMPANION_SUMMARY_CANDIDATE_GENERATOR_DEFAULTS,
+  COMPANION_SUMMARY_CANDIDATE_SYSTEM_PROMPT,
+  CompanionSummaryCandidateGenerationError,
+  buildCompanionSummaryCandidatePrompt,
+  createCompanionSummaryCandidateGenerator,
+} from "../app/companion-summary-candidate-generator.ts";
+export type {
+  CompanionSummaryCandidateGenerationErrorCode,
+  CompanionSummaryCandidateGenerator,
+  CompanionSummaryCandidateGeneratorOptions,
+} from "../app/companion-summary-candidate-generator.ts";
+export { tryHandleCompanionSummaryCandidateRoutes } from "./routes/companion-summary-candidate-routes.ts";
 // Phase II P2 opt-in automatic summary policy: owner-only policy store + single-flight scheduler.
 // Default OFF (no row, no migration seed); no ModelRun ledger accounting in this slice.
 export {
@@ -1011,6 +1063,10 @@ export interface SuperfishRuntimeHandle {
   readonly companionThreadSummaries?: CompanionThreadSummaryStore;
   /** Owner-triggered manual summary service; present only when Companion V2 is enabled. */
   readonly companionThreadSummaryService?: CompanionThreadSummaryService;
+  /** Owner-manual summary-candidate service; present only when Companion V2 is enabled. */
+  readonly companionSummaryCandidateService?: CompanionSummaryCandidateService;
+  /** Owner-manual summary-candidate store; present only when Companion V2 is enabled. */
+  readonly companionSummaryCandidateStore?: CompanionSummaryCandidateStore;
   /** Owner-only opt-in auto-summary policy store; present only when Companion V2 is enabled. */
   readonly companionSummaryAutoPolicy?: CompanionSummaryAutoPolicyStore;
   /** Single-flight auto-summary scheduler; present only when Companion V2 is enabled. */
@@ -1339,6 +1395,10 @@ interface CompanionV2HostRuntime {
   readonly coreMemoryService: CompanionCoreMemoryService;
   /** Manual owner-triggered summary orchestration over the summary/companion stores. */
   readonly threadSummaryService: CompanionThreadSummaryService;
+  /** Owner-manual summary-candidate store (side table; never context). */
+  readonly summaryCandidateStore: CompanionSummaryCandidateStore;
+  /** Owner-manual summary-candidate orchestration over the candidate/summary/companion stores. */
+  readonly summaryCandidateService: CompanionSummaryCandidateService;
   /** Owner-only opt-in auto-summary policy store over the same control DB / bound owner. */
   readonly summaryAutoPolicy: CompanionSummaryAutoPolicyStore;
   /** Single-flight auto-summary scheduler; reads policy on each tick and is in-memory only. */
@@ -2348,6 +2408,22 @@ function bootRuntime(
             agentDefaultModel: dynamicDefaultModel,
           }),
         });
+        // Phase II P2 episodic summary growth: candidate side table + owner-manual service.
+        // Constructed only inside the explicit opt-in V2 path. No timer, no automatic call:
+        // only an explicit owner POST .../candidates/extract may invoke the generator once.
+        const summaryCandidateStore = new CompanionSummaryCandidateStore(storage.controlDb, {
+          ownerId: COMPANION_V2_OWNER_ID,
+        });
+        const summaryCandidateService = new CompanionSummaryCandidateService({
+          candidateStore: summaryCandidateStore,
+          summaryStore: threadSummaryStore,
+          companionStore,
+          generate: createCompanionSummaryCandidateGenerator({
+            llm: dynamicLlm,
+            agents: agentsSvc,
+            agentDefaultModel: dynamicDefaultModel,
+          }),
+        });
         // Phase II P2 opt-in auto-summary policy: constructed only inside the explicit V2 path.
         // Construction is read-only (never seeds a row); defaults are disabled/version 0, and no
         // timer or model call starts here. The scheduler is pure/in-memory and single-flight.
@@ -2389,6 +2465,7 @@ function bootRuntime(
           coreMemoryStore,
           threadSummaryStore,
           selfRevisionStore: selfStore,
+          summaryCandidateStore,
         });
         const contextV2: CompanionContextV2Options = {
           selfStore,
@@ -2405,6 +2482,8 @@ function bootRuntime(
           coreMemoryService,
           threadSummaries: threadSummaryStore,
           threadSummaryService,
+          summaryCandidateStore,
+          summaryCandidateService,
           summaryAutoPolicy,
           summaryAutoScheduler,
           forgetService,
@@ -2435,6 +2514,8 @@ function bootRuntime(
   const companionCoreMemoryService = companionV2Runtime?.coreMemoryService;
   const companionThreadSummaries = companionV2Runtime?.threadSummaries;
   const companionThreadSummaryService = companionV2Runtime?.threadSummaryService;
+  const companionSummaryCandidateService = companionV2Runtime?.summaryCandidateService;
+  const companionSummaryCandidateStore = companionV2Runtime?.summaryCandidateStore;
   const companionSummaryAutoPolicy = companionV2Runtime?.summaryAutoPolicy;
   const companionSummaryAutoScheduler = companionV2Runtime?.summaryAutoScheduler;
   const companionForgetService = companionV2Runtime?.forgetService;
@@ -2617,6 +2698,7 @@ function bootRuntime(
     ...(companionSelf ? { companionSelf } : {}),
     ...(companionCoreMemoryService ? { companionCoreMemoryService } : {}),
     ...(companionThreadSummaryService ? { companionThreadSummaryService } : {}),
+    ...(companionSummaryCandidateService ? { companionSummaryCandidateService } : {}),
     ...(companionSummaryAutoPolicy ? { companionSummaryAutoPolicy } : {}),
     ...(companionSummaryAutoScheduler
       ? { onCompanionSummaryAutoPolicyChanged: refreshCompanionSummaryAutoTimer }
@@ -2985,6 +3067,8 @@ function bootRuntime(
     ...(companionCoreMemoryService ? { companionCoreMemoryService } : {}),
     ...(companionThreadSummaries ? { companionThreadSummaries } : {}),
     ...(companionThreadSummaryService ? { companionThreadSummaryService } : {}),
+    ...(companionSummaryCandidateStore ? { companionSummaryCandidateStore } : {}),
+    ...(companionSummaryCandidateService ? { companionSummaryCandidateService } : {}),
     ...(companionSummaryAutoPolicy ? { companionSummaryAutoPolicy } : {}),
     ...(companionSummaryAutoScheduler ? { companionSummaryAutoScheduler } : {}),
     ...(companionForgetService ? { companionForgetService } : {}),

@@ -254,3 +254,108 @@ export function threadSummaryAutoPolicyErrorMessage(code?: string | null): strin
   if (code && code.endsWith("_FORBIDDEN")) return "仅限主人设置自动摘要。";
   return "自动摘要设置没有完成，请稍后重试。";
 }
+
+// ── Summary candidates (owner-manual, pending only) ───────────────────────────────────────
+
+export interface ThreadSummaryCandidateViewDto {
+  readonly id: string;
+  readonly kind: "memory" | "reflection";
+  readonly text: string;
+  readonly proposedAt: string;
+  readonly sourceSummaryId: string;
+  readonly sourceSummaryVersion: number;
+  readonly sourceCoveredStartSeq: number;
+  readonly sourceCoveredEndSeq: number;
+  readonly sourceMessageIds: readonly string[];
+}
+
+export interface ThreadSummaryCandidateListDto {
+  readonly threadId: string;
+  readonly pendingCount: number;
+  readonly items: readonly ThreadSummaryCandidateViewDto[];
+}
+
+export interface ThreadSummaryCandidateExtractDto {
+  readonly created: number;
+  readonly duplicatesSkipped: number;
+  readonly items: readonly ThreadSummaryCandidateViewDto[];
+  readonly skipped?: "busy";
+}
+
+export type ThreadSummaryCandidateReviewDto =
+  | { readonly decision: "accepted"; readonly candidateId: string; readonly record: unknown }
+  | { readonly decision: "rejected"; readonly candidateId: string; readonly reviewedAt: string };
+
+/** `GET /companion/thread-summary/candidates` — pure read; never a model call. */
+export function fetchThreadSummaryCandidates(
+  threadId: string,
+  options: { readonly limit?: number } = {},
+  signal?: AbortSignal,
+): Promise<FetchResult<ThreadSummaryCandidateListDto>> {
+  const query = new URLSearchParams({
+    threadId,
+    ...(options.limit !== undefined ? { limit: String(options.limit) } : {}),
+  });
+  return fetchSuperfish<ThreadSummaryCandidateListDto>(`/companion/thread-summary/candidates?${query.toString()}`, {
+    method: "GET",
+    signal,
+    timeoutMs: 15_000,
+  });
+}
+
+/** `POST /companion/thread-summary/candidates/extract` — only an explicit owner click calls this. */
+export function extractThreadSummaryCandidates(
+  threadId: string,
+  signal?: AbortSignal,
+): Promise<FetchResult<ThreadSummaryCandidateExtractDto>> {
+  return fetchSuperfish<ThreadSummaryCandidateExtractDto>("/companion/thread-summary/candidates/extract", {
+    ...jsonRequestInit({ threadId }),
+    signal,
+    timeoutMs: 90_000,
+  });
+}
+
+/** `POST /companion/thread-summary/candidates/review` — owner accept/reject; no text is retyped. */
+export function reviewThreadSummaryCandidate(
+  candidateId: string,
+  decision: "accept" | "reject",
+  signal?: AbortSignal,
+): Promise<FetchResult<ThreadSummaryCandidateReviewDto>> {
+  return fetchSuperfish<ThreadSummaryCandidateReviewDto>("/companion/thread-summary/candidates/review", {
+    ...jsonRequestInit({ candidateId, decision }),
+    signal,
+    timeoutMs: 20_000,
+  });
+}
+
+const CANDIDATE_ERROR_TEXT: Readonly<Record<string, string>> = Object.freeze({
+  CANDIDATE_INVALID: "候选状态已变化或请求无效，请刷新后重试。",
+  CANDIDATE_NOT_FOUND: "候选不存在或已被处理。",
+  CANDIDATE_THREAD_NOT_FOUND: "对话不存在或已被移除。",
+  CANDIDATE_SOURCE_UNAVAILABLE: "当前没有可用的对话摘要，不能提取候选。",
+  CANDIDATE_SOURCE_STALE: "摘要已变化，本次候选已丢弃。",
+  CANDIDATE_GENERATION_INVALID: "候选生成结果格式无效，未保存任何候选。",
+  CANDIDATE_MODEL_UNAVAILABLE: "当前没有可用的对话模型，未提取候选。",
+  CANDIDATE_GENERATION_FAILED: "候选提取失败，请稍后重试。",
+  CANDIDATE_STORAGE_FAILED: "候选读取或保存失败，请稍后重试。",
+  CANDIDATE_CONFLICT: "候选状态已变化，请刷新后重试。",
+  COMPANION_SUMMARY_CANDIDATE_DISABLED: "候选功能未启用。",
+  HTTP_400: "候选请求无效，请重试。",
+  HTTP_403: "仅限主人查看和更新对话摘要。",
+  HTTP_404: "候选不存在或已被处理。",
+  HTTP_409: "候选状态已变化，请刷新后重试。",
+  HTTP_500: "候选操作没有完成，请稍后重试。",
+  HTTP_502: "暂时无法完成候选请求，请稍后重试。",
+  HTTP_503: "当前没有可用的对话模型，未提取候选。",
+  HTTP_504: "候选请求超时，请稍后重试。",
+  TIMEOUT: "候选请求超时，请稍后重试。",
+  NETWORK_UNREACHABLE: "无法连接本地服务，请确认 DSH 正在运行后重试。",
+});
+
+/** Fixed, content-free copy for a failed candidate request; server text is never rendered. */
+export function threadSummaryCandidateErrorMessage(code?: string | null): string {
+  if (code && Object.prototype.hasOwnProperty.call(CANDIDATE_ERROR_TEXT, code)) {
+    return CANDIDATE_ERROR_TEXT[code]!;
+  }
+  return "候选操作没有完成，请稍后重试。";
+}

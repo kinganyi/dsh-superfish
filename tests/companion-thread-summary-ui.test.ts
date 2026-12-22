@@ -27,6 +27,7 @@ import {
 const THREAD_ID = "ct_fixture_tides";
 const SUMMARY_PATH = "/superfish/api/companion/thread-summary";
 const REFRESH_PATH = "/superfish/api/companion/thread-summary/refresh";
+const CANDIDATES_PATH = "/superfish/api/companion/thread-summary/candidates";
 const META = { ts: "2026-12-21T00:00:02.000Z", durationMs: 1 } as const;
 const LIMITS = { textMaxChars: 4000, maxSourceMessages: 200, historyDefaultLimit: 10, historyMaxLimit: 20 } as const;
 
@@ -63,6 +64,7 @@ const env = {
   messages: (() => MESSAGES) as (query: URLSearchParams) => CompanionMessage[] | Promise<CompanionMessage[]>,
   summary: ((_req, query) => okReply(emptySnapshot(query.get("threadId") ?? THREAD_ID))) as SummaryHandler,
   refresh: (() => failReply(500, "UNEXPECTED_REFRESH")) as RefreshHandler,
+  candidates: (() => okReply({ threadId: THREAD_ID, pendingCount: 0, items: [] })) as SummaryHandler,
 };
 
 const MESSAGES: CompanionMessage[] = [
@@ -126,6 +128,7 @@ function installFetch(): void {
   env.messages = () => MESSAGES;
   env.summary = (_req, query) => okReply(emptySnapshot(query.get("threadId") ?? THREAD_ID));
   env.refresh = () => failReply(500, "UNEXPECTED_REFRESH");
+  env.candidates = () => okReply({ threadId: THREAD_ID, pendingCount: 0, items: [] });
   const fake = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
     const method = (init?.method ?? "GET").toUpperCase();
@@ -149,6 +152,8 @@ function installFetch(): void {
       result = await env.summary(record, parsed.searchParams);
     } else if (parsed.pathname === REFRESH_PATH && method === "POST") {
       result = await env.refresh(record, (parsedBody as Record<string, unknown> | undefined) ?? {});
+    } else if (parsed.pathname === CANDIDATES_PATH && method === "GET") {
+      result = await env.candidates(record, parsed.searchParams);
     } else {
       result = failReply(404, "TEST_UNHANDLED", "unexpected fetch " + url);
     }

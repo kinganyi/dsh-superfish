@@ -246,7 +246,7 @@ async function runRace(file: string, actions: readonly Record<string, unknown>[]
 describe("0028 core memory migration and manifest", () => {
   it("M1: manifest is control v35 / 48 SQL files; additive tables, indexes and guards are present", () => {
     const control = loadMigrations("control");
-    expect(control).toHaveLength(37);
+    expect(control).toHaveLength(38);
     expect(control[26]!.name).toBe("0027_v42_companion_attempts.sql");
     expect(control[26]!.version).toBe(27);
     expect(control[27]!.name).toBe(MIGRATION_NAME);
@@ -266,16 +266,20 @@ describe("0028 core memory migration and manifest", () => {
     expect(control[34]!.name).toBe("0035_v50_companion_summary_auto_policy.sql");
     expect(control[35]!.name).toBe("0036_v51_companion_forgotten_messages.sql");
     expect(control[36]!.name).toBe("0037_v52_companion_self_taints.sql");
+    expect(control[37]!.name).toBe("0038_v53_companion_summary_candidates.sql");
+    expect(control[37]!.name).toBe("0038_v53_companion_summary_candidates.sql");
     expect(control[35]!.version).toBe(36);
     expect(control[36]!.version).toBe(37);
+    expect(control[37]!.version).toBe(38);
+    expect(control[37]!.version).toBe(38);
     expect(control[34]!.version).toBe(35);
     expect(loadMigrations("memory")).toHaveLength(9);
     expect(loadMigrations("corpus")).toHaveLength(4);
-    expect(control.length + 9 + 4).toBe(50);
+    expect(control.length + 9 + 4).toBe(51);
 
     const db = memoryDb();
-    expect(ensureMigrations(db, "control")).toEqual({ applied: 37, version: 37 });
-    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(37);
+    expect(ensureMigrations(db, "control")).toEqual({ applied: 38, version: 38 });
+    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(38);
     expect(db.prepare("PRAGMA integrity_check").get()?.integrity_check).toBe("ok");
     expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
 
@@ -388,8 +392,8 @@ describe("0028 core memory migration and manifest", () => {
     raw.close();
 
     const db = openDb(file);
-    expect(ensureMigrations(db, "control")).toEqual({ applied: 10, version: 37 });
-    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(37);
+    expect(ensureMigrations(db, "control")).toEqual({ applied: 11, version: 38 });
+    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(38);
     for (const table of tables) {
       if (table === "sf_companion_records") {
         // v31 appends valid_until (NULL for every old row); all original columns stay identical.
@@ -405,14 +409,14 @@ describe("0028 core memory migration and manifest", () => {
     expect(ledger?.checksum).toBe(all[27]!.checksum);
     expect(countRows(db, "1=1")).toBe(0);
     expect(Number(db.prepare("SELECT count(*) AS n FROM sf_companion_core_memory_binding").get()?.n)).toBe(0);
-    expect(ensureMigrations(db, "control")).toEqual({ applied: 0, version: 37 });
+    expect(ensureMigrations(db, "control")).toEqual({ applied: 0, version: 38 });
 
     const clock = makeClock();
     const store = new CompanionCoreMemoryStore(db, { ownerId: OWNER, companionId: COMPANION, now: clock.now });
     const entry = create(store, "升级后新增的核心记忆", "agreement");
     expect(entry.status).toBe("active");
     expect(db.prepare("SELECT text FROM sf_companion_records WHERE id='cr_old'").get()?.text).toBe("旧记录正文");
-    expect(ensureMigrations(db, "control")).toEqual({ applied: 0, version: 37 });
+    expect(ensureMigrations(db, "control")).toEqual({ applied: 0, version: 38 });
   });
 
   it("R1: reopening persists entries; a different ownerId or Companion identity binding is rejected", () => {

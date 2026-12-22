@@ -59,6 +59,7 @@ import { errResult, okResult, type DomainResult } from "../domain/types.ts";
 import type { CompanionCoreMemoryStore } from "../storage/companion-core-memory-store.ts";
 import type { CompanionStore } from "../storage/companion-store.ts";
 import type { CompanionSelfStore } from "../storage/companion-self-store.ts";
+import type { CompanionSummaryCandidateStore } from "../storage/companion-summary-candidate-store.ts";
 import type { CompanionThreadSummaryStore } from "../storage/companion-thread-summary-store.ts";
 import { inImmediateTx, unwrapRawSqliteDb, type SqlDatabase } from "../storage/sqlite-engine.ts";
 import { storeDatabaseOf } from "../storage/store-database.ts";
@@ -156,6 +157,8 @@ export interface CompanionForgetServiceOptions {
   readonly threadSummaryStore?: CompanionForgetThreadSummaryStore;
   /** Optional SelfRevision taint store; absent skips SelfRevision propagation with a warning. */
   readonly selfRevisionStore?: CompanionForgetSelfRevisionStore;
+  /** Optional summary-candidate store; absent means read-time candidate invalidation still applies. */
+  readonly summaryCandidateStore?: Pick<CompanionSummaryCandidateStore, "invalidateByThread">;
 }
 
 const RECORD_ID_FORMAT = /^cr_[A-Za-z0-9][A-Za-z0-9._:-]{0,124}$/;
@@ -168,7 +171,9 @@ const FORGED_PAYLOAD_KEYS = new Set([
   "ownerId", "owner_id", "owner", "actor", "actorId", "role", "author", "authorId",
   "requestedBy", "status", "deleted", "version", "now", "trustedSource", "trustSource",
 ]);
-const SERVICE_OPTION_KEYS = new Set(["recordStore", "coreMemoryStore", "threadSummaryStore", "selfRevisionStore"]);
+const SERVICE_OPTION_KEYS = new Set([
+  "recordStore", "coreMemoryStore", "threadSummaryStore", "selfRevisionStore", "summaryCandidateStore",
+]);
 const OPTION_KEYS = new Set(["note"]);
 
 interface WorkState {
@@ -325,6 +330,7 @@ export class CompanionForgetService {
   private readonly coreMemoryStore?: CompanionForgetCoreMemoryStore;
   private readonly threadSummaryStore?: CompanionForgetThreadSummaryStore;
   private readonly selfRevisionStore?: CompanionForgetSelfRevisionStore;
+  private readonly summaryCandidateStore?: Pick<CompanionSummaryCandidateStore, "invalidateByThread">;
 
   constructor(options: CompanionForgetServiceOptions) {
     if (!isPlainRecord(options)) throw new Error("CompanionForgetService options 缺失");
@@ -345,6 +351,10 @@ export class CompanionForgetService {
     if (options.selfRevisionStore !== undefined
       && !hasMethods(options.selfRevisionStore, ["getIdentity", "taintByRecord"])) {
       throw new Error("CompanionForgetService selfRevisionStore 缺少所需方法");
+    }
+    if (options.summaryCandidateStore !== undefined
+      && !hasMethods(options.summaryCandidateStore, ["invalidateByThread"])) {
+      throw new Error("CompanionForgetService summaryCandidateStore 缺少所需方法");
     }
     if (options.coreMemoryStore !== undefined) {
       const binding = options.coreMemoryStore.getBinding();
@@ -368,6 +378,7 @@ export class CompanionForgetService {
     this.coreMemoryStore = options.coreMemoryStore;
     this.threadSummaryStore = options.threadSummaryStore;
     this.selfRevisionStore = options.selfRevisionStore;
+    this.summaryCandidateStore = options.summaryCandidateStore;
   }
 
   /**
@@ -406,7 +417,7 @@ export class CompanionForgetService {
     const recordDb = storeDatabaseOf(this.recordStore);
     if (recordDb === undefined) return null;
     const raw = unwrapRawSqliteDb(recordDb);
-    for (const store of [this.coreMemoryStore, this.threadSummaryStore, this.selfRevisionStore]) {
+    for (const store of [this.coreMemoryStore, this.threadSummaryStore, this.selfRevisionStore, this.summaryCandidateStore]) {
       if (store === undefined) continue;
       const db = storeDatabaseOf(store);
       if (db === undefined || unwrapRawSqliteDb(db) !== raw) return null;
@@ -622,6 +633,19 @@ export class CompanionForgetService {
           ...(summary && typeof summary.id === "string" ? { summaryId: summary.id } : {}),
           ...(summary && typeof summary.version === "number" ? { version: summary.version } : {}),
         });
+      }
+    }
+
+    // 6b. Invalidate every pending summary candidate for the same thread in the same transaction.
+    // Read-time reconciliation would also hide them; this durable write makes it immediate.
+    if (this.summaryCandidateStore !== undefined && threadId !== null) {
+      try {
+        const result: unknown = this.summaryCandidateStore.invalidateByThread(threadId, "source_summary_forgotten");
+        if (typeof result !== "object" || result === null || (result as { ok?: unknown }).ok !== true) {
+          throw new Error("candidate invalidation failed");
+        }
+      } catch {
+        throw new ForgetFailure("FORGET_THREAD_SUMMARY_FAILED", kind, "thread_summary_invalidate", state, "CANDIDATE_INVALIDATE_FAILED");
       }
     }
 
