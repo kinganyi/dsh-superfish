@@ -6,6 +6,9 @@
 control v33（`0032_v47_companion_capability_invocations.sql` 与
 `0033_v48_companion_capability_owner_confirm.sql`）。
 
+control v42 起另有默认未接线的宿主内部单次 owner grant 账本与 `executeWithOwnerGrant()` 入口，
+仅宿主可信代码可用、不发 route、不接模型；详见 [`COMPANION-CAPABILITY-GRANTS.md`](./COMPANION-CAPABILITY-GRANTS.md)。
+
 ## 1. 首个内置能力
 
 仅当 Companion V2 本地配置为 enabled 时，宿主在构造能力注册表后幂等注册唯一一条清单：

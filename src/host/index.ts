@@ -716,7 +716,21 @@ export type {
   CompanionCapabilityGatewayOutput,
   CompanionCapabilityHandler,
   CompanionCapabilityOwnerConfirmedExecuteOptions,
+  CompanionCapabilityOwnerGrantExecuteOptions,
 } from "../app/companion-capability-gateway.ts";
+export { CompanionCapabilityGrantStore } from "../storage/companion-capability-grant-store.ts";
+export type {
+  CompanionCapabilityGrantStoreOptions,
+  IssueCompanionCapabilityGrantInput,
+  RedeemCompanionCapabilityGrantInput,
+  ListCompanionCapabilityGrantsOptions,
+} from "../storage/companion-capability-grant-store.ts";
+export type {
+  CompanionCapabilityGrantIssued,
+  CompanionCapabilityGrantOutcome,
+  CompanionCapabilityGrantReasonCode,
+  CompanionCapabilityGrantRecord,
+} from "../domain/companion-capability-grant.ts";
 export { CompanionCapabilityInvocationStore } from "../storage/companion-capability-invocation-store.ts";
 export type {
   CompanionCapabilityInvocationStoreOptions,

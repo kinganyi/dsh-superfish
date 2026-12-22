@@ -29,6 +29,17 @@ export const COMPANION_CAPABILITY_INVOCATION_REASON_CODES = Object.freeze([
    * `started` and `executed` rows of an owner-confirmed attempt; never produced by `execute()`.
    */
   "OWNER_CONFIRMED",
+  /**
+   * Explicit single-use owner-grant host-Gateway execution (`executeWithOwnerGrant`). Written on
+   * the `started` and `executed` rows of that channel only; never produced by `execute()` or
+   * `executeOwnerConfirmed()`.
+   */
+  "OWNER_GRANT",
+  /** Fixed grant-rejection reason codes (denied rows only; never execution provenance). */
+  "OWNER_GRANT_NOT_FOUND",
+  "OWNER_GRANT_EXPIRED",
+  "OWNER_GRANT_ALREADY_CONSUMED",
+  "OWNER_GRANT_BINDING_MISMATCH",
   "OWNER_CONFIRM_REQUIRED",
   "CAPABILITY_NOT_ENABLED",
   "DISABLED",

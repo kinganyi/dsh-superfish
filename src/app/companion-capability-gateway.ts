@@ -2,7 +2,7 @@
  * Companion capability Gateway (Phase II P3) — host-internal, read-only, zero-egress execution.
  *
  * This is NOT a model tool loop and is not callable by a model, the client or desktop presence.
- * Trusted host code constructs it and can call two separate entrypoints:
+ * Trusted host code constructs it and can call three separate entrypoints:
  *   - `execute(capabilityId, { scope, now? })`: automatic decision only. `auto_allowed` executes
  *     with the `AUTO_ALLOWED` audit marker; an `owner_confirm` decision stays `approval_required`.
  *   - `executeOwnerConfirmed(capabilityId, { scope, now?, ownerConfirmed: true })`: the explicit
@@ -14,6 +14,11 @@
  *     false — and audits its `started` / `executed` rows with `OWNER_CONFIRMED`. A forged
  *     `ownerConfirmed` key on `execute()` is still invalid; absent/wrong evidence on
  *     `executeOwnerConfirmed()` is invalid before any audit write.
+ *   - `executeWithOwnerGrant(capabilityId, { scope, grantId, callId?, agentId?, sessionId?,
+ *     ownerId?, now? })`: host-only single-use owner grant channel. It requires a grant minted
+ *     by CompanionCapabilityGrantStore.issue() and atomically redeemed for the exact capability,
+ *     scope and optional bindings before `started`/handler; audit rows carry `OWNER_GRANT` and
+ *     success reports `executedVia: "owner_grant"`. Never a route or model tool.
  *
  * Fail-closed rules, in order:
  *   1. Request shape, capability id and clock are validated (invalid requests write nothing).
@@ -58,6 +63,8 @@ import { errResult, okResult, type DomainResult } from "../domain/types.ts";
 import { sha256Hex } from "../domain/hashing.ts";
 import type { CompanionCapabilityInvocationStore } from "../storage/companion-capability-invocation-store.ts";
 import { CompanionCapabilityInvocationStore as InvocationStore } from "../storage/companion-capability-invocation-store.ts";
+import type { CompanionCapabilityGrantStore } from "../storage/companion-capability-grant-store.ts";
+import { CompanionCapabilityGrantStore as GrantStore } from "../storage/companion-capability-grant-store.ts";
 import type { CompanionCapabilityRegistryStore } from "../storage/companion-capability-registry-store.ts";
 import { storeDatabaseOf } from "../storage/store-database.ts";
 
@@ -70,6 +77,12 @@ export interface CompanionCapabilityGatewayOptions {
    * handle (available only for the concrete registry store, not wrappers/fakes).
    */
   readonly invocationsStore?: CompanionCapabilityInvocationStore;
+  /**
+   * Optional; when omitted the Gateway opens a CompanionCapabilityGrantStore on the registry
+   * store's SQLite handle. Only `executeWithOwnerGrant()` uses it; the existing entrypoints never
+   * issue or consume a grant.
+   */
+  readonly grantsStore?: CompanionCapabilityGrantStore;
   /** Trusted host handler map keyed by capability stableKey or capability id. */
   readonly handlers: Readonly<Record<string, CompanionCapabilityHandler>>;
   /** ISO clock used for policy expiry, budget windows and audit timestamps. Injectable for tests. */
@@ -99,6 +112,27 @@ export interface CompanionCapabilityOwnerConfirmedExecuteOptions {
   readonly ownerConfirmed: true;
 }
 
+/**
+ * Options for the host-internal, single-use owner-grant read-only channel. `grantId` is the
+ * plaintext token returned once by CompanionCapabilityGrantStore.issue(); it is a bearer-like
+ * secret, so only host-trusted code (never a model, a capability argument, an HTTP body or a
+ * generic plugin) may pass it here. Optional ids narrow the store-side binding check and must
+ * match the values bound at issue time. `ownerConfirmed` is NOT accepted on this entrypoint.
+ */
+export interface CompanionCapabilityOwnerGrantExecuteOptions {
+  /** Exact requested scope; must be one of the live owner config's allowedScopes. */
+  readonly scope: string;
+  /** Plaintext single-use grant token returned by issue(); never logged or stored in audit. */
+  readonly grantId: string;
+  readonly callId?: string;
+  readonly agentId?: string;
+  readonly sessionId?: string;
+  /** Optional expected owner id; never a privilege (the grant row also binds owner). */
+  readonly ownerId?: string;
+  /** Optional explicit UTC instant for policy expiry, grant expiry and budget accounting. */
+  readonly now?: string;
+}
+
 /** Safe output whitelist shared by the validator, DTO and tests. */
 export const COMPANION_CAPABILITY_OUTPUT_ALLOWED_KEYS = Object.freeze([
   "service", "companion", "status", "readOnly", "version",
@@ -118,7 +152,7 @@ export interface CompanionCapabilityGatewayExecuted {
   readonly auditId: string;
   readonly durationMs: number;
   /** Which host-internal channel executed: automatic policy or the explicit owner confirmation. */
-  readonly executedVia: "auto_allowed" | "owner_confirmed";
+  readonly executedVia: "auto_allowed" | "owner_confirmed" | "owner_grant";
 }
 
 export interface CompanionCapabilityGatewayApprovalRequired {
@@ -146,6 +180,7 @@ export const COMPANION_CAPABILITY_GATEWAY_MESSAGES = Object.freeze({
 export const COMPANION_CAPABILITY_EMPTY_ARGS_DIGEST = sha256Hex("{}");
 
 const CAPABILITY_ID_RE = /^cp_[A-Za-z0-9_-]{1,125}$/;
+const GRANT_ID_RE = /^grt_[A-Za-z0-9_-]{1,124}$/;
 const ISO_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
 const CONTROL_RE = /[\u0000-\u001F\u007F-\u009F\u2028\u2029]/u;
 const SECRET_SHAPES: readonly RegExp[] = [
@@ -160,6 +195,12 @@ const MAX_FIELD_LENGTH: Readonly<Record<string, number>> = Object.freeze({
   companion: 64,
   status: 64,
   version: 128,
+});
+const OWNER_GRANT_DENIAL_REASONS: Readonly<Record<string, CompanionCapabilityInvocationReasonCode>> = Object.freeze({
+  GRANT_NOT_FOUND: "OWNER_GRANT_NOT_FOUND",
+  GRANT_EXPIRED: "OWNER_GRANT_EXPIRED",
+  GRANT_ALREADY_CONSUMED: "OWNER_GRANT_ALREADY_CONSUMED",
+  GRANT_BINDING_MISMATCH: "OWNER_GRANT_BINDING_MISMATCH",
 });
 
 type ValidationResult =
@@ -245,6 +286,7 @@ export function validateCompanionCapabilityOutput(raw: unknown): ValidationResul
 export class CompanionCapabilityGateway {
   private readonly registryStore: CompanionCapabilityRegistryStore;
   private readonly invocationsStore: CompanionCapabilityInvocationStore;
+  private readonly grantsStore: CompanionCapabilityGrantStore | null;
   private readonly handlers: ReadonlyMap<string, CompanionCapabilityHandler>;
   private readonly now: () => string;
   private readonly monotonicNowMs: () => number;
@@ -295,6 +337,24 @@ export class CompanionCapabilityGateway {
       const db = storeDatabaseOf(options.registryStore);
       if (!db) throw new TypeError("invocationsStore is required for a registry store without a bound SQLite handle");
       this.invocationsStore = new InvocationStore(db, { ownerId, now: this.now });
+    }
+    if (options.grantsStore !== undefined) {
+      const supplied = options.grantsStore as unknown;
+      if (typeof supplied !== "object" || supplied === null
+        || typeof (supplied as CompanionCapabilityGrantStore).redeem !== "function"
+        || typeof (supplied as CompanionCapabilityGrantStore).getBinding !== "function") {
+        throw new TypeError("grantsStore is invalid");
+      }
+      const bound = options.grantsStore.getBinding();
+      if (!bound || bound.ownerId !== ownerId) {
+        throw new TypeError("grantsStore owner does not match the capability registry owner");
+      }
+      this.grantsStore = options.grantsStore;
+    } else {
+      // Optional wiring: existing entrypoints never call the grant store. When the registry
+      // store carries a concrete SQLite handle, open the ledger beside the invocation store.
+      const db = storeDatabaseOf(options.registryStore);
+      this.grantsStore = db ? new GrantStore(db, { ownerId, now: this.now }) : null;
     }
   }
 
@@ -468,22 +528,70 @@ export class CompanionCapabilityGateway {
     return okResult(result.data);
   }
 
+  /**
+   * Host-internal, single-use owner-grant read-only execution channel. Only host-trusted code
+   * holding a grant token minted by CompanionCapabilityGrantStore.issue() may call this; there
+   * is no HTTP route, model tool or capability argument path for it. The same safe read-only
+   * gates, live owner policy, exact scope and shared sliding-window budget as
+   * `executeOwnerConfirmed()` apply. In addition the grant must redeem atomically for this exact
+   * capability / scope / optional call, agent and session bindings, before the `started` audit
+   * and before the handler. Consumption is final: a later handler or audit failure never revives
+   * the grant and the handler is never called twice. Its audit rows use the OWNER_GRANT marker
+   * and its success DTO reports `executedVia: "owner_grant"`.
+   */
+  async executeWithOwnerGrant(
+    capabilityId: string,
+    options: CompanionCapabilityOwnerGrantExecuteOptions,
+  ): Promise<DomainResult<CompanionCapabilityGatewayExecuted>> {
+    if (typeof capabilityId !== "string" || capabilityId.length > CAPABILITY_LIMITS.idMaxChars
+      || !CAPABILITY_ID_RE.test(capabilityId)) {
+      return errResult("CAPABILITY_INVALID", COMPANION_CAPABILITY_GATEWAY_MESSAGES.CAPABILITY_INVALID);
+    }
+    const result = await this.withCapabilityQueue(
+      capabilityId,
+      () => this.executeQueued(capabilityId, options, "owner_grant"),
+    );
+    if (!result.ok) return result;
+    if (result.data.outcome !== "executed") {
+      return errResult("CAPABILITY_UNSUPPORTED", COMPANION_CAPABILITY_GATEWAY_MESSAGES.CAPABILITY_UNSUPPORTED);
+    }
+    return okResult(result.data);
+  }
+
+  /** Short alias for callers that name the channel by its audit marker. */
+  async executeOwnerGranted(
+    capabilityId: string,
+    options: CompanionCapabilityOwnerGrantExecuteOptions,
+  ): Promise<DomainResult<CompanionCapabilityGatewayExecuted>> {
+    return this.executeWithOwnerGrant(capabilityId, options);
+  }
+
   private async executeQueued(
     capabilityId: string,
-    options: CompanionCapabilityExecuteOptions | CompanionCapabilityOwnerConfirmedExecuteOptions,
-    mode: "auto" | "owner_confirmed",
+    options:
+      | CompanionCapabilityExecuteOptions
+      | CompanionCapabilityOwnerConfirmedExecuteOptions
+      | CompanionCapabilityOwnerGrantExecuteOptions,
+    mode: "auto" | "owner_confirmed" | "owner_grant",
   ): Promise<DomainResult<CompanionCapabilityGatewayData>> {
     const invalid = <T = never>(): DomainResult<T> =>
       errResult<T>("CAPABILITY_INVALID", COMPANION_CAPABILITY_GATEWAY_MESSAGES.CAPABILITY_INVALID);
     if (!isPlainRecord(options)) return invalid();
     const rawOptions = options as unknown as Record<string, unknown>;
+    const allowedOptionKeys = new Set<string>(["scope", "now"]);
+    if (mode === "owner_confirmed") allowedOptionKeys.add("ownerConfirmed");
+    if (mode === "owner_grant") {
+      for (const key of ["grantId", "callId", "agentId", "sessionId", "ownerId"]) allowedOptionKeys.add(key);
+    }
     for (const key of Object.keys(rawOptions)) {
-      if (key === "scope" || key === "now") continue;
-      if (mode === "owner_confirmed" && key === "ownerConfirmed") continue;
-      return invalid();
+      if (!allowedOptionKeys.has(key)) return invalid();
     }
     if (mode === "owner_confirmed" && rawOptions.ownerConfirmed !== true) {
       return invalid();
+    }
+    if (mode === "owner_grant") {
+      if (typeof rawOptions.grantId !== "string" || rawOptions.grantId.length > 128
+        || !GRANT_ID_RE.test(rawOptions.grantId)) return invalid();
     }
     if (typeof rawOptions.scope !== "string" || rawOptions.scope.length > 256) return invalid();
     const rawNow = rawOptions.now === undefined ? this.now() : rawOptions.now;
@@ -593,7 +701,7 @@ export class CompanionCapabilityGateway {
     }
 
     const executionReason: CompanionCapabilityInvocationReasonCode =
-      mode === "owner_confirmed" ? "OWNER_CONFIRMED" : "AUTO_ALLOWED";
+      mode === "owner_grant" ? "OWNER_GRANT" : mode === "owner_confirmed" ? "OWNER_CONFIRMED" : "AUTO_ALLOWED";
 
     // 5. Sliding-window budget, counting only successful (`executed`) invocations.
     if (decision.budget !== null) {
@@ -617,6 +725,45 @@ export class CompanionCapabilityGateway {
           reasonCode: "BUDGET_EXCEEDED",
           auditId: audit.id,
         });
+      }
+    }
+
+    // 5b. Owner-grant channel: redeem atomically after every ordinary gate has passed and before
+    // any `started` audit or handler call. A successful redeem is final (no rollback on later
+    // failure): consumed happens before the handler and the grant can never be used a second time.
+    if (mode === "owner_grant") {
+      if (!this.grantsStore) {
+        return errResult("CAPABILITY_UNSUPPORTED", COMPANION_CAPABILITY_GATEWAY_MESSAGES.CAPABILITY_UNSUPPORTED);
+      }
+      let redeemResult: ReturnType<CompanionCapabilityGrantStore["redeem"]>;
+      try {
+        redeemResult = this.grantsStore.redeem(rawOptions.grantId as string, {
+          capabilityId,
+          scope: rawOptions.scope as string,
+          ...(rawOptions.callId !== undefined ? { callId: rawOptions.callId as string | null } : {}),
+          ...(rawOptions.agentId !== undefined ? { agentId: rawOptions.agentId as string | null } : {}),
+          ...(rawOptions.sessionId !== undefined ? { sessionId: rawOptions.sessionId as string | null } : {}),
+          ...(rawOptions.ownerId !== undefined ? { ownerId: rawOptions.ownerId as string } : {}),
+          now: start.iso,
+        });
+      } catch {
+        return errResult("CAPABILITY_AUDIT_FAILED", COMPANION_CAPABILITY_GATEWAY_MESSAGES.CAPABILITY_AUDIT_FAILED);
+      }
+      if (!redeemResult.ok) {
+        const mapped = OWNER_GRANT_DENIAL_REASONS[redeemResult.code];
+        if (mapped) {
+          const audit = this.singleDecision({
+            capabilityId,
+            configVersion: decision.configVersion,
+            outcome: "denied",
+            reasonCode: mapped,
+            at: start.iso,
+          });
+          if (!audit) return auditFailed();
+          return errResult(redeemResult.code, redeemResult.message, { reasonCode: mapped, auditId: audit.id });
+        }
+        if (redeemResult.code === "GRANT_INVALID") return invalid();
+        return errResult("CAPABILITY_AUDIT_FAILED", COMPANION_CAPABILITY_GATEWAY_MESSAGES.CAPABILITY_AUDIT_FAILED);
       }
     }
 
@@ -705,7 +852,7 @@ export class CompanionCapabilityGateway {
       output: validated.output,
       auditId: executed.id,
       durationMs: executed.durationMs ?? durationMs,
-      executedVia: mode === "owner_confirmed" ? "owner_confirmed" : "auto_allowed",
+      executedVia: mode === "owner_grant" ? "owner_grant" : mode === "owner_confirmed" ? "owner_confirmed" : "auto_allowed",
     });
   }
 }
