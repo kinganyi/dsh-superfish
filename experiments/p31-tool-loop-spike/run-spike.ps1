@@ -1,9 +1,15 @@
 param(
-  [string]$DshExe = 'I:\app\DSH-Home\app\DeepSeek Harness.exe',
-  [string]$DshPackagesDir = 'I:\app\DSH-Home\app\resources\app.asar\dsh\node_modules\@deepseek-ai'
+  [string]$DshExe = $env:DSH_EXE,
+  [string]$DshPackagesDir = $env:DSH_PACKAGES_DIR
 )
 
 $ErrorActionPreference = 'Stop'
+if ([string]::IsNullOrWhiteSpace($DshExe)) {
+  throw 'Pass -DshExe <path> or set DSH_EXE to the DeepSeek Harness executable.'
+}
+if ([string]::IsNullOrWhiteSpace($DshPackagesDir)) {
+  throw 'Pass -DshPackagesDir <path> or set DSH_PACKAGES_DIR to the installed @deepseek-ai package directory.'
+}
 if (-not (Test-Path -LiteralPath $DshExe -PathType Leaf)) {
   throw "DSH executable not found: $DshExe (pass -DshExe)"
 }

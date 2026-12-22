@@ -14,12 +14,12 @@ reader、临时 owner），最后 canonical tool result 回到假 LLM 并产出 
 `app.asar` 内已安装的 DSH public packages）：
 
 ```powershell
-& 'I:\app\dsh-superfish\experiments\p31-tool-loop-spike\run-spike.ps1'
+& '.\experiments\p31-tool-loop-spike\run-spike.ps1'
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 $env:ELECTRON_RUN_AS_NODE = '1'
-& 'I:\app\DSH-Home\app\DeepSeek Harness.exe' `
-  'I:\app\dsh-superfish\experiments\p31-tool-loop-spike\verify-report.mjs' 2>&1 | Out-Host
+& '<DSH install>\DeepSeek Harness.exe' `
+  '.\experiments\p31-tool-loop-spike\verify-report.mjs' 2>&1 | Out-Host
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 ```
 

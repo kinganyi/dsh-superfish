@@ -12,12 +12,12 @@
 ## 1. 实际运行命令与环境
 
 ```powershell
-& 'I:\app\dsh-superfish\experiments\p31-tool-loop-spike\run-spike.ps1'
+& '.\experiments\p31-tool-loop-spike\run-spike.ps1'
 # exit 0；全部 13 个场景 PASS；allPassed=true
 
 $env:ELECTRON_RUN_AS_NODE = '1'
-& 'I:\app\DSH-Home\app\DeepSeek Harness.exe' `
-  'I:\app\dsh-superfish\experiments\p31-tool-loop-spike\verify-report.mjs' 2>&1 | Out-Host
+& '<DSH install>\DeepSeek Harness.exe' `
+  '.\experiments\p31-tool-loop-spike\verify-report.mjs' 2>&1 | Out-Host
 # verify-report: PASS (13/13 scenarios, allPassed=true)；exit 0
 ```
 
