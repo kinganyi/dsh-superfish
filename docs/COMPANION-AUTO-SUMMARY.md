@@ -19,15 +19,19 @@
 
 ## 调度器（`src/app/companion-summary-auto-scheduler.ts`）
 
-- 纯依赖注入：`policyStore`、`threadSummaryStore.readThreadState`、`summaryService`（或测试 `generate`）、`listThreads`、`now`。
-- 每个 `tick(now?)`：
+- 纯依赖注入：`policyStore`、`threadSummaryStore.readThreadState`、`summaryService`（或测试 `generate`）、`listThreads`、`now`、可选 `logger`。
+- 每个 `tick(now?)` 或 `tick({now?, signal?, timeoutMs?})`：
   1. disabled（默认）→ 立即返回 `{modelCalls:0, skipped:"disabled"}`，不列线程、不调用摘要服务/模型。
   2. 非并发安全：正在执行时再次 tick 立即返回 `{modelCalls:0, skipped:"busy"}`（无队列）。
   3. 读取线程最新 `seq` 与 active 覆盖边界（`readThreadState` 只返回数字/版本，不读正文）；只看最新 seq > 0 的线程。
   4. 已有可用且覆盖最新 seq 的 active 摘要 → 跳过；未摘要或过期时以 raw active 的 `coveredEndSeq` 为基线（否则 0），增量 `latestSeq - baseline >= minNewMessages` 才候选。
   5. 每线程冷却由内存 `Map<threadId, lastAttemptMs>` 记录（不持久化，重启后清零）；失败/抛错同样记录冷却防风暴。
-  6. 候选按最久未尝试、再按 `updatedAt`、`id` 排序，**每 tick 最多处理一个线程**；调用 `summaryService.summarizeThread(threadId,{force:false})`。
-  7. 结果只含 `modelCalls:0|1`、`skipped`、`generated?:{threadId,version}`、安全 `errors` 计数；绝不返回消息、摘要正文或异常原文。生成成功不自动重试/不循环补全其他线程。
+  6. 候选按最久未尝试、再按 `updatedAt`、`id` 排序，**每 tick 最多处理一个线程**；调用 `summaryService.summarizeThread(threadId,{force:false,signal})`（`signal` 是本次 tick 的 AbortController.signal，见下）。
+  7. 结果只含 `modelCalls:0|1`、`skipped`、`generated?:{threadId,version}`、安全 `errors` 计数、可选固定 `errorCode`；绝不返回消息、摘要正文或异常原文。生成成功不自动重试/不循环补全其他线程。
+- **F1-3 计数**：`modelCalls` 只按实际 `generate` 调用计。`CompanionThreadSummaryRunResult.didCallModel?: boolean` 在调用 generate 前保守置 true（成功为 true、up_to_date 为 false）；错误结果用 `detail.didCallModel`。没有该字段的旧伪结果回退：已知预模型失败码（`SUMMARY_ROLLUP_REQUIRED` / `SUMMARY_SOURCE_INCOMPLETE` / `SUMMARY_SOURCE_FORGOTTEN` / `SUMMARY_SOURCE_LIMIT_EXCEEDED` / `SUMMARY_INPUT_TOO_LARGE` / `SUMMARY_THREAD_NOT_FOUND` / `SUMMARY_EMPTY_THREAD` / `SUMMARY_INVALID`）计 0，其余保守计 1。`SUMMARY_INPUT_TOO_LARGE`/`SUMMARY_ROLLUP_REQUIRED` 等预模型失败不再 `modelCalls:1`。
+- **F1-3 确定性退避**：内存 `blockedUntil: Map<threadId,{until,seq}>`（不持久化）；上述确定性预模型失败后封到 `now + cooldownSeconds * 6`，期间 tick 返回 `{modelCalls:0, skipped:"blocked"}` 且不再调用摘要服务。`latestSeq` 变化（新消息）立即清除 block（同时清该线程的普通冷却）可再试；block 到期清除；成功/up_to_date 也清 block。普通错误仍只走普通 cooldown，不设长 block。
+- **F1-5 取消/超时**：`tick({signal?, timeoutMs?})` 可选（也兼容 `tick(now)` 的旧调用）。`timeoutMs` 默认 `COMPANION_SUMMARY_AUTO_DEFAULT_TIMEOUT_MS = 120_000`；内部 AbortController 的 signal 经 `summarizeThread(threadId,{force:false,signal})` → service → generator → stream 传递；同时 `Promise.race` 兜底：即使 runner 不理会 signal，也返回 `skipped:"timeout"`（外部 signal 中止为 `skipped:"aborted"`）并释放 `running` 单飞标志。超时/中止按普通 cooldown 计（`modelCalls:1, errors:1`）；迟到 settle 被吸收，不会 unhandled rejection。host 的 60s 定时器每 tick 新建 AbortController，disable/dispose 会 abort 在途调用。
+- **F1-4 最小审计**：无新表、无迁移、不持久化。`scheduler.stats()` 返回 `{ticks, modelCalls, successes, errors, lastOutcomeCode, recent}`（`lastOutcomeCode` 为最近 `skipped` 令牌，成功为 `generated`）；`recent` 是容量 50 的环形内存审计元组 `{at, threadId, outcome, modelCalls, errorCode}`，无正文/摘要/异常原文。可选 `logger` 回调收到同一元组；其抛错不影响调度。
 - `readThreadState` 仅新增纯读方法，不改摘要生命周期；摘要存储仍是唯一写入方。
 
 ## 宿主接线（`src/host/index.ts`）
@@ -36,7 +40,7 @@
   - `handle.companionSummaryAutoPolicy`
   - `handle.companionSummaryAutoScheduler`
 - 默认配置/生产不写 `companion-v2.json`、不创建这些对象、不写数据库、不调用模型。
-- 计时器：启动/owner POST 成功后读取策略，只有 `enabled=true` 才创建 `setInterval`（60s，`unref()`）；默认无行不创建计时器。每个 interval 调一次 `scheduler.tick()`；若读到 disabled 则清掉计时器。启动/启用时不立即 tick；`dispose` 同步 `clearInterval`。配置保存本身绝不触发模型调用。
+- 计时器：启动/owner POST 成功后读取策略，只有 `enabled=true` 才创建 `setInterval`（60s，`unref()`）；默认无行不创建计时器。每个 interval 调一次 `scheduler.tick({signal, timeoutMs: COMPANION_SUMMARY_AUTO_DEFAULT_TIMEOUT_MS})`，每次新建 AbortController；disable/`dispose` 同步 `clearInterval` 并 abort 在途 tick。若读到 disabled 则清掉计时器。启动/启用时不立即 tick；配置保存本身绝不触发模型调用。
 - `COMPANION_SUMMARY_AUTO_POLL_INTERVAL_MS = 60_000` 从宿主入口导出用于测试/文档。
 
 ## Owner API（`/superfish/api/companion/thread-summary/auto-policy`）
@@ -59,5 +63,6 @@
 - 开启后每次调度 tick 最多一个线程、每次一个摘要生成请求，使用现有对话模型路由，可能产生模型调用/费用，持续到主人关闭或运行环境停止；60s 轮询 + 冷却 + 阈值限制频率。UI 明确提示可能持续产生调用。
 - 不自动压缩/删除历史，不创建消息/记录/记忆/自我修订；只写 `sf_companion_thread_summaries`（通过既有 store）。
 - **不含**后台 `ModelRun` 记账/流水、候选提取/记忆库写入、遗忘重建、模型 token 计费核算；生成器 `modelRunId` 仍为 null（无后台记账）。
-- 冷却仅内存，重启/进程退出后清零；计时器只存在于启用 V2 的宿主进程且默认不启动。
+- 冷却/blockedUntil/stats 审计都仅内存，重启/进程退出后清零（无新表、无迁移、不持久化）；计时器只存在于启用 V2 的宿主进程且默认不启动。
+- 未做：持久审计/持久冷却、后台 `ModelRun` 记账流水（本切片只有 `scheduler.stats()` 的内存计数与 50 条环形 `recent` 元组，可选 `logger`，重启即失）。
 - 本切片不改生产 `companion-v2.json`、不迁移/写入生产数据库、不启动 GUI、不调用真实模型。

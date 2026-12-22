@@ -33,7 +33,10 @@ import { CompanionCoreMemoryStore } from "../storage/companion-core-memory-store
 import { CompanionThreadSummaryStore } from "../storage/companion-thread-summary-store.ts";
 import { CompanionThreadSummaryService } from "../app/companion-thread-summary-service.ts";
 import { CompanionSummaryAutoPolicyStore } from "../storage/companion-summary-auto-policy-store.ts";
-import { CompanionSummaryAutoScheduler } from "../app/companion-summary-auto-scheduler.ts";
+import {
+  COMPANION_SUMMARY_AUTO_DEFAULT_TIMEOUT_MS,
+  CompanionSummaryAutoScheduler,
+} from "../app/companion-summary-auto-scheduler.ts";
 import { CompanionForgetService } from "../app/companion-forget-service.ts";
 import { CompanionChangeLedgerService } from "../app/companion-change-ledger-service.ts";
 import { CompanionCapabilityRegistryStore } from "../storage/companion-capability-registry-store.ts";
@@ -2288,6 +2291,7 @@ function bootRuntime(
   let home: HomeService | undefined;
   let companionV2Runtime: CompanionV2HostRuntime | undefined;
   let companionSummaryAutoTimer: ReturnType<typeof setInterval> | null = null;
+  let companionSummaryAutoTickAbort: AbortController | null = null;
   try {
     const companionStore = new CompanionStore(storage.controlDb);
     if (companionV2Config.enabled) {
@@ -2446,6 +2450,10 @@ function bootRuntime(
       clearInterval(companionSummaryAutoTimer);
       companionSummaryAutoTimer = null;
     }
+    if (companionSummaryAutoTickAbort) {
+      try { companionSummaryAutoTickAbort.abort(); } catch { /* ignore */ }
+      companionSummaryAutoTickAbort = null;
+    }
   };
   const refreshCompanionSummaryAutoTimer = (): void => {
     if (disposed || !companionSummaryAutoPolicy || !companionSummaryAutoScheduler) {
@@ -2468,11 +2476,20 @@ function bootRuntime(
         stopCompanionSummaryAutoTimer();
         return;
       }
-      void companionSummaryAutoScheduler.tick().then((result) => {
+      // Per-tick abort controller: dispose/disable aborts an in-flight generation instead of
+      // letting a hung provider pin the single-flight flag; the scheduler also bounds the wait.
+      const controller = new AbortController();
+      companionSummaryAutoTickAbort = controller;
+      void companionSummaryAutoScheduler.tick({
+        signal: controller.signal,
+        timeoutMs: COMPANION_SUMMARY_AUTO_DEFAULT_TIMEOUT_MS,
+      }).then((result) => {
         if (disposed) return;
         if (result.skipped === "disabled") stopCompanionSummaryAutoTimer();
       }).catch(() => {
         stopCompanionSummaryAutoTimer();
+      }).finally(() => {
+        if (companionSummaryAutoTickAbort === controller) companionSummaryAutoTickAbort = null;
       });
     }, COMPANION_SUMMARY_AUTO_POLL_INTERVAL_MS);
     companionSummaryAutoTimer.unref?.();

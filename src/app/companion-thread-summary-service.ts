@@ -116,6 +116,12 @@ export interface CompanionThreadSummaryRunResult {
   readonly summary: CompanionThreadSummary;
   readonly generated: boolean;
   readonly reason?: CompanionThreadSummaryNoopReason;
+  /**
+   * Whether the injected generator was invoked for this call. Set conservatively to true just
+   * before the generate call starts (a later throw/invalid result still counts as an attempt).
+   * Optional only for backward compatibility with older test fixtures; this service always sets it.
+   */
+  readonly didCallModel?: boolean;
 }
 
 export type CompanionThreadSummaryServiceErrorCode =
@@ -275,8 +281,9 @@ function isCanonicalIso(value: unknown): value is string {
 function fail<T = never>(
   code: CompanionThreadSummaryServiceErrorCode,
   detail?: Readonly<Record<string, unknown>>,
+  didCallModel = false,
 ): DomainResult<T> {
-  return errResult<T>(code, ERROR_MESSAGES[code], detail);
+  return errResult<T>(code, ERROR_MESSAGES[code], { ...(detail ?? {}), didCallModel });
 }
 
 /** Fixed, content-free stand-in sent to the generator for a tombstoned source message. */
@@ -469,6 +476,7 @@ export class CompanionThreadSummaryService {
     explicitNow: string | undefined,
     signal: AbortSignal | undefined,
   ): Promise<DomainResult<CompanionThreadSummaryRunResult>> {
+    let didCallModel = false;
     try {
       if (signal?.aborted) return fail("SUMMARY_GENERATION_FAILED");
       const thread = this.companionStore.getThread(threadId);
@@ -481,7 +489,7 @@ export class CompanionThreadSummaryService {
 
       const active = this.summaryStore.getActive(threadId).summary;
       if (active && !force) {
-        return okResult({ summary: active, generated: false, reason: "up_to_date" });
+        return okResult({ summary: active, generated: false, reason: "up_to_date", didCallModel: false });
       }
 
       const latest = this.summaryStore.listHistory(threadId, { limit: 1 })[0] ?? null;
@@ -531,24 +539,25 @@ export class CompanionThreadSummaryService {
         ...(previousForGenerator ? { previousSummary: previousForGenerator } : {}),
         sourceMessageIds,
       };
+      didCallModel = true;
       let generated: unknown;
       try {
         generated = await this.generate(generatorInput, signal ? { signal } : undefined);
       } catch (error) {
         if (error instanceof CompanionThreadSummaryGenerationError) {
-          if (error.code === "SUMMARY_MODEL_UNAVAILABLE") return fail("SUMMARY_MODEL_UNAVAILABLE");
-          if (error.code === "SUMMARY_GENERATION_INVALID") return fail("SUMMARY_GENERATION_INVALID");
+          if (error.code === "SUMMARY_MODEL_UNAVAILABLE") return fail("SUMMARY_MODEL_UNAVAILABLE", undefined, didCallModel);
+          if (error.code === "SUMMARY_GENERATION_INVALID") return fail("SUMMARY_GENERATION_INVALID", undefined, didCallModel);
         }
-        return fail("SUMMARY_GENERATION_FAILED");
+        return fail("SUMMARY_GENERATION_FAILED", undefined, didCallModel);
       }
       // A request cancelled while the generator was awaiting must never be persisted as success.
-      if (signal?.aborted) return fail("SUMMARY_GENERATION_FAILED");
+      if (signal?.aborted) return fail("SUMMARY_GENERATION_FAILED", undefined, didCallModel);
       if (!isPlainRecord(generated) || typeof generated.text !== "string") {
-        return fail("SUMMARY_GENERATION_INVALID");
+        return fail("SUMMARY_GENERATION_INVALID", undefined, didCallModel);
       }
       let modelRunId: string | undefined;
       if (generated.modelRunId !== undefined && generated.modelRunId !== null) {
-        if (typeof generated.modelRunId !== "string") return fail("SUMMARY_GENERATION_INVALID");
+        if (typeof generated.modelRunId !== "string") return fail("SUMMARY_GENERATION_INVALID", undefined, didCallModel);
         modelRunId = generated.modelRunId;
       }
 
@@ -558,16 +567,16 @@ export class CompanionThreadSummaryService {
       try {
         afterMessages = this.loadMessages(threadId);
       } catch {
-        return fail("SUMMARY_STORAGE_FAILED");
+        return fail("SUMMARY_STORAGE_FAILED", undefined, didCallModel);
       }
       let afterForgotten: ReadonlySet<string>;
       try {
         afterForgotten = this.forgottenSet(threadId, afterMessages);
       } catch {
-        return fail("SUMMARY_STORAGE_FAILED");
+        return fail("SUMMARY_STORAGE_FAILED", undefined, didCallModel);
       }
       if (sourceMessageIds.some((id) => afterForgotten.has(id) && !forgottenAtStart.has(id))) {
-        return fail("SUMMARY_SOURCE_FORGOTTEN");
+        return fail("SUMMARY_SOURCE_FORGOTTEN", undefined, didCallModel);
       }
 
       let now = explicitNow;
@@ -575,9 +584,9 @@ export class CompanionThreadSummaryService {
         try {
           now = this.now();
         } catch {
-          return fail("SUMMARY_STORAGE_FAILED");
+          return fail("SUMMARY_STORAGE_FAILED", undefined, didCallModel);
         }
-        if (!isCanonicalIso(now)) return fail("SUMMARY_INVALID");
+        if (!isCanonicalIso(now)) return fail("SUMMARY_INVALID", undefined, didCallModel);
       }
 
       let recorded: DomainResult<CompanionThreadSummary>;
@@ -592,12 +601,12 @@ export class CompanionThreadSummaryService {
           ...(now !== undefined ? { now } : {}),
         });
       } catch {
-        return fail("SUMMARY_STORAGE_FAILED");
+        return fail("SUMMARY_STORAGE_FAILED", undefined, didCallModel);
       }
-      if (!recorded.ok) return errResult(recorded.code, recorded.message, recorded.detail);
-      return okResult({ summary: recorded.data, generated: true });
+      if (!recorded.ok) return errResult(recorded.code, recorded.message, { ...(recorded.detail ?? {}), didCallModel });
+      return okResult({ summary: recorded.data, generated: true, didCallModel: true });
     } catch {
-      return fail("SUMMARY_STORAGE_FAILED");
+      return fail("SUMMARY_STORAGE_FAILED", undefined, didCallModel);
     }
   }
 

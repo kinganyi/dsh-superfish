@@ -487,7 +487,10 @@ describe("CompanionSummaryAutoScheduler — default off, single-flight, threshol
       skipped: null,
       generated: { threadId: turn.threadId, version: 1 },
     });
-    expect(calls).toEqual([{ threadId: turn.threadId, options: { force: false } }]);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.threadId).toBe(turn.threadId);
+    expect(calls[0]!.options).toMatchObject({ force: false });
+    expect(calls[0]!.options).toHaveProperty("signal");
     const serialized = JSON.stringify(result);
     expect(serialized).not.toContain("MARKER_USER");
     expect(serialized).not.toContain("MARKER_ASSISTANT");
