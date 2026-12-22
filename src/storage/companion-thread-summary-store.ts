@@ -65,6 +65,26 @@ export interface CompanionThreadSummaryHistoryOptions {
   readonly offset?: number;
 }
 
+/**
+ * Bounded read-only scheduling view for automatic-summary candidate selection. It carries only
+ * counts/versions/coverage boundaries, never message bodies or summary prose.
+ */
+export interface CompanionThreadSummaryThreadState {
+  readonly threadId: string;
+  /** Highest persisted message seq for the thread; 0 when the thread has no messages. */
+  readonly latestSeq: number;
+  /** Version of the usable active summary (fresh, explicit sources still current), or null. */
+  readonly activeVersion: number | null;
+  /** coveredEndSeq of that usable active summary, or null when none is usable. */
+  readonly activeCoveredEndSeq: number | null;
+  /**
+   * Coverage boundary to count newly arrived messages from: the raw active row's coveredEndSeq
+   * (even when logically stale because the thread advanced) when an active row exists, otherwise
+   * null. Terminal rows are never a rollup base.
+   */
+  readonly previousCoveredEndSeq: number | null;
+}
+
 interface MessagePointer {
   readonly seq: number;
   readonly id: string;
@@ -477,6 +497,30 @@ export class CompanionThreadSummaryStore {
     const messages = exists ? this.messagesOf(id) : [];
     const fresh = assessFreshness(summary, exists, messages);
     return fresh.ok ? { summary, staleReason: null } : { summary: null, staleReason: fresh.reason };
+  }
+
+  /**
+   * Pure read used by the host-side auto-summary scheduler only. Returns the latest message seq
+   * and active coverage boundaries without exposing message text or summary text. It never
+   * mutates rows, never records a summary and never calls a model.
+   */
+  readThreadState(threadId: string): CompanionThreadSummaryThreadState {
+    const id = canonicalId(threadId, "threadId");
+    const latestRow = this.db.prepare(
+      "SELECT COALESCE(MAX(seq), 0) AS latest FROM sf_companion_messages WHERE thread_id=?",
+    ).get(id);
+    const latestSeq = Number(latestRow?.latest ?? 0);
+    const active = this.getActive(id);
+    const activeVersion = active.summary ? active.summary.version : null;
+    const activeCoveredEndSeq = active.summary ? active.summary.coveredEndSeq : null;
+    let previousCoveredEndSeq: number | null = activeCoveredEndSeq;
+    if (previousCoveredEndSeq === null) {
+      const raw = this.db.prepare(
+        "SELECT covered_end_seq FROM sf_companion_thread_summaries WHERE thread_id=? AND status='active'",
+      ).get(id);
+      if (raw) previousCoveredEndSeq = Number(raw.covered_end_seq);
+    }
+    return { threadId: id, latestSeq, activeVersion, activeCoveredEndSeq, previousCoveredEndSeq };
   }
 
   /**

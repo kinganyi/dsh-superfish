@@ -15,6 +15,28 @@ import { fetchSuperfish, jsonRequestInit, type FetchResult } from "../api.ts";
 export const THREAD_SUMMARY_HISTORY_LIMIT = 10;
 export const THREAD_SUMMARY_EMPTY_TEXT = "还没有对话摘要。摘要只用于工作上下文，不是事实记录。";
 export const THREAD_SUMMARY_MODEL_NOTICE = "会调用当前对话模型，可能产生一次模型调用；只在你点击时执行。";
+export const THREAD_SUMMARY_AUTO_POLICY_UNAVAILABLE_TEXT = "自动摘要不可用。";
+export const THREAD_SUMMARY_AUTO_POLICY_CONFIRM_TEXT =
+  "开启后，当对话新增消息达到阈值并冷却结束后，后台会自动调用当前对话模型生成/更新摘要，可能产生模型调用；只有你能开启/关闭。";
+export const THREAD_SUMMARY_AUTO_LIMITS = Object.freeze({
+  minNewMessages: Object.freeze({ min: 1, max: 50, default: 8 }),
+  cooldownSeconds: Object.freeze({ min: 30, max: 86_400, default: 300 }),
+} as const);
+
+export interface ThreadSummaryAutoPolicyDto {
+  readonly enabled: boolean;
+  readonly minNewMessages: number;
+  readonly cooldownSeconds: number;
+  readonly version: number;
+  readonly updatedAt?: string;
+}
+
+export interface ThreadSummaryAutoPolicySaveInput {
+  readonly enabled: boolean;
+  readonly minNewMessages: number;
+  readonly cooldownSeconds: number;
+  readonly expectedVersion: number;
+}
 
 export interface ThreadSummaryViewDto {
   readonly id: string;
@@ -95,6 +117,43 @@ export function refreshThreadSummary(
   });
 }
 
+/**
+ * `GET /companion/thread-summary/auto-policy` — pure read of the owner opt-in policy. Missing
+ * policy row returns disabled defaults (version 0); opening the sheet never enables or generates.
+ */
+export function fetchThreadSummaryAutoPolicy(
+  signal?: AbortSignal,
+): Promise<FetchResult<ThreadSummaryAutoPolicyDto>> {
+  return fetchSuperfish<ThreadSummaryAutoPolicyDto>("/companion/thread-summary/auto-policy", {
+    method: "GET",
+    signal,
+    timeoutMs: 15_000,
+  });
+}
+
+/**
+ * `POST /companion/thread-summary/auto-policy` — explicit owner save. The caller supplies only
+ * the four whitelisted fields; enabling is only ever sent after a separate confirmation step.
+ * This request configures policy and never itself generates a summary or calls a model.
+ */
+export function saveThreadSummaryAutoPolicy(
+  input: ThreadSummaryAutoPolicySaveInput,
+  signal?: AbortSignal,
+): Promise<FetchResult<ThreadSummaryAutoPolicyDto>> {
+  // Whitelist-copy so unexpected object properties can never be serialized to the host.
+  const body: ThreadSummaryAutoPolicySaveInput = {
+    enabled: input.enabled === true,
+    minNewMessages: input.minNewMessages,
+    cooldownSeconds: input.cooldownSeconds,
+    expectedVersion: input.expectedVersion,
+  };
+  return fetchSuperfish<ThreadSummaryAutoPolicyDto>("/companion/thread-summary/auto-policy", {
+    ...jsonRequestInit(body),
+    signal,
+    timeoutMs: 20_000,
+  });
+}
+
 const SUMMARY_ERROR_TEXT: Readonly<Record<string, string>> = Object.freeze({
   OWNER_REQUIRED: "仅限主人查看和更新对话摘要。",
   FORBIDDEN: "仅限主人查看和更新对话摘要。",
@@ -164,4 +223,31 @@ export function threadSummaryStaleReasonText(reason: CompanionThreadSummaryStale
     default:
       return "旧摘要当前不可用，暂不参与下一轮回答。";
   }
+}
+
+const AUTO_POLICY_ERROR_TEXT: Readonly<Record<string, string>> = Object.freeze({
+  POLICY_INVALID: "自动摘要设置无效，请检查新增消息条数与冷却时间。",
+  HTTP_400: "自动摘要设置无效，请检查新增消息条数与冷却时间。",
+  POLICY_CONFLICT: "自动摘要设置已变化，请刷新后重试。",
+  HTTP_409: "自动摘要设置已变化，请刷新后重试。",
+  OWNER_REQUIRED: "仅限主人设置自动摘要。",
+  FORBIDDEN: "仅限主人设置自动摘要。",
+  THREAD_SUMMARY_FORBIDDEN: "仅限主人设置自动摘要。",
+  HTTP_401: "仅限主人设置自动摘要。",
+  HTTP_403: "仅限主人设置自动摘要。",
+  COMPANION_SUMMARY_AUTO_POLICY_DISABLED: "自动摘要不可用。",
+  COMPANION_THREAD_SUMMARY_DISABLED: "自动摘要不可用。",
+  HTTP_404: "自动摘要不可用。",
+  HTTP_429: "请求过于频繁，请稍后重试。",
+  TIMEOUT: "自动摘要设置请求超时，请稍后重试。",
+  NETWORK_UNREACHABLE: "无法连接本地服务，请确认 DSH 正在运行后重试。",
+});
+
+/** Fixed, content-free copy for an auto-policy load/save failure; server text never reaches the DOM. */
+export function threadSummaryAutoPolicyErrorMessage(code?: string | null): string {
+  if (code && Object.prototype.hasOwnProperty.call(AUTO_POLICY_ERROR_TEXT, code)) {
+    return AUTO_POLICY_ERROR_TEXT[code]!;
+  }
+  if (code && code.endsWith("_FORBIDDEN")) return "仅限主人设置自动摘要。";
+  return "自动摘要设置没有完成，请稍后重试。";
 }

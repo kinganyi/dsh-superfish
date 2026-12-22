@@ -31,6 +31,8 @@ import { CompanionAttemptStore } from "../storage/companion-attempt-store.ts";
 import { CompanionCoreMemoryStore } from "../storage/companion-core-memory-store.ts";
 import { CompanionThreadSummaryStore } from "../storage/companion-thread-summary-store.ts";
 import { CompanionThreadSummaryService } from "../app/companion-thread-summary-service.ts";
+import { CompanionSummaryAutoPolicyStore } from "../storage/companion-summary-auto-policy-store.ts";
+import { CompanionSummaryAutoScheduler } from "../app/companion-summary-auto-scheduler.ts";
 import { CompanionForgetService } from "../app/companion-forget-service.ts";
 import { CompanionChangeLedgerService } from "../app/companion-change-ledger-service.ts";
 import { CompanionCapabilityRegistryStore } from "../storage/companion-capability-registry-store.ts";
@@ -523,6 +525,34 @@ export {
   resolveCompanionThreadSummaryModelRoute,
 } from "../app/companion-thread-summary-generator.ts";
 export { tryHandleCompanionThreadSummaryRoutes } from "./routes/companion-thread-summary-routes.ts";
+// Phase II P2 opt-in automatic summary policy: owner-only policy store + single-flight scheduler.
+// Default OFF (no row, no migration seed); no ModelRun ledger accounting in this slice.
+export {
+  COMPANION_SUMMARY_AUTO_POLICY_DEFAULTS,
+  COMPANION_SUMMARY_AUTO_POLICY_LIMITS,
+  CompanionSummaryAutoPolicyError,
+  companionSummaryAutoPolicyErrorMessage,
+  companionSummaryAutoPolicyErrorStatus,
+} from "../domain/companion-summary-auto-policy.ts";
+export type {
+  CompanionSummaryAutoPolicy,
+  CompanionSummaryAutoPolicyErrorCode,
+} from "../domain/companion-summary-auto-policy.ts";
+export { CompanionSummaryAutoPolicyStore } from "../storage/companion-summary-auto-policy-store.ts";
+export type {
+  CompanionSummaryAutoPolicyConfigureInput,
+  CompanionSummaryAutoPolicyStoreOptions,
+} from "../storage/companion-summary-auto-policy-store.ts";
+export {
+  COMPANION_SUMMARY_AUTO_DEFAULT_COOLDOWN_SECONDS,
+  CompanionSummaryAutoScheduler,
+} from "../app/companion-summary-auto-scheduler.ts";
+export type {
+  CompanionSummaryAutoSchedulerOptions,
+  CompanionSummaryAutoSkipReason,
+  CompanionSummaryAutoThreadRef,
+  CompanionSummaryAutoTickResult,
+} from "../app/companion-summary-auto-scheduler.ts";
 // Phase II P3: owner-gated tool-capability configuration (host wiring only; no manifests, no
 // discovery, no grants and no executor are created by this slice).
 export {
@@ -975,6 +1005,10 @@ export interface SuperfishRuntimeHandle {
   readonly companionThreadSummaries?: CompanionThreadSummaryStore;
   /** Owner-triggered manual summary service; present only when Companion V2 is enabled. */
   readonly companionThreadSummaryService?: CompanionThreadSummaryService;
+  /** Owner-only opt-in auto-summary policy store; present only when Companion V2 is enabled. */
+  readonly companionSummaryAutoPolicy?: CompanionSummaryAutoPolicyStore;
+  /** Single-flight auto-summary scheduler; present only when Companion V2 is enabled. */
+  readonly companionSummaryAutoScheduler?: CompanionSummaryAutoScheduler;
   /** Owner-triggered forget propagation service; present only when Companion V2 is enabled. */
   readonly companionForgetService?: CompanionForgetService;
   /** Pure derived, read-only owner change ledger (always present; empty when sources are empty). */
@@ -1278,6 +1312,12 @@ export function resolveDefaultDataDir(explicit?: string): string {
 
 /** Existing host-authenticated human actor id used by the MIT app elsewhere. */
 const COMPANION_V2_OWNER_ID = "owner";
+/**
+ * Host-side auto-summary poll cadence. The timer is allocated only when an owner policy row is
+ * explicitly enabled, always `.unref()`ed, and cleared on dispose/disable. Each tick performs at
+ * most one generation and re-reads the policy, so disabling takes effect without a restart.
+ */
+export const COMPANION_SUMMARY_AUTO_POLL_INTERVAL_MS = 60_000;
 
 interface CompanionV2HostRuntime {
   readonly contextV2: CompanionContextV2Options;
@@ -1291,6 +1331,10 @@ interface CompanionV2HostRuntime {
   readonly coreMemoryService: CompanionCoreMemoryService;
   /** Manual owner-triggered summary orchestration over the summary/companion stores. */
   readonly threadSummaryService: CompanionThreadSummaryService;
+  /** Owner-only opt-in auto-summary policy store over the same control DB / bound owner. */
+  readonly summaryAutoPolicy: CompanionSummaryAutoPolicyStore;
+  /** Single-flight auto-summary scheduler; reads policy on each tick and is in-memory only. */
+  readonly summaryAutoScheduler: CompanionSummaryAutoScheduler;
   /** Owner-triggered forget propagation over the same control DB / owner stores. */
   readonly forgetService: CompanionForgetService;
   /** Tool-capability registry over the same control DB / bound owner (catalog starts empty). */
@@ -2238,6 +2282,7 @@ function bootRuntime(
   // A damaged optional journal must not take down project and memory management.
   let home: HomeService | undefined;
   let companionV2Runtime: CompanionV2HostRuntime | undefined;
+  let companionSummaryAutoTimer: ReturnType<typeof setInterval> | null = null;
   try {
     const companionStore = new CompanionStore(storage.controlDb);
     if (companionV2Config.enabled) {
@@ -2294,6 +2339,18 @@ function bootRuntime(
             agentDefaultModel: dynamicDefaultModel,
           }),
         });
+        // Phase II P2 opt-in auto-summary policy: constructed only inside the explicit V2 path.
+        // Construction is read-only (never seeds a row); defaults are disabled/version 0, and no
+        // timer or model call starts here. The scheduler is pure/in-memory and single-flight.
+        const summaryAutoPolicy = new CompanionSummaryAutoPolicyStore(storage.controlDb, {
+          ownerId: COMPANION_V2_OWNER_ID,
+        });
+        const summaryAutoScheduler = new CompanionSummaryAutoScheduler({
+          policyStore: summaryAutoPolicy,
+          threadSummaryStore,
+          summaryService: threadSummaryService,
+          listThreads: () => companionStore.threads({ limit: 100 }),
+        });
         // Phase II P3: capability registry + owner configuration service, created only inside the
         // explicit opt-in V2 block over the same control DB / bound owner. The catalog starts
         // EMPTY: this wiring registers no manifest, discovers no tools, issues no grant and starts
@@ -2336,6 +2393,8 @@ function bootRuntime(
           coreMemoryService,
           threadSummaries: threadSummaryStore,
           threadSummaryService,
+          summaryAutoPolicy,
+          summaryAutoScheduler,
           forgetService,
           capabilityRegistry,
           capabilityGateway,
@@ -2364,10 +2423,53 @@ function bootRuntime(
   const companionCoreMemoryService = companionV2Runtime?.coreMemoryService;
   const companionThreadSummaries = companionV2Runtime?.threadSummaries;
   const companionThreadSummaryService = companionV2Runtime?.threadSummaryService;
+  const companionSummaryAutoPolicy = companionV2Runtime?.summaryAutoPolicy;
+  const companionSummaryAutoScheduler = companionV2Runtime?.summaryAutoScheduler;
   const companionForgetService = companionV2Runtime?.forgetService;
   const companionCapabilityRegistry = companionV2Runtime?.capabilityRegistry;
   const companionCapabilityGateway = companionV2Runtime?.capabilityGateway;
   const companionToolCapabilitiesService = companionV2Runtime?.toolCapabilitiesService;
+  // Opt-in auto-summary timer lifecycle: only a stored owner policy with enabled=true starts an
+  // interval. Disabled/default (no row) allocates no timer at all. A successful owner POST
+  // invokes the refresh hook; a disabled tick also clears the timer. It is unref'ed and cleared
+  // synchronously on dispose, and it never ticks immediately on boot or on enable.
+  const stopCompanionSummaryAutoTimer = (): void => {
+    if (companionSummaryAutoTimer) {
+      clearInterval(companionSummaryAutoTimer);
+      companionSummaryAutoTimer = null;
+    }
+  };
+  const refreshCompanionSummaryAutoTimer = (): void => {
+    if (disposed || !companionSummaryAutoPolicy || !companionSummaryAutoScheduler) {
+      stopCompanionSummaryAutoTimer();
+      return;
+    }
+    let enabled = false;
+    try {
+      enabled = companionSummaryAutoPolicy.get().enabled === true;
+    } catch {
+      enabled = false;
+    }
+    if (!enabled) {
+      stopCompanionSummaryAutoTimer();
+      return;
+    }
+    if (companionSummaryAutoTimer) return;
+    companionSummaryAutoTimer = setInterval(() => {
+      if (disposed || !companionSummaryAutoScheduler) {
+        stopCompanionSummaryAutoTimer();
+        return;
+      }
+      void companionSummaryAutoScheduler.tick().then((result) => {
+        if (disposed) return;
+        if (result.skipped === "disabled") stopCompanionSummaryAutoTimer();
+      }).catch(() => {
+        stopCompanionSummaryAutoTimer();
+      });
+    }, COMPANION_SUMMARY_AUTO_POLL_INTERVAL_MS);
+    companionSummaryAutoTimer.unref?.();
+  };
+  refreshCompanionSummaryAutoTimer();
   // Phase II P2 change ledger: pure read-only snapshot over three existing sources. No new
   // store/table/timer/write/model call: every provider reads the already-constructed instance
   // only when an owner requests the route. Pending proposals come from the same CompanionStore
@@ -2468,6 +2570,10 @@ function bootRuntime(
     ...(companionSelf ? { companionSelf } : {}),
     ...(companionCoreMemoryService ? { companionCoreMemoryService } : {}),
     ...(companionThreadSummaryService ? { companionThreadSummaryService } : {}),
+    ...(companionSummaryAutoPolicy ? { companionSummaryAutoPolicy } : {}),
+    ...(companionSummaryAutoScheduler
+      ? { onCompanionSummaryAutoPolicyChanged: refreshCompanionSummaryAutoTimer }
+      : {}),
     ...(companionForgetService ? { companionForgetService } : {}),
     ...(companionToolCapabilitiesService ? { companionToolCapabilitiesService } : {}),
     ...(companionCapabilityGateway ? { companionCapabilityGateway } : {}),
@@ -2699,6 +2805,7 @@ function bootRuntime(
   };
 
   const teardownServicesSync = (): void => {
+    stopCompanionSummaryAutoTimer();
     if (memoryRetentionTimer) {
       clearInterval(memoryRetentionTimer);
       memoryRetentionTimer = null;
@@ -2829,6 +2936,8 @@ function bootRuntime(
     ...(companionCoreMemoryService ? { companionCoreMemoryService } : {}),
     ...(companionThreadSummaries ? { companionThreadSummaries } : {}),
     ...(companionThreadSummaryService ? { companionThreadSummaryService } : {}),
+    ...(companionSummaryAutoPolicy ? { companionSummaryAutoPolicy } : {}),
+    ...(companionSummaryAutoScheduler ? { companionSummaryAutoScheduler } : {}),
     ...(companionForgetService ? { companionForgetService } : {}),
     companionChangeLedger,
     ...(companionCapabilityRegistry ? { companionCapabilityRegistry } : {}),

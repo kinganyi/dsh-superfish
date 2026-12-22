@@ -230,10 +230,10 @@ async function dispatchClaimed(env: Env, fx: MemberFixture, extra: Record<string
 
 // ── Migration / schema ──────────────────────────────────────────────────────────────────────
 
-describe("control migration chain through 0034 (v0.9 final schema + Phase1B + Companion self + capabilities + attempts + core memory + thread summaries + capability registry + memory validity + invocation audit + owner-confirm marker + proposal dismissals)", () => {
-  it("is control v34 = 34 control + 9 memory + 4 corpus = 47 SQL files", () => {
+describe("control migration chain through 0035 (v0.9 final schema + Phase1B + Companion self + capabilities + attempts + core memory + thread summaries + capability registry + memory validity + invocation audit + owner-confirm marker + proposal dismissals + auto-summary policy)", () => {
+  it("is control v35 = 35 control + 9 memory + 4 corpus = 48 SQL files", () => {
     const control = loadMigrations("control");
-    expect(control).toHaveLength(34);
+    expect(control).toHaveLength(35);
     expect(control[29]!.name).toBe("0030_v45_companion_capability_registry.sql");
     expect(control[29]!.version).toBe(30);
     expect(control[30]!.name).toBe("0031_v46_companion_record_validity.sql");
@@ -244,17 +244,19 @@ describe("control migration chain through 0034 (v0.9 final schema + Phase1B + Co
     expect(control[32]!.version).toBe(33);
     expect(control[33]!.name).toBe("0034_v49_companion_proposal_dismissals.sql");
     expect(control[33]!.version).toBe(34);
+    expect(control[34]!.name).toBe("0035_v50_companion_summary_auto_policy.sql");
+    expect(control[34]!.version).toBe(35);
     expect(loadMigrations("memory")).toHaveLength(9);
     expect(loadMigrations("corpus")).toHaveLength(4);
-    expect(control.length + loadMigrations("memory").length + loadMigrations("corpus").length).toBe(47);
+    expect(control.length + loadMigrations("memory").length + loadMigrations("corpus").length).toBe(48);
   });
 
-  it("fresh control DB reaches v34 and creates the final tables (no legacy sf_avatar_events)", () => {
+  it("fresh control DB reaches v35 and creates the final tables (no legacy sf_avatar_events)", () => {
     const db = new DatabaseSync(":memory:");
     db.exec("PRAGMA foreign_keys = ON;");
     const res = ensureMigrations(db as unknown as SqlDatabase, "control");
-    expect(res.version).toBe(34);
-    expect(Number((db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version)).toBe(34);
+    expect(res.version).toBe(35);
+    expect(Number((db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version)).toBe(35);
     const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'sf_avatar%' ORDER BY name")
       .all().map((r) => String(r.name));
     expect(tables).toEqual([
@@ -302,7 +304,7 @@ describe("control migration chain through 0034 (v0.9 final schema + Phase1B + Co
     const beforeTables = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'sf_avatar%'").all();
     expect(beforeTables).toHaveLength(0);
     const up = ensureMigrations(db as unknown as SqlDatabase, "control");
-    expect(up).toEqual({ applied: 12, version: 34 });
+    expect(up).toEqual({ applied: 13, version: 35 });
     expect(db.prepare("SELECT name FROM sf_migrations WHERE version = 23").get()?.name).toBe("0023_v38_avatar_phase1.sql");
     expect(db.prepare("SELECT name FROM sf_migrations WHERE version = 24").get()?.name).toBe("0024_v39_avatar_phase1b.sql");
     expect(db.prepare("SELECT name FROM sf_migrations WHERE version = 25").get()?.name).toBe("0025_v40_companion_self.sql");
@@ -316,7 +318,7 @@ describe("control migration chain through 0034 (v0.9 final schema + Phase1B + Co
     expect(db.prepare("SELECT name FROM sf_migrations WHERE version = 34").get()?.name).toBe("0034_v49_companion_proposal_dismissals.sql");
     // ledger checksum must equal the on-disk sha256 of the normalized SQL
     const stored = db.prepare("SELECT checksum FROM sf_migrations WHERE version = 34").get() as { checksum: string };
-    const mig = all[all.length - 1]!;
+    const mig = all[33]!;
     expect(stored.checksum).toBe(mig.checksum);
     expect(stored.checksum).toBe(sha256Hex(mig.sql));
     // tampering the ledger is detected on reopen

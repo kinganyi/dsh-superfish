@@ -3,13 +3,20 @@ import type { CompanionThreadSummaryStatus } from "../../domain/companion-thread
 import { SfGlassModal } from "../components/Primitives.tsx";
 import { localTime } from "./client.ts";
 import {
+  fetchThreadSummaryAutoPolicy,
   fetchThreadSummarySnapshot,
   refreshThreadSummary,
+  saveThreadSummaryAutoPolicy,
+  threadSummaryAutoPolicyErrorMessage,
   threadSummaryErrorMessage,
   threadSummaryStaleReasonText,
+  THREAD_SUMMARY_AUTO_LIMITS,
+  THREAD_SUMMARY_AUTO_POLICY_CONFIRM_TEXT,
+  THREAD_SUMMARY_AUTO_POLICY_UNAVAILABLE_TEXT,
   THREAD_SUMMARY_EMPTY_TEXT,
   THREAD_SUMMARY_HISTORY_LIMIT,
   THREAD_SUMMARY_MODEL_NOTICE,
+  type ThreadSummaryAutoPolicyDto,
   type ThreadSummarySnapshotDto,
   type ThreadSummaryViewDto,
 } from "./thread-summary-client.ts";
@@ -23,6 +30,38 @@ const STATUS_LABEL: Readonly<Record<CompanionThreadSummaryStatus, string>> = {
 
 function summaryTime(iso: string): string {
   return localTime(iso) || "时间未知";
+}
+
+function parseBoundedInt(raw: string, min: number, max: number): number | null {
+  const text = raw.trim();
+  if (!/^\d{1,6}$/.test(text)) return null;
+  const value = Number(text);
+  if (!Number.isSafeInteger(value) || value < min || value > max) return null;
+  return value;
+}
+
+function validAutoPolicy(data: unknown): ThreadSummaryAutoPolicyDto | null {
+  if (typeof data !== "object" || data === null) return null;
+  const row = data as Record<string, unknown>;
+  if (typeof row.enabled !== "boolean") return null;
+  if (
+    typeof row.minNewMessages !== "number" || !Number.isSafeInteger(row.minNewMessages)
+    || row.minNewMessages < THREAD_SUMMARY_AUTO_LIMITS.minNewMessages.min
+    || row.minNewMessages > THREAD_SUMMARY_AUTO_LIMITS.minNewMessages.max
+  ) return null;
+  if (
+    typeof row.cooldownSeconds !== "number" || !Number.isSafeInteger(row.cooldownSeconds)
+    || row.cooldownSeconds < THREAD_SUMMARY_AUTO_LIMITS.cooldownSeconds.min
+    || row.cooldownSeconds > THREAD_SUMMARY_AUTO_LIMITS.cooldownSeconds.max
+  ) return null;
+  if (typeof row.version !== "number" || !Number.isSafeInteger(row.version) || row.version < 0) return null;
+  return {
+    enabled: row.enabled,
+    minNewMessages: row.minNewMessages,
+    cooldownSeconds: row.cooldownSeconds,
+    version: row.version,
+    ...(typeof row.updatedAt === "string" ? { updatedAt: row.updatedAt } : {}),
+  };
 }
 
 /**
@@ -81,9 +120,13 @@ export function ThreadSummarySheet({ threadId, onClose }: {
   const loadAbort = useRef<AbortController | null>(null);
   const refreshAbort = useRef<AbortController | null>(null);
   const moreAbort = useRef<AbortController | null>(null);
+  const autoLoadAbort = useRef<AbortController | null>(null);
+  const autoSaveAbort = useRef<AbortController | null>(null);
   const refreshing = useRef(false);
   const moreBusy = useRef(false);
+  const autoBusy = useRef(false);
   const [reloadKey, setReloadKey] = useState(0);
+  const [autoReloadKey, setAutoReloadKey] = useState(0);
   const [snap, setSnap] = useState<ThreadSummarySnapshotDto | null>(null);
   const [items, setItems] = useState<readonly ThreadSummaryViewDto[]>([]);
   const [hasMore, setHasMore] = useState(false);
@@ -95,6 +138,16 @@ export function ThreadSummarySheet({ threadId, onClose }: {
   const [notice, setNotice] = useState("");
   const [loadingMore, setLoadingMore] = useState(false);
   const [moreError, setMoreError] = useState("");
+  const [autoPolicy, setAutoPolicy] = useState<ThreadSummaryAutoPolicyDto | null>(null);
+  const [autoLoading, setAutoLoading] = useState(true);
+  const [autoUnavailable, setAutoUnavailable] = useState(false);
+  const [autoEnabledDraft, setAutoEnabledDraft] = useState(false);
+  const [autoMinDraft, setAutoMinDraft] = useState(String(THREAD_SUMMARY_AUTO_LIMITS.minNewMessages.default));
+  const [autoCooldownDraft, setAutoCooldownDraft] = useState(String(THREAD_SUMMARY_AUTO_LIMITS.cooldownSeconds.default));
+  const [autoConfirming, setAutoConfirming] = useState(false);
+  const [autoSaving, setAutoSaving] = useState(false);
+  const [autoError, setAutoError] = useState("");
+  const [autoNotice, setAutoNotice] = useState("");
 
   useEffect(() => {
     mounted.current = true;
@@ -102,10 +155,15 @@ export function ThreadSummarySheet({ threadId, onClose }: {
     loadAbort.current?.abort();
     refreshAbort.current?.abort();
     moreAbort.current?.abort();
+    autoLoadAbort.current?.abort();
+    autoSaveAbort.current?.abort();
     refreshAbort.current = null;
     moreAbort.current = null;
+    autoLoadAbort.current = null;
+    autoSaveAbort.current = null;
     refreshing.current = false;
     moreBusy.current = false;
+    autoBusy.current = false;
     const controller = new AbortController();
     loadAbort.current = controller;
     setSnap(null);
@@ -119,6 +177,16 @@ export function ThreadSummarySheet({ threadId, onClose }: {
     setBusy(false);
     setLoadingMore(false);
     setMoreError("");
+    setAutoPolicy(null);
+    setAutoLoading(true);
+    setAutoUnavailable(false);
+    setAutoEnabledDraft(false);
+    setAutoMinDraft(String(THREAD_SUMMARY_AUTO_LIMITS.minNewMessages.default));
+    setAutoCooldownDraft(String(THREAD_SUMMARY_AUTO_LIMITS.cooldownSeconds.default));
+    setAutoConfirming(false);
+    setAutoSaving(false);
+    setAutoError("");
+    setAutoNotice("");
 
     void (async () => {
       let result: Awaited<ReturnType<typeof fetchThreadSummarySnapshot>> | null = null;
@@ -152,12 +220,74 @@ export function ThreadSummarySheet({ threadId, onClose }: {
       controller.abort();
       refreshAbort.current?.abort();
       moreAbort.current?.abort();
+      autoLoadAbort.current?.abort();
+      autoSaveAbort.current?.abort();
       refreshAbort.current = null;
       moreAbort.current = null;
+      autoLoadAbort.current = null;
+      autoSaveAbort.current = null;
       refreshing.current = false;
       moreBusy.current = false;
+      autoBusy.current = false;
     };
   }, [threadId, reloadKey]);
+
+  // One read-only policy GET per open/thread (no polling, no generation). A 404/403/network
+  // failure only marks the opt-in section unavailable; the manual summary surface stays intact.
+  useEffect(() => {
+    let cancelled = false;
+    const myEpoch = epoch.current;
+    autoLoadAbort.current?.abort();
+    autoSaveAbort.current?.abort();
+    autoLoadAbort.current = null;
+    autoSaveAbort.current = null;
+    autoBusy.current = false;
+    setAutoSaving(false);
+    setAutoPolicy(null);
+    setAutoLoading(true);
+    setAutoUnavailable(false);
+    setAutoEnabledDraft(false);
+    setAutoMinDraft(String(THREAD_SUMMARY_AUTO_LIMITS.minNewMessages.default));
+    setAutoCooldownDraft(String(THREAD_SUMMARY_AUTO_LIMITS.cooldownSeconds.default));
+    setAutoConfirming(false);
+    setAutoError("");
+    setAutoNotice("");
+    const controller = new AbortController();
+    autoLoadAbort.current = controller;
+    void (async () => {
+      let result: Awaited<ReturnType<typeof fetchThreadSummaryAutoPolicy>> | null = null;
+      try {
+        result = await fetchThreadSummaryAutoPolicy(controller.signal);
+      } catch {
+        result = null;
+      }
+      if (cancelled || !mounted.current || myEpoch !== epoch.current) return;
+      if (autoLoadAbort.current === controller) autoLoadAbort.current = null;
+      setAutoLoading(false);
+      if (!result || !result.ok) {
+        setAutoUnavailable(true);
+        return;
+      }
+      const next = validAutoPolicy(result.data);
+      if (!next) {
+        setAutoUnavailable(true);
+        return;
+      }
+      setAutoPolicy(next);
+      setAutoEnabledDraft(next.enabled);
+      setAutoMinDraft(String(next.minNewMessages));
+      setAutoCooldownDraft(String(next.cooldownSeconds));
+    })().catch(() => {
+      if (cancelled || !mounted.current || myEpoch !== epoch.current) return;
+      setAutoLoading(false);
+      setAutoUnavailable(true);
+    });
+    return () => {
+      cancelled = true;
+      controller.abort();
+      if (autoLoadAbort.current === controller) autoLoadAbort.current = null;
+    };
+  }, [threadId, autoReloadKey]);
 
   const loadMore = async (): Promise<void> => {
     if (moreBusy.current || refreshing.current || loading || !snap || !hasMore) return;
@@ -269,6 +399,114 @@ export function ThreadSummarySheet({ threadId, onClose }: {
     }
   };
 
+  const autoInputError = "请填写有效的新增消息条数（1–50 的整数）和冷却秒数（30–86400 的整数）。";
+
+  const restoreAutoDrafts = (policy: ThreadSummaryAutoPolicyDto): void => {
+    setAutoEnabledDraft(policy.enabled);
+    setAutoMinDraft(String(policy.minNewMessages));
+    setAutoCooldownDraft(String(policy.cooldownSeconds));
+  };
+
+  const submitAutoPolicy = async (
+    enabled: boolean,
+    minNewMessages: number,
+    cooldownSeconds: number,
+  ): Promise<void> => {
+    if (autoBusy.current || !autoPolicy) return;
+    const myEpoch = epoch.current;
+    const expectedVersion = autoPolicy.version;
+    const controller = new AbortController();
+    autoBusy.current = true;
+    autoSaveAbort.current = controller;
+    setAutoSaving(true);
+    setAutoError("");
+    setAutoNotice("");
+    try {
+      const result = await saveThreadSummaryAutoPolicy({
+        enabled,
+        minNewMessages,
+        cooldownSeconds,
+        expectedVersion,
+      }, controller.signal);
+      if (!mounted.current || myEpoch !== epoch.current) return;
+      if (!result.ok) {
+        if (result.code !== "ABORTED") setAutoError(threadSummaryAutoPolicyErrorMessage(result.code));
+        return;
+      }
+      const next = validAutoPolicy(result.data);
+      if (!next) {
+        setAutoError(threadSummaryAutoPolicyErrorMessage(""));
+        return;
+      }
+      setAutoPolicy(next);
+      restoreAutoDrafts(next);
+      setAutoConfirming(false);
+      setAutoNotice(next.enabled ? "自动摘要已开启。" : "自动摘要已关闭。");
+    } catch {
+      if (mounted.current && myEpoch === epoch.current) {
+        setAutoError(threadSummaryAutoPolicyErrorMessage(""));
+      }
+    } finally {
+      if (autoSaveAbort.current === controller) {
+        autoSaveAbort.current = null;
+        autoBusy.current = false;
+        if (mounted.current && myEpoch === epoch.current) setAutoSaving(false);
+      }
+    }
+  };
+
+  const autoDrafts = (): { readonly min: number; readonly cooldown: number } | null => {
+    const min = parseBoundedInt(
+      autoMinDraft,
+      THREAD_SUMMARY_AUTO_LIMITS.minNewMessages.min,
+      THREAD_SUMMARY_AUTO_LIMITS.minNewMessages.max,
+    );
+    const cooldown = parseBoundedInt(
+      autoCooldownDraft,
+      THREAD_SUMMARY_AUTO_LIMITS.cooldownSeconds.min,
+      THREAD_SUMMARY_AUTO_LIMITS.cooldownSeconds.max,
+    );
+    if (min === null || cooldown === null) return null;
+    return { min, cooldown };
+  };
+
+  const requestAutoSave = (): void => {
+    if (autoBusy.current || autoSaving || !autoPolicy || autoLoading || autoUnavailable) return;
+    const drafts = autoDrafts();
+    if (!drafts) {
+      setAutoConfirming(false);
+      setAutoError(autoInputError);
+      return;
+    }
+    setAutoError("");
+    if (autoEnabledDraft) {
+      // Enabling (or saving while enabled) always requires a separate explicit confirmation;
+      // no POST is sent until "确认开启" is clicked.
+      setAutoConfirming(true);
+      return;
+    }
+    // Disabling never needs a second confirmation and never calls a model.
+    void submitAutoPolicy(false, drafts.min, drafts.cooldown);
+  };
+
+  const confirmAutoEnable = (): void => {
+    if (autoBusy.current || autoSaving || !autoPolicy) return;
+    const drafts = autoDrafts();
+    if (!drafts) {
+      setAutoConfirming(false);
+      setAutoError(autoInputError);
+      return;
+    }
+    void submitAutoPolicy(true, drafts.min, drafts.cooldown);
+  };
+
+  const cancelAutoConfirm = (): void => {
+    if (autoBusy.current) return;
+    setAutoConfirming(false);
+    setAutoError("");
+    if (autoPolicy) restoreAutoDrafts(autoPolicy);
+  };
+
   const active = snap?.active ?? null;
   const stale = !active && snap?.staleReason ? snap.staleReason : null;
   const latestStale = stale ? (items[0] ?? snap?.current ?? null) : null;
@@ -342,6 +580,121 @@ export function ThreadSummarySheet({ threadId, onClose }: {
             <span className="sf-self-muted">按版本从新到旧</span>
           </div>}
         </section>}
+
+        <details className="sf-ts-auto" data-testid="thread-summary-auto-policy">
+          <summary>
+            <span>自动摘要（实验）</span>
+            <span className="sf-ts-auto-status" data-auto-enabled={autoPolicy?.enabled === true ? "true" : "false"}>
+              {autoLoading
+                ? "正在读取…"
+                : autoUnavailable
+                  ? "不可用"
+                  : autoPolicy?.enabled
+                    ? "已开启"
+                    : "已关闭"}
+            </span>
+          </summary>
+          <div className="sf-ts-auto-body">
+            {autoLoading && <p className="sf-ts-auto-note">正在读取自动摘要设置…</p>}
+            {!autoLoading && autoUnavailable && <p className="sf-ts-auto-note">{THREAD_SUMMARY_AUTO_POLICY_UNAVAILABLE_TEXT}</p>}
+            {!autoLoading && !autoUnavailable && autoPolicy && <>
+              <p className="sf-ts-auto-desc">
+                自动摘要默认关闭，只有主人可以开启或关闭；开启前会请你再次确认。
+              </p>
+              <p className="sf-ts-auto-current" data-auto-saved-enabled={autoPolicy.enabled ? "true" : "false"}>
+                已保存状态：{autoPolicy.enabled ? "已开启" : "已关闭"}；新增消息阈值 {autoPolicy.minNewMessages} 条；
+                冷却 {autoPolicy.cooldownSeconds} 秒；策略版本 v{autoPolicy.version}。
+              </p>
+              {autoPolicy.updatedAt && <p className="sf-ts-auto-meta">
+                上次保存：<time dateTime={autoPolicy.updatedAt}>{summaryTime(autoPolicy.updatedAt)}</time>
+              </p>}
+              <label className="sf-ts-auto-toggle">
+                <input
+                  type="checkbox"
+                  checked={autoEnabledDraft}
+                  disabled={autoSaving}
+                  onChange={(event) => {
+                    if (autoBusy.current || autoSaving) return;
+                    setAutoEnabledDraft(event.target.checked);
+                    setAutoConfirming(false);
+                    setAutoError("");
+                    setAutoNotice("");
+                  }}
+                />
+                <span>允许后台自动生成摘要（实验，可能产生模型调用）</span>
+              </label>
+              <div className="sf-ts-auto-fields">
+                <label>
+                  <span>新增消息达到</span>
+                  <input
+                    type="number"
+                    min={THREAD_SUMMARY_AUTO_LIMITS.minNewMessages.min}
+                    max={THREAD_SUMMARY_AUTO_LIMITS.minNewMessages.max}
+                    step={1}
+                    value={autoMinDraft}
+                    disabled={autoSaving}
+                    aria-label="新增消息条数阈值"
+                    onChange={(event) => {
+                      if (autoBusy.current || autoSaving) return;
+                      setAutoMinDraft(event.target.value);
+                      setAutoConfirming(false);
+                      setAutoError("");
+                      setAutoNotice("");
+                    }}
+                  />
+                  <span>条</span>
+                </label>
+                <label>
+                  <span>冷却时间</span>
+                  <input
+                    type="number"
+                    min={THREAD_SUMMARY_AUTO_LIMITS.cooldownSeconds.min}
+                    max={THREAD_SUMMARY_AUTO_LIMITS.cooldownSeconds.max}
+                    step={1}
+                    value={autoCooldownDraft}
+                    disabled={autoSaving}
+                    aria-label="冷却秒数"
+                    onChange={(event) => {
+                      if (autoBusy.current || autoSaving) return;
+                      setAutoCooldownDraft(event.target.value);
+                      setAutoConfirming(false);
+                      setAutoError("");
+                      setAutoNotice("");
+                    }}
+                  />
+                  <span>秒</span>
+                </label>
+              </div>
+              {autoConfirming
+                ? <div className="sf-ts-auto-confirm" data-testid="thread-summary-auto-confirm">
+                  <p>{THREAD_SUMMARY_AUTO_POLICY_CONFIRM_TEXT}</p>
+                  <p className="sf-ts-auto-note">确认后才会保存开启；开启后可能持续产生模型调用，直到你关闭。</p>
+                  <div className="sf-self-actions sf-ts-auto-actions">
+                    <button type="button" className="sf-btn sf-btn-sm" disabled={autoSaving}
+                      onClick={cancelAutoConfirm}>取消</button>
+                    <button type="button" className="sf-btn sf-btn-primary sf-btn-sm" disabled={autoSaving}
+                      aria-busy={autoSaving || undefined} onClick={confirmAutoEnable}>
+                      {autoSaving ? "正在保存…" : "确认开启"}
+                    </button>
+                  </div>
+                </div>
+                : <div className="sf-self-actions sf-ts-auto-actions">
+                  <button type="button" className="sf-btn sf-btn-sm" disabled={autoSaving}
+                    aria-busy={autoSaving || undefined} onClick={requestAutoSave}>
+                    {autoSaving ? "正在保存…" : "保存自动摘要设置"}
+                  </button>
+                </div>}
+              {autoError && <p className="sf-ts-auto-error" aria-live="polite">{autoError}</p>}
+              {autoNotice && <p className="sf-ts-auto-notice" aria-live="polite">{autoNotice}</p>}
+            </>}
+            {!autoLoading && autoUnavailable && (
+              <div className="sf-self-actions sf-ts-auto-actions">
+                <button type="button" className="sf-btn sf-btn-sm"
+                  onClick={() => setAutoReloadKey((value) => value + 1)}>重试读取自动摘要设置</button>
+              </div>
+            )}
+          </div>
+        </details>
 
         <section className="sf-self-section sf-ts-action" aria-label="手动摘要">
           <div className="sf-self-section-head">

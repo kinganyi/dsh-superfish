@@ -8,6 +8,13 @@
  *   POST /companion/thread-summary/refresh  body { threadId, force? }
  *        -> manually summarize one existing thread. Never automatic; only this explicit call
  *           may invoke the model. Returns { summary, generated, reason? }.
+ *   GET  /companion/thread-summary/auto-policy
+ *        -> owner policy for opt-in automatic summaries; absent row returns disabled defaults
+ *           { enabled:false, minNewMessages:8, cooldownSeconds:300, version:0 }. Pure read.
+ *   POST /companion/thread-summary/auto-policy
+ *        body { enabled:boolean, minNewMessages?:int, cooldownSeconds?:int, expectedVersion?:int }
+ *        -> strict owner-only configure/disable with CAS; no model call and no summary generated.
+ *           Unknown/forged keys (actor/ownerId/approvedBy/...) are rejected 400 with fixed copy.
  *
  * Every route sits behind `requireOwner()`: the owner identity comes only from the authenticated
  * host peer (`peer.principal.kind === "owner"`) / explicit local-owner test seam. Desktop
@@ -24,15 +31,23 @@ import {
   companionThreadSummaryErrorStatus,
   type CompanionThreadSummaryService,
 } from "../../app/companion-thread-summary-service.ts";
-import type { DomainResult } from "../../domain/types.ts";
+import {
+  companionSummaryAutoPolicyErrorMessage,
+  companionSummaryAutoPolicyErrorStatus,
+  type CompanionSummaryAutoPolicy,
+} from "../../domain/companion-summary-auto-policy.ts";
+import { okResult, type DomainResult } from "../../domain/types.ts";
 import type { RouteContext } from "../route-helpers.ts";
 
 const SUMMARY_ROUTE_PREFIX = "/companion/thread-summary";
 const SUMMARY_REFRESH_ROUTE = `${SUMMARY_ROUTE_PREFIX}/refresh`;
+const SUMMARY_AUTO_POLICY_ROUTE = `${SUMMARY_ROUTE_PREFIX}/auto-policy`;
 const MAX_SUMMARY_BODY_BYTES = 16 * 1024;
+const MAX_AUTO_POLICY_BODY_BYTES = 4 * 1024;
 const THREAD_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 const DEDICATED_INTEGER = /^(?:0|[1-9]\d{0,6})$/;
 const MAX_HISTORY_LIMIT = 20;
+const AUTO_POLICY_BODY_KEYS = new Set(["enabled", "minNewMessages", "cooldownSeconds", "expectedVersion"]);
 
 function sendResult<T>(ctx: RouteContext, result: DomainResult<T>, okStatus = 200): true {
   if (result.ok) {
@@ -53,6 +68,45 @@ function invalid(ctx: RouteContext): true {
     code: "SUMMARY_INVALID",
     message: companionThreadSummaryErrorMessage("SUMMARY_INVALID"),
   });
+  return true;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function autoPolicyInvalid(ctx: RouteContext): true {
+  ctx.sendJson(400, false, null, {
+    code: "POLICY_INVALID",
+    message: companionSummaryAutoPolicyErrorMessage("POLICY_INVALID"),
+  });
+  return true;
+}
+
+function autoPolicyDisabled(ctx: RouteContext): true {
+  ctx.sendJson(404, false, null, {
+    code: "COMPANION_SUMMARY_AUTO_POLICY_DISABLED",
+    message: companionSummaryAutoPolicyErrorMessage("COMPANION_SUMMARY_AUTO_POLICY_DISABLED"),
+  });
+  return true;
+}
+
+function sendAutoPolicyResult(
+  ctx: RouteContext,
+  result: DomainResult<CompanionSummaryAutoPolicy>,
+): true {
+  if (result.ok) {
+    ctx.sendJson(200, true, result.data, null);
+    return true;
+  }
+  ctx.sendJson(
+    companionSummaryAutoPolicyErrorStatus(result.code),
+    false,
+    null,
+    { code: result.code, message: companionSummaryAutoPolicyErrorMessage(result.code) },
+  );
   return true;
 }
 
@@ -80,6 +134,46 @@ export async function tryHandleCompanionThreadSummaryRoutes(ctx: RouteContext): 
   const { method, subpath, res, deps } = ctx;
   if (subpath !== SUMMARY_ROUTE_PREFIX && !subpath.startsWith(`${SUMMARY_ROUTE_PREFIX}/`)) return false;
   if (!ctx.requireOwner()) return true;
+
+  // Opt-in auto-summary policy is a separate owner-only store; absent runtime -> fixed 404.
+  // It never invokes the summary service, generator or model (only the host timer callback,
+  // if wired, may start/stop a poll timer after a successful policy write).
+  if (subpath === SUMMARY_AUTO_POLICY_ROUTE) {
+    const policyStore = deps.companionSummaryAutoPolicy;
+    if (!policyStore) return autoPolicyDisabled(ctx);
+    try {
+      if (method === "GET") {
+        if (res.destroyed) return true;
+        for (const _key of ctx.sp.keys()) return autoPolicyInvalid(ctx);
+        return sendAutoPolicyResult(ctx, okResult(policyStore.get()));
+      }
+      if (method !== "POST") return false;
+      const parsed = await ctx.readJsonBodyOrReply(MAX_AUTO_POLICY_BODY_BYTES);
+      if (!parsed) return true;
+      if (!isPlainRecord(parsed.body)) return autoPolicyInvalid(ctx);
+      for (const key of Object.keys(parsed.body)) {
+        if (!AUTO_POLICY_BODY_KEYS.has(key)) return autoPolicyInvalid(ctx);
+      }
+      if (typeof parsed.body.enabled !== "boolean") return autoPolicyInvalid(ctx);
+      const result = policyStore.configure(parsed.body);
+      if (result.ok) {
+        try {
+          deps.onCompanionSummaryAutoPolicyChanged?.();
+        } catch {
+          /* timer refresh is best-effort and never changes the saved policy response */
+        }
+      }
+      return sendAutoPolicyResult(ctx, result);
+    } catch {
+      if (!res.destroyed) {
+        ctx.sendJson(500, false, null, {
+          code: "COMPANION_SUMMARY_AUTO_POLICY_ERROR",
+          message: companionSummaryAutoPolicyErrorMessage("COMPANION_SUMMARY_AUTO_POLICY_ERROR"),
+        });
+      }
+      return true;
+    }
+  }
 
   const service: CompanionThreadSummaryService | undefined = deps.companionThreadSummaryService;
   if (!service) {

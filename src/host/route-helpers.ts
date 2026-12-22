@@ -111,6 +111,10 @@ export interface PanelRouteDeps {
   readonly companionCoreMemoryService?: import("../app/companion-core-memory-service.ts").CompanionCoreMemoryService;
   /** Phase2 P2 owner-only manual thread-summary service; present only with enabled Companion V2 runtime. */
   readonly companionThreadSummaryService?: import("../app/companion-thread-summary-service.ts").CompanionThreadSummaryService;
+  /** Phase II P2 opt-in auto-summary owner policy store; present only with enabled Companion V2 runtime. */
+  readonly companionSummaryAutoPolicy?: import("../storage/companion-summary-auto-policy-store.ts").CompanionSummaryAutoPolicyStore;
+  /** Host timer lifecycle hook invoked only after a successful owner auto-policy POST (never calls a model synchronously). */
+  readonly onCompanionSummaryAutoPolicyChanged?: () => void;
   /** Phase II P2 owner-only forget propagation service; present only with enabled Companion V2 runtime. */
   readonly companionForgetService?: import("../app/companion-forget-service.ts").CompanionForgetService;
   /** Phase II P3 owner-only tool-capability configuration service; present only with enabled Companion V2 runtime. */
