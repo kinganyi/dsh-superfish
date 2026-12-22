@@ -188,11 +188,12 @@ describe("Session alerts center — read-only rendering", () => {
     expect(within(region).getByText("只打开原会话；回答、审批请在 DSH 中处理。")).toBeTruthy();
     // Rendering never opens anything by itself.
     expect(openSession).not.toHaveBeenCalled();
-    // Only the two read-only GETs happened.
-    expect(env.calls).toHaveLength(2);
+    // Only the three read-only GETs happened: home snapshot, session alerts and the change ledger.
+    expect(env.calls).toHaveLength(3);
     expect(env.calls.every((call) => call.method === "GET")).toBe(true);
     expect(callsTo(HOME_PATH)).toHaveLength(1);
     expect(callsTo(ALERTS_PATH)).toHaveLength(1);
+    expect(callsTo("/superfish/api/companion/changes")).toHaveLength(1);
   });
 
   it("never renders sensitive or extraneous fields even if the server mistakenly includes them", async () => {

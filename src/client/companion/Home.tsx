@@ -20,7 +20,10 @@ import { Conversation } from "./Conversation.tsx";
 import { ThreadSummarySheet } from "./ThreadSummarySheet.tsx";
 import { SessionAlertsCenter } from "./SessionAlertsCenter.tsx";
 import { fetchSessionAlerts } from "./session-alerts-client.ts";
+import { AttentionChangesCenter } from "./AttentionChangesCenter.tsx";
+import { fetchAttentionChanges } from "./changes-client.ts";
 import { normalizeSessionAlertViews, type SessionAlertView } from "../../domain/session-alert-view.ts";
+import type { CompanionChangeView } from "../../domain/change-ledger-view.ts";
 import type { FetchResult } from "../api.ts";
 import type { OpenSessionHandler } from "../utils/sessionOpen.ts";
 import { localTime, modelLabel, personal, type Shelf } from "./client.ts";
@@ -74,6 +77,7 @@ export function Home(props:Props):ReactNode {
   const visible=active||quick;
   const [data,setData]=useState<HomeSnapshot|null>(null);
   const [sessionAlerts,setSessionAlerts]=useState<readonly SessionAlertView[]>([]);
+  const [attentionChanges,setAttentionChanges]=useState<readonly CompanionChangeView[]>([]);
   const [sheet,setSheet]=useState<Sheet|null>(null);
   const [identity,setIdentity]=useState(false);
   const [selfOpen,setSelfOpen]=useState(false);
@@ -98,6 +102,7 @@ export function Home(props:Props):ReactNode {
   const current=useRef(0);
   const savingSuggestionRef=useRef<string|null>(null);
   const dismissingSuggestionRef=useRef<string|null>(null);
+  const changesAbort=useRef<AbortController|null>(null);
   const {notice,error,setNotice,setError}=useFeedback();
   const busy=!!pending||reading;
   const decidingSuggestion=savingSuggestion!==null||dismissingSuggestion!==null;
@@ -112,8 +117,9 @@ export function Home(props:Props):ReactNode {
 
   const refresh=useCallback(async()=>{
     const token=++seq.current;
-    // Alerts ride on Home's existing 30 s refresh, in parallel with the home snapshot. A slow,
-    // failing or missing alerts source never blocks or fails the home page; nothing auto-opens.
+    // Alerts and the read-only attention changes ride on Home's existing 30 s refresh, in
+    // parallel with the home snapshot. A slow, failing or missing side source never blocks or
+    // fails the home page; nothing auto-opens, acknowledges, answers or approves.
     void (async()=>{
       try{
         const alertsResult=await fetchSessionAlerts();
@@ -121,6 +127,20 @@ export function Home(props:Props):ReactNode {
         setSessionAlerts(alertsResult.ok?normalizeSessionAlertViews(alertsResult.data):[]);
       }catch{
         if(token===seq.current)setSessionAlerts([]);
+      }
+    })();
+    changesAbort.current?.abort();
+    const changesController=new AbortController();
+    changesAbort.current=changesController;
+    void (async()=>{
+      try{
+        const changesResult=await fetchAttentionChanges(changesController.signal);
+        if(token!==seq.current||changesController.signal.aborted)return;
+        setAttentionChanges(changesResult.ok?changesResult.data:[]);
+      }catch{
+        if(token===seq.current&&!changesController.signal.aborted)setAttentionChanges([]);
+      }finally{
+        if(changesAbort.current===changesController)changesAbort.current=null;
       }
     })();
     let result:FetchResult<HomeSnapshot>;
@@ -131,8 +151,8 @@ export function Home(props:Props):ReactNode {
     else setError(result);
   },[setError]);
   usePolling(refresh,{enabled:visible,intervalMs:30000,immediate:true});
-  useEffect(()=>()=>{controller.current?.abort();seq.current++;current.current++;},[]);
-  useEffect(()=>{ if (!visible) {setIdentity(false);setSelfOpen(false);setMemoryOpen(false);setCapabilitiesOpen(false);setSummaryFor(null);setSheet(null);setError(null);setNotice(null);} },[visible,setError,setNotice]);
+  useEffect(()=>()=>{controller.current?.abort();changesAbort.current?.abort();changesAbort.current=null;seq.current++;current.current++;},[]);
+  useEffect(()=>{ if (!visible) {seq.current++;changesAbort.current?.abort();changesAbort.current=null;setIdentity(false);setSelfOpen(false);setMemoryOpen(false);setCapabilitiesOpen(false);setSummaryFor(null);setSheet(null);setError(null);setNotice(null);} },[visible,setError,setNotice]);
   // A summary sheet belongs to exactly one thread: switching/clearing the thread drops it.
   useEffect(()=>{ setSummaryFor(previous=>previous!==null && previous!==thread?.id ? null : previous); },[thread?.id]);
 
@@ -339,6 +359,7 @@ export function Home(props:Props):ReactNode {
           </ul>
         </section>}
         <SessionAlertsCenter alerts={sessionAlerts} openSession={props.openSession}/>
+        <AttentionChangesCenter changes={attentionChanges}/>
         <div className="sf-hm-desk">
           <section>
             <div className="sf-hm-row"><strong><Glyph name="history"/>最近对话</strong>
