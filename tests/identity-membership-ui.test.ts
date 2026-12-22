@@ -42,6 +42,22 @@ const SHADOW_UID = "ses_shadow";
 const SHARED_BOT = "bot_shared";
 const ACTOR = "超级肥鱼（本机 lead · 驻点复测）";
 
+function memoryStorage(): Storage {
+  const data = new Map<string, string>();
+  return {
+    get length() { return data.size; },
+    clear() { data.clear(); },
+    getItem(key) { return data.has(key) ? data.get(key)! : null; },
+    key(index) { return Array.from(data.keys())[index] ?? null; },
+    removeItem(key) { data.delete(key); },
+    setItem(key, value) { data.set(String(key), String(value)); },
+  };
+}
+const testLocalStorage = memoryStorage();
+const jsdomStorage = (globalThis as typeof globalThis & {
+  jsdom?: { window?: { localStorage?: Storage } };
+}).jsdom?.window?.localStorage;
+
 function makeMembership(overrides: Partial<ProjectMembershipDto> & Pick<ProjectMembershipDto, "membershipId">): ProjectMembershipDto {
   return {
     membershipId: overrides.membershipId,
@@ -164,11 +180,19 @@ function makeRooms(projectKey: string): [RoomDto, RoomDto] {
   ];
 }
 
-beforeEach(() => clearSuperfishCache());
+beforeEach(() => {
+  clearSuperfishCache();
+  // Node 26 shadows jsdom's window.localStorage with an unavailable built-in.
+  if (!window.localStorage) {
+    Object.defineProperty(window, "localStorage", { value: jsdomStorage ?? testLocalStorage, configurable: true });
+  }
+  window.localStorage.clear();
+});
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
   sessionStorage.clear();
+  window.localStorage.clear();
 });
 
 describe("resolveRoomMessageSpeaker (pure)", () => {
@@ -344,31 +368,22 @@ describe("ChatMessage identity rendering", () => {
 });
 
 describe("SteeringConsole hop-blocked visibility", () => {
-  it("shows an aria-live banner only for the current room's blocked messages, in focus mode too", () => {
-    const projectKey = "hop-banner";
-    const rooms = makeRooms(projectKey);
-    const reason = "已达自动流转上限（2 跳），防止 BOT 互聊死循环。";
-    const blocked = makeMessage({
-      roomId: rooms[0]!.roomId,
-      sessionUid: LEADER_UID,
-      deliveryStatus: "skipped",
-      deliveryDetail: { blockedByHopLimit: true, reason },
-    });
-    const sideNormal = makeMessage({
-      roomId: rooms[1]!.roomId,
-      sessionUid: LEADER_UID,
-      deliveryStatus: "delivered",
-    });
-    const props = {
+  function consoleProps(
+    projectKey: string,
+    rooms: readonly RoomDto[],
+    messages: RoomMessageDto[],
+    selectedRoomId = rooms[0]!.roomId,
+  ) {
+    return {
       projectKey,
       projectId: `p-${projectKey}`,
       rooms,
-      selectedRoomId: rooms[0]!.roomId,
+      selectedRoomId,
       onSelectRoom: () => {},
       steeringRoomId: rooms[0]!.roomId,
       memberships: seats(),
       streams: [],
-      messages: [blocked, sideNormal],
+      messages,
       onMessagesChanged: () => {},
       onProjectChanged: () => {},
       focus: false,
@@ -376,13 +391,43 @@ describe("SteeringConsole hop-blocked visibility", () => {
       onError: () => {},
       onNotice: () => {},
     };
+  }
+
+  function blockedMessage(roomId: string, overrides: Partial<RoomMessageDto> = {}) {
+    return makeMessage({
+      roomId,
+      sessionUid: LEADER_UID,
+      deliveryStatus: "skipped",
+      deliveryDetail: { blockedByHopLimit: true, reason: "已达自动流转上限（2 跳）" },
+      ...overrides,
+    });
+  }
+
+  it("shows a compact aria-live banner only for the current room, with full safety copy in title, in focus mode too", () => {
+    const projectKey = "hop-banner";
+    const rooms = makeRooms(projectKey);
+    const blocked = blockedMessage(rooms[0]!.roomId);
+    const sideNormal = makeMessage({
+      roomId: rooms[1]!.roomId,
+      sessionUid: LEADER_UID,
+      deliveryStatus: "delivered",
+    });
+    const props = consoleProps(projectKey, rooms, [blocked, sideNormal]);
     const first = render(createElement(SteeringConsole, props));
     const banner = screen.getByRole("status");
     expect(banner.getAttribute("aria-live")).toBe("polite");
-    expect(banner.textContent).toContain("有 1 条 BOT 消息达到自动流转上限");
-    expect(banner.textContent).toContain("仅放行本条一次");
-    expect(banner.textContent).toContain("不会重置后续跳数上限");
-    expect(banner.textContent).toContain("系统不会自动绕过");
+    expect(banner.getAttribute("data-count")).toBe("1");
+    expect(banner.textContent).toContain("有 1 条 BOT 消息达到自动流转上限，待放行。");
+    expect(banner.textContent).not.toContain("仅放行本条一次");
+    expect(banner.textContent).not.toContain("系统不会自动绕过");
+    expect(banner.getAttribute("title")).toContain("仅放行本条一次");
+    expect(banner.getAttribute("title")).toContain("不会重置后续跳数上限");
+    expect(banner.getAttribute("title")).toContain("系统不会自动绕过");
+    expect(screen.getByRole("button", { name: "查看待处理" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "关闭提示" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "我来发新消息" })).toBeNull();
+    expect(screen.queryByText("我来发新消息")).toBeNull();
+    expect(document.querySelector(".sf-chat-hop-chip")).toBeNull();
     first.unmount();
 
     const focused = render(createElement(SteeringConsole, { ...props, focus: true }));
@@ -392,6 +437,120 @@ describe("SteeringConsole hop-blocked visibility", () => {
     render(createElement(SteeringConsole, { ...props, selectedRoomId: rooms[1]!.roomId }));
     expect(screen.queryByRole("status")).toBeNull();
     expect(document.querySelector(".sf-chat-hopbar")).toBeNull();
+    expect(document.querySelector(".sf-chat-hop-chip")).toBeNull();
+  });
+
+  it("closes without retrying or marking messages handled, shows a quiet chip, and stays closed after remount", () => {
+    const projectKey = "hop-close-persist";
+    const rooms = makeRooms(projectKey);
+    const blocked = blockedMessage(rooms[0]!.roomId);
+    const props = consoleProps(projectKey, rooms, [blocked]);
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    const first = render(createElement(SteeringConsole, props));
+
+    fireEvent.click(screen.getByRole("button", { name: "关闭提示" }));
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(document.querySelector(".sf-chat-hopbar")).toBeNull();
+    const chip = screen.getByRole("button", { name: /1 条待放行/ });
+    expect(chip.classList.contains("sf-chat-hop-chip")).toBe(true);
+    expect(chip.textContent).toBe("1 条待放行");
+    expect(chip.getAttribute("title")).toContain("点击展开提示");
+    expect(fetchMock).not.toHaveBeenCalled();
+    const storageKey = `superfish.steering.hop-dismissed.v1:${encodeURIComponent(projectKey)}:${encodeURIComponent(blocked.roomId)}`;
+    expect(JSON.parse(window.localStorage.getItem(storageKey) ?? "null")).toEqual([blocked.messageId]);
+
+    first.unmount();
+    render(createElement(SteeringConsole, props));
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(document.querySelector(".sf-chat-hopbar")).toBeNull();
+    expect(screen.getByRole("button", { name: /1 条待放行/ }).textContent).toBe("1 条待放行");
+  });
+
+  it("shows the banner again when a new blocked message appears after dismissal", () => {
+    const projectKey = "hop-new-blocked";
+    const rooms = makeRooms(projectKey);
+    const firstBlocked = blockedMessage(rooms[0]!.roomId);
+    const props = consoleProps(projectKey, rooms, [firstBlocked]);
+    const view = render(createElement(SteeringConsole, props));
+    fireEvent.click(screen.getByRole("button", { name: "关闭提示" }));
+    expect(document.querySelector(".sf-chat-hop-chip")).not.toBeNull();
+
+    const secondBlocked = blockedMessage(rooms[0]!.roomId);
+    view.rerender(createElement(SteeringConsole, { ...props, messages: [firstBlocked, secondBlocked] }));
+    const banner = screen.getByRole("status");
+    expect(banner.getAttribute("data-count")).toBe("2");
+    expect(banner.textContent).toContain("有 2 条 BOT 消息达到自动流转上限，待放行。");
+    expect(document.querySelector(".sf-chat-hop-chip")).toBeNull();
+  });
+
+  it("clicking the chip re-expands the banner and does not duplicate the chip", () => {
+    const projectKey = "hop-chip-reopen";
+    const rooms = makeRooms(projectKey);
+    const blocked = blockedMessage(rooms[0]!.roomId);
+    render(createElement(SteeringConsole, consoleProps(projectKey, rooms, [blocked])));
+    fireEvent.click(screen.getByRole("button", { name: "关闭提示" }));
+    const chip = screen.getByRole("button", { name: /1 条待放行/ });
+    fireEvent.click(chip);
+    const banner = screen.getByRole("status");
+    expect(banner.getAttribute("aria-live")).toBe("polite");
+    expect(banner.textContent).toContain("查看待处理");
+    expect(screen.getByRole("button", { name: "关闭提示" })).toBeTruthy();
+    expect(document.querySelector(".sf-chat-hop-chip")).toBeNull();
+  });
+
+  it("room switches read that room's dismissals and reset manual expansion; cleared blocks leave no marker", () => {
+    const projectKey = "hop-room-scope";
+    const rooms = makeRooms(projectKey);
+    const blockedMain = blockedMessage(rooms[0]!.roomId);
+    const blockedSide = blockedMessage(rooms[1]!.roomId);
+    const normal = makeMessage({ roomId: rooms[0]!.roomId, deliveryStatus: "delivered" });
+    const props = consoleProps(projectKey, rooms, [blockedMain, blockedSide]);
+    const view = render(createElement(SteeringConsole, props));
+    fireEvent.click(screen.getByRole("button", { name: "关闭提示" }));
+    expect(screen.getByRole("button", { name: /1 条待放行/ })).toBeTruthy();
+
+    view.rerender(createElement(SteeringConsole, { ...props, selectedRoomId: rooms[1]!.roomId }));
+    expect(screen.getByRole("status").textContent).toContain("有 1 条 BOT 消息达到自动流转上限，待放行。");
+    expect(document.querySelector(".sf-chat-hop-chip")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "关闭提示" }));
+    fireEvent.click(screen.getByRole("button", { name: /1 条待放行/ }));
+    expect(screen.getByRole("status")).toBeTruthy();
+
+    view.rerender(createElement(SteeringConsole, { ...props, selectedRoomId: rooms[0]!.roomId }));
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(screen.getByRole("button", { name: /1 条待放行/ })).toBeTruthy();
+    expect(document.querySelector(".sf-chat-hop-chip")).not.toBeNull();
+    view.unmount();
+
+    const noBlocksProps = consoleProps("hop-no-blocks", rooms, [normal]);
+    const empty = render(createElement(SteeringConsole, noBlocksProps));
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(document.querySelector(".sf-chat-hopbar")).toBeNull();
+    expect(document.querySelector(".sf-chat-hop-chip")).toBeNull();
+    empty.unmount();
+
+    const closeAndClear = consoleProps("hop-clear-blocks", rooms, [blockedMain]);
+    const cleared = render(createElement(SteeringConsole, closeAndClear));
+    fireEvent.click(screen.getByRole("button", { name: "关闭提示" }));
+    expect(document.querySelector(".sf-chat-hop-chip")).not.toBeNull();
+    cleared.rerender(createElement(SteeringConsole, { ...closeAndClear, messages: [normal] }));
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(document.querySelector(".sf-chat-hop-chip")).toBeNull();
+  });
+
+  it("treats a malformed dismissal record as empty and still closes normally", () => {
+    const projectKey = "hop-bad-storage";
+    const rooms = makeRooms(projectKey);
+    const blocked = blockedMessage(rooms[0]!.roomId);
+    const storageKey = `superfish.steering.hop-dismissed.v1:${encodeURIComponent(projectKey)}:${encodeURIComponent(blocked.roomId)}`;
+    window.localStorage.setItem(storageKey, "{not-json");
+    render(createElement(SteeringConsole, consoleProps(projectKey, rooms, [blocked])));
+    expect(screen.getByRole("status")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "关闭提示" }));
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(document.querySelector(".sf-chat-hop-chip")).not.toBeNull();
+    expect(JSON.parse(window.localStorage.getItem(storageKey) ?? "null")).toEqual([blocked.messageId]);
   });
 
   it("handleRetry success notice states the one-time owner release does not reset the hop cap", async () => {

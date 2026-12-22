@@ -30,6 +30,40 @@ import {
   steeringRoomFlightKey,
 } from "./steeringSend.ts";
 
+const HOP_DISMISS_STORAGE_PREFIX = "superfish.steering.hop-dismissed.v1";
+const HOP_BLOCKED_TITLE = "为防止 BOT 互聊，达到自动流转上限的消息已停止自动派发。请点击对应消息下方的「仅放行本条一次」，或在本房间新发一条消息继续。仅放行一条不会重置后续跳数上限，系统不会自动绕过。";
+
+function hopDismissStorageKey(projectKey: string, roomId: string): string {
+  return `${HOP_DISMISS_STORAGE_PREFIX}:${encodeURIComponent(projectKey)}:${encodeURIComponent(roomId)}`;
+}
+
+function loadDismissedHopIds(projectKey: string, roomId: string): ReadonlySet<string> {
+  if (!roomId) return new Set();
+  try {
+    const raw = window.localStorage.getItem(hopDismissStorageKey(projectKey, roomId));
+    if (!raw) return new Set();
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return new Set();
+    return new Set(parsed.filter((id): id is string => typeof id === "string" && id.length > 0));
+  } catch {
+    return new Set();
+  }
+}
+
+function saveDismissedHopIds(projectKey: string, roomId: string, ids: ReadonlySet<string>): void {
+  try {
+    window.localStorage.setItem(hopDismissStorageKey(projectKey, roomId), JSON.stringify([...ids]));
+  } catch {
+    // Storage can be unavailable or full; dismissal still applies to this mount.
+  }
+}
+
+interface HopBarUi {
+  readonly scope: string;
+  readonly dismissedIds: ReadonlySet<string>;
+  readonly manualOpen: boolean;
+}
+
 function threadOf(message: RoomMessageDto) {
   return message.threadId || message.messageId;
 }
@@ -124,6 +158,7 @@ export function SteeringConsole(props: {
   const modalOpenRef = useRef(false);
   modalOpenRef.current = creatingRoom || preview !== null;
   const roomId = props.selectedRoomId ?? "";
+  const hopScope = roomId ? `${props.projectKey}\u0000${roomId}` : "";
   const room = props.rooms.find(r => r.roomId === roomId);
   const main = Boolean(roomId && roomId === props.steeringRoomId);
   const draft = drafts[roomId] ?? loadSteeringDraft(props.projectKey, roomId) ?? emptyDraft;
@@ -137,6 +172,25 @@ export function SteeringConsole(props: {
     () => messages.filter((m) => m.deliveryStatus === "skipped" && m.deliveryDetail?.blockedByHopLimit === true),
     [messages],
   );
+  const [hopUi, setHopUi] = useState<HopBarUi>(() => ({
+    scope: hopScope,
+    dismissedIds: loadDismissedHopIds(props.projectKey, roomId),
+    manualOpen: false,
+  }));
+  // Room/project switches take effect during render: read that room's dismissal
+  // record and reset any manual expansion immediately, before the effect syncs state.
+  const activeHopUi: HopBarUi = hopUi.scope === hopScope
+    ? hopUi
+    : { scope: hopScope, dismissedIds: loadDismissedHopIds(props.projectKey, roomId), manualOpen: false };
+  useEffect(() => {
+    setHopUi((prev) => prev.scope === hopScope
+      ? prev
+      : { scope: hopScope, dismissedIds: loadDismissedHopIds(props.projectKey, roomId), manualOpen: false });
+  }, [hopScope, props.projectKey, roomId]);
+  const allHopBlockedDismissed = hopBlocked.length > 0
+    && hopBlocked.every((m) => activeHopUi.dismissedIds.has(m.messageId));
+  const showHopBar = hopBlocked.length > 0 && (activeHopUi.manualOpen || !allHopBlockedDismissed);
+  const showHopChip = hopBlocked.length > 0 && allHopBlockedDismissed && !showHopBar;
   const scroll = useConversationScroll(roomId, threadId, visible, m => m.messageId);
   const activeSteeringMembers = useMemo(
     () =>
@@ -366,9 +420,15 @@ export function SteeringConsole(props: {
     if (el && typeof el.scrollIntoView === "function") el.scrollIntoView({ block: "center" });
   };
 
-  const focusComposer = (): void => {
-    const input = chatRef.current?.querySelector<HTMLTextAreaElement>(".sf-chat-compose textarea:not([disabled])");
-    if (input) input.focus({ preventScroll: true });
+  const dismissHopBar = (): void => {
+    const next = new Set(activeHopUi.dismissedIds);
+    for (const message of hopBlocked) next.add(message.messageId);
+    saveDismissedHopIds(props.projectKey, roomId, next);
+    setHopUi({ scope: hopScope, dismissedIds: next, manualOpen: false });
+  };
+
+  const reopenHopBar = (): void => {
+    setHopUi({ scope: hopScope, dismissedIds: activeHopUi.dismissedIds, manualOpen: true });
   };
 
   const openRoomSession = (link: RoomSessionLinkDto): void => {
@@ -420,6 +480,14 @@ export function SteeringConsole(props: {
               {activeSteeringMembers.length} 位成员 · 未 @ 默认发给项目经理，可 @ 成员或角色唤醒
             </small> : <small title={room?.topic}>{room?.topic || "项目专项讨论组"}</small>}
           </div>
+          {showHopChip && (
+            <button type="button" className="sf-chat-hop-chip"
+              aria-label={`${hopBlocked.length} 条待放行，点击展开提示`}
+              title={`有 ${hopBlocked.length} 条消息待放行，点击展开提示`}
+              onClick={reopenHopBar}>
+              {hopBlocked.length} 条待放行
+            </button>
+          )}
           <button
             ref={focusToggleRef}
             type="button"
@@ -441,18 +509,18 @@ export function SteeringConsole(props: {
             <Glyph name="plus" size={17} />
           </button>
         </header>
-        {hopBlocked.length > 0 && (
-          <div className="sf-chat-hopbar" role="status" aria-live="polite" data-count={hopBlocked.length}>
-            <div className="sf-chat-hopbar-text">
-              <strong>有 {hopBlocked.length} 条 BOT 消息达到自动流转上限，已停止自动派发，等你处理。</strong>
-              <span>
-                为防止 BOT 互聊，超过上限的消息已拦截：请点击对应消息下方的「仅放行本条一次」，或由你在本房间发送一条新消息。
-                仅放行某一条不会重置后续跳数上限，系统不会自动绕过。
-              </span>
-            </div>
+        {showHopBar && (
+          <div className="sf-chat-hopbar" role="status" aria-live="polite" data-count={hopBlocked.length}
+            title={HOP_BLOCKED_TITLE}>
+            <span className="sf-chat-hopbar-text">
+              有 {hopBlocked.length} 条 BOT 消息达到自动流转上限，待放行。
+            </span>
             <div className="sf-chat-hopbar-actions">
-              <button type="button" className="sf-btn sf-btn-sm" onClick={revealHopBlocked}>查看待处理消息</button>
-              <button type="button" className="sf-btn sf-btn-sm" onClick={focusComposer}>我来发新消息</button>
+              <button type="button" className="sf-btn sf-btn-sm" onClick={revealHopBlocked}>查看待处理</button>
+              <button type="button" className="sf-btn sf-btn-ghost sf-btn-sm sf-chat-hopbar-close"
+                aria-label="关闭提示" title="关闭提示" onClick={dismissHopBar}>
+                <Glyph name="close" size={14} />
+              </button>
             </div>
           </div>
         )}
