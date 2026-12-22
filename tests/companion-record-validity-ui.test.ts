@@ -235,7 +235,7 @@ describe("Home inbox — optional memory retention", () => {
     expect(screen.getByText("已保存为她确认的记忆记录（含有效期）")).toBeTruthy();
   });
 
-  it("keeps hostile proposal text inert with the date field present and does not add extra actions", async () => {
+  it("keeps hostile proposal text inert with the date field present and exposes only save/ignore/open actions", async () => {
     const hostile = '<img src=x onerror="window.__pwned=1">记忆正文<script>window.__pwned2=1</script>';
     renderHome(snapshotWith([{ ...MEMORY, messageId: "cm_fixture_hostile", text: hostile }]));
     const region = await inbox();
@@ -248,7 +248,7 @@ describe("Home inbox — optional memory retention", () => {
     expect(within(card).getByLabelText(/保留至/)).toBeTruthy();
     expect(within(card).queryByRole("textbox")).toBeNull();
     expect(within(card).queryByRole("combobox")).toBeNull();
-    expect(within(card).getAllByRole("button").map((button) => button.textContent)).toEqual(["核对并保存", "查看原对话"]);
+    expect(within(card).getAllByRole("button").map((button) => button.textContent)).toEqual(["核对并保存", "忽略", "查看原对话"]);
   });
 });
 

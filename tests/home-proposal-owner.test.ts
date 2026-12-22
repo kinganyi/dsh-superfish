@@ -6,7 +6,8 @@
  *   Journal "确认保存") still calls `CompanionStore.saveRecord` for memory/commitment/reflection.
  * - `POST /superfish/api/companion/proposal` is the owner-gated decision entry behind the
  *   homepage "忽略" button: the body names only `messageId` + `save|dismiss`; proposal text/kind/
- *   dueAt always come from the stored assistant message. Dismiss writes no record/tombstone.
+ *   dueAt always come from the stored assistant message. Dismiss persists a durable tombstone
+ *   (never deleting the message), excludes it from pending/snapshot, and blocks later saves.
  * - Pet principals, unauthenticated local callers and bare Bearer callers get 403 OWNER_REQUIRED
  *   with zero writes.
  */
@@ -151,7 +152,7 @@ describe("Homepage ordinary proposal confirm/ignore — owner-auth routes", () =
     expect(f.llmCalls()).toBe(0);
   });
 
-  it("owner confirms memory via /companion/save and commitment/reflection via /companion/proposal, while dismiss leaves the proposal pending and saves nothing", async () => {
+  it("owner confirms memory/commitment, persists dismiss for reflection, and cannot save a dismissed proposal or dismiss a saved one", async () => {
     const f = fixture();
     const memory = seedPending(f.store, "ok-memory", "记住：潮汐航标在海岸东侧", { kind: "memory", text: "潮汐航标在海岸东侧" });
     const commitment = seedPending(f.store, "ok-commitment", "记住：明天九点检查潮汐表", {
@@ -193,28 +194,44 @@ describe("Homepage ordinary proposal confirm/ignore — owner-auth routes", () =
     expect(retry.body.data).toEqual(savedCommitment.body.data);
     expect(f.store.records()).toHaveLength(2);
 
-    // Homepage "忽略": owner-gated dismiss validates the stored proposal but writes no record/tombstone.
+    // Homepage "忽略": owner-gated dismiss stores one tombstone and writes no record.
     const dismissed = await invokePanel(f.handler, OWNER_PEER, "POST", "/superfish/api/companion/proposal", {
       messageId: reflection.assistant.id, decision: "dismiss",
     });
     expect(dismissed.status).toBe(200);
-    expect(dismissed.body).toEqual({ ...dismissed.body, ok: true, data: { decision: "dismissed", messageId: reflection.assistant.id } });
+    expect(dismissed.body.data).toEqual({
+      decision: "dismissed", messageId: reflection.assistant.id, dismissedAt: expect.any(String),
+    });
     expect(f.store.records()).toHaveLength(2);
     const stillPending = f.store.getMessage(reflection.assistant.id)!;
+    expect(stillPending.proposalDismissed).toBe(true);
     expect(stillPending.proposal).toEqual({ kind: "reflection", text: "先确认结论，再补充依据" });
     expect(stillPending.savedRecordId).toBeUndefined();
+    expect(f.store.pendingProposals()).toEqual([]);
 
-    // After ignoring, the owner can still confirm it later from the homepage; errors map cleanly.
+    const dismissedAgain = await invokePanel(f.handler, OWNER_PEER, "POST", "/superfish/api/companion/proposal", {
+      messageId: reflection.assistant.id, decision: "dismiss",
+    });
+    expect(dismissedAgain.status).toBe(200);
+    expect(dismissedAgain.body.data).toEqual(dismissed.body.data);
+
+    // After ignoring, neither proposal-save nor /companion/save with the messageId can bind a record.
     const laterSave = await invokePanel(f.handler, OWNER_PEER, "POST", "/superfish/api/companion/proposal", {
       messageId: reflection.assistant.id, decision: "save",
     });
-    expect(laterSave.status).toBe(200);
-    expect(laterSave.body.data.record).toMatchObject({ kind: "reflection", text: "先确认结论，再补充依据" });
-    expect(f.store.records()).toHaveLength(3);
-    expect(f.store.getMessage(reflection.assistant.id)?.savedRecordId).toBe(laterSave.body.data.record.id);
+    expect(laterSave.status).toBe(409);
+    expect(laterSave.body).toMatchObject({ ok: false, error: { code: "CONFLICT" } });
+    const directSave = await invokePanel(f.handler, OWNER_PEER, "POST", "/superfish/api/companion/save", {
+      kind: "reflection", text: "先确认结论，再补充依据", messageId: reflection.assistant.id,
+    });
+    expect(directSave.status).toBe(409);
+    expect(directSave.body).toMatchObject({ ok: false, error: { code: "CONFLICT" } });
+    expect(f.store.records()).toHaveLength(2);
+    expect(f.store.getMessage(reflection.assistant.id)?.savedRecordId).toBeUndefined();
 
+    // A saved proposal can no longer be dismissed.
     const conflict = await invokePanel(f.handler, OWNER_PEER, "POST", "/superfish/api/companion/proposal", {
-      messageId: reflection.assistant.id, decision: "dismiss",
+      messageId: commitment.assistant.id, decision: "dismiss",
     });
     expect(conflict.status).toBe(409);
     expect(conflict.body).toMatchObject({ ok: false, error: { code: "CONFLICT" } });
@@ -228,7 +245,7 @@ describe("Homepage ordinary proposal confirm/ignore — owner-auth routes", () =
     });
     expect(invalid.status).toBe(400);
     expect(invalid.body).toMatchObject({ ok: false, error: { code: "INVALID" } });
-    expect(f.store.records()).toHaveLength(3);
+    expect(f.store.records()).toHaveLength(2);
     expect(f.llmCalls()).toBe(0);
   });
 });

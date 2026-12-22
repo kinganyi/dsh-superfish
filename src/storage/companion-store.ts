@@ -11,6 +11,7 @@ import {
   type CompanionMessage,
   type CompanionPage,
   type CompanionPendingProposal,
+  type CompanionProposalDismissal,
   type CompanionPreferences,
   type CompanionProfile,
   type CompanionProposal,
@@ -108,6 +109,28 @@ function dueDate(value: string): string {
   return date.length === 10 ? date : new Date(date).toISOString();
 }
 
+const DISMISSAL_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$/;
+const DISMISSAL_STAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
+
+function dismissalMessageId(value: unknown): string {
+  if (typeof value !== "string" || !DISMISSAL_ID.test(value)) {
+    throw new CompanionError("INVALID", "消息标识无效。");
+  }
+  return value;
+}
+
+/** Only canonical 24-character UTC instants can cross the dismissal table CHECK. */
+function dismissalStamp(value: unknown): string {
+  if (typeof value !== "string" || !DISMISSAL_STAMP.test(value)) {
+    throw new CompanionError("INVALID", "忽略时间无效。");
+  }
+  const ms = Date.parse(value);
+  if (!Number.isFinite(ms) || new Date(ms).toISOString() !== value) {
+    throw new CompanionError("INVALID", "忽略时间无效。");
+  }
+  return value;
+}
+
 const VALIDITY_DAY = /^(\d{4})-(\d{2})-(\d{2})$/;
 const VALIDITY_INSTANT = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?(Z|([+-])(\d{2}):(\d{2}))$/;
 
@@ -199,16 +222,27 @@ function asThread(row: Row): CompanionThread {
 }
 
 const messageQuery = `
-  SELECT m.*, r.id AS saved_record_id FROM sf_companion_messages m
+  SELECT m.*, r.id AS saved_record_id, d.dismissed_at AS proposal_dismissed_at FROM sf_companion_messages m
   LEFT JOIN sf_companion_records r ON r.message_id=m.id AND r.current=1
+  LEFT JOIN sf_companion_proposal_dismissals d ON d.message_id=m.id
 `;
 
 function asMessage(row: Row): CompanionMessage {
   return {
     ...parseJsonSafe<Partial<CompanionReply>>(row.details, {}),
     ...(row.saved_record_id ? { savedRecordId: String(row.saved_record_id) } : {}),
+    proposalDismissed: row.proposal_dismissed_at != null,
     id: String(row.id), threadId: String(row.thread_id), role: row.role === "user" ? "user" : "assistant",
     createdAt: String(row.created_at), text: String(row.text),
+  };
+}
+
+function asDismissal(row: Row): CompanionProposalDismissal {
+  const note = strOrNull(row.note);
+  return {
+    messageId: String(row.message_id),
+    dismissedAt: String(row.dismissed_at),
+    ...(note === null ? {} : { note }),
   };
 }
 
@@ -309,6 +343,67 @@ export class CompanionStore {
   }
 
   /**
+   * Persist the owner's decision to ignore one ordinary pending proposal. This is a trusted
+   * store API with no owner/actor parameter: owner authentication stays at the route. The
+   * original assistant message and its proposal details are never changed or deleted.
+   * Repeating the call returns the existing tombstone without rewriting it.
+   */
+  dismissPendingProposal(
+    messageId: string,
+    options: { readonly note?: string; readonly now?: string } = {},
+  ): CompanionProposalDismissal {
+    const id = dismissalMessageId(messageId);
+    if (typeof options !== "object" || options === null || Array.isArray(options)) {
+      throw new CompanionError("INVALID", "忽略请求格式无效。");
+    }
+    const rawNote = options.note;
+    const note = rawNote === undefined ? null : stringValue(rawNote, 500, "备注").trim();
+    const now = options.now === undefined ? this.nowStamp() : dismissalStamp(options.now);
+    return inImmediateTx(this.db, () => {
+      const existing = this.db.prepare(
+        "SELECT * FROM sf_companion_proposal_dismissals WHERE message_id=?",
+      ).get(id);
+      if (existing) return asDismissal(existing);
+      const source = this.db.prepare(
+        "SELECT role, details FROM sf_companion_messages WHERE id=?",
+      ).get(id);
+      if (!source || source.role !== "assistant") {
+        throw new CompanionError("NOT_FOUND", "没有找到这条 SuperFish 回复。");
+      }
+      let details: Record<string, unknown> | null = null;
+      try {
+        const parsed: unknown = JSON.parse(String(source.details ?? "null"));
+        if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+          details = parsed as Record<string, unknown>;
+        }
+      } catch {
+        details = null;
+      }
+      const rawProposal = details?.proposal;
+      const pending = parseStoredProposal(rawProposal);
+      if (!pending) {
+        if (rawProposal !== undefined && rawProposal !== null) {
+          throw new CompanionError("INVALID", "无法识别这项建议。");
+        }
+        throw new CompanionError("NOT_FOUND", "这条回复没有待确认的建议。");
+      }
+      if (pending.kind !== "memory" && pending.kind !== "commitment" && pending.kind !== "reflection") {
+        throw new CompanionError("INVALID", "这项建议会影响 SuperFish 设置，请使用对应的设置确认入口。");
+      }
+      const saved = this.db.prepare(
+        "SELECT id FROM sf_companion_records WHERE message_id=? AND current=1",
+      ).get(id);
+      if (saved) throw new CompanionError("CONFLICT", "这条建议已经保存，可在 SuperFish 主页管理。");
+      this.db.prepare(
+        "INSERT INTO sf_companion_proposal_dismissals(message_id,dismissed_at,note) VALUES (?,?,?)",
+      ).run(id, now, note);
+      return asDismissal(this.db.prepare(
+        "SELECT * FROM sf_companion_proposal_dismissals WHERE message_id=?",
+      ).get(id)!);
+    });
+  }
+
+  /**
    * Read-only provenance lookup: the owning thread id of a message, or null when it is gone.
    * Returns no message text, details or sources; used by owner-trusted forget propagation.
    */
@@ -321,8 +416,8 @@ export class CompanionStore {
   /**
    * Read-only owner-home list of ordinary pending proposals (memory/commitment/reflection).
    * Settings proposals, already-saved messages, malformed details and invalid proposals are
-   * skipped. Only display fields are projected; no conversation body or source excerpts leave
-   * this query. A locally ignored proposal remains pending here because dismiss is not persisted.
+   * skipped. Persisted owner dismissals are excluded too. Only display fields are projected;
+   * no conversation body or source excerpts leave this query.
    */
   pendingProposals(options: { readonly limit?: number } = {}): CompanionPendingProposal[] {
     const requested = options.limit;
@@ -335,8 +430,10 @@ export class CompanionStore {
       FROM sf_companion_messages m
       JOIN sf_companion_threads t ON t.id = m.thread_id
       LEFT JOIN sf_companion_records r ON r.message_id = m.id AND r.current = 1
+      LEFT JOIN sf_companion_proposal_dismissals d ON d.message_id = m.id
       WHERE m.role = 'assistant'
         AND r.id IS NULL
+        AND d.message_id IS NULL
         AND m.details IS NOT NULL
         AND CASE WHEN json_valid(m.details) THEN json_extract(m.details, '$.proposal') END IS NOT NULL
       ORDER BY m.created_at DESC, m.seq DESC
@@ -530,11 +627,18 @@ export class CompanionStore {
       }
       const nowMs = this.nowMs();
       if (messageId !== null && !prev) {
-        if (!this.getMessage(stringValue(messageId, 128, "消息标识"))) {
+        const sourceMessageId = stringValue(messageId, 128, "消息标识");
+        const dismissed = this.db.prepare(
+          "SELECT 1 FROM sf_companion_proposal_dismissals WHERE message_id=?",
+        ).get(sourceMessageId);
+        if (dismissed) {
+          throw new CompanionError("CONFLICT", "这条建议已被忽略，不能保存。");
+        }
+        if (!this.getMessage(sourceMessageId)) {
           throw new CompanionError("NOT_FOUND", "来源消息已不存在。");
         }
         const source = this.db.prepare("SELECT * FROM sf_companion_records WHERE message_id=? AND current=1")
-          .get(messageId);
+          .get(sourceMessageId);
         if (source) {
           const existing = asRecord(source, nowMs);
           if (existing.kind === kind && existing.text === text && existing.dueAt === deadline
@@ -639,7 +743,7 @@ export class CompanionStore {
       exportedAt: nowIso(),
       profile: this.profile(),
       threads: this.db.prepare("SELECT * FROM sf_companion_threads ORDER BY created_at,id").all().map(asThread),
-      messages: this.db.prepare("SELECT * FROM sf_companion_messages ORDER BY seq").all().map(asMessage),
+      messages: this.db.prepare(messageQuery + " ORDER BY m.seq").all().map(asMessage),
       records: this.db.prepare("SELECT * FROM sf_companion_records WHERE current=1 ORDER BY seq").all().map((row) => asRecord(row, nowMs)),
       revisions: this.db.prepare("SELECT * FROM sf_companion_records WHERE current=0 ORDER BY seq").all().map((row) => asRecord(row, nowMs)),
     };

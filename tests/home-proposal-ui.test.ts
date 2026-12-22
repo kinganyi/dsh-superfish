@@ -2,8 +2,9 @@
 /**
  * Gate1 P1-1b homepage UI evidence: ordinary memory/commitment/reflection proposals keep both
  * owner-session actions. "核对并保存" still prepares the editable draft for the Journal modal
- * (which saves through owner-gated /companion/save), and "忽略" calls the owner-gated dismiss
- * callback and only collapses the card without saving a record.
+ * (which saves through owner-gated /companion/save), and "忽略" calls the owner-gated persistent
+ * dismiss callback. A dismissed proposal is no longer actionable in this message; its prose,
+ * sources and copy action stay intact. Setting proposals keep their local collapse path.
  */
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { createElement } from "react";
@@ -75,17 +76,17 @@ describe("Homepage Conversation proposal actions", () => {
     }
   });
 
-  it("忽略 goes through the owner-auth dismiss callback, hides the card without saving, and keeps it reopenable", async () => {
+  it("忽略 goes through the owner-auth dismiss callback, hides the card without saving, and offers no reopen/manual-save path", async () => {
     const { save, dismiss } = renderConversation(assistant({ kind: "memory", text: "潮汐航标在海岸东侧" }));
     fireEvent.click(screen.getByRole("button", { name: "忽略" }));
     await waitFor(() => expect(dismiss).toHaveBeenCalledWith("cm_prop_1"));
     await waitFor(() => expect(screen.queryByRole("button", { name: "核对并保存" })).toBeNull());
     expect(screen.queryByRole("button", { name: "忽略" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "查看建议" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "存为记录" })).toBeNull();
+    expect(screen.getByText("东岸的潮汐航标，等你确认后我会记住。")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "复制" })).toBeTruthy();
     expect(save).not.toHaveBeenCalled();
-    // Ignoring does not persist a tombstone: the suggestion can be reopened and saved later.
-    fireEvent.click(screen.getByRole("button", { name: "查看建议" }));
-    expect(screen.getByRole("button", { name: "核对并保存" })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "忽略" })).toBeTruthy();
   });
 
   it("keeps the card visible when the owner-auth dismiss fails, so the suggestion is never silently dropped", async () => {

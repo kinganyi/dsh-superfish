@@ -29,6 +29,8 @@ export interface CompanionReply {
 
 export interface CompanionMessage {
   readonly savedRecordId?: string;
+  /** A persisted owner dismissal hides the proposal UI; text, sources and details stay intact. */
+  readonly proposalDismissed: boolean;
   readonly id: string;
   readonly threadId: string;
   readonly role: "user" | "assistant";
@@ -50,6 +52,13 @@ export interface CompanionPendingProposal {
   readonly text: string;
   readonly dueAt?: string;
   readonly createdAt: string;
+}
+
+/** Durable, append-only owner dismissal of one ordinary proposal (no original text stored here). */
+export interface CompanionProposalDismissal {
+  readonly messageId: string;
+  readonly dismissedAt: string;
+  readonly note?: string;
 }
 
 export interface CompanionPreferences {

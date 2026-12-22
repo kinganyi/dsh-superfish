@@ -345,15 +345,19 @@ describe("CompanionStore.pendingProposals", () => {
     expect(store.records()).toHaveLength(2);
   });
 
-  it("dismiss writes nothing and the dismissed proposal stays pending (no persisted dismissed state)", () => {
+  it("dismiss persists one durable tombstone, removes the pending item and leaves the original message untouched", () => {
     const { db, store } = openStore();
     const turn = seedPending(store, "dismiss-1", { kind: "reflection", text: "先确认结论，再补充依据" });
     const before = dump(db);
-    expect(decideDesktopProposal(store, { messageId: turn.assistant.id, decision: "dismiss" }))
-      .toEqual({ decision: "dismissed", messageId: turn.assistant.id });
+    const result = decideDesktopProposal(store, { messageId: turn.assistant.id, decision: "dismiss" });
+    expect(result).toMatchObject({ decision: "dismissed", messageId: turn.assistant.id, dismissedAt: expect.any(String) });
     expect(store.records()).toHaveLength(0);
     expect(dump(db)).toEqual(before);
-    expect(store.pendingProposals().map((item) => item.messageId)).toEqual([turn.assistant.id]);
+    expect(store.pendingProposals()).toEqual([]);
+    expect(store.getMessage(turn.assistant.id)?.proposalDismissed).toBe(true);
+    expect(store.getMessage(turn.assistant.id)?.proposal).toEqual({ kind: "reflection", text: "先确认结论，再补充依据" });
+    expect(db.prepare("SELECT message_id FROM sf_companion_proposal_dismissals").all())
+      .toEqual([{ message_id: turn.assistant.id }]);
   });
 });
 

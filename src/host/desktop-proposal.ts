@@ -1,7 +1,7 @@
 /**
  * Owner decision for a pending SuperFish companion proposal. Text/kind/dueAt come only from the
- * stored assistant message. Retained as a trusted in-process helper (pure function tests); the
- * desktop pairing HTTP write route is retired (410) and this module must not be wired to it.
+ * stored assistant message. Retained as a trusted in-process helper; the desktop pairing HTTP
+ * write route is retired (410) and this module must not be wired to it.
  */
 import { CompanionError, type CompanionRecord } from "../domain/companion.ts";
 import type { CompanionStore } from "../storage/companion-store.ts";
@@ -15,7 +15,7 @@ export interface DesktopProposalRequest {
 
 export type DesktopProposalResult =
   | { readonly decision: "saved"; readonly record: CompanionRecord }
-  | { readonly decision: "dismissed"; readonly messageId: string };
+  | { readonly decision: "dismissed"; readonly messageId: string; readonly dismissedAt: string };
 
 const ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$/;
 
@@ -59,7 +59,11 @@ export function decideDesktopProposal(store: CompanionStore, input: DesktopPropo
   }
   if (input.decision === "dismiss") {
     if (message.savedRecordId) throw new CompanionError("CONFLICT", "这条建议已经保存，可在 SuperFish 主页管理。");
-    return { decision: "dismissed", messageId: input.messageId };
+    const dismissed = store.dismissPendingProposal(input.messageId);
+    return { decision: "dismissed", messageId: dismissed.messageId, dismissedAt: dismissed.dismissedAt };
+  }
+  if (message.proposalDismissed) {
+    throw new CompanionError("CONFLICT", "这条建议已被忽略，不能保存。");
   }
   if (pending.kind !== "memory" && input.validUntil !== undefined && input.validUntil !== null) {
     throw new CompanionError("INVALID", "只有记忆可以设置保留期限。");

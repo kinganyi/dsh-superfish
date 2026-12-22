@@ -42,7 +42,7 @@ export const personal = {
   history: (id: string) => request<CompanionRecord[]>("/history?id=" + encodeURIComponent(id)),
   save: (body: CompanionRecordInput) => request<CompanionRecord>("/save", body),
   proposal: (body: { messageId: string; decision: "save" | "dismiss"; validUntil?: string | null }) =>
-    request<{ readonly decision: "saved"; readonly record: CompanionRecord } | { readonly decision: "dismissed"; readonly messageId: string }>("/proposal", body),
+    request<{ readonly decision: "saved"; readonly record: CompanionRecord } | { readonly decision: "dismissed"; readonly messageId: string; readonly dismissedAt: string }>("/proposal", body),
   preferences: (body: CompanionPreferences) => request<CompanionProfile>("/preferences", body),
   // Legacy/disabled hosts return a boolean; V2-enabled hosts return a propagation report.
   forget: (id: string) => request<boolean | CompanionForgetReport>("/forget", {id}),

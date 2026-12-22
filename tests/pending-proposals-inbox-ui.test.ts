@@ -81,7 +81,7 @@ beforeEach(() => {
 afterEach(() => cleanup());
 
 describe("Home pending-proposal inbox", () => {
-  it("renders the section with count, kind badges, text, source titles, time, dueAt and both actions", async () => {
+  it("renders the section with count, kind badges, text, source titles, time, dueAt and all three actions", async () => {
     renderHome(snapshotWith([COMMITMENT, MEMORY, REFLECTION]));
     const region = await inbox();
     expect(within(region).getByRole("heading", { name: /待你确认的记忆建议/ })).toBeTruthy();
@@ -100,8 +100,11 @@ describe("Home pending-proposal inbox", () => {
     expect(times[0]!.getAttribute("datetime")).toBe(COMMITMENT.createdAt);
     expect(times[0]!.textContent).not.toBe("");
     expect(within(region).getAllByRole("button", { name: "核对并保存" })).toHaveLength(3);
+    expect(within(region).getAllByRole("button", { name: "忽略" })).toHaveLength(3);
+    expect(within(region).getAllByRole("button", { name: "忽略" })[0]!.getAttribute("title"))
+      .toBe("忽略后不再提示，原对话正文仍保留");
     expect(within(region).getAllByRole("button", { name: "查看原对话" })).toHaveLength(3);
-    expect(within(region).getByText("也可以打开原对话查看全部建议。")).toBeTruthy();
+    expect(within(region).getByText("也可以打开原对话查看全文；忽略后不再提示，原对话正文仍保留。")).toBeTruthy();
     // Inbox sits below the composer/prompts and above the recent-conversation desk.
     const composer = region.previousElementSibling;
     expect(composer?.className).toContain("sf-hm-prompts");
@@ -231,7 +234,7 @@ describe("Home pending-proposal inbox", () => {
     expect(screen.getByText("已保存为她确认的记忆记录")).toBeTruthy();
   });
 
-  it("has no edit input and no permanent ignore/delete action, and renders proposal text as inert text", async () => {
+  it("has no edit input/delete action, offers persistent 忽略, and renders proposal text as inert text", async () => {
     const hostile = '<img src=x onerror="window.__pwned=1">记忆正文<script>window.__pwned2=1</script>';
     const hostileItem: CompanionPendingProposal = {
       messageId: "cm_fixture_hostile", threadId: "ct_fixture_hostile", threadTitle: "安全测试", kind: "memory",
@@ -246,8 +249,8 @@ describe("Home pending-proposal inbox", () => {
     expect((window as unknown as Record<string, unknown>).__pwned2).toBeUndefined();
     expect(within(region).queryByRole("textbox")).toBeNull();
     expect(within(region).queryByRole("combobox")).toBeNull();
-    expect(within(region).queryByRole("button", { name: /忽略|删除|移除|编辑/ })).toBeNull();
-    expect(within(region).getAllByRole("button").map((button) => button.textContent)).toEqual(["核对并保存", "查看原对话"]);
+    expect(within(region).queryByRole("button", { name: /删除|移除|编辑/ })).toBeNull();
+    expect(within(region).getAllByRole("button").map((button) => button.textContent)).toEqual(["核对并保存", "忽略", "查看原对话"]);
   });
 
   it("tolerates a legacy snapshot without pendingProposals and hides the inbox", async () => {

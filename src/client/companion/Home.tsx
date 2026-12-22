@@ -88,6 +88,7 @@ export function Home(props:Props):ReactNode {
   const [drafts,setDrafts]=useState<Record<string,string>>({});
   const [validity,setValidity]=useState<Record<string,string>>({});
   const [savingSuggestion,setSavingSuggestion]=useState<string|null>(null);
+  const [dismissingSuggestion,setDismissingSuggestion]=useState<string|null>(null);
   const [pending,setPending]=useState("");
   const [reading,setReading]=useState(false);
   const controller=useRef<AbortController|null>(null);
@@ -96,8 +97,10 @@ export function Home(props:Props):ReactNode {
   const seq=useRef(0);
   const current=useRef(0);
   const savingSuggestionRef=useRef<string|null>(null);
+  const dismissingSuggestionRef=useRef<string|null>(null);
   const {notice,error,setNotice,setError}=useFeedback();
   const busy=!!pending||reading;
+  const decidingSuggestion=savingSuggestion!==null||dismissingSuggestion!==null;
   const inside=!!thread||!!pending||quick;
   const key=thread?.id??"new";
   const input=drafts[key] ?? "";
@@ -192,13 +195,23 @@ export function Home(props:Props):ReactNode {
     return true;
   };
   const dismissProposal=async(messageId:string)=>{
-    const result=await personal.proposal({messageId,decision:"dismiss"});
-    if(!result.ok) {setError(result);return false;}
-    setNotice("已忽略这条建议，未保存记录。");
-    return true;
+    setError(null);
+    try{
+      const result=await personal.proposal({messageId,decision:"dismiss"});
+      if(!result.ok) {setError(result);return false;}
+      setData(prev=>prev?{...prev,pendingProposals:(prev.pendingProposals??[]).filter(p=>p.messageId!==messageId)}:prev);
+      setItems(prev=>prev.map(m=>m.id===messageId?{...m,proposalDismissed:true}:m));
+      setValidity(prev=>{if(!(messageId in prev))return prev;const next={...prev};delete next[messageId];return next;});
+      setNotice("已忽略这条建议，之后不再提示；原对话正文仍保留。");
+      void refresh();
+      return true;
+    }catch{
+      setError({code:"COMPANION_ERROR",message:"忽略没有完成，请稍后重试。"});
+      return false;
+    }
   };
   const saveSuggestion=async(item:CompanionPendingProposal)=>{
-    if(busy||savingSuggestionRef.current)return;
+    if(busy||savingSuggestionRef.current||dismissingSuggestionRef.current)return;
     savingSuggestionRef.current=item.messageId;
     setSavingSuggestion(item.messageId);
     setError(null);
@@ -217,8 +230,20 @@ export function Home(props:Props):ReactNode {
       setSavingSuggestion(null);
     }
   };
+  const dismissSuggestion=async(item:CompanionPendingProposal)=>{
+    if(busy||savingSuggestionRef.current||dismissingSuggestionRef.current)return;
+    dismissingSuggestionRef.current=item.messageId;
+    setDismissingSuggestion(item.messageId);
+    setError(null);
+    try{
+      await dismissProposal(item.messageId);
+    }finally{
+      dismissingSuggestionRef.current=null;
+      setDismissingSuggestion(null);
+    }
+  };
   const openSuggestion=(item:CompanionPendingProposal)=>{
-    if(busy||savingSuggestionRef.current)return;
+    if(busy||savingSuggestionRef.current||dismissingSuggestionRef.current)return;
     void open({id:item.threadId,title:item.threadTitle,createdAt:item.createdAt,updatedAt:item.createdAt});
   };
   const controls = <div className="sf-hm-tools">
@@ -277,7 +302,7 @@ export function Home(props:Props):ReactNode {
           <div className="sf-hm-inbox-head">
             <h2 className="sf-hm-inbox-title" id="sf-hm-inbox-title"><Glyph name="book"/>待你确认的记忆建议
               <span className="sf-hm-inbox-count" title={`${suggestions.length} 条待确认`}>{suggestions.length}</span></h2>
-            <small className="sf-hm-inbox-hint">也可以打开原对话查看全部建议。</small>
+            <small className="sf-hm-inbox-hint">也可以打开原对话查看全文；忽略后不再提示，原对话正文仍保留。</small>
           </div>
           <ul className="sf-hm-inbox-list">
             {suggestions.map(item=><li className="sf-hm-suggestion" key={item.messageId}>
@@ -293,18 +318,21 @@ export function Home(props:Props):ReactNode {
                   <label htmlFor={`sf-hm-validity-${item.messageId}`}>保留至（选填）</label>
                   <input id={`sf-hm-validity-${item.messageId}`} type="date" className="sf-input"
                     title="按 UTC 当日 23:59:59 结束；留空表示长期有效"
-                    value={validity[item.messageId]??""} disabled={busy||savingSuggestion!==null}
+                    value={validity[item.messageId]??""} disabled={busy||decidingSuggestion}
                     onChange={e=>{const value=e.target.value;setValidity(prev=>{const next={...prev};if(value)next[item.messageId]=value;else delete next[item.messageId];return next;});}}/>
                   {validity[item.messageId] && <button type="button" className="sf-btn sf-btn-sm sf-btn-ghost"
-                    disabled={busy||savingSuggestion!==null}
+                    disabled={busy||decidingSuggestion}
                     onClick={()=>setValidity(prev=>{const next={...prev};delete next[item.messageId];return next;})}>清除</button>}
                 </div>
                 <small className="sf-hm-muted">留空表示长期有效；过期后不再进入回答，仍可到“记录”里查看或续期。</small>
               </>}
               <div className="sf-hm-row sf-hm-suggestion-actions">
-                <button type="button" className="sf-btn sf-btn-sm sf-btn-primary" disabled={busy||savingSuggestion!==null}
+                <button type="button" className="sf-btn sf-btn-sm sf-btn-primary" disabled={busy||decidingSuggestion}
                   aria-busy={savingSuggestion===item.messageId||undefined} onClick={()=>void saveSuggestion(item)}>核对并保存</button>
-                <button type="button" className="sf-btn sf-btn-sm sf-btn-ghost" disabled={busy||savingSuggestion!==null}
+                <button type="button" className="sf-btn sf-btn-sm sf-btn-ghost" disabled={busy||decidingSuggestion}
+                  title="忽略后不再提示，原对话正文仍保留"
+                  aria-busy={dismissingSuggestion===item.messageId||undefined} onClick={()=>void dismissSuggestion(item)}>忽略</button>
+                <button type="button" className="sf-btn sf-btn-sm sf-btn-ghost" disabled={busy||decidingSuggestion}
                   onClick={()=>openSuggestion(item)}>查看原对话</button>
               </div>
             </li>)}

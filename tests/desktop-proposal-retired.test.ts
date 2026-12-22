@@ -180,12 +180,26 @@ describe("DesktopPresenceExporter — retired /v1/chat/proposal", () => {
 describe("decideDesktopProposal — trusted in-process helper only", () => {
   it("keeps dismiss/save/idempotency/conflict/settings semantics on stored proposals", () => {
     const store = memoryStore("proposal-pure");
+    const dismissedTurn = seedPending(store, { kind: "memory", text: "潮汐航标在海岸东侧" }, "pure-dismiss");
+    const dismissedId = dismissedTurn.assistant.id;
+
+    const dismissed = decideDesktopProposal(store, { messageId: dismissedId, decision: "dismiss" });
+    expect(dismissed).toMatchObject({ decision: "dismissed", messageId: dismissedId, dismissedAt: expect.any(String) });
+    expect(store.records()).toHaveLength(0);
+    expect(store.getMessage(dismissedId)?.proposal).toEqual({ kind: "memory", text: "潮汐航标在海岸东侧" });
+    expect(store.getMessage(dismissedId)?.proposalDismissed).toBe(true);
+    expect(decideDesktopProposal(store, { messageId: dismissedId, decision: "dismiss" })).toEqual(dismissed);
+    try {
+      decideDesktopProposal(store, { messageId: dismissedId, decision: "save" });
+      throw new Error("dismissed proposal must not save");
+    } catch (error) {
+      expect(error).toBeInstanceOf(CompanionError);
+      expect((error as CompanionError).code).toBe("CONFLICT");
+    }
+    expect(store.records()).toHaveLength(0);
+
     const turn = seedPending(store, { kind: "memory", text: "潮汐航标在海岸东侧" }, "pure-1");
     const messageId = turn.assistant.id;
-
-    expect(decideDesktopProposal(store, { messageId, decision: "dismiss" })).toEqual({ decision: "dismissed", messageId });
-    expect(store.records()).toHaveLength(0);
-    expect(store.getMessage(messageId)?.proposal).toEqual({ kind: "memory", text: "潮汐航标在海岸东侧" });
 
     const saved = decideDesktopProposal(store, { messageId, decision: "save" });
     expect(saved.decision).toBe("saved");

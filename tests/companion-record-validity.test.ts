@@ -95,24 +95,26 @@ function ftsMatches(db: SqlDatabase, query: string): number[] {
     .all(plan.matchExpr).map((row) => Number(row.rowid));
 }
 
-describe("migration 0031 (control v31; chain now v33) — companion record validity", () => {
-  it("M1: manifest is control v33 / 46 SQL files with additive 0031 and 0032 migrations after 0030", () => {
+describe("migration 0031 (control v31; chain now v34) — companion record validity", () => {
+  it("M1: manifest is control v34 / 47 SQL files with additive 0031 and 0032 migrations after 0030", () => {
     const control = loadMigrations("control");
-    expect(control).toHaveLength(33);
+    expect(control).toHaveLength(34);
     expect(control[30]!.name).toBe(MIGRATION_NAME);
     expect(control[30]!.version).toBe(31);
     expect(control[31]!.name).toBe("0032_v47_companion_capability_invocations.sql");
     expect(control[31]!.version).toBe(32);
     expect(control[32]!.name).toBe("0033_v48_companion_capability_owner_confirm.sql");
     expect(control[32]!.version).toBe(33);
+    expect(control[33]!.name).toBe("0034_v49_companion_proposal_dismissals.sql");
+    expect(control[33]!.version).toBe(34);
     expect(control[29]!.name).toBe("0030_v45_companion_capability_registry.sql");
     expect(loadMigrations("memory")).toHaveLength(9);
     expect(loadMigrations("corpus")).toHaveLength(4);
-    expect(control.length + 9 + 4).toBe(46);
+    expect(control.length + 9 + 4).toBe(47);
 
     const db = openDb(":memory:");
-    expect(ensureMigrations(db, "control")).toEqual({ applied: 33, version: 33 });
-    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(33);
+    expect(ensureMigrations(db, "control")).toEqual({ applied: 34, version: 34 });
+    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(34);
     expect(db.prepare("PRAGMA integrity_check").get()?.integrity_check).toBe("ok");
     expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
     const columns = db.prepare("PRAGMA table_info(sf_companion_records)").all().map((row) => String(row.name));
@@ -121,6 +123,8 @@ describe("migration 0031 (control v31; chain now v33) — companion record valid
       "SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name='sf_companion_records' ORDER BY name",
     ).all().map((row) => String(row.name));
     expect(triggers).toEqual([
+      "trg_sf_companion_records_not_dismissed_bi",
+      "trg_sf_companion_records_not_dismissed_bu",
       "trg_sf_companion_records_validity_bi",
       "trg_sf_companion_records_validity_bu",
     ]);
@@ -151,7 +155,7 @@ describe("migration 0031 (control v31; chain now v33) — companion record valid
       .toEqual({ kind: "memory", valid_until: FUTURE });
   });
 
-  it("M3: a real v30 database upgrades to v33 losslessly; old records/history/FTS stay intact with validUntil=null", () => {
+  it("M3: a real v30 database upgrades to v34 losslessly; old records/history/FTS stay intact with validUntil=null", () => {
     const dir = tempDir();
     const file = join(dir, "control.sqlite");
     const raw = openDb(file);
@@ -184,8 +188,8 @@ describe("migration 0031 (control v31; chain now v33) — companion record valid
     expect(Number(raw.prepare("PRAGMA user_version").get()?.user_version)).toBe(30);
 
     const resumed = openDb(file);
-    expect(ensureMigrations(resumed, "control")).toEqual({ applied: 3, version: 33 });
-    expect(Number(resumed.prepare("PRAGMA user_version").get()?.user_version)).toBe(33);
+    expect(ensureMigrations(resumed, "control")).toEqual({ applied: 4, version: 34 });
+    expect(Number(resumed.prepare("PRAGMA user_version").get()?.user_version)).toBe(34);
     expect(resumed.prepare("PRAGMA integrity_check").get()?.integrity_check).toBe("ok");
     expect(resumed.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
     expect(resumed.prepare(`SELECT ${oldCols} FROM sf_companion_records ORDER BY seq`).all()).toEqual(beforeRecords);
@@ -196,7 +200,7 @@ describe("migration 0031 (control v31; chain now v33) — companion record valid
     }
     expect(resumed.prepare("SELECT rowid, tokens FROM sf_companion_recall ORDER BY rowid").all()).toEqual(beforeFts);
     expect(ftsMatches(resumed, "旧记录")).toEqual([Number(current.lastInsertRowid)]);
-    expect(ensureMigrations(resumed, "control")).toEqual({ applied: 0, version: 33 });
+    expect(ensureMigrations(resumed, "control")).toEqual({ applied: 0, version: 34 });
 
     const store = new CompanionStore(resumed, () => T0);
     const listed = store.records();
@@ -569,8 +573,10 @@ describe("proposal/route validUntil handling (owner-auth)", () => {
     const ok = decideDesktopProposal(store, { messageId: commitment.assistant.id, decision: "save", validUntil: null });
     expect(ok).toMatchObject({ decision: "saved", record: { kind: "commitment", dueAt: "2026-12-30T00:00:00.000Z", validUntil: null } });
     const dismissed = decideDesktopProposal(store, { messageId: reflection.assistant.id, decision: "dismiss" });
-    expect(dismissed).toEqual({ decision: "dismissed", messageId: reflection.assistant.id });
-    expect(store.pendingProposals().map((p) => p.messageId).sort()).toEqual([memory.assistant.id, reflection.assistant.id].sort());
+    expect(dismissed).toMatchObject({
+      decision: "dismissed", messageId: reflection.assistant.id, dismissedAt: expect.any(String),
+    });
+    expect(store.pendingProposals().map((p) => p.messageId)).toEqual([memory.assistant.id]);
   });
 
   it("owner POST /companion/proposal persists memory validUntil, normalizes dates and rejects invalid/non-memory/dismiss attempts", async () => {

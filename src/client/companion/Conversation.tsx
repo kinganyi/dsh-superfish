@@ -19,7 +19,8 @@ interface Props {
 }
 function Entry({item,save,dismiss,apply,inspect,pending}: Pick<Props,"save"|"dismiss"|"apply"|"inspect"|"pending">&{item:CompanionMessage}) {
   const user = item.role==="user";
-  const p = item.savedRecordId ? undefined : item.proposal;
+  const [dismissed,setDismissed] = useState(false);
+  const p = item.savedRecordId || item.proposalDismissed || dismissed ? undefined : item.proposal;
   const [busy, setBusy] = useState(false);
   const [closed,setClosed] = useState(false);
   const change = async (mode: CompanionSetting) => {
@@ -60,8 +61,8 @@ function Entry({item,save,dismiss,apply,inspect,pending}: Pick<Props,"save"|"dis
             onClick={()=>save({kind:p.kind,text:p.text,dueAt:p.dueAt,messageId:item.id})}>核对并保存</button>}
         {p.kind==="theme" || p.kind==="quiet"
           ? <button className="sf-btn sf-btn-sm sf-btn-ghost" disabled={busy} onClick={()=>setClosed(true)}>收起</button>
-          : <button className="sf-btn sf-btn-sm sf-btn-ghost" disabled={!!pending||busy} title="不保存这条建议，仅收起；之后仍可查看建议"
-              onClick={async()=>{setBusy(true);try{if(await dismiss(item.id))setClosed(true);}finally{setBusy(false);}}}>忽略</button>}
+          : <button className="sf-btn sf-btn-sm sf-btn-ghost" disabled={!!pending||busy} title="忽略后不再提示，原对话正文仍保留"
+              onClick={async()=>{setBusy(true);try{if(await dismiss(item.id)){setDismissed(true);setClosed(false);}}finally{setBusy(false);}}}>忽略</button>}
       </div>
     </div>}
     <div className="sf-hm-line">
@@ -69,7 +70,7 @@ function Entry({item,save,dismiss,apply,inspect,pending}: Pick<Props,"save"|"dis
       {p && closed && <button className="sf-btn sf-btn-sm sf-btn-ghost" onClick={()=>setClosed(false)}>查看建议</button>}
       {item.savedRecordId && <button className="sf-btn sf-btn-sm sf-btn-ghost" onClick={()=>
         inspect({kind:"record",id:item.savedRecordId!,title:"已存记录",excerpt:""})}>查看已存记录 <Glyph name="go" size={13}/></button>}
-      {!p && !item.savedRecordId && <button className="sf-btn sf-btn-sm sf-btn-ghost" disabled={!!pending}
+      {!p && !item.savedRecordId && !item.proposalDismissed && !dismissed && <button className="sf-btn sf-btn-sm sf-btn-ghost" disabled={!!pending}
         title={item.text.length > 4000 ? "超过 4000 字将自动截断" : undefined}
         onClick={()=>save({kind:user?"memory":"reflection",text:recordText,messageId:item.id})}>
         存为记录
