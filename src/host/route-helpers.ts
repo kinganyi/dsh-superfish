@@ -141,6 +141,8 @@ export interface PanelRouteDeps {
    * the explicit single owner-confirmed read-only invocation (`owner/invoke-readonly`).
    */
   readonly companionCapabilityGateway?: import("../app/companion-capability-gateway.ts").CompanionCapabilityGateway;
+  /** Phase II P3 owner-approval request service; present only with enabled Companion V2 runtime. */
+  readonly companionCapabilityGrantRequestService?: import("../app/companion-capability-grant-request-service.ts").CompanionCapabilityGrantRequestService;
   /**
    * Phase II P4 owner-only main-panel session alerts: the host's existing in-memory
    * `DshSessionAlerts` instance (read-only accessor), injected unconditionally. Collection

@@ -20,6 +20,14 @@
  *           malformed scope returns 400 CAPABILITY_INVALID before any gateway call or audit write.
  *           Only safe read-only capabilities can execute; wrong scope / disabled / expired / budget
  *           refusals are fixed safe errors and never fall back to automatic execution.
+ *   GET  /companion/tool-capabilities/owner/requests?state=…&limit=…&offset=…
+ *        -> owner-only pending capability-grant request list (default state pending; expiry sweep
+ *           first; ordered expiresAt ASC, seq ASC; {pendingCount, items: RequestView[]}).
+ *   GET  /companion/tool-capabilities/owner/requests/:requestId -> one RequestView.
+ *   POST /companion/tool-capabilities/owner/requests/:requestId/{allow,deny,cancel}
+ *        body STRICT {confirm:true} -> decideAsOwner / cancelAsOwner. Any unknown body field is a
+ *           400 GRANT_REQUEST_INVALID before the service. There is NO submit route: a request is
+ *           created only by host-trusted service.submit(); requestId is not a credential.
  *
  * Every route sits behind `requireOwner()`: the owner identity comes only from the authenticated
  * host peer (`peer.principal.kind === "owner"`) / explicit local-owner test seam. Desktop presence
@@ -37,17 +45,25 @@ import {
   type CompanionCapabilityPageOptions,
   type CompanionToolCapabilitiesService,
 } from "../../app/companion-tool-capabilities-service.ts";
+import {
+  COMPANION_CAPABILITY_GRANT_REQUEST_LIMITS,
+  COMPANION_CAPABILITY_GRANT_REQUEST_MESSAGES,
+} from "../../domain/companion-capability-grant-request.ts";
+import type { CompanionCapabilityGrantRequestService } from "../../app/companion-capability-grant-request-service.ts";
 import type { DomainResult } from "../../domain/types.ts";
 import type { RouteContext } from "../route-helpers.ts";
 
 const ROUTE_PREFIX = "/companion/tool-capabilities";
 const OWNER_CONFIGURE_PATH = `${ROUTE_PREFIX}/owner/configure`;
 const OWNER_INVOKE_READONLY_PATH = `${ROUTE_PREFIX}/owner/invoke-readonly`;
+const OWNER_REQUESTS_PATH = `${ROUTE_PREFIX}/owner/requests`;
 const MAX_CAPABILITY_BODY_BYTES = 16 * 1024;
 const CAPABILITY_ID_RE = /^cp_[A-Za-z0-9_-]{1,125}$/;
 const NON_NEGATIVE_INTEGER = /^(?:0|[1-9]\d{0,6})$/;
 const SCOPE_TOKEN = /^[A-Za-z0-9][A-Za-z0-9_.:@/-]{0,127}$/;
 const OWNER_INVOKE_KEYS = new Set(["capabilityId", "scope", "confirm"]);
+const GRANT_REQUEST_ID_RE = /^crq_[A-Za-z0-9_-]{1,124}$/;
+const GRANT_REQUEST_STATES = new Set(["pending", "allowed", "denied", "cancelled", "expired", "consumed"]);
 
 function sendResult<T>(ctx: RouteContext, result: DomainResult<T>, okStatus = 200): true {
   if (result.ok) {
@@ -69,6 +85,155 @@ function invalid(ctx: RouteContext): true {
     message: companionCapabilityErrorMessage("CAPABILITY_INVALID"),
   });
   return true;
+}
+
+function grantRequestMessage(code: string): string {
+  return COMPANION_CAPABILITY_GRANT_REQUEST_MESSAGES[code] ?? "能力授权申请操作未完成，请稍后重试。";
+}
+
+function grantRequestErrorStatus(code: string): number {
+  switch (code) {
+    case "GRANT_REQUEST_INVALID":
+    case "GRANT_REQUEST_NOT_REQUIRED":
+    case "GRANT_REQUEST_UNSUPPORTED":
+    case "GRANT_REQUEST_BINDING_MISMATCH":
+      return 400;
+    case "GRANT_REQUEST_NOT_FOUND":
+      return 404;
+    case "GRANT_REQUEST_NOT_PENDING":
+    case "GRANT_REQUEST_CONFLICT":
+    case "GRANT_REQUEST_POLICY_CHANGED":
+      return 409;
+    case "GRANT_REQUEST_EXPIRED":
+      return 410;
+    case "GRANT_REQUEST_POLICY_DENIED":
+      return 403;
+    case "GRANT_REQUEST_LIMIT_EXCEEDED":
+      return 429;
+    default:
+      return 500;
+  }
+}
+
+function sendGrantRequestResult<T>(ctx: RouteContext, result: DomainResult<T>): true {
+  if (result.ok) {
+    ctx.sendJson(200, true, result.data, null);
+    return true;
+  }
+  ctx.sendJson(grantRequestErrorStatus(result.code), false, null, {
+    code: result.code,
+    message: grantRequestMessage(result.code),
+  });
+  return true;
+}
+
+function grantRequestInvalid(ctx: RouteContext): true {
+  ctx.sendJson(400, false, null, {
+    code: "GRANT_REQUEST_INVALID",
+    message: grantRequestMessage("GRANT_REQUEST_INVALID"),
+  });
+  return true;
+}
+
+function grantRequestNotFound(ctx: RouteContext): true {
+  ctx.sendJson(404, false, null, {
+    code: "GRANT_REQUEST_NOT_FOUND",
+    message: grantRequestMessage("GRANT_REQUEST_NOT_FOUND"),
+  });
+  return true;
+}
+
+type GrantRequestRoute =
+  | { readonly kind: "list" }
+  | { readonly kind: "detail"; readonly requestId: string }
+  | { readonly kind: "action"; readonly requestId: string; readonly action: "allow" | "deny" | "cancel" };
+
+function matchGrantRequestPath(subpath: string): GrantRequestRoute | null {
+  if (subpath === OWNER_REQUESTS_PATH) return { kind: "list" };
+  if (!subpath.startsWith(`${OWNER_REQUESTS_PATH}/`)) return null;
+  const rest = subpath.slice(OWNER_REQUESTS_PATH.length + 1);
+  const parts = rest.split("/");
+  if (parts.length === 1) return { kind: "detail", requestId: parts[0] ?? "" };
+  if (parts.length === 2 && (parts[1] === "allow" || parts[1] === "deny" || parts[1] === "cancel")) {
+    return { kind: "action", requestId: parts[0] ?? "", action: parts[1] };
+  }
+  return null;
+}
+
+interface ParsedGrantRequestListQuery {
+  readonly state?: string;
+  readonly limit: number;
+  readonly offset: number;
+}
+
+function parseGrantRequestListQuery(ctx: RouteContext): ParsedGrantRequestListQuery | null {
+  let state: string | undefined;
+  let limit: number = COMPANION_CAPABILITY_GRANT_REQUEST_LIMITS.listDefaultLimit;
+  let offset = 0;
+  for (const key of ctx.sp.keys()) {
+    if (key !== "state" && key !== "limit" && key !== "offset") return null;
+    const values = ctx.sp.getAll(key);
+    if (values.length !== 1) return null;
+    const raw = values[0] ?? "";
+    if (key === "state") {
+      if (!GRANT_REQUEST_STATES.has(raw)) return null;
+      state = raw;
+      continue;
+    }
+    if (!NON_NEGATIVE_INTEGER.test(raw)) return null;
+    const value = Number(raw);
+    if (!Number.isSafeInteger(value)) return null;
+    if (key === "limit") {
+      if (value < 1 || value > COMPANION_CAPABILITY_GRANT_REQUEST_LIMITS.listMaxLimit) return null;
+      limit = value;
+    } else {
+      offset = value;
+    }
+  }
+  return { ...(state !== undefined ? { state } : {}), limit, offset };
+}
+
+/** Strict body whitelist: exactly {confirm:true}; no actor/ownerId/approvedBy/allowAuto/args/note/now. */
+function isStrictGrantConfirmBody(body: unknown): boolean {
+  if (!isPlainRecord(body)) return false;
+  const keys = Object.keys(body);
+  return keys.length === 1 && keys[0] === "confirm" && body.confirm === true;
+}
+
+async function handleGrantRequestRoute(
+  ctx: RouteContext,
+  service: CompanionCapabilityGrantRequestService,
+  route: GrantRequestRoute,
+): Promise<boolean> {
+  const { method } = ctx;
+  if (route.kind === "list") {
+    if (method !== "GET") return false;
+    if (ctx.res.destroyed) return true;
+    const query = parseGrantRequestListQuery(ctx);
+    if (!query) return grantRequestInvalid(ctx);
+    const listed = service.listPending(query);
+    return sendGrantRequestResult(ctx, listed);
+  }
+  if (route.kind === "detail") {
+    if (method !== "GET") return false;
+    if (ctx.res.destroyed) return true;
+    if (!GRANT_REQUEST_ID_RE.test(route.requestId)) return grantRequestInvalid(ctx);
+    const view = service.get(route.requestId);
+    if (!view) return grantRequestNotFound(ctx);
+    ctx.sendJson(200, true, view, null);
+    return true;
+  }
+  if (method !== "POST") return false;
+  if (!GRANT_REQUEST_ID_RE.test(route.requestId)) return grantRequestInvalid(ctx);
+  const parsed = await ctx.readJsonBodyOrReply(MAX_CAPABILITY_BODY_BYTES);
+  if (!parsed) return true;
+  if (!isStrictGrantConfirmBody(parsed.body)) return grantRequestInvalid(ctx);
+  const result = route.action === "allow"
+    ? service.decideAsOwner(route.requestId, "allow")
+    : route.action === "deny"
+      ? service.decideAsOwner(route.requestId, "deny")
+      : service.cancelAsOwner(route.requestId);
+  return sendGrantRequestResult(ctx, result);
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -146,6 +311,25 @@ export async function tryHandleCompanionToolCapabilitiesRoutes(ctx: RouteContext
   const { method, subpath, res, deps } = ctx;
   if (subpath !== ROUTE_PREFIX && !subpath.startsWith(`${ROUTE_PREFIX}/`)) return false;
   if (!ctx.requireOwner()) return true;
+
+  const grantRequestRoute = matchGrantRequestPath(subpath);
+  if (grantRequestRoute) {
+    const grantRequestService = deps.companionCapabilityGrantRequestService;
+    if (!grantRequestService) return disabled(ctx);
+    try {
+      if (grantRequestRoute.kind === "list" && method !== "GET") return false;
+      if (grantRequestRoute.kind === "detail" && method !== "GET") return false;
+      return await handleGrantRequestRoute(ctx, grantRequestService, grantRequestRoute);
+    } catch {
+      if (!res.destroyed) {
+        ctx.sendJson(500, false, null, {
+          code: "GRANT_REQUEST_STORAGE_FAILED",
+          message: grantRequestMessage("GRANT_REQUEST_STORAGE_FAILED"),
+        });
+      }
+      return true;
+    }
+  }
 
   const service: CompanionToolCapabilitiesService | undefined = deps.companionToolCapabilitiesService;
   if (!service) {

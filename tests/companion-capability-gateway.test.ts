@@ -184,7 +184,7 @@ function genericManifest(overrides: Partial<RegisterCompanionCapabilityInput> = 
 describe("migrations 0032/0033 (control v35 after 0035) — append-only capability invocation audit", () => {
   it("M1: manifest is control v35 / 48 SQL files with 0035 last; fresh DB migrates cleanly", () => {
     const control = loadMigrations("control");
-    expect(control).toHaveLength(42);
+    expect(control).toHaveLength(43);
     expect(control[31]!.name).toBe(MIGRATION_NAME);
     expect(control[31]!.version).toBe(32);
     expect(control[32]!.name).toBe(OWNER_CONFIRM_MIGRATION_NAME);
@@ -204,12 +204,12 @@ describe("migrations 0032/0033 (control v35 after 0035) — append-only capabili
     expect(control[30]!.name).toBe("0031_v46_companion_record_validity.sql");
     expect(loadMigrations("memory")).toHaveLength(9);
     expect(loadMigrations("corpus")).toHaveLength(4);
-    expect(control.length + 9 + 4).toBe(55);
+    expect(control.length + 9 + 4).toBe(56);
 
     const db = openSqlite(":memory:");
     cleanups.push(() => { try { db.close(); } catch { /* closed */ } });
-    expect(ensureMigrations(db, "control")).toEqual({ applied: 42, version: 42 });
-    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(42);
+    expect(ensureMigrations(db, "control")).toEqual({ applied: 43, version: 43 });
+    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(43);
     expect(db.prepare("PRAGMA integrity_check").get()?.integrity_check).toBe("ok");
     expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
     expect(db.prepare("SELECT name, checksum FROM sf_migrations WHERE version=32").get())
@@ -265,8 +265,8 @@ describe("migrations 0032/0033 (control v35 after 0035) — append-only capabili
 
     const db = openSqlite(file);
     cleanups.push(() => { try { db.close(); } catch { /* closed */ } });
-    expect(ensureMigrations(db, "control")).toEqual({ applied: 11, version: 42 });
-    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(42);
+    expect(ensureMigrations(db, "control")).toEqual({ applied: 12, version: 43 });
+    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(43);
     expect(db.prepare("PRAGMA integrity_check").get()?.integrity_check).toBe("ok");
     expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
     for (const table of oldTables) {
@@ -279,7 +279,7 @@ describe("migrations 0032/0033 (control v35 after 0035) — append-only capabili
       .toEqual({ name: OWNER_CONFIRM_MIGRATION_NAME, checksum: all[32]!.checksum });
     expect(db.prepare("SELECT name, checksum FROM sf_migrations WHERE version=34").get())
       .toEqual({ name: all[33]!.name, checksum: all[33]!.checksum });
-    expect(ensureMigrations(db, "control")).toEqual({ applied: 0, version: 42 });
+    expect(ensureMigrations(db, "control")).toEqual({ applied: 0, version: 43 });
   });
 
   it("M3: invocation table columns are a closed metadata whitelist; indexes and append-only triggers exist", () => {

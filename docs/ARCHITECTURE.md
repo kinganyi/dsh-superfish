@@ -188,7 +188,7 @@ SuperFish 不运行任何外部守护进程；所有能力随 DSH 启停。
 
 机制：owner-only 路由、no-store、请求体上限 256 KiB、`requestId + previousId` 幂等与 409 陈旧写入保护；本机查询（不调模型、不发资料）走整句锚定的本地检索；带上下文需显式开关并显示来源；记录修订保留版本，删除即清索引。
 
-Phase II P3 起，enabled 的 Companion V2 会幂等注册一条宿主只读能力「SuperFish 运行状态（只读）」并提供宿主内部 `CompanionCapabilityGateway`（control v33 调用审计、显式 owner 自动放行策略、owner 明确确认的单次只读执行通道、滑动窗口预算、0 外发）。该单次只读通道仅由 owner 鉴权 route 在界面二次确认后调用，**对话工具循环尚未接入，模型仍不可调用，未创建真实载体或 grant token**（control v42 另有默认未接线的宿主内部单次 owner grant 账本与 `executeWithOwnerGrant` 入口，无签发者/route/模型调用）；详见[首条只读能力与宿主 Gateway](./COMPANION-CAPABILITY-GATEWAY.md)与[Companion 能力 owner 授权凭据](./COMPANION-CAPABILITY-GRANTS.md)。
+Phase II P3 起，enabled 的 Companion V2 会幂等注册一条宿主只读能力「SuperFish 运行状态（只读）」并提供宿主内部 `CompanionCapabilityGateway`（control v33 调用审计、显式 owner 自动放行策略、owner 明确确认的单次只读执行通道、滑动窗口预算、0 外发）。该单次只读通道仅由 owner 鉴权 route 在界面二次确认后调用，**对话工具循环尚未接入，模型仍不可调用，未创建真实载体或 grant token**（control v42 另有默认未接线的宿主内部单次 owner grant 账本与 `executeWithOwnerGrant` 入口；control v58 起另有 owner 审批 grant request 账本 + 5 条 owner 鉴权路由）；详见[首条只读能力与宿主 Gateway](./COMPANION-CAPABILITY-GATEWAY.md)、[Companion 能力 owner 授权凭据](./COMPANION-CAPABILITY-GRANTS.md)与[Companion 能力 owner 审批](./COMPANION-CAPABILITY-APPROVALS.md)。
 
 ### 项目资料与凭据
 

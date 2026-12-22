@@ -51,6 +51,9 @@ import { CompanionChangeLedgerService } from "../app/companion-change-ledger-ser
 import { CompanionCapabilityRegistryStore } from "../storage/companion-capability-registry-store.ts";
 import { CompanionToolCapabilitiesService } from "../app/companion-tool-capabilities-service.ts";
 import { CompanionCapabilityGateway } from "../app/companion-capability-gateway.ts";
+import { CompanionCapabilityGrantStore } from "../storage/companion-capability-grant-store.ts";
+import { CompanionCapabilityGrantRequestStore } from "../storage/companion-capability-grant-request-store.ts";
+import { CompanionCapabilityGrantRequestService } from "../app/companion-capability-grant-request-service.ts";
 import {
   COMPANION_BUILTIN_SYSTEM_STATUS_STABLE_KEY,
   readCompanionBuiltinSystemStatus,
@@ -731,6 +734,28 @@ export type {
   CompanionCapabilityGrantReasonCode,
   CompanionCapabilityGrantRecord,
 } from "../domain/companion-capability-grant.ts";
+export { CompanionCapabilityGrantRequestStore } from "../storage/companion-capability-grant-request-store.ts";
+export type {
+  CompanionCapabilityGrantRequestStoreOptions,
+  InsertCompanionCapabilityGrantRequestInput,
+  CompanionCapabilityGrantRequestListOptions,
+  CompanionCapabilityGrantRequestExpireCounts,
+  CompanionCapabilityGrantRequestReconcileCounts,
+} from "../storage/companion-capability-grant-request-store.ts";
+export { CompanionCapabilityGrantRequestService } from "../app/companion-capability-grant-request-service.ts";
+export type {
+  CompanionCapabilityGrantRequestServiceOptions,
+  CompanionCapabilityGrantRequestSubmitInput,
+  CompanionCapabilityGrantRequestBinding,
+  CompanionCapabilityGrantRequestListResult,
+  CompanionCapabilityGrantRequestExpireResult,
+} from "../app/companion-capability-grant-request-service.ts";
+export type {
+  CompanionCapabilityGrantRequestView,
+  CompanionCapabilityGrantRequestState,
+  CompanionCapabilityGrantRequestCloseReason,
+  CompanionCapabilityGrantRequestRecord,
+} from "../domain/companion-capability-grant-request.ts";
 export { CompanionCapabilityInvocationStore } from "../storage/companion-capability-invocation-store.ts";
 export type {
   CompanionCapabilityInvocationStoreOptions,
@@ -1192,6 +1217,8 @@ export interface SuperfishRuntimeHandle {
   readonly companionCapabilityRegistry?: CompanionCapabilityRegistryStore;
   /** Host-internal read-only capability Gateway; present only when Companion V2 is enabled. */
   readonly companionCapabilityGateway?: CompanionCapabilityGateway;
+  /** Owner-approval request service (pending capability grant requests); present only when Companion V2 is enabled. */
+  readonly companionCapabilityGrantRequestService?: CompanionCapabilityGrantRequestService;
   readonly toolRegistrationErrors: readonly string[];
   /** Optional local desktop-shell export; present only when SUPERFISH_DESKTOP_PRESENCE=1. */
   readonly desktopPresence?: DesktopPresenceExporter;
@@ -1534,6 +1561,12 @@ interface CompanionV2HostRuntime {
   readonly toolCapabilitiesService: CompanionToolCapabilitiesService;
   /** Host-internal read-only Gateway over the registry; never wired to HTTP or a model loop. */
   readonly capabilityGateway: CompanionCapabilityGateway;
+  /** Host-internal capability grant ledger (single-use grant store backed by control DB). */
+  readonly capabilityGrantStore: CompanionCapabilityGrantStore;
+  /** Host-internal owner-approval request ledger store (control database, migration 0043 / v58). */
+  readonly capabilityGrantRequestStore: CompanionCapabilityGrantRequestStore;
+  /** Owner-approval request service; the only submit/decide/redeem orchestrator for grant requests. */
+  readonly capabilityGrantRequestService: CompanionCapabilityGrantRequestService;
   readonly stream?: {
     readonly broker: CompanionTurnStreamBroker;
     readonly cancellation: CompanionTurnCancellationRegistry;
@@ -2598,13 +2631,28 @@ function bootRuntime(
         // auto-enabled: without an explicit owner config the resolver denies and nothing executes.
         const builtinRegistration = registerCompanionBuiltinCapabilities(capabilityRegistry);
         if (!builtinRegistration.ok) throw new Error("builtin companion capability registration failed");
+        // Phase II P3 owner-approval flow: one explicit single-use grant ledger + request ledger
+        // and the host-internal request service. Construction performs no write and starts no timer.
+        const capabilityGrantStore = new CompanionCapabilityGrantStore(storage.controlDb, {
+          ownerId: COMPANION_V2_OWNER_ID,
+        });
         const capabilityGateway = new CompanionCapabilityGateway({
           registryStore: capabilityRegistry,
+          grantsStore: capabilityGrantStore,
           handlers: {
             [COMPANION_BUILTIN_SYSTEM_STATUS_STABLE_KEY]: readCompanionBuiltinSystemStatus,
           },
         });
         const toolCapabilitiesService = new CompanionToolCapabilitiesService(capabilityRegistry);
+        const capabilityGrantRequestStore = new CompanionCapabilityGrantRequestStore(storage.controlDb, {
+          ownerId: COMPANION_V2_OWNER_ID,
+        });
+        const capabilityGrantRequestService = new CompanionCapabilityGrantRequestService({
+          requestStore: capabilityGrantRequestStore,
+          grantStore: capabilityGrantStore,
+          registryStore: capabilityRegistry,
+          gateway: capabilityGateway,
+        });
         // Phase II P2: forget propagation is wired only inside this explicit opt-in V2 block,
         // over the same control DB / owner stores already required above. Construction performs
         // no writes and starts no timers; disabled V2 never reaches this line.
@@ -2646,6 +2694,9 @@ function bootRuntime(
           provenanceView,
           capabilityRegistry,
           capabilityGateway,
+          capabilityGrantStore,
+          capabilityGrantRequestStore,
+          capabilityGrantRequestService,
           toolCapabilitiesService,
           ...(stream ? { stream } : {}),
         };
@@ -2683,6 +2734,7 @@ function bootRuntime(
   const companionProvenanceView = companionV2Runtime?.provenanceView;
   const companionCapabilityRegistry = companionV2Runtime?.capabilityRegistry;
   const companionCapabilityGateway = companionV2Runtime?.capabilityGateway;
+  const companionCapabilityGrantRequestService = companionV2Runtime?.capabilityGrantRequestService;
   const companionToolCapabilitiesService = companionV2Runtime?.toolCapabilitiesService;
   // Opt-in auto-summary timer lifecycle: only a stored owner policy with enabled=true starts an
   // interval. Disabled/default (no row) allocates no timer at all. A successful owner POST
@@ -2872,6 +2924,7 @@ function bootRuntime(
     ...(companionProvenanceView ? { companionProvenanceView } : {}),
     ...(companionToolCapabilitiesService ? { companionToolCapabilitiesService } : {}),
     ...(companionCapabilityGateway ? { companionCapabilityGateway } : {}),
+    ...(companionCapabilityGrantRequestService ? { companionCapabilityGrantRequestService } : {}),
     companionChangeLedger,
     prefix,
     engine: panelEngine,
@@ -3246,6 +3299,7 @@ function bootRuntime(
     companionChangeLedger,
     ...(companionCapabilityRegistry ? { companionCapabilityRegistry } : {}),
     ...(companionCapabilityGateway ? { companionCapabilityGateway } : {}),
+    ...(companionCapabilityGrantRequestService ? { companionCapabilityGrantRequestService } : {}),
     desktopPresence,
     ...(sessionOpenTickets ? { sessionOpenTickets } : {}),
     toolRegistrationErrors: disposeSteeringTools.registrationErrors,

@@ -180,7 +180,7 @@ function usage() {
 describe("0027 control migration: schema, constraints and v26→v35 preservation", () => {
   it("M1: manifest is control v35 / 48 SQL files; additive schema has safe columns, indexes and triggers", () => {
     const control = loadMigrations("control");
-    expect(control).toHaveLength(42);
+    expect(control).toHaveLength(43);
     expect(control[25]!.version).toBe(26);
     expect(control[25]!.name).toBe("0026_v41_companion_action_capabilities.sql");
     expect(control[26]!.version).toBe(27);
@@ -211,11 +211,11 @@ describe("0027 control migration: schema, constraints and v26→v35 preservation
     expect(control[37]!.version).toBe(38);
     expect(loadMigrations("memory")).toHaveLength(9);
     expect(loadMigrations("corpus")).toHaveLength(4);
-    expect(control.length + 9 + 4).toBe(55);
+    expect(control.length + 9 + 4).toBe(56);
 
     const db = memoryDb();
-    expect(ensureMigrations(db, "control")).toEqual({ applied: 42, version: 42 });
-    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(42);
+    expect(ensureMigrations(db, "control")).toEqual({ applied: 43, version: 43 });
+    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(43);
     expect(db.prepare("PRAGMA integrity_check").get()?.integrity_check).toBe("ok");
     expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
 
@@ -308,8 +308,8 @@ describe("0027 control migration: schema, constraints and v26→v35 preservation
     raw.close();
 
     const db = openFileDb(file);
-    expect(ensureMigrations(db, "control")).toEqual({ applied: 16, version: 42 });
-    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(42);
+    expect(ensureMigrations(db, "control")).toEqual({ applied: 17, version: 43 });
+    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(43);
     for (const table of tables) {
       if (table === "sf_companion_records") {
         // v31 appends valid_until (NULL for every old row); all original columns stay identical.
@@ -1164,7 +1164,7 @@ describe("safe reads, restart recovery and owner isolation", () => {
     expect(count(second, "sf_migrations", "version=33")).toBe(1);
     expect(count(second, "sf_migrations", "version=34")).toBe(1);
     expect(count(second, "sf_migrations", "version=35")).toBe(1);
-    expect(count(second, "sf_migrations")).toBe(42);
+    expect(count(second, "sf_migrations")).toBe(43);
     expectFail(store2.cancel(finalAttempt.id, { reasonCode: "owner_cancelled" }), "INVALID_STATE");
     expectFail(store2.markSent(finalAttempt.id), "INVALID_STATE");
     expectFail(store2.markSent(cancelled.id), "INVALID_STATE");
