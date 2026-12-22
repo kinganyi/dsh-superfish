@@ -36,6 +36,7 @@ import { tryHandleCompanionSelfRoutes } from "./routes/companion-self-routes.ts"
 import { tryHandleCompanionCoreMemoryRoutes } from "./routes/companion-core-memory-routes.ts";
 import { tryHandleCompanionThreadSummaryRoutes } from "./routes/companion-thread-summary-routes.ts";
 import { tryHandleCompanionSummaryCandidateRoutes } from "./routes/companion-summary-candidate-routes.ts";
+import { tryHandleCompanionSelfSuggestionRoutes } from "./routes/companion-self-suggestion-routes.ts";
 import { tryHandleCompanionToolCapabilitiesRoutes } from "./routes/companion-tool-capabilities-routes.ts";
 import { tryHandleCompanionSessionAlertsRoutes } from "./routes/companion-session-alerts-routes.ts";
 import { tryHandleCompanionSessionOpenRoutes } from "./routes/companion-session-open-routes.ts";
@@ -77,6 +78,7 @@ type DomainRouteHandler = (rctx: RouteContext) => Promise<boolean>;
 
 const DOMAIN_ROUTES: readonly DomainRouteHandler[] = [
   tryHandleLibraryRoutes,
+  tryHandleCompanionSelfSuggestionRoutes,
   tryHandleCompanionSelfRoutes,
   tryHandleCompanionCoreMemoryRoutes,
   tryHandleCompanionSummaryCandidateRoutes,

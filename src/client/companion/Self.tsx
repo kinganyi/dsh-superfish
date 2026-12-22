@@ -10,9 +10,13 @@ import {
   actCompanionSelfCapability,
   createCompanionSelfDraft,
   fetchCompanionSelf,
+  fetchCompanionSelfSuggestions,
   issueCompanionSelfCapability,
+  reviewCompanionSelfSuggestion,
+  companionSelfSuggestionErrorMessage,
   type CompanionSelfCapabilityActionDto,
   type CompanionSelfSnapshotDto,
+  type CompanionSelfSuggestionViewDto,
 } from "./self-client.ts";
 import { selfStyles } from "./self-styles.ts";
 
@@ -77,6 +81,42 @@ function ContentFields({ content }: { readonly content: CompanionSelfContent }):
   </dl>;
 }
 
+/** Keep only well-formed suggestion rows from a list response; anything malformed is ignored. */
+function validSuggestionItems(data: unknown): CompanionSelfSuggestionViewDto[] {
+  if (!Array.isArray(data)) return [];
+  const out: CompanionSelfSuggestionViewDto[] = [];
+  for (const raw of data) {
+    if (typeof raw !== "object" || raw === null) continue;
+    const row = raw as Record<string, unknown>;
+    const content = row.content;
+    if (typeof row.id !== "string" || typeof row.reason !== "string") continue;
+    if (typeof content !== "object" || content === null) continue;
+    const c = content as Record<string, unknown>;
+    if (typeof c.expression !== "string" || typeof c.personality !== "string"
+      || typeof c.workPrinciples !== "string" || typeof c.relationshipBoundaries !== "string") continue;
+    out.push({
+      id: row.id,
+      content: {
+        expression: c.expression,
+        personality: c.personality,
+        workPrinciples: c.workPrinciples,
+        relationshipBoundaries: c.relationshipBoundaries,
+      },
+      reason: row.reason,
+      proposedAt: typeof row.proposedAt === "string" ? row.proposedAt : "",
+      sourceThreadId: typeof row.sourceThreadId === "string" ? row.sourceThreadId : "",
+      sourceSummaryId: typeof row.sourceSummaryId === "string" ? row.sourceSummaryId : "",
+      sourceSummaryVersion: typeof row.sourceSummaryVersion === "number" ? row.sourceSummaryVersion : 0,
+      sourceCoveredStartSeq: typeof row.sourceCoveredStartSeq === "number" ? row.sourceCoveredStartSeq : 0,
+      sourceCoveredEndSeq: typeof row.sourceCoveredEndSeq === "number" ? row.sourceCoveredEndSeq : 0,
+      sourceMessageIds: Array.isArray(row.sourceMessageIds)
+        ? row.sourceMessageIds.filter((id): id is string => typeof id === "string")
+        : [],
+    });
+  }
+  return out;
+}
+
 /**
  * Minimum owner UI for CompanionSelfService. A click that changes the active self first mints a
  * one-use capability from the authenticated home route, immediately consumes it for the exact
@@ -94,6 +134,16 @@ export function CompanionSelf({ onClose }: { readonly onClose: () => void }): Re
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [confirm, setConfirm] = useState<PendingConfirm | null>(null);
+  const [suggestions, setSuggestions] = useState<readonly CompanionSelfSuggestionViewDto[]>([]);
+  const [suggestionCount, setSuggestionCount] = useState(0);
+  const [suggestionLoading, setSuggestionLoading] = useState(true);
+  const [suggestionUnavailable, setSuggestionUnavailable] = useState(false);
+  const [suggestionBusyId, setSuggestionBusyId] = useState<string | null>(null);
+  const [suggestionError, setSuggestionError] = useState("");
+  const [suggestionNotice, setSuggestionNotice] = useState("");
+  const [suggestionConfirm, setSuggestionConfirm] = useState<CompanionSelfSuggestionViewDto | null>(null);
+  const suggestionLoadAbort = useRef<AbortController | null>(null);
+  const suggestionReviewAbort = useRef<AbortController | null>(null);
 
   const load = useCallback(async (resetForm = false): Promise<void> => {
     setLoading(true);
@@ -108,13 +158,40 @@ export function CompanionSelf({ onClose }: { readonly onClose: () => void }): Re
     if (resetForm) setForm({ ...result.data.effective.content });
   }, []);
 
+  const loadSuggestions = useCallback(async (): Promise<void> => {
+    suggestionLoadAbort.current?.abort();
+    const controller = new AbortController();
+    suggestionLoadAbort.current = controller;
+    setSuggestionLoading(true);
+    let result: Awaited<ReturnType<typeof fetchCompanionSelfSuggestions>> | null = null;
+    try {
+      result = await fetchCompanionSelfSuggestions({}, controller.signal);
+    } catch {
+      result = null;
+    }
+    if (!mounted.current || suggestionLoadAbort.current !== controller) return;
+    suggestionLoadAbort.current = null;
+    setSuggestionLoading(false);
+    if (!result || !result.ok) {
+      if (!result || result.code !== "ABORTED") setSuggestionUnavailable(true);
+      return;
+    }
+    const list = validSuggestionItems(result.data?.items);
+    setSuggestions(list);
+    setSuggestionCount(typeof result.data?.pendingCount === "number" ? result.data.pendingCount : list.length);
+    setSuggestionUnavailable(false);
+  }, []);
+
   useEffect(() => {
     mounted.current = true;
     void load(true);
+    void loadSuggestions();
     return () => {
       mounted.current = false;
+      suggestionLoadAbort.current?.abort();
+      suggestionReviewAbort.current?.abort();
     };
-  }, [load]);
+  }, [load, loadSuggestions]);
 
   const retryLoad = (): void => {
     setError("");
@@ -230,6 +307,40 @@ export function CompanionSelf({ onClose }: { readonly onClose: () => void }): Re
     }
   };
 
+  const reviewSuggestion = async (
+    item: CompanionSelfSuggestionViewDto,
+    decision: "accept" | "dismiss",
+  ): Promise<void> => {
+    if (!snap || suggestionBusyId !== null) return;
+    setSuggestionBusyId(item.id);
+    setSuggestionError("");
+    setSuggestionNotice("");
+    const controller = new AbortController();
+    suggestionReviewAbort.current = controller;
+    try {
+      const result = await reviewCompanionSelfSuggestion(item.id, decision, controller.signal);
+      if (!mounted.current) return;
+      if (!result.ok) {
+        if (result.code !== "ABORTED") setSuggestionError(companionSelfSuggestionErrorMessage(result.code));
+        return;
+      }
+      setSuggestionConfirm(null);
+      if (decision === "accept" && result.data.decision === "accepted") {
+        setSuggestionNotice(`已采纳为第 ${result.data.revision.revision} 版草稿（尚未生效）。请核对后在下方「草稿」里点“启用草稿…”另行确认。`);
+        await Promise.all([load(false), loadSuggestions()]);
+      } else if (decision === "dismiss") {
+        setSuggestions((previous) => previous.filter((row) => row.id !== item.id));
+        setSuggestionCount((previous) => Math.max(0, previous - 1));
+        setSuggestionNotice("已忽略，不再提示。");
+      }
+    } catch {
+      if (mounted.current) setSuggestionError(companionSelfSuggestionErrorMessage(""));
+    } finally {
+      suggestionReviewAbort.current = null;
+      if (mounted.current) setSuggestionBusyId(null);
+    }
+  };
+
   const active = snap?.activeRevision ?? null;
   const disabled = busy || loading;
 
@@ -267,6 +378,49 @@ export function CompanionSelf({ onClose }: { readonly onClose: () => void }): Re
           </div>
           <ContentFields content={active ?? snap.effective.content} />
           {!active && <p className="sf-self-muted">目前没有主人启用过的自我修订，对话只使用中性的安全默认内容，不冒充旧人格或历史版本。</p>}
+        </section>
+
+        <section className="sf-self-section" data-testid="companion-self-suggestions" aria-label="她根据经历提出的自我修订候选">
+          <div className="sf-self-section-head">
+            <h3>她根据经历提出的自我修订候选（{suggestionCount}）</h3>
+            <span className="sf-self-muted">待你确认</span>
+          </div>
+          <p className="sf-self-muted">从对话摘要提出的待确认提议，不是生效修订；采纳只会生成草稿，仍要你另行确认启用。</p>
+          {suggestionLoading && <div className="sf-self-loading" role="status">正在读取自我修订候选…</div>}
+          {!suggestionLoading && suggestionUnavailable && <div className="sf-self-error" role="alert">
+            <span>自我修订候选暂时不可用。</span>
+            <button type="button" className="sf-btn sf-btn-sm" onClick={() => void loadSuggestions()}>重试读取自我修订候选</button>
+          </div>}
+          {!suggestionLoading && !suggestionUnavailable && suggestions.length === 0
+            && <div className="sf-self-empty">暂无自我修订候选。打开一条对话的摘要面板，点「就此摘要征求自我修订候选」。</div>}
+          {suggestions.length > 0 && <ul className="sf-self-suggestion-list" style={{ listStyle: "none", padding: 0, margin: 0 }}>
+            {suggestions.map((item) => <li key={item.id} data-suggestion-id={item.id} className="sf-self-item">
+              <div className="sf-self-item-head">
+                <strong>自我修订候选</strong>
+                <span>来自摘要 v{item.sourceSummaryVersion} · 覆盖 seq {item.sourceCoveredStartSeq}–{item.sourceCoveredEndSeq} · {localTime(item.proposedAt)}</span>
+              </div>
+              <ContentFields content={item.content} />
+              <p className="sf-self-muted">她的理由 · 模型生成，不是事实：{item.reason}</p>
+              <div className="sf-self-actions">
+                <button type="button" className="sf-btn sf-btn-primary sf-btn-sm" disabled={suggestionBusyId !== null}
+                  aria-busy={suggestionBusyId === item.id || undefined}
+                  onClick={() => setSuggestionConfirm(item)}>采纳为草稿…</button>
+                <button type="button" className="sf-btn sf-btn-sm" disabled={suggestionBusyId !== null}
+                  onClick={() => void reviewSuggestion(item, "dismiss")}>忽略</button>
+              </div>
+              {suggestionConfirm?.id === item.id && <div className="sf-self-confirm" role="alertdialog" aria-label="确认采纳自我修订候选">
+                <span><strong>确认采纳为第 {snap.headRevision + 1} 版草稿（不会生效）</strong>：采纳只会生成一条待启用的主人草稿，不会改变当前生效版本；之后仍需你在下方「草稿」里另行确认启用。</span>
+                <div className="sf-self-actions">
+                  <button type="button" className="sf-btn sf-btn-primary sf-btn-sm" disabled={suggestionBusyId !== null}
+                    onClick={() => void reviewSuggestion(item, "accept")}>确认采纳为草稿</button>
+                  <button type="button" className="sf-btn sf-btn-sm" disabled={suggestionBusyId !== null}
+                    onClick={() => setSuggestionConfirm(null)}>取消</button>
+                </div>
+              </div>}
+            </li>)}
+          </ul>}
+          {suggestionError && <div className="sf-self-error" role="alert">{suggestionError}</div>}
+          {suggestionNotice && <div className="sf-self-notice" role="status">{suggestionNotice}</div>}
         </section>
 
         <section className="sf-self-section">

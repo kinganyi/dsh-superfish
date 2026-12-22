@@ -26,6 +26,10 @@ import {
   type ThreadSummaryViewDto,
 } from "./thread-summary-client.ts";
 import { threadSummaryStyles } from "./thread-summary-styles.ts";
+import {
+  companionSelfSuggestionErrorMessage,
+  extractCompanionSelfSuggestions,
+} from "./self-client.ts";
 
 const STATUS_LABEL: Readonly<Record<CompanionThreadSummaryStatus, string>> = {
   active: "生效中",
@@ -156,11 +160,13 @@ export function ThreadSummarySheet({ threadId, onClose }: {
   const candidateLoadAbort = useRef<AbortController | null>(null);
   const candidateExtractAbort = useRef<AbortController | null>(null);
   const candidateReviewAbort = useRef<AbortController | null>(null);
+  const selfSuggestionAbort = useRef<AbortController | null>(null);
   const refreshing = useRef(false);
   const moreBusy = useRef(false);
   const autoBusy = useRef(false);
   const candidateExtractBusy = useRef(false);
   const candidateReviewBusy = useRef(false);
+  const selfSuggestionBusy = useRef(false);
   const [reloadKey, setReloadKey] = useState(0);
   const [autoReloadKey, setAutoReloadKey] = useState(0);
   const [snap, setSnap] = useState<ThreadSummarySnapshotDto | null>(null);
@@ -193,6 +199,9 @@ export function ThreadSummarySheet({ threadId, onClose }: {
   const [candidateError, setCandidateError] = useState("");
   const [candidateNotice, setCandidateNotice] = useState("");
   const [candidateReloadKey, setCandidateReloadKey] = useState(0);
+  const [selfSuggestionExtracting, setSelfSuggestionExtracting] = useState(false);
+  const [selfSuggestionError, setSelfSuggestionError] = useState("");
+  const [selfSuggestionNotice, setSelfSuggestionNotice] = useState("");
 
   useEffect(() => {
     mounted.current = true;
@@ -205,6 +214,7 @@ export function ThreadSummarySheet({ threadId, onClose }: {
     candidateLoadAbort.current?.abort();
     candidateExtractAbort.current?.abort();
     candidateReviewAbort.current?.abort();
+    selfSuggestionAbort.current?.abort();
     refreshAbort.current = null;
     moreAbort.current = null;
     autoLoadAbort.current = null;
@@ -212,11 +222,13 @@ export function ThreadSummarySheet({ threadId, onClose }: {
     candidateLoadAbort.current = null;
     candidateExtractAbort.current = null;
     candidateReviewAbort.current = null;
+    selfSuggestionAbort.current = null;
     refreshing.current = false;
     moreBusy.current = false;
     autoBusy.current = false;
     candidateExtractBusy.current = false;
     candidateReviewBusy.current = false;
+    selfSuggestionBusy.current = false;
     const controller = new AbortController();
     loadAbort.current = controller;
     setSnap(null);
@@ -248,6 +260,9 @@ export function ThreadSummarySheet({ threadId, onClose }: {
     setCandidateBusyId(null);
     setCandidateError("");
     setCandidateNotice("");
+    setSelfSuggestionExtracting(false);
+    setSelfSuggestionError("");
+    setSelfSuggestionNotice("");
 
     void (async () => {
       let result: Awaited<ReturnType<typeof fetchThreadSummarySnapshot>> | null = null;
@@ -286,6 +301,7 @@ export function ThreadSummarySheet({ threadId, onClose }: {
       candidateLoadAbort.current?.abort();
       candidateExtractAbort.current?.abort();
       candidateReviewAbort.current?.abort();
+      selfSuggestionAbort.current?.abort();
       refreshAbort.current = null;
       moreAbort.current = null;
       autoLoadAbort.current = null;
@@ -293,11 +309,13 @@ export function ThreadSummarySheet({ threadId, onClose }: {
       candidateLoadAbort.current = null;
       candidateExtractAbort.current = null;
       candidateReviewAbort.current = null;
+      selfSuggestionAbort.current = null;
       refreshing.current = false;
       moreBusy.current = false;
       autoBusy.current = false;
       candidateExtractBusy.current = false;
       candidateReviewBusy.current = false;
+      selfSuggestionBusy.current = false;
     };
   }, [threadId, reloadKey]);
 
@@ -603,6 +621,41 @@ export function ThreadSummarySheet({ threadId, onClose }: {
 
   const autoInputError = "请填写有效的新增消息条数（1–50 的整数）和冷却秒数（30–86400 的整数）。";
 
+  const extractSelfSuggestions = async (): Promise<void> => {
+    if (selfSuggestionBusy.current || loading || !snap?.active) return;
+    const myEpoch = epoch.current;
+    selfSuggestionBusy.current = true;
+    setSelfSuggestionExtracting(true);
+    setSelfSuggestionError("");
+    setSelfSuggestionNotice("");
+    const controller = new AbortController();
+    selfSuggestionAbort.current = controller;
+    try {
+      const result = await extractCompanionSelfSuggestions(threadId, controller.signal);
+      if (!mounted.current || myEpoch !== epoch.current) return;
+      if (!result.ok) {
+        if (result.code !== "ABORTED") setSelfSuggestionError(companionSelfSuggestionErrorMessage(result.code));
+        return;
+      }
+      if (result.data?.skipped === "busy") {
+        setSelfSuggestionNotice("正在征求自我修订候选，请稍候再试。");
+        return;
+      }
+      const created = typeof result.data?.created === "number" ? result.data.created : 0;
+      setSelfSuggestionNotice(`已生成 ${created} 条候选，去「她的自我」查看`);
+    } catch {
+      if (mounted.current && myEpoch === epoch.current) {
+        setSelfSuggestionError(companionSelfSuggestionErrorMessage(""));
+      }
+    } finally {
+      if (mounted.current && myEpoch === epoch.current) {
+        selfSuggestionBusy.current = false;
+        setSelfSuggestionExtracting(false);
+        if (selfSuggestionAbort.current === controller) selfSuggestionAbort.current = null;
+      }
+    }
+  };
+
   const restoreAutoDrafts = (policy: ThreadSummaryAutoPolicyDto): void => {
     setAutoEnabledDraft(policy.enabled);
     setAutoMinDraft(String(policy.minNewMessages));
@@ -763,6 +816,23 @@ export function ThreadSummarySheet({ threadId, onClose }: {
           </div>
           <SummaryMeta item={active} />
           <p className="sf-ts-text" data-summary-version={active.version}>{active.text}</p>
+        </section>}
+
+        {active && <section className="sf-self-section" data-testid="thread-summary-self-suggestions" aria-label="自我修订候选">
+          <div className="sf-self-section-head">
+            <h3>征求自我修订候选</h3>
+            <span className="sf-self-muted">仅此摘要 · 不会自动运行</span>
+          </div>
+          <div className="sf-self-actions sf-ts-actions">
+            <button type="button" className="sf-btn sf-btn-sm" disabled={selfSuggestionExtracting}
+              aria-busy={selfSuggestionExtracting || undefined}
+              onClick={() => void extractSelfSuggestions()}>
+              {selfSuggestionExtracting ? "正在征求自我修订候选…" : "就此摘要征求自我修订候选"}
+            </button>
+            <span className="sf-self-muted">将调用当前对话模型 1 次，可能产生费用</span>
+          </div>
+          {selfSuggestionError && <div className="sf-ts-error" role="alert"><span>{selfSuggestionError}</span></div>}
+          {selfSuggestionNotice && <div className="sf-self-notice" role="status">{selfSuggestionNotice}</div>}
         </section>}
 
         {!active && stale && <section className="sf-ts-stale" aria-label="旧摘要状态" data-stale-reason={snap?.staleReason ?? undefined}>

@@ -158,7 +158,7 @@ describe("ThreadSummarySheet — summary candidate area", () => {
     env.extract = () => new Promise<Reply>((resolve) => { release = resolve; });
     render(createElement(ThreadSummarySheet, { threadId: THREAD_ID, onClose: () => {} }));
     const button = await screen.findByRole("button", { name: "从摘要提取候选" });
-    expect(screen.getByText("将调用当前对话模型 1 次，可能产生费用")).toBeTruthy();
+    expect(screen.getAllByText("将调用当前对话模型 1 次，可能产生费用").length).toBeGreaterThan(0);
     fireEvent.click(button);
     await waitFor(() => expect(callsTo(EXTRACT, "POST")).toHaveLength(1));
     expect(callsTo(EXTRACT, "POST")[0]!.body).toEqual({ threadId: THREAD_ID });
