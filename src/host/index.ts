@@ -45,6 +45,7 @@ import {
 } from "../app/companion-summary-auto-scheduler.ts";
 import { CompanionForgetService } from "../app/companion-forget-service.ts";
 import { CompanionForgetAuditStore } from "../storage/companion-forget-audit-store.ts";
+import { CompanionModelCallAuditStore } from "../storage/companion-model-call-audit-store.ts";
 import { CompanionProvenanceView } from "../app/companion-provenance-view.ts";
 import { CompanionChangeLedgerService } from "../app/companion-change-ledger-service.ts";
 import { CompanionCapabilityRegistryStore } from "../storage/companion-capability-registry-store.ts";
@@ -743,6 +744,15 @@ export type {
   CompanionForgetAuditStoreOptions,
   CompanionForgetAuditThreadRef,
 } from "../storage/companion-forget-audit-store.ts";
+export { CompanionModelCallAuditStore } from "../storage/companion-model-call-audit-store.ts";
+export type {
+  CompanionModelCallAuditListOptions,
+  CompanionModelCallAuditStoreOptions,
+} from "../storage/companion-model-call-audit-store.ts";
+export type {
+  CompanionModelCallAuditEntry,
+  CompanionModelCallAuditRecord,
+} from "../domain/companion-model-call-audit.ts";
 export { CompanionProvenanceView } from "../app/companion-provenance-view.ts";
 export type {
   CompanionProvenanceAcceptedCandidateLink,
@@ -1158,6 +1168,8 @@ export interface SuperfishRuntimeHandle {
   readonly companionForgetService?: CompanionForgetService;
   /** Append-only forget audit store; present only when Companion V2 is enabled. */
   readonly companionForgetAuditStore?: CompanionForgetAuditStore;
+  /** Append-only model-call audit store; present only when Companion V2 is enabled. */
+  readonly companionModelCallAuditStore?: CompanionModelCallAuditStore;
   /** Read-only provenance view; present only when Companion V2 is enabled. */
   readonly companionProvenanceView?: CompanionProvenanceView;
   /** Pure derived, read-only owner change ledger (always present; empty when sources are empty). */
@@ -1498,6 +1510,8 @@ interface CompanionV2HostRuntime {
   readonly forgetService: CompanionForgetService;
   /** Append-only forget audit (ids/counts/codes only) over the same control DB. */
   readonly forgetAuditStore: CompanionForgetAuditStore;
+  /** Append-only model-call audit over the same control DB (ids/enums/counts/times only). */
+  readonly modelCallAuditStore: CompanionModelCallAuditStore;
   /** Read-only provenance view over the same control DB (no writes, no migration). */
   readonly provenanceView: CompanionProvenanceView;
   /** Tool-capability registry over the same control DB / bound owner (catalog starts empty). */
@@ -2486,6 +2500,11 @@ function bootRuntime(
         const threadSummaryStore = new CompanionThreadSummaryStore(storage.controlDb, {
           ownerId: COMPANION_V2_OWNER_ID,
         });
+        // Phase II P2 model-call audit: append-only side ledger for the three auxiliary
+        // generators. Construction is read-only (no seed, no timer); same opt-in V2 gate.
+        const modelCallAuditStore = new CompanionModelCallAuditStore(storage.controlDb, {
+          ownerId: COMPANION_V2_OWNER_ID,
+        });
         const coreMemoryService = new CompanionCoreMemoryService({
           coreStore: coreMemoryStore,
           actionStore,
@@ -2501,6 +2520,7 @@ function bootRuntime(
             llm: dynamicLlm,
             agents: agentsSvc,
             agentDefaultModel: dynamicDefaultModel,
+            modelCallAudit: modelCallAuditStore,
           }),
         });
         // Phase II P2 episodic summary growth: candidate side table + owner-manual service.
@@ -2517,6 +2537,7 @@ function bootRuntime(
             llm: dynamicLlm,
             agents: agentsSvc,
             agentDefaultModel: dynamicDefaultModel,
+            modelCallAudit: modelCallAuditStore,
           }),
         });
         // Phase II P2 identity self growth: manual-only self-revision suggestion side table.
@@ -2534,6 +2555,7 @@ function bootRuntime(
             llm: dynamicLlm,
             agents: agentsSvc,
             agentDefaultModel: dynamicDefaultModel,
+            modelCallAudit: modelCallAuditStore,
           }),
         });
         // Phase II P2 opt-in auto-summary policy: constructed only inside the explicit V2 path.
@@ -2606,6 +2628,7 @@ function bootRuntime(
           summaryAutoScheduler,
           forgetService,
           forgetAuditStore,
+          modelCallAuditStore,
           provenanceView,
           capabilityRegistry,
           capabilityGateway,
@@ -2642,6 +2665,7 @@ function bootRuntime(
   const companionSummaryAutoScheduler = companionV2Runtime?.summaryAutoScheduler;
   const companionForgetService = companionV2Runtime?.forgetService;
   const companionForgetAuditStore = companionV2Runtime?.forgetAuditStore;
+  const companionModelCallAuditStore = companionV2Runtime?.modelCallAuditStore;
   const companionProvenanceView = companionV2Runtime?.provenanceView;
   const companionCapabilityRegistry = companionV2Runtime?.capabilityRegistry;
   const companionCapabilityGateway = companionV2Runtime?.capabilityGateway;
@@ -2830,6 +2854,7 @@ function bootRuntime(
       : {}),
     ...(companionForgetService ? { companionForgetService } : {}),
     ...(companionForgetAuditStore ? { companionForgetAuditStore } : {}),
+    ...(companionModelCallAuditStore ? { companionModelCallAuditStore } : {}),
     ...(companionProvenanceView ? { companionProvenanceView } : {}),
     ...(companionToolCapabilitiesService ? { companionToolCapabilitiesService } : {}),
     ...(companionCapabilityGateway ? { companionCapabilityGateway } : {}),
@@ -3202,6 +3227,7 @@ function bootRuntime(
     ...(companionSummaryAutoScheduler ? { companionSummaryAutoScheduler } : {}),
     ...(companionForgetService ? { companionForgetService } : {}),
     ...(companionForgetAuditStore ? { companionForgetAuditStore } : {}),
+    ...(companionModelCallAuditStore ? { companionModelCallAuditStore } : {}),
     ...(companionProvenanceView ? { companionProvenanceView } : {}),
     companionChangeLedger,
     ...(companionCapabilityRegistry ? { companionCapabilityRegistry } : {}),

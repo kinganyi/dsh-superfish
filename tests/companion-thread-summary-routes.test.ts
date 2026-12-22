@@ -859,8 +859,9 @@ describe("Host wiring — summary service only exists with enabled Companion V2 
       expect(created.status).toBe(200);
       expect(created.body.data.generated).toBe(true);
       expect(created.body.data.summary).toMatchObject({
-        threadId: "ct_route_host_1", version: 1, text: "主机摘要一", modelRunId: null, status: "active",
+        threadId: "ct_route_host_1", version: 1, text: "主机摘要一", status: "active",
       });
+      expect(created.body.data.summary.modelRunId).toMatch(/^mca_[0-9A-Z]{26}$/);
       expect(calls).toHaveLength(1);
       expect(calls[0]).toMatchObject({ provider: "test", model: "one" });
       expect(calls[0]!.system).toContain("不可信数据");
@@ -893,7 +894,8 @@ describe("Host wiring — summary service only exists with enabled Companion V2 
       const db = new DatabaseSync(join(dir, "control.sqlite"));
       try {
         expect(countInDb(db, "SELECT COUNT(*) AS n FROM sf_companion_thread_summaries WHERE thread_id=?", "ct_route_host_1")).toBe(2);
-        expect(countInDb(db, "SELECT COUNT(*) AS n FROM sf_companion_thread_summaries WHERE model_run_id IS NOT NULL")).toBe(0);
+        expect(countInDb(db, "SELECT COUNT(*) AS n FROM sf_companion_thread_summaries WHERE model_run_id IS NOT NULL")).toBe(2);
+        expect(countInDb(db, "SELECT COUNT(*) AS n FROM sf_companion_model_call_audit")).toBe(2);
         expect(countInDb(db, "SELECT COUNT(*) AS n FROM sf_companion_model_runs")).toBe(0);
         expect(countInDb(db, "SELECT COUNT(*) AS n FROM sf_companion_attempts")).toBe(0);
         expect(countInDb(db, "SELECT COUNT(*) AS n FROM sf_companion_core_memory")).toBe(0);

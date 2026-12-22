@@ -3,6 +3,13 @@ import {
   CompanionAttemptRuntimeError,
   companionAttemptHttpStatus,
 } from "../../app/companion-attempt-runtime.ts";
+import {
+  COMPANION_MODEL_CALL_OUTCOMES,
+  COMPANION_MODEL_CALL_SOURCE_KINDS,
+  type CompanionModelCallAuditRecord,
+  type CompanionModelCallOutcome,
+  type CompanionModelCallSourceKind,
+} from "../../domain/companion-model-call-audit.ts";
 import type {
   CompanionForgetReport,
   CompanionForgottenThreadSummary,
@@ -22,6 +29,61 @@ const FORGET_ERROR_MESSAGES: Readonly<Record<string, string>> = {
 };
 const FORGET_UNKNOWN_CODE = "FORGET_STORAGE_FAILED";
 const FORGET_BODY_KEYS: ReadonlySet<string> = new Set(["id", "note"]);
+
+const MODEL_CALL_AUDIT_SOURCE_KINDS: ReadonlySet<string> = new Set(COMPANION_MODEL_CALL_SOURCE_KINDS);
+const MODEL_CALL_AUDIT_OUTCOMES: ReadonlySet<string> = new Set(COMPANION_MODEL_CALL_OUTCOMES);
+
+interface ModelCallAuditQuery {
+  readonly limit: number;
+  readonly sourceKind?: CompanionModelCallSourceKind;
+  readonly threadId?: string;
+  readonly outcome?: CompanionModelCallOutcome;
+}
+
+function parseModelCallAuditQuery(sp: URLSearchParams): ModelCallAuditQuery | null {
+  const rawLimit = sp.get("limit");
+  let limit = 50;
+  if (rawLimit !== null) {
+    if (!/^[0-9]+$/.test(rawLimit)) return null;
+    limit = Number(rawLimit);
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 200) return null;
+  }
+  const rawSourceKind = sp.get("sourceKind");
+  if (rawSourceKind !== null && !MODEL_CALL_AUDIT_SOURCE_KINDS.has(rawSourceKind)) return null;
+  const rawOutcome = sp.get("outcome");
+  if (rawOutcome !== null && !MODEL_CALL_AUDIT_OUTCOMES.has(rawOutcome)) return null;
+  const rawThreadId = sp.get("threadId");
+  if (rawThreadId !== null && !SAFE_ID_RE.test(rawThreadId)) return null;
+  return {
+    limit,
+    ...(rawSourceKind !== null ? { sourceKind: rawSourceKind as CompanionModelCallSourceKind } : {}),
+    ...(rawThreadId !== null ? { threadId: rawThreadId } : {}),
+    ...(rawOutcome !== null ? { outcome: rawOutcome as CompanionModelCallOutcome } : {}),
+  };
+}
+
+/** Field-by-field whitelist for one model-call audit row: no seq, no owner id, no text. */
+function modelCallAuditItem(record: CompanionModelCallAuditRecord) {
+  return {
+    callId: record.callId,
+    sourceKind: record.sourceKind,
+    sourceId: record.sourceId,
+    threadId: record.threadId,
+    provider: record.provider,
+    model: record.model,
+    startedAt: record.startedAt,
+    finishedAt: record.finishedAt,
+    durationMs: record.durationMs,
+    outcome: record.outcome,
+    finishKind: record.finishKind,
+    errorCode: record.errorCode,
+    inputTokens: record.inputTokens,
+    outputTokens: record.outputTokens,
+    cacheReadTokens: record.cacheReadTokens,
+    cacheWriteTokens: record.cacheWriteTokens,
+    reasoningTokens: record.reasoningTokens,
+  };
+}
 
 function forgetMessage(code: string): string {
   return FORGET_ERROR_MESSAGES[code] ?? FORGET_ERROR_MESSAGES[FORGET_UNKNOWN_CODE]!;
@@ -144,6 +206,23 @@ export async function tryHandleHomeRoutes(ctx: RouteContext): Promise<boolean> {
           const rawLimit = Number(sp.get("limit") || 50);
           const limit = Number.isFinite(rawLimit) && rawLimit >= 1 ? Math.min(Math.floor(rawLimit), 200) : 50;
           return ok({ items: audit.listRecent(limit), count: audit.count() });
+        }
+        case "/companion/model-call-audit": {
+          const audit = deps.companionModelCallAuditStore;
+          if (!audit) return false;
+          const query = parseModelCallAuditQuery(sp);
+          if (!query) {
+            ctx.sendJson(400, false, null, {
+              code: "MODEL_CALL_AUDIT_INVALID",
+              message: "模型调用审计查询参数无效。",
+            });
+            return true;
+          }
+          const { limit, ...filter } = query;
+          return ok({
+            items: audit.list({ limit, ...filter }).map(modelCallAuditItem),
+            count: audit.count(filter),
+          });
         }
         case "/companion/threads": return ok(store.threads({ ...page, q }));
         case "/companion/messages": return ok(store.messages(id(sp.get("thread")), page));

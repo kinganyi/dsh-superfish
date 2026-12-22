@@ -28,6 +28,7 @@ import type { CompanionStore } from "../storage/companion-store.ts";
 import type { CompanionSummaryCandidateStore } from "../storage/companion-summary-candidate-store.ts";
 import type { CompanionThreadSummaryStore } from "../storage/companion-thread-summary-store.ts";
 import type { CompanionThreadSummaryActive } from "../domain/companion-thread-summary.ts";
+import type { CompanionModelCallSourceKind } from "../domain/companion-model-call-audit.ts";
 import { CompanionSummaryCandidateGenerationError } from "./companion-summary-candidate-generator.ts";
 
 export interface CompanionSummaryCandidateGenerateInput {
@@ -38,6 +39,10 @@ export interface CompanionSummaryCandidateGenerateInput {
 
 export interface CompanionSummaryCandidateGenerateContext {
   readonly signal?: AbortSignal;
+  /** Host-internal call source for the audit ledger; never from a route body. */
+  readonly sourceKind?: CompanionModelCallSourceKind;
+  readonly sourceId?: string | null;
+  readonly threadId?: string;
 }
 
 export interface CompanionSummaryCandidateGenerateOutput {
@@ -295,7 +300,12 @@ export class CompanionSummaryCandidateService {
         summaryText: snapshot.text,
         sourceSummaryId: snapshot.id,
         sourceSummaryVersion: snapshot.version,
-      }, signal ? { signal } : undefined);
+      }, {
+        threadId,
+        sourceKind: "candidate_extract",
+        sourceId: snapshot.id,
+        ...(signal ? { signal } : {}),
+      });
     } catch (error) {
       if (error instanceof CompanionSummaryCandidateGenerationError) {
         if (error.code === "CANDIDATE_MODEL_UNAVAILABLE") {

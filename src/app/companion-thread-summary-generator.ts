@@ -14,10 +14,18 @@
  *    state is projected. Only `user`/`assistant` message bodies reach the prompt.
  *  - Output is trimmed and validated (non-empty, well-formed, no unsafe controls, <= 4000 code
  *    points). It is never parsed as JSON, commands or markup.
- *  - No ModelRun/attempt ledger write is performed: `modelRunId` is always null until a later
- *    background ModelRun accounting slice exists. The summary store remains the only writer.
+ *  - The only accounting side effect is an optional best-effort model-call audit row (ids,
+ *    enums, timestamps and nullable token counters only). A successful audit returns its
+ *    call id as `modelRunId`; the summary store remains the only writer of summary text.
  */
 import { COMPANION_THREAD_SUMMARY_LIMITS } from "../domain/companion-thread-summary.ts";
+import {
+  classifyCompanionModelCallOutcome,
+  companionModelCallErrorCode,
+  companionModelCallFinishKind,
+  recordCompanionModelCallAuditBestEffort,
+  type CompanionModelCallAuditSink,
+} from "./companion-model-call-audit.ts";
 import {
   COMPANION_MODEL_TURN_TIMEOUT_MS,
   selectCompanionModelRoute,
@@ -89,6 +97,8 @@ export interface CompanionThreadSummaryGeneratorOptions {
   readonly maxTokens?: number;
   /** Optional ambient abort signal (a per-call signal wins when both are present). */
   readonly signal?: AbortSignal;
+  /** Optional best-effort model-call audit sink; absent = no-op (old tests unchanged). */
+  readonly modelCallAudit?: CompanionModelCallAuditSink | null;
 }
 
 export type CompanionThreadSummaryGenerator = (
@@ -224,6 +234,8 @@ export function createCompanionThreadSummaryGenerator(
     if (!route || typeof llm.stream !== "function") failGeneration("SUMMARY_MODEL_UNAVAILABLE");
     if (signal.aborted) failGeneration("SUMMARY_GENERATION_FAILED");
 
+    const callStartedAt = new Date().toISOString();
+    const callT0 = performance.now();
     let reply: LlmStreamTextResult;
     try {
       reply = await streamLlmText({ llm, agents: options.agents ?? null }, {
@@ -236,20 +248,68 @@ export function createCompanionThreadSummaryGenerator(
         maxTokens,
       });
     } catch {
+      recordCompanionModelCallAuditBestEffort(options.modelCallAudit, {
+        sourceKind: context?.sourceKind ?? "summary_manual",
+        sourceId: context?.sourceId ?? null,
+        threadId: input.threadId,
+        provider: route.provider,
+        model: route.model,
+        startedAt: callStartedAt,
+        durationMs: Math.round(performance.now() - callT0),
+        outcome: "error",
+        finishKind: null,
+        errorCode: "unknown_error",
+      });
       failGeneration("SUMMARY_GENERATION_FAILED");
     }
-    if (
-      reply.threw === true
-      || reply.timedOut === true
-      || !reply.ok
-      || reply.finishKind !== "stop"
-      || signal.aborted
-    ) {
+    const callDurationMs = Math.round(performance.now() - callT0);
+    const callOutcome = classifyCompanionModelCallOutcome(reply, signal);
+    if (callOutcome !== "ok") {
+      recordCompanionModelCallAuditBestEffort(options.modelCallAudit, {
+        sourceKind: context?.sourceKind ?? "summary_manual",
+        sourceId: context?.sourceId ?? null,
+        threadId: input.threadId,
+        provider: route.provider,
+        model: route.model,
+        startedAt: callStartedAt,
+        durationMs: callDurationMs,
+        outcome: callOutcome,
+        finishKind: companionModelCallFinishKind(reply.finishKind),
+        errorCode: companionModelCallErrorCode(callOutcome, reply),
+        usage: reply.usage ?? null,
+      });
       failGeneration("SUMMARY_GENERATION_FAILED");
     }
     const text = cleanSummaryText(reply.text);
-    if (text === null) failGeneration("SUMMARY_GENERATION_INVALID");
-    // No background ModelRun ledger exists for this manual slice: never fabricate an id.
-    return { text, modelRunId: null };
+    if (text === null) {
+      recordCompanionModelCallAuditBestEffort(options.modelCallAudit, {
+        sourceKind: context?.sourceKind ?? "summary_manual",
+        sourceId: context?.sourceId ?? null,
+        threadId: input.threadId,
+        provider: route.provider,
+        model: route.model,
+        startedAt: callStartedAt,
+        durationMs: callDurationMs,
+        outcome: "error",
+        finishKind: companionModelCallFinishKind(reply.finishKind),
+        errorCode: "invalid_output",
+        usage: reply.usage ?? null,
+      });
+      failGeneration("SUMMARY_GENERATION_INVALID");
+    }
+    const callId = recordCompanionModelCallAuditBestEffort(options.modelCallAudit, {
+      sourceKind: context?.sourceKind ?? "summary_manual",
+      sourceId: context?.sourceId ?? null,
+      threadId: input.threadId,
+      provider: route.provider,
+      model: route.model,
+      startedAt: callStartedAt,
+      durationMs: callDurationMs,
+      outcome: "ok",
+      finishKind: companionModelCallFinishKind(reply.finishKind),
+      errorCode: null,
+      usage: reply.usage ?? null,
+    });
+    return { text, modelRunId: callId };
   };
 }

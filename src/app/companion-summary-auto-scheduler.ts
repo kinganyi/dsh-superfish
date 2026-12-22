@@ -136,7 +136,7 @@ export interface CompanionSummaryAutoSchedulerOptions {
   readonly summaryService?: {
     summarizeThread(
       threadId: string,
-      options?: { readonly force?: boolean; readonly signal?: AbortSignal },
+      options?: { readonly force?: boolean; readonly signal?: AbortSignal; readonly sourceKind?: "summary_manual" | "summary_auto" },
     ): Promise<DomainResult<CompanionThreadSummaryRunResult>>;
   };
   /** Optional direct generator seam for tests; wins over `summaryService` when supplied. */
@@ -272,7 +272,11 @@ export class CompanionSummaryAutoScheduler {
       const service = options.summaryService;
       // Always non-forced: an up-to-date active summary is a no-op; no full rebuild is forced.
       // The signal is always supplied so a timeout can abort the in-flight generator stream.
-      this.runner = (threadId, signal) => service.summarizeThread(threadId, signal === undefined ? { force: false } : { force: false, signal });
+      this.runner = (threadId, signal) => service.summarizeThread(threadId, {
+        force: false,
+        sourceKind: "summary_auto",
+        ...(signal === undefined ? {} : { signal }),
+      });
     } else {
       this.runner = null;
     }

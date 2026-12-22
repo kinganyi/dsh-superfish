@@ -81,6 +81,10 @@ export interface CompanionThreadSummaryGenerateOutput {
 /** Per-call context; the request abort signal is forwarded so cancelled work never writes. */
 export interface CompanionThreadSummaryGenerateContext {
   readonly signal?: AbortSignal;
+  /** Host-internal call source; never accepted from an HTTP body. Defaults to summary_manual. */
+  readonly sourceKind?: "summary_manual" | "summary_auto";
+  /** Host-internal optional source id. Summary calls leave this null. */
+  readonly sourceId?: string | null;
 }
 
 export interface CompanionThreadSummaryServiceOptions {
@@ -108,6 +112,8 @@ export interface CompanionThreadSummaryRunOptions {
   readonly now?: string;
   /** Optional caller abort signal (HTTP disconnect). Aborted runs return a failure, never write. */
   readonly signal?: AbortSignal;
+  /** Host-internal only (scheduler uses summary_auto); never from an HTTP body. */
+  readonly sourceKind?: "summary_manual" | "summary_auto";
 }
 
 export type CompanionThreadSummaryNoopReason = "up_to_date";
@@ -395,15 +401,19 @@ export class CompanionThreadSummaryService {
     if (!isCanonicalId(threadId)) return fail("SUMMARY_INVALID");
     if (!isPlainRecord(options)) return fail("SUMMARY_INVALID");
     for (const key of Object.keys(options)) {
-      if (key !== "force" && key !== "now" && key !== "signal") return fail("SUMMARY_INVALID");
+      if (key !== "force" && key !== "now" && key !== "signal" && key !== "sourceKind") return fail("SUMMARY_INVALID");
     }
     if (options.force !== undefined && typeof options.force !== "boolean") return fail("SUMMARY_INVALID");
     if (options.now !== undefined && !isCanonicalIso(options.now)) return fail("SUMMARY_INVALID");
     if (options.signal !== undefined && !isAbortSignalLike(options.signal)) return fail("SUMMARY_INVALID");
+    if (options.sourceKind !== undefined && options.sourceKind !== "summary_manual" && options.sourceKind !== "summary_auto") {
+      return fail("SUMMARY_INVALID");
+    }
     const force = options.force === true;
     const explicitNow = options.now;
     const signal: AbortSignal | undefined = isAbortSignalLike(options.signal) ? options.signal : undefined;
-    return this.serialize(threadId, () => this.runLocked(threadId, force, explicitNow, signal));
+    const sourceKind = options.sourceKind === "summary_auto" ? "summary_auto" : "summary_manual";
+    return this.serialize(threadId, () => this.runLocked(threadId, force, explicitNow, signal, sourceKind));
   }
 
   /**
@@ -475,6 +485,7 @@ export class CompanionThreadSummaryService {
     force: boolean,
     explicitNow: string | undefined,
     signal: AbortSignal | undefined,
+    sourceKind: "summary_manual" | "summary_auto",
   ): Promise<DomainResult<CompanionThreadSummaryRunResult>> {
     let didCallModel = false;
     try {
@@ -542,7 +553,10 @@ export class CompanionThreadSummaryService {
       didCallModel = true;
       let generated: unknown;
       try {
-        generated = await this.generate(generatorInput, signal ? { signal } : undefined);
+        generated = await this.generate(generatorInput, {
+          sourceKind,
+          ...(signal ? { signal } : {}),
+        });
       } catch (error) {
         if (error instanceof CompanionThreadSummaryGenerationError) {
           if (error.code === "SUMMARY_MODEL_UNAVAILABLE") return fail("SUMMARY_MODEL_UNAVAILABLE", undefined, didCallModel);

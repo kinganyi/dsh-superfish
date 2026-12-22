@@ -26,6 +26,7 @@ import {
 } from "../domain/companion-self-suggestion.ts";
 import type { CompanionSelfContent, CompanionSelfRevision } from "../domain/companion-self.ts";
 import type { CompanionThreadSummaryActive } from "../domain/companion-thread-summary.ts";
+import type { CompanionModelCallSourceKind } from "../domain/companion-model-call-audit.ts";
 import { errResult, okResult, type DomainResult } from "../domain/types.ts";
 import type { CompanionStore } from "../storage/companion-store.ts";
 import type { CompanionSelfStore } from "../storage/companion-self-store.ts";
@@ -44,6 +45,10 @@ export interface CompanionSelfSuggestionGenerateInput {
 
 export interface CompanionSelfSuggestionGenerateContext {
   readonly signal?: AbortSignal;
+  /** Host-internal call source for the audit ledger; never from a route body. */
+  readonly sourceKind?: CompanionModelCallSourceKind;
+  readonly sourceId?: string | null;
+  readonly threadId?: string;
 }
 
 export interface CompanionSelfSuggestionGenerateOutput {
@@ -333,7 +338,12 @@ export class CompanionSelfSuggestionService {
         currentSelf,
         baseActiveRevisionId,
         baseActiveRevisionVersion,
-      }, signal ? { signal } : undefined);
+      }, {
+        threadId,
+        sourceKind: "self_suggest",
+        sourceId: snapshot.id,
+        ...(signal ? { signal } : {}),
+      });
     } catch (error) {
       if (error instanceof CompanionSelfSuggestionGenerationError) {
         if (error.code === "SELF_SUGGESTION_MODEL_UNAVAILABLE") {

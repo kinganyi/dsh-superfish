@@ -8,6 +8,13 @@
  */
 import { COMPANION_SUMMARY_CANDIDATE_LIMITS } from "../domain/companion-summary-candidate.ts";
 import {
+  classifyCompanionModelCallOutcome,
+  companionModelCallErrorCode,
+  companionModelCallFinishKind,
+  recordCompanionModelCallAuditBestEffort,
+  type CompanionModelCallAuditSink,
+} from "./companion-model-call-audit.ts";
+import {
   COMPANION_MODEL_TURN_TIMEOUT_MS,
   type CompanionModelRoute,
 } from "./companion-model-route.ts";
@@ -74,6 +81,9 @@ export interface CompanionSummaryCandidateGenerateInput {
 
 export interface CompanionSummaryCandidateGenerateContext {
   readonly signal?: AbortSignal;
+  readonly sourceKind?: import("../domain/companion-model-call-audit.ts").CompanionModelCallSourceKind;
+  readonly sourceId?: string | null;
+  readonly threadId?: string;
 }
 
 export interface CompanionSummaryCandidateGenerateOutput {
@@ -94,6 +104,8 @@ export interface CompanionSummaryCandidateGeneratorOptions {
   readonly timeoutMs?: number;
   readonly maxTokens?: number;
   readonly signal?: AbortSignal;
+  /** Optional best-effort model-call audit sink; absent = no-op (old tests unchanged). */
+  readonly modelCallAudit?: CompanionModelCallAuditSink | null;
 }
 
 function failGeneration(code: CompanionSummaryCandidateGenerationErrorCode): never {
@@ -172,6 +184,8 @@ export function createCompanionSummaryCandidateGenerator(
     if (!route || typeof llm.stream !== "function") failGeneration("CANDIDATE_MODEL_UNAVAILABLE");
     if (signal.aborted) failGeneration("CANDIDATE_GENERATION_FAILED");
 
+    const callStartedAt = new Date().toISOString();
+    const callT0 = performance.now();
     let reply: LlmStreamTextResult;
     try {
       reply = await streamLlmText({ llm, agents: options.agents ?? null }, {
@@ -184,21 +198,68 @@ export function createCompanionSummaryCandidateGenerator(
         maxTokens,
       });
     } catch {
+      recordCompanionModelCallAuditBestEffort(options.modelCallAudit, {
+        sourceKind: context?.sourceKind ?? "candidate_extract",
+        sourceId: context?.sourceId ?? null,
+        threadId: context?.threadId ?? "",
+        provider: route.provider,
+        model: route.model,
+        startedAt: callStartedAt,
+        durationMs: Math.round(performance.now() - callT0),
+        outcome: "error",
+        finishKind: null,
+        errorCode: "unknown_error",
+      });
       failGeneration("CANDIDATE_GENERATION_FAILED");
     }
-    if (
-      reply.threw === true
-      || reply.timedOut === true
-      || !reply.ok
-      || reply.finishKind !== "stop"
-      || signal.aborted
-    ) {
+    const callDurationMs = Math.round(performance.now() - callT0);
+    const callOutcome = classifyCompanionModelCallOutcome(reply, signal);
+    if (callOutcome !== "ok") {
+      recordCompanionModelCallAuditBestEffort(options.modelCallAudit, {
+        sourceKind: context?.sourceKind ?? "candidate_extract",
+        sourceId: context?.sourceId ?? null,
+        threadId: context?.threadId ?? "",
+        provider: route.provider,
+        model: route.model,
+        startedAt: callStartedAt,
+        durationMs: callDurationMs,
+        outcome: callOutcome,
+        finishKind: companionModelCallFinishKind(reply.finishKind),
+        errorCode: companionModelCallErrorCode(callOutcome, reply),
+        usage: reply.usage ?? null,
+      });
       failGeneration("CANDIDATE_GENERATION_FAILED");
     }
-    if (typeof reply.text !== "string") failGeneration("CANDIDATE_GENERATION_INVALID");
-    if (codePointLength(reply.text) > COMPANION_SUMMARY_CANDIDATE_LIMITS.maxOutputChars) {
+    if (typeof reply.text !== "string"
+      || codePointLength(reply.text) > COMPANION_SUMMARY_CANDIDATE_LIMITS.maxOutputChars) {
+      recordCompanionModelCallAuditBestEffort(options.modelCallAudit, {
+        sourceKind: context?.sourceKind ?? "candidate_extract",
+        sourceId: context?.sourceId ?? null,
+        threadId: context?.threadId ?? "",
+        provider: route.provider,
+        model: route.model,
+        startedAt: callStartedAt,
+        durationMs: callDurationMs,
+        outcome: "error",
+        finishKind: companionModelCallFinishKind(reply.finishKind),
+        errorCode: "invalid_output",
+        usage: reply.usage ?? null,
+      });
       failGeneration("CANDIDATE_GENERATION_INVALID");
     }
+    recordCompanionModelCallAuditBestEffort(options.modelCallAudit, {
+      sourceKind: context?.sourceKind ?? "candidate_extract",
+      sourceId: context?.sourceId ?? null,
+      threadId: context?.threadId ?? "",
+      provider: route.provider,
+      model: route.model,
+      startedAt: callStartedAt,
+      durationMs: callDurationMs,
+      outcome: "ok",
+      finishKind: companionModelCallFinishKind(reply.finishKind),
+      errorCode: null,
+      usage: reply.usage ?? null,
+    });
     return { text: reply.text };
   };
 }
