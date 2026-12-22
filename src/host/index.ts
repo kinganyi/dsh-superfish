@@ -44,6 +44,7 @@ import {
   CompanionSummaryAutoScheduler,
 } from "../app/companion-summary-auto-scheduler.ts";
 import { CompanionForgetService } from "../app/companion-forget-service.ts";
+import { CompanionForgetAuditStore } from "../storage/companion-forget-audit-store.ts";
 import { CompanionChangeLedgerService } from "../app/companion-change-ledger-service.ts";
 import { CompanionCapabilityRegistryStore } from "../storage/companion-capability-registry-store.ts";
 import { CompanionToolCapabilitiesService } from "../app/companion-tool-capabilities-service.ts";
@@ -721,6 +722,7 @@ export type {
 } from "../storage/companion-capability-invocation-store.ts";
 // Phase II P2: owner-triggered forget propagation (wired only with enabled Companion V2).
 export {
+  COMPANION_FORGET_AUDIT_WARNING,
   COMPANION_FORGET_DEPENDENCY_WARNING,
   COMPANION_FORGET_SERVICE_OWNER_ID,
   COMPANION_FORGET_THREAD_STALE_REASON,
@@ -732,6 +734,14 @@ export type {
   CompanionForgetReport,
   CompanionForgottenThreadSummary,
 } from "../app/companion-forget-service.ts";
+export { CompanionForgetAuditStore } from "../storage/companion-forget-audit-store.ts";
+export type {
+  CompanionForgetAuditEntry,
+  CompanionForgetAuditOutcome,
+  CompanionForgetAuditRecord,
+  CompanionForgetAuditStoreOptions,
+  CompanionForgetAuditThreadRef,
+} from "../storage/companion-forget-audit-store.ts";
 // Phase II P2: pure derived, read-only owner change ledger over existing pending proposals,
 // active session alerts and non-terminal attention items. No table, write, ack or UI.
 export {
@@ -1130,6 +1140,8 @@ export interface SuperfishRuntimeHandle {
   readonly companionSummaryAutoScheduler?: CompanionSummaryAutoScheduler;
   /** Owner-triggered forget propagation service; present only when Companion V2 is enabled. */
   readonly companionForgetService?: CompanionForgetService;
+  /** Append-only forget audit store; present only when Companion V2 is enabled. */
+  readonly companionForgetAuditStore?: CompanionForgetAuditStore;
   /** Pure derived, read-only owner change ledger (always present; empty when sources are empty). */
   readonly companionChangeLedger: CompanionChangeLedgerService;
   /** Companion tool-capability registry store; present only when Companion V2 is enabled. */
@@ -1466,6 +1478,8 @@ interface CompanionV2HostRuntime {
   readonly summaryAutoScheduler: CompanionSummaryAutoScheduler;
   /** Owner-triggered forget propagation over the same control DB / owner stores. */
   readonly forgetService: CompanionForgetService;
+  /** Append-only forget audit (ids/counts/codes only) over the same control DB. */
+  readonly forgetAuditStore: CompanionForgetAuditStore;
   /** Tool-capability registry over the same control DB / bound owner (catalog starts empty). */
   readonly capabilityRegistry: CompanionCapabilityRegistryStore;
   /** Safe owner-configuration projection over the capability registry; no executor. */
@@ -2538,6 +2552,7 @@ function bootRuntime(
         // Phase II P2: forget propagation is wired only inside this explicit opt-in V2 block,
         // over the same control DB / owner stores already required above. Construction performs
         // no writes and starts no timers; disabled V2 never reaches this line.
+        const forgetAuditStore = new CompanionForgetAuditStore(storage.controlDb);
         const forgetService = new CompanionForgetService({
           recordStore: companionStore,
           coreMemoryStore,
@@ -2545,6 +2560,7 @@ function bootRuntime(
           selfRevisionStore: selfStore,
           summaryCandidateStore,
           selfSuggestionStore,
+          auditStore: forgetAuditStore,
         });
         const contextV2: CompanionContextV2Options = {
           selfStore,
@@ -2568,6 +2584,7 @@ function bootRuntime(
           summaryAutoPolicy,
           summaryAutoScheduler,
           forgetService,
+          forgetAuditStore,
           capabilityRegistry,
           capabilityGateway,
           toolCapabilitiesService,
@@ -2602,6 +2619,7 @@ function bootRuntime(
   const companionSummaryAutoPolicy = companionV2Runtime?.summaryAutoPolicy;
   const companionSummaryAutoScheduler = companionV2Runtime?.summaryAutoScheduler;
   const companionForgetService = companionV2Runtime?.forgetService;
+  const companionForgetAuditStore = companionV2Runtime?.forgetAuditStore;
   const companionCapabilityRegistry = companionV2Runtime?.capabilityRegistry;
   const companionCapabilityGateway = companionV2Runtime?.capabilityGateway;
   const companionToolCapabilitiesService = companionV2Runtime?.toolCapabilitiesService;
@@ -2788,6 +2806,7 @@ function bootRuntime(
       ? { onCompanionSummaryAutoPolicyChanged: refreshCompanionSummaryAutoTimer }
       : {}),
     ...(companionForgetService ? { companionForgetService } : {}),
+    ...(companionForgetAuditStore ? { companionForgetAuditStore } : {}),
     ...(companionToolCapabilitiesService ? { companionToolCapabilitiesService } : {}),
     ...(companionCapabilityGateway ? { companionCapabilityGateway } : {}),
     companionChangeLedger,
@@ -3158,6 +3177,7 @@ function bootRuntime(
     ...(companionSummaryAutoPolicy ? { companionSummaryAutoPolicy } : {}),
     ...(companionSummaryAutoScheduler ? { companionSummaryAutoScheduler } : {}),
     ...(companionForgetService ? { companionForgetService } : {}),
+    ...(companionForgetAuditStore ? { companionForgetAuditStore } : {}),
     companionChangeLedger,
     ...(companionCapabilityRegistry ? { companionCapabilityRegistry } : {}),
     ...(companionCapabilityGateway ? { companionCapabilityGateway } : {}),

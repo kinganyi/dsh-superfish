@@ -275,6 +275,8 @@ describe("Host opt-in wiring — CompanionForgetService only with enabled Compan
     expect(res.body.ok).toBe(true);
     expect(res.headers["cache-control"]).toContain("no-store");
     expect(res.headers["x-content-type-options"]).toBe("nosniff");
+    const auditId = res.body.data.auditId as string;
+    expect(auditId).toMatch(/^cfa_[0-9A-Z]{26}$/);
     expect(res.body.data).toEqual({
       recordId,
       kind: "memory",
@@ -286,9 +288,10 @@ describe("Host opt-in wiring — CompanionForgetService only with enabled Compan
       invalidatedThreads: [{ threadId: seed.threadId, summaryId: seed.summaryId, version: 1 }],
       warnings: [],
       partial: false,
+      auditId,
     });
     expect(Object.keys(res.body.data).sort()).toEqual([
-      "deleted", "forgottenMessageIds", "invalidatedThreads", "kind", "partial", "recordId", "rejectedCoreMemoryProposalIds",
+      "auditId", "deleted", "forgottenMessageIds", "invalidatedThreads", "kind", "partial", "recordId", "rejectedCoreMemoryProposalIds",
       "retiredCoreMemoryIds", "taintedSelfRevisionIds", "warnings",
     ]);
     for (const secret of [SECRET_RECORD, SECRET_OLD, SECRET_CORE, SECRET_PENDING, SECRET_SUMMARY, "sf_companion_"]) {

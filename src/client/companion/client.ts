@@ -24,6 +24,7 @@ export interface CompanionForgetReport {
   readonly invalidatedThreads: readonly CompanionForgottenThreadSummary[];
   readonly warnings: readonly string[];
   readonly partial: boolean;
+  readonly auditId?: string | null;
 }
 
 function request<T>(path: string, body?: unknown, signal?: AbortSignal) {

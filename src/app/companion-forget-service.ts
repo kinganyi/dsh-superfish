@@ -40,10 +40,12 @@
  * `"owner"`; payloads carrying ownerId/actor/role/author/status or any option other than `note`
  * are rejected. Core-memory and thread-summary store bindings are checked at construction.
  * Results contain ids, kinds and counters only — never record/memory/summary text, sources or
- * FTS tokens. No API route, UI, schema migration or model call is added here.
+ * FTS tokens. When an optional auditStore is injected, one append-only ids/counts/codes row is
+ * written to sf_companion_forget_audit (migration 0040 / v55) best-effort; an audit failure
+ * never changes ok/deleted/partial (auditId:null + FORGET_AUDIT_NOT_RECORDED only).
  *
  * Explicitly NOT implemented (out of scope): a general provenance DAG graph,
- * database/provider KV blobs, an audit table, automatic expiry
+ * database/provider KV blobs, automatic expiry
  * cleanup, physical erasure of retained history rows (core terminal rows, stale summary text
  * and the source messages/thread — the source message is tombstoned for model-facing paths, not
  * removed), or any API/UI. Optional dependency stores that are not
@@ -62,6 +64,7 @@ import type { CompanionSelfStore } from "../storage/companion-self-store.ts";
 import type { CompanionSummaryCandidateStore } from "../storage/companion-summary-candidate-store.ts";
 import type { CompanionSelfSuggestionStore } from "../storage/companion-self-suggestion-store.ts";
 import type { CompanionThreadSummaryStore } from "../storage/companion-thread-summary-store.ts";
+import type { CompanionForgetAuditEntry, CompanionForgetAuditSink } from "../storage/companion-forget-audit-store.ts";
 import { inImmediateTx, unwrapRawSqliteDb, type SqlDatabase } from "../storage/sqlite-engine.ts";
 import { storeDatabaseOf } from "../storage/store-database.ts";
 
@@ -74,7 +77,12 @@ export const COMPANION_FORGET_THREAD_STALE_REASON = "source_forgotten" as const;
 /** Warning code when core-memory or thread-summary propagation was not configured. */
 export const COMPANION_FORGET_DEPENDENCY_WARNING = "DEPENDENCY_STORE_NOT_CONFIGURED" as const;
 
-export type CompanionForgetWarning = typeof COMPANION_FORGET_DEPENDENCY_WARNING;
+/** Warning code when the optional audit row could not be written (forget itself succeeded). */
+export const COMPANION_FORGET_AUDIT_WARNING = "FORGET_AUDIT_NOT_RECORDED" as const;
+
+export type CompanionForgetWarning =
+  | typeof COMPANION_FORGET_DEPENDENCY_WARNING
+  | typeof COMPANION_FORGET_AUDIT_WARNING;
 
 /** Decision-note prefix written to retired/rejected core-memory rows (after normalisation). */
 const SOURCE_FORGOTTEN_PREFIX = "source forgotten: ";
@@ -131,6 +139,8 @@ export interface CompanionForgetReport {
   readonly invalidatedThreads: readonly CompanionForgottenThreadSummary[];
   readonly warnings: readonly CompanionForgetWarning[];
   readonly partial: boolean;
+  /** The audit row id when an audit store was configured and the row was written. */
+  readonly auditId?: string | null;
 }
 
 export interface CompanionForgetOptions {
@@ -162,6 +172,8 @@ export interface CompanionForgetServiceOptions {
   readonly summaryCandidateStore?: Pick<CompanionSummaryCandidateStore, "invalidateByThread">;
   /** Optional self-revision-suggestion store; absent means read-time suggestion invalidation still applies. */
   readonly selfSuggestionStore?: Pick<CompanionSelfSuggestionStore, "invalidateByThread">;
+  /** Optional append-only audit sink; absent = no audit row (never a gate on forget). */
+  readonly auditStore?: CompanionForgetAuditSink;
 }
 
 const RECORD_ID_FORMAT = /^cr_[A-Za-z0-9][A-Za-z0-9._:-]{0,124}$/;
@@ -176,7 +188,7 @@ const FORGED_PAYLOAD_KEYS = new Set([
 ]);
 const SERVICE_OPTION_KEYS = new Set([
   "recordStore", "coreMemoryStore", "threadSummaryStore", "selfRevisionStore", "summaryCandidateStore",
-  "selfSuggestionStore",
+  "selfSuggestionStore", "auditStore",
 ]);
 const OPTION_KEYS = new Set(["note"]);
 
@@ -189,7 +201,15 @@ interface WorkState {
   readonly forgotten: string[];
   readonly tainted: string[];
   readonly invalidated: CompanionForgottenThreadSummary[];
+  invalidatedSummaryCandidateCount: number;
+  invalidatedSelfSuggestionCount: number;
   deleted: boolean;
+}
+
+interface ExecuteOutcome {
+  readonly report: CompanionForgetReport;
+  readonly invalidatedSummaryCandidateCount: number;
+  readonly invalidatedSelfSuggestionCount: number;
 }
 
 /** Internal control-flow sentinel: target is absent, so nothing was touched. */
@@ -336,6 +356,7 @@ export class CompanionForgetService {
   private readonly selfRevisionStore?: CompanionForgetSelfRevisionStore;
   private readonly summaryCandidateStore?: Pick<CompanionSummaryCandidateStore, "invalidateByThread">;
   private readonly selfSuggestionStore?: Pick<CompanionSelfSuggestionStore, "invalidateByThread">;
+  private readonly auditStore?: CompanionForgetAuditSink;
 
   constructor(options: CompanionForgetServiceOptions) {
     if (!isPlainRecord(options)) throw new Error("CompanionForgetService options 缺失");
@@ -365,6 +386,9 @@ export class CompanionForgetService {
       && !hasMethods(options.selfSuggestionStore, ["invalidateByThread"])) {
       throw new Error("CompanionForgetService selfSuggestionStore 缺少所需方法");
     }
+    if (options.auditStore !== undefined && !hasMethods(options.auditStore, ["append"])) {
+      throw new Error("CompanionForgetService auditStore 缺少所需方法");
+    }
     if (options.coreMemoryStore !== undefined) {
       const binding = options.coreMemoryStore.getBinding();
       if (!binding || binding.ownerId !== COMPANION_FORGET_SERVICE_OWNER_ID) {
@@ -389,6 +413,7 @@ export class CompanionForgetService {
     this.selfRevisionStore = options.selfRevisionStore;
     this.summaryCandidateStore = options.summaryCandidateStore;
     this.selfSuggestionStore = options.selfSuggestionStore;
+    this.auditStore = options.auditStore;
   }
 
   /**
@@ -433,6 +458,7 @@ export class CompanionForgetService {
       this.selfRevisionStore,
       this.summaryCandidateStore,
       this.selfSuggestionStore,
+      this.auditStore,
     ]) {
       if (store === undefined) continue;
       const db = storeDatabaseOf(store);
@@ -449,8 +475,8 @@ export class CompanionForgetService {
     warnings: readonly CompanionForgetWarning[],
   ): DomainResult<CompanionForgetReport> {
     try {
-      const report = inImmediateTx(db, () => this.execute(recordId, note, warnings));
-      return okResult(report);
+      const outcome = inImmediateTx(db, () => this.execute(recordId, note, warnings));
+      return okResult(this.successAudit(db, outcome));
     } catch (error) {
       if (error instanceof ForgetNotFound) {
         return errResult("FORGET_NOT_FOUND", ERROR_MESSAGES.FORGET_NOT_FOUND, { rolledBack: true });
@@ -458,9 +484,11 @@ export class CompanionForgetService {
       if (error instanceof ForgetFailure) {
         const kind = error.kind ?? error.state?.kind ?? null;
         const report = kind === null ? undefined : emptyReport(recordId, kind, warnings);
-        return errResult(error.code, ERROR_MESSAGES[error.code], failureDetail(error, report, true));
+        const result = errResult(error.code, ERROR_MESSAGES[error.code], failureDetail(error, report, true));
+        return this.failureAudit(db, result, recordId, error.code, error.stage, true, report, 0, 0, warnings);
       }
-      return errResult("FORGET_STORAGE_FAILED", ERROR_MESSAGES.FORGET_STORAGE_FAILED, { rolledBack: true });
+      const result = errResult("FORGET_STORAGE_FAILED", ERROR_MESSAGES.FORGET_STORAGE_FAILED, { rolledBack: true });
+      return this.failureAudit(db, result, recordId, "FORGET_STORAGE_FAILED", null, true, undefined, 0, 0, warnings);
     }
   }
 
@@ -474,16 +502,145 @@ export class CompanionForgetService {
     warnings: readonly CompanionForgetWarning[],
   ): DomainResult<CompanionForgetReport> {
     try {
-      return okResult(this.execute(recordId, note, warnings));
+      return okResult(this.successAudit(null, this.execute(recordId, note, warnings)));
     } catch (error) {
       if (error instanceof ForgetNotFound) {
         return errResult("FORGET_NOT_FOUND", ERROR_MESSAGES.FORGET_NOT_FOUND, { rolledBack: false });
       }
       if (error instanceof ForgetFailure) {
         const report = error.state === null ? undefined : reportFromState(error.state, hasSideEffects(error.state));
-        return errResult(error.code, ERROR_MESSAGES[error.code], failureDetail(error, report, false));
+        const result = errResult(error.code, ERROR_MESSAGES[error.code], failureDetail(error, report, false));
+        return this.failureAudit(
+          null, result, recordId, error.code, error.stage, false, report,
+          error.state?.invalidatedSummaryCandidateCount ?? 0,
+          error.state?.invalidatedSelfSuggestionCount ?? 0,
+          warnings,
+        );
       }
-      return errResult("FORGET_STORAGE_FAILED", ERROR_MESSAGES.FORGET_STORAGE_FAILED, { rolledBack: false });
+      const result = errResult("FORGET_STORAGE_FAILED", ERROR_MESSAGES.FORGET_STORAGE_FAILED, { rolledBack: false });
+      return this.failureAudit(null, result, recordId, "FORGET_STORAGE_FAILED", null, false, undefined, 0, 0, warnings);
+    }
+  }
+
+  /**
+   * Best-effort audit for a successful forget. Runs inside the caller's shared transaction
+   * (db != null) under its own SAVEPOINT: a failing audit insert is rolled back alone and the
+   * forget commit continues. Never changes ok/deleted/partial; only auditId/warnings.
+   */
+  private successAudit(db: SqlDatabase | null, outcome: ExecuteOutcome): CompanionForgetReport {
+    const report = outcome.report;
+    if (this.auditStore === undefined) return report;
+    const entry: CompanionForgetAuditEntry = {
+      recordId: report.recordId,
+      recordKind: report.kind,
+      outcome: "ok",
+      errorCode: null,
+      stage: null,
+      rolledBack: false,
+      deleted: report.deleted,
+      partial: report.partial,
+      retiredCoreMemoryIds: report.retiredCoreMemoryIds,
+      rejectedCoreMemoryProposalIds: report.rejectedCoreMemoryProposalIds,
+      forgottenMessageIds: report.forgottenMessageIds,
+      taintedSelfRevisionIds: report.taintedSelfRevisionIds,
+      invalidatedThreads: report.invalidatedThreads,
+      invalidatedSummaryCandidateCount: outcome.invalidatedSummaryCandidateCount,
+      invalidatedSelfSuggestionCount: outcome.invalidatedSelfSuggestionCount,
+      warnings: report.warnings,
+    };
+    const auditId = this.appendAuditSafely(db, entry);
+    if (auditId !== null) return { ...report, auditId };
+    return {
+      ...report,
+      auditId: null,
+      warnings: [...report.warnings, COMPANION_FORGET_AUDIT_WARNING],
+    };
+  }
+
+  /**
+   * Best-effort audit for a failed or partial forget result. Never changes the result's
+   * ok/code/message/report.partial; a missing audit adds the fixed warning and auditId null.
+   */
+  private failureAudit(
+    db: SqlDatabase | null,
+    result: DomainResult<CompanionForgetReport>,
+    recordId: string,
+    errorCode: string,
+    stage: CompanionForgetStage | null,
+    rolledBack: boolean,
+    report: CompanionForgetReport | undefined,
+    candidateCount: number,
+    suggestionCount: number,
+    warnings: readonly CompanionForgetWarning[],
+  ): DomainResult<CompanionForgetReport> {
+    if (this.auditStore === undefined || result.ok) return result;
+    const entry: CompanionForgetAuditEntry = {
+      recordId,
+      recordKind: report?.kind ?? null,
+      outcome: report?.partial === true ? "partial" : "failed",
+      errorCode,
+      stage,
+      rolledBack,
+      deleted: report?.deleted ?? false,
+      partial: report?.partial ?? false,
+      retiredCoreMemoryIds: report?.retiredCoreMemoryIds ?? [],
+      rejectedCoreMemoryProposalIds: report?.rejectedCoreMemoryProposalIds ?? [],
+      forgottenMessageIds: report?.forgottenMessageIds ?? [],
+      taintedSelfRevisionIds: report?.taintedSelfRevisionIds ?? [],
+      invalidatedThreads: report?.invalidatedThreads ?? [],
+      invalidatedSummaryCandidateCount: candidateCount,
+      invalidatedSelfSuggestionCount: suggestionCount,
+      warnings: report?.warnings ?? warnings,
+    };
+    const auditId = this.appendAuditSafely(db, entry);
+    const detail = (result.detail ?? {}) as Record<string, unknown>;
+    if (report === undefined) {
+      return auditId === null ? result : { ...result, detail: { ...detail, auditId } };
+    }
+    const nextReport = auditId !== null
+      ? { ...report, auditId }
+      : { ...report, auditId: null, warnings: [...report.warnings, COMPANION_FORGET_AUDIT_WARNING] };
+    return { ...result, detail: { ...detail, report: nextReport } };
+  }
+
+  /**
+   * Run one audit append in its own SAVEPOINT (named per design). Any throw/rejection rolls
+   * back only this savepoint and returns null; the outer transaction keeps going.
+   */
+  private appendAuditSafely(db: SqlDatabase | null, entry: CompanionForgetAuditEntry): string | null {
+    if (this.auditStore === undefined) return null;
+    if (db === null) {
+      // Non-shared sequential fallback: the forget work is already done; append in autocommit.
+      try {
+        const result = this.auditStore.append(entry);
+        return result.ok && typeof result.data?.auditId === "string" && result.data.auditId.length > 0
+          ? result.data.auditId
+          : null;
+      } catch {
+        return null;
+      }
+    }
+    let opened = false;
+    try {
+      db.exec("SAVEPOINT sf_forget_audit");
+      opened = true;
+      const result = this.auditStore.append(entry);
+      if (!result.ok || typeof result.data?.auditId !== "string" || result.data.auditId.length === 0) {
+        throw new Error("audit append rejected");
+      }
+      db.exec("RELEASE SAVEPOINT sf_forget_audit");
+      opened = false;
+      return result.data.auditId;
+    } catch {
+      if (opened) {
+        try {
+          db.exec("ROLLBACK TO SAVEPOINT sf_forget_audit");
+          db.exec("RELEASE SAVEPOINT sf_forget_audit");
+        } catch {
+          /* a failed audit must never escape to the forget caller */
+        }
+      }
+      return null;
     }
   }
 
@@ -496,7 +653,7 @@ export class CompanionForgetService {
     recordId: string,
     note: string | null,
     warnings: readonly CompanionForgetWarning[],
-  ): CompanionForgetReport {
+  ): ExecuteOutcome {
     let record: CompanionRecord | null;
     try {
       record = this.recordStore.getRecord(recordId);
@@ -517,6 +674,8 @@ export class CompanionForgetService {
       forgotten: [],
       tainted: [],
       invalidated: [],
+      invalidatedSummaryCandidateCount: 0,
+      invalidatedSelfSuggestionCount: 0,
       deleted: false,
     };
     const sourceMessageId = typeof record.messageId === "string" && record.messageId.length > 0
@@ -660,6 +819,10 @@ export class CompanionForgetService {
         if (typeof result !== "object" || result === null || (result as { ok?: unknown }).ok !== true) {
           throw new Error("candidate invalidation failed");
         }
+        const data = (result as { data?: { invalidated?: unknown } }).data;
+        if (data && typeof data.invalidated === "number" && Number.isSafeInteger(data.invalidated) && data.invalidated >= 0) {
+          state.invalidatedSummaryCandidateCount = data.invalidated;
+        }
       } catch {
         throw new ForgetFailure("FORGET_THREAD_SUMMARY_FAILED", kind, "thread_summary_invalidate", state, "CANDIDATE_INVALIDATE_FAILED");
       }
@@ -672,6 +835,10 @@ export class CompanionForgetService {
         const result: unknown = this.selfSuggestionStore.invalidateByThread(threadId, "source_summary_forgotten");
         if (typeof result !== "object" || result === null || (result as { ok?: unknown }).ok !== true) {
           throw new Error("self suggestion invalidation failed");
+        }
+        const data = (result as { data?: { invalidated?: unknown } }).data;
+        if (data && typeof data.invalidated === "number" && Number.isSafeInteger(data.invalidated) && data.invalidated >= 0) {
+          state.invalidatedSelfSuggestionCount = data.invalidated;
         }
       } catch {
         throw new ForgetFailure("FORGET_THREAD_SUMMARY_FAILED", kind, "thread_summary_invalidate", state, "SELF_SUGGESTION_INVALIDATE_FAILED");
@@ -689,6 +856,10 @@ export class CompanionForgetService {
       throw new ForgetFailure("FORGET_RECORD_DELETE_FAILED", kind, "record_delete", state, "DELETE_RETURNED_FALSE");
     }
     state.deleted = true;
-    return reportFromState(state, false);
+    return {
+      report: reportFromState(state, false),
+      invalidatedSummaryCandidateCount: state.invalidatedSummaryCandidateCount,
+      invalidatedSelfSuggestionCount: state.invalidatedSelfSuggestionCount,
+    };
   }
 }

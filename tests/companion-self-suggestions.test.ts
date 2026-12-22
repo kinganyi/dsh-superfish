@@ -276,7 +276,7 @@ async function invokePanel(
 describe("T01–T06 — migration 0039 and database guards", () => {
   it("T01: a real v53 control DB upgrades to v54 in one additive step; table+3 indexes+5 triggers exist; reopen idempotent; FK clean", () => {
     const all = loadMigrations("control");
-    expect(all).toHaveLength(39);
+    expect(all).toHaveLength(40);
     expect(all[38]!.name).toBe(MIGRATION_NAME);
     expect(all[38]!.version).toBe(39);
     const dir = tempDir("sf-self-sug-mig-");
@@ -294,8 +294,8 @@ describe("T01–T06 — migration 0039 and database guards", () => {
     } finally { raw.close(); }
     const db = openSqlite(file);
     cleanups.push(() => db.close());
-    expect(ensureMigrations(db, "control")).toEqual({ applied: 1, version: 39 });
-    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(39);
+    expect(ensureMigrations(db, "control")).toEqual({ applied: 2, version: 40 });
+    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(40);
     expect(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='sf_companion_self_suggestions'").get()).toBeDefined();
     const indexes = db.prepare("PRAGMA index_list('sf_companion_self_suggestions')").all().map((r) => String(r.name));
     expect(indexes).toContain("idx_sf_companion_self_suggestions_pending");
@@ -316,7 +316,7 @@ describe("T01–T06 — migration 0039 and database guards", () => {
     db.close();
     const again = openSqlite(file);
     cleanups.push(() => again.close());
-    expect(ensureMigrations(again, "control")).toEqual({ applied: 0, version: 39 });
+    expect(ensureMigrations(again, "control")).toEqual({ applied: 0, version: 40 });
   });
 
   it("T02: schema happy path — pending insert succeeds with default review fields and the canonical four-field content", () => {

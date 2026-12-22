@@ -63,7 +63,8 @@ function safeForgetReport(value: unknown): CompanionForgetReport | null {
   const rawWarnings = stringArray(raw.warnings);
   if (!retired || !rejected || !forgotten || !tainted || !rawWarnings || !Array.isArray(raw.invalidatedThreads)) return null;
   const warnings = rawWarnings.filter(
-    (warning): warning is CompanionForgetReport["warnings"][number] => warning === "DEPENDENCY_STORE_NOT_CONFIGURED",
+    (warning): warning is CompanionForgetReport["warnings"][number] =>
+      warning === "DEPENDENCY_STORE_NOT_CONFIGURED" || warning === "FORGET_AUDIT_NOT_RECORDED",
   );
   const invalidatedThreads: CompanionForgottenThreadSummary[] = [];
   for (const entry of raw.invalidatedThreads) {
@@ -87,6 +88,7 @@ function safeForgetReport(value: unknown): CompanionForgetReport | null {
     invalidatedThreads,
     warnings,
     partial: raw.partial,
+    ...(typeof raw.auditId === "string" ? { auditId: raw.auditId } : raw.auditId === null ? { auditId: null } : {}),
   };
 }
 
@@ -121,6 +123,13 @@ export async function tryHandleHomeRoutes(ctx: RouteContext): Promise<boolean> {
       const q = sp.get("q")?.trim().slice(0, 160).toWellFormed();
       switch (subpath) {
         case "/companion": return ok(home.snapshot());
+        case "/companion/forget/audit": {
+          const audit = deps.companionForgetAuditStore;
+          if (!audit) return false;
+          const rawLimit = Number(sp.get("limit") || 50);
+          const limit = Number.isFinite(rawLimit) && rawLimit >= 1 ? Math.min(Math.floor(rawLimit), 200) : 50;
+          return ok({ items: audit.listRecent(limit), count: audit.count() });
+        }
         case "/companion/threads": return ok(store.threads({ ...page, q }));
         case "/companion/messages": return ok(store.messages(id(sp.get("thread")), page));
         case "/companion/message": return ok(store.getMessage(id(sp.get("id"))));

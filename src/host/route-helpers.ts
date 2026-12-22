@@ -121,6 +121,8 @@ export interface PanelRouteDeps {
   readonly onCompanionSummaryAutoPolicyChanged?: () => void;
   /** Phase II P2 owner-only forget propagation service; present only with enabled Companion V2 runtime. */
   readonly companionForgetService?: import("../app/companion-forget-service.ts").CompanionForgetService;
+  /** Phase II P2 owner-only read access to the append-only forget audit (ids/counts/codes only). */
+  readonly companionForgetAuditStore?: import("../storage/companion-forget-audit-store.ts").CompanionForgetAuditStore;
   /** Phase II P3 owner-only tool-capability configuration service; present only with enabled Companion V2 runtime. */
   readonly companionToolCapabilitiesService?: import("../app/companion-tool-capabilities-service.ts").CompanionToolCapabilitiesService;
   /**
