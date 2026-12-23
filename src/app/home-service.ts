@@ -160,7 +160,9 @@ export class HomeService {
       // A replay of the same request must keep its original input (request hash); never
       // rewrite it to the default thread.
       if (this.store.replayTurn(input) !== null) return input;
-      const contextV2 = this.deps.contextV2;
+      // In production HomeService only receives resolveContextV2 (no deps.contextV2).
+      if (this.store.threads({ limit: 1 }).length === 0) return input;
+      const contextV2 = this.contextV2For(undefined);
       const attempts = contextV2?.attemptStore?.list({ limit: 200 }) ?? [];
       const latestHome = attempts.find((attempt) => attempt.surface === "home");
       if (latestHome === undefined) return input;
