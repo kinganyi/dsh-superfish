@@ -101,7 +101,7 @@ export interface CompanionToolLoopRunnerAgentCtxLike {
     restrict(filter: CompanionToolLoopRunnerToolRestrictionLike): unknown;
     register(tool: CompanionToolLoopToolDefinition): unknown;
   };
-  on(event: string, handler: unknown): unknown;
+  on(event: string, handler: unknown, options?: { readonly prepend?: boolean }): unknown;
   readonly systemPrompt?: {
     section(section: {
       readonly name: string;
@@ -626,7 +626,10 @@ export class CompanionToolLoopRunner {
       execute: this.loop.tool.execute,
     });
     agentCtx.on("tools/pre-execute", this.guardedPreExecute);
-    agentCtx.on("approval/request", this.loop.onApprovalRequest);
+    // Cordis waterfall is outermost-first: prepend makes our owner-grant bridge the answerer
+    // for this agent before the host's default approval handler (which cannot show a UI for a
+    // hidden subagent session and would otherwise hold the request until the idle timeout).
+    agentCtx.on("approval/request", this.loop.onApprovalRequest, { prepend: true });
     agentCtx.systemPrompt?.section({
       name: COMPANION_TOOL_LOOP_RUNNER_SYSTEM_PROMPT_SECTION,
       order: 0,
