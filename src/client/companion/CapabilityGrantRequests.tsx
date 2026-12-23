@@ -162,6 +162,7 @@ export function CapabilityGrantRequestsSection({
 }: CapabilityGrantRequestsSectionProps): ReactNode {
   const mounted = useRef(true);
   const busyRef = useRef(false);
+  const hasPendingRef = useRef(false);
   const [list, setList] = useState<ToolCapabilityGrantRequestListDto | null>(null);
   const [loadError, setLoadError] = useState("");
   const [error, setError] = useState("");
@@ -183,6 +184,7 @@ export function CapabilityGrantRequestsSection({
         setLoadError(CAPABILITY_GRANT_LOAD_ERROR_TEXT);
         return;
       }
+      hasPendingRef.current = picked.pendingCount > 0;
       setList(picked);
       setNowMs(Date.now());
     } catch {
@@ -193,7 +195,11 @@ export function CapabilityGrantRequestsSection({
   useEffect(() => {
     mounted.current = true;
     void load();
-    return () => { mounted.current = false; };
+    // A pending request can appear while this modal is already open (the 工具能力 tab is
+    // disabled during the turn). Keep the owner-facing list fresh with a light local poll;
+    // every decision still needs the explicit 允许一次 → 确认允许一次 click.
+    const timer = window.setInterval(() => { if (!hasPendingRef.current) void load(); }, 1000);
+    return () => { mounted.current = false; window.clearInterval(timer); };
   }, [load]);
 
   useEffect(() => {
@@ -219,7 +225,11 @@ export function CapabilityGrantRequestsSection({
         return;
       }
       setList((prev) => prev
-        ? { pendingCount: Math.max(0, prev.pendingCount - 1), items: prev.items.filter((item) => item.requestId !== requestId) }
+        ? (() => {
+          const next = { pendingCount: Math.max(0, prev.pendingCount - 1), items: prev.items.filter((item) => item.requestId !== requestId) };
+          hasPendingRef.current = next.pendingCount > 0;
+          return next;
+        })()
         : prev);
       setConfirmingId(null);
       setError("");
