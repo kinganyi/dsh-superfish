@@ -15,6 +15,8 @@ import { Identity } from "./Identity.tsx";
 import { CompanionSelf } from "./Self.tsx";
 import { CoreMemory } from "./CoreMemory.tsx";
 import { CapabilityCenter } from "./CapabilityCenter.tsx";
+import { CapabilityGrantRequestsSection } from "./CapabilityGrantRequests.tsx";
+import { toolCapabilitiesStyles } from "./tool-capabilities-styles.ts";
 import { CompanionAuditCenter } from "./CompanionAuditCenter.tsx";
 import { Journal } from "./Journal.tsx";
 import { Conversation } from "./Conversation.tsx";
@@ -313,6 +315,8 @@ export function Home(props:Props):ReactNode {
       <Conversation thread={key} messages={items} pending={pending} older={more}
         load={()=>thread?open(thread,true):Promise.resolve()} save={draft=>setSheet({shelf:draft.kind,draft})} dismiss={dismissProposal}
         inspect={inspect} apply={change}/>
+      {thread && <CapabilityGrantRequestsSection capabilities={[]}
+        onNotice={(message: string) => { setNotice(message); setError(null); }} />}
       {composer}
     </div> : <div className="sf-hm-page">
       <Greeting data={data} records={setSheet} navigate={onNavigate}/>
@@ -391,7 +395,7 @@ export function Home(props:Props):ReactNode {
     {notice && !sheet && <Feedback key={notice.id} tone="ok" message={notice.message} onDismiss={()=>setNotice(null)}/>}
   </>;
   return <>
-    <style>{homeStyles}</style>
+    <style>{homeStyles}{toolCapabilitiesStyles}</style>
     {quick ? <SfGlassModal open title="与 SuperFish 对话" width={760} onClose={onClose}
       headerActions={<button className="sf-btn sf-btn-sm" onClick={()=>onNavigate("home")}><Glyph name="expand"/>打开主页</button>}>{feedback}{content}</SfGlassModal>
       : <div className="sf-view sf-hm">{content}</div>}

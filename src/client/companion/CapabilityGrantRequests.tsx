@@ -266,7 +266,7 @@ export function CapabilityGrantRequestsSection({
       {visible.map((request) => {
         const remaining = grantRequestRemainingSeconds(request.expiresAt, nowMs);
         const capabilityName = capabilities.find((cap) => cap.id === request.capabilityId)?.displayName
-          ?? request.capabilityId;
+          ?? "超级肥鱼运行状态（只读）";
         const confirming = confirmingId === request.requestId;
         return <li key={request.requestId} className="sf-cap-grant-item" data-request-id={request.requestId}>
           <div className="sf-cap-grant-head">
