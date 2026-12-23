@@ -340,9 +340,8 @@ Companion V2 block 才在 `companionToolLoop` 之后 `createCompanionToolLoopRun
 loop, getAgents, llm: dynamicLlm, agentDefaultModel: dynamicDefaultModel})`；挂在可选句柄
 `SuperfishRuntimeHandle.companionToolLoopRunner`（`CompanionV2Runtime.companionToolLoopRunner`
 同字段），`teardownServicesSync` 先 `runner.dispose()` 再 `loop.dispose()`。关闭/缺省/false 时
-runner 为 `undefined`：无 agent、无 hook、无模型调用。**没改 UI、没增 route、没改
-`HomeService` 的普通 Companion 对话**：本轮只给 host 调用方一个 `runTurn()` API，不自动从聊天入口
-触发（接线范围仍是待用户拍板的 §4.3 问题）。
+runner 为 `undefined`：无 agent、无 hook、无模型调用。**没改 UI、没增 route**。§5.4 追加了
+Direct 对话入口的最小 dispatch 接线（同一开关、默认关闭）；见 §5.4。
 
 **一个 turn**（`runner.runTurn({text, signal?, sessionId?, timeoutMs?})`）：
 
@@ -407,3 +406,31 @@ scripted fake LLM + `:memory:` SQLite，无 `@deepseek-ai/*`、无网络、无 p
 runner、开启时 runner.loop 就是同一个 loop 实例、`disposeAsync` 处置 runner、显式 false 无
 runner；TLH04 改断言 `invocationsStore` 已传入。**本轮没跑真实 provider、没改生产
 `companion-v2.json`/control.sqlite、没新增 capability/迁移。**
+
+## 5.4 P3 真实 provider 工具循环 Direct 对话 dispatch（2026-12-23 追补）
+
+§5.3 的 `runTurn()` 原先没有生产调用方（最终审查 RISK）。本轮把最小真实调用接到 Direct 对话的
+**共用 seam** `askContextV2`（`src/app/companion-inquiry.ts`；`/superfish/api/companion/ask` 的
+`home.ask`、`/v1/chat` 的 `chat` 回调、`/v1/chat/stream` 的 `startStreamingAsk` 都经过这里）。
+**门槛不变且默认关闭**：只有 `companionV2Config.config.toolLoop.enabled === true` 且
+`companionToolLoopRunner` 已构造（同一 literal switch）时，`src/host/index.ts` 的 `contextV2`
+字面量才展开 `toolLoopRunner: companionToolLoopRunner`；否则字段缺失，原路径逐字节不变。
+
+**dispatch**：`askContextV2` 完成既有 route/catalog 校验并 `hooks.beforeStream(route)`（attempt →
+`sent`）后、调用 `streamLlmText` 前，若 `contextV2.toolLoopRunner` 存在则先调
+`runner.runTurn({ text: input.text, signal, sessionId? })`。`ok:true` 且文本经既有 `modelAnswer`
+校验后作为 `CompanionReply` 返回（`model = provider/model`，sources = 既有 context sources，
+并发 `observeModelRun` 一条 direct/stop observation），走原 `commitTurn → attempt finalize →
+stream final` 路径；**不再调 streamLlmText**。任何非成功（`ok:false`、抛异常、输出不可用）都
+`return null` 原样落入既有 `streamLlmText` 兜底（attempt 保持 `sent` 后由现有失败安全路径结算），
+绝不外抛 raw 异常/文本。attempt 存在时 `HomeService.askCore` 只把已校验的 `input.requestId`
+经 `contextV2.toolLoopRequestId` 传给 `companionToolLoopSessionId(requestId)`（sha256 前 24 hex，
+`sf-companion-tool-loop-...`）作 runner sessionId；无 runner 时不改 contextV2 对象。
+
+**测试**：`tests/companion-tool-loop-dispatch.test.ts` 16 个 `it`（TLD01–TLD16，全 mock
+runner）：无 runner 原路不变（01）、ok 成功不调 streamLlmText（02）、requestId→sessionId
+mapping（03）、ok:false/throw/空文本均兜底（04–06）、local 短路不调 runner（07）、replay 只
+调一次（08）、attempt ledger 成功/失败兜底（09–10）、startStreamingAsk 成功/失败（11–12）、
+observeModelRun（13）、host boot + `/superfish/api/companion/ask` 的 enabled/disabled/失败
+兜底（14–16）。`node scripts/typecheck.mjs` PASS；新文件 16/16 PASS；6 个既有
+tool-loop/context-v2/attempt/stream 回归 153/153 PASS。无真实 provider 调用。

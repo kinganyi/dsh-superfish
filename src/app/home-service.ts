@@ -450,6 +450,9 @@ export class HomeService {
     try {
       combined.throwIfAborted();
       let contextV2 = reservation?.contextV2 ?? this.contextV2For(threadId);
+      // Phase II P3 default-off: carry only the validated requestId into the tool-loop session
+      // mapping (never into a prompt). Absent runner -> the object is untouched.
+      if (contextV2?.toolLoopRunner) contextV2 = { ...contextV2, toolLoopRequestId: input.requestId };
       stream = contextV2?.stream;
       let attemptStore: CompanionAttemptStore | undefined;
       let newThreadId: string | undefined;

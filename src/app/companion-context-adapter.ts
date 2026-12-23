@@ -44,6 +44,23 @@ export type {
 } from "./companion-attempt-runtime.ts";
 export type { CompanionContextV2StreamOptions } from "./companion-attempt-stream.ts";
 
+/**
+ * Structural port for the host-side CompanionToolLoopRunner (default-off Phase II P3 wiring).
+ * The app layer never imports the host class: only this narrow shape crosses the seam.
+ */
+export interface CompanionToolLoopRunnerPort {
+  runTurn(input: {
+    readonly text: string;
+    readonly signal?: AbortSignal;
+    readonly sessionId?: string;
+    readonly timeoutMs?: number;
+  }): Promise<CompanionToolLoopRunnerTurnOutcome>;
+}
+
+export type CompanionToolLoopRunnerTurnOutcome =
+  | { readonly ok: true; readonly text: string; readonly sessionId: string; readonly toolCalls: number }
+  | { readonly ok: false; readonly code: string; readonly sessionId?: string };
+
 /** Explicit opt-in configuration for the Context V2 direct-inquiry path. */
 export interface CompanionContextV2Options {
   /** Existing store over the control DB; never constructed or migrated by this module. */
@@ -105,6 +122,21 @@ export interface CompanionContextV2Options {
    * after the attempt ledger and TurnStore have settled. Absent → behavior is unchanged.
    */
   readonly stream?: CompanionContextV2StreamOptions;
+  /**
+   * Optional Phase II P3 real-provider tool-loop runner. The host attaches this ONLY when
+   * companion-v2.json `toolLoop.enabled === true` and the host constructed the
+   * CompanionToolLoopRunner (the same literal switch that constructs the loop). Absent → every
+   * path below behaves exactly as before. Present → a Direct turn tries one bounded
+   * `runTurn({ text, signal })` before the existing streamLlmText call; every non-success falls
+   * through to the unchanged streamLlmText path (never a raw exception).
+   */
+  readonly toolLoopRunner?: CompanionToolLoopRunnerPort;
+  /**
+   * Host-owned per-turn requestId for the tool-loop dispatch session mapping. Set only by
+   * HomeService from the validated inbound request (never from a request body/model text);
+   * never used for anything except the deterministic runner sessionId.
+   */
+  readonly toolLoopRequestId?: string;
 }
 
 /** Typed model-side failures of the opt-in path. No provider exception text is included. */

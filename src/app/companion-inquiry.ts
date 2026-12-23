@@ -2,6 +2,7 @@
  * One owner turn. The model can request a single additional lookup on a read-only
  * projection. It never receives the engine, API tools, private transcripts or write capabilities.
  */
+import { createHash } from "node:crypto";
 import type {
   CompanionDelivery, CompanionMessage, CompanionProposal, CompanionRecord, CompanionReply, CompanionSource,
 } from "../domain/companion.ts";
@@ -385,6 +386,10 @@ async function askContextV2(
   signal.throwIfAborted();
   // The attempt ledger must record `sent` before the provider stream is actually opened.
   hooks?.beforeStream?.(route);
+  // Phase II P3 default-off tool-loop dispatch: only present when the host attached the
+  // runner under the explicit toolLoop.enabled gate. Non-success falls through unchanged.
+  const toolLoopReply = await tryCompanionToolLoopReply(input, route, signal, request, hooks);
+  if (toolLoopReply !== null) return toolLoopReply;
   const timing: ModelRunTimingCell = hooks?.timing ?? { startedMonoMs: null, firstVisibleMonoMs: null };
   const monoNow = timing.now ?? companionMonotonicNowMs;
   // Wall clock only names the call; all elapsed measurements come from the monotonic clock.
@@ -449,6 +454,74 @@ async function askContextV2(
       ? "本路径为单轮回答，lookup 已禁用；模型返回的补查请求未执行，本次未写入任何答复。"
       : "模型未返回可用的文本答复，本次未写入任何答复。");
   }
+  return answer;
+}
+
+/**
+ * Deterministic DSH session id for one Companion tool-loop turn. Only ever a hash of the
+ * host-validated requestId: a fresh DSH agent is created per turn, so no other flow's session
+ * id is reused. Exported for the dispatch tests (mapping seam: requestId -> runner.sessionId).
+ */
+export function companionToolLoopSessionId(requestId: string): string {
+  return `sf-companion-tool-loop-${createHash("sha256").update(requestId).digest("hex").slice(0, 24)}`;
+}
+
+/**
+ * Phase II P3 default-off dispatch seam. The host attaches `contextV2.toolLoopRunner` only when
+ * companion-v2.json `toolLoop.enabled === true` and it constructed the CompanionToolLoopRunner.
+ * Present -> try one bounded runner turn before the real streamLlmText call. Every non-success
+ * (ok:false, a thrown error, or unusable output) returns null, so the caller falls through to
+ * the unchanged existing streamLlmText path (the attempt stays `sent`, same as any provider).
+ */
+async function tryCompanionToolLoopReply(
+  input: CompanionInquiry,
+  route: { provider: string; model: string },
+  signal: AbortSignal,
+  request: ReturnType<typeof buildCompanionContextV2Request>,
+  hooks?: ContextV2CallHooks,
+): Promise<CompanionReply | null> {
+  const runner = input.contextV2?.toolLoopRunner;
+  if (!runner) return null;
+  const model = route.provider + "/" + route.model;
+  const timing: ModelRunTimingCell = hooks?.timing ?? { startedMonoMs: null, firstVisibleMonoMs: null };
+  const monoNow = timing.now ?? companionMonotonicNowMs;
+  const startedWallMs = Date.now();
+  const startedAt = new Date(startedWallMs).toISOString();
+  const startedMonoMs = monoNow();
+  timing.startedMonoMs = startedMonoMs;
+  timing.firstVisibleMonoMs = null;
+  const requestId = input.contextV2?.toolLoopRequestId ?? input.contextV2?.attemptRequest?.requestId;
+  let outcome: Awaited<ReturnType<typeof runner.runTurn>> | null = null;
+  try {
+    outcome = await runner.runTurn({
+      text: input.text,
+      signal,
+      ...(requestId === undefined ? {} : { sessionId: companionToolLoopSessionId(requestId) }),
+    });
+  } catch {
+    outcome = null;
+  }
+  const rawDurationMs = monoNow() - startedMonoMs;
+  const durationMs = Number.isFinite(rawDurationMs) && rawDurationMs > 0 ? Math.round(rawDurationMs) : 0;
+  const endedAt = new Date(startedWallMs + durationMs).toISOString();
+  if (outcome === null || outcome.ok !== true) return null;
+  const answer = modelAnswer(outcome.text, request.sources, model, false);
+  if (answer === null) return null;
+  notifyModelRun(hooks?.observeModelRun, {
+    engine: "direct",
+    providerRoute: route.provider,
+    modelRef: route.model,
+    startedAt,
+    endedAt,
+    durationMs,
+    firstTokenAt: null,
+    firstTokenMs: null,
+    finishKind: "stop",
+    timedOut: false,
+    threw: false,
+    usage: null,
+    errorCode: null,
+  });
   return answer;
 }
 

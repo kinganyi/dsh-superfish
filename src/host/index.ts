@@ -2863,6 +2863,12 @@ function bootRuntime(
           tokenBudget: companionV2Config.tokenBudget,
           ...(attemptStore ? { attemptStore } : {}),
           ...(stream ? { stream: { broker: stream.broker, cancellation: stream.cancellation } } : {}),
+          // Phase II P3 real-provider tool loop: same literal switch as the runner (default off).
+          // Only an explicitly enabled document plus a constructed runner reaches the Direct
+          // inquiry seam; otherwise the field is absent and the path is byte-for-byte the same.
+          ...(companionV2Config.config.toolLoop.enabled && companionToolLoopRunner
+            ? { toolLoopRunner: companionToolLoopRunner }
+            : {}),
         };
         companionV2Runtime = {
           contextV2,
