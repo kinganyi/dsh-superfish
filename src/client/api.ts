@@ -1585,8 +1585,20 @@ async function executeSuperfishRequest<T>(
   }
 
   try {
-    const res = await fetch(`/superfish/api${path}`, {
+    // DSH Desktop loads the UI from dsh-app://app/ where a relative /superfish/api is a 404.
+    // The host injects its own dynamic origin (never hard-code a port); use it when present.
+    const dshTransport = (globalThis as unknown as {
+      readonly __DSH_TRANSPORT__?: { readonly streamBaseUrl?: unknown };
+    }).__DSH_TRANSPORT__;
+    const transportBase = typeof dshTransport?.streamBaseUrl === "string"
+      ? dshTransport.streamBaseUrl.replace(/\/+$/, "")
+      : "";
+    const apiUrl = transportBase !== "" && /^https?:\/\//i.test(transportBase)
+      ? `${transportBase}/superfish/api${path}`
+      : `/superfish/api${path}`;
+    const res = await fetch(apiUrl, {
       ...requestInit,
+      ...(transportBase !== "" ? { credentials: "include" as RequestCredentials } : {}),
       cache: "no-store",
       signal: controller.signal,
       headers: {
