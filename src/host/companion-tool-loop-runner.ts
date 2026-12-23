@@ -44,7 +44,7 @@ export const COMPANION_TOOL_LOOP_RUNNER_DEFAULT_TURN_TIMEOUT_MS = 120_000;
 export const COMPANION_TOOL_LOOP_RUNNER_MAX_TURN_TIMEOUT_MS = 300_000;
 export const COMPANION_TOOL_LOOP_RUNNER_SYSTEM_PROMPT_SECTION = "superfish:companion-tool-loop";
 export const COMPANION_TOOL_LOOP_RUNNER_SYSTEM_PROMPT_TEXT =
-  "你是 SuperFish 伴侣的只读助手。你只有一个工具「超级肥鱼运行状态（只读）」：读取本机只读运行状态摘要，"
+  "你是 SuperFish 伴侣的只读助手。你只有一个工具 superfish_system_status（显示名：超级肥鱼运行状态（只读））：读取本机只读运行状态摘要，"
   + "不接受任何参数。需要时调用它，然后根据结果回答。没有其他工具。";
 
 /** Fixed short codes. Never include raw exception text, arguments or tokens. */
