@@ -455,7 +455,7 @@ describe("Gate0: legacy CLI and internal service", () => {
     }
   }, 60_000);
 
-  it("keeps CarrierAdminService as an in-process library only: direct calls still work without any HTTP route", async () => {
+  it("keeps CarrierAdminService an in-process library: direct calls still work; its only HTTP surface is the owner-only provisioning entry", async () => {
     const env = openEnv();
     const projectId = addProject(env, "载体直调项目");
     const admin = createCarrierAdminService({
@@ -507,11 +507,16 @@ describe("Gate0: legacy CLI and internal service", () => {
     expect(denied).toMatchObject({ ok: true, result: { status: "denied", code: "GRANT_REVOKED" } });
     expect(JSON.stringify(admin.status())).not.toMatch(/oneTimeToken|"token"\s*:/i);
 
-    // Static Gate0 boundary: the presence exporter/boot entry have no carrier-admin import or wiring.
+    // Static Gate0 boundary: the presence exporter still has no carrier-admin import. The host
+    // boot now wires CarrierAdminService through the single owner-only provisioning entry added
+    // in tool-carrier-provision.ts (no legacy /v1/carrier admin surface and no other call site).
     const presenceSource = readFileSync(join(PLUGIN_DIR, "src", "host", "desktop-presence.ts"), "utf8");
     expect(presenceSource).not.toMatch(/carrierAdmin|carrier-admin/);
     const indexSource = readFileSync(join(PLUGIN_DIR, "src", "host", "index.ts"), "utf8");
-    expect(indexSource).not.toMatch(/createCarrierAdminService\s*\(/);
-    expect(indexSource).not.toMatch(/carrierAdmin\s*[,}]/);
+    expect(indexSource.match(/createCarrierAdminService\s*\(/g) ?? []).toHaveLength(1);
+    expect(indexSource).not.toMatch(/\/v1\/carrier/);
+    const routeSource = readFileSync(join(PLUGIN_DIR, "src", "host", "routes", "companion-tool-carrier-routes.ts"), "utf8");
+    expect(routeSource).toContain("requireOwner()");
+    expect(routeSource).toContain("parseToolCarrierProvisionConfirm");
   });
 });

@@ -68,6 +68,8 @@ export const toolCapabilitiesStyles = `${selfStyles}
 .sf-cap-grant-facts dt {font-size:11.5px;font-weight:650;color:var(--sf-ink-3);margin-bottom:2px}
 .sf-cap-grant-facts dd {margin:0;white-space:pre-wrap;overflow-wrap:anywhere;font-size:12.5px;color:var(--sf-ink)}
 .sf-cap-grant-countdown {font-variant-numeric:tabular-nums;font-weight:650}
+.sf-cap-loop {display:flex;flex-direction:column;gap:9px;border:1px solid var(--sf-zone-line);background:var(--sf-zone-soft);border-radius:12px;padding:12px 14px;min-width:0}
+.sf-cap-loop .sf-cap-title {font-size:14.5px}
 @media (max-width:680px) {
   .sf-cap-facts,.sf-cap-form {grid-template-columns:minmax(0,1fr)}
   .sf-cap-grant-facts {grid-template-columns:minmax(0,1fr)}

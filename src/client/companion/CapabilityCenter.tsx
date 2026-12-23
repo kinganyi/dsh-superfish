@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
 import { SfGlassModal } from "../components/Primitives.tsx";
 import { localTime } from "./client.ts";
 import { CapabilityGrantRequestsSection } from "./CapabilityGrantRequests.tsx";
+import { CompanionToolLoopConfigSection } from "./CompanionToolLoopConfigSection.tsx";
 import {
   configureToolCapability,
   fetchToolCapabilities,
@@ -28,7 +29,7 @@ export const CAPABILITY_EMPTY_TEXT =
 
 /** Fixed notice shown whenever registered capability cards exist (no dialog tool loop in this version). */
 export const CAPABILITY_DIALOG_NOTICE =
-  "当前版本尚未开放对话中的工具调用；以下配置用于未来受权 Gateway 的访问策略，不会让她自动调用工具。";
+  "当前版本默认关闭对话中的工具调用；只有主人在上方「对话工具循环（实验）」中明确开启后才可能启用。以下配置用于受权 Gateway 的访问策略。";
 
 /** Inline second-confirmation copy for the single owner-confirmed read-only host test. */
 export const CAPABILITY_READONLY_CONFIRM_TEXT =
@@ -673,6 +674,7 @@ export function CapabilityCenter({ onClose }: { readonly onClose: () => void }):
     <div className="sf-self sf-cap" aria-busy={loading} data-testid="capability-center">
       {error && <div className="sf-self-error" role="alert">{error}</div>}
       {notice && <div className="sf-self-notice" role="status">{notice}</div>}
+      <CompanionToolLoopConfigSection onNotice={(message: string) => { setNotice(message); setError(""); }} />
       <CapabilityGrantRequestsSection
         capabilities={snap?.capabilities ?? []}
         onNotice={(message: string) => { setNotice(message); setError(""); }}

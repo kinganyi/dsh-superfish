@@ -28,6 +28,7 @@ import type {
 
 const CAP_PATH = "/superfish/api/companion/tool-capabilities";
 const REQUESTS_PATH = `${CAP_PATH}/owner/requests`;
+const TOOL_LOOP_CONFIG_PATH = `${CAP_PATH}/tool-loop-config`;
 const META = { ts: "2026-12-23T00:00:00.000Z", durationMs: 1 } as const;
 
 const LIMITS: ToolCapabilitiesLimitsDto = {
@@ -120,6 +121,10 @@ function installFetch(): void {
     } else if (parsed.pathname.startsWith(`${REQUESTS_PATH}/`) && method === "POST") {
       const rest = parsed.pathname.slice(REQUESTS_PATH.length + 1).split("/");
       result = await env.action(decodeURIComponent(rest[0] ?? ""), rest[1] ?? "");
+    } else if (parsed.pathname === TOOL_LOOP_CONFIG_PATH && method === "GET") {
+      result = okReply({ enabled: false, editable: true, companionV2: "enabled", code: null, reloadRequired: false });
+    } else if (parsed.pathname === TOOL_LOOP_CONFIG_PATH && method === "POST") {
+      result = failReply(500, "UNEXPECTED_TOOL_LOOP_SAVE");
     } else {
       result = failReply(404, "TEST_UNHANDLED", "unexpected fetch " + url);
     }

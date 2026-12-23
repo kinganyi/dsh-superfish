@@ -130,6 +130,18 @@ export interface PanelRouteDeps {
   /** Phase II P3 owner-only tool-capability configuration service; present only with enabled Companion V2 runtime. */
   readonly companionToolCapabilitiesService?: import("../app/companion-tool-capabilities-service.ts").CompanionToolCapabilitiesService;
   /**
+   * Owner-editable companion-v2.json `toolLoop.enabled` switch (default off; file-backed).
+   * Always mounted when dataDir is known so the page can show the setting even when Companion V2
+   * itself is not enabled; only the owner-authenticated tool-capabilities route may read/write it.
+   */
+  readonly companionToolLoopConfigService?: import("./companion-tool-loop-config.ts").CompanionToolLoopConfigService;
+  /**
+   * Phase II P3 read-only tool carrier: the only formal owner-only provisioning entry.
+   * Always constructed by the host runtime; only the owner-authenticated
+   * `/companion/tool-carrier/provision` route reads it.
+   */
+  readonly toolCarrierProvisionService?: import("./tool-carrier-provision.ts").ToolCarrierProvisionService;
+  /**
    * Phase II P2 owner-only change ledger: pure derived read model over the existing pending
    * proposals, active session alerts and non-terminal attention items. Read-only, no storage of
    * its own; reads happen only when `GET /companion/changes` is called by the owner.

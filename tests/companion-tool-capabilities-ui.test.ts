@@ -37,6 +37,7 @@ const INVOKE_PATH = `${CAP_PATH}/owner/invoke-readonly`;
 const HISTORY_PATH = `${CAP_PATH}/history`;
 const AUDIT_PATH = `${CAP_PATH}/audit`;
 const GRANT_REQUESTS_PATH = `${CAP_PATH}/owner/requests`;
+const TOOL_LOOP_CONFIG_PATH = `${CAP_PATH}/tool-loop-config`;
 const META = { ts: "2026-12-21T00:00:02.000Z", durationMs: 1 } as const;
 
 const LIMITS: ToolCapabilitiesLimitsDto = {
@@ -178,6 +179,10 @@ function installFetch(): void {
       result = await env.audit(record, parsed.searchParams);
     } else if (parsed.pathname === GRANT_REQUESTS_PATH && method === "GET") {
       result = await env.grantRequests(record, parsed.searchParams);
+    } else if (parsed.pathname === TOOL_LOOP_CONFIG_PATH && method === "GET") {
+      result = okReply({ enabled: false, editable: true, companionV2: "enabled", code: null, reloadRequired: false });
+    } else if (parsed.pathname === TOOL_LOOP_CONFIG_PATH && method === "POST") {
+      result = failReply(500, "UNEXPECTED_TOOL_LOOP_SAVE");
     } else {
       result = failReply(404, "TEST_UNHANDLED", "unexpected fetch " + url);
     }

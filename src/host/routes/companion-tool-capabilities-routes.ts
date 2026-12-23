@@ -50,10 +50,16 @@ import {
   COMPANION_CAPABILITY_GRANT_REQUEST_MESSAGES,
 } from "../../domain/companion-capability-grant-request.ts";
 import type { CompanionCapabilityGrantRequestService } from "../../app/companion-capability-grant-request-service.ts";
+import {
+  companionToolLoopConfigErrorStatus,
+  companionToolLoopConfigMessage,
+  type CompanionToolLoopConfigService,
+} from "../companion-tool-loop-config.ts";
 import type { DomainResult } from "../../domain/types.ts";
 import type { RouteContext } from "../route-helpers.ts";
 
 const ROUTE_PREFIX = "/companion/tool-capabilities";
+const TOOL_LOOP_CONFIG_PATH = `${ROUTE_PREFIX}/tool-loop-config`;
 const OWNER_CONFIGURE_PATH = `${ROUTE_PREFIX}/owner/configure`;
 const OWNER_INVOKE_READONLY_PATH = `${ROUTE_PREFIX}/owner/invoke-readonly`;
 const OWNER_REQUESTS_PATH = `${ROUTE_PREFIX}/owner/requests`;
@@ -64,6 +70,7 @@ const SCOPE_TOKEN = /^[A-Za-z0-9][A-Za-z0-9_.:@/-]{0,127}$/;
 const OWNER_INVOKE_KEYS = new Set(["capabilityId", "scope", "confirm"]);
 const GRANT_REQUEST_ID_RE = /^crq_[A-Za-z0-9_-]{1,124}$/;
 const GRANT_REQUEST_STATES = new Set(["pending", "allowed", "denied", "cancelled", "expired", "consumed"]);
+const MAX_TOOL_LOOP_CONFIG_BODY_BYTES = 4 * 1024;
 
 function sendResult<T>(ctx: RouteContext, result: DomainResult<T>, okStatus = 200): true {
   if (result.ok) {
@@ -242,6 +249,35 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return proto === Object.prototype || proto === null;
 }
 
+export type CompanionToolLoopConfigBodyParse =
+  | { readonly ok: true; readonly enabled: boolean }
+  | { readonly ok: false; readonly code: "TOOL_LOOP_CONFIG_INVALID" | "TOOL_LOOP_CONFIG_CONFIRM_REQUIRED" };
+
+/**
+ * Strict body whitelist for POST /companion/tool-capabilities/tool-loop-config:
+ * exactly `{ enabled: boolean, confirm?: true }`. Turning the switch ON requires the literal
+ * `confirm:true` (the UI second confirmation); turning it OFF accepts `{ enabled:false }`.
+ * Any actor/ownerId/approvedBy/allowAuto field is rejected before the config service is called.
+ */
+export function parseCompanionToolLoopConfigBody(body: unknown): CompanionToolLoopConfigBodyParse {
+  if (!isPlainRecord(body)) return { ok: false, code: "TOOL_LOOP_CONFIG_INVALID" };
+  for (const key of Object.keys(body)) {
+    if (key !== "enabled" && key !== "confirm") return { ok: false, code: "TOOL_LOOP_CONFIG_INVALID" };
+  }
+  if (typeof body.enabled !== "boolean") return { ok: false, code: "TOOL_LOOP_CONFIG_INVALID" };
+  if (body.confirm !== undefined && body.confirm !== true) return { ok: false, code: "TOOL_LOOP_CONFIG_INVALID" };
+  if (body.enabled === true && body.confirm !== true) return { ok: false, code: "TOOL_LOOP_CONFIG_CONFIRM_REQUIRED" };
+  return { ok: true, enabled: body.enabled };
+}
+
+function sendToolLoopConfigFailure(ctx: RouteContext, code: string): true {
+  ctx.sendJson(companionToolLoopConfigErrorStatus(code), false, null, {
+    code,
+    message: companionToolLoopConfigMessage(code),
+  });
+  return true;
+}
+
 /**
  * Strict owner-confirmed read-only invocation body: exactly `{ capabilityId, scope, confirm:true }`.
  * Actor/owner/approval/policy/argument fields are never accepted and never reach the Gateway.
@@ -327,6 +363,31 @@ export async function tryHandleCompanionToolCapabilitiesRoutes(ctx: RouteContext
           message: grantRequestMessage("GRANT_REQUEST_STORAGE_FAILED"),
         });
       }
+      return true;
+    }
+  }
+
+  if (subpath === TOOL_LOOP_CONFIG_PATH) {
+    const toolLoopConfigService: CompanionToolLoopConfigService | undefined =
+      deps.companionToolLoopConfigService;
+    if (!toolLoopConfigService) return disabled(ctx);
+    try {
+      if (method === "GET") {
+        if (res.destroyed) return true;
+        ctx.sendJson(200, true, toolLoopConfigService.snapshot(), null);
+        return true;
+      }
+      if (method !== "POST") return false;
+      const parsed = await ctx.readJsonBodyOrReply(MAX_TOOL_LOOP_CONFIG_BODY_BYTES);
+      if (!parsed) return true;
+      const input = parseCompanionToolLoopConfigBody(parsed.body);
+      if (!input.ok) return sendToolLoopConfigFailure(ctx, input.code);
+      const result = toolLoopConfigService.setEnabled(input.enabled);
+      if (!result.ok) return sendToolLoopConfigFailure(ctx, result.code);
+      ctx.sendJson(200, true, result.data, null);
+      return true;
+    } catch {
+      if (!res.destroyed) return sendToolLoopConfigFailure(ctx, "TOOL_LOOP_CONFIG_WRITE_FAILED");
       return true;
     }
   }

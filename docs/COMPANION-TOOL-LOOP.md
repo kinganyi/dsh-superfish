@@ -271,3 +271,57 @@ node <dsh-root>/node_modules/vitest/vitest.mjs run --root . tests/companion-tool
   零构造、显式 false、显式 true 的句柄可达/依赖是既有实例、默认 deny、owner 显式 allowAuto
   后的 shared Gateway 调用、owner_confirm ask、dispose、非法配置 fail-closed、default ask 不变、
   根 disabled 忽略、无新路由；`tests/companion-v2-config.test.ts` 增 C16–C21 共 6 个 `it`。
+
+## 5.2 Phase II P3 配置面：「工具能力」页「对话工具循环（实验）」（2026-12-23）
+
+`toolLoop.enabled` 不再只能手改 `companion-v2.json`：`CapabilityCenter` 顶部由
+`src/client/companion/CompanionToolLoopConfigSection.tsx` 固定渲染「对话工具循环（实验）」区，
+只经 owner 鉴权的配置路由读写同一个 `dataDir/companion-v2.json`。**默认仍关闭，不会自动开启；
+不接 model/provider，不产生任何模型调用。**
+
+**界面**（`CapabilityCenter.tsx` → `CompanionToolLoopConfigSection`）：
+
+- 标题「对话工具循环（实验）」，状态 pill「已关闭（默认）」/「已开启」；正文明确
+  `当前 toolLoop.enabled：false|true` 与「默认关闭、只有主人可配置」。
+- 可编辑（Companion V2 已启用的有效文档）时显示开关；`checked = snapshot.enabled`。
+  **开启必须二次确认**：先出现 `TOOL_LOOP_CONFIG_CONFIRM_TEXT`（「开启后会开启模型工具调用，
+  可能消耗模型调用额度」），点「确认开启（可能产生模型调用）」才发出唯一一次
+  `POST {enabled:true, confirm:true}`；「取消」零请求。关闭直接把 `{enabled:false}` POST，
+  不再确认（关闭总是安全）。提交中 `busyRef` 单飞，双击最多一次 POST；无轮询、无自动重试。
+- `companionV2` 为 `missing`/`disabled`/`invalid` 时 `editable:false`：不显示开关，只显示
+  固定原因（invalid 只给 content-free `code`），**不会新建/修复配置文件**。
+- `reloadRequired:true`（磁盘值 != 本进程启动时 `loadCompanionV2Config` 读到的值）显示
+  「已保存的改动需要重启或重新加载 SuperFish 宿主后生效」。`bootRuntime` 只在启动时读一次
+  `companion-v2.json`，**没有运行时热替换**（不构造新 loop）；保存落盘后重载宿主才会
+  `createCompanionToolLoop`。`reloadRequired:false` 的已开启才是当前进程实际加载的值。
+
+**owner-only 路由**（仍挂在 `tryHandleCompanionToolCapabilitiesRoutes`，整段先过
+`ctx.requireOwner()`；非 owner 403 `OWNER_REQUIRED`）：
+
+- `GET  /superfish/api/companion/tool-capabilities/tool-loop-config` →
+  `{enabled, editable, companionV2:"enabled"|"disabled"|"missing"|"invalid", code, reloadRequired}`。
+  纯读：不改文件，`cache-control: no-store`、`x-content-type-options: nosniff`。
+- `POST /superfish/api/companion/tool-capabilities/tool-loop-config` body **严格白名单**
+  `{enabled:boolean, confirm?:true}`：任何其他键/非 boolean → 400 `TOOL_LOOP_CONFIG_INVALID`；
+  `enabled:true` 无 `confirm:true` → 400 `TOOL_LOOP_CONFIG_CONFIRM_REQUIRED`；`enabled:false`
+  只需 `{enabled:false}`。成功 200 返回同一 snapshot（`reloadRequired:true`）。
+  文档未启用/缺失/无效 → 409 `TOOL_LOOP_CONFIG_UNAVAILABLE`（不创建/不改字节）；
+  写失败 → 500 `TOOL_LOOP_CONFIG_WRITE_FAILED`。无 actor/ownerId/approvedBy 等字段可传。
+- 无 `companionToolLoopConfigService` 依赖时旧行为 404 `COMPANION_CAPABILITY_DISABLED`。
+
+**持久化（`src/host/companion-tool-loop-config.ts`，`CompanionToolLoopConfigService`）**：只在既有
+**有效且 `enabled:true`** 的 `companion-v2.json` 上改 `toolLoop.enabled`（其余字段原样）；
+写前用 `parseCompanionV2ConfigText`（自 `companion-v2-config.ts` 的 `loadCompanionV2Config`
+拆出的同一套严格校验）对**完整候选文档**再验一遍，非法即 `TOOL_LOOP_CONFIG_INVALID` = fail-closed；
+同值不写（no-op）；写盘用同目录临时文件 + `renameSync` 原子替换（0600，失败清理临时文件）。
+服务在 `bootRuntime` 里随 `dataDir` 无条件构造（只读读文件，无计时器/无 DB/无模型调用），并在
+`routeDeps.companionToolLoopConfigService` 注入；`SuperfishRuntimeHandle` 的
+`companionToolLoop` 语义不变（仍只在启动加载到 `toolLoop.enabled:true` 时构造）。
+
+**测试**：`tests/companion-tool-loop-config-routes.test.ts` 19 个 `it`（TLC01–TLC19：GET 快照/
+default-off/三段状态/owner gate/header；POST 确认/白名单/类型/403；成功 enable→host loader 读到
+true、disable、reloadRequired、missing/invalid fail-closed、no-op、no-store/nosniff、malformed）；
+`tests/companion-tool-loop-config-ui.test.ts` 14 个 `it`（TLU01–TLU14：默认关闭、状态、不可编辑、
+二次确认文案、确认 POST、取消零请求、关闭、失败安全文案、双击单飞、GET 重试、reload 提示、
+转义、CapabilityCenter 集成）。既有 `tests/companion-tool-capabilities-ui.test.ts` /
+`tests/companion-capability-grant-request-ui.test.ts` 的 fetch fake 只补该新 GET 的默认 200 分支。

@@ -21,7 +21,7 @@ export const COMPANION_V2_CONFIG_FILENAME = "companion-v2.json";
 export const COMPANION_V2_ESTIMATE_COUNTER_ID = CONTEXT_CHAR_ESTIMATE_COUNTER_ID;
 export const COMPANION_V2_DEFAULT_WINDOW_SOURCE = "owner-config:companion-v2.json";
 
-const MAX_CONFIG_BYTES = 64 * 1024;
+export const COMPANION_V2_CONFIG_MAX_BYTES = 64 * 1024;
 const MAX_WINDOW_SOURCE_CHARS = 256;
 const STRICT_CONTROLS = /[\u0000-\u001F\u007F-\u009F\u061C\u202A-\u202E\u2066-\u2069]/u;
 
@@ -140,12 +140,21 @@ export function loadCompanionV2Config(
   try {
     const stat = statSync(path);
     if (!stat.isFile()) return invalid("not_a_file");
-    if (stat.size > MAX_CONFIG_BYTES) return invalid("file_too_large");
+    if (stat.size > COMPANION_V2_CONFIG_MAX_BYTES) return invalid("file_too_large");
     text = readFileSync(path, "utf8");
   } catch (error) {
     if ((error as NodeJS.ErrnoException | null)?.code === "ENOENT") return disabled("missing");
     return invalid("unreadable");
   }
+  return parseCompanionV2ConfigText(text);
+}
+
+/**
+ * Parse and strictly validate a companion-v2.json document from text, using exactly the same
+ * rules as `loadCompanionV2Config`. Exported so owner-facing config writes can validate a
+ * candidate document before any byte touches disk (fail-closed).
+ */
+export function parseCompanionV2ConfigText(text: string): CompanionV2ConfigLoadResult {
   if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
   let parsed: unknown;
   try {

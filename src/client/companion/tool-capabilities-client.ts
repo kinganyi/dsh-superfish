@@ -62,6 +62,17 @@ export interface ToolCapabilitiesSnapshotDto {
   readonly limits: ToolCapabilitiesLimitsDto;
 }
 
+export type CompanionToolLoopConfigBaseStateDto = "enabled" | "disabled" | "missing" | "invalid";
+
+/** Safe owner projection of the default-off companion-v2.json `toolLoop.enabled` switch. */
+export interface CompanionToolLoopConfigSnapshotDto {
+  readonly enabled: boolean;
+  readonly editable: boolean;
+  readonly companionV2: CompanionToolLoopConfigBaseStateDto;
+  readonly code: string | null;
+  readonly reloadRequired: boolean;
+}
+
 export interface ToolCapabilityHistoryPageDto {
   readonly capabilityId: string;
   readonly items: readonly ToolCapabilityOwnerConfigDto[];
@@ -133,9 +144,24 @@ export interface ToolCapabilityReadonlyInvokeResultDto {
 }
 
 const BASE = "/companion/tool-capabilities";
+const TOOL_LOOP_CONFIG_PATH = `${BASE}/tool-loop-config`;
 
 export function fetchToolCapabilities(): Promise<FetchResult<ToolCapabilitiesSnapshotDto>> {
   return fetchSuperfish<ToolCapabilitiesSnapshotDto>(BASE, { timeoutMs: 15_000 });
+}
+
+export function fetchCompanionToolLoopConfig(): Promise<FetchResult<CompanionToolLoopConfigSnapshotDto>> {
+  return fetchSuperfish<CompanionToolLoopConfigSnapshotDto>(TOOL_LOOP_CONFIG_PATH, { timeoutMs: 15_000 });
+}
+
+/** POST the single supported switch; `confirm:true` accompanies only the explicit second confirmation. */
+export function setCompanionToolLoopEnabled(
+  enabled: boolean,
+): Promise<FetchResult<CompanionToolLoopConfigSnapshotDto>> {
+  return fetchSuperfish<CompanionToolLoopConfigSnapshotDto>(TOOL_LOOP_CONFIG_PATH, {
+    ...jsonRequestInit(enabled ? { enabled, confirm: true } : { enabled }),
+    timeoutMs: 15_000,
+  });
 }
 
 export function fetchToolCapabilityHistory(

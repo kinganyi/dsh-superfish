@@ -55,6 +55,8 @@ import { CompanionCapabilityGrantStore } from "../storage/companion-capability-g
 import { CompanionCapabilityGrantRequestStore } from "../storage/companion-capability-grant-request-store.ts";
 import { CompanionCapabilityGrantRequestService } from "../app/companion-capability-grant-request-service.ts";
 import { createCompanionToolLoop, type CompanionToolLoop } from "../app/companion-tool-loop.ts";
+import { createCarrierAdminService } from "./carrier-admin.ts";
+import { ToolCarrierProvisionService, loadToolCarrierProvisionConfig } from "./tool-carrier-provision.ts";
 import {
   COMPANION_BUILTIN_SYSTEM_STATUS_STABLE_KEY,
   readCompanionBuiltinSystemStatus,
@@ -151,6 +153,7 @@ import {
   filterStaleAdmissionAttention,
 } from "./desktop-presence.ts";
 import { loadCompanionV2Config } from "./companion-v2-config.ts";
+import { CompanionToolLoopConfigService } from "./companion-tool-loop-config.ts";
 import { createCompanionV2DesktopStreamCallbacks } from "./companion-v2-stream-adapter.ts";
 import { DshSessionAlerts, createDshSessionAlertsPlugin } from "./dsh-session-alerts.ts";
 import { SessionOpenTicketStore } from "./session-open-tickets.ts";
@@ -1041,6 +1044,27 @@ export {
   parseCarrierAdminInvokeRequest,
   parseCarrierAdminRevokeRequest,
 } from "./carrier-admin.ts";
+export {
+  TOOL_CARRIER_PROVISION_CONFIG_FILENAME,
+  TOOL_CARRIER_PROVISION_CONFIG_MAX_BYTES,
+  TOOL_CARRIER_PROVISION_DEFAULT_CONFIG,
+  TOOL_CARRIER_PROVISION_DEFAULT_GRANT_TTL_MS,
+  TOOL_CARRIER_PROVISION_MESSAGES,
+  TOOL_CARRIER_PROVISION_PRESET,
+  ToolCarrierProvisionService,
+  createToolCarrierProvisionService,
+  loadToolCarrierProvisionConfig,
+  parseToolCarrierProvisionConfigText,
+  parseToolCarrierProvisionConfirm,
+  toolCarrierProvisionErrorStatus,
+  toolCarrierProvisionMessage,
+  type ToolCarrierProvisionConfig,
+  type ToolCarrierProvisionConfigLoad,
+  type ToolCarrierProvisionConfirmData,
+  type ToolCarrierProvisionGrayView,
+  type ToolCarrierProvisionPreview,
+  type ToolCarrierProvisionServiceOptions,
+} from "./tool-carrier-provision.ts";
 export { readLibraryInputs, captureLibraryMessage } from "../app/library-capture.ts";
 export { createProjectSecretCodec } from "./project-secret.ts";
 export {
@@ -1097,6 +1121,11 @@ export {
   type CompanionV2ToolLoopConfig,
   type LoadCompanionV2ConfigOptions,
 } from "./companion-v2-config.ts";
+export {
+  CompanionToolLoopConfigService,
+  companionToolLoopConfigErrorStatus,
+  companionToolLoopConfigMessage,
+} from "./companion-tool-loop-config.ts";
 export {
   createCompanionV2DesktopStreamCallbacks,
   type CompanionV2DesktopStreamAdapterOptions,
@@ -1249,6 +1278,8 @@ export interface SuperfishRuntimeHandle {
   readonly companionCapabilityGrantRequestService?: CompanionCapabilityGrantRequestService;
   /** Companion read-only tool loop; present only when Companion V2 and companion-v2.json toolLoop.enabled are both true. */
   readonly companionToolLoop?: CompanionToolLoop;
+  /** P3 read-only tool carrier owner-only provisioning entry (always constructed in host runtime). */
+  readonly toolCarrierProvisionService?: ToolCarrierProvisionService;
   readonly toolRegistrationErrors: readonly string[];
   /** Optional local desktop-shell export; present only when SUPERFISH_DESKTOP_PRESENCE=1. */
   readonly desktopPresence?: DesktopPresenceExporter;
@@ -1614,6 +1645,7 @@ function bootRuntime(
   // Default OFF: a missing / disabled / invalid local file leaves the legacy runtime byte-code
   // path untouched. Warnings carry only a fixed code, never raw file text or the file path.
   const companionV2Config = loadCompanionV2Config(dataDir);
+  const companionToolLoopConfigService = new CompanionToolLoopConfigService(dataDir);
   if (!companionV2Config.enabled && companionV2Config.reason === "invalid") {
     ctx.logger?.warn?.(
       `[dsh-superfish] Companion V2 本地配置无效（${companionV2Config.code ?? "invalid"}），已保持旧路径。`,
@@ -2954,6 +2986,25 @@ function bootRuntime(
       presenceLog("warn", "桌面提醒导出未启动", { error: err instanceof Error ? err.message : String(err) });
     }
   }
+  // P3 read-only tool carrier: the only formal owner-only provisioning entry. It reuses the
+  // existing control handle (no new connection, no timer) and reads dataDir-local config
+  // (tool-carrier-provision.json; default gray gate off). Construction performs no DB write.
+  let toolCarrierProvisionService: ToolCarrierProvisionService | undefined;
+  try {
+    const carrierAdmin = createCarrierAdminService({
+      engine,
+      storage,
+      resolveOwnerId: () => new CompanionStore(storage.controlDb).profile().id,
+    });
+    toolCarrierProvisionService = new ToolCarrierProvisionService({
+      admin: carrierAdmin,
+      audit: storage,
+      config: loadToolCarrierProvisionConfig(dataDir),
+      readAudit: () => storage.toolCarrier.listAudit({ limit: 1000 }),
+    });
+  } catch {
+    ctx.logger?.warn?.("[dsh-superfish] 工具载体开通入口初始化失败，已保持不可用。");
+  }
   const routeDeps = {
     library,
     home,
@@ -2971,6 +3022,8 @@ function bootRuntime(
     ...(companionModelCallAuditStore ? { companionModelCallAuditStore } : {}),
     ...(companionProvenanceView ? { companionProvenanceView } : {}),
     ...(companionToolCapabilitiesService ? { companionToolCapabilitiesService } : {}),
+    companionToolLoopConfigService,
+    ...(toolCarrierProvisionService ? { toolCarrierProvisionService } : {}),
     ...(companionCapabilityGateway ? { companionCapabilityGateway } : {}),
     ...(companionCapabilityGrantRequestService ? { companionCapabilityGrantRequestService } : {}),
     companionChangeLedger,
@@ -3350,6 +3403,7 @@ function bootRuntime(
     ...(companionCapabilityGateway ? { companionCapabilityGateway } : {}),
     ...(companionCapabilityGrantRequestService ? { companionCapabilityGrantRequestService } : {}),
     ...(companionToolLoop ? { companionToolLoop } : {}),
+    ...(toolCarrierProvisionService ? { toolCarrierProvisionService } : {}),
     desktopPresence,
     ...(sessionOpenTickets ? { sessionOpenTickets } : {}),
     toolRegistrationErrors: disposeSteeringTools.registrationErrors,
