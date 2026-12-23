@@ -425,10 +425,10 @@ describe("CompanionToolLoop — default-off gate & construction", () => {
 // ------------------------------------------------------------------------------------------------
 
 describe("CompanionToolLoop — 唯一模型工具 superfish_system_status", () => {
-  it("T01 工具名/描述/参数 schema 固定：唯一名字，空对象，additionalProperties=false", () => {
+  it("T01 工具名/描述/参数 schema 固定：唯一名字，空对象（DSH value schema）", () => {
     const env = makeEnv();
     expect(env.loop.tool.name).toBe(COMPANION_TOOL_LOOP_TOOL_NAME);
-    expect(env.loop.tool.parameters).toEqual({ type: "object", properties: {}, additionalProperties: false });
+    expect(env.loop.tool.parameters).toEqual({});
     expect(env.loop.tool.description).toContain("SuperFish");
     expect(env.loop.tool.output.schema).toMatchObject({ type: "object", additionalProperties: false });
     expect(isCompanionToolLoopEmptyArgs({})).toBe(true);

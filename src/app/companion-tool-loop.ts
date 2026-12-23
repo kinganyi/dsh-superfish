@@ -351,20 +351,15 @@ export class CompanionToolLoop {
     const tool: CompanionToolLoopToolDefinition = {
       name: COMPANION_TOOL_LOOP_TOOL_NAME,
       description: COMPANION_TOOL_LOOP_TOOL_DESCRIPTION,
-      parameters: Object.freeze({
-        type: "object",
-        properties: Object.freeze({}),
-        additionalProperties: false,
-      }),
+      parameters: Object.freeze({}),
       output: {
         schema: Object.freeze({
           type: "object",
           additionalProperties: false,
-          required: ["ok", "output", "executedVia"],
           properties: {
-            ok: { type: "boolean", const: true },
-            output: { type: "object" },
-            executedVia: { type: "string", enum: ["owner_grant", "auto_allowed"] },
+            ok: { type: "boolean", const: true, required: true },
+            output: { type: "object", additionalProperties: true, required: true },
+            executedVia: { type: "string", enum: ["owner_grant", "auto_allowed"], required: true },
           },
         }),
         render: (_args, value) => [{ type: "text" as const, text: JSON.stringify(value) }],
