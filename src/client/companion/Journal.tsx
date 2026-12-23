@@ -3,6 +3,7 @@ import type { CompanionMessage, CompanionRecord, CompanionRecordInput, Companion
 import { Glyph } from "../components/Icons.tsx";
 import { SfConfirmAction, SfGlassModal } from "../components/Primitives.tsx";
 import { SfSelect } from "../components/SfSelect.tsx";
+import { CompanionProvenancePanel } from "./CompanionProvenancePanel.tsx";
 import {
   labels, localTime, personal, validUntilDate,
   type CompanionForgetReport, type Kind, type Shelf,
@@ -235,6 +236,7 @@ export function Journal(props: Props): ReactNode {
         <button className="sf-btn" onClick={()=>setDraft(entry)}>修订</button>
         <SfConfirmAction label="删除" confirmLabel="永久删除全部版本" busy={busy} onConfirm={()=>remove(entry.id)}/>
       </div>
+      <CompanionProvenancePanel key={entry.id} recordId={entry.id} />
       <p className="sf-hm-muted">遗忘后，相关核心记忆与旧摘要会退出回答，但不会物理清除历史留档。原对话和备份不受影响。</p>
       {source && <details><summary>查看来源消息 · {source.role==="user"?"我":"SuperFish"}</summary><p className="sf-hm-prose">{source.text}</p></details>}
       {history.slice(1).map(v=><details key={v.version}><summary>第 {v.version} 版 · {localTime(v.updatedAt)} {v.done?"已完成":localTime(v.dueAt)}{v.kind==="memory"&&v.validUntil?" · 保留至 "+localTime(v.validUntil):""}</summary><p className="sf-hm-prose">{v.text}</p>

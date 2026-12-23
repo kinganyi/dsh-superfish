@@ -481,7 +481,7 @@ describe("Home regression with alerts present", () => {
     expect(region.nextElementSibling?.textContent).toContain("最近对话");
 
     const tools = Array.from(document.querySelectorAll(".sf-hm-tools button")).map((b) => b.textContent);
-    expect(tools).toEqual(["历史对话", "记录", "主页对话设置", "她的自我", "核心记忆", "工具能力"]);
+    expect(tools).toEqual(["历史对话", "记录", "主页对话设置", "她的自我", "核心记忆", "工具能力", "审计账本"]);
 
     fireEvent.click(screen.getByRole("button", { name: "核心记忆" }));
     const memoryDialog = await screen.findByRole("dialog", { name: "她的核心记忆" });

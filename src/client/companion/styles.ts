@@ -185,3 +185,62 @@ export const homeStyles = `
   .sf-hm-tools {flex-wrap:nowrap;justify-content:flex-start;overflow-x:auto;max-width:100%;padding-bottom:2px;scrollbar-width:thin}
 }
 `;
+
+/** Read-only provenance panel and audit-ledger center (shares the home style vars). */
+export const provenanceStyles = `
+.sf-prov {margin-top:12px;border:1px solid var(--sf-border);border-radius:10px;padding:10px 12px;background:var(--sf-surface);min-width:0;font-size:12.5px;line-height:1.6}
+.sf-prov-head {display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.sf-prov-head strong {font-size:13px;font-weight:650}
+.sf-prov-sub {margin:4px 0 0;color:var(--sf-ink-3);font-size:11.5px}
+.sf-prov-counts {list-style:none;display:flex;flex-wrap:wrap;gap:4px 12px;margin:8px 0 0;padding:0}
+.sf-prov-counts li {display:inline-flex;align-items:baseline;gap:4px;color:var(--sf-ink-2)}
+.sf-prov-counts strong {font:600 12px var(--sf-font-mono)}
+.sf-prov-section {margin-top:10px}
+.sf-prov-section h4 {margin:0 0 4px;font-size:12.5px;font-weight:650}
+.sf-prov-nodes {list-style:none;margin:0;padding:0;min-width:0}
+.sf-prov-node {display:flex;align-items:center;gap:6px 8px;flex-wrap:wrap;padding:5px 0;border-top:1px solid var(--sf-hairline);min-width:0}
+.sf-prov-node:first-child {border-top:0}
+.sf-prov-node-kind {flex:none;padding:1px 7px;border-radius:999px;background:var(--sf-zone-soft);color:var(--sf-accent);font-size:11px}
+.sf-prov-node-id {font:11.5px var(--sf-font-mono);overflow-wrap:anywhere;min-width:0}
+.sf-prov-node-status,.sf-prov-node-via {flex:none;color:var(--sf-ink-3);font:11px var(--sf-font-mono)}
+.sf-prov-note {margin:4px 0 0;color:var(--sf-ink-3);font-size:11.5px}
+.sf-prov-warning {margin:4px 0 0;color:var(--sf-warn);font-size:11.5px;font-weight:550}
+.sf-prov-impact-list {list-style:none;margin:4px 0 0;padding:0}
+.sf-prov-impact {padding:2px 0;color:var(--sf-ink-2)}
+.sf-prov-muted {color:var(--sf-ink-3);font-size:11.5px}
+.sf-prov-error {color:var(--sf-danger);font-size:12px}
+.sf-prov-actions {display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.sf-prov-audits {list-style:none;margin:4px 0 0;padding:0}
+.sf-prov-audit {padding:4px 0;border-top:1px solid var(--sf-hairline);color:var(--sf-ink-2)}
+.sf-prov-audit:first-child {border-top:0}
+.sf-audit {display:flex;flex-direction:column;gap:14px;font-size:13px;line-height:1.6;min-width:0}
+.sf-audit-lead {margin:0;color:var(--sf-ink-3);font-size:12px}
+.sf-audit-section {border:1px solid var(--sf-border);border-radius:12px;padding:12px 14px;background:var(--sf-surface);min-width:0}
+.sf-audit-head {display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.sf-audit-head h3 {margin:0;font-size:15px}
+.sf-audit-hint {color:var(--sf-ink-3);font-size:11.5px}
+.sf-audit-actions {display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:8px}
+.sf-audit-error {margin-top:8px;color:var(--sf-danger);font-size:12.5px}
+.sf-audit-empty {margin-top:8px;color:var(--sf-ink-3);font-size:12.5px}
+.sf-audit-count {margin-top:8px;color:var(--sf-ink-2);font-size:12px}
+.sf-audit-list {list-style:none;margin:8px 0 0;padding:0;min-width:0}
+.sf-audit-item {border-top:1px solid var(--sf-hairline);padding:9px 0;min-width:0}
+.sf-audit-item:first-child {border-top:0}
+.sf-audit-row-head {display:flex;align-items:center;gap:6px 8px;flex-wrap:wrap}
+.sf-audit-tag {flex:none;padding:1px 7px;border-radius:999px;background:var(--sf-zone-soft);color:var(--sf-accent);font-size:11px}
+.sf-audit-grid {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:2px 12px;margin:5px 0 0}
+.sf-audit-grid > div {display:flex;gap:5px;min-width:0}
+.sf-audit-grid dt {flex:none;color:var(--sf-ink-3);font-size:11px}
+.sf-audit-grid dd {margin:0;overflow-wrap:anywhere;min-width:0}
+.sf-audit-warn {color:var(--sf-warn);font-weight:550;overflow-wrap:anywhere}
+.sf-audit-partial {color:var(--sf-danger);font-weight:600}
+.sf-audit-filters {display:flex;align-items:flex-end;gap:8px 10px;flex-wrap:wrap;margin-top:8px}
+.sf-audit-field {display:flex;flex-direction:column;gap:2px;font-size:11.5px;color:var(--sf-ink-3)}
+.sf-audit-field .sf-input,.sf-audit-field select {font-size:12.5px;min-height:30px;padding:3px 6px}
+.sf-audit-provenance {margin-top:8px}
+.sf-audit-sub {margin-top:8px}
+.sf-audit-sub h4 {margin:0 0 4px;font-size:12.5px;font-weight:650}
+@media (max-width:640px) {
+  .sf-audit-grid {grid-template-columns:minmax(0,1fr)}
+}
+`;

@@ -553,7 +553,7 @@ describe("Home integration — 工具能力 entry and legacy buttons", () => {
     await screen.findByText("最近对话");
     const homeTools = screen.getByRole("button", { name: "历史对话" }).parentElement as HTMLElement;
     expect(within(homeTools).getAllByRole("button").map((b) => b.textContent?.trim()))
-      .toEqual(["历史对话", "记录", "主页对话设置", "她的自我", "核心记忆", "工具能力"]);
+      .toEqual(["历史对话", "记录", "主页对话设置", "她的自我", "核心记忆", "工具能力", "审计账本"]);
     expect(screen.getByRole("button", { name: "她的自我" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "核心记忆" })).toBeTruthy();
     expect(screen.queryByRole("button", { name: "对话摘要" })).toBeNull();
@@ -574,7 +574,7 @@ describe("Home integration — 工具能力 entry and legacy buttons", () => {
     const summaryButton = await screen.findByRole("button", { name: "对话摘要" });
     const threadTools = summaryButton.parentElement as HTMLElement;
     expect(within(threadTools).getAllByRole("button").map((b) => b.textContent?.trim()))
-      .toEqual(["历史对话", "记录", "主页对话设置", "她的自我", "核心记忆", "工具能力", "对话摘要"]);
+      .toEqual(["历史对话", "记录", "主页对话设置", "她的自我", "核心记忆", "工具能力", "审计账本", "对话摘要"]);
     expect(screen.getByRole("button", { name: "工具能力" })).toBeTruthy();
     expect(callsTo("GET", CAP_PATH)).toHaveLength(1);
   });
