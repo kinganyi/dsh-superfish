@@ -315,8 +315,8 @@ export function Home(props:Props):ReactNode {
       <Conversation thread={key} messages={items} pending={pending} older={more}
         load={()=>thread?open(thread,true):Promise.resolve()} save={draft=>setSheet({shelf:draft.kind,draft})} dismiss={dismissProposal}
         inspect={inspect} apply={change}/>
-      {thread && <CapabilityGrantRequestsSection capabilities={[]}
-        onNotice={(message: string) => { setNotice(message); setError(null); }} />}
+      <CapabilityGrantRequestsSection capabilities={[]}
+        onNotice={(message: string) => { setNotice(message); setError(null); }} />
       {composer}
     </div> : <div className="sf-hm-page">
       <Greeting data={data} records={setSheet} navigate={onNavigate}/>
