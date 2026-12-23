@@ -171,7 +171,7 @@ export class HomeService {
       if (this.store.threads({ limit: 1 }).length === 0) return input;
       const contextV2 = this.contextV2For(undefined);
       const attempts = contextV2?.attemptStore?.list({ limit: 200 }) ?? [];
-      const latestHome = attempts.find((attempt) => attempt.surface === "home");
+      const latestHome = attempts.find((attempt) => attempt.surface === "home" && attempt.state === "final");
       dbg({ stage: "lookup", hasContext: contextV2 !== undefined, attempts: attempts.length, latestHome: latestHome?.threadId ?? null });
       if (latestHome === undefined) return input;
       const history = this.store.messages(latestHome.threadId, { limit: 40 });
