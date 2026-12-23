@@ -73,6 +73,62 @@ export interface CompanionToolLoopConfigSnapshotDto {
   readonly reloadRequired: boolean;
 }
 
+export type CompanionRuntimeConfigStateDto = "enabled" | "disabled" | "missing" | "invalid";
+
+/** Read-only view of the four numeric context budgets (null when the file has no usable value). */
+export interface CompanionRuntimeConfigContextDto {
+  readonly inputWindowTokens: number | null;
+  readonly outputReserveTokens: number | null;
+  readonly safetyMarginTokens: number | null;
+  readonly toolSchemaReserveTokens: number | null;
+  /** Fixed, read-only: deterministic UTF-16 character estimator id. */
+  readonly counterId: string;
+  readonly stream: boolean;
+  readonly windowSource: string | null;
+}
+
+export interface CompanionRuntimeConfigLimitsDto {
+  readonly inputWindowTokensMin: number;
+  readonly outputReserveTokensMin: number;
+  readonly safetyMarginTokensMin: number;
+  readonly toolSchemaReserveTokensMin: number;
+  readonly maxWindowSourceChars: number;
+  readonly maxConfigBytes: number;
+  readonly defaultWindowSource: string;
+  readonly counterId: string;
+}
+
+/**
+ * Safe owner projection of the complete companion-v2.json runtime configuration. `counterId` is
+ * fixed and read-only; `toolLoopEnabled` is displayed read-only here and edited only by the
+ * separate 「对话工具循环（实验）」 switch.
+ */
+export interface CompanionRuntimeConfigSnapshotDto {
+  readonly state: CompanionRuntimeConfigStateDto;
+  readonly code: string | null;
+  readonly editable: boolean;
+  readonly reloadRequired: boolean;
+  readonly enabled: boolean;
+  readonly attempt: boolean;
+  readonly context: CompanionRuntimeConfigContextDto;
+  readonly toolLoopEnabled: boolean;
+  readonly limits: CompanionRuntimeConfigLimitsDto;
+}
+
+export interface CompanionRuntimeConfigSaveRequestDto {
+  readonly enabled: boolean;
+  readonly attempt: boolean;
+  readonly context: {
+    readonly inputWindowTokens: number;
+    readonly outputReserveTokens: number;
+    readonly safetyMarginTokens: number;
+    readonly toolSchemaReserveTokens: number;
+    readonly stream: boolean;
+    readonly windowSource?: string;
+  };
+  readonly confirm: true;
+}
+
 export interface ToolCapabilityHistoryPageDto {
   readonly capabilityId: string;
   readonly items: readonly ToolCapabilityOwnerConfigDto[];
@@ -145,6 +201,7 @@ export interface ToolCapabilityReadonlyInvokeResultDto {
 
 const BASE = "/companion/tool-capabilities";
 const TOOL_LOOP_CONFIG_PATH = `${BASE}/tool-loop-config`;
+const RUNTIME_CONFIG_PATH = `${BASE}/runtime-config`;
 
 export function fetchToolCapabilities(): Promise<FetchResult<ToolCapabilitiesSnapshotDto>> {
   return fetchSuperfish<ToolCapabilitiesSnapshotDto>(BASE, { timeoutMs: 15_000 });
@@ -160,6 +217,24 @@ export function setCompanionToolLoopEnabled(
 ): Promise<FetchResult<CompanionToolLoopConfigSnapshotDto>> {
   return fetchSuperfish<CompanionToolLoopConfigSnapshotDto>(TOOL_LOOP_CONFIG_PATH, {
     ...jsonRequestInit(enabled ? { enabled, confirm: true } : { enabled }),
+    timeoutMs: 15_000,
+  });
+}
+
+export function fetchCompanionRuntimeConfig(): Promise<FetchResult<CompanionRuntimeConfigSnapshotDto>> {
+  return fetchSuperfish<CompanionRuntimeConfigSnapshotDto>(RUNTIME_CONFIG_PATH, { timeoutMs: 15_000 });
+}
+
+/**
+ * POST the complete runtime configuration after the local second confirmation. `confirm:true` is
+ * always sent because the owner clicked the confirmation button; the server requires it only when
+ * `enabled:true`. Unknown/extra request fields are never accepted by the host.
+ */
+export function saveCompanionRuntimeConfig(
+  input: Omit<CompanionRuntimeConfigSaveRequestDto, "confirm">,
+): Promise<FetchResult<CompanionRuntimeConfigSnapshotDto>> {
+  return fetchSuperfish<CompanionRuntimeConfigSnapshotDto>(RUNTIME_CONFIG_PATH, {
+    ...jsonRequestInit({ ...input, confirm: true }),
     timeoutMs: 15_000,
   });
 }

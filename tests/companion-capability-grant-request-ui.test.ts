@@ -29,6 +29,17 @@ import type {
 const CAP_PATH = "/superfish/api/companion/tool-capabilities";
 const REQUESTS_PATH = `${CAP_PATH}/owner/requests`;
 const TOOL_LOOP_CONFIG_PATH = `${CAP_PATH}/tool-loop-config`;
+const RUNTIME_CONFIG_PATH = `${CAP_PATH}/runtime-config`;
+const RUNTIME_CONFIG_SNAPSHOT = {
+  state: "missing", code: null, editable: true, reloadRequired: false, enabled: false, attempt: false,
+  context: { inputWindowTokens: null, outputReserveTokens: null, safetyMarginTokens: null,
+    toolSchemaReserveTokens: null, counterId: "estimate:utf-16-code-units-v1", stream: false,
+    windowSource: null },
+  toolLoopEnabled: false,
+  limits: { inputWindowTokensMin: 512, outputReserveTokensMin: 1, safetyMarginTokensMin: 0,
+    toolSchemaReserveTokensMin: 0, maxWindowSourceChars: 256, maxConfigBytes: 65536,
+    defaultWindowSource: "owner-config:companion-v2.json", counterId: "estimate:utf-16-code-units-v1" },
+};
 const META = { ts: "2026-12-23T00:00:00.000Z", durationMs: 1 } as const;
 
 const LIMITS: ToolCapabilitiesLimitsDto = {
@@ -125,6 +136,10 @@ function installFetch(): void {
       result = okReply({ enabled: false, editable: true, companionV2: "enabled", code: null, reloadRequired: false });
     } else if (parsed.pathname === TOOL_LOOP_CONFIG_PATH && method === "POST") {
       result = failReply(500, "UNEXPECTED_TOOL_LOOP_SAVE");
+    } else if (parsed.pathname === RUNTIME_CONFIG_PATH && method === "GET") {
+      result = okReply(RUNTIME_CONFIG_SNAPSHOT);
+    } else if (parsed.pathname === RUNTIME_CONFIG_PATH && method === "POST") {
+      result = failReply(500, "UNEXPECTED_RUNTIME_CONFIG_SAVE");
     } else {
       result = failReply(404, "TEST_UNHANDLED", "unexpected fetch " + url);
     }

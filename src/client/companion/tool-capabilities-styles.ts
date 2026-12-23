@@ -70,8 +70,11 @@ export const toolCapabilitiesStyles = `${selfStyles}
 .sf-cap-grant-countdown {font-variant-numeric:tabular-nums;font-weight:650}
 .sf-cap-loop {display:flex;flex-direction:column;gap:9px;border:1px solid var(--sf-zone-line);background:var(--sf-zone-soft);border-radius:12px;padding:12px 14px;min-width:0}
 .sf-cap-loop .sf-cap-title {font-size:14.5px}
+.sf-cap-runtime .sf-cap-facts {grid-template-columns:repeat(2,minmax(0,1fr));gap:8px 14px;border-top:1px solid var(--sf-hairline);padding-top:10px}
+.sf-cap-runtime .sf-cap-facts dd {font-size:12px}
 @media (max-width:680px) {
   .sf-cap-facts,.sf-cap-form {grid-template-columns:minmax(0,1fr)}
+  .sf-cap-runtime .sf-cap-facts {grid-template-columns:minmax(0,1fr)}
   .sf-cap-grant-facts {grid-template-columns:minmax(0,1fr)}
   .sf-cap-card {padding:12px}
 }

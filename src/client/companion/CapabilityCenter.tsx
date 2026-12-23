@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
 import { SfGlassModal } from "../components/Primitives.tsx";
 import { localTime } from "./client.ts";
 import { CapabilityGrantRequestsSection } from "./CapabilityGrantRequests.tsx";
+import { CompanionRuntimeConfigSection } from "./CompanionRuntimeConfigSection.tsx";
 import { CompanionToolLoopConfigSection } from "./CompanionToolLoopConfigSection.tsx";
 import {
   configureToolCapability,
@@ -626,6 +627,9 @@ export function CapabilityCenter({ onClose }: { readonly onClose: () => void }):
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  // Bumped after a runtime-config save so the sibling tool-loop switch re-reads its snapshot
+  // (the full editor can create/enable companion-v2.json, changing that switch's editability).
+  const [toolLoopRevision, setToolLoopRevision] = useState(0);
 
   const load = useCallback(async (): Promise<void> => {
     setLoading(true);
@@ -674,7 +678,12 @@ export function CapabilityCenter({ onClose }: { readonly onClose: () => void }):
     <div className="sf-self sf-cap" aria-busy={loading} data-testid="capability-center">
       {error && <div className="sf-self-error" role="alert">{error}</div>}
       {notice && <div className="sf-self-notice" role="status">{notice}</div>}
-      <CompanionToolLoopConfigSection onNotice={(message: string) => { setNotice(message); setError(""); }} />
+      <CompanionRuntimeConfigSection
+        onNotice={(message: string) => { setNotice(message); setError(""); }}
+        onSaved={() => { setToolLoopRevision((revision) => revision + 1); }}
+      />
+      <CompanionToolLoopConfigSection key={toolLoopRevision}
+        onNotice={(message: string) => { setNotice(message); setError(""); }} />
       <CapabilityGrantRequestsSection
         capabilities={snap?.capabilities ?? []}
         onNotice={(message: string) => { setNotice(message); setError(""); }}

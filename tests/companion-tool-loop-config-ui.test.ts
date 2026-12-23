@@ -15,6 +15,17 @@ import { CapabilityCenter } from "../src/client/companion/CapabilityCenter.tsx";
 import type { CompanionToolLoopConfigSnapshotDto } from "../src/client/companion/tool-capabilities-client.ts";
 
 const TOOL_LOOP_PATH = "/superfish/api/companion/tool-capabilities/tool-loop-config";
+const RUNTIME_CONFIG_PATH = "/superfish/api/companion/tool-capabilities/runtime-config";
+const RUNTIME_CONFIG_SNAPSHOT = {
+  state: "missing", code: null, editable: true, reloadRequired: false, enabled: false, attempt: false,
+  context: { inputWindowTokens: null, outputReserveTokens: null, safetyMarginTokens: null,
+    toolSchemaReserveTokens: null, counterId: "estimate:utf-16-code-units-v1", stream: false,
+    windowSource: null },
+  toolLoopEnabled: false,
+  limits: { inputWindowTokensMin: 512, outputReserveTokensMin: 1, safetyMarginTokensMin: 0,
+    toolSchemaReserveTokensMin: 0, maxWindowSourceChars: 256, maxConfigBytes: 65536,
+    defaultWindowSource: "owner-config:companion-v2.json", counterId: "estimate:utf-16-code-units-v1" },
+};
 const CAP_PATH = "/superfish/api/companion/tool-capabilities";
 const META = { ts: "2026-12-23T00:00:00.000Z", durationMs: 1 } as const;
 
@@ -56,6 +67,10 @@ function installFetch(): void {
       result = await env.get();
     } else if (parsed.pathname === TOOL_LOOP_PATH && method === "POST") {
       result = await env.post(parsedBody);
+    } else if (parsed.pathname === RUNTIME_CONFIG_PATH && method === "GET") {
+      result = okReply(RUNTIME_CONFIG_SNAPSHOT);
+    } else if (parsed.pathname === RUNTIME_CONFIG_PATH && method === "POST") {
+      result = failReply(500, "UNEXPECTED_RUNTIME_CONFIG_SAVE");
     } else if (parsed.pathname === CAP_PATH && method === "GET") {
       result = okReply({
         capabilities: [],

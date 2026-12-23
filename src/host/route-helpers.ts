@@ -136,6 +136,12 @@ export interface PanelRouteDeps {
    */
   readonly companionToolLoopConfigService?: import("./companion-tool-loop-config.ts").CompanionToolLoopConfigService;
   /**
+   * Owner-editable complete companion-v2.json runtime configuration (enabled/attempt/context),
+   * default off; always mounted so the page can show/edit it while Companion V2 is disabled.
+   * Only the owner-authenticated tool-capabilities route may read/write it.
+   */
+  readonly companionRuntimeConfigService?: import("./companion-runtime-config.ts").CompanionRuntimeConfigService;
+  /**
    * Phase II P3 read-only tool carrier: the only formal owner-only provisioning entry.
    * Always constructed by the host runtime; only the owner-authenticated
    * `/companion/tool-carrier/provision` route reads it.

@@ -154,6 +154,7 @@ import {
 } from "./desktop-presence.ts";
 import { loadCompanionV2Config } from "./companion-v2-config.ts";
 import { CompanionToolLoopConfigService } from "./companion-tool-loop-config.ts";
+import { CompanionRuntimeConfigService } from "./companion-runtime-config.ts";
 import { createCompanionV2DesktopStreamCallbacks } from "./companion-v2-stream-adapter.ts";
 import { DshSessionAlerts, createDshSessionAlertsPlugin } from "./dsh-session-alerts.ts";
 import { SessionOpenTicketStore } from "./session-open-tickets.ts";
@@ -1127,6 +1128,18 @@ export {
   companionToolLoopConfigMessage,
 } from "./companion-tool-loop-config.ts";
 export {
+  CompanionRuntimeConfigService,
+  companionRuntimeConfigErrorStatus,
+  companionRuntimeConfigMessage,
+  companionRuntimeConfigValidationMessage,
+  COMPANION_RUNTIME_CONFIG_LIMITS,
+  type CompanionRuntimeConfigContextView,
+  type CompanionRuntimeConfigInput,
+  type CompanionRuntimeConfigLimits,
+  type CompanionRuntimeConfigSnapshot,
+  type CompanionRuntimeConfigState,
+} from "./companion-runtime-config.ts";
+export {
   createCompanionV2DesktopStreamCallbacks,
   type CompanionV2DesktopStreamAdapterOptions,
   type CompanionV2DesktopStreamCallbacks,
@@ -1646,6 +1659,7 @@ function bootRuntime(
   // path untouched. Warnings carry only a fixed code, never raw file text or the file path.
   const companionV2Config = loadCompanionV2Config(dataDir);
   const companionToolLoopConfigService = new CompanionToolLoopConfigService(dataDir);
+  const companionRuntimeConfigService = new CompanionRuntimeConfigService(dataDir);
   if (!companionV2Config.enabled && companionV2Config.reason === "invalid") {
     ctx.logger?.warn?.(
       `[dsh-superfish] Companion V2 本地配置无效（${companionV2Config.code ?? "invalid"}），已保持旧路径。`,
@@ -3023,6 +3037,7 @@ function bootRuntime(
     ...(companionProvenanceView ? { companionProvenanceView } : {}),
     ...(companionToolCapabilitiesService ? { companionToolCapabilitiesService } : {}),
     companionToolLoopConfigService,
+    companionRuntimeConfigService,
     ...(toolCarrierProvisionService ? { toolCarrierProvisionService } : {}),
     ...(companionCapabilityGateway ? { companionCapabilityGateway } : {}),
     ...(companionCapabilityGrantRequestService ? { companionCapabilityGrantRequestService } : {}),

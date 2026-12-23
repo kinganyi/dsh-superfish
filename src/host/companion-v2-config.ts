@@ -25,6 +25,19 @@ export const COMPANION_V2_CONFIG_MAX_BYTES = 64 * 1024;
 const MAX_WINDOW_SOURCE_CHARS = 256;
 const STRICT_CONTROLS = /[\u0000-\u001F\u007F-\u009F\u061C\u202A-\u202E\u2066-\u2069]/u;
 
+/**
+ * Bounds enforced by `parseCompanionV2ConfigText` for the owner-facing full runtime-config
+ * editor. Exported so a UI/validator can display and pre-check the exact same limits without
+ * duplicating literals that could drift from the parser.
+ */
+export const COMPANION_V2_CONTEXT_LIMITS = Object.freeze({
+  inputWindowTokensMin: 512,
+  outputReserveTokensMin: 1,
+  safetyMarginTokensMin: 0,
+  toolSchemaReserveTokensMin: 0,
+  maxWindowSourceChars: MAX_WINDOW_SOURCE_CHARS,
+});
+
 export type CompanionV2ConfigErrorCode =
   | "unreadable"
   | "not_a_file"
@@ -125,6 +138,14 @@ function validWindowSource(value: unknown): string | null {
 }
 
 /**
+ * Trim and validate an owner-supplied `context.windowSource` label with exactly the parser's
+ * rules. Returns null when the label is not a non-empty (≤256 chars) text without control chars.
+ */
+export function normalizeCompanionV2WindowSource(value: unknown): string | null {
+  return validWindowSource(value);
+}
+
+/**
  * Read and validate the optional local config. This function never logs file content or paths,
  * never reads credentials, and never constructs a store or calls a migration.
  */
@@ -191,10 +212,13 @@ export function parseCompanionV2ConfigText(text: string): CompanionV2ConfigLoadR
     "windowSource",
   ])) return invalid("unknown_key");
 
-  const inputWindowTokens = tokenCount(context.inputWindowTokens, 512);
-  const outputReserveTokens = tokenCount(context.outputReserveTokens, 1);
-  const safetyMarginTokens = tokenCount(context.safetyMarginTokens, 0);
-  const toolSchemaReserveTokens = tokenCount(context.toolSchemaReserveTokens, 0);
+  const inputWindowTokens = tokenCount(context.inputWindowTokens, COMPANION_V2_CONTEXT_LIMITS.inputWindowTokensMin);
+  const outputReserveTokens = tokenCount(context.outputReserveTokens, COMPANION_V2_CONTEXT_LIMITS.outputReserveTokensMin);
+  const safetyMarginTokens = tokenCount(context.safetyMarginTokens, COMPANION_V2_CONTEXT_LIMITS.safetyMarginTokensMin);
+  const toolSchemaReserveTokens = tokenCount(
+    context.toolSchemaReserveTokens,
+    COMPANION_V2_CONTEXT_LIMITS.toolSchemaReserveTokensMin,
+  );
   if (
     inputWindowTokens === null
     || outputReserveTokens === null
