@@ -4,6 +4,7 @@ import type {
   CompanionCoreMemoryStatus,
 } from "../../domain/companion-core-memory.ts";
 import { SfGlassModal } from "../components/Primitives.tsx";
+import { SfSelect } from "../components/SfSelect.tsx";
 import { localTime } from "./client.ts";
 import {
   actCoreMemoryCapability,
@@ -405,13 +406,9 @@ export function CoreMemory({ onClose }: { readonly onClose: () => void }): React
           <div className="sf-cm-row">
             <label className="sf-cm-field" style={{ flex: "0 1 200px" }}>
               <span className="sf-cm-field-label"><span>类别</span></span>
-              <select className="sf-cm-select" aria-label="核心记忆类别" value={form.category} disabled={disabled}
-                onChange={(event) => {
-                  const next = event.target.value as CompanionCoreMemoryCategory;
-                  setForm((previous) => ({ ...previous, category: next }));
-                }}>
-                {CATEGORY_ORDER.map((category) => <option key={category} value={category}>{CATEGORY_LABEL[category]}</option>)}
-              </select>
+              <SfSelect ariaLabel="核心记忆类别" value={form.category} disabled={disabled}
+                onChange={(next) => setForm((previous) => ({ ...previous, category: next as CompanionCoreMemoryCategory }))}
+                options={CATEGORY_ORDER.map((category) => ({ value: category, label: CATEGORY_LABEL[category] }))} />
             </label>
           </div>
           <label className="sf-cm-field">
@@ -489,18 +486,11 @@ export function CoreMemory({ onClose }: { readonly onClose: () => void }): React
                 <div className="sf-cm-approve-row">
                   <label>
                     <span>批准后</span>
-                    <select className="sf-cm-select" aria-label={`批准这条提议后的生效方式：${shortText(entry.text, 16)}`}
+                    <SfSelect ariaLabel={`批准这条提议后的生效方式：${shortText(entry.text, 16)}`}
                       value={choice} disabled={disabled || active.length === 0}
-                      onChange={(event) => {
-                        const next = event.target.value;
-                        setSupersedesChoice((previous) => ({ ...previous, [entry.id]: next }));
-                        setConfirm(null);
-                      }}>
-                      <option value="">直接新增为生效条目</option>
-                      {active.map((item) => <option key={item.id} value={item.id}>
-                        替换：{CATEGORY_LABEL[item.category]} · {shortText(item.text, 22)}
-                      </option>)}
-                    </select>
+                      onChange={(next) => { setSupersedesChoice((previous) => ({ ...previous, [entry.id]: next })); setConfirm(null); }}
+                      options={[{ value: "", label: "直接新增为生效条目" },
+                        ...active.map((item) => ({ value: item.id, label: `替换：${CATEGORY_LABEL[item.category]} · ${shortText(item.text, 22)}` }))]} />
                   </label>
                   <div className="sf-self-actions" style={{ marginLeft: "auto" }}>
                     <button type="button" className="sf-btn sf-btn-sm sf-btn-primary" disabled={disabled}

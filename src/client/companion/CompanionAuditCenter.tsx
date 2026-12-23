@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { SfGlassModal } from "../components/Primitives.tsx";
+import { SfSelect } from "../components/SfSelect.tsx";
 import { localTime } from "./client.ts";
 import { provenanceStyles } from "./styles.ts";
 import { CompanionProvenancePanel } from "./CompanionProvenancePanel.tsx";
@@ -235,16 +236,12 @@ function ModelCallAuditSection(): ReactNode {
     <p className="sf-audit-hint">只有调用编号、来源、耗时和 token 计数，没有提示词、回复或推理正文；这不是成功判据。</p>
     <div className="sf-audit-filters">
       <label className="sf-audit-field">调用来源
-        <select aria-label="调用来源" value={sourceKind} onChange={(e) => setSourceKind(e.target.value)}>
-          <option value="">不限来源</option>
-          {Object.entries(MODEL_CALL_SOURCE_LABEL).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-        </select>
+        <SfSelect ariaLabel="调用来源" value={sourceKind} onChange={setSourceKind}
+          options={[{ value: "", label: "不限来源" }, ...Object.entries(MODEL_CALL_SOURCE_LABEL).map(([value, label]) => ({ value, label }))]} />
       </label>
       <label className="sf-audit-field">调用结果
-        <select aria-label="调用结果" value={outcome} onChange={(e) => setOutcome(e.target.value)}>
-          <option value="">不限结果</option>
-          {Object.entries(MODEL_CALL_OUTCOME_LABEL).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-        </select>
+        <SfSelect ariaLabel="调用结果" value={outcome} onChange={setOutcome}
+          options={[{ value: "", label: "不限结果" }, ...Object.entries(MODEL_CALL_OUTCOME_LABEL).map(([value, label]) => ({ value, label }))]} />
       </label>
       <label className="sf-audit-field">会话标识
         <input className="sf-input" aria-label="会话标识" value={threadFilter} maxLength={128}
