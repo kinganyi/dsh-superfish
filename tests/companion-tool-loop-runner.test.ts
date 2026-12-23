@@ -673,7 +673,7 @@ describe("CompanionToolLoopRunner — real DSH sessionController seam", () => {
     expect(await runner.runTurn({ text: "你好", sessionId: "r45-session" })).toEqual({
       ok: true, text: "R45 最终回答", sessionId: "r45-session", toolCalls: 0,
     });
-    expect(host.records[0]!.options.meta).toBeUndefined();
+    expect(host.records[0]!.options.meta).toEqual({ cwd: expect.any(String) });
     expect(JSON.stringify(host.records[0]!.options)).not.toContain("subagent");
     expect(seen).toEqual([]);
     expect(await runner.runTurn({ text: "  " })).toEqual({

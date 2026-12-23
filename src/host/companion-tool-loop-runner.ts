@@ -442,6 +442,8 @@ export class CompanionToolLoopRunner {
         // sessionController.prompt refuses it (session/agent-busy "use subagent delivery").
         handle = await agents.create({
           sessionId,
+          // sessionController.wait's readState rejects a live session whose header cwd is undefined.
+          meta: { cwd: process.cwd() },
           agentOptions: {
             provider: route.provider,
             model: route.model,
