@@ -20,6 +20,7 @@ import {
   CompanionToolLoop,
 } from "../src/app/companion-tool-loop.ts";
 import * as companionToolLoopModule from "../src/app/companion-tool-loop.ts";
+import * as companionToolLoopRunnerModule from "../src/host/companion-tool-loop-runner.ts";
 
 const OWNER_PEER: WebServerPeerLike = { id: "human-peer-1", principal: { kind: "owner", id: "human-42" } };
 const HANDLE_PATH = "/superfish/api/companion/tool-capabilities";
@@ -42,12 +43,12 @@ function tempDir(tag: string): string {
   return dir;
 }
 
-function hostContext(reply = "主机测试回复。") {
+function hostContext(reply = "主机测试回复。", services: { sessionController?: unknown } = {}) {
   const llmCalls: unknown[] = [];
   const logs: unknown[][] = [];
   const ctx = {
     on(): () => void { return () => {}; },
-    get(): unknown { return undefined; },
+    get(name?: string): unknown { return name === "sessionController" ? services.sessionController : undefined; },
     logger: {
       info(...args: unknown[]) { logs.push(["info", ...args]); },
       warn(...args: unknown[]) { logs.push(["warn", ...args]); },
@@ -62,7 +63,7 @@ function hostContext(reply = "主机测试回复。") {
     },
     agentDefaultModel: { currentSelection: () => ({ provider: "test", model: "one" }) },
   };
-  return { ctx, logs, llmCalls };
+  return { ctx, logs, llmCalls, services };
 }
 
 function enabledHostConfig(toolLoop?: unknown): Record<string, unknown> {
@@ -521,6 +522,86 @@ describe("Host opt-in wiring — companionToolLoop exists only with Companion V2
       });
       expect(handle.companionToolLoop).toBeUndefined();
       expect(handle.companionToolLoopRunner).toBeUndefined();
+    } finally {
+      try { await handle?.disposeAsync(); } catch { /* best effort */ }
+    }
+  }, 30_000);
+
+  it("TLH17: enabled boot passes a getSessionController getter to createCompanionToolLoopRunner", async () => {
+    const dir = tempDir("runner-session-controller");
+    writeFileSync(join(dir, "companion-v2.json"), JSON.stringify(enabledHostConfig({ enabled: true })), "utf8");
+    const sc = {
+      prompt: async () => ({ accepted: true }),
+      wait: async () => ({ reason: "idle", output: { records: [], truncated: false } }),
+    };
+    const host = hostContext(undefined, { sessionController: sc });
+    const spy = vi.spyOn(companionToolLoopRunnerModule, "createCompanionToolLoopRunner");
+    let handle: SuperfishRuntimeHandle | undefined;
+    try {
+      handle = applyForTest(host.ctx as never, {
+        dataDir: dir, aiWorkerEnabled: false, corpusBackfillOnBoot: false, stationRelayOnBoot: false,
+      });
+      expect(handle.companionToolLoopRunner).toBeDefined();
+      expect(spy).toHaveBeenCalledTimes(1);
+      const options = spy.mock.calls[0]?.[0] as Record<string, unknown>;
+      expect(options.loop).toBe(handle.companionToolLoop);
+      expect(typeof options.getSessionController).toBe("function");
+      expect((options.getSessionController as () => unknown)()).toBe(sc);
+    } finally {
+      try { await handle?.disposeAsync(); } catch { /* best effort */ }
+    }
+  }, 30_000);
+
+  it("TLH18: the getSessionController getter reads a sessionController mounted after boot", async () => {
+    const dir = tempDir("runner-session-controller-late");
+    writeFileSync(join(dir, "companion-v2.json"), JSON.stringify(enabledHostConfig({ enabled: true })), "utf8");
+    const host = hostContext();
+    const spy = vi.spyOn(companionToolLoopRunnerModule, "createCompanionToolLoopRunner");
+    let handle: SuperfishRuntimeHandle | undefined;
+    try {
+      handle = applyForTest(host.ctx as never, {
+        dataDir: dir, aiWorkerEnabled: false, corpusBackfillOnBoot: false, stationRelayOnBoot: false,
+      });
+      const getter = (spy.mock.calls[0]?.[0] as Record<string, unknown>).getSessionController as () => unknown;
+      expect(getter()).toBeNull();
+      const late = { prompt: async () => ({ accepted: true }), wait: async () => ({ reason: "idle" }) };
+      host.services.sessionController = late;
+      expect(getter()).toBe(late);
+      expect(handle.companionToolLoopRunner).toBeDefined();
+    } finally {
+      try { await handle?.disposeAsync(); } catch { /* best effort */ }
+    }
+  }, 30_000);
+
+  it("TLH19: without a sessionController the injected getter returns null (runner fails closed)", async () => {
+    const dir = tempDir("runner-session-controller-absent");
+    writeFileSync(join(dir, "companion-v2.json"), JSON.stringify(enabledHostConfig({ enabled: true })), "utf8");
+    const host = hostContext();
+    const spy = vi.spyOn(companionToolLoopRunnerModule, "createCompanionToolLoopRunner");
+    let handle: SuperfishRuntimeHandle | undefined;
+    try {
+      handle = applyForTest(host.ctx as never, {
+        dataDir: dir, aiWorkerEnabled: false, corpusBackfillOnBoot: false, stationRelayOnBoot: false,
+      });
+      const options = spy.mock.calls[0]?.[0] as Record<string, unknown>;
+      expect(typeof options.getSessionController).toBe("function");
+      expect((options.getSessionController as () => unknown)()).toBeNull();
+    } finally {
+      try { await handle?.disposeAsync(); } catch { /* best effort */ }
+    }
+  }, 30_000);
+
+  it("TLH20: default-disabled boot never constructs the runner even when sessionController exists", async () => {
+    const dir = tempDir("runner-session-controller-off");
+    const host = hostContext(undefined, { sessionController: { prompt: async () => ({ accepted: true }) } });
+    const spy = vi.spyOn(companionToolLoopRunnerModule, "createCompanionToolLoopRunner");
+    let handle: SuperfishRuntimeHandle | undefined;
+    try {
+      handle = applyForTest(host.ctx as never, {
+        dataDir: dir, aiWorkerEnabled: false, corpusBackfillOnBoot: false, stationRelayOnBoot: false,
+      });
+      expect(handle.companionToolLoopRunner).toBeUndefined();
+      expect(spy).not.toHaveBeenCalled();
     } finally {
       try { await handle?.disposeAsync(); } catch { /* best effort */ }
     }

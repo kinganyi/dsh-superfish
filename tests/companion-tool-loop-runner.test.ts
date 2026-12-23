@@ -1,11 +1,12 @@
 /**
  * Phase II P3 接续 — Companion tool-loop host runner (isolated fake-LLM E2E tests).
  *
- * The DSH AgentRegistry / agentCtx / AgentLoop in this file is an in-memory fake that mirrors
- * the documented DSH rc.4 automation surface used by the runner: agents.create(options) →
+ * The DSH AgentRegistry / agentCtx / sessionController in this file is an in-memory fake that
+ * mirrors the documented DSH surface used by the runner: agents.create(options) →
  * setup(agentCtx, agent) with agentCtx.tools.restrict / register / on(...) / systemPrompt.section,
- * then agent.followup(...) → whenIdle() → session.readEvents(). No real DSH package, network,
- * provider, profile or production DB is loaded. Every SQLite database is `:memory:`.
+ * then sessionController.prompt(...) → sessionController.wait(...) → output.records. No real
+ * DSH package, network, provider, profile or production DB is loaded. Every SQLite database
+ * is `:memory:`.
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { openSqlite, type SqlDatabase } from "../src/storage/sqlite-engine.ts";
@@ -42,6 +43,10 @@ import {
   type CompanionToolLoopRunnerAgentsLike,
   type CompanionToolLoopRunnerCreateAgentOptions,
   type CompanionToolLoopRunnerSessionEventLike,
+  type CompanionToolLoopRunnerSessionControllerLike,
+  type CompanionToolLoopRunnerSessionPromptRequest,
+  type CompanionToolLoopRunnerSessionWaitRequest,
+  type CompanionToolLoopRunnerSessionWaitValue,
 } from "../src/host/companion-tool-loop-runner.ts";
 
 const OWNER = "owner-tool-loop-runner-test";
@@ -181,6 +186,10 @@ interface FakeAgentRecord {
   cancelCalls: number;
   status: "idle" | "running";
   visibleNames(): string[];
+  startTurn(): void;
+  cancelTurn(): void;
+  whenIdle(): Promise<void>;
+  waitRecords(): readonly unknown[];
   allowPendingApproval(): void;
   denyPendingApproval(): void;
   readonly host: FakeDshHost;
@@ -191,6 +200,7 @@ class FakeDshHost implements CompanionToolLoopRunnerAgentsLike {
   readonly inherited = new Map<string, CompanionToolLoopToolDefinition>();
   readonly records: FakeAgentRecord[] = [];
   readonly requests: RecordedRequest[] = [];
+  readonly sessionController: FakeSessionController;
   createCalls = 0;
   script: ScriptStep[] = [];
   private readonly pendingApproval: Array<{ allow: () => void; deny: () => void }> = [];
@@ -205,6 +215,7 @@ class FakeDshHost implements CompanionToolLoopRunnerAgentsLike {
         execute: async () => ({ ok: true, output: {}, executedVia: "owner_grant" }),
       });
     }
+    this.sessionController = new FakeSessionController(this);
   }
 
   async create(options: CompanionToolLoopRunnerCreateAgentOptions): Promise<CompanionToolLoopRunnerAgentHandleLike> {
@@ -213,6 +224,77 @@ class FakeDshHost implements CompanionToolLoopRunnerAgentsLike {
     this.records.push(record);
     await options.setup(record.ctx, record.agent);
     return record.handle;
+  }
+}
+
+class FakeSessionController implements CompanionToolLoopRunnerSessionControllerLike {
+  readonly promptRequests: CompanionToolLoopRunnerSessionPromptRequest[] = [];
+  readonly waitRequests: CompanionToolLoopRunnerSessionWaitRequest[] = [];
+  readonly promptSignals: Array<AbortSignal | undefined> = [];
+  readonly waitSignals: Array<AbortSignal | undefined> = [];
+  cancelCalls = 0;
+
+  constructor(private readonly host: FakeDshHost) {}
+
+  async prompt(
+    request: CompanionToolLoopRunnerSessionPromptRequest,
+    signal: AbortSignal,
+  ): Promise<{ accepted: true }> {
+    this.promptRequests.push(request);
+    this.promptSignals.push(signal);
+    const record = this.host.records.find((item) => item.id === request.sessionId);
+    if (!record) throw new Error("unknown session");
+    record.startTurn();
+    return { accepted: true };
+  }
+
+  async wait(
+    request: CompanionToolLoopRunnerSessionWaitRequest,
+    signal: AbortSignal,
+  ): Promise<CompanionToolLoopRunnerSessionWaitValue> {
+    this.waitRequests.push(request);
+    this.waitSignals.push(signal);
+    const record = this.host.records.find((item) => item.id === request.sessionId);
+    if (!record) return { reason: "failed" };
+    return await new Promise((resolve, reject) => {
+      let settled = false;
+      const cleanup = (): void => {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", onAbort);
+      };
+      const onAbort = (): void => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(signal.reason ?? new Error("aborted"));
+      };
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve({ reason: "timeout", state: { active: true, running: true }, output: { records: [], truncated: false } });
+      }, request.timeoutMs ?? 30_000);
+      signal.addEventListener("abort", onAbort, { once: true });
+      if (signal.aborted) { onAbort(); return; }
+      record.whenIdle().then(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve({ reason: "idle", state: { active: true, running: false }, output: { records: record.waitRecords(), truncated: false } });
+      }, () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve({ reason: "failed" });
+      });
+    });
+  }
+
+  cancel(request: { readonly sessionId: string }): unknown {
+    this.cancelCalls += 1;
+    const record = this.host.records.find((item) => item.id === request.sessionId);
+    record?.cancelTurn();
+    return { accepted: true };
   }
 }
 
@@ -345,20 +427,16 @@ function makeRecord(host: FakeDshHost, options: CompanionToolLoopRunnerCreateAge
     finish("completed");
   };
 
-  const agent = {
-    id: options.sessionId,
-    session: { id: options.sessionId, readEvents: async () => [...events] },
-    followup: (_message: unknown) => {
-      record.status = "running";
-      idle = drive().finally(() => { record.status = "idle"; });
-    },
-    whenIdle: () => idle ?? Promise.resolve(),
-    cancel: () => {
-      record.cancelCalls += 1;
-      try { controller.abort(); } catch { /* ignore */ }
-      if (hangResolve) { const resolve = hangResolve; hangResolve = null; resolve(); }
-    },
-  } as unknown as CompanionToolLoopRunnerAgentLike;
+  const startTurn = (): void => {
+    record.status = "running";
+    idle = drive().finally(() => { record.status = "idle"; });
+  };
+  const cancelTurn = (): void => {
+    record.cancelCalls += 1;
+    try { controller.abort(); } catch { /* ignore */ }
+    if (hangResolve) { const resolve = hangResolve; hangResolve = null; resolve(); }
+  };
+  const agent = { id: options.sessionId, session: { id: options.sessionId } } as CompanionToolLoopRunnerAgentLike;
 
   const ctx: CompanionToolLoopRunnerAgentCtxLike = {
     tools: {
@@ -382,6 +460,10 @@ function makeRecord(host: FakeDshHost, options: CompanionToolLoopRunnerCreateAge
     ctx, agent, handle,
     disposed: false, disposeCalls: 0, cancelCalls: 0, status: "idle",
     visibleNames,
+    startTurn,
+    cancelTurn,
+    whenIdle: () => idle ?? Promise.resolve(),
+    waitRecords: () => [...events].reverse().map((event) => ({ type: "event", event })),
     allowPendingApproval: () => host["pendingApproval"].shift()?.allow(),
     denyPendingApproval: () => host["pendingApproval"].shift()?.deny(),
   });
@@ -398,6 +480,8 @@ function makeRunner(
     readonly newSessionId?: () => string;
     readonly turnTimeoutMs?: number;
     readonly getAgents?: () => CompanionToolLoopRunnerAgentsLike | null;
+    readonly sessionController?: CompanionToolLoopRunnerSessionControllerLike | null;
+    readonly getSessionController?: () => CompanionToolLoopRunnerSessionControllerLike | null;
   } = {},
 ): { host: FakeDshHost; runner: CompanionToolLoopRunner } {
   const host = overrides.host ?? new FakeDshHost();
@@ -405,6 +489,12 @@ function makeRunner(
     enabled: true,
     loop: env.loop,
     getAgents: overrides.getAgents ?? (() => host),
+    sessionController: overrides.sessionController === undefined
+      ? host.sessionController
+      : overrides.sessionController,
+    ...(overrides.getSessionController !== undefined
+      ? { getSessionController: overrides.getSessionController }
+      : {}),
     llm: overrides.llm === undefined
       ? { isModelInCatalog: async (provider: string, model: string) => provider === "runner-provider" && model === "runner-model" }
       : overrides.llm,
@@ -482,6 +572,95 @@ describe("CompanionToolLoopRunner — default-off gate & construction", () => {
     const deny = { kind: "deny" as const, reason: "y" };
     expect(guardCompanionToolLoopPreDecision(ask)).toBe(ask);
     expect(guardCompanionToolLoopPreDecision(deny)).toBe(deny);
+  });
+});
+
+/* ------------------------------------------------------------------------------------------------
+ * R41–R44 real DSH sessionController seam
+ * ---------------------------------------------------------------------------------------------- */
+
+describe("CompanionToolLoopRunner — real DSH sessionController seam", () => {
+  it("R41: happy path prompt → wait → output.records → assistant text，且无 followup 调用", async () => {
+    const env = makeEnv();
+    const { host, runner } = makeRunner(env);
+    host.script = [{ kind: "text", text: "R41 最终回答" }];
+    const result = await runner.runTurn({ text: "你好", sessionId: "r41-session" });
+    expect(result).toEqual({ ok: true, text: "R41 最终回答", sessionId: "r41-session", toolCalls: 0 });
+    expect(host.sessionController.promptRequests).toHaveLength(1);
+    const prompt = host.sessionController.promptRequests[0]!;
+    expect(prompt).toMatchObject({
+      sessionId: "r41-session", mode: "queue", content: [{ type: "text", text: "你好" }],
+    });
+    expect(typeof prompt.requestId).toBe("string");
+    expect(prompt.requestId.length).toBeGreaterThan(0);
+    expect(host.sessionController.waitRequests).toEqual([{ sessionId: "r41-session", timeoutMs: 5_000 }]);
+    expect(host.sessionController.promptSignals[0]).toBeInstanceOf(AbortSignal);
+    expect(host.sessionController.promptSignals[0]).toBe(host.sessionController.waitSignals[0]);
+    expect(host.records[0]!.waitRecords()[0]).toMatchObject({ type: "event" });
+    expect("followup" in host.records[0]!.agent).toBe(false);
+  });
+
+  it("R42: sessionController 缺失 → TOOL_LOOP_RUNNER_SESSION_CONTROLLER_UNAVAILABLE，不建 agent", async () => {
+    const env = makeEnv();
+    const { host, runner } = makeRunner(env, { sessionController: null });
+    const result = await runner.runTurn({ text: "你好" });
+    expect(result).toEqual({
+      ok: false, code: COMPANION_TOOL_LOOP_RUNNER_ERROR_CODES.SESSION_CONTROLLER_UNAVAILABLE,
+    });
+    expect(host.createCalls).toBe(0);
+    expect(runner.getDiagnostics().failures).toBe(1);
+  });
+
+  it("R43: wait 返回 timeout → TOOL_LOOP_RUNNER_TURN_TIMEOUT + timeouts=1 + cancel", async () => {
+    const env = makeEnv();
+    const cancel = vi.fn((_request: { readonly sessionId: string }) => ({ accepted: true }));
+    const wait = vi.fn(async (): Promise<CompanionToolLoopRunnerSessionWaitValue> => ({
+      reason: "timeout", state: { active: true, running: true }, output: { records: [], truncated: false },
+    }));
+    const controller: CompanionToolLoopRunnerSessionControllerLike = {
+      prompt: async () => ({ accepted: true }),
+      wait,
+      cancel,
+    };
+    const { runner } = makeRunner(env, { sessionController: controller });
+    const result = await runner.runTurn({ text: "卡住", sessionId: "r43-session", timeoutMs: 20 });
+    expect(result).toEqual({
+      ok: false, code: COMPANION_TOOL_LOOP_RUNNER_ERROR_CODES.TURN_TIMEOUT, sessionId: "r43-session",
+    });
+    expect(wait).toHaveBeenCalledWith({ sessionId: "r43-session", timeoutMs: 20 }, expect.any(AbortSignal));
+    expect(cancel).toHaveBeenCalledWith({ sessionId: "r43-session" });
+    expect(runner.getDiagnostics().timeouts).toBe(1);
+  });
+
+  it("R44: wait 返回 input-required → TURN_INCOMPLETE，failed/抛错 → TURN_FAILED", async () => {
+    const env = makeEnv();
+    const inputRequired = makeRunner(env, {
+      sessionController: {
+        prompt: async () => ({ accepted: true }),
+        wait: async () => ({ reason: "input-required", state: { pendingInput: ["approval"] } }),
+      },
+    });
+    expect(await inputRequired.runner.runTurn({ text: "hi", sessionId: "r44-a" })).toEqual({
+      ok: false, code: COMPANION_TOOL_LOOP_RUNNER_ERROR_CODES.TURN_INCOMPLETE, sessionId: "r44-a",
+    });
+    const failed = makeRunner(env, {
+      sessionController: {
+        prompt: async () => ({ accepted: true }),
+        wait: async () => ({ reason: "failed" }),
+      },
+    });
+    expect(await failed.runner.runTurn({ text: "hi", sessionId: "r44-b" })).toEqual({
+      ok: false, code: COMPANION_TOOL_LOOP_RUNNER_ERROR_CODES.TURN_FAILED, sessionId: "r44-b",
+    });
+    const thrown = makeRunner(env, {
+      sessionController: {
+        prompt: async () => ({ accepted: true }),
+        wait: async () => { throw new Error("wait failed"); },
+      },
+    });
+    expect(await thrown.runner.runTurn({ text: "hi", sessionId: "r44-c" })).toEqual({
+      ok: false, code: COMPANION_TOOL_LOOP_RUNNER_ERROR_CODES.TURN_FAILED, sessionId: "r44-c",
+    });
   });
 });
 

@@ -8,8 +8,9 @@
  *        + agentCtx.tools.register(loop.tool)           (the ONE model-visible tool, agent-scoped)
  *        + agentCtx.on("tools/pre-execute", guarded)   (auto_allowed is refused, never allowed)
  *        + agentCtx.on("approval/request", loop.onApprovalRequest)
- *     -> agent.followup(createUserMessage(text)) -> agent.whenIdle()
- *     -> read the final assistant text from agent.session.readEvents() -> handle.dispose()
+ *     -> sessionController.prompt({requestId, sessionId, mode:"queue", content:[text]}, signal)
+ *     -> sessionController.wait({sessionId, timeoutMs}, signal) -> output.records
+ *     -> read the final assistant text from the waited records -> handle.dispose()
  *
  * Default OFF: the host constructs this runner only when Companion V2 is enabled AND
  * companion-v2.json toolLoop.enabled === true (the same literal switch as the loop itself).
@@ -57,6 +58,7 @@ export const COMPANION_TOOL_LOOP_RUNNER_ERROR_CODES = Object.freeze({
   MODEL_LOOKUP_FAILED: "TOOL_LOOP_RUNNER_MODEL_LOOKUP_FAILED",
   AUTO_ALLOWED_REFUSED: "TOOL_LOOP_RUNNER_AUTO_ALLOWED_REFUSED",
   AGENT_CREATE_FAILED: "TOOL_LOOP_RUNNER_AGENT_CREATE_FAILED",
+  SESSION_CONTROLLER_UNAVAILABLE: "TOOL_LOOP_RUNNER_SESSION_CONTROLLER_UNAVAILABLE",
   TURN_TIMEOUT: "TOOL_LOOP_RUNNER_TURN_TIMEOUT",
   ABORTED: "TOOL_LOOP_RUNNER_ABORTED",
   TURN_FAILED: "TOOL_LOOP_RUNNER_TURN_FAILED",
@@ -70,26 +72,11 @@ export const COMPANION_TOOL_LOOP_RUNNER_ERROR_CODES = Object.freeze({
 export interface CompanionToolLoopRunnerSessionEventLike {
   readonly type?: string;
   readonly data?: unknown;
-}
-
-export interface CompanionToolLoopRunnerAgentSessionLike {
-  readonly id: string;
-  readEvents(): Promise<readonly CompanionToolLoopRunnerSessionEventLike[]>;
-}
-
-export interface CompanionToolLoopRunnerUserMessage {
-  readonly id: string;
-  readonly role: "user";
-  readonly content: readonly { readonly type: "text"; readonly text: string }[];
-  readonly source: { readonly kind: "user" };
+  readonly seq?: number;
 }
 
 export interface CompanionToolLoopRunnerAgentLike {
   readonly id: string;
-  readonly session: CompanionToolLoopRunnerAgentSessionLike;
-  followup(message: CompanionToolLoopRunnerUserMessage): void;
-  whenIdle(): Promise<void>;
-  cancel?(cause: { readonly kind: "user" }): void;
 }
 
 export interface CompanionToolLoopRunnerAgentHandleLike {
@@ -136,6 +123,53 @@ export interface CompanionToolLoopRunnerAgentsLike {
   create(options: CompanionToolLoopRunnerCreateAgentOptions): Promise<CompanionToolLoopRunnerAgentHandleLike>;
 }
 
+/**
+ * Narrow structural DSH `sessionController` surface (no @deepseek-ai/* import).
+ * The real DSH Agent only has `{readonly id}`; a plain Session turn is driven through the
+ * controller: prompt admits one user message into its inbox and wait stops at idle /
+ * pending input / deadline with the bounded assistant output records.
+ */
+export interface CompanionToolLoopRunnerSessionPromptRequest {
+  readonly requestId: string;
+  readonly sessionId: string;
+  readonly mode: "queue" | "steer";
+  readonly content: readonly { readonly type: "text"; readonly text: string }[];
+}
+
+export interface CompanionToolLoopRunnerSessionPromptValue {
+  readonly accepted?: boolean;
+}
+
+export interface CompanionToolLoopRunnerSessionWaitRequest {
+  readonly sessionId: string;
+  readonly timeoutMs?: number;
+  readonly afterSeq?: number;
+  readonly maxMessages?: number;
+}
+
+export interface CompanionToolLoopRunnerSessionWaitValue {
+  readonly reason?: string;
+  readonly state?: unknown;
+  readonly output?: {
+    readonly records?: readonly unknown[];
+    readonly truncated?: boolean;
+  };
+}
+
+export interface CompanionToolLoopRunnerSessionControllerLike {
+  prompt(
+    request: CompanionToolLoopRunnerSessionPromptRequest,
+    signal: AbortSignal,
+  ): Promise<CompanionToolLoopRunnerSessionPromptValue>;
+  wait(
+    request: CompanionToolLoopRunnerSessionWaitRequest,
+    signal: AbortSignal,
+  ): Promise<CompanionToolLoopRunnerSessionWaitValue>;
+  cancel?(request: { readonly sessionId: string }): unknown;
+  state?(request: { readonly sessionId: string }, signal: AbortSignal): Promise<unknown>;
+  events?(request: unknown, signal: AbortSignal): Promise<unknown>;
+}
+
 export type CompanionToolLoopRunnerLlmLike = Pick<DshLlmRuntimeLike, "isModelInCatalog">;
 
 export interface CompanionToolLoopRunnerOptions {
@@ -144,6 +178,10 @@ export interface CompanionToolLoopRunnerOptions {
   readonly loop: CompanionToolLoop;
   /** Live lookup: the DSH agents service may be mounted after the plugin boots. */
   readonly getAgents: () => CompanionToolLoopRunnerAgentsLike | null | undefined;
+  /** Live lookup: the DSH sessionController service may be mounted after the plugin boots. */
+  readonly getSessionController?: () => CompanionToolLoopRunnerSessionControllerLike | null | undefined;
+  /** Optional direct sessionController injection (tests / simple hosts). */
+  readonly sessionController?: CompanionToolLoopRunnerSessionControllerLike | null;
   readonly llm?: CompanionToolLoopRunnerLlmLike | null;
   readonly agentDefaultModel?: DshAgentDefaultModelLike | null;
   /** Optional explicit `provider/model` override (same semantics as the Companion model route). */
@@ -221,7 +259,12 @@ function readAssistantText(events: readonly CompanionToolLoopRunnerSessionEventL
       if (Array.isArray(content)) {
         let chunk = "";
         for (const block of content) {
-          if (isPlainRecord(block) && block.type === "text" && typeof block.text === "string") chunk += block.text;
+          if (isPlainRecord(block) && block.type === "text" && typeof block.text === "string") {
+            chunk += block.text;
+          } else if (isPlainRecord(block) && block.type === "tool-call") {
+            // DSH AssistantMessage content blocks carry the model's requested tool calls here.
+            toolCalls += 1;
+          }
         }
         if (chunk.length > 0) text = chunk;
       }
@@ -234,6 +277,24 @@ function readAssistantText(events: readonly CompanionToolLoopRunnerSessionEventL
     }
   }
   return { text, toolCalls, endKind };
+}
+
+/**
+ * `SessionWaitOutput.records` are `{type:"event", event}` envelopes, newest-first.
+ * Unwrap each envelope and return the events in chronological order for readAssistantText.
+ */
+function readWaitRecords(records: readonly unknown[] | undefined): CompanionToolLoopRunnerSessionEventLike[] {
+  if (!Array.isArray(records)) return [];
+  const events: CompanionToolLoopRunnerSessionEventLike[] = [];
+  for (const record of records) {
+    if (!isPlainRecord(record)) continue;
+    const event = record.type === "event" ? record.event : record;
+    if (isPlainRecord(event)) events.push(event as CompanionToolLoopRunnerSessionEventLike);
+  }
+  if (events.length > 1 && events.every((event) => typeof event.seq === "number")) {
+    return [...events].sort((a, b) => (a.seq as number) - (b.seq as number));
+  }
+  return [...events].reverse();
 }
 
 /**
@@ -251,6 +312,7 @@ export class CompanionToolLoopRunner {
   readonly loop: CompanionToolLoop;
 
   private readonly getAgents: () => CompanionToolLoopRunnerAgentsLike | null | undefined;
+  private readonly getSessionController: () => CompanionToolLoopRunnerSessionControllerLike | null | undefined;
   private readonly llm: CompanionToolLoopRunnerLlmLike | null;
   private readonly agentDefaultModel: DshAgentDefaultModelLike | null;
   private readonly modelRef: string | null;
@@ -275,6 +337,9 @@ export class CompanionToolLoopRunner {
     }
     this.loop = options.loop;
     this.getAgents = options.getAgents;
+    this.getSessionController = typeof options.getSessionController === "function"
+      ? options.getSessionController
+      : () => options.sessionController ?? null;
     this.llm = options.llm ?? null;
     this.agentDefaultModel = options.agentDefaultModel ?? null;
     this.modelRef = typeof options.modelRef === "string" && options.modelRef.trim().length > 0
@@ -324,6 +389,11 @@ export class CompanionToolLoopRunner {
       const agents = this.getAgents();
       if (!agents || typeof agents.create !== "function") {
         return this.fail(COMPANION_TOOL_LOOP_RUNNER_ERROR_CODES.AGENTS_UNAVAILABLE);
+      }
+      const sessionController = this.getSessionController();
+      if (!sessionController || typeof sessionController.prompt !== "function"
+        || typeof sessionController.wait !== "function") {
+        return this.fail(COMPANION_TOOL_LOOP_RUNNER_ERROR_CODES.SESSION_CONTROLLER_UNAVAILABLE);
       }
 
       // Read-only preflight of the same live policy the scoped pre-execute gate reads.
@@ -380,36 +450,51 @@ export class CompanionToolLoopRunner {
       }
       this.liveHandles.add(handle);
 
+      const turnSignal = input.signal ?? new AbortController().signal;
       try {
-        handle.agent.followup({
-          id: randomUUID(),
-          role: "user",
+        await sessionController.prompt({
+          requestId: randomUUID(),
+          sessionId,
+          mode: "queue",
           content: [{ type: "text", text: input.text }],
-          source: { kind: "user" },
-        });
+        }, turnSignal);
       } catch {
+        if (input.signal?.aborted) {
+          this.cancelSession(sessionController, sessionId);
+          this.diagnostics.aborts += 1;
+          return this.fail(COMPANION_TOOL_LOOP_RUNNER_ERROR_CODES.ABORTED, sessionId);
+        }
         return this.fail(COMPANION_TOOL_LOOP_RUNNER_ERROR_CODES.TURN_FAILED, sessionId);
       }
 
-      const settle = await this.waitForIdle(handle.agent, timeoutMs, input.signal);
-      if (settle === "timeout") {
+      let waitValue: CompanionToolLoopRunnerSessionWaitValue;
+      try {
+        waitValue = await sessionController.wait({ sessionId, timeoutMs }, turnSignal);
+      } catch {
+        if (input.signal?.aborted) {
+          this.cancelSession(sessionController, sessionId);
+          this.diagnostics.aborts += 1;
+          return this.fail(COMPANION_TOOL_LOOP_RUNNER_ERROR_CODES.ABORTED, sessionId);
+        }
+        return this.fail(COMPANION_TOOL_LOOP_RUNNER_ERROR_CODES.TURN_FAILED, sessionId);
+      }
+
+      const waitReason = isPlainRecord(waitValue) && typeof waitValue.reason === "string"
+        ? waitValue.reason
+        : "failed";
+      if (waitReason === "timeout") {
         this.diagnostics.timeouts += 1;
+        this.cancelSession(sessionController, sessionId);
         return this.fail(COMPANION_TOOL_LOOP_RUNNER_ERROR_CODES.TURN_TIMEOUT, sessionId);
       }
-      if (settle === "aborted") {
-        this.diagnostics.aborts += 1;
-        return this.fail(COMPANION_TOOL_LOOP_RUNNER_ERROR_CODES.ABORTED, sessionId);
+      if (waitReason === "input-required") {
+        return this.fail(COMPANION_TOOL_LOOP_RUNNER_ERROR_CODES.TURN_INCOMPLETE, sessionId);
       }
-      if (settle === "failed") {
+      if (waitReason !== "idle") {
         return this.fail(COMPANION_TOOL_LOOP_RUNNER_ERROR_CODES.TURN_FAILED, sessionId);
       }
 
-      let events: readonly CompanionToolLoopRunnerSessionEventLike[] = [];
-      try {
-        events = await handle.agent.session.readEvents();
-      } catch {
-        return this.fail(COMPANION_TOOL_LOOP_RUNNER_ERROR_CODES.TURN_FAILED, sessionId);
-      }
+      const events = readWaitRecords(waitValue.output?.records);
       const outcome = readAssistantText(events);
       if (outcome.endKind !== null && outcome.endKind !== "completed") {
         return this.fail(COMPANION_TOOL_LOOP_RUNNER_ERROR_CODES.TURN_INCOMPLETE, sessionId);
@@ -460,48 +545,15 @@ export class CompanionToolLoopRunner {
     return guardCompanionToolLoopPreDecision(decision);
   };
 
-  private waitForIdle(
-    agent: CompanionToolLoopRunnerAgentLike,
-    timeoutMs: number,
-    signal?: AbortSignal,
-  ): Promise<"idle" | "timeout" | "aborted" | "failed"> {
-    return new Promise((resolve) => {
-      let settled = false;
-      let timer: ReturnType<typeof setTimeout> | null = null;
-      const cleanup = (): void => {
-        if (timer !== null) {
-          clearTimeout(timer);
-          timer = null;
-        }
-        try { signal?.removeEventListener("abort", onAbort); } catch { /* ignore */ }
-      };
-      const finish = (value: "idle" | "timeout" | "aborted" | "failed"): void => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        resolve(value);
-      };
-      const cancel = (): void => {
-        try { agent.cancel?.({ kind: "user" }); } catch { /* fail closed below */ }
-      };
-      const onAbort = (): void => {
-        cancel();
-        finish("aborted");
-      };
-      signal?.addEventListener("abort", onAbort, { once: true });
-      timer = setTimeout(() => {
-        cancel();
-        finish("timeout");
-      }, timeoutMs);
-      try {
-        Promise.resolve(agent.whenIdle()).then(
-          () => finish("idle"),
-          () => finish("failed"),
-        );
-      } catch {
-        finish("failed");
+  private cancelSession(controller: CompanionToolLoopRunnerSessionControllerLike, sessionId: string): void {
+    try {
+      const pending = controller.cancel?.({ sessionId });
+      if (pending && typeof (pending as Promise<unknown>).catch === "function") {
+        void (pending as Promise<unknown>).catch(() => {});
       }
-    });
+    } catch {
+      /* best effort: the turn is already being reported failed */
+    }
   }
 
   private fail(code: string, sessionId?: string): CompanionToolLoopRunnerTurnResult {

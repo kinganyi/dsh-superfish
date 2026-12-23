@@ -63,6 +63,7 @@ import {
   createCompanionToolLoopRunner,
   type CompanionToolLoopRunner,
   type CompanionToolLoopRunnerAgentsLike,
+  type CompanionToolLoopRunnerSessionControllerLike,
 } from "./companion-tool-loop-runner.ts";
 import { CompanionCapabilityInvocationStore } from "../storage/companion-capability-invocation-store.ts";
 import { createCarrierAdminService } from "./carrier-admin.ts";
@@ -815,17 +816,20 @@ export type {
   CompanionToolLoopRunnerAgentCtxLike,
   CompanionToolLoopRunnerAgentHandleLike,
   CompanionToolLoopRunnerAgentLike,
-  CompanionToolLoopRunnerAgentSessionLike,
   CompanionToolLoopRunnerAgentsLike,
   CompanionToolLoopRunnerCreateAgentOptions,
   CompanionToolLoopRunnerDiagnostics,
   CompanionToolLoopRunnerLlmLike,
   CompanionToolLoopRunnerOptions,
+  CompanionToolLoopRunnerSessionControllerLike,
   CompanionToolLoopRunnerSessionEventLike,
+  CompanionToolLoopRunnerSessionPromptRequest,
+  CompanionToolLoopRunnerSessionPromptValue,
+  CompanionToolLoopRunnerSessionWaitRequest,
+  CompanionToolLoopRunnerSessionWaitValue,
   CompanionToolLoopRunnerToolRestrictionLike,
   CompanionToolLoopRunnerTurnInput,
   CompanionToolLoopRunnerTurnResult,
-  CompanionToolLoopRunnerUserMessage,
 } from "./companion-tool-loop-runner.ts";
 export { CompanionCapabilityInvocationStore } from "../storage/companion-capability-invocation-store.ts";
 export type {
@@ -2815,13 +2819,15 @@ function bootRuntime(
         // constructed ONLY when both Companion V2 and toolLoop.enabled are true (same switch;
         // default false -> no runner object, no agent, no hook, no model call). Per turn it uses
         // the real DSH ctx.agents.create + agentCtx-scoped tools/pre-execute + approval/request,
-        // then agent.followup -> whenIdle -> dispose. It reuses the live agentDefaultModel
+        // then sessionController.prompt -> wait -> dispose. It reuses the live agentDefaultModel
         // selection (no new provider config) and refuses any auto_allowed policy path.
         const companionToolLoopRunner = companionToolLoop
           ? createCompanionToolLoopRunner({
             enabled: true,
             loop: companionToolLoop,
             getAgents: () => getAgents() as unknown as CompanionToolLoopRunnerAgentsLike | null,
+            getSessionController: () =>
+              getSessionController() as unknown as CompanionToolLoopRunnerSessionControllerLike | null,
             llm: dynamicLlm,
             agentDefaultModel: dynamicDefaultModel,
           })

@@ -30,7 +30,7 @@ DSH AgentLoop / Tools → 只读 capability（superfish_system_status）
 默认/缺省/false/整个 V2 未启用时**不调用 `createCompanionToolLoop`/runner，句柄为 `undefined`，
 零构造零效果**。§5.1 只构造 loop 对象（不调用 `installCompanionToolLoop`、不注册工具或 host
 hook、不改 agent setup）；§5.3 的 runner 在开启时才走 `ctx.agents.create` → agentCtx scoped 的
-`tools/pre-execute` / `approval/request` → `agent.followup` → `whenIdle` → `handle.dispose()`。
+`tools/pre-execute` / `approval/request` → `sessionController.prompt` → `sessionController.wait` → `handle.dispose()`。
 不增 route/UI、不自动启用任何 owner policy。现有 Companion 对话、Direct/V2 与
 `streamLlmText` 的默认路径完全不变（未改 `llm-runtime-helper.ts`）。
 
@@ -366,13 +366,19 @@ Direct 对话入口的最小 dispatch 接线（同一开关、默认关闭）；
    `agentCtx.on("approval/request", loop.onApprovalRequest)` →
    `agentCtx.systemPrompt.section({name:"superfish:companion-tool-loop", text:...})`。
    **不在 root ctx.on(...) 挂任何全局 hook**（全局 `preExecute` 会把其他 DSH 会话的工具全墙掉）。
-4. `agent.followup({id: randomUUID(), role:"user", content:[{type:"text",text}], source:{kind:"user"}})`
-   → 有界等待 `agent.whenIdle()`（默认 `turnTimeoutMs` 120000，最大 300000；`timeoutMs` 可逐次
-   覆盖；超时或 `signal` abort → `agent.cancel({kind:"user"})`，结果
-   `TOOL_LOOP_RUNNER_TURN_TIMEOUT` / `TOOL_LOOP_RUNNER_ABORTED`）→
-   `agent.session.readEvents()`：取最后一条非空 `assistant/message` 的 text blocks 为
-   `text`，数 `tool/call` 为 `toolCalls`，`turn/end.reason.kind !== "completed"` →
+4. 真实 DSH 的 Agent 只有 `{readonly id}`，没有 followup/whenIdle/session.readEvents；改走
+   `ctx.sessionController`（可选注入 `sessionController` / live `getSessionController`）：
+   `sessionController.prompt({requestId: randomUUID(), sessionId, mode:"queue",
+   content:[{type:"text",text}]}, signal)` → `sessionController.wait({sessionId, timeoutMs}, signal)`
+   （默认 `turnTimeoutMs` 120000，最大 300000；`timeoutMs` 可逐次覆盖）。`wait.reason` 为
+   `idle` 才算成功（`timeout` → `TOOL_LOOP_RUNNER_TURN_TIMEOUT` 并 `sessionController.cancel`，
+   `input-required` → `TOOL_LOOP_RUNNER_TURN_INCOMPLETE`，其它 → `TOOL_LOOP_RUNNER_TURN_FAILED`；
+   signal abort → `TOOL_LOOP_RUNNER_ABORTED`）→ 取 `output.records`（可为 `{type:"event",event}`
+   包裹，newest-first 按 seq 还原时间序）交给现有 `readAssistantText`：取最后一条非空
+   `assistant/message` 的 text blocks 为 `text`，数 `tool/call`（及 assistant content 的
+   `tool-call` block）为 `toolCalls`，`turn/end.reason.kind !== "completed"` →
    `TOOL_LOOP_RUNNER_TURN_INCOMPLETE`；成功返回 `{ok:true, text, sessionId, toolCalls}`。
+   `sessionController` 缺失 → `TOOL_LOOP_RUNNER_SESSION_CONTROLLER_UNAVAILABLE`（不建 agent）。
 5. `finally` **一定** `await handle.dispose()`（成功/失败/超时都走，恰一次）；`runTurn` 的
    `diagnostics` 只计数（turns/failures/timeouts/aborts/activeTurns）。
 
@@ -395,16 +401,19 @@ sliding window `countExecutedInWindow` 判 `CAPABILITY_BUDGET_EXCEEDED`（不写
 不是审批 TTL。空 args / 唯一只读 `superfish_system_status` 原样由 loop 的 `preExecute` +
 `tool.execute` 把守（`UNEXPECTED_TOOL_ARGUMENTS` / `TOOL_NOT_ALLOWED`）。
 
-**测试**：`tests/companion-tool-loop-runner.test.ts` 40 个 `it`（R01–R40）— 默认关闭/构造
+**测试**：`tests/companion-tool-loop-runner.test.ts` 44 个 `it`（R01–R44）— 默认关闭/构造
 （R01–R05）、预检门（R06–R15）、owner-confirm 全链（R16–R26：restrict 只留一工具、allow 前
 handler=0/invocations=0/pending=1、allow 后 tool result JSON、OWNER_GRANT 两个审计同
 attemptId、dispose、system prompt、modelRef/reasoningEffort）、负例（R27–R35：deny/timeout/
 abort/伪造 args/其他工具名/预算/中途 allow_auto 仍拒）、scoped 隔离与超时（R36–R40：普通
-DSH agent 仍见 inherited 工具、无 root 全局 handler）。全是内存 fake DSH AgentRegistry +
+DSH agent 仍见 inherited 工具、无 root 全局 handler）；R41–R44 覆盖真实 sessionController 的
+prompt→wait→output.records→assistant text、无 followup 调用、缺失 fail、timeout→fail、
+input-required/failed→fail。全是内存 fake DSH AgentRegistry +
 scripted fake LLM + `:memory:` SQLite，无 `@deepseek-ai/*`、无网络、无 provider。
-`tests/companion-tool-loop-host-wiring.test.ts` 增 TLH13–TLH16（共 16 个 `it`）：默认无
+`tests/companion-tool-loop-host-wiring.test.ts` 增 TLH13–TLH20（共 20 个 `it`）：默认无
 runner、开启时 runner.loop 就是同一个 loop 实例、`disposeAsync` 处置 runner、显式 false 无
-runner；TLH04 改断言 `invocationsStore` 已传入。**本轮没跑真实 provider、没改生产
+runner、`getSessionController` 注入/晚挂载/缺失 null/默认关闭不构造；TLH04 改断言
+`invocationsStore` 已传入。**本轮没跑真实 provider、没改生产
 `companion-v2.json`/control.sqlite、没新增 capability/迁移。**
 
 ## 5.4 P3 真实 provider 工具循环 Direct 对话 dispatch（2026-12-23 追补）
