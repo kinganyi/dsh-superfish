@@ -23,7 +23,6 @@ import { isSafeHostSessionId } from "../domain/session-alert-view.ts";
 import type { AttentionItemView } from "../domain/storage-port.ts";
 import { join } from "node:path";
 import type { SessionAlert, SessionAlertKind } from "./dsh-session-alerts.ts";
-import { COMPANION_BUILTIN_SYSTEM_STATUS_DISPLAY_NAME } from "../app/companion-capability-builtin.ts";
 import { SESSION_OPEN_NONCE_RE, type SessionOpenTicketStore } from "./session-open-tickets.ts";
 import {
   isSessionAnswerEligible,
@@ -651,7 +650,7 @@ function mapSessionAlert(alert: SessionAlert, now: number): PresenceExportItem |
   switch (alert.kind) {
     case "waiting_approval": {
       const displayToolName = alert.toolName === "superfish_system_status"
-        ? COMPANION_BUILTIN_SYSTEM_STATUS_DISPLAY_NAME
+        ? "超级肥鱼运行状态（只读）"
         : alert.toolName;
       rawSummary = alert.reason
         ? `工具「${displayToolName}」：${alert.reason}`

@@ -11,7 +11,7 @@ import type { CompanionCapabilityRegistryStore } from "../storage/companion-capa
 
 export const COMPANION_BUILTIN_SYSTEM_STATUS_STABLE_KEY = "superfish:builtin.system_status.v1" as const;
 export const COMPANION_BUILTIN_SYSTEM_STATUS_TOOL_NAME = "builtin.system_status.v1" as const;
-export const COMPANION_BUILTIN_SYSTEM_STATUS_DISPLAY_NAME = "超级肥鱼运行状态（只读）" as const;
+export const COMPANION_BUILTIN_SYSTEM_STATUS_DISPLAY_NAME = "SuperFish 运行状态（只读）" as const;
 export const COMPANION_BUILTIN_SYSTEM_STATUS_DESCRIPTION =
   "读取SuperFish本机安全状态摘要，不查询项目/聊天正文、不访问网络" as const;
 
