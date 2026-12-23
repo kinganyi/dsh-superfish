@@ -153,6 +153,10 @@ export interface PanelRouteDeps {
    * its own; reads happen only when `GET /companion/changes` is called by the owner.
    */
   readonly companionChangeLedger?: import("../app/companion-change-ledger-service.ts").CompanionChangeLedgerService;
+  /** P5-A-0 owner-only shadow-proposal inbox service; present only when autonomy.enabled. */
+  readonly companionAutonomyInbox?: import("../app/companion-autonomy-proposal-inbox.ts").CompanionAutonomyProposalInboxService;
+  /** P5-A-0 shadow-proposal store (owner-only contract read/create routes); present only when autonomy.enabled. */
+  readonly companionAutonomyStore?: import("../storage/companion-autonomy-store.ts").CompanionAutonomyStore;
   /**
    * Phase II P3 host-internal read-only capability Gateway; present only with enabled Companion V2
    * runtime. The owner-authenticated tool-capabilities route is its only HTTP caller, and only for

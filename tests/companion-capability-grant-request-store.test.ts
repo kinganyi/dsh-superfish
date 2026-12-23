@@ -69,13 +69,13 @@ function allowRow(db: SqlDatabase, row = rawRequest()): string {
 describe("migration 0043 (control v58) — grant request ledger", () => {
   it("T01: fresh control DB reaches v58; request table exists; 0043 is the last migration; FK clean", () => {
     const all = loadMigrations("control");
-    expect(all).toHaveLength(44);
+    expect(all).toHaveLength(45);
     expect(all.find((m) => m.version === 43)!.name).toBe(MIGRATION);
     expect(all.find((m) => m.version === 43)!.version).toBe(43);
     const db = openSqlite(":memory:");
     cleanups.push(() => { try { db.close(); } catch { /* closed */ } });
-    expect(ensureMigrations(db, "control")).toEqual({ applied: 44, version: 44 });
-    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(44);
+    expect(ensureMigrations(db, "control")).toEqual({ applied: 45, version: 45 });
+    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(45);
     expect(db.prepare("SELECT name, checksum FROM sf_migrations WHERE version=43").get())
       .toEqual({ name: MIGRATION, checksum: all.find((m) => m.version === 43)!.checksum });
     expect(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='sf_companion_capability_grant_requests'").get()).toBeDefined();

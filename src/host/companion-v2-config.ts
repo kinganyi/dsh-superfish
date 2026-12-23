@@ -48,6 +48,7 @@ export type CompanionV2ConfigErrorCode =
   | "unknown_key"
   | "invalid_context"
   | "invalid_tool_loop"
+  | "invalid_autonomy"
   | "invalid_type"
   | "invalid_range"
   | "reserves_exhaust_window"
@@ -73,12 +74,19 @@ export interface CompanionV2ToolLoopConfig {
   readonly enabled: boolean;
 }
 
+/** P5-A-0 shadow-proposal host wiring switch. Default false (absent -> disabled, no timer). */
+export interface CompanionV2AutonomyConfig {
+  readonly enabled: boolean;
+}
+
 export interface CompanionV2EnabledConfig {
   readonly enabled: true;
   readonly context: CompanionV2ContextConfig;
   readonly attempt: boolean;
   /** Normalized to `{ enabled: false }` unless the owner explicitly sets `toolLoop.enabled: true`. */
   readonly toolLoop: CompanionV2ToolLoopConfig;
+  /** Normalized to `{ enabled: false }` unless the owner explicitly sets `autonomy.enabled: true`. */
+  readonly autonomy: CompanionV2AutonomyConfig;
 }
 
 export interface CompanionV2EnabledLoadResult {
@@ -188,7 +196,7 @@ export function parseCompanionV2ConfigText(text: string): CompanionV2ConfigLoadR
   if (parsed.enabled !== true) return invalid("invalid_enabled");
 
   // Strict validation applies only to an explicitly enabled document.
-  if (!onlyKeys(parsed, ["enabled", "context", "attempt", "toolLoop"])) return invalid("unknown_key");
+  if (!onlyKeys(parsed, ["enabled", "context", "attempt", "toolLoop", "autonomy"])) return invalid("unknown_key");
   if (parsed.attempt !== undefined && typeof parsed.attempt !== "boolean") return invalid("invalid_type");
   const attempt = parsed.attempt === true;
   let toolLoop: CompanionV2ToolLoopConfig = Object.freeze({ enabled: false });
@@ -199,6 +207,15 @@ export function parseCompanionV2ConfigText(text: string): CompanionV2ConfigLoadR
       return invalid("invalid_type");
     }
     toolLoop = Object.freeze({ enabled: parsed.toolLoop.enabled === true });
+  }
+  let autonomy: CompanionV2AutonomyConfig = Object.freeze({ enabled: false });
+  if (parsed.autonomy !== undefined) {
+    if (!isPlainRecord(parsed.autonomy)) return invalid("invalid_autonomy");
+    if (!onlyKeys(parsed.autonomy, ["enabled"])) return invalid("unknown_key");
+    if (parsed.autonomy.enabled !== undefined && typeof parsed.autonomy.enabled !== "boolean") {
+      return invalid("invalid_type");
+    }
+    autonomy = Object.freeze({ enabled: parsed.autonomy.enabled === true });
   }
   if (!isPlainRecord(parsed.context)) return invalid("invalid_context");
   const context = parsed.context;
@@ -261,7 +278,7 @@ export function parseCompanionV2ConfigText(text: string): CompanionV2ConfigLoadR
   });
   return Object.freeze({
     enabled: true,
-    config: Object.freeze({ enabled: true, context: normalizedContext, attempt, toolLoop }),
+    config: Object.freeze({ enabled: true, context: normalizedContext, attempt, toolLoop, autonomy }),
     tokenBudget,
     providerExact: false,
   });

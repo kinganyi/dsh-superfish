@@ -43,6 +43,10 @@ import {
   COMPANION_SUMMARY_AUTO_DEFAULT_TIMEOUT_MS,
   CompanionSummaryAutoScheduler,
 } from "../app/companion-summary-auto-scheduler.ts";
+import { CompanionAutonomyStore } from "../storage/companion-autonomy-store.ts";
+import { CompanionAutonomyPulseScheduler, COMPANION_AUTONOMY_POLL_INTERVAL_MS } from "../app/companion-autonomy-pulse-scheduler.ts";
+import { CompanionAutonomyProposalInboxService } from "../app/companion-autonomy-proposal-inbox.ts";
+import { createCompanionAutonomyNoopPlanner } from "../app/companion-autonomy-planner.ts";
 import { CompanionForgetService } from "../app/companion-forget-service.ts";
 import { CompanionForgetAuditStore } from "../storage/companion-forget-audit-store.ts";
 import { CompanionModelCallAuditStore } from "../storage/companion-model-call-audit-store.ts";
@@ -862,6 +866,7 @@ export type {
   CompanionChangeSource,
 } from "../app/companion-change-ledger-service.ts";
 export { tryHandleCompanionChangesRoutes } from "./routes/companion-changes-routes.ts";
+export { tryHandleCompanionAutonomyRoutes } from "./routes/companion-autonomy-routes.ts";
 export type {
   CompanionThreadSummaryGenerateContext,
   CompanionThreadSummaryGenerateInput,
@@ -1291,6 +1296,12 @@ export interface SuperfishRuntimeHandle {
   readonly companionCapabilityGrantRequestService?: CompanionCapabilityGrantRequestService;
   /** Companion read-only tool loop; present only when Companion V2 and companion-v2.json toolLoop.enabled are both true. */
   readonly companionToolLoop?: CompanionToolLoop;
+  /** P5-A-0 shadow-proposal store; present only when Companion V2 is enabled and autonomy.enabled is true. */
+  readonly companionAutonomyStore?: CompanionAutonomyStore;
+  /** P5-A-0 shadow-proposal scheduler; present only when Companion V2 is enabled and autonomy.enabled is true. */
+  readonly companionAutonomyScheduler?: CompanionAutonomyPulseScheduler;
+  /** P5-A-0 owner-only ProposalInbox service; present only when Companion V2 is enabled and autonomy.enabled is true. */
+  readonly companionAutonomyInbox?: CompanionAutonomyProposalInboxService;
   /** P3 read-only tool carrier owner-only provisioning entry (always constructed in host runtime). */
   readonly toolCarrierProvisionService?: ToolCarrierProvisionService;
   readonly toolRegistrationErrors: readonly string[];
@@ -1643,6 +1654,10 @@ interface CompanionV2HostRuntime {
   readonly capabilityGrantRequestService: CompanionCapabilityGrantRequestService;
   /** Optional read-only tool loop; constructed only when companion-v2.json sets toolLoop.enabled:true. */
   readonly companionToolLoop?: CompanionToolLoop;
+  /** P5-A-0 shadow-proposal slice; constructed only when companion-v2.json autonomy.enabled:true. */
+  readonly companionAutonomyStore?: CompanionAutonomyStore;
+  readonly companionAutonomyScheduler?: CompanionAutonomyPulseScheduler;
+  readonly companionAutonomyInbox?: CompanionAutonomyProposalInboxService;
   readonly stream?: {
     readonly broker: CompanionTurnStreamBroker;
     readonly cancellation: CompanionTurnCancellationRegistry;
@@ -2745,6 +2760,22 @@ function bootRuntime(
             registryStore: capabilityRegistry,
           })
           : undefined;
+        // P5-A-0 shadow-proposal slice: constructed ONLY when the enabled Companion V2 document
+        // also sets autonomy.enabled === true. Default false -> no store/scheduler/timer at all.
+        // The host planner is the deterministic no-op (always no_action): no model, no provider.
+        const companionAutonomyStore = companionV2Config.config.autonomy.enabled
+          ? new CompanionAutonomyStore(storage.controlDb)
+          : undefined;
+        const companionAutonomyInbox = companionAutonomyStore
+          ? new CompanionAutonomyProposalInboxService(companionAutonomyStore)
+          : undefined;
+        const companionAutonomyScheduler = companionAutonomyStore
+          ? new CompanionAutonomyPulseScheduler({
+            isEnabled: () => companionV2Config.config.autonomy.enabled === true,
+            store: companionAutonomyStore,
+            planner: createCompanionAutonomyNoopPlanner(),
+          })
+          : undefined;
         // Phase II P2: forget propagation is wired only inside this explicit opt-in V2 block,
         // over the same control DB / owner stores already required above. Construction performs
         // no writes and starts no timers; disabled V2 never reaches this line.
@@ -2791,6 +2822,7 @@ function bootRuntime(
           capabilityGrantRequestService,
           toolCapabilitiesService,
           ...(companionToolLoop ? { companionToolLoop } : {}),
+          ...(companionAutonomyStore ? { companionAutonomyStore, companionAutonomyInbox, companionAutonomyScheduler } : {}),
           ...(stream ? { stream } : {}),
         };
         ctx.logger?.info?.(
@@ -2830,6 +2862,9 @@ function bootRuntime(
   const companionCapabilityGrantRequestService = companionV2Runtime?.capabilityGrantRequestService;
   const companionToolCapabilitiesService = companionV2Runtime?.toolCapabilitiesService;
   const companionToolLoop = companionV2Runtime?.companionToolLoop;
+  const companionAutonomyStore = companionV2Runtime?.companionAutonomyStore;
+  const companionAutonomyScheduler = companionV2Runtime?.companionAutonomyScheduler;
+  const companionAutonomyInbox = companionV2Runtime?.companionAutonomyInbox;
   // Opt-in auto-summary timer lifecycle: only a stored owner policy with enabled=true starts an
   // interval. Disabled/default (no row) allocates no timer at all. A successful owner POST
   // invokes the refresh hook; a disabled tick also clears the timer. It is unref'ed and cleared
@@ -2884,6 +2919,22 @@ function bootRuntime(
     companionSummaryAutoTimer.unref?.();
   };
   refreshCompanionSummaryAutoTimer();
+  // P5-A-0 shadow-proposal host timer: only constructed when Companion V2 AND autonomy.enabled
+  // are both true (companionAutonomyScheduler exists only then). unref'ed, 60s, never ticks on boot.
+  let companionAutonomyTimer: ReturnType<typeof setInterval> | null = null;
+  const stopCompanionAutonomyTimer = (): void => {
+    if (companionAutonomyTimer) {
+      clearInterval(companionAutonomyTimer);
+      companionAutonomyTimer = null;
+    }
+  };
+  if (companionAutonomyScheduler) {
+    companionAutonomyTimer = setInterval(() => {
+      if (disposed) return;
+      void companionAutonomyScheduler.tick().catch(() => {});
+    }, COMPANION_AUTONOMY_POLL_INTERVAL_MS);
+    companionAutonomyTimer.unref?.();
+  }
   // Phase II P2 change ledger: pure read-only snapshot over three existing sources. No new
   // store/table/timer/write/model call: every provider reads the already-constructed instance
   // only when an owner requests the route. Pending proposals come from the same CompanionStore
@@ -3042,6 +3093,8 @@ function bootRuntime(
     ...(companionCapabilityGateway ? { companionCapabilityGateway } : {}),
     ...(companionCapabilityGrantRequestService ? { companionCapabilityGrantRequestService } : {}),
     companionChangeLedger,
+    ...(companionAutonomyStore ? { companionAutonomyStore } : {}),
+    ...(companionAutonomyInbox ? { companionAutonomyInbox } : {}),
     prefix,
     engine: panelEngine,
     ctx,
@@ -3271,6 +3324,7 @@ function bootRuntime(
 
   const teardownServicesSync = (): void => {
     stopCompanionSummaryAutoTimer();
+    stopCompanionAutonomyTimer();
     if (memoryRetentionTimer) {
       clearInterval(memoryRetentionTimer);
       memoryRetentionTimer = null;
@@ -3418,6 +3472,9 @@ function bootRuntime(
     ...(companionCapabilityGateway ? { companionCapabilityGateway } : {}),
     ...(companionCapabilityGrantRequestService ? { companionCapabilityGrantRequestService } : {}),
     ...(companionToolLoop ? { companionToolLoop } : {}),
+    ...(companionAutonomyStore ? { companionAutonomyStore } : {}),
+    ...(companionAutonomyScheduler ? { companionAutonomyScheduler } : {}),
+    ...(companionAutonomyInbox ? { companionAutonomyInbox } : {}),
     ...(toolCarrierProvisionService ? { toolCarrierProvisionService } : {}),
     desktopPresence,
     ...(sessionOpenTickets ? { sessionOpenTickets } : {}),

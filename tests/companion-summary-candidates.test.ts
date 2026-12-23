@@ -257,8 +257,8 @@ describe("T01–T06 — migration 0038 and database guards", () => {
     } finally { raw.close(); }
     const db = openSqlite(file);
     cleanups.push(() => db.close());
-    expect(ensureMigrations(db, "control")).toEqual({ applied: 7, version: 44 });
-    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(44);
+    expect(ensureMigrations(db, "control")).toEqual({ applied: 8, version: 45 });
+    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(45);
     expect(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='sf_companion_summary_candidates'").get())
       .toBeDefined();
     const indexes = db.prepare("PRAGMA index_list('sf_companion_summary_candidates')").all()
@@ -271,7 +271,7 @@ describe("T01–T06 — migration 0038 and database guards", () => {
     db.close();
     const again = openSqlite(file);
     cleanups.push(() => again.close());
-    expect(ensureMigrations(again, "control")).toEqual({ applied: 0, version: 44 });
+    expect(ensureMigrations(again, "control")).toEqual({ applied: 0, version: 45 });
   });
 
   it("T02: schema happy path — pending insert for the active same-owner same-thread same-version summary succeeds with null review fields", () => {

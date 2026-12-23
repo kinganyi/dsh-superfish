@@ -36,7 +36,7 @@ function freshDb(): SqlDatabase {
   const db = openSqlite(":memory:");
   cleanups.push(() => { try { db.close(); } catch { /* best effort */ } });
   const res = ensureMigrations(db, "control");
-  expect(res.version).toBe(44);
+  expect(res.version).toBe(45);
   return db;
 }
 
@@ -113,11 +113,11 @@ function countOf(db: SqlDatabase): number {
 describe("T01–T11 — sf_companion_model_call_audit schema and store", () => {
   it("T01: fresh control DB reaches v56; old v55-shaped DB upgrades additively; ledger checksum recorded", () => {
     const all = loadMigrations("control");
-    expect(all).toHaveLength(44);
+    expect(all).toHaveLength(45);
     expect(all[40]!.name).toBe(MIGRATION_NAME);
     expect(all[40]!.version).toBe(41);
     const db = freshDb();
-    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(44);
+    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(45);
     expect(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='sf_companion_model_call_audit'").get()).toBeDefined();
     expect(countOf(db)).toBe(0);
     expect(db.prepare("PRAGMA integrity_check").get()?.integrity_check).toBe("ok");
@@ -138,11 +138,11 @@ describe("T01–T11 — sf_companion_model_call_audit schema and store", () => {
     old.prepare("INSERT INTO sf_companion_threads(id,title,created_at,updated_at) VALUES ('ct_v55_old','旧线程',?,?)").run(T0, T0);
     const before = old.prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").all().map((r) => String(r.name));
     const up = ensureMigrations(old, "control");
-    expect(up).toEqual({ applied: 4, version: 44 });
-    expect(Number(old.prepare("PRAGMA user_version").get()?.user_version)).toBe(44);
+    expect(up).toEqual({ applied: 5, version: 45 });
+    expect(Number(old.prepare("PRAGMA user_version").get()?.user_version)).toBe(45);
     expect(old.prepare("SELECT id FROM sf_companion_threads WHERE id='ct_v55_old'").get()).toBeDefined();
     for (const name of before) expect(old.prepare("SELECT name FROM sqlite_master WHERE name=?").get(name)).toBeDefined();
-    expect(ensureMigrations(old, "control")).toEqual({ applied: 0, version: 44 });
+    expect(ensureMigrations(old, "control")).toEqual({ applied: 0, version: 45 });
   });
 
   it("T02: PRAGMA table_info is exactly the ids/enums/counts/time whitelist — no prompt/text/reasoning columns", () => {

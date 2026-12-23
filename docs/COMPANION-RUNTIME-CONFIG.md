@@ -20,6 +20,7 @@
 | `context.windowSource` | 窗口来源说明 | 是 | 1–256 字符、非空、无控制字符；省略用 `owner-config:companion-v2.json` |
 | `context.counterId` | 计数器 | **只读固定** | `estimate:utf-16-code-units-v1`（UTF-16 字符估算，非模型精确分词）；传其他值 400 |
 | `toolLoop.enabled` | 对话工具循环 | **本区只读展示** | 由既有「对话工具循环（实验）」区（`CompanionToolLoopConfigSection` / `tool-loop-config` 路由）单独配置；保存时原样保留 |
+| `autonomy.enabled` | P5-A-0 自主推进影子提案 | 本区不显示 | 默认 false；保存其它配置时原样保留（见 [COMPANION-AUTONOMY.md](./COMPANION-AUTONOMY.md)） |
 
 数值约束由 `COMPANION_V2_CONTEXT_LIMITS` / `COMPANION_RUNTIME_CONFIG_LIMITS` 暴露给 UI 预检与提示，宿主端
 仍以 `parseCompanionV2ConfigText` 为唯一权威：四个数值之和必须留下 ≥ 1 个可用 token
@@ -56,7 +57,7 @@
   `editable = state !== "invalid"`（缺文件与 disabled 可保存；invalid 不可写）。
 - `save(input)`：读当前状态 → invalid 即 409 → 先做 **shadow 校验**（把同一候选上下文当作 `enabled:true`
   交严格解析器）：所以保存 `enabled:false` 的配置也必须上下文 schema 合法 → 再以规范化后的字段拼
-  **完整候选文档**（`enabled`, `context`(含固定 `counterId`), `attempt`, `toolLoop:{enabled}`）→ 对候选文档
+  **完整候选文档**（`enabled`, `context`(含固定 `counterId`), `attempt`, `toolLoop:{enabled}`, `autonomy:{enabled}`）→ 对候选文档
   再跑一次严格解析并核对各字段 → **同值不写（no-op，字节不变）** → 同目录临时文件 + `renameSync` 原子替换
   （0600，失败清理临时文件）→ 重新读盘核对 → 返回新快照。
 - `toolLoop.enabled` 从当前文档可读布尔值原样保留（缺省 `false`）；**disabled 旧文档里的未知键/旧 junk

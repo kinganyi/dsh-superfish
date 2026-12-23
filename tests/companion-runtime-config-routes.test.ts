@@ -477,6 +477,7 @@ describe("Companion runtime config owner route — persistence round trip", () =
       },
       attempt: true,
       toolLoop: { enabled: false },
+      autonomy: { enabled: false },
     });
     expect(loadCompanionV2Config(dir).enabled).toBe(false);
     const again = await api(handler, "GET");

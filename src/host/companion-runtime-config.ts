@@ -164,6 +164,8 @@ interface RuntimeDocument {
   readonly attempt: boolean;
   readonly context: CompanionRuntimeConfigContextView;
   readonly toolLoopEnabled: boolean;
+  /** P5-A-0 switch is preserved by save but edited only in companion-v2.json itself. */
+  readonly autonomyEnabled: boolean;
 }
 
 function emptyContext(): CompanionRuntimeConfigContextView {
@@ -198,6 +200,7 @@ function invalidDocument(code: CompanionV2ConfigErrorCode): RuntimeDocument {
     attempt: false,
     context: emptyContext(),
     toolLoopEnabled: false,
+    autonomyEnabled: false,
   };
 }
 
@@ -219,6 +222,7 @@ function readDocument(stateDirectory: string): RuntimeDocument {
         attempt: false,
         context: emptyContext(),
         toolLoopEnabled: false,
+        autonomyEnabled: false,
       };
     }
     return invalidDocument("unreadable");
@@ -250,6 +254,7 @@ function readDocument(stateDirectory: string): RuntimeDocument {
         windowSource: context.windowSource,
       }),
       toolLoopEnabled: result.config.toolLoop.enabled,
+      autonomyEnabled: result.config.autonomy.enabled,
     };
   }
   if (parsed.enabled !== undefined && parsed.enabled !== false) return invalidDocument("invalid_enabled");
@@ -272,6 +277,7 @@ function readDocument(stateDirectory: string): RuntimeDocument {
       windowSource: rawWindowSource,
     }),
     toolLoopEnabled: isPlainRecord(parsed.toolLoop) && parsed.toolLoop.enabled === true,
+    autonomyEnabled: isPlainRecord(parsed.autonomy) && parsed.autonomy.enabled === true,
   };
 }
 
@@ -295,6 +301,7 @@ function effectiveKey(doc: RuntimeDocument): string {
       windowSource: doc.context.windowSource,
     },
     toolLoopEnabled: doc.toolLoopEnabled,
+    autonomyEnabled: doc.autonomyEnabled,
   });
 }
 
@@ -410,6 +417,7 @@ export class CompanionRuntimeConfigService {
       },
       attempt: input.attempt,
       toolLoop: { enabled: before.toolLoopEnabled },
+      autonomy: { enabled: before.autonomyEnabled },
     };
     const candidateText = `${JSON.stringify(candidateDocument, null, 2)}\n`;
     if (Buffer.byteLength(candidateText, "utf8") > COMPANION_V2_CONFIG_MAX_BYTES) {
@@ -431,6 +439,7 @@ export class CompanionRuntimeConfigService {
         || revalidated.config.context.stream !== normalized.stream
         || revalidated.config.context.windowSource !== normalized.windowSource
         || revalidated.config.toolLoop.enabled !== before.toolLoopEnabled
+        || revalidated.config.autonomy.enabled !== before.autonomyEnabled
       ) {
         return errResult(
           "RUNTIME_CONFIG_INVALID",
