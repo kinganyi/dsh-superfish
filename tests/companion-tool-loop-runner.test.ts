@@ -671,7 +671,7 @@ describe("CompanionToolLoopRunner — real DSH sessionController seam", () => {
     });
   });
 
-  it("R45: agents.create 不设 meta.origin:subagent（走 ordinary Session 域），成功路径不变；onDiagnostics 只收固定失败码", async () => {
+  it("R45: agents.create 设 meta.origin:subagent（隐藏子会话，不进左侧栏），成功路径不变；onDiagnostics 只收固定失败码", async () => {
     const env = makeEnv();
     const seen: string[] = [];
     const { host, runner } = makeRunner(env, { onDiagnostics: (code) => seen.push(code) });
@@ -679,8 +679,7 @@ describe("CompanionToolLoopRunner — real DSH sessionController seam", () => {
     expect(await runner.runTurn({ text: "你好", sessionId: "r45-session" })).toEqual({
       ok: true, text: "R45 最终回答", sessionId: "r45-session", toolCalls: 0,
     });
-    expect(host.records[0]!.options.meta).toEqual({ cwd: expect.any(String) });
-    expect(JSON.stringify(host.records[0]!.options)).not.toContain("subagent");
+    expect(host.records[0]!.options.meta).toEqual({ cwd: expect.any(String), origin: "subagent" });
     expect(seen).toEqual([]);
     expect(await runner.runTurn({ text: "  " })).toEqual({
       ok: false, code: COMPANION_TOOL_LOOP_RUNNER_ERROR_CODES.INVALID_INPUT,

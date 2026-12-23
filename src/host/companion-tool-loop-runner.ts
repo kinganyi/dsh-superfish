@@ -77,7 +77,13 @@ export interface CompanionToolLoopRunnerSessionEventLike {
 
 export interface CompanionToolLoopRunnerAgentLike {
   readonly id: string;
-  readonly session?: { append(type: string, data: unknown): unknown };
+  readonly session?: {
+    append(type: string, data: unknown): unknown;
+    readEvents?(): Promise<readonly CompanionToolLoopRunnerSessionEventLike[]>;
+  };
+  followup?(message: { id: string; role: "user"; content: { type: "text"; text: string }[]; source: { kind: "user" } }): void;
+  whenIdle?(): Promise<void>;
+  cancel?(cause?: unknown): void;
 }
 
 export interface CompanionToolLoopRunnerAgentHandleLike {
@@ -444,7 +450,7 @@ export class CompanionToolLoopRunner {
         handle = await agents.create({
           sessionId,
           // sessionController.wait's readState rejects a live session whose header cwd is undefined.
-          meta: { cwd: process.cwd() },
+          meta: { origin: "subagent", cwd: process.cwd() },
           agentOptions: {
             provider: route.provider,
             model: route.model,
@@ -457,6 +463,45 @@ export class CompanionToolLoopRunner {
         return this.fail(COMPANION_TOOL_LOOP_RUNNER_ERROR_CODES.AGENT_CREATE_FAILED, sessionId);
       }
       this.liveHandles.add(handle);
+
+      // Hidden subagent session path: no entry in the left sidebar. The real Agent exposes
+      // followup/whenIdle/session.readEvents (verified against dsh-agent-loop source).
+      if (typeof handle.agent.followup === "function" && typeof handle.agent.whenIdle === "function"
+        && handle.agent.session !== undefined && typeof handle.agent.session.readEvents === "function") {
+        try {
+          handle.agent.followup({
+            id: randomUUID(),
+            role: "user",
+            content: [{ type: "text", text: input.text }],
+            source: { kind: "user" },
+          });
+        } catch {
+          return this.fail(COMPANION_TOOL_LOOP_RUNNER_ERROR_CODES.TURN_FAILED, sessionId);
+        }
+        const settle = await this.waitForIdle(handle.agent, timeoutMs, input.signal);
+        if (settle === "timeout") {
+          this.diagnostics.timeouts += 1;
+          return this.fail(COMPANION_TOOL_LOOP_RUNNER_ERROR_CODES.TURN_TIMEOUT, sessionId);
+        }
+        if (settle === "aborted") {
+          this.diagnostics.aborts += 1;
+          return this.fail(COMPANION_TOOL_LOOP_RUNNER_ERROR_CODES.ABORTED, sessionId);
+        }
+        if (settle === "failed") {
+          return this.fail(COMPANION_TOOL_LOOP_RUNNER_ERROR_CODES.TURN_FAILED, sessionId);
+        }
+        let events: readonly CompanionToolLoopRunnerSessionEventLike[] = [];
+        try {
+          events = await handle.agent.session.readEvents();
+        } catch {
+          return this.fail(COMPANION_TOOL_LOOP_RUNNER_ERROR_CODES.TURN_FAILED, sessionId);
+        }
+        const outcome = readAssistantText(events);
+        if (outcome.endKind !== null && outcome.endKind !== "completed") {
+          return this.fail(COMPANION_TOOL_LOOP_RUNNER_ERROR_CODES.TURN_INCOMPLETE, sessionId);
+        }
+        return { ok: true, text: outcome.text, sessionId, toolCalls: outcome.toolCalls };
+      }
 
       const turnSignal = input.signal ?? new AbortController().signal;
       try {
@@ -597,6 +642,39 @@ export class CompanionToolLoopRunner {
     const decision = await this.loop.preExecute(exec, next);
     return guardCompanionToolLoopPreDecision(decision);
   };
+
+  private waitForIdle(
+    agent: CompanionToolLoopRunnerAgentLike,
+    timeoutMs: number,
+    signal?: AbortSignal,
+  ): Promise<"idle" | "timeout" | "aborted" | "failed"> {
+    return new Promise((resolve) => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const cleanup = (): void => {
+        if (timer !== null) { clearTimeout(timer); timer = null; }
+        try { signal?.removeEventListener("abort", onAbort); } catch { /* ignore */ }
+      };
+      const finish = (value: "idle" | "timeout" | "aborted" | "failed"): void => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(value);
+      };
+      const cancel = (): void => {
+        try { agent.cancel?.({ kind: "user" }); } catch { /* fail closed below */ }
+      };
+      const onAbort = (): void => { cancel(); finish("aborted"); };
+      signal?.addEventListener("abort", onAbort, { once: true });
+      timer = setTimeout(() => { cancel(); finish("timeout"); }, timeoutMs);
+      try {
+        Promise.resolve(agent.whenIdle?.() ?? Promise.resolve()).then(
+          () => finish("idle"),
+          () => finish("failed"),
+        );
+      } catch { finish("failed"); }
+    });
+  }
 
   private cancelSession(controller: CompanionToolLoopRunnerSessionControllerLike, sessionId: string): void {
     try {
