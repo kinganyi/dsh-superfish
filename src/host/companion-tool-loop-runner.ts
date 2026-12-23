@@ -534,7 +534,27 @@ export class CompanionToolLoopRunner {
     // registrations are exempt). allow:[] is a valid restriction and admits no inherited name.
     tools.restrict({ allow: [] });
     // Register the ONE model-visible tool in this agent's own scope only — never root/global.
-    tools.register(this.loop.tool);
+    // `loop.tool` is a DSH value-schema spec (for defineTool); `tools.register` expects the
+    // already-compiled JSON-Schema ToolDefinition shape, so adapt it here.
+    tools.register({
+      name: this.loop.tool.name,
+      description: this.loop.tool.description,
+      parameters: { type: "object", properties: {}, additionalProperties: false },
+      output: {
+        schema: {
+          type: "object",
+          additionalProperties: false,
+          required: ["ok", "output", "executedVia"],
+          properties: {
+            ok: { type: "boolean", const: true },
+            output: { type: "object", additionalProperties: true },
+            executedVia: { type: "string", enum: ["owner_grant", "auto_allowed"] },
+          },
+        },
+        render: this.loop.tool.output.render,
+      },
+      execute: this.loop.tool.execute,
+    });
     agentCtx.on("tools/pre-execute", this.guardedPreExecute);
     agentCtx.on("approval/request", this.loop.onApprovalRequest);
     agentCtx.systemPrompt?.section({

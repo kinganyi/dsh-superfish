@@ -963,7 +963,7 @@ describe("CompanionToolLoopRunner — owner-confirm full E2E", () => {
     expect(host.requests[0]!.tools).toEqual([COMPANION_TOOL_LOOP_TOOL_NAME]);
     expect(host.requests[0]!.tools).toHaveLength(1);
     const schema = host.records[0]!.ownTools.get(COMPANION_TOOL_LOOP_TOOL_NAME)!.parameters;
-    expect(schema).toEqual({});
+    expect(schema).toEqual({ type: "object", properties: {}, additionalProperties: false });
   });
 
   it("R26: peekPolicy 是只读的（不写 invocation/request/grant；不改 audit）", () => {
