@@ -280,6 +280,8 @@ export class CompanionToolLoop {
   private readonly pollIntervalMs: number;
 
   private readonly callRecords = new Map<string, LoopCallRecord>();
+  /** callKeys whose preExecute already returned owner_confirm/ask (DSH runs execute only after an allow). */
+  private readonly askedCallKeys = new Set<string>();
   private readonly executedCallKeys = new Set<string>();
   private readonly pendingApprovals = new Map<string, CompanionToolLoopPendingApproval>();
   private readonly pendingSettlers = new Map<string, (outcome: CompanionToolLoopApprovalOutcome) => void>();
@@ -438,7 +440,8 @@ export class CompanionToolLoop {
     if (!exec || exec.name !== COMPANION_TOOL_LOOP_TOOL_NAME) {
       return { kind: "deny", reason: COMPANION_TOOL_LOOP_ERROR_CODES.TOOL_NOT_ALLOWED };
     }
-    if (readAgentIdentity(exec.agent) === null) {
+    const identity = readAgentIdentity(exec.agent);
+    if (identity === null) {
       return { kind: "deny", reason: COMPANION_TOOL_LOOP_ERROR_CODES.NO_AGENT };
     }
     if (!isCompanionToolLoopEmptyArgs(exec.arguments === undefined ? {} : exec.arguments)) {
@@ -465,6 +468,8 @@ export class CompanionToolLoop {
       if (this.budgetExhausted(decision.budget)) {
         return { kind: "deny", reason: COMPANION_TOOL_LOOP_ERROR_CODES.CAPABILITY_BUDGET_EXCEEDED };
       }
+      const callId = typeof exec.callId === "string" ? exec.callId : "";
+      if (callId.length > 0) this.askedCallKeys.add(callKeyOf(identity.sessionId, callId));
       return { kind: "ask", reason: COMPANION_TOOL_LOOP_ASK_REASON };
     }
     return { kind: "deny", reason: "CAPABILITY_POLICY_UNSUPPORTED" };
@@ -637,7 +642,26 @@ export class CompanionToolLoop {
       return toToolValue(autoResult.data);
     }
 
-    const record = this.callRecords.get(key);
+    let record = this.callRecords.get(key);
+    if (!record && this.askedCallKeys.has(key)) {
+      // The host's own approval prompt returned allowed-once for a call whose preExecute said
+      // ask. Our onApprovalRequest bridge did not run in that path (the native answerer wins),
+      // so complete the same single-use grant-request ledger here from that owner decision.
+      const binding = {
+        capabilityId: this.capabilityId,
+        scope: COMPANION_TOOL_LOOP_SCOPE,
+        callId,
+        agentId: identity.agentId,
+        sessionId: identity.sessionId,
+      };
+      this.askedCallKeys.delete(key);
+      const submitted = this.grantRequestService.submit({ ...binding, ttlMs: this.requestTtlMs });
+      if (!submitted.ok) throw new Error(submitted.code);
+      const decided = this.grantRequestService.decideAsOwner(submitted.data.requestId, "allow");
+      if (!decided.ok) throw new Error(decided.code);
+      record = { requestId: submitted.data.requestId, binding };
+      this.callRecords.set(key, record);
+    }
     if (!record) throw new Error(COMPANION_TOOL_LOOP_ERROR_CODES.OWNER_GRANT_REQUEST_MISSING);
     this.executedCallKeys.add(key);
     const redeemed = await this.grantRequestService.redeemForToolCall(record.requestId, record.binding);
