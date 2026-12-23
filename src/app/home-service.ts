@@ -23,6 +23,8 @@ import {
   type CompanionPrestartedContextV2Attempt,
 } from "./companion-inquiry.ts";
 import type { CompanionContextV2Options } from "./companion-context-adapter.ts";
+import { appendFileSync } from "node:fs";
+import { join } from "node:path";
 import {
   COMPANION_ATTEMPT_SAFE_MESSAGES,
   CompanionAttemptRuntimeError,
@@ -155,21 +157,28 @@ export class HomeService {
    * always carries delivery:"desktop-pet" and keeps its own thread untouched.
    */
   private withDefaultHomeThread(input: CompanionQuestion): CompanionQuestion {
+    const dbg = (data: unknown): void => {
+      try { appendFileSync(join(process.cwd(), "default-home-debug.log"), JSON.stringify(data) + "\n"); } catch { /* ignore */ }
+    };
     if (input.threadId !== undefined || input.delivery === "desktop-pet") return input;
     try {
       // A replay of the same request must keep its original input (request hash); never
       // rewrite it to the default thread.
-      if (this.store.replayTurn(input) !== null) return input;
+      const replayed = this.store.replayTurn(input) !== null;
+      dbg({ stage: "replay", replayed, threadCount: this.store.threads({ limit: 1 }).length });
+      if (replayed) return input;
       // In production HomeService only receives resolveContextV2 (no deps.contextV2).
       if (this.store.threads({ limit: 1 }).length === 0) return input;
       const contextV2 = this.contextV2For(undefined);
       const attempts = contextV2?.attemptStore?.list({ limit: 200 }) ?? [];
       const latestHome = attempts.find((attempt) => attempt.surface === "home");
+      dbg({ stage: "lookup", hasContext: contextV2 !== undefined, attempts: attempts.length, latestHome: latestHome?.threadId ?? null });
       if (latestHome === undefined) return input;
       const history = this.store.messages(latestHome.threadId, { limit: 40 });
       const last = history.at(-1);
       return last === undefined ? input : { ...input, threadId: latestHome.threadId, previousId: last.id };
-    } catch {
+    } catch (error) {
+      dbg({ stage: "error", message: String(error), stack: error instanceof Error ? error.stack?.slice(0, 500) : undefined });
       return input;
     }
   }
