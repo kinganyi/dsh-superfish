@@ -173,7 +173,7 @@ describe("Host opt-in wiring — CompanionCapabilityRegistryStore only with enab
       expect(initial).toHaveLength(1);
       expect(initial[0]).toMatchObject({
         stableKey: "superfish:builtin.system_status.v1",
-        displayName: "SuperFish 运行状态（只读）",
+        displayName: "超级肥鱼运行状态（只读）",
         description: "读取SuperFish本机安全状态摘要，不查询项目/聊天正文、不访问网络",
         source: "superfish", sourceRef: "builtin://system-status",
         riskClass: "read", effectKind: "none_read", idempotent: true,
@@ -206,7 +206,7 @@ describe("Host opt-in wiring — CompanionCapabilityRegistryStore only with enab
       expect(listedBefore.body.ok).toBe(true);
       expect(listedBefore.body.data.capabilities).toHaveLength(1);
       expect(listedBefore.body.data.capabilities[0]).toMatchObject({
-        id: builtinId, displayName: "SuperFish 运行状态（只读）", ownerConfig: null,
+        id: builtinId, displayName: "超级肥鱼运行状态（只读）", ownerConfig: null,
       });
       expect(listedBefore.headers["x-content-type-options"]).toBe("nosniff");
       expect(JSON.stringify(listedBefore.body)).not.toMatch(/inputSchema|ownerId|configuredById|token/i);

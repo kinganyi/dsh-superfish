@@ -634,17 +634,23 @@ describe("CompanionToolLoopRunner — real DSH sessionController seam", () => {
     expect(runner.getDiagnostics().timeouts).toBe(1);
   });
 
-  it("R44: wait 返回 input-required → TURN_INCOMPLETE，failed/抛错 → TURN_FAILED", async () => {
+  it("R44: wait 返回 input-required → 继续等待（非失败），之后 idle → 成功；failed/抛错 → TURN_FAILED", async () => {
     const env = makeEnv();
+    let waitCalls = 0;
     const inputRequired = makeRunner(env, {
       sessionController: {
         prompt: async () => ({ accepted: true }),
-        wait: async () => ({ reason: "input-required", state: { pendingInput: ["approval"] } }),
+        wait: async () => {
+          waitCalls += 1;
+          if (waitCalls === 1) return { reason: "input-required", state: { pendingInput: ["approval"] } };
+          return { reason: "idle", state: {}, output: { records: [] } };
+        },
       },
     });
     expect(await inputRequired.runner.runTurn({ text: "hi", sessionId: "r44-a" })).toEqual({
-      ok: false, code: COMPANION_TOOL_LOOP_RUNNER_ERROR_CODES.TURN_INCOMPLETE, sessionId: "r44-a",
+      ok: true, text: "", sessionId: "r44-a", toolCalls: 0,
     });
+    expect(waitCalls).toBe(2);
     const failed = makeRunner(env, {
       sessionController: {
         prompt: async () => ({ accepted: true }),

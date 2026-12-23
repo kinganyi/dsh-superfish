@@ -23,6 +23,7 @@ import { isSafeHostSessionId } from "../domain/session-alert-view.ts";
 import type { AttentionItemView } from "../domain/storage-port.ts";
 import { join } from "node:path";
 import type { SessionAlert, SessionAlertKind } from "./dsh-session-alerts.ts";
+import { COMPANION_BUILTIN_SYSTEM_STATUS_DISPLAY_NAME } from "../app/companion-capability-builtin.ts";
 import { SESSION_OPEN_NONCE_RE, type SessionOpenTicketStore } from "./session-open-tickets.ts";
 import {
   isSessionAnswerEligible,
@@ -648,11 +649,15 @@ function mapSessionAlert(alert: SessionAlert, now: number): PresenceExportItem |
   const title = SESSION_ALERT_TITLES[alert.kind];
   let rawSummary = "";
   switch (alert.kind) {
-    case "waiting_approval":
+    case "waiting_approval": {
+      const displayToolName = alert.toolName === "superfish_system_status"
+        ? COMPANION_BUILTIN_SYSTEM_STATUS_DISPLAY_NAME
+        : alert.toolName;
       rawSummary = alert.reason
-        ? `工具「${alert.toolName}」：${alert.reason}`
-        : `工具「${alert.toolName}」等待你确认`;
+        ? `工具「${displayToolName}」：${alert.reason}`
+        : `工具「${displayToolName}」等待你确认`;
       break;
+    }
     case "waiting_answer": {
       const first = alert.questions[0];
       const question = first?.question ?? "有一项问题需要你回答";

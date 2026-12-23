@@ -454,7 +454,7 @@ describe("built-in read-only capability and Gateway policy gates", () => {
     const manifest: CompanionCapabilityManifest = first.data;
     expect(manifest).toMatchObject({
       stableKey: COMPANION_BUILTIN_SYSTEM_STATUS_STABLE_KEY,
-      displayName: "SuperFish 运行状态（只读）",
+      displayName: "超级肥鱼运行状态（只读）",
       description: "读取SuperFish本机安全状态摘要，不查询项目/聊天正文、不访问网络",
       source: "superfish",
       sourceRef: "builtin://system-status",

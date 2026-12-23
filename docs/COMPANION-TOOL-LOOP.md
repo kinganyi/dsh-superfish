@@ -375,7 +375,7 @@ Direct 对话入口的最小 dispatch 接线（同一开关、默认关闭）；
    content:[{type:"text",text}]}, signal)` → `sessionController.wait({sessionId, timeoutMs}, signal)`
    （默认 `turnTimeoutMs` 120000，最大 300000；`timeoutMs` 可逐次覆盖）。`wait.reason` 为
    `idle` 才算成功（`timeout` → `TOOL_LOOP_RUNNER_TURN_TIMEOUT` 并 `sessionController.cancel`，
-   `input-required` → `TOOL_LOOP_RUNNER_TURN_INCOMPLETE`，其它 → `TOOL_LOOP_RUNNER_TURN_FAILED`；
+   `input-required` = 审批等待中，sleep 100ms 后继续 wait 直到 owner 答复或 deadline，其它 → `TOOL_LOOP_RUNNER_TURN_FAILED`；
    signal abort → `TOOL_LOOP_RUNNER_ABORTED`）→ 取 `output.records`（可为 `{type:"event",event}`
    包裹，newest-first 按 seq 还原时间序）交给现有 `readAssistantText`：取最后一条非空
    `assistant/message` 的 text blocks 为 `text`，数 `tool/call`（及 assistant content 的
