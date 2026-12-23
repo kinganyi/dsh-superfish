@@ -77,6 +77,7 @@ export interface CompanionToolLoopRunnerSessionEventLike {
 
 export interface CompanionToolLoopRunnerAgentLike {
   readonly id: string;
+  readonly session?: { append(type: string, data: unknown): unknown };
 }
 
 export interface CompanionToolLoopRunnerAgentHandleLike {
@@ -525,12 +526,18 @@ export class CompanionToolLoopRunner {
   /** Called inside DSH agent `setup(agentCtx, agent)` — scoped to this Companion agent only. */
   private composeAgent(
     agentCtx: CompanionToolLoopRunnerAgentCtxLike,
-    _agent: CompanionToolLoopRunnerAgentLike,
+    agent: CompanionToolLoopRunnerAgentLike,
   ): void {
     const tools = agentCtx?.tools;
     if (!tools || typeof tools.restrict !== "function" || typeof tools.register !== "function"
       || typeof agentCtx.on !== "function") {
       throw new TypeError("CompanionToolLoopRunner requires a DSH agentCtx with tools and on");
+    }
+    // The host default is approval policy "never": the approval layer would reject a tool
+    // call before our approval/request waterfall handler ever runs. This companion session
+    // only: ask, then our scoped waterfall handler turns it into the owner grant request.
+    if (agent.session !== undefined && typeof agent.session.append === "function") {
+      agent.session.append("approval/policy", { policy: "ask" });
     }
     // Hide EVERY inherited DSH tool for this agent only (agent-scope restriction; own
     // registrations are exempt). allow:[] is a valid restriction and admits no inherited name.
