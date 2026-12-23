@@ -4,6 +4,7 @@ import { localTime } from "./client.ts";
 import { CapabilityGrantRequestsSection } from "./CapabilityGrantRequests.tsx";
 import { CompanionRuntimeConfigSection } from "./CompanionRuntimeConfigSection.tsx";
 import { CompanionToolLoopConfigSection } from "./CompanionToolLoopConfigSection.tsx";
+import { ToolCarrierProvisionSection } from "./ToolCarrierProvisionSection.tsx";
 import {
   configureToolCapability,
   fetchToolCapabilities,
@@ -684,6 +685,9 @@ export function CapabilityCenter({ onClose }: { readonly onClose: () => void }):
       />
       <CompanionToolLoopConfigSection key={toolLoopRevision}
         onNotice={(message: string) => { setNotice(message); setError(""); }} />
+      <ToolCarrierProvisionSection
+        onNotice={(message: string) => { setNotice(message); setError(""); }}
+      />
       <CapabilityGrantRequestsSection
         capabilities={snap?.capabilities ?? []}
         onNotice={(message: string) => { setNotice(message); setError(""); }}

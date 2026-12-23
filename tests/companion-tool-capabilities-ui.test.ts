@@ -49,6 +49,15 @@ const RUNTIME_CONFIG_SNAPSHOT = {
     toolSchemaReserveTokensMin: 0, maxWindowSourceChars: 256, maxConfigBytes: 65536,
     defaultWindowSource: "owner-config:companion-v2.json", counterId: "estimate:utf-16-code-units-v1" },
 };
+const TOOL_CARRIER_PROVISION_PATH = "/superfish/api/companion/tool-carrier/provision";
+const TOOL_CARRIER_PREVIEW_SNAPSHOT = {
+  state: "absent", canProvision: true, reason: null, carrier: null,
+  preset: { tools: ["system.health", "project.summary"], scopes: ["system:read", "project:read"] },
+  presetGrantActive: false,
+  gray: { enabled: false, state: "disabled", reasons: [] },
+  configError: null,
+  confirm: { field: "confirm", value: true },
+};
 const META = { ts: "2026-12-21T00:00:02.000Z", durationMs: 1 } as const;
 
 const LIMITS: ToolCapabilitiesLimitsDto = {
@@ -198,6 +207,10 @@ function installFetch(): void {
       result = okReply(RUNTIME_CONFIG_SNAPSHOT);
     } else if (parsed.pathname === RUNTIME_CONFIG_PATH && method === "POST") {
       result = failReply(500, "UNEXPECTED_RUNTIME_CONFIG_SAVE");
+    } else if (parsed.pathname === TOOL_CARRIER_PROVISION_PATH && method === "GET") {
+      result = okReply(TOOL_CARRIER_PREVIEW_SNAPSHOT);
+    } else if (parsed.pathname === TOOL_CARRIER_PROVISION_PATH && method === "POST") {
+      result = failReply(500, "UNEXPECTED_TOOL_CARRIER_PROVISION");
     } else {
       result = failReply(404, "TEST_UNHANDLED", "unexpected fetch " + url);
     }

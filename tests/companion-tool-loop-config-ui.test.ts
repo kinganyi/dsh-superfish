@@ -16,6 +16,15 @@ import type { CompanionToolLoopConfigSnapshotDto } from "../src/client/companion
 
 const TOOL_LOOP_PATH = "/superfish/api/companion/tool-capabilities/tool-loop-config";
 const RUNTIME_CONFIG_PATH = "/superfish/api/companion/tool-capabilities/runtime-config";
+const TOOL_CARRIER_PROVISION_PATH = "/superfish/api/companion/tool-carrier/provision";
+const TOOL_CARRIER_PREVIEW_SNAPSHOT = {
+  state: "absent", canProvision: true, reason: null, carrier: null,
+  preset: { tools: ["system.health", "project.summary"], scopes: ["system:read", "project:read"] },
+  presetGrantActive: false,
+  gray: { enabled: false, state: "disabled", reasons: [] },
+  configError: null,
+  confirm: { field: "confirm", value: true },
+};
 const RUNTIME_CONFIG_SNAPSHOT = {
   state: "missing", code: null, editable: true, reloadRequired: false, enabled: false, attempt: false,
   context: { inputWindowTokens: null, outputReserveTokens: null, safetyMarginTokens: null,
@@ -79,6 +88,10 @@ function installFetch(): void {
       });
     } else if (parsed.pathname === `${CAP_PATH}/owner/requests` && method === "GET") {
       result = okReply({ pendingCount: 0, items: [] });
+    } else if (parsed.pathname === TOOL_CARRIER_PROVISION_PATH && method === "GET") {
+      result = okReply(TOOL_CARRIER_PREVIEW_SNAPSHOT);
+    } else if (parsed.pathname === TOOL_CARRIER_PROVISION_PATH && method === "POST") {
+      result = failReply(500, "UNEXPECTED_TOOL_CARRIER_PROVISION");
     } else {
       result = failReply(404, "TEST_UNHANDLED", "unexpected fetch " + url);
     }

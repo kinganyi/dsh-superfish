@@ -129,6 +129,61 @@ export interface CompanionRuntimeConfigSaveRequestDto {
   readonly confirm: true;
 }
 
+export type ToolCarrierProvisionStateDto = "absent" | "provisioned";
+export type ToolCarrierProvisionGrayStateDto = "disabled" | "observing" | "ready" | "paused";
+
+/** Safe owner projection of the single read-only tool carrier summary (no owner/actor fields). */
+export interface ToolCarrierProvisionCarrierDto {
+  readonly botId: string;
+  readonly name: string;
+  readonly kind: "tool_carrier";
+  readonly status: string;
+}
+
+/** The fixed read-only preset this entry can ever grant. */
+export interface ToolCarrierProvisionPresetDto {
+  readonly tools: readonly string[];
+  readonly scopes: readonly string[];
+}
+
+export interface ToolCarrierProvisionGrayDto {
+  readonly enabled: boolean;
+  readonly state: ToolCarrierProvisionGrayStateDto;
+  readonly reasons: readonly string[];
+}
+
+/** Read-only preview DTO for GET /companion/tool-carrier/provision (pure read, no writes). */
+export interface ToolCarrierProvisionPreviewDto {
+  readonly state: ToolCarrierProvisionStateDto;
+  readonly canProvision: boolean;
+  readonly reason: string | null;
+  readonly carrier: ToolCarrierProvisionCarrierDto | null;
+  readonly preset: ToolCarrierProvisionPresetDto;
+  readonly presetGrantActive: boolean;
+  readonly gray: ToolCarrierProvisionGrayDto;
+  readonly configError: string | null;
+  readonly confirm: { readonly field: "confirm"; readonly value: true };
+}
+
+export interface ToolCarrierProvisionGrantDto {
+  readonly grantId: string;
+  readonly version: number;
+  readonly expiresAt: number;
+  readonly tools: readonly string[];
+  readonly scopes: readonly string[];
+}
+
+/** Result of the strict `{confirm:true}` POST (owner-confirmed, one-time provisioning). */
+export interface ToolCarrierProvisionConfirmDto {
+  readonly created: boolean;
+  readonly granted: boolean;
+  readonly alreadyProvisioned: boolean;
+  readonly carrier: ToolCarrierProvisionCarrierDto;
+  readonly grant: ToolCarrierProvisionGrantDto | null;
+  readonly preset: ToolCarrierProvisionPresetDto;
+  readonly auditId: string | null;
+}
+
 export interface ToolCapabilityHistoryPageDto {
   readonly capabilityId: string;
   readonly items: readonly ToolCapabilityOwnerConfigDto[];
@@ -202,6 +257,7 @@ export interface ToolCapabilityReadonlyInvokeResultDto {
 const BASE = "/companion/tool-capabilities";
 const TOOL_LOOP_CONFIG_PATH = `${BASE}/tool-loop-config`;
 const RUNTIME_CONFIG_PATH = `${BASE}/runtime-config`;
+const TOOL_CARRIER_PROVISION_PATH = "/companion/tool-carrier/provision";
 
 export function fetchToolCapabilities(): Promise<FetchResult<ToolCapabilitiesSnapshotDto>> {
   return fetchSuperfish<ToolCapabilitiesSnapshotDto>(BASE, { timeoutMs: 15_000 });
@@ -235,6 +291,22 @@ export function saveCompanionRuntimeConfig(
 ): Promise<FetchResult<CompanionRuntimeConfigSnapshotDto>> {
   return fetchSuperfish<CompanionRuntimeConfigSnapshotDto>(RUNTIME_CONFIG_PATH, {
     ...jsonRequestInit({ ...input, confirm: true }),
+    timeoutMs: 15_000,
+  });
+}
+
+/** GET the owner-only read-only preview of the single tool carrier (pure read; never auto-creates). */
+export function fetchToolCarrierProvisionPreview(): Promise<FetchResult<ToolCarrierProvisionPreviewDto>> {
+  return fetchSuperfish<ToolCarrierProvisionPreviewDto>(TOOL_CARRIER_PROVISION_PATH, { timeoutMs: 15_000 });
+}
+
+/**
+ * POST the only accepted body shape: the literal `{confirm:true}`. This is a one-time owner
+ * action, only ever called after the local second confirmation. It takes no other parameters.
+ */
+export function confirmToolCarrierProvision(): Promise<FetchResult<ToolCarrierProvisionConfirmDto>> {
+  return fetchSuperfish<ToolCarrierProvisionConfirmDto>(TOOL_CARRIER_PROVISION_PATH, {
+    ...jsonRequestInit({ confirm: true }),
     timeoutMs: 15_000,
   });
 }

@@ -138,3 +138,17 @@ enabled 时必填（ISO，毫秒时间）。
 owner 路由 200/403/400/503；applyForTest host 接线端到端。
 
 运行：`node <vitest entry> run --root <repo> tests/tool-carrier-provision.test.ts`（26/26 通过）。
+
+## 9. 生产界面（「工具能力」页「工具载体（只读）」区）
+
+`src/client/companion/ToolCarrierProvisionSection.tsx` 挂在 `CapabilityCenter`（运行配置、对话工具循环之后）：
+
+- 进入页面只 GET `/superfish/api/companion/tool-carrier/provision` 一次（无轮询），只读展示
+  state / 是否已存在 / canProvision / reason / carrier（botId、name、status）/ preset /
+  presetGrantActive / gray（enabled、state、reasons）/ configError。
+- 仅当 canProvision=true 时出现「创建只读工具载体」：先本地二次确认（明确会创建 tool_carrier
+  BOT + 固定预设只读授权，24 小时），确认后 POST body 严格是 `{"confirm":true}`；取消零请求；
+  busyRef 双击最多一次；无自动创建、无自动重试、无轮询。
+- 成功显示 carrier botId 与「已创建」（幂等已存在显示「未重复创建」）；失败只显示按错误码的本地
+  固定文案，不渲染服务端 raw message 或未知字段。
+- 测试：`tests/companion-tool-carrier-provision-ui.test.ts` 16 个 it（TCPUI01–TCPUI16，jsdom + fetch 路由 mock）。
