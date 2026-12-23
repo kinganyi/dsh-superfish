@@ -99,7 +99,8 @@ describe("CoreMemory owner modal", () => {
     expect(await screen.findByText("周末不催进度。")).toBeTruthy();
     expect(mocks.issueCoreMemoryCapability).not.toHaveBeenCalled();
 
-    fireEvent.change(screen.getByLabelText(/批准这条提议后的生效方式/), { target: { value: "cm_a1" } });
+    fireEvent.click(screen.getByLabelText(/批准这条提议后的生效方式/));
+    fireEvent.click(screen.getAllByRole("option").find((option) => option.textContent?.includes("替换"))!);
     fireEvent.click(screen.getByRole("button", { name: "批准…" }));
     expect(screen.getByRole("alertdialog")).toBeTruthy();
     expect(mocks.issueCoreMemoryCapability).not.toHaveBeenCalled();

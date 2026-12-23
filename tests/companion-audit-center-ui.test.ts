@@ -283,8 +283,10 @@ describe("模型调用账本", () => {
   it("A07: 筛选 query 对（sourceKind/outcome/threadId）、清筛选后回到只有 limit", async () => {
     env.modelAudit = () => okReply({ items: [], count: 0 });
     const dialog = await openCenter();
-    fireEvent.change(within(dialog).getByLabelText("调用来源"), { target: { value: "summary_auto" } });
-    fireEvent.change(within(dialog).getByLabelText("调用结果"), { target: { value: "timeout" } });
+    fireEvent.click(within(dialog).getByLabelText("调用来源"));
+    fireEvent.click(within(dialog).getByRole("option", { name: "自动摘要" }));
+    fireEvent.click(within(dialog).getByLabelText("调用结果"));
+    fireEvent.click(within(dialog).getByRole("option", { name: "超时" }));
     fireEvent.change(within(dialog).getByLabelText("会话标识"), { target: { value: "ct_filter_1" } });
     fireEvent.click(within(dialog).getByRole("button", { name: "加载模型调用账本" }));
     await waitFor(() => expect(callsTo("GET", MODEL_AUDIT_PATH)).toHaveLength(1));
@@ -295,8 +297,8 @@ describe("模型调用账本", () => {
     expect(first.get("threadId")).toBe("ct_filter_1");
 
     fireEvent.click(within(dialog).getByRole("button", { name: "清筛选" }));
-    expect((within(dialog).getByLabelText("调用来源") as HTMLSelectElement).value).toBe("");
-    expect((within(dialog).getByLabelText("调用结果") as HTMLSelectElement).value).toBe("");
+    expect(within(dialog).getByLabelText("调用来源").textContent).toContain("不限来源");
+    expect(within(dialog).getByLabelText("调用结果").textContent).toContain("不限结果");
     expect((within(dialog).getByLabelText("会话标识") as HTMLInputElement).value).toBe("");
     fireEvent.click(within(dialog).getByRole("button", { name: "加载模型调用账本" }));
     await waitFor(() => expect(callsTo("GET", MODEL_AUDIT_PATH)).toHaveLength(2));
