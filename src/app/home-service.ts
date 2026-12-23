@@ -150,6 +150,29 @@ export class HomeService {
   }
 
   /**
+   * The main SuperFish page is one continuous conversation: a message sent without a threadId
+   * continues the most recent HOME thread (never the desktop-pet thread). The desktop bridge
+   * always carries delivery:"desktop-pet" and keeps its own thread untouched.
+   */
+  private withDefaultHomeThread(input: CompanionQuestion): CompanionQuestion {
+    if (input.threadId !== undefined || input.delivery === "desktop-pet") return input;
+    try {
+      // A replay of the same request must keep its original input (request hash); never
+      // rewrite it to the default thread.
+      if (this.store.replayTurn(input) !== null) return input;
+      const contextV2 = this.deps.contextV2;
+      const attempts = contextV2?.attemptStore?.list({ limit: 200 }) ?? [];
+      const latestHome = attempts.find((attempt) => attempt.surface === "home");
+      if (latestHome === undefined) return input;
+      const history = this.store.messages(latestHome.threadId, { limit: 40 });
+      const last = history.at(-1);
+      return last === undefined ? input : { ...input, threadId: latestHome.threadId, previousId: last.id };
+    } catch {
+      return input;
+    }
+  }
+
+  /**
    * A committed conversation turn can exist while its attempt is still `sent` when finalize
    * failed after `commitTurn`. A replay with the same requestId never calls the model: it either
    * confirms the already-committed ids idempotently or refuses a terminal non-success attempt.
@@ -325,7 +348,7 @@ export class HomeService {
   }
 
   async ask(input: CompanionQuestion, signal: AbortSignal): Promise<CompanionTurn> {
-    return this.askCore(input, signal);
+    return this.askCore(this.withDefaultHomeThread(input), signal);
   }
 
   /**
@@ -340,6 +363,7 @@ export class HomeService {
    */
   startStreamingAsk(input: CompanionQuestion, signal: AbortSignal): CompanionStreamingAskHandle {
     this.assertIdle();
+    input = this.withDefaultHomeThread(input);
     const text = input.text.trim();
     const prior = this.store.replayTurn({ ...input, text });
     if (prior) {
