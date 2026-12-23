@@ -606,4 +606,23 @@ describe("Host opt-in wiring — companionToolLoop exists only with Companion V2
       try { await handle?.disposeAsync(); } catch { /* best effort */ }
     }
   }, 30_000);
+
+  it("TLH21: runTurn 失败码经 onDiagnostics 进 host logger（只记固定码，不记正文）", async () => {
+    const dir = tempDir("runner-diagnostics");
+    writeFileSync(join(dir, "companion-v2.json"), JSON.stringify(enabledHostConfig({ enabled: true })), "utf8");
+    const host = hostContext();
+    let handle: SuperfishRuntimeHandle | undefined;
+    try {
+      handle = applyForTest(host.ctx as never, {
+        dataDir: dir, aiWorkerEnabled: false, corpusBackfillOnBoot: false, stationRelayOnBoot: false,
+      });
+      const result = await handle.companionToolLoopRunner!.runTurn({ text: "正文机密-不写日志" });
+      expect(result).toEqual({ ok: false, code: "TOOL_LOOP_RUNNER_AGENTS_UNAVAILABLE" });
+      const warned = host.logs.filter((entry) => entry[0] === "warn").map((entry) => String(entry[1]));
+      expect(warned.some((line) => line.includes("TOOL_LOOP_RUNNER_AGENTS_UNAVAILABLE"))).toBe(true);
+      expect(warned.join("\n")).not.toContain("正文机密");
+    } finally {
+      try { await handle?.disposeAsync(); } catch { /* best effort */ }
+    }
+  }, 30_000);
 });

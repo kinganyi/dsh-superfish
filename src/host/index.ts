@@ -2830,6 +2830,7 @@ function bootRuntime(
               getSessionController() as unknown as CompanionToolLoopRunnerSessionControllerLike | null,
             llm: dynamicLlm,
             agentDefaultModel: dynamicDefaultModel,
+            onDiagnostics: (code) => ctx.logger?.warn?.(`[dsh-superfish] companion tool loop runner failed: ${code}`),
           })
           : undefined;
         // P5-A-0 shadow-proposal slice: constructed ONLY when the enabled Companion V2 document

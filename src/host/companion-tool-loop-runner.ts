@@ -189,6 +189,8 @@ export interface CompanionToolLoopRunnerOptions {
   readonly newSessionId?: () => string;
   readonly turnTimeoutMs?: number;
   readonly now?: () => string;
+  /** Optional sink for fixed failure codes only: never prompt text, args or raw errors. */
+  readonly onDiagnostics?: (code: string) => void;
 }
 
 export interface CompanionToolLoopRunnerTurnInput {
@@ -318,6 +320,7 @@ export class CompanionToolLoopRunner {
   private readonly modelRef: string | null;
   private readonly newSessionId: () => string;
   private readonly turnTimeoutMs: number;
+  private readonly onDiagnostics: ((code: string) => void) | undefined;
 
   private readonly liveHandles = new Set<CompanionToolLoopRunnerAgentHandleLike>();
   private activeTurn: object | null = null;
@@ -347,6 +350,7 @@ export class CompanionToolLoopRunner {
       : null;
     this.newSessionId = options.newSessionId ?? (() => `sf-companion-tool-loop-${randomUUID()}`);
     this.turnTimeoutMs = checkTurnTimeout(options.turnTimeoutMs, COMPANION_TOOL_LOOP_RUNNER_DEFAULT_TURN_TIMEOUT_MS);
+    this.onDiagnostics = typeof options.onDiagnostics === "function" ? options.onDiagnostics : undefined;
   }
 
   getDiagnostics(): CompanionToolLoopRunnerDiagnostics {
@@ -434,9 +438,10 @@ export class CompanionToolLoopRunner {
         ? readReasoningEffort(this.agentDefaultModel)
         : undefined;
       try {
+        // No `meta.origin: "subagent"`: DSH treats that header as subagent routing ownership and
+        // sessionController.prompt refuses it (session/agent-busy "use subagent delivery").
         handle = await agents.create({
           sessionId,
-          meta: { origin: "subagent" },
           agentOptions: {
             provider: route.provider,
             model: route.model,
@@ -500,6 +505,8 @@ export class CompanionToolLoopRunner {
         return this.fail(COMPANION_TOOL_LOOP_RUNNER_ERROR_CODES.TURN_INCOMPLETE, sessionId);
       }
       return { ok: true, text: outcome.text, sessionId, toolCalls: outcome.toolCalls };
+    } catch {
+      return this.fail(COMPANION_TOOL_LOOP_RUNNER_ERROR_CODES.TURN_FAILED, sessionId);
     } finally {
       if (handle !== null) {
         this.liveHandles.delete(handle);
@@ -558,6 +565,7 @@ export class CompanionToolLoopRunner {
 
   private fail(code: string, sessionId?: string): CompanionToolLoopRunnerTurnResult {
     this.diagnostics.failures += 1;
+    try { this.onDiagnostics?.(code); } catch { /* the diagnostics sink never changes a turn result */ }
     return sessionId === undefined ? { ok: false, code } : { ok: false, code, sessionId };
   }
 

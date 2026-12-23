@@ -357,9 +357,12 @@ Direct 对话入口的最小 dispatch 接线（同一开关、默认关闭）；
    `MODEL_ROUTE_UNAVAILABLE`；`llm.isModelInCatalog` 返回 false → `MODEL_NOT_IN_CATALOG`；
    lookup 抛错 → `MODEL_LOOKUP_FAILED`。默认 selection 的 `reasoningEffort` 原样带进
    `agentOptions`。
-3. `agents.create({ sessionId, meta: {origin:"subagent"}, agentOptions: {provider, model,
+3. `agents.create({ sessionId, agentOptions: {provider, model,
    reasoningEffort?}, setup(agentCtx, agent) { ... } })`，`setup` 里**只在该 agent 的 scoped
-   agentCtx** 上：`agentCtx.tools.restrict({ allow: [] })`（隐藏**全部** inherited DSH 工具；空
+   agentCtx** 上（**不传 `meta.origin: "subagent"`**：DSH 按 `session.header.origin === "subagent"`
+   把会话归 subagent 路由（`hasApiSessionSubagentOwner`），`sessionController.prompt` 的 ordinary Session
+   域会以 `session/agent-busy` / "use subagent delivery for this child session" 拒绝）：
+   `agentCtx.tools.restrict({ allow: [] })`（隐藏**全部** inherited DSH 工具；空
    allow 是合法 restriction，own registration 不受影响）→
    `agentCtx.tools.register(loop.tool)`（不外泄到 root；别的 DSH agent 看不见）→
    `agentCtx.on("tools/pre-execute", guardedPreExecute)` →
@@ -380,7 +383,8 @@ Direct 对话入口的最小 dispatch 接线（同一开关、默认关闭）；
    `TOOL_LOOP_RUNNER_TURN_INCOMPLETE`；成功返回 `{ok:true, text, sessionId, toolCalls}`。
    `sessionController` 缺失 → `TOOL_LOOP_RUNNER_SESSION_CONTROLLER_UNAVAILABLE`（不建 agent）。
 5. `finally` **一定** `await handle.dispose()`（成功/失败/超时都走，恰一次）；`runTurn` 的
-   `diagnostics` 只计数（turns/failures/timeouts/aborts/activeTurns）。
+   `diagnostics` 只计数（turns/failures/timeouts/aborts/activeTurns）；可选 `onDiagnostics?: (code) => void`
+   只在 `fail()` 收到固定失败码（host 接 `ctx.logger?.warn?`，不记正文）。
 
 **不绕过 auto_allowed 的两道闸**：`guardCompanionToolLoopPreDecision(decision)` 把
 `CompanionToolLoop.preExecute` 唯一的 `{kind:"allow"}`（= live policy `auto_allowed`）改为
@@ -401,16 +405,16 @@ sliding window `countExecutedInWindow` 判 `CAPABILITY_BUDGET_EXCEEDED`（不写
 不是审批 TTL。空 args / 唯一只读 `superfish_system_status` 原样由 loop 的 `preExecute` +
 `tool.execute` 把守（`UNEXPECTED_TOOL_ARGUMENTS` / `TOOL_NOT_ALLOWED`）。
 
-**测试**：`tests/companion-tool-loop-runner.test.ts` 44 个 `it`（R01–R44）— 默认关闭/构造
+**测试**：`tests/companion-tool-loop-runner.test.ts` 45 个 `it`（R01–R45）— 默认关闭/构造
 （R01–R05）、预检门（R06–R15）、owner-confirm 全链（R16–R26：restrict 只留一工具、allow 前
 handler=0/invocations=0/pending=1、allow 后 tool result JSON、OWNER_GRANT 两个审计同
 attemptId、dispose、system prompt、modelRef/reasoningEffort）、负例（R27–R35：deny/timeout/
 abort/伪造 args/其他工具名/预算/中途 allow_auto 仍拒）、scoped 隔离与超时（R36–R40：普通
-DSH agent 仍见 inherited 工具、无 root 全局 handler）；R41–R44 覆盖真实 sessionController 的
+DSH agent 仍见 inherited 工具、无 root 全局 handler）；R41–R45 覆盖真实 sessionController 的
 prompt→wait→output.records→assistant text、无 followup 调用、缺失 fail、timeout→fail、
 input-required/failed→fail。全是内存 fake DSH AgentRegistry +
 scripted fake LLM + `:memory:` SQLite，无 `@deepseek-ai/*`、无网络、无 provider。
-`tests/companion-tool-loop-host-wiring.test.ts` 增 TLH13–TLH20（共 20 个 `it`）：默认无
+`tests/companion-tool-loop-host-wiring.test.ts` 增 TLH13–TLH21（共 21 个 `it`）：默认无
 runner、开启时 runner.loop 就是同一个 loop 实例、`disposeAsync` 处置 runner、显式 false 无
 runner、`getSessionController` 注入/晚挂载/缺失 null/默认关闭不构造；TLH04 改断言
 `invocationsStore` 已传入。**本轮没跑真实 provider、没改生产

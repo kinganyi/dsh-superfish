@@ -479,6 +479,7 @@ function makeRunner(
     readonly modelRef?: string | null;
     readonly newSessionId?: () => string;
     readonly turnTimeoutMs?: number;
+    readonly onDiagnostics?: (code: string) => void;
     readonly getAgents?: () => CompanionToolLoopRunnerAgentsLike | null;
     readonly sessionController?: CompanionToolLoopRunnerSessionControllerLike | null;
     readonly getSessionController?: () => CompanionToolLoopRunnerSessionControllerLike | null;
@@ -502,6 +503,7 @@ function makeRunner(
       ? { currentSelection: () => ({ provider: "runner-provider", model: "runner-model" }) }
       : overrides.agentDefaultModel,
     ...(overrides.modelRef !== undefined ? { modelRef: overrides.modelRef } : {}),
+    ...(overrides.onDiagnostics !== undefined ? { onDiagnostics: overrides.onDiagnostics } : {}),
     newSessionId: overrides.newSessionId ?? (() => "runner-session-1"),
     turnTimeoutMs: overrides.turnTimeoutMs ?? 5_000,
   });
@@ -576,7 +578,7 @@ describe("CompanionToolLoopRunner — default-off gate & construction", () => {
 });
 
 /* ------------------------------------------------------------------------------------------------
- * R41–R44 real DSH sessionController seam
+ * R41–R45 real DSH sessionController seam
  * ---------------------------------------------------------------------------------------------- */
 
 describe("CompanionToolLoopRunner — real DSH sessionController seam", () => {
@@ -661,6 +663,33 @@ describe("CompanionToolLoopRunner — real DSH sessionController seam", () => {
     expect(await thrown.runner.runTurn({ text: "hi", sessionId: "r44-c" })).toEqual({
       ok: false, code: COMPANION_TOOL_LOOP_RUNNER_ERROR_CODES.TURN_FAILED, sessionId: "r44-c",
     });
+  });
+
+  it("R45: agents.create 不设 meta.origin:subagent（走 ordinary Session 域），成功路径不变；onDiagnostics 只收固定失败码", async () => {
+    const env = makeEnv();
+    const seen: string[] = [];
+    const { host, runner } = makeRunner(env, { onDiagnostics: (code) => seen.push(code) });
+    host.script = [{ kind: "text", text: "R45 最终回答" }];
+    expect(await runner.runTurn({ text: "你好", sessionId: "r45-session" })).toEqual({
+      ok: true, text: "R45 最终回答", sessionId: "r45-session", toolCalls: 0,
+    });
+    expect(host.records[0]!.options.meta).toBeUndefined();
+    expect(JSON.stringify(host.records[0]!.options)).not.toContain("subagent");
+    expect(seen).toEqual([]);
+    expect(await runner.runTurn({ text: "  " })).toEqual({
+      ok: false, code: COMPANION_TOOL_LOOP_RUNNER_ERROR_CODES.INVALID_INPUT,
+    });
+    expect(seen).toEqual([COMPANION_TOOL_LOOP_RUNNER_ERROR_CODES.INVALID_INPUT]);
+    const thrownSeen: string[] = [];
+    const thrown = makeRunner(env, {
+      getAgents: () => { throw new Error("unexpected raw error"); },
+      onDiagnostics: (code) => thrownSeen.push(code),
+    });
+    expect(await thrown.runner.runTurn({ text: "hi" })).toEqual({
+      ok: false, code: COMPANION_TOOL_LOOP_RUNNER_ERROR_CODES.TURN_FAILED,
+    });
+    expect(thrownSeen).toEqual([COMPANION_TOOL_LOOP_RUNNER_ERROR_CODES.TURN_FAILED]);
+    expect(JSON.stringify(thrownSeen)).not.toContain("unexpected raw error");
   });
 });
 
