@@ -353,8 +353,13 @@ await test("T1. FK-Safe table-rebuild migrations (control/0006 & memory/0005) + 
       ctrl.exec("DROP TABLE IF EXISTS sf_avatar_bridge_requests;");
       ctrl.exec("DROP TABLE IF EXISTS sf_avatar_jobs;");
       ctrl.exec("DROP TABLE IF EXISTS sf_avatar_endpoints;");
+      for (const table of ["sf_companion_capability_owner_binding","sf_companion_capability_registry","sf_companion_capability_owner_configs","sf_companion_capability_audit","sf_companion_capability_invocations","sf_companion_proposal_dismissals","sf_companion_summary_auto_policy","sf_companion_forgotten_messages","sf_companion_forget_audit","sf_companion_model_call_audit","sf_companion_capability_grants","sf_companion_capability_grant_requests","sf_companion_purge_intents","sf_companion_purge_receipts","sf_autonomy_contracts","sf_autonomy_state","sf_autonomy_candidates","sf_autonomy_proposals","sf_autonomy_audit"]) ctrl.exec(`DROP TABLE IF EXISTS ${table};`);
+      for (const trigger of ["trg_sf_companion_records_not_dismissed_bi","trg_sf_companion_records_not_dismissed_bu","trg_sf_companion_records_not_forgotten_bi","trg_sf_companion_records_not_forgotten_bu","trg_sf_companion_records_validity_bi","trg_sf_companion_records_validity_bu"]) ctrl.exec(`DROP TRIGGER IF EXISTS ${trigger};`);
+      try { ctrl.exec("ALTER TABLE sf_companion_records DROP COLUMN valid_until;"); } catch { /* older fixture */ }
       // Gate1 P1-1a (0025): strip additive Companion self tables + profile-id index before replay.
-      ctrl.exec("DROP TABLE IF EXISTS sf_companion_self_revisions;");
+      ctrl.exec("DROP TABLE IF EXISTS sf_companion_self_source_taints;");
+        ctrl.exec("DROP TABLE IF EXISTS sf_companion_self_suggestions;");
+        ctrl.exec("DROP TABLE IF EXISTS sf_companion_self_revisions;");
       ctrl.exec("DROP TABLE IF EXISTS sf_companion_identity;");
       ctrl.exec("DROP INDEX IF EXISTS uq_sf_companion_profile_id;");
       // Gate1 P1-1b (0026): strip additive Companion action capability + audit tables before replay.
@@ -367,6 +372,7 @@ await test("T1. FK-Safe table-rebuild migrations (control/0006 & memory/0005) + 
       ctrl.exec("DROP TABLE IF EXISTS sf_companion_core_memory;");
       ctrl.exec("DROP TABLE IF EXISTS sf_companion_core_memory_binding;");
       // Phase2 P2 (0029): strip additive Companion thread summary tables before replay.
+      ctrl.exec("DROP TABLE IF EXISTS sf_companion_summary_candidates;");
       ctrl.exec("DROP TABLE IF EXISTS sf_companion_thread_summaries;");
       ctrl.exec("DROP TABLE IF EXISTS sf_companion_thread_summary_binding;");
       ctrl.exec("DELETE FROM sf_migrations WHERE version >= 6;");
@@ -2021,7 +2027,12 @@ await test("T10. Blind review adversarial probes: R1 readonly-POST side-effect l
         try { ctrl.exec("ALTER TABLE sf_project_memberships DROP COLUMN runtime_node_id;"); } catch { /* older fixture */ }
         ctrl.exec("DROP INDEX IF EXISTS idx_sf_bots_runtime_node;");
         ctrl.exec("ALTER TABLE sf_bots DROP COLUMN runtime_node_id;");
-        // Gate1 P1-1a (0025): strip additive Companion self tables + profile-id index before replay.
+        for (const table of ["sf_companion_capability_owner_binding","sf_companion_capability_registry","sf_companion_capability_owner_configs","sf_companion_capability_audit","sf_companion_capability_invocations","sf_companion_proposal_dismissals","sf_companion_summary_auto_policy","sf_companion_forgotten_messages","sf_companion_forget_audit","sf_companion_model_call_audit","sf_companion_capability_grants","sf_companion_capability_grant_requests","sf_companion_purge_intents","sf_companion_purge_receipts","sf_autonomy_contracts","sf_autonomy_state","sf_autonomy_candidates","sf_autonomy_proposals","sf_autonomy_audit"]) ctrl.exec(`DROP TABLE IF EXISTS ${table};`);
+      for (const trigger of ["trg_sf_companion_records_not_dismissed_bi","trg_sf_companion_records_not_dismissed_bu","trg_sf_companion_records_not_forgotten_bi","trg_sf_companion_records_not_forgotten_bu","trg_sf_companion_records_validity_bi","trg_sf_companion_records_validity_bu"]) ctrl.exec(`DROP TRIGGER IF EXISTS ${trigger};`);
+      try { ctrl.exec("ALTER TABLE sf_companion_records DROP COLUMN valid_until;"); } catch { /* older fixture */ }
+      // Gate1 P1-1a (0025): strip additive Companion self tables + profile-id index before replay.
+        ctrl.exec("DROP TABLE IF EXISTS sf_companion_self_source_taints;");
+        ctrl.exec("DROP TABLE IF EXISTS sf_companion_self_suggestions;");
         ctrl.exec("DROP TABLE IF EXISTS sf_companion_self_revisions;");
         ctrl.exec("DROP TABLE IF EXISTS sf_companion_identity;");
         ctrl.exec("DROP INDEX IF EXISTS uq_sf_companion_profile_id;");
@@ -2035,6 +2046,7 @@ await test("T10. Blind review adversarial probes: R1 readonly-POST side-effect l
         ctrl.exec("DROP TABLE IF EXISTS sf_companion_core_memory;");
         ctrl.exec("DROP TABLE IF EXISTS sf_companion_core_memory_binding;");
       // Phase2 P2 (0029): strip additive Companion thread summary tables before replay.
+      ctrl.exec("DROP TABLE IF EXISTS sf_companion_summary_candidates;");
       ctrl.exec("DROP TABLE IF EXISTS sf_companion_thread_summaries;");
       ctrl.exec("DROP TABLE IF EXISTS sf_companion_thread_summary_binding;");
         ctrl.exec("DELETE FROM sf_migrations WHERE version >= 6;");
