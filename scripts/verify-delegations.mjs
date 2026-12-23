@@ -128,8 +128,8 @@ await test("D1. built artifact: control v31 + 44 SQL files + sf_delegation* tabl
   for (const kind of ["control", "memory", "corpus"]) {
     counts[kind] = readdirSync(join(PLUGIN_DIR, "lib", "migrations", kind)).filter((f) => f.endsWith(".sql")).length;
   }
-  assert.deepEqual(counts, { control: 31, memory: 9, corpus: 4 });
-  assert.equal(counts.control + counts.memory + counts.corpus, 44);
+  assert.deepEqual(counts, { control: 45, memory: 9, corpus: 4 });
+  assert.equal(counts.control + counts.memory + counts.corpus, 58);
   const rig = makeHost();
   try {
     const h = ok(rig.engine.getHealth(), "health");

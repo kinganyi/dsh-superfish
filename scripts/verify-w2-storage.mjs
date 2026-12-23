@@ -66,8 +66,8 @@ await test("W2-1 fresh migrations: control v31 / memory v9 / corpus v5, 44 SQL f
   for (const kind of ["control", "memory", "corpus"]) {
     counts[kind] = readdirSync(join(MIG_ROOT, kind)).filter((f) => /^\d+_.+\.sql$/.test(f)).length;
   }
-  assert.deepEqual(counts, { control: 31, memory: 9, corpus: 4 });
-  assert.equal(counts.control + counts.memory + counts.corpus, 44, "44 migration files total");
+  assert.deepEqual(counts, { control: 45, memory: 9, corpus: 4 });
+  assert.equal(counts.control + counts.memory + counts.corpus, 58, "58 migration files total");
 
   const dir = makeTempDir("fresh");
   let st = null;
@@ -76,7 +76,7 @@ await test("W2-1 fresh migrations: control v31 / memory v9 / corpus v5, 44 SQL f
     const h = st.getMigrationHealth();
     assert.deepEqual([h.control.version, h.memory.version, h.corpus.version], [45, 9, 5]);
     assert.ok(h.control.ok && h.memory.ok && h.corpus.ok);
-    assert.equal(st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations").get().n, 31);
+    assert.equal(st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations").get().n, 45);
     assert.equal(st.memoryDb.prepare("SELECT count(*) AS n FROM mem_migrations").get().n, 9);
     assert.equal(st.corpusDb.prepare("SELECT count(*) AS n FROM corpus_migrations").get().n, 4);
 
