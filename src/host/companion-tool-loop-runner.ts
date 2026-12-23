@@ -539,6 +539,7 @@ export class CompanionToolLoopRunner {
     agentCtx.on("approval/request", this.loop.onApprovalRequest);
     agentCtx.systemPrompt?.section({
       name: COMPANION_TOOL_LOOP_RUNNER_SYSTEM_PROMPT_SECTION,
+      order: 0,
       text: COMPANION_TOOL_LOOP_RUNNER_SYSTEM_PROMPT_TEXT,
       interpolate: false,
     });
