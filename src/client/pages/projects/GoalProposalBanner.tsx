@@ -16,7 +16,7 @@ import { formatIso } from "../../utils/format.ts";
 
 function formatProposer(p: GoalProposalDto): string {
   if (p.proposedByKind === "human") {
-    return SUBJECT_ID_ZH[p.proposedById] ?? "您（所有者）";
+    return SUBJECT_ID_ZH[p.proposedById] ?? "我";
   }
   const kindZh = SUBJECT_KIND_ZH[p.proposedByKind] ?? "成员";
   const idZh = SUBJECT_ID_ZH[p.proposedById] ?? p.proposedById;
@@ -76,7 +76,7 @@ export function GoalProposalBanner(props: {
     props.onNotice(
       action === "approve"
         ? `已确认生效新版项目总目标「${proposal.title}」`
-        : `已退回项目总目标草案「${proposal.title}」，原有总目标保持不变`,
+        : `已退回目标草案「${proposal.title}」`,
     );
     await props.onChanged();
   };
@@ -88,7 +88,7 @@ export function GoalProposalBanner(props: {
         const comparing = Boolean(compareIds[p.proposalId]) && hasCurrentGoal;
         const isBusy = busyId === p.proposalId;
         const statusMeta = GOAL_PROPOSAL_STATUS_META[p.status] ?? {
-          label: "待您确认",
+          label: "待确认",
           tone: "warn" as const,
         };
 
@@ -112,7 +112,7 @@ export function GoalProposalBanner(props: {
                 <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
                   <Badge tone={statusMeta.tone}>{statusMeta.label}</Badge>
                   <strong style={{ fontSize: 13, color: "var(--sf-warn)" }}>
-                    项目经理起草了新的项目总目标（待您确认生效）
+                    新的项目目标草案
                   </strong>
                   <span style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
                     {p.baseVersion > 0 ? `基于第 ${p.baseVersion} 版修订` : "首版目标草案"}
@@ -169,7 +169,7 @@ export function GoalProposalBanner(props: {
                   </div>
                   <div style={{ display: "flex", flexDirection: "column", gap: 4, minWidth: 0 }}>
                     <span style={{ fontSize: 13, fontWeight: 600, color: "var(--sf-accent)" }}>
-                      拟生效新版草案（{p.title}）
+                      新版草案：{p.title}
                     </span>
                     <pre className="sf-pre" style={{ maxHeight: 240, background: "var(--sf-surface)", borderColor: "var(--sf-accent-border)" }}>
                       {p.proposedContent}
@@ -201,7 +201,7 @@ export function GoalProposalBanner(props: {
                 disabled={Boolean(busyId)}
                 onClick={() => void handleDecision(p, "approve")}
               >
-                <BusyLabel busy={isBusy} pending="处理中…">确认生效（写入新版目标）</BusyLabel>
+                <BusyLabel busy={isBusy} pending="处理中…">确认生效</BusyLabel>
               </button>
               <button
                 type="button"

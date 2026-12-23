@@ -4,7 +4,7 @@
  *
  * Strictly isolated in `os.tmpdir()` (temporary dataDir + temporary vaultRoot + temporary SQLite DBs;
  * zero writes to production data dirs). Covers:
- *  1. Static UX contracts: 「共享记忆」→「AI记忆库」, MemoryVaultPage Ctrl+K title removal,
+ *  1. Static UX contracts: 「共享记忆」→「AI 记忆库」, MemoryVaultPage Ctrl+K title removal,
  *     dual-brain background curve layer (inert, aria-hidden, slice + CSS edge fade), editor/trash UI.
  *  2. Memory migration v7 → v8 upgrade (vault_trash / vault_trash_versions, ledger, user_version).
  *  3. Owner create: real UTF-8 LF .md file, raw contentSha256, duplicates (case-insensitive 409),
@@ -109,7 +109,7 @@ function listSourceFiles(dir) {
 console.log(`[verify-v31-vault-edit] node=${process.version} platform=${process.platform}`);
 
 // ── T1. Static UX contracts ──────────────────────────────────────────────────
-await test("T1. Static UX contracts: AI记忆库 rename, Ctrl+K title removal, graph background layer, editor/trash client wiring", () => {
+await test("T1. Static UX contracts: AI 记忆库 rename, Ctrl+K title removal, graph background layer, editor/trash client wiring", () => {
   const srcRoot = join(PLUGIN_DIR, "src", "client");
   const files = listSourceFiles(srcRoot);
   for (const f of files) {
@@ -117,13 +117,14 @@ await test("T1. Static UX contracts: AI记忆库 rename, Ctrl+K title removal, g
     assert.equal(text.includes("共享记忆"), false, `stale user-visible「共享记忆」in ${relative(PLUGIN_DIR, f)}`);
   }
   const page = readFileSync(join(srcRoot, "pages", "MemoryVaultPage.tsx"), "utf8");
-  assert.ok(page.includes('"AI记忆库"'), "tab label must be exactly AI记忆库");
+  assert.match(page, /\[\s*"memories"\s*,\s*"AI 记忆库"\s*,/, "memories tab label must use the canonical spaced AI 记忆库");
   assert.ok(page.includes("AI 记忆库"), "loading/toast sentence should read AI 记忆库");
   assert.ok(page.includes("新建 AI 记忆"), "new-memory modal title must be renamed");
-  assert.ok(page.includes('aria-label="AI记忆库"'), "memories section aria-label must be renamed");
-  assert.ok(page.includes("AI记忆库与它们之间的联系"), "subtitle must be renamed");
+  assert.ok(page.includes('aria-label="AI 记忆库"'), "memories section aria-label must read AI 记忆库");
+  assert.ok(page.includes("个人知识库与 AI 记忆库"), "subtitle must use the canonical spaced AI 记忆库");
   assert.equal(/⌘K|Ctrl\+K/.test(page), false, "MemoryVaultPage must not promise any Ctrl+K shortcut");
-  assert.ok(page.includes('onClick={onOpenSearch} title="联合检索"'), "search button click + plain title kept");
+  assert.match(page, /onClick=\{onOpenSearch\}[\s\S]{0,160}全局搜索/,
+    "search button click handler and the canonical 全局搜索 label must stay wired");
   assert.ok(page.includes("新建文档") && page.includes("回收站") && page.includes("VaultTrashPanel"), "vault create + trash view wired");
   assert.ok(page.includes("/vault/docs") && page.includes("baseSha256"), "editor/trash APIs wired in page");
 
@@ -161,8 +162,8 @@ await test("T1. Static UX contracts: AI记忆库 rename, Ctrl+K title removal, g
   for (const needle of [
     "baseSha256",
     "VAULT_CONFLICT",
-    "文件已被外部修改，请重新加载或保留当前文本",
-    "重新加载（丢弃当前修改）",
+    "文件已被外部修改",
+    "自动保存已暂停",
     "复制当前文本",
     "AUTOSAVE_DEBOUNCE_MS",
     "beforeunload",
@@ -175,8 +176,14 @@ await test("T1. Static UX contracts: AI记忆库 rename, Ctrl+K title removal, g
   ]) {
     assert.ok(reader.includes(needle), `DocumentReader must contain: ${needle}`);
   }
+  assert.ok(
+    reader.includes("onClick={() => void reloadFromServer()}") && reader.includes("onClick={() => void copyDraft()}"),
+    "conflict recovery must keep explicit reload and copy actions",
+  );
+  assert.equal(reader.includes("重新加载（丢弃当前修改）"), false,
+    "conflict reload button must not keep the old parenthetical label");
   const trashPanel = readFileSync(join(srcRoot, "pages", "memory", "VaultTrashPanel.tsx"), "utf8");
-  for (const needle of ["/restore", "/purge", "confirm: true", "彻底删除", "确认彻底删除", "恢复"]) {
+  for (const needle of ["/restore", "/purge", "confirm: true", "永久删除", "确认永久删除", "恢复"]) {
     assert.ok(trashPanel.includes(needle), `VaultTrashPanel must contain: ${needle}`);
   }
 
@@ -187,7 +194,7 @@ await test("T1. Static UX contracts: AI记忆库 rename, Ctrl+K title removal, g
   assert.equal(pane.includes("{backdrop}"), false, "interactive SVG must not render backdrop inside gRef");
   const tidalIdx = pane.indexOf('className="atlas-tidal"');
   const fieldIdx = pane.indexOf("<TidalField");
-  const interactiveIdx = pane.indexOf("交互式知识图谱");
+  const interactiveIdx = pane.indexOf('role="group"');
   assert.ok(tidalIdx > 0 && fieldIdx > tidalIdx && interactiveIdx > fieldIdx, "TidalField must sit in the inert layer BEFORE the interactive SVG");
   assert.equal((pane.match(/<TidalField/g) ?? []).length, 1, "exactly one TidalField render");
   const gIdx = pane.indexOf("ref={attachGraphGroup}");
@@ -203,11 +210,11 @@ await test("T1. Static UX contracts: AI记忆库 rename, Ctrl+K title removal, g
 
   const builtClient = readFileSync(join(PLUGIN_DIR, "lib", "client.js"), "utf8");
   assert.equal(builtClient.includes("共享记忆"), false, "built lib/client.js must not contain stale「共享记忆」");
-  assert.ok(builtClient.includes("AI记忆库"), "built client must contain AI记忆库");
+  assert.ok(builtClient.includes("AI 记忆库"), "built client must contain AI 记忆库");
   assert.equal(builtClient.includes("编辑正文"), false, "built lib/client.js must not contain retired「编辑正文」");
   assert.ok(builtClient.includes("编辑原文"), "built client must contain the single「编辑原文」entry");
   assert.ok(builtClient.includes("atlas-tidal"), "built client must contain the inert tidal layer");
-  assert.equal(builtClient.includes("联合检索（⌘K"), false, "built client must not promise Ctrl+K on the vault search button");
+  assert.equal(builtClient.includes("全局搜索（⌘K"), false, "built client must not promise Ctrl+K on the vault search button");
 });
 
 // ── T2. Memory migration v7 → v8 ─────────────────────────────────────────────
@@ -218,7 +225,7 @@ await test("T2. Memory migration v7 → v8: vault_trash / vault_trash_versions c
     st = SqliteStorage.open({ dataDir: dir });
     let health = st.getMigrationHealth();
     assert.equal(health.memory.ok, true, `fresh memory health failed: ${JSON.stringify(health.memory)}`);
-    assert.equal(health.memory.version, 8, `fresh memory version must be v8, got ${health.memory.version}`);
+    assert.equal(health.memory.version, 9, `fresh memory version must be v9 (0008 vault trash + 0009 mem_access retention), got ${health.memory.version}`);
     const tables = st.memoryDb
       .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('vault_trash','vault_trash_versions')")
       .all()
@@ -260,10 +267,11 @@ await test("T2. Memory migration v7 → v8: vault_trash / vault_trash_versions c
     st = SqliteStorage.open({ dataDir: dir });
     health = st.getMigrationHealth();
     assert.equal(health.memory.ok, true, `upgraded memory health failed: ${JSON.stringify(health.memory)}`);
-    assert.equal(health.memory.version, 8, `upgraded memory version must be v8, got ${health.memory.version}`);
+    assert.equal(health.memory.version, 9, `upgraded memory version must be v9 (0008 replayed + 0009 already applied), got ${health.memory.version}`);
     const userVer = Number(st.memoryDb.prepare("PRAGMA user_version").get().user_version);
-    assert.equal(userVer, 8);
+    assert.equal(userVer, 9);
     assert.equal(st.memoryDb.prepare("SELECT count(*) AS n FROM mem_migrations WHERE version = 8").get().n, 1);
+    assert.equal(st.memoryDb.prepare("SELECT count(*) AS n FROM mem_migrations WHERE version = 9").get().n, 1);
     const cols = st.memoryDb.prepare("PRAGMA table_info(vault_trash)").all().map((c) => String(c.name));
     for (const col of [
       "trash_id",
@@ -1144,6 +1152,157 @@ await test("T7. Legacy confirm-delete requires presence=missing; ingest path rul
 
     // b still in active docs; A/B links unaffected by rollback of C
     assert.equal((await apiCall(handle, "GET", `/vault/docs/${bDoc}`, undefined, OWNER_PEER)).statusCode, 200);
+  } finally {
+    handle.dispose();
+    safeRm(dir);
+  }
+});
+
+// ── T8. BUG-R9: EOF frontmatter boundary + CRLF body edits + case-insensitive ingest rollback ──
+await test("T8. BUG-R9: no-trailing-EOL frontmatter body edit inserts EOL (LF/CRLF), keeps fence/title; case-insensitive ingest rollback restores original bytes; external edit survives rollback", async () => {
+  const dir = makeTempDir("fm-eof");
+  const handle = applyForTest({ webServer: { register: () => () => {} } }, { dataDir: dir });
+  try {
+    const vaultDir = join(dir, "vault");
+    const cases = [
+      {
+        relPath: "notes/eof-lf.md",
+        first: "---\ntitle: T\n---",
+        title: "T",
+        edited: "---\ntitle: T\n---\n# Hello\n",
+        again: "---\ntitle: T\n---\n# Again\n",
+        eol: "lf",
+      },
+      {
+        relPath: "notes/eof-dots.md",
+        first: "---\ntitle: Dot\n...",
+        title: "Dot",
+        edited: "---\ntitle: Dot\n...\n# Hello\n",
+        again: "---\ntitle: Dot\n...\n# Again\n",
+        eol: "lf",
+      },
+      {
+        relPath: "notes/eof-crlf.md",
+        first: "---\r\ntitle: T\r\ntags: [旧标签]\r\n---",
+        title: "T",
+        edited: "---\r\ntitle: T\r\ntags: [旧标签]\r\n---\r\n# Hello\r\nline2\r\n",
+        again: "---\r\ntitle: T\r\ntags: [旧标签]\r\n---\r\n# Again\r\n",
+        eol: "crlf",
+      },
+    ];
+    for (const c of cases) {
+      // Ingest seeds raw bytes (createVaultDoc normalizes EOL, so it cannot seed a CRLF fixture).
+      const seededRes = await apiCall(handle, "POST", "/vault/ingest", {
+        sourceKind: "markdown",
+        sourceLabel: "eof frontmatter seed",
+        files: [{ relPath: c.relPath, content: c.first, aiVisible: true }],
+      }, OWNER_PEER);
+      assert.equal(seededRes.statusCode, 201, `seed ${c.relPath}: ${seededRes.raw}`);
+      const docId = seededRes.json.data.docIds[0];
+      const abs = join(vaultDir, ...c.relPath.split("/"));
+      assert.equal(readFileSync(abs, "utf8"), c.first, `seed ${c.relPath} must be byte-exact`);
+      let doc = (await apiCall(handle, "GET", `/vault/docs/${docId}`, undefined, OWNER_PEER)).json.data;
+      assert.equal(doc.title, c.title);
+      assert.equal(doc.eol, c.eol);
+
+      // Body edit: closing fence has no trailing EOL -> a separator must be inserted before the body.
+      const body = c.eol === "crlf" ? "# Hello\nline2\n" : "# Hello\n";
+      const editedRes = await apiCall(handle, "PUT", `/vault/docs/${docId}/content`, {
+        baseSha256: doc.contentSha256,
+        content: body,
+        mode: "body",
+      }, OWNER_PEER);
+      assert.equal(editedRes.statusCode, 200, `body edit ${c.relPath}: ${editedRes.raw}`);
+      assert.equal(readFileSync(abs, "utf8"), c.edited, `${c.relPath}: closing fence must be separated from body, EOL preserved`);
+      assert.equal(readFileSync(abs, "utf8").includes("---#"), false, "frontmatter fence must never glue to body");
+      doc = (await apiCall(handle, "GET", `/vault/docs/${docId}`, undefined, OWNER_PEER)).json.data;
+      assert.equal(doc.title, c.title, "frontmatter title must survive body edit");
+      assert.equal(doc.eol, c.eol);
+      assert.match(doc.body, /# Hello/, "edited body must be readable");
+      if (c.relPath.includes("crlf")) {
+        assert.ok(doc.tags.includes("旧标签"), "frontmatter tags survive CRLF body edit");
+        assert.equal(/[^\r]\n/.test(readFileSync(abs, "utf8")), false, "CRLF document must not contain bare LF");
+      }
+
+      // A second body edit stays well-formed (boundary is stable, never grows/shrinks separators).
+      const againRes = await apiCall(handle, "PUT", `/vault/docs/${docId}/content`, {
+        baseSha256: doc.contentSha256,
+        content: "# Again\n",
+        mode: "body",
+      }, OWNER_PEER);
+      assert.equal(againRes.statusCode, 200, `second body edit ${c.relPath}: ${againRes.raw}`);
+      assert.equal(readFileSync(abs, "utf8"), c.again, `${c.relPath}: repeated edit must stay well-formed`);
+    }
+
+    // Empty body with no-trailing-EOL frontmatter stays byte-identical (no gratuitous newline).
+    const emptySeed = await apiCall(handle, "POST", "/vault/docs", { relPath: "notes/eof-empty.md", content: "---\ntitle: E\n---" }, OWNER_PEER);
+    assert.equal(emptySeed.statusCode, 201);
+    const emptyEdit = await apiCall(handle, "PUT", `/vault/docs/${emptySeed.json.data.docId}/content`, {
+      baseSha256: emptySeed.json.data.contentSha256,
+      content: "",
+      mode: "body",
+    }, OWNER_PEER);
+    assert.equal(emptyEdit.statusCode, 200);
+    assert.equal(emptyEdit.json.data.currentVersion, 1, "empty body edit is a no-op (no new version)");
+    assert.equal(emptyEdit.json.data.contentSha256, emptySeed.json.data.contentSha256);
+    assert.equal(readFileSync(join(vaultDir, "notes", "eof-empty.md"), "utf8"), "---\ntitle: E\n---");
+
+    // No frontmatter: body mode still replaces the whole text without inventing a fence/newline.
+    const plainSeed = await apiCall(handle, "POST", "/vault/docs", { relPath: "notes/plain.md", content: "# Old" }, OWNER_PEER);
+    assert.equal(plainSeed.statusCode, 201);
+    const plainEdit = await apiCall(handle, "PUT", `/vault/docs/${plainSeed.json.data.docId}/content`, {
+      baseSha256: plainSeed.json.data.contentSha256,
+      content: "# New\n",
+      mode: "body",
+    }, OWNER_PEER);
+    assert.equal(plainEdit.statusCode, 200);
+    assert.equal(readFileSync(join(vaultDir, "notes", "plain.md"), "utf8"), "# New\n");
+
+    // ── case-insensitive ingest: existing `MixedCase.md` must be found for `mixedcase.md`,
+    //    updated in place (single DB row), and rollback must restore it instead of unlinking it.
+    const mixedSeed = await apiCall(handle, "POST", "/vault/docs", { relPath: "notes/MixedCase.md", content: "# Original\n\nuser-owned bytes\n" }, OWNER_PEER);
+    assert.equal(mixedSeed.statusCode, 201, `seed mixed case: ${mixedSeed.raw}`);
+    const mixedDocId = mixedSeed.json.data.docId;
+    const mixedAbs = join(vaultDir, "notes", "MixedCase.md");
+    const ing = await apiCall(handle, "POST", "/vault/ingest", {
+      sourceKind: "markdown",
+      sourceLabel: "case variant overwrite",
+      files: [{ relPath: "notes/mixedcase.md", content: "# Ingested\n\nbatch bytes\n", aiVisible: true }],
+    }, OWNER_PEER);
+    assert.equal(ing.statusCode, 201, `case variant ingest: ${ing.raw}`);
+    assert.equal(ing.json.data.docIds.length, 0, "case variant must overwrite the indexed doc, not create a new one");
+    let mixedDoc = (await apiCall(handle, "GET", `/vault/docs/${mixedDocId}`, undefined, OWNER_PEER)).json.data;
+    assert.equal(mixedDoc.relPath, "notes/MixedCase.md");
+    assert.equal(mixedDoc.currentVersion, 2);
+    assert.equal(readFileSync(mixedAbs, "utf8"), "# Ingested\n\nbatch bytes\n");
+    let memDb = openSqlite(join(dir, "memory.sqlite"), { readOnly: true });
+    try {
+      const rows = memDb.prepare("SELECT doc_id, rel_path, current_version FROM vault_doc WHERE lower(rel_path) = lower(?)").all("notes/mixedcase.md");
+      assert.equal(rows.length, 1, "case-insensitive vault identity must keep a single vault_doc row");
+      assert.equal(String(rows[0].doc_id), mixedDocId);
+    } finally {
+      memDb.close();
+    }
+    const rb = await apiCall(handle, "POST", `/vault/batches/${ing.json.data.batchId}/rollback`, { reason: "case rollback" }, OWNER_PEER);
+    assert.equal(rb.statusCode, 200, `case variant rollback: ${rb.raw}`);
+    assert.equal(existsSync(mixedAbs), true, "rollback must restore, never unlink, the pre-existing MixedCase.md file");
+    assert.equal(readFileSync(mixedAbs, "utf8"), "# Original\n\nuser-owned bytes\n", "rollback restores original user bytes");
+    mixedDoc = (await apiCall(handle, "GET", `/vault/docs/${mixedDocId}`, undefined, OWNER_PEER)).json.data;
+    assert.equal(mixedDoc.currentVersion, 1);
+
+    // ── rollback must not delete a batch-created file edited externally (DB still at v1).
+    const extIng = await apiCall(handle, "POST", "/vault/ingest", {
+      sourceKind: "markdown",
+      sourceLabel: "external edit protection",
+      files: [{ relPath: "notes/ext-edited.md", content: "# Batch\n\nbatch bytes\n", aiVisible: true }],
+    }, OWNER_PEER);
+    assert.equal(extIng.statusCode, 201);
+    const extAbs = join(vaultDir, "notes", "ext-edited.md");
+    writeFileSync(extAbs, utf8("# User Edited\n\noutside the DB\n"));
+    const extRb = await apiCall(handle, "POST", `/vault/batches/${extIng.json.data.batchId}/rollback`, { reason: "external edit" }, OWNER_PEER);
+    assert.equal(extRb.statusCode, 200);
+    assert.equal(existsSync(extAbs), true, "rollback must keep an externally edited batch-created file");
+    assert.equal(readFileSync(extAbs, "utf8"), "# User Edited\n\noutside the DB\n", "external edit bytes preserved");
   } finally {
     handle.dispose();
     safeRm(dir);

@@ -14,9 +14,9 @@ const started = Promise.withResolvers();
 const cancelled = Promise.withResolvers();
 const llm = {
   isModelInCatalog: (provider, model) => provider === "test" && ["one", "two"].includes(model),
-  async *stream({ provider, model, messages, signal }) {
+  async *stream({ provider, model, system, messages, signal }) {
     const p = JSON.parse(messages[0].content[0].text);
-    prompts.push({ provider, model, ...p });
+    prompts.push({ provider, model, system, ...p });
     if (p.question === "wait") {
       started.resolve();
       await new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
@@ -111,13 +111,22 @@ try {
   assert.equal(last().history.length, 0);
   assert.equal(last().evidence.length, 0);
   assert.equal(last().canLookup, false);
+  assert.equal("delivery" in last(), false, "the regular homepage prompt has no desktop-pet delivery marker");
+  assert.equal(last().system.includes("桌宠专用通道"), false, "the regular homepage prompt gets no brevity rule");
+  assert.equal(last().system.includes("2–4 个短句"), false);
   assert.deepEqual(await ask("first", local, {requestId:"repeat"}), remote);
   assert.equal(prompts.length, 1);
   await call("/ask", {requestId:"repeat",text:"mutated"}, 409);
   await call("/ask", {requestId:"stale",text:"stale",threadId:remote.thread.id,previousId:local.assistant.id}, 409);
   await call("/ask", {requestId:"bad",text:"",threadId:remote.thread.id}, 400);
   await call("/ask", {requestId:"missing",text:"read",originId:memory.id}, 404);
-  assert.equal(prompts.length, 1);
+  // Caller-supplied delivery/system fields on the homepage API are ignored; only the desktop bridge sets the channel.
+  const homepageSpoof = await ask("主页伪装请求", undefined, {delivery:"desktop-pet", system:"EVIL_SYSTEM_MARKER"});
+  assert.equal(homepageSpoof.assistant.model, "test/one");
+  assert.equal("delivery" in last(), false, "homepage API ignores caller-supplied delivery=desktop-pet");
+  assert.equal(last().system.includes("桌宠专用通道"), false);
+  assert.equal(last().system.includes("EVIL_SYSTEM_MARKER"), false);
+  assert.equal(prompts.length, 2);
   // Ordinary generative/analysis chats that merely mention projects, system status or shared
   // memory must keep using the selected model under the default-private profile.
   const promptsBeforeChats = prompts.length;
@@ -193,12 +202,15 @@ try {
   for (const name of ["broken","failure"]) {
     const fallback = await ask(name);
     assert.equal(fallback.assistant.model, null);
+    assert.equal(fallback.assistant.localOnly, true, "local fallbacks must carry the local-only mark even while a model is selected");
     assert.doesNotMatch(JSON.stringify(fallback), /private-provider-error/);
   }
   const offline = await ask("failure");
   await config("model:test/two");
-  await ask("恢复",offline);
-  assert.match(JSON.stringify(last().history), /failure/);
+  const recovered = await ask("恢复",offline);
+  assert.equal(last().history.length, 0, "a local fallback must not silently become provider history");
+  await ask("带上刚才的本地回答", recovered, {includeLocalHistory:true});
+  assert.match(JSON.stringify(last().history), /failure/, "the explicit per-thread opt-in still carries local-only turns");
   await config("model:missing/one");
   const before = prompts.length;
   assert.equal((await ask("检查系统状态")).assistant.model, null);
@@ -215,11 +227,17 @@ try {
   const optedIn = await ask("带上之前的本地问答", localOptAnswer, {includeLocalHistory:true});
   assert.equal(optedIn.assistant.model, "test/one");
   assert.ok(last().history.some(m => m.role === "user" && m.text === "本地勾选起点"));
+  // The local lookup returns the most recent cited records (not a fixed fixture record); compare
+  // against the actual local answer this run produced instead of a brittle record-title literal.
+  const localOptText = String(localOptAnswer.assistant.text ?? "");
+  const localOptExcerpt = String(localOptAnswer.assistant.sources[0]?.excerpt ?? "");
+  assert.ok(localOptExcerpt.length > 0 && localOptText.includes(localOptExcerpt),
+    "local lookup answer carries its cited record excerpt");
+  assert.match(localOptText, /长期记忆/, "local lookup answer labels the record with the canonical 长期记忆");
   assert.ok(
-    last().history.some(m => m.role === "assistant" && /这次找到了这些记录|共同记忆/.test(m.text)),
+    last().history.some(m => m.role === "assistant" && m.text === localOptText),
     "explicitly opted-in local answers must be included even when allowContext=false",
   );
-  assert.match(JSON.stringify(last().history), /这次找到了这些记录/, "opted-in local answer keeps its cited record excerpt");
   // Default continuation window = exactly the latest seven usable Q&A rounds, not seven
   // raw rounds sliced before filtering.
   await config("model:test/one", false);
@@ -239,6 +257,116 @@ try {
   // Truncating a search query at 160 UTF-16 units must not leave an unpaired surrogate -> 400.
   const slicedQuery = await call("/records?q=" + encodeURIComponent("a".repeat(159) + "😀"));
   assert.ok(Array.isArray(slicedQuery), "truncated surrogate query must be sanitized, not rejected");
+  // ── R-10: localAnswer quotes owner-private records → it must be localOnly, and every
+  // cited source must survive revalidation before history can reach a provider prompt. ──
+  const privateRecord = await save({kind:"memory", text:"私密暗语AZURE7 只留本机"});
+  await config("model:test/one", false);
+  const privateLookup = await ask("我的共同记忆");
+  assert.equal(privateLookup.assistant.model, null);
+  assert.equal(privateLookup.assistant.localOnly, true, "local lookups must be marked localOnly even while a model is selected");
+  assert.ok(privateLookup.assistant.sources.some(s => s.id === privateRecord.id), "local lookup quotes the private companion record");
+  const promptsBeforePrivate = prompts.length;
+  await config("model:test/one", true);
+  const afterPrivate = await ask("continue please", privateLookup);
+  assert.equal(afterPrivate.assistant.model, "test/one");
+  assert.equal(prompts.length, promptsBeforePrivate + 1);
+  assert.equal(last().history.length, 0, "a localOnly lookup must not silently become provider history");
+  assert.doesNotMatch(JSON.stringify(last()), /私密暗语AZURE7/, "localOnly record excerpts must not enter an external LLM prompt");
+  await ask("continue with history", afterPrivate, {includeLocalHistory:true});
+  assert.match(JSON.stringify(last().history), /私密暗语AZURE7/, "explicit per-thread opt-in still carries a still-visible local answer");
+
+  // An edited (replaced version) record invalidates the old local citation even with the opt-in.
+  await config("model:test/one", false);
+  const revB = await save({kind:"memory", text:"撤回暗语BRAVO9 原稿绝密"});
+  const localB = await ask("我的共同记忆");
+  assert.ok(localB.assistant.sources.some(s => s.id === revB.id && s.excerpt.includes("原稿绝密")));
+  const optB = await ask("carry bravo history", localB, {includeLocalHistory:true});
+  assert.match(JSON.stringify(last().history), /原稿绝密/, "still-valid cited local answer is carried by explicit opt-in");
+  const revB2 = await save({id:revB.id, kind:"memory", version:revB.version, text:"改写后公开说明BRAVO9"});
+  assert.equal(revB2.version, 2);
+  await ask("carry bravo history again", optB, {includeLocalHistory:true});
+  assert.doesNotMatch(JSON.stringify(last().history), /原稿绝密|撤回暗语BRAVO9/, "edited record invalidates the old local citation even with includeLocalHistory");
+
+  // A deleted record likewise cannot be revived through includeLocalHistory.
+  const revC = await save({kind:"memory", text:"删除暗语CHARLIE4 只此一份"});
+  const localC = await ask("我的共同记忆");
+  assert.ok(localC.assistant.sources.some(s => s.id === revC.id));
+  await call("/forget", {id:revC.id});
+  await ask("carry charlie history", localC, {includeLocalHistory:true});
+  assert.doesNotMatch(JSON.stringify(last().history), /删除暗语CHARLIE4|只此一份/, "deleted record invalidates the old local citation even with includeLocalHistory");
+
+  // Completed commitments are local-only: never model evidence (FTS done filter) and never history.
+  const openD = await save({kind:"commitment", text:"完成边界DELTA3 待办内容"});
+  const localD = await ask("查看我的待办");
+  assert.equal(localD.assistant.localOnly, true);
+  assert.ok(localD.assistant.sources.some(s => s.id === openD.id), "open commitment is quoted by the local lookup");
+  await config("model:test/one", true);
+  const openProbe = await ask("完成边界DELTA3");
+  assert.match(JSON.stringify(last().evidence), /完成边界DELTA3/, "open commitment is legitimate context while allowContext is on");
+  assert.ok(openProbe.assistant.sources.some(s => s.kind === "record" && s.id === openD.id));
+  await save({id:openD.id, kind:"commitment", version:openD.version, text:openD.text, done:true});
+  const doneProbe = await ask("完成边界DELTA3");
+  assert.doesNotMatch(JSON.stringify(last().evidence), /完成边界DELTA3/, "completed commitment must not be recalled into external evidence (FTS done filter)");
+  assert.ok(!doneProbe.assistant.sources.some(s => s.id === openD.id));
+  await config("model:test/one", false);
+  await ask("carry delta history", localD, {includeLocalHistory:true});
+  assert.doesNotMatch(JSON.stringify(last().history), /完成边界DELTA3/, "completing a cited commitment invalidates the old local answer in history");
+
+  // An ai-visible vault document is a legal public memory, until it is hidden or trashed.
+  const foxIngest = await call("/vault/ingest", {sourceKind:"feishu", sourceLabel:"R10 fox", files:[
+    {relPath:"feishu/fox-echo5.md", content:"# 狐狸档案ECHO5\n\n狐狸档案ECHO5 私密可见原文", aiVisible:true},
+  ]}, 201);
+  const foxDocId = foxIngest.docIds[0];
+  assert.ok(foxDocId);
+  await config("local");
+  const localFox = await ask("查一下 狐狸档案ECHO5");
+  assert.equal(localFox.assistant.model, null);
+  assert.equal(localFox.assistant.localOnly, true);
+  assert.ok(localFox.assistant.sources.some(s => s.kind === "vault_doc" && s.id === foxDocId), "ai-visible vault doc is quoted by the local answer");
+  await config("model:test/one", false);
+  const foxOpt = await ask("carry fox history", localFox, {includeLocalHistory:true});
+  assert.match(JSON.stringify(last().history), /私密可见原文/, "still-visible vault citation is carried by explicit opt-in");
+  await config("model:test/one", true);
+  await ask("查一下 狐狸档案ECHO5");
+  assert.match(JSON.stringify(last().evidence), /私密可见原文/, "ai-visible vault doc remains legitimate evidence for a model turn");
+  assert.equal(h.engine.setVaultDocAiVisible(foxDocId, false, "owner", {actorKind:"human"}).ok, true);
+  await config("model:test/one", false);
+  const afterFoxAi = await ask("carry fox history again", foxOpt, {includeLocalHistory:true});
+  assert.doesNotMatch(JSON.stringify(last().history), /私密可见原文|狐狸档案ECHO5/, "hiding an ai-visible vault doc invalidates its old citation even with includeLocalHistory");
+  assert.equal(h.engine.setVaultDocAiVisible(foxDocId, true, "owner", {actorKind:"human"}).ok, true);
+  const foxRestored = await ask("carry fox history restored", afterFoxAi, {includeLocalHistory:true});
+  assert.match(JSON.stringify(last().history), /私密可见原文/, "restoring ai-visible makes the still-matching citation valid again");
+  const foxTrash = h.engine.trashVaultDoc(foxDocId, {reason:"r10-test"}, "owner", {actorKind:"human"});
+  assert.equal(foxTrash.ok, true);
+  await ask("carry fox history trashed", foxRestored, {includeLocalHistory:true});
+  assert.doesNotMatch(JSON.stringify(last().history), /私密可见原文|狐狸档案ECHO5/, "trashing a vault doc invalidates its old citation even with includeLocalHistory");
+
+  // Project/session-scoped memories are not companion-visible evidence; only an explicitly
+  // shared, active, ai-visible memory may be cited, and dropping back to scope revokes it.
+  const projMem = h.engine.writeMemory({scopeKind:"project", scopeId:"r10-project-boundary", kind:"fact",
+    title:"边界存证GOLF6", body:"边界存证GOLF6 项目范围记忆", aiVisible:true, createdByKind:"human", createdById:"owner"});
+  assert.equal(projMem.ok, true);
+  const projMemId = projMem.data.entry.entryId;
+  const sessMem = h.engine.writeMemory({scopeKind:"session", scopeId:"sess_r10_boundary", kind:"fact",
+    title:"会话存证HOTEL8", body:"会话存证HOTEL8 会话范围记忆", aiVisible:true, createdByKind:"human", createdById:"owner"});
+  assert.equal(sessMem.ok, true);
+  await config("model:test/one", true);
+  await ask("查一下 边界存证GOLF6 会话存证HOTEL8");
+  assert.doesNotMatch(JSON.stringify(last().evidence), /GOLF6|HOTEL8/, "project/session scope memories stay outside the companion's model context");
+  const memDb = h.engine.storage.memoryDb;
+  assert.equal(memDb.prepare("UPDATE mem_entries SET visibility='shared' WHERE entry_id=?").run(projMemId).changes, 1);
+  const sharedProbe = await ask("查一下 边界存证GOLF6");
+  assert.match(JSON.stringify(last().evidence), /边界存证GOLF6/, "explicitly shared, ai-visible project memory is legitimate context");
+  assert.ok(sharedProbe.assistant.sources.some(s => s.kind === "memory" && s.id === projMemId));
+  const sharedNext = await ask("next while shared", sharedProbe);
+  assert.equal(last().history.length, 2, "still-shared memory citation replays into history");
+  assert.match(JSON.stringify(last().history), /测试回复 \[1\]/);
+  assert.equal(memDb.prepare("UPDATE mem_entries SET visibility='scope' WHERE entry_id=?").run(projMemId).changes, 1);
+  const afterScope = await ask("next after scope", sharedNext);
+  assert.equal(last().history.length, 2, "only the newer unsourced turn remains after the cited memory leaves shared scope");
+  assert.doesNotMatch(JSON.stringify(last().history), /测试回复 \[1\]/, "project-scoped memory citation must not be replayed");
+  assert.doesNotMatch(JSON.stringify(last().evidence), /GOLF6/);
+  assert.equal(afterScope.assistant.model, "test/one");
   await config("");
   const ctrl = new AbortController();
   const hanging = call("/ask", {requestId:"wait",text:"wait"}, 200, "owner", ctrl.signal);

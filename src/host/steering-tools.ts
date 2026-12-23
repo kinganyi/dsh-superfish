@@ -14,6 +14,7 @@
  */
 import type { CorpusIngestClient } from "../app/corpus-ingest-client.ts";
 import type { EffectsOutbox } from "../app/effects-outbox.ts";
+import { isSubagentExecContext } from "../app/host-session-identity.ts";
 import type {
   DshWorkspaceRegistryFullLike,
   SteeringDispatcher,
@@ -33,6 +34,7 @@ import type { HostContextLike } from "./host-ctx.ts";
 import { buildMemoryToolDefinitions } from "./memory-tools.ts";
 import { buildNotifyToolDefinitions } from "./notify-tools.ts";
 import type { QuestionRouterController } from "./question-waterfall.ts";
+import { resolveSessionMembership } from "./session-membership.ts";
 import { buildSessionToolDefinitions } from "./session-tools.ts";
 import {
   DEFAULT_TOOL_OUTPUT,
@@ -66,6 +68,11 @@ export interface SteeringCoreToolsDeps {
   readonly questionRouter: QuestionRouterController;
   readonly outbox?: EffectsOutbox;
 }
+
+const POST_STEERING_MEMBERSHIP_REQUIRED_MESSAGE =
+  "当前会话未绑定该项目的有效成员岗位，不能以成员身份向项目推进组发言或触发派单。会话归入项目或工作线不等于成为成员；请由所有者在「项目 → 管理 → 花名册」为当前会话指派岗位（新席位或明确改绑），或改用已绑定岗位的会话。";
+const POST_STEERING_MEMBERSHIP_REQUIRED_HINT =
+  "会话已退役、归档、关闭、属于其他项目或目标项目未处于 active 状态时同样会被拒绝；可先查看 superfish_get_project_roster 或会话列表确认 hostSessionId 与岗位。";
 
 export interface SteeringToolsDeps extends SteeringCoreToolsDeps {
   readonly steeringDispatcher?: SteeringDispatcher;
@@ -403,7 +410,7 @@ export function buildSteeringCoreToolDefinitions(
                 return toolErrorResponse(
                   "superfish_escalate_question",
                   "ROLE_PERMISSION_DENIED",
-                  "工单已处于待项目经理处理态，仅该项目活跃项目经理（PM）有权升级给人类所有者",
+                  "工单已处于待项目经理处理态，仅该项目活跃项目经理（PM）有权升级给你本人",
                 );
               }
             } else if (!isDesignatedLeader && !isStreamLeader && !isActivePm) {
@@ -493,7 +500,7 @@ export function buildSteeringCoreToolDefinitions(
           },
           threadId: {
             type: "string",
-            description: "可选：讨论串 ID，回复项目推进组已有消息时务必携带相同 threadId",
+            description: "可选：讨论串 ID，回复项目推进组已有消息时务必携带相同讨论串 ID",
           },
           hopCount: {
             type: "integer",
@@ -513,7 +520,7 @@ export function buildSteeringCoreToolDefinitions(
           exec,
           args.botId,
           "superfish_post_steering",
-          { defaultFallback: "BOT" },
+          { sensitive: true, defaultFallback: "BOT" },
         );
         if (!actor.ok) {
           return toolErrorResponse("superfish_post_steering", actor.error, actor.message);
@@ -570,6 +577,33 @@ export function buildSteeringCoreToolDefinitions(
           });
         }
         const roomId = detail.data.steeringRoom.roomId;
+        // Strict real-host membership gate: the authenticated session must still be an active
+        // root session whose exact active seat is bound to this project and BOT. Must run before
+        // hop calculation / message persistence / dispatch, and rejects record-only mentions too.
+        // Membership denial is NOT identity spoofing and must not write an actor_spoof audit.
+        if (actor.hostSessionId) {
+          const gate = isSubagentExecContext(exec)
+            ? ({ ok: false, reason: "SESSION_NOT_ROOT" } as const)
+            : resolveSessionMembership(deps.engine, {
+                hostSessionId: actor.hostSessionId,
+                projectId: detail.data.project.projectId,
+                sessionUid: actor.sessionUid,
+                botId: actor.actorId,
+              });
+          if (!gate.ok) {
+            return toolErrorResponse(
+              "superfish_post_steering",
+              "MEMBERSHIP_REQUIRED",
+              POST_STEERING_MEMBERSHIP_REQUIRED_MESSAGE,
+              {
+                hint: POST_STEERING_MEMBERSHIP_REQUIRED_HINT,
+                reason: gate.reason,
+                projectKey: detail.data.project.key,
+                hostSessionId: actor.hostSessionId,
+              },
+            );
+          }
+        }
         const kind = ["broadcast", "handoff", "status", "decision"].includes(String(args.kind))
           ? (String(args.kind) as "broadcast" | "handoff" | "status" | "decision")
           : "status";

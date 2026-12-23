@@ -33,7 +33,7 @@ export async function tryHandleProjectsRoutes(rctx: RouteContext): Promise<boole
     const b = parsedBody.body;
     const typeVal = String(b.type ?? "mixed");
     if (!["code", "content", "ops", "mixed"].includes(typeVal)) {
-      rctx.sendJson(400, false, null, { code: "INVALID_TYPE", message: "Invalid project type" });
+      rctx.sendJson(400, false, null, { code: "INVALID_TYPE", message: "不支持的项目类型" });
       return true;
     }
     const actor = rctx.actorFromBody(b, isOwner);
@@ -55,7 +55,7 @@ export async function tryHandleProjectsRoutes(rctx: RouteContext): Promise<boole
     if (!defaultBotId && pmSessionTitle !== null) {
       rctx.sendJson(400, false, null, {
         code: "BOT_REQUIRED",
-        message: "提供 PM 会话名时必须同时指定 defaultBotId（Bot 必填）",
+        message: "指定项目经理会话名时，必须同时指定默认 BOT",
       });
       return true;
     }
@@ -63,7 +63,7 @@ export async function tryHandleProjectsRoutes(rctx: RouteContext): Promise<boole
       if (!deps.steeringDispatcher) {
         rctx.sendJson(503, false, null, {
           code: "DISPATCHER_UNAVAILABLE",
-          message: "宿主会话编排器未就绪，无法完成三要素强校验与原生会话绑定",
+          message: "会话服务暂未就绪，请稍后重试",
         });
         return true;
       }
@@ -125,7 +125,12 @@ export async function tryHandleProjectsRoutes(rctx: RouteContext): Promise<boole
   }
 
   if (method === "GET" && seg.length === 2 && seg[0] === "projects" && SAFE_ID_RE.test(seg[1]!)) {
-    await rctx.respondDomain(deps.engine.getProjectDetail(seg[1]!));
+    const result = deps.engine.getProjectDetail(seg[1]!);
+    // Reuse the existing live refresh. No records, titles or account fields in the project cache.
+    if (result.ok && deps.library && isOwner) {
+      const libraryPending = deps.library.pending(result.data.project.projectId);
+      await rctx.respondDomain({ ...result, data: { ...result.data, libraryPending } });
+    } else await rctx.respondDomain(result);
     return true;
   }
 
@@ -135,7 +140,7 @@ export async function tryHandleProjectsRoutes(rctx: RouteContext): Promise<boole
     if (!parsedBody) return true;
     const b = parsedBody.body;
     if (b.type !== undefined && !["code", "content", "ops", "mixed"].includes(String(b.type))) {
-      rctx.sendJson(400, false, null, { code: "INVALID_PROJECT_TYPE", message: `不支持的项目类型：${String(b.type)}` });
+      rctx.sendJson(400, false, null, { code: "INVALID_PROJECT_TYPE", message: "不支持的项目类型" });
       return true;
     }
     if (
@@ -144,11 +149,11 @@ export async function tryHandleProjectsRoutes(rctx: RouteContext): Promise<boole
       && b.contentKind !== "video"
       && b.contentKind !== "article"
     ) {
-      rctx.sendJson(400, false, null, { code: "INVALID_CONTENT_KIND", message: `不支持的内容子类型：${String(b.contentKind)}` });
+      rctx.sendJson(400, false, null, { code: "INVALID_CONTENT_KIND", message: "不支持的内容类型" });
       return true;
     }
     if (b.status !== undefined && !["active", "paused", "archived"].includes(String(b.status))) {
-      rctx.sendJson(400, false, null, { code: "INVALID_PROJECT_STATUS", message: `不支持的项目状态：${String(b.status)}` });
+      rctx.sendJson(400, false, null, { code: "INVALID_PROJECT_STATUS", message: "不支持的项目状态" });
       return true;
     }
     const actor = rctx.actorFromBody(b, isOwner);
@@ -211,7 +216,7 @@ export async function tryHandleProjectsRoutes(rctx: RouteContext): Promise<boole
       ? "workspace"
       : String(b.purpose).trim();
     if (rawPurpose !== "workspace" && rawPurpose !== "artifacts") {
-      rctx.sendJson(400, false, null, { code: "INVALID_ROOT_PURPOSE", message: "roots.purpose 仅支持 workspace | artifacts" });
+      rctx.sendJson(400, false, null, { code: "INVALID_ROOT_PURPOSE", message: "目录用途仅支持项目工作区或成果目录" });
       return true;
     }
     const purpose = rawPurpose as "workspace" | "artifacts";
@@ -272,7 +277,7 @@ export async function tryHandleProjectsRoutes(rctx: RouteContext): Promise<boole
       if (!deps.steeringDispatcher) {
         rctx.sendJson(503, false, null, {
           code: "DISPATCHER_UNAVAILABLE",
-          message: "宿主会话编排器未就绪，无法完成三要素强校验与原生会话绑定",
+          message: "会话服务暂未就绪，请稍后重试",
         });
         return true;
       }
@@ -359,7 +364,7 @@ export async function tryHandleProjectsRoutes(rctx: RouteContext): Promise<boole
       if (!deps.steeringDispatcher) {
         rctx.sendJson(503, false, null, {
           code: "DISPATCHER_UNAVAILABLE",
-          message: "宿主会话编排器未就绪，无法完成三要素强校验与原生会话绑定",
+          message: "会话服务暂未就绪，请稍后重试",
         });
         return true;
       }
@@ -419,7 +424,7 @@ export async function tryHandleProjectsRoutes(rctx: RouteContext): Promise<boole
       if (!deps.steeringDispatcher) {
         rctx.sendJson(503, false, null, {
           code: "DISPATCHER_UNAVAILABLE",
-          message: "宿主会话编排器未就绪，无法完成三要素强校验与原生会话绑定",
+          message: "会话服务暂未就绪，请稍后重试",
         });
         return true;
       }

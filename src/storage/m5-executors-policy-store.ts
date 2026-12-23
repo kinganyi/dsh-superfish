@@ -352,7 +352,7 @@ export class M5ExecutorsPolicyStore {
     const params: unknown[] = filter?.phase ? [filter.phase] : [];
     const limit = Math.max(1, Math.min(200, Math.floor(filter?.limit ?? 50)));
     return this.controlDb
-      .prepare(`SELECT * FROM sf_destructive_intents ${where} ORDER BY recorded_at DESC, rowid DESC LIMIT ?`)
+      .prepare(`SELECT * FROM sf_destructive_intents ${where} ORDER BY recorded_at DESC, intent_id DESC LIMIT ?`)
       .all(...params, limit)
       .map((r) => this.mapDestructiveIntent(r));
   }
@@ -656,6 +656,9 @@ export class M5ExecutorsPolicyStore {
         : null;
 
     const needCorpusHandle = includeCorpus || options?.corpusVolumesSummary === undefined;
+    // `this.corpusDb` may be SqliteStorage's dynamic read-only facade (not a native handle).
+    // backupSqlite() unwraps that facade to the live native handle through its alias resolver,
+    // including the degraded in-memory corpus fallback when the on-disk path is unavailable.
     const tempCorpusDb: SqlDatabase | null =
       needCorpusHandle && customCorpusPath && existsSync(customCorpusPath)
         ? openSqlite(customCorpusPath, { readOnly: true })

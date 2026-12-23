@@ -13,6 +13,7 @@
  *    and automatically matches `project_id` from `cwd` via longest-prefix `root_path` matching.
  */
 import type { EngineForRuntime } from "../domain/engine.ts";
+import { redactMetaString } from "../domain/redact.ts";
 import { isRoleRetirementCloseReason } from "../domain/role-retirement.ts";
 import type { TimelineTaskInput, TimelineTaskStatus } from "../domain/timeline.ts";
 import type { Effect } from "../domain/types.ts";
@@ -43,6 +44,7 @@ export const SESSION_EVENT_WHITELIST: ReadonlySet<string> = new Set([
 export const CORPUS_LIVE_EVENT_TYPES: ReadonlySet<string> = new Set([
   "user/message",
   "assistant/message",
+  "tool/call",
   "tool/result",
   "compaction/prune",
   "compaction/summary",
@@ -118,6 +120,13 @@ interface MutableSessionMeta {
   createdAt: string | null;
 }
 
+interface PendingTimelinePatch {
+  readonly treeId: string;
+  readonly treeTitle: string;
+  readonly tasks: readonly TimelineTaskInput[];
+  readonly updatedAt?: string;
+}
+
 interface PendingSessionPatch {
   readonly hostSessionId: string;
   host?: string;
@@ -126,12 +135,10 @@ interface PendingSessionPatch {
   parentHostSessionId?: string | null;
   status?: "opening" | "active" | "idle" | "closed" | "lost";
   closeReason?: string;
-  timeline?: {
-    readonly treeId: string;
-    readonly treeTitle: string;
-    readonly tasks: readonly TimelineTaskInput[];
-    readonly updatedAt?: string;
-  };
+  /** O-05: every tree seen inside the 150ms micro-batch is kept (never one slot per session). */
+  timelines?: Map<string, PendingTimelinePatch>;
+  /** O-05: DSH `plugin:timeline/remove` payloads are queued and applied as real deletions. */
+  removedTreeIds?: Set<string>;
 }
 
 export interface SessionBusHostLike {
@@ -153,7 +160,7 @@ function detectSubagentSession(session: unknown): boolean {
   return detectSubagentFromHostRecord(session).isSubagent;
 }
 
-function parseTimelinePayload(data: Record<string, unknown>): PendingSessionPatch["timeline"] | undefined {
+function parseTimelinePayload(data: Record<string, unknown>): PendingTimelinePatch | undefined {
   const tree = (data.tree && typeof data.tree === "object" ? data.tree : data) as Record<string, unknown>;
   const treeId = typeof tree.id === "string" ? tree.id : typeof data.treeId === "string" ? data.treeId : null;
   const rawTasks = Array.isArray(tree.tasks) ? tree.tasks : Array.isArray(data.tasks) ? data.tasks : null;
@@ -250,11 +257,12 @@ export class SessionRuntime {
       ?? readNonEmptyString(s.cwd)
       ?? readNonEmptyString(raw.header?.cwd)
       ?? readNonEmptyString(raw.cwd);
-    const title =
+    const rawTitle =
       readNonEmptyString(s.header?.title)
       ?? readNonEmptyString(s.title)
       ?? readNonEmptyString(raw.header?.title)
       ?? readNonEmptyString(raw.title);
+    const title = rawTitle ? redactMetaString(rawTitle, 0) : rawTitle;
     const parentSession =
       readNonEmptyString(s.header?.parentSession)
       ?? readNonEmptyString(s.header?.parentSessionId)
@@ -295,10 +303,15 @@ export class SessionRuntime {
       if (title !== undefined) existing.title = title;
       if (parentSession !== undefined) existing.parentSession = parentSession;
       if (rawOrigin !== undefined) existing.origin = rawOrigin;
-      else if (parentSession && existing.origin === "main") existing.origin = "subagent";
       if (inheritedEventCount !== undefined) existing.inheritedEventCount = inheritedEventCount;
       if (rawDepth !== undefined) existing.delegationDepth = rawDepth;
-      else if (parentSession && existing.delegationDepth === 0) existing.delegationDepth = 1;
+      if (rawOrigin === undefined && rawDepth === undefined) {
+        const detected = detectSubagentFromHostRecord(session);
+        if (detected.isSubagent) {
+          existing.origin = detected.origin ?? "subagent";
+          existing.delegationDepth = Math.max(existing.delegationDepth, 1);
+        }
+      }
       if (agentPreset !== undefined) existing.agentPreset = agentPreset;
       if (createdAt !== undefined) existing.createdAt = createdAt;
       if (existing.agentPreset === ANALYST_PRESET_ID) {
@@ -313,8 +326,13 @@ export class SessionRuntime {
     }
 
     const resolvedParent = parentSession ?? null;
-    const resolvedOrigin = rawOrigin ?? (resolvedParent ? "subagent" : "main");
-    const resolvedDepth = rawDepth ?? (resolvedParent ? 1 : 0);
+    // O-05: DSH 0.3.0 header docs — `parentSession` alone does NOT classify a session as a
+    // subagent (ordinary forks and `rewind` children keep lineage only). Only an explicit
+    // `origin: subagent|side` or `delegationDepth > 0` may downgrade a top-level root session.
+    const detectedSubagent = detectSubagentFromHostRecord(session);
+    const resolvedOrigin = rawOrigin
+      ?? (detectedSubagent.isSubagent ? (detectedSubagent.origin ?? "subagent") : "main");
+    const resolvedDepth = rawDepth ?? (detectedSubagent.isSubagent ? 1 : 0);
     const created: MutableSessionMeta = {
       sessionId: hostSessionId,
       cwd: cwd ?? null,
@@ -459,7 +477,7 @@ export class SessionRuntime {
     const meta = this.upsertCachedSessionMeta(id, session);
 
     if (type === "session/title" && typeof data.title === "string" && data.title.trim().length > 0) {
-      meta.title = data.title.trim();
+      meta.title = redactMetaString(data.title.trim(), 0);
     } else if (type === "workspace-root/change" || type === "session/cwd") {
       const nextCwd =
         readNonEmptyString(data.cwd)
@@ -515,7 +533,7 @@ export class SessionRuntime {
     }
 
     if (type === "session/title" && typeof data.title === "string") {
-      patch.title = data.title;
+      patch.title = redactMetaString(data.title, 0);
     } else if (type === "workspace-root/change" || type === "session/cwd") {
       const nextCwd =
         readNonEmptyString(data.cwd)
@@ -527,10 +545,17 @@ export class SessionRuntime {
     } else if (type === "turn/end") {
       patch.status = "idle";
     } else if (type === "plugin:timeline/remove") {
-      // Tree removal notification; no task sync payload required
-      return;
+      // Real DSH record: `{ version: 1, sessionId, treeId }`. Queue it so a removed tree stops
+      // appearing in project progress (previous code returned and left a ghost tree behind).
+      const nestedTree = data.tree && typeof data.tree === "object" ? (data.tree as Record<string, unknown>) : null;
+      const treeId =
+        readNonEmptyString(data.treeId)
+        ?? readNonEmptyString(nestedTree?.id)
+        ?? readNonEmptyString(data.id);
+      if (treeId) patch.removedTreeIds = new Set([treeId]);
     } else if (type.startsWith("plugin:timeline/") || type.startsWith("timeline/")) {
-      patch.timeline = parseTimelinePayload(data);
+      const timeline = parseTimelinePayload(data);
+      if (timeline) patch.timelines = new Map([[timeline.treeId, timeline]]);
     }
 
     this.enqueue(patch);
@@ -561,9 +586,28 @@ export class SessionRuntime {
       if (patch.parentHostSessionId !== undefined) existing.parentHostSessionId = patch.parentHostSessionId;
       if (patch.status !== undefined) existing.status = patch.status;
       if (patch.closeReason !== undefined) existing.closeReason = patch.closeReason;
-      if (patch.timeline !== undefined) existing.timeline = patch.timeline;
+      if (patch.timelines !== undefined) {
+        const timelines = existing.timelines ?? new Map<string, PendingTimelinePatch>();
+        for (const [treeId, timeline] of patch.timelines) {
+          timelines.set(treeId, timeline);
+          existing.removedTreeIds?.delete(treeId);
+        }
+        existing.timelines = timelines;
+      }
+      if (patch.removedTreeIds !== undefined) {
+        const removedTreeIds = existing.removedTreeIds ?? new Set<string>();
+        for (const treeId of patch.removedTreeIds) {
+          removedTreeIds.add(treeId);
+          existing.timelines?.delete(treeId);
+        }
+        existing.removedTreeIds = removedTreeIds;
+      }
     } else {
-      this.pending.set(patch.hostSessionId, { ...patch });
+      this.pending.set(patch.hostSessionId, {
+        ...patch,
+        ...(patch.timelines ? { timelines: new Map(patch.timelines) } : {}),
+        ...(patch.removedTreeIds ? { removedTreeIds: new Set(patch.removedTreeIds) } : {}),
+      });
     }
     if (!this.timer) {
       this.timer = setTimeout(() => {
@@ -649,15 +693,26 @@ export class SessionRuntime {
             });
           }
         }
-        if (item.timeline) {
-          const tlRes = this.engine.syncTimelineTree({
-            dshSessionId: item.hostSessionId,
-            dshTreeId: item.timeline.treeId,
-            treeTitle: item.timeline.treeTitle,
-            treeUpdatedAt: item.timeline.updatedAt,
-            tasks: item.timeline.tasks,
-          });
-          if (tlRes.ok) allEffects.push(...tlRes.effects);
+        if (item.removedTreeIds && item.removedTreeIds.size > 0) {
+          for (const treeId of item.removedTreeIds) {
+            const rmRes = this.engine.removeTimelineTree({
+              dshSessionId: item.hostSessionId,
+              dshTreeId: treeId,
+            });
+            if (rmRes.ok) allEffects.push(...rmRes.effects);
+          }
+        }
+        if (item.timelines && item.timelines.size > 0) {
+          for (const timeline of item.timelines.values()) {
+            const tlRes = this.engine.syncTimelineTree({
+              dshSessionId: item.hostSessionId,
+              dshTreeId: timeline.treeId,
+              treeTitle: timeline.treeTitle,
+              treeUpdatedAt: timeline.updatedAt,
+              tasks: timeline.tasks,
+            });
+            if (tlRes.ok) allEffects.push(...tlRes.effects);
+          }
         }
       } catch (err) {
         // Isolate per-session errors so one bad patch never aborts the rest of the batch,

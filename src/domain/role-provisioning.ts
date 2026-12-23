@@ -57,7 +57,7 @@ export function normalizeSessionTitle(raw: unknown): SessionTitleValidation {
     return {
       ok: false,
       code: "SESSION_TITLE_REQUIRED",
-      message: "会话名必填：请明确填写该岗位会话的标题（不能为空，≤80 个 UTF-8 字节）",
+      message: "会话名必填：请明确填写该岗位会话的标题（不能为空，不超过 80 个字节）",
     };
   }
   const trimmed = raw.trim();
@@ -65,7 +65,7 @@ export function normalizeSessionTitle(raw: unknown): SessionTitleValidation {
     return {
       ok: false,
       code: "SESSION_TITLE_REQUIRED",
-      message: "会话名必填：请明确填写该岗位会话的标题（不能为空，≤80 个 UTF-8 字节）",
+      message: "会话名必填：请明确填写该岗位会话的标题（不能为空，不超过 80 个字节）",
     };
   }
   if (CONTROL_CHARS_RE.test(trimmed)) {
@@ -80,7 +80,7 @@ export function normalizeSessionTitle(raw: unknown): SessionTitleValidation {
     return {
       ok: false,
       code: "INVALID_SESSION_TITLE",
-      message: `会话名不能超过 ${MAX_SESSION_TITLE_UTF8_BYTES} 个 UTF-8 字节（当前 ${bytes} 字节）`,
+      message: `会话名不能超过 ${MAX_SESSION_TITLE_UTF8_BYTES} 个字节（当前 ${bytes} 字节）`,
     };
   }
   return { ok: true, title: trimmed, bytes };
@@ -107,7 +107,7 @@ export function normalizeBotName(raw: unknown): BotNameValidation {
     return {
       ok: false,
       code: "INVALID_BOT_NAME",
-      message: `BOT 名称不能超过 ${MAX_BOT_NAME_UTF8_BYTES} 个 UTF-8 字节（当前 ${bytes} 字节）`,
+      message: `BOT 名称不能超过 ${MAX_BOT_NAME_UTF8_BYTES} 个字节（当前 ${bytes} 字节）`,
     };
   }
   return { ok: true, name: trimmed };

@@ -335,6 +335,7 @@ async function main() {
         scopeId: proj.data.projectId,
         effect: "allow",
         grantedBy: "owner",
+        humanApprovalVerified: true,
         reason: "授权项目经理自动挂载目录",
       });
       const okBind = await invokeToolReal("superfish_bind_project_root", {

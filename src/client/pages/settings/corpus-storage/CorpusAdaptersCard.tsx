@@ -1,6 +1,6 @@
 import { BusyLabel } from "../../../components/BusyLabel.tsx";
 /**
- * Storage Card 3: Multi-Host Realtime Corpus Adapters & Gap Backfill
+ * 存储 · 语料采集与同步
  * (`src/client/pages/settings/corpus-storage/CorpusAdaptersCard.tsx`).
  */
 import { useState, type ReactNode } from "react";
@@ -38,15 +38,15 @@ export function CorpusAdaptersCard(props: CorpusAdaptersCardProps): ReactNode {
     const res = await superfishApi.triggerCorpusBackfill(adapterIds, { maxAgeDays: null });
     setBusyKey(null);
     if (!res.ok) {
-      props.onError({ code: res.code, message: `触发补采失败：${res.message}` });
+      props.onError({ code: res.code, message: `同步失败：${res.message}` });
       return;
     }
     props.onNotice(
       res.data.triggered
-        ? "已触发后台限流全量补采，进度条将实时更新。"
+        ? "已开始同步全部历史对话。"
         : res.data.skippedReason === "already_running"
-          ? "后台补采已在运行中，请稍候查看实时进度。"
-          : "补采检查完成。",
+          ? "同步正在进行中。"
+          : "同步检查完成。",
     );
     await props.onRefreshStorage();
   };
@@ -57,7 +57,7 @@ export function CorpusAdaptersCard(props: CorpusAdaptersCardProps): ReactNode {
     const res = await superfishApi.updateCorpusAdapter(adapterId, { enabled });
     setBusyKey(null);
     if (!res.ok) {
-      props.onError({ code: res.code, message: `更新适配器状态失败：${res.message}` });
+      props.onError({ code: res.code, message: `更新采集状态失败：${res.message}` });
       return;
     }
     props.onNotice(`已${enabled ? "启用" : "停用"}「${labelCorpusAdapter(adapterId)}」语料采集。`);
@@ -74,12 +74,12 @@ export function CorpusAdaptersCard(props: CorpusAdaptersCardProps): ReactNode {
     const res = await superfishApi.updateCorpusAdapter(adapterId, { customPaths });
     setBusyKey(null);
     if (!res.ok) {
-      props.onError({ code: res.code, message: `保存自定义路径失败：${res.message}` });
+      props.onError({ code: res.code, message: `保存自定义目录失败：${res.message}` });
       return;
     }
     setEditingAdapterId(null);
     setAdapterCustomPathsText("");
-    props.onNotice(`已保存「${labelCorpusAdapter(adapterId)}」自定义目录配置（共 ${customPaths.length} 个路径）。`);
+    props.onNotice(`已保存自定义目录（${customPaths.length} 个路径）。`);
     await props.onRefreshStorage();
   };
 
@@ -87,9 +87,9 @@ export function CorpusAdaptersCard(props: CorpusAdaptersCardProps): ReactNode {
     <div className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
         <div>
-          <strong style={{ fontSize: 15 }}>多宿主实时采集与断层补采</strong>
+          <strong style={{ fontSize: 15 }}>语料采集与同步</strong>
           <div style={{ fontSize: 13, color: "var(--sf-ink-3)", marginTop: 2 }}>
-            统一收录 DSH、WorkBuddy、Antigravity、ZCode、Codex 与 Claude Code 对话流，独立线程批量写入不卡主进程。
+            自动采集各工具的历史与实时对话记录。
           </div>
         </div>
         <button
@@ -98,7 +98,7 @@ export function CorpusAdaptersCard(props: CorpusAdaptersCardProps): ReactNode {
           disabled={busyKey === "backfill:all" || corpusInfo?.backfill.running === true}
           onClick={() => void triggerFullBackfill()}
         >
-          <BusyLabel busy={busyKey === "backfill:all" || corpusInfo?.backfill.running} pending="全量补采运行中…">立即全量补采</BusyLabel>
+          <BusyLabel busy={busyKey === "backfill:all" || corpusInfo?.backfill.running} pending="同步中…">立即同步</BusyLabel>
         </button>
       </div>
 
@@ -113,7 +113,7 @@ export function CorpusAdaptersCard(props: CorpusAdaptersCardProps): ReactNode {
 
       {!corpusInfo || corpusInfo.adapters.length === 0 ? (
         <div style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
-          暂未检测到已挂载的语料采集适配器。
+          未检测到可用的采集来源。
         </div>
       ) : (
         <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
@@ -141,7 +141,7 @@ export function CorpusAdaptersCard(props: CorpusAdaptersCardProps): ReactNode {
                       {a.enabled ? st.label : "已停用"}
                     </Badge>
                     {a.degradedCount > 0 && (
-                      <Badge tone="warn">降级 {a.degradedCount} 条</Badge>
+                      <Badge tone="warn">不完整 {a.degradedCount} 条</Badge>
                     )}
                   </div>
                   <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
@@ -152,7 +152,7 @@ export function CorpusAdaptersCard(props: CorpusAdaptersCardProps): ReactNode {
                       disabled={busyKey === `backfill:${a.adapterId}` || corpusInfo.backfill.running}
                       onClick={() => void triggerFullBackfill([a.adapterId])}
                     >
-                      单独补采
+                      单独同步
                     </button>
                     <button
                       type="button"
@@ -182,18 +182,18 @@ export function CorpusAdaptersCard(props: CorpusAdaptersCardProps): ReactNode {
                 </div>
 
                 <div className="sf-num" style={{ display: "flex", gap: 12, flexWrap: "wrap", fontSize: 13, color: "var(--sf-ink-2)" }}>
-                  <span>已追踪会话：{a.sessionsTracked}</span>
-                  <span>已入库段数：{a.segmentsIngested}</span>
+                  <span>会话：{a.sessionsTracked}</span>
+                  <span>已收录：{a.segmentsIngested} 条</span>
                   <span>最近同步：{formatIso(a.lastSyncAt, "datetime", "尚未同步")}</span>
                 </div>
 
                 <div className="sf-mono" style={{ fontSize: 13, color: "var(--sf-ink-3)", wordBreak: "break-all" }}>
-                  探测路径：{a.detectedPaths.length > 0 ? a.detectedPaths.join("；") : "未探测到默认日志目录"}
+                  日志目录：{a.detectedPaths.length > 0 ? a.detectedPaths.join("；") : "未找到默认日志目录"}
                 </div>
 
                 {a.lastError && (
                   <div style={{ fontSize: 13, color: "var(--sf-danger)" }}>
-                    最近异常：{a.lastError}
+                    最近错误：{a.lastError}
                   </div>
                 )}
 
@@ -204,7 +204,7 @@ export function CorpusAdaptersCard(props: CorpusAdaptersCardProps): ReactNode {
                       rows={2}
                       value={adapterCustomPathsText}
                       onChange={(e) => setAdapterCustomPathsText(e.target.value)}
-                      placeholder="每行或逗号分隔一个日志目录绝对路径，留空恢复自动探测"
+                      placeholder="多个目录可每行一个，留空自动查找"
                     />
                     <div style={{ display: "flex", justifyContent: "flex-end", gap: 6 }}>
                       <button type="button" className="sf-btn" onClick={() => setEditingAdapterId(null)}>
@@ -216,7 +216,7 @@ export function CorpusAdaptersCard(props: CorpusAdaptersCardProps): ReactNode {
                         disabled={busyKey === `adapter:paths:${a.adapterId}`}
                         onClick={() => void saveAdapterCustomPaths(a.adapterId)}
                       >
-                        <BusyLabel busy={busyKey === `adapter:paths:${a.adapterId}`} pending="保存中…">保存自定义路径</BusyLabel>
+                        <BusyLabel busy={busyKey === `adapter:paths:${a.adapterId}`} pending="保存中…">保存</BusyLabel>
                       </button>
                     </div>
                   </div>

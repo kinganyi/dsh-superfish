@@ -47,6 +47,7 @@ const MEMBERSHIP_SELECT = `
   SELECT m.*,
          b.name AS bot_name,
          st.name AS stream_name,
+         rn.name AS runtime_node_name,
          s.session_id AS host_session_id,
          s.title AS session_title,
          s.status AS session_status
@@ -54,6 +55,7 @@ const MEMBERSHIP_SELECT = `
   LEFT JOIN sf_bots b ON b.bot_id = m.bot_id
   LEFT JOIN sf_streams st ON st.stream_id = m.stream_id
   LEFT JOIN sf_sessions s ON s.session_uid = m.session_uid
+  LEFT JOIN sf_runtime_nodes rn ON rn.node_id = m.runtime_node_id
 `;
 
 export class M1GovernanceStore {
@@ -121,10 +123,13 @@ export class M1GovernanceStore {
       if (!proj) return null;
 
       const botRow = this.db
-        .prepare("SELECT bot_id, name FROM sf_bots WHERE bot_id = ? AND status <> 'retired' LIMIT 1")
+        .prepare("SELECT bot_id, name, kind FROM sf_bots WHERE bot_id = ? AND status <> 'retired' LIMIT 1")
         .get(params.botId);
       if (!botRow) {
         throw new Error(`BOT_NOT_FOUND: BOT "${params.botId}" 不存在或已停用`);
+      }
+      if (String(botRow.kind ?? "agent") === "tool_carrier") {
+        throw new Error(`TOOL_CARRIER_ROLE_FORBIDDEN: 工具载体 BOT「${String(botRow.name)}」不能成为项目花名册成员`);
       }
 
       const role = params.role;
@@ -218,7 +223,7 @@ export class M1GovernanceStore {
         } else {
           this.db
             .prepare(
-              "UPDATE sf_project_memberships SET status = 'inactive', updated_at = ? WHERE project_id = ? AND role = 'pm' AND status = 'active'",
+              "UPDATE sf_project_memberships SET status = 'inactive', runtime_node_id = NULL, updated_at = ? WHERE project_id = ? AND role = 'pm' AND status = 'active'",
             )
             .run(now, proj.projectId);
           targetId = nextId("projectMembership");
@@ -273,7 +278,7 @@ export class M1GovernanceStore {
           this.db
             .prepare(
               `UPDATE sf_project_memberships
-               SET status = 'inactive', updated_at = ?
+               SET status = 'inactive', runtime_node_id = NULL, updated_at = ?
                WHERE project_id = ? AND stream_id = ? AND role = 'leader' AND status = 'active'`,
             )
             .run(now, proj.projectId, streamId);
@@ -353,15 +358,50 @@ export class M1GovernanceStore {
     const now = nowIso();
     const ok = inImmediateTx(this.db, () => {
       const row = this.db
-        .prepare("SELECT membership_id, project_id, stream_id, role, status FROM sf_project_memberships WHERE membership_id = ?")
+        .prepare(
+          "SELECT membership_id, project_id, stream_id, role, bot_id, status, session_uid FROM sf_project_memberships WHERE membership_id = ?",
+        )
         .get(membershipId);
       if (!row) return false;
+      if (String(row.status) !== "active") {
+        throw new Error(`MEMBERSHIP_INACTIVE: 岗位 ${membershipId} 已停用，不能绑定或解绑会话`);
+      }
 
+      const memberProjectId = String(row.project_id);
+      const memberBotId = String(row.bot_id);
+      const memberRole = String(row.role);
+      const memberStreamId = row.stream_id === null || row.stream_id === undefined ? null : String(row.stream_id);
+      // A role's session must share the seat's ownership: same BOT, same project, same stream
+      // (PM seats are project-level and therefore always stream-less).
+      const targetStreamId = memberRole === "pm" ? null : memberStreamId;
       const cleanSess = sessionUid && sessionUid.trim().length > 0 ? sessionUid.trim() : null;
       if (cleanSess) {
-        const sess = this.db.prepare("SELECT session_uid FROM sf_sessions WHERE session_uid = ?").get(cleanSess);
+        const sess = this.db
+          .prepare("SELECT session_uid, bot_id, project_id FROM sf_sessions WHERE session_uid = ?")
+          .get(cleanSess);
         if (!sess) {
           throw new Error(`SESSION_NOT_FOUND: 会话 "${cleanSess}" 不存在`);
+        }
+        if (String(sess.bot_id) !== memberBotId) {
+          throw new Error(
+            `SESSION_BOT_MISMATCH: 会话 "${cleanSess}" 属于其他 BOT，不能绑定到岗位 ${membershipId}（${memberRole}）`,
+          );
+        }
+        if (sess.project_id !== null && String(sess.project_id) !== memberProjectId) {
+          throw new Error(
+            `SESSION_PROJECT_CONFLICT: 会话 "${cleanSess}" 已归属其他项目，不能绑定到当前项目岗位`,
+          );
+        }
+        const occupied = this.db
+          .prepare(
+            `SELECT membership_id FROM sf_project_memberships
+             WHERE session_uid = ? AND status = 'active' AND membership_id <> ? LIMIT 1`,
+          )
+          .get(cleanSess, membershipId);
+        if (occupied) {
+          throw new Error(
+            `SESSION_ALREADY_BOUND: 会话 "${cleanSess}" 已绑定到岗位 ${String(occupied.membership_id)}，请先解除原绑定`,
+          );
         }
       }
 
@@ -369,16 +409,15 @@ export class M1GovernanceStore {
         .prepare("UPDATE sf_project_memberships SET session_uid = ?, updated_at = ? WHERE membership_id = ?")
         .run(cleanSess, now, membershipId);
 
-      if (String(row.role) === "leader" && String(row.status) === "active" && row.stream_id) {
+      if (memberRole === "leader" && memberStreamId) {
         this.db
           .prepare("UPDATE sf_streams SET leader_session_uid = ? WHERE stream_id = ? AND project_id = ?")
-          .run(cleanSess, String(row.stream_id), String(row.project_id));
+          .run(cleanSess, memberStreamId, memberProjectId);
       }
       if (cleanSess) {
-        const nextStreamId = String(row.role) === "pm" ? null : (row.stream_id ? String(row.stream_id) : null);
         this.db
           .prepare("UPDATE sf_sessions SET project_id = ?, stream_id = ?, last_seen_at = ? WHERE session_uid = ?")
-          .run(String(row.project_id), nextStreamId, now, cleanSess);
+          .run(memberProjectId, targetStreamId, now, cleanSess);
       }
       return true;
     });
@@ -399,7 +438,7 @@ export class M1GovernanceStore {
       if (!row) return false;
 
       this.db
-        .prepare("UPDATE sf_project_memberships SET status = 'inactive', updated_at = ? WHERE membership_id = ?")
+        .prepare("UPDATE sf_project_memberships SET status = 'inactive', runtime_node_id = NULL, updated_at = ? WHERE membership_id = ?")
         .run(now, membershipId);
 
       if (String(row.role) === "pm") {
@@ -434,13 +473,18 @@ export class M1GovernanceStore {
     deliveryStatus: RoomMessageDeliveryStatus,
     deliveryDetail: Record<string, unknown>,
   ): RoomMessageView | null {
-    // Preserve immutable `senderOrigin` tag so delivery updates never erase human_owner/bot/system provenance
+    // O-05: deliveryDetail is a bag of independent field groups (hop/thread metadata, target
+    // receipts, outcome timestamps, senderOrigin). A caller that only advances a receipt must
+    // NEVER erase sibling fields, so merge at field level against the latest persisted detail.
+    // Immutable `senderOrigin` stays pinned to the original value (human_owner/bot/system
+    // provenance cannot be rewritten by a later delivery update).
     const existingRow = this.db
       .prepare("SELECT delivery_detail_json FROM sf_room_messages WHERE message_id = ?")
       .get(messageId);
     if (!existingRow) return null;
     const existingDetail = parseJsonSafe<Record<string, unknown>>(existingRow.delivery_detail_json, {});
     const mergedDetail: Record<string, unknown> = {
+      ...existingDetail,
       ...(deliveryDetail ?? {}),
       ...(typeof existingDetail.senderOrigin === "string" ? { senderOrigin: existingDetail.senderOrigin } : {}),
     };
@@ -610,7 +654,7 @@ export class M1GovernanceStore {
         roomId: room.roomId,
         actor: actorId,
         kind: "decision",
-        body: `【项目总目标已确认生效】v${savedDoc.version}《${savedDoc.title}》（由人类所有者 ${actorId} 批准草案 ${proposalId}）${noteSuffix}`,
+        body: `【项目总目标已确认生效】v${savedDoc.version}《${savedDoc.title}》（由你（${actorId}）批准草案 ${proposalId}）${noteSuffix}`,
         refs: [proposalId, savedDoc.docId],
         mentions: ["none"],
         deliveryStatus: "recorded",

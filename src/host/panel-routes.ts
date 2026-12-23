@@ -14,6 +14,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { EngineForPanel } from "../domain/engine.ts";
 import { tryHandleGovernanceRoute } from "./governance-routes.ts";
+import { readPluginBuildInfo } from "./build-info.ts";
 import { safeService, serviceSnapshot } from "./host-ctx.ts";
 import {
   createRouteContext,
@@ -29,7 +30,19 @@ import {
   type WebServerLike,
   type WebServerPeerLike,
 } from "./route-helpers.ts";
+import { tryHandleLibraryRoutes } from "./routes/library-routes.ts";
 import { tryHandleHomeRoutes } from "./routes/home-routes.ts";
+import { tryHandleCompanionSelfRoutes } from "./routes/companion-self-routes.ts";
+import { tryHandleCompanionCoreMemoryRoutes } from "./routes/companion-core-memory-routes.ts";
+import { tryHandleCompanionThreadSummaryRoutes } from "./routes/companion-thread-summary-routes.ts";
+import { tryHandleCompanionSummaryCandidateRoutes } from "./routes/companion-summary-candidate-routes.ts";
+import { tryHandleCompanionSelfSuggestionRoutes } from "./routes/companion-self-suggestion-routes.ts";
+import { tryHandleCompanionToolCapabilitiesRoutes } from "./routes/companion-tool-capabilities-routes.ts";
+import { tryHandleCompanionToolCarrierRoutes } from "./routes/companion-tool-carrier-routes.ts";
+import { tryHandleCompanionSessionAlertsRoutes } from "./routes/companion-session-alerts-routes.ts";
+import { tryHandleCompanionSessionOpenRoutes } from "./routes/companion-session-open-routes.ts";
+import { tryHandleCompanionChangesRoutes } from "./routes/companion-changes-routes.ts";
+import { tryHandleCompanionAutonomyRoutes } from "./routes/companion-autonomy-routes.ts";
 import { tryHandleAttentionRoutes } from "./routes/attention-routes.ts";
 import { tryHandleBotsFunctionsRoutes } from "./routes/bots-functions-routes.ts";
 import { tryHandleCorpusIngestRoutes } from "./routes/corpus-ingest-routes.ts";
@@ -41,6 +54,8 @@ import { tryHandleProjectsPatrolRoutes } from "./routes/projects-patrol-routes.t
 import { tryHandleProjectsRoutes } from "./routes/projects-routes.ts";
 import { tryHandleSessionsRoomsRoutes } from "./routes/sessions-rooms-routes.ts";
 import { tryHandleSettingsExecutorsRoutes } from "./routes/settings-executors-routes.ts";
+import { tryHandleStationsRoutes } from "./routes/stations-routes.ts";
+import { tryHandleAvatarsRoutes } from "./routes/avatars-routes.ts";
 import { listToolsSafe, type DshToolsServiceLike } from "./tool-presence.ts";
 
 export {
@@ -64,6 +79,18 @@ const READONLY_POST_PATHS: ReadonlySet<string> = new Set([
 type DomainRouteHandler = (rctx: RouteContext) => Promise<boolean>;
 
 const DOMAIN_ROUTES: readonly DomainRouteHandler[] = [
+  tryHandleLibraryRoutes,
+  tryHandleCompanionSelfSuggestionRoutes,
+  tryHandleCompanionSelfRoutes,
+  tryHandleCompanionCoreMemoryRoutes,
+  tryHandleCompanionSummaryCandidateRoutes,
+  tryHandleCompanionThreadSummaryRoutes,
+  tryHandleCompanionToolCapabilitiesRoutes,
+  tryHandleCompanionToolCarrierRoutes,
+  tryHandleCompanionSessionAlertsRoutes,
+  tryHandleCompanionSessionOpenRoutes,
+  tryHandleCompanionChangesRoutes,
+  tryHandleCompanionAutonomyRoutes,
   tryHandleHomeRoutes,
   tryHandleGovernanceRoute,
   tryHandleProjectsKrRoutes,
@@ -71,6 +98,8 @@ const DOMAIN_ROUTES: readonly DomainRouteHandler[] = [
   tryHandleProjectsRoutes,
   tryHandleSessionsRoomsRoutes,
   tryHandleBotsFunctionsRoutes,
+  tryHandleStationsRoutes,
+  tryHandleAvatarsRoutes,
   tryHandleMemoryVaultRoutes,
   tryHandleEvolutionAnalysisRoutes,
   tryHandleSettingsExecutorsRoutes,
@@ -175,8 +204,13 @@ export function createPanelRequestHandler(deps: PanelRouteDeps): PanelRequestHan
         }
         const toolsSvc = safeService<DshToolsServiceLike>(deps.ctx, "tools");
         const toolsProbe = readToolsProbe(toolsSvc);
+        // Plugin/build identity is read from lib/build-stamp.json; `edition` above remains the
+        // storage schema edition and is never presented as the plugin version.
+        const build = readPluginBuildInfo();
         rctx.sendJson(200, true, {
           ...result.data,
+          pluginVersion: build.packageVersion,
+          build,
           hostServices: serviceSnapshot(deps.ctx),
           toolsProbe,
         }, null);

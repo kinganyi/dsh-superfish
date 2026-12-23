@@ -11,8 +11,17 @@ type ReadingPort = Pick<EngineForPanel,
 >;
 
 export const recordLabels = {
-  memory: "共同记忆", commitment: "约定", reflection: "自我观察", origin: "诞生前的资料",
+  memory: "长期记忆", commitment: "待办", reflection: "反思笔记", origin: "背景资料",
 } as const;
+
+/** Render an ISO timestamp in local time: YYYY-MM-DD HH:mm. Unparseable input is returned as-is. */
+export function formatLocalDateTime(iso: string | null | undefined): string {
+  if (!iso) return "";
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  const pad = (value: number): string => String(value).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
 
 export function excerpt(s: string, max = 240): string {
   return makeSnippet(s.replaceAll("\0", ""), max - 1).toWellFormed();
@@ -32,13 +41,13 @@ export function relevance(query: string): (body: string) => number {
 
 export function recordSource(r: CompanionRecord): CompanionSource {
   const state = r.kind === "commitment"
-    ? (r.done ? " · 已履约" : " · 待履约") + (r.dueAt ? " · 到期 " + r.dueAt : "")
+    ? (r.done ? " · 已完成" : " · 未完成") + (r.dueAt ? " · 到期 " + formatLocalDateTime(r.dueAt) : "")
     : "";
   return {
     kind: r.kind === "origin" ? "origin" : "record",
     id: r.id,
     title: recordLabels[r.kind] + state,
-    excerpt: r.kind === "origin" ? "诞生前资料，非亲历" : excerpt(r.text, 520),
+    excerpt: r.kind === "origin" ? "仅本轮引用" : excerpt(r.text, 520),
     signature: recordSignature(r),
   };
 }
@@ -53,9 +62,10 @@ export function contentSignature(title: string, body: string): string {
 
 export function relevantRecords(records: readonly CompanionRecord[], query: string, max: number): CompanionSource[] {
   const score = relevance(query);
-  const personal = /共同|我们|你自己|以前|之前|还记得|偏好|习惯|你是谁|自我观察/.test(query);
+  const personal = /共同|长期记忆|长期记录|待办|反思笔记|自我观察|背景资料|我们|你自己|以前|之前|还记得|偏好|习惯|你是谁/.test(query);
   const promises = /约定|承诺|提醒|履约|待办|答应/.test(query);
-  return records.filter(r => r.kind !== "origin").map(r => ({
+  // Model-facing evidence only. Completed commitments and one-turn origins are local-only.
+  return records.filter(r => r.kind !== "origin" && !r.done).map(r => ({
     r, score: score(r.text) + Number(personal || (promises && r.kind === "commitment" && !r.done)),
   })).filter(x => x.score > 0).sort((a, b) => b.score - a.score).slice(0, max).map(({ r }) => recordSource(r));
 }
@@ -64,7 +74,7 @@ const topics = {
   projects: /项目|进度|进展|工作线|阻塞|阻碍|停滞|卡住|待处理|待办|会话|project|progress/i,
   status: /健康|运行|状态|系统|总体|总览|近况|最近|今天|统计|异常|待办|待处理|health|overview/i,
   evolution: /进化|提案|采纳|职能|分析批次|语料|提炼|审批|evolution/i,
-  bots: /bot|角色|主脑|旗舰|团队|花名册/i,
+  bots: /bot|角色|默认\s*BOT|旗舰|团队|花名册|BOT 名单/i,
 };
 export function asksAboutSystem(text: string): boolean {
   return Object.values(topics).some(t => t.test(text));
@@ -117,7 +127,7 @@ export function gatherEvidence(engine: ReadingPort, query: string, forceLookup =
       const c = res.data.counts;
       items.push({ kind: "overview", id: "overview", title: "系统总览",
         excerpt: `${c.projects} 个项目，${c.streams} 条工作线，${c.activeSessions} 个活跃会话，` +
-          `${c.bots} 个 BOT，${c.functions} 项职能，进化提案 ${c.readyDecisions} 项待确认、${c.brewingDecisions} 项酝酿中` });
+          `${c.bots} 个 BOT，${c.functions} 项职能，进化提案 ${c.readyDecisions} 项待确认、${c.brewingDecisions} 项分析中` });
     }
   }
   if (status) {
@@ -125,8 +135,11 @@ export function gatherEvidence(engine: ReadingPort, query: string, forceLookup =
     if (health.ok) {
       const { control, memory, corpus } = health.data.databases;
       const state = (ok: boolean) => ok ? "正常" : "异常";
-      items.push({ kind: "health", id: "health", title: "数据库检查",
-        excerpt: `控制库${state(control.ok)}，记忆库${state(memory.ok)}，语料库${state(corpus.ok)}` });
+      const healthy = control.ok && memory.ok && corpus.ok;
+      items.push({ kind: "health", id: "health", title: "本地存储",
+        excerpt: healthy
+          ? "本地数据存储正常"
+          : `配置与项目库${state(control.ok)}，记忆与知识库${state(memory.ok)}，历史对话库${state(corpus.ok)}` });
     }
   }
   if (evolution) {
@@ -135,16 +148,21 @@ export function gatherEvidence(engine: ReadingPort, query: string, forceLookup =
     if (res.ok) {
       const a = res.data;
       items.push({ kind: "evolution", id: "analysis", title: "进化分析",
-        excerpt: `知识库已分析 ${a.vaultAnalyzedDocs}/${a.vaultTotalDocs} 篇，语料已粗筛 ${a.corpusTriagedSegments} 段，其中高价值 ${a.corpusHighValueSegments} 段` });
+        excerpt: `知识库已分析 ${a.vaultAnalyzedDocs}/${a.vaultTotalDocs} 篇，历史对话已筛选 ${a.corpusTriagedSegments} 条，其中高价值 ${a.corpusHighValueSegments} 条` });
     }
   }
   if (topics.bots.test(question)) {
     const bots = engine.listBotsBrief();
     if (bots.ok) {
-      const ordered = [...bots.data].sort((a, b) => Number(b.isFlagship) - Number(a.isFlagship));
+      const ordered = bots.data
+        .filter((b) => b.kind !== "tool_carrier")
+        .sort((a, b) => Number(b.isFlagship) - Number(a.isFlagship));
+      const botState: Readonly<Record<string, string>> = {
+        active: "使用中", paused: "已暂停", retired: "已停用", archived: "已归档", draft: "草稿",
+      };
       for (const bot of ordered.slice(0, 4)) {
         items.push({ kind: "bot", id: bot.botId, title: excerpt(bot.name, 96),
-          excerpt: (bot.isFlagship ? "旗舰 BOT" : "BOT") + " · " + bot.status });
+          excerpt: (bot.isFlagship ? "默认 BOT" : "BOT") + " · " + (botState[bot.status] ?? "状态未知") });
       }
     }
   }

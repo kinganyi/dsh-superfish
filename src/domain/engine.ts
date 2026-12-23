@@ -16,6 +16,8 @@ import {
 } from "./engine-cache.ts";
 import {
   buildAvoidFromDoesNotCover,
+  isBotKind,
+  isToolCarrier,
   parseFunctionPackage,
   planDynamicDelegation,
   serializeFunctionPackage,
@@ -49,6 +51,7 @@ import type {
 } from "./cognitive-graph.ts";
 import { verifyHashCaliber } from "./hashing.ts";
 import { nextId, nowIso } from "./ids.ts";
+import { sampleSilentOutcomes, type SilentOutcomeCause } from "./outcome-sampling.ts";
 import type { ObservedSummary, UtilityScore } from "./function-scorecard.ts";
 import {
   detectScopeOverlaps,
@@ -83,6 +86,7 @@ import {
 import {
   computeHopFromStats,
   MAX_STEERING_HOPS,
+  resolveCallerProjectRole,
   type GoalProposalStatus,
   type GoalProposalView,
   type ProjectMemberRole,
@@ -158,6 +162,7 @@ function mapRoleProvisionError(err: unknown): DomainResult<ProjectMembershipView
     "SESSION_ALREADY_BOUND",
     "SESSION_CLOSED",
     "SESSION_ARCHIVED",
+    "TOOL_CARRIER_ROLE_FORBIDDEN",
   ];
   for (const code of codes) {
     if (msg.startsWith(code + ":")) {
@@ -215,6 +220,7 @@ import {
   type AnalysisBatchView,
   type AnalysisGroupKind,
   type AnalysisOverviewView,
+  type AdmissionDecisionState,
   type DecisionProposalView,
   type EvolutionInboxView,
   type EvolutionSignalsPageView,
@@ -226,11 +232,8 @@ import {
   DECIDER_KINDS,
   evaluateSixLayerPolicy,
   isValidDeciderKind,
-  validateAttributionEnvelope,
   validateExecutorCommand,
-  type ActorKind,
   type AiBudgetView,
-  type AttributionEnvelope,
   type AuditRowView,
   type BackupManifestView,
   type DeciderView,
@@ -241,6 +244,20 @@ import {
   type SixLayerPolicyInput,
   type SixLayerPolicyVerdict,
 } from "./executors-policy.ts";
+import {
+  assertHumanGate as evaluateHumanGate,
+  hasPathTraversal,
+  NON_HUMAN_ACTOR_ID_RE,
+  resolveAttributionEnvelope,
+  runAuditedControlTx,
+  validateAttributionEnvelope,
+  type ActorKind,
+  type AttributionEnvelope,
+  type AuditedControlEvent,
+  type HumanGateDecision,
+  type HumanGateParams,
+  type HumanGateSpec,
+} from "./governance-kernel.ts";
 import {
   DEFAULT_EXECUTOR_SEEDS,
   FLAGSHIP_BOT_AVOID,
@@ -274,8 +291,31 @@ import type {
   VaultTrashEntryView,
 } from "./vault-push.ts";
 import { resolveMemoryScope, type MemoryScopeKind } from "./memory-scope.ts";
-import { comparablePathKey, hasPathTraversal } from "./path-utils.ts";
+import { comparablePathKey } from "./path-utils.ts";
 import { measureAll, type TimelineTaskInput } from "./timeline.ts";
+import {
+  canTransitionStationTask,
+  isStationRecord,
+  isStationTaskStatus,
+  normalizeCreateRuntimeNodeInput,
+  normalizeRuntimeNodeProbeInput,
+  normalizeRuntimeNodeWorkerStateCacheInput,
+  normalizeUpdateRuntimeNodePatch,
+  STATION_WORKER_STATE_CACHE_MIN_INTERVAL_MS,
+  type CompleteStationTaskWithReplyResult,
+  type CreateRuntimeNodeInput,
+  type CreateStationTaskInput,
+  type RecordRuntimeNodeProbeInput,
+  type RuntimeNodeWorkerStateCacheInput,
+  type RuntimeNodeView,
+  type SetMembershipRuntimeNodeResult,
+  type StationTaskReplyInput,
+  type StationTaskResultMeta,
+  type StationTaskStatePatch,
+  type StationTaskStatus,
+  type StationTaskView,
+  type UpdateRuntimeNodePatch,
+} from "./runtime-stations.ts";
 import {
   errResult,
   okResult,
@@ -300,8 +340,6 @@ export interface SetFunctionStatusOptions extends CallAttributionOptions {
   readonly unblockRevisionId?: string | null;
 }
 
-const NON_HUMAN_ACTOR_ID_RE = /^(?:bot_|worker:|tool:|system$|plugin:|runtime:)/i;
-
 /** Extracts a machine-readable `code` from storage-layer errors (FunctionAdmissionError etc.). */
 function errorCodeOf(err: unknown): string | null {
   if (err !== null && typeof err === "object" && "code" in err) {
@@ -314,6 +352,29 @@ function errorCodeOf(err: unknown): string | null {
 /** Error carrying a storage-layer code so a transaction can roll back and the catch can map it. */
 function codedError(code: string, message: string): Error & { readonly code: string } {
   return Object.assign(new Error(message), { code });
+}
+
+/** v3.2 Remote Station — attribution envelope helper (actor id absent → system actor). */
+function stationAttribution(
+  options: CallAttributionOptions | undefined,
+  actorId: string | undefined,
+  recordedBy: string,
+): AttributionEnvelope {
+  const clean = typeof actorId === "string" ? actorId.trim() : "";
+  const actorKind: ActorKind = options?.actorKind ?? (clean.length > 0 ? "human" : "plugin");
+  return resolveAttributionEnvelope({
+    actorKind,
+    actorId: clean.length > 0 ? clean : "system",
+    recordedBy,
+    override: options?.attribution,
+  });
+}
+
+/** v3.2 Remote Station — maps a coded storage/validation error to a DomainResult failure. */
+function stationFailure<T>(err: unknown, fallbackCode: string): DomainResult<T> {
+  const code = errorCodeOf(err) ?? fallbackCode;
+  const message = err instanceof Error ? err.message : String(err);
+  return errResult<T>(code, message);
 }
 
 function positiveIntEnv(name: string, fallback: number): number {
@@ -363,32 +424,6 @@ const MAX_ACTIVE_FILES = 100;
  * <0.1 ms while any real mutation still invalidates the slot through the generation key.
  */
 const RECONCILE_SOFT_TTL_MS = 60_000;
-
-function resolveAttributionEnvelope(defaults: {
-  readonly actorKind: ActorKind;
-  readonly actorId: string;
-  readonly recordedBy: string;
-  readonly onBehalfOf?: string | null;
-  readonly delegationRef?: string | null;
-  readonly override?: Partial<AttributionEnvelope>;
-}): AttributionEnvelope {
-  const actorKind = defaults.override?.actorKind ?? defaults.actorKind;
-  const actorId = (defaults.override?.actorId ?? defaults.actorId).trim() || "unknown";
-  const recordedBy = (defaults.override?.recordedBy ?? defaults.recordedBy).trim() || "domain:engine";
-  const onBehalfOf =
-    defaults.override?.onBehalfOf !== undefined
-      ? defaults.override.onBehalfOf
-      : defaults.onBehalfOf !== undefined
-        ? defaults.onBehalfOf
-        : actorKind === "human"
-          ? `human:${actorId.replace(/^human:/i, "")}`
-          : null;
-  const delegationRef =
-    defaults.override?.delegationRef !== undefined
-      ? defaults.override.delegationRef
-      : (defaults.delegationRef ?? null);
-  return { actorKind, actorId, onBehalfOf, recordedBy, delegationRef };
-}
 
 /** v3.1 owner-only BOT rename result (version untouched; no `bot.version_updated` event). */
 export interface BotRenameOutcome {
@@ -444,7 +479,7 @@ function normalizeKrOwnerEdits(raw: unknown):
       return {
         ok: false,
         code: "FIELD_NOT_ALLOWED",
-        message: `字段 ${key} 不可由 Owner 定义编辑写入：达成状态仅由 Owner 验收交付产生（achieved），进度百分比/旧状态已冻结只读`,
+        message: `字段 ${key} 不可由你定义编辑写入：达成状态仅由你验收交付产生（achieved），进度百分比/旧状态已冻结只读`,
       };
     }
     if (!KR_OWNER_EDIT_KEYS.has(key)) continue;
@@ -833,32 +868,28 @@ export class SuperfishEngine {
       return errResult("INVALID_ATTRIBUTION", attrCheck.reason ?? "四格归属留痕校验失败");
     }
     try {
-      const traceId = nextId("trace");
-      this.storage.runControlTx(() => {
-        this.storage.setSetting(key, value, attr.actorId);
-        const evt = this.storage.appendEvent({
-          type: "settings.updated",
-          actor: { kind: attr.actorKind, id: attr.actorId },
-          subject: { kind: "setting", id: key },
-          payload: { key },
-          refs: [{ kind: "setting", id: key }],
-          traceId,
-        });
-        this.storage.appendAudit({
-          actorKind: attr.actorKind,
-          actorId: attr.actorId,
-          action: "settings.update",
-          targetKind: "setting",
-          targetId: key,
-          decision: "allow",
-          reason: "panel_owner_update",
-          traceId,
-          eventId: evt.eventId,
-          onBehalfOf: attr.onBehalfOf,
-          recordedBy: attr.recordedBy,
-          delegationRef: attr.delegationRef,
-        });
-      });
+      runAuditedControlTx(
+        this.storage,
+        {
+          attr,
+          audit: () => ({
+            action: "settings.update",
+            targetKind: "setting",
+            targetId: key,
+            reason: "panel_owner_update",
+          }),
+          event: () => ({
+            type: "settings.updated",
+            subject: { kind: "setting", id: key },
+            payload: { key },
+            refs: [{ kind: "setting", id: key }],
+          }),
+        },
+        () => {
+          this.storage.setSetting(key, value, attr.actorId);
+          return true;
+        },
+      );
       return okResult(
         { key, updatedAt: nowIso() },
         [{ kind: "refresh_panel", scope: "settings" }],
@@ -1085,38 +1116,27 @@ export class SuperfishEngine {
         "彻底删除项目属于不可逆操作，必须经二次确认（confirmed=true）后执行",
       );
     }
-    const attr = resolveAttributionEnvelope({
-      actorKind: params.actorKind ?? "human",
-      actorId: params.actorId ?? "owner",
-      recordedBy: "panel:human_gate",
-      delegationRef: "human_gate:project.delete",
-      override: params.attribution,
-    });
-    const attrCheck = validateAttributionEnvelope(attr, { requireAllFourSlots: true });
-    if (!attrCheck.ok) {
-      return errResult("POLICY_DENIED", attrCheck.reason ?? "四格归属留痕校验失败");
-    }
+    const gate = this.assertHumanGate(
+      {
+        actorId: params.actorId ?? "owner",
+        actorKind: params.actorKind ?? "human",
+        humanApprovalVerified: params.humanApprovalVerified,
+        attribution: params.attribution,
+      },
+      {
+        action: "project.delete",
+        targetKind: "project",
+        targetId: projectKey.trim(),
+        denyMessage: "彻底删除项目属于不可逆人门边界，必须由已通过身份校验的你本人显式确认",
+        delegationRef: "human_gate:project.delete",
+      },
+    );
+    if (!gate.ok) return gate.result;
+    const attr = gate.attr;
     try {
       const existing = this.storage.getProjectDetail(projectKey.trim());
       if (!existing) {
         return errResult("PROJECT_NOT_FOUND", `未找到项目：${projectKey}`);
-      }
-      const humanVerified = params.humanApprovalVerified ?? (attr.actorKind === "human");
-      if (attr.actorKind !== "human" || humanVerified !== true) {
-        this.storage.appendAudit({
-          actorKind: attr.actorKind,
-          actorId: attr.actorId,
-          action: "project.delete",
-          targetKind: "project",
-          targetId: existing.project.projectId,
-          decision: "deny",
-          reason: "彻底删除项目属于不可逆人门边界，必须由已验人类所有者显式确认",
-          traceId: nextId("trace"),
-          onBehalfOf: attr.onBehalfOf,
-          recordedBy: attr.recordedBy,
-          delegationRef: attr.delegationRef,
-        });
-        return errResult("HUMAN_GATE_REQUIRED", "彻底删除项目属于不可逆操作，必须由已验人类所有者显式确认");
       }
 
       const policyRes = this.evaluatePolicy({
@@ -1125,7 +1145,7 @@ export class SuperfishEngine {
         capability: "project.delete",
         scopeKind: "project",
         scopeId: existing.project.projectId,
-        humanApprovalVerified: humanVerified,
+        humanApprovalVerified: true,
         auditAction: "project.delete",
         auditTargetKind: "project",
         auditTargetId: existing.project.projectId,
@@ -1135,46 +1155,38 @@ export class SuperfishEngine {
         return errResult("POLICY_DENIED", policyRes.ok ? policyRes.data.reason : policyRes.message);
       }
 
-      const deleted = this.storage.runControlTx(() => {
-        const res = this.storage.deleteProject(projectKey.trim());
-        if (!res) return null;
-        const traceId = nextId("trace");
-        const evt = this.storage.appendEvent({
-          type: "project.deleted",
-          actor: { kind: attr.actorKind, id: attr.actorId },
-          subject: { kind: "project", id: res.projectId },
-          payload: {
-            projectId: res.projectId,
-            key: res.key,
-            name: res.name,
-            detachedSessions: res.detachedSessions,
-            removedStreams: res.removedStreams,
-            detachedDocs: res.detachedDocs,
-            removedRoots: res.removedRoots,
-            removedKeyResults: res.removedKeyResults,
-            archivedRooms: res.archivedRooms,
-            detachedTickets: res.detachedTickets,
-            memoriesPreserved: true,
-          },
-          refs: [{ kind: "project", id: res.projectId }],
-          traceId,
-        });
-        this.storage.appendAudit({
-          actorKind: attr.actorKind,
-          actorId: attr.actorId,
-          action: "project.deleted",
-          targetKind: "project",
-          targetId: res.projectId,
-          decision: "allow",
-          reason: `owner_deleted_project(sessions=${res.detachedSessions},streams=${res.removedStreams},docs=${res.detachedDocs},roots=${res.removedRoots},krs=${res.removedKeyResults},rooms=${res.archivedRooms},tickets=${res.detachedTickets})`,
-          traceId,
-          eventId: evt.eventId,
-          onBehalfOf: attr.onBehalfOf,
-          recordedBy: attr.recordedBy,
-          delegationRef: attr.delegationRef,
-        });
-        return res;
-      });
+      const deleted = runAuditedControlTx(
+        this.storage,
+        {
+          attr,
+          audit: (res) => ({
+            action: "project.deleted",
+            targetKind: "project",
+            targetId: res.projectId,
+            reason: `owner_deleted_project(sessions=${res.detachedSessions},streams=${res.removedStreams},docs=${res.detachedDocs},roots=${res.removedRoots},krs=${res.removedKeyResults},stationTasks=${res.removedStationTasks ?? 0},rooms=${res.archivedRooms},tickets=${res.detachedTickets})`,
+          }),
+          event: (res) => ({
+            type: "project.deleted",
+            subject: { kind: "project", id: res.projectId },
+            payload: {
+              projectId: res.projectId,
+              key: res.key,
+              name: res.name,
+              detachedSessions: res.detachedSessions,
+              removedStreams: res.removedStreams,
+              detachedDocs: res.detachedDocs,
+              removedRoots: res.removedRoots,
+              removedKeyResults: res.removedKeyResults,
+              removedStationTasks: res.removedStationTasks ?? 0,
+              archivedRooms: res.archivedRooms,
+              detachedTickets: res.detachedTickets,
+              memoriesPreserved: true,
+            },
+            refs: [{ kind: "project", id: res.projectId }],
+          }),
+        },
+        () => this.storage.deleteProject(projectKey.trim()),
+      );
       if (!deleted) return errResult("PROJECT_NOT_FOUND", `未找到项目：${projectKey}`);
       return okResult(deleted, [{ kind: "refresh_panel", scope: "projects" }]);
     } catch (err) {
@@ -1202,39 +1214,35 @@ export class SuperfishEngine {
     if (!params.path || params.path.trim().length === 0 || hasPathTraversal(params.path)) {
       return errResult("INVALID_ROOT_PATH", "目录路径无效或包含非法穿越段");
     }
-    const attr = resolveAttributionEnvelope({
-      actorKind,
-      actorId: params.actorId,
-      recordedBy: actorKind === "human" ? "panel:projects" : "tool:project_root_bind",
-      override: params.attribution,
-    });
-    const attrCheck = validateAttributionEnvelope(attr);
-    if (!attrCheck.ok) {
-      return errResult("POLICY_DENIED", attrCheck.reason ?? "四格归属留痕校验失败");
-    }
+    let attr: AttributionEnvelope;
     if (purpose === "artifacts") {
-      const humanVerified = params.humanApprovalVerified ?? (attr.actorKind === "human");
-      if (
-        attr.actorKind !== "human"
-        || humanVerified !== true
-        || attr.recordedBy.startsWith("tool:")
-        || NON_HUMAN_ACTOR_ID_RE.test(attr.actorId)
-      ) {
-        const traceId = nextId("trace");
-        this.storage.appendAudit({
-          actorKind: attr.actorKind,
-          actorId: attr.actorId,
+      const gate = this.assertHumanGate(
+        {
+          actorId: params.actorId,
+          actorKind,
+          humanApprovalVerified: params.humanApprovalVerified,
+          attribution: params.attribution,
+        },
+        {
           action: "project.root.bind",
           targetKind: "project_root",
           targetId: params.projectKey,
-          decision: "deny",
-          reason: "artifacts 成果区目录只能由已验人类所有者（Owner）显式绑定；AI/工具无权绑定成果区",
-          traceId,
-          onBehalfOf: attr.onBehalfOf,
-          recordedBy: attr.recordedBy,
-          delegationRef: attr.delegationRef,
-        });
-        return errResult("HUMAN_GATE_REQUIRED", "artifacts 成果区目录只能由已验人类所有者（Owner）在面板显式绑定；AI/工具不可绑定成果区");
+          denyMessage: "artifacts 成果区目录只能由已通过身份校验的你本人在面板显式绑定；AI/工具不可绑定成果区",
+          delegationRef: "human_gate:project.kr.artifact_root",
+        },
+      );
+      if (!gate.ok) return gate.result;
+      attr = gate.attr;
+    } else {
+      attr = resolveAttributionEnvelope({
+        actorKind,
+        actorId: params.actorId,
+        recordedBy: actorKind === "human" ? "panel:projects" : "tool:project_root_bind",
+        override: params.attribution,
+      });
+      const attrCheck = validateAttributionEnvelope(attr);
+      if (!attrCheck.ok) {
+        return errResult("POLICY_DENIED", attrCheck.reason ?? "四格归属留痕校验失败");
       }
     }
     try {
@@ -1258,7 +1266,8 @@ export class SuperfishEngine {
         capability: "project.root.bind",
         scopeKind: "project",
         scopeId: detail.project.projectId,
-        targetPath: params.path,
+        // Validate the resolved/stored effective path (realpath for artifacts), not only the raw input.
+        targetPath: effectivePath,
         reason: params.label,
         auditAction: "project.root.bind",
         auditTargetKind: "project",
@@ -1269,41 +1278,33 @@ export class SuperfishEngine {
         return errResult("POLICY_DENIED", check.ok ? check.data.reason : check.message);
       }
 
-      const added = this.storage.runControlTx(() => {
-        const root = this.storage.addProjectRoot({
-          projectKey: detail.project.key,
-          path: effectivePath,
-          label: params.label,
-          streamId: params.streamId ?? null,
-          addedBy: `${attr.actorKind}:${attr.actorId}`,
-          purpose,
-        });
-        if (!root) return null;
-        const traceId = nextId("trace");
-        const evt = this.storage.appendEvent({
-          type: "project.root_added",
-          actor: { kind: attr.actorKind, id: attr.actorId },
-          subject: { kind: "project", id: detail.project.projectId },
-          payload: { rootId: root.rootId, path: root.path, label: root.label, streamId: root.streamId, purpose: root.purpose },
-          refs: [{ kind: "project", id: detail.project.projectId }],
-          traceId,
-        });
-        this.storage.appendAudit({
-          actorKind: attr.actorKind,
-          actorId: attr.actorId,
-          action: "project.root.bind",
-          targetKind: "project_root",
-          targetId: root.rootId,
-          decision: "allow",
-          reason: `purpose=${root.purpose}`,
-          traceId,
-          eventId: evt.eventId,
-          onBehalfOf: attr.onBehalfOf,
-          recordedBy: attr.recordedBy,
-          delegationRef: attr.delegationRef,
-        });
-        return root;
-      });
+      const added = runAuditedControlTx(
+        this.storage,
+        {
+          attr,
+          audit: (root) => ({
+            action: "project.root.bind",
+            targetKind: "project_root",
+            targetId: root.rootId,
+            reason: `purpose=${root.purpose}`,
+          }),
+          event: (root) => ({
+            type: "project.root_added",
+            subject: { kind: "project", id: detail.project.projectId },
+            payload: { rootId: root.rootId, path: root.path, label: root.label, streamId: root.streamId, purpose: root.purpose },
+            refs: [{ kind: "project", id: detail.project.projectId }],
+          }),
+        },
+        () =>
+          this.storage.addProjectRoot({
+            projectKey: detail.project.key,
+            path: effectivePath,
+            label: params.label,
+            streamId: params.streamId ?? null,
+            addedBy: `${attr.actorKind}:${attr.actorId}`,
+            purpose,
+          }),
+      );
       if (!added) return errResult("ROOT_ADD_FAILED", "绑定工作目录失败");
 
       return okResult(added, [{ kind: "refresh_panel", scope: "projects" }]);
@@ -1325,24 +1326,19 @@ export class SuperfishEngine {
       override: options?.attribution,
     });
     try {
-      const ok = this.storage.runControlTx(() => {
-        const removed = this.storage.removeProjectRoot(projectKey, rootId);
-        if (!removed) return false;
-        this.storage.appendAudit({
-          actorKind: attr.actorKind,
-          actorId: attr.actorId,
-          action: "project.root.unbind",
-          targetKind: "project_root",
-          targetId: rootId,
-          decision: "allow",
-          reason: "owner_unbound_directory",
-          traceId: nextId("trace"),
-          onBehalfOf: attr.onBehalfOf,
-          recordedBy: attr.recordedBy,
-          delegationRef: attr.delegationRef,
-        });
-        return true;
-      });
+      const ok = runAuditedControlTx(
+        this.storage,
+        {
+          attr,
+          audit: () => ({
+            action: "project.root.unbind",
+            targetKind: "project_root",
+            targetId: rootId,
+            reason: "owner_unbound_directory",
+          }),
+        },
+        () => (this.storage.removeProjectRoot(projectKey, rootId) ? true : null),
+      );
       if (!ok) return errResult("ROOT_NOT_FOUND", "未找到对应的工作目录绑定");
       return okResult({ removed: true }, [{ kind: "refresh_panel", scope: "projects" }]);
     } catch (err) {
@@ -1568,24 +1564,19 @@ export class SuperfishEngine {
           prevPmSessionUid = pm?.sessionUid ?? null;
         }
       }
-      const updated = this.storage.runControlTx(() => {
-        const proj = this.storage.setProjectGovernance(projectKey, patch);
-        if (!proj) return null;
-        this.storage.appendAudit({
-          actorKind: attr.actorKind,
-          actorId: attr.actorId,
-          action: "project.governance.update",
-          targetKind: "project",
-          targetId: proj.projectId,
-          decision: "allow",
-          reason: `intercept=${String(proj.leaderQuestionIntercept)}`,
-          traceId: nextId("trace"),
-          onBehalfOf: attr.onBehalfOf,
-          recordedBy: attr.recordedBy,
-          delegationRef: attr.delegationRef,
-        });
-        return proj;
-      });
+      const updated = runAuditedControlTx(
+        this.storage,
+        {
+          attr,
+          audit: (proj) => ({
+            action: "project.governance.update",
+            targetKind: "project",
+            targetId: proj.projectId,
+            reason: `intercept=${String(proj.leaderQuestionIntercept)}`,
+          }),
+        },
+        () => this.storage.setProjectGovernance(projectKey, patch),
+      );
       if (!updated) return errResult("PROJECT_NOT_FOUND", `未找到项目：${projectKey}`);
       if (patch.defaultBotId === null && prevPmSessionUid) {
         this.retireRoleSessionIfUnbound(prevPmSessionUid, "project_pm_cleared");
@@ -1616,7 +1607,7 @@ export class SuperfishEngine {
   }): DomainResult<ProjectKeyResultView> {
     return errResult(
       "KR_UPSERT_DEPRECATED",
-      "upsertKeyResult 已废弃：AI/旧调用不得直接写入关键成果、status 或 progressPct；请用 superfish_propose_key_result 提议（Owner 认可），Owner 用 createKeyResult/updateKeyResultDefinition 维护定义",
+      "upsertKeyResult 已废弃：AI/旧调用不得直接写入关键成果、status 或 progressPct；请用 superfish_propose_key_result 提议（你认可），你用 createKeyResult/updateKeyResultDefinition 维护定义",
     );
   }
 
@@ -1624,7 +1615,7 @@ export class SuperfishEngine {
   deleteKeyResult(_krId: string): DomainResult<{ readonly deleted: boolean }> {
     return errResult(
       "KR_DELETE_DEPRECATED",
-      "deleteKeyResult 已废弃：关键成果不可硬删（交付证据保留历史），请由 Owner 退役（retireKeyResult）",
+      "deleteKeyResult 已废弃：关键成果不可硬删（交付证据保留历史），请由你退役（retireKeyResult）",
     );
   }
 
@@ -1657,8 +1648,59 @@ export class SuperfishEngine {
   }
 
   /**
-   * Human-gate guard for KR Owner actions. Non-human / unverified / tool-recorded / bot-prefixed
-   * actors are ALWAYS denied and leave an immutable deny audit row (same pattern as goal proposals).
+   * Single fail-closed human-gate primitive (R-07). A gate passes ONLY when:
+   *  - the attribution is a real human AND the trusted transport explicitly asserted
+   *    `humanApprovalVerified === true` (never inferred from `actorKind`);
+   *  - the provenance is not a tool channel and the actor id is not a non-human principal;
+   *  - all four attribution slots (actor / onBehalfOf / recordedBy / delegationRef) are complete.
+   * Every rejection appends an immutable deny audit row and returns a typed DomainResult error.
+   */
+  private assertHumanGate(params: HumanGateParams, gate: HumanGateSpec): HumanGateDecision {
+    return evaluateHumanGate(this.storage, params, gate);
+  }
+
+  /** Function lifecycle gates: legacy panel attribution, but the identity/deny checks live in the kernel. */
+  private functionHumanGate(
+    actorId: string,
+    options: CallAttributionOptions | undefined,
+    gate: {
+      readonly action: string;
+      readonly targetKind: string;
+      readonly targetId: string;
+      readonly denyMessage: string;
+      readonly denyReason: string;
+      readonly delegationRef: string;
+    },
+  ): HumanGateDecision {
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:human_gate",
+      delegationRef: gate.delegationRef,
+      override: options?.attribution,
+    });
+    return this.assertHumanGate(
+      {
+        actorId: attr.actorId,
+        actorKind: attr.actorKind,
+        humanApprovalVerified: options?.humanApprovalVerified ?? attr.actorKind === "human",
+        attribution: attr,
+      },
+      {
+        action: gate.action,
+        targetKind: gate.targetKind,
+        targetId: gate.targetId,
+        denyMessage: gate.denyMessage,
+        denyReason: gate.denyReason,
+        recordedBy: "panel:human_gate",
+        delegationRef: gate.delegationRef,
+        auditIncompleteAttribution: false,
+      },
+    );
+  }
+
+  /**
+   * Human-gate guard for KR Owner actions. Delegates to the single fail-closed primitive.
    */
   private krHumanGate(
     params: {
@@ -1669,54 +1711,11 @@ export class SuperfishEngine {
     },
     gate: { readonly action: string; readonly targetKind: string; readonly targetId: string; readonly denyMessage: string },
   ): { readonly ok: true; readonly attr: AttributionEnvelope } | { readonly ok: false; readonly result: DomainResult<never> } {
-    const attr = resolveAttributionEnvelope({
-      actorKind: params.actorKind ?? "human",
-      actorId: params.actorId,
+    return this.assertHumanGate(params, {
+      ...gate,
       recordedBy: "panel:human_gate",
       delegationRef: `human_gate:${gate.action}`,
-      override: params.attribution,
     });
-    const attrCheck = validateAttributionEnvelope(attr, { requireAllFourSlots: true });
-    // Fail-closed by default: only an explicit transport-verified `true` passes the human gate.
-    const humanVerified = params.humanApprovalVerified === true;
-    if (
-      attr.actorKind !== "human"
-      || humanVerified !== true
-      || attr.recordedBy.startsWith("tool:")
-      || NON_HUMAN_ACTOR_ID_RE.test(attr.actorId)
-    ) {
-      this.storage.appendAudit({
-        actorKind: attr.actorKind,
-        actorId: attr.actorId,
-        action: gate.action,
-        targetKind: gate.targetKind,
-        targetId: gate.targetId,
-        decision: "deny",
-        reason: gate.denyMessage,
-        traceId: nextId("trace"),
-        onBehalfOf: attr.onBehalfOf,
-        recordedBy: attr.recordedBy,
-        delegationRef: attr.delegationRef,
-      });
-      return { ok: false, result: errResult("HUMAN_GATE_REQUIRED", gate.denyMessage) };
-    }
-    if (!attrCheck.ok) {
-      this.storage.appendAudit({
-        actorKind: attr.actorKind,
-        actorId: attr.actorId,
-        action: gate.action,
-        targetKind: gate.targetKind,
-        targetId: gate.targetId,
-        decision: "deny",
-        reason: `ATTRIBUTION_INCOMPLETE: ${attrCheck.reason ?? "四格归属留痕校验失败"}`,
-        traceId: nextId("trace"),
-        onBehalfOf: attr.onBehalfOf,
-        recordedBy: attr.recordedBy,
-        delegationRef: attr.delegationRef,
-      });
-      return { ok: false, result: errResult("POLICY_DENIED", attrCheck.reason ?? "四格归属留痕校验失败") };
-    }
-    return { ok: true, attr };
   }
 
   private krProposalProjectMatches(projectKey: string | undefined, projectId: string): boolean {
@@ -1885,7 +1884,7 @@ export class SuperfishEngine {
     if (params.deliverableSpec === undefined && params.requiredKinds === undefined) {
       return errResult(
         "INVALID_KR_PROPOSAL",
-        "requiredKinds 必填：至少指定一种交付证据类型（link 和/或 path），未问清请先写 openQuestions 并询问 Owner",
+        "requiredKinds 必填：至少指定一种交付证据类型（link 和/或 path），未问清请先写 openQuestions 并询问你",
       );
     }
     const specParsed = params.deliverableSpec !== undefined
@@ -1908,62 +1907,60 @@ export class SuperfishEngine {
     const attrCheck = validateAttributionEnvelope(attr);
     if (!attrCheck.ok) return errResult("INVALID_ATTRIBUTION", attrCheck.reason ?? "四格归属留痕校验失败");
     try {
-      const created = this.storage.runControlTx(() => {
-        const prop = this.storage.createKrProposal({
-          projectKey: params.projectKey.trim(),
-          krId: params.krId ?? null,
-          baseVersion: params.baseVersion,
-          title: fields.value.title,
-          deliverable: fields.value.deliverable,
-          visibleOutcome: fields.value.visibleOutcome,
-          acceptance: fields.value.acceptance,
-          spec: specParsed.spec,
-          streamId: params.streamId,
-          ownerBotId: params.ownerBotId,
-          dueAt: dueValue,
-          rationale: (params.rationale ?? "").trim(),
-          openQuestions: normalizeOpenQuestions(params.openQuestions),
-          sourceMessageId: params.sourceMessageId ?? null,
-          proposedByKind,
-          proposedById: params.proposedById?.trim() || attr.actorId,
-        });
-        if (!prop) return null;
-        const traceId = nextId("trace");
-        const refs: Array<{ kind: string; id: string }> = [
-          { kind: "project", id: prop.projectId },
-          { kind: "kr_proposal", id: prop.proposalId },
-        ];
-        if (prop.krId) refs.push({ kind: "key_result", id: prop.krId });
-        const evt = this.storage.appendEvent({
-          type: "project.kr_proposal_proposed",
-          actor: { kind: attr.actorKind, id: attr.actorId },
-          subject: { kind: "kr_proposal", id: prop.proposalId },
-          payload: {
-            projectId: prop.projectId,
-            krId: prop.krId,
-            kind: prop.kind,
-            baseVersion: prop.baseVersion,
-            title: prop.title,
-            requiredKinds: prop.requiredKinds,
-            proposedByKind: prop.proposedByKind,
-            proposedById: prop.proposedById,
-            openQuestions: prop.openQuestions,
-          },
-          refs,
-          traceId,
-        });
-        this.recordKrAudit(
+      const created = runAuditedControlTx(
+        this.storage,
+        {
           attr,
-          "project.kr.propose",
-          "kr_proposal",
-          prop.proposalId,
-          "allow",
-          `kind=${prop.kind} base_v${prop.baseVersion} requiredKinds=${prop.requiredKinds.join("+")}`,
-          traceId,
-          evt.eventId,
-        );
-        return prop;
-      });
+          audit: (prop) => ({
+            action: "project.kr.propose",
+            targetKind: "kr_proposal",
+            targetId: prop.proposalId,
+            reason: `kind=${prop.kind} base_v${prop.baseVersion} requiredKinds=${prop.requiredKinds.join("+")}`,
+          }),
+          event: (prop) => {
+            const refs: Array<{ kind: string; id: string }> = [
+              { kind: "project", id: prop.projectId },
+              { kind: "kr_proposal", id: prop.proposalId },
+            ];
+            if (prop.krId) refs.push({ kind: "key_result", id: prop.krId });
+            return {
+              type: "project.kr_proposal_proposed",
+              subject: { kind: "kr_proposal", id: prop.proposalId },
+              payload: {
+                projectId: prop.projectId,
+                krId: prop.krId,
+                kind: prop.kind,
+                baseVersion: prop.baseVersion,
+                title: prop.title,
+                requiredKinds: prop.requiredKinds,
+                proposedByKind: prop.proposedByKind,
+                proposedById: prop.proposedById,
+                openQuestions: prop.openQuestions,
+              },
+              refs,
+            };
+          },
+        },
+        () =>
+          this.storage.createKrProposal({
+            projectKey: params.projectKey.trim(),
+            krId: params.krId ?? null,
+            baseVersion: params.baseVersion,
+            title: fields.value.title,
+            deliverable: fields.value.deliverable,
+            visibleOutcome: fields.value.visibleOutcome,
+            acceptance: fields.value.acceptance,
+            spec: specParsed.spec,
+            streamId: params.streamId,
+            ownerBotId: params.ownerBotId,
+            dueAt: dueValue,
+            rationale: (params.rationale ?? "").trim(),
+            openQuestions: normalizeOpenQuestions(params.openQuestions),
+            sourceMessageId: params.sourceMessageId ?? null,
+            proposedByKind,
+            proposedById: params.proposedById?.trim() || attr.actorId,
+          }),
+      );
       if (!created) return errResult("PROJECT_NOT_FOUND", `未找到项目：${params.projectKey}`);
       return okResult(created, [{ kind: "refresh_panel", scope: "projects" }]);
     } catch (err) {
@@ -1989,7 +1986,7 @@ export class SuperfishEngine {
       action: "project.kr.approve",
       targetKind: "kr_proposal",
       targetId: params.proposalId.trim(),
-      denyMessage: "KR 定义认可/编辑采纳属于不可代人门，必须由已验人类所有者（Owner）显式确认；AI/工具不得批准",
+      denyMessage: "KR 定义认可/编辑采纳属于不可代人门，必须由已通过身份校验的你本人显式确认；AI/工具不得批准",
     });
     if (!gate.ok) return gate.result;
     const attr = gate.attr;
@@ -2001,83 +1998,80 @@ export class SuperfishEngine {
       if (!this.krProposalProjectMatches(params.projectKey, probe.projectId)) {
         return errResult("KR_PROPOSAL_NOT_FOUND", `未找到 KR 提案：${params.proposalId}`);
       }
-      const settled = this.storage.runControlTx(() => {
-        const res = this.storage.settleKrProposalApproval(
-          params.proposalId.trim(),
-          attr.actorId,
-          normalizedEdits.edits,
-          params.note ?? "",
-        );
-        if (!res) return null;
-        const traceId = nextId("trace");
-        const kr = res.keyResult;
-        const evt = this.storage.appendEvent({
-          type: "project.kr_proposal_approved",
-          actor: { kind: attr.actorKind, id: attr.actorId },
-          subject: { kind: "kr_proposal", id: res.proposal.proposalId },
-          payload: {
-            projectId: kr.projectId,
-            krId: kr.krId,
-            kind: res.proposal.kind,
-            appliedVersion: res.proposal.appliedVersion,
-            editedByOwner: res.proposal.editedByOwner,
-            title: kr.title,
-            lifecycle: kr.lifecycle,
-            note: res.proposal.decisionNote,
-          },
-          refs: [
-            { kind: "project", id: kr.projectId },
-            { kind: "kr_proposal", id: res.proposal.proposalId },
-            { kind: "key_result", id: kr.krId },
-          ],
-          traceId,
-        });
-        if (res.proposal.kind !== "create" || res.proposal.editedByOwner) {
-          this.storage.appendEvent({
-            type: "project.kr_definition_edited",
-            actor: { kind: attr.actorKind, id: attr.actorId },
-            subject: { kind: "key_result", id: kr.krId },
-            payload: {
-              projectId: kr.projectId,
-              krId: kr.krId,
-              version: kr.version,
-              viaProposalId: res.proposal.proposalId,
-              kind: res.proposal.kind,
-              editedByOwner: res.proposal.editedByOwner,
-            },
-            refs: [
-              { kind: "project", id: kr.projectId },
-              { kind: "key_result", id: kr.krId },
-            ],
-            traceId,
-          });
-        }
-        for (const peerId of res.supersededProposalIds) {
-          this.storage.appendEvent({
-            type: "project.kr_proposal_superseded",
-            actor: { kind: attr.actorKind, id: attr.actorId },
-            subject: { kind: "kr_proposal", id: peerId },
-            payload: { projectId: kr.projectId, krId: kr.krId, supersededBy: res.proposal.proposalId },
-            refs: [
-              { kind: "project", id: kr.projectId },
-              { kind: "kr_proposal", id: peerId },
-              { kind: "kr_proposal", id: res.proposal.proposalId },
-            ],
-            traceId,
-          });
-        }
-        this.recordKrAudit(
+      const settled = runAuditedControlTx(
+        this.storage,
+        {
           attr,
-          "project.kr.approve",
-          "kr_proposal",
-          res.proposal.proposalId,
-          "allow",
-          `owner_approved kind=${res.proposal.kind} applied_v${res.proposal.appliedVersion}${res.proposal.editedByOwner ? " edited_by_owner" : ""}`,
-          traceId,
-          evt.eventId,
-        );
-        return res;
-      });
+          audit: (res) => ({
+            action: "project.kr.approve",
+            targetKind: "kr_proposal",
+            targetId: res.proposal.proposalId,
+            reason: `owner_approved kind=${res.proposal.kind} applied_v${res.proposal.appliedVersion}${res.proposal.editedByOwner ? " edited_by_owner" : ""}`,
+          }),
+          events: (res) => {
+            const kr = res.keyResult;
+            const out: AuditedControlEvent[] = [
+              {
+                type: "project.kr_proposal_approved",
+                subject: { kind: "kr_proposal", id: res.proposal.proposalId },
+                payload: {
+                  projectId: kr.projectId,
+                  krId: kr.krId,
+                  kind: res.proposal.kind,
+                  appliedVersion: res.proposal.appliedVersion,
+                  editedByOwner: res.proposal.editedByOwner,
+                  title: kr.title,
+                  lifecycle: kr.lifecycle,
+                  note: res.proposal.decisionNote,
+                },
+                refs: [
+                  { kind: "project", id: kr.projectId },
+                  { kind: "kr_proposal", id: res.proposal.proposalId },
+                  { kind: "key_result", id: kr.krId },
+                ],
+              },
+            ];
+            if (res.proposal.kind !== "create" || res.proposal.editedByOwner) {
+              out.push({
+                type: "project.kr_definition_edited",
+                subject: { kind: "key_result", id: kr.krId },
+                payload: {
+                  projectId: kr.projectId,
+                  krId: kr.krId,
+                  version: kr.version,
+                  viaProposalId: res.proposal.proposalId,
+                  kind: res.proposal.kind,
+                  editedByOwner: res.proposal.editedByOwner,
+                },
+                refs: [
+                  { kind: "project", id: kr.projectId },
+                  { kind: "key_result", id: kr.krId },
+                ],
+              });
+            }
+            for (const peerId of res.supersededProposalIds) {
+              out.push({
+                type: "project.kr_proposal_superseded",
+                subject: { kind: "kr_proposal", id: peerId },
+                payload: { projectId: kr.projectId, krId: kr.krId, supersededBy: res.proposal.proposalId },
+                refs: [
+                  { kind: "project", id: kr.projectId },
+                  { kind: "kr_proposal", id: peerId },
+                  { kind: "kr_proposal", id: res.proposal.proposalId },
+                ],
+              });
+            }
+            return out;
+          },
+        },
+        () =>
+          this.storage.settleKrProposalApproval(
+            params.proposalId.trim(),
+            attr.actorId,
+            normalizedEdits.edits,
+            params.note ?? "",
+          ),
+      );
       if (!settled) return errResult("KR_PROPOSAL_NOT_FOUND", `未找到 KR 提案：${params.proposalId}`);
       return okResult(
         { proposal: settled.proposal, keyResult: settled.keyResult },
@@ -2105,7 +2099,7 @@ export class SuperfishEngine {
       action: "project.kr.reject",
       targetKind: "kr_proposal",
       targetId: params.proposalId.trim(),
-      denyMessage: "KR 提案裁决属于不可代人门，必须由已验人类所有者（Owner）操作；AI/工具不得驳回或批准",
+      denyMessage: "KR 提案裁决属于不可代人门，必须由已通过身份校验的你本人操作；AI/工具不得驳回或批准",
     });
     if (!gate.ok) return gate.result;
     const attr = gate.attr;
@@ -2115,35 +2109,32 @@ export class SuperfishEngine {
       if (!this.krProposalProjectMatches(params.projectKey, probe.projectId)) {
         return errResult("KR_PROPOSAL_NOT_FOUND", `未找到 KR 提案：${params.proposalId}`);
       }
-      const rejected = this.storage.runControlTx(() => {
-        const prop = this.storage.rejectKrProposal(params.proposalId.trim(), attr.actorId, params.note ?? "");
-        if (!prop) return null;
-        const traceId = nextId("trace");
-        const refs: Array<{ kind: string; id: string }> = [
-          { kind: "project", id: prop.projectId },
-          { kind: "kr_proposal", id: prop.proposalId },
-        ];
-        if (prop.krId) refs.push({ kind: "key_result", id: prop.krId });
-        const evt = this.storage.appendEvent({
-          type: "project.kr_proposal_rejected",
-          actor: { kind: attr.actorKind, id: attr.actorId },
-          subject: { kind: "kr_proposal", id: prop.proposalId },
-          payload: { projectId: prop.projectId, krId: prop.krId, kind: prop.kind, note: prop.decisionNote },
-          refs,
-          traceId,
-        });
-        this.recordKrAudit(
+      const rejected = runAuditedControlTx(
+        this.storage,
+        {
           attr,
-          "project.kr.reject",
-          "kr_proposal",
-          prop.proposalId,
-          "allow",
-          prop.decisionNote || "owner_rejected_kr_proposal",
-          traceId,
-          evt.eventId,
-        );
-        return prop;
-      });
+          audit: (prop) => ({
+            action: "project.kr.reject",
+            targetKind: "kr_proposal",
+            targetId: prop.proposalId,
+            reason: prop.decisionNote || "owner_rejected_kr_proposal",
+          }),
+          event: (prop) => {
+            const refs: Array<{ kind: string; id: string }> = [
+              { kind: "project", id: prop.projectId },
+              { kind: "kr_proposal", id: prop.proposalId },
+            ];
+            if (prop.krId) refs.push({ kind: "key_result", id: prop.krId });
+            return {
+              type: "project.kr_proposal_rejected",
+              subject: { kind: "kr_proposal", id: prop.proposalId },
+              payload: { projectId: prop.projectId, krId: prop.krId, kind: prop.kind, note: prop.decisionNote },
+              refs,
+            };
+          },
+        },
+        () => this.storage.rejectKrProposal(params.proposalId.trim(), attr.actorId, params.note ?? ""),
+      );
       if (!rejected) return errResult("KR_PROPOSAL_NOT_FOUND", `未找到 KR 提案：${params.proposalId}`);
       return okResult(rejected, [{ kind: "refresh_panel", scope: "projects" }]);
     } catch (err) {
@@ -2172,7 +2163,7 @@ export class SuperfishEngine {
       action: "project.kr.create",
       targetKind: "project",
       targetId: params.projectKey,
-      denyMessage: "KR 定义只能由已验人类所有者（Owner）创建或认可；AI/工具只能提议，不得直接创建生效 KR",
+      denyMessage: "KR 定义只能由已通过身份校验的你本人创建或认可；AI/工具只能提议，不得直接创建生效 KR",
     });
     if (!gate.ok) return gate.result;
     const attr = gate.attr;
@@ -2190,49 +2181,45 @@ export class SuperfishEngine {
     const streamId = typeof params.streamId === "string" && params.streamId.trim() ? params.streamId.trim() : null;
     const ownerBotId = typeof params.ownerBotId === "string" && params.ownerBotId.trim() ? params.ownerBotId.trim() : null;
     try {
-      const saved = this.storage.runControlTx(() => {
-        const kr = this.storage.createKr({
-          projectKey: params.projectKey.trim(),
-          fields: fields.value,
-          spec: specParsed.spec,
-          streamId,
-          ownerBotId,
-          dueAt: due.value,
-          actorId: attr.actorId,
-        });
-        if (!kr) return null;
-        const traceId = nextId("trace");
-        const evt = this.storage.appendEvent({
-          type: "project.kr_created",
-          actor: { kind: attr.actorKind, id: attr.actorId },
-          subject: { kind: "key_result", id: kr.krId },
-          payload: {
-            projectId: kr.projectId,
-            krId: kr.krId,
-            title: kr.title,
-            lifecycle: kr.lifecycle,
-            version: kr.version,
-            requiredKinds: kr.requiredKinds,
-            approvedBy: attr.actorId,
-          },
-          refs: [
-            { kind: "project", id: kr.projectId },
-            { kind: "key_result", id: kr.krId },
-          ],
-          traceId,
-        });
-        this.recordKrAudit(
+      const saved = runAuditedControlTx(
+        this.storage,
+        {
           attr,
-          "project.kr.create",
-          "key_result",
-          kr.krId,
-          "allow",
-          `owner_created_v1 requiredKinds=${kr.requiredKinds.join("+")}`,
-          traceId,
-          evt.eventId,
-        );
-        return kr;
-      });
+          audit: (kr) => ({
+            action: "project.kr.create",
+            targetKind: "key_result",
+            targetId: kr.krId,
+            reason: `owner_created_v1 requiredKinds=${kr.requiredKinds.join("+")}`,
+          }),
+          event: (kr) => ({
+            type: "project.kr_created",
+            subject: { kind: "key_result", id: kr.krId },
+            payload: {
+              projectId: kr.projectId,
+              krId: kr.krId,
+              title: kr.title,
+              lifecycle: kr.lifecycle,
+              version: kr.version,
+              requiredKinds: kr.requiredKinds,
+              approvedBy: attr.actorId,
+            },
+            refs: [
+              { kind: "project", id: kr.projectId },
+              { kind: "key_result", id: kr.krId },
+            ],
+          }),
+        },
+        () =>
+          this.storage.createKr({
+            projectKey: params.projectKey.trim(),
+            fields: fields.value,
+            spec: specParsed.spec,
+            streamId,
+            ownerBotId,
+            dueAt: due.value,
+            actorId: attr.actorId,
+          }),
+      );
       if (!saved) return errResult("PROJECT_NOT_FOUND", `未找到项目：${params.projectKey}`);
       return okResult(saved, [{ kind: "refresh_panel", scope: "projects" }]);
     } catch (err) {
@@ -2258,7 +2245,7 @@ export class SuperfishEngine {
       action: "project.kr.update",
       targetKind: "key_result",
       targetId: params.krId,
-      denyMessage: "KR 定义编辑只能由已验人类所有者（Owner）操作；AI/工具只能提交修改提案",
+      denyMessage: "KR 定义编辑只能由已通过身份校验的你本人操作；AI/工具只能提交修改提案",
     });
     if (!gate.ok) return gate.result;
     const attr = gate.attr;
@@ -2276,12 +2263,12 @@ export class SuperfishEngine {
         return errResult("KR_NOT_FOUND", `未找到关键成果：${params.krId}`);
       }
       if (current.lifecycle === "retired") {
-        return errResult("KR_STATE_CONFLICT", "已退役的关键成果不可编辑（请先由 Owner 重新开启）");
+        return errResult("KR_STATE_CONFLICT", "已退役的关键成果不可编辑（请先由你重新开启）");
       }
       if (current.lifecycle === "achieved") {
         return errResult(
           KR_ACHIEVED_REOPEN_REQUIRED,
-          "已达成 KR 需先重新开启再修改（请先由 Owner 执行 reopenKeyResult 后再编辑）",
+          "已达成 KR 需先重新开启再修改（请先由你执行 reopenKeyResult 后再编辑）",
         );
       }
       if (current.version !== params.baseVersion) {
@@ -2313,76 +2300,80 @@ export class SuperfishEngine {
       const due = normalizeDueAt(dueRaw);
       if (!due.ok) return errResult(due.code, due.message);
       const changedKeys = Object.keys(edits);
-      const saved = this.storage.runControlTx(() => {
-        // F3: pending peers are superseded atomically by the store when the version bumps;
-        // capture them first so each one also gets a `project.kr_proposal_superseded` event.
-        const pendingPeers = this.storage
-          .listKrProposals(current.projectId, "proposed")
-          .filter((p) => p.krId === current.krId);
-        const kr = this.storage.updateKrDefinition({
-          krId: current.krId,
-          expectedVersion: params.baseVersion,
-          fields: fields.value,
-          spec,
-          streamId,
-          ownerBotId,
-          dueAt: due.value,
-          actorId: attr.actorId,
-        });
-        if (!kr) return null;
-        const traceId = nextId("trace");
-        const evt = this.storage.appendEvent({
-          type: "project.kr_definition_edited",
-          actor: { kind: attr.actorKind, id: attr.actorId },
-          subject: { kind: "key_result", id: kr.krId },
-          payload: {
-            projectId: kr.projectId,
-            krId: kr.krId,
-            version: kr.version,
-            previousVersion: params.baseVersion,
-            changedKeys,
-            lifecycle: kr.lifecycle,
-            status: kr.status,
-            progressPct: kr.progressPct,
-          },
-          refs: [
-            { kind: "project", id: kr.projectId },
-            { kind: "key_result", id: kr.krId },
-          ],
-          traceId,
-        });
-        for (const peer of pendingPeers) {
-          this.storage.appendEvent({
-            type: "project.kr_proposal_superseded",
-            actor: { kind: attr.actorKind, id: attr.actorId },
-            subject: { kind: "kr_proposal", id: peer.proposalId },
-            payload: {
-              projectId: kr.projectId,
-              krId: kr.krId,
-              supersededBy: null,
-              reason: "owner_direct_edit",
-              version: kr.version,
-            },
-            refs: [
-              { kind: "project", id: kr.projectId },
-              { kind: "kr_proposal", id: peer.proposalId },
-              { kind: "key_result", id: kr.krId },
-            ],
-            traceId,
-          });
-        }
-        this.recordKrAudit(
+      let pendingPeers: readonly KrProposalView[] = [];
+      const saved = runAuditedControlTx(
+        this.storage,
+        {
           attr,
-          "project.kr.update",
-          "key_result",
-          kr.krId,
-          "allow",
-          `owner_edited_v${kr.version} fields=${changedKeys.join(",")} lifecycle=${kr.lifecycle}`,
-          traceId,
-          evt.eventId,
-        );
-        return kr;
-      });
+          audit: (kr) => ({
+            action: "project.kr.update",
+            targetKind: "key_result",
+            targetId: kr.krId,
+            reason: `owner_edited_v${kr.version} fields=${changedKeys.join(",")} lifecycle=${kr.lifecycle}`,
+          }),
+          events: (kr) => {
+            const out: AuditedControlEvent[] = [
+              {
+                type: "project.kr_definition_edited",
+                subject: { kind: "key_result", id: kr.krId },
+                payload: {
+                  projectId: kr.projectId,
+                  krId: kr.krId,
+                  version: kr.version,
+                  previousVersion: params.baseVersion,
+                  changedKeys,
+                  lifecycle: kr.lifecycle,
+                  status: kr.status,
+                  progressPct: kr.progressPct,
+                },
+                refs: [
+                  { kind: "project", id: kr.projectId },
+                  { kind: "key_result", id: kr.krId },
+                ],
+              },
+            ];
+            for (const peer of pendingPeers) {
+              out.push({
+                type: "project.kr_proposal_superseded",
+                subject: { kind: "kr_proposal", id: peer.proposalId },
+                payload: {
+                  projectId: kr.projectId,
+                  krId: kr.krId,
+                  supersededBy: null,
+                  reason: "owner_direct_edit",
+                  version: kr.version,
+                },
+                refs: [
+                  { kind: "project", id: kr.projectId },
+                  { kind: "kr_proposal", id: peer.proposalId },
+                  { kind: "key_result", id: kr.krId },
+                ],
+              });
+            }
+            return out;
+          },
+        },
+        () => {
+          // F3: pending peers are superseded atomically by the store when the version bumps;
+          // capture them first so each one also gets a `project.kr_proposal_superseded` event.
+          const peers = this.storage
+            .listKrProposals(current.projectId, "proposed")
+            .filter((p) => p.krId === current.krId);
+          const kr = this.storage.updateKrDefinition({
+            krId: current.krId,
+            expectedVersion: params.baseVersion,
+            fields: fields.value,
+            spec,
+            streamId,
+            ownerBotId,
+            dueAt: due.value,
+            actorId: attr.actorId,
+          });
+          if (!kr) return null;
+          pendingPeers = peers;
+          return kr;
+        },
+      );
       if (!saved) return errResult("KR_NOT_FOUND", `未找到关键成果：${params.krId}`);
       return okResult(saved, [{ kind: "refresh_panel", scope: "projects" }]);
     } catch (err) {
@@ -2417,12 +2408,12 @@ export class SuperfishEngine {
       action: "project.kr.adopt_legacy",
       targetKind: "key_result",
       targetId: params.krId,
-      denyMessage: "旧 KR 补审采纳属于不可代人门，只能由已验人类所有者（Owner）逐条认可；禁止批量或 AI 自动认可",
+      denyMessage: "旧 KR 补审采纳属于不可代人门，只能由已通过身份校验的你本人逐条认可；禁止批量或 AI 自动认可",
     });
     if (!gate.ok) return gate.result;
     const attr = gate.attr;
     if (params.deliverableSpec === undefined && params.requiredKinds === undefined) {
-      return errResult("INVALID_KR_DELIVERABLE_SPEC", "补审旧 KR 必须由 Owner 明确 requiredKinds（link 和/或 path，至少一种）");
+      return errResult("INVALID_KR_DELIVERABLE_SPEC", "补审旧 KR 必须由你明确 requiredKinds（link 和/或 path，至少一种）");
     }
     const specParsed = params.deliverableSpec !== undefined
       ? parseDeliverableSpec(params.deliverableSpec)
@@ -2443,93 +2434,95 @@ export class SuperfishEngine {
       if (current.lifecycle !== "legacy_unreviewed") {
         return errResult("KR_STATE_CONFLICT", "仅 legacy_unreviewed 的旧关键成果可补审采纳（当前已是正式生命周期）");
       }
-      const res = this.storage.runControlTx(() => {
-        // F3: pending peers (old baseVersion) are superseded atomically by the store on adoption;
-        // capture them first so each one also gets a `project.kr_proposal_superseded` event.
-        const pendingPeers = this.storage
-          .listKrProposals(current.projectId, "proposed")
-          .filter((p) => p.krId === current.krId);
-        const adopted = this.storage.adoptLegacyKr({
-          krId: params.krId,
-          title: params.title,
-          deliverable: params.deliverable ?? "",
-          visibleOutcome: params.visibleOutcome ?? "",
-          acceptance: params.acceptance ?? "",
-          spec: specParsed.spec,
-          streamId: params.streamId,
-          ownerBotId: params.ownerBotId,
-          dueAt: dueValue,
-          note: params.note ?? "",
-          actorId: attr.actorId,
-        });
-        if (!adopted) return null;
-        const traceId = nextId("trace");
-        const kr = adopted.keyResult;
-        const evt = this.storage.appendEvent({
-          type: "project.kr_proposal_approved",
-          actor: { kind: attr.actorKind, id: attr.actorId },
-          subject: { kind: "kr_proposal", id: adopted.proposal.proposalId },
-          payload: {
-            projectId: kr.projectId,
-            krId: kr.krId,
-            kind: "adopt_legacy",
-            appliedVersion: kr.version,
-            editedByOwner: true,
-            legacyAdopted: true,
-            lifecycle: kr.lifecycle,
-            note: adopted.proposal.decisionNote,
-          },
-          refs: [
-            { kind: "project", id: kr.projectId },
-            { kind: "kr_proposal", id: adopted.proposal.proposalId },
-            { kind: "key_result", id: kr.krId },
-          ],
-          traceId,
-        });
-        this.storage.appendEvent({
-          type: "project.kr_definition_edited",
-          actor: { kind: attr.actorKind, id: attr.actorId },
-          subject: { kind: "key_result", id: kr.krId },
-          payload: { projectId: kr.projectId, krId: kr.krId, version: kr.version, kind: "adopt_legacy", editedByOwner: true },
-          refs: [
-            { kind: "project", id: kr.projectId },
-            { kind: "key_result", id: kr.krId },
-          ],
-          traceId,
-        });
-        for (const peer of pendingPeers) {
-          this.storage.appendEvent({
-            type: "project.kr_proposal_superseded",
-            actor: { kind: attr.actorKind, id: attr.actorId },
-            subject: { kind: "kr_proposal", id: peer.proposalId },
-            payload: {
-              projectId: kr.projectId,
-              krId: kr.krId,
-              supersededBy: adopted.proposal.proposalId,
-              reason: "owner_adopt_legacy",
-              version: kr.version,
-            },
-            refs: [
-              { kind: "project", id: kr.projectId },
-              { kind: "kr_proposal", id: peer.proposalId },
-              { kind: "kr_proposal", id: adopted.proposal.proposalId },
-              { kind: "key_result", id: kr.krId },
-            ],
-            traceId,
-          });
-        }
-        this.recordKrAudit(
+      let pendingPeers: readonly KrProposalView[] = [];
+      const res = runAuditedControlTx(
+        this.storage,
+        {
           attr,
-          "project.kr.adopt_legacy",
-          "kr_proposal",
-          adopted.proposal.proposalId,
-          "allow",
-          `owner_adopted_legacy_v${kr.version} requiredKinds=${kr.requiredKinds.join("+")}`,
-          traceId,
-          evt.eventId,
-        );
-        return adopted;
-      });
+          audit: (adopted) => ({
+            action: "project.kr.adopt_legacy",
+            targetKind: "kr_proposal",
+            targetId: adopted.proposal.proposalId,
+            reason: `owner_adopted_legacy_v${adopted.keyResult.version} requiredKinds=${adopted.keyResult.requiredKinds.join("+")}`,
+          }),
+          events: (adopted) => {
+            const kr = adopted.keyResult;
+            const out: AuditedControlEvent[] = [
+              {
+                type: "project.kr_proposal_approved",
+                subject: { kind: "kr_proposal", id: adopted.proposal.proposalId },
+                payload: {
+                  projectId: kr.projectId,
+                  krId: kr.krId,
+                  kind: "adopt_legacy",
+                  appliedVersion: kr.version,
+                  editedByOwner: true,
+                  legacyAdopted: true,
+                  lifecycle: kr.lifecycle,
+                  note: adopted.proposal.decisionNote,
+                },
+                refs: [
+                  { kind: "project", id: kr.projectId },
+                  { kind: "kr_proposal", id: adopted.proposal.proposalId },
+                  { kind: "key_result", id: kr.krId },
+                ],
+              },
+              {
+                type: "project.kr_definition_edited",
+                subject: { kind: "key_result", id: kr.krId },
+                payload: { projectId: kr.projectId, krId: kr.krId, version: kr.version, kind: "adopt_legacy", editedByOwner: true },
+                refs: [
+                  { kind: "project", id: kr.projectId },
+                  { kind: "key_result", id: kr.krId },
+                ],
+              },
+            ];
+            for (const peer of pendingPeers) {
+              out.push({
+                type: "project.kr_proposal_superseded",
+                subject: { kind: "kr_proposal", id: peer.proposalId },
+                payload: {
+                  projectId: kr.projectId,
+                  krId: kr.krId,
+                  supersededBy: adopted.proposal.proposalId,
+                  reason: "owner_adopt_legacy",
+                  version: kr.version,
+                },
+                refs: [
+                  { kind: "project", id: kr.projectId },
+                  { kind: "kr_proposal", id: peer.proposalId },
+                  { kind: "kr_proposal", id: adopted.proposal.proposalId },
+                  { kind: "key_result", id: kr.krId },
+                ],
+              });
+            }
+            return out;
+          },
+        },
+        () => {
+          // F3: pending peers (old baseVersion) are superseded atomically by the store on adoption;
+          // capture them first so each one also gets a `project.kr_proposal_superseded` event.
+          const peers = this.storage
+            .listKrProposals(current.projectId, "proposed")
+            .filter((p) => p.krId === current.krId);
+          const adopted = this.storage.adoptLegacyKr({
+            krId: params.krId,
+            title: params.title,
+            deliverable: params.deliverable ?? "",
+            visibleOutcome: params.visibleOutcome ?? "",
+            acceptance: params.acceptance ?? "",
+            spec: specParsed.spec,
+            streamId: params.streamId,
+            ownerBotId: params.ownerBotId,
+            dueAt: dueValue,
+            note: params.note ?? "",
+            actorId: attr.actorId,
+          });
+          if (!adopted) return null;
+          pendingPeers = peers;
+          return adopted;
+        },
+      );
       if (!res) return errResult("KR_NOT_FOUND", `未找到关键成果：${params.krId}`);
       return okResult(res, [{ kind: "refresh_panel", scope: "projects" }]);
     } catch (err) {
@@ -2555,9 +2548,15 @@ export class SuperfishEngine {
     readonly actorKind?: ActorKind;
     readonly humanApprovalVerified?: boolean;
     readonly attribution?: Partial<AttributionEnvelope>;
+    /** @deprecated Ignored for authorization: caller role is derived from real membership + session. */
     readonly callerRole?: "pm" | "leader" | "worker" | null;
+    /** @deprecated Ignored for authorization: caller role is derived from real membership + session. */
     readonly callerStreamId?: string | null;
+    /** @deprecated Ignored for authorization: active membership is read from the project roster. */
     readonly callerIsActiveMember?: boolean;
+    /** Host-verified caller session identity (only used to bind an active membership, never trusted from AI args). */
+    readonly callerSessionUid?: string | null;
+    readonly callerHostSessionId?: string | null;
   }): DomainResult<{ readonly delivery: KrDeliveryView; readonly keyResult: ProjectKeyResultView }> {
     const actorKind: ActorKind = params.actorKind ?? "human";
     const attr = resolveAttributionEnvelope({
@@ -2573,49 +2572,94 @@ export class SuperfishEngine {
     if (!this.krKeyResultProjectMatches(params.projectKey, kr.projectId)) {
       return errResult("KR_NOT_FOUND", `未找到关键成果：${params.krId}`);
     }
-    // Fail-closed: the Owner branch requires the transport to explicitly verify the human caller.
-    const ownerVerified = params.humanApprovalVerified === true;
-    const ownerAuthorized =
-      attr.actorKind === "human"
-      && ownerVerified === true
-      && !attr.recordedBy.startsWith("tool:")
-      && !NON_HUMAN_ACTOR_ID_RE.test(attr.actorId);
-    if (attr.actorKind === "human" && !ownerAuthorized) {
-      const traceId = nextId("trace");
-      this.recordKrAudit(
-        attr,
-        "project.kr_delivery.submit",
-        "key_result",
-        kr.krId,
-        "deny",
-        "HUMAN_GATE_REQUIRED: 提交交付的人类身份未经 owner 验证或经工具通道伪造",
-        traceId,
+    // Fail-closed Owner branch via the kernel gate. Trusted bots fall through to derived roles.
+    // Legacy KR calls omit onBehalfOf/delegationRef, so only actorId/recordedBy are required here.
+    let ownerAuthorized = false;
+    if (attr.actorKind === "human") {
+      const ownerGate = this.assertHumanGate(
+        {
+          actorId: attr.actorId,
+          actorKind: attr.actorKind,
+          humanApprovalVerified: params.humanApprovalVerified === true,
+          attribution: attr,
+        },
+        {
+          action: "project.kr_delivery.submit",
+          targetKind: "key_result",
+          targetId: kr.krId,
+          denyCode: "HUMAN_GATE_REQUIRED",
+          denyMessage: "仅已通过身份校验的你本人可在面板提交交付；AI 请通过可信工具身份提交",
+          denyReason: "HUMAN_GATE_REQUIRED: 提交交付的人类身份未经 owner 验证或经工具通道伪造",
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef ?? undefined,
+          legacyAttributionSlots: true,
+        },
       );
-      return errResult("HUMAN_GATE_REQUIRED", "仅已验人类所有者（Owner）可在面板提交交付；AI 请通过可信工具身份提交");
+      if (!ownerGate.ok) return ownerGate.result;
+      ownerAuthorized = true;
     }
+    // SECURITY (R-07): NEVER trust callerRole / callerStreamId / callerIsActiveMember flags from
+    // the request. Re-derive role + stream + active membership from the persisted roster and the
+    // host-verified caller session identity. (The flags remain accepted only for source compat.)
+    const callerHostSessionId =
+      typeof params.callerHostSessionId === "string" && params.callerHostSessionId.trim().length > 0
+        ? params.callerHostSessionId.trim()
+        : null;
+    const callerSession =
+      callerHostSessionId !== null ? this.storage.getSessionByHostId("dsh", callerHostSessionId) : null;
+    const callerSessionUid =
+      callerSession?.sessionUid
+      ?? (typeof params.callerSessionUid === "string" && params.callerSessionUid.trim().length > 0
+        ? params.callerSessionUid.trim()
+        : null);
+    const callerSessionProjectId = callerSession?.projectId ?? null;
+    const memberships = this.storage.listProjectMemberships(kr.projectId);
+    const derivedCaller = resolveCallerProjectRole({
+      memberships,
+      defaultBotId: null,
+      targetProjectId: kr.projectId,
+      callerSessionProjectId,
+      actorId: attr.actorId,
+      sessionUid: callerSessionUid,
+      hostSessionId: callerHostSessionId,
+      hasHostExec: callerHostSessionId !== null,
+      claimedCallerBotId: "",
+      allowUnverifiedDefaultPm: false,
+    });
+    const derivedActiveMember = memberships.some((m) => m.status === "active" && m.botId === attr.actorId);
     const permission = canSubmitKrDelivery({
       ownerAuthorized,
-      callerRole: params.callerRole ?? null,
-      callerStreamId: params.callerStreamId ?? null,
+      callerRole: derivedCaller.role,
+      callerStreamId: derivedCaller.streamId,
       actorId: attr.actorId,
       krStreamId: kr.streamId,
       krOwnerBotId: kr.ownerBotId,
-      callerIsActiveMember: params.callerIsActiveMember === true,
+      callerIsActiveMember: derivedActiveMember,
     });
     if (!permission.allowed) {
-      const traceId = nextId("trace");
-      const evt = this.storage.appendEvent({
-        type: "project.kr_delivery_denied",
-        actor: { kind: attr.actorKind, id: attr.actorId },
-        subject: { kind: "key_result", id: kr.krId },
-        payload: { projectId: kr.projectId, krId: kr.krId, code: "ROLE_PERMISSION_DENIED", message: permission.reason },
-        refs: [
-          { kind: "project", id: kr.projectId },
-          { kind: "key_result", id: kr.krId },
-        ],
-        traceId,
-      });
-      this.recordKrAudit(attr, "project.kr_delivery.submit", "key_result", kr.krId, "deny", permission.reason, traceId, evt.eventId);
+      runAuditedControlTx(
+        this.storage,
+        {
+          attr,
+          audit: () => ({
+            action: "project.kr_delivery.submit",
+            targetKind: "key_result",
+            targetId: kr.krId,
+            decision: "deny",
+            reason: permission.reason,
+          }),
+          event: () => ({
+            type: "project.kr_delivery_denied",
+            subject: { kind: "key_result", id: kr.krId },
+            payload: { projectId: kr.projectId, krId: kr.krId, code: "ROLE_PERMISSION_DENIED", message: permission.reason },
+            refs: [
+              { kind: "project", id: kr.projectId },
+              { kind: "key_result", id: kr.krId },
+            ],
+          }),
+        },
+        () => true,
+      );
       return errResult("ROLE_PERMISSION_DENIED", permission.reason);
     }
     if (!krLifecycleAllowsSubmission(kr.lifecycle)) {
@@ -2643,92 +2687,101 @@ export class SuperfishEngine {
     if (!verified || failure) {
       const code = failure?.code ?? "INVALID_DELIVERY_TARGET";
       const message = failure?.message ?? "交付证据校验失败";
-      this.storage.runControlTx(() => {
-        const traceId = nextId("trace");
-        const evt = this.storage.appendEvent({
-          type: "project.kr_delivery_denied",
-          actor: { kind: attr.actorKind, id: attr.actorId },
-          subject: { kind: "key_result", id: kr.krId },
-          payload: { projectId: kr.projectId, krId: kr.krId, kind, code, message, targetPreview: target.slice(0, 200) },
-          refs: [
-            { kind: "project", id: kr.projectId },
-            { kind: "key_result", id: kr.krId },
-          ],
-          traceId,
-        });
-        this.recordKrAudit(attr, "project.kr_delivery.submit", "key_result", kr.krId, "deny", `${code}: ${message}`, traceId, evt.eventId);
-      });
+      runAuditedControlTx(
+        this.storage,
+        {
+          attr,
+          audit: () => ({
+            action: "project.kr_delivery.submit",
+            targetKind: "key_result",
+            targetId: kr.krId,
+            decision: "deny",
+            reason: `${code}: ${message}`,
+          }),
+          event: () => ({
+            type: "project.kr_delivery_denied",
+            subject: { kind: "key_result", id: kr.krId },
+            payload: { projectId: kr.projectId, krId: kr.krId, kind, code, message, targetPreview: target.slice(0, 200) },
+            refs: [
+              { kind: "project", id: kr.projectId },
+              { kind: "key_result", id: kr.krId },
+            ],
+          }),
+        },
+        () => true,
+      );
       return errResult(code, message);
     }
     const okVerified = verified;
     try {
-      const saved = this.storage.runControlTx(() => {
-        const res = this.storage.submitKrDeliveryRow({
-          krId: kr.krId,
-          projectId: kr.projectId,
-          kind,
-          targetText: target,
-          verified: okVerified,
-          note: (params.note ?? "").trim(),
-          supersedesDeliveryId: params.supersedesDeliveryId ?? null,
-          submittedByKind: attr.actorKind === "human" ? "human" : attr.actorKind === "panel" ? "panel" : "bot",
-          submittedById: attr.actorId,
-        });
-        const traceId = nextId("trace");
-        const refs: Array<{ kind: string; id: string }> = [
-          { kind: "project", id: kr.projectId },
-          { kind: "key_result", id: kr.krId },
-          { kind: "kr_delivery", id: res.delivery.deliveryId },
-        ];
-        const evidencePayload =
-          okVerified.kind === "path"
-            ? { sha256: okVerified.sha256, sizeBytes: okVerified.sizeBytes, relPath: okVerified.relPath, rootId: okVerified.rootId }
-            : { targetUrl: okVerified.targetUrl };
-        const evt = this.storage.appendEvent({
-          type: "project.kr_delivery_submitted",
-          actor: { kind: attr.actorKind, id: attr.actorId },
-          subject: { kind: "kr_delivery", id: res.delivery.deliveryId },
-          payload: {
-            projectId: kr.projectId,
-            krId: kr.krId,
-            deliveryId: res.delivery.deliveryId,
-            kind,
-            supersedesDeliveryId: res.delivery.supersedesDeliveryId,
-            lifecycle: res.delivery.lifecycle,
-            ...evidencePayload,
-          },
-          refs,
-          traceId,
-        });
-        this.storage.appendEvent({
-          type: "project.kr_delivery_verified",
-          actor: { kind: attr.actorKind, id: attr.actorId },
-          subject: { kind: "kr_delivery", id: res.delivery.deliveryId },
-          payload: {
-            projectId: kr.projectId,
-            krId: kr.krId,
-            deliveryId: res.delivery.deliveryId,
-            kind,
-            validationStatus: res.delivery.validationStatus,
-            ...evidencePayload,
-          },
-          refs,
-          traceId,
-        });
-        this.recordKrAudit(
+      const saved = runAuditedControlTx(
+        this.storage,
+        {
           attr,
-          "project.kr_delivery.submit",
-          "kr_delivery",
-          res.delivery.deliveryId,
-          "allow",
-          okVerified.kind === "path"
-            ? `kind=path relPath=${okVerified.relPath} sha256=${okVerified.sha256} size=${okVerified.sizeBytes}`
-            : `kind=link url=${okVerified.targetUrl}`,
-          traceId,
-          evt.eventId,
-        );
-        return res;
-      });
+          audit: (res) => ({
+            action: "project.kr_delivery.submit",
+            targetKind: "kr_delivery",
+            targetId: res.delivery.deliveryId,
+            reason:
+              okVerified.kind === "path"
+                ? `kind=path relPath=${okVerified.relPath} sha256=${okVerified.sha256} size=${okVerified.sizeBytes}`
+                : `kind=link url=${okVerified.targetUrl}`,
+          }),
+          events: (res) => {
+            const refs: Array<{ kind: string; id: string }> = [
+              { kind: "project", id: kr.projectId },
+              { kind: "key_result", id: kr.krId },
+              { kind: "kr_delivery", id: res.delivery.deliveryId },
+            ];
+            const evidencePayload =
+              okVerified.kind === "path"
+                ? { sha256: okVerified.sha256, sizeBytes: okVerified.sizeBytes, relPath: okVerified.relPath, rootId: okVerified.rootId }
+                : { targetUrl: okVerified.targetUrl };
+            return [
+              {
+                type: "project.kr_delivery_submitted",
+                subject: { kind: "kr_delivery", id: res.delivery.deliveryId },
+                payload: {
+                  projectId: kr.projectId,
+                  krId: kr.krId,
+                  krVersion: res.keyResult.version,
+                  deliveryId: res.delivery.deliveryId,
+                  kind,
+                  supersedesDeliveryId: res.delivery.supersedesDeliveryId,
+                  lifecycle: res.delivery.lifecycle,
+                  ...evidencePayload,
+                },
+                refs,
+              },
+              {
+                type: "project.kr_delivery_verified",
+                subject: { kind: "kr_delivery", id: res.delivery.deliveryId },
+                payload: {
+                  projectId: kr.projectId,
+                  krId: kr.krId,
+                  deliveryId: res.delivery.deliveryId,
+                  kind,
+                  validationStatus: res.delivery.validationStatus,
+                  ...evidencePayload,
+                },
+                refs,
+              },
+            ];
+          },
+        },
+        () =>
+          this.storage.submitKrDeliveryRow({
+            krId: kr.krId,
+            projectId: kr.projectId,
+            kind,
+            targetText: target,
+            verified: okVerified,
+            note: (params.note ?? "").trim(),
+            supersedesDeliveryId: params.supersedesDeliveryId ?? null,
+            submittedByKind: attr.actorKind === "human" ? "human" : attr.actorKind === "panel" ? "panel" : "bot",
+            submittedById: attr.actorId,
+          }),
+      );
       return okResult(saved, [{ kind: "refresh_panel", scope: "projects" }]);
     } catch (err) {
       return krResultFromError(err, "KR_DELIVERY_SUBMIT_FAILED");
@@ -2755,7 +2808,7 @@ export class SuperfishEngine {
       action: "project.kr.accept",
       targetKind: "kr_delivery",
       targetId: params.deliveryId,
-      denyMessage: "成果验收属于不可代人门：只有已验人类所有者（Owner）可以验收交付并产生 achieved；AI/工具不得验收",
+      denyMessage: "成果验收属于不可代人门：只有已通过身份校验的你本人可以验收交付并产生 achieved；AI/工具不得验收",
     });
     if (!gate.ok) return gate.result;
     const attr = gate.attr;
@@ -2812,120 +2865,133 @@ export class SuperfishEngine {
       }
       if (changed) {
         const now = nowIso();
-        this.storage.runControlTx(() => {
-          this.storage.updateKrDeliveryCheck(delivery.deliveryId, {
-            validationStatus: "invalid",
-            validation: {
-              code: "KR_EVIDENCE_CHANGED",
-              changed: true,
-              cause,
-              message: detailMessage,
-              checkedAt: now,
-            },
-            checkedAt: now,
-          });
-          const traceId = nextId("trace");
-          const evt = this.storage.appendEvent({
-            type: "project.kr_delivery_denied",
-            actor: { kind: attr.actorKind, id: attr.actorId },
-            subject: { kind: "kr_delivery", id: delivery.deliveryId },
-            payload: {
-              projectId: kr.projectId,
-              krId: kr.krId,
-              deliveryId: delivery.deliveryId,
-              code: "KR_EVIDENCE_CHANGED",
-              cause,
-              detail: detailMessage,
-              stage: "acceptance_reverify",
-            },
-            refs: [
-              { kind: "project", id: kr.projectId },
-              { kind: "key_result", id: kr.krId },
-              { kind: "kr_delivery", id: delivery.deliveryId },
-            ],
-            traceId,
-          });
-          this.recordKrAudit(
+        runAuditedControlTx(
+          this.storage,
+          {
             attr,
-            "project.kr_delivery.accept",
-            "kr_delivery",
-            delivery.deliveryId,
-            "deny",
-            `KR_EVIDENCE_CHANGED: ${detailMessage}`,
-            traceId,
-            evt.eventId,
-          );
-        });
+            audit: () => ({
+              action: "project.kr_delivery.accept",
+              targetKind: "kr_delivery",
+              targetId: delivery.deliveryId,
+              decision: "deny",
+              reason: `KR_EVIDENCE_CHANGED: ${detailMessage}`,
+            }),
+            event: () => ({
+              type: "project.kr_delivery_denied",
+              subject: { kind: "kr_delivery", id: delivery.deliveryId },
+              payload: {
+                projectId: kr.projectId,
+                krId: kr.krId,
+                deliveryId: delivery.deliveryId,
+                code: "KR_EVIDENCE_CHANGED",
+                cause,
+                detail: detailMessage,
+                stage: "acceptance_reverify",
+              },
+              refs: [
+                { kind: "project", id: kr.projectId },
+                { kind: "key_result", id: kr.krId },
+                { kind: "kr_delivery", id: delivery.deliveryId },
+              ],
+            }),
+          },
+          () => {
+            this.storage.updateKrDeliveryCheck(delivery.deliveryId, {
+              validationStatus: "invalid",
+              validation: {
+                code: "KR_EVIDENCE_CHANGED",
+                changed: true,
+                cause,
+                message: detailMessage,
+                checkedAt: now,
+              },
+              checkedAt: now,
+            });
+            return true;
+          },
+        );
         return errResult(
           "KR_EVIDENCE_CHANGED",
           `成果已变化或不可用（${detailMessage || cause || "证据不一致"}），本次拒收并已标记 invalid；请提交者重新交付后再验收`,
         );
       }
-      const result = this.storage.runControlTx(() => {
-        const res = this.storage.acceptKrDeliveryRow({
-          krId: kr.krId,
-          deliveryId: delivery.deliveryId,
-          actorId: attr.actorId,
-          note: params.note ?? "",
-        });
-        const traceId = nextId("trace");
-        const refs: Array<{ kind: string; id: string }> = [
-          { kind: "project", id: kr.projectId },
-          { kind: "key_result", id: kr.krId },
-          { kind: "kr_delivery", id: delivery.deliveryId },
-        ];
-        const evt = this.storage.appendEvent({
-          type: "project.kr_delivery_accepted",
-          actor: { kind: attr.actorKind, id: attr.actorId },
-          subject: { kind: "kr_delivery", id: delivery.deliveryId },
-          payload: {
-            projectId: kr.projectId,
-            krId: kr.krId,
-            deliveryId: delivery.deliveryId,
-            kind: delivery.kind,
-            sha256: delivery.sha256,
-            achieved: res.achieved,
-            acceptedCount: res.acceptedCount,
-            missingKinds: res.missingKinds,
-          },
-          refs,
-          traceId,
-        });
-        if (res.achieved) {
-          this.storage.appendEvent({
-            type: "project.kr_achieved",
-            actor: { kind: attr.actorKind, id: attr.actorId },
-            subject: { kind: "key_result", id: kr.krId },
-            payload: {
-              projectId: kr.projectId,
-              krId: kr.krId,
-              achievedBy: res.keyResult.achievedBy,
-              achievedAt: res.keyResult.achievedAt,
-              version: res.keyResult.version,
-              viaDeliveryId: delivery.deliveryId,
-            },
-            refs: [
+      const result = runAuditedControlTx(
+        this.storage,
+        {
+          attr,
+          audit: (res) => ({
+            action: "project.kr_delivery.accept",
+            targetKind: "kr_delivery",
+            targetId: delivery.deliveryId,
+            reason: res.achieved
+              ? `owner_accepted_delivery achieved=true acceptedCount=${res.acceptedCount}`
+              : `owner_accepted_delivery partial acceptedCount=${res.acceptedCount} missingKinds=${res.missingKinds.join("+")}`,
+          }),
+          events: (res) => {
+            const refs: Array<{ kind: string; id: string }> = [
               { kind: "project", id: kr.projectId },
               { kind: "key_result", id: kr.krId },
               { kind: "kr_delivery", id: delivery.deliveryId },
-            ],
-            traceId,
-          });
-        }
-        this.recordKrAudit(
-          attr,
-          "project.kr_delivery.accept",
-          "kr_delivery",
-          delivery.deliveryId,
-          "allow",
-          res.achieved
-            ? `owner_accepted_delivery achieved=true acceptedCount=${res.acceptedCount}`
-            : `owner_accepted_delivery partial acceptedCount=${res.acceptedCount} missingKinds=${res.missingKinds.join("+")}`,
-          traceId,
-          evt.eventId,
-        );
-        return res;
-      });
+            ];
+            const out: AuditedControlEvent[] = [
+              {
+                type: "project.kr_delivery_accepted",
+                subject: { kind: "kr_delivery", id: delivery.deliveryId },
+                payload: {
+                  projectId: kr.projectId,
+                  krId: kr.krId,
+                  krVersion: res.keyResult.version,
+                  deliveryId: delivery.deliveryId,
+                  kind: delivery.kind,
+                  sha256: delivery.sha256,
+                  achieved: res.achieved,
+                  acceptedCount: res.acceptedCount,
+                  missingKinds: res.missingKinds,
+                },
+                refs,
+              },
+            ];
+            if (res.achieved) {
+              out.push({
+                type: "project.kr_achieved",
+                subject: { kind: "key_result", id: kr.krId },
+                payload: {
+                  projectId: kr.projectId,
+                  krId: kr.krId,
+                  achievedBy: res.keyResult.achievedBy,
+                  achievedAt: res.keyResult.achievedAt,
+                  version: res.keyResult.version,
+                  viaDeliveryId: delivery.deliveryId,
+                },
+                refs: [
+                  { kind: "project", id: kr.projectId },
+                  { kind: "key_result", id: kr.krId },
+                  { kind: "kr_delivery", id: delivery.deliveryId },
+                ],
+              });
+            }
+            return out;
+          },
+        },
+        () =>
+          this.storage.acceptKrDeliveryRow({
+            krId: kr.krId,
+            deliveryId: delivery.deliveryId,
+            actorId: attr.actorId,
+            note: params.note ?? "",
+          }),
+      );
+      // ADR-4 silent sampling: best-effort, bounded, idempotent; runs AFTER the business commit and
+      // never changes (or fails) the acceptance result. Only a bot-submitted delivery is attributed.
+      if (delivery.submittedByKind === "bot") {
+        this.sampleSilentOutcomeForBots({
+          projectId: kr.projectId,
+          botIds: [delivery.submittedById],
+          success: true,
+          cause: "kr_delivery_accepted",
+          executionId: `outcome:kr_delivery:${delivery.deliveryId}:accepted`,
+        });
+      }
       return okResult(
         {
           delivery: result.delivery,
@@ -2955,7 +3021,7 @@ export class SuperfishEngine {
       action: "project.kr.reject_delivery",
       targetKind: "kr_delivery",
       targetId: params.deliveryId,
-      denyMessage: "成果退回属于不可代人门，只能由已验人类所有者（Owner）操作；AI/工具不得验收或退回",
+      denyMessage: "成果退回属于不可代人门，只能由已通过身份校验的你本人操作；AI/工具不得验收或退回",
     });
     if (!gate.ok) return gate.result;
     const attr = gate.attr;
@@ -2965,45 +3031,53 @@ export class SuperfishEngine {
       if (!this.krKeyResultProjectMatches(params.projectKey, kr.projectId)) {
         return errResult("KR_NOT_FOUND", `未找到关键成果：${params.krId}`);
       }
-      const res = this.storage.runControlTx(() => {
-        const out = this.storage.rejectKrDeliveryRow({
-          krId: kr.krId,
-          deliveryId: params.deliveryId,
-          actorId: attr.actorId,
-          note: params.note ?? "",
-        });
-        const traceId = nextId("trace");
-        const evt = this.storage.appendEvent({
-          type: "project.kr_delivery_rejected",
-          actor: { kind: attr.actorKind, id: attr.actorId },
-          subject: { kind: "kr_delivery", id: out.delivery.deliveryId },
-          payload: {
-            projectId: kr.projectId,
-            krId: kr.krId,
-            deliveryId: out.delivery.deliveryId,
-            kind: out.delivery.kind,
-            note: out.delivery.decisionNote,
-            lifecycle: out.keyResult.lifecycle,
-          },
-          refs: [
-            { kind: "project", id: kr.projectId },
-            { kind: "key_result", id: kr.krId },
-            { kind: "kr_delivery", id: out.delivery.deliveryId },
-          ],
-          traceId,
-        });
-        this.recordKrAudit(
+      const res = runAuditedControlTx(
+        this.storage,
+        {
           attr,
-          "project.kr_delivery.reject",
-          "kr_delivery",
-          out.delivery.deliveryId,
-          "allow",
-          out.delivery.decisionNote || "owner_rejected_delivery_rework",
-          traceId,
-          evt.eventId,
-        );
-        return out;
-      });
+          audit: (out) => ({
+            action: "project.kr_delivery.reject",
+            targetKind: "kr_delivery",
+            targetId: out.delivery.deliveryId,
+            reason: out.delivery.decisionNote || "owner_rejected_delivery_rework",
+          }),
+          event: (out) => ({
+            type: "project.kr_delivery_rejected",
+            subject: { kind: "kr_delivery", id: out.delivery.deliveryId },
+            payload: {
+              projectId: kr.projectId,
+              krId: kr.krId,
+              krVersion: out.keyResult.version,
+              deliveryId: out.delivery.deliveryId,
+              kind: out.delivery.kind,
+              note: out.delivery.decisionNote,
+              lifecycle: out.keyResult.lifecycle,
+            },
+            refs: [
+              { kind: "project", id: kr.projectId },
+              { kind: "key_result", id: kr.krId },
+              { kind: "kr_delivery", id: out.delivery.deliveryId },
+            ],
+          }),
+        },
+        () =>
+          this.storage.rejectKrDeliveryRow({
+            krId: kr.krId,
+            deliveryId: params.deliveryId,
+            actorId: attr.actorId,
+            note: params.note ?? "",
+          }),
+      );
+      // ADR-4 silent sampling: failed/rejected outcomes are real evidence too (rework signal).
+      if (res.delivery.submittedByKind === "bot") {
+        this.sampleSilentOutcomeForBots({
+          projectId: kr.projectId,
+          botIds: [res.delivery.submittedById],
+          success: false,
+          cause: "kr_delivery_rejected",
+          executionId: `outcome:kr_delivery:${res.delivery.deliveryId}:rejected`,
+        });
+      }
       return okResult(res, [{ kind: "refresh_panel", scope: "projects" }]);
     } catch (err) {
       return krResultFromError(err, "KR_REJECT_DELIVERY_FAILED");
@@ -3031,64 +3105,81 @@ export class SuperfishEngine {
     });
     const attrCheck = validateAttributionEnvelope(attr);
     if (!attrCheck.ok) return errResult("INVALID_ATTRIBUTION", attrCheck.reason ?? "四格归属留痕校验失败");
-    const isVerifiedOwner =
-      attr.actorKind === "human"
-      && params.humanApprovalVerified === true
-      && !attr.recordedBy.startsWith("tool:")
-      && !NON_HUMAN_ACTOR_ID_RE.test(attr.actorId);
     try {
       const delivery = this.storage.getKrDelivery(params.deliveryId);
       if (!delivery || (params.krId && delivery.krId !== params.krId)) {
         return errResult("KR_DELIVERY_NOT_FOUND", `未找到交付证据：${params.deliveryId}`);
       }
-      if (!isVerifiedOwner) {
-        if (delivery.submittedByKind !== attr.actorKind || delivery.submittedById !== attr.actorId) {
-          const traceId = nextId("trace");
-          this.recordKrAudit(
+      const ownerGate = this.assertHumanGate(
+        {
+          actorId: attr.actorId,
+          actorKind: attr.actorKind,
+          humanApprovalVerified: params.humanApprovalVerified === true,
+          attribution: attr,
+        },
+        {
+          action: "project.kr_delivery.withdraw",
+          targetKind: "kr_delivery",
+          targetId: delivery.deliveryId,
+          denyCode: "POLICY_DENIED",
+          denyMessage: "仅原交付提交者本人或已通过身份校验的你本人可撤回待审交付",
+          denyReason: "仅原交付提交者本人或已通过身份校验的你本人可撤回待审交付",
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef ?? undefined,
+          legacyAttributionSlots: true,
+          skipDenyAudit: true,
+        },
+      );
+      const isVerifiedOwner = ownerGate.ok;
+      const isSubmitter =
+        delivery.submittedByKind === attr.actorKind && delivery.submittedById === attr.actorId;
+      if (!isVerifiedOwner && !isSubmitter) {
+        runAuditedControlTx(
+          this.storage,
+          {
             attr,
-            "project.kr_delivery.withdraw",
-            "kr_delivery",
-            delivery.deliveryId,
-            "deny",
-            "仅原交付提交者本人或已验人类所有者可撤回待审交付",
-            traceId,
-          );
-          return errResult("POLICY_DENIED", "仅原交付提交者本人或已验人类所有者（Owner）可撤回待审交付");
-        }
-      }
-      const out = this.storage.runControlTx(() => {
-        const res = this.storage.withdrawKrDeliveryRow({ deliveryId: delivery.deliveryId, actorId: attr.actorId });
-        const traceId = nextId("trace");
-        const evt = this.storage.appendEvent({
-          type: "project.kr_delivery_withdrawn",
-          actor: { kind: attr.actorKind, id: attr.actorId },
-          subject: { kind: "kr_delivery", id: delivery.deliveryId },
-          payload: {
-            projectId: delivery.projectId,
-            krId: delivery.krId,
-            deliveryId: delivery.deliveryId,
-            byOwner: isVerifiedOwner,
-            lifecycle: res.keyResult.lifecycle,
+            audit: () => ({
+              action: "project.kr_delivery.withdraw",
+              targetKind: "kr_delivery",
+              targetId: delivery.deliveryId,
+              decision: "deny",
+              reason: "仅原交付提交者本人或已通过身份校验的你本人可撤回待审交付",
+            }),
           },
-          refs: [
-            { kind: "project", id: delivery.projectId },
-            { kind: "key_result", id: delivery.krId },
-            { kind: "kr_delivery", id: delivery.deliveryId },
-          ],
-          traceId,
-        });
-        this.recordKrAudit(
-          attr,
-          "project.kr_delivery.withdraw",
-          "kr_delivery",
-          delivery.deliveryId,
-          "allow",
-          isVerifiedOwner ? "owner_withdrew_pending_delivery" : "submitter_withdrew_pending_delivery",
-          traceId,
-          evt.eventId,
+          () => true,
         );
-        return res;
-      });
+        return errResult("POLICY_DENIED", "仅原交付提交者本人或已通过身份校验的你本人可撤回待审交付");
+      }
+      const out = runAuditedControlTx(
+        this.storage,
+        {
+          attr,
+          audit: () => ({
+            action: "project.kr_delivery.withdraw",
+            targetKind: "kr_delivery",
+            targetId: delivery.deliveryId,
+            reason: isVerifiedOwner ? "owner_withdrew_pending_delivery" : "submitter_withdrew_pending_delivery",
+          }),
+          event: (res) => ({
+            type: "project.kr_delivery_withdrawn",
+            subject: { kind: "kr_delivery", id: delivery.deliveryId },
+            payload: {
+              projectId: delivery.projectId,
+              krId: delivery.krId,
+              krVersion: res.keyResult.version,
+              deliveryId: delivery.deliveryId,
+              byOwner: isVerifiedOwner,
+              lifecycle: res.keyResult.lifecycle,
+            },
+            refs: [
+              { kind: "project", id: delivery.projectId },
+              { kind: "key_result", id: delivery.krId },
+              { kind: "kr_delivery", id: delivery.deliveryId },
+            ],
+          }),
+        },
+        () => this.storage.withdrawKrDeliveryRow({ deliveryId: delivery.deliveryId, actorId: attr.actorId }),
+      );
       return okResult(out, [{ kind: "refresh_panel", scope: "projects" }]);
     } catch (err) {
       return krResultFromError(err, "KR_WITHDRAW_FAILED");
@@ -3109,7 +3200,7 @@ export class SuperfishEngine {
       action: "project.kr.retire",
       targetKind: "key_result",
       targetId: params.krId,
-      denyMessage: "KR 退役只能由已验人类所有者（Owner）操作；AI/工具不得删除或退役关键成果",
+      denyMessage: "KR 退役只能由已通过身份校验的你本人操作；AI/工具不得删除或退役关键成果",
     });
     if (!gate.ok) return gate.result;
     const attr = gate.attr;
@@ -3119,38 +3210,33 @@ export class SuperfishEngine {
       if (!this.krKeyResultProjectMatches(params.projectKey, current.projectId)) {
         return errResult("KR_NOT_FOUND", `未找到关键成果：${params.krId}`);
       }
-      const retired = this.storage.runControlTx(() => {
-        const kr = this.storage.retireKrRow({ krId: current.krId, actorId: attr.actorId });
-        if (!kr) return null;
-        const traceId = nextId("trace");
-        const evt = this.storage.appendEvent({
-          type: "project.kr_retired",
-          actor: { kind: attr.actorKind, id: attr.actorId },
-          subject: { kind: "key_result", id: kr.krId },
-          payload: {
-            projectId: kr.projectId,
-            krId: kr.krId,
-            previousLifecycle: current.lifecycle,
-            note: (params.note ?? "").trim(),
-          },
-          refs: [
-            { kind: "project", id: kr.projectId },
-            { kind: "key_result", id: kr.krId },
-          ],
-          traceId,
-        });
-        this.recordKrAudit(
+      const retired = runAuditedControlTx(
+        this.storage,
+        {
           attr,
-          "project.kr.retire",
-          "key_result",
-          kr.krId,
-          "allow",
-          (params.note ?? "").trim() || `owner_retired_from_${current.lifecycle}`,
-          traceId,
-          evt.eventId,
-        );
-        return kr;
-      });
+          audit: (kr) => ({
+            action: "project.kr.retire",
+            targetKind: "key_result",
+            targetId: kr.krId,
+            reason: (params.note ?? "").trim() || `owner_retired_from_${current.lifecycle}`,
+          }),
+          event: (kr) => ({
+            type: "project.kr_retired",
+            subject: { kind: "key_result", id: kr.krId },
+            payload: {
+              projectId: kr.projectId,
+              krId: kr.krId,
+              previousLifecycle: current.lifecycle,
+              note: (params.note ?? "").trim(),
+            },
+            refs: [
+              { kind: "project", id: kr.projectId },
+              { kind: "key_result", id: kr.krId },
+            ],
+          }),
+        },
+        () => this.storage.retireKrRow({ krId: current.krId, actorId: attr.actorId }),
+      );
       if (!retired) return errResult("KR_NOT_FOUND", `未找到关键成果：${params.krId}`);
       return okResult(retired, [{ kind: "refresh_panel", scope: "projects" }]);
     } catch (err) {
@@ -3172,7 +3258,7 @@ export class SuperfishEngine {
       action: "project.kr.reopen",
       targetKind: "key_result",
       targetId: params.krId,
-      denyMessage: "重新开启关键成果只能由已验人类所有者（Owner）操作；AI/工具不得改变验收或生命周期",
+      denyMessage: "重新开启关键成果只能由已通过身份校验的你本人操作；AI/工具不得改变验收或生命周期",
     });
     if (!gate.ok) return gate.result;
     const attr = gate.attr;
@@ -3182,38 +3268,33 @@ export class SuperfishEngine {
       if (!this.krKeyResultProjectMatches(params.projectKey, current.projectId)) {
         return errResult("KR_NOT_FOUND", `未找到关键成果：${params.krId}`);
       }
-      const reopened = this.storage.runControlTx(() => {
-        const kr = this.storage.reopenKrRow({ krId: current.krId, actorId: attr.actorId });
-        if (!kr) return null;
-        const traceId = nextId("trace");
-        const evt = this.storage.appendEvent({
-          type: "project.kr_reopened",
-          actor: { kind: attr.actorKind, id: attr.actorId },
-          subject: { kind: "key_result", id: kr.krId },
-          payload: {
-            projectId: kr.projectId,
-            krId: kr.krId,
-            previousLifecycle: current.lifecycle,
-            note: (params.note ?? "").trim(),
-          },
-          refs: [
-            { kind: "project", id: kr.projectId },
-            { kind: "key_result", id: kr.krId },
-          ],
-          traceId,
-        });
-        this.recordKrAudit(
+      const reopened = runAuditedControlTx(
+        this.storage,
+        {
           attr,
-          "project.kr.reopen",
-          "key_result",
-          kr.krId,
-          "allow",
-          (params.note ?? "").trim() || `owner_reopened_from_${current.lifecycle}`,
-          traceId,
-          evt.eventId,
-        );
-        return kr;
-      });
+          audit: (kr) => ({
+            action: "project.kr.reopen",
+            targetKind: "key_result",
+            targetId: kr.krId,
+            reason: (params.note ?? "").trim() || `owner_reopened_from_${current.lifecycle}`,
+          }),
+          event: (kr) => ({
+            type: "project.kr_reopened",
+            subject: { kind: "key_result", id: kr.krId },
+            payload: {
+              projectId: kr.projectId,
+              krId: kr.krId,
+              previousLifecycle: current.lifecycle,
+              note: (params.note ?? "").trim(),
+            },
+            refs: [
+              { kind: "project", id: kr.projectId },
+              { kind: "key_result", id: kr.krId },
+            ],
+          }),
+        },
+        () => this.storage.reopenKrRow({ krId: current.krId, actorId: attr.actorId }),
+      );
       if (!reopened) return errResult("KR_NOT_FOUND", `未找到关键成果：${params.krId}`);
       return okResult(reopened, [{ kind: "refresh_panel", scope: "projects" }]);
     } catch (err) {
@@ -3238,7 +3319,7 @@ export class SuperfishEngine {
       action: "project.kr.reverify",
       targetKind: "kr_delivery",
       targetId: params.deliveryId,
-      denyMessage: "重新校验交付证据仅限已验人类所有者（Owner）面板操作",
+      denyMessage: "重新校验交付证据仅限已通过身份校验的你本人面板操作",
     });
     if (!gate.ok) return gate.result;
     const attr = gate.attr;
@@ -3274,7 +3355,7 @@ export class SuperfishEngine {
           if (verified.sha256 !== delivery.sha256 || verified.sizeBytes !== delivery.sizeBytes) {
             changed = true;
             code = "KR_EVIDENCE_CHANGED";
-            message = "成果文件自提交后已变化（SHA-256 或大小不一致）";
+            message = "成果文件自提交后已变化（内容校验值或大小不一致）";
           }
           extra.sha256 = verified.sha256;
           extra.sizeBytes = verified.sizeBytes;
@@ -3291,46 +3372,42 @@ export class SuperfishEngine {
         ...(message ? { message } : {}),
         ...extra,
       };
-      const updated = this.storage.runControlTx(() => {
-        const view = this.storage.updateKrDeliveryCheck(delivery.deliveryId, {
-          validationStatus: nextStatus,
-          validation,
-          checkedAt: now,
-        });
-        if (!view) return null;
-        const traceId = nextId("trace");
-        const evt = this.storage.appendEvent({
-          type: changed ? "project.kr_delivery_denied" : "project.kr_delivery_verified",
-          actor: { kind: attr.actorKind, id: attr.actorId },
-          subject: { kind: "kr_delivery", id: delivery.deliveryId },
-          payload: {
-            projectId: delivery.projectId,
-            krId: delivery.krId,
-            deliveryId: delivery.deliveryId,
-            changed,
-            code: changed ? code : "OK",
-            acceptedEvidenceChanged: accepted && changed,
-            stage: "reverify",
-          },
-          refs: [
-            { kind: "project", id: delivery.projectId },
-            { kind: "key_result", id: delivery.krId },
-            { kind: "kr_delivery", id: delivery.deliveryId },
-          ],
-          traceId,
-        });
-        this.recordKrAudit(
+      const updated = runAuditedControlTx(
+        this.storage,
+        {
           attr,
-          "project.kr_delivery.reverify",
-          "kr_delivery",
-          delivery.deliveryId,
-          "allow",
-          changed ? `evidence_changed code=${code ?? "KR_EVIDENCE_CHANGED"}${accepted ? " (accepted state kept)" : ""}` : "evidence_ok",
-          traceId,
-          evt.eventId,
-        );
-        return view;
-      });
+          audit: () => ({
+            action: "project.kr_delivery.reverify",
+            targetKind: "kr_delivery",
+            targetId: delivery.deliveryId,
+            reason: changed ? `evidence_changed code=${code ?? "KR_EVIDENCE_CHANGED"}${accepted ? " (accepted state kept)" : ""}` : "evidence_ok",
+          }),
+          event: () => ({
+            type: changed ? "project.kr_delivery_denied" : "project.kr_delivery_verified",
+            subject: { kind: "kr_delivery", id: delivery.deliveryId },
+            payload: {
+              projectId: delivery.projectId,
+              krId: delivery.krId,
+              deliveryId: delivery.deliveryId,
+              changed,
+              code: changed ? code : "OK",
+              acceptedEvidenceChanged: accepted && changed,
+              stage: "reverify",
+            },
+            refs: [
+              { kind: "project", id: delivery.projectId },
+              { kind: "key_result", id: delivery.krId },
+              { kind: "kr_delivery", id: delivery.deliveryId },
+            ],
+          }),
+        },
+        () =>
+          this.storage.updateKrDeliveryCheck(delivery.deliveryId, {
+            validationStatus: nextStatus,
+            validation,
+            checkedAt: now,
+          }),
+      );
       if (!updated) return errResult("KR_DELIVERY_NOT_FOUND", `未找到交付证据：${params.deliveryId}`);
       return okResult({ delivery: updated, changed, code: changed ? code : null }, [{ kind: "refresh_panel", scope: "projects" }]);
     } catch (err) {
@@ -3359,41 +3436,13 @@ export class SuperfishEngine {
     },
     gate: { readonly action: string; readonly targetKind: string; readonly targetId: string; readonly denyMessage: string },
   ): { readonly ok: true; readonly attr: AttributionEnvelope } | { readonly ok: false; readonly result: DomainResult<never> } {
-    const actorId = typeof params.actorId === "string" && params.actorId.trim() ? params.actorId.trim() : "owner";
-    const attr = resolveAttributionEnvelope({
-      actorKind: params.actorKind ?? "human",
-      actorId,
+    return this.assertHumanGate(params, {
+      ...gate,
+      denyCode: "OWNER_REQUIRED",
       recordedBy: "panel:patrol",
       delegationRef: `human_gate:${gate.action}`,
-      override: params.attribution,
+      defaultActorId: "owner",
     });
-    const attrCheck = validateAttributionEnvelope(attr, { requireAllFourSlots: true });
-    // Fail-closed by default: only an explicit transport-verified `true` passes the owner gate.
-    const humanVerified = params.humanApprovalVerified === true;
-    if (
-      attr.actorKind !== "human"
-      || humanVerified !== true
-      || attr.recordedBy.startsWith("tool:")
-      || NON_HUMAN_ACTOR_ID_RE.test(attr.actorId)
-      || !attrCheck.ok
-    ) {
-      const traceId = nextId("trace");
-      this.storage.appendAudit({
-        actorKind: attr.actorKind,
-        actorId: attr.actorId,
-        action: gate.action,
-        targetKind: gate.targetKind,
-        targetId: gate.targetId,
-        decision: "deny",
-        reason: attrCheck.ok ? gate.denyMessage : `ATTRIBUTION_INCOMPLETE: ${attrCheck.reason ?? "四格归属留痕校验失败"}`,
-        traceId,
-        onBehalfOf: attr.onBehalfOf,
-        recordedBy: attr.recordedBy,
-        delegationRef: attr.delegationRef,
-      });
-      return { ok: false, result: errResult("OWNER_REQUIRED", gate.denyMessage) };
-    }
-    return { ok: true, attr };
   }
 
   private patrolGoalRefFromKr(kr: ProjectKeyResultView): PatrolGoalRef {
@@ -3571,7 +3620,7 @@ export class SuperfishEngine {
       `${prefix}请${roleLabel} ${assignee.botName || assignee.botId} 处理：${scope}${reminder.summary}`,
       `催办项：${followupId}｜提醒键：${reminder.reminderKey}`,
       `请在本线形成/更新关键成果 KR 提案后调用 superfish_respond_patrol_followup（followupId="${followupId}", outcome="goal_formed", goalRef=...），或说明当前无目标（outcome="no_goal", explanation=非空说明）。`,
-      `仅 Owner 可关闭催办项；催办送达不代表已读。`,
+      `仅你可关闭催办项；催办送达不代表已读。`,
     ].join("\n");
   }
 
@@ -3652,7 +3701,7 @@ export class SuperfishEngine {
       action: "patrol.followup.create",
       targetKind: "patrol_reminder",
       targetId: reminderKey,
-      denyMessage: "创建巡检催办项仅限 Owner 显式操作",
+      denyMessage: "创建巡检催办项仅限你显式操作",
     });
     if (!gate.ok) return gate.result;
     const attr = gate.attr;
@@ -3885,7 +3934,7 @@ export class SuperfishEngine {
       action: "patrol.followup.urge",
       targetKind: "patrol_followup",
       targetId: followupId,
-      denyMessage: "再次催办巡检催办项仅限 Owner 显式操作",
+      denyMessage: "再次催办巡检催办项仅限你显式操作",
     });
     if (!gate.ok) return gate.result;
     const attr = gate.attr;
@@ -4077,7 +4126,7 @@ export class SuperfishEngine {
       action: "patrol.followup.close",
       targetKind: "patrol_followup",
       targetId: followupId,
-      denyMessage: "关闭巡检催办项仅限 Owner 显式操作",
+      denyMessage: "关闭巡检催办项仅限你显式操作",
     });
     if (!gate.ok) return gate.result;
     const attr = gate.attr;
@@ -4171,7 +4220,7 @@ export class SuperfishEngine {
       action: "patrol.followup.batch_create",
       targetKind: "project",
       targetId: String(params.projectKey ?? ""),
-      denyMessage: "批量催办巡检提醒仅限 Owner 显式操作",
+      denyMessage: "批量催办巡检提醒仅限你显式操作",
     });
     if (!gate.ok) return gate.result;
     const attr = gate.attr;
@@ -4309,7 +4358,7 @@ export class SuperfishEngine {
                 `${i + 1}) [${x.followupId}] ${x.reminder.streamName ? `工作线「${x.reminder.streamName}」：` : ""}${x.reminder.summary}（提醒键 ${x.reminder.reminderKey}）`
               ),
               `请按 followupId 分别调用 superfish_respond_patrol_followup 回应：形成/更新本线 KR 提案后 outcome="goal_formed"，或 outcome="no_goal" 并给出非空说明（将 @PM）。`,
-              `仅 Owner 可关闭催办项；催办送达不代表已读。`,
+              `仅你可关闭催办项；催办送达不代表已读。`,
             ];
             const refs = fresh.flatMap((x) => [
               x.followupId,
@@ -4535,7 +4584,7 @@ export class SuperfishEngine {
         return deny("FOLLOWUP_ASSIGNEE_MISMATCH", "当前会话不是该指派负责人绑定的会话，拒绝回应");
       }
       if (row.status === "closed") {
-        return deny("FOLLOWUP_CLOSED", "催办项已由 Owner 关闭，不可再回应");
+        return deny("FOLLOWUP_CLOSED", "催办项已由你关闭，不可再回应");
       }
       const now = params.now ?? nowIso();
       type RespOut =
@@ -4613,7 +4662,7 @@ export class SuperfishEngine {
         const out = this.storage.runControlTx<RespOut>(() => {
           const fresh = this.storage.getPatrolFollowup(followupId);
           if (!fresh) return { ok: false, code: "FOLLOWUP_NOT_FOUND", message: "巡检催办项不存在" };
-          if (fresh.status === "closed") return { ok: false, code: "FOLLOWUP_CLOSED", message: "催办项已由 Owner 关闭，不可再回应" };
+          if (fresh.status === "closed") return { ok: false, code: "FOLLOWUP_CLOSED", message: "催办项已由你关闭，不可再回应" };
           this.storage.updatePatrolFollowupResponse({
             followupId,
             status: "goal_formed",
@@ -4681,7 +4730,7 @@ export class SuperfishEngine {
       const out = this.storage.runControlTx<RespOut>(() => {
         const fresh = this.storage.getPatrolFollowup(followupId);
         if (!fresh) return { ok: false, code: "FOLLOWUP_NOT_FOUND", message: "巡检催办项不存在" };
-        if (fresh.status === "closed") return { ok: false, code: "FOLLOWUP_CLOSED", message: "催办项已由 Owner 关闭，不可再回应" };
+        if (fresh.status === "closed") return { ok: false, code: "FOLLOWUP_CLOSED", message: "催办项已由你关闭，不可再回应" };
         const threadId = fresh.threadId && fresh.threadId.trim() ? fresh.threadId.trim() : nextId("roomThread");
         const stats = this.storage.getRoomSteeringHopStats(roomId, threadId, null);
         const hop = computeHopFromStats(stats, null, MAX_STEERING_HOPS);
@@ -4816,7 +4865,7 @@ export class SuperfishEngine {
       action: "project.kr.nudge",
       targetKind: "key_result",
       targetId: krId,
-      denyMessage: "关键成果手动催办仅限 Owner 显式操作",
+      denyMessage: "关键成果手动催办仅限你显式操作",
     });
     if (!gate.ok) return gate.result;
     const attr = gate.attr;
@@ -4846,7 +4895,7 @@ export class SuperfishEngine {
           sourceKind: "key_result",
           sourceId: kr.krId,
           projectId: kr.projectId,
-          reason: `关键成果「${kr.title}」交付待 Owner 验收`,
+          reason: `关键成果「${kr.title}」交付待你验收`,
           dedupKey: `kr:${kr.krId}:acceptance_waiting`,
           topicKey: `kr:${kr.krId}`,
         });
@@ -4972,8 +5021,8 @@ export class SuperfishEngine {
         ...(kr.deliverable ? [`要交付：${kr.deliverable}`] : []),
         ...(kr.visibleOutcome ? [`最终看到：${kr.visibleOutcome}`] : []),
         ...(kr.dueAt ? [`截止：${kr.dueAt}`] : []),
-        ...(note ? [`Owner 备注：${note}`] : []),
-        `（本条为 Owner 手动催办；仅发送提醒，不代表已读或已达成。）`,
+        ...(note ? [`你备注：${note}`] : []),
+        `（本条为你手动催办；仅发送提醒，不代表已读或已达成。）`,
       ];
       const msg = this.storage.postRoomMessage({
         roomId: room.roomId,
@@ -5084,7 +5133,7 @@ export class SuperfishEngine {
           const firstQ = ticket.questions[0]?.question ?? "新执行提问";
           const summary =
             ticket.status === "awaiting_human"
-              ? `【待您必答 · 执行暂停】${ticket.sourceBotName ?? "执行成员"} 提问：${firstQ}`
+              ? `【待你必答 · 执行暂停】${ticket.sourceBotName ?? "执行成员"} 提问：${firstQ}`
               : `【现场提问已转交负责人】${ticket.sourceBotName ?? "执行成员"} → ${ticket.leaderBotName ?? "团队负责人"}：${firstQ}`;
           this.storage.postRoomMessage({
             roomId: room.roomId,
@@ -5193,8 +5242,14 @@ export class SuperfishEngine {
       const rawHandlerId = (params.handledById ?? "").trim();
 
       if (params.handledByKind === "human") {
+        const attributionActorKind =
+          typeof params.attribution?.actorKind === "string"
+            ? params.attribution.actorKind.trim().toLowerCase()
+            : "";
         if (
           recordedBy.startsWith("tool:") ||
+          recordedBy.startsWith("runtime:") ||
+          (params.attribution?.actorKind !== undefined && attributionActorKind !== "human") ||
           !rawHandlerId ||
           NON_HUMAN_ACTOR_ID_RE.test(rawHandlerId)
         ) {
@@ -5215,7 +5270,9 @@ export class SuperfishEngine {
         }
       }
 
-      if (existing.status === "awaiting_human" && params.status === "answered" && params.handledByKind !== "human") {
+      // awaiting_human is a human-only boundary: NO non-human caller may terminate it, whether by
+      // "answered", "aborted" or "timed_out". Only an explicitly human-verified resolution may close it.
+      if (existing.status === "awaiting_human" && params.handledByKind !== "human") {
         this.storage.appendAudit({
           actorKind: params.handledByKind || "bot",
           actorId: rawHandlerId || "unknown",
@@ -5223,13 +5280,13 @@ export class SuperfishEngine {
           targetKind: "question_ticket",
           targetId: params.ticketId,
           decision: "deny",
-          reason: "提问单处于 awaiting_human（人类必答）状态，禁止非人类主体代答结单",
+          reason: "提问单处于 awaiting_human（人类必答）状态，禁止非人类主体以任何状态终止或代答结单",
           traceId: nextId("trace"),
           onBehalfOf: params.attribution?.onBehalfOf ?? null,
           recordedBy: recordedBy || "domain:question_resolve",
           delegationRef: params.attribution?.delegationRef ?? null,
         });
-        return errResult("HUMAN_GATE_REQUIRED", "该提问单处于等待人类必答态（awaiting_human），禁止非人类主体结单");
+        return errResult("HUMAN_GATE_REQUIRED", "该提问单处于等待人类必答态（awaiting_human），禁止非人类主体终止或结单");
       }
 
       let normalizedAnswers = params.answers;
@@ -5248,45 +5305,44 @@ export class SuperfishEngine {
         override: params.attribution,
       });
 
-      const updated = this.storage.runControlTx(() => {
-        const ticket = this.storage.resolveQuestionTicket({
-          ...params,
-          answers: normalizedAnswers,
-        });
-        if (!ticket) return null;
-        if (ticket.projectId && params.status === "answered") {
-          const room = this.storage.ensureSteeringRoom(ticket.projectId, rawHandlerId || "owner");
-          const ansPreview = (normalizedAnswers ?? [])
-            .map((a) => [...a.selected, ...(a.custom ? [a.custom] : [])].join(" / "))
-            .filter(Boolean)
-            .join("；");
-          const byLabel = params.handledByKind === "human" ? "您（人类拍板）" : ((ticket.leaderBotName ?? rawHandlerId) || "负责人");
-          this.storage.postRoomMessage({
-            roomId: room.roomId,
-            actor: byLabel,
-            kind: "decision",
-            body: `【已答复并恢复执行】答复人：${byLabel} → ${ansPreview}`,
-            refs: [ticket.ticketId],
-            mentions: ["none"],
-            deliveryStatus: "recorded",
-            deliveryDetail: { senderOrigin: "system" },
+      const updated = runAuditedControlTx(
+        this.storage,
+        {
+          attr,
+          audit: (ticket) => ({
+            action: `question.ticket.${params.status}`,
+            targetKind: "question_ticket",
+            targetId: ticket.ticketId,
+            reason: existing.status === "awaiting_human" ? "human_answered_awaiting_ticket" : `resolved:${params.status}`,
+          }),
+        },
+        () => {
+          const ticket = this.storage.resolveQuestionTicket({
+            ...params,
+            answers: normalizedAnswers,
           });
-        }
-        this.storage.appendAudit({
-          actorKind: attr.actorKind,
-          actorId: attr.actorId,
-          action: `question.ticket.${params.status}`,
-          targetKind: "question_ticket",
-          targetId: ticket.ticketId,
-          decision: "allow",
-          reason: existing.status === "awaiting_human" ? "human_answered_awaiting_ticket" : `resolved:${params.status}`,
-          traceId: nextId("trace"),
-          onBehalfOf: attr.onBehalfOf,
-          recordedBy: attr.recordedBy,
-          delegationRef: attr.delegationRef,
-        });
-        return ticket;
-      });
+          if (!ticket) return null;
+          if (ticket.projectId && params.status === "answered") {
+            const room = this.storage.ensureSteeringRoom(ticket.projectId, rawHandlerId || "owner");
+            const ansPreview = (normalizedAnswers ?? [])
+              .map((a) => [...a.selected, ...(a.custom ? [a.custom] : [])].join(" / "))
+              .filter(Boolean)
+              .join("；");
+            const byLabel = params.handledByKind === "human" ? "你（人类拍板）" : ((ticket.leaderBotName ?? rawHandlerId) || "负责人");
+            this.storage.postRoomMessage({
+              roomId: room.roomId,
+              actor: byLabel,
+              kind: "decision",
+              body: `【已答复并恢复执行】答复人：${byLabel} → ${ansPreview}`,
+              refs: [ticket.ticketId],
+              mentions: ["none"],
+              deliveryStatus: "recorded",
+              deliveryDetail: { senderOrigin: "system" },
+            });
+          }
+          return ticket;
+        },
+      );
       if (!updated) return errResult("TICKET_NOT_OPEN", "该提问单已关闭或不存在");
       return okResult(updated, [{ kind: "refresh_panel", scope: "projects" }]);
     } catch (err) {
@@ -5335,34 +5391,25 @@ export class SuperfishEngine {
           return errResult("POLICY_DENIED", check.ok ? check.data.reason : check.message);
         }
       }
-      const updated = this.storage.runControlTx(() => {
-        const proj = this.storage.bindProjectRoot(projectKey, rootPath);
-        if (!proj) return null;
-        const traceId = nextId("trace");
-        const evt = this.storage.appendEvent({
-          type: "project.root_bound",
-          actor: { kind: attr.actorKind, id: attr.actorId },
-          subject: { kind: "project", id: proj.projectId },
-          payload: { key: proj.key, rootPath: proj.rootPath },
-          refs: [{ kind: "project", id: proj.projectId }],
-          traceId,
-        });
-        this.storage.appendAudit({
-          actorKind: attr.actorKind,
-          actorId: attr.actorId,
-          action: "project.bind_root",
-          targetKind: "project",
-          targetId: proj.projectId,
-          decision: "allow",
-          reason: "owner_action",
-          traceId,
-          eventId: evt.eventId,
-          onBehalfOf: attr.onBehalfOf,
-          recordedBy: attr.recordedBy,
-          delegationRef: attr.delegationRef,
-        });
-        return proj;
-      });
+      const updated = runAuditedControlTx(
+        this.storage,
+        {
+          attr,
+          audit: (proj) => ({
+            action: "project.bind_root",
+            targetKind: "project",
+            targetId: proj.projectId,
+            reason: "owner_action",
+          }),
+          event: (proj) => ({
+            type: "project.root_bound",
+            subject: { kind: "project", id: proj.projectId },
+            payload: { key: proj.key, rootPath: proj.rootPath },
+            refs: [{ kind: "project", id: proj.projectId }],
+          }),
+        },
+        () => this.storage.bindProjectRoot(projectKey, rootPath),
+      );
       if (!updated) return errResult("PROJECT_NOT_FOUND", `Project not found: ${projectKey}`);
       return okResult(updated, [{ kind: "refresh_panel", scope: "projects" }]);
     } catch (err) {
@@ -5630,6 +5677,9 @@ export class SuperfishEngine {
       if (msg.startsWith("PM_SESSION_STREAM_FORBIDDEN:")) {
         return errResult("PM_SESSION_STREAM_FORBIDDEN", msg.slice("PM_SESSION_STREAM_FORBIDDEN:".length).trim());
       }
+      if (msg.startsWith("SESSION_ROLE_BOUND:")) {
+        return errResult("SESSION_ROLE_BOUND", msg.slice("SESSION_ROLE_BOUND:".length).trim());
+      }
       return errResult("CLAIM_FAILED", msg);
     }
   }
@@ -5730,7 +5780,11 @@ export class SuperfishEngine {
       if (!updated) return errResult("BOT_SWITCH_FAILED", "Session or active BOT not found");
       return okResult(updated, [{ kind: "refresh_panel", scope: "projects" }]);
     } catch (err) {
-      return errResult("BOT_SWITCH_FAILED", err instanceof Error ? err.message : String(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.startsWith("SESSION_ROLE_BOUND:")) {
+        return errResult("SESSION_ROLE_BOUND", msg.slice("SESSION_ROLE_BOUND:".length).trim());
+      }
+      return errResult("BOT_SWITCH_FAILED", msg);
     }
   }
 
@@ -5758,6 +5812,25 @@ export class SuperfishEngine {
     }
   }
 
+  /** O-05: real `plugin:timeline/remove` handling — delete the tree link and reaggregate summary. */
+  removeTimelineTree(params: {
+    readonly dshSessionId: string;
+    readonly dshTreeId: string;
+  }): DomainResult<{ readonly removed: boolean }> {
+    try {
+      const removed = this.storage.removeTimelineTree({
+        dshSessionId: params.dshSessionId,
+        dshTreeId: params.dshTreeId,
+      });
+      return okResult(
+        { removed },
+        removed ? [{ kind: "refresh_panel", scope: "projects" }] : [],
+      );
+    } catch (err) {
+      return errResult("TIMELINE_REMOVE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
   upsertPresence(params: {
     readonly sessionUid: string;
     readonly writeScopes?: readonly string[];
@@ -5776,12 +5849,23 @@ export class SuperfishEngine {
   checkSessionWriteScope(
     hostSessionId: string,
     targetPaths: readonly string[],
+    options?: {
+      /** Host-supplied realpath/relative resolver (`agent-scope-guard.ts`); the domain stays fs-free. */
+      readonly resolvePath?: (rawPath: string, cwd: string | null) => string;
+      readonly cwd?: string | null;
+    },
   ): WriteScopeCheckResult {
     try {
       const sess = this.storage.getSessionByHostId("dsh", hostSessionId);
       if (!sess) return { allowed: true };
       const pres = this.storage.getPresenceBySession(sess.sessionUid);
       if (!pres || pres.writeScopes.length === 0) return { allowed: true };
+      if (options?.resolvePath) {
+        const cwd = options.cwd ?? sess.cwd ?? null;
+        const resolvedScopes = pres.writeScopes.map((scope) => options.resolvePath!(scope, cwd));
+        const resolvedTargets = targetPaths.map((target) => options.resolvePath!(target, cwd));
+        return evaluateWriteScope(resolvedScopes, resolvedTargets);
+      }
       return evaluateWriteScope(pres.writeScopes, targetPaths);
     } catch (err) {
       return {
@@ -5941,6 +6025,24 @@ export class SuperfishEngine {
   }
 
   /**
+   * Wave2 outbox reconciliation (panel/host only — never exposed on `EngineForTools`): list room
+   * messages committed as `pending` before `createdBefore` so the host can re-dispatch the durable
+   * signal after a crash between the DB commit and the in-memory outbox flush.
+   */
+  listPendingRoomMessages(
+    limit?: number,
+    createdBefore?: string,
+  ): DomainResult<readonly RoomMessageView[]> {
+    try {
+      const list = this.storage.listPendingRoomMessages;
+      if (typeof list !== "function") return okResult([]);
+      return okResult(list.call(this.storage, limit, createdBefore));
+    } catch (err) {
+      return errResult("ROOM_PENDING_LIST_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /**
    * v2.10: attach resolved "go to conversation" links to a batch of steering messages.
    * One batch lookup per request (no N+1); archived/missing sessions come back `available:false`.
    * Panel-only method (never exposed to `EngineForTools`).
@@ -6062,6 +6164,12 @@ export class SuperfishEngine {
     const bot = this.storage.getBotDetail(v.botId);
     if (!bot) return errResult("BOT_NOT_FOUND", `BOT "${v.botId}" 不存在`);
     if (bot.status === "retired") return errResult("BOT_RETIRED", `BOT「${bot.name}」已退役，不能指派项目岗位`);
+    if (isToolCarrier(bot)) {
+      return errResult(
+        "TOOL_CARRIER_ROLE_FORBIDDEN",
+        `BOT「${bot.name}」是工具载体，不能指派项目岗位（pm / leader / worker）`,
+      );
+    }
 
     if (v.role !== "pm" && v.streamId) {
       const stream = detail.streams.find((s) => s.streamId === v.streamId && s.status === "active");
@@ -6125,7 +6233,7 @@ export class SuperfishEngine {
     if (!v.sessionUid || !session) {
       return errResult(
         "SESSION_REQUIRED",
-        "指派岗位必须同时绑定原生会话：请提供 sessionTitle 并由统一 provisioning 拉起新会话，或选择已有会话（sessionUid）",
+        "指派岗位必须同时绑定原生会话：请提供 sessionTitle 并由统一 provisioning 拉起新会话，或选择已有会话",
       );
     }
     const attr = resolveAttributionEnvelope({
@@ -6599,7 +6707,19 @@ export class SuperfishEngine {
       this.clearHostRetirementOutcomeForSessionUid(updated.sessionUid);
       return okResult(updated, [{ kind: "refresh_panel", scope: "projects" }]);
     } catch (err) {
-      return errResult("MEMBERSHIP_BIND_FAILED", err instanceof Error ? err.message : String(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      for (const code of [
+        "MEMBERSHIP_INACTIVE",
+        "SESSION_BOT_MISMATCH",
+        "SESSION_PROJECT_CONFLICT",
+        "SESSION_ALREADY_BOUND",
+        "SESSION_NOT_FOUND",
+      ]) {
+        if (msg.startsWith(`${code}:`)) {
+          return errResult(code, msg.slice(code.length + 1).trim());
+        }
+      }
+      return errResult("MEMBERSHIP_BIND_FAILED", msg);
     }
   }
 
@@ -6781,79 +6901,50 @@ export class SuperfishEngine {
     if (!params.proposalId || params.proposalId.trim().length === 0) {
       return errResult("INVALID_PROPOSAL_ID", "草案标识不能为空");
     }
-    const attr = resolveAttributionEnvelope({
-      actorKind: params.actorKind ?? "human",
-      actorId: params.actorId,
-      recordedBy: "panel:human_gate",
+    const gate = this.assertHumanGate(params, {
+      action: "project.goal.approve",
+      targetKind: "goal_proposal",
+      targetId: params.proposalId.trim(),
+      denyMessage: "项目总目标变更属于不可代人门，必须由已通过身份校验的你本人在面板显式确认生效",
       delegationRef: "human_gate:project.goal.approve",
-      override: params.attribution,
     });
-    const attrCheck = validateAttributionEnvelope(attr, { requireAllFourSlots: true });
-    if (!attrCheck.ok) {
-      return errResult("POLICY_DENIED", attrCheck.reason ?? "四格归属留痕校验失败");
-    }
-    const humanVerified = params.humanApprovalVerified ?? (attr.actorKind === "human");
-    if (
-      attr.actorKind !== "human"
-      || humanVerified !== true
-      || attr.recordedBy.startsWith("tool:")
-      || NON_HUMAN_ACTOR_ID_RE.test(attr.actorId)
-    ) {
-      this.storage.appendAudit({
-        actorKind: attr.actorKind,
-        actorId: attr.actorId,
-        action: "project.goal.approve",
-        targetKind: "goal_proposal",
-        targetId: params.proposalId.trim(),
-        decision: "deny",
-        reason: "项目总目标变更属于不可代人门，禁止 AI 或非人类主体直接批准生效",
-        traceId: nextId("trace"),
-        onBehalfOf: attr.onBehalfOf,
-        recordedBy: attr.recordedBy,
-        delegationRef: attr.delegationRef,
-      });
-      return errResult("HUMAN_GATE_REQUIRED", "项目总目标变更属于不可代人门，必须由已验人类所有者在面板显式确认生效");
-    }
+    if (!gate.ok) return gate.result;
+    const attr = gate.attr;
     try {
-      const settled = this.storage.runControlTx(() => {
-        const res = this.storage.settleGoalProposal(params.proposalId.trim(), "approved", attr.actorId, params.note);
-        if (!res || !res.appliedDoc) return null;
-        const traceId = nextId("trace");
-        const evt = this.storage.appendEvent({
-          type: "project.goal_proposal_approved",
-          actor: { kind: attr.actorKind, id: attr.actorId },
-          subject: { kind: "goal_proposal", id: res.proposal.proposalId },
-          payload: {
-            projectId: res.proposal.projectId,
-            appliedDocId: res.appliedDoc.docId,
-            version: res.appliedDoc.version,
-            path: res.appliedDoc.path,
-            sha256: res.appliedDoc.sha256,
-            note: res.proposal.decisionNote,
-          },
-          refs: [
-            { kind: "project", id: res.proposal.projectId },
-            { kind: "goal_proposal", id: res.proposal.proposalId },
-            { kind: "doc", id: res.appliedDoc.docId },
-          ],
-          traceId,
-        });
-        this.storage.appendAudit({
-          actorKind: attr.actorKind,
-          actorId: attr.actorId,
-          action: "project.goal.approve",
-          targetKind: "goal_proposal",
-          targetId: res.proposal.proposalId,
-          decision: "allow",
-          reason: `owner_approved_goal_v${res.appliedDoc.version}`,
-          traceId,
-          eventId: evt.eventId,
-          onBehalfOf: attr.onBehalfOf,
-          recordedBy: attr.recordedBy,
-          delegationRef: attr.delegationRef,
-        });
-        return { proposal: res.proposal, appliedDoc: res.appliedDoc };
-      });
+      const settled = runAuditedControlTx(
+        this.storage,
+        {
+          attr,
+          audit: (res) => ({
+            action: "project.goal.approve",
+            targetKind: "goal_proposal",
+            targetId: res.proposal.proposalId,
+            reason: `owner_approved_goal_v${res.appliedDoc.version}`,
+          }),
+          event: (res) => ({
+            type: "project.goal_proposal_approved",
+            subject: { kind: "goal_proposal", id: res.proposal.proposalId },
+            payload: {
+              projectId: res.proposal.projectId,
+              appliedDocId: res.appliedDoc.docId,
+              version: res.appliedDoc.version,
+              path: res.appliedDoc.path,
+              sha256: res.appliedDoc.sha256,
+              note: res.proposal.decisionNote,
+            },
+            refs: [
+              { kind: "project", id: res.proposal.projectId },
+              { kind: "goal_proposal", id: res.proposal.proposalId },
+              { kind: "doc", id: res.appliedDoc.docId },
+            ],
+          }),
+        },
+        () => {
+          const res = this.storage.settleGoalProposal(params.proposalId.trim(), "approved", attr.actorId, params.note);
+          if (!res || !res.appliedDoc) return null;
+          return { proposal: res.proposal, appliedDoc: res.appliedDoc };
+        },
+      );
       if (!settled) return errResult("PROPOSAL_NOT_FOUND", `未找到目标变更草案：${params.proposalId}`);
       return okResult(settled, [{ kind: "refresh_panel", scope: "projects" }]);
     } catch (err) {
@@ -6877,74 +6968,45 @@ export class SuperfishEngine {
     if (!params.proposalId || params.proposalId.trim().length === 0) {
       return errResult("INVALID_PROPOSAL_ID", "草案标识不能为空");
     }
-    const attr = resolveAttributionEnvelope({
-      actorKind: params.actorKind ?? "human",
-      actorId: params.actorId,
-      recordedBy: "panel:human_gate",
+    const gate = this.assertHumanGate(params, {
+      action: "project.goal.reject",
+      targetKind: "goal_proposal",
+      targetId: params.proposalId.trim(),
+      denyMessage: "项目总目标变更裁决属于不可代人门，必须由已通过身份校验的你本人操作",
       delegationRef: "human_gate:project.goal.reject",
-      override: params.attribution,
     });
-    const attrCheck = validateAttributionEnvelope(attr, { requireAllFourSlots: true });
-    if (!attrCheck.ok) {
-      return errResult("POLICY_DENIED", attrCheck.reason ?? "四格归属留痕校验失败");
-    }
-    const humanVerified = params.humanApprovalVerified ?? (attr.actorKind === "human");
-    if (
-      attr.actorKind !== "human"
-      || humanVerified !== true
-      || attr.recordedBy.startsWith("tool:")
-      || NON_HUMAN_ACTOR_ID_RE.test(attr.actorId)
-    ) {
-      this.storage.appendAudit({
-        actorKind: attr.actorKind,
-        actorId: attr.actorId,
-        action: "project.goal.reject",
-        targetKind: "goal_proposal",
-        targetId: params.proposalId.trim(),
-        decision: "deny",
-        reason: "项目总目标变更裁决属于不可代人门，禁止 AI 或非人类主体驳回",
-        traceId: nextId("trace"),
-        onBehalfOf: attr.onBehalfOf,
-        recordedBy: attr.recordedBy,
-        delegationRef: attr.delegationRef,
-      });
-      return errResult("HUMAN_GATE_REQUIRED", "项目总目标变更裁决属于不可代人门，必须由已验人类所有者操作");
-    }
+    if (!gate.ok) return gate.result;
+    const attr = gate.attr;
     try {
-      const settled = this.storage.runControlTx(() => {
-        const res = this.storage.settleGoalProposal(params.proposalId.trim(), "rejected", attr.actorId, params.note);
-        if (!res) return null;
-        const traceId = nextId("trace");
-        const evt = this.storage.appendEvent({
-          type: "project.goal_proposal_rejected",
-          actor: { kind: attr.actorKind, id: attr.actorId },
-          subject: { kind: "goal_proposal", id: res.proposal.proposalId },
-          payload: {
-            projectId: res.proposal.projectId,
-            note: res.proposal.decisionNote,
-          },
-          refs: [
-            { kind: "project", id: res.proposal.projectId },
-            { kind: "goal_proposal", id: res.proposal.proposalId },
-          ],
-          traceId,
-        });
-        this.storage.appendAudit({
-          actorKind: attr.actorKind,
-          actorId: attr.actorId,
-          action: "project.goal.reject",
-          targetKind: "goal_proposal",
-          targetId: res.proposal.proposalId,
-          decision: "allow",
-          reason: res.proposal.decisionNote || "owner_rejected_goal_proposal",
-          traceId,
-          eventId: evt.eventId,
-          onBehalfOf: attr.onBehalfOf,
-          recordedBy: attr.recordedBy,
-          delegationRef: attr.delegationRef,
-        });
-        return res.proposal;
-      });
+      const settled = runAuditedControlTx(
+        this.storage,
+        {
+          attr,
+          audit: (proposal) => ({
+            action: "project.goal.reject",
+            targetKind: "goal_proposal",
+            targetId: proposal.proposalId,
+            reason: proposal.decisionNote || "owner_rejected_goal_proposal",
+          }),
+          event: (proposal) => ({
+            type: "project.goal_proposal_rejected",
+            subject: { kind: "goal_proposal", id: proposal.proposalId },
+            payload: {
+              projectId: proposal.projectId,
+              note: proposal.decisionNote,
+            },
+            refs: [
+              { kind: "project", id: proposal.projectId },
+              { kind: "goal_proposal", id: proposal.proposalId },
+            ],
+          }),
+        },
+        () => {
+          const res = this.storage.settleGoalProposal(params.proposalId.trim(), "rejected", attr.actorId, params.note);
+          if (!res) return null;
+          return res.proposal;
+        },
+      );
       if (!settled) return errResult("PROPOSAL_NOT_FOUND", `未找到目标变更草案：${params.proposalId}`);
       return okResult(settled, [{ kind: "refresh_panel", scope: "projects" }]);
     } catch (err) {
@@ -6987,6 +7049,9 @@ export class SuperfishEngine {
     if (!input.name || input.name.trim().length === 0) {
       return errResult("INVALID_BOT_NAME", "BOT name is required");
     }
+    if (input.kind !== undefined && !isBotKind(input.kind)) {
+      return errResult("INVALID_BOT_KIND", "BOT kind must be one of agent/tool_carrier");
+    }
     const attr = resolveAttributionEnvelope({
       actorKind: options?.actorKind ?? "human",
       actorId,
@@ -7001,7 +7066,7 @@ export class SuperfishEngine {
           type: "bot.created",
           actor: { kind: attr.actorKind, id: attr.actorId },
           subject: { kind: "bot", id: bot.botId },
-          payload: { name: bot.name, scopeKind: bot.scopeKind, scopeId: bot.scopeId },
+          payload: { name: bot.name, kind: bot.kind, scopeKind: bot.scopeKind, scopeId: bot.scopeId },
           refs: [{ kind: "bot", id: bot.botId }],
           traceId,
         });
@@ -7203,34 +7268,25 @@ export class SuperfishEngine {
       if (!policyRes.ok || !policyRes.data.allowed) {
         return errResult("POLICY_DENIED", policyRes.ok ? policyRes.data.reason : policyRes.message);
       }
-      const updated = this.storage.runControlTx(() => {
-        const bot = this.storage.freezeBotAvoid(botId, attr.actorId);
-        if (!bot) return null;
-        const traceId = nextId("trace");
-        const evt = this.storage.appendEvent({
-          type: "bot.avoid_frozen",
-          actor: { kind: attr.actorKind, id: attr.actorId },
-          subject: { kind: "bot", id: botId },
-          payload: { botId, activeVersion: bot.activeVersion, irreversible: true },
-          refs: [{ kind: "bot", id: botId }],
-          traceId,
-        });
-        this.storage.appendAudit({
-          actorKind: attr.actorKind,
-          actorId: attr.actorId,
-          action: "bot.freeze_avoid",
-          targetKind: "bot",
-          targetId: botId,
-          decision: "allow",
-          reason: "irreversible_human_gate",
-          traceId,
-          eventId: evt.eventId,
-          onBehalfOf: attr.onBehalfOf,
-          recordedBy: attr.recordedBy,
-          delegationRef: attr.delegationRef,
-        });
-        return bot;
-      });
+      const updated = runAuditedControlTx(
+        this.storage,
+        {
+          attr,
+          audit: () => ({
+            action: "bot.freeze_avoid",
+            targetKind: "bot",
+            targetId: botId,
+            reason: "irreversible_human_gate",
+          }),
+          event: (bot) => ({
+            type: "bot.avoid_frozen",
+            subject: { kind: "bot", id: botId },
+            payload: { botId, activeVersion: bot.activeVersion, irreversible: true },
+            refs: [{ kind: "bot", id: botId }],
+          }),
+        },
+        () => this.storage.freezeBotAvoid(botId, attr.actorId),
+      );
       if (!updated) return errResult("BOT_NOT_FOUND", `BOT not found: ${botId}`);
       return okResult(updated, [{ kind: "refresh_panel", scope: "bots" }]);
     } catch (err) {
@@ -7251,6 +7307,10 @@ export class SuperfishEngine {
       override: options?.attribution,
     });
     try {
+      const target = this.storage.getBotDetail(botId);
+      if (target && isToolCarrier(target)) {
+        return errResult("TOOL_CARRIER_FLAGSHIP_FORBIDDEN", `工具载体 BOT「${target.name}」不能成为旗舰 BOT`);
+      }
       const updated = this.storage.runControlTx(() => {
         const bot = this.storage.setFlagshipBot(botId);
         if (!bot) return null;
@@ -7268,7 +7328,11 @@ export class SuperfishEngine {
       if (!updated) return errResult("BOT_NOT_FOUND", `Active BOT not found: ${botId}`);
       return okResult(updated, [{ kind: "refresh_panel", scope: "bots" }]);
     } catch (err) {
-      return errResult("BOT_FLAGSHIP_FAILED", err instanceof Error ? err.message : String(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.startsWith("TOOL_CARRIER_FLAGSHIP_FORBIDDEN:")) {
+        return errResult("TOOL_CARRIER_FLAGSHIP_FORBIDDEN", msg.slice("TOOL_CARRIER_FLAGSHIP_FORBIDDEN:".length).trim());
+      }
+      return errResult("BOT_FLAGSHIP_FAILED", msg);
     }
   }
 
@@ -7298,36 +7362,35 @@ export class SuperfishEngine {
       override: options?.attribution,
     });
     try {
-      const res = this.storage.runControlTx(() => {
-        const transferred = this.storage.transferBotWriter(botId, fromSessionUid, toSessionUid, reason);
-        if (!transferred.ok) return transferred;
-        const traceId = nextId("trace");
-        const evt = this.storage.appendEvent({
-          type: "bot.writer_transferred",
-          actor: { kind: attr.actorKind, id: attr.actorId },
-          subject: { kind: "bot", id: botId },
-          payload: { fromSessionUid, toSessionUid, reason },
-          refs: [{ kind: "bot", id: botId }, { kind: "session", id: toSessionUid }],
-          traceId,
-        });
-        this.storage.appendAudit({
-          actorKind: attr.actorKind,
-          actorId: attr.actorId,
-          action: "bot.writer.transfer",
-          targetKind: "bot",
-          targetId: botId,
-          decision: "allow",
-          reason: reason || "explicit_transfer",
-          traceId,
-          eventId: evt.eventId,
-          onBehalfOf: attr.onBehalfOf,
-          recordedBy: attr.recordedBy,
-          delegationRef: attr.delegationRef,
-        });
-        return transferred;
-      });
-      if (!res.ok) return errResult(res.code, res.message);
-      return okResult(res.writer, [{ kind: "refresh_panel", scope: "bots" }]);
+      const failure: { current: { readonly code: string; readonly message: string } | null } = { current: null };
+      const writer = runAuditedControlTx(
+        this.storage,
+        {
+          attr,
+          audit: () => ({
+            action: "bot.writer.transfer",
+            targetKind: "bot",
+            targetId: botId,
+            reason: reason || "explicit_transfer",
+          }),
+          event: () => ({
+            type: "bot.writer_transferred",
+            subject: { kind: "bot", id: botId },
+            payload: { fromSessionUid, toSessionUid, reason },
+            refs: [{ kind: "bot", id: botId }, { kind: "session", id: toSessionUid }],
+          }),
+        },
+        () => {
+          const transferred = this.storage.transferBotWriter(botId, fromSessionUid, toSessionUid, reason);
+          if (!transferred.ok) {
+            failure.current = { code: transferred.code, message: transferred.message };
+            return null;
+          }
+          return transferred.writer;
+        },
+      );
+      if (!writer) return errResult(failure.current!.code, failure.current!.message);
+      return okResult(writer, [{ kind: "refresh_panel", scope: "bots" }]);
     } catch (err) {
       return errResult("BOT_WRITER_TRANSFER_FAILED", err instanceof Error ? err.message : String(err));
     }
@@ -7368,38 +7431,93 @@ export class SuperfishEngine {
       if (!policyRes.ok || !policyRes.data.allowed) {
         return errResult("POLICY_DENIED", policyRes.ok ? policyRes.data.reason : policyRes.message);
       }
-      const res = this.storage.runControlTx(() => {
-        const taken = this.storage.takeoverBotWriter(botId, toSessionUid, reason, force);
-        if (!taken.ok) return taken;
-        const traceId = nextId("trace");
-        const evt = this.storage.appendEvent({
-          type: "bot.writer_taken_over",
-          actor: { kind: attr.actorKind, id: attr.actorId },
-          subject: { kind: "bot", id: botId },
-          payload: { toSessionUid, reason, force },
-          refs: [{ kind: "bot", id: botId }, { kind: "session", id: toSessionUid }],
-          traceId,
-        });
-        this.storage.appendAudit({
-          actorKind: attr.actorKind,
-          actorId: attr.actorId,
-          action: "bot.writer.takeover",
-          targetKind: "bot",
-          targetId: botId,
-          decision: "allow",
-          reason: reason || (force ? "forced_human_takeover" : "expired_takeover"),
-          traceId,
-          eventId: evt.eventId,
-          onBehalfOf: attr.onBehalfOf,
-          recordedBy: attr.recordedBy,
-          delegationRef: attr.delegationRef,
-        });
-        return taken;
-      });
-      if (!res.ok) return errResult(res.code, res.message);
-      return okResult(res.writer, [{ kind: "refresh_panel", scope: "bots" }]);
+      const failure: { current: { readonly code: string; readonly message: string } | null } = { current: null };
+      const writer = runAuditedControlTx(
+        this.storage,
+        {
+          attr,
+          audit: () => ({
+            action: "bot.writer.takeover",
+            targetKind: "bot",
+            targetId: botId,
+            reason: reason || (force ? "forced_human_takeover" : "expired_takeover"),
+          }),
+          event: () => ({
+            type: "bot.writer_taken_over",
+            subject: { kind: "bot", id: botId },
+            payload: { toSessionUid, reason, force },
+            refs: [{ kind: "bot", id: botId }, { kind: "session", id: toSessionUid }],
+          }),
+        },
+        () => {
+          const taken = this.storage.takeoverBotWriter(botId, toSessionUid, reason, force);
+          if (!taken.ok) {
+            failure.current = { code: taken.code, message: taken.message };
+            return null;
+          }
+          return taken.writer;
+        },
+      );
+      if (!writer) return errResult(failure.current!.code, failure.current!.message);
+      return okResult(writer, [{ kind: "refresh_panel", scope: "bots" }]);
     } catch (err) {
       return errResult("BOT_WRITER_TAKEOVER_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /**
+   * Owner Gate: release the active single-writer lease without handing it to
+   * another session. The predecessor session is recorded truthfully; no fake
+   * session identity and no successor lease is ever inserted.
+   */
+  releaseWriter(
+    botId: string,
+    fromSessionUid: string,
+    reason: string,
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<BotWriterView> {
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:bots",
+      override: options?.attribution,
+    });
+    const attrCheck = validateAttributionEnvelope(attr);
+    if (!attrCheck.ok) return errResult("POLICY_DENIED", attrCheck.reason ?? "四格归属留痕校验失败");
+    const releaseReason = reason.trim() || "owner_panel_release";
+    try {
+      const failure: { current: { readonly code: string; readonly message: string } | null } = { current: null };
+      const writer = runAuditedControlTx(
+        this.storage,
+        {
+          attr,
+          audit: () => ({
+            action: "bot.writer.release",
+            targetKind: "bot",
+            targetId: botId,
+            reason: releaseReason,
+          }),
+          event: (released) => ({
+            type: "bot.writer_released",
+            subject: { kind: "bot", id: botId },
+            payload: { fromSessionUid, reason: releaseReason, releasedAt: released.releasedAt },
+            refs: [{ kind: "bot", id: botId }, { kind: "session", id: fromSessionUid }],
+          }),
+        },
+        () => {
+          const released = this.storage.releaseBotWriter(botId, fromSessionUid, releaseReason);
+          if (!released.ok) {
+            failure.current = { code: released.code, message: released.message };
+            return null;
+          }
+          return released.writer;
+        },
+      );
+      if (!writer) return errResult(failure.current!.code, failure.current!.message);
+      return okResult(writer, [{ kind: "refresh_panel", scope: "bots" }]);
+    } catch (err) {
+      return errResult("BOT_WRITER_RELEASE_FAILED", err instanceof Error ? err.message : String(err));
     }
   }
 
@@ -7579,33 +7697,25 @@ export class SuperfishEngine {
         }
       }
 
-      const created = this.storage.runControlTx(() => {
-        const fn = this.storage.createFunction(input, attr.actorId);
-        const traceId = nextId("trace");
-        const evt = this.storage.appendEvent({
-          type: "function.created",
-          actor: { kind: attr.actorKind, id: attr.actorId },
-          subject: { kind: "function", id: fn.functionId },
-          payload: { slug: fn.slug, name: fn.name, level: fn.level, status: fn.status },
-          refs: [{ kind: "function", id: fn.functionId }],
-          traceId,
-        });
-        this.storage.appendAudit({
-          actorKind: attr.actorKind,
-          actorId: attr.actorId,
-          action: fn.status === "published" ? "function.create_and_publish" : "function.create",
-          targetKind: "function",
-          targetId: fn.functionId,
-          decision: "allow",
-          reason: `slug=${fn.slug},level=${fn.level},status=${fn.status}`,
-          traceId,
-          eventId: evt.eventId,
-          onBehalfOf: attr.onBehalfOf,
-          recordedBy: attr.recordedBy,
-          delegationRef: attr.delegationRef,
-        });
-        return fn;
-      });
+      const created = runAuditedControlTx(
+        this.storage,
+        {
+          attr,
+          audit: (fn) => ({
+            action: fn.status === "published" ? "function.create_and_publish" : "function.create",
+            targetKind: "function",
+            targetId: fn.functionId,
+            reason: `slug=${fn.slug},level=${fn.level},status=${fn.status}`,
+          }),
+          event: (fn) => ({
+            type: "function.created",
+            subject: { kind: "function", id: fn.functionId },
+            payload: { slug: fn.slug, name: fn.name, level: fn.level, status: fn.status },
+            refs: [{ kind: "function", id: fn.functionId }],
+          }),
+        },
+        () => this.storage.createFunction(input, attr.actorId),
+      );
       return okResult(created, [
         ...(created.status === "published"
           ? [{ kind: "invalidate_skills" as const, reason: `created:${created.slug}` }]
@@ -7671,33 +7781,25 @@ export class SuperfishEngine {
         }
       }
 
-      const fn = this.storage.runControlTx(() => {
-        const imported = this.storage.importFunctionPackage(parsed.pkg, attr.actorId, publishImmediately);
-        const traceId = nextId("trace");
-        const evt = this.storage.appendEvent({
-          type: "function.imported",
-          actor: { kind: attr.actorKind, id: attr.actorId },
-          subject: { kind: "function", id: imported.functionId },
-          payload: { slug: imported.slug, revision: imported.revision, status: imported.status, stepCount: imported.steps.length },
-          refs: [{ kind: "function", id: imported.functionId }],
-          traceId,
-        });
-        this.storage.appendAudit({
-          actorKind: attr.actorKind,
-          actorId: attr.actorId,
-          action: publishImmediately ? "function.import_and_publish" : "function.import",
-          targetKind: "function",
-          targetId: imported.functionId,
-          decision: "allow",
-          reason: `slug=${imported.slug},rev=${imported.revision},status=${imported.status}`,
-          traceId,
-          eventId: evt.eventId,
-          onBehalfOf: attr.onBehalfOf,
-          recordedBy: attr.recordedBy,
-          delegationRef: attr.delegationRef,
-        });
-        return imported;
-      });
+      const fn = runAuditedControlTx(
+        this.storage,
+        {
+          attr,
+          audit: (imported) => ({
+            action: publishImmediately ? "function.import_and_publish" : "function.import",
+            targetKind: "function",
+            targetId: imported.functionId,
+            reason: `slug=${imported.slug},rev=${imported.revision},status=${imported.status}`,
+          }),
+          event: (imported) => ({
+            type: "function.imported",
+            subject: { kind: "function", id: imported.functionId },
+            payload: { slug: imported.slug, revision: imported.revision, status: imported.status, stepCount: imported.steps.length },
+            refs: [{ kind: "function", id: imported.functionId }],
+          }),
+        },
+        () => this.storage.importFunctionPackage(parsed.pkg, attr.actorId, publishImmediately),
+      );
       return okResult(fn, [
         { kind: "invalidate_skills", reason: `imported:${fn.slug}` },
         { kind: "refresh_panel", scope: "bots" },
@@ -7744,7 +7846,7 @@ export class SuperfishEngine {
       if (beforeDetail && beforeDetail.status === "blocked" && (status === "draft" || status === "review")) {
         return errResult(
           "BLOCKED_FROZEN_UNTIL_UNBLOCK",
-          `职能「${beforeDetail.name}」当前处于熔断状态（blocked），不得降级为 ${status} 绕过解冻；必须由人类所有者绑定并发布更高修复修订（补齐 prediction、active 案例与实测样本后走统一解冻发布）`,
+          `职能「${beforeDetail.name}」当前处于熔断状态（blocked），不得降级为 ${status} 绕过解冻；必须由你本人绑定并发布更高修复修订（补齐 prediction、active 案例与实测样本后走统一解冻发布）`,
         );
       }
       if (beforeDetail && (beforeDetail.status === "deprecated" || beforeDetail.status === "retired") && status === "published") {
@@ -7785,25 +7887,28 @@ export class SuperfishEngine {
       const before = beforeDetail;
       if (status !== "blocked" && status !== "deprecated" && status !== "retired") {
         if (before && before.status === "blocked") {
-          if (attr.actorKind !== "human") {
-            this.storage.appendAudit({
-              actorKind: attr.actorKind,
+          const unblockGate = this.assertHumanGate(
+            {
               actorId: attr.actorId,
+              actorKind: attr.actorKind,
+              humanApprovalVerified: attr.actorKind === "human",
+              attribution: attr,
+            },
+            {
               action: "function.unblock",
               targetKind: "function",
               targetId: functionId,
-              decision: "deny",
-              reason: `HUMAN_GATE_REQUIRED: 退化护栏解冻仅限人类所有者（actorKind=${attr.actorKind}）`,
-              traceId: nextId("trace"),
-              onBehalfOf: attr.onBehalfOf,
+              denyCode: "HUMAN_GATE_REQUIRED",
+              denyMessage:
+                `职能「${before.name}」当前处于熔断状态（blocked），解冻必须由你本人签字确认；非人类主体（actorKind=${attr.actorKind}）无权解除退化护栏`,
+              denyReason: `HUMAN_GATE_REQUIRED: 退化护栏解冻仅限你本人（actorKind=${attr.actorKind}）`,
               recordedBy: attr.recordedBy,
-              delegationRef: attr.delegationRef,
-            });
-            return errResult(
-              "HUMAN_GATE_REQUIRED",
-              `职能「${before.name}」当前处于熔断状态（blocked），解冻必须由人类所有者签字确认；非人类主体（actorKind=${attr.actorKind}）无权解除退化护栏`,
-            );
-          }
+              delegationRef: attr.delegationRef ?? undefined,
+              legacyAttributionSlots: true,
+              legacyKindOnly: true,
+            },
+          );
+          if (!unblockGate.ok) return unblockGate.result;
           const liveRevision = before.currentRevisionId
             ? (before.revisions ?? []).find((r) => r.revisionId === before.currentRevisionId)
             : undefined;
@@ -7817,19 +7922,20 @@ export class SuperfishEngine {
             ? newerRevisions.find((r) => r.revisionId === explicitId)
             : [...newerRevisions].sort((a, b) => Number(b.revision) - Number(a.revision))[0];
           if (!targetRevision) {
-            this.storage.appendAudit({
-              actorKind: attr.actorKind,
-              actorId: attr.actorId,
-              action: "function.unblock",
-              targetKind: "function",
-              targetId: functionId,
-              decision: "deny",
-              reason: `UNBLOCK_REVISION_REQUIRED: 当前 v${liveRevisionNo} 无更高版本修订`,
-              traceId: nextId("trace"),
-              onBehalfOf: attr.onBehalfOf,
-              recordedBy: attr.recordedBy,
-              delegationRef: attr.delegationRef,
-            });
+            runAuditedControlTx(
+              this.storage,
+              {
+                attr,
+                audit: () => ({
+                  action: "function.unblock",
+                  targetKind: "function",
+                  targetId: functionId,
+                  decision: "deny",
+                  reason: `UNBLOCK_REVISION_REQUIRED: 当前 v${liveRevisionNo} 无更高版本修订`,
+                }),
+              },
+              () => true,
+            );
             return errResult(
               "UNBLOCK_REVISION_REQUIRED",
               `职能「${before.name}」当前处于熔断状态（v${liveRevisionNo}），解冻前必须先创建一版高于 v${liveRevisionNo} 的修复修订并在解冻时绑定，不得未修复直接解冻`,
@@ -7839,51 +7945,42 @@ export class SuperfishEngine {
         }
       }
 
-      const updated = this.storage.runControlTx(() => {
-        let fn: FunctionDetailView | null;
-        if (status === "published" && unblockRevisionId) {
-          // v2.9 — unfreezing by binding a higher repair revision truly PUBLISHES that revision
-          // through the unified gate (prediction + four gates); it never just flips a status bit.
-          const published = this.storage.publishFunctionRevision(unblockRevisionId, attr.actorId, null);
-          if (!published.ok) throw codedError(published.code, published.message);
-          fn = published.detail;
-        } else {
-          fn = this.storage.setFunctionStatus(functionId, status, attr.actorId, reason);
-        }
-        if (!fn) return null;
-        const traceId = nextId("trace");
-        const evt = this.storage.appendEvent({
-          type: "function.status_changed",
-          actor: { kind: attr.actorKind, id: attr.actorId },
-          subject: { kind: "function", id: functionId },
-          payload: {
-            slug: fn.slug,
-            status: fn.status,
-            requestedStatus: status,
-            reason: reason ?? "",
-            ...(unblockRevisionId ? { unblockRevisionId } : {}),
-          },
-          refs: [{ kind: "function", id: functionId }],
-          traceId,
-        });
-        this.storage.appendAudit({
-          actorKind: attr.actorKind,
-          actorId: attr.actorId,
-          action: `function.status.${fn.status}`,
-          targetKind: "function",
-          targetId: functionId,
-          decision: "allow",
-          reason: unblockRevisionId
-            ? `${reason || "owner_status_change"} | unblock_revision=${unblockRevisionId}`
-            : reason || "owner_status_change",
-          traceId,
-          eventId: evt.eventId,
-          onBehalfOf: attr.onBehalfOf,
-          recordedBy: attr.recordedBy,
-          delegationRef: attr.delegationRef,
-        });
-        return fn;
-      });
+      const updated = runAuditedControlTx(
+        this.storage,
+        {
+          attr,
+          audit: (fn) => ({
+            action: `function.status.${fn.status}`,
+            targetKind: "function",
+            targetId: functionId,
+            reason: unblockRevisionId
+              ? `${reason || "owner_status_change"} | unblock_revision=${unblockRevisionId}`
+              : reason || "owner_status_change",
+          }),
+          event: (fn) => ({
+            type: "function.status_changed",
+            subject: { kind: "function", id: functionId },
+            payload: {
+              slug: fn.slug,
+              status: fn.status,
+              requestedStatus: status,
+              reason: reason ?? "",
+              ...(unblockRevisionId ? { unblockRevisionId } : {}),
+            },
+            refs: [{ kind: "function", id: functionId }],
+          }),
+        },
+        () => {
+          if (status === "published" && unblockRevisionId) {
+            // v2.9 — unfreezing by binding a higher repair revision truly PUBLISHES that revision
+            // through the unified gate (prediction + four gates); it never just flips a status bit.
+            const published = this.storage.publishFunctionRevision(unblockRevisionId, attr.actorId, null);
+            if (!published.ok) throw codedError(published.code, published.message);
+            return published.detail;
+          }
+          return this.storage.setFunctionStatus(functionId, status, attr.actorId, reason);
+        },
+      );
       if (!updated) return errResult("FUNCTION_NOT_FOUND", `Function not found: ${functionId}`);
       return okResult(updated, [
         { kind: "invalidate_skills", reason: `status:${updated.slug}:${updated.status}` },
@@ -7979,43 +8076,42 @@ export class SuperfishEngine {
     const attrCheck = validateAttributionEnvelope(attr);
     if (!attrCheck.ok) return errResult("INVALID_ATTRIBUTION", attrCheck.reason ?? "四格归属留痕校验失败");
     try {
-      const res = this.storage.runControlTx(() => {
-        const updated = this.storage.updateFunctionRevisionDraft(revisionId.trim(), patch, attr.actorId);
-        if (!updated.ok) return updated;
-        const traceId = nextId("trace");
-        const evt = this.storage.appendEvent({
-          type: "function.revision_edited",
-          actor: { kind: attr.actorKind, id: attr.actorId },
-          subject: { kind: "function_revision", id: updated.revision.revisionId },
-          payload: {
-            functionId: updated.revision.functionId,
-            revision: updated.revision.revision,
-            status: updated.revision.status,
-          },
-          refs: [
-            { kind: "function", id: updated.revision.functionId },
-            { kind: "function_revision", id: updated.revision.revisionId },
-          ],
-          traceId,
-        });
-        this.storage.appendAudit({
-          actorKind: attr.actorKind,
-          actorId: attr.actorId,
-          action: "function.revision.edit",
-          targetKind: "function_revision",
-          targetId: updated.revision.revisionId,
-          decision: "allow",
-          reason: "human_draft_edit",
-          traceId,
-          eventId: evt.eventId,
-          onBehalfOf: attr.onBehalfOf,
-          recordedBy: attr.recordedBy,
-          delegationRef: attr.delegationRef,
-        });
-        return updated;
-      });
-      if (!res.ok) return errResult(res.code, res.message);
-      return okResult(res.revision, [{ kind: "refresh_panel", scope: "bots" }]);
+      const failure: { current: { readonly code: string; readonly message: string } | null } = { current: null };
+      const rev = runAuditedControlTx(
+        this.storage,
+        {
+          attr,
+          audit: (updated) => ({
+            action: "function.revision.edit",
+            targetKind: "function_revision",
+            targetId: updated.revisionId,
+            reason: "human_draft_edit",
+          }),
+          event: (updated) => ({
+            type: "function.revision_edited",
+            subject: { kind: "function_revision", id: updated.revisionId },
+            payload: {
+              functionId: updated.functionId,
+              revision: updated.revision,
+              status: updated.status,
+            },
+            refs: [
+              { kind: "function", id: updated.functionId },
+              { kind: "function_revision", id: updated.revisionId },
+            ],
+          }),
+        },
+        () => {
+          const updated = this.storage.updateFunctionRevisionDraft(revisionId.trim(), patch, attr.actorId);
+          if (!updated.ok) {
+            failure.current = { code: updated.code, message: updated.message };
+            return null;
+          }
+          return updated.revision;
+        },
+      );
+      if (!rev) return errResult(failure.current!.code, failure.current!.message);
+      return okResult(rev, [{ kind: "refresh_panel", scope: "bots" }]);
     } catch (err) {
       return errResult("FUNCTION_REVISION_EDIT_FAILED", err instanceof Error ? err.message : String(err));
     }
@@ -8081,37 +8177,17 @@ export class SuperfishEngine {
     if (!revisionId || revisionId.trim().length === 0) {
       return errResult("INVALID_REVISION_ID", "修订版本 ID 不能为空");
     }
-    const attr = resolveAttributionEnvelope({
-      actorKind: options?.actorKind ?? "human",
-      actorId,
-      recordedBy: "panel:human_gate",
+    const gate = this.functionHumanGate(actorId, options, {
+      action: "function.revision.publish",
+      targetKind: "function_revision",
+      targetId: revisionId.trim(),
+      denyMessage: "职能发布属于不可代人门，必须由已通过身份校验的你本人在面板显式批准生效",
+      denyReason: "职能发布生效属于不可代人门，禁止 AI 或非人类主体签发上线",
       delegationRef: approvalId ? `approval:${approvalId}` : "human_gate:function.publish",
-      override: options?.attribution,
     });
-    const humanVerified = options?.humanApprovalVerified ?? (attr.actorKind === "human");
-    if (
-      attr.actorKind !== "human"
-      || humanVerified !== true
-      || attr.recordedBy.startsWith("tool:")
-      || NON_HUMAN_ACTOR_ID_RE.test(attr.actorId)
-    ) {
-      this.storage.appendAudit({
-        actorKind: attr.actorKind,
-        actorId: attr.actorId,
-        action: "function.revision.publish",
-        targetKind: "function_revision",
-        targetId: revisionId.trim(),
-        decision: "deny",
-        reason: "职能发布生效属于不可代人门，禁止 AI 或非人类主体签发上线",
-        traceId: nextId("trace"),
-        onBehalfOf: attr.onBehalfOf,
-        recordedBy: attr.recordedBy,
-        delegationRef: attr.delegationRef,
-      });
-      return errResult("HUMAN_GATE_REQUIRED", "职能发布属于不可代人门，必须由已验人类所有者在面板显式批准生效");
-    }
-    const attrCheck = validateAttributionEnvelope(attr, { requireAllFourSlots: true });
-    if (!attrCheck.ok) return errResult("POLICY_DENIED", attrCheck.reason ?? "四格归属留痕校验失败");
+    if (!gate.ok) return gate.result;
+    const attr = gate.attr;
+    const humanVerified = options?.humanApprovalVerified ?? attr.actorKind === "human";
     // R1 — trusted publish intent ONLY from the explicit engine option (route reads explicit body
     // `publishIntent`). Never derived from editable revision context.
     const trustedProposalKind = options?.publishIntent === "deprecate" ? "deprecate" : "improve";
@@ -8133,45 +8209,39 @@ export class SuperfishEngine {
         return errResult("POLICY_DENIED", pubCheck.ok ? pubCheck.data.reason : pubCheck.message);
       }
 
-      const res = this.storage.runControlTx(() => {
-        const published = this.storage.publishFunctionRevision(revisionId.trim(), attr.actorId, approvalId ?? null, {
-          trustedProposalKind,
-        });
-        if (!published.ok) return published;
-        const traceId = nextId("trace");
-        const evt = this.storage.appendEvent({
-          type: "function.revision_published",
-          actor: { kind: attr.actorKind, id: attr.actorId },
-          subject: { kind: "function", id: published.detail.functionId },
-          payload: {
-            slug: published.detail.slug,
-            revisionId: published.revision.revisionId,
-            revision: published.revision.revision,
-            approvalId: approvalId ?? null,
-          },
-          refs: [
-            { kind: "function", id: published.detail.functionId },
-            { kind: "function_revision", id: published.revision.revisionId },
-          ],
-          traceId,
-        });
-        this.storage.appendAudit({
-          actorKind: attr.actorKind,
-          actorId: attr.actorId,
-          action: "function.revision.publish",
-          targetKind: "function_revision",
-          targetId: published.revision.revisionId,
-          decision: "allow",
-          reason: `owner_published_rev_${published.revision.revision}`,
-          traceId,
-          eventId: evt.eventId,
-          onBehalfOf: attr.onBehalfOf,
-          recordedBy: attr.recordedBy,
-          delegationRef: attr.delegationRef,
-        });
-        return published;
-      });
-      if (!res.ok) return errResult(res.code, res.message);
+      const res = runAuditedControlTx(
+        this.storage,
+        {
+          attr,
+          audit: (published) => ({
+            action: "function.revision.publish",
+            targetKind: "function_revision",
+            targetId: published.revision.revisionId,
+            reason: `owner_published_rev_${published.revision.revision}`,
+          }),
+          event: (published) => ({
+            type: "function.revision_published",
+            subject: { kind: "function", id: published.detail.functionId },
+            payload: {
+              slug: published.detail.slug,
+              revisionId: published.revision.revisionId,
+              revision: published.revision.revision,
+              approvalId: approvalId ?? null,
+            },
+            refs: [
+              { kind: "function", id: published.detail.functionId },
+              { kind: "function_revision", id: published.revision.revisionId },
+            ],
+          }),
+        },
+        () => {
+          const published = this.storage.publishFunctionRevision(revisionId.trim(), attr.actorId, approvalId ?? null, {
+            trustedProposalKind,
+          });
+          if (!published.ok) throw codedError(published.code, published.message);
+          return published;
+        },
+      );
       return okResult(
         { detail: res.detail, revision: res.revision },
         [
@@ -8194,37 +8264,17 @@ export class SuperfishEngine {
     input: MergeFunctionsInput,
     options?: CallAttributionOptions,
   ): DomainResult<MergeFunctionsResult> {
-    const attr = resolveAttributionEnvelope({
-      actorKind: options?.actorKind ?? "human",
-      actorId: input.actorId,
-      recordedBy: "panel:human_gate",
+    const gate = this.functionHumanGate(input.actorId, options, {
+      action: "function.merge",
+      targetKind: "function",
+      targetId: input.targetFunctionId,
+      denyMessage: "职能合并属于不可代人门，必须由已通过身份校验的你本人在面板显式批准执行",
+      denyReason: "职能合并与归档属于不可代人门，禁止 AI 或非人类主体直接执行",
       delegationRef: "human_gate:function.merge",
-      override: options?.attribution,
     });
-    const humanVerified = options?.humanApprovalVerified ?? (attr.actorKind === "human");
-    if (
-      attr.actorKind !== "human"
-      || humanVerified !== true
-      || attr.recordedBy.startsWith("tool:")
-      || NON_HUMAN_ACTOR_ID_RE.test(attr.actorId)
-    ) {
-      this.storage.appendAudit({
-        actorKind: attr.actorKind,
-        actorId: attr.actorId,
-        action: "function.merge",
-        targetKind: "function",
-        targetId: input.targetFunctionId,
-        decision: "deny",
-        reason: "职能合并与归档属于不可代人门，禁止 AI 或非人类主体直接执行",
-        traceId: nextId("trace"),
-        onBehalfOf: attr.onBehalfOf,
-        recordedBy: attr.recordedBy,
-        delegationRef: attr.delegationRef,
-      });
-      return errResult("HUMAN_GATE_REQUIRED", "职能合并属于不可代人门，必须由已验人类所有者在面板显式批准执行");
-    }
-    const attrCheck = validateAttributionEnvelope(attr, { requireAllFourSlots: true });
-    if (!attrCheck.ok) return errResult("POLICY_DENIED", attrCheck.reason ?? "四格归属留痕校验失败");
+    if (!gate.ok) return gate.result;
+    const attr = gate.attr;
+    const humanVerified = options?.humanApprovalVerified ?? attr.actorKind === "human";
 
     try {
       const pubCheck = this.evaluatePolicy({
@@ -8243,46 +8293,40 @@ export class SuperfishEngine {
         return errResult("POLICY_DENIED", pubCheck.ok ? pubCheck.data.reason : pubCheck.message);
       }
 
-      const res = this.storage.runControlTx(() => {
-        const merged = this.storage.mergeFunctions({ ...input, actorId: attr.actorId });
-        if (!merged.ok) return merged;
-        const traceId = nextId("trace");
-        const evt = this.storage.appendEvent({
-          type: "function.merged",
-          actor: { kind: attr.actorKind, id: attr.actorId },
-          subject: { kind: "function", id: merged.result.target.functionId },
-          payload: {
-            targetFunctionId: merged.result.target.functionId,
-            revisionId: merged.result.revision.revisionId,
-            revision: merged.result.revision.revision,
-            deprecatedSourceIds: merged.result.deprecatedSourceIds,
-            copiedStepCount: merged.result.copiedStepCount,
-            copiedCaseCount: merged.result.copiedCaseCount,
-            mergeStrategy: "deep_copy",
-          },
-          refs: [
-            { kind: "function", id: merged.result.target.functionId },
-            ...merged.result.deprecatedSourceIds.map((id) => ({ kind: "function", id })),
-          ],
-          traceId,
-        });
-        this.storage.appendAudit({
-          actorKind: attr.actorKind,
-          actorId: attr.actorId,
-          action: "function.merge",
-          targetKind: "function",
-          targetId: merged.result.target.functionId,
-          decision: "allow",
-          reason: `deep_copy_merged(${merged.result.deprecatedSourceIds.join(",")})`,
-          traceId,
-          eventId: evt.eventId,
-          onBehalfOf: attr.onBehalfOf,
-          recordedBy: attr.recordedBy,
-          delegationRef: attr.delegationRef,
-        });
-        return merged;
-      });
-      if (!res.ok) return errResult(res.code, res.message);
+      const res = runAuditedControlTx(
+        this.storage,
+        {
+          attr,
+          audit: (merged) => ({
+            action: "function.merge",
+            targetKind: "function",
+            targetId: merged.result.target.functionId,
+            reason: `deep_copy_merged(${merged.result.deprecatedSourceIds.join(",")})`,
+          }),
+          event: (merged) => ({
+            type: "function.merged",
+            subject: { kind: "function", id: merged.result.target.functionId },
+            payload: {
+              targetFunctionId: merged.result.target.functionId,
+              revisionId: merged.result.revision.revisionId,
+              revision: merged.result.revision.revision,
+              deprecatedSourceIds: merged.result.deprecatedSourceIds,
+              copiedStepCount: merged.result.copiedStepCount,
+              copiedCaseCount: merged.result.copiedCaseCount,
+              mergeStrategy: "deep_copy",
+            },
+            refs: [
+              { kind: "function", id: merged.result.target.functionId },
+              ...merged.result.deprecatedSourceIds.map((id) => ({ kind: "function", id })),
+            ],
+          }),
+        },
+        () => {
+          const merged = this.storage.mergeFunctions({ ...input, actorId: attr.actorId });
+          if (!merged.ok) throw codedError(merged.code, merged.message);
+          return merged;
+        },
+      );
       return okResult(res.result, [
         { kind: "invalidate_skills", reason: `merged:${res.result.target.slug}` },
         { kind: "refresh_panel", scope: "bots" },
@@ -8290,6 +8334,33 @@ export class SuperfishEngine {
       ]);
     } catch (err) {
       return errResult(errorCodeOf(err) ?? "FUNCTION_MERGE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /**
+   * ADR-4 / Wave-3 — silent, project-scoped, bounded real-outcome sampling for governed transitions.
+   * Best-effort by construction: any storage / settings / attribution fault is swallowed so the
+   * business transition (acceptance, rejection, settlement) has already committed and stays intact.
+   */
+  private sampleSilentOutcomeForBots(params: {
+    readonly projectId: string;
+    readonly botIds: readonly string[];
+    readonly success: boolean;
+    readonly cause: SilentOutcomeCause;
+    readonly executionId: string;
+  }): void {
+    try {
+      sampleSilentOutcomes(this.storage, {
+        projectId: params.projectId,
+        botIds: params.botIds,
+        success: params.success,
+        cause: params.cause,
+        executionId: params.executionId,
+        record: (functionId, success, note, actor, options) =>
+          this.recordFunctionOutcome(functionId, success, note, actor, options),
+      });
+    } catch {
+      /* silent sampling must never affect the business result */
     }
   }
 
@@ -8319,58 +8390,50 @@ export class SuperfishEngine {
       override: options?.attribution,
     });
     try {
-      const res = this.storage.runControlTx(() => {
-        const recorded = this.storage.recordFunctionOutcome(functionId, success, note, attr.actorId, {
-          revisionId: options?.revisionId,
-          executionId: options?.executionId,
-          source: options?.source,
-          actorKind: attr.actorKind,
-        });
-        if (!recorded) return null;
-        const traceId = nextId("trace");
-        const evt = this.storage.appendEvent({
-          type: recorded.circuitBroken ? "function.circuit_broken" : "function.outcome_recorded",
-          actor: { kind: attr.actorKind, id: attr.actorId },
-          subject: { kind: "function", id: functionId },
-          payload: {
-            success,
-            failureStreak: recorded.detail.failureStreak,
-            circuitBroken: recorded.circuitBroken,
-            note,
-            revisionId: recorded.revisionId,
-            trial: recorded.trial,
-            deduplicated: recorded.deduplicated,
-            ...(recorded.revisionId ? { targetRevisionId: recorded.revisionId } : {}),
-            ...(options?.executionId ? { executionId: String(options.executionId).trim().slice(0, 200) } : {}),
-          },
-          refs: [
-            { kind: "function", id: functionId },
-            ...(recorded.revisionId
-              ? [{ kind: "function_revision" as const, id: recorded.revisionId }]
-              : []),
-          ],
-          traceId,
-        });
-        this.storage.appendAudit({
-          actorKind: attr.actorKind,
-          actorId: attr.actorId,
-          action: recorded.circuitBroken ? "function.circuit_break" : "function.outcome.record",
-          targetKind: "function",
-          targetId: functionId,
-          decision: "allow",
-          reason:
-            `success=${String(success)},failureStreak=${recorded.detail.failureStreak}`
-            + (recorded.revisionId ? `,revisionId=${recorded.revisionId}` : "")
-            + `,trial=${String(recorded.trial)},deduplicated=${String(recorded.deduplicated)}`
-            + (note ? `,note=${note.slice(0, 120)}` : ""),
-          traceId,
-          eventId: evt.eventId,
-          onBehalfOf: attr.onBehalfOf,
-          recordedBy: attr.recordedBy,
-          delegationRef: attr.delegationRef,
-        });
-        return recorded;
-      });
+      const res = runAuditedControlTx(
+        this.storage,
+        {
+          attr,
+          audit: (recorded) => ({
+            action: recorded.circuitBroken ? "function.circuit_break" : "function.outcome.record",
+            targetKind: "function",
+            targetId: functionId,
+            reason:
+              `success=${String(success)},failureStreak=${recorded.detail.failureStreak}`
+              + (recorded.revisionId ? `,revisionId=${recorded.revisionId}` : "")
+              + `,trial=${String(recorded.trial)},deduplicated=${String(recorded.deduplicated)}`
+              + (note ? `,note=${note.slice(0, 120)}` : ""),
+          }),
+          event: (recorded) => ({
+            type: recorded.circuitBroken ? "function.circuit_broken" : "function.outcome_recorded",
+            subject: { kind: "function", id: functionId },
+            payload: {
+              success,
+              failureStreak: recorded.detail.failureStreak,
+              circuitBroken: recorded.circuitBroken,
+              note,
+              revisionId: recorded.revisionId,
+              trial: recorded.trial,
+              deduplicated: recorded.deduplicated,
+              ...(recorded.revisionId ? { targetRevisionId: recorded.revisionId } : {}),
+              ...(options?.executionId ? { executionId: String(options.executionId).trim().slice(0, 200) } : {}),
+            },
+            refs: [
+              { kind: "function", id: functionId },
+              ...(recorded.revisionId
+                ? [{ kind: "function_revision" as const, id: recorded.revisionId }]
+                : []),
+            ],
+          }),
+        },
+        () =>
+          this.storage.recordFunctionOutcome(functionId, success, note, attr.actorId, {
+            revisionId: options?.revisionId,
+            executionId: options?.executionId,
+            source: options?.source,
+            actorKind: attr.actorKind,
+          }),
+      );
       if (!res) return errResult("FUNCTION_NOT_FOUND", `Function not found: ${functionId}`);
       return okResult(res, [
         ...(res.circuitBroken
@@ -8409,37 +8472,17 @@ export class SuperfishEngine {
     if (!cleanTargetId) return errResult("ROLLBACK_TARGET_INVALID", "targetRevisionId 不能为空");
     if (!cleanReason) return errResult("ROLLBACK_REASON_REQUIRED", "回滚必须提供非空 reason 说明");
 
-    const attr = resolveAttributionEnvelope({
-      actorKind: options?.actorKind ?? "human",
-      actorId,
-      recordedBy: "panel:human_gate",
+    const gate = this.functionHumanGate(actorId, options, {
+      action: "function.revision.rollback",
+      targetKind: "function_revision",
+      targetId: cleanTargetId,
+      denyMessage: "职能版本回滚属于不可代人门，必须由已通过身份校验的你本人在面板显式批准执行",
+      denyReason: "职能版本回滚属于不可代人门，禁止 AI 或非人类主体执行",
       delegationRef: "human_gate:function.rollback",
-      override: options?.attribution,
     });
-    const humanVerified = options?.humanApprovalVerified ?? (attr.actorKind === "human");
-    if (
-      attr.actorKind !== "human"
-      || humanVerified !== true
-      || attr.recordedBy.startsWith("tool:")
-      || NON_HUMAN_ACTOR_ID_RE.test(attr.actorId)
-    ) {
-      this.storage.appendAudit({
-        actorKind: attr.actorKind,
-        actorId: attr.actorId,
-        action: "function.revision.rollback",
-        targetKind: "function_revision",
-        targetId: cleanTargetId,
-        decision: "deny",
-        reason: "职能版本回滚属于不可代人门，禁止 AI 或非人类主体执行",
-        traceId: nextId("trace"),
-        onBehalfOf: attr.onBehalfOf,
-        recordedBy: attr.recordedBy,
-        delegationRef: attr.delegationRef,
-      });
-      return errResult("HUMAN_GATE_REQUIRED", "职能版本回滚属于不可代人门，必须由已验人类所有者在面板显式批准执行");
-    }
-    const attrCheck = validateAttributionEnvelope(attr, { requireAllFourSlots: true });
-    if (!attrCheck.ok) return errResult("POLICY_DENIED", attrCheck.reason ?? "四格归属留痕校验失败");
+    if (!gate.ok) return gate.result;
+    const attr = gate.attr;
+    const humanVerified = options?.humanApprovalVerified ?? attr.actorKind === "human";
 
     try {
       const pubCheck = this.evaluatePolicy({
@@ -8459,51 +8502,45 @@ export class SuperfishEngine {
         return errResult("POLICY_DENIED", pubCheck.ok ? pubCheck.data.reason : pubCheck.message);
       }
 
-      const res = this.storage.runControlTx(() => {
-        const rolled = this.storage.rollbackFunctionRevision({
-          functionId: cleanFunctionId,
-          targetRevisionId: cleanTargetId,
-          expectedCurrentRevisionId: cleanExpected,
-          reason: cleanReason,
-          actorId: attr.actorId,
-        });
-        if (!rolled.ok) return rolled;
-        const traceId = nextId("trace");
-        const evt = this.storage.appendEvent({
-          type: "function.revision_rolled_back",
-          actor: { kind: attr.actorKind, id: attr.actorId },
-          subject: { kind: "function", id: cleanFunctionId },
-          payload: {
+      const res = runAuditedControlTx(
+        this.storage,
+        {
+          attr,
+          audit: () => ({
+            action: "function.revision.rollback",
+            targetKind: "function_revision",
+            targetId: cleanTargetId,
+            reason: `owner_rollback:${cleanReason}`,
+          }),
+          event: (rolled) => ({
+            type: "function.revision_rolled_back",
+            subject: { kind: "function", id: cleanFunctionId },
+            payload: {
+              functionId: cleanFunctionId,
+              slug: rolled.detail.slug,
+              fromRevisionId: rolled.fromRevisionId,
+              toRevisionId: rolled.toRevisionId,
+              reason: cleanReason,
+            },
+            refs: [
+              { kind: "function", id: cleanFunctionId },
+              { kind: "function_revision", id: rolled.fromRevisionId },
+              { kind: "function_revision", id: rolled.toRevisionId },
+            ],
+          }),
+        },
+        () => {
+          const rolled = this.storage.rollbackFunctionRevision({
             functionId: cleanFunctionId,
-            slug: rolled.detail.slug,
-            fromRevisionId: rolled.fromRevisionId,
-            toRevisionId: rolled.toRevisionId,
+            targetRevisionId: cleanTargetId,
+            expectedCurrentRevisionId: cleanExpected,
             reason: cleanReason,
-          },
-          refs: [
-            { kind: "function", id: cleanFunctionId },
-            { kind: "function_revision", id: rolled.fromRevisionId },
-            { kind: "function_revision", id: rolled.toRevisionId },
-          ],
-          traceId,
-        });
-        this.storage.appendAudit({
-          actorKind: attr.actorKind,
-          actorId: attr.actorId,
-          action: "function.revision.rollback",
-          targetKind: "function_revision",
-          targetId: cleanTargetId,
-          decision: "allow",
-          reason: `owner_rollback:${cleanReason}`,
-          traceId,
-          eventId: evt.eventId,
-          onBehalfOf: attr.onBehalfOf,
-          recordedBy: attr.recordedBy,
-          delegationRef: attr.delegationRef,
-        });
-        return rolled;
-      });
-      if (!res.ok) return errResult(res.code, res.message);
+            actorId: attr.actorId,
+          });
+          if (!rolled.ok) throw codedError(rolled.code, rolled.message);
+          return rolled;
+        },
+      );
       return okResult(
         { detail: res.detail, fromRevisionId: res.fromRevisionId, toRevisionId: res.toRevisionId },
         [
@@ -8651,6 +8688,20 @@ export class SuperfishEngine {
     if (!input.body || input.body.trim().length === 0) {
       return errResult("INVALID_MEMORY_BODY", "Memory body is required");
     }
+    // R-07: never let an AI/tool channel self-declare a human author. A human-authored memory
+    // must not carry bot origin / tool provenance / a non-human principal id.
+    const memoryRecordedBy =
+      typeof input.attribution?.recordedBy === "string" ? input.attribution.recordedBy.trim() : "";
+    if (
+      input.createdByKind === "human"
+      && (
+        input.origin === "bot"
+        || memoryRecordedBy.startsWith("tool:")
+        || NON_HUMAN_ACTOR_ID_RE.test(input.createdById ?? "")
+      )
+    ) {
+      return errResult("HUMAN_GATE_VIOLATION", "禁止通过工具/AI 通道伪造 createdByKind=human 写入记忆");
+    }
     const resolvedScope = resolveMemoryScope({
       scopeKind: input.scopeKind,
       scopeId: input.scopeId,
@@ -8660,6 +8711,31 @@ export class SuperfishEngine {
     });
     if (!resolvedScope.ok) {
       return errResult(resolvedScope.code, resolvedScope.message);
+    }
+    // Tool carriers are stateless execution identities; never let them own or write memory under
+    // any scope (bot scope target, caller botId, or non-human createdById).
+    const carrierCheckIds = new Set<string>();
+    if (typeof input.botId === "string" && input.botId.trim().length > 0) carrierCheckIds.add(input.botId.trim());
+    if (resolvedScope.scopeKind === "bot") carrierCheckIds.add(resolvedScope.scopeId);
+    if (input.createdByKind !== "human" && typeof input.createdById === "string" && input.createdById.trim().length > 0) {
+      carrierCheckIds.add(input.createdById.trim());
+    }
+    for (const candidateBotId of carrierCheckIds) {
+      const candidateBot = this.storage.getBotDetail(candidateBotId);
+      if (candidateBot && isToolCarrier(candidateBot)) {
+        return errResult(
+          "TOOL_CARRIER_MEMORY_FORBIDDEN",
+          `工具载体 BOT「${candidateBot.name}」不拥有记忆域，禁止写入或代理写入长期记忆`,
+        );
+      }
+    }
+    // Shared role-scope memory is human-admitted only: AI/BOT callers must go through the
+    // mem_admissions proposal flow (`superfish_remember` -> pending admission), never write directly.
+    if (resolvedScope.scopeKind === "role" && input.createdByKind !== "human") {
+      return errResult(
+        "ROLE_SCOPE_HUMAN_ONLY",
+        "共享 role 作用域只能由你本人直接写入；AI/BOT 必须提交记忆准入提案并由人类确认",
+      );
     }
     const cleanSupersedesId =
       typeof input.supersedesEntryId === "string" && input.supersedesEntryId.trim().length > 0
@@ -8911,47 +8987,56 @@ export class SuperfishEngine {
         );
       }
       // Defense in depth: even if a permissive policy were granted, only a human may erase memory.
-      if (attr.actorKind !== "human") {
-        return errResult("HUMAN_GATE_REQUIRED", "永久遗忘记忆仅限人类所有者执行，BOT 只能发起破坏性意向");
-      }
-
-      const res = this.storage.forgetMemory({ entryId: cleanId, reason: cleanReason, actorId: attr.actorId });
-      if (!res.ok) return errResult(res.code, res.message);
-      const traceId = nextId("trace");
-      const eventId = this.storage.runControlTx(() => {
-        const evt = this.storage.appendEvent({
-          type: "memory.forgotten",
-          actor: { kind: attr.actorKind, id: attr.actorId },
-          subject: { kind: "memory", id: cleanId },
-          payload: {
-            reason: cleanReason,
-            scopeKind: entry.scopeKind,
-            scopeId: entry.scopeId,
-            tombstoneEntryId: res.tombstoneEntryId,
-            ftsRowsDeleted: res.ftsRowsDeleted,
-            linksRemoved: res.linksRemoved,
-          },
-          refs: [{ kind: "memory", id: cleanId }],
-          traceId,
-        });
-        this.storage.appendAudit({
-          actorKind: attr.actorKind,
+      const ownerGate = this.assertHumanGate(
+        {
           actorId: attr.actorId,
+          actorKind: attr.actorKind,
+          humanApprovalVerified: attr.actorKind === "human",
+          attribution: attr,
+        },
+        {
           action: "memory.forget",
           targetKind: "memory",
           targetId: cleanId,
-          decision: "allow",
-          reason: `permanent_forget: ${cleanReason}`,
-          traceId,
-          eventId: evt.eventId,
-          onBehalfOf: attr.onBehalfOf,
+          denyCode: "HUMAN_GATE_REQUIRED",
+          denyMessage: "永久遗忘记忆仅限你本人执行，BOT 只能发起破坏性意向",
+          denyReason: "HUMAN_GATE_REQUIRED: 永久遗忘记忆仅限你本人执行，BOT 只能发起破坏性意向",
           recordedBy: attr.recordedBy,
-          delegationRef: attr.delegationRef,
-        });
-        return evt.eventId;
-      });
-      // `eventId` is intentionally part of the audit trail, not of the returned payload.
-      void eventId;
+          delegationRef: attr.delegationRef ?? undefined,
+          legacyKindOnly: true,
+          skipDenyAudit: true,
+        },
+      );
+      if (!ownerGate.ok) return ownerGate.result;
+
+      const res = this.storage.forgetMemory({ entryId: cleanId, reason: cleanReason, actorId: attr.actorId });
+      if (!res.ok) return errResult(res.code, res.message);
+      runAuditedControlTx(
+        this.storage,
+        {
+          attr,
+          audit: () => ({
+            action: "memory.forget",
+            targetKind: "memory",
+            targetId: cleanId,
+            reason: `permanent_forget: ${cleanReason}`,
+          }),
+          event: () => ({
+            type: "memory.forgotten",
+            subject: { kind: "memory", id: cleanId },
+            payload: {
+              reason: cleanReason,
+              scopeKind: entry.scopeKind,
+              scopeId: entry.scopeId,
+              tombstoneEntryId: res.tombstoneEntryId,
+              ftsRowsDeleted: res.ftsRowsDeleted,
+              linksRemoved: res.linksRemoved,
+            },
+            refs: [{ kind: "memory", id: cleanId }],
+          }),
+        },
+        () => true,
+      );
       return okResult(
         {
           entry: res.entry,
@@ -9710,6 +9795,18 @@ export class SuperfishEngine {
     }
   }
 
+  /**
+   * Read-only, single-row admission decision state for host projections such as desktop presence.
+   * Reads through the existing StoragePort (same SQLite connection/lock); never mutates the admission.
+   */
+  getAdmissionDecisionState(proposalId: string): DomainResult<AdmissionDecisionState | null> {
+    try {
+      return okResult(this.storage.getAdmissionDecisionState(proposalId));
+    } catch (err) {
+      return errResult("ADMISSION_STATE_READ_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
   getEvolutionInbox(): DomainResult<EvolutionInboxView> {
     try {
       const key = this.cacheGenerationScope("all");
@@ -9776,27 +9873,29 @@ export class SuperfishEngine {
     // explicit `actorKind: "human"` keep working; an explicitly `humanApprovalVerified: false`
     // caller is treated as unverified and refused.
     const admissionActorKind = attr.actorKind;
-    const admissionVerified =
-      admissionActorKind === "human" && params.humanApprovalVerified !== false;
-    if (!admissionVerified) {
-      this.storage.appendAudit({
-        actorKind: admissionActorKind,
+    const admissionGate = this.assertHumanGate(
+      {
         actorId: attr.actorId,
+        actorKind: attr.actorKind,
+        humanApprovalVerified:
+          admissionActorKind === "human" && params.humanApprovalVerified !== false,
+        attribution: attr,
+      },
+      {
         action: "mem_admission.admit",
         targetKind: "admission",
         targetId: params.proposalId,
-        decision: "deny",
-        reason: `HUMAN_GATE_REQUIRED: 跨会话记忆准入仅限人类所有者签字（actorKind=${admissionActorKind}）`,
-        traceId: nextId("trace"),
-        onBehalfOf: attr.onBehalfOf,
+        denyCode: "HUMAN_GATE_REQUIRED",
+        denyMessage:
+          `跨会话记忆准入（mem_admission.admit）必须由你本人签字放行；${admissionActorKind} 主体只能提案，不得自行采纳发布`,
+        denyReason: `HUMAN_GATE_REQUIRED: 跨会话记忆准入仅限你本人签字（actorKind=${admissionActorKind}）`,
         recordedBy: attr.recordedBy,
-        delegationRef: attr.delegationRef,
-      });
-      return errResult(
-        "HUMAN_GATE_REQUIRED",
-        `跨会话记忆准入（mem_admission.admit）必须由人类所有者签字放行；${admissionActorKind} 主体只能提案，不得自行采纳发布`,
-      );
-    }
+        delegationRef: attr.delegationRef ?? undefined,
+        legacyAttributionSlots: true,
+        legacyKindOnly: true,
+      },
+    );
+    if (!admissionGate.ok) return admissionGate.result;
     try {
       const beforeSnapshot = this.storage.getProposal(params.proposalId);
       const res = this.storage.adoptProposal({
@@ -9819,84 +9918,73 @@ export class SuperfishEngine {
       ];
 
       let tasteTaskId: string | null = null;
-      this.storage.runControlTx(() => {
-        if (res.wasEdited) {
-          const pref = distillEditPreference(originalBody, editedBody);
-          const diffSummary = `已改 ${pref.changedLines} 处，+${pref.addedChars} / -${pref.removedChars} 字`;
-          const tasteTask = this.storage.enqueueAiTask({
-            kind: "taste_distill",
-            scope: res.proposal.scopeId,
+      runAuditedControlTx(
+        this.storage,
+        {
+          attr,
+          audit: () => ({
+            action: res.wasEdited ? "evolution.edit_adopt" : "evolution.adopt",
+            targetKind: "admission",
+            targetId: params.proposalId,
+            reason: params.note ?? "human_decision",
+          }),
+          event: () => ({
+            type: res.wasEdited ? "evolution.edit_adopted" : "evolution.adopted",
+            subject: { kind: "admission", id: params.proposalId },
             payload: {
-              scopeId: res.proposal.scopeId,
-              proposalId: params.proposalId,
-              originalTitle,
-              editedTitle,
-              originalBody,
-              editedBody,
-              diffSummary,
-              originalExcerpt: pref.originalExcerpt,
-              editedExcerpt: pref.editedExcerpt,
+              publishedEntryId: res.publishedEntryId,
+              wasEdited: res.wasEdited,
+              signalId: res.signalId,
+              distilledCaseId: res.distilledCaseId,
+              ...(params.admissionNote?.trim() ? { admissionNote: params.admissionNote.trim() } : {}),
+              ...(tasteTaskId ? { tasteTaskId } : {}),
             },
-            estimateUnits: 1,
-          });
-          tasteTaskId = tasteTask.taskId;
-          effects.push({
-            kind: "schedule_ai_task",
-            taskId: tasteTask.taskId,
-            taskKind: "taste_distill",
-          });
-        }
-
-        const traceId = nextId("trace");
-        const evt = this.storage.appendEvent({
-          type: res.wasEdited ? "evolution.edit_adopted" : "evolution.adopted",
-          actor: { kind: attr.actorKind, id: attr.actorId },
-          subject: { kind: "admission", id: params.proposalId },
-          payload: {
-            publishedEntryId: res.publishedEntryId,
-            wasEdited: res.wasEdited,
-            signalId: res.signalId,
-            distilledCaseId: res.distilledCaseId,
-            ...(params.admissionNote?.trim() ? { admissionNote: params.admissionNote.trim() } : {}),
-            ...(tasteTaskId ? { tasteTaskId } : {}),
-          },
-          refs: [
-            { kind: "admission", id: params.proposalId },
-            { kind: "memory", id: res.publishedEntryId },
+            refs: [
+              { kind: "admission", id: params.proposalId },
+              { kind: "memory", id: res.publishedEntryId },
+            ],
+          }),
+          // v2.9: an adopted proposal publishes a memory entry; record its own four-cell
+          // `memory.written` allow audit (same trace/event as the adoption audit).
+          additionalAudits: () => [
+            {
+              action: "memory.written",
+              targetKind: "memory",
+              targetId: res.publishedEntryId,
+              reason: `scope=${res.proposal.scopeId} kind=${res.proposal.kind} via=admission:${params.proposalId}${res.wasEdited ? " edited" : ""}`,
+            },
           ],
-          traceId,
-        });
-        this.storage.appendAudit({
-          actorKind: attr.actorKind,
-          actorId: attr.actorId,
-          action: res.wasEdited ? "evolution.edit_adopt" : "evolution.adopt",
-          targetKind: "admission",
-          targetId: params.proposalId,
-          decision: "allow",
-          reason: params.note ?? "human_decision",
-          traceId,
-          eventId: evt.eventId,
-          onBehalfOf: attr.onBehalfOf,
-          recordedBy: attr.recordedBy,
-          delegationRef: attr.delegationRef,
-        });
-        // v2.9: an adopted proposal publishes a memory entry; record its own four-cell
-        // `memory.written` allow audit (same trace/event as the adoption audit).
-        this.storage.appendAudit({
-          actorKind: attr.actorKind,
-          actorId: attr.actorId,
-          action: "memory.written",
-          targetKind: "memory",
-          targetId: res.publishedEntryId,
-          decision: "allow",
-          reason: `scope=${res.proposal.scopeId} kind=${res.proposal.kind} via=admission:${params.proposalId}${res.wasEdited ? " edited" : ""}`,
-          traceId,
-          eventId: evt.eventId,
-          onBehalfOf: attr.onBehalfOf,
-          recordedBy: attr.recordedBy,
-          delegationRef: attr.delegationRef,
-        });
-      });
+        },
+        () => {
+          if (res.wasEdited) {
+            const pref = distillEditPreference(originalBody, editedBody);
+            const diffSummary = `已改 ${pref.changedLines} 处，+${pref.addedChars} / -${pref.removedChars} 字`;
+            const tasteTask = this.storage.enqueueAiTask({
+              kind: "taste_distill",
+              scope: res.proposal.scopeId,
+              payload: {
+                scopeId: res.proposal.scopeId,
+                proposalId: params.proposalId,
+                originalTitle,
+                editedTitle,
+                originalBody,
+                editedBody,
+                diffSummary,
+                originalExcerpt: pref.originalExcerpt,
+                editedExcerpt: pref.editedExcerpt,
+              },
+              estimateUnits: 1,
+            });
+            tasteTaskId = tasteTask.taskId;
+            effects.push({
+              kind: "schedule_ai_task",
+              taskId: tasteTask.taskId,
+              taskKind: "taste_distill",
+            });
+          }
+          return true;
+        },
+      );
 
       // v2.9 — after a calibration case was distilled (edit_adopt included), maybe auto-enqueue a
       // function_draft task. Invoked after the storage transaction has committed (never inside).
@@ -9942,36 +10030,31 @@ export class SuperfishEngine {
     try {
       const res = this.storage.rejectProposal(params);
       if (!res.ok) return errResult(res.code, res.message);
-      this.storage.runControlTx(() => {
-        const traceId = nextId("trace");
-        const evt = this.storage.appendEvent({
-          type: "evolution.rejected",
-          actor: { kind: attr.actorKind, id: attr.actorId },
-          subject: { kind: "admission", id: params.proposalId },
-          payload: {
-            reason: params.reason,
-            signalId: res.signalId,
-            distilledCaseId: res.distilledCaseId,
-            downgradeLevel: res.downgradeLevel,
-          },
-          refs: [{ kind: "admission", id: params.proposalId }],
-          traceId,
-        });
-        this.storage.appendAudit({
-          actorKind: attr.actorKind,
-          actorId: attr.actorId,
-          action: "evolution.reject",
-          targetKind: "admission",
-          targetId: params.proposalId,
-          decision: "deny",
-          reason: params.reason || "human_rejected",
-          traceId,
-          eventId: evt.eventId,
-          onBehalfOf: attr.onBehalfOf,
-          recordedBy: attr.recordedBy,
-          delegationRef: attr.delegationRef,
-        });
-      });
+      runAuditedControlTx(
+        this.storage,
+        {
+          attr,
+          audit: () => ({
+            action: "evolution.reject",
+            targetKind: "admission",
+            targetId: params.proposalId,
+            decision: "deny",
+            reason: params.reason || "human_rejected",
+          }),
+          event: () => ({
+            type: "evolution.rejected",
+            subject: { kind: "admission", id: params.proposalId },
+            payload: {
+              reason: params.reason,
+              signalId: res.signalId,
+              distilledCaseId: res.distilledCaseId,
+              downgradeLevel: res.downgradeLevel,
+            },
+            refs: [{ kind: "admission", id: params.proposalId }],
+          }),
+        },
+        () => true,
+      );
       const rejectEffects: Effect[] = [{ kind: "refresh_panel", scope: "evolution" }];
       if (res.distilledCaseId) {
         const auto = this.maybeEnqueueAutoFunctionDraft(res.proposal.scopeId, res.distilledCaseId);
@@ -10007,22 +10090,29 @@ export class SuperfishEngine {
       override: params.attribution,
     });
     try {
-      const res = this.storage.snoozeProposal(params);
-      if (!res.ok) return errResult(res.code, res.message);
+      const failure: { current: { readonly code: string; readonly message: string } | null } = { current: null };
       // v2.9: snoozing is a human decision too — leave a four-cell `evolution.snooze` audit row.
-      this.storage.appendAudit({
-        actorKind: attr.actorKind,
-        actorId: attr.actorId,
-        action: "evolution.snooze",
-        targetKind: "admission",
-        targetId: params.proposalId,
-        decision: "allow",
-        reason: typeof params.reason === "string" && params.reason.trim().length > 0 ? params.reason.trim() : "snoozed",
-        traceId: nextId("trace"),
-        onBehalfOf: attr.onBehalfOf,
-        recordedBy: attr.recordedBy,
-        delegationRef: attr.delegationRef,
-      });
+      const res = runAuditedControlTx(
+        this.storage,
+        {
+          attr,
+          audit: () => ({
+            action: "evolution.snooze",
+            targetKind: "admission",
+            targetId: params.proposalId,
+            reason: typeof params.reason === "string" && params.reason.trim().length > 0 ? params.reason.trim() : "snoozed",
+          }),
+        },
+        () => {
+          const out = this.storage.snoozeProposal(params);
+          if (!out.ok) {
+            failure.current = { code: out.code, message: out.message };
+            return null;
+          }
+          return { signalId: out.signalId, downgradeLevel: out.downgradeLevel };
+        },
+      );
+      if (!res) return errResult(failure.current!.code, failure.current!.message);
       return okResult(
         { signalId: res.signalId, downgradeLevel: res.downgradeLevel },
         [{ kind: "refresh_panel", scope: "evolution" }],
@@ -10054,23 +10144,28 @@ export class SuperfishEngine {
       recordedBy: "panel:evolution",
       override: params.attribution,
     });
-    const admissionVerified = attr.actorKind === "human" && params.humanApprovalVerified !== false;
-    if (!admissionVerified) {
-      this.storage.appendAudit({
-        actorKind: attr.actorKind,
+    const delegateGate = this.assertHumanGate(
+      {
         actorId: attr.actorId,
+        actorKind: attr.actorKind,
+        humanApprovalVerified:
+          attr.actorKind === "human" && params.humanApprovalVerified !== false,
+        attribution: attr,
+      },
+      {
         action: "evolution.ai_delegate",
         targetKind: "admission",
         targetId: params.proposalId,
-        decision: "deny",
-        reason: `HUMAN_GATE_REQUIRED: 授权 AI 判断必须由人类所有者显式点击（actorKind=${attr.actorKind}）`,
-        traceId: nextId("trace"),
-        onBehalfOf: attr.onBehalfOf,
+        denyCode: "HUMAN_GATE_REQUIRED",
+        denyMessage: "只有你本人可以授权 AI 代理裁决记忆准入",
+        denyReason: `HUMAN_GATE_REQUIRED: 授权 AI 判断必须由你本人显式点击（actorKind=${attr.actorKind}）`,
         recordedBy: attr.recordedBy,
-        delegationRef: attr.delegationRef,
-      });
-      return errResult("HUMAN_GATE_REQUIRED", "只有人类所有者可以授权 AI 代理裁决记忆准入");
-    }
+        delegationRef: attr.delegationRef ?? undefined,
+        legacyAttributionSlots: true,
+        legacyKindOnly: true,
+      },
+    );
+    if (!delegateGate.ok) return delegateGate.result;
     try {
       this.storage.reconcilePendingAiDelegations();
       const proposal = this.storage.getProposal(params.proposalId);
@@ -10120,31 +10215,25 @@ export class SuperfishEngine {
         recordedBy: attr.recordedBy,
       };
       this.storage.setAdmissionAiDelegation(proposal.proposalId, delegation);
-      this.storage.runControlTx(() => {
-        const traceId = nextId("trace");
-        const evt = this.storage.appendEvent({
-          type: "evolution.ai_delegated",
-          actor: { kind: attr.actorKind, id: attr.actorId },
-          subject: { kind: "admission", id: proposal.proposalId },
-          payload: { authorizationId, taskId: task.taskId },
-          refs: [{ kind: "admission", id: proposal.proposalId }],
-          traceId,
-        });
-        this.storage.appendAudit({
-          actorKind: attr.actorKind,
-          actorId: attr.actorId,
-          action: "evolution.ai_delegate",
-          targetKind: "admission",
-          targetId: proposal.proposalId,
-          decision: "allow",
-          reason: `owner_authorized_ai_admission_judge:${authorizationId}`,
-          traceId,
-          eventId: evt.eventId,
-          onBehalfOf: attr.onBehalfOf,
-          recordedBy: attr.recordedBy,
-          delegationRef: authorizationId,
-        });
-      });
+      runAuditedControlTx(
+        this.storage,
+        {
+          attr: { ...attr, delegationRef: authorizationId },
+          audit: () => ({
+            action: "evolution.ai_delegate",
+            targetKind: "admission",
+            targetId: proposal.proposalId,
+            reason: `owner_authorized_ai_admission_judge:${authorizationId}`,
+          }),
+          event: () => ({
+            type: "evolution.ai_delegated",
+            subject: { kind: "admission", id: proposal.proposalId },
+            payload: { authorizationId, taskId: task.taskId },
+            refs: [{ kind: "admission", id: proposal.proposalId }],
+          }),
+        },
+        () => true,
+      );
       return okResult(
         { authorizationId, taskId: task.taskId, proposal: this.storage.getProposal(proposal.proposalId)! },
         [
@@ -10236,60 +10325,48 @@ export class SuperfishEngine {
           { kind: "invalidate_skills", reason: `evolution_adopted:${params.proposalId}` },
           { kind: "refresh_panel", scope: "evolution" },
         ];
-        this.storage.runControlTx(() => {
-          const traceId = nextId("trace");
-          const evt = this.storage.appendEvent({
-            type: "evolution.adopted",
-            actor: { kind: attr.actorKind, id: attr.actorId },
-            subject: { kind: "admission", id: params.proposalId },
-            payload: {
-              publishedEntryId: res.publishedEntryId,
-              wasEdited: res.wasEdited,
-              signalId: res.signalId,
-              distilledCaseId: res.distilledCaseId,
-              via: "ai_delegated",
-              authorizationId: params.authorizationId,
-              taskId: params.taskId,
-              modelUsed: params.modelUsed ?? null,
-              confidence: params.confidence ?? null,
-              reason,
-            },
-            refs: [
-              { kind: "admission", id: params.proposalId },
-              { kind: "memory", id: res.publishedEntryId },
+        runAuditedControlTx(
+          this.storage,
+          {
+            attr,
+            audit: () => ({
+              action: res.wasEdited ? "evolution.edit_adopt" : "evolution.adopt",
+              targetKind: "admission",
+              targetId: params.proposalId,
+              reason: `ai_delegated:${reason}`,
+            }),
+            event: () => ({
+              type: "evolution.adopted",
+              subject: { kind: "admission", id: params.proposalId },
+              payload: {
+                publishedEntryId: res.publishedEntryId,
+                wasEdited: res.wasEdited,
+                signalId: res.signalId,
+                distilledCaseId: res.distilledCaseId,
+                via: "ai_delegated",
+                authorizationId: params.authorizationId,
+                taskId: params.taskId,
+                modelUsed: params.modelUsed ?? null,
+                confidence: params.confidence ?? null,
+                reason,
+              },
+              refs: [
+                { kind: "admission", id: params.proposalId },
+                { kind: "memory", id: res.publishedEntryId },
+              ],
+            }),
+            // v2.9: AI-delegated adoption also leaves a four-cell `memory.written` allow audit.
+            additionalAudits: () => [
+              {
+                action: "memory.written",
+                targetKind: "memory",
+                targetId: res.publishedEntryId,
+                reason: `scope=${proposal.scopeId} kind=${proposal.kind} via=ai_delegated:${params.authorizationId}${res.wasEdited ? " edited" : ""}`,
+              },
             ],
-            traceId,
-          });
-          this.storage.appendAudit({
-            actorKind: attr.actorKind,
-            actorId: attr.actorId,
-            action: res.wasEdited ? "evolution.edit_adopt" : "evolution.adopt",
-            targetKind: "admission",
-            targetId: params.proposalId,
-            decision: "allow",
-            reason: `ai_delegated:${reason}`,
-            traceId,
-            eventId: evt.eventId,
-            onBehalfOf: attr.onBehalfOf,
-            recordedBy: attr.recordedBy,
-            delegationRef: attr.delegationRef,
-          });
-          // v2.9: AI-delegated adoption also leaves a four-cell `memory.written` allow audit.
-          this.storage.appendAudit({
-            actorKind: attr.actorKind,
-            actorId: attr.actorId,
-            action: "memory.written",
-            targetKind: "memory",
-            targetId: res.publishedEntryId,
-            decision: "allow",
-            reason: `scope=${proposal.scopeId} kind=${proposal.kind} via=ai_delegated:${params.authorizationId}${res.wasEdited ? " edited" : ""}`,
-            traceId,
-            eventId: evt.eventId,
-            onBehalfOf: attr.onBehalfOf,
-            recordedBy: attr.recordedBy,
-            delegationRef: attr.delegationRef,
-          });
-        });
+          },
+          () => true,
+        );
         this.storage.setAdmissionAiDelegation(proposal.proposalId, {
           ...delegation,
           status: "done",
@@ -10327,41 +10404,36 @@ export class SuperfishEngine {
         });
         return errResult(res.code, res.message);
       }
-      this.storage.runControlTx(() => {
-        const traceId = nextId("trace");
-        const evt = this.storage.appendEvent({
-          type: "evolution.rejected",
-          actor: { kind: attr.actorKind, id: attr.actorId },
-          subject: { kind: "admission", id: params.proposalId },
-          payload: {
-            reason,
-            signalId: res.signalId,
-            distilledCaseId: res.distilledCaseId,
-            downgradeLevel: res.downgradeLevel,
-            via: "ai_delegated",
-            authorizationId: params.authorizationId,
-            taskId: params.taskId,
-            modelUsed: params.modelUsed ?? null,
-            confidence: params.confidence ?? null,
-          },
-          refs: [{ kind: "admission", id: params.proposalId }],
-          traceId,
-        });
-        this.storage.appendAudit({
-          actorKind: attr.actorKind,
-          actorId: attr.actorId,
-          action: "evolution.reject",
-          targetKind: "admission",
-          targetId: params.proposalId,
-          decision: "deny",
-          reason: `ai_delegated:${reason}`,
-          traceId,
-          eventId: evt.eventId,
-          onBehalfOf: attr.onBehalfOf,
-          recordedBy: attr.recordedBy,
-          delegationRef: attr.delegationRef,
-        });
-      });
+      runAuditedControlTx(
+        this.storage,
+        {
+          attr,
+          audit: () => ({
+            action: "evolution.reject",
+            targetKind: "admission",
+            targetId: params.proposalId,
+            decision: "deny",
+            reason: `ai_delegated:${reason}`,
+          }),
+          event: () => ({
+            type: "evolution.rejected",
+            subject: { kind: "admission", id: params.proposalId },
+            payload: {
+              reason,
+              signalId: res.signalId,
+              distilledCaseId: res.distilledCaseId,
+              downgradeLevel: res.downgradeLevel,
+              via: "ai_delegated",
+              authorizationId: params.authorizationId,
+              taskId: params.taskId,
+              modelUsed: params.modelUsed ?? null,
+              confidence: params.confidence ?? null,
+            },
+            refs: [{ kind: "admission", id: params.proposalId }],
+          }),
+        },
+        () => true,
+      );
       this.storage.setAdmissionAiDelegation(proposal.proposalId, {
         ...delegation,
         status: "done",
@@ -10587,40 +10659,47 @@ export class SuperfishEngine {
     const attrCheck = validateAttributionEnvelope(attr, { requireAllFourSlots: true });
     if (!attrCheck.ok) return errResult("POLICY_DENIED", attrCheck.reason ?? "四格归属留痕校验失败");
     try {
-      const res = this.storage.resolveParkedAiTask(cleanId, action, attr.actorId, note);
-      if (!res.ok) return errResult(res.code, res.message);
-      const traceId = nextId("trace");
-      const eventId = this.storage.runControlTx(() => {
-        const evt = this.storage.appendEvent({
-          type: "ai_task.unparked",
-          actor: { kind: attr.actorKind, id: attr.actorId },
-          subject: { kind: "ai_task", id: cleanId },
-          payload: {
-            action,
-            resolution: res.resolution,
-            previousParkReason: null,
-            pendingClosed: res.pendingClosed,
-            note: note ?? "",
+      const failure: { current: { readonly code: string; readonly message: string } | null } = {
+        current: null,
+      };
+      let eventId = "";
+      const res = runAuditedControlTx(
+        this.storage,
+        {
+          attr,
+          audit: (resolved) => ({
+            action: `ai_task.${action}`,
+            targetKind: "ai_task",
+            targetId: cleanId,
+            reason: `${action}: ${note?.trim() || resolved.resolution}`,
+          }),
+          event: (resolved) => ({
+            type: "ai_task.unparked",
+            subject: { kind: "ai_task", id: cleanId },
+            payload: {
+              action,
+              resolution: resolved.resolution,
+              previousParkReason: null,
+              pendingClosed: resolved.pendingClosed,
+              note: note ?? "",
+            },
+            refs: [{ kind: "ai_task", id: cleanId }],
+          }),
+          additionalAudits: (_resolved, writtenEventId) => {
+            if (writtenEventId) eventId = writtenEventId;
+            return [];
           },
-          refs: [{ kind: "ai_task", id: cleanId }],
-          traceId,
-        });
-        this.storage.appendAudit({
-          actorKind: attr.actorKind,
-          actorId: attr.actorId,
-          action: `ai_task.${action}`,
-          targetKind: "ai_task",
-          targetId: cleanId,
-          decision: "allow",
-          reason: `${action}: ${note?.trim() || res.resolution}`,
-          traceId,
-          eventId: evt.eventId,
-          onBehalfOf: attr.onBehalfOf,
-          recordedBy: attr.recordedBy,
-          delegationRef: attr.delegationRef,
-        });
-        return evt.eventId;
-      });
+        },
+        () => {
+          const resolved = this.storage.resolveParkedAiTask(cleanId, action, attr.actorId, note);
+          if (!resolved.ok) {
+            failure.current = { code: resolved.code, message: resolved.message };
+            return null;
+          }
+          return resolved;
+        },
+      );
+      if (!res) return errResult(failure.current!.code, failure.current!.message);
       const effects: Effect[] =
         action === "requeue"
           ? [
@@ -10652,50 +10731,43 @@ export class SuperfishEngine {
     readonly actorId: string;
     readonly note?: string;
     readonly actorKind?: ActorKind;
+    readonly humanApprovalVerified?: boolean;
     readonly attribution?: Partial<AttributionEnvelope>;
   }): DomainResult<{ readonly approvalId: string; readonly decision: "approved" | "rejected" }> {
-    const attr = resolveAttributionEnvelope({
-      actorKind: params.actorKind ?? "human",
-      actorId: params.actorId,
-      recordedBy: "panel:human_gate",
+    const gate = this.assertHumanGate(params, {
+      action: params.decision === "approved" ? "approval.high_risk.approve" : "approval.high_risk.reject",
+      targetKind: "approval",
+      targetId: params.approvalId,
+      denyMessage: "高风险审批裁决属于不可代人门，必须由已通过身份校验的你本人显式作出",
       delegationRef: `approval:${params.approvalId}`,
-      override: params.attribution,
     });
-    const attrCheck = validateAttributionEnvelope(attr);
-    if (!attrCheck.ok) return errResult("POLICY_DENIED", attrCheck.reason ?? "四格归属留痕校验失败");
+    if (!gate.ok) return gate.result;
+    const attr = gate.attr;
     try {
-      const ok = this.storage.runControlTx(() => {
-        const decided = this.storage.decideHighRiskApproval(params);
-        if (!decided) return false;
-        const traceId = nextId("trace");
-        const evt = this.storage.appendEvent({
-          type: "approval.high_risk_decided",
-          actor: { kind: attr.actorKind, id: attr.actorId },
-          subject: { kind: "approval", id: params.approvalId },
-          payload: {
-            approvalId: params.approvalId,
-            decision: params.decision,
-            note: params.note ?? "",
-          },
-          refs: [{ kind: "approval", id: params.approvalId }],
-          traceId,
-        });
-        this.storage.appendAudit({
-          actorKind: attr.actorKind,
-          actorId: attr.actorId,
-          action: params.decision === "approved" ? "approval.high_risk.approve" : "approval.high_risk.reject",
-          targetKind: "approval",
-          targetId: params.approvalId,
-          decision: params.decision === "approved" ? "allow" : "deny",
-          reason: params.note || "high_risk_human_gate",
-          traceId,
-          eventId: evt.eventId,
-          onBehalfOf: attr.onBehalfOf,
-          recordedBy: attr.recordedBy,
-          delegationRef: attr.delegationRef,
-        });
-        return true;
-      });
+      const ok = runAuditedControlTx(
+        this.storage,
+        {
+          attr,
+          audit: () => ({
+            action: params.decision === "approved" ? "approval.high_risk.approve" : "approval.high_risk.reject",
+            targetKind: "approval",
+            targetId: params.approvalId,
+            reason: params.note || "high_risk_human_gate",
+            decision: params.decision === "approved" ? "allow" : "deny",
+          }),
+          event: () => ({
+            type: "approval.high_risk_decided",
+            subject: { kind: "approval", id: params.approvalId },
+            payload: {
+              approvalId: params.approvalId,
+              decision: params.decision,
+              note: params.note ?? "",
+            },
+            refs: [{ kind: "approval", id: params.approvalId }],
+          }),
+        },
+        () => (this.storage.decideHighRiskApproval(params) ? true : null),
+      );
       if (!ok) return errResult("APPROVAL_NOT_FOUND", `未找到待处理高风险审批单：${params.approvalId}`);
       return okResult(
         { approvalId: params.approvalId, decision: params.decision },
@@ -10746,44 +10818,45 @@ export class SuperfishEngine {
       if (verdict.ok && !verdict.data.allowed && verdict.data.layer === "L2_explicit_deny") {
         return errResult("POLICY_DENIED", verdict.data.reason);
       }
-      const created = this.storage.createDestructiveIntent({
-        action: "memory.forget",
-        subjectId: params.subjectId,
-        reason: params.reason,
-        requestedBy: attr.actorId,
-      });
-      if (!created.ok) return errResult(created.code, created.message);
-      const traceId = nextId("trace");
-      this.storage.runControlTx(() => {
-        const evt = this.storage.appendEvent({
-          type: "destructive_intent.created",
-          actor: { kind: attr.actorKind, id: attr.actorId },
-          subject: { kind: "destructive_intent", id: created.intent.intentId },
-          payload: {
-            action: created.intent.action,
-            subjectKind: created.intent.subjectKind,
-            subjectId: created.intent.subjectId,
-            phase: created.intent.phase,
-          },
-          refs: [{ kind: "memory", id: created.intent.subjectId }],
-          traceId,
-        });
-        this.storage.appendAudit({
-          actorKind: attr.actorKind,
-          actorId: attr.actorId,
-          action: "destructive.intent.create",
-          targetKind: "destructive_intent",
-          targetId: created.intent.intentId,
-          decision: "allow",
-          reason: `pending proposal only — BOT cannot self-approve (${params.reason || "no reason"})`,
-          traceId,
-          eventId: evt.eventId,
-          onBehalfOf: attr.onBehalfOf,
-          recordedBy: attr.recordedBy,
-          delegationRef: attr.delegationRef,
-        });
-      });
-      return okResult(created.intent, [{ kind: "refresh_panel", scope: "memory" }]);
+      const failure: { current: { readonly code: string; readonly message: string } | null } = { current: null };
+      const created = runAuditedControlTx(
+        this.storage,
+        {
+          attr,
+          audit: (intent) => ({
+            action: "destructive.intent.create",
+            targetKind: "destructive_intent",
+            targetId: intent.intentId,
+            reason: `pending proposal only — BOT cannot self-approve (${params.reason || "no reason"})`,
+          }),
+          event: (intent) => ({
+            type: "destructive_intent.created",
+            subject: { kind: "destructive_intent", id: intent.intentId },
+            payload: {
+              action: intent.action,
+              subjectKind: intent.subjectKind,
+              subjectId: intent.subjectId,
+              phase: intent.phase,
+            },
+            refs: [{ kind: "memory", id: intent.subjectId }],
+          }),
+        },
+        () => {
+          const out = this.storage.createDestructiveIntent({
+            action: "memory.forget",
+            subjectId: params.subjectId,
+            reason: params.reason,
+            requestedBy: attr.actorId,
+          });
+          if (!out.ok) {
+            failure.current = { code: out.code, message: out.message };
+            return null;
+          }
+          return out.intent;
+        },
+      );
+      if (!created) return errResult(failure.current!.code, failure.current!.message);
+      return okResult(created, [{ kind: "refresh_panel", scope: "memory" }]);
     } catch (err) {
       return errResult("DESTRUCTIVE_INTENT_CREATE_FAILED", err instanceof Error ? err.message : String(err));
     }
@@ -10815,22 +10888,27 @@ export class SuperfishEngine {
     try {
       // Identity gate FIRST: a BOT must never be able to approve a destructive intent, even when a
       // permissive policy exists. The policy layer below is the second, independent defence.
-      if (attr.actorKind !== "human") {
-        this.storage.appendAudit({
-          actorKind: attr.actorKind,
+      const actorGate = this.assertHumanGate(
+        {
           actorId: attr.actorId,
+          actorKind: attr.actorKind,
+          humanApprovalVerified: attr.actorKind === "human",
+          attribution: attr,
+        },
+        {
           action: "destructive.intent.decide",
           targetKind: "destructive_intent",
           targetId: cleanId,
-          decision: "deny",
-          reason: `HUMAN_GATE_REQUIRED: 破坏性意向只能由人类所有者裁决（actorKind=${attr.actorKind}）`,
-          traceId: nextId("trace"),
-          onBehalfOf: attr.onBehalfOf,
+          denyCode: "HUMAN_GATE_REQUIRED",
+          denyMessage: "破坏性系统意向只能由你本人裁决，BOT 不得自批",
+          denyReason: `HUMAN_GATE_REQUIRED: 破坏性意向只能由你本人裁决（actorKind=${attr.actorKind}）`,
           recordedBy: attr.recordedBy,
-          delegationRef: attr.delegationRef,
-        });
-        return errResult("HUMAN_GATE_REQUIRED", "破坏性系统意向只能由人类所有者裁决，BOT 不得自批");
-      }
+          delegationRef: attr.delegationRef ?? undefined,
+          legacyAttributionSlots: true,
+          legacyKindOnly: true,
+        },
+      );
+      if (!actorGate.ok) return actorGate.result;
       // Four-cell attribution applies to the HUMAN decision that actually executes: no signature,
       // no destruction. (BOT callers were already refused above with HUMAN_GATE_REQUIRED.)
       const attrCheck = validateAttributionEnvelope(attr, { requireAllFourSlots: true });
@@ -10883,45 +10961,48 @@ export class SuperfishEngine {
         forgot = true;
       }
 
-      const decided = this.storage.decideDestructiveIntent({
-        intentId: cleanId,
-        decision: params.decision,
-        actorId: attr.actorId,
-        note: params.note,
-      });
-      if (!decided.ok) return errResult(decided.code, decided.message);
-
-      const traceId = nextId("trace");
-      this.storage.runControlTx(() => {
-        const evt = this.storage.appendEvent({
-          type: "destructive_intent.decided",
-          actor: { kind: attr.actorKind, id: attr.actorId },
-          subject: { kind: "destructive_intent", id: cleanId },
-          payload: {
+      const failure: { current: { readonly code: string; readonly message: string } | null } = {
+        current: null,
+      };
+      const decided = runAuditedControlTx(
+        this.storage,
+        {
+          attr,
+          audit: () => ({
+            action: "destructive.intent.decide",
+            targetKind: "destructive_intent",
+            targetId: cleanId,
+            decision: params.decision === "approve" ? "allow" : "deny",
+            reason: params.note || `destructive_intent_${params.decision}`,
+          }),
+          event: (out) => ({
+            type: "destructive_intent.decided",
+            subject: { kind: "destructive_intent", id: cleanId },
+            payload: {
+              decision: params.decision,
+              phase: out.intent.phase,
+              subjectId: existing.subjectId,
+              forgot,
+              note: params.note ?? "",
+            },
+            refs: [{ kind: "memory", id: existing.subjectId }],
+          }),
+        },
+        () => {
+          const out = this.storage.decideDestructiveIntent({
+            intentId: cleanId,
             decision: params.decision,
-            phase: decided.intent.phase,
-            subjectId: existing.subjectId,
-            forgot,
-            note: params.note ?? "",
-          },
-          refs: [{ kind: "memory", id: existing.subjectId }],
-          traceId,
-        });
-        this.storage.appendAudit({
-          actorKind: attr.actorKind,
-          actorId: attr.actorId,
-          action: "destructive.intent.decide",
-          targetKind: "destructive_intent",
-          targetId: cleanId,
-          decision: params.decision === "approve" ? "allow" : "deny",
-          reason: params.note || `destructive_intent_${params.decision}`,
-          traceId,
-          eventId: evt.eventId,
-          onBehalfOf: attr.onBehalfOf,
-          recordedBy: attr.recordedBy,
-          delegationRef: attr.delegationRef,
-        });
-      });
+            actorId: attr.actorId,
+            note: params.note,
+          });
+          if (!out.ok) {
+            failure.current = { code: out.code, message: out.message };
+            return null;
+          }
+          return out;
+        },
+      );
+      if (!decided) return errResult(failure.current!.code, failure.current!.message);
       return okResult(
         { intent: decided.intent, forgot },
         [{ kind: "refresh_panel", scope: "memory" }],
@@ -10982,7 +11063,8 @@ export class SuperfishEngine {
       const out = this.storage.pullNextAnalysisBatch(params);
       return okResult(out, [{ kind: "refresh_panel", scope: "evolution" }]);
     } catch (err) {
-      return errResult("ANALYSIS_PULL_FAILED", err instanceof Error ? err.message : String(err));
+      // Preserve typed storage refusals (e.g. ANALYSIS_SESSION_NOT_DEDICATED) for callers/tests.
+      return errResult(errorCodeOf(err) ?? "ANALYSIS_PULL_FAILED", err instanceof Error ? err.message : String(err));
     }
   }
 
@@ -11006,7 +11088,8 @@ export class SuperfishEngine {
       const res = this.storage.markSessionAnalyst(sessionUidOrHostSid, options);
       return okResult(res);
     } catch (err) {
-      return errResult("MARK_ANALYST_FAILED", err instanceof Error ? err.message : String(err));
+      // Preserve typed isolation refusals (ANALYSIS_SESSION_NOT_DEDICATED).
+      return errResult(errorCodeOf(err) ?? "MARK_ANALYST_FAILED", err instanceof Error ? err.message : String(err));
     }
   }
 
@@ -11263,51 +11346,64 @@ export class SuperfishEngine {
   createPolicy(
     input: Parameters<StoragePort["createPolicy"]>[0] & {
       readonly actorKind?: ActorKind;
+      readonly humanApprovalVerified?: boolean;
       readonly attribution?: Partial<AttributionEnvelope>;
     },
   ): DomainResult<PolicyView> {
     if (!input.subjectId.trim() || !input.capability.trim()) {
       return errResult("INVALID_POLICY", "Policy subjectId and capability are required");
     }
-    const attr = resolveAttributionEnvelope({
-      actorKind: input.actorKind ?? "human",
-      actorId: input.grantedBy,
-      recordedBy: "panel:policies",
-      override: input.attribution,
-    });
+    const gate = this.assertHumanGate(
+      {
+        actorId: input.grantedBy,
+        actorKind: input.actorKind ?? "human",
+        humanApprovalVerified: input.humanApprovalVerified,
+        attribution: input.attribution,
+      },
+      {
+        action: "policy.create",
+        targetKind: "policy",
+        targetId: `${input.subjectKind}:${input.subjectId.trim()}:${input.capability.trim()}`,
+        denyMessage: "策略授权的创建/变更属于人类门禁（policy.manage），禁止 AI 或非人类主体自行授权",
+        recordedBy: "panel:policies",
+        delegationRef: "human_gate:policy.manage",
+      },
+    );
+    if (!gate.ok) return gate.result;
+    const attr = gate.attr;
+    const normalizedInput: Parameters<StoragePort["createPolicy"]>[0] = {
+      ...input,
+      subjectId: input.subjectId.trim(),
+      capability: input.capability.trim().toLowerCase(),
+      scopeKind: input.scopeKind.trim().toLowerCase() as PolicyView["scopeKind"],
+      ...(typeof input.scopeId === "string" ? { scopeId: input.scopeId.trim() || "*" } : {}),
+      ...(typeof input.grantedBy === "string" ? { grantedBy: input.grantedBy.trim() } : {}),
+    };
     try {
-      const created = this.storage.runControlTx(() => {
-        const pol = this.storage.createPolicy(input);
-        const traceId = nextId("trace");
-        const evt = this.storage.appendEvent({
-          type: "policy.created",
-          actor: { kind: attr.actorKind, id: attr.actorId },
-          subject: { kind: "policy", id: pol.policyId },
-          payload: {
-            subjectKind: pol.subjectKind,
-            subjectId: pol.subjectId,
-            capability: pol.capability,
-            effect: pol.effect,
-          },
-          refs: [{ kind: "policy", id: pol.policyId }],
-          traceId,
-        });
-        this.storage.appendAudit({
-          actorKind: attr.actorKind,
-          actorId: attr.actorId,
-          action: "policy.create",
-          targetKind: "policy",
-          targetId: pol.policyId,
-          decision: "allow",
-          reason: pol.reason ?? "owner_policy_grant",
-          traceId,
-          eventId: evt.eventId,
-          onBehalfOf: attr.onBehalfOf,
-          recordedBy: attr.recordedBy,
-          delegationRef: attr.delegationRef,
-        });
-        return pol;
-      });
+      const created = runAuditedControlTx(
+        this.storage,
+        {
+          attr,
+          audit: (pol) => ({
+            action: "policy.create",
+            targetKind: "policy",
+            targetId: pol.policyId,
+            reason: pol.reason ?? "owner_policy_grant",
+          }),
+          event: (pol) => ({
+            type: "policy.created",
+            subject: { kind: "policy", id: pol.policyId },
+            payload: {
+              subjectKind: pol.subjectKind,
+              subjectId: pol.subjectId,
+              capability: pol.capability,
+              effect: pol.effect,
+            },
+            refs: [{ kind: "policy", id: pol.policyId }],
+          }),
+        },
+        () => this.storage.createPolicy(normalizedInput),
+      );
       return okResult(created, [{ kind: "refresh_panel", scope: "settings" }]);
     } catch (err) {
       return errResult("POLICY_CREATE_FAILED", err instanceof Error ? err.message : String(err));
@@ -11320,31 +11416,38 @@ export class SuperfishEngine {
     reason?: string,
     options?: CallAttributionOptions,
   ): DomainResult<PolicyView> {
-    const attr = resolveAttributionEnvelope({
-      actorKind: options?.actorKind ?? "human",
-      actorId,
-      recordedBy: "panel:policies",
-      override: options?.attribution,
-    });
+    const gate = this.assertHumanGate(
+      {
+        actorId,
+        actorKind: options?.actorKind ?? "human",
+        humanApprovalVerified: options?.humanApprovalVerified,
+        attribution: options?.attribution,
+      },
+      {
+        action: "policy.revoke",
+        targetKind: "policy",
+        targetId: policyId,
+        denyMessage: "策略撤销属于人类门禁（policy.manage），禁止 AI 或非人类主体自行撤销授权策略",
+        recordedBy: "panel:policies",
+        delegationRef: "human_gate:policy.manage",
+      },
+    );
+    if (!gate.ok) return gate.result;
+    const attr = gate.attr;
     try {
-      const revoked = this.storage.runControlTx(() => {
-        const pol = this.storage.revokePolicy(policyId, reason);
-        if (!pol) return null;
-        this.storage.appendAudit({
-          actorKind: attr.actorKind,
-          actorId: attr.actorId,
-          action: "policy.revoke",
-          targetKind: "policy",
-          targetId: policyId,
-          decision: "allow",
-          reason: reason || "owner_policy_revoke",
-          traceId: nextId("trace"),
-          onBehalfOf: attr.onBehalfOf,
-          recordedBy: attr.recordedBy,
-          delegationRef: attr.delegationRef,
-        });
-        return pol;
-      });
+      const revoked = runAuditedControlTx(
+        this.storage,
+        {
+          attr,
+          audit: () => ({
+            action: "policy.revoke",
+            targetKind: "policy",
+            targetId: policyId,
+            reason: reason || "owner_policy_revoke",
+          }),
+        },
+        () => this.storage.revokePolicy(policyId, reason),
+      );
       if (!revoked) return errResult("POLICY_NOT_FOUND", `Active policy not found: ${policyId}`);
       return okResult(revoked, [{ kind: "refresh_panel", scope: "settings" }]);
     } catch (err) {
@@ -11443,42 +11546,43 @@ export class SuperfishEngine {
     actorId: string,
     options?: CallAttributionOptions,
   ): DomainResult<{ readonly approved: boolean }> {
-    const attr = resolveAttributionEnvelope({
-      actorKind: options?.actorKind ?? "human",
-      actorId,
-      recordedBy: "panel:human_gate",
-      delegationRef: `approval:${approvalId}`,
-      override: options?.attribution,
-    });
+    const gate = this.assertHumanGate(
+      {
+        actorId,
+        actorKind: options?.actorKind ?? "human",
+        humanApprovalVerified: options?.humanApprovalVerified,
+        attribution: options?.attribution,
+      },
+      {
+        action: "executor.outbound.approve",
+        targetKind: "approval",
+        targetId: approvalId,
+        denyMessage: "外发审批属于 Layer 5 人类门禁，必须由已通过身份校验的你本人显式批准",
+        delegationRef: `approval:${approvalId}`,
+      },
+    );
+    if (!gate.ok) return gate.result;
+    const attr = gate.attr;
     try {
-      const ok = this.storage.runControlTx(() => {
-        const approved = this.storage.approveOutboundRequest(approvalId, attr.actorId);
-        if (!approved) return false;
-        const traceId = nextId("trace");
-        const evt = this.storage.appendEvent({
-          type: "executor.outbound_approved",
-          actor: { kind: attr.actorKind, id: attr.actorId },
-          subject: { kind: "approval", id: approvalId },
-          payload: { approvalId },
-          refs: [{ kind: "approval", id: approvalId }],
-          traceId,
-        });
-        this.storage.appendAudit({
-          actorKind: attr.actorKind,
-          actorId: attr.actorId,
-          action: "executor.outbound.approve",
-          targetKind: "approval",
-          targetId: approvalId,
-          decision: "allow",
-          reason: "layer5_human_gate_approved",
-          traceId,
-          eventId: evt.eventId,
-          onBehalfOf: attr.onBehalfOf,
-          recordedBy: attr.recordedBy,
-          delegationRef: attr.delegationRef,
-        });
-        return true;
-      });
+      const ok = runAuditedControlTx(
+        this.storage,
+        {
+          attr,
+          audit: () => ({
+            action: "executor.outbound.approve",
+            targetKind: "approval",
+            targetId: approvalId,
+            reason: "layer5_human_gate_approved",
+          }),
+          event: () => ({
+            type: "executor.outbound_approved",
+            subject: { kind: "approval", id: approvalId },
+            payload: { approvalId },
+            refs: [{ kind: "approval", id: approvalId }],
+          }),
+        },
+        () => (this.storage.approveOutboundRequest(approvalId, attr.actorId) ? true : null),
+      );
       if (!ok) return errResult("APPROVAL_NOT_FOUND", `Pending outbound approval not found: ${approvalId}`);
       return okResult({ approved: true });
     } catch (err) {
@@ -12553,13 +12657,13 @@ export class SuperfishEngine {
         targetKind: "function",
         targetId: pkg.slug,
         decision: "deny",
-        reason: "应用旗舰主脑预设会发布/更新职能，属于不可代人门，禁止 AI 或非人类主体签发",
+        reason: "应用旗舰预设会发布/更新职能，属于不可代人门，禁止 AI 或非人类主体签发",
         traceId: nextId("trace"),
         onBehalfOf: attr.onBehalfOf,
         recordedBy: attr.recordedBy,
         delegationRef: attr.delegationRef,
       });
-      return errResult("HUMAN_GATE_REQUIRED", "应用旗舰主脑预设属于不可代人门，必须由已验人类所有者在面板显式批准");
+      return errResult("HUMAN_GATE_REQUIRED", "应用旗舰预设属于不可代人门，必须由已通过身份校验的你本人在面板显式批准");
     }
     const attrCheck = validateAttributionEnvelope(attr, { requireAllFourSlots: true });
     if (!attrCheck.ok) return errResult("POLICY_DENIED", attrCheck.reason ?? "四格归属留痕校验失败");
@@ -12655,7 +12759,7 @@ export class SuperfishEngine {
         }
 
         // 3. Mount `super-agent-pm` onto flagship BOT idempotently
-        this.storage.mountBotFunction(flagship.botId, fn.functionId, "旗舰默认主脑预设（Super Agent PM）", attr.actorId);
+        this.storage.mountBotFunction(flagship.botId, fn.functionId, "旗舰默认预设（Super Agent PM）", attr.actorId);
 
         // 4. Seed default Phase 1/2 external executors if not already present
         const existingKinds = new Set(this.storage.listExecutors().map((e) => e.kind));
@@ -12798,7 +12902,7 @@ export class SuperfishEngine {
           if (!published.ok) throw codedError(published.code, published.message);
           pmFn = published.detail;
         }
-        this.storage.mountBotFunction(flagshipId, pmFn.functionId, "旗舰默认主脑预设（Super Agent PM）", actorId);
+        this.storage.mountBotFunction(flagshipId, pmFn.functionId, "旗舰默认预设（Super Agent PM）", actorId);
 
         // 3. Eight role BOTs + their functions (published ones ship published; the rest keep status)
         let bots = 1;
@@ -12940,6 +13044,990 @@ export class SuperfishEngine {
   }
 
 
+  // ── v3.2 Remote Station: Runtime Nodes (`sf_runtime_nodes`) ───────────────
+
+  listRuntimeNodes(): DomainResult<readonly RuntimeNodeView[]> {
+    try {
+      return okResult(this.storage.listRuntimeNodes());
+    } catch (err) {
+      return errResult("STATION_LIST_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  getRuntimeNode(nodeId: string): DomainResult<RuntimeNodeView> {
+    try {
+      const id = typeof nodeId === "string" ? nodeId.trim() : "";
+      if (!id) return errResult("INVALID_STATION_ID", "驻点标识不能为空");
+      const node = this.storage.getRuntimeNode(id);
+      if (!node) return errResult("RUNTIME_NODE_NOT_FOUND", `驻点不存在：${id}`);
+      return okResult(node);
+    } catch (err) {
+      return errResult("STATION_GET_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  createRuntimeNode(
+    input: CreateRuntimeNodeInput,
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<RuntimeNodeView> {
+    const normalized = normalizeCreateRuntimeNodeInput(input);
+    if (!normalized.ok) return errResult(normalized.code, normalized.message);
+    const attr = stationAttribution(options, actorId, "panel:stations");
+    const attrCheck = validateAttributionEnvelope(attr);
+    if (!attrCheck.ok) return errResult("INVALID_ATTRIBUTION", attrCheck.reason ?? "四格归属留痕校验失败");
+    const fields = normalized.value;
+    try {
+      const created = this.storage.runControlTx(() => {
+        if (this.storage.listRuntimeNodes().some((n) => n.name === fields.name)) {
+          throw codedError("STATION_NAME_CONFLICT", `已存在同名驻点「${fields.name}」`);
+        }
+        const node = this.storage.insertRuntimeNode(fields);
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "station.created",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "runtime_node", id: node.nodeId },
+          payload: { nodeId: node.nodeId, name: node.name, transport: node.transport, enabled: node.enabled },
+          refs: [{ kind: "runtime_node", id: node.nodeId }],
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "station.create",
+          targetKind: "runtime_node",
+          targetId: node.nodeId,
+          decision: "allow",
+          reason: "owner_created_station",
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return node;
+      });
+      return okResult(created, [{ kind: "refresh_panel", scope: "stations" }]);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (errorCodeOf(err) === "STATION_NAME_CONFLICT" || /UNIQUE constraint failed: sf_runtime_nodes/i.test(msg)) {
+        return errResult("STATION_NAME_CONFLICT", `已存在同名驻点「${fields.name}」`);
+      }
+      return stationFailure(err, "STATION_CREATE_FAILED");
+    }
+  }
+
+  updateRuntimeNode(
+    nodeId: string,
+    patch: UpdateRuntimeNodePatch,
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<RuntimeNodeView> {
+    const id = typeof nodeId === "string" ? nodeId.trim() : "";
+    if (!id) return errResult("INVALID_STATION_ID", "驻点标识不能为空");
+    const normalized = normalizeUpdateRuntimeNodePatch(patch);
+    if (!normalized.ok) return errResult(normalized.code, normalized.message);
+    const attr = stationAttribution(options, actorId, "panel:stations");
+    const attrCheck = validateAttributionEnvelope(attr);
+    if (!attrCheck.ok) return errResult("INVALID_ATTRIBUTION", attrCheck.reason ?? "四格归属留痕校验失败");
+    const p = normalized.value;
+    try {
+      const existing = this.storage.getRuntimeNode(id);
+      if (!existing) return errResult("RUNTIME_NODE_NOT_FOUND", `驻点不存在：${id}`);
+      const changed: string[] = [];
+      if (p.name !== undefined && p.name !== existing.name) changed.push("name");
+      if (p.host !== undefined && p.host !== existing.host) changed.push("host");
+      if (p.sshUser !== undefined && p.sshUser !== existing.sshUser) changed.push("sshUser");
+      if (p.port !== undefined && p.port !== existing.port) changed.push("port");
+      if (p.workDir !== undefined && p.workDir !== existing.workDir) changed.push("workDir");
+      if (p.nodeExe !== undefined && p.nodeExe !== existing.nodeExe) changed.push("nodeExe");
+      if (p.dshEntry !== undefined && p.dshEntry !== existing.dshEntry) changed.push("dshEntry");
+      if (p.dshHome !== undefined && p.dshHome !== existing.dshHome) changed.push("dshHome");
+      if (p.profile !== undefined && p.profile !== existing.profile) changed.push("profile");
+      if (p.enabled !== undefined && p.enabled !== existing.enabled) changed.push("enabled");
+      if (changed.length === 0) return okResult(existing, []);
+      if (changed.includes("name") && p.name !== undefined) {
+        if (this.storage.listRuntimeNodes().some((n) => n.nodeId !== id && n.name === p.name)) {
+          return errResult("STATION_NAME_CONFLICT", `已存在同名驻点「${p.name}」`);
+        }
+      }
+      // Connection-locating fields changed → the previous probe / init proof no longer applies.
+      const locating = new Set(["host", "sshUser", "port", "workDir", "nodeExe", "dshEntry", "dshHome", "profile"]);
+      const resetProbe = changed.some((k) => locating.has(k));
+      const updated = this.storage.runControlTx(() => {
+        const row = this.storage.updateRuntimeNodeRow(id, { ...p, resetProbe });
+        if (!row) throw codedError("RUNTIME_NODE_NOT_FOUND", `驻点不存在：${id}`);
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "station.updated",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "runtime_node", id },
+          payload: {
+            nodeId: id,
+            name: row.name,
+            transport: row.transport,
+            enabled: row.enabled,
+            changedFields: changed,
+          },
+          refs: [{ kind: "runtime_node", id }],
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "station.update",
+          targetKind: "runtime_node",
+          targetId: id,
+          decision: "allow",
+          reason: "owner_updated_station",
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return row;
+      });
+      return okResult(updated, [{ kind: "refresh_panel", scope: "stations" }]);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (errorCodeOf(err) === "STATION_NAME_CONFLICT" || /UNIQUE constraint failed: sf_runtime_nodes/i.test(msg)) {
+        return errResult("STATION_NAME_CONFLICT", "已存在同名驻点");
+      }
+      return stationFailure(err, "STATION_UPDATE_FAILED");
+    }
+  }
+
+  /**
+   * Internal / service probe writer: updates only probe / init / worker-state fields + bumps
+   * updated_at. Emits one lightweight `station.probe_recorded` event; no audit spam, no network I/O.
+   */
+  recordRuntimeNodeProbe(
+    nodeId: string,
+    update: RecordRuntimeNodeProbeInput,
+    actorId?: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<RuntimeNodeView> {
+    const id = typeof nodeId === "string" ? nodeId.trim() : "";
+    if (!id) return errResult("INVALID_STATION_ID", "驻点标识不能为空");
+    const normalized = normalizeRuntimeNodeProbeInput(update);
+    if (!normalized.ok) return errResult(normalized.code, normalized.message);
+    const attr = stationAttribution(options, actorId, "station:probe");
+    const attrCheck = validateAttributionEnvelope(attr);
+    if (!attrCheck.ok) return errResult("INVALID_ATTRIBUTION", attrCheck.reason ?? "四格归属留痕校验失败");
+    try {
+      const updated = this.storage.runControlTx(() => {
+        const row = this.storage.recordRuntimeNodeProbe(id, normalized.value);
+        if (!row) throw codedError("RUNTIME_NODE_NOT_FOUND", `驻点不存在：${id}`);
+        this.storage.appendEvent({
+          type: "station.probe_recorded",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "runtime_node", id },
+          payload: {
+            nodeId: id,
+            status: row.lastProbeStatus,
+            hasWorkerState: normalized.value.workerState !== undefined,
+            lastInitAt: row.lastInitAt,
+          },
+          refs: [{ kind: "runtime_node", id }],
+          traceId: nextId("trace"),
+        });
+        return row;
+      });
+      return okResult(updated, [{ kind: "refresh_panel", scope: "stations" }]);
+    } catch (err) {
+      return stationFailure(err, "STATION_PROBE_FAILED");
+    }
+  }
+
+  /**
+   * Narrow, throttled worker-state cache refresh from an already-fetched `Invoke-Status.worker`
+   * (or an equivalent remote snapshot). Only `worker_state_json` + `updated_at` change; probe
+   * status / detail / timestamps, events and audit rows are deliberately untouched (no effects,
+   * no panel refresh: status polling must not turn into write/event storms). Existing fields
+   * not present in the patch (e.g. a workspace summary from an earlier probe) are preserved.
+   */
+  cacheRuntimeNodeWorkerState(
+    nodeId: string,
+    update: RuntimeNodeWorkerStateCacheInput,
+  ): DomainResult<RuntimeNodeView> {
+    const id = typeof nodeId === "string" ? nodeId.trim() : "";
+    if (!id) return errResult("INVALID_STATION_ID", "驻点标识不能为空");
+    const normalized = normalizeRuntimeNodeWorkerStateCacheInput(update);
+    if (!normalized.ok) return errResult(normalized.code, normalized.message);
+    try {
+      const existing = this.storage.getRuntimeNode(id);
+      if (!existing) return errResult("RUNTIME_NODE_NOT_FOUND", `驻点不存在：${id}`);
+      const patch = normalized.value;
+      const next: Record<string, unknown> = {
+        ...existing.workerState,
+        ...patch,
+        checkedAt: patch.checkedAt ?? nowIso(),
+        source: patch.source ?? "status",
+      };
+      // Never let an old worker's status (no workspace summary) erase one learned by probe/initialize.
+      if (patch.workspace === undefined && existing.workerState.workspace !== undefined) {
+        next.workspace = existing.workerState.workspace;
+      }
+      const prev = existing.workerState;
+      const prevHb = typeof prev.heartbeatAt === "string" ? prev.heartbeatAt : "";
+      const nextHb = typeof next.heartbeatAt === "string" ? next.heartbeatAt : "";
+      if (prevHb && nextHb && prevHb === nextHb) {
+        const prevAt = Date.parse(typeof prev.checkedAt === "string" ? prev.checkedAt : "");
+        const nextAt = Date.parse(typeof next.checkedAt === "string" ? next.checkedAt : "");
+        if (
+          Number.isFinite(prevAt)
+          && Number.isFinite(nextAt)
+          && nextAt >= prevAt
+          && nextAt - prevAt < STATION_WORKER_STATE_CACHE_MIN_INTERVAL_MS
+        ) {
+          return okResult(existing, []);
+        }
+      }
+      if (JSON.stringify(prev) === JSON.stringify(next)) return okResult(existing, []);
+      const row = this.storage.cacheRuntimeNodeWorkerState(id, next);
+      if (!row) return errResult("RUNTIME_NODE_NOT_FOUND", `驻点不存在：${id}`);
+      return okResult(row, []);
+    } catch (err) {
+      return stationFailure(err, "STATION_WORKER_STATE_CACHE_FAILED");
+    }
+  }
+
+  deleteRuntimeNode(
+    nodeId: string,
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<{ readonly deleted: true; readonly nodeId: string }> {
+    const id = typeof nodeId === "string" ? nodeId.trim() : "";
+    if (!id) return errResult("INVALID_STATION_ID", "驻点标识不能为空");
+    const attr = stationAttribution(options, actorId, "panel:stations");
+    const attrCheck = validateAttributionEnvelope(attr);
+    if (!attrCheck.ok) return errResult("INVALID_ATTRIBUTION", attrCheck.reason ?? "四格归属留痕校验失败");
+    try {
+      const out = this.storage.runControlTx(() => {
+        const existing = this.storage.getRuntimeNode(id);
+        if (!existing) throw codedError("RUNTIME_NODE_NOT_FOUND", `驻点不存在：${id}`);
+        if (this.storage.countActiveMembershipsForRuntimeNode(id) > 0) {
+          throw codedError("RUNTIME_NODE_IN_USE", "仍有项目成员会话以该驻点为运行位置；请先到对应项目的「项目管理 → 运行位置」改回本机或其它驻点");
+        }
+        if (this.storage.countActiveStationTasksForNode(id) > 0) {
+          throw codedError("STATION_HAS_ACTIVE_TASKS", "该驻点仍有未结束任务，不能移除本地登记");
+        }
+        if (!this.storage.deleteRuntimeNodeRow(id)) {
+          throw codedError("RUNTIME_NODE_NOT_FOUND", `驻点不存在：${id}`);
+        }
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "station.deleted",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "runtime_node", id },
+          payload: { nodeId: id, name: existing.name },
+          refs: [{ kind: "runtime_node", id }],
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "station.delete",
+          targetKind: "runtime_node",
+          targetId: id,
+          decision: "allow",
+          reason: "owner_removed_station_registration",
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return { deleted: true as const, nodeId: id };
+      });
+      return okResult(out, [{ kind: "refresh_panel", scope: "stations" }]);
+    } catch (err) {
+      return stationFailure(err, "STATION_DELETE_FAILED");
+    }
+  }
+
+  // ── v3.3 Membership runtime location (project member session scope) ────────
+
+  /**
+   * Owner-only runtime location switch for one active project membership (member session).
+   * Never changes bot/session identity or other seats of the same BOT; `null` resets to local.
+   */
+  setMembershipRuntimeNode(
+    membershipId: string,
+    rawNodeId: string | null,
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<SetMembershipRuntimeNodeResult> {
+    const id = typeof membershipId === "string" ? membershipId.trim() : "";
+    if (!id) return errResult("MEMBERSHIP_NOT_FOUND", "项目成员会话不存在");
+    let nextNodeId: string | null;
+    if (rawNodeId === null) {
+      nextNodeId = null;
+    } else if (typeof rawNodeId === "string") {
+      nextNodeId = rawNodeId.trim();
+      if (nextNodeId.length === 0) {
+        return errResult("INVALID_RUNTIME_NODE_ID", "驻点标识不能为空字符串；传 null 表示本机默认");
+      }
+    } else {
+      return errResult("INVALID_RUNTIME_NODE_ID", "驻点标识必须是字符串或 null");
+    }
+    const attr = stationAttribution(options, actorId, "panel:governance");
+    const attrCheck = validateAttributionEnvelope(attr);
+    if (!attrCheck.ok) return errResult("INVALID_ATTRIBUTION", attrCheck.reason ?? "四格归属留痕校验失败");
+    try {
+      const existing = this.storage.getProjectMembership(id);
+      if (!existing) return errResult("MEMBERSHIP_NOT_FOUND", `项目成员会话不存在：${id}`);
+      if (existing.status !== "active") return errResult("MEMBERSHIP_INACTIVE", `项目成员会话已停用：${id}`);
+      if (nextNodeId !== null) {
+        if (this.storage.getProjectStatusById(existing.projectId) === "archived") {
+          return errResult("PROJECT_ARCHIVED", `项目已归档，不能为成员会话绑定远端驻点：${existing.projectId}`);
+        }
+        const boundBot = this.storage.getBotDetail(existing.botId);
+        if (!boundBot || boundBot.status === "retired") {
+          return errResult("BOT_RETIRED", `BOT 已退役，不能为其成员会话绑定远端驻点：${existing.botId}`);
+        }
+        const node = this.storage.getRuntimeNode(nextNodeId);
+        if (!node) return errResult("RUNTIME_NODE_NOT_FOUND", `驻点不存在：${nextNodeId}`);
+        if (!node.enabled) return errResult("RUNTIME_NODE_DISABLED", `驻点已停用，不能绑定：${node.name}`);
+      }
+      if (existing.runtimeNodeId === nextNodeId) {
+        return okResult({ membership: existing, previousNodeId: existing.runtimeNodeId, changed: false }, []);
+      }
+      const updated = this.storage.runControlTx(() => {
+        const matched = this.storage.setMembershipRuntimeNode(id, nextNodeId);
+        if (!matched) throw codedError("MEMBERSHIP_NOT_FOUND", `项目成员会话不存在、已停用，或其所属项目已归档 / BOT 已退役：${id}`);
+        const traceId = nextId("trace");
+        const refs: Array<{ readonly kind: string; readonly id: string }> = [
+          { kind: "membership", id },
+          { kind: "project", id: existing.projectId },
+          { kind: "bot", id: existing.botId },
+        ];
+        if (nextNodeId !== null) refs.push({ kind: "runtime_node", id: nextNodeId });
+        const evt = this.storage.appendEvent({
+          type: "membership.runtime_node_changed",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "membership", id },
+          payload: {
+            membershipId: id,
+            projectId: existing.projectId,
+            botId: existing.botId,
+            previousNodeId: existing.runtimeNodeId,
+            runtimeNodeId: nextNodeId,
+          },
+          refs,
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "membership.runtime_node_changed",
+          targetKind: "membership",
+          targetId: id,
+          decision: "allow",
+          reason: nextNodeId !== null ? "owner_bound_runtime_node" : "owner_reset_local",
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        const fresh = this.storage.getProjectMembership(id);
+        if (!fresh) throw codedError("MEMBERSHIP_NOT_FOUND", `项目成员会话不存在：${id}`);
+        return fresh;
+      });
+      return okResult({ membership: updated, previousNodeId: existing.runtimeNodeId, changed: true }, [
+        { kind: "refresh_panel", scope: "projects" },
+        { kind: "refresh_panel", scope: "stations" },
+        { kind: "refresh_panel", scope: "bots" },
+      ]);
+    } catch (err) {
+      return stationFailure(err, "MEMBERSHIP_RUNTIME_NODE_SET_FAILED");
+    }
+  }
+
+  /**
+   * Dispatcher hot-path read: synchronous, active membership only. Storage errors are NOT caught
+   * (a remote seat must never silently fall back to local on a read failure).
+   */
+  getMembershipRuntimeNode(membershipId: string): string | null {
+    if (typeof membershipId !== "string" || membershipId.trim().length === 0) return null;
+    return this.storage.getMembershipRuntimeNode(membershipId.trim());
+  }
+
+  countActiveMembershipsForRuntimeNode(nodeId: string): number {
+    if (typeof nodeId !== "string" || nodeId.trim().length === 0) return 0;
+    return this.storage.countActiveMembershipsForRuntimeNode(nodeId.trim());
+  }
+
+  // ── v3.2 Remote Station: Durable station tasks ─────────────────────────────
+
+  createStationTaskIfAbsent(
+    input: CreateStationTaskInput,
+    actorId?: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<{ readonly task: StationTaskView; readonly created: boolean }> {
+    if (!isStationRecord(input)) return errResult("INVALID_STATION_TASK_INPUT", "任务入队参数必须是对象");
+    const nodeId = typeof input.nodeId === "string" ? input.nodeId.trim() : "";
+    const botId = typeof input.botId === "string" ? input.botId.trim() : "";
+    const roomId = typeof input.roomId === "string" ? input.roomId.trim() : "";
+    const roomMessageId = typeof input.roomMessageId === "string" ? input.roomMessageId.trim() : "";
+    const threadId = typeof input.threadId === "string" ? input.threadId.trim() : "";
+    const projectId =
+      input.projectId === null || input.projectId === undefined
+        ? null
+        : typeof input.projectId === "string"
+          ? (input.projectId.trim() || null)
+          : "";
+    const membershipId = typeof input.membershipId === "string" ? input.membershipId.trim() : "";
+    if (!nodeId || !botId || !roomId || !roomMessageId || !threadId || !membershipId) {
+      return errResult("INVALID_STATION_TASK_INPUT", "节点、BOT、成员、房间、消息与讨论串标识均不能为空");
+    }
+    if (typeof projectId !== "string" && projectId !== null) {
+      return errResult("INVALID_STATION_TASK_INPUT", "projectId 必须是字符串或 null");
+    }
+    const rawHop = input.hopCount === undefined ? 0 : input.hopCount;
+    if (typeof rawHop !== "number" || !Number.isInteger(rawHop) || rawHop < 0 || rawHop > 16) {
+      return errResult("INVALID_STATION_TASK_HOP", "hopCount 必须是 0..16 的整数");
+    }
+    if (input.promptText !== undefined && typeof input.promptText !== "string") {
+      return errResult("INVALID_STATION_TASK_INPUT", "promptText 必须是字符串");
+    }
+    const promptText = typeof input.promptText === "string" ? input.promptText : "";
+    if (input.payload !== undefined && !isStationRecord(input.payload)) {
+      return errResult("INVALID_STATION_TASK_PAYLOAD", "payload 必须是对象");
+    }
+    const payload: Record<string, unknown> = input.payload ?? {};
+    const attr = stationAttribution(options, actorId, "station:dispatch");
+    const attrCheck = validateAttributionEnvelope(attr);
+    if (!attrCheck.ok) return errResult("INVALID_ATTRIBUTION", attrCheck.reason ?? "四格归属留痕校验失败");
+    try {
+      // Idempotent get-or-create per project member session: same (room_message_id, membership_id)
+      // returns the existing row and never resets state (same BOT may hold several seats).
+      const existing = this.storage.findStationTaskByRoomMembership(roomMessageId, membershipId);
+      if (existing) return okResult({ task: existing, created: false }, []);
+      const node = this.storage.getRuntimeNode(nodeId);
+      if (!node) return errResult("RUNTIME_NODE_NOT_FOUND", `驻点不存在：${nodeId}`);
+      const bot = this.storage.getBotDetail(botId);
+      if (!bot) return errResult("BOT_NOT_FOUND", `BOT not found: ${botId}`);
+      const sourceMessage = this.storage.getRoomMessage(roomMessageId);
+      if (!sourceMessage) return errResult("STATION_ROOM_MESSAGE_NOT_FOUND", `原消息不存在：${roomMessageId}`);
+      if (sourceMessage.roomId !== roomId) {
+        return errResult("STATION_ROOM_MESSAGE_MISMATCH", "roomMessageId 不属于指定房间 roomId");
+      }
+      const membership = this.storage.getProjectMembership(membershipId);
+      if (!membership) return errResult("MEMBERSHIP_NOT_FOUND", `项目成员会话不存在：${membershipId}`);
+      if (membership.status !== "active") return errResult("MEMBERSHIP_INACTIVE", `项目成员会话已停用：${membershipId}`);
+      if (membership.botId !== botId) return errResult("MEMBERSHIP_BOT_MISMATCH", "membershipId 不属于指定 BOT");
+      if (projectId !== null && membership.projectId !== projectId) {
+        return errResult("MEMBERSHIP_PROJECT_MISMATCH", "membershipId 不属于指定项目");
+      }
+      const outcome = this.storage.runControlTx(() => {
+        const again = this.storage.findStationTaskByRoomMembership(roomMessageId, membershipId);
+        if (again) return { task: again, created: false as const };
+        const task = this.storage.createStationTaskRow({
+          nodeId,
+          nodeNameSnapshot: node.name,
+          botId,
+          botNameSnapshot: bot.name,
+          projectId,
+          roomId,
+          roomMessageId,
+          membershipId,
+          threadId,
+          hopCount: rawHop,
+          promptText,
+          payload,
+        });
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "station.task.enqueued",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "station_task", id: task.taskId },
+          payload: {
+            taskId: task.taskId,
+            nodeId,
+            botId,
+            membershipId,
+            roomId,
+            roomMessageId,
+            threadId,
+            hopCount: rawHop,
+            status: task.status,
+          },
+          refs: [
+            { kind: "station_task", id: task.taskId },
+            { kind: "runtime_node", id: nodeId },
+            { kind: "bot", id: botId },
+            { kind: "membership", id: membershipId },
+            { kind: "room_message", id: roomMessageId },
+          ],
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "station.task.enqueued",
+          targetKind: "station_task",
+          targetId: task.taskId,
+          decision: "allow",
+          reason: "remote_station_task_enqueued",
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return { task, created: true as const };
+      });
+      if (!outcome.created) return okResult(outcome, []);
+      return okResult(outcome, [
+        { kind: "refresh_panel", scope: "projects" },
+        { kind: "refresh_panel", scope: "stations" },
+      ]);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/UNIQUE constraint failed: sf_station_tasks/i.test(msg)) {
+        const raced = this.storage.findStationTaskByRoomMembership(roomMessageId, membershipId);
+        if (raced) return okResult({ task: raced, created: false }, []);
+      }
+      return stationFailure(err, "STATION_TASK_CREATE_FAILED");
+    }
+  }
+
+  getStationTask(taskId: string): DomainResult<StationTaskView> {
+    try {
+      const id = typeof taskId === "string" ? taskId.trim() : "";
+      if (!id) return errResult("INVALID_STATION_TASK_ID", "任务标识不能为空");
+      const task = this.storage.getStationTask(id);
+      if (!task) return errResult("STATION_TASK_NOT_FOUND", `Station task not found: ${id}`);
+      return okResult(task);
+    } catch (err) {
+      return errResult("STATION_TASK_GET_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /**
+   * Dispatcher read-only lookup: durable station task for one (room message, project membership)
+   * pair. Same BOT in another seat has its own task/reply; replay never redirects an existing task.
+   */
+  findStationTaskByRoomMembership(roomMessageId: string, membershipId: string): StationTaskView | null {
+    const mid = typeof roomMessageId === "string" ? roomMessageId.trim() : "";
+    const seg = typeof membershipId === "string" ? membershipId.trim() : "";
+    if (!mid || !seg) return null;
+    return this.storage.findStationTaskByRoomMembership(mid, seg) ?? null;
+  }
+
+  listStationTasks(opts?: {
+    readonly nodeId?: string;
+    readonly limit?: number;
+    readonly activeOnly?: boolean;
+  }): DomainResult<readonly StationTaskView[]> {
+    try {
+      const nodeId = typeof opts?.nodeId === "string" && opts.nodeId.trim().length > 0 ? opts.nodeId.trim() : undefined;
+      const rawLimit = typeof opts?.limit === "number" && Number.isFinite(opts.limit) ? Math.trunc(opts.limit) : 50;
+      const limit = Math.min(200, Math.max(1, rawLimit));
+      return okResult(
+        this.storage.listStationTasks({ nodeId, activeOnly: opts?.activeOnly === true, limit }),
+      );
+    } catch (err) {
+      return errResult("STATION_TASK_LIST_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  listActiveStationTasks(): DomainResult<readonly StationTaskView[]> {
+    try {
+      return okResult(this.storage.listActiveStationTasks());
+    } catch (err) {
+      return errResult("STATION_TASK_LIST_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /**
+   * Trusted host relay state update (never exposed on EngineForTools). Validates the state
+   * machine, terminal immutability, `replied` reply/timestamp invariants and result honesty.
+   */
+  updateStationTaskState(
+    taskId: string,
+    patch: StationTaskStatePatch,
+    actorId?: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<StationTaskView> {
+    const id = typeof taskId === "string" ? taskId.trim() : "";
+    if (!id) return errResult("INVALID_STATION_TASK_ID", "任务标识不能为空");
+    if (!isStationRecord(patch)) return errResult("INVALID_STATION_TASK_INPUT", "任务状态更新必须是对象");
+    const attr = stationAttribution(options, actorId, "station:relay");
+    const attrCheck = validateAttributionEnvelope(attr);
+    if (!attrCheck.ok) return errResult("INVALID_ATTRIBUTION", attrCheck.reason ?? "四格归属留痕校验失败");
+    try {
+      const existing = this.storage.getStationTask(id);
+      if (!existing) return errResult("STATION_TASK_NOT_FOUND", `Station task not found: ${id}`);
+      const p = patch as StationTaskStatePatch;
+      const fields: Record<string, unknown> = {};
+      if (p.status !== undefined) {
+        if (!isStationTaskStatus(p.status)) {
+          return errResult("INVALID_STATION_TASK_STATUS", `未知任务状态：${String(p.status)}`);
+        }
+        fields.status = p.status;
+      }
+      for (const key of ["errorCode", "errorDetail", "lastError", "resultText", "sessionId"] as const) {
+        const value = p[key];
+        if (value === undefined) continue;
+        if (typeof value !== "string") return errResult("INVALID_STATION_TASK_INPUT", `${key} 必须是字符串`);
+        fields[key] = value;
+      }
+      if (p.resultJson !== undefined) {
+        if (!isStationRecord(p.resultJson)) return errResult("INVALID_STATION_TASK_RESULT_JSON", "resultJson 必须是对象");
+        fields.resultJson = p.resultJson;
+      }
+      if (p.artifacts !== undefined) {
+        if (!Array.isArray(p.artifacts)) return errResult("INVALID_STATION_TASK_ARTIFACTS", "artifacts 必须是数组");
+        fields.artifacts = p.artifacts;
+      }
+      for (const key of [
+        "submittedAt",
+        "acceptedAt",
+        "startedAt",
+        "completedAt",
+        "ackedAt",
+        "repliedAt",
+        "nextRetryAt",
+        "replyMessageId",
+      ] as const) {
+        const value = p[key];
+        if (value === undefined) continue;
+        if (value !== null && typeof value !== "string") {
+          return errResult("INVALID_STATION_TASK_INPUT", `${key} 必须是时间戳字符串或 null`);
+        }
+        fields[key] = typeof value === "string" ? (value.trim().length > 0 ? value.trim() : null) : null;
+      }
+      if (p.attempts !== undefined) {
+        if (typeof p.attempts !== "number" || !Number.isInteger(p.attempts) || p.attempts < 0) {
+          return errResult("INVALID_STATION_TASK_ATTEMPTS", "attempts 必须是非负整数");
+        }
+        fields.attempts = p.attempts;
+      }
+
+      const from = existing.status;
+      const to = (fields.status as StationTaskStatus | undefined) ?? from;
+      if (fields.status !== undefined && !canTransitionStationTask(from, to)) {
+        return errResult("STATION_TASK_STATE_CONFLICT", `任务状态不能从 ${from} 变更为 ${to}`);
+      }
+      if (fields.status !== undefined && to !== from) {
+        if (to === "submitted") {
+          if (fields.submittedAt === undefined) fields.submittedAt = nowIso();
+          if (fields.attempts === undefined) fields.attempts = existing.attempts + 1;
+        } else if (to === "accepted") {
+          if (fields.acceptedAt === undefined) fields.acceptedAt = nowIso();
+        } else if (to === "running") {
+          if (fields.startedAt === undefined) fields.startedAt = nowIso();
+        } else if (to === "completed") {
+          if (fields.completedAt === undefined) fields.completedAt = nowIso();
+        } else if (to === "replied") {
+          if (fields.repliedAt === undefined) fields.repliedAt = nowIso();
+          if (fields.completedAt === undefined && existing.completedAt === null) fields.completedAt = nowIso();
+        } else if (to === "failed") {
+          if (fields.completedAt === undefined && existing.completedAt === null) fields.completedAt = nowIso();
+        }
+      }
+
+      const nextStatus = to;
+      const nextErrorCode = fields.errorCode !== undefined ? String(fields.errorCode) : existing.errorCode;
+      if (nextStatus === "failed" && nextErrorCode.trim().length === 0) {
+        return errResult("STATION_TASK_ERROR_CODE_REQUIRED", "failed 终态必须提供非空 errorCode");
+      }
+      if (nextStatus === "failed" && fields.lastError === undefined && existing.lastError.trim().length === 0) {
+        const detail = fields.errorDetail !== undefined ? String(fields.errorDetail) : existing.errorDetail;
+        fields.lastError = (detail.trim() || nextErrorCode || "station_task_failed").slice(0, 2000);
+      }
+      const nextResultText = fields.resultText !== undefined ? String(fields.resultText) : existing.resultText;
+      const nextArtifacts = fields.artifacts !== undefined ? (fields.artifacts as readonly unknown[]) : existing.artifacts;
+      if (
+        (nextStatus === "completed" || nextStatus === "replied")
+        && nextResultText.trim().length === 0
+        && nextArtifacts.length === 0
+      ) {
+        return errResult("STATION_TASK_RESULT_EMPTY", "completed/replied 任务必须有非空 resultText 或至少一个 artifact");
+      }
+      if (nextStatus === "replied") {
+        const nextReplyId =
+          fields.replyMessageId !== undefined ? (fields.replyMessageId as string | null) : existing.replyMessageId;
+        if (nextReplyId === null || nextReplyId === "") {
+          return errResult("STATION_TASK_REPLY_REQUIRED", "replied 终态必须提供 replyMessageId");
+        }
+        if (fields.replyMessageId !== undefined || fields.status !== undefined) {
+          const replyMsg = this.storage.getRoomMessage(nextReplyId);
+          if (!replyMsg) return errResult("STATION_TASK_REPLY_NOT_FOUND", `回复消息不存在：${nextReplyId}`);
+          if (replyMsg.roomId !== existing.roomId || replyMsg.botId !== existing.botId) {
+            return errResult("STATION_TASK_REPLY_MISMATCH", "回复消息必须属于同一房间且由该任务 BOT 发出");
+          }
+        }
+        if (fields.repliedAt === undefined && existing.repliedAt === null) fields.repliedAt = nowIso();
+        if (fields.repliedAt === null) {
+          return errResult("STATION_TASK_REPLY_REQUIRED", "replied 终态必须提供 repliedAt");
+        }
+      }
+
+      const effective: Record<string, unknown> = {};
+      const existingRecord = existing as unknown as Record<string, unknown>;
+      for (const [key, value] of Object.entries(fields)) {
+        const current = existingRecord[key];
+        const same =
+          (value !== null && typeof value === "object") || (current !== null && typeof current === "object")
+            ? JSON.stringify(value) === JSON.stringify(current)
+            : value === current;
+        if (!same) effective[key] = value;
+      }
+      if (Object.keys(effective).length === 0) return okResult(existing, []);
+      if (existing.status === "replied" || existing.status === "failed") {
+        // Terminal rows are immutable except for the post-reply outbox-ACK marker. In particular a
+        // late failure / result / reply id can never overwrite a terminal task.
+        const disallowed = Object.keys(effective).filter((key) => key !== "ackedAt");
+        if (disallowed.length > 0) {
+          return errResult(
+            "STATION_TASK_STATE_CONFLICT",
+            `终态任务（${existing.status}）不可再修改：${disallowed.join(", ")}`,
+          );
+        }
+      }
+      const updated = this.storage.runControlTx(() => {
+        const row = this.storage.updateStationTaskRow(id, effective as StationTaskStatePatch);
+        if (!row) throw codedError("STATION_TASK_NOT_FOUND", `Station task not found: ${id}`);
+        const traceId = nextId("trace");
+        const statusChanged = row.status !== existing.status;
+        const type = row.status === "replied" && statusChanged ? "station.task.replied" : "station.task.state_changed";
+        const refs: Array<{ readonly kind: string; readonly id: string }> = [
+          { kind: "station_task", id },
+          { kind: "bot", id: row.botId },
+        ];
+        if (row.nodeId !== null) refs.push({ kind: "runtime_node", id: row.nodeId });
+        const evt = this.storage.appendEvent({
+          type,
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "station_task", id },
+          payload: {
+            taskId: id,
+            from: existing.status,
+            to: row.status,
+            statusChanged,
+            attempts: row.attempts,
+            errorCode: row.status === "failed" ? row.errorCode.slice(0, 120) : "",
+            hasResult: row.resultText.trim().length > 0 || row.artifacts.length > 0,
+          },
+          refs,
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: type,
+          targetKind: "station_task",
+          targetId: id,
+          decision: "allow",
+          reason: statusChanged ? `station_task_${existing.status}_to_${row.status}` : "station_task_fields_updated",
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return row;
+      });
+      return okResult(updated, [
+        { kind: "refresh_panel", scope: "projects" },
+        { kind: "refresh_panel", scope: "stations" },
+      ]);
+    } catch (err) {
+      return stationFailure(err, "STATION_TASK_STATE_UPDATE_FAILED");
+    }
+  }
+
+  /**
+   * Atomically inserts the one BOT reply for a station task and flips the task to `replied`
+   * (`reply_message_id`, `replied_at`, `completed_at`, `result_*`) in the SAME control.sqlite
+   * transaction. Replays after `replied` return the existing reply (`createdReply=false`) without
+   * inserting a second message or event. The reply actor is always the task BOT's current name
+   * (never a human / caller-supplied actor); `dispatch:false` so a remote reply never re-dispatches.
+   */
+  completeStationTaskWithReply(
+    taskId: string,
+    replyInput: StationTaskReplyInput,
+    resultMeta?: StationTaskResultMeta,
+  ): DomainResult<CompleteStationTaskWithReplyResult> {
+    const id = typeof taskId === "string" ? taskId.trim() : "";
+    if (!id) return errResult("INVALID_STATION_TASK_ID", "任务标识不能为空");
+    const body = typeof replyInput?.body === "string" ? replyInput.body.trim() : "";
+    if (body.length === 0) return errResult("STATION_TASK_REPLY_EMPTY", "BOT 回复正文不能为空");
+    const refs: string[] = Array.isArray(replyInput?.refs) ? replyInput.refs.map((r) => String(r)) : [];
+    try {
+      const outcome = this.storage.runControlTx(() => {
+        const task = this.storage.getStationTask(id);
+        if (!task) throw codedError("STATION_TASK_NOT_FOUND", `Station task not found: ${id}`);
+        if (task.status === "replied") {
+          if (task.replyMessageId === null) {
+            throw codedError("STATION_TASK_STATE_CONFLICT", "任务已 replied 但缺少 reply_message_id");
+          }
+          const existingReply = this.storage.getRoomMessage(task.replyMessageId);
+          if (!existingReply) {
+            throw codedError("STATION_TASK_STATE_CONFLICT", "任务已 replied 但回复消息不存在");
+          }
+          return { task, reply: existingReply, createdReply: false as const };
+        }
+        if (task.status === "failed") {
+          throw codedError("STATION_TASK_STATE_CONFLICT", "failed 为终态，不能写入 BOT 回复");
+        }
+        if (task.replyMessageId !== null) {
+          // Defensive recovery: a reply id is already linked — never insert a second message.
+          const existingReply = this.storage.getRoomMessage(task.replyMessageId);
+          if (!existingReply) {
+            throw codedError("STATION_TASK_STATE_CONFLICT", "任务回复关联缺失，无法保证只回一次");
+          }
+          const now = nowIso();
+          const repaired = this.storage.updateStationTaskRow(id, {
+            status: "replied",
+            repliedAt: task.repliedAt ?? now,
+            completedAt: task.completedAt ?? now,
+          });
+          if (!repaired) throw codedError("STATION_TASK_STATE_CONFLICT", "任务状态冲突");
+          const traceId = nextId("trace");
+          const repairedEvt = this.storage.appendEvent({
+            type: "station.task.replied",
+            actor: { kind: "bot", id: task.botId },
+            subject: { kind: "station_task", id },
+            payload: {
+              taskId: id,
+              nodeId: task.nodeId,
+              botId: task.botId,
+              roomId: task.roomId,
+              roomMessageId: task.roomMessageId,
+              replyMessageId: existingReply.messageId,
+              createdReply: false,
+              status: "replied",
+            },
+            refs: [{ kind: "station_task", id }, { kind: "bot", id: task.botId }, { kind: "room_message", id: existingReply.messageId }],
+            traceId,
+          });
+          this.storage.appendAudit({
+            actorKind: "bot",
+            actorId: task.botId,
+            action: "station.task.replied",
+            targetKind: "station_task",
+            targetId: id,
+            decision: "allow",
+            reason: "remote_station_reply_recovered",
+            traceId,
+            eventId: repairedEvt.eventId,
+            onBehalfOf: null,
+            recordedBy: "domain:station_task_reply",
+            delegationRef: null,
+          });
+          return { task: repaired, reply: existingReply, createdReply: false as const };
+        }
+
+        const bot = this.storage.getBotDetail(task.botId);
+        if (!bot) throw codedError("BOT_NOT_FOUND", `BOT not found: ${task.botId}`);
+        const resultText = resultMeta?.resultText !== undefined ? resultMeta.resultText : task.resultText;
+        if (typeof resultText !== "string") {
+          throw codedError("INVALID_STATION_TASK_RESULT_META", "resultText 必须是字符串");
+        }
+        const resultJson = resultMeta?.resultJson !== undefined ? resultMeta.resultJson : task.resultJson;
+        if (!isStationRecord(resultJson)) {
+          throw codedError("INVALID_STATION_TASK_RESULT_JSON", "resultJson 必须是对象");
+        }
+        const artifacts = resultMeta?.artifacts !== undefined ? resultMeta.artifacts : task.artifacts;
+        if (!Array.isArray(artifacts)) {
+          throw codedError("INVALID_STATION_TASK_ARTIFACTS", "artifacts 必须是数组");
+        }
+        const sessionId = resultMeta?.sessionId !== undefined ? resultMeta.sessionId : task.sessionId;
+        if (typeof sessionId !== "string") {
+          throw codedError("INVALID_STATION_TASK_RESULT_META", "sessionId 必须是字符串");
+        }
+        if (resultText.trim().length === 0 && artifacts.length === 0) {
+          throw codedError("STATION_TASK_RESULT_EMPTY", "completed/replied 任务必须有非空 resultText 或至少一个 artifact");
+        }
+        const now = nowIso();
+        const artifactsWarning =
+          typeof resultJson.artifactsWarning === "string" ? resultJson.artifactsWarning.trim().slice(0, 500) : "";
+        const reply = this.storage.postRoomMessage({
+          roomId: task.roomId,
+          sessionUid: null,
+          botId: task.botId,
+          actor: bot.name,
+          kind: "status",
+          body,
+          refs,
+          threadId: task.threadId,
+          hopCount: task.hopCount,
+          mentions: [],
+          deliveryStatus: "recorded",
+          deliveryDetail: {
+            senderOrigin: "bot",
+            stationTaskId: task.taskId,
+            stationNodeId: task.nodeId,
+            remoteReply: true,
+            ...(artifactsWarning ? { artifactsWarning } : {}),
+          },
+          dispatch: false,
+        });
+        if (!reply) throw codedError("STATION_TASK_ROOM_NOT_FOUND", `房间不存在：${task.roomId}`);
+        const updated = this.storage.markStationTaskReplied(id, {
+          replyMessageId: reply.messageId,
+          repliedAt: now,
+          completedAt: task.completedAt ?? now,
+          resultText,
+          resultJson,
+          artifacts,
+          sessionId,
+        });
+        if (!updated) throw codedError("STATION_TASK_STATE_CONFLICT", "任务回复 CAS 失败：状态已变化");
+        const traceId = nextId("trace");
+        const replyRefs: Array<{ readonly kind: string; readonly id: string }> = [
+          { kind: "station_task", id },
+          { kind: "bot", id: task.botId },
+          { kind: "room_message", id: task.roomMessageId },
+          { kind: "room_message", id: reply.messageId },
+        ];
+        if (task.nodeId !== null) replyRefs.push({ kind: "runtime_node", id: task.nodeId });
+        const evt = this.storage.appendEvent({
+          type: "station.task.replied",
+          actor: { kind: "bot", id: task.botId },
+          subject: { kind: "station_task", id },
+          payload: {
+            taskId: id,
+            nodeId: task.nodeId,
+            botId: task.botId,
+            roomId: task.roomId,
+            roomMessageId: task.roomMessageId,
+            replyMessageId: reply.messageId,
+            createdReply: true,
+            status: "replied",
+          },
+          refs: replyRefs,
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: "bot",
+          actorId: task.botId,
+          action: "station.task.replied",
+          targetKind: "station_task",
+          targetId: id,
+          decision: "allow",
+          reason: "remote_station_reply_recorded",
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: null,
+          recordedBy: "domain:station_task_reply",
+          delegationRef: null,
+        });
+        return { task: updated, reply, createdReply: true as const };
+      });
+      return okResult(outcome, [{ kind: "refresh_panel", scope: "projects" }]);
+    } catch (err) {
+      return stationFailure(err, "STATION_TASK_REPLY_FAILED");
+    }
+  }
+
   close(): void {
     this.storage.close();
   }
@@ -12953,92 +14041,52 @@ export class SuperfishEngine {
  * (`addProjectRoot` is exposed under 6-layer `project.root.bind` policy enforcement.)
  */
 export const ENGINE_FOR_TOOLS_METHODS = [
-  "getOverview",
-  "getHealth",
-  "getSetting",
-  "listProjects",
-  "getProjectDetail",
   "addProjectRoot",
   "createStream",
-  "updateStreamWeight",
-  "proposeKeyResult",
-  "listKeyResultProposals",
-  "getKeyResultProposal",
-  "submitKeyResultDelivery",
-  "listKeyResultDeliveries",
-  "getKeyResultDelivery",
-  "listKeyResultNudgeCandidates",
-  "patrolProject",
-  "listPatrolFollowups",
-  "getPatrolFollowup",
-  "respondPatrolFollowup",
-  "listProjectMemberships",
-  "findMembershipsBySessionUid",
-  "validateProjectRoleProvision",
-  "provisionProjectRole",
-  "assignProjectRole",
-  "bindMembershipSession",
-  "removeProjectMembership",
-  "proposeGoalChange",
-  "listGoalProposals",
-  "getGoalProposal",
-  "listQuestionTickets",
-  "getQuestionTicket",
+  "enqueueAttentionNotification",
   "escalateQuestionTicket",
-  "resolveQuestionTicket",
-  "readDocContent",
-  "upsertSession",
+  "evaluatePolicy",
+  "getBotDetail",
+  "getFunctionDetail",
+  "getKeyResultDelivery",
+  "getKeyResultProposal",
+  "getPatrolFollowup",
+  "getProjectDetail",
+  "getQuestionTicket",
+  "getRoomMessage",
+  "getRoomSteeringHopStats",
   "getSessionByHostId",
   "getSessionByUid",
-  "listSessions",
-  "listSessionsByBot",
-  "listPresence",
-  "getRoomById",
-  "listRooms",
-  "listRoomMessages",
-  "getRoomSteeringHopStats",
-  "getRoomMessage",
-  "postRoomMessage",
-  "upsertPresence",
-  "listBots",
-  "getBotDetail",
-  "listFunctions",
-  "getFunctionDetail",
-  "exportFunctionPackage",
-  "recordFunctionOutcome",
-  "addFunctionCase",
-  "planDelegation",
-  "writeMemory",
-  "listMemories",
-  "listBotSharedMemories",
-  "getMemoryDetail",
-  "searchFederated",
-  "resolveProvenance2Hop",
-  "listVaultDocs",
-  "getVaultDocDetail",
-  "listVaultBrokenLinks",
-  "ingestVaultBatch",
-  "listVaultTags",
-  "getDualBrainGraph",
-  "assembleInjectContext",
-  "evaluatePushCandidates",
-  "proposeEvolutionItem",
-  "getEvolutionInbox",
-  "recordConversationCaseTag",
-  "getVaultCategoryVocabulary",
-  "getAnalysisOverview",
-  "pullNextAnalysisBatch",
-  "getAnalysisBatchOwner",
-  "markSessionAnalyst",
-  "reportAnalysisBatch",
-  "recordToolSpoofAudit",
-  "enqueueAttentionNotification",
-  "listAttentionItems",
-  "evaluatePolicy",
-  "requestOutboundApproval",
-  "recordCorpusAccess",
-  "resolveProjectIdByCwd",
   "isAnalystSessionId",
+  "listAttentionItems",
+  "listBots",
+  "listGoalProposals",
+  "listKeyResultDeliveries",
+  "listKeyResultNudgeCandidates",
+  "listKeyResultProposals",
+  "listPatrolFollowups",
+  "listProjectMemberships",
+  "listRoomMessages",
+  "listSessions",
+  "markSessionAnalyst",
+  "patrolProject",
+  "postRoomMessage",
+  "proposeEvolutionItem",
+  "proposeGoalChange",
+  "proposeKeyResult",
+  "pullNextAnalysisBatch",
+  "recordCorpusAccess",
+  "recordFunctionOutcome",
+  "recordToolSpoofAudit",
+  "reportAnalysisBatch",
+  "requestOutboundApproval",
+  "resolveProjectIdByCwd",
+  "respondPatrolFollowup",
+  "searchFederated",
+  "submitKeyResultDelivery",
+  "updateStreamWeight",
+  "upsertSession",
+  "writeMemory",
 ] as const satisfies ReadonlyArray<keyof SuperfishEngine>;
 
 export type EngineForTools = Pick<SuperfishEngine, (typeof ENGINE_FOR_TOOLS_METHODS)[number]>;
@@ -13163,6 +14211,7 @@ export type EngineForPanel = Pick<
   | "listRooms"
   | "postRoomMessage"
   | "listRoomMessages"
+  | "listPendingRoomMessages"
   | "attachRoomSessionLinks"
   | "getRoomSteeringHopStats"
   | "getRoomMessage"
@@ -13189,6 +14238,7 @@ export type EngineForPanel = Pick<
   | "acquireBotWriter"
   | "transferWriter"
   | "takeoverWriter"
+  | "releaseWriter"
   | "mountBotFunction"
   | "unmountBotFunction"
   | "listFunctions"
@@ -13268,6 +14318,22 @@ export type EngineForPanel = Pick<
   | "upsertExecutor"
   | "recordExecutorProbe"
   | "deleteExecutor"
+  | "listRuntimeNodes"
+  | "getRuntimeNode"
+  | "createRuntimeNode"
+  | "updateRuntimeNode"
+  | "recordRuntimeNodeProbe"
+  | "deleteRuntimeNode"
+  | "setMembershipRuntimeNode"
+  | "getMembershipRuntimeNode"
+  | "countActiveMembershipsForRuntimeNode"
+  | "findStationTaskByRoomMembership"
+  | "createStationTaskIfAbsent"
+  | "getStationTask"
+  | "listStationTasks"
+  | "listActiveStationTasks"
+  | "updateStationTaskState"
+  | "completeStationTaskWithReply"
   | "listPolicies"
   | "createPolicy"
   | "revokePolicy"
@@ -13370,6 +14436,7 @@ export type EngineForRuntime = Pick<
   | "postRoomMessage"
   | "updateRoomMessageDelivery"
   | "syncTimelineTree"
+  | "removeTimelineTree"
   | "upsertPresence"
   | "checkSessionWriteScope"
   | "recordDiskEvidence"
@@ -13387,6 +14454,23 @@ export type EngineForRuntime = Pick<
   | "getAnalystSessionKeySet"
   | "getTombstoneKeySet"
   | "markSessionAnalyst"
+  | "listRuntimeNodes"
+  | "getRuntimeNode"
+  | "createRuntimeNode"
+  | "updateRuntimeNode"
+  | "recordRuntimeNodeProbe"
+  | "cacheRuntimeNodeWorkerState"
+  | "deleteRuntimeNode"
+  | "setMembershipRuntimeNode"
+  | "getMembershipRuntimeNode"
+  | "countActiveMembershipsForRuntimeNode"
+  | "findStationTaskByRoomMembership"
+  | "createStationTaskIfAbsent"
+  | "getStationTask"
+  | "listStationTasks"
+  | "listActiveStationTasks"
+  | "updateStationTaskState"
+  | "completeStationTaskWithReply"
 >;
 
 export type EngineForWorker = Pick<

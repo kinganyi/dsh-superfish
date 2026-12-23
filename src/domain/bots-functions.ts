@@ -22,6 +22,26 @@ export type FunctionRevisionStatus =
 export type FunctionProposalKind = "create" | "improve" | "deprecate" | "merge";
 export type FunctionCaseKind = "golden" | "negative" | "calibration" | "regression";
 export type FunctionCaseSource = "manual" | "human_tag" | "edit_diff" | "reject_reason" | "replay";
+export type BotKind = "agent" | "tool_carrier";
+export const BOT_KINDS = ["agent", "tool_carrier"] as const;
+
+export function isBotKind(value: unknown): value is BotKind {
+  return value === "agent" || value === "tool_carrier";
+}
+
+/** Central capability check: tool carriers are not conversational/project BOTs. */
+export function isToolCarrier(bot: { readonly kind?: unknown } | null | undefined): boolean {
+  return bot?.kind === "tool_carrier";
+}
+
+/** Lightweight BOT projection for pickers / rosters; `kind` lets UIs separate carriers from agents. */
+export interface BotBriefView {
+  readonly botId: string;
+  readonly name: string;
+  readonly isFlagship: boolean;
+  readonly status: string;
+  readonly kind: BotKind;
+}
 
 export interface BotVersionView {
   readonly versionId: string;
@@ -74,6 +94,7 @@ export interface FunctionBriefView {
 export interface BotDetailView {
   readonly botId: string;
   readonly name: string;
+  readonly kind: BotKind;
   readonly roleKey: string | null;
   readonly scopeKind: "project" | "org";
   readonly scopeId: string;
@@ -88,6 +109,14 @@ export interface BotDetailView {
   readonly owner: string | null;
   readonly createdAt: string;
   readonly lastSeenAt: string | null;
+  /**
+   * @deprecated v3.3 runtime location is membership-scoped (`ProjectMembershipView.runtimeNodeId`).
+   * Retained as literal null only so older UI DTO code keeps compiling until the UI line lands;
+   * neither the DB column nor any runtime value is exposed here anymore.
+   */
+  readonly runtimeNodeId: null;
+  /** @deprecated see runtimeNodeId; always null. */
+  readonly runtimeNodeName: null;
   readonly currentVersion: BotVersionView | null;
   readonly activeWriter: BotWriterView | null;
   readonly mountedFunctions: readonly FunctionBriefView[];
@@ -629,7 +658,7 @@ export function planDynamicDelegation(params: {
   }> = [];
 
   for (const bot of params.bots) {
-    if (bot.status !== "active" || excluded.has(bot.botId)) continue;
+    if (bot.status !== "active" || isToolCarrier(bot) || excluded.has(bot.botId)) continue;
     const usableFunctions = bot.mountedFunctions.filter((f) => f.status === "published");
     let score = 0;
     const reasons: string[] = [];
@@ -703,11 +732,11 @@ export function planDynamicDelegation(params: {
 
     if (bot.isFlagship) {
       score += 4;
-      reasons.push("默认旗舰主脑兜底协调");
+      reasons.push("默认旗舰 BOT 兜底协调");
     }
     if (!bot.activeWriter) {
       score += 2;
-      reasons.push("当前无单写者冲突");
+      reasons.push("当前无写入占用冲突");
     }
 
     scored.push({ bot, score, reasons, usableFunctions });
@@ -733,7 +762,7 @@ export function planDynamicDelegation(params: {
     `任务摘要：${params.taskSummary}`,
     best.usableFunctions.length > 0
       ? `生效职能：${best.usableFunctions.map((f) => `${f.name} (skill:${f.slug})`).join("、")}`
-      : `生效职能：通用主脑协作`,
+      : `生效职能：通用旗舰 BOT 协作`,
   ];
   if (ver?.expectedText) handoffLines.push(`期望产出：${ver.expectedText}`);
   if (ver?.avoidText) {

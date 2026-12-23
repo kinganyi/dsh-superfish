@@ -2,10 +2,13 @@
 /**
  * Build entrypoint: `node scripts/build.mjs`
  *
- * 1. Generates `lib/tsconfig.build.json` with dynamically discovered `@types/*`.
+ * 1. Generates `.tmp/tsconfig.build.json` with dynamically discovered `@types/*`.
+ *    The generated config contains machine-specific absolute paths; it stays in git-ignored
+ *    `.tmp/` and is never written under the published `lib/` directory.
  * 2. Runs `tsdown` for both `lib/index.js` (+ `.d.ts`) and `lib/client.js`.
  * 3. Copies SQL migrations from `src/storage/migrations/**` to `lib/migrations/**`.
- * 4. Writes `lib/build-stamp.json` (source + artifact SHA-256 fingerprint).
+ * 4. Writes `lib/build-stamp.json` (source + artifact SHA-256 fingerprint, package version,
+ *    git commit / dirty flag, deterministic buildId, build time).
  * 5. Runs `scripts/build-artifact-check.mjs` so broken builds exit non-zero.
  */
 import { spawnSync } from "node:child_process";
@@ -26,6 +29,7 @@ import {
   resolveTypeRoots,
 } from "./toolchain.mjs";
 import { artifactFingerprints, sourceTreeFingerprint } from "./fingerprint.mjs";
+import { deriveBuildId, readGitInfo, readPackageVersion, STAMP_FORMAT_VERSION } from "./build-info.mjs";
 
 const CONFIG = join(PLUGIN_DIR, "tsdown.config.ts");
 const LIB = join(PLUGIN_DIR, "lib");
@@ -48,12 +52,17 @@ function writeBuildTsconfig() {
       "react/jsx-runtime": [reactTypes.jsxRuntime],
     };
   }
-  const file = join(LIB, "tsconfig.build.json");
+  // Do not place this file in `lib/`: `package.json#files` whitelists published runtime artifacts
+  // and the generated typeRoots/paths embed machine-specific absolute paths. `.tmp/` is git-ignored.
+  const file = join(PLUGIN_DIR, ".tmp", "tsconfig.build.json");
+  const legacyFile = join(LIB, "tsconfig.build.json");
+  if (existsSync(legacyFile)) rmSync(legacyFile, { force: true });
   const config = {
     extends: "../tsconfig.json",
     compilerOptions,
     include: ["../src/**/*.ts", "../src/**/*.tsx"],
   };
+  mkdirSync(dirname(file), { recursive: true });
   mkdirSync(LIB, { recursive: true });
   writeFileSync(file, `${JSON.stringify(config, null, 2)}\n`, "utf8");
   return file;
@@ -105,18 +114,96 @@ if (result.status !== 0) {
 const copiedMigrations = copyMigrations();
 console.log(`✓ copied ${copiedMigrations.length} SQL migrations into lib/migrations/`);
 
-const artifactNames = ["index.js", "client.js", "index.d.ts", "corpus-worker.js", ...copiedMigrations];
+// v3.2 remote station: the thin worker is a plain .mjs asset (not TS-compiled) shipped next to
+// lib/index.js. StationProvisioner reads it from `dirname(import.meta.url)/station-worker.mjs`.
+function copyStationWorker() {
+  const src = join(PLUGIN_DIR, "src", "host", "station", "worker.mjs");
+  const dst = join(LIB, "station-worker.mjs");
+  if (!existsSync(src) || statSync(src).size === 0) {
+    throw new Error(`build: station worker source is missing or empty: ${src}`);
+  }
+  copyFileSync(src, dst);
+  if (statSync(dst).size === 0) {
+    throw new Error(`build: copied station worker is 0 bytes: ${dst}`);
+  }
+  return "station-worker.mjs";
+}
+const stationWorkerArtifact = copyStationWorker();
+console.log("✓ copied station worker into lib/station-worker.mjs");
+
+// Remote Avatar Phase1A runtime: independent v2 worker asset. No relative imports and no shared
+// state/protocol with the v1 station worker.
+function copyAvatarWorkerV2() {
+  const src = join(PLUGIN_DIR, "src", "host", "station", "avatar-worker-v2.mjs");
+  const dst = join(LIB, "avatar-worker-v2.mjs");
+  if (!existsSync(src) || statSync(src).size === 0) {
+    throw new Error(`build: avatar worker v2 source is missing or empty: ${src}`);
+  }
+  copyFileSync(src, dst);
+  if (statSync(dst).size === 0) throw new Error(`build: copied avatar worker v2 is 0 bytes: ${dst}`);
+  return "avatar-worker-v2.mjs";
+}
+const avatarWorkerArtifact = copyAvatarWorkerV2();
+console.log("copied avatar worker v2 into lib/avatar-worker-v2.mjs");
+
+// Remote Avatar Phase1B: thin deferred-only stdio MCP bridge + deterministic preflight canary
+// adapter. Both are standalone Node ESM assets copied verbatim into the plugin lib/.
+function copyAvatarBridgeAsset(name) {
+  const src = join(PLUGIN_DIR, "src", "host", "station", name);
+  const dst = join(LIB, name);
+  if (!existsSync(src) || statSync(src).size === 0) {
+    throw new Error(`build: avatar bridge asset source is missing or empty: ${src}`);
+  }
+  copyFileSync(src, dst);
+  if (statSync(dst).size === 0) throw new Error(`build: copied avatar bridge asset is 0 bytes: ${dst}`);
+  return name;
+}
+const avatarBridgeMcpArtifact = copyAvatarBridgeAsset("avatar-bridge-mcp.mjs");
+const avatarCanaryAdapterArtifact = copyAvatarBridgeAsset("avatar-canary-adapter.mjs");
+console.log("copied avatar bridge MCP + canary adapter into lib/");
+
+// Remote Avatar production enable: the read-only NTFS ACL probe is a real product asset (the
+// worker invokes it by absolute path). Copy verbatim so its UTF-8 BOM survives for PowerShell 5.1.
+function copyAvatarAclProbe() {
+  const src = join(PLUGIN_DIR, "src", "host", "station", "avatar-acl-probe.ps1");
+  const dst = join(LIB, "avatar-acl-probe.ps1");
+  if (!existsSync(src) || statSync(src).size === 0) {
+    throw new Error(`build: avatar ACL probe source is missing or empty: ${src}`);
+  }
+  copyFileSync(src, dst);
+  if (statSync(dst).size === 0) throw new Error(`build: copied avatar ACL probe is 0 bytes: ${dst}`);
+  return "avatar-acl-probe.ps1";
+}
+const avatarAclProbeArtifact = copyAvatarAclProbe();
+console.log("copied avatar ACL probe into lib/avatar-acl-probe.ps1");
+
+// `test-exports.js` is a non-shipped build artifact (pure client helpers for verification
+// suites). It is fingerprinted like every other artifact so a stale test build cannot pass.
+const artifactNames = [
+  "index.js", "client.js", "index.d.ts", "corpus-worker.js", "test-exports.js",
+  stationWorkerArtifact, avatarWorkerArtifact, avatarBridgeMcpArtifact, avatarCanaryAdapterArtifact,
+  avatarAclProbeArtifact,
+  ...copiedMigrations,
+];
 const sourceFp = sourceTreeFingerprint(PLUGIN_DIR);
+const packageVersion = readPackageVersion(PLUGIN_DIR);
+const { gitCommit, gitDirty } = readGitInfo(PLUGIN_DIR);
+const builtAt = new Date().toISOString();
+const buildId = deriveBuildId({ packageVersion, gitCommit, gitDirty });
 const stamp = {
-  version: 2,
+  version: STAMP_FORMAT_VERSION,
+  packageVersion,
+  gitCommit,
+  gitDirty,
+  buildId,
+  builtAt,
   src: sourceFp,
   artifacts: artifactFingerprints(LIB, artifactNames),
-  builtAt: new Date().toISOString(),
   tool: { node: process.version, tsdown: tool.version },
 };
 writeFileSync(STAMP_PATH, `${JSON.stringify(stamp, null, 2)}\n`, "utf8");
 console.log(
-  `✓ build-stamp.json written: src ${sourceFp.files} files / ${sourceFp.bytes} B → ${sourceFp.sha256.slice(0, 16)}…`,
+  `✓ build-stamp.json written: ${buildId} (gitDirty=${String(gitDirty)}) · src ${sourceFp.files} files / ${sourceFp.bytes} B → ${sourceFp.sha256.slice(0, 16)}…`,
 );
 
 await import("./build-artifact-check.mjs");

@@ -21,6 +21,10 @@ export interface ProjectMembershipView {
   readonly streamName: string | null;
   readonly botId: string;
   readonly botName: string;
+  /** v3.3: remote runtime node bound to this project member session (null = local runtime). */
+  readonly runtimeNodeId: string | null;
+  /** v3.3: display name of the bound node (LEFT JOIN; null when local / missing). */
+  readonly runtimeNodeName: string | null;
   readonly role: ProjectMemberRole;
   readonly sessionUid: string | null;
   readonly hostSessionId: string | null;
@@ -198,9 +202,25 @@ export function resolveCallerProjectRole(params: {
   readonly claimedCallerBotId: string;
   readonly allowUnverifiedDefaultPm?: boolean;
 }): { readonly role: ProjectMemberRole | null; readonly streamId: string | null } {
+  const actorId = typeof params.actorId === "string" ? params.actorId.trim() : "";
+  const sessionUid = typeof params.sessionUid === "string" && params.sessionUid.trim().length > 0
+    ? params.sessionUid.trim()
+    : null;
+  const hostSessionId = typeof params.hostSessionId === "string" && params.hostSessionId.trim().length > 0
+    ? params.hostSessionId.trim()
+    : null;
+  const claimedCallerBotId = typeof params.claimedCallerBotId === "string" ? params.claimedCallerBotId.trim() : "";
+  // When the caller is a REAL host session, its role must come from an active membership whose
+  // session binding matches this session (or, for legacy records without any session binding, from
+  // the botId fallback below). A membership pinned to another session is NEVER borrowed via botId,
+  // even when the casual session happens to be "in the same project".
+  const isPinnedToOtherSession = (m: ProjectMembershipView): boolean =>
+    (m.sessionUid !== null && m.sessionUid !== sessionUid)
+    || (m.hostSessionId !== null && m.hostSessionId !== hostSessionId);
+
   // 0. Cross-project session boundary: a host session belonging to ANOTHER project NEVER has rights here
   if (
-    params.hostSessionId !== null
+    hostSessionId !== null
     && params.callerSessionProjectId !== null
     && params.callerSessionProjectId !== params.targetProjectId
   ) {
@@ -212,31 +232,28 @@ export function resolveCallerProjectRole(params: {
     .sort((a, b) => ROLE_ORDER[a.role] - ROLE_ORDER[b.role]);
 
   // 1. Exact sessionUid match
-  if (params.sessionUid) {
-    const bySession = active.find((m) => m.sessionUid === params.sessionUid);
+  if (sessionUid) {
+    const bySession = active.find((m) => m.sessionUid === sessionUid);
     if (bySession) {
       return { role: bySession.role, streamId: bySession.streamId };
     }
   }
 
   // 2. Exact hostSessionId match
-  if (params.hostSessionId) {
-    const byHost = active.find((m) => m.hostSessionId === params.hostSessionId);
+  if (hostSessionId) {
+    const byHost = active.find((m) => m.hostSessionId === hostSessionId);
     if (byHost) {
       return { role: byHost.role, streamId: byHost.streamId };
     }
   }
 
-  // 3. Match by authoritative botId (prevent unrelated casual session from inheriting a session-pinned PM/Leader slot)
-  const byBotMatches = active.filter((m) => m.botId === params.actorId);
+  // 3. Match by authoritative botId. A session-pinned membership (PM, Leader or any role) belongs
+  // to that session only; another casual same-project session sharing the botId must not inherit it.
+  // Offline calls without a host session (API/test harnesses that supply callerBotId only) keep the
+  // legacy botId fallback for compatibility.
+  const byBotMatches = active.filter((m) => m.botId === actorId);
   for (const byBot of byBotMatches) {
-    if (
-      params.hostSessionId !== null
-      && (byBot.role === "pm" || byBot.role === "leader")
-      && byBot.sessionUid !== null
-      && params.sessionUid !== byBot.sessionUid
-      && params.callerSessionProjectId !== params.targetProjectId
-    ) {
+    if (hostSessionId !== null && isPinnedToOtherSession(byBot)) {
       continue;
     }
     return { role: byBot.role, streamId: byBot.streamId };
@@ -246,22 +263,21 @@ export function resolveCallerProjectRole(params: {
   }
 
   // 4. Legacy fallback: project defaultBotId counts as PM unless a pinned PM slot blocks casual inheritance
-  if (params.defaultBotId && params.actorId === params.defaultBotId) {
+  if (params.defaultBotId && actorId === params.defaultBotId) {
     const pmMember = active.find((m) => m.role === "pm");
     if (
-      params.hostSessionId !== null
-      && pmMember?.sessionUid !== null
-      && pmMember?.sessionUid !== undefined
-      && params.sessionUid !== pmMember.sessionUid
-      && params.callerSessionProjectId !== params.targetProjectId
+      hostSessionId !== null
+      && pmMember !== undefined
+      && isPinnedToOtherSession(pmMember)
     ) {
       return { role: null, streamId: null };
     }
     return { role: "pm", streamId: null };
   }
 
-  // 5. Offline / root-control non-sensitive test calls without host exec & without explicit non-member callerBotId
-  if (params.allowUnverifiedDefaultPm !== false && !params.hasHostExec && !params.claimedCallerBotId) {
+  // 5. Offline / root-control non-sensitive test calls without host exec & without explicit non-member
+  // callerBotId. Explicit opt-in only: the default is fail-closed.
+  if (params.allowUnverifiedDefaultPm === true && !params.hasHostExec && !claimedCallerBotId) {
     return { role: "pm", streamId: null };
   }
 
@@ -793,7 +809,7 @@ export function resolveEscalationChain(params: {
       targetSessionUid: null,
       targetHostSessionId: null,
       targetMembershipId: null,
-      reason: "提问者为项目经理（PM），直达人类所有者不拦截",
+      reason: "提问者为项目经理（PM），直达你本人不拦截",
     };
   }
 
@@ -820,7 +836,7 @@ export function resolveEscalationChain(params: {
       targetSessionUid: null,
       targetHostSessionId: null,
       targetMembershipId: null,
-      reason: "项目暂无独立活跃 PM，工作线负责人提问直达人类所有者",
+      reason: "项目暂无独立活跃 PM，工作线负责人提问直达你本人",
     };
   }
 
@@ -860,7 +876,7 @@ export function resolveEscalationChain(params: {
     targetSessionUid: null,
     targetHostSessionId: null,
     targetMembershipId: null,
-    reason: "未配置可承接的工作线负责人或 PM，提问直达人类所有者",
+    reason: "未配置可承接的工作线负责人或 PM，提问直达你本人",
   };
 }
 
@@ -890,7 +906,7 @@ export function assertRoleCanPerformGovernance(
       return {
         allowed: false,
         code: "ROLE_PERMISSION_DENIED",
-        message: `工作线负责人（leader）无权执行项目级治理操作 ${action}，请由项目经理（pm）或人类所有者操作`,
+        message: `工作线负责人（leader）无权执行项目级治理操作 ${action}，请由项目经理（pm）或你本人操作`,
       };
     }
     const own = typeof actorStreamId === "string" ? actorStreamId.trim() : "";

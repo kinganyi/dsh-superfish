@@ -445,6 +445,7 @@ export interface DeleteProjectImpact {
   readonly removedKeyResults: number;
   readonly removedKrDeliveries?: number;
   readonly removedKrProposals?: number;
+  readonly removedStationTasks?: number;
   readonly archivedRooms: number;
   readonly detachedTickets: number;
 }

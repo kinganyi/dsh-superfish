@@ -22,6 +22,7 @@ import {
   type AnalysisBatchView,
   type AnalysisGroupKind,
   type AnalysisOverviewView,
+  type AdmissionDecisionState,
   type AiDelegationView,
   type DecisionProposalView,
   type EvolutionInboxView,
@@ -66,6 +67,22 @@ export class AnalysisBatchConflictError extends Error {
     this.name = "AnalysisBatchConflictError";
     this.groupKind = groupKind;
     this.activeBatchId = activeBatchId;
+  }
+}
+
+/**
+ * ADR-4 runtime/evolution isolation: a project-bound session is a normal business session and may
+ * never be silently marked `is_analyst=1` or pull an evolution batch. The error carries a stable
+ * code so the engine/tool layers surface a typed refusal instead of a generic failure.
+ */
+export class AnalysisSessionIsolationError extends Error {
+  readonly code = "ANALYSIS_SESSION_NOT_DEDICATED";
+
+  constructor() {
+    super(
+      "ANALYSIS_SESSION_NOT_DEDICATED: 该会话已绑定项目/成员席位，属于普通业务会话，不能拉取分析批次或被标记为分析会话；请使用未绑定项目的专用分析会话",
+    );
+    this.name = "AnalysisSessionIsolationError";
   }
 }
 
@@ -619,6 +636,21 @@ export class M4DecisionEvolutionStore {
   }
 
   /**
+   * Narrow read-only admission state used by host projections (desktop presence).
+   * Single primary-key SELECT on the existing memory connection; never writes or opens another DB.
+   */
+  getAdmissionDecisionState(proposalId: string): AdmissionDecisionState | null {
+    const row = this.memoryDb
+      .prepare("SELECT status, ready_state FROM mem_admissions WHERE proposal_id = ?")
+      .get(proposalId);
+    if (!row) return null;
+    return {
+      status: String(row.status) as AdmissionDecisionState["status"],
+      readyState: String(row.ready_state ?? "brewing") as AdmissionDecisionState["readyState"],
+    };
+  }
+
+  /**
    * v2.7 B1 — proposals that just became `ready` for one proposer.
    *
    * `reportAnalysisBatch` creates proposals deep inside the storage layer, so the engine has no
@@ -1166,7 +1198,7 @@ export class M4DecisionEvolutionStore {
         rateLimited: false,
         snoozed: true,
         snoozedAt,
-        blockingReason: "已由您暂缓处理（已收起至后台酝酿区，随时可点「重新呈批」恢复）",
+        blockingReason: "已由你暂缓处理（已收起至后台稍后处理区，随时可点「恢复处理」重新开启）",
       };
 
       this.memoryDb
@@ -1784,6 +1816,41 @@ export class M4DecisionEvolutionStore {
   }
 
   /**
+   * ADR-4 runtime/evolution isolation: rejects a session that is bound to a project (directly via
+   * `sf_sessions.project_id` / `stream_id` or through a seat in `sf_project_memberships`). Unbound
+   * sessions are the dedicated analysis sessions this guard allows through.
+   */
+  private assertDedicatedAnalysisSession(sessionUidOrHostSid: string): void {
+    const clean = typeof sessionUidOrHostSid === "string" ? sessionUidOrHostSid.trim() : "";
+    if (!clean) return;
+    const row = this.controlDb
+      .prepare(
+        `SELECT s.project_id, s.stream_id,
+                EXISTS(
+                  SELECT 1 FROM sf_project_memberships m WHERE m.session_uid = s.session_uid
+                ) AS member_bound
+           FROM sf_sessions s
+          WHERE s.session_uid = ? OR s.session_id = ?
+          ORDER BY CASE WHEN s.session_uid = ? THEN 0 ELSE 1 END
+          LIMIT 1`,
+      )
+      .get(clean, clean, clean) as
+      | {
+          readonly project_id?: unknown;
+          readonly stream_id?: unknown;
+          readonly member_bound?: unknown;
+        }
+      | undefined;
+    if (!row) return;
+    const hasProject = row.project_id !== null && row.project_id !== undefined;
+    const hasStream = row.stream_id !== null && row.stream_id !== undefined;
+    const memberBound = Number(row.member_bound ?? 0) === 1;
+    if (hasProject || hasStream || memberBound) {
+      throw new AnalysisSessionIsolationError();
+    }
+  }
+
+  /**
    * Anti-Recursion Gate (Gate 1/3): atomically UPSERTs `sf_sessions.is_analyst = 1`
    * even if `SessionRuntime`'s 150ms micro-batch has not yet flushed the session row!
    * Also attempts best-effort mirror onto `corpus_session` if writable, returning coordinates
@@ -1797,6 +1864,8 @@ export class M4DecisionEvolutionStore {
     if (!clean) {
       throw new Error("INVALID_ANALYST_SESSION: sessionUidOrHostSid cannot be empty");
     }
+    // ADR-4: normal project/member-bound business sessions are never silently marked as analysts.
+    this.assertDedicatedAnalysisSession(clean);
     const now = nowIso();
     let result: { sessionUid: string; host: string; sessionId: string; created: boolean };
 
@@ -1815,17 +1884,21 @@ export class M4DecisionEvolutionStore {
       // Resolve a valid FK `bot_id` from `sf_bots` (never fail FK on empty DB!)
       let resolvedBotId: string | null = null;
       if (options?.botId && options.botId.trim().length > 0) {
-        const b = this.controlDb.prepare("SELECT bot_id FROM sf_bots WHERE bot_id = ? LIMIT 1").get(options.botId.trim());
+        const b = this.controlDb
+          .prepare("SELECT bot_id FROM sf_bots WHERE bot_id = ? AND kind = 'agent' LIMIT 1")
+          .get(options.botId.trim());
         if (b) resolvedBotId = String(b.bot_id);
       }
       if (!resolvedBotId) {
         const flagship = this.controlDb
-          .prepare("SELECT bot_id FROM sf_bots WHERE is_flagship = 1 AND status = 'active' LIMIT 1")
+          .prepare("SELECT bot_id FROM sf_bots WHERE is_flagship = 1 AND status = 'active' AND kind = 'agent' LIMIT 1")
           .get();
         if (flagship) resolvedBotId = String(flagship.bot_id);
       }
       if (!resolvedBotId) {
-        const anyBot = this.controlDb.prepare("SELECT bot_id FROM sf_bots ORDER BY created_at ASC LIMIT 1").get();
+        const anyBot = this.controlDb
+          .prepare("SELECT bot_id FROM sf_bots WHERE kind = 'agent' ORDER BY created_at ASC LIMIT 1")
+          .get();
         if (anyBot) resolvedBotId = String(anyBot.bot_id);
       }
       if (!resolvedBotId) {
@@ -1901,6 +1974,9 @@ export class M4DecisionEvolutionStore {
           ? params.analystSessionUid.trim()
           : null;
       if (cleanAnalystSid) {
+        // ADR-4: refuse BEFORE any mutation — a project/member-bound business session can neither
+        // pull an evolution batch nor be silently marked is_analyst=1.
+        this.assertDedicatedAnalysisSession(cleanAnalystSid);
         this.markSessionAnalyst(cleanAnalystSid);
       }
 
@@ -2377,7 +2453,10 @@ export class M4DecisionEvolutionStore {
   private applyAnalysisBatchItemsTx(
     batchId: string,
     now: string,
-    input: Pick<AnalysisProgressWrite, "classifications" | "triageVerdicts" | "distilledSegmentIds">,
+    input: Pick<
+      AnalysisProgressWrite,
+      "classifications" | "triageVerdicts" | "distilledSegmentIds" | "completedEntryIds"
+    >,
   ): {
     readonly classificationsAdded: number;
     readonly triageAdded: number;
@@ -2449,6 +2528,22 @@ export class M4DecisionEvolutionStore {
       markSegDone.run(now, batchId, segId);
     }
 
+    // O-05: memory_consolidate commits each chunk's claims as `done` immediately (same durability
+    // contract as `distilledSegmentIds`). A later chunk failure re-releases ONLY still-claimed
+    // items, so already persisted chunks are never re-consolidated on retry.
+    const markMemDone = this.controlDb.prepare(
+      `UPDATE sf_analysis_batch_items
+       SET status = 'done', updated_at = ?
+       WHERE batch_id = ? AND status = 'claimed'
+         AND (item_key = ? OR (substr(item_key, 1, ?) = ? AND substr(item_key, ?, 1) = ':'))`,
+    );
+    for (const rawEntryId of input.completedEntryIds ?? []) {
+      const entryId = typeof rawEntryId === "string" ? rawEntryId.trim() : "";
+      if (!entryId) continue;
+      const prefix = `mem:${entryId}`;
+      markMemDone.run(now, batchId, prefix, prefix.length, prefix, prefix.length + 1);
+    }
+
     return { classificationsAdded, triageAdded, keptAdded, junkAdded };
   }
 
@@ -2500,7 +2595,8 @@ export class M4DecisionEvolutionStore {
     const hasControlUpdates =
       (patch.classifications && patch.classifications.length > 0)
       || (patch.triageVerdicts && patch.triageVerdicts.length > 0)
-      || (patch.distilledSegmentIds && patch.distilledSegmentIds.length > 0);
+      || (patch.distilledSegmentIds && patch.distilledSegmentIds.length > 0)
+      || (patch.completedEntryIds && patch.completedEntryIds.length > 0);
 
     if (hasControlUpdates) {
       const delta = inImmediateTx(this.controlDb, () =>
@@ -2508,6 +2604,7 @@ export class M4DecisionEvolutionStore {
           classifications: patch.classifications,
           triageVerdicts: patch.triageVerdicts,
           distilledSegmentIds: patch.distilledSegmentIds,
+          completedEntryIds: patch.completedEntryIds,
         }),
       );
       classificationsAdded = delta.classificationsAdded;

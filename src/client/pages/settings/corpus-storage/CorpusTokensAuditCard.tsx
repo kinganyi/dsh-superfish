@@ -1,6 +1,6 @@
 import { BusyLabel } from "../../../components/BusyLabel.tsx";
 /**
- * Storage Card 4: External Bot / IM Ingest Tokens & Privacy Access Audit
+ * 存储 · 外部接入令牌与访问日志
  * (`src/client/pages/settings/corpus-storage/CorpusTokensAuditCard.tsx`).
  */
 import { useState, type ReactNode } from "react";
@@ -9,9 +9,9 @@ import {
   type CorpusAccessLogDto,
   type CorpusIngestTokenChannelKindDto,
   type CorpusIngestTokenDto,
-  type CreatedCorpusIngestTokenDto,
 } from "../../../api.ts";
-import { Badge, CopyButton } from "../../../components/Primitives.tsx";
+import { Badge } from "../../../components/Primitives.tsx";
+import { useProtectedValue } from "../../../components/ProtectedValue.tsx";
 import { SfSelect, type SfSelectOption } from "../../../components/SfSelect.tsx";
 import {
   CORPUS_PRIVACY_TIER_ZH,
@@ -23,12 +23,14 @@ import {
 import { formatIso } from "../../../utils/format.ts";
 
 const TOKEN_CHANNEL_OPTIONS: readonly SfSelectOption<CorpusIngestTokenChannelKindDto>[] = [
-  { value: "protocol_bot", label: "协议接入 Bot", hint: "适合外部 Agent / 脚本通过 HTTP 上报对话" },
-  { value: "im_channel", label: "IM 渠道桥接", hint: "适合飞书 / 企微 / 微信 / QQ Webhook 桥接" },
-  { value: "cli_executor", label: "外部 CLI 执行器", hint: "适合外部 CLI 代理运行完自动回传语料" },
+  { value: "protocol_bot", label: "协议接入 BOT", hint: "供外部程序或脚本上报对话" },
+  { value: "im_channel", label: "IM 渠道桥接", hint: "接收飞书、企微、微信、QQ 的消息" },
+  { value: "cli_executor", label: "外部命令行执行器", hint: "供外部命令行工具运行后自动回传记录" },
 ];
 
 export interface CorpusTokensAuditCardProps {
+  /** Keep-Alive gate: leaving this tab/settings page wipes a displayed plaintext token. */
+  readonly isActive?: boolean;
   readonly tokens: readonly CorpusIngestTokenDto[];
   readonly accessLogs: readonly CorpusAccessLogDto[];
   readonly accessLogsLoading?: boolean;
@@ -40,13 +42,21 @@ export interface CorpusTokensAuditCardProps {
 }
 
 export function CorpusTokensAuditCard(props: CorpusTokensAuditCardProps): ReactNode {
+  const { isActive = true } = props;
+  const { secretRef, areaRef, phase, show, hide, copy } = useProtectedValue({ active: isActive });
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [tokenName, setTokenName] = useState("");
   const [tokenChannelKind, setTokenChannelKind] = useState<CorpusIngestTokenChannelKindDto>("protocol_bot");
   const [tokenBotId, setTokenBotId] = useState("");
   const [tokenAllowedHosts, setTokenAllowedHosts] = useState("*");
-  const [createdToken, setCreatedToken] = useState<CreatedCorpusIngestTokenDto | null>(null);
+  // Only non-secret metadata enters state; the one-time plaintext lives solely in the DOM node.
+  const [createdMeta, setCreatedMeta] = useState<{ readonly tokenId: string; readonly name: string } | null>(null);
   const [showAccessLogs, setShowAccessLogs] = useState(false);
+
+  const dismissCreated = (): void => {
+    hide();
+    setCreatedMeta(null);
+  };
 
   const toggleAccessLogs = (): void => {
     const next = !showAccessLogs;
@@ -62,6 +72,7 @@ export function CorpusTokensAuditCard(props: CorpusTokensAuditCardProps): ReactN
       props.onError({ code: "INVALID_TOKEN_NAME", message: "请填写外部接入令牌名称。" });
       return;
     }
+    dismissCreated();
     setBusyKey("token:create");
     props.onError(null);
     const allowedHosts = tokenAllowedHosts
@@ -76,13 +87,21 @@ export function CorpusTokensAuditCard(props: CorpusTokensAuditCardProps): ReactN
     });
     setBusyKey(null);
     if (!res.ok) {
-      props.onError({ code: res.code, message: `签发接入令牌失败：${res.message}` });
+      props.onError({ code: res.code, message: `创建令牌失败：${res.message}` });
       return;
     }
-    setCreatedToken(res.data);
+    const tokenId = res.data.tokenId;
+    const name = res.data.name;
+    // The one-time plaintext goes straight from this response into the uncontrolled <code> node.
+    // It is never assigned to React state/props; scrub the local response copy immediately after.
+    const shown = show(res.data.plainToken);
+    (res.data as { plainToken: string }).plainToken = "";
+    if (shown) setCreatedMeta({ tokenId, name });
     setTokenName("");
     setTokenBotId("");
-    props.onNotice(`已签发外部接入令牌「${res.data.name}」，请立即复制保存明文令牌（仅展示这一次）。`);
+    props.onNotice(shown
+      ? `已创建令牌「${name}」，请立即复制保存。`
+      : `已创建令牌「${name}」，但页面已离开，未显示令牌。请吊销后重新创建。`);
     await props.onRefreshStorage();
   };
 
@@ -95,17 +114,17 @@ export function CorpusTokensAuditCard(props: CorpusTokensAuditCardProps): ReactN
       props.onError({ code: res.code, message: `吊销令牌「${name}」失败：${res.message}` });
       return;
     }
-    if (createdToken?.tokenId === tokenId) setCreatedToken(null);
-    props.onNotice(`已吊销外部接入令牌「${name}」，后续请求将立即失效。`);
+    if (createdMeta?.tokenId === tokenId) dismissCreated();
+    props.onNotice(`已吊销令牌「${name}」。`);
     await props.onRefreshStorage();
   };
 
   return (
     <div className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
       <div>
-        <strong style={{ fontSize: 15 }}>外部 Bot 接入令牌与隐私供数留痕</strong>
+        <strong style={{ fontSize: 15 }}>外部接入令牌与访问日志</strong>
         <div style={{ fontSize: 13, color: "var(--sf-ink-3)", marginTop: 2 }}>
-          为外部协议 Bot、CLI 执行器或 IM 渠道签发只落盘哈希的 Bearer 收录令牌，并对所有语料供数逐笔审计留痕。
+          为外部工具或 IM 渠道创建访问令牌，并记录语料读写行为。
         </div>
       </div>
 
@@ -115,7 +134,7 @@ export function CorpusTokensAuditCard(props: CorpusTokensAuditCardProps): ReactN
           style={{ flex: 1, minWidth: 150 }}
           value={tokenName}
           onChange={(e) => setTokenName(e.target.value)}
-          placeholder="令牌名称（如 飞书桥接 Bot）"
+          placeholder="令牌名称（如 飞书桥接）"
         />
         <SfSelect
           ariaLabel="令牌通道类型"
@@ -129,14 +148,14 @@ export function CorpusTokensAuditCard(props: CorpusTokensAuditCardProps): ReactN
           style={{ width: 150 }}
           value={tokenAllowedHosts}
           onChange={(e) => setTokenAllowedHosts(e.target.value)}
-          placeholder="允许宿主（* 或 im:feishu）"
+          placeholder="允许来源（* 或 im:feishu）"
         />
         <input
           className="sf-input"
           style={{ width: 135 }}
           value={tokenBotId}
           onChange={(e) => setTokenBotId(e.target.value)}
-          placeholder="绑定 BOT ID（可选）"
+          placeholder="绑定 BOT ID（选填）"
         />
         <button
           type="button"
@@ -144,70 +163,76 @@ export function CorpusTokensAuditCard(props: CorpusTokensAuditCardProps): ReactN
           disabled={busyKey === "token:create" || !tokenName.trim()}
           onClick={() => void handleCreateToken()}
         >
-          <BusyLabel busy={busyKey === "token:create"} pending="签发中…">新建接入令牌</BusyLabel>
+          <BusyLabel busy={busyKey === "token:create"} pending="创建中…">新建接入令牌</BusyLabel>
         </button>
       </div>
 
-      {createdToken && (
-        <div
-          style={{
-            padding: "11px 13px",
-            borderRadius: 9,
-            background: "var(--sf-ok-soft)",
-            border: "1px solid var(--sf-ok-border)",
-            display: "flex",
-            flexDirection: "column",
-            gap: 7,
-          }}
-        >
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-            <strong style={{ fontSize: 13, color: "var(--sf-ok)" }}>
-              一次性明文令牌（请立即复制，刷新后不再显示）
-            </strong>
-            <div style={{ display: "flex", gap: 6 }}>
-              <CopyButton
-                text={createdToken.plainToken}
-                label="一键复制令牌"
-                copiedLabel="已复制"
-                primary
-                style={{ fontSize: 13, padding: "3px 9px" }}
-                onFallback={() => props.onNotice("请手动选中上方明文令牌并复制。")}
-              />
+      {/* Always mounted so the one-time plaintext can be written straight into the <code> node.
+          It is empty whenever the panel is hidden; non-secret metadata alone decides visibility. */}
+      <div
+        ref={areaRef}
+        style={{
+          display: createdMeta ? "flex" : "none",
+          padding: "11px 13px",
+          borderRadius: 9,
+          background: "var(--sf-ok-soft)",
+          border: "1px solid var(--sf-ok-border)",
+          flexDirection: "column",
+          gap: 7,
+        }}
+      >
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+          <strong style={{ fontSize: 13, color: phase === "visible" ? "var(--sf-ok)" : "var(--sf-ink-2)" }}>
+            {phase === "visible" ? "令牌仅显示一次，15 秒后或离开时自动隐藏。" : "令牌已隐藏。如未保存，请吊销后重新创建。"}
+          </strong>
+          <div style={{ display: "flex", gap: 6 }}>
+            {phase === "visible" && (
               <button
                 type="button"
-                className="sf-btn"
-                style={{ fontSize: 13, padding: "3px 8px" }}
-                onClick={() => setCreatedToken(null)}
+                className="sf-btn sf-btn-primary"
+                style={{ fontSize: 13, padding: "3px 9px" }}
+                onClick={() => void copy((copied) => props.onNotice(copied
+                  ? "已复制令牌，请留意剪贴板。"
+                  : "无法访问剪贴板，请手动选中令牌并复制。"))}
               >
-                我已保存，收起
+                复制令牌
               </button>
-            </div>
-          </div>
-          <div
-            className="sf-mono"
-            style={{
-              padding: "7px 10px",
-              borderRadius: 6,
-              background: "var(--sf-surface)",
-              border: "1px solid var(--sf-border)",
-              wordBreak: "break-all",
-              userSelect: "all",
-            }}
-          >
-            {createdToken.plainToken}
-          </div>
-          <div className="sf-mono" style={{ fontSize: 13, color: "var(--sf-ink-2)", lineHeight: 1.55 }}>
-            <div>协议上报：POST /superfish/api/corpus/ingest（Header: Authorization: Bearer &lt;令牌&gt;）</div>
-            <div>IM 桥接：POST /superfish/api/corpus/im-webhook/feishu（支持 feishu / wecom / weixin / qq）</div>
+            )}
+            <button
+              type="button"
+              className="sf-btn"
+              style={{ fontSize: 13, padding: "3px 8px" }}
+              onClick={dismissCreated}
+            >
+              收起
+            </button>
           </div>
         </div>
-      )}
+        <div
+          className="sf-mono"
+          style={{
+            display: phase === "visible" ? "block" : "none",
+            padding: "7px 10px",
+            borderRadius: 6,
+            background: "var(--sf-surface)",
+            border: "1px solid var(--sf-border)",
+            wordBreak: "break-all",
+            userSelect: "all",
+          }}
+        >
+          <code ref={secretRef} style={{ font: "inherit", color: "inherit" }} />
+        </div>
+        <div className="sf-mono" style={{ fontSize: 13, color: "var(--sf-ink-2)", lineHeight: 1.55 }}>
+          <div>协议上报：POST /superfish/api/corpus/ingest · 请求头：Authorization: Bearer &lt;令牌&gt;</div>
+          <div>IM 桥接：POST /superfish/api/corpus/im-webhook/feishu · 支持 feishu / wecom / weixin / qq</div>
+        </div>
+      </div>
 
       <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-        <strong style={{ fontSize: 13 }}>已签发令牌 ({props.tokens.length})</strong>
+        <strong style={{ fontSize: 13 }}>已创建令牌（{props.tokens.length}）</strong>
         {props.tokens.length === 0 ? (
           <div style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
-            尚未签发任何外部 Bot / IM 接入令牌。
+            尚未创建接入令牌。
           </div>
         ) : (
           <div className="sf-pane-scroll" style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: 200 }}>
@@ -238,7 +263,7 @@ export function CorpusTokensAuditCard(props: CorpusTokensAuditCardProps): ReactN
                       {revoked ? <Badge tone="danger">已吊销</Badge> : <Badge tone="ok">生效中</Badge>}
                     </div>
                     <div style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
-                      允许宿主：{tok.allowedHosts.join(", ") || "*"}
+                      允许来源：{tok.allowedHosts.join(", ") || "*"}
                       {tok.botId ? ` · 绑定 BOT：${tok.botId}` : ""}
                       {" · "}最近使用：{formatIso(tok.lastUsedAt, "datetime", "尚未使用")}
                     </div>
@@ -263,7 +288,7 @@ export function CorpusTokensAuditCard(props: CorpusTokensAuditCardProps): ReactN
       <div style={{ borderTop: "1px solid var(--sf-border)", paddingTop: 10, display: "flex", flexDirection: "column", gap: 8 }}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
           <strong style={{ fontSize: 13 }}>
-            面向 BOT 的语料供数与隐私留痕（最近 {props.accessLogs.length} 条）
+            访问日志（最近 {props.accessLogs.length} 条）
           </strong>
           <button
             type="button"
@@ -273,16 +298,16 @@ export function CorpusTokensAuditCard(props: CorpusTokensAuditCardProps): ReactN
             onClick={toggleAccessLogs}
           >
             {props.accessLogsLoading
-              ? "读取留痕中…"
+              ? "读取中…"
               : showAccessLogs
-                ? "收起留痕"
-                : "展开查看留痕"}
+                ? "收起"
+                : "展开查看"}
           </button>
         </div>
         {showAccessLogs && (
           props.accessLogs.length === 0 ? (
             <div style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
-              暂无面向 BOT 的语料读取或上报留痕记录。
+              暂无访问记录。
             </div>
           ) : (
             <div className="sf-pane-scroll" style={{ display: "flex", flexDirection: "column", gap: 5, maxHeight: 240 }}>

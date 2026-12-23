@@ -137,7 +137,7 @@ export function QuestionTicketCard(props: {
                 )}
                 <input
                   className="sf-input"
-                  placeholder="输入您的答复或补充要求…"
+                  placeholder="输入答复或补充说明…"
                   value={customMap[q.id] ?? ""}
                   onChange={(e) => setCustomMap((prev) => ({ ...prev, [q.id]: e.target.value }))}
                   onKeyDown={createEnterHandler(() => void handleSubmit())}
@@ -152,7 +152,7 @@ export function QuestionTicketCard(props: {
         <div style={{ display: "flex", justifyContent: "flex-end", gap: 6 }}>
           {!isHumanRequired && (
             <button type="button" className="sf-btn" onClick={() => setExpandedAnswer((v) => !v)}>
-              {expandedAnswer ? "收起" : "由我直接代答"}
+              {expandedAnswer ? "收起" : "直接答复"}
             </button>
           )}
           {expandedAnswer && (
@@ -163,14 +163,14 @@ export function QuestionTicketCard(props: {
               title={!allAnswered ? "请完整回答全部问题后再提交" : undefined}
               onClick={() => void handleSubmit()}
             >
-              <BusyLabel busy={submitting} pending="提交中…">提交答复并恢复执行</BusyLabel>
+              <BusyLabel busy={submitting} pending="提交中…">提交答复</BusyLabel>
             </button>
           )}
         </div>
       ) : (
         ticket.answers && ticket.answers.length > 0 && (
           <div style={{ fontSize: 13, color: "var(--sf-ok)", background: "var(--sf-ok-soft)", padding: "6px 9px", borderRadius: 6 }}>
-            已由 {ticket.handledByKind === "human" ? "您（所有者）" : (ticket.leaderBotName ?? "负责人")} 答复：
+            已由 {ticket.handledByKind === "human" ? "我" : (ticket.leaderBotName ?? "负责人")} 答复：
             {ticket.answers.map((a) => [...a.selected, ...(a.custom ? [a.custom] : [])].join(" / ")).filter(Boolean).join("；")}
           </div>
         )

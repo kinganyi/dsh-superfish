@@ -58,7 +58,7 @@ export function ArtifactRootsPanel(props: {
         return;
       }
       setConfirmRootId(null);
-      props.onNotice(`已解除成果区绑定：${rootPath}（仅解除关联，不删除磁盘文件）`);
+      props.onNotice(`已解除成果区绑定：${rootPath}`);
       await props.onRefresh();
     } catch (err) {
       props.onError({ code: "ROOT_UNBIND_FAILED", message: err instanceof Error ? err.message : String(err) });
@@ -75,8 +75,7 @@ export function ArtifactRootsPanel(props: {
           <strong style={{ fontSize: 13 }}>默认成果区：本项目各会话自身的工作区</strong>
         </div>
         <div style={{ fontSize: 12.5, color: "var(--sf-ink-2)", lineHeight: 1.65 }}>
-          默认使用本项目各会话自身的工作区，无需额外绑定即可在提交交付时引用这些工作区内的成果文件。
-          路径证据会按 realpath 校验并记录 SHA-256，验收前重验，不复制文件。
+          提交交付时可直接引用工作区内的成果文件，不复制文件。
         </div>
         {workspaces.length > 0 ? (
           <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
@@ -88,7 +87,7 @@ export function ArtifactRootsPanel(props: {
           </div>
         ) : (
           <div style={{ fontSize: 12.5, color: "var(--sf-ink-3)" }}>
-            当前没有已绑定工作区的会话。新会话加入项目后，其工作区会自动成为可用成果区。
+            暂无已关联工作区的会话。
           </div>
         )}
       </div>
@@ -97,13 +96,13 @@ export function ArtifactRootsPanel(props: {
         <div>
           <strong style={{ fontSize: 13 }}>额外成果区目录（可选）</strong>
           <div style={{ fontSize: 12.5, color: "var(--sf-ink-3)", marginTop: 3, lineHeight: 1.6 }}>
-            成果文件不在任何会话工作区内时，可额外绑定一个项目成果目录；解除绑定只解除关联，不删除磁盘文件。
+            成果文件不在会话工作区内时，可额外绑定项目目录。解除绑定不影响本地文件。
           </div>
         </div>
 
         {rows.length === 0 ? (
           <div className="sf-logempty" style={{ padding: "8px 0", fontSize: 12.5 }}>
-            尚未绑定额外成果区目录；默认工作区已可直接用于提交交付。
+            暂无额外成果目录。
           </div>
         ) : (
           rows.map(({ root, sameAsSessionWorkspace }) => (
@@ -123,7 +122,7 @@ export function ArtifactRootsPanel(props: {
                 <div style={{ fontSize: 13, fontWeight: 600, display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
                   <span style={{ overflowWrap: "anywhere" }}>{root.label || root.path}</span>
                   <Badge tone="accent">成果区</Badge>
-                  {sameAsSessionWorkspace && <Badge tone="neutral">同会话工作区</Badge>}
+                  {sameAsSessionWorkspace && <Badge tone="neutral">与会话工作区相同</Badge>}
                 </div>
                 <div className="sf-mono" style={{ fontSize: 12, color: "var(--sf-ink-2)", overflowWrap: "anywhere", marginTop: 2 }}>
                   {root.path}
@@ -168,7 +167,7 @@ export function ArtifactRootsPanel(props: {
           <input
             className="sf-input"
             style={{ flex: "2 1 240px", minWidth: 180 }}
-            placeholder="额外成果区目录的绝对路径（如 D:\\work\\artifacts）"
+            placeholder="输入目录绝对路径"
             aria-label="额外成果区目录路径"
             value={path}
             disabled={busy !== null}

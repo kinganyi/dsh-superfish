@@ -2,12 +2,14 @@
  * M1 Storage Delegate — Projects, Goals, Streams, Sessions, Presence, Timelines & Rooms.
  * Uses `SqlDatabase` passed from `SqliteStorage` (never imports `node:sqlite` directly).
  */
+import { LibraryStore } from "./library-store.ts";
 import { realpathSync, statSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { nextId, nowIso } from "../domain/ids.ts";
 import { comparablePathKey } from "../domain/path-utils.ts";
 import { detectScopeOverlaps } from "../domain/presence-scope.ts";
 import { isRoleRetirementCloseReason } from "../domain/role-retirement.ts";
+import type { BotBriefView } from "../domain/bots-functions.ts";
 import {
   computeHonestProgress,
   computeWeightedStreamProgress,
@@ -44,7 +46,7 @@ import type {
   PostRoomMessageInput,
   UpsertSessionInput,
 } from "../domain/storage-port.ts";
-import type { TimelineMeasure } from "../domain/timeline.ts";
+import { aggregateTimelineMeasures, type TimelineMeasure } from "../domain/timeline.ts";
 import { mapGoalProposalRow, mapMembershipRow, mapRoomMessageRow } from "./m1-shared.ts";
 import { inImmediateTx, type SqlDatabase } from "./sqlite-engine.ts";
 import { parseJsonSafe, strOrNull } from "./store-helpers.ts";
@@ -320,9 +322,10 @@ export class M1ProjectsStore {
     const botNameById = new Map<string, string>();
     let flagshipBotName: string | null = null;
     let firstActiveBotName: string | null = null;
-    for (const b of this.db.prepare("SELECT bot_id, name, is_flagship, status FROM sf_bots ORDER BY created_at ASC").all()) {
+    for (const b of this.db.prepare("SELECT bot_id, name, is_flagship, status, kind FROM sf_bots ORDER BY created_at ASC").all()) {
       const name = String(b.name);
       botNameById.set(String(b.bot_id), name);
+      if (String(b.kind ?? "agent") === "tool_carrier") continue;
       if (String(b.status) === "active") {
         if (firstActiveBotName === null) firstActiveBotName = name;
         if (Number(b.is_flagship) === 1) flagshipBotName = name;
@@ -344,35 +347,39 @@ export class M1ProjectsStore {
 
   private assertBotExists(botId: string): void {
     const row = this.db
-      .prepare("SELECT bot_id FROM sf_bots WHERE bot_id = ? AND status <> 'retired' LIMIT 1")
+      .prepare("SELECT bot_id, kind FROM sf_bots WHERE bot_id = ? AND status <> 'retired' LIMIT 1")
       .get(botId);
     if (!row) {
       throw new Error(`BOT_NOT_FOUND: defaultBotId "${botId}" does not exist or is retired`);
+    }
+    if (String(row.kind) === "tool_carrier") {
+      throw new Error(`TOOL_CARRIER_ROLE_FORBIDDEN: 工具载体 BOT "${botId}" 不能担任项目岗位`);
     }
   }
 
   getFlagshipBot(): { readonly botId: string; readonly name: string } | null {
     const flagship = this.db
-      .prepare("SELECT bot_id, name FROM sf_bots WHERE is_flagship = 1 AND status = 'active' LIMIT 1")
+      .prepare("SELECT bot_id, name FROM sf_bots WHERE is_flagship = 1 AND status = 'active' AND kind = 'agent' LIMIT 1")
       .get();
     if (flagship) {
       return { botId: String(flagship.bot_id), name: String(flagship.name) };
     }
     const fallback = this.db
-      .prepare("SELECT bot_id, name FROM sf_bots WHERE status = 'active' ORDER BY created_at ASC LIMIT 1")
+      .prepare("SELECT bot_id, name FROM sf_bots WHERE status = 'active' AND kind = 'agent' ORDER BY created_at ASC LIMIT 1")
       .get();
     return fallback ? { botId: String(fallback.bot_id), name: String(fallback.name) } : null;
   }
 
-  listBotsBrief(): ReadonlyArray<{ readonly botId: string; readonly name: string; readonly isFlagship: boolean; readonly status: string }> {
+  listBotsBrief(): readonly BotBriefView[] {
     return this.db
-      .prepare("SELECT bot_id, name, is_flagship, status FROM sf_bots ORDER BY is_flagship DESC, created_at ASC")
+      .prepare("SELECT bot_id, name, is_flagship, status, kind FROM sf_bots ORDER BY is_flagship DESC, created_at ASC")
       .all()
       .map((r) => ({
         botId: String(r.bot_id),
         name: String(r.name),
         isFlagship: Number(r.is_flagship) === 1,
         status: String(r.status),
+        kind: String(r.kind ?? "agent") === "tool_carrier" ? "tool_carrier" : "agent",
       }));
   }
 
@@ -634,6 +641,12 @@ export class M1ProjectsStore {
     return rows.map((r) => this.buildProjectSummary(r, ctx));
   }
 
+  /** Side-effect-free project status read (used by runtime-binding / archive guards). */
+  getProjectStatusById(projectId: string): string | null {
+    const row = this.db.prepare("SELECT status FROM sf_projects WHERE project_id = ?").get(projectId);
+    return row ? String(row.status) : null;
+  }
+
   getProjectDetail(projectKey: string): ProjectDetailView | null {
     const row = this.db.prepare("SELECT * FROM sf_projects WHERE key = ? OR project_id = ?").get(projectKey, projectKey);
     if (!row) return null;
@@ -675,12 +688,13 @@ export class M1ProjectsStore {
     const questionTickets = this.listQuestionTickets({ projectId, limit: 50 });
     const memberships = this.db
       .prepare(
-        `SELECT m.*, b.name AS bot_name, st.name AS stream_name,
+        `SELECT m.*, b.name AS bot_name, st.name AS stream_name, rn.name AS runtime_node_name,
                 s.session_id AS host_session_id, s.title AS session_title, s.status AS session_status
          FROM sf_project_memberships m
          LEFT JOIN sf_bots b ON b.bot_id = m.bot_id
          LEFT JOIN sf_streams st ON st.stream_id = m.stream_id
          LEFT JOIN sf_sessions s ON s.session_uid = m.session_uid
+         LEFT JOIN sf_runtime_nodes rn ON rn.node_id = m.runtime_node_id
          WHERE m.project_id = ? AND m.status = 'active'
          ORDER BY CASE m.role WHEN 'pm' THEN 0 WHEN 'leader' THEN 1 ELSE 2 END, m.created_at ASC`,
       )
@@ -837,6 +851,18 @@ export class M1ProjectsStore {
            WHERE project_id = ?`,
         )
         .run(nextName, nextType, nextContentKind, nextStatus, nextArchivedAt, now, pid);
+      if (nextStatus === "archived") {
+        // Archived projects must never retain active remote-runtime bindings: otherwise
+        // sf_project_memberships.runtime_node_id (ON DELETE RESTRICT) permanently blocks
+        // removing that runtime node even though the project is no longer routable.
+        this.db
+          .prepare(
+            `UPDATE sf_project_memberships
+             SET runtime_node_id = NULL, updated_at = ?
+             WHERE project_id = ? AND runtime_node_id IS NOT NULL`,
+          )
+          .run(now, pid);
+      }
       return pid;
     });
     if (!projectId) return null;
@@ -854,6 +880,20 @@ export class M1ProjectsStore {
       const projectId = String(proj.project_id);
       const key = String(proj.key);
       const name = String(proj.name);
+
+      // sf_station_tasks.project_id/room_id/membership_id are intentionally soft references.
+      // Remove all tasks tied to this project (including legacy rows with NULL project_id but
+      // a project room/membership) so they cannot keep an otherwise removable runtime node busy.
+      const stationTaskRes = this.db
+        .prepare(
+          `DELETE FROM sf_station_tasks
+           WHERE project_id = ?
+              OR room_id IN (SELECT room_id FROM sf_rooms WHERE project_id = ?)
+              OR membership_id IN (SELECT membership_id FROM sf_project_memberships WHERE project_id = ?)`,
+        )
+        .run(projectId, projectId, projectId);
+
+      LibraryStore.detachProject(this.db, projectId);
 
       // Ordered FK-safe cleanup across all 11 tables referencing sf_projects (ZERO memory.sqlite deletion!)
       const sessRes = this.db
@@ -939,6 +979,7 @@ export class M1ProjectsStore {
         removedKeyResults: Number(krRes.changes),
         removedKrDeliveries: Number(deliveryRes.changes),
         removedKrProposals: Number(proposalRes.changes),
+        removedStationTasks: Number(stationTaskRes.changes),
         archivedRooms: Number(roomRes.changes),
         detachedTickets: Number(ticketRes.changes),
       };
@@ -1095,7 +1136,7 @@ export class M1ProjectsStore {
       if (cleanBotId === null) {
         this.db
           .prepare(
-            "UPDATE sf_project_memberships SET status = 'inactive', updated_at = ? WHERE project_id = ? AND stream_id = ? AND role = 'leader' AND status = 'active'",
+            "UPDATE sf_project_memberships SET status = 'inactive', runtime_node_id = NULL, updated_at = ? WHERE project_id = ? AND stream_id = ? AND role = 'leader' AND status = 'active'",
           )
           .run(now, pid, streamId);
       } else {
@@ -1111,7 +1152,7 @@ export class M1ProjectsStore {
         } else {
           this.db
             .prepare(
-              "UPDATE sf_project_memberships SET status = 'inactive', updated_at = ? WHERE project_id = ? AND stream_id = ? AND role = 'leader' AND status = 'active'",
+              "UPDATE sf_project_memberships SET status = 'inactive', runtime_node_id = NULL, updated_at = ? WHERE project_id = ? AND stream_id = ? AND role = 'leader' AND status = 'active'",
             )
             .run(now, pid, streamId);
           const validSess =
@@ -1174,7 +1215,7 @@ export class M1ProjectsStore {
         if (nextBot === null) {
           this.db
             .prepare(
-              "UPDATE sf_project_memberships SET status = 'inactive', updated_at = ? WHERE project_id = ? AND role = 'pm' AND status = 'active'",
+            "UPDATE sf_project_memberships SET status = 'inactive', runtime_node_id = NULL, updated_at = ? WHERE project_id = ? AND role = 'pm' AND status = 'active'",
             )
             .run(now, pid);
         }
@@ -1595,6 +1636,12 @@ export class M1ProjectsStore {
             effectiveCloseReason,
             uid,
           );
+        if (input.host === "dsh") {
+          this.db
+            .prepare("UPDATE sf_timeline_links SET session_uid = ? WHERE dsh_session_id = ? AND session_uid IS NULL")
+            .run(uid, input.sessionId);
+          this.refreshSessionTimelineSummary(uid, now);
+        }
         return uid;
       }
 
@@ -1621,6 +1668,12 @@ export class M1ProjectsStore {
           closedAt,
           effectiveCloseReason,
         );
+      if (input.host === "dsh") {
+        this.db
+          .prepare("UPDATE sf_timeline_links SET session_uid = ? WHERE dsh_session_id = ? AND session_uid IS NULL")
+          .run(newUid, input.sessionId);
+        this.refreshSessionTimelineSummary(newUid, now);
+      }
       return newUid;
     });
 
@@ -1785,6 +1838,29 @@ export class M1ProjectsStore {
           throw new Error("INVALID_STREAM: 所选工作线不属于目标项目");
         }
       }
+      // A session bound to an active seat may not be re-owned here: its project and stream are
+      // determined by the seat (membership). Only an exact no-op (same project + same stream) is
+      // allowed; any other claim would leave the seat pointing at a session owned elsewhere.
+      const seatBound = this.db
+        .prepare(
+          `SELECT membership_id, project_id, stream_id, role FROM sf_project_memberships
+           WHERE session_uid = ? AND status = 'active' ORDER BY created_at ASC, membership_id ASC`,
+        )
+        .all(sessionUid);
+      for (const seat of seatBound) {
+        const seatProject = String(seat.project_id);
+        const seatStream = seat.stream_id === null || seat.stream_id === undefined ? null : String(seat.stream_id);
+        if (seatProject !== projectId) {
+          throw new Error(
+            `SESSION_ROLE_BOUND: 会话已绑定岗位 ${String(seat.membership_id)}（${String(seat.role)}）且属于其他项目，请先在花名册中移出或改绑该岗位`,
+          );
+        }
+        if (seatStream !== normalizedStreamId) {
+          throw new Error(
+            `SESSION_ROLE_BOUND: 会话已绑定岗位 ${String(seat.membership_id)}（${String(seat.role)}），其工作线由花名册决定，不能在此改派；请先在花名册中改绑或移出该岗位`,
+          );
+        }
+      }
       const now = nowIso();
       this.db
         .prepare("UPDATE sf_sessions SET project_id = ?, stream_id = ?, last_seen_at = ? WHERE session_uid = ?")
@@ -1805,6 +1881,21 @@ export class M1ProjectsStore {
       const pid = String(proj.project_id);
       const row = this.db.prepare("SELECT stream_id FROM sf_streams WHERE stream_id = ? AND project_id = ?").get(streamId, pid);
       if (!row) return false;
+      // Memberships have stream_id ON DELETE SET NULL, but the leader role CHECK forbids a
+      // NULL stream and active-slot uniqueness rejects project-level duplicates. Remove every
+      // membership scoped to this deleted stream (including historical inactive leaders) first;
+      // dropping these rows also releases runtime_node_id. Question tickets keep their history
+      // but lose only the stream binding (same SET NULL semantics as the FK).
+      this.db
+        .prepare(
+          `DELETE FROM sf_station_tasks
+           WHERE membership_id IN (
+             SELECT membership_id FROM sf_project_memberships WHERE project_id = ? AND stream_id = ?
+           )`,
+        )
+        .run(pid, streamId);
+      this.db.prepare("DELETE FROM sf_project_memberships WHERE project_id = ? AND stream_id = ?").run(pid, streamId);
+      this.db.prepare("UPDATE sf_question_tickets SET stream_id = NULL WHERE stream_id = ?").run(streamId);
       this.db.prepare("UPDATE sf_sessions SET stream_id = NULL, last_seen_at = ? WHERE stream_id = ?").run(nowIso(), streamId);
       this.db.prepare("UPDATE sf_project_roots SET stream_id = NULL WHERE stream_id = ?").run(streamId);
       this.db.prepare("DELETE FROM sf_stream_progress_weights WHERE stream_id = ?").run(streamId);
@@ -1818,6 +1909,15 @@ export class M1ProjectsStore {
       const sess = this.db.prepare("SELECT session_uid FROM sf_sessions WHERE session_uid = ?").get(sessionUid);
       if (!sess) return false;
       const now = nowIso();
+      // Taking a session out of its project also releases every active seat that pins it, and
+      // the legacy `sf_streams.leader_session_uid` mirror. Otherwise an active membership would
+      // still point at a project-less session and later steering would be routed across projects.
+      this.db
+        .prepare("UPDATE sf_project_memberships SET session_uid = NULL, updated_at = ? WHERE session_uid = ? AND status = 'active'")
+        .run(now, sessionUid);
+      this.db
+        .prepare("UPDATE sf_streams SET leader_session_uid = NULL WHERE leader_session_uid = ?")
+        .run(sessionUid);
       this.db
         .prepare("UPDATE sf_sessions SET project_id = NULL, stream_id = NULL, last_seen_at = ? WHERE session_uid = ?")
         .run(now, sessionUid);
@@ -1832,11 +1932,27 @@ export class M1ProjectsStore {
   switchSessionBot(sessionUid: string, botId: string): SessionView | null {
     const ok = inImmediateTx(this.db, () => {
       const sess = this.db.prepare("SELECT session_uid, bot_id FROM sf_sessions WHERE session_uid = ?").get(sessionUid);
-      const bot = this.db.prepare("SELECT bot_id FROM sf_bots WHERE bot_id = ? AND status = 'active'").get(botId);
+      const bot = this.db
+        .prepare("SELECT bot_id FROM sf_bots WHERE bot_id = ? AND status = 'active' AND kind = 'agent'")
+        .get(botId);
       if (!sess || !bot) return false;
       const now = nowIso();
       const prevBotId = String(sess.bot_id);
       if (prevBotId !== botId) {
+        // Switching the BOT of a seat-bound session would tear `membership.bot_id == session.bot_id`.
+        // The roster is the single owner of role seats, so refuse and point there instead of
+        // silently leaving a seat pointing at a session of another BOT.
+        const seat = this.db
+          .prepare(
+            `SELECT membership_id, bot_id, role FROM sf_project_memberships
+             WHERE session_uid = ? AND status = 'active' ORDER BY created_at ASC, membership_id ASC LIMIT 1`,
+          )
+          .get(sessionUid);
+        if (seat && String(seat.bot_id) !== botId) {
+          throw new Error(
+            `SESSION_ROLE_BOUND: 该会话已绑定岗位 ${String(seat.membership_id)}（${String(seat.role)}，BOT ${String(seat.bot_id)}），不能在会话归属中直接更换执行 BOT；请先在花名册中移出或改绑该岗位`,
+          );
+        }
         // Release any active single-writer lock held by this session on the previous BOT
         this.db
           .prepare(
@@ -1898,9 +2014,7 @@ export class M1ProjectsStore {
         );
 
       if (sessionUid) {
-        this.db
-          .prepare("UPDATE sf_sessions SET timeline_summary_json = ?, last_seen_at = ? WHERE session_uid = ?")
-          .run(metricsJson, now, sessionUid);
+        this.refreshSessionTimelineSummary(sessionUid, now);
       }
     });
 
@@ -1908,6 +2022,56 @@ export class M1ProjectsStore {
       .prepare("SELECT * FROM sf_timeline_links WHERE dsh_session_id = ? AND dsh_tree_id = ?")
       .get(params.dshSessionId, params.dshTreeId)!;
     return this.mapTimelineLinkRow(row);
+  }
+
+  /**
+   * O-05: remove one DSH timeline tree link and recompute the session summary from the remaining
+   * trees. When the last tree is removed the summary becomes the canonical empty measure instead
+   * of a stale ghost summary. Returns whether a link row was actually deleted.
+   */
+  removeTimelineTree(params: { readonly dshSessionId: string; readonly dshTreeId: string }): boolean {
+    const now = nowIso();
+    return inImmediateTx(this.db, () => {
+      const row = this.db
+        .prepare("SELECT session_uid FROM sf_timeline_links WHERE dsh_session_id = ? AND dsh_tree_id = ?")
+        .get(params.dshSessionId, params.dshTreeId) as { session_uid?: unknown } | undefined;
+      if (!row) return false;
+      const del = this.db
+        .prepare("DELETE FROM sf_timeline_links WHERE dsh_session_id = ? AND dsh_tree_id = ?")
+        .run(params.dshSessionId, params.dshTreeId);
+      if (Number(del.changes ?? 0) === 0) return false;
+      let sessionUid =
+        row.session_uid === null || row.session_uid === undefined ? null : String(row.session_uid);
+      if (!sessionUid) {
+        const sess = this.getSessionByHostId("dsh", params.dshSessionId);
+        sessionUid = sess?.sessionUid ?? null;
+      }
+      if (sessionUid) this.refreshSessionTimelineSummary(sessionUid, now, true);
+      return true;
+    });
+  }
+
+  /**
+   * Recompute the session-level summary from every timeline tree currently attached to the
+   * session. Keeping this read/aggregation in one helper means both `upsertTimelineLink`
+   * (later updates) and `upsertSession` (late registration backfill) use the same definition.
+   */
+  private refreshSessionTimelineSummary(sessionUid: string, now: string, clearIfEmpty = false): void {
+    const rows = this.db
+      .prepare("SELECT metrics_json FROM sf_timeline_links WHERE session_uid = ? ORDER BY dsh_tree_id ASC")
+      .all(sessionUid);
+    if (rows.length === 0) {
+      if (!clearIfEmpty) return;
+      const empty = aggregateTimelineMeasures([]);
+      this.db
+        .prepare("UPDATE sf_sessions SET timeline_summary_json = ?, last_seen_at = ? WHERE session_uid = ?")
+        .run(JSON.stringify(empty), now, sessionUid);
+      return;
+    }
+    const summary = aggregateTimelineMeasures(rows.map((r) => parseTimelineMeasure(r.metrics_json)));
+    this.db
+      .prepare("UPDATE sf_sessions SET timeline_summary_json = ?, last_seen_at = ? WHERE session_uid = ?")
+      .run(JSON.stringify(summary), now, sessionUid);
   }
 
   upsertPresence(params: {
@@ -2230,6 +2394,32 @@ export class M1ProjectsStore {
           )
           .all(roomId, clamped);
     return rows.reverse().map((r) => mapRoomMessageRow(r));
+  }
+
+  /**
+   * Wave2 outbox startup reconciliation: room messages that were committed with
+   * `delivery_status='pending'` but whose `dispatch_steering_message` effect never ran (crash
+   * between the transaction commit and the outbox flush). `createdBefore` limits the scan to rows
+   * created before this host instance booted, so in-process messages are never double-dispatched.
+   */
+  listPendingRoomMessages(limit: number = 20, createdBefore?: string): readonly RoomMessageView[] {
+    const clamped = Math.max(1, Math.min(100, Math.floor(limit)));
+    const before = typeof createdBefore === "string" && createdBefore.trim().length > 0
+      ? createdBefore.trim()
+      : null;
+    const baseSql =
+      `SELECT m.*, b.name AS bot_name
+       FROM sf_room_messages m
+       LEFT JOIN sf_bots b ON b.bot_id = m.bot_id
+       WHERE m.delivery_status = 'pending'`;
+    const rows = before
+      ? this.db
+          .prepare(`${baseSql} AND m.created_at < ? ORDER BY m.created_at ASC, m.rowid ASC LIMIT ?`)
+          .all(before, clamped)
+      : this.db
+          .prepare(`${baseSql} ORDER BY m.created_at ASC, m.rowid ASC LIMIT ?`)
+          .all(clamped);
+    return rows.map((r) => mapRoomMessageRow(r));
   }
 
   /**

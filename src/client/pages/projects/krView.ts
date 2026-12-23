@@ -19,15 +19,15 @@ export interface KrLifecycleMeta {
 
 export const KR_LIFECYCLE_META: Readonly<Record<KrLifecycleDto, KrLifecycleMeta>> = {
   legacy_unreviewed: {
-    label: "AI 创建 · 待您补审",
+    label: "旧版待确认",
     tone: "warn",
-    hint: "旧版 KR 尚未经 Owner 补审认可，不计达成，也不计正式进度",
+    hint: "旧版自动生成，确认后计入进度",
   },
-  active: { label: "待交付", tone: "accent", hint: "Owner 已认可 KR 定义，等待提交交付证据" },
-  pending_acceptance: { label: "待验收", tone: "warn", hint: "已有待验收交付证据，等待 Owner 验收" },
-  achieved: { label: "已达成", tone: "ok", hint: "Owner 验收通过（仅 Owner 验收才可达成）" },
-  rework: { label: "需返工", tone: "danger", hint: "交付证据被 Owner 退回，需返工后重新提交" },
-  retired: { label: "已退役", tone: "neutral", hint: "已软退役，保留历史与证据，不计正式达成" },
+  active: { label: "待交付", tone: "accent", hint: "关键成果已确认，等待提交交付" },
+  pending_acceptance: { label: "待验收", tone: "warn", hint: "已有交付待验收" },
+  achieved: { label: "已达成", tone: "ok", hint: "已验收通过" },
+  rework: { label: "需返工", tone: "danger", hint: "交付已退回，待重新提交" },
+  retired: { label: "已归档", tone: "neutral", hint: "已归档，不计入进度" },
 };
 
 export const KR_FORMAL_LIFECYCLES: readonly KrLifecycleDto[] = [
@@ -94,8 +94,8 @@ export const KR_KIND_LABEL: Readonly<Record<KrDeliveryKindDto, string>> = {
 };
 
 export const KR_KIND_HINT: Readonly<Record<KrDeliveryKindDto, string>> = {
-  link: "仅接受 http/https URL（不抓取链接内容，由 Owner 人工审阅）",
-  path: "可使用本项目各会话自身工作区内的真实文件，或 Owner 额外配置的成果区目录内文件（相对路径或成果区内绝对路径）；只校验引用并记录 SHA-256，不复制文件",
+  link: "支持 http/https 链接，由我人工审阅",
+  path: "可填写会话工作区或成果区内的文件路径，不复制文件",
 };
 
 export const KR_DELIVERY_LIFECYCLE_LABEL: Readonly<Record<string, string>> = {
@@ -130,7 +130,7 @@ export function krProposalStatusLabel(status: string): string {
   if (status === "proposed") return "待你认可";
   if (status === "approved") return "已认可";
   if (status === "rejected") return "已拒绝";
-  if (status === "superseded") return "已被新提案替代";
+  if (status === "superseded") return "已替代";
   if (status === "withdrawn") return "已撤回";
   return status;
 }
@@ -138,13 +138,13 @@ export function krProposalStatusLabel(status: string): string {
 export function krProposedByLabel(kind: string | null | undefined, id: string | null | undefined): string {
   const who = id && id.trim() ? id : "未知";
   if (kind === "bot") return `BOT 提议 · ${who}`;
-  if (kind === "panel") return `面板记录 · ${who}`;
-  if (kind === "human") return `人工作为 · ${who}`;
+  if (kind === "panel") return `系统 · ${who}`;
+  if (kind === "human") return `手动创建 · ${who}`;
   return who;
 }
 
 export function krRequiredKindsLabel(kinds: readonly string[] | undefined | null): string {
-  const list = (kinds ?? []).map((k) => `${krKindLabel(k)}（${k}）`);
+  const list = (kinds ?? []).map((k) => krKindLabel(k));
   return list.length > 0 ? list.join(" + ") : "未声明";
 }
 
@@ -155,16 +155,7 @@ export function formatKrBytes(bytes: number | null | undefined): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
-export function formatKrTime(iso: string | null | undefined): string {
-  if (!iso) return "";
-  const ms = Date.parse(iso);
-  if (!Number.isFinite(ms)) return iso;
-  try {
-    return new Date(ms).toLocaleString("zh-CN", { hour12: false });
-  } catch {
-    return iso;
-  }
-}
+export { formatLocalTime as formatKrTime } from "../../utils/format.ts";
 
 /** ISO instant → value for `<input type="datetime-local">` (local time, minute precision). */
 export function krIsoToLocalInput(iso: string | null | undefined): string {

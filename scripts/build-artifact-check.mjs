@@ -3,8 +3,12 @@
  * Build artifact integrity & purity gate (`scripts/build-artifact-check.mjs`).
  *
  * Verifies:
- *  1. `lib/index.js`, `lib/client.js`, `lib/index.d.ts`, `lib/migrations/**` exist & are non-empty.
- *  2. `lib/build-stamp.json` matches current `src/**` & `lib/*` SHA-256 fingerprints.
+ *  1. `lib/index.js`, `lib/client.js`, `lib/index.d.ts`, `lib/test-exports.js`, `lib/migrations/**`
+ *     exist & are non-empty.
+ *  2. `lib/build-stamp.json` matches current `src/**` & `lib/*` SHA-256 fingerprints, and its
+ *     identity metadata (`packageVersion`, `gitCommit`, `gitDirty`, `buildId`, `builtAt`) is
+ *     internally consistent and agrees with package.json + the current git checkout when available.
+ *     Optional `--require-clean-git` also rejects stamps recorded from a dirty tree.
  *  3. `lib/client.js` has `__ModuleLoader__.load` + `id: "dsh-superfish"` + `return module.exports`,
  *     is CJS (no ESM `export`), contains ZERO `node:sqlite`/`node:fs`/`node:child_process`,
  *     contains ZERO `@deepseek-ai/dsh-client-ui-primitives`, and preserves `sidebar.panellist` + `"superfish"`.
@@ -14,11 +18,13 @@ import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { PLUGIN_DIR } from "./toolchain.mjs";
 import { artifactFingerprints, sourceTreeFingerprint } from "./fingerprint.mjs";
+import { readGitState, readPackageVersion, validateStampMetadata } from "./build-info.mjs";
 
 const LIB = join(PLUGIN_DIR, "lib");
 const STAMP_PATH = join(LIB, "build-stamp.json");
 const ID = "dsh-superfish";
 const failures = [];
+const requireCleanGit = process.argv.includes("--require-clean-git");
 
 function check(label, ok, detail = "") {
   if (ok) {
@@ -44,13 +50,25 @@ const hostPath = join(LIB, "index.js");
 const clientPath = join(LIB, "client.js");
 const dtsPath = join(LIB, "index.d.ts");
 const corpusWorkerPath = join(LIB, "corpus-worker.js");
+const stationWorkerPath = join(LIB, "station-worker.mjs");
+const avatarWorkerPath = join(LIB, "avatar-worker-v2.mjs");
+const avatarBridgePath = join(LIB, "avatar-bridge-mcp.mjs");
+const avatarCanaryPath = join(LIB, "avatar-canary-adapter.mjs");
+const avatarAclProbePath = join(LIB, "avatar-acl-probe.ps1");
+const testExportsPath = join(LIB, "test-exports.js");
 
 check("lib/index.js exists & non-empty", sizeOf(hostPath) > 0, `size=${sizeOf(hostPath)}`);
 check("lib/client.js exists & non-empty", sizeOf(clientPath) > 0, `size=${sizeOf(clientPath)}`);
 check("lib/index.d.ts exists & non-empty", sizeOf(dtsPath) > 0, `size=${sizeOf(dtsPath)}`);
 check("lib/corpus-worker.js exists & non-empty", sizeOf(corpusWorkerPath) > 0, `size=${sizeOf(corpusWorkerPath)}`);
+check("lib/station-worker.mjs exists & non-empty", sizeOf(stationWorkerPath) > 0, `size=${sizeOf(stationWorkerPath)}`);
+check("lib/avatar-worker-v2.mjs exists & non-empty", sizeOf(avatarWorkerPath) > 0, `size=${sizeOf(avatarWorkerPath)}`);
+check("lib/avatar-bridge-mcp.mjs exists & non-empty", sizeOf(avatarBridgePath) > 0, `size=${sizeOf(avatarBridgePath)}`);
+check("lib/avatar-canary-adapter.mjs exists & non-empty", sizeOf(avatarCanaryPath) > 0, `size=${sizeOf(avatarCanaryPath)}`);
+check("lib/avatar-acl-probe.ps1 exists & non-empty", sizeOf(avatarAclProbePath) > 0, `size=${sizeOf(avatarAclProbePath)}`);
+check("lib/test-exports.js (non-shipped test artifact) exists & non-empty", sizeOf(testExportsPath) > 0, `size=${sizeOf(testExportsPath)}`);
 
-// The full shipped migration set (25 SQL files / 3 databases: control 14, memory 8, corpus 3). Every one of these MUST be present
+// The full shipped migration set (58 SQL files / 3 databases: control 45, memory 9, corpus 4). Every one of these MUST be present
 // in `lib/migrations/` — a missing file silently degrades a fresh install to an older schema, so
 // this list is part of the artifact fingerprint contract, not a convenience.
 const requiredMigrations = [
@@ -68,6 +86,37 @@ const requiredMigrations = [
   "migrations/control/0012_v30_steering_delivery_honesty.sql",
   "migrations/control/0013_v31_kr_governance.sql",
   "migrations/control/0014_v31_patrol_followups.sql",
+  "migrations/control/0015_v32_remote_station.sql",
+  "migrations/control/0016_v33_membership_runtime.sql",
+  "migrations/control/0017_v34_root_unbind_integrity.sql",
+  "migrations/control/0018_v35_storage_perf_indexes.sql",
+  "migrations/control/0019_v35_store_schema_adoption.sql",
+  "migrations/control/0020_v36_delegations.sql",
+  "migrations/control/0021_v37_tool_carrier_bot.sql",
+  "migrations/control/0022_v37_tool_carrier_grants_audit.sql",
+  "migrations/control/0023_v38_avatar_phase1.sql",
+  "migrations/control/0024_v39_avatar_phase1b.sql",
+  "migrations/control/0025_v40_companion_self.sql",
+  "migrations/control/0026_v41_companion_action_capabilities.sql",
+  "migrations/control/0027_v42_companion_attempts.sql",
+  "migrations/control/0028_v43_companion_core_memory.sql",
+  "migrations/control/0029_v44_companion_thread_summaries.sql",
+  "migrations/control/0030_v45_companion_capability_registry.sql",
+  "migrations/control/0031_v46_companion_record_validity.sql",
+  "migrations/control/0032_v47_companion_capability_invocations.sql",
+  "migrations/control/0033_v48_companion_capability_owner_confirm.sql",
+  "migrations/control/0034_v49_companion_proposal_dismissals.sql",
+  "migrations/control/0035_v50_companion_summary_auto_policy.sql",
+  "migrations/control/0036_v51_companion_forgotten_messages.sql",
+  "migrations/control/0037_v52_companion_self_taints.sql",
+  "migrations/control/0038_v53_companion_summary_candidates.sql",
+  "migrations/control/0039_v54_companion_self_suggestions.sql",
+  "migrations/control/0040_v55_companion_forget_audit.sql",
+  "migrations/control/0041_v56_companion_model_call_audit.sql",
+  "migrations/control/0042_v57_companion_capability_grants.sql",
+  "migrations/control/0043_v58_companion_capability_grant_requests.sql",
+  "migrations/control/0044_v59_companion_purge.sql",
+  "migrations/control/0045_v60_companion_autonomy.sql",
   "migrations/memory/0001_v21_memory.sql",
   "migrations/memory/0002_v23_memory_hardening.sql",
   "migrations/memory/0003_v24_memory_sharing.sql",
@@ -76,14 +125,39 @@ const requiredMigrations = [
   "migrations/memory/0006_v26_perf_indexes.sql",
   "migrations/memory/0007_v29_admission_note_and_ai_delegation.sql",
   "migrations/memory/0008_v31_vault_trash.sql",
+  "migrations/memory/0009_v35_mem_access_retention.sql",
   "migrations/corpus/0001_v21_corpus.sql",
   "migrations/corpus/0003_v3_corpus_realtime_tiered.sql",
   "migrations/corpus/0004_v26_perf_indexes.sql",
+  "migrations/corpus/0005_v35_tool_stats_json_guard.sql",
 ];
+// The build-artifact contract is exactly: 10 build outputs (9 shipped runtime + 1 non-shipped
+// test-exports artifact) + 58 SQL migrations = 68 files.
+// `lib/build-stamp.json` (the manifest) and source maps are build metadata rather than independently
+// shipped runtime artifacts, so they stay outside this set. The generated tsconfig lives in the
+// git-ignored `.tmp/` directory (it embeds machine-specific absolute `typeRoots`), never in `lib/`.
+const requiredBuildArtifacts = [
+  "index.js",
+  "client.js",
+  "index.d.ts",
+  "corpus-worker.js",
+  "station-worker.mjs",
+  "avatar-worker-v2.mjs",
+  "avatar-bridge-mcp.mjs",
+  "avatar-canary-adapter.mjs",
+  "avatar-acl-probe.ps1",
+  "test-exports.js",
+];
+const requiredArtifacts = [...requiredBuildArtifacts, ...requiredMigrations];
 check(
-  "shipped migration manifest is complete (25 SQL files)",
-  requiredMigrations.length === 25,
-  `expected 25 migrations, manifest lists ${String(requiredMigrations.length)}`,
+  "build-artifact manifest is complete (68 files: 10 build outputs + 58 SQL migrations)",
+  requiredArtifacts.length === 68 && new Set(requiredArtifacts).size === 68,
+  `manifest lists ${String(requiredArtifacts.length)} entries / ${String(new Set(requiredArtifacts).size)} unique`,
+);
+check(
+  "shipped migration manifest is complete (58 SQL files)",
+  requiredMigrations.length === 58,
+  `expected 58 migrations, manifest lists ${String(requiredMigrations.length)}`,
 );
 for (const m of requiredMigrations) {
   check(`lib/${m} exists & non-empty`, sizeOf(join(LIB, m)) > 0);
@@ -117,12 +191,47 @@ for (const m of requiredMigrations) {
 const clientText = existsSync(clientPath) ? readFileSync(clientPath, "utf8") : "";
 const hostText = existsSync(hostPath) ? readFileSync(hostPath, "utf8") : "";
 const corpusWorkerText = existsSync(corpusWorkerPath) ? readFileSync(corpusWorkerPath, "utf8") : "";
+const stationWorkerText = existsSync(stationWorkerPath) ? readFileSync(stationWorkerPath, "utf8") : "";
+const avatarWorkerText = existsSync(avatarWorkerPath) ? readFileSync(avatarWorkerPath, "utf8") : "";
+const avatarBridgeText = existsSync(avatarBridgePath) ? readFileSync(avatarBridgePath, "utf8") : "";
+const avatarCanaryText = existsSync(avatarCanaryPath) ? readFileSync(avatarCanaryPath, "utf8") : "";
+const avatarAclProbeBuf = existsSync(avatarAclProbePath) ? readFileSync(avatarAclProbePath) : Buffer.alloc(0);
+const avatarAclProbeText = avatarAclProbeBuf.toString("utf8");
+const testExportsText = existsSync(testExportsPath) ? readFileSync(testExportsPath, "utf8") : "";
+const dtsText = existsSync(dtsPath) ? readFileSync(dtsPath, "utf8") : "";
 
 check(
   "client bundle carries __ModuleLoader__ envelope",
   clientText.includes("window.__ModuleLoader__.load")
     && clientText.includes(`id: "${ID}"`)
     && clientText.includes("return module.exports"),
+);
+check(
+  "avatar-bridge-mcp asset is standalone ESM with deferred-only tool + JSON-RPC protocol",
+  /\bexport\b/.test(avatarBridgeText)
+  && avatarBridgeText.includes("AVATAR_BRIDGE_MCP_VERSION")
+  && avatarBridgeText.includes("ask_local")
+  && avatarBridgeText.includes("status: \"deferred\"")
+  && avatarBridgeText.includes("bridgeManifestHash")
+  && !/from\s+["']\.\.?\//.test(avatarBridgeText),
+);
+check(
+  "avatar-canary-adapter asset is standalone ESM with real-adapter exports + canary marker",
+  /\bexport\b/.test(avatarCanaryText)
+  && avatarCanaryText.includes("SF_AVATAR_CANARY_OK")
+  && avatarCanaryText.includes("mcp__ask_local__ask_local")
+  && !/from\s+["']\.\.?\//.test(avatarCanaryText),
+);
+check(
+  "avatar-acl-probe asset is the UTF-8 BOM read-only NTFS ACL probe (PowerShell 5.1 safe)",
+  avatarAclProbeBuf.length > 0
+  && avatarAclProbeBuf[0] === 0xef && avatarAclProbeBuf[1] === 0xbb && avatarAclProbeBuf[2] === 0xbf
+  && avatarAclProbeText.includes("Read-only NTFS ACL probe")
+  && avatarAclProbeText.includes("AllowedSid")
+  && avatarAclProbeText.includes("reasonCodes")
+  && avatarAclProbeText.includes("unverifiable")
+  && !avatarAclProbeText.includes("Set-Acl")
+  && !avatarAclProbeText.includes("icacls"),
 );
 check(
   "client bundle is CJS factory (no top-level ESM export)",
@@ -150,23 +259,137 @@ check(
   "corpus-worker bundle is ESM exporting protocol version",
   /\bexport\b/.test(corpusWorkerText) && corpusWorkerText.includes("CORPUS_WORKER_PROTOCOL_VERSION"),
 );
+check(
+  "station-worker asset is the standalone thin worker (ESM protocol + version exports)",
+  /\bexport\b/.test(stationWorkerText)
+    && stationWorkerText.includes("WORKER_PROTOCOL")
+    && stationWorkerText.includes("WORKER_VERSION")
+    && !stationWorkerText.includes("from \"../")
+    && !stationWorkerText.includes("from '../"),
+);
+check(
+  "avatar-worker-v2 asset is standalone ESM with protocol 2/version/capability exports",
+  /\bexport\b/.test(avatarWorkerText)
+  && avatarWorkerText.includes("AVATAR_WORKER_PROTOCOL_VERSION")
+  && avatarWorkerText.includes("AVATAR_WORKER_V2_VERSION")
+  && avatarWorkerText.includes("AVATAR_WORKER_CAPABILITIES")
+  && !avatarWorkerText.includes("from \"../")
+  && !avatarWorkerText.includes("from '../"),
+);
+
+check(
+  "lib/tsconfig.build.json is not generated (machine-specific paths stay in git-ignored .tmp/)",
+  !existsSync(join(LIB, "tsconfig.build.json")),
+  "legacy lib/tsconfig.build.json found",
+);
+{
+  // Never ship build-machine roots or user-specific paths in the published bundles.
+  // Keep the marker list assembled from fragments so this checker's own source stays clean.
+  const machineSpecific = new RegExp(
+    [
+      "(?<![A-Za-z0-9_])I:[\\\\/]+app[\\\\/]",
+      "DSH-Home",
+      "dsh-build",
+      "[\\\\/]worktrees[\\\\/]",
+      "superfish" + "-工作区",
+      "codex" + "项目空间",
+      "MOGA" + "-src",
+      "superfish" + "-desktop-lab",
+      "155" + "96",
+    ].join("|"),
+  );
+  const shipped = [
+    ["lib/index.js", hostText],
+    ["lib/client.js", clientText],
+    ["lib/index.d.ts", dtsText],
+    ["lib/corpus-worker.js", corpusWorkerText],
+  ["lib/station-worker.mjs", stationWorkerText],
+    ["lib/avatar-worker-v2.mjs", avatarWorkerText],
+    ["lib/avatar-bridge-mcp.mjs", avatarBridgeText],
+    ["lib/avatar-canary-adapter.mjs", avatarCanaryText],
+    ["lib/avatar-acl-probe.ps1", avatarAclProbeText],
+    ["lib/test-exports.js", testExportsText],
+  ];
+  const leaked = shipped
+    .filter(([, text]) => machineSpecific.test(text))
+    .map(([name]) => name);
+  check(
+    "build artifacts contain no build-machine paths or personal roots",
+    leaked.length === 0,
+    `leaked: ${leaked.join(", ")}`,
+  );
+}
 
 // Verify build-stamp.json freshness
 if (!existsSync(STAMP_PATH)) {
   check("lib/build-stamp.json exists", false, "missing build-stamp.json");
 } else {
   const stamp = JSON.parse(readFileSync(STAMP_PATH, "utf8"));
+  const packageVersion = readPackageVersion(PLUGIN_DIR);
+  const gitState = readGitState(PLUGIN_DIR);
+  const metadataIssues = validateStampMetadata(stamp, {
+    packageVersion,
+    gitHead: gitState.head,
+    gitDirty: gitState.dirty,
+    requireCleanGit,
+  });
+  check(
+    "build-stamp identity metadata matches package.json + git checkout + buildId rule",
+    metadataIssues.length === 0,
+    metadataIssues.join("; "),
+  );
   const currentSrc = sourceTreeFingerprint(PLUGIN_DIR);
   check(
     "build-stamp src SHA-256 matches current src/**",
     stamp.src?.sha256 === currentSrc.sha256,
     `stamp=${stamp.src?.sha256?.slice(0, 12)} current=${currentSrc.sha256.slice(0, 12)}`,
   );
-  const currentArtifacts = artifactFingerprints(LIB, Object.keys(stamp.artifacts ?? {}));
-  for (const [name, expectedSha] of Object.entries(stamp.artifacts ?? {})) {
+  check(
+    "build-stamp src file count & byte total match current src/**",
+    stamp.src?.files === currentSrc.files && stamp.src?.bytes === currentSrc.bytes,
+    `stamp=${String(stamp.src?.files)}f/${String(stamp.src?.bytes)}B current=${currentSrc.files}f/${currentSrc.bytes}B`,
+  );
+  const stampedArtifacts =
+    stamp.artifacts && typeof stamp.artifacts === "object" && !Array.isArray(stamp.artifacts)
+      ? stamp.artifacts
+      : {};
+  const stampedKeys = Object.keys(stampedArtifacts);
+  const expectedSet = new Set(requiredArtifacts);
+  const missingArtifacts = requiredArtifacts.filter(
+    (name) => !Object.prototype.hasOwnProperty.call(stampedArtifacts, name),
+  );
+  const unexpectedArtifacts = stampedKeys.filter((name) => !expectedSet.has(name)).sort();
+  check(
+  "build-stamp artifact manifest equals the full 68-file build-artifact set",
+    missingArtifacts.length === 0 && unexpectedArtifacts.length === 0 && stampedKeys.length === requiredArtifacts.length,
+    `missing=[${missingArtifacts.join(", ")}] unexpected=[${unexpectedArtifacts.join(", ")}] stamped=${String(stampedKeys.length)}`,
+  );
+  const currentArtifacts = artifactFingerprints(LIB, requiredArtifacts);
+  check(
+  "build-stamp artifact manifest includes station-worker.mjs",
+  Object.prototype.hasOwnProperty.call(stampedArtifacts, "station-worker.mjs"),
+);
+check(
+  "build-stamp artifact manifest includes avatar-worker-v2.mjs",
+  Object.prototype.hasOwnProperty.call(stampedArtifacts, "avatar-worker-v2.mjs"),
+);
+check(
+  "build-stamp artifact manifest includes avatar-bridge-mcp.mjs",
+  Object.prototype.hasOwnProperty.call(stampedArtifacts, "avatar-bridge-mcp.mjs"),
+);
+check(
+  "build-stamp artifact manifest includes avatar-canary-adapter.mjs",
+  Object.prototype.hasOwnProperty.call(stampedArtifacts, "avatar-canary-adapter.mjs"),
+);
+check(
+  "build-stamp artifact manifest includes avatar-acl-probe.ps1",
+  Object.prototype.hasOwnProperty.call(stampedArtifacts, "avatar-acl-probe.ps1"),
+);
+  for (const name of requiredArtifacts) {
+    const expectedSha = stampedArtifacts[name];
     check(
       `artifact fingerprint matches: lib/${name}`,
-      expectedSha !== null && currentArtifacts[name] === expectedSha,
+      typeof expectedSha === "string" && expectedSha.length === 64 && currentArtifacts[name] === expectedSha,
     );
   }
 }

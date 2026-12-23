@@ -62,6 +62,28 @@ export const steeringStyles = `
 }
 .sf-chat-meta strong { color:var(--sf-ink); font-size:13px; }
 .sf-chat-meta time { font-size:11px; }
+.sf-chat-botname { font-size:11px; color:var(--sf-ink-3); }
+.sf-chat-hopbar {
+  flex:none; display:flex; flex-wrap:nowrap; align-items:center; justify-content:space-between; gap:8px;
+  min-width:0; padding:4px 8px 4px 12px; border-bottom:1px solid var(--sf-warn-border);
+  background:var(--sf-warn-soft); color:var(--sf-ink); font-size:12px; line-height:1.4;
+}
+.sf-chat-hopbar-text {
+  flex:1 1 auto; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
+  color:var(--sf-warn); font-weight:600;
+}
+.sf-chat-hopbar-actions { flex:none; display:flex; align-items:center; gap:2px; }
+.sf-chat-hopbar-actions .sf-btn { padding:4px 7px; }
+.sf-chat-hopbar-close { width:26px; min-height:26px; height:26px; padding:0; flex:none; }
+.sf-chat-hop-chip {
+  flex:none; display:inline-flex; align-items:center; min-height:22px; padding:2px 8px;
+  border:1px solid var(--sf-border); border-radius:999px; background:var(--sf-surface);
+  color:var(--sf-ink-3); font-size:11px; font-weight:550; line-height:1.4; white-space:nowrap;
+}
+.sf-chat-hop-chip:hover { color:var(--sf-ink-2); background:var(--sf-surface-well); border-color:var(--sf-border-strong); }
+.sf-chat-hop-note {
+  margin:0; max-width:100%; font-size:12px; line-height:1.55; color:var(--sf-warn); overflow-wrap:anywhere;
+}
 .sf-chat-bubble {
   max-width:100%; padding:9px 13px; background:var(--sf-surface); border:1px solid var(--sf-border);
   border-radius:3px 13px 13px; font-size:14px; line-height:1.65; color:var(--sf-ink);

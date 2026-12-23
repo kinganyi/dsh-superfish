@@ -6,7 +6,7 @@
  * all 11 v2.4 Project Role Governance, Bounded Steering & Cordis Lifecycle contracts
  * with both positive and negative/mutation assertions:
  *  T1.  Control v4 Schema, CHECK / partial UNIQUE constraints & schema_edition='v2.4-unified'
- *  T2.  Isolated `os.tmpdir()` production control.sqlite v3->v4 lossless migration rehearsal
+ *  T2.  Isolated synthetic control.sqlite v3->v4 lossless migration & membership backfill rehearsal
  *  T3.  `spawnRoleSession`: preset rule, graceful fallback, anti-race pre-upsert + rollback,
  *       strict `workspaceId` vs `cwd` mutual exclusion & `agents.withoutInitiator` enforcement
  *  T4.  Bounded anti-storm routing (`MAX_STEERING_HOPS=2`), monotonic hop anti-spoof,
@@ -22,9 +22,10 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { copyFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { dshHomeDir, PLUGIN_DIR, resolveDshSourceRoot } from "./toolchain.mjs";
 
@@ -32,7 +33,10 @@ const hostBundle = await import(pathToFileURL(join(PLUGIN_DIR, "lib", "index.js"
 const {
   applyForTest,
   buildSteeringToolDefinitions,
+  canonicalJson,
+  computeEventHash,
   createToolsEngineProxy,
+  GENESIS_HASH,
   MAX_STEERING_HOPS,
   openSqlite,
   PROJECT_ROLE_CONTEXT_NAME,
@@ -102,18 +106,6 @@ function safeRm(dir) {
   } catch {
     // Ignore transient Windows handle release
   }
-}
-
-function snapFile(filePath) {
-  if (!existsSync(filePath)) return { exists: false, size: -1, mtimeMs: -1 };
-  const s = statSync(filePath);
-  return { exists: true, size: s.size, mtimeMs: s.mtimeMs };
-}
-
-function resolveProdDataDir() {
-  const siblingProd = join(dirname(PLUGIN_DIR), "DSH-Home", ".dsh-data", "superfish");
-  if (existsSync(siblingProd)) return siblingProd;
-  return join(dirname(dshHomeDir()), ".dsh-data", "superfish");
 }
 
 function validateToolWithRealHost(def) {
@@ -706,7 +698,7 @@ await test("T1. Control v4 Schema, CHECK/partial UNIQUE constraints & sf_meta v2
     const edition = st.controlDb
       .prepare("SELECT value FROM sf_meta WHERE key = 'schema_edition'")
       .get();
-    assert.equal(String(edition?.value ?? ""), "v3.1-unified");
+  assert.equal(String(edition?.value ?? ""), "v3.2-unified");
 
     // Verify sf_project_memberships & sf_goal_proposals exist
     const tables = st.controlDb
@@ -837,41 +829,121 @@ await test("T1. Control v4 Schema, CHECK/partial UNIQUE constraints & sf_meta v2
   }
 });
 
-// ── T2: Isolated Production DB Copy v3 -> v4 Lossless Migration Rehearsal ────
-await test("T2. Isolated prod control.sqlite v3->v4 lossless migration & SuperFish自进化 PM backfill", () => {
-  const prodDir = resolveProdDataDir();
-  const prodControl = join(prodDir, "control.sqlite");
-  const prodMemory = join(prodDir, "memory.sqlite");
-  assert.ok(existsSync(prodControl), `Production control.sqlite expected at ${prodControl}`);
-
-  const lockFile = join(prodDir, ".superfish.lock");
-  const liveHostHoldingLock = existsSync(lockFile);
-  const watchFiles = [
-    prodControl,
-    ...(liveHostHoldingLock ? [] : [`${prodControl}-wal`, `${prodControl}-shm`]),
-    prodMemory,
-    ...(liveHostHoldingLock ? [] : [`${prodMemory}-wal`]),
-  ];
-  const beforeSnap = watchFiles.map((f) => [f, snapFile(f)]);
-
-  const copyDir = makeTempDir("t2-prod-rehearsal");
+// ── T2: Isolated Synthetic Control DB v3 -> v4 Lossless Migration Rehearsal (zero prod DB reads) ──
+await test("T2. Synthetic control.sqlite v3->v4 lossless migration & PM/leader membership backfill", () => {
+  const fixture = {
+    dir: makeTempDir("t2-synthetic-v3"),
+    projectId: "prj_t2_fixture",
+    projectKey: "t2-fixture",
+    projectName: "T2 合成升级夹具项目",
+    streamId: "str_t2_fixture",
+    streamKey: "t2-fixture-stream",
+    streamName: "T2 合成工作线",
+    pmBotId: "bot_t2_pm",
+    leaderBotId: "bot_t2_leader",
+    eventCount: 64,
+  };
   let st = null;
   try {
-    copyFileSync(prodControl, join(copyDir, "control.sqlite"));
-    if (existsSync(`${prodControl}-wal`)) {
-      copyFileSync(`${prodControl}-wal`, join(copyDir, "control.sqlite-wal"));
-    }
-    if (existsSync(prodMemory)) {
-      copyFileSync(prodMemory, join(copyDir, "memory.sqlite"));
-      if (existsSync(`${prodMemory}-wal`)) {
-        copyFileSync(`${prodMemory}-wal`, join(copyDir, "memory.sqlite-wal"));
+    // 1) Build a real v3 control.sqlite from the shipped 0001..0003 migrations only.
+    const fixtureDb = openSqlite(join(fixture.dir, "control.sqlite"), { profile: "control" });
+    try {
+      const controlMigrationsDir = join(PLUGIN_DIR, "lib", "migrations", "control");
+      const v3Migrations = readdirSync(controlMigrationsDir)
+        .filter((name) => /^000[1-3]_.*\.sql$/.test(name))
+        .sort();
+      assert.deepEqual(
+        v3Migrations.map((name) => Number.parseInt(name.slice(0, 4), 10)),
+        [1, 2, 3],
+        "synthetic fixture must start from shipped control migrations v1..v3",
+      );
+      for (const migrationName of v3Migrations) {
+        const version = Number.parseInt(migrationName.slice(0, 4), 10);
+        const sql = readFileSync(join(controlMigrationsDir, migrationName), "utf8").replace(/\r\n/g, "\n");
+        fixtureDb.exec(sql);
+        const checksum = createHash("sha256").update(sql, "utf8").digest("hex");
+        fixtureDb
+          .prepare("INSERT INTO sf_migrations (version, name, checksum, applied_at) VALUES (?, ?, ?, ?)")
+          .run(version, migrationName, checksum, "2026-01-01T00:00:00.000Z");
+        fixtureDb.exec(`PRAGMA user_version = ${String(version)}`);
       }
+      const v3Edition = fixtureDb.prepare("SELECT value FROM sf_meta WHERE key = 'schema_edition'").get();
+      assert.equal(String(v3Edition?.value ?? ""), "v2.3-unified");
+      const preTables = fixtureDb
+        .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('sf_project_memberships','sf_goal_proposals')")
+        .all();
+      assert.equal(preTables.length, 0, "synthetic v3 fixture must predate the v2.4 membership/goal tables");
+
+      const now = "2026-01-01T00:00:00.000Z";
+      const insertBot = fixtureDb.prepare(
+        `INSERT INTO sf_bots (bot_id, name, scope_kind, scope_id, status, is_flagship, active_version, avoid_frozen, created_at)
+         VALUES (?, ?, 'org', 'org:t2-fixture', 'active', 0, 1, 0, ?)`,
+      );
+      insertBot.run(fixture.pmBotId, "T2 合成项目经理", now);
+      insertBot.run(fixture.leaderBotId, "T2 合成工作线负责人", now);
+      fixtureDb.prepare(
+        `INSERT INTO sf_projects (project_id, key, name, type, status, default_bot_id, created_at, updated_at)
+         VALUES (?, ?, ?, 'code', 'active', ?, ?, ?)`,
+      ).run(fixture.projectId, fixture.projectKey, fixture.projectName, fixture.pmBotId, now, now);
+      fixtureDb.prepare(
+        `INSERT INTO sf_streams (stream_id, project_id, key, name, status, leader_bot_id, created_at)
+         VALUES (?, ?, ?, ?, 'active', ?, ?)`,
+      ).run(fixture.streamId, fixture.projectId, fixture.streamKey, fixture.streamName, fixture.leaderBotId, now);
+
+      // Deterministic 64-event hash chain: a real ledger to prove the v3->v4 upgrade preserves it.
+      const insertEvent = fixtureDb.prepare(
+        `INSERT INTO sf_events (event_id, ts, type, payload, cause_event_id, refs, schema, trace, prev_hash, hash, actor, subject)
+         VALUES (?, ?, ?, ?, ?, ?, 'sfevt@1', ?, ?, ?, ?, ?)`,
+      );
+      let prevHash = GENESIS_HASH;
+      let prevEventId = null;
+      for (let i = 0; i < fixture.eventCount; i += 1) {
+        const eventId = `evt_t2_fixture_${String(i).padStart(4, "0")}`;
+        const ts = new Date(Date.UTC(2026, 0, 1, 0, 0, i)).toISOString();
+        const type = "t2.fixture.synthetic";
+        const actor = { kind: "system", id: "fixture:t2-synthetic" };
+        const subject = { kind: "project", id: fixture.projectId };
+        const payload = { index: i, fixture: "t2-v3-v4" };
+        const refs = [{ kind: "project", id: fixture.projectId }];
+        const trace = { trace_id: `trace_t2_fixture_${String(i).padStart(4, "0")}` };
+        const hash = computeEventHash({
+          event_id: eventId,
+          ts,
+          type,
+          actor,
+          subject,
+          payload,
+          cause_event_id: prevEventId,
+          refs,
+          schema: "sfevt@1",
+          trace,
+          prev_hash: prevHash,
+        });
+        insertEvent.run(
+          eventId,
+          ts,
+          type,
+          canonicalJson(payload),
+          prevEventId,
+          canonicalJson(refs),
+          canonicalJson(trace),
+          prevHash,
+          hash,
+          canonicalJson(actor),
+          canonicalJson(subject),
+        );
+        prevHash = hash;
+        prevEventId = eventId;
+      }
+    } finally {
+      fixtureDb.close();
     }
 
-    st = SqliteStorage.open({ dataDir: copyDir });
+    // 2) Boot the real storage layer on the synthetic v3 dir: migrations v4..latest must run losslessly.
+    st = SqliteStorage.open({ dataDir: fixture.dir });
     const mig = st.getMigrationHealth();
     assert.equal(mig.control.ok, true);
-    assert.ok(mig.control.version >= 6, `Migrated prod copy must reach Control DB >= v6, got ${mig.control.version}`);
+    assert.ok(mig.control.version >= 6, `Migrated fixture must reach Control DB >= v6, got ${mig.control.version}`);
 
     const fk = st.controlDb.prepare("PRAGMA foreign_key_check").all();
     assert.equal(fk.length, 0, `foreign_key_check must be empty: ${JSON.stringify(fk.slice(0, 5))}`);
@@ -880,41 +952,58 @@ await test("T2. Isolated prod control.sqlite v3->v4 lossless migration & SuperFi
 
     const chain = verifyEventChain(st.iterateAllEvents());
     assert.equal(chain.ok, true, `sf_events hash-chain broken: ${chain.reason}`);
-    assert.ok(chain.verified >= 32743, `Expected >= 32743 events verified, got ${chain.verified}`);
+    assert.equal(chain.verified, fixture.eventCount, `expected ${fixture.eventCount} verified synthetic events, got ${chain.verified}`);
+    assert.equal(chain.total, fixture.eventCount);
     assert.equal(chain.verified, chain.total);
 
     const edition = st.controlDb.prepare("SELECT value FROM sf_meta WHERE key = 'schema_edition'").get();
-    assert.equal(String(edition?.value ?? ""), "v3.1-unified");
+    assert.equal(String(edition?.value ?? ""), "v3.2-unified");
 
-    // Verify `SuperFish自进化` PM auto-backfilled into `sf_project_memberships`
-    const sfProj = st.controlDb
-      .prepare("SELECT project_id, default_bot_id FROM sf_projects WHERE name = 'SuperFish自进化'")
-      .get();
-    assert.ok(sfProj && sfProj.default_bot_id, "Production DB must contain SuperFish自进化 with default_bot_id");
+    const projectRow = st.controlDb
+      .prepare("SELECT project_id, name, default_bot_id FROM sf_projects WHERE project_id = ?")
+      .get(fixture.projectId);
+    assert.ok(projectRow, "synthetic v3 project must survive the migration");
+    assert.equal(String(projectRow.name), fixture.projectName);
+    assert.equal(String(projectRow.default_bot_id), fixture.pmBotId);
+
+    // v2.4 backfill: existing project.default_bot_id -> active PM (super-agent-pm)
     const pmRow = st.controlDb
       .prepare(
-        `SELECT membership_id, bot_id, role, preset_id, status, stream_id
+        `SELECT membership_id, bot_id, role, preset_id, status, stream_id, assigned_by
          FROM sf_project_memberships
          WHERE project_id = ? AND role = 'pm' AND status = 'active'`,
       )
-      .get(sfProj.project_id);
-    assert.ok(pmRow, "SuperFish自进化 PM must be auto-backfilled into sf_project_memberships");
-    assert.equal(pmRow.bot_id, sfProj.default_bot_id);
+      .get(fixture.projectId);
+    assert.ok(pmRow, "synthetic project default bot must be backfilled as active PM");
+    assert.equal(pmRow.bot_id, fixture.pmBotId);
     assert.equal(pmRow.preset_id, "super-agent-pm");
     assert.equal(pmRow.stream_id, null);
+    assert.equal(pmRow.assigned_by, "migration_v24");
 
-    console.log(`    ↳ prod v3->v4 rehearsal: events=${chain.verified}/${chain.total}, fk=0, SuperFish自进化 PM=${pmRow.bot_id} (preset=${pmRow.preset_id})`);
+    // v2.4 backfill: existing stream.leader_bot_id -> active leader (super-agent-pm)
+    const leaderRow = st.controlDb
+      .prepare(
+        `SELECT membership_id, bot_id, role, preset_id, status, stream_id, assigned_by
+         FROM sf_project_memberships
+         WHERE project_id = ? AND stream_id = ? AND role = 'leader' AND status = 'active'`,
+      )
+      .get(fixture.projectId, fixture.streamId);
+    assert.ok(leaderRow, "synthetic stream leader bot must be backfilled as active leader");
+    assert.equal(leaderRow.bot_id, fixture.leaderBotId);
+    assert.equal(leaderRow.preset_id, "super-agent-pm");
+    assert.equal(leaderRow.stream_id, fixture.streamId);
+    assert.equal(leaderRow.assigned_by, "migration_v24");
+
+    console.log(
+      `    ↳ synthetic v3->v4 rehearsal: events=${chain.verified}/${chain.total}, fk=0, PM=${pmRow.bot_id}, leader=${leaderRow.bot_id} (preset=${pmRow.preset_id})`,
+    );
   } finally {
     try {
       st?.close();
     } catch {
       /* ignore */
     }
-    safeRm(copyDir);
-  }
-
-  for (const [f, before] of beforeSnap) {
-    assert.deepEqual(snapFile(f), before, `Production file must stay untouched: ${f}`);
+    safeRm(fixture.dir);
   }
 });
 
@@ -1298,6 +1387,7 @@ await test("T6. RBAC matrix across Worker, Leader (same vs cross stream) and PM 
         scopeId: fx.proj.projectId,
         effect: "allow",
         grantedBy: "owner",
+        humanApprovalVerified: true,
         reason: "T6 RBAC test root-bind grant",
       });
     }
@@ -3018,10 +3108,22 @@ await test("T20. Honest preflight: no-model / unavailable-model targets return u
     assert.equal(host.promptCalls.length, 1);
     assert.equal(host.promptCalls[0].request.sessionId, fx.leaderASess.sessionId);
 
-    // E. Client bundle ships explicit honest labels (no longer only "已送达" for inbox admission).
+    // E. Client bundle ships the current per-state labels from DELIVERY_STATUS_META (no longer only "已送达").
     const clientText = readFileSync(join(PLUGIN_DIR, "lib", "client.js"), "utf8");
-    for (const label of ["已入队（待目标处理）", "未送达（目标不可回复）", "未送达（目标会话无可用模型）"]) {
-      assert.ok(clientText.includes(label), `client bundle must carry honest delivery label: ${label}`);
+    const i18nSource = readFileSync(join(PLUGIN_DIR, "src", "client", "i18n-labels.ts"), "utf8");
+    const deliveryBlockMatch = /export const DELIVERY_STATUS_META[\s\S]*?=\s*\{([\s\S]*?)\n\};/.exec(i18nSource);
+    assert.ok(deliveryBlockMatch, "DELIVERY_STATUS_META must be defined in i18n-labels.ts");
+    const deliveryBlock = deliveryBlockMatch[1];
+    const deliveryLabel = (key) => {
+      const hit = new RegExp(`^\\s*${key}:\\s*\\{\\s*label:\\s*"([^"]+)"`, "m").exec(deliveryBlock);
+      assert.ok(hit && hit[1], `DELIVERY_STATUS_META.${key} must define a non-empty label`);
+      return hit[1];
+    };
+    const deliveredLabel = deliveryLabel("delivered");
+    for (const key of ["queued", "unavailable", "skipped"]) {
+      const label = deliveryLabel(key);
+      assert.notEqual(label, deliveredLabel, `DELIVERY_STATUS_META.${key} must be distinguishable from delivered`);
+      assert.ok(clientText.includes(label), `client bundle must carry the ${key} delivery label`);
     }
   } finally {
     handle.dispose();
@@ -3185,9 +3287,13 @@ await test("T22. Mutation self-proof: bypassing model preflight or mapping {acce
     const runCopy = (label, mutate, only) => {
       const dir = join(root, label);
       mkdirSync(join(dir, "scripts"), { recursive: true });
+      // T20 now cross-checks the shipped bundle against the canonical DELIVERY_STATUS_META labels,
+      // so the isolated copy needs that one source module as well as lib/ and scripts/.
+      mkdirSync(join(dir, "src", "client"), { recursive: true });
       cpSync(join(PLUGIN_DIR, "lib"), join(dir, "lib"), { recursive: true });
       copyFileSync(join(PLUGIN_DIR, "scripts", "toolchain.mjs"), join(dir, "scripts", "toolchain.mjs"));
       copyFileSync(join(PLUGIN_DIR, "scripts", "verify-v24-steering.mjs"), join(dir, "scripts", "verify-v24-steering.mjs"));
+      copyFileSync(join(PLUGIN_DIR, "src", "client", "i18n-labels.ts"), join(dir, "src", "client", "i18n-labels.ts"));
       if (mutate) {
         const indexPath = join(dir, "lib", "index.js");
         const before = readFileSync(indexPath, "utf8");
@@ -3229,7 +3335,7 @@ await test("T22. Mutation self-proof: bypassing model preflight or mapping {acce
 });
 
 // ── T23: Owner clicks "continue" on a hop-blocked message ────────────────────
-await test("T23. Owner '高频截断，点击继续' resumes one blocked message once while anti-storm hop guard stays active", async () => {
+await test("T23. Owner one-click resume of a hop-blocked message fires once while the anti-storm hop guard stays active", async () => {
   const dir = makeTempDir("t23-owner-resume");
   const host = createMockHost();
   const handle = applyForTest(host.ctx, { dataDir: dir, aiWorkerEnabled: false });
@@ -3324,9 +3430,15 @@ await test("T23. Owner '高频截断，点击继续' resumes one blocked message
     assert.equal(nextMsg.deliveryStatus, "skipped");
     assert.equal(nextMsg.deliveryDetail.blockedByHopLimit, true);
 
-    // UI bundle ships the shorter one-click continue label and no longer the old long status text.
+    // The hop-blocked message keeps a one-click continue action wired to onRetry; its label is copy, not a lock.
+    const chatMessageSource = readFileSync(join(PLUGIN_DIR, "src", "client", "pages", "projects", "ChatMessage.tsx"), "utf8");
+    assert.ok(
+      chatMessageSource.includes("blockedByHopLimit === true")
+        && chatMessageSource.includes("const canResumeBlocked =")
+        && /canResumeBlocked \? \([\s\S]{0,400}onClick=\{props\.onRetry\}/.test(chatMessageSource),
+      "hop-blocked messages must keep the one-click resume action wired to onRetry",
+    );
     const clientText = readFileSync(join(PLUGIN_DIR, "lib", "client.js"), "utf8");
-    assert.ok(clientText.includes("高频截断，点击继续"), "client bundle must carry the concise hop-blocked continue label");
     assert.equal(
       clientText.includes("已熔断（已达 2 跳上限，待您介入）"),
       false,
@@ -3422,11 +3534,20 @@ await test("T24. Steering sessionLinks: owner single/multi, bot original session
       { callId: "call_link_t24_bot", agent: { id: fx.pmSess.sessionId } },
     );
     assert.ok(botRes.messageId, "bot steering post must return messageId");
-    const rebind = engine.bindMembershipSession(fx.pmMem.membershipId, fx.workerASess.sessionUid, "owner");
+    // O-10: seat↔session ownership is one BOT + one project. Rebind PM to another PM-owned
+    // session (the old cross-BOT workerA session is now refused and leaves both seats intact).
+    const pmAlt = engine.upsertSession({
+      host: "dsh", sessionId: "host-pm-alt-sess", botId: fx.pmBot.botId, projectId: fx.proj.projectId,
+      title: "PM 改绑会话",
+    }).data;
+    const crossBotRebind = engine.bindMembershipSession(fx.workerAMem.membershipId, fx.pmSess.sessionUid, "owner");
+    assert.equal(crossBotRebind.ok, false, "cross-BOT membership rebind must be refused");
+    assert.equal(crossBotRebind.code, "SESSION_BOT_MISMATCH");
+    const rebind = engine.bindMembershipSession(fx.pmMem.membershipId, pmAlt.sessionUid, "owner");
     assert.equal(rebind.ok, true, "membership rebind should succeed");
     const rosterRebound = await roster();
     const pmMemberNow = rosterRebound.memberships.find((x) => x.membershipId === fx.pmMem.membershipId);
-    assert.equal(pmMemberNow.hostSessionId, fx.workerASess.sessionId, "current membership now points to another session");
+    assert.equal(pmMemberNow.hostSessionId, pmAlt.sessionId, "current membership now points to another session");
     const botMsg = byId(rosterRebound.steeringMessages, botRes.messageId);
     assert.ok(botMsg && Array.isArray(botMsg.sessionLinks));
     assert.equal(botMsg.sessionLinks.length, 1, "bot message exposes one sender link");
@@ -3574,7 +3695,6 @@ await test("T25. Static UX guards (+ mutation self-proof): kind selector/Ctrl+K 
   const draftsSource = src("client/pages/projects/steeringDrafts.ts");
   const linkHelperSource = src("client/pages/projects/roomSessionLinks.ts");
   const clientIndexSource = src("client/index.tsx");
-  const aboutSource = src("client/pages/settings/AboutSection.tsx");
   const paletteSource = src("client/components/CommandPalette.tsx");
   const provenanceSource = src("client/components/ProvenanceDrawer.tsx");
   const activitySource = src("client/pages/evolution/Activity.tsx");
@@ -3599,6 +3719,51 @@ await test("T25. Static UX guards (+ mutation self-proof): kind selector/Ctrl+K 
   assert.ok(chatMessageSource.includes("MSG_KIND_LABEL") && chatMessageSource.includes("data-kind={m.kind}"),
     "historical/AI/system kind labels and bubble kind style remain");
 
+  // A2. Identity/speaker: exact-session membership only — never borrow a same-BOT PM/leader seat.
+  const speakerSource = src("client/pages/projects/speaker.ts");
+  assert.ok(chatMessageSource.includes("resolveRoomMessageSpeaker") && chatMessageSource.includes("speaker.badge")
+    && chatMessageSource.includes("speaker.displayName"),
+  "ChatMessage must resolve speaker role/name/badge through the pure exact-session speaker helper");
+  const botFallbackGuard = (text) => {
+    assert.equal(text.includes("x.botId === m.botId"), false,
+      "ChatMessage must not fall back to botId to pick a member seat");
+    assert.equal(/memberships\.find\([^)]*\.botId\s*===/.test(text), false,
+      "no membership lookup may key off botId");
+  };
+  botFallbackGuard(chatMessageSource);
+  assert.throws(
+    () => botFallbackGuard(chatMessageSource + "\nconst bad = props.memberships.find(x => x.status === \"active\" && x.botId === m.botId);"),
+    "mutation: re-adding a botId membership fallback must turn the guard red",
+  );
+  assert.ok(speakerSource.includes("resolveRoomMessageMember") && speakerSource.includes("未匹配当前成员岗位"),
+    "unmatched sessionUid shows the neutral 未匹配当前成员岗位 badge");
+  assert.ok(speakerSource.includes("senderOrigin") && speakerSource.includes("system"),
+    "system messages never resolve to a member seat");
+  assert.ok(chatMessageSource.includes("BOT：") && chatMessageSource.includes("speaker.botLabel"),
+    "actor-first display keeps the BOT name as secondary info only when it differs");
+
+  // A3. Hop-blocked UX: a live banner in every mode + accurate one-shot copy + readable reason + warning receipts.
+  assert.ok(steeringSource.includes("blockedByHopLimit === true") && steeringSource.includes("hopBlocked")
+    && steeringSource.includes('role="status"') && steeringSource.includes('aria-live="polite"')
+    && steeringSource.includes("系统不会自动绕过"),
+  "SteeringConsole must show an aria-live hop-blocked banner for the current room");
+  assert.ok(steeringSource.includes("仅获得一次人工放行，不重置后续跳数上限"),
+    "handleRetry success notice must state the one-time release does not reset the cap");
+  assert.ok(chatMessageSource.includes("待你处理：仅放行本条一次")
+    && chatMessageSource.includes("canResumeBlocked && canExpand")
+    && chatMessageSource.includes("sf-chat-hop-note"),
+  "hop-blocked message keeps the one-shot button, an expand affordance, and an inline full reason");
+  assert.ok(chatMessageSource.includes("artifactsWarning") && chatMessageSource.includes("产物未回传")
+    && chatMessageSource.includes("远端已回执 · 产物未回传"),
+  "remote receipts with artifactsWarning render as a warning, not a clean green success");
+  const artifactsGuard = (text) => {
+    assert.ok(text.includes("artifactsWarning") && text.includes("产物未回传"));
+  };
+  assert.throws(
+    () => artifactsGuard(chatMessageSource.replace(/artifactsWarning/g, "removedWarning")),
+    "mutation: dropping the artifactsWarning handling must turn the guard red",
+  );
+
   // B. Session link client plumbing.
   assert.ok(chatMessageSource.includes("roomMessageLinks(m)") && chatMessageSource.includes("前往对话"),
     "ChatMessage must render 前往对话 from resolved sessionLinks");
@@ -3616,13 +3781,14 @@ await test("T25. Static UX guards (+ mutation self-proof): kind selector/Ctrl+K 
     && clientIndexSource.includes("ws.openSession(sessionId)"),
     "openSession wrapper must return a result instead of swallowing failures");
   assert.ok(clientBundle.includes("前往对话") && clientBundle.includes("sessionLinks"), "built client must include the new link UI");
-  assert.ok(clientBundle.includes("查看全部累计沉淀") && clientBundle.includes("返回近期反馈"), "built client must include signals-all UI");
+  assert.ok(clientBundle.includes("signalsTotalDistilled") && clientBundle.includes("hasMore"),
+    "built client must include the signals-all pagination wiring");
 
   // C. Ctrl/Cmd+K is no longer claimed by SuperFish (button click stays).
   const ctrlKGuard = (text) => {
     assert.ok(!text.includes("aria-keyshortcuts"), "no aria-keyshortcuts may remain in App.tsx");
     assert.ok(!text.includes("<kbd>Ctrl K</kbd>"), "no Ctrl K <kbd> hint may remain in App.tsx");
-    assert.ok(!text.includes("Ctrl K  联合检索"), "status bar must not advertise Ctrl K");
+    assert.ok(!text.includes("Ctrl K  全局搜索"), "status bar must not advertise Ctrl K");
     assert.ok(
       !/metaKey[\s\S]{0,80}ctrlKey[\s\S]{0,160}key\.toLowerCase\(\)\s*===\s*["']k["']/.test(text)
         && !/ctrlKey[\s\S]{0,80}metaKey[\s\S]{0,160}key\.toLowerCase\(\)\s*===\s*["']k["']/.test(text),
@@ -3639,7 +3805,7 @@ await test("T25. Static UX guards (+ mutation self-proof): kind selector/Ctrl+K 
     "mutation: re-adding the Ctrl K hint must turn the guard red",
   );
   const searchClickGuard = (text) => {
-    assert.ok(text.includes("onClick={openSearchPalette}") && text.includes('aria-label="联合检索"'),
+    assert.ok(text.includes("onClick={openSearchPalette}") && text.includes('aria-label="全局搜索"'),
       "click-to-open search button must remain");
     assert.ok(text.includes("<CommandPalette") && text.includes("Esc  关闭弹窗"), "palette + Esc hint remain");
   };
@@ -3648,7 +3814,6 @@ await test("T25. Static UX guards (+ mutation self-proof): kind selector/Ctrl+K 
     () => searchClickGuard(appSource.replace("onClick={openSearchPalette}", "")),
     "mutation: dropping the click entry must turn the guard red",
   );
-  assert.ok(!aboutSource.includes("Ctrl / ⌘ + K") && aboutSource.includes("联合检索"), "AboutSection must describe the button entry");
   assert.ok(!paletteSource.includes("Cmd/Ctrl+K") && paletteSource.includes("Escape") && paletteSource.includes("Enter"),
     "CommandPalette comment cleaned, keyboard navigation retained");
   assert.ok(!provenanceSource.includes("Cmd/Ctrl+K"), "ProvenanceDrawer comment cleaned");
@@ -3657,7 +3822,7 @@ await test("T25. Static UX guards (+ mutation self-proof): kind selector/Ctrl+K 
   assert.ok(!existsSync(join(PLUGIN_DIR, "docs", "frontend-design.md")),
     "internal frontend design doc must stay deleted in the open-source release tree");
   assert.ok(!clientBundle.includes("aria-keyshortcuts") && !clientBundle.includes("Control+k Meta+k")
-    && !clientBundle.includes("<kbd>Ctrl K</kbd>") && !clientBundle.includes("Ctrl K  联合检索")
+    && !clientBundle.includes("<kbd>Ctrl K</kbd>") && !clientBundle.includes("Ctrl K  全局搜索")
     && !clientBundle.includes("Ctrl / ⌘ + K"), "built client must not include the removed Ctrl+K claims");
   assert.ok(evolutionSource.includes('key === "j" || key === "k"') && evolutionSource.includes('(e.metaKey || e.ctrlKey) && e.key === "Enter"'),
     "evolution J/K and Ctrl+Enter shortcuts remain");
@@ -3671,19 +3836,115 @@ await test("T25. Static UX guards (+ mutation self-proof): kind selector/Ctrl+K 
     assert.ok(!pageText.includes("count: signals.length"), "tab count must not be the recent-20 length");
     assert.ok(activityText.includes("signalsTotalDistilled") && activityText.includes("metrics?.signalsDistilled"),
       "client must prefer signalsTotalDistilled and fall back to metrics.signalsDistilled");
-    assert.ok(activityText.includes("查看全部累计沉淀") && activityText.includes("返回近期反馈"),
-      "recent/all signals controls must be present");
+    assert.ok(activityText.includes("signalsTotalDistilled") && activityText.includes("hasMore"),
+      "recent/all signals controls and pagination must stay present");
     assert.ok(activityText.includes("/evolution/signals?limit=") && activityText.includes("hasMore") && activityText.includes("mergeSignals")
       && activityText.includes("signalId"), "paged signals API, hasMore and signalId dedupe must be wired");
-    assert.ok(activityText.includes("refreshSeq") && activityText.includes("有效案例"), "refresh propagation + effective-cases copy present");
+    assert.ok(activityText.includes("refreshSeq") && activityText.includes("seqRef.current"),
+      "refresh propagation and stale-response sequence guard must stay present");
   };
   signalsCountGuard(evolutionSource, activitySource);
   assert.throws(
     () => signalsCountGuard(evolutionSource.replace("count: signalsTotal", "count: inbox?.recentSignals?.length ?? 0"), activitySource),
     "mutation: using recent-20 length as the tab count must turn the guard red",
   );
-  assert.ok(clientBundle.includes("查看全部累计沉淀") && !clientBundle.includes("累计沉淀 20 条"),
+  assert.ok(clientBundle.includes("signalsTotalDistilled") && !clientBundle.includes("累计沉淀 20 条"),
     "built client must not advertise the recent-20 window as the cumulative total");
+});
+
+// ── T26: O-05 outcome patch preserves hop/thread metadata (field-level merge) ─
+await test("T26. O-05 receipt outcome patch merges fields: hopCount/nextHop/threadId/dispatchedAt/ownerResumed/senderOrigin survive consumed+completed writes; explicit values still win", async () => {
+  const dir = makeTempDir("t26-outcome-merge");
+  const host = createMockHost({ autoCompletePrompts: false });
+  const handle = applyForTest(host.ctx, { dataDir: dir, aiWorkerEnabled: false });
+  try {
+    const { engine, panelHandler } = handle;
+    const fx = setupGovernanceFixture(engine);
+    const post = (body, mentions) => callApi(
+      panelHandler,
+      "POST",
+      `/superfish/api/projects/${fx.proj.key}/steering/post`,
+      { body, mentions },
+      OWNER_PEER,
+    );
+
+    const res = await post("O-05 回合回执不得擦除跳数与讨论串", [`stream:${fx.streamA.streamId}`]);
+    assert.equal(res.statusCode, 201);
+    const queued = res.json.data.message;
+    const d0 = queued.deliveryDetail;
+    assert.equal(queued.deliveryStatus, "queued");
+    assert.equal(d0.hopCount, 0);
+    assert.equal(d0.blockedByHopLimit, false);
+    assert.equal(typeof d0.threadId, "string");
+    assert.ok(d0.threadId.length > 0);
+    assert.equal(typeof d0.nextHop, "number");
+    assert.equal(typeof d0.dispatchedAt, "string");
+    assert.equal(typeof d0.senderOrigin, "string");
+    const reqId = d0.targets[0].requestId;
+    assert.ok(reqId, "queued local target carries requestId");
+
+    // Seed owner-resumed marker (same shape written by T23's real owner-continue path).
+    const seeded = engine.updateRoomMessageDelivery(queued.messageId, "queued", {
+      ...d0,
+      ownerResumed: true,
+      ownerResumedAt: "2026-12-19T00:00:00.000Z",
+    });
+    assert.equal(seeded.ok, true);
+    assert.equal(seeded.data.deliveryDetail.ownerResumed, true);
+
+    // Host event -> SteeringDispatcher.persistOutcomePatch() (previously replaced the whole detail
+    // with {targets, reason, outcomeUpdatedAt}, wiping hopCount/nextHop/threadId/dispatchedAt/ownerResumed).
+    host.emitSessionEvent(fx.leaderASess.sessionId, "turn/start", { turn: 71 });
+    host.emitSessionEvent(fx.leaderASess.sessionId, "user/message", {
+      source: { kind: "user", rpcId: reqId },
+      content: [{ type: "text", text: "O-05 consumed" }],
+    });
+    const mid = engine.getRoomMessage(queued.messageId).data;
+    assert.equal(mid.deliveryDetail.targets[0].runStage, "consumed");
+    assert.equal(mid.deliveryDetail.hopCount, 0, "hopCount must survive consumed receipt write");
+    assert.equal(mid.deliveryDetail.nextHop, d0.nextHop, "nextHop must survive consumed receipt write");
+    assert.equal(mid.deliveryDetail.threadId, d0.threadId, "threadId must survive consumed receipt write");
+    assert.equal(mid.deliveryDetail.dispatchedAt, d0.dispatchedAt, "dispatchedAt must survive consumed receipt write");
+    assert.equal(mid.deliveryDetail.blockedByHopLimit, false);
+    assert.equal(mid.deliveryDetail.ownerResumed, true, "ownerResumed must survive consumed receipt write");
+    assert.equal(mid.deliveryDetail.ownerResumedAt, "2026-12-19T00:00:00.000Z");
+    assert.equal(mid.deliveryDetail.senderOrigin, d0.senderOrigin);
+
+    host.emitSessionEvent(fx.leaderASess.sessionId, "turn/end", { turn: 71, reason: { kind: "completed" } });
+    const done = engine.getRoomMessage(queued.messageId).data;
+    assert.equal(done.deliveryStatus, "delivered");
+    assert.equal(done.deliveryDetail.targets[0].runStage, "completed");
+    assert.equal(done.deliveryDetail.hopCount, 0, "hopCount must survive terminal receipt write");
+    assert.equal(done.deliveryDetail.nextHop, d0.nextHop);
+    assert.equal(done.deliveryDetail.threadId, d0.threadId);
+    assert.equal(done.deliveryDetail.dispatchedAt, d0.dispatchedAt);
+    assert.equal(done.deliveryDetail.ownerResumed, true, "ownerResumed must survive terminal receipt write");
+    assert.equal(done.deliveryDetail.senderOrigin, d0.senderOrigin);
+
+    // Negative: explicit later values must still override; omitted fields stay; senderOrigin is immutable.
+    const explicit = engine.updateRoomMessageDelivery(queued.messageId, "delivered", {
+      hopCount: 9,
+      ownerResumed: false,
+      senderOrigin: "spoofed_origin",
+      reason: "explicit-negative-control",
+    });
+    assert.equal(explicit.ok, true);
+    assert.equal(explicit.data.deliveryDetail.hopCount, 9, "explicit hopCount override must apply");
+    assert.equal(explicit.data.deliveryDetail.ownerResumed, false, "explicit false override must apply");
+    assert.equal(explicit.data.deliveryDetail.reason, "explicit-negative-control");
+    assert.equal(explicit.data.deliveryDetail.threadId, d0.threadId, "omitted threadId still preserved");
+    assert.equal(explicit.data.deliveryDetail.nextHop, d0.nextHop, "omitted nextHop still preserved");
+    assert.equal(explicit.data.deliveryDetail.dispatchedAt, d0.dispatchedAt, "omitted dispatchedAt still preserved");
+    assert.equal(explicit.data.deliveryDetail.senderOrigin, d0.senderOrigin, "senderOrigin cannot be rewritten");
+    const cleared = engine.updateRoomMessageDelivery(queued.messageId, "delivered", { reason: null });
+    assert.equal(cleared.ok, true);
+    assert.equal(cleared.data.deliveryDetail.reason, null, "explicit null clears reason");
+    assert.equal(cleared.data.deliveryDetail.hopCount, 9, "field-level merge retains explicit hopCount");
+    assert.equal(cleared.data.deliveryDetail.targets.length, 1, "targets are retained (not dropped)");
+  } finally {
+    handle.dispose();
+    safeRm(dir);
+  }
 });
 
 const failed = results.filter((r) => r.status === "FAIL");

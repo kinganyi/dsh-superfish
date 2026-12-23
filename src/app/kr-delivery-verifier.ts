@@ -96,7 +96,7 @@ function hashFileStreaming(
       }
       const after = fstatSync(fd);
       if (total !== before.size || after.size !== before.size || after.mtimeMs !== before.mtimeMs) {
-        return { ok: false, code: "HASH_FAILED", message: "成果文件在计算 SHA-256 期间发生变化，请重试" };
+        return { ok: false, code: "HASH_FAILED", message: "成果文件在计算内容校验值期间发生变化，请重试" };
       }
       return {
         ok: true,
@@ -105,7 +105,7 @@ function hashFileStreaming(
         mtimeMs: Math.round(before.mtimeMs),
       };
     } catch {
-      return { ok: false, code: "HASH_FAILED", message: "流式计算成果文件 SHA-256 失败" };
+      return { ok: false, code: "HASH_FAILED", message: "流式计算成果文件校验值失败" };
     }
   } finally {
     try {
@@ -184,7 +184,7 @@ export function verifyKrDeliveryTarget(
     }
     if (!insideRoot(realRoot, realTarget)) {
       sawOutside = true;
-      lastOutsideMessage = "成果文件的真实路径（realpath）不在本项目会话工作区或已配置成果区目录内（symlink/junction 逃逸被拒绝）";
+      lastOutsideMessage = "成果文件的真实路径不在本项目会话工作区或已配置成果区目录内（symlink/junction 逃逸被拒绝）";
       continue;
     }
     let st;

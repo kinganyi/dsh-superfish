@@ -71,8 +71,33 @@ export interface CorpusIngestClientOptions {
   readonly backfillYieldMs?: number;
   /** Hard in-memory queue bound for backpressure (default 256). */
   readonly maxQueueSize?: number;
+  /**
+   * Hard in-memory byte bound for queued + in-flight micro-batches (default 32 MiB). Enforced even
+   * while `paused`/`quiescing` (where the old code skipped every bound and could OOM while a large
+   * corpus waited for relocation). Over-limit enqueues wait for one drain, then reject.
+   */
+  readonly maxQueueBytes?: number;
   /** Per-RPC worker request timeout in ms (default 30_000). */
   readonly requestTimeoutMs?: number;
+  /**
+   * Dedicated cold-volume timeout in ms (default 1_800_000, never below requestTimeoutMs).
+   * When omitted, an explicit `maintenanceTimeoutMs` also governs `roll_volume` so callers that
+   * only know the generic maintenance knob keep the longer roll budget.
+   */
+  readonly rollVolumeTimeoutMs?: number;
+  /**
+   * Heavier timeout for maintenance RPCs in ms: a 572 MB cold-volume roll runs VACUUM +
+   * integrity_check + SHA-256 in the worker. Applies to `roll_volume` when `rollVolumeTimeoutMs`
+   * is omitted, and to `fold_tools` (default 120_000). When set it also applies to
+   * `checkpoint_and_close`; otherwise that shutdown RPC keeps the ordinary request timeout.
+   */
+  readonly maintenanceTimeoutMs?: number;
+  /** Base backoff before a crashed/timed-out worker is respawned (default 1_000; exponential). */
+  readonly workerRestartBackoffMs?: number;
+  /** Cap for the worker respawn backoff (default 30_000). */
+  readonly workerRestartMaxBackoffMs?: number;
+  /** Consecutive worker failures that open the circuit and degrade to the direct writer (default 3). */
+  readonly workerFailureThreshold?: number;
   /** Max wait for the worker `__ready__` handshake before degrading to direct mode (default 15_000). */
   readonly workerReadyTimeoutMs?: number;
   /** Optional non-fatal warning sink (worker handshake degradation reasons are reported here). */
@@ -102,6 +127,11 @@ export interface CorpusIngestClientStatus {
   readonly backfillQueued: number;
   readonly inFlightRequests: number;
   readonly workerThreadId: number | null;
+  /** Approximate UTF-8 bytes currently held by queued + in-flight micro-batches. */
+  readonly queuedBytes: number;
+  readonly maxQueueBytes: number;
+  /** Consecutive worker failures since the last successful worker RPC. */
+  readonly workerFailures: number;
 }
 
 // ── Internal Queue & Pending RPC Types ───────────────────────────────────────
@@ -110,6 +140,7 @@ interface QueuedBatchItem {
   readonly turns: readonly CorpusIngestTurnWithDegraded[];
   readonly degraded: readonly CorpusDegradedInput[];
   readonly analystSessionIds: readonly string[];
+  readonly bytes: number;
   readonly resolve: (result: CorpusIngestBatchResult) => void;
   readonly reject: (err: Error) => void;
 }
@@ -119,6 +150,8 @@ interface PendingRpc {
   readonly resolve: (payload: CorpusWorkerResultPayload) => void;
   readonly reject: (err: Error) => void;
   readonly timer: ReturnType<typeof setTimeout>;
+  /** Worker thread this request was posted to (stale exit/error events must not reject newer peers). */
+  readonly worker?: Worker;
 }
 
 const DEFAULT_LIVE_FLUSH_MS = 250;
@@ -126,10 +159,33 @@ const DEFAULT_LIVE_BATCH_SIZE = 32;
 const DEFAULT_BACKFILL_BATCH_SIZE = 32;
 const DEFAULT_BACKFILL_YIELD_MS = 40;
 const DEFAULT_MAX_QUEUE_SIZE = 256;
+const DEFAULT_MAX_QUEUE_BYTES = 32 * 1024 * 1024;
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+const DEFAULT_ROLL_VOLUME_TIMEOUT_MS = 30 * 60_000;
+const DEFAULT_FOLD_TOOLS_TIMEOUT_MS = 2 * 60_000;
 const DEFAULT_WORKER_READY_TIMEOUT_MS = 15_000;
+const DEFAULT_WORKER_RESTART_BACKOFF_MS = 1_000;
+const DEFAULT_WORKER_RESTART_MAX_BACKOFF_MS = 30_000;
+const DEFAULT_WORKER_FAILURE_THRESHOLD = 3;
 /** Bounded wait for a failed-handshake worker thread to actually exit before the direct fallback. */
 const DEFAULT_FAILED_WORKER_TERMINATE_TIMEOUT_MS = 5_000;
+
+/** Approximate retained size of one queued item (UTF-8 JSON is a stable upper-ish estimate). */
+function estimateQueuedBytes(
+  turns: readonly CorpusIngestTurnWithDegraded[],
+  degraded: readonly CorpusDegradedInput[],
+  analystSessionIds: readonly string[],
+): number {
+  try {
+    return Buffer.byteLength(JSON.stringify({ turns, degraded, analystSessionIds }), "utf8");
+  } catch {
+    return 0;
+  }
+}
+
+function positiveNumber(value: unknown, fallback: number, min: number = 1): number {
+  return typeof value === "number" && Number.isFinite(value) && value >= min ? Math.floor(value) : fallback;
+}
 
 function extractTurnsAndDegraded(batch: CorpusIngestBatchInput): {
   readonly turns: readonly CorpusIngestTurnWithDegraded[];
@@ -215,8 +271,14 @@ export class CorpusIngestClient {
   private readonly backfillBatchSize: number;
   private readonly backfillYieldMs: number;
   private readonly maxQueueSize: number;
+  private readonly maxQueueBytes: number;
   private readonly requestTimeoutMs: number;
+  private readonly rollVolumeTimeoutMs: number;
+  private readonly maintenanceTimeoutMs: number | null;
   private readonly workerReadyTimeoutMs: number;
+  private readonly workerRestartBackoffMs: number;
+  private readonly workerRestartMaxBackoffMs: number;
+  private readonly workerFailureThreshold: number;
   private readonly logger?: { readonly warn: (...args: unknown[]) => void };
   private readonly onCorpusMutated?: (writeSeq?: number) => void;
   /** Highest `corpusWriteSeq` already reported to `onCorpusMutated` (v2.6). */
@@ -236,6 +298,12 @@ export class CorpusIngestClient {
 
   private readonly liveQueue: QueuedBatchItem[] = [];
   private readonly backfillQueue: QueuedBatchItem[] = [];
+  /** Approximate UTF-8 bytes held by queued and in-flight micro-batches. */
+  private queuedBytes = 0;
+  private inFlightBytes = 0;
+  /** Consecutive unexpected worker failures (reset by a successful worker RPC). */
+  private workerFailures = 0;
+  private workerBackoffUntil = 0;
 
   private liveTimer: ReturnType<typeof setTimeout> | null = null;
   private backfillTimer: ReturnType<typeof setTimeout> | null = null;
@@ -276,14 +344,38 @@ export class CorpusIngestClient {
       options.maxQueueSize != null && options.maxQueueSize >= 1
         ? Math.trunc(options.maxQueueSize)
         : DEFAULT_MAX_QUEUE_SIZE;
+    this.maxQueueBytes = positiveNumber(options.maxQueueBytes, DEFAULT_MAX_QUEUE_BYTES, 1);
     this.requestTimeoutMs =
       options.requestTimeoutMs != null && options.requestTimeoutMs >= 1_000
         ? Math.trunc(options.requestTimeoutMs)
         : DEFAULT_REQUEST_TIMEOUT_MS;
+    const explicitMaintenanceTimeout =
+      options.maintenanceTimeoutMs != null && options.maintenanceTimeoutMs >= 1_000
+        ? Math.trunc(options.maintenanceTimeoutMs)
+        : null;
+    this.maintenanceTimeoutMs = explicitMaintenanceTimeout;
+    this.rollVolumeTimeoutMs =
+      options.rollVolumeTimeoutMs != null && options.rollVolumeTimeoutMs >= 1_000
+        ? Math.trunc(options.rollVolumeTimeoutMs)
+        : explicitMaintenanceTimeout ?? DEFAULT_ROLL_VOLUME_TIMEOUT_MS;
     this.workerReadyTimeoutMs =
       options.workerReadyTimeoutMs != null && options.workerReadyTimeoutMs >= 1_000
         ? Math.trunc(options.workerReadyTimeoutMs)
         : DEFAULT_WORKER_READY_TIMEOUT_MS;
+    this.workerRestartBackoffMs = positiveNumber(
+      options.workerRestartBackoffMs,
+      DEFAULT_WORKER_RESTART_BACKOFF_MS,
+      1,
+    );
+    this.workerRestartMaxBackoffMs = Math.max(
+      this.workerRestartBackoffMs,
+      positiveNumber(options.workerRestartMaxBackoffMs, DEFAULT_WORKER_RESTART_MAX_BACKOFF_MS, 1),
+    );
+    this.workerFailureThreshold = positiveNumber(
+      options.workerFailureThreshold,
+      DEFAULT_WORKER_FAILURE_THRESHOLD,
+      1,
+    );
     this.logger = options.logger;
     this.onCorpusMutated = options.onCorpusMutated;
 
@@ -301,6 +393,9 @@ export class CorpusIngestClient {
       backfillQueued: this.backfillQueue.length,
       inFlightRequests: this.pending.size,
       workerThreadId: this.worker ? this.worker.threadId : null,
+      queuedBytes: this.queuedBytes + this.inFlightBytes,
+      maxQueueBytes: this.maxQueueBytes,
+      workerFailures: this.workerFailures,
     };
   }
 
@@ -342,18 +437,34 @@ export class CorpusIngestClient {
       : resolveDefaultWorkerScriptPath(this.explicitWorkerPath);
 
     if (scriptPath) {
-      const handshake = await this.spawnWorkerWithHandshake(scriptPath, resolvedRoot);
-      if (handshake.ok) {
-        this.directRuntime = null;
-        this.mode = "worker";
-        return;
+      if (this.workerFailures >= this.workerFailureThreshold) {
+        // Circuit open: repeated crashes/timeouts mean respawning this worker only repeats the
+        // failure. Degrade to the in-process direct writer (availability first); workerFailures is
+        // only reset by a successful ready handshake.
+        this.degradeReason = `worker_circuit_open: ${String(this.workerFailures)} consecutive worker failures`;
+        this.logger?.warn(`[corpus-ingest] ${this.degradeReason}; degrading to in-process direct writer`);
+      } else {
+        // Exponential backoff between crash-restarts (bounded, never blocking the main thread).
+        const waitMs = this.workerBackoffUntil - Date.now();
+        if (waitMs > 0) {
+          // Ref-held (unlike the best-effort `sleepMs` yield): a caller awaiting recovery must not
+          // hit Node's "unsettled top-level await" exit while only an unref'd timer remains.
+          await new Promise<void>((res) => setTimeout(res, Math.min(waitMs, this.workerRestartMaxBackoffMs)));
+        }
+        const handshake = await this.spawnWorkerWithHandshake(scriptPath, resolvedRoot);
+        if (handshake.ok) {
+          this.directRuntime = null;
+          this.mode = "worker";
+          return;
+        }
+        // N2: `spawnWorkerWithHandshake` already awaited the doomed worker's termination, so the
+        // direct writer below never races a thread that may still hold `corpus.sqlite` handles.
+        this.degradeReason = `worker_handshake_failed: ${handshake.reason}`;
+        this.recordWorkerFailure(`ready handshake failed: ${handshake.reason}`);
+        this.logger?.warn(
+          `[corpus-ingest] corpus worker handshake failed (${handshake.reason}); degrading to in-process direct writer`,
+        );
       }
-      // N2: `spawnWorkerWithHandshake` already awaited the doomed worker's termination, so the
-      // direct writer below never races a thread that may still hold `corpus.sqlite` handles.
-      this.degradeReason = `worker_handshake_failed: ${handshake.reason}`;
-      this.logger?.warn(
-        `[corpus-ingest] corpus worker handshake failed (${handshake.reason}); degrading to in-process direct writer`,
-      );
     }
 
     try {
@@ -501,6 +612,11 @@ export class CorpusIngestClient {
       );
 
       if (msg.ok) {
+        // A successful RPC proves this worker instance is healthy: reset the failure streak and
+        // backoff only here (not on handshake), so a worker that dies right after `__ready__`
+        // still accumulates failures and eventually trips the circuit breaker.
+        this.workerFailures = 0;
+        this.workerBackoffUntil = 0;
         entry.resolve(msg.result);
       } else {
         entry.reject(new Error(`${msg.code}: ${msg.message}`));
@@ -510,28 +626,54 @@ export class CorpusIngestClient {
     worker.on("error", (err: Error) => {
       if (this.worker === worker) {
         this.worker = null;
+        this.recordWorkerFailure(`worker error: ${err.message}`);
         // N1: never advertise `closed` while a quiesce drain still owns the queue.
         if (!this.paused && !this.disposed && !this.quiescing) {
           this.mode = "closed";
         }
       }
-      this.rejectAllPending(new Error(`CORPUS_WORKER_ERROR: ${err.message}`));
+      this.rejectPendingFor(worker, new Error(`CORPUS_WORKER_ERROR: ${err.message}`));
     });
 
     worker.on("exit", (code: number) => {
       if (this.worker === worker) {
         this.worker = null;
+        this.recordWorkerFailure(`worker exited unexpectedly with code ${String(code)}`);
         // N1: never advertise `closed` while a quiesce drain still owns the queue.
         if (!this.paused && !this.disposed && !this.quiescing) {
           this.mode = "closed";
         }
       }
-      if (this.pending.size > 0) {
-        this.rejectAllPending(
-          new Error(`CORPUS_WORKER_EXITED: worker terminated with exit code ${String(code)}`),
-        );
-      }
+      this.rejectPendingFor(
+        worker,
+        new Error(`CORPUS_WORKER_EXITED: worker terminated with exit code ${String(code)}`),
+      );
     });
+  }
+
+  /**
+   * Accounts one unexpected worker failure and pushes the next respawn out by an exponential
+   * backoff (capped). Once `workerFailureThreshold` consecutive failures accumulate the next
+   * startup degrades to the direct writer instead of crash-looping a new thread every request.
+   */
+  private recordWorkerFailure(reason: string): void {
+    this.workerFailures += 1;
+    const exp = Math.min(this.workerFailures - 1, 6);
+    this.workerBackoffUntil = Date.now()
+      + Math.min(this.workerRestartBackoffMs * 2 ** exp, this.workerRestartMaxBackoffMs);
+    this.logger?.warn(
+      `[corpus-ingest] worker failure #${String(this.workerFailures)}: ${reason} (next retry in ${String(Math.max(0, this.workerBackoffUntil - Date.now()))}ms)`,
+    );
+  }
+
+  /** Rejects only pending RPCs addressed to one (possibly stale) worker instance. */
+  private rejectPendingFor(worker: Worker, err: Error): void {
+    for (const [reqId, entry] of this.pending.entries()) {
+      if (entry.worker !== worker) continue;
+      this.pending.delete(reqId);
+      clearTimeout(entry.timer);
+      entry.reject(err);
+    }
   }
 
   private rejectAllPending(err: Error): void {
@@ -629,6 +771,52 @@ export class CorpusIngestClient {
     return `cw_${String(this.reqCounter)}`;
   }
 
+  /**
+   * Tiered RPC deadlines: ordinary ingest keeps the short guard, while the mandatory cold-volume
+   * roll and the other maintenance passes get explicit longer budgets. `rollVolumeTimeoutMs`
+   * overrides the roll budget; otherwise an explicit maintenance budget (or the 30-minute default)
+   * governs it. `fold_tools` uses the maintenance budget; `checkpoint_and_close` only uses an
+   * explicit maintenance budget and otherwise keeps the ordinary RPC gear.
+   */
+  private rpcTimeoutMsFor(action: CorpusWorkerRequest["action"]): number {
+    if (action === "roll_volume") {
+      return Math.max(this.requestTimeoutMs, this.rollVolumeTimeoutMs);
+    }
+    if (action === "checkpoint_and_close") {
+      return this.maintenanceTimeoutMs === null
+        ? this.requestTimeoutMs
+        : Math.max(this.requestTimeoutMs, this.maintenanceTimeoutMs);
+    }
+    if (action === "fold_tools") {
+      return Math.max(
+        this.requestTimeoutMs,
+        this.maintenanceTimeoutMs ?? DEFAULT_FOLD_TOOLS_TIMEOUT_MS,
+      );
+    }
+    return this.requestTimeoutMs;
+  }
+
+  /**
+   * A worker that missed its RPC deadline is wedged in a synchronous SQLite call; leaving it alive
+   * only piles `postMessage`s behind it (and the writer stops advancing its write sequence).
+   * Detach it, fail its pending RPCs, terminate the thread, and let the next request respawn a
+   * clean writer (subject to the failure backoff/circuit breaker in `startBackend`).
+   */
+  private recycleUnresponsiveWorker(worker: Worker, reason: string): void {
+    if (this.worker !== worker) return;
+    this.worker = null;
+    this.recordWorkerFailure(reason);
+    if (!this.paused && !this.disposed && !this.quiescing) {
+      this.mode = "closed";
+    }
+    this.rejectPendingFor(worker, new Error(`CORPUS_WORKER_RECYCLED: ${reason}`));
+    try {
+      void Promise.resolve(worker.terminate()).catch(() => {});
+    } catch {
+      // ignore termination errors; a stale handle can only block itself
+    }
+  }
+
   private async sendRequest<T extends CorpusWorkerResultPayload>(
     payload:
       | { readonly action: "ping" }
@@ -689,6 +877,7 @@ export class CorpusIngestClient {
 
     if (this.mode === "worker" && this.worker) {
       const worker = this.worker;
+      const rpcTimeoutMs = this.rpcTimeoutMsFor(payload.action);
       return new Promise<T>((resolveReq, rejectReq) => {
         const timer = setTimeout(() => {
           const entry = this.pending.get(reqId);
@@ -696,10 +885,14 @@ export class CorpusIngestClient {
           this.pending.delete(reqId);
           entry.reject(
             new Error(
-              `CORPUS_WORKER_TIMEOUT: action=${payload.action} exceeded ${String(this.requestTimeoutMs)}ms`,
+              `CORPUS_WORKER_TIMEOUT: action=${payload.action} exceeded ${String(rpcTimeoutMs)}ms`,
             ),
           );
-        }, this.requestTimeoutMs);
+          this.recycleUnresponsiveWorker(
+            worker,
+            `action=${payload.action} timed out after ${String(rpcTimeoutMs)}ms`,
+          );
+        }, rpcTimeoutMs);
         timer.unref?.();
 
         this.pending.set(reqId, {
@@ -707,6 +900,7 @@ export class CorpusIngestClient {
           resolve: (res) => resolveReq(res as T),
           reject: rejectReq,
           timer,
+          worker,
         });
 
         try {
@@ -801,13 +995,13 @@ export class CorpusIngestClient {
         while (!this.paused && !this.disposed) {
           if (this.liveQueue.length > 0) {
             const chunk = this.liveQueue.splice(0, this.liveBatchSize);
-            await this.commitMicroBatch(chunk);
+            await this.runChunk(chunk);
             continue;
           }
 
           if (this.backfillQueue.length > 0) {
             const chunk = this.backfillQueue.splice(0, this.backfillBatchSize);
-            await this.commitMicroBatch(chunk);
+            await this.runChunk(chunk);
             // Yield between backfill batches so live events can preempt cleanly
             if (!flushAll && this.backfillQueue.length > 0 && this.liveQueue.length === 0 && !this.paused) {
               await sleepMs(this.backfillYieldMs);
@@ -828,6 +1022,54 @@ export class CorpusIngestClient {
 
     this.drainPromise = runner;
     return runner;
+  }
+
+  /** Moves one chunk out of the queued-byte budget and into the in-flight budget while committing. */
+  private async runChunk(chunk: readonly QueuedBatchItem[]): Promise<void> {
+    if (chunk.length === 0) return;
+    const bytes = chunk.reduce((sum, item) => sum + item.bytes, 0);
+    this.queuedBytes = Math.max(0, this.queuedBytes - bytes);
+    this.inFlightBytes += bytes;
+    try {
+      await this.commitMicroBatch(chunk);
+    } finally {
+      this.inFlightBytes = Math.max(0, this.inFlightBytes - bytes);
+    }
+  }
+
+  private withinQueueBounds(bytes: number): boolean {
+    return this.totalQueued() < this.maxQueueSize
+      && this.queuedBytes + this.inFlightBytes + bytes <= this.maxQueueBytes;
+  }
+
+  /**
+   * Slow path of the shared backpressure gate for both priorities. Bounds are enforced in EVERY
+   * state — including `paused`/`quiescing`, where the old code skipped them and could grow the
+   * queue without limit while a large corpus waited for relocation/close. When a drain is possible
+   * we first wait for it; if the queue is still at its bound the caller is rejected (never
+   * silently overcommitted). The fast path stays synchronous so `enqueueLive(); flushNow()` in the
+   * same tick keeps working.
+   */
+  private async ensureQueueCapacitySlow(bytes: number): Promise<void> {
+    if (bytes > this.maxQueueBytes) {
+      throw new Error(
+        `CORPUS_INGEST_BACKPRESSURE: batch needs ~${String(bytes)} bytes, exceeding maxQueueBytes=${String(this.maxQueueBytes)}; split it before enqueueing`,
+      );
+    }
+    if (this.paused || this.quiescing) {
+      throw new Error(
+        `CORPUS_INGEST_BACKPRESSURE: queue is full while paused/quiescing (${String(this.totalQueued())} items, ${String(this.queuedBytes + this.inFlightBytes)} bytes)`,
+      );
+    }
+    await this.flushNow();
+    if (this.disposed) {
+      throw new Error("CORPUS_INGEST_DISPOSED: cannot enqueue after dispose()");
+    }
+    if (!this.withinQueueBounds(bytes)) {
+      throw new Error(
+        `CORPUS_INGEST_BACKPRESSURE: queue still at its bound after drain (${String(this.totalQueued())} items, ${String(this.queuedBytes + this.inFlightBytes)} bytes)`,
+      );
+    }
   }
 
   private async commitMicroBatch(items: readonly QueuedBatchItem[]): Promise<void> {
@@ -878,21 +1120,27 @@ export class CorpusIngestClient {
     if (this.disposed) {
       throw new Error("CORPUS_INGEST_DISPOSED: cannot enqueueLive after dispose()");
     }
-    if (!this.paused && !this.quiescing && this.totalQueued() >= this.maxQueueSize) {
-      await this.flushNow();
-    }
 
     const { turns, degraded } = extractTurnsAndDegraded(batch);
     const analystSessionIds = options?.analystSessionIds ? [...options.analystSessionIds] : [];
+    const bytes = estimateQueuedBytes(turns, degraded, analystSessionIds);
+    if (bytes > this.maxQueueBytes) {
+      throw new Error(
+        `CORPUS_INGEST_BACKPRESSURE: batch needs ~${String(bytes)} bytes, exceeding maxQueueBytes=${String(this.maxQueueBytes)}; split it before enqueueing`,
+      );
+    }
+    if (!this.withinQueueBounds(bytes)) await this.ensureQueueCapacitySlow(bytes);
 
     return new Promise<CorpusIngestBatchResult>((res, rej) => {
       this.liveQueue.push({
         turns,
         degraded,
         analystSessionIds,
+        bytes,
         resolve: res,
         reject: rej,
       });
+      this.queuedBytes += bytes;
       if (!this.paused && !this.quiescing) {
         this.scheduleDrain(this.liveQueue.length >= this.liveBatchSize);
       }
@@ -911,21 +1159,27 @@ export class CorpusIngestClient {
     if (this.disposed) {
       throw new Error("CORPUS_INGEST_DISPOSED: cannot enqueueBackfill after dispose()");
     }
-    if (!this.paused && !this.quiescing && this.totalQueued() >= this.maxQueueSize) {
-      await this.flushNow();
-    }
 
     const { turns, degraded } = extractTurnsAndDegraded(batch);
     const analystSessionIds = options?.analystSessionIds ? [...options.analystSessionIds] : [];
+    const bytes = estimateQueuedBytes(turns, degraded, analystSessionIds);
+    if (bytes > this.maxQueueBytes) {
+      throw new Error(
+        `CORPUS_INGEST_BACKPRESSURE: batch needs ~${String(bytes)} bytes, exceeding maxQueueBytes=${String(this.maxQueueBytes)}; split it before enqueueing`,
+      );
+    }
+    if (!this.withinQueueBounds(bytes)) await this.ensureQueueCapacitySlow(bytes);
 
     return new Promise<CorpusIngestBatchResult>((res, rej) => {
       this.backfillQueue.push({
         turns,
         degraded,
         analystSessionIds,
+        bytes,
         resolve: res,
         reject: rej,
       });
+      this.queuedBytes += bytes;
       if (!this.paused && !this.quiescing) {
         this.scheduleDrain(false);
       }
@@ -1221,10 +1475,14 @@ export class CorpusIngestClient {
 
           const disposedErr = new Error("CORPUS_INGEST_DISPOSED: client disposed before batch committed");
           while (this.liveQueue.length > 0) {
-            this.liveQueue.shift()!.reject(disposedErr);
+            const item = this.liveQueue.shift()!;
+            this.queuedBytes = Math.max(0, this.queuedBytes - item.bytes);
+            item.reject(disposedErr);
           }
           while (this.backfillQueue.length > 0) {
-            this.backfillQueue.shift()!.reject(disposedErr);
+            const item = this.backfillQueue.shift()!;
+            this.queuedBytes = Math.max(0, this.queuedBytes - item.bytes);
+            item.reject(disposedErr);
           }
           this.rejectAllPending(disposedErr);
         }

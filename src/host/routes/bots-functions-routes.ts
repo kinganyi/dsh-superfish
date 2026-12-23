@@ -2,6 +2,7 @@
  * BOTs, Functions (`sffunction@1`), Writers & Dynamic Delegation HTTP Routes (`src/host/routes/bots-functions-routes.ts`).
  */
 import type {
+  BotKind,
   FunctionProposalKind,
   FunctionStepDraft,
 } from "../../domain/bots-functions.ts";
@@ -70,6 +71,7 @@ export async function tryHandleBotsFunctionsRoutes(rctx: RouteContext): Promise<
       deps.engine.createBot(
         {
           name: String(b.name ?? ""),
+          ...(b.kind !== undefined ? { kind: b.kind as BotKind } : {}),
           scopeKind: b.scopeKind === "project" ? "project" : "org",
           scopeId: typeof b.scopeId === "string" && b.scopeId.trim() ? b.scopeId.trim() : "org:default",
           personaRef: typeof b.personaRef === "string" ? b.personaRef : null,
@@ -288,6 +290,18 @@ export async function tryHandleBotsFunctionsRoutes(rctx: RouteContext): Promise<
           actor,
           b.force === true,
           rctx.panelAttribution(isOwner, actor, "human_gate:bot.writer.takeover"),
+        ),
+      );
+      return true;
+    }
+    if (seg[3] === "release") {
+      await rctx.respondDomain(
+        deps.engine.releaseWriter(
+          seg[1]!,
+          String(b.fromSessionUid ?? ""),
+          String(b.reason ?? ""),
+          actor,
+          rctx.panelAttribution(isOwner, actor),
         ),
       );
       return true;

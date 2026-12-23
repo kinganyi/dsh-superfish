@@ -240,6 +240,7 @@ export class M5AttentionStore {
       const targetKind = String(existing.target_kind) as AttentionTargetKind;
       const targetId = String(existing.target_id);
       const topicKey = String(existing.topic_key ?? "");
+      const wasDismissed = String(existing.status) === "dismissed";
 
       const nextDeliveredAt =
         status === "delivered" ? now : strOrNull(existing.delivered_at);
@@ -280,21 +281,26 @@ export class M5AttentionStore {
       let downgradeLevel = stateRow ? Number(stateRow.downgrade_level ?? 0) : 0;
 
       if (status === "dismissed") {
-        const nextDismissals = (stateRow ? Number(stateRow.consecutive_dismissals ?? 0) : 0) + 1;
-        const computedDowngrade = nextDismissals >= 4 ? 2 : nextDismissals >= 2 ? 1 : 0;
-        downgradeLevel = Math.max(downgradeLevel, computedDowngrade);
-        this.controlDb
-          .prepare(
-            `INSERT INTO sf_attention_states
-             (target_kind, target_id, topic_key, consecutive_dismissals, last_dismissed_at, downgrade_level, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT(target_kind, target_id, topic_key) DO UPDATE SET
-               consecutive_dismissals = excluded.consecutive_dismissals,
-               last_dismissed_at = excluded.last_dismissed_at,
-               downgrade_level = excluded.downgrade_level,
-               updated_at = excluded.updated_at`,
-          )
-          .run(targetKind, targetId, topicKey, nextDismissals, now, downgradeLevel, now);
+        // Dismissal is idempotent per item: replayed/duplicated dismiss requests on an already
+        // dismissed row must not keep incrementing the shared topic streak (4 clicks on ONE item
+        // used to silence every future alert of that topic). Only a fresh dismissal counts.
+        if (!wasDismissed) {
+          const nextDismissals = (stateRow ? Number(stateRow.consecutive_dismissals ?? 0) : 0) + 1;
+          const computedDowngrade = nextDismissals >= 4 ? 2 : nextDismissals >= 2 ? 1 : 0;
+          downgradeLevel = Math.max(downgradeLevel, computedDowngrade);
+          this.controlDb
+            .prepare(
+              `INSERT INTO sf_attention_states
+               (target_kind, target_id, topic_key, consecutive_dismissals, last_dismissed_at, downgrade_level, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(target_kind, target_id, topic_key) DO UPDATE SET
+                 consecutive_dismissals = excluded.consecutive_dismissals,
+                 last_dismissed_at = excluded.last_dismissed_at,
+                 downgrade_level = excluded.downgrade_level,
+                 updated_at = excluded.updated_at`,
+            )
+            .run(targetKind, targetId, topicKey, nextDismissals, now, downgradeLevel, now);
+        }
       } else if (status === "acked" && stateRow) {
         // Explicit human acknowledgement breaks the consecutive dismissal streak
         downgradeLevel = 0;
@@ -343,7 +349,7 @@ export class M5AttentionStore {
     const limit = Math.max(1, Math.min(200, Math.floor(filter?.limit ?? 50)));
     const rows = this.controlDb
       .prepare(
-        `SELECT * FROM sf_attention ${where} ORDER BY created_at DESC, rowid DESC LIMIT ?`,
+        `SELECT * FROM sf_attention ${where} ORDER BY created_at DESC, attention_id DESC LIMIT ?`,
       )
       .all(...params, limit);
     return rows.map((r) => mapAttentionRow(r));

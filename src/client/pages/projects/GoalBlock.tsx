@@ -82,7 +82,7 @@ export function GoalBlock(props: {
       return;
     }
     setEditing(false);
-    setFeedback({ ok: true, text: `已原子保存为第 ${res.data.version} 版` });
+    setFeedback({ ok: true, text: `已保存为第 ${res.data.version} 版` });
     await props.onSaved();
   };
 
@@ -160,7 +160,7 @@ export function GoalBlock(props: {
             rows={8}
             value={draftContent}
             onChange={(e) => setDraftContent(e.target.value)}
-            placeholder="用自然语言描述本项目要达成的总目标、阶段边界与不可妥协红线…"
+            placeholder="输入项目目标、阶段范围与关键约束…"
           />
           <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
             <button type="button" className="sf-btn" onClick={() => setEditing(false)}>
@@ -178,7 +178,7 @@ export function GoalBlock(props: {
         </div>
       ) : !props.goalDoc ? (
         <div style={{ fontSize: 13, color: "var(--sf-ink-3)", padding: "6px 0" }}>
-          尚未撰写项目总目标。建议与项目经理 BOT 对齐后点击「撰写目标」定稿。
+          暂无项目目标。
         </div>
       ) : showDiff && loadedDoc?.diff ? (
         <div

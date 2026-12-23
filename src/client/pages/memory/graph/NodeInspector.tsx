@@ -68,7 +68,7 @@ export function NodeInspector(props: InspectorProps): ReactNode {
   const status = node.meta?.status;
   const text = node.kind === "function" && typeof status === "string"
     ? (FUNCTION_STATUS_ZH[status] ?? status) : node.colorTag || "无标签";
-  const meta = `${props.kind} · ${text} · ${node.hop} 跳 · 连接度 ${node.degree}`;
+  const meta = `${props.kind} · ${text} · ${node.hop} 层 · ${node.degree} 条关联`;
   return (
     <div ref={card} role="region" aria-label={node.label + " 节点详情"} className="atlas-detail"
       data-expanded={props.expanded} data-rise={pos.bottom != null} style={size.width > 0 ? pos : {visibility:"hidden"}}>
@@ -90,8 +90,8 @@ export function NodeInspector(props: InspectorProps): ReactNode {
           title={props.focused ? "恢复全图" : "设为聚焦中心"} onClick={props.onFocus}>
           <Glyph name="target" size={14} />{props.focused ? "清除聚焦" : "设为聚焦"}
         </button>
-        <button type="button" aria-label="查看两跳溯源" title="查看两跳溯源" onClick={props.onTrace}>
-          <AtlasIcon name="graph" size={14} />两跳溯源
+        <button type="button" aria-label="查看来源" title="查看来源" onClick={props.onTrace}>
+          <AtlasIcon name="graph" size={14} />查看来源
         </button>
       </div>}
       {props.expanded && <div className="atlas-relations" role="group" aria-label="相邻关系">
@@ -99,7 +99,7 @@ export function NodeInspector(props: InspectorProps): ReactNode {
           const outgoing = edge.from === node.id;
           const other = outgoing ? edge.to : edge.from;
           const label = props.label(other);
-          const rel = labelGraphEdgeRel(edge.rel) + (edge.dashed ? " · 弱关联" : "");
+          const rel = labelGraphEdgeRel(edge.rel) + (edge.dashed ? " · 间接关联" : "");
           const full = outgoing ? `${node.label} → ${label}` : `${label} → ${node.label}`;
           return <button type="button" key={edge.id} title={full+" · "+rel} aria-label={full+" · "+rel}
             onClick={()=>props.onSelect(other)}>

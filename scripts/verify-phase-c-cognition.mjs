@@ -49,6 +49,7 @@ const {
   createPanelRequestHandler,
   createToolsEngineProxy,
   defaultDecayClassForMemoryKind,
+  ensureMigrations,
   evaluateSixLayerPolicy,
   openSqlite,
   parseVaultMarkdown,
@@ -58,7 +59,6 @@ const {
   syncExistingHostSessions,
   verifyEventChain,
 } = hostBundle;
-const { ensureMigrations } = await import(pathToFileURL(join(PLUGIN_DIR, "src", "storage", "migrator.ts")).href);
 
 // Load REAL DSH 0.3.0-alpha.1 `assertToolDefinition` & `assertSupportedJsonSchema`
 const dshSource = resolveDshSourceRoot();
@@ -318,6 +318,63 @@ await test("T1. FK-Safe table-rebuild migrations (control/0006 & memory/0005) + 
       ctrl.exec("ALTER TABLE sf_project_roots DROP COLUMN purpose;");
       ctrl.exec("DROP TABLE IF EXISTS sf_patrol_followup_urges;");
       ctrl.exec("DROP TABLE IF EXISTS sf_patrol_followups;");
+      // v3.2 remote station (0015): strip new tables + the sf_bots.runtime_node_id column/index
+      // (with its partial index dropped first) so replaying 0015 does not hit duplicate objects.
+      ctrl.exec("DROP TABLE IF EXISTS sf_station_tasks;");
+      ctrl.exec("DROP TABLE IF EXISTS sf_runtime_nodes;");
+      // Wave2 ADR-2 (control/0020): strip additive delegation tables before replaying migrations.
+      ctrl.exec("DROP TABLE IF EXISTS sf_delegation_wakeups;");
+      ctrl.exec("DROP TABLE IF EXISTS sf_delegation_transitions;");
+      ctrl.exec("DROP TABLE IF EXISTS sf_delegation_state;");
+      ctrl.exec("DROP TABLE IF EXISTS sf_delegation_budgets;");
+      ctrl.exec("DROP TABLE IF EXISTS sf_delegations;");
+      // v3.3 membership runtime scope (0016): strip membership runtime column/index before replay.
+      ctrl.exec("DROP INDEX IF EXISTS idx_sf_project_memberships_runtime_node;");
+      try { ctrl.exec("ALTER TABLE sf_project_memberships DROP COLUMN runtime_node_id;"); } catch { /* older fixture without membership table */ }
+      ctrl.exec("DROP INDEX IF EXISTS idx_sf_bots_runtime_node;");
+      ctrl.exec("ALTER TABLE sf_bots DROP COLUMN runtime_node_id;");
+      // v3.7 tool carrier (0021/0022): strip bot kind + triggers + carrier ledgers before replay.
+      ctrl.exec("DROP TRIGGER IF EXISTS trg_sf_bots_tool_carrier_not_flagship_insert;");
+      ctrl.exec("DROP TRIGGER IF EXISTS trg_sf_bots_tool_carrier_not_flagship_update;");
+      ctrl.exec("ALTER TABLE sf_bots DROP COLUMN kind;");
+      ctrl.exec("DROP TABLE IF EXISTS sf_tool_carrier_spent;");
+      ctrl.exec("DROP TABLE IF EXISTS sf_tool_carrier_audit;");
+      ctrl.exec("DROP TABLE IF EXISTS sf_tool_carrier_grants;");
+      // v3.9 Remote Avatar Phase1B (0024): strip additive Phase1B tables before replaying 0023/0024.
+      ctrl.exec("DROP TABLE IF EXISTS sf_avatar_bridge_final_evidence;");
+      ctrl.exec("DROP TABLE IF EXISTS sf_avatar_bridge_manifest_items;");
+      ctrl.exec("DROP TABLE IF EXISTS sf_avatar_bridge_lane_state;");
+      ctrl.exec("DROP TABLE IF EXISTS sf_avatar_bridge_grants;");
+      ctrl.exec("DROP TABLE IF EXISTS sf_avatar_answer_keys;");
+      // v3.8 Remote Avatar Phase1A (0023): strip additive avatar tables (their indexes/triggers follow).
+      ctrl.exec("DROP TABLE IF EXISTS sf_avatar_artifacts;");
+      ctrl.exec("DROP TABLE IF EXISTS sf_avatar_outbox;");
+      ctrl.exec("DROP TABLE IF EXISTS sf_avatar_bridge_resumes;");
+      ctrl.exec("DROP TABLE IF EXISTS sf_avatar_bridge_requests;");
+      ctrl.exec("DROP TABLE IF EXISTS sf_avatar_jobs;");
+      ctrl.exec("DROP TABLE IF EXISTS sf_avatar_endpoints;");
+      for (const table of ["sf_companion_capability_owner_binding","sf_companion_capability_registry","sf_companion_capability_owner_configs","sf_companion_capability_audit","sf_companion_capability_invocations","sf_companion_proposal_dismissals","sf_companion_summary_auto_policy","sf_companion_forgotten_messages","sf_companion_forget_audit","sf_companion_model_call_audit","sf_companion_capability_grants","sf_companion_capability_grant_requests","sf_companion_purge_intents","sf_companion_purge_receipts","sf_autonomy_contracts","sf_autonomy_state","sf_autonomy_candidates","sf_autonomy_proposals","sf_autonomy_audit"]) ctrl.exec(`DROP TABLE IF EXISTS ${table};`);
+      for (const trigger of ["trg_sf_companion_records_not_dismissed_bi","trg_sf_companion_records_not_dismissed_bu","trg_sf_companion_records_not_forgotten_bi","trg_sf_companion_records_not_forgotten_bu","trg_sf_companion_records_validity_bi","trg_sf_companion_records_validity_bu"]) ctrl.exec(`DROP TRIGGER IF EXISTS ${trigger};`);
+      try { ctrl.exec("ALTER TABLE sf_companion_records DROP COLUMN valid_until;"); } catch { /* older fixture */ }
+      // Gate1 P1-1a (0025): strip additive Companion self tables + profile-id index before replay.
+      ctrl.exec("DROP TABLE IF EXISTS sf_companion_self_source_taints;");
+        ctrl.exec("DROP TABLE IF EXISTS sf_companion_self_suggestions;");
+        ctrl.exec("DROP TABLE IF EXISTS sf_companion_self_revisions;");
+      ctrl.exec("DROP TABLE IF EXISTS sf_companion_identity;");
+      ctrl.exec("DROP INDEX IF EXISTS uq_sf_companion_profile_id;");
+      // Gate1 P1-1b (0026): strip additive Companion action capability + audit tables before replay.
+      ctrl.exec("DROP TABLE IF EXISTS sf_companion_action_capability_audit;");
+      ctrl.exec("DROP TABLE IF EXISTS sf_companion_action_capabilities;");
+      // Gate1 P1-3 (0027): strip additive Companion attempt + model-run tables before replay.
+      ctrl.exec("DROP TABLE IF EXISTS sf_companion_model_runs;");
+      ctrl.exec("DROP TABLE IF EXISTS sf_companion_attempts;");
+      // Phase2 P2 (0028): strip additive Companion core memory tables before replay.
+      ctrl.exec("DROP TABLE IF EXISTS sf_companion_core_memory;");
+      ctrl.exec("DROP TABLE IF EXISTS sf_companion_core_memory_binding;");
+      // Phase2 P2 (0029): strip additive Companion thread summary tables before replay.
+      ctrl.exec("DROP TABLE IF EXISTS sf_companion_summary_candidates;");
+      ctrl.exec("DROP TABLE IF EXISTS sf_companion_thread_summaries;");
+      ctrl.exec("DROP TABLE IF EXISTS sf_companion_thread_summary_binding;");
       ctrl.exec("DELETE FROM sf_migrations WHERE version >= 6;");
       // v2.8: the v5 downgrade must also strip the additive `0009_v28_session_visibility`
       // columns/index, otherwise the replayed 0009 hits "duplicate column name: host_archived".
@@ -392,6 +449,11 @@ await test("T1. FK-Safe table-rebuild migrations (control/0006 & memory/0005) + 
       mem.exec("ALTER TABLE mem_admissions DROP COLUMN supersedes_entry_id;");
       // v2.9: drop the 0007 columns too so memory/0005..0007 re-apply cleanly against v4 layout
       mem.exec("ALTER TABLE mem_admissions DROP COLUMN admission_note;");
+      // Wave2 memory/0009 added JSON write guards on ai_delegation_json; SQLite refuses to drop
+      // a column still referenced by a trigger, so strip the guards before downgrading the
+      // fixture (the replayed 0009 migration recreates both triggers).
+      mem.exec("DROP TRIGGER IF EXISTS trg_mem_admissions_ai_delegation_json_bi;");
+      mem.exec("DROP TRIGGER IF EXISTS trg_mem_admissions_ai_delegation_json_bu;");
       mem.exec("ALTER TABLE mem_admissions DROP COLUMN ai_delegation_json;");
       // Rebuild mem_links to v4 CHECK
       mem.exec(`
@@ -475,7 +537,7 @@ await test("T1. FK-Safe table-rebuild migrations (control/0006 & memory/0005) + 
       assert.equal(migrated.memoryDb.prepare("PRAGMA foreign_key_check").all().length, 0);
       assert.equal(
         String(migrated.controlDb.prepare("SELECT value FROM sf_meta WHERE key = 'schema_edition'").get()?.value),
-        "v3.1-unified",
+        "v3.2-unified",
       );
       assert.equal(
         String(migrated.memoryDb.prepare("SELECT value FROM mem_meta WHERE key = 'schema_edition'").get()?.value),
@@ -517,7 +579,7 @@ await test("T1. FK-Safe table-rebuild migrations (control/0006 & memory/0005) + 
 
       assert.equal(
         String(st.controlDb.prepare("SELECT value FROM sf_meta WHERE key = 'schema_edition'").get()?.value),
-        "v3.1-unified",
+        "v3.2-unified",
       );
       assert.equal(
         String(st.memoryDb.prepare("SELECT value FROM mem_meta WHERE key = 'schema_edition'").get()?.value),
@@ -569,7 +631,9 @@ await test("T2. Phase C1 superfish_remember closed loop, supersedes atomicity, 2
       outbox: handle.outbox,
     });
     assert.equal(all22.length, 25, `Expected 25 native tools, got ${all22.length}`);
-    assert.equal(host.registeredTools.size, 25);
+    assert.equal(host.registeredTools.size, 27);
+    validateToolWithRealHost(host.registeredTools.get("superfish_project_resource"));
+    validateToolWithRealHost(host.registeredTools.get("superfish_remote_avatar"));
     assert.ok(all22.some((d) => d.name === "superfish_record_function_outcome"), "outcome tool must be present");
     assert.equal(handle.toolRegistrationErrors.length, 0);
     for (const def of all22) {
@@ -1101,8 +1165,11 @@ await test("T6. Phase C3 AnalysisRunner prompt injection (existingMemories + voc
       const sys = String(req.system ?? "");
       if (sys.includes("个人知识库分析")) {
         capturedVaultPrompt = promptText;
-        const arrIdx = promptText.lastIndexOf("\n[");
-        const docs = JSON.parse(promptText.slice(arrIdx + 1));
+        // Wave2 prompt-injection boundary: strip the random `<untrusted_data_nonce>` tags before
+        // extracting the trailing JSON array (the output contract itself is unchanged).
+        const unbounded = promptText.replace(/<\/?untrusted_data_[a-f0-9]+>/g, "");
+        const arrIdx = unbounded.lastIndexOf("\n[");
+        const docs = JSON.parse(unbounded.slice(arrIdx + 1));
         return {
           classifications: docs.map((d) => ({
             docId: d.docId,
@@ -1417,8 +1484,9 @@ await test("T8. Phase C3/C4 Function HTTP PATCH edit, publish->skills sync, 409 
     assert.equal(ownerPubNoEvidence.statusCode, 400, "publish without replay case / observed samples must be blocked");
     assert.equal(ownerPubNoEvidence.json?.ok, false);
     assert.equal(ownerPubNoEvidence.json?.error?.code, "ADMISSION_GATE_FAILED");
-    assert.match(String(ownerPubNoEvidence.json?.error?.message ?? ""), /replay=not_run/);
-    assert.match(String(ownerPubNoEvidence.json?.error?.message ?? ""), /no_regression=not_run/);
+    // The gate summary lists blocking gates in plain Chinese (no raw replay=… / no_regression=… tokens).
+    const ownerPubNoEvidenceMessage = String(ownerPubNoEvidence.json?.error?.message ?? "");
+    assert.match(ownerPubNoEvidenceMessage, /^未通过发布检查：用例回放、历史回归未通过/);
     assert.equal(engine.getFunctionDetail(fnMain.functionId).data.currentRevisionId, rev1Id, "blocked publish must not switch live");
 
     // Real evidence: an active golden case whose expected tokens hit the patched revision text,
@@ -1945,6 +2013,42 @@ await test("T10. Blind review adversarial probes: R1 readonly-POST side-effect l
       try {
         // Downgrade control.sqlite to v5 with populated parent + child rows
         ctrl.exec("PRAGMA foreign_keys = OFF;");
+        // v3.2 remote station (0015): strip additive objects/column too so a future replay order that
+        // reaches 0015 after the FK-disabled 0006 guard cannot hit duplicate table/column errors.
+        ctrl.exec("DROP TABLE IF EXISTS sf_station_tasks;");
+        ctrl.exec("DROP TABLE IF EXISTS sf_runtime_nodes;");
+      // Wave2 ADR-2 (control/0020): strip additive delegation tables before replaying migrations.
+      ctrl.exec("DROP TABLE IF EXISTS sf_delegation_wakeups;");
+      ctrl.exec("DROP TABLE IF EXISTS sf_delegation_transitions;");
+      ctrl.exec("DROP TABLE IF EXISTS sf_delegation_state;");
+      ctrl.exec("DROP TABLE IF EXISTS sf_delegation_budgets;");
+      ctrl.exec("DROP TABLE IF EXISTS sf_delegations;");
+        ctrl.exec("DROP INDEX IF EXISTS idx_sf_project_memberships_runtime_node;");
+        try { ctrl.exec("ALTER TABLE sf_project_memberships DROP COLUMN runtime_node_id;"); } catch { /* older fixture */ }
+        ctrl.exec("DROP INDEX IF EXISTS idx_sf_bots_runtime_node;");
+        ctrl.exec("ALTER TABLE sf_bots DROP COLUMN runtime_node_id;");
+        for (const table of ["sf_companion_capability_owner_binding","sf_companion_capability_registry","sf_companion_capability_owner_configs","sf_companion_capability_audit","sf_companion_capability_invocations","sf_companion_proposal_dismissals","sf_companion_summary_auto_policy","sf_companion_forgotten_messages","sf_companion_forget_audit","sf_companion_model_call_audit","sf_companion_capability_grants","sf_companion_capability_grant_requests","sf_companion_purge_intents","sf_companion_purge_receipts","sf_autonomy_contracts","sf_autonomy_state","sf_autonomy_candidates","sf_autonomy_proposals","sf_autonomy_audit"]) ctrl.exec(`DROP TABLE IF EXISTS ${table};`);
+      for (const trigger of ["trg_sf_companion_records_not_dismissed_bi","trg_sf_companion_records_not_dismissed_bu","trg_sf_companion_records_not_forgotten_bi","trg_sf_companion_records_not_forgotten_bu","trg_sf_companion_records_validity_bi","trg_sf_companion_records_validity_bu"]) ctrl.exec(`DROP TRIGGER IF EXISTS ${trigger};`);
+      try { ctrl.exec("ALTER TABLE sf_companion_records DROP COLUMN valid_until;"); } catch { /* older fixture */ }
+      // Gate1 P1-1a (0025): strip additive Companion self tables + profile-id index before replay.
+        ctrl.exec("DROP TABLE IF EXISTS sf_companion_self_source_taints;");
+        ctrl.exec("DROP TABLE IF EXISTS sf_companion_self_suggestions;");
+        ctrl.exec("DROP TABLE IF EXISTS sf_companion_self_revisions;");
+        ctrl.exec("DROP TABLE IF EXISTS sf_companion_identity;");
+        ctrl.exec("DROP INDEX IF EXISTS uq_sf_companion_profile_id;");
+        // Gate1 P1-1b (0026): strip additive Companion action capability + audit tables before replay.
+        ctrl.exec("DROP TABLE IF EXISTS sf_companion_action_capability_audit;");
+        ctrl.exec("DROP TABLE IF EXISTS sf_companion_action_capabilities;");
+        // Gate1 P1-3 (0027): strip additive Companion attempt + model-run tables before replay.
+        ctrl.exec("DROP TABLE IF EXISTS sf_companion_model_runs;");
+        ctrl.exec("DROP TABLE IF EXISTS sf_companion_attempts;");
+        // Phase2 P2 (0028): strip additive Companion core memory tables before replay.
+        ctrl.exec("DROP TABLE IF EXISTS sf_companion_core_memory;");
+        ctrl.exec("DROP TABLE IF EXISTS sf_companion_core_memory_binding;");
+      // Phase2 P2 (0029): strip additive Companion thread summary tables before replay.
+      ctrl.exec("DROP TABLE IF EXISTS sf_companion_summary_candidates;");
+      ctrl.exec("DROP TABLE IF EXISTS sf_companion_thread_summaries;");
+      ctrl.exec("DROP TABLE IF EXISTS sf_companion_thread_summary_binding;");
         ctrl.exec("DELETE FROM sf_migrations WHERE version >= 6;");
         // v2.8: same additive-migration strip as T1 so the ledger truly matches a v5 schema.
         ctrl.exec("DROP INDEX IF EXISTS idx_sf_sessions_visible;");

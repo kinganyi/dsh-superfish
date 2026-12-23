@@ -5,7 +5,7 @@
  * Imports ONLY the compiled `../lib/index.js` runtime (identical to the real DSH host) and runs
  * against isolated os.tmpdir() databases. Never touches production data.
  *
- *  T1. control v13→v14 migration (additive), CHECK/FK/partial-unique-active index/idempotent
+ *  T1. control v13→v15 migration (additive), CHECK/FK/partial-unique-active index/idempotent
  *      reopen, old ProjectDetailView/ProjectPatrolReport fields and derived alerts preserved.
  *  T2. Stable reminder projection (stream key / canonical symmetric overlap key / counts and
  *      copy excluded), leader→PM assignee fallback, HTTP GET/create/dedupe/stale 409, guest and
@@ -435,9 +435,9 @@ async function main() {
     }
 
     // ═══════════════════════════════════════════════════════════════════════════════════════
-    // T1. migration v13 → v14 + constraints + old DTO
+    // T1. migration v13 → v15 + constraints + old DTO
     // ═══════════════════════════════════════════════════════════════════════════════════════
-    await test("T1. control v13→v14 additive migration, CHECK/FK/partial-active-unique/idempotent, old patrol DTO fields preserved", async () => {
+    await test("T1. control v13→v15 additive migration, CHECK/FK/partial-active-unique/idempotent, old patrol DTO fields preserved", async () => {
       const mdir = mkdtempSync(join(tmpdir(), "sf-v31-patrol-mig-"));
       tempDirs.push(mdir);
       buildV13ControlDb(mdir);
@@ -445,14 +445,19 @@ async function main() {
       let st = SqliteStorage.open({ dataDir: mdir });
       let health = st.getMigrationHealth();
       ok(health.control.ok === true, `control migration health: ${JSON.stringify(health.control)}`);
-      eq(health.control.version, 14, "control version reaches exactly v14");
+  eq(health.control.version, 45, "control version reaches exactly v30 (Wave2: 0018 indexes + 0019 store schema + 0020 delegations + 0021 bot kind + 0022 tool carrier grants + 0023 avatar phase1a + 0024 avatar phase1b + 0025 companion self + 0026 companion action capabilities + 0027 companion attempts + 0028 companion core memory + 0029 companion thread summaries + 0030 companion capability registry)");
       eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations WHERE version = 14").get()?.n ?? 0), 1, "0014 recorded exactly once");
+      eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations WHERE version = 15").get()?.n ?? 0), 1, "0015 recorded exactly once");
+      eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations WHERE version = 16").get()?.n ?? 0), 1, "0016 recorded exactly once");
+      eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations WHERE version = 17").get()?.n ?? 0), 1, "0017 recorded exactly once");
+      eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations WHERE version = 18").get()?.n ?? 0), 1, "0018 recorded exactly once");
+      eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations WHERE version = 19").get()?.n ?? 0), 1, "0019 recorded exactly once");
       const tables = st.controlDb.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('sf_patrol_followups','sf_patrol_followup_urges') ORDER BY name").all().map((r) => String(r.name));
       deep(tables, ["sf_patrol_followup_urges", "sf_patrol_followups"], "new tables exist");
       const uq = st.controlDb.prepare("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'uq_sf_patrol_followups_active'").get();
       ok(uq && /WHERE\s+status\s+IN\s*\(\s*'pending'\s*,\s*'urged'\s*,\s*'goal_formed'\s*,\s*'explained'\s*\)/i.test(String(uq.sql)), "partial unique active index predicate");
       eq(Number(st.controlDb.prepare("PRAGMA foreign_keys").get()?.foreign_keys ?? 0), 1, "foreign_keys enforced on control DB");
-      eq(String(st.controlDb.prepare("SELECT value FROM sf_meta WHERE key = 'schema_edition'").get()?.value ?? ""), "v3.1-unified", "schema_edition preserved");
+      eq(String(st.controlDb.prepare("SELECT value FROM sf_meta WHERE key = 'schema_edition'").get()?.value ?? ""), "v3.2-unified", "schema_edition v3.2-unified after 0015");
 
       const cdb = st.controlDb;
       const legacyView = st.getProjectDetail("patrol13");
@@ -516,8 +521,13 @@ async function main() {
 
       // idempotent reopen
       st = SqliteStorage.open({ dataDir: mdir });
-      eq(st.getMigrationHealth().control.version, 14, "reopen stays at v14");
+  eq(st.getMigrationHealth().control.version, 45, "reopen stays at v30");
       eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations WHERE version = 14").get()?.n ?? 0), 1, "0014 not re-applied on reopen");
+      eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations WHERE version = 15").get()?.n ?? 0), 1, "0015 not re-applied on reopen");
+      eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations WHERE version = 16").get()?.n ?? 0), 1, "0016 not re-applied on reopen");
+      eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations WHERE version = 17").get()?.n ?? 0), 1, "0017 not re-applied on reopen");
+      eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations WHERE version = 18").get()?.n ?? 0), 1, "0018 not re-applied on reopen");
+      eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations WHERE version = 19").get()?.n ?? 0), 1, "0019 not re-applied on reopen");
       eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_patrol_followups").get()?.n ?? 0), 2, "rows not duplicated on reopen");
       st.close();
 
@@ -698,7 +708,7 @@ async function main() {
       ok(mA.body.includes(fA.followupId) && mA.body.includes(rA.reminderKey), "message body includes followupId + reminderKey");
       ok(mA.body.includes("尚未同步时间线任务树"), "message body includes reminder summary");
       ok(mA.body.includes("superfish_respond_patrol_followup"), "message body names the respond tool");
-      ok(mA.body.includes("仅 Owner 可关闭"), "message body states owner-only close");
+      ok(mA.body.includes("仅你可关闭"), "message body states owner-only close");
       S.followups.A = fA;
       S.followups.Amessage = mA;
 
@@ -1261,7 +1271,7 @@ async function main() {
       eq(m1.threadId, d.threadId);
       ok(m1.refs.includes(S.krActiveA.krId), "nudge message refs include krId");
       ok(m1.body.includes(S.krActiveA.krId) && m1.body.includes(S.krActiveA.title), "nudge body carries krId + title");
-      ok(m1.body.includes("Owner 备注：请优先推进主线A成果"), "Owner note included");
+        ok(m1.body.includes("你备注：请优先推进主线A成果"), "owner note included");
       ok(m1.body.includes("不代表已读或已达成"), "nudge message never claims read/achieved");
 
       // Bind ownerBot membership to a session → owner_bot becomes wakeable and takes priority.
@@ -1590,7 +1600,7 @@ async function main() {
           ["patrol.followup.create", "FOLLOWUP_CLOSED"],
           ["patrol.followup.urge", "URGE_COOLDOWN"],
           ["patrol.followup.urge", "URGE_LIMIT"],
-          ["patrol.followup.close", "仅限 Owner"],
+          ["patrol.followup.close", "仅限你"],
           ["project.kr.nudge", "KR_NOT_NUDGEABLE"],
           ["project.kr.nudge", "NUDGE_RECIPIENT_UNAVAILABLE"],
         ]) {

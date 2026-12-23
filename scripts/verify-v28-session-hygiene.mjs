@@ -118,7 +118,7 @@ await test("T1. control v9: host_archived/host_blank NOT NULL DEFAULT 0 + visibl
     let st = SqliteStorage.open({ dataDir: dir });
     // Verify the complete schema, including room attachments and revision snapshots.
     const verifySchema = (storage) => {
-      eq(storage.getMigrationHealth().control.version, 14, "control DB must reach exactly v14");
+  eq(storage.getMigrationHealth().control.version, 45, "control DB must reach exactly v30 (Wave2: 0018 indexes + 0019 store schema + 0020 delegations + 0021 bot kind + 0022 tool carrier grants + 0023 avatar phase1a + 0024 avatar phase1b + 0025 companion self + 0026 companion action capabilities + 0027 companion attempts + 0028 companion core memory + 0029 companion thread summaries + 0030 companion capability registry)");
       const has = (table, column) => storage.controlDb.prepare("SELECT name FROM pragma_table_info(?) WHERE name = ?").get(table, column);
       expect(Boolean(has("sf_room_messages", "attachments_json")), "room image storage must be available");
       expect(Boolean(has("sf_function_revisions", "boundary_snapshot_at")), "revision snapshots must be available");
@@ -152,8 +152,8 @@ await test("T1. control v9: host_archived/host_blank NOT NULL DEFAULT 0 + visibl
     st.close();
 
     // Real upgrade rehearsal: build a genuine v8 DB (control migrations 1..8 only) in a second temp dir,
-    // seed one legacy root session row, then open through the production migration runner (v8 → v14).
-    // (Dropping columns in-place after v13/v14 ran leaves the v13 columns behind and is not a v8 shape.)
+    // seed one legacy root session row, then open through the production migration runner (v8 → v15).
+    // (Dropping columns in-place after v13/v14/v15 ran leaves the newer columns behind and is not a v8 shape.)
     const dir8 = makeTempDir("t1-migrate-v8");
     try {
       const migDir = join(PLUGIN_DIR, "lib", "migrations", "control");
@@ -189,7 +189,7 @@ await test("T1. control v9: host_archived/host_blank NOT NULL DEFAULT 0 + visibl
         verifySchema(st);
         cols = readCols(st);
         expect(cols.has("host_archived") && cols.has("host_blank"), "upgrade must re-add both visibility columns");
-        eq(st.listSessions().length, 1, "existing rows must survive the v8 -> v14 upgrade and stay visible");
+        eq(st.listSessions().length, 1, "existing rows must survive the v8 -> v15 upgrade and stay visible");
         const upgraded = st.controlDb
           .prepare("SELECT host_archived, host_blank FROM sf_sessions WHERE session_id = 'legacy-root'")
           .get();
@@ -198,12 +198,26 @@ await test("T1. control v9: host_archived/host_blank NOT NULL DEFAULT 0 + visibl
         eq(
           Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations WHERE version = 14").get().n),
           1,
-          "v14 patrol follow-ups migration applied exactly once during the v8 -> v14 upgrade",
+          "v14 patrol follow-ups migration applied exactly once during the v8 -> v15 upgrade",
         );
         expect(
           Boolean(st.controlDb.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sf_patrol_followups'").get()),
           "v14 sf_patrol_followups table exists after the real upgrade",
         );
+        eq(
+          Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations WHERE version = 15").get().n),
+          1,
+          "v15 remote station migration applied exactly once during the v8 -> v15 upgrade",
+        );
+        expect(
+          Boolean(st.controlDb.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sf_runtime_nodes'").get())
+            && Boolean(st.controlDb.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sf_station_tasks'").get()),
+          "v15 sf_runtime_nodes / sf_station_tasks tables exist after the real upgrade",
+        );
+        const upgradedBot = st.controlDb
+          .prepare("SELECT runtime_node_id FROM sf_bots WHERE bot_id = 'bot_legacy_root'")
+          .get();
+        eq(upgradedBot.runtime_node_id, null, "v15 leaves legacy BOTs on the local runtime (runtime_node_id NULL)");
       } finally {
         st.close();
       }

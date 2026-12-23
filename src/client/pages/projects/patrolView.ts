@@ -29,7 +29,7 @@ export const PATROL_STATUS_META: Readonly<Record<PatrolFollowupStatusDto, Patrol
   pending: {
     label: "待发送",
     tone: "warn",
-    hint: "催办消息尚未确认送达负责人，可再次催办重试（注意冷却与次数上限）。",
+    hint: "消息尚未送达，可重试发送。",
   },
   urged: {
     label: "已催办",
@@ -39,12 +39,12 @@ export const PATROL_STATUS_META: Readonly<Record<PatrolFollowupStatusDto, Patrol
   goal_formed: {
     label: "已形成目标·待你认可",
     tone: "ok",
-    hint: "负责人已提交目标草案。请到「关键成果管理」审阅并认可，随后关闭本待办。",
+    hint: "负责人已提交目标草案。请到项目页的「关键成果」查看并认可。",
   },
   explained: {
     label: "已说明·待你确认",
     tone: "warn",
-    hint: "负责人已说明暂无目标的原因。请阅读说明后选择关闭原因并关闭待办。",
+    hint: "负责人已提交说明，请查看确认。",
   },
   closed: { label: "已关闭", tone: "neutral", hint: "待办已关闭，不再催办。" },
 };
@@ -99,23 +99,23 @@ export function defaultCloseReason(status: PatrolFollowupStatusDto | null | unde
 export const PATROL_URGE_POLICY_TEXT = "30 分钟内不可重复催办，24 小时内最多催办 3 次（含首次）";
 
 const DELIVERY_STATUS_LABELS: Readonly<Record<string, string>> = {
-  pending: "待投递（等待回执）",
-  queued: "已入队待投递",
+  pending: "发送中",
+  queued: "排队中",
   delivered: "已送达",
   partial: "部分送达",
-  recorded: "仅留痕（未唤醒负责人会话）",
+  recorded: "仅记录",
   skipped: "已跳过",
-  failed: "投递失败",
+  failed: "发送失败",
 };
 
 export function deliveryStatusLabel(status: string | null | undefined): string {
-  if (!status) return "暂无投递回执";
+  if (!status) return "暂无发送状态";
   return DELIVERY_STATUS_LABELS[status] ?? status;
 }
 
 export function roleLabel(role: PatrolAssigneeRoleDto | null | undefined): string {
   if (role === "leader") return "负责人";
-  if (role === "pm") return "项目级 PM";
+  if (role === "pm") return "项目经理";
   return "未指派";
 }
 
@@ -150,13 +150,13 @@ const GOAL_STATUS_LABELS: Readonly<Record<string, string>> = {
   active: "推进中",
   achieved: "已达成",
   rework: "需返工",
-  retired: "已退役",
-  legacy_unreviewed: "历史待补审",
+  retired: "已归档",
+  legacy_unreviewed: "旧版待确认",
   pending_acceptance: "待验收",
   proposed: "草案待认可",
   approved: "已认可",
-  rejected: "已驳回",
-  superseded: "已被取代",
+  rejected: "已拒绝",
+  superseded: "已替代",
   withdrawn: "已撤回",
 };
 
@@ -190,7 +190,7 @@ export function patrolGoalRefDisplay(goalRef: PatrolGoalRefDto | null | undefine
           title: title || "（未命名目标草案）",
           badge: "目标草案 · 待你认可",
           badgeTone: "accent",
-          detail: "目标草案已提交，等待你认可。可前往「关键成果管理」查看并认可。",
+          detail: "目标草案已提交，等待你认可。请到项目页的「关键成果」查看并认可。",
           isProposal: true,
           phase: "pending",
           stateLabel: "待你认可",
@@ -200,7 +200,7 @@ export function patrolGoalRefDisplay(goalRef: PatrolGoalRefDto | null | undefine
           title: title || "（未命名目标草案）",
           badge: "目标草案 · 已认可",
           badgeTone: "ok",
-          detail: "该目标草案已获你认可并形成正式关键成果，无需再次认可；可前往「关键成果管理」查看后续交付与验收。",
+          detail: "你已认可该草案，关键成果已生效。后续交付与验收可在项目页的「关键成果」查看。",
           isProposal: true,
           phase: "effective",
           stateLabel: "已认可",
@@ -208,22 +208,22 @@ export function patrolGoalRefDisplay(goalRef: PatrolGoalRefDto | null | undefine
       case "rejected":
         return {
           title: title || "（未命名目标草案）",
-          badge: "目标未生效 · 已驳回",
+          badge: "目标未生效 · 已拒绝",
           badgeTone: "danger",
           detail: "该目标草案已被你驳回，未生效；如需继续推进，请让负责人重新提议。",
           isProposal: true,
           phase: "void",
-          stateLabel: "已驳回",
+          stateLabel: "已拒绝",
         };
       case "superseded":
         return {
           title: title || "（未命名目标草案）",
-          badge: "目标未生效 · 已被替代",
+          badge: "目标未生效 · 已替代",
           badgeTone: "neutral",
           detail: "该目标草案已被更新的提案替代，未生效；请以最新提案为准。",
           isProposal: true,
           phase: "void",
-          stateLabel: "已被替代",
+          stateLabel: "已替代",
         };
       case "withdrawn":
         return {
@@ -241,7 +241,7 @@ export function patrolGoalRefDisplay(goalRef: PatrolGoalRefDto | null | undefine
           title: title || "（未命名目标草案）",
           badge: "目标草案 · 状态待确认",
           badgeTone: "neutral",
-          detail: `目标草案当前状态：${state || "未知"}。请前往「关键成果管理」核对最新状态。`,
+          detail: `目标草案当前状态：${state || "未知"}。请到项目页的「关键成果」查看最新状态。`,
           isProposal: true,
           phase: "pending",
           stateLabel: state || "待确认",
@@ -260,8 +260,8 @@ function krGoalRefDisplay(title: string, lifecycle: string, isProposal: boolean)
     pending_acceptance: { badge: "关键成果 · 待验收", tone: "warn", hint: "已形成正式关键成果，已有交付证据等待你验收。" },
     achieved: { badge: "关键成果 · 已达成", tone: "ok", hint: "已形成正式关键成果并经验收达成。" },
     rework: { badge: "关键成果 · 需返工", tone: "danger", hint: "已形成正式关键成果，交付证据被退回，等待返工后重新提交。" },
-    retired: { badge: "关键成果 · 已退役", tone: "neutral", hint: "该关键成果已退役，不计正式达成；如需继续可由 Owner 重新开启。" },
-    legacy_unreviewed: { badge: "关键成果 · 历史待补审", tone: "warn", hint: "旧版 KR 尚未经 Owner 补审，不计正式达成；请到关键成果管理补审。" },
+    retired: { badge: "关键成果 · 已归档", tone: "neutral", hint: "该关键成果已归档，不计入进度；如需继续可由我重新开启。" },
+    legacy_unreviewed: { badge: "关键成果 · 旧版待确认", tone: "warn", hint: "旧版成果待确认，请前往项目页的「关键成果」处理。" },
   };
   const known = meta[lifecycle];
   const voided = lifecycle === "rejected" || lifecycle === "superseded" || lifecycle === "withdrawn";
@@ -295,20 +295,20 @@ export function patrolFollowupStatusMeta(
     return {
       label: `${goal.isProposal ? "目标草案" : "关键成果"} · ${goal.stateLabel}`,
       tone: goal.badgeTone === "danger" ? "danger" : goal.badgeTone === "warn" ? "warn" : "neutral",
-      hint: `${goal.detail} 确认处理结果后可关闭本待办。`,
+      hint: "确认处理结果后可关闭本待办。",
     };
   }
   if (goal.phase === "effective") {
     return {
       label: `已形成目标 · ${goal.stateLabel}`,
       tone: goal.badgeTone === "danger" ? "danger" : goal.badgeTone === "warn" ? "warn" : "ok",
-      hint: `${goal.detail} 确认处理结果后可关闭本待办。`,
+      hint: "确认处理结果后可关闭本待办。",
     };
   }
   return {
     label: `目标未生效 · ${goal.stateLabel}`,
     tone: goal.badgeTone === "danger" ? "danger" : "neutral",
-    hint: `${goal.detail} 本待办可由你关闭；如需推进请让负责人重新提议。`,
+    hint: "本待办可由你关闭；如需推进请让负责人重新提议。",
   };
 }
 

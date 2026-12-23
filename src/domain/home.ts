@@ -1,4 +1,4 @@
-import type { CompanionProfile, CompanionRecord, CompanionThread } from "./companion.ts";
+import type { CompanionPendingProposal, CompanionProfile, CompanionRecord, CompanionThread } from "./companion.ts";
 
 /** The dashboard is a read model. An observation never triggers a job or a model request. */
 export interface HomeSnapshot {
@@ -9,6 +9,8 @@ export interface HomeSnapshot {
   readonly recent: readonly CompanionThread[];
   readonly upcoming: readonly CompanionRecord[];
   readonly due: readonly CompanionRecord[];
+  /** Ordinary (non-setting) proposals still awaiting an owner decision, newest first (max 10). */
+  readonly pendingProposals: readonly CompanionPendingProposal[];
   readonly projects: readonly {
     readonly id: string;
     readonly key: string;

@@ -35,8 +35,9 @@ import { MemoryReader } from "./memory/MemoryReader.tsx";
 import { VaultLedger } from "./memory/VaultLedger.tsx";
 import { VaultTrashPanel } from "./memory/VaultTrashPanel.tsx";
 import { atlasStyles } from "./memory/atlasStyles.ts";
+import { CredentialLibrary } from "./projects/ProjectLibrary.tsx";
 
-type CortexView = "graph" | "vault" | "memories" | "ops" | "trash";
+type CortexView = "graph" | "vault" | "memories" | "credentials" | "ops" | "trash";
 type BatchSourceKind = "feishu" | "markdown" | "ai_ingest";
 type MemVisibilityFilter = "all" | "ai" | "human";
 
@@ -144,9 +145,9 @@ const MEM_KIND_FILTER_ORDER: readonly string[] = [
 ];
 
 const BATCH_SOURCE_OPTIONS: readonly SfSelectOption<BatchSourceKind>[] = [
-  { value: "feishu", label: "飞书文档", hint: "粘贴飞书原文" },
-  { value: "markdown", label: "外部 Markdown", hint: "本地已有稿件" },
-  { value: "ai_ingest", label: "AI 整理录入", hint: "AI 结构化产出" },
+  { value: "feishu", label: "飞书文档" },
+  { value: "markdown", label: "Markdown 文件" },
+  { value: "ai_ingest", label: "AI 整理" },
 ];
 
 const DEFAULT_INGEST_PATH = "inbox/飞书笔记.md";
@@ -154,6 +155,8 @@ const DEFAULT_INGEST_PATH = "inbox/飞书笔记.md";
 export function MemoryVaultPage(props: {
   /** Keep-alive gate: a hidden page issues zero requests. */
   readonly isActive?: boolean;
+  readonly requestedCredential?: string;
+  readonly clearRequest?: (value: undefined) => void;
   readonly onInspectProvenance: (kind: string, id: string) => void;
   readonly onOpenSearch: () => void;
   readonly onNavigateTab?: (tab: "projects" | "memory" | "bots" | "evolution" | "settings") => void;
@@ -293,7 +296,7 @@ export function MemoryVaultPage(props: {
     setReconciling(false);
     if (!res.ok) {
       if (showFeedback) {
-        setError({ code: res.code, message: `盘面对账失败：${res.message}` });
+        setError({ code: res.code, message: `检查失败：${res.message}` });
       }
       return;
     }
@@ -303,10 +306,10 @@ export function MemoryVaultPage(props: {
     const rootMissing = res.data.report.issues.some((i) => i.code === "vault_root_missing");
     setNotice(
       rootMissing
-        ? "盘面对账完成：知识库托管目录在磁盘上不存在，请前往「设置 → 存储与语料」重绑目录，库内历史快照不会丢失。"
+        ? "未找到知识库目录，请重新绑定"
         : missingCount > 0
-          ? `盘面对账完成：检测到 ${missingCount} 篇知识库文档在磁盘缺失，可展开处理一键还原或确认永久删除。`
-          : "盘面对账完成：个人知识库全部文档与磁盘一致。",
+          ? `检查完成：发现 ${missingCount} 篇缺失文档`
+          : "检查完成：文档与本地文件一致",
     );
   }, []);
 
@@ -450,7 +453,7 @@ export function MemoryVaultPage(props: {
     if (!ok) {
       setError({
         code: "VAULT_UNSAVED",
-        message: "当前文档有未保存的修改或保存冲突，已阻止切换；请在编辑区处理（保存冲突时可重新加载或复制当前文本）。",
+        message: "文档有未保存的修改，请先处理再切换。",
       });
     }
     return ok;
@@ -524,19 +527,19 @@ export function MemoryVaultPage(props: {
     if (!pathCheck.ok) {
       setNewDocError({
         code: pathCheck.code,
-        message: pathCheck.message || "请填写合法的知识库相对路径，例如 notes/我的笔记.md",
+        message: pathCheck.message || "请填写有效的文件路径",
       });
       return;
     }
     const relPath = pathCheck.relPath;
     if (!newDocContent.trim()) {
-      setNewDocError({ code: "EMPTY_CONTENT", message: "初始内容不能为空" });
+      setNewDocError({ code: "EMPTY_CONTENT", message: "文档内容不能为空" });
       return;
     }
     setNewDocSubmitting(true);
     try {
       if (!(await flushReader())) {
-        setNewDocError({ code: "VAULT_UNSAVED", message: "当前文档有未保存修改或保存冲突，请先处理后再新建文档。" });
+        setNewDocError({ code: "VAULT_UNSAVED", message: "请先处理当前文档的未保存修改。" });
         return;
       }
       const res = await fetchSuperfish<VaultDocDetailDto>("/vault/docs", jsonRequestInit({
@@ -545,7 +548,7 @@ export function MemoryVaultPage(props: {
         aiVisible: newDocAiVisible,
       }));
       if (!res.ok) {
-        setNewDocError({ code: res.code, message: `新建文档失败：${res.message}` });
+        setNewDocError({ code: res.code, message: `创建文档失败：${res.message}` });
         return;
       }
       setNewDocOpen(false);
@@ -556,7 +559,7 @@ export function MemoryVaultPage(props: {
       setCategoryFilter("all");
       setDocLine(undefined);
       setTrail([]);
-      setNotice(`已新建知识库文档「${res.data.title}」（${res.data.relPath}），已写入真实 Markdown 文件。`);
+      setNotice(`已创建文档「${res.data.title}」`);
       await refreshDocs();
       revealVaultDoc(res.data.docId, res.data.relPath);
       setView("vault");
@@ -581,9 +584,7 @@ export function MemoryVaultPage(props: {
       setError({ code: res.code, message: `移入回收站失败：${res.message}` });
       return false;
     }
-    setNotice(
-      `已移入回收站：「${res.data.title}」（${res.data.originalRelPath}），保留 ${res.data.versionCount} 个历史版本，可在回收站恢复。`,
-    );
+    setNotice("已移入回收站");
     setSelectedDocId("");
     setDocLine(undefined);
     setTrail([]);
@@ -624,7 +625,7 @@ export function MemoryVaultPage(props: {
     );
     setSubmitting(false);
     if (!res.ok) {
-      setFormError({ code: res.code, message: `写入记忆失败：${res.message}` });
+      setFormError({ code: res.code, message: `保存记忆失败：${res.message}` });
       return;
     }
     setNewMemoryOpen(false);
@@ -654,10 +655,10 @@ export function MemoryVaultPage(props: {
       jsonRequestInit({ aiVisible: !m.aiVisible }, "PATCH"),
     );
     if (!res.ok) {
-      setError({ code: res.code, message: `切换记忆可见性失败：${res.message}` });
+      setError({ code: res.code, message: `更新可见性失败：${res.message}` });
       return;
     }
-    setNotice(`记忆「${m.title}」已设为「${res.data.aiVisible ? "AI 可见" : "仅人类可见"}」`);
+    setNotice(`记忆「${m.title}」已设为「${res.data.aiVisible ? "AI 可见" : "对 AI 隐藏"}」`);
     await refreshMemories();
     onOverviewChanged?.();
   };
@@ -669,11 +670,11 @@ export function MemoryVaultPage(props: {
       jsonRequestInit({ aiVisible: !doc.aiVisible }, "PATCH"),
     );
     if (!res.ok) {
-      setError({ code: res.code, message: `切换文档可见性失败：${res.message}` });
+      setError({ code: res.code, message: `更新可见性失败：${res.message}` });
       return;
     }
     if (selectedId.current === doc.docId) docQuery.mutate(res.data);
-    setNotice(`文档「${doc.title}」已设为「${res.data.aiVisible ? "AI 可见" : "仅人类可见"}」`);
+    setNotice(`文档「${doc.title}」已设为「${res.data.aiVisible ? "AI 可见" : "对 AI 隐藏"}」`);
     await refreshDocs();
     onOverviewChanged?.();
   };
@@ -703,9 +704,7 @@ export function MemoryVaultPage(props: {
     setIngestOpen(false);
     setBatchLabel("");
     setBatchContent("");
-    setNotice(
-      `已录入 ${res.data.files.length} 个标准 Markdown 文件，登记入库批次「${res.data.sourceLabel}」，支持随时整批回滚。`,
-    );
+    setNotice(`已录入 ${res.data.files.length} 篇文档`);
     await Promise.all([refreshBatches(), refreshDocs()]);
     onOverviewChanged?.();
   };
@@ -719,10 +718,10 @@ export function MemoryVaultPage(props: {
     );
     setRollingBackBatchId(null);
     if (!res.ok) {
-      setError({ code: res.code, message: `整批回滚失败：${res.message}` });
+      setError({ code: res.code, message: `回滚失败：${res.message}` });
       return;
     }
-    setNotice("已整批回滚：对应磁盘 Markdown 文件与全文索引均已撤回。");
+    setNotice("已撤回本批录入的文档");
     await Promise.all([refreshBatches(), refreshDocs()]);
     onOverviewChanged?.();
   };
@@ -734,7 +733,7 @@ export function MemoryVaultPage(props: {
       <AtlasIcon name="doc" size={15} />
       <span className="atlas-truncate">{doc.title}{recent && <small>{formatIso(doc.updatedAt, "minute")}</small>}</span>
       {doc.brokenLinkCount > 0 && <span className="atlas-issue">{doc.brokenLinkCount} 断链</span>}
-      {!doc.aiVisible && <span title="仅人类可见" aria-label="仅人类可见"><AtlasIcon name="privacy" size={14} /></span>}
+      {!doc.aiVisible && <span title="对 AI 隐藏" aria-label="对 AI 隐藏"><AtlasIcon name="privacy" size={14} /></span>}
     </button>
   );
 
@@ -759,6 +758,22 @@ export function MemoryVaultPage(props: {
     </>
   );
 
+  const [credentialId, setCredentialId] = useState<string>();
+  const { requestedCredential, clearRequest } = props;
+  useEffect(() => {
+    if (!isActive || !requestedCredential) return;
+    let canceled = false;
+    void flushReader().then(ok => {
+      if (canceled) return;
+      clearRequest?.(undefined);
+      if (!ok) return;
+      setFocus(false);
+      setCredentialId(requestedCredential);
+      setView("credentials");
+    });
+    return () => { canceled = true; };
+  }, [isActive, requestedCredential, clearRequest, flushReader]);
+
   const switchView = (next: CortexView): void => {
     if (next === view) return;
     void (async () => {
@@ -766,6 +781,7 @@ export function MemoryVaultPage(props: {
         if (!(await flushReader())) return;
       }
       setFocus(false);
+      setCredentialId(undefined);
       setView(next);
     })();
   };
@@ -774,19 +790,21 @@ export function MemoryVaultPage(props: {
   const brokenCount = brokenLinksQuery.data?.length ?? vaultDocs.reduce((sum, d) => sum + d.brokenLinkCount, 0);
   const tabs = [
     ["vault", "个人知识库", docsQuery.data?.length],
-    ["memories", "AI记忆库", memoriesQuery.data?.length],
-    ["graph", "双脑图谱", undefined],
-    ["ops", "断链与入库", brokenCount],
+    ["memories", "AI 记忆库", memoriesQuery.data?.length],
+    ["graph", "关系图谱", undefined],
+    ["credentials", "密码与凭证", undefined],
+    ["ops", "断链与录入", brokenCount],
     ["trash", "回收站", trashQuery.data?.length],
   ] as const;
   const enrichedTitle = docsQuery.data
     ? `${vaultDocs.length} 篇文档 · ${categories.length} 个分类 · ${vaultDocs.filter((doc) => doc.aiVisible).length} 篇 AI 可见`
-    : "查阅知识库、AI记忆库与它们之间的联系";
+    : "个人知识库与 AI 记忆库";
 
   return (
     <div className="sf-page sf-atlas">
       <style>{atlasStyles}</style>
-      <Seascape zone="brain" title="知识记忆" subtitle={enrichedTitle} actions={
+      <Seascape zone="brain" title={view === "credentials" ? "密码与凭证" : "知识记忆"}
+        subtitle={view === "credentials" ? "统一管理账号与密钥，可按需关联项目。" : enrichedTitle} actions={view !== "credentials" &&
         <>
           <button type="button" className="sf-btn sf-btn-sm" onClick={openNewDoc}>
             <AtlasIcon name="doc" />新建文档
@@ -804,20 +822,20 @@ export function MemoryVaultPage(props: {
           {tabs.map(([id, label, count]) => (
             <button type="button" role="tab" key={id} aria-selected={view === id} className="sf-tab"
               onClick={() => switchView(id)}>
-              <AtlasIcon name={id} />{label}
-              {id !== "graph" && <span className={id === "ops" && count ? "atlas-issue" : "atlas-count"}>{count ?? "–"}</span>}
+              <AtlasIcon name={id === "credentials" ? "privacy" : id} />{label}
+              {id !== "graph" && id !== "credentials" && <span className={id === "ops" && count ? "atlas-issue" : "atlas-count"}>{count ?? "–"}</span>}
             </button>
           ))}
         </div>
-        <div className="atlas-row">
-          <button type="button" className="sf-btn sf-btn-ghost sf-btn-sm" onClick={onOpenSearch} title="联合检索">
-            <AtlasIcon name="search" /> 联合检索
+        {view !== "credentials" && <div className="atlas-row">
+          <button type="button" className="sf-btn sf-btn-ghost sf-btn-sm" onClick={onOpenSearch}>
+            <AtlasIcon name="search" /> 全局搜索
           </button>
           <button type="button" className="sf-btn sf-btn-sm" disabled={reconciling}
-            onClick={() => void runVaultReconcile(true)} title="核对知识库与本地磁盘，处理缺失文档">
-            <AtlasIcon name="disk" /> <BusyLabel busy={reconciling} pending="对账中…">盘面对账</BusyLabel>
+            onClick={() => void runVaultReconcile(true)} title="检查知识库与本地文件是否一致">
+            <AtlasIcon name="disk" /> <BusyLabel busy={reconciling} pending="检查中…">检查本地文件</BusyLabel>
           </button>
-        </div>
+        </div>}
       </div>
 
       {!healOpen && error && <ErrorBanner {...error} retryLabel="重新读取" onDismiss={() => setError(null)} onRetry={() => {
@@ -828,17 +846,18 @@ export function MemoryVaultPage(props: {
         if (view === "trash") void refreshTrash();
       }} />}
       {!healOpen && notice && <Feedback key={notice.id} tone="ok" message={notice.message} onDismiss={() => setNotice(null)} />}
-      {showHealBanner && (
+      {view === "credentials" && isActive && <CredentialLibrary itemId={credentialId} />}
+      {view !== "credentials" && showHealBanner && (
         <div className="atlas-split sf-alert-strip" data-tone="warn" role="status">
           <div>
-            <strong>{vaultRootMissing ? "知识库托管目录在磁盘上不存在" : `${missingVaultDocs.length} 篇文档已从磁盘缺失`}</strong>
-            <div>{vaultRootMissing ? "请先重绑目录，库内历史快照不会丢失。" : "已移出全文检索，可从历史快照还原或确认永久删除。"}</div>
+            <strong>{vaultRootMissing ? "知识库本地目录不存在" : `${missingVaultDocs.length} 篇文档已从本地缺失`}</strong>
+            <div>{vaultRootMissing ? "请重新绑定目录，历史快照仍会保留。" : "可从历史快照还原，或永久删除。"}</div>
           </div>
           <div className="atlas-row">
             {vaultRootMissing && onGoToStorageSettings && (
-              <button type="button" className="sf-btn sf-btn-primary sf-btn-sm" onClick={onGoToStorageSettings}>前往重绑目录 →</button>
+              <button type="button" className="sf-btn sf-btn-primary sf-btn-sm" onClick={onGoToStorageSettings}>重新绑定目录 →</button>
             )}
-            <button type="button" className="sf-btn sf-btn-sm" onClick={() => setHealOpen(true)}>展开处理</button>
+            <button type="button" className="sf-btn sf-btn-sm" onClick={() => setHealOpen(true)}>处理缺失文档</button>
           </div>
         </div>
       )}
@@ -879,7 +898,7 @@ export function MemoryVaultPage(props: {
           </aside>
 
           {docQuery.error ? <div className="atlas-log"><ErrorBanner inline {...docQuery.error} onRetry={docQuery.refresh} /></div> :
-            docLoading || (docsQuery.isLoading && !docsQuery.error) ? <Pending label="读取文档正文与双向链接…" /> :
+            docLoading || (docsQuery.isLoading && !docsQuery.error) ? <Pending label="正在加载文档…" /> :
             docDetail ? (
               <DocumentReader key={`${docDetail.docId}-${docLine}`} handleRef={readerRef} doc={docDetail} line={docLine} editor={extensions?.DocumentEditorSlot}
                 onDocUpdated={handleDocUpdated}
@@ -902,7 +921,7 @@ export function MemoryVaultPage(props: {
                   onTogglePrivacy: () => void changePrivacy(() => handleToggleDocPrivacy(docDetail)),
                   onInspect: () => onInspectProvenance("vault_doc", docDetail.docId),
                 }} />
-            ) : <Blank title="从目录选择一篇文档">
+            ) : <Blank title="从目录选择文档">
               <div className="atlas-row">
                 <button className="sf-btn sf-btn-primary sf-btn-sm" type="button" onClick={openNewDoc}>新建文档</button>
                 <button className="sf-btn sf-btn-sm" type="button" onClick={openIngest}>录入文档</button>
@@ -912,10 +931,10 @@ export function MemoryVaultPage(props: {
       )}
 
       {view === "memories" && (
-        <section className="atlas-frame atlas-workbench" aria-label="AI记忆库" data-focus={focus && !!focusMemory}>
+        <section className="atlas-frame atlas-workbench" aria-label="AI 记忆库" data-focus={focus && !!focusMemory}>
           <aside className="atlas-index">
             <div className="atlas-index-tools">
-              <QueryField label="检索标题、正文或标签" value={memQuery} onChange={setMemQuery} />
+              <QueryField label="搜索标题、正文或标签" value={memQuery} onChange={setMemQuery} />
               <div className="atlas-row">
                 <SfSelect ariaLabel="记忆类型筛选" value={memKindFilter} onChange={setMemKindFilter}
                   style={{ flex: 1, minWidth: 0 }}
@@ -924,7 +943,7 @@ export function MemoryVaultPage(props: {
                   ))]} />
                 <SfSelect<MemVisibilityFilter> ariaLabel="可见性筛选" value={memVisibility} onChange={setMemVisibility}
                   style={{ flex: 1, minWidth: 0 }}
-                  options={[{value: "all", label: "全部可见性"}, {value: "ai", label: "AI 可见"}, {value: "human", label: "仅人类"}]} />
+                  options={[{value: "all", label: "全部可见性"}, {value: "ai", label: "AI 可见"}, {value: "human", label: "对 AI 隐藏"}]} />
               </div>
               <div className="atlas-split atlas-meta">
                 <span>{filteredMemories.length} / {memories.length} 条</span>
@@ -937,7 +956,7 @@ export function MemoryVaultPage(props: {
             </div>
             <IndexList label="记忆列表" selection={focusMemory?.entryId ?? ""}>
               {memoriesQuery.error ? <ErrorBanner inline {...memoriesQuery.error} onRetry={refreshMemories} /> :
-                memoriesQuery.isLoading ? <Pending label="读取 AI 记忆库…" /> :
+                memoriesQuery.isLoading ? <Pending label="正在加载记忆…" /> :
                 !filteredMemories.length ? <Blank title="没有匹配的记忆" /> :
                 visibleMemories.map((m) => (
                   <button type="button" className="atlas-item atlas-memory" key={m.entryId}
@@ -948,8 +967,8 @@ export function MemoryVaultPage(props: {
                     </span>
                     <small className="atlas-row">
                       <span className="atlas-truncate">{m.scopeDisplayName}</span>
-                      <StatusDot tone={m.aiVisible ? "ok" : "warn"} />{m.aiVisible ? "AI 可见" : "仅人类"}
-                      <span>召回 {m.accessCount}</span>
+                      <StatusDot tone={m.aiVisible ? "ok" : "warn"} />{m.aiVisible ? "AI 可见" : "对 AI 隐藏"}
+                      <span>引用 {m.accessCount} 次</span>
                     </small>
                   </button>
                 ))}
@@ -979,7 +998,7 @@ export function MemoryVaultPage(props: {
         </section>
       )}
       {graphVisited && (
-        <section className="atlas-graph-page" aria-label="双脑认知图谱" hidden={view !== "graph"}>
+        <section className="atlas-graph-page" aria-label="关系图谱" hidden={view !== "graph"}>
           <DualBrainGraphTab onOpenProvenance={onInspectProvenance} onError={setError}
             onNotice={setNotice} onOverviewChanged={() => {
               onOverviewChanged?.();
@@ -1004,10 +1023,10 @@ export function MemoryVaultPage(props: {
         />
       )}
 
-      {onNavigateTab && <div className="atlas-row atlas-meta">
+      {view !== "credentials" && onNavigateTab && <div className="atlas-row atlas-meta">
         相关工作区
-        <button type="button" className="atlas-wiki" onClick={() => onNavigateTab("bots")}>职能库 ↗</button>
-        <button type="button" className="atlas-wiki" onClick={() => onNavigateTab("evolution")}>进化分诊 ↗</button>
+        <button type="button" className="atlas-wiki" onClick={() => onNavigateTab("bots")}>职能管理 ↗</button>
+        <button type="button" className="atlas-wiki" onClick={() => onNavigateTab("evolution")}>进化管理 ↗</button>
       </div>}
 
       <SfGlassModal open={newMemoryOpen} title="新建 AI 记忆" width={600}
@@ -1017,7 +1036,7 @@ export function MemoryVaultPage(props: {
           <button type="button" className="sf-btn sf-btn-ghost" disabled={submitting} onClick={() => setNewMemoryOpen(false)}>取消</button>
           <button type="button" className="sf-btn sf-btn-primary"
             disabled={submitting || !memTitle.trim() || !memBody.trim()}
-            onClick={() => void handleCreateMemory()}><BusyLabel busy={submitting} pending="写入中…">写入记忆库</BusyLabel></button>
+            onClick={() => void handleCreateMemory()}><BusyLabel busy={submitting} pending="保存中…">保存记忆</BusyLabel></button>
         </>}>
         <div className="atlas-form">
           {formError && <ErrorBanner {...formError} onDismiss={() => setFormError(null)} />}
@@ -1027,25 +1046,24 @@ export function MemoryVaultPage(props: {
           </label>
           <label>记忆正文
             <textarea className="sf-textarea" rows={7} value={memBody} onChange={(e) => setMemBody(e.target.value)}
-              placeholder="写清结论、依据与适用边界，支持 Markdown" />
+              placeholder="写清结论、依据与适用场景" />
           </label>
           <div className="atlas-fields">
             <label>记忆类型<SfSelect ariaLabel="记忆类型" value={memKind} options={MEM_KIND_OPTIONS} onChange={setMemKind} /></label>
-            <label>归属项目标识
+            <label>归属项目
               <input className="sf-input" value={memScopeId} onChange={(e) => setMemScopeId(e.target.value)}
-                placeholder="scopeId，留空归入 default" />
+                placeholder="留空归入默认项目" />
             </label>
           </div>
           <label className="atlas-access">
             <input type="checkbox" checked={memAiVisible} onChange={(e) => setMemAiVisible(e.target.checked)} />
-            允许 AI 在工作时检索与注入这条记忆
+            允许 AI 读取这条记忆
           </label>
         </div>
       </SfGlassModal>
 
       <SfGlassModal open={newDocOpen} title="新建知识库文档" width={680}
         onClose={() => { if (!newDocSubmitting) setNewDocOpen(false); }}
-        subtitle="将在知识库目录写入真实 Markdown 文件（UTF-8 无 BOM · LF），并建立首个版本、全文索引与标签。"
         footer={<>
           <button type="button" className="sf-btn sf-btn-ghost" disabled={newDocSubmitting} onClick={() => setNewDocOpen(false)}>取消</button>
           <button type="button" className="sf-btn sf-btn-primary"
@@ -1056,29 +1074,28 @@ export function MemoryVaultPage(props: {
         </>}>
         <div className="atlas-form">
           {newDocError && <ErrorBanner {...newDocError} onDismiss={() => setNewDocError(null)} />}
-          <label>知识库相对路径（必填，必须以 .md 结尾）
+          <label>文件路径（.md）
             <input className="sf-input sf-mono" value={newDocPath} onChange={(e) => setNewDocPath(e.target.value)}
               placeholder="notes/我的笔记.md" aria-label="新文档相对路径" />
-            <small>禁止绝对路径、..、控制字符、Windows 保留名与 .superfish/.git/.tmp 目录；大小写不敏感查重。</small>
           </label>
-          <label>初始内容（必填，Markdown；可包含 YAML frontmatter 与 [[双向链接]]）
+          <label>文档内容（Markdown）
             <textarea className="sf-textarea" rows={10} value={newDocContent} onChange={(e) => setNewDocContent(e.target.value)}
               placeholder={"# 标题\n\n正文…"} aria-label="新文档初始内容" />
           </label>
           <label className="atlas-access">
             <input type="checkbox" checked={newDocAiVisible} onChange={(e) => setNewDocAiVisible(e.target.checked)} />
-            允许 AI 在工作时检索与注入这篇文档
+            允许 AI 读取这篇文档
           </label>
         </div>
       </SfGlassModal>
 
       <SfGlassModal open={ingestOpen} title="批量录入个人知识库" width={650}
         onClose={() => { if (!submitting) setIngestOpen(false); }}
-        subtitle="每次录入生成一个 Markdown 文件，可在「断链与入库」整批回滚。"
+        subtitle="可在「断链与录入」整批回滚。"
         footer={<>
           <button type="button" className="sf-btn sf-btn-ghost" disabled={submitting} onClick={() => setIngestOpen(false)}>取消</button>
           <button type="button" className="sf-btn sf-btn-primary" disabled={submitting || !batchFilePath.trim() || !batchContent.trim()}
-            onClick={() => void handleIngestBatch()}><BusyLabel busy={submitting} pending="写入中…">录入知识库</BusyLabel></button>
+            onClick={() => void handleIngestBatch()}><BusyLabel busy={submitting} pending="录入中…">录入知识库</BusyLabel></button>
         </>}>
         <div className="atlas-form">
           {formError && <ErrorBanner {...formError} onDismiss={() => setFormError(null)} />}
@@ -1092,27 +1109,27 @@ export function MemoryVaultPage(props: {
           </div>
           <label>Markdown 正文
             <textarea className="sf-textarea" rows={8} value={batchContent} onChange={(e) => setBatchContent(e.target.value)}
-              placeholder="粘贴飞书或 Markdown 原文，支持 [[双向链接]] 与文档属性" />
+              placeholder="粘贴 Markdown 原文…" />
           </label>
           <label>知识库相对路径
             <input className="sf-input sf-mono" value={batchFilePath} onChange={(e) => setBatchFilePath(e.target.value)}
               placeholder={DEFAULT_INGEST_PATH} />
             <small className={vaultDocs.some((doc) => doc.relPath === batchFilePath.trim()) ? "atlas-issue" : "atlas-meta"}>
-              同名文件会被新版本覆盖，请核对路径。
+              同名文件会被新版本覆盖。
             </small>
           </label>
           <label className="atlas-access">
             <input type="checkbox" checked={batchAiVisible} onChange={(e) => setBatchAiVisible(e.target.checked)} />
-            允许 AI 在工作时检索与注入这篇文档
+            允许 AI 读取这篇文档
           </label>
         </div>
       </SfGlassModal>
-      {/* ── 居中弹窗三：缺失文档自愈处理 ─────────────────────────────────── */}
+      {/* ── 居中弹窗三：缺失文档处理 ─────────────────────────────────────── */}
       <SfGlassModal
         open={healOpen}
         onClose={() => setHealOpen(false)}
-        title="缺失文档自愈处理"
-        subtitle="从库内历史快照一键还原，或确认永久删除并阻止再次恢复"
+        title="缺失文档处理"
+        subtitle="可从历史快照还原，或永久删除。"
         width={760}
         footer={
           <>
@@ -1125,7 +1142,7 @@ export function MemoryVaultPage(props: {
               disabled={reconciling}
               onClick={() => void runVaultReconcile(true)}
             >
-              <BusyLabel busy={reconciling} pending="对账中…">重新盘面对账</BusyLabel>
+              <BusyLabel busy={reconciling} pending="检查中…">重新检查</BusyLabel>
             </button>
           </>
         }
@@ -1135,11 +1152,11 @@ export function MemoryVaultPage(props: {
           {notice && <Feedback key={notice.id} tone="ok" message={notice.message} onDismiss={() => setNotice(null)} />}
           {vaultRootMissing ? (
             <div className="sf-alert-strip" data-tone="danger" role="alert">
-              <strong>知识库托管目录在磁盘上不存在</strong>
+              <strong>知识库本地目录不存在</strong>
               <span style={{ color: "var(--sf-ink-2)", wordBreak: "break-all" }}>
                 当前绑定路径：
                 <span className="sf-mono">{reconcile?.report.vaultRoot ?? "—"}</span>
-                ；请前往「设置 → 存储与语料 → 托管存储位置与磁盘自愈」重绑新目录，库内历史快照不会丢失。
+                ；请前往「设置 → 存储与语料」重新绑定目录，历史快照仍会保留。
               </span>
               {missingRootIssues.length > 0 ? (
                 <span style={{ display: "flex", flexDirection: "column", gap: 2 }}>
@@ -1161,7 +1178,7 @@ export function MemoryVaultPage(props: {
                   style={{ alignSelf: "flex-start" }}
                   onClick={() => { setHealOpen(false); onGoToStorageSettings(); }}
                 >
-                  前往重绑目录 →
+                  重新绑定目录 →
                 </button>
               ) : null}
             </div>
@@ -1169,15 +1186,15 @@ export function MemoryVaultPage(props: {
 
           {reconcile ? (
             <div className="sf-mono" style={{ color: "var(--sf-ink-3)" }}>
-              对账时刻 {formatIso(reconcile.report.checkedAt, "datetime")} · 缺失文档{" "}
-              {reconcile.report.vaultMissingDocsCount} 篇 · 知识库根目录{" "}
+              检查时间 {formatIso(reconcile.report.checkedAt, "datetime")} · 缺失文档{" "}
+              {reconcile.report.vaultMissingDocsCount} 篇 · 知识库目录{" "}
               {vaultRootMissing ? "缺失" : "存在"}
             </div>
           ) : null}
 
           <MissingVaultDocsPanel
             missingDocs={missingVaultDocs}
-            heading={`待自愈文档（${missingVaultDocs.length}）`}
+            heading={`缺失文档（${missingVaultDocs.length}）`}
             maxHeight={320}
             cardTone={vaultRootMissing ? "warn" : "surface"}
             onError={setError}
@@ -1190,7 +1207,7 @@ export function MemoryVaultPage(props: {
 
           {missingVaultDocs.length === 0 && !vaultRootMissing ? (
             <span style={{ color: "var(--sf-ink-3)" }}>
-              当前磁盘上没有缺失的知识库文档，无需自愈处理。
+              未发现缺失文档。
             </span>
           ) : null}
         </div>

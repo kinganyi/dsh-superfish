@@ -63,7 +63,7 @@ SuperFish 把这两件事一起解决：
 
 **项目推进小组（Steering Console）** 是一个项目里所有真实 DSH 会话的群聊式指挥台：
 
-- 你在这里下达方向、@ 某只 BOT、派活；BOT 之间可以透明讨论、跨工作线同步。每句话背后是一个**真实运行的 DSH 根会话**——消息由调度器投递给对应会话并唤醒它们，不是无状态聊天框。
+- 你在这里下达方向、@ 某只 BOT、派活；BOT 之间可以透明讨论、跨工作线同步。本地成员每句话背后是一个**真实运行的 DSH 根会话**——消息由调度器投递给对应会话并唤醒它们，不是无状态聊天框。运行位置被设为远端驻点的成员不走这条本地唤醒路径，而是由下文所述的**旧驻点一次性远程执行**处理，不会唤醒本地成员会话。
 - 内部设有 **跳数熔断**（防 BOT 互聊风暴）：同一条消息在两跳内不到回复就截断；你可以对因跳数上限被截断的消息一键放行，只放行这一条，不放松整体防风暴。送达回执如实区分 `queued` / `delivered` / `unavailable`。
 - 每条消息可一键「前往对话」跳回对应的真实会话；支持讨论串、附件、图片、专注弹出层。
 - **有岗位的花名册**：项目经理（PM）/ 工作线负责人（Leader）/ 执行成员。每个岗位绑定「Bot 名 → 会话名 → 角色」三要素；改名时自动同步活跃会话标题。
@@ -116,7 +116,7 @@ flowchart TB
       direction TB
       L1["L1 对话现场<br/>Action Cards · 会话面板 · 侧栏角标"]
       L2["L2 五页控制台 · Soundings 主页<br/>React 客户端"]
-      Host["宿主能力缝<br/>25 个 superfish_* 工具 · /superfish/api 路由 · 上下文注入 · 会话事件 · 写面守卫"]
+      Host["宿主能力缝<br/>26 个 superfish_* 工具 · /superfish/api 路由 · 上下文注入 · 会话事件 · 写面守卫"]
       App["应用编排<br/>推进小组调度 · 会话运行时 · 分析循环 · AI 任务队列 · 效果 Outbox · 宿主适配器"]
       Dom["领域内核 SuperfishEngine<br/>BOT × 职能 · 项目治理 · 记忆 · 语料 · 演化决策 · 两跳溯源"]
       DB[("control.sqlite<br/>memory.sqlite<br/>corpus.sqlite + Corpus Worker")]
@@ -138,11 +138,22 @@ flowchart TB
 4. **客户端与宿主物理绝缘**：`src/client/**` 不 import 任何宿主或服务端模块；所有 `/superfish/api/*` 返回统一的单层 `ApiEnvelope`。
 5. **单进程三库**：`control.sqlite`（治理、项目、职能、审计）、`memory.sqlite`（记忆、知识库、认知图谱）、`corpus.sqlite`（语料，独立 Worker 单写）——三库分离、严禁跨库 `ATTACH`。
 
-**数据与一致性**：25 份 SQL 迁移（control 14 / memory 8 / corpus 3）；`sf_events` 事件哈希链；SQLite 约束与触发器兜底；中文 bigram FTS5；乐观锁以原始字节 SHA-256 判定；所有写操作可回溯、可备份。
+**数据与一致性**：33 份 SQL 迁移（control 20 / memory 9 / corpus 4）；`sf_events` 事件哈希链；SQLite 约束与触发器兜底；中文 bigram FTS5；乐观锁以原始字节 SHA-256 判定；所有写操作可回溯、可备份。
 
 更细的分层、每层职责、各能力的模块与数据表对照、权限模型见 [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md)。
 
 ---
+
+## 2.11.0 新增功能（本地集成，尚未发布 npm）
+
+- 在「项目跟进 → 项目资料」找设备、工作区、依赖、文档、服务和产出。可以直接引用知识库、项目记忆、目标文档和交付物，在来源变更时核对更新。
+- 在「知识记忆 → 密码与凭证」保存单份凭据。按项目关联，指定允许访问的成员会话，或选择整个项目共享。密码和密钥由 Windows 当前用户加密保护，账号和说明属于可检索元数据。
+- 绑定项目的会话可收录明确且可复用的位置与凭据，AI 提交的建议和有歧义的内容进入待确认。获授权会话能读取单条明文，内容可能进入模型及 DSH 历史。
+- 远程驻点（**旧驻点 · 一次性远程执行，不是远端持久分身**）：在「设置 → 执行器与外发」新增 Windows 远端驻点，到对应项目的「项目管理 → 运行位置」把某个项目成员会话（membership）的运行位置切到远端后，定向给该成员会话的推进组房间消息由本地调度器直接派成远端任务（`sf_station_tasks`），交给远端 DSH 在专用工作区执行，答复与文件产物回到原线程；同一 BOT 在其他项目或席位的运行位置互不影响。**这条链路不唤醒本地成员会话、不迁移它**：远端 worker 对每条任务新起一个 DSH headless 会话（不传 `--session-id`），不保留远端持久会话、跨任务上下文或回调桥。离线期间任务照常完成、本机恢复后只回传一次。远端使用自己设备的模型凭据，不安装第二套 SuperFish；首批仅支持 Windows 远端与推进组房间消息，不做桌面 GUI。**workspace 只放任务文件，不要放大仓库克隆或依赖目录**：产物快照最多计入 2000 个普通文件，超限时任务仍执行、答复仍回传，但会跳过产物清单并在任务/回执/正文明确告警（可选 `snapshotIgnoredDirs` 追加忽略目录，默认集不变）；worker v1.1.0 在设置页提供工作区摘要与超限提示，并显示 worker 版本、心跳与状态快照时间，快照过期会明确标记，旧 worker 无摘要时照常可用。
+- **远端持久分身（Phase1A+1B，本地集成；`avatarEnabled` 默认关闭，生产未启用）**：`superfish_remote_avatar` 支持同远端会话派发/续聊、只读上下文桥、待本地协作回答→唯一续聊任务、收件箱汇报/验收；设置「执行器与外发」页只读显示空闲/运行中/等待本地/离线/错误与待汇报，并提供所有者暂停/恢复/退役、回答与显式重试入口。薄 MCP 工具 `ask_local` 只记录请求后立即返回 deferred；Worker v2.1 据结构化请求文件结束为 `needs_local`，Relay 独立 lane 幂等摄入/签名 ACK/清单截止收敛；每次 DSH 子进程确认退出后 worker 以真实 ACL probe 校验四个受保护根，发现临时沙箱 ACE 即按精确 allowlist 修复并复测（结果记 `workspaceAclRepair`，修复失败则 job `failed/STATION_ACL_UNSAFE` 且 daemon 丢弃 preflight 缓存）；worker 在后续 `runWorkerJob`（或 `verify-acks` CLI）真实读取并校验 pinned trust 的 ACK 后才清理配对请求文件（thin bridge 保持 deferred-only、不读 ACK）；回答由所有者确认后以 Ed25519 签名并续跑同一远端会话，不自动重试或伪造人类授权。**当前限制（N5）**：尚无已绑定远端 session 的首轮新会话中 `bridge-context.json.remoteSessionId=null`，模型调用 `ask_local` 会得到 `BRIDGE_SESSION_UNAVAILABLE`，需先有 seed/已建立 session 的 job；finalizing 期间取消仅在控制面确认 final 已收且无 active lease/执行后收敛 `cancelled`，否则保持 cancelling。详见 [`docs/AVATAR-PHASE1A-CONTRACT.md`](./docs/AVATAR-PHASE1A-CONTRACT.md) §10–§11；架构的完整控制台、Broker inline、自动通知与生产驻点启用仍是后续范围。旧驻点一次性远程任务 v1 不受影响。
+- 全站界面与后端提示文案完成去工程话整改，统一使用直白产品用语；新增静态文案门禁防止回潮。
+
+详见[项目资料与密码凭证使用、合入和回退说明](./docs/PROJECT-LIBRARY.md)。
 
 ## 安装与上手
 
@@ -180,12 +191,17 @@ dsh plugin --profile desktop add ./dsh-superfish
 - **数据在你自己机器上**：默认位于 DSH 数据目录旁的 `.dsh-data/superfish/`（`control.sqlite` / `memory.sqlite` / `corpus.sqlite`）；可在「设置 → 存储」查看并整体迁移。插件不向云端上传你的数据。
 - **采集默认全开，供给按级过滤**：语料与记忆默认记录；注入上下文、响应检索、把语料供出时按可见范围过滤，并逐笔写入访问日志。
 - **诚实的安全边界**：六层权限是协议内的治理边界，用于防止遵守工具约定的 AI 越界；它不替代操作系统账户隔离或全盘加密。
+- **受控自进化（ADR-4 Wave-3）**：KR 验收/退回与委托结算后由系统静默写入 `sf_function_outcome_samples`（固定枚举 note + 幂等 execution_id + 项目名册隔离 + `outcome_sampling` 上限设置）；普通项目/成员绑定会话不能拉取分析批次或被标 `is_analyst`，`dsh-adapter` 过滤 `[SuperFish`/`sf-*`/`msg_sf_*` 自指消息；`AnalysisRunner` 遵守 `sf_ai_budget`。详见 [`docs/RSI-SILENT-SAMPLING.md`](./docs/RSI-SILENT-SAMPLING.md)。
 
 ---
 
 ## 工程与质量
 
-- **29 组验证脚本 + 5 项共享门禁**（共 63 项）由 `verify-all` 调度，在系统 Node 与 DSH Electron 内置 Node 两套运行时上各跑一遍（最近一次完整记录：63/63 全绿）。
+- **49 组验证脚本 + 1 组 Vitest 套件（`tests/*.test.ts`）+ 10 项共享门禁**（共 110 项）由 `verify-all` 调度，在系统 Node 与 DSH Electron 内置 Node 两套运行时上各跑一遍。共享门禁含调度器自测 `verify-all-selftest.mjs`（参数、断点续跑、keep-going 汇总、计时与子集标签）。
+- **确定性属性/失败注入门禁** `verify-property-matrix.mjs`：零外部依赖（内置固定种子伪随机 + 穷举矩阵），覆盖六层策略与四格归属（归一化/拒绝优先/人门）、路径安全（绝对/UNC/`..`/Windows 边界）、委托与唤醒状态机（幂等/重放/非法迁移）、KR 多交付/退回/验收、记忆作用域隔离、`dsh-adapter` 自指与敏感过滤；每轮在隔离副本中对每组性质注入单点变异，要求对照组全绿且变异体必红。
+- 验证套件只读构建产物：主机能力从 `lib/index.js` 导入，纯客户端视图辅助及 worker/子进程用的存储原语从**不发布**的 `lib/test-exports.js` 导入（不在 `package.json#files`）；构建后产物由 `build-artifact-check` 校验指纹。
+- 静态文案门禁 `copy-lint.mjs`：扫描 `src/client` 与后端直吐文案源，硬禁词、幽灵入口、`您` / `Owner` 违规即失败，长括号与超长句只打印告警；`node scripts/copy-lint.mjs --self-test` 可自证词法提取与变异会失败。
+- 公共仓隐私与可发布性门禁 `privacy-check.mjs`：拦截文档/发布源码里的机器绝对路径、生产形态记录 ID、迁移脚本硬编码会话 UUID，以及发布包混入生成的 `tsconfig.build.json` / `.map`；`--self-test` 以变异夹具自证会失败。
 - 静态架构边界检查 `boundary-check.mjs`；`typecheck`（tsc 6，0 错误）；`build` + 产物指纹对齐 `build-artifact-check`（防「跑旧码假绿」）。
 - 测试要求「可失败」：先注入坏输入证明判据会变红，再看未变异时全绿；所有测试在临时目录隔离运行，不碰生产库。
 
@@ -195,13 +211,25 @@ node scripts/build.mjs
 node scripts/verify-all.mjs
 ```
 
+`verify-all` 默认仍是双运行时全量串行、遇首个失败即停。需要局部回归时可选择子集（子集结果只标记 subset，不会冒充全量通过）；每次运行都会写出每门耗时、失败汇总与 JSON：
+
+```sh
+node scripts/verify-all.mjs --only typecheck,copy-lint
+node scripts/verify-all.mjs --only verify-m0@system
+node scripts/verify-all.mjs --only typecheck,boundary-check,copy-lint --from boundary-check
+node scripts/verify-all.mjs --only verify-v26-perf@system,verify-vitest@system --keep-going
+node scripts/verify-all.mjs --list
+```
+
+`--only` 接受共享门 id、套件名（默认匹配两个运行时）或 `@system` / `@electron` 限定 id；`--from` 在本次选择中定位并续跑（含该门）；`--keep-going` 跑完所有所选门、列出全部失败并以首个失败的非零码退出；`--out-dir` 可改保存 `.tmp/verify-all/run-*.json|log` 与 `latest.*` 的目录。
+
 ---
 
 ## 项目状态与路线
 
-- 当前版本 **2.10.0**，已发布到 [npm](https://www.npmjs.com/package/dsh-superfish)（MIT）。
+- 当前版本 **2.11.0** 已合入本地 main（待重启验收），上一版本 **2.10.0** 已发布到 [npm](https://www.npmjs.com/package/dsh-superfish)（MIT）。
 - 2.10.0 新增：全新空库首次启动自动出厂预置——9 个 BOT（超级肥鱼 + 8 个岗位）、9 份职能、4 个执行器入口、8 个模型决策器与后台任务预算 20，开箱即可使用。
-- 活跃开发中（v3.1 反馈迭代）；版本号 2.9.x 为当前发布口径，功能集对应 v3.1。
+- 活跃开发中，功能集沿用 v3.1。
 - 规划中：开箱即用的演示数据与新手上手指引。
 
 ## 参与贡献与反馈

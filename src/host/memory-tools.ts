@@ -20,6 +20,7 @@ import {
 } from "../domain/admission-gates.ts";
 import { isEvolutionProposalKind, uniqueProposalTags } from "../domain/decision-evolution.ts";
 import type { EngineForTools } from "../domain/engine.ts";
+import { isToolCarrier } from "../domain/bots-functions.ts";
 import {
   AI_REMEMBER_ALLOWED_KINDS,
   defaultDecayClassForMemoryKind,
@@ -49,10 +50,10 @@ export function buildMemoryToolDefinitions(
       name: "superfish_remember",
       description:
         "向 SuperFish 记忆库写入一条结构化长期记忆（支持修订/取代既有条目并自动建立 supersedes 关系）。" +
-        "bot（当前会话绑定 BOT）与 project 域可直接写入并记录四格审计；role（共享职能域）不会直写生效，而是提交人类所有者待拍板准入的提案（返回 status='proposed' 与 proposalId，需在「待我拍板」处理）。" +
+        "bot（当前会话绑定 BOT）与 project 域可直接写入并记录安全审计日志；role（共享职能域）不会直写生效，而是提交给你确认准入的提案（返回提案编号，可在「待拍板」处理）。" +
         "role 共享域提案仅支持 rule/lesson/procedure/preference；identity/fact/artifact 请写入 bot 或 project 作用域（role 传入将返回 MEMORY_KIND_UNSUPPORTED_FOR_ROLE 且不落库）。" +
         "所有写入先经结构/体量/凭证硬检查（ADMISSION_STRUCTURE_FAILED / ADMISSION_SIZE_FAILED）；" +
-        "禁止写入 episode（工作日志保留在宿主文本层）与 session 级记忆；fact 会随环境变化失效，仅用于已验证的稳定结论。",
+        "禁止写入 episode（工作日志保留在对话记录中）与 session 级记忆；fact 会随环境变化失效，仅用于已验证的稳定结论。",
       parameters: {
         type: "object",
         properties: {
@@ -68,7 +69,7 @@ export function buildMemoryToolDefinitions(
             type: "string",
             enum: [...AI_REMEMBER_ALLOWED_KINDS],
             description:
-              "记忆类型（默认 lesson）。禁止写入 episode（工作日志留宿主）；fact 会随环境变化失效，仅用于已验证的稳定结论",
+              "记忆类型（默认 lesson）。禁止写入 episode（工作日志保留在对话记录中）；fact 会随环境变化失效，仅用于已验证的稳定结论",
           },
           scopeKind: {
             type: "string",
@@ -86,11 +87,11 @@ export function buildMemoryToolDefinitions(
           },
           supersedesEntryId: {
             type: "string",
-            description: "可选：待修订/取代的既有记忆 entryId（bot/project 直写时自动标记旧条目 superseded 并提示关联职能复审；role 域随提案携带，由人类采纳后生效）",
+            description: "可选：待修订/取代的既有记忆 entryId（bot/project 直写时自动标记旧条目 superseded 并提示关联职能复审；role 域随提案携带，确认采纳后生效）",
           },
           botId: {
             type: "string",
-            description: "可选：发起写入的 BOT ID（宿主会话自动校对防冒充）",
+            description: "可选：发起写入的 BOT ID（系统自动校对身份）",
           },
         },
         required: ["title", "body"],
@@ -154,6 +155,16 @@ export function buildMemoryToolDefinitions(
           && (actor.hostSessionId !== null || hasExplicitClaimedBot)
             ? actor.actorId
             : null;
+        if (boundBotId) {
+          const boundBot = deps.engine.getBotDetail(boundBotId);
+          if (boundBot.ok && isToolCarrier(boundBot.data)) {
+            return toolErrorResponse(
+              "superfish_remember",
+              "TOOL_CARRIER_MEMORY_FORBIDDEN",
+              `工具载体 BOT「${boundBot.data.name}」不拥有记忆域，禁止写入长期记忆或提交记忆提案`,
+            );
+          }
+        }
         const rawScopeId =
           typeof args.scopeId === "string" && args.scopeId.trim().length > 0
             ? args.scopeId.trim()
@@ -317,7 +328,7 @@ export function buildMemoryToolDefinitions(
             title,
             recordedBy: "tool:superfish_remember",
             delegationRef: actor.delegationRef,
-            message: "共享 role 域记忆已提交待拍板准入，尚未生效；人类所有者将在「待我拍板」处理。",
+            message: "共享 role 域记忆已提交确认准入，尚未生效；你可在「待拍板」处理。",
           });
         }
 

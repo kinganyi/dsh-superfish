@@ -12,7 +12,7 @@
  *     through `src/**`, so a build that silently misses a file cannot pass.
  *
  * Coverage:
- *   T1. PRAGMA tuning + the 3 pure-index migrations (control v14 / memory v8 / corpus v4),
+ *   T1. PRAGMA tuning + the 3 index-heavy migrations (control v19 / memory v9 / corpus v5),
  *       `sqlite_stat1`, `cache_size` / `temp_store` and `foreign_key_check` = 0.
  *   T2. Query-plan anti-regression (`EXPLAIN QUERY PLAN`) on the six hottest reads.
  *   T3. `EngineCache` strong consistency + cross-connection `PRAGMA data_version` fallback.
@@ -37,6 +37,7 @@ const {
   applyForTest,
   backupSqlite,
   CorpusBackfillScheduler,
+  CorpusV3Store,
   createDefaultHostAdapters,
   openSqlite,
   SqliteStorage,
@@ -80,6 +81,26 @@ function safeRm(dir) {
 function planText(db, sql, params = []) {
   const rows = db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params);
   return rows.map((r) => String(r.detail ?? "")).join(" | ");
+}
+
+/**
+ * Runs a production storage API on a throw-away DB and records every SQL string it prepares.
+ * T2 plans those captured statements (never hand-copied SQL), so a production query change
+ * cannot silently pass against a stale test copy.
+ */
+function capturePreparedSql(db, fn) {
+  const original = db.prepare.bind(db);
+  const captured = [];
+  db.prepare = (sql) => {
+    captured.push(String(sql));
+    return original(sql);
+  };
+  try {
+    fn();
+  } finally {
+    db.prepare = original;
+  }
+  return captured;
 }
 
 function assertNoTempBTree(plan, label) {
@@ -195,7 +216,7 @@ const V26_CORPUS_INDEXES = [
 ];
 
 // ── T1 · PRAGMA tuning + the 3 pure-index migrations ─────────────────────────
-await test("T1. 3 index-heavy migrations (control v14 / memory v8 / corpus v4) + PRAGMA tuning + sqlite_stat1", () => {
+await test("T1. 3 index-heavy migrations (control v19 / memory v9 / corpus v5) + PRAGMA tuning + sqlite_stat1", () => {
   const dir = makeTempDir("t1-pragma");
   let st = null;
   try {
@@ -218,11 +239,24 @@ await test("T1. 3 index-heavy migrations (control v14 / memory v8 / corpus v4) +
     // v3.1 KR governance added `0013_v31_kr_governance.sql` (KR proposals/deliveries + KR/root columns),
     // moving control 12 -> 13; patrol follow-ups added `0014_v31_patrol_followups.sql`
     // (sf_patrol_followups / sf_patrol_followup_urges), moving control 13 -> 14.
-    assert.equal(health.control.version, 14, `control must be exactly v14 (0014_v31_patrol_followups), got ${health.control.version}`);
+    // v3.2 remote station added `0015_v32_remote_station.sql` (sf_runtime_nodes / sf_station_tasks /
+    // sf_bots.runtime_node_id), moving control 14 -> 15.
+    // v3.3 membership runtime scope added `0016_v33_membership_runtime.sql` (membership runtime_node_id
+    // + backfill/clear legacy bots column + room+membership task uniqueness), moving control 15 -> 16.
+    // R-09 root-unbind integrity added `0017_v34_root_unbind_integrity.sql` (delivery root SET NULL),
+    // moving control 16 -> 17. Wave2 added `0018_v35_storage_perf_indexes.sql` (6 high-frequency
+    // index groups) and `0019_v35_store_schema_adoption.sql` (library/companion schema adoption),
+    // moving control 17 -> 19. ADR-2 added `0020_v36_delegations.sql` (thin delegation ledger +
+    // wakeup/transition/cursor/budget tables), moving control 19 -> 20. v3.7 added
+    // `0021_v37_tool_carrier_bot.sql` (sf_bots.kind + carrier/flagship triggers), moving 20 -> 21.
+  assert.equal(health.control.version, 45, `control must be at current migration ceiling 45 (through 0045 v60 companion autonomy), got ${health.control.version}`);
     // v3.1 vault editor added `memory/0008_v31_vault_trash.sql` (vault_trash / vault_trash_versions),
     // moving memory 7 -> 8. Corpus is unchanged by that line.
-    assert.equal(health.memory.version, 8, `memory must be exactly v8 (0008_v31_vault_trash), got ${health.memory.version}`);
-    assert.equal(health.corpus.version, 4, `corpus must be exactly v4 (0004_v26_perf_indexes), got ${health.corpus.version}`);
+    // Wave2 added `memory/0009_v35_mem_access_retention.sql` (idx_mem_access_ts + rollup tables),
+    // moving memory 8 -> 9; `corpus/0005_v35_tool_stats_json_guard.sql` adds JSON write guards,
+    // moving corpus 4 -> 5.
+    assert.equal(health.memory.version, 9, `memory must be exactly v9 (0008 vault trash + 0009 mem_access retention), got ${health.memory.version}`);
+    assert.equal(health.corpus.version, 5, `corpus must be exactly v5 (0004 perf indexes + 0005 JSON guard), got ${health.corpus.version}`);
 
     const handleSets = [
       ["control", st.controlDb, V26_CONTROL_INDEXES, -32768],
@@ -272,11 +306,11 @@ await test("T1. 3 index-heavy migrations (control v14 / memory v8 / corpus v4) +
       assert.equal(String(scalar(db, "PRAGMA integrity_check")), "ok", `${label}: integrity_check must be ok`);
     }
 
-    // v3.1 KR governance bumps control schema_edition to v3.1-unified; memory stayed at v2.5-unified.
+    // v3.2 remote station bumps control schema_edition to v3.2-unified; memory stayed at v2.5-unified.
     assert.equal(
       String(scalar(st.controlDb, "SELECT value FROM sf_meta WHERE key = 'schema_edition'")),
-      "v3.1-unified",
-      "control schema_edition must be v3.1-unified after 0013_v31_kr_governance",
+      "v3.2-unified",
+      "control schema_edition must be v3.2-unified after 0015_v32_remote_station",
     );
     assert.equal(
       String(scalar(st.memoryDb, "SELECT value FROM mem_meta WHERE key = 'schema_edition'")),
@@ -294,35 +328,33 @@ await test("T1. 3 index-heavy migrations (control v14 / memory v8 / corpus v4) +
 });
 
 // ── T2 · Query-plan anti-regression ──────────────────────────────────────────
-await test("T2. EXPLAIN QUERY PLAN anti-regression on the 6 hottest reads (0 TEMP B-TREE)", () => {
+await test("T2. EXPLAIN QUERY PLAN anti-regression on the 6 hottest reads captured from production APIs (0 TEMP B-TREE)", () => {
   const dir = makeTempDir("t2-plan");
   let st = null;
   try {
     st = SqliteStorage.open({ dataDir: dir });
 
-    // 2a. probeFtsSamples: must anchor on the INTEGER PRIMARY KEY and never sort.
-    //     (verbatim copy of the exported `CORPUS_FTS_SAMPLE_SEEK_SQL` constant)
-    const ftsSeekSql = `SELECT id, fts_tokens FROM corpus_segment
-         WHERE id >= ?
-           AND +record_kind = 'dialogue' AND +shadowed = 0 AND length(fts_tokens) > 0
-         ORDER BY id ASC
-         LIMIT 1`;
+    // 2a. probeFtsSamples: the production constant exported by `corpus-v3-store.ts`
+    //     (`CorpusV3Store.FTS_SAMPLE_SEEK_SQL`) must anchor on the INTEGER PRIMARY KEY and never sort.
+    const ftsSeekSql = String(CorpusV3Store.FTS_SAMPLE_SEEK_SQL || "");
+    assert.ok(
+      ftsSeekSql.includes("FROM corpus_segment") && ftsSeekSql.includes("LIMIT 1"),
+      `production CORPUS_FTS_SAMPLE_SEEK_SQL must be loadable from lib/index.js — got: ${ftsSeekSql.slice(0, 120)}`,
+    );
     const ftsPlan = planText(st.corpusDb, ftsSeekSql, [1]);
     assert.match(ftsPlan, /INTEGER PRIMARY KEY/i, `probeFtsSamples must seek the rowid PK — ${ftsPlan}`);
     assertNoTempBTree(ftsPlan, "probeFtsSamples");
 
     // 2b. getAnalysisOverview: analyst-exclusion subtraction must stay covering (no 133k random
-    //     table lookups, no table scan of corpus_segment).
-    const overviewSql = `SELECT
-             (SELECT COUNT(*) FROM corpus_segment WHERE record_kind = 'dialogue' AND shadowed = 0)
-             - COALESCE(
-                 (SELECT COUNT(*)
-                  FROM corpus_session s
-                  JOIN corpus_segment c
-                    ON c.host = s.host AND c.session_id = s.session_id
-                   AND c.record_kind = 'dialogue' AND c.shadowed = 0
-                  WHERE s.is_analyst = 1),
-                 0) AS n`;
+    //     table lookups, no table scan of corpus_segment). SQL is captured from the real call.
+    const overviewSqls = capturePreparedSql(st.corpusDb, () => { st.getAnalysisOverview(); });
+    const overviewSql = overviewSqls.find(
+      (sql) => /FROM corpus_segment/.test(sql) && /corpus_session s/.test(sql) && /COALESCE\(/.test(sql),
+    );
+    assert.ok(
+      overviewSql,
+      `getAnalysisOverview must execute the coverage-subtraction SQL through the captured corpus connection; got ${overviewSqls.length} statement(s)`,
+    );
     const overviewPlan = planText(st.corpusDb, overviewSql);
     assertNoTempBTree(overviewPlan, "getAnalysisOverview");
     assert.equal(
@@ -337,26 +369,30 @@ await test("T2. EXPLAIN QUERY PLAN anti-regression on the 6 hottest reads (0 TEM
     );
 
     // 2c. pullNextAnalysisBatch("corpus_triage"): the pinned ordered walk over the dialogue index.
-    const triageSql = `SELECT c.id, c.host, c.session_id, c.loc, c.part, c.role, c.occurred_at, c.text,
-                    s.title AS session_title, s.privacy_tier
-             FROM corpus_segment c INDEXED BY ix_cseg_dialogue_id
-             JOIN corpus_session s ON s.host = c.host AND s.session_id = c.session_id
-             WHERE c.shadowed = 0
-               AND c.record_kind = 'dialogue'
-               AND COALESCE(s.is_analyst, 0) = 0
-               AND s.origin = 'main'
-             ORDER BY c.id DESC
-             LIMIT ?`;
+    //     SQL + LIMIT parameter are captured from the real storage call (pageSize = max(batchSize*3, 200)).
+    const triageSqls = capturePreparedSql(st.corpusDb, () => {
+      st.pullNextAnalysisBatch({ groupKind: "corpus_triage", batchSize: 20 });
+    });
+    const triageSql = triageSqls.find(
+      (sql) => /FROM corpus_segment c\b/.test(sql) && /INDEXED BY ix_cseg_dialogue_id/.test(sql),
+    );
+    assert.ok(
+      triageSql,
+      `pullNextAnalysisBatch(corpus_triage) must execute the INDEXED BY ix_cseg_dialogue_id query; got ${triageSqls.length} statement(s)`,
+    );
     const triagePlan = planText(st.corpusDb, triageSql, [200]);
     assert.match(triagePlan, /ix_cseg_dialogue_id/i, `triage pull must use ix_cseg_dialogue_id — ${triagePlan}`);
     assertNoTempBTree(triagePlan, "pullNextAnalysisBatch(corpus_triage)");
 
     // 2d. listMemories: the (status, updated_at DESC) index must remove the sort entirely.
-    const memoriesSql = `SELECT e.*, u.uses, u.successes, u.failures, u.failure_streak
-         FROM mem_entries e
-         LEFT JOIN mem_utility u ON u.entry_id = e.entry_id
-         WHERE e.status = 'active'
-         ORDER BY e.updated_at DESC LIMIT ?`;
+    const memoriesSqls = capturePreparedSql(st.memoryDb, () => { st.listMemories({ limit: 150 }); });
+    const memoriesSql = memoriesSqls.find(
+      (sql) => /FROM mem_entries e\b/.test(sql) && /ORDER BY e\.updated_at DESC/.test(sql),
+    );
+    assert.ok(
+      memoriesSql,
+      `listMemories must execute the active-status ordered query; got ${memoriesSqls.length} statement(s)`,
+    );
     const memoriesPlan = planText(st.memoryDb, memoriesSql, [150]);
     assert.match(
       memoriesPlan,
@@ -366,15 +402,22 @@ await test("T2. EXPLAIN QUERY PLAN anti-regression on the 6 hottest reads (0 TEM
     assertNoTempBTree(memoriesPlan, "listMemories");
 
     // 2e. listAudits: ordered by the pre-existing ts DESC index, no sorter.
-    const auditsPlan = planText(st.controlDb, "SELECT * FROM sf_audit ORDER BY ts DESC LIMIT ?", [50]);
+    const auditsSqls = capturePreparedSql(st.controlDb, () => { st.listAudits(50); });
+    const auditsSql = auditsSqls.find((sql) => /FROM sf_audit\b/.test(sql) && /ORDER BY ts DESC/.test(sql));
+    assert.ok(auditsSql, `listAudits must execute the ts DESC query; got ${auditsSqls.length} statement(s)`);
+    const auditsPlan = planText(st.controlDb, auditsSql, [50]);
     assert.match(auditsPlan, /idx_sf_audit_ts/i, `listAudits must walk idx_sf_audit_ts — ${auditsPlan}`);
     assertNoTempBTree(auditsPlan, "listAudits");
 
     // 2f. getCorpusLatestEventAt: the split MAX() form must resolve MAX(last_event_at) by index.
-    const latestSql = `SELECT COALESCE(
-             (SELECT MAX(last_event_at) FROM corpus_session WHERE last_event_at IS NOT NULL),
-             (SELECT MAX(started_at) FROM corpus_session WHERE started_at IS NOT NULL)
-           ) AS latest`;
+    const latestSqls = capturePreparedSql(st.corpusDb, () => { st.getCorpusLatestEventAt(); });
+    const latestSql = latestSqls.find(
+      (sql) => /MAX\(last_event_at\)/.test(sql) && /MAX\(started_at\)/.test(sql),
+    );
+    assert.ok(
+      latestSql,
+      `getCorpusLatestEventAt must execute the split MAX() query; got ${latestSqls.length} statement(s)`,
+    );
     const latestPlan = planText(st.corpusDb, latestSql);
     assert.match(latestPlan, /ix_cses_last_event_at/i, `getCorpusLatestEventAt must use ix_cses_last_event_at — ${latestPlan}`);
     assertNoTempBTree(latestPlan, "getCorpusLatestEventAt");
@@ -396,7 +439,7 @@ await test("T2. EXPLAIN QUERY PLAN anti-regression on the 6 hottest reads (0 TEM
     );
 
     st.controlDb.exec("DROP INDEX idx_sf_audit_ts");
-    const mutatedAudits = planText(st.controlDb, "SELECT * FROM sf_audit ORDER BY ts DESC LIMIT ?", [50]);
+    const mutatedAudits = planText(st.controlDb, auditsSql, [50]);
     assert.equal(
       mutatedAudits.includes("idx_sf_audit_ts"),
       false,
@@ -704,16 +747,34 @@ await test("T5. GET /llm/models — 3s per-provider hard cap, SWR cache (0 repea
     const warm = await server.request("GET", "/llm/models");
     const warmMs = Date.now() - warmMs0;
     assert.equal(warm.status, 200);
-    assert.ok(warmMs < 1_000, `a cache hit must answer in well under 1s, took ${String(warmMs)}ms`);
+    // A cache hit must be far cheaper than any uncached path (which waits on the hung provider's
+    // 3s cap). Budget: max(250ms scheduling floor, one fifth of the measured cold request), capped
+    // at 750ms. Failability control: the cache-bypassed request in 5c must pay the cap again and
+    // be several times slower; if the cache stopped working, warmMs would also be ~3s and fail.
+    const warmBudgetMs = Math.min(750, Math.max(250, Math.round(coldMs / 5)));
+    assert.ok(
+      warmMs < warmBudgetMs,
+      `a cache hit must answer from memory, not wait for the uncached provider path (budget ${String(warmBudgetMs)}ms = cold/5), took ${String(warmMs)}ms`,
+    );
     assert.deepEqual(
       [...probes.entries()].sort(),
       [...probesAfterCold.entries()].sort(),
       "a fresh cache hit must not re-probe any provider",
     );
 
-    // 5c. `?refresh=1` forces exactly one more probe per provider.
+    // 5c. `?refresh=1` forces exactly one more probe per provider and re-pays the 3s hung-provider cap.
+    const forcedMs0 = Date.now();
     const forced = await server.request("GET", "/llm/models?refresh=1");
+    const forcedMs = Date.now() - forcedMs0;
     assert.equal(forced.status, 200);
+    assert.ok(
+      forcedMs >= 2_500,
+      `?refresh=1 must bypass the cache and await the hung provider's ~3s cap, took ${String(forcedMs)}ms`,
+    );
+    assert.ok(
+      warmMs * 4 < forcedMs,
+      `a warm cache hit (${String(warmMs)}ms) must be several times faster than an uncached refresh (${String(forcedMs)}ms)`,
+    );
     for (const id of ["p_fast", "p_hung"]) {
       assert.equal(
         probes.get(id),

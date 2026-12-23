@@ -4,7 +4,7 @@
  * (`scripts/verify-hive-retire.mjs`).
  *
  * Imports ONLY compiled `../lib/index.js` (identical to real DSH runtime) and verifies
- * all K0/K1/K2/K3 + Prerequisite E/P0 contracts in isolated `os.tmpdir()` sandboxes:
+ * the retained K0/K1/K2/K3 post-retirement contracts in isolated `os.tmpdir()` sandboxes:
  *  T1. K0 SQL scope pushdown (25 high-relevance cross-BOT/cross-project noise rows vs 1 target),
  *      project empty-set fail-closed isolation, source badges (`[BOT共享 · ...]`, `[项目记忆 · ...]`,
  *      `[当前会话 · ...]`), zero `MEMORY.md`, and KV-Cache byte-for-byte determinism.
@@ -32,10 +32,12 @@
  *  T8. K2/K3 Panel HTTP routes closed loop: `GET /presence` left-joining `sf_sessions` (even without
  *      `sf_session_presence` rows), `GET /attention`, `POST /attention/:id/ack`,
  *      `POST /attention/:id/dismiss`, `POST /notify` (non-owner 403, owner 200).
- *  T9. Prerequisite E & P0 migration scripts subprocess regression (`--self-test` both EXIT 0).
+ *
+ * Wave2 Y-03: the historical one-time Prerequisite E/P0 migration scripts were archived/retired
+ * and their T9 self-test regression was removed with them. T1–T8 remain active coverage; see
+ * `archive/2026-12-19-y03-historical-scripts/README.md`.
  */
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -680,7 +682,10 @@ await test("T3. All 24 superfish_* native tools pass real DSH assertToolDefiniti
     assert.deepEqual(actualNames, expected22);
     assert.ok(actualNames.includes("superfish_record_function_outcome"), "the outcome-reporting tool must be registered");
     assert.equal(handle.toolRegistrationErrors.length, 0);
-    assert.equal(host.registeredTools.size, 25);
+    // The host additionally installs a library-backed, session-scoped tool + the Phase1A remote avatar tool.
+    assert.equal(host.registeredTools.size, 27);
+    validateToolWithRealHost(host.registeredTools.get("superfish_project_resource"));
+    validateToolWithRealHost(host.registeredTools.get("superfish_remote_avatar"));
 
     for (const def of defs) {
       assert.equal(/(approve|reject)/i.test(def.name), false, `Tool must not expose approve/reject: ${def.name}`);
@@ -1187,6 +1192,7 @@ await test("T6. K2 sf_attention 24h dedup, dismissal downgrade (2->digest, 4->si
       scopeId: "feishu",
       effect: "allow",
       grantedBy: "owner",
+      humanApprovalVerified: true,
       reason: "T6 downgrade verification",
     });
     assert.equal(pol.ok, true);
@@ -1195,7 +1201,7 @@ await test("T6. K2 sf_attention 24h dedup, dismissal downgrade (2->digest, 4->si
       summary: "T6 approval",
       requestedBy: `bot:${bot.botId}`,
     }).data;
-    assert.equal(engine.approveOutboundRequest(reqApr.approvalId, "owner").ok, true);
+    assert.equal(engine.approveOutboundRequest(reqApr.approvalId, "owner", { humanApprovalVerified: true }).ok, true);
 
     let fetchCount = 0;
     const notifier = new ChannelNotifier({
@@ -1314,7 +1320,7 @@ await test("T7. K2 superfish_notify 6-layer policy, Layer 5 human gate, secret r
 
     // 7a-2. Approved humanApprovalId STILL denied without allow policy (L3_grant_match -> POLICY_DENIED), 0 fetch
     assert.ok(typeof rNoPol.approvalId === "string" && rNoPol.approvalId.startsWith("apr_"));
-    assert.equal(engine.approveOutboundRequest(rNoPol.approvalId, "owner").ok, true);
+    assert.equal(engine.approveOutboundRequest(rNoPol.approvalId, "owner", { humanApprovalVerified: true }).ok, true);
     const rApprovedNoPol = await notifyTool.execute(
       {
         channel: "feishu",
@@ -1341,6 +1347,7 @@ await test("T7. K2 superfish_notify 6-layer policy, Layer 5 human gate, secret r
       scopeId: "feishu",
       effect: "allow",
       grantedBy: "owner",
+      humanApprovalVerified: true,
       reason: "T7 allow feishu channel.send",
     });
     assert.equal(pol.ok, true);
@@ -1362,7 +1369,7 @@ await test("T7. K2 superfish_notify 6-layer policy, Layer 5 human gate, secret r
     assert.equal(fetchCalls.length, 0);
 
     // 7c. Owner approves approvalId -> style="notify" dispatches 1 fetch, flips status="delivered", sf_audit(allow)
-    assert.equal(engine.approveOutboundRequest(rNoHuman.approvalId, "owner").ok, true);
+    assert.equal(engine.approveOutboundRequest(rNoHuman.approvalId, "owner", { humanApprovalVerified: true }).ok, true);
 
     const rNotify = await notifyTool.execute(
       {
@@ -1664,32 +1671,6 @@ await test("T8. K2/K3 Panel HTTP routes: GET /presence (sf_sessions join), /atte
     handle.dispose();
     safeRm(dir);
   }
-});
-
-// ── T9: Prerequisite E & P0 migration scripts subprocess self-test regression ──
-await test("T9. Prerequisite E (migrate-session-presets) & P0 (prepare-hive-retire-config) --self-test subprocess regression", async () => {
-  const runSelfTest = (scriptRel) => {
-    const res = spawnSync(process.execPath, [join(PLUGIN_DIR, "scripts", scriptRel), "--self-test"], {
-      cwd: PLUGIN_DIR,
-      encoding: "utf8",
-      env: process.env,
-    });
-    if (res.error) throw res.error;
-    assert.equal(
-      res.status,
-      0,
-      `${scriptRel} --self-test exited ${String(res.status)}\nstdout=${res.stdout}\nstderr=${res.stderr}`,
-    );
-    const parsed = JSON.parse(res.stdout.trim());
-    assert.equal(parsed.status, "PASS", `${scriptRel} --self-test must report status=PASS`);
-    return parsed;
-  };
-
-  const eRes = runSelfTest("migrate-session-presets.mjs");
-  const p0Res = runSelfTest("prepare-hive-retire-config.mjs");
-  console.log(
-    `    ↳ migrate-session-presets=${eRes.checksPassed} checks PASS; prepare-hive-retire-config=${p0Res.checksPassed} checks PASS`,
-  );
 });
 
 const failed = results.filter((r) => r.status === "FAIL");

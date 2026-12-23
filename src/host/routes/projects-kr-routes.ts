@@ -174,7 +174,7 @@ export async function tryHandleProjectsKrRoutes(rctx: RouteContext): Promise<boo
     if (!kr.ok || kr.data.projectId !== detail.data.project.projectId) {
       rctx.sendJson(404, false, null, {
         code: "KR_NOT_FOUND",
-        message: `未找到该项目下的关键成果：${seg[3]}`,
+        message: "未找到该关键成果",
       });
       return true;
     }
@@ -209,7 +209,7 @@ export async function tryHandleProjectsKrRoutes(rctx: RouteContext): Promise<boo
     if (forbidden.length > 0) {
       rctx.sendJson(400, false, null, {
         code: "FIELD_NOT_ALLOWED",
-        message: `新建 KR 不接受 ${forbidden.join("、")}：status/progressPct 已冻结只读，达成仅由 Owner 验收交付产生`,
+        message: "新建关键成果时不能设置状态、进度等由系统维护的字段",
       });
       return true;
     }
@@ -276,7 +276,9 @@ export async function tryHandleProjectsKrRoutes(rctx: RouteContext): Promise<boo
   ) {
     if (!rctx.requireOwner()) return true;
     const parsed = await rctx.readJsonBodyOrReply();
-    const b = parsed?.body ?? {};
+    // 400/413 已由 readJsonBodyOrReply 写出：必须就此返回，绝不能继续退役 KR 或二次写响应。
+    if (!parsed) return true;
+    const b = parsed.body;
     const actor = rctx.actorFromBody(b, isOwner);
     const attr = rctx.panelAttribution(isOwner, actor, "human_gate:project.kr.retire");
     const krId = seg.length === 4 ? seg[3]! : seg[1]!;

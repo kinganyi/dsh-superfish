@@ -1,14 +1,16 @@
 import { BusyLabel } from "../../components/BusyLabel.tsx";
 import { useId, useState, type ReactNode } from "react";
 import type {
-  BotBriefDto, ProjectMembershipDto, RoomMessageAttachmentDto, RoomMessageDto, RoomSessionLinkDto, SteeringTargetReceiptDto, StreamDto,
+  BotBriefDto, ProjectMembershipDto, RoomMessageAttachmentDto, RoomMessageDto, RoomSessionLinkDto, SteeringRemoteTaskState,
+  SteeringTargetReceiptDto, StreamDto,
 } from "../../api.ts";
 import { ChevronDownIcon, Glyph } from "../../components/Icons.tsx";
 import { Badge, type Tone } from "../../components/Primitives.tsx";
-import { DELIVERY_STATUS_META, MSG_KIND_LABEL, PROJECT_ROLE_META } from "../../i18n-labels.ts";
+import { DELIVERY_STATUS_META, MSG_KIND_LABEL, PROJECT_ROLE_META, REMOTE_TARGET_STATE_META } from "../../i18n-labels.ts";
 import { formatIso } from "../../utils/format.ts";
 import { Diver } from "../bots/Mariners.tsx";
 import { roomMessageLinks, roomSessionLinkState } from "./roomSessionLinks.ts";
+import { resolveRoomMessageSpeaker } from "./speaker.ts";
 
 export function shortThreadTag(threadId: string): string {
   const clean = threadId.trim();
@@ -19,6 +21,31 @@ export function shortThreadTag(threadId: string): string {
 const TARGET_STATUSES: ReadonlySet<SteeringTargetReceiptDto["status"]> = new Set([
   "queued", "delivered", "unavailable", "failed", "skipped",
 ]);
+
+const REMOTE_TASK_STATES: ReadonlySet<SteeringRemoteTaskState> = new Set([
+  "queued", "submitted", "accepted", "running", "completed", "replied", "failed",
+]);
+
+function asRemoteTaskState(raw: unknown): SteeringRemoteTaskState | undefined {
+  return typeof raw === "string" && REMOTE_TASK_STATES.has(raw as SteeringRemoteTaskState)
+    ? (raw as SteeringRemoteTaskState)
+    : undefined;
+}
+
+/** v3.2 additive receipt fields: local BOT targets never carry any of them. */
+function isRemoteTarget(target: SteeringTargetReceiptDto): boolean {
+  return target.remoteState !== undefined || target.taskId !== undefined || target.nodeId !== undefined;
+}
+
+/** Per-target remote state label; falls back to the legacy target status when remoteState is absent. */
+function remoteTargetMeta(target: SteeringTargetReceiptDto): { readonly label: string; readonly tone: Tone } {
+  if (target.status === "failed" || target.remoteState === "failed") return { label: "远端任务失败", tone: "danger" };
+  if (target.artifactsWarning) return { label: "远端已回执 · 产物未回传", tone: "warn" };
+  const meta = target.remoteState ? REMOTE_TARGET_STATE_META[target.remoteState] : undefined;
+  if (meta) return meta;
+  if (target.status === "delivered") return { label: "远端已回执", tone: "ok" };
+  return { label: "待远端回执", tone: "accent" };
+}
 
 function extractTargets(detail: Record<string, unknown> | undefined): readonly SteeringTargetReceiptDto[] {
   if (!detail || !Array.isArray(detail.targets)) return [];
@@ -43,6 +70,13 @@ function extractTargets(detail: Record<string, unknown> | undefined): readonly S
       requestId: typeof rec.requestId === "string" ? rec.requestId : undefined,
       acceptedAt: typeof rec.acceptedAt === "string" ? rec.acceptedAt : undefined,
       confirmedAt: typeof rec.confirmedAt === "string" ? rec.confirmedAt : undefined,
+      taskId: typeof rec.taskId === "string" ? rec.taskId : undefined,
+      nodeId: typeof rec.nodeId === "string" ? rec.nodeId : undefined,
+      nodeName: typeof rec.nodeName === "string" ? rec.nodeName : undefined,
+      remoteState: asRemoteTaskState(rec.remoteState),
+      artifactsWarning: typeof rec.artifactsWarning === "string" && rec.artifactsWarning.trim()
+        ? rec.artifactsWarning.trim()
+        : undefined,
     });
   }
   return out;
@@ -82,7 +116,7 @@ function resolveDeliveryBadge(m: RoomMessageDto): { readonly label: string; read
   const detail = m.deliveryDetail;
   const blockedByHop = detail?.blockedByHopLimit === true;
   if (m.deliveryStatus === "skipped" && blockedByHop) {
-    return { label: "高频截断，点击继续", tone: "warn" };
+    return { label: "已达自动流转上限 · 待你放行此条", tone: "warn" };
   }
   const targets = extractTargets(detail);
   if (m.deliveryStatus === "failed" && targets.some((t) => t.code === "SESSION_ARCHIVED")) {
@@ -91,16 +125,28 @@ function resolveDeliveryBadge(m: RoomMessageDto): { readonly label: string; read
   if ((m.deliveryStatus === "unavailable" || m.deliveryStatus === "failed") && targets.some((t) => t.status === "unavailable")) {
     return { label: "未送达（目标会话无可用模型）", tone: "danger" };
   }
+  // v3.2 remote-station receipts: remote-aware wording only when every target is remote.
+  // Local and mixed target lists keep the original delivery wording; the expandable receipts
+  // still show each remote target's own state / node / task id.
+  const remote = targets.filter(isRemoteTarget);
+  if (remote.length > 0 && remote.length === targets.length
+    && remote.some((t) => t.status === "failed" || t.remoteState === "failed")) {
+    return { label: "远端任务失败", tone: "danger" };
+  }
+  if (targets.some((t) => t.artifactsWarning)) {
+    return { label: "远端已回执 · 产物未回传", tone: "warn" };
+  }
+  if (remote.length > 0 && remote.length === targets.length) {
+    if (remote.every((t) => t.remoteState === "replied" || (t.remoteState === undefined && t.status === "delivered"))) {
+      return { label: "远端已回执", tone: "ok" };
+    }
+    if (remote.some((t) => t.remoteState === "accepted" || t.remoteState === "running" || t.remoteState === "completed")) {
+      return { label: "远端处理中", tone: "accent" };
+    }
+    return { label: "已派发 · 待远端回执", tone: "accent" };
+  }
   const meta = DELIVERY_STATUS_META[m.deliveryStatus];
   return meta ? { label: meta.label, tone: meta.tone } : null;
-}
-
-
-function isOwnMessage(m: RoomMessageDto): boolean {
-  if (m.botId || m.sessionUid || m.hopCount) return false;
-  const origin = m.deliveryDetail?.senderOrigin;
-  if (origin === "bot" || origin === "system") return false;
-  return origin === "human_owner" || m.actor === "owner" || /^human(?::|$)/i.test(m.actor);
 }
 
 export function ChatMessage(props: {
@@ -123,16 +169,17 @@ export function ChatMessage(props: {
   const [linksOpen, setLinksOpen] = useState(false);
   const linksId = useId();
   const m = props.message;
-  const mine = isOwnMessage(m);
-  const member = (m.sessionUid && props.memberships.find(x => x.status === "active" && x.sessionUid === m.sessionUid))
-    || (m.botId && props.memberships.find(x => x.status === "active" && x.botId === m.botId)) || null;
-  const botId = m.botId || member?.botId;
+  const speaker = resolveRoomMessageSpeaker(m, props.memberships, { bots: props.bots });
+  const mine = speaker.mine;
+  const member = speaker.member;
+  const botId = speaker.botId;
   const bot = botId ? props.bots.find(x => x.botId === botId) : undefined;
-  const name = mine ? "我" : (m.botName || member?.botName || bot?.name || m.actor);
+  const name = speaker.displayName;
   const role = member && PROJECT_ROLE_META[member.role];
   const kind = MSG_KIND_LABEL[m.kind];
   const receipt = resolveDeliveryBadge(m);
   const targets = extractTargets(m.deliveryDetail);
+  const allTargetsRemote = targets.length > 0 && targets.every(isRemoteTarget);
   const links = roomMessageLinks(m);
   const linkState = (link: RoomSessionLinkDto) => {
     const state = roomSessionLinkState(link);
@@ -158,21 +205,27 @@ export function ChatMessage(props: {
   const status = receipt && (
     <span className="sf-chat-status" data-tone={receipt.tone}>
       {receipt.label}
-      {targets.length > 0 && " " + targets.filter(t => t.status === "delivered" || t.status === "queued").length + "/" + targets.length}
+      {targets.length > 0 && !allTargetsRemote && " " + targets.filter(t => t.status === "delivered" || t.status === "queued").length + "/" + targets.length}
       {canExpand && <ChevronDownIcon size={12} rotated={expanded} />}
     </span>
   );
 
   return (
-    <article className="sf-chat-message" data-mine={mine} aria-label={name}>
+    <article className="sf-chat-message" data-mine={mine} data-message-id={m.messageId} aria-label={name}>
       {!mine && <div className="sf-chat-avatar">
         {botId ? <Diver bot={bot ?? { botId, name }} size={32} /> : <Glyph name="chat" size={19} />}
       </div>}
       <div className="sf-chat-stack">
         <div className="sf-chat-meta">
           {!mine && <strong>{name}</strong>}
+          {!mine && speaker.botLabel && <span className="sf-chat-botname" title="该消息所属 BOT">BOT：{speaker.botLabel}</span>}
           {role && <Badge tone={role.tone}>{member.role === "leader" && member.streamName
             ? member.streamName + "负责人" : role.label}</Badge>}
+          {!mine && speaker.badge && (
+            <span className="sf-chat-speaker-tag" title={speaker.badge.title}>
+              <Badge tone={speaker.badge.tone}>{speaker.badge.label}</Badge>
+            </span>
+          )}
           {kind && (m.kind === "broadcast" ? <span>{kind.label}</span> : <Badge tone={kind.tone}>{kind.label}</Badge>)}
           <time dateTime={m.createdAt} title={formatIso(m.createdAt)}>{formatIso(m.createdAt, "time").slice(0, 5)}</time>
           {mine && <strong>我</strong>}
@@ -196,16 +249,22 @@ export function ChatMessage(props: {
             <Glyph name="branch" size={12} />{shortThreadTag(m.threadId)}
           </button>}
           {canResumeBlocked ? (
-            <button type="button" className="sf-chat-link" disabled={props.busy} onClick={props.onRetry}
-              title={reason || "点击继续投递这条被高频截断的消息"}
-              aria-label="继续投递被高频截断的消息">
+            <button type="button" className="sf-chat-link sf-chat-hop-retry" disabled={props.busy} onClick={props.onRetry}
+              title={reason || "为防止 BOT 互聊，已达自动流转上限；点击仅放行本条一次，不重置后续跳数上限"}
+              aria-label="仅放行这条被自动流转上限拦截的消息（不重置后续跳数上限）">
               <Glyph name="refresh" size={12} />
-              <BusyLabel busy={props.retrying} pending="继续中…">高频截断，点击继续</BusyLabel>
+              <BusyLabel busy={props.retrying} pending="放行中…">待你处理：仅放行本条一次</BusyLabel>
             </button>
           ) : canExpand && status ? (
             <button type="button" className="sf-chat-link" aria-expanded={expanded}
               onClick={() => setExpanded(!expanded)} title="查看投递回执">{status}</button>
           ) : status}
+          {canResumeBlocked && canExpand && (
+            <button type="button" className="sf-chat-link" aria-expanded={expanded}
+              onClick={() => setExpanded(!expanded)} title="查看完整原因和投递回执">
+              <Glyph name="branch" size={12} />{expanded ? "收起回执" : "查看完整原因"}
+            </button>
+          )}
           {canRetry && !canResumeBlocked && <button type="button" className="sf-chat-link" disabled={props.busy} onClick={props.onRetry}>
             <Glyph name="refresh" size={12} /><BusyLabel busy={props.retrying} pending="重试中…">重试投递</BusyLabel>
           </button>}
@@ -252,16 +311,35 @@ export function ChatMessage(props: {
             </>
           )}
         </div>}
+        {canResumeBlocked && !expanded && (
+          <p className="sf-chat-hop-note" role="note">
+            {reason || "已达自动流转上限，已停止自动派发；请点击「仅放行本条一次」，或由你在本房间新发一条消息。"}
+          </p>
+        )}
         {expanded && canExpand && <div className="sf-chat-receipts">
           {reason && <p>{reason}</p>}
           {targets.map((t, i) => {
             const targetStatus = DELIVERY_STATUS_META[t.status];
             const targetRole = PROJECT_ROLE_META[t.role];
+            const remoteMeta = isRemoteTarget(t) ? remoteTargetMeta(t) : null;
             return <div key={i}>
               <Badge tone={targetRole?.tone}>{targetRole?.label || "执行成员"}</Badge>
               <strong>{t.botName}</strong>
-              <Badge tone={targetStatus?.tone}>{targetStatus?.label || "未知状态"}</Badge>
+              {remoteMeta
+                ? <Badge tone={remoteMeta.tone}>{remoteMeta.label}</Badge>
+                : <Badge tone={targetStatus?.tone}>{targetStatus?.label || "未知状态"}</Badge>}
               {t.autoSpawned && <Badge tone="accent">已自动拉起会话</Badge>}
+              {isRemoteTarget(t) && (t.nodeName || t.nodeId) && (
+                <span style={{ fontSize: 12, color: "var(--sf-ink-3)", overflowWrap: "anywhere" }} title={t.taskId}>
+                  {" "}远端驻点：{t.nodeName || t.nodeId}
+                  {t.taskId ? ` · 任务 ${t.taskId.length > 18 ? `${t.taskId.slice(0, 18)}…` : t.taskId}` : ""}
+                </span>
+              )}
+              {t.artifactsWarning && (
+                <p className="sf-chat-target-warning" role="note" style={{ color: "var(--sf-warn)", overflowWrap: "anywhere" }}>
+                  产物未回传：{t.artifactsWarning}
+                </p>
+              )}
               {t.reason && <p>{t.reason}</p>}
             </div>;
           })}

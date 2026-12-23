@@ -1,0 +1,500 @@
+import { policyVeto } from "../domain/executors-policy.ts";
+import { randomUUID } from "node:crypto";
+import { libraryKinds, type LibraryInput, type LibraryItem, type LibraryMutation, type LibraryReader, type LibrarySnapshot } from "../domain/library.ts";
+import { isAbsolutePathString, hasPathTraversal } from "../domain/path-utils.ts";
+import { redactMetaString } from "../domain/redact.ts";
+import { matchActiveSessionMembership } from "../domain/session-membership.ts";
+import type { StoragePort } from "../domain/storage-port.ts";
+import type { LibraryStore, LibraryRecord } from "../storage/library-store.ts";
+
+type CryptoPort = {
+  seal(scope: string, id: string, plaintext: string): Promise<string>;
+  open(scope: string, id: string, sealed: string): Promise<string>;
+  supported(): boolean;
+};
+type Principal = { projectKey: string; streamId: string | null; membershipId: string; projectId: string; sessionId: string; botId: string; uid: string };
+type Source = LibrarySnapshot["sources"][number] & { revision: string; docId?: string };
+type Project = ReturnType<LibraryStore["projects"]>[number];
+type Submission = { status: "pending" | "saved" | "duplicate" | "ignored"; id?: string };
+
+export class LibraryError extends Error {}
+function check(value: unknown, message = "资料不存在或当前无权操作。"): asserts value {
+  if (!value) throw new LibraryError(message);
+}
+function clean(value: unknown, max: number, multiline = false): string {
+  if (value === undefined) return "";
+  check(typeof value === "string" && value.length <= max && value.isWellFormed()
+    && !(multiline ? /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/ : /[\x00-\x1f\x7f]/).test(value), "字段过长或包含无效字符。");
+  check(redactMetaString(value, 0) === value && !/[\w+.-]+:\/\/[^/\s]*@|[?&](?:token|key|secret|signature|password|auth|sig|api_key)=/i.test(value),
+    "这里不能填写密码或密钥，请保存到凭据库。");
+  return value.trim();
+}
+function fields(input: LibraryInput) {
+  check(input && libraryKinds.includes(input.kind), "请选择资料类型。");
+  const title = clean(input.title, 120);
+  const location = clean(input.location, 1500);
+  const note = clean(input.note, 2000, true);
+  const account = clean(input.account, 240);
+  const environment = clean(input.environment, 80);
+  check(title && (location || input.kind === "credential" || input.kind === "note"), "请填写名称与位置。");
+  check(!/^(?:javascript|vbscript|data|blob):/i.test(location), "请填写正常路径、主机或链接。");
+  check(input.kind === "credential" || (!input.secret && !account), "账号和密钥请保存到凭据库。");
+  if (input.secret !== undefined) {
+    check(typeof input.secret === "string" && input.secret.isWellFormed() && Buffer.byteLength(input.secret) <= 16384,
+      "密码或密钥过长，无法保存。");
+    if (input.secret.length >= 4) check(![title, location, note, account, environment].some(v => v.includes(input.secret!)),
+      "请从其他字段移除密钥或密码。");
+  }
+  return { kind: input.kind, title, location, note, account, environment };
+}
+function normalize(location: string): string {
+  if (/^(?:[a-z]:[\\/]|\\\\)/i.test(location)) return location.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+  if (/^[a-z]+:\/\//i.test(location)) {
+    try { return new URL(location).href.replace(/\/$/, ""); } catch { /* logical endpoint */ }
+  }
+  if (location.includes("/")) return location.replace(/\/+$/, "");
+  return location.toLowerCase();
+}
+function key(data: ReturnType<typeof fields>) {
+  return JSON.stringify([data.kind, normalize(data.location) || data.title.toLowerCase(), data.account, data.environment.toLowerCase()]);
+}
+function matches(item: LibraryItem, q: string) {
+  const all = [item.title, item.environment, item.account, item.location, item.note, item.id].join(" ").toLowerCase();
+  return q.trim().toLowerCase().split(/\s+/).every(s => all.includes(s));
+}
+function stamp(source: Source) { return JSON.stringify([source.title, source.location, source.revision]); }
+function revisionLabel(s: Source) {
+  if (s.kind === "vault" || s.kind === "project") return "v" + s.revision;
+  if (s.kind === "memory") return s.revision.slice(0, 10);
+  return undefined;
+}
+function sameReader(a: LibraryReader, b: LibraryReader) {
+  return a.sessionUid === b.sessionUid && a.botId === b.botId && a.membershipId === b.membershipId;
+}
+function sameActor(a: Principal, b: Principal | null) {
+  return !!b && a.membershipId === b.membershipId && a.projectId === b.projectId && a.uid === b.uid && a.botId === b.botId && a.sessionId === b.sessionId;
+}
+const stale = "资料已更新，请刷新后重试。";
+const duplicate = "已有相同位置、账号和环境的资料，请编辑原记录或更换环境。";
+const guarded = "本机凭据保护不可用，请检查 Windows 账户与运行环境。";
+
+export class LibraryService {
+  private readonly store: LibraryStore;
+  private readonly storage: StoragePort;
+  private readonly crypto: CryptoPort;
+  constructor(store: LibraryStore, storage: StoragePort, crypto: CryptoPort) {
+    this.store = store;
+    this.storage = storage;
+    this.crypto = crypto;
+  }
+  private project(id: string) {
+    const project = this.store.projects().find(p => p.projectId === id);
+    check(project, "找不到该项目。");
+    return project;
+  }
+  private sources(p: Project): Source[] {
+    const sources: Source[] = this.store.knowledge(p.projectId, p.key);
+    const roots = this.storage.listProjectRoots(p.projectId);
+    for (const root of roots) {
+      sources.push({ kind: root.purpose === "artifacts" ? "artifact" : "workspace", id: root.rootId,
+        title: root.label || p.name, location: root.path, visible: true, revision: root.createdAt });
+    }
+    const seen = new Set(roots.map(r => normalize(r.path)));
+    for (const path of [p.rootPath, ...this.storage.listProjectSessionWorkspaceCwds(p.projectId)]) {
+      if (!path || seen.has(normalize(path))) continue;
+      seen.add(normalize(path));
+      sources.push({ kind: "workspace", id: "cwd:" + path, title: path === p.rootPath ? p.name : "会话工作目录",
+        location: path, visible: true, revision: path });
+    }
+    for (const d of this.storage.listKrDeliveriesByProject(p.projectId)) {
+      if (d.lifecycle !== "accepted" && d.lifecycle !== "submitted") continue;
+      sources.push({ kind: "artifact", id: d.deliveryId, title: d.relPath || d.targetText || "项目交付物",
+        location: d.absPath || d.targetUrl || d.targetText, revision: JSON.stringify([d.sha256, d.lifecycle, d.evidenceChanged]), visible: true });
+    }
+    return sources.filter(s => {
+      try { return !!clean(s.title, 120) && !!clean(s.location, 1500); } catch { return false; }
+    });
+  }
+  private view(record: LibraryRecord, sources: Source[], projects: readonly Project[], ai = false): LibraryItem | null {
+    const { item } = record;
+    const links = item.links.map(l => ({ ...l, name: projects.find(p => p.projectId === l.projectId)?.name ?? l.name }));
+    if (!item.ref) return { ...item, links };
+    const source = sources.find(s => s.kind === item.ref!.kind && s.id === item.ref!.id);
+    const refState = !source ? "missing" : record.stamp !== stamp(source) ? "changed" : "current";
+    if (ai && (!source?.visible || refState !== "current")) return null;
+    return { ...item, links, refState, currentLocation: source?.location, sourceHidden: !source?.visible,
+      currentRevision: source && revisionLabel(source) };
+  }
+
+  private members(projectId: string): LibrarySnapshot["members"] {
+    return this.storage.listProjectMemberships(projectId).flatMap(m => {
+      if (!m.sessionUid || m.projectId !== projectId || m.status !== "active") return [];
+      const s = this.storage.getSessionByUid(m.sessionUid);
+      if (!s || s.host !== "dsh" || s.projectId !== projectId || s.hostArchived || s.parentSessionUid
+        || s.botId !== m.botId || (s.status !== "active" && s.status !== "idle")) return [];
+      return [{ projectId, sessionUid: s.sessionUid, botId: m.botId, membershipId: m.membershipId,
+        name: [m.botName, s.title ? redactMetaString(s.title, 80) : m.title].filter(Boolean).join(" · ") }];
+    });
+  }
+
+  snapshot(projectId?: string): LibrarySnapshot {
+    const projects = this.store.projects();
+    const sources = projectId ? this.sources(this.project(projectId)) : [];
+    const records = this.store.list(projectId);
+    const items = records.map(record => {
+      const item = this.view(record, sources, projects)!;
+      if (item.kind === "credential" && item.state === "pending") {
+        const target = records.find(r => r.item.state === "active" && r.identity === record.identity
+          && r.item.links.some(l => item.links.some(x => x.projectId === l.projectId)))?.item;
+        if (target) item.conflict = { id: target.id, title: target.title, version: target.version, projects: target.links.length };
+      }
+      return item;
+    });
+    const projectIds = new Set(projectId ? [projectId] : items.flatMap(item => item.links.map(link => link.projectId)));
+    return {
+      items: items.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)),
+      projects: projects.map(({ projectId, name }) => ({ projectId, name })),
+      members: [...projectIds].flatMap(id => this.members(id)),
+      supported: this.crypto.supported(),
+      sources: sources.map(({ kind, id, title, location, visible }) => ({ kind, id, title, location, visible })),
+    };
+  }
+
+  /** Resolve the current body by trusted source id, never by a client-supplied file path. */
+  sourceText(id: string) {
+    const record = this.store.get(id);
+    check(record?.item.ref && record.item.links.length === 1);
+    const ref = record.item.ref;
+    const source = this.sources(this.project(record.item.links[0].projectId))
+      .find(s => s.kind === ref.kind && s.id === ref.id);
+    check(source, "来源已移除，请刷新资料。");
+    const text = ref.kind === "vault" ? this.storage.getVaultDocDetail(ref.id)?.body
+      : ref.kind === "memory" ? this.storage.getMemoryDetail(ref.id)?.body
+      : ref.kind === "project" && source.docId ? this.storage.readDocContent(source.docId)?.content : undefined;
+    check(text !== undefined, "无法读取来源。");
+    return { title: source.title, text: text.slice(0, 64000), truncated: text.length > 64000 };
+  }
+
+  pending(projectId: string) {
+    try { return this.store.pending(projectId); } catch { return undefined; }
+  }
+  history(id: string) {
+    check(this.store.get(id));
+    return this.store.history(id);
+  }
+  find(q: string) {
+    if (!q.trim() || q.length > 160) return [];
+    const projects = this.store.projects();
+    return this.store.list(undefined, "resources").flatMap(({ item }) => {
+      if (item.state !== "active" || !matches(item, q)) return [];
+      const p = projects.find(p => p.projectId === item.links[0]?.projectId);
+      return p ? [{ id: item.id, projectKey: p.key, title: item.title, location: item.location, projectName: p.name }] : [];
+    }).slice(0, 12);
+  }
+
+  forSession(sessionId: string): Principal | null {
+    const s = this.storage.getSessionByHostId("dsh", sessionId);
+    if (!s || s.host !== "dsh" || !s.botId || s.sessionId !== sessionId || !s.projectId || s.hostArchived || s.parentSessionUid
+      || (s.status !== "active" && s.status !== "idle")) return null;
+    // Same pure exact-membership rule as the steering speech gate: no same-BOT / default-BOT fallback.
+    const member = matchActiveSessionMembership(this.storage.findMembershipsBySessionUid(s.sessionUid), {
+      sessionUid: s.sessionUid,
+      hostSessionId: sessionId,
+      projectId: s.projectId,
+      botId: s.botId,
+    });
+    const project = this.store.projects().find(p => p.projectId === s.projectId && p.status === "active");
+    if (!member || !project) return null;
+    return { projectKey: project.key, streamId: member.streamId, projectId: s.projectId, botId: s.botId, sessionId, uid: s.sessionUid, membershipId: member.membershipId };
+  }
+
+  /** Existing deny rules narrow record grants. A wildcard allow never replaces a link or membership. */
+  private blocked(who: Principal, operation: "read" | "write", credential: boolean) {
+    const policies = this.storage.listPolicies();
+    const scopes = [
+      ["project", who.projectId], ["project", who.projectKey],
+      ["session", who.uid], ["session", who.sessionId], ["stream", who.streamId],
+    ] as const;
+    return (credential ? ["project", "library", "credential"] : ["project", "library"]).some(area =>
+      scopes.some(([scopeKind, scopeId]) => scopeId && policyVeto(policies, {
+        actorKind: "bot", actorId: who.botId, scopeKind, scopeId, capability: area + "." + operation,
+      })));
+  }
+
+  private allowed(r: LibraryRecord, who: Principal) {
+    const link = r.item.links.find(l => l.projectId === who.projectId);
+    return r.item.state === "active" && !!link && (link.shared || link.readers.some(r =>
+      sameReader(r, { sessionUid: who.uid, botId: who.botId, membershipId: who.membershipId })));
+  }
+  search(sid: string, q: string) {
+    const who = this.forSession(sid);
+    check(who);
+    check(!this.blocked(who, "read", false));
+    const hideCredentials = this.blocked(who, "read", true);
+    const records = this.store.list(who.projectId).filter(r => this.allowed(r, who)
+      && (!hideCredentials || r.item.kind !== "credential") && matches(r.item, q));
+    const sources = records.some(r => r.item.ref) ? this.sources(this.project(who.projectId)) : [];
+    return records.flatMap(r => {
+      const item = this.view(r, sources, [], true);
+      return item ? [{ ...item, links: item.links.filter(l => l.projectId === who.projectId) }] : [];
+    }).slice(0, 30);
+  }
+
+  private async seal(id: string, value: string) {
+    check(this.crypto.supported(), guarded);
+    try { return await this.crypto.seal("library", id, value); } catch { throw new LibraryError(guarded); }
+  }
+  recentReads(id: string) {
+    check(this.store.get(id)?.item.kind === "credential");
+    return this.store.recentReads(id).map(({ actor, at }) => {
+      if (actor === "owner") return { actor: "本人 · 面板", at };
+      const s = this.storage.getSessionByUid(actor);
+      const label = s ? [s.botName, s.title].filter(Boolean).join(" · ") : "";
+      return { actor: (label ? redactMetaString(label, 100) + " · " : "会话 ") + actor, at };
+    });
+  }
+
+  private async reveal(id: string, version: number, who?: Principal, action: "reveal" | "compare" | "rekey" = "reveal") {
+    const authorize = () => {
+      const r = this.store.get(id);
+      check(r && r.item.kind === "credential" && r.sealed && r.item.version === version
+        && (r.item.state === "active" || (!who && r.item.state === "pending")));
+      if (who) {
+        const active = this.forSession(who.sessionId);
+        check(active && sameActor(who, active) && this.allowed(r, active) && !this.blocked(active, "read", true));
+      }
+      return r.sealed;
+    };
+    const envelope = authorize();
+    let secret: string;
+    try { secret = await this.crypto.open("library", id, envelope); } catch { throw new LibraryError(guarded); }
+    // Permissions, links, session assignment and version may have changed during DPAPI.
+    check(authorize() === envelope);
+    this.store.audit(id, action, who?.uid ?? "owner");
+    return secret;
+  }
+  revealOwner(id: string, version: number) { return this.reveal(id, version); }
+  revealForSession(sid: string, ref: string) {
+    const who = this.forSession(sid);
+    const id = ref.replace(/^sfcred:\/\//, "");
+    const r = this.store.get(id);
+    check(who && r && this.allowed(r, who));
+    return this.reveal(id, r.item.version, who);
+  }
+
+  async propose(sid: string, input: LibraryInput, fromUser: boolean): Promise<Submission> {
+    const who = this.forSession(sid);
+    check(who);
+    const data = fields(input);
+    const credential = data.kind === "credential";
+    check(!this.blocked(who, "write", credential) && !this.blocked(who, "read", credential));
+    check(!input.ref && data.kind !== "note" && (!credential || (fromUser && !!input.secret)));
+    const id = randomUUID();
+    const identity = key(data);
+    const p = this.project(who.projectId);
+    if (!credential) {
+      const loc = data.location;
+      const fixed = (isAbsolutePathString(loc) && !hasPathTraversal(loc))
+        || /^(?:ssh|https?):\/\/[^\s?#]+$/i.test(loc)
+        || (data.kind === "machine" && /^[\w.-]+(?::\d+)?$/.test(loc));
+      if (!fixed || /[?#\x60<>|]|(?:^|[\\/])(?:temp|tmp|cache|\.cache|\.env|logs?)(?:[\\/._-]|$)/i.test(loc)
+        || /临时|示例|过期|占位|演示|example\.(?:org|com|net)/i.test(data.title + " " + loc)) return { status: "ignored" };
+    }
+    // Dedupe only within this project. A hit must never confer access to another writer's secret.
+    const existing = this.store.list(p.projectId);
+    const matched = existing.find(r => r.identity === identity && r.item.state === "active");
+    if (!matched && existing.some(r => r.identity === identity)) return { status: "ignored" };
+    if (matched) {
+      if (!this.allowed(matched, who)) return { status: "ignored" };
+      if (!credential || await this.reveal(matched.item.id, matched.item.version, who, "compare") === input.secret) {
+        return { status: "duplicate", id: matched.item.id };
+      }
+    }
+    // Use a real source reference whenever an explicitly supplied location is already known.
+    const source = !credential && ["workspace", "document", "artifact"].includes(data.kind)
+      ? this.sources(p).find(s => normalize(s.location) === normalize(data.location)
+        && (s.kind === data.kind || (data.kind === "document" && ["memory", "project", "vault"].includes(s.kind))))
+      : undefined;
+    if (source && (!source.visible || existing.some(r => r.item.ref?.kind === source.kind && r.item.ref.id === source.id))) {
+      return { status: "ignored" };
+    }
+    const sealed = credential ? await this.seal(id, input.secret!) : null;
+    return this.store.transaction(() => {
+      const active = this.forSession(sid);
+      check(active && sameActor(who, active) && !this.blocked(active, "write", credential)
+        && !this.blocked(active, "read", credential));
+      const all = this.store.list(p.projectId);
+      if (matched && !all.some(r => r.item.id === matched.item.id && r.item.version === matched.item.version)) return { status: "ignored" };
+      if (all.some(r => r.identity === identity && r.item.id !== matched?.item.id)
+        || all.filter(r => r.item.state === "pending").length >= 40) return { status: "ignored" };
+      const pending = !fromUser || !!matched || (credential && !data.account && !data.location
+        && !/^(?:DeepSeek|OpenAI|GitHub|GitLab|Anthropic|Gemini|AWS|Azure)\b/i.test(data.title));
+      const item: LibraryItem = { ...data, id, version: 1, state: pending ? "pending" : "active",
+        source: fromUser ? "session" : "agent", sessionId: sid, botId: who.botId, updatedAt: new Date().toISOString(),
+        links: [{ projectId: p.projectId, name: p.name, shared: !credential,
+          readers: [{ sessionUid: who.uid, botId: who.botId, membershipId: who.membershipId, author: true }] }] };
+      if (source) {
+        item.ref = { kind: source.kind, id: source.id };
+        item.sourceRevision = revisionLabel(source);
+        item.location = source.location;
+      }
+      this.store.save({ item, sealed, stamp: source ? stamp(source) : null, identity },
+        pending ? "propose" : "capture", who.uid);
+      return { status: pending ? "pending" : "saved", id };
+    });
+  }
+
+  /** A new value observed for a known account is never silently applied to other projects. */
+  private async rotate(m: LibraryMutation) {
+    const checkPair = () => {
+      check(typeof m.id === "string" && typeof m.targetId === "string");
+      const candidate = this.store.get(m.id);
+      const target = this.store.get(m.targetId);
+      check(candidate && target && candidate.item.version === m.version && target.item.version === m.targetVersion, stale);
+      check(candidate.item.kind === "credential" && candidate.item.state === "pending" && candidate.sealed
+        && candidate.item.links.length === 1 && candidate.identity === target.identity
+        && target.item.kind === "credential" && target.item.state === "active"
+        && target.item.links.some(l => l.projectId === candidate.item.links[0].projectId));
+      return { candidate, target };
+    };
+    const { candidate, target } = checkPair();
+    const sealed = await this.seal(target.item.id, await this.reveal(candidate.item.id, candidate.item.version, undefined, "rekey"));
+    return this.store.transaction(() => {
+      const pair = checkPair();
+      pair.target.sealed = sealed;
+      const current = pair.target.item;
+      current.version++;
+      current.updatedAt = new Date().toISOString();
+      for (const link of current.links) {
+        link.readers = link.readers.filter(r => !r.author);
+        const source = pair.candidate.item.links[0];
+        if (link.projectId === source.projectId && !link.shared) {
+          for (const grant of source.readers) {
+            if (!link.readers.some(r => sameReader(grant, r))) link.readers.push(grant);
+          }
+        }
+      }
+      this.store.save(pair.target, "rotate", "owner");
+      this.store.remove(pair.candidate.item.id);
+      return { saved: true, id: current.id };
+    });
+  }
+
+  async mutate(m: LibraryMutation) {
+    check(m && typeof m === "object" && (m.shared === undefined || typeof m.shared === "boolean"));
+    if (m.action === "rotate") return this.rotate(m);
+    const create = m.action === "save" && m.id === undefined;
+    const id = create ? randomUUID() : m.id;
+    check(typeof id === "string" && !!id);
+    if (m.projectId !== undefined) check(typeof m.projectId === "string" && !!m.projectId);
+    const data = m.action === "save" && m.input ? fields(m.input) : null;
+    const replacement = data?.kind === "credential" && m.input?.secret ? await this.seal(id, m.input.secret) : null;
+    return this.store.transaction(() => {
+      const old = this.store.get(id);
+      check(create ? !old : old && old.item.version === m.version, stale);
+      const p = m.projectId ? this.project(m.projectId) : null;
+      const link = old?.item.links.find(l => l.projectId === p?.projectId);
+      if (old && p && m.action !== "link") check(link);
+      const record: LibraryRecord = old ?? {
+        item: { id, version: 0, state: "active", source: "owner", sessionId: null, botId: null,
+          updatedAt: "", links: [], kind: "note", title: "", environment: "", location: "", note: "", account: "" },
+        stamp: null, sealed: null, identity: "",
+      };
+      const item = record.item;
+      const credential = item.kind === "credential";
+      if (old && !credential) check(p);
+      switch (m.action) {
+        case "save": {
+          check(data && item.state === "active" && (!old || item.kind === data.kind));
+          check(p || data.kind === "credential");
+          if (create && p) {
+            check(data.kind === "credential" || m.shared !== false, "普通资料对项目内全部成员可查阅，不能取消共享。");
+            item.links.push({ projectId: p.projectId, name: p.name, readers: [],
+              shared: data.kind === "credential" ? (m.shared ?? false) : true });
+          } else if (link && m.shared !== undefined) {
+            check(credential || m.shared, "普通资料对项目内全部成员可查阅，不能取消共享。");
+            link.shared = m.shared;
+          }
+          if (data.kind === "credential") {
+            check(!old || !p, "请在「密码与凭证」中编辑，修改会同步到所有关联项目。");
+            check(!m.input?.ref && (replacement || record.sealed), "请输入密码或密钥。");
+            if (replacement) {
+              record.sealed = replacement;
+              for (const l of item.links) l.readers = l.readers.filter(r => !r.author);
+            }
+          }
+          if (m.input?.ref || item.ref) {
+            const ref = m.input?.ref;
+            check(p && ref && (!item.ref || (item.ref.kind === ref.kind && item.ref.id === ref.id)));
+            const source = this.sources(p).find(s => s.kind === ref.kind && s.id === ref.id);
+            check(source, "来源不存在，请刷新或归档该引用。");
+            check(data.kind === (source.kind === "vault" || source.kind === "memory" || source.kind === "project" ? "document" : source.kind));
+            check(data.location === source.location, "请先换用来源的最新位置。");
+            item.ref = { kind: source.kind, id: source.id };
+            record.stamp = stamp(source);
+            item.sourceRevision = revisionLabel(source);
+          }
+          Object.assign(item, data);
+          record.identity = key(data);
+          break;
+        }
+        case "accept":
+        case "ignore":
+          check(item.state === "pending");
+          item.state = m.action === "accept" ? "active" : "ignored";
+          break;
+        case "archive":
+          check(item.state === "active");
+          item.state = "archived";
+          break;
+        case "restore":
+          check(item.state === "archived" || item.state === "ignored");
+          item.state = item.state === "ignored" ? "pending" : "active";
+          break;
+        case "share":
+          check(link && item.state === "active" && typeof m.shared === "boolean");
+          check(credential || m.shared, "普通资料对项目内全部成员可查阅，不能取消共享。");
+          link.shared = m.shared;
+          link.readers = link.readers.filter(r => r.author);
+          break;
+        case "grant": {
+          check(p && link && item.state === "active" && Array.isArray(m.readers));
+          check(credential, "只有凭据可以指定可访问的会话。");
+          const members = this.members(p.projectId);
+          check(m.readers.length <= members.length);
+          link.readers = m.readers.map(reader => {
+            const member = reader && members.find(x => sameReader(reader, x));
+            check(member, "成员或会话已变更，请刷新后重新选择。");
+            return { sessionUid: member.sessionUid, membershipId: member.membershipId, botId: member.botId };
+          });
+          link.shared = false;
+          break;
+        }
+        case "link":
+          check(credential && p && !link && item.state === "active");
+          item.links.push({ projectId: p.projectId, name: p.name, readers: [], shared: m.shared ?? false });
+          break;
+        case "unlink":
+          check(credential && p && link);
+          item.links = item.links.filter(l => l !== link);
+          break;
+        case "delete":
+          check(credential && !item.links.length, "请先解除全部项目引用。");
+          this.store.remove(id);
+          return { saved: true, id };
+        default: throw new LibraryError("未知资料操作。");
+      }
+      if (item.state === "active" && ["save", "accept", "restore", "link"].includes(m.action)) {
+        const scope = item.links.length ? item.links.map(l => l.projectId) : [undefined];
+        for (const project of scope) {
+          check(!this.store.list(project).some(r => r.item.state === "active" && r.item.id !== id
+            && (r.identity === record.identity || (item.ref && item.ref.id === r.item.ref?.id && item.ref.kind === r.item.ref?.kind))), duplicate);
+        }
+      }
+      item.version++;
+      item.updatedAt = new Date().toISOString();
+      this.store.save(record, m.action, "owner");
+      return { saved: true, id };
+    });
+  }
+}

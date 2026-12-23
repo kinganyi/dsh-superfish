@@ -42,10 +42,10 @@ export const MEMORY_KIND_LONG_ZH: Readonly<Record<string, string>> = {
 };
 
 export const SUBJECT_KIND_ZH: Readonly<Record<string, string>> = {
-  human: "人类所有者",
-  principal: "授权主体",
-  citizen: "协作席位",
-  bot: "智能体 BOT",
+  human: "我",
+  principal: "授权人",
+  citizen: "协作者",
+  bot: "BOT",
   worker: "后台复盘任务",
   system: "系统自动",
   plugin: "扩展插件",
@@ -54,10 +54,10 @@ export const SUBJECT_KIND_ZH: Readonly<Record<string, string>> = {
 
 export const SUBJECT_ID_ZH: Readonly<Record<string, string>> = {
   "*": "全部成员",
-  owner: "您（所有者）",
+  owner: "我",
   "dsh-superfish-panel": "SuperFish 控制台",
   "panel-main": "本地预览控制台",
-  "ai-task-worker": "后台复盘调度器",
+  "ai-task-worker": "后台任务",
 };
 
 export const EFFECT_ZH: Readonly<Record<string, string>> = {
@@ -73,10 +73,10 @@ export const DECISION_ZH: Readonly<Record<string, string>> = {
 export const FUNCTION_STATUS_META: Readonly<
   Record<string, { readonly label: string; readonly tone: "ok" | "warn" | "danger" | "neutral" }>
 > = {
-  published: { label: "已上线 · 可调用技能", tone: "ok" },
+  published: { label: "已发布", tone: "ok" },
   review: { label: "审阅中", tone: "warn" },
   draft: { label: "草稿", tone: "neutral" },
-  blocked: { label: "已熔断", tone: "danger" },
+  blocked: { label: "已暂停", tone: "danger" },
   deprecated: { label: "已弃用", tone: "neutral" },
   retired: { label: "已退役", tone: "neutral" },
 };
@@ -96,7 +96,7 @@ export const FUNCTION_REVISION_STATUS_META: Readonly<
   draft: { label: "草稿", tone: "neutral" },
   proposed: { label: "待审阅", tone: "warn" },
   admitted: { label: "已准入", tone: "accent" },
-  published: { label: "已上线", tone: "ok" },
+  published: { label: "已发布", tone: "ok" },
   superseded: { label: "已被取代", tone: "neutral" },
   rolled_back: { label: "已回滚", tone: "warn" },
   rejected: { label: "已退回", tone: "danger" },
@@ -119,14 +119,14 @@ export const MEMORY_LINK_REL_ZH: Readonly<Record<string, string>> = {
   caused_by: "因果归因",
   same_scope: "同域共现",
   semantic: "语义相似",
-  provenance: "血缘溯源",
+  provenance: "来源关联",
 };
 
 export const BRAIN_DEPTH_OPTIONS = [
-  { value: "1", label: "1 跳", hint: "核心与直接相邻节点" },
-  { value: "2", label: "2 跳", hint: "扩展至二级关联脉络" },
-  { value: "3", label: "3 跳", hint: "展开三级知识网络" },
-  { value: "all", label: "全图", hint: "展示全部已加载节点" },
+  { value: "1", label: "1 层", hint: "直接关联的节点" },
+  { value: "2", label: "2 层", hint: "二级关联的节点" },
+  { value: "3", label: "3 层", hint: "三级关联的节点" },
+  { value: "all", label: "全部", hint: "显示全部已加载节点" },
 ] as const;
 
 export const CASE_KIND_ZH: Readonly<Record<string, string>> = {
@@ -139,32 +139,32 @@ export const CASE_KIND_ZH: Readonly<Record<string, string>> = {
 export const CASE_SOURCE_ZH: Readonly<Record<string, string>> = {
   manual: "手动录入",
   human_tag: "会话标注",
-  edit_diff: "改后采纳留档",
-  reject_reason: "拒绝负反馈",
+  edit_diff: "修改后采纳",
+  reject_reason: "拒绝反馈",
   replay: "后台回放",
 };
 
 export const RISK_META: Readonly<
   Record<string, { readonly label: string; readonly tone: "neutral" | "warn" | "danger" }>
 > = {
-  low: { label: "低风险 · 经验/偏好", tone: "neutral" },
-  medium: { label: "中风险 · 规则/流程", tone: "warn" },
-  high: { label: "高风险 · 独立确认", tone: "danger" },
+  low: { label: "低风险", tone: "neutral" },
+  medium: { label: "中风险", tone: "warn" },
+  high: { label: "高风险", tone: "danger" },
 };
 
 export const SIGNAL_KIND_LABELS: Readonly<Record<string, string>> = {
-  edit_diff: "改后定稿留档",
-  reject_reason: "拒绝负反馈",
-  snooze: "注意力降温",
+  edit_diff: "修改后采纳",
+  reject_reason: "拒绝反馈",
+  snooze: "暂缓提醒",
   case_tag: "对话案例标注",
   outcome_ack: "采纳确认",
 };
 
 export const ANALYSIS_GROUP_ZH: Readonly<Record<string, string>> = {
   vault_analysis: "知识库分析组",
-  corpus_triage: "全域语料一阶粗筛",
-  corpus_distill: "全域语料二阶深炼",
-  memory_consolidate: "记忆整理与职能打磨组",
+  corpus_triage: "对话初筛",
+  corpus_distill: "对话深度提炼",
+  memory_consolidate: "记忆与职能整理",
 };
 
 export const ANALYSIS_PHASE_META: Readonly<
@@ -172,7 +172,7 @@ export const ANALYSIS_PHASE_META: Readonly<
 > = {
   queued: { label: "已排队", tone: "neutral" },
   running_llm: { label: "模型分析中", tone: "accent" },
-  reporting: { label: "汇总落库中", tone: "accent" },
+  reporting: { label: "保存结果中", tone: "accent" },
   done: { label: "已完成", tone: "ok" },
   failed: { label: "执行失败", tone: "danger" },
   aborted: { label: "已中止", tone: "warn" },
@@ -200,6 +200,44 @@ export const EXECUTOR_CWD_POLICY_ZH: Readonly<Record<string, string>> = {
   explicit: "显式指定",
 };
 
+/** v3.2 远程驻点：最近探测状态（`lastProbeStatus`）。状态用文字表达，颜色只做辅助。 */
+export const STATION_STATUS_META: Readonly<
+  Record<string, { readonly label: string; readonly tone: "ok" | "warn" | "neutral" | "danger" | "accent" }>
+> = {
+  unknown: { label: "待探测", tone: "neutral" },
+  needs_init: { label: "待初始化", tone: "neutral" },
+  ready: { label: "就绪", tone: "ok" },
+  offline: { label: "离线", tone: "warn" },
+  incompatible: { label: "不兼容", tone: "danger" },
+  error: { label: "异常", tone: "danger" },
+};
+
+/** v3.2 远程驻点任务状态（`StationTaskView.status`），仅用于驻点卡片里的任务摘要。 */
+export const STATION_TASK_STATUS_META: Readonly<
+  Record<string, { readonly label: string; readonly tone: "ok" | "warn" | "neutral" | "danger" | "accent" }>
+> = {
+  queued: { label: "待发送", tone: "neutral" },
+  submitted: { label: "已发送到远端", tone: "accent" },
+  accepted: { label: "远端已接收", tone: "accent" },
+  running: { label: "远端执行中", tone: "accent" },
+  completed: { label: "远端结果已取回", tone: "accent" },
+  replied: { label: "已回复原会话", tone: "ok" },
+  failed: { label: "任务失败", tone: "danger" },
+};
+
+/** v3.2 推进组消息回执：target.remoteState 的远端文案。不改本地 5 状态的既有词表。 */
+export const REMOTE_TARGET_STATE_META: Readonly<
+  Record<string, { readonly label: string; readonly tone: "ok" | "warn" | "neutral" | "danger" | "accent" }>
+> = {
+  queued: { label: "待远端确认", tone: "accent" },
+  submitted: { label: "待远端接收", tone: "accent" },
+  accepted: { label: "远端已接收", tone: "accent" },
+  running: { label: "远端处理中", tone: "accent" },
+  completed: { label: "远端已出结果", tone: "accent" },
+  replied: { label: "远端已回复", tone: "ok" },
+  failed: { label: "远端任务失败", tone: "danger" },
+};
+
 export const TIER_ZH: Readonly<Record<string, string>> = {
   fast: "轻量档",
   standard: "标准档",
@@ -210,7 +248,7 @@ export const MSG_KIND_LABEL: Readonly<
   Record<string, { readonly label: string; readonly tone: "neutral" | "accent" | "ok" | "warn" }>
 > = {
   broadcast: { label: "推进讨论", tone: "neutral" },
-  decision: { label: "目标拍板", tone: "accent" },
+  decision: { label: "目标确认", tone: "accent" },
   handoff: { label: "跨组交接", tone: "warn" },
   status: { label: "进度同步", tone: "ok" },
 };
@@ -227,40 +265,40 @@ export const HOST_SERVICE_ZH: Readonly<Record<string, string>> = {
   actionCards: "对话内决策卡服务",
   userQuestions: "执行提问拦截网关",
   webServer: "内嵌控制台接口服务",
-  settings: "宿主配置存储服务",
-  llm: "宿主大模型推理服务",
+  settings: "DSH 配置存储",
+  llm: "DSH 大模型推理",
   agentDefaultModel: "默认模型路由服务",
   connector: "外部渠道连接器服务",
   timelines: "时间线任务树服务",
 };
 
 export const DB_LABEL_ZH: Readonly<Record<"control" | "memory" | "corpus", string>> = {
-  control: "控制与治理库",
+  control: "配置与项目库",
   memory: "记忆与知识库",
-  corpus: "全域语料热库",
+  corpus: "历史对话库",
 };
 
 export const CAPABILITY_ZH: Readonly<Record<string, string>> = {
   "*": "全部能力",
   "panel.read": "查看控制台概览",
   "doctor.read": "读取系统体检状态",
-  "bot.read": "查看 BOT 成员信息",
-  "bot.write": "编辑 BOT 成员配置",
-  "bot.avoid.freeze": "永久冻结 BOT 红线禁忌",
-  "bot.writer.acquire": "获取 BOT 单写者写权",
-  "bot.writer.transfer": "移交 BOT 单写者写权",
-  "bot.writer.takeover": "接管 BOT 单写者写权",
+  "bot.read": "查看 BOT 信息",
+  "bot.write": "编辑 BOT 配置",
+  "bot.avoid.freeze": "永久锁定 BOT 禁止项",
+  "bot.writer.acquire": "获取 BOT 编辑权限",
+  "bot.writer.transfer": "移交 BOT 编辑权限",
+  "bot.writer.takeover": "接管 BOT 编辑权限",
   "function.read": "查看职能与标准流程",
   "function.write": "编辑职能与标准流程",
-  "function.mount": "为 BOT 挂载职能",
-  "function.unmount": "从 BOT 卸载职能",
-  "function.status": "变更职能生命周期状态",
+  "function.mount": "为 BOT 添加职能",
+  "function.unmount": "从 BOT 移除职能",
+  "function.status": "变更职能状态",
   "function.status.draft": "将职能设为草稿",
   "function.status.review": "将职能退回审阅",
-  "function.status.published": "发布上线职能（人工审批）",
-  "function.status.blocked": "熔断停用职能",
+  "function.status.published": "发布职能",
+  "function.status.blocked": "暂停职能",
   "function.status.deprecated": "标记职能已弃用",
-  "function.status.retired": "退役下线职能",
+  "function.status.retired": "停用职能",
   "project.read": "查看项目与进度",
   "project.write": "编辑项目目标与内容",
   "project.root.bind": "绑定项目工作文件夹",
@@ -270,44 +308,48 @@ export const CAPABILITY_ZH: Readonly<Record<string, string>> = {
   "project.archived": "归档项目",
   "project.restored": "恢复推进项目",
   "project.deleted": "彻底删除项目",
-  "project.delete": "彻底删除项目（不可逆·需人工确认）",
+  "project.delete": "彻底删除项目",
   "project.governance.update": "调整项目治理配置",
   "project.role.assign": "指派项目岗位",
   "project.role.remove": "停用移除项目岗位",
   "project.goal.propose": "起草项目总目标变更草案",
-  "project.goal.approve": "审批生效项目总目标（人工确认）",
-  "project.goal.reject": "退回项目总目标草案（人工确认）",
-  "project.session.spawn": "为岗位拉起原生会话",
+  "project.goal.approve": "审批项目总目标",
+  "project.goal.reject": "退回项目总目标草案",
+  "project.session.spawn": "为岗位创建会话",
   "session.unclaimed": "将会话移出项目",
   "room.create": "新建项目讨论组",
   "role.read": "读取历史角色配置",
   "procedure.read": "查看标准流程定义",
   "outcome.read": "读取结果评估记录",
   "executor.dispatch": "调度本地外部执行器",
-  "executor.outbound": "对外通道发送（需人工审批）",
+  "executor.outbound": "通过外部通道发送",
   "executor.outbound.approve": "审批通过外发动作",
   "executor.delete": "移除外部执行器",
-  "channel.send": "对外发送消息（需人工审批）",
-  "publish.external": "公开发布内容（需人工审批）",
-  "memory.forget": "永久遗忘记忆（需人工审批）",
+  "channel.send": "对外发送消息",
+  "publish.external": "公开发布内容",
+  "credential.read": "查阅密码与凭证",
+  "credential.write": "从会话收录凭据",
+  "library.read": "查阅项目资料",
+  "library.write": "从会话收录项目资料",
+  "memory.forget": "永久删除记忆",
   "vault.ingest": "批量录入个人知识库",
   "vault.rollback": "整批回滚知识库导入",
   "vault.doc.restore": "从快照还原缺失知识库文档",
-  "vault.doc.confirm_delete": "确认永久删除缺失知识库文档",
+  "vault.doc.confirm_delete": "永久删除缺失文档",
   "vault.root.rebind": "重绑知识库根目录",
   "corpus.tiering.update": "调整语料分层与容量策略",
   "corpus.token.create": "签发外部语料收录令牌",
   "corpus.token.revoke": "吊销外部语料收录令牌",
-  "storage.relocate.start": "启动托管存储整体迁移",
+  "storage.relocate.start": "开始迁移存储位置",
   "policy.create": "新增安全授权策略",
   "policy.revoke": "吊销安全授权策略",
   "budget.update": "调整后台并发上限",
   "decider.upsert": "更新决策模型路由",
-  "system.backup": "执行三库在线热备份",
-  "evolution.adopt": "采纳经验上线",
-  "evolution.edit_adopt": "修订后采纳经验上线",
-  "evolution.reject": "拒绝经验并沉淀反例",
-  "evolution.taste_distill": "后台品味偏好剖析",
+  "system.backup": "创建在线备份",
+  "evolution.adopt": "采纳经验",
+  "evolution.edit_adopt": "修改后采纳经验",
+  "evolution.reject": "拒绝经验并记录反例",
+  "evolution.taste_distill": "个人偏好分析",
 };
 
 export const SCOPE_KIND_ZH: Readonly<Record<string, string>> = {
@@ -331,7 +373,7 @@ export const SESSION_STATUS_META: Readonly<
 > = {
   active: { label: "运行中", tone: "ok" },
   opening: { label: "启动中", tone: "accent" },
-  idle: { label: "空闲待命", tone: "neutral" },
+  idle: { label: "空闲", tone: "neutral" },
   closed: { label: "已结束", tone: "neutral" },
   lost: { label: "连接中断", tone: "warn" },
 };
@@ -344,10 +386,10 @@ export const KR_STATUS_META: Readonly<Record<string, { readonly label: string; r
 };
 
 export const TICKET_STATUS_META: Readonly<Record<string, { readonly label: string; readonly tone: "neutral" | "accent" | "warn" | "danger" | "ok" }>> = {
-  awaiting_human: { label: "待您必答（执行已暂停）", tone: "danger" },
+  awaiting_human: { label: "待答复", tone: "danger" },
   escalated_to_pm: { label: "已报项目经理", tone: "warn" },
   routed_to_leader: { label: "负责人处理中", tone: "accent" },
-  answered: { label: "已答复恢复", tone: "ok" },
+  answered: { label: "已答复", tone: "ok" },
   aborted: { label: "已取消", tone: "neutral" },
   timed_out: { label: "已超时", tone: "neutral" },
 };
@@ -363,20 +405,20 @@ export const PROJECT_ROLE_META: Readonly<
 export const DELIVERY_STATUS_META: Readonly<
   Record<string, { readonly label: string; readonly tone: "neutral" | "accent" | "ok" | "warn" | "danger" }>
 > = {
-  recorded: { label: "仅留痕", tone: "neutral" },
-  pending: { label: "投递中", tone: "accent" },
-  queued: { label: "已入队（待目标处理）", tone: "accent" },
+  recorded: { label: "仅记录", tone: "neutral" },
+  pending: { label: "发送中", tone: "accent" },
+  queued: { label: "排队中", tone: "accent" },
   delivered: { label: "已送达", tone: "ok" },
-  partial: { label: "部分入队 / 部分未送达", tone: "warn" },
-  skipped: { label: "已熔断/未唤醒", tone: "warn" },
-  failed: { label: "投递失败", tone: "danger" },
-  unavailable: { label: "未送达（目标不可回复）", tone: "danger" },
+  partial: { label: "部分送达", tone: "warn" },
+  skipped: { label: "已暂停", tone: "warn" },
+  failed: { label: "发送失败", tone: "danger" },
+  unavailable: { label: "未送达", tone: "danger" },
 };
 
 export const GOAL_PROPOSAL_STATUS_META: Readonly<
   Record<string, { readonly label: string; readonly tone: "neutral" | "accent" | "ok" | "warn" | "danger" }>
 > = {
-  proposed: { label: "待您确认", tone: "warn" },
+  proposed: { label: "待确认", tone: "warn" },
   approved: { label: "已生效", tone: "ok" },
   rejected: { label: "已退回", tone: "danger" },
   superseded: { label: "已由新草案替代", tone: "neutral" },
@@ -384,21 +426,21 @@ export const GOAL_PROPOSAL_STATUS_META: Readonly<
 };
 
 export const PRESET_LABEL_ZH: Readonly<Record<string, string>> = {
-  "super-agent-pm": "项目统筹预设 super-agent-pm",
-  standard: "一线执行预设 standard",
+  "super-agent-pm": "项目统筹",
+  standard: "一线执行",
 };
 
 export const POLICY_LAYER_ZH: Readonly<Record<string, string>> = {
-  L1_identity: "第 1 层 · 身份真实性校验",
-  L2_explicit_deny: "第 2 层 · 显式拒绝优先拦截",
-  L3_grant_match: "第 3 层 · 授权策略匹配",
-  L4_capability_tier: "第 4 层 · 执行器档位限制",
-  L5_outbound_human_gate: "第 5 层 · 外发与不可逆人工审批门",
-  L6_allowed_audited: "第 6 层 · 校验通过并已审计留痕",
+  L1_identity: "身份校验",
+  L2_explicit_deny: "显式拒绝规则",
+  L3_grant_match: "授权规则匹配",
+  L4_capability_tier: "执行权限限制",
+  L5_outbound_human_gate: "需人工审批",
+  L6_allowed_audited: "允许执行",
 };
 
 export const AI_TASK_KIND_ZH: Readonly<Record<string, string>> = {
-  taste_distill: "品味偏好剖析",
+  taste_distill: "偏好分析",
   distill: "经验提炼",
   extract: "知识抽取",
   review: "质量评审",
@@ -407,14 +449,14 @@ export const AI_TASK_KIND_ZH: Readonly<Record<string, string>> = {
   judge: "历史复盘评审",
   preflight: "提案冲突预检",
   function_draft: "职能修订起草",
-  memory_consolidate: "记忆整理与职能打磨",
+  memory_consolidate: "记忆与职能整理",
 };
 
 export const AI_TASK_STATUS_META: Readonly<
   Record<string, { readonly label: string; readonly tone: "ok" | "warn" | "danger" | "accent" | "neutral" }>
 > = {
   done: { label: "已完成", tone: "ok" },
-  parked: { label: "已暂存待命", tone: "warn" },
+  parked: { label: "已暂停", tone: "warn" },
   running: { label: "运行中", tone: "accent" },
   queued: { label: "排队中", tone: "neutral" },
   failed: { label: "执行失败", tone: "danger" },
@@ -423,23 +465,23 @@ export const AI_TASK_STATUS_META: Readonly<
 };
 
 export const PARK_REASON_ZH: Readonly<Record<string, string>> = {
-  llm_service_unavailable: "宿主大模型服务暂不可用",
-  llm_route_unavailable: "尚未找到可用的模型路由",
-  budget_exhausted: "后台并发上限已满，任务已安全暂存",
-  llm_timeout: "大模型调用超时，已安全暂存",
-  timeout: "任务执行超时，已安全暂存",
-  rate_limited: "已触发限流保护，稍后自动续跑",
-  worker_disposed: "后台工作线程已停止，待下次恢复",
+  llm_service_unavailable: "模型服务暂不可用",
+  llm_route_unavailable: "未找到可用的模型",
+  budget_exhausted: "并发已满，已暂存",
+  llm_timeout: "模型响应超时，已暂存",
+  timeout: "执行超时，已暂存",
+  rate_limited: "请求过于频繁，稍后自动重试",
+  worker_disposed: "后台任务已停止，待下次恢复",
   no_model_configured: "未配置可用模型",
-  stream_error: "大模型流式响应中断",
+  stream_error: "模型响应中断",
 };
 
 export const PROVENANCE_KIND_ZH: Readonly<Record<string, string>> = {
   admission: "进化提案",
   memory: "记忆",
   vault_doc: "知识库文档",
-  corpus_segment: "历史语料",
-  event: "账本事件",
+  corpus_segment: "历史对话",
+  event: "系统事件",
   doc: "项目文档",
   function: "职能",
   session: "会话",
@@ -458,8 +500,8 @@ export const PROVENANCE_REL_ZH: Readonly<Record<string, string>> = {
   proposed_by: "提案来源",
   derived_from: "派生自",
   adopted_from: "采纳自进化提案",
-  mounted_on: "挂载于 BOT",
-  has_function: "装配职能",
+  mounted_on: "所属 BOT",
+  has_function: "包含职能",
   active_session: "关联会话",
   case_source: "案例来源",
   related_memory: "关联记忆",
@@ -468,11 +510,11 @@ export const PROVENANCE_REL_ZH: Readonly<Record<string, string>> = {
 
 export const RECORDED_BY_ZH: Readonly<Record<string, string>> = {
   "panel:http": "控制台界面",
-  "l1:action-card": "对话内决策卡",
+  "l1:action-card": "对话卡片",
   "worker:ai-task": "后台复盘任务",
-  "runtime:session": "会话运行时",
-  "host:executor": "外部执行器网关",
-  "host:question-router": "分级提问路由",
+  "runtime:session": "会话",
+  "host:executor": "外部执行器",
+  "host:question-router": "提问路由",
 };
 
 export function labelCapability(cap: string): string {
@@ -488,7 +530,7 @@ export function labelSubject(kind: string, id: string): string {
   const kindText = SUBJECT_KIND_ZH[kind] ?? kind;
   const idText = SUBJECT_ID_ZH[id] ?? id;
   if (kind === "panel" && id in SUBJECT_ID_ZH) return idText;
-  if (kind === "human" && id === "owner") return "您（所有者）";
+  if (kind === "human" && id === "owner") return "我";
   return `${kindText} · ${idText}`;
 }
 
@@ -548,7 +590,7 @@ export function labelProvenanceRel(rel: string): string {
   if (rel in PROVENANCE_REL_ZH) return PROVENANCE_REL_ZH[rel]!;
   if (rel.startsWith("event:")) {
     const ev = rel.slice("event:".length);
-    return `账本事件 · ${labelCapability(ev)}`;
+    return `系统事件 · ${labelCapability(ev)}`;
   }
   return rel;
 }
@@ -559,9 +601,9 @@ export function labelGraphEdgeRel(rel: string): string {
   const graphExtra: Readonly<Record<string, string>> = {
     vault_link: "知识双链",
     function_memory: "职能记忆联动",
-    function_relation: "职能协同弱边",
-    shared_bot: "共挂同 BOT",
-    shared_scope: "同域弱关联",
+    function_relation: "相关职能",
+    shared_bot: "同一 BOT 使用",
+    shared_scope: "同一范围",
   };
   if (rel in graphExtra) return graphExtra[rel]!;
   return labelProvenanceRel(rel);
@@ -571,33 +613,33 @@ export function labelAuditReason(reason: string): string {
   if (!reason) return "无附加说明";
   const trimmed = reason.trim();
   const exactMap: Readonly<Record<string, string>> = {
-    owner_action: "所有者手动操作",
-    owner_policy_grant: "所有者手动新增策略",
-    owner_policy_revoke: "所有者手动吊销策略",
-    owner_revoked_from_settings: "所有者在设置页吊销策略",
-    owner_console_transition: "所有者在控制台变更状态",
-    owner_status_change: "所有者手动调整状态",
-    layer5_human_gate_approved: "第 5 层人工审批门已确认放行",
-    inline_edit_adopt: "修订后采纳上线",
-    direct_adopt: "直接采纳上线",
-    owner_console_rollback: "所有者在控制台整批回滚",
-    owner_rollback: "所有者手动回滚",
-    taste_distill: "后台品味偏好剖析",
-    panel_toggle: "控制台挂载切换",
-    owner_panel_transfer: "控制台移交单写者写权",
-    owner_panel_takeover: "控制台强制接管单写者写权",
-    owner_updated_project: "所有者更新项目信息",
-    owner_archived_project: "所有者归档项目",
-    owner_restored_project: "所有者恢复推进项目",
-    owner_unclaimed_session: "所有者将会话移出项目",
+    owner_action: "手动操作",
+    owner_policy_grant: "新增授权策略",
+    owner_policy_revoke: "吊销授权策略",
+    owner_revoked_from_settings: "在设置页吊销策略",
+    owner_console_transition: "在控制台变更状态",
+    owner_status_change: "手动调整状态",
+    layer5_human_gate_approved: "人工审批已确认放行",
+    inline_edit_adopt: "修改后采纳",
+    direct_adopt: "采纳经验",
+    owner_console_rollback: "在控制台整批回滚",
+    owner_rollback: "手动回滚",
+    taste_distill: "个人偏好分析",
+    panel_toggle: "控制台变更启停",
+    owner_panel_transfer: "控制台移交编辑权限",
+    owner_panel_takeover: "控制台接管编辑权限",
+    owner_updated_project: "更新项目信息",
+    owner_archived_project: "归档项目",
+    owner_restored_project: "恢复推进项目",
+    owner_unclaimed_session: "将会话移出项目",
     "local preview browser": "本地预览界面只读访问",
   };
   if (trimmed in exactMap) return exactMap[trimmed]!;
-  if (trimmed.includes("read migration versions")) return "控制台体检页只读检查数据库版本";
+  if (trimmed.includes("read migration versions")) return "在体检页查看数据版本";
   if (trimmed.startsWith("bound_dir:")) return `已绑定工作目录 ${trimmed.slice(10)}`;
   if (trimmed.startsWith("limit_units=")) return `后台并发上限调整为 ${trimmed.slice(12)}`;
   if (trimmed.startsWith("unclaimed_from:")) return `已从项目 ${trimmed.slice(15)} 移出会话`;
-  if (trimmed.startsWith("owner_deleted_project(")) return "所有者经二次确认彻底删除项目（已解绑会话并保留记忆）";
+  if (trimmed.startsWith("owner_deleted_project(")) return "彻底删除项目";
   if (trimmed.startsWith("[L")) {
     const m = trimmed.match(/^\[(L\d_[a-z_]+)\]\s*(.*)$/);
     if (m) return `${POLICY_LAYER_ZH[m[1]!] ?? m[1]}：${m[2]}`;
@@ -608,30 +650,30 @@ export function labelAuditReason(reason: string): string {
 // ── v2.5 Corpus v3 & Managed Storage Chinese Semantic Labels ─────────────────
 
 export const CORPUS_ADAPTER_ZH: Readonly<Record<string, string>> = {
-  dsh: "DSH 本机宿主",
-  workbuddy: "WorkBuddy 对话宿主",
-  antigravity: "Antigravity 智能体宿主",
-  zcode: "ZCode 编程宿主",
-  codex: "Codex CLI 执行器",
-  claude: "Claude Code 执行器",
-  cli_executor: "通用 CLI 执行器",
-  protocol_bot: "协议接入 Bot",
-  im_channel: "IM 渠道桥接",
+  dsh: "DSH",
+  workbuddy: "WorkBuddy",
+  antigravity: "Antigravity",
+  zcode: "ZCode",
+  codex: "Codex CLI",
+  claude: "Claude Code",
+  cli_executor: "通用 CLI",
+  protocol_bot: "协议接入 BOT",
+  im_channel: "IM 渠道",
 };
 
 export const CORPUS_CHANNEL_KIND_ZH: Readonly<Record<string, string>> = {
-  host_native: "本地宿主",
-  cli_executor: "外部 CLI 执行器",
-  protocol_bot: "协议接入 Bot",
-  im_channel: "IM 渠道桥接",
+  host_native: "本地对话",
+  cli_executor: "外部 CLI",
+  protocol_bot: "协议接入 BOT",
+  im_channel: "IM 渠道",
 };
 
 export const CORPUS_ADAPTER_STATE_META: Readonly<
   Record<string, { readonly label: string; readonly tone: "ok" | "accent" | "warn" | "danger" | "neutral" }>
 > = {
-  watching: { label: "实时监听中", tone: "ok" },
-  backfilling: { label: "断层补采中", tone: "accent" },
-  idle: { label: "空闲待命", tone: "neutral" },
+  watching: { label: "实时同步中", tone: "ok" },
+  backfilling: { label: "历史同步中", tone: "accent" },
+  idle: { label: "空闲", tone: "neutral" },
   unavailable: { label: "未探测到目录", tone: "warn" },
   error: { label: "采集异常", tone: "danger" },
 };
@@ -639,14 +681,14 @@ export const CORPUS_ADAPTER_STATE_META: Readonly<
 export const CORPUS_VOLUME_STATUS_META: Readonly<
   Record<string, { readonly label: string; readonly tone: "ok" | "accent" | "warn" | "danger" | "neutral" }>
 > = {
-  active: { label: "活跃热库", tone: "accent" },
-  sealed: { label: "已封卷", tone: "ok" },
+  active: { label: "活跃库", tone: "accent" },
+  sealed: { label: "已归档", tone: "ok" },
   missing: { label: "磁盘缺失", tone: "warn" },
   corrupted: { label: "校验异常", tone: "danger" },
 };
 
 export const CORPUS_PRIVACY_TIER_ZH: Readonly<Record<string, string>> = {
-  owner_private: "仅所有者私密",
+  owner_private: "仅自己可见",
   project_shared: "项目内共享",
   external_shared: "外部协作共享",
 };
@@ -659,27 +701,27 @@ export const CORPUS_ROLE_ZH: Readonly<Record<string, string>> = {
 };
 
 export const CORPUS_ACCESS_ACTION_ZH: Readonly<Record<string, string>> = {
-  search: "检索语料",
+  search: "搜索历史对话",
   read: "读取正文",
-  triage_pull: "一阶粗筛拉取",
-  distill_pull: "二阶深炼拉取",
-  inject: "语料写入 / 上下文注入",
-  provenance: "两跳血缘溯源",
-  export: "语料导出",
+  triage_pull: "初筛读取",
+  distill_pull: "深度提炼读取",
+  inject: "写入或引用上下文",
+  provenance: "查看来源",
+  export: "导出历史对话",
 };
 
 export const RELOCATION_PHASE_META: Readonly<
   Record<string, { readonly label: string; readonly tone: "ok" | "accent" | "warn" | "danger" | "neutral" }>
 > = {
-  idle: { label: "空闲待命", tone: "neutral" },
-  preflight: { label: "空间与路径预检", tone: "accent" },
-  quiescing: { label: "静默刷盘让锁", tone: "accent" },
-  copying: { label: "流式复制数据", tone: "accent" },
-  verifying: { label: "SHA-256 逐字节校验", tone: "accent" },
-  switching: { label: "原子切换托管路径", tone: "accent" },
+  idle: { label: "空闲", tone: "neutral" },
+  preflight: { label: "检查空间与路径", tone: "accent" },
+  quiescing: { label: "准备迁移", tone: "accent" },
+  copying: { label: "复制数据", tone: "accent" },
+  verifying: { label: "校验文件", tone: "accent" },
+  switching: { label: "切换目录", tone: "accent" },
   cleanup: { label: "清理旧路径文件", tone: "accent" },
   done: { label: "迁移完成", tone: "ok" },
-  failed: { label: "迁移失败（已安全回滚）", tone: "danger" },
+  failed: { label: "迁移失败（已回滚）", tone: "danger" },
   aborted: { label: "已中止", tone: "warn" },
 };
 
@@ -687,33 +729,38 @@ export const DISK_RECONCILE_ISSUE_ZH: Readonly<
   Record<string, { readonly title: string; readonly hint: string; readonly tone: "warn" | "danger" | "neutral" }>
 > = {
   vault_file_missing: {
-    title: "知识库文档在磁盘消失",
-    hint: "已自动从全文索引移出；库内保留历史版本快照，可一键还原或确认永久删除防复活。",
+    title: "知识库文档缺失",
+    hint: "已移出搜索，可从快照还原或永久删除。",
     tone: "warn",
   },
+  vault_path_invalid: {
+    title: "知识库文档路径不安全",
+    hint: "该文档记录的路径已越出知识库目录，已拒绝读取并移出搜索；请核对文档路径后再处理。",
+    tone: "danger",
+  },
   vault_root_missing: {
-    title: "知识库根目录在磁盘消失",
-    hint: "整目录可能被移动、改名或卸除，可前往重绑新的目录路径，已入库快照不受损。",
+    title: "知识库目录缺失",
+    hint: "目录可能已被移动、改名或删除，可重新绑定目录。已保存的快照不受影响。",
     tone: "danger",
   },
   corpus_hot_missing: {
-    title: "L1 热语料库文件缺失",
-    hint: "当前托管路径下未找到 corpus.sqlite，可从历史备份恢复或触发断层补采重建。",
+    title: "历史对话库文件缺失",
+    hint: "未找到历史对话库文件，可从备份恢复或重新同步历史对话。",
     tone: "danger",
   },
   corpus_volume_missing: {
-    title: "L2 只读冷分卷文件缺失",
-    hint: "该历史冷分卷已自动降级跳过，不影响热库检索与其他分卷，放回文件后对账即恢复。",
+    title: "历史归档分卷缺失",
+    hint: "该分卷已跳过，不影响其他历史对话的搜索；放回文件并检查本地文件后恢复。",
     tone: "warn",
   },
   corpus_source_deleted: {
-    title: "外部宿主源日志文件已移除",
-    hint: "已入库的历史语料全文 100% 安全保留在 SuperFish 语料库中，仅标记源端已清理。",
+    title: "源日志文件已移除",
+    hint: "历史记录仍保留在本地，仅源日志已移除。",
     tone: "neutral",
   },
   corpus_blob_missing: {
-    title: "语料外部大对象文件缺失",
-    hint: "关联正文快照仍保留摘要记录，建议核对磁盘目录或从备份补齐。",
+    title: "历史对话附件缺失",
+    hint: "相关摘要仍保留，可从备份补全文件。",
     tone: "warn",
   },
 };
@@ -745,7 +792,7 @@ export function labelDiskReconcileIssue(code: string): {
   return (
     DISK_RECONCILE_ISSUE_ZH[code] ?? {
       title: code,
-      hint: "请根据详情核对托管目录状态。",
+      hint: "请检查本地文件状态。",
       tone: "warn",
     }
   );

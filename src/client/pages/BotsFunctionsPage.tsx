@@ -25,10 +25,10 @@ import { useRequestGuard } from "../hooks/useRequestGuard.ts";
 import {
   CASE_KIND_ZH,
   CASE_SOURCE_ZH,
-  labelSubject,
   MEMORY_KIND_ZH,
   FUNCTION_STATUS_META,
   SESSION_STATUS_META,
+  SUBJECT_KIND_ZH,
 } from "../i18n-labels.ts";
 import { formatIso } from "../utils/format.ts";
 import { createEnterHandler } from "../utils/keyboard.ts";
@@ -53,8 +53,8 @@ const FN_FILTER_CHIPS: ReadonlyArray<{ readonly value: FnStatusFilter; readonly 
 ];
 
 const CASE_KIND_OPTIONS: readonly SfSelectOption<"golden" | "negative">[] = [
-  { value: "golden", label: "正例（希望保持的做法）", hint: "沉淀为黄金对照用例" },
-  { value: "negative", label: "反例（必须避免的做法）", hint: "沉淀为反面警示用例" },
+  { value: "golden", label: "正例（推荐做法）" },
+  { value: "negative", label: "反例（禁止做法）" },
 ];
 
 const FIELD_LABEL: CSSProperties = {
@@ -97,7 +97,7 @@ function clip(text: string, max: number): string {
 
 function resolveSessionStatus(status: string): { readonly label: string; readonly tone: Tone } {
   return {
-    label: SESSION_STATUS_META[status]?.label ?? status,
+    label: SESSION_STATUS_META[status]?.label ?? "未知",
     tone: SESSION_STATUS_META[status]?.tone ?? "neutral",
   };
 }
@@ -123,11 +123,12 @@ function resolveMemoryOriginLabel(
   }
   const kind = mem.createdByKind ?? "";
   const id = mem.createdById ?? "";
+  if (kind === "human") return "由你记录";
   if (kind === "bot") {
-    return id === mem.scopeId ? `由 ${botName} 沉淀` : `由 ${labelSubject(kind, id)} 沉淀`;
+    return id === mem.scopeId ? `由 ${botName} 记录` : "由其他 BOT 记录";
   }
-  if (kind) return `来源：${labelSubject(kind, id || "unknown")}`;
-  return "BOT 共享经验";
+  if (kind) return `来源：${SUBJECT_KIND_ZH[kind] ?? "其他"}`;
+  return "未记录来源";
 }
 
 export function BotsFunctionsPage(props: {
@@ -315,7 +316,7 @@ export function BotsFunctionsPage(props: {
         if (!memRes.ok) parts.push(`共享经验：${memRes.message}`);
         setBotExtrasError({
           code: !sessRes.ok ? sessRes.code : !memRes.ok ? memRes.code : "LOAD_FAILED",
-          message: `加载该 BOT 关联数据失败（${parts.join("；")}）`,
+          message: `加载 BOT 数据失败：${parts.join("；")}`,
         });
       }
       setBotExtrasLoading(false);
@@ -353,7 +354,15 @@ export function BotsFunctionsPage(props: {
   };
 
 
+  // Only reset the writer dialog when the human actually switches between two
+  // existing BOTs. The first async selection ("" -> first bot) must not close a
+  // dialog that was opened in the same commit window (observed as an O-02
+  // Vitest race under load: passive effect ran after the click and cleared modal).
+  const previousSelectedBotIdRef = useRef<string>(selectedBotId);
   useEffect(() => {
+    const previous = previousSelectedBotIdRef.current;
+    previousSelectedBotIdRef.current = selectedBotId;
+    if (!previous || previous === selectedBotId) return;
     setWriterTargetSession("");
     setWriterReason("");
     setModal((prev) => (prev === "writer" ? null : prev));
@@ -479,7 +488,7 @@ export function BotsFunctionsPage(props: {
     });
     setCreatingBot(false);
     if (!res.ok) {
-      setError({ code: res.code, message: `创建 BOT 角色失败：${res.message}` });
+      setError({ code: res.code, message: `创建 BOT 失败：${res.message}` });
       return;
     }
     const avatarError = newBotAvatar === null ? null : saveAvatar(res.data.botId, newBotAvatar);
@@ -490,7 +499,7 @@ export function BotsFunctionsPage(props: {
     setNewBotExpected("");
     setNewBotAvoid("");
     setWorkbench("entities");
-    setNotice(`已创建 BOT 角色「${res.data.name}」${avatarError ? `，${avatarError}` : ""}`);
+    setNotice(`已创建 BOT「${res.data.name}」${avatarError ? `，${avatarError}` : ""}`);
     await loadAll();
     setBotQuery("");
     setEntityView("rack");
@@ -517,14 +526,10 @@ export function BotsFunctionsPage(props: {
     );
     setSavingVersion(false);
     if (!res.ok) {
-      setError({ code: res.code, message: `保存人格契约失败：${res.message}` });
+      setError({ code: res.code, message: `保存工作规则失败：${res.message}` });
       return;
     }
-    setNotice(
-      selectedBot.avoidFrozen
-        ? `已保存「${res.data.name}」第 ${res.data.activeVersion} 版（已跳过冻结的红线）`
-        : `已保存「${res.data.name}」第 ${res.data.activeVersion} 版`,
-    );
+    setNotice(`已保存「${res.data.name}」v${res.data.activeVersion}`);
     await loadAll();
   };
 
@@ -545,16 +550,12 @@ export function BotsFunctionsPage(props: {
       setError({ code: res.code, message: `重命名 BOT 失败：${res.message}` });
       return;
     }
-    const renamedCount = res.data.sessionsRenamed?.length ?? 0;
     const failedCount = res.data.sessionsFailed?.length ?? 0;
-    const hostUnconfirmed = (res.data.sessionsRenamed ?? []).filter((r) => r.hostRenamed === false).length;
-    const parts = ["已更新 BOT 名称（全局生效：花名册、@提及与后续引用均按新名）"];
-    if (renamedCount > 0 || failedCount > 0) {
-      parts.push(
-        `活跃会话标题联动：${renamedCount} 个成功${hostUnconfirmed > 0 ? `（其中 ${hostUnconfirmed} 个宿主改名未确认）` : ""}，${failedCount} 个失败`,
-      );
-    }
-    setNotice(parts.join("；"));
+    setNotice(
+      failedCount > 0
+        ? `已更名为「${res.data.name}」，${failedCount} 个会话标题未同步`
+        : `已更名为「${res.data.name}」`,
+    );
     await loadAll();
     if (selectedBot.botId) await loadBotExtras(selectedBot.botId);
     onOverviewChanged?.();
@@ -570,10 +571,10 @@ export function BotsFunctionsPage(props: {
     );
     setFreezing(false);
     if (!res.ok) {
-      setError({ code: res.code, message: `永久冻结红线失败：${res.message}` });
+      setError({ code: res.code, message: `锁定禁止项失败：${res.message}` });
       return;
     }
-    setNotice(`已永久冻结「${res.data.name}」的红线禁忌，此后如需调整请新建角色`);
+    setNotice(`已永久锁定「${res.data.name}」的禁止项`);
     await loadAll();
   };
 
@@ -585,10 +586,10 @@ export function BotsFunctionsPage(props: {
       { method: "POST", headers: { "content-type": "application/json" }, body: "{}" },
     );
     if (!res.ok) {
-      setError({ code: res.code, message: `设置默认主脑失败：${res.message}` });
+      setError({ code: res.code, message: `设为默认 BOT 失败：${res.message}` });
       return;
     }
-    setNotice(`已将「${res.data.name}」设为默认旗舰主脑`);
+    setNotice(`已将「${res.data.name}」设为默认 BOT`);
     await loadAll();
     onOverviewChanged?.();
   };
@@ -612,52 +613,79 @@ export function BotsFunctionsPage(props: {
     );
     setWriterBusy(false);
     if (!res.ok) {
-      setError({ code: res.code, message: `平滑移交写权失败：${res.message}` });
+      setError({ code: res.code, message: `移交编辑权限失败：${res.message}` });
       return;
     }
     closeModal();
     setWriterReason("");
-    setNotice(`已将「${selectedBot.name}」的单写者写权平滑移交至目标会话`);
+    setNotice(`已将「${selectedBot.name}」的编辑权限移交至目标会话`);
     await loadAll();
   };
 
-  const handleWriterTakeover = async (mode: "takeover" | "release"): Promise<void> => {
+  /**
+   * Truthful release: ask the host to close the current lease row held by its
+   * real session. Never invent a fake released-session id or take over into a
+   * new 30-minute lease.
+   */
+  const handleWriterRelease = async (): Promise<void> => {
+    const bot = selectedBot;
+    const fromSessionUid = bot?.activeWriter?.sessionUid;
+    if (!bot || !fromSessionUid) return;
+    setWriterBusy(true);
+    setError(null);
+    try {
+      const res = await fetchSuperfish(
+        `/bots/${encodeURIComponent(bot.botId)}/writer/release`,
+        jsonRequestInit({
+          fromSessionUid,
+          reason: writerReason.trim() || "owner_panel_release",
+          actor: "owner",
+        }),
+      );
+      if (!res.ok) {
+        setError({ code: res.code, message: `释放编辑权限失败：${res.message}` });
+        return;
+      }
+      closeModal();
+      setWriterReason("");
+      setNotice(`已释放「${bot.name}」的编辑权限`);
+      await loadAll();
+    } finally {
+      setWriterBusy(false);
+    }
+  };
+
+  const handleWriterTakeover = async (): Promise<void> => {
     if (!selectedBot) return;
-    const targetUid = mode === "release" ? `panel-released-${Date.now()}` : writerTargetSession.trim();
+    const targetUid = writerTargetSession.trim();
     if (!targetUid) return;
     setWriterBusy(true);
     setError(null);
-    const res = await fetchSuperfish(
-      `/bots/${encodeURIComponent(selectedBot.botId)}/writer/takeover`,
-      {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          toSessionUid: targetUid,
-          reason:
-            writerReason.trim()
-            || (mode === "release" ? "所有者在控制台强制释放原会话写权" : "owner_panel_takeover"),
-          actor: "owner",
-          force: true,
-        }),
-      },
-    );
-    setWriterBusy(false);
-    if (!res.ok) {
-      setError({
-        code: res.code,
-        message: `${mode === "release" ? "强制释放写权" : "强制接管写权"}失败：${res.message}`,
-      });
-      return;
+    try {
+      const res = await fetchSuperfish(
+        `/bots/${encodeURIComponent(selectedBot.botId)}/writer/takeover`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            toSessionUid: targetUid,
+            reason: writerReason.trim() || "owner_panel_takeover",
+            actor: "owner",
+            force: true,
+          }),
+        },
+      );
+      if (!res.ok) {
+        setError({ code: res.code, message: `接管编辑权限失败：${res.message}` });
+        return;
+      }
+      closeModal();
+      setWriterReason("");
+      setNotice(`已将「${selectedBot.name}」的编辑权限切换至目标会话`);
+      await loadAll();
+    } finally {
+      setWriterBusy(false);
     }
-    closeModal();
-    setWriterReason("");
-    setNotice(
-      mode === "release"
-        ? `已强制解除原会话对「${selectedBot.name}」的写权独占，并记入审计`
-        : `已将「${selectedBot.name}」的单写者写权强制接管至目标会话，并记入审计`,
-    );
-    await loadAll();
   };
 
   const handleToggleMount = async (fnId: string, mounted: boolean): Promise<void> => {
@@ -672,10 +700,10 @@ export function BotsFunctionsPage(props: {
       },
     );
     if (!res.ok) {
-      setError({ code: res.code, message: `${mounted ? "卸载" : "挂载"}职能失败：${res.message}` });
+      setError({ code: res.code, message: `${mounted ? "移除" : "添加"}职能失败：${res.message}` });
       return;
     }
-    setNotice(mounted ? "已卸载该职能，并同步更新 DSH 技能目录" : "已装配该职能，并同步更新 DSH 技能目录");
+    setNotice(mounted ? "已移除该职能" : "已添加该职能");
     // Parallel refresh instead of a two-step waterfall.
     const refreshes: Array<Promise<unknown>> = [loadAll()];
     if (selectedFnId === fnId) refreshes.push(loadFnDetail(fnId));
@@ -690,23 +718,23 @@ export function BotsFunctionsPage(props: {
   const handleProjectBoundaryToBot = async (boundaryText: string): Promise<void> => {
     const targetBot = selectedBot;
     if (!targetBot) {
-      setError({ code: "BOT_NOT_SELECTED", message: "请先在「角色名录」选择一只 BOT，再写入硬红线" });
+      setError({ code: "BOT_NOT_SELECTED", message: "请先在「BOT 列表」选择一个 BOT" });
       return;
     }
     // Pre-emptive interception: a frozen red line rejects every append attempt.
     if (targetBot.avoidFrozen) {
       setError({
         code: "BOT_AVOID_FROZEN",
-        message: `「${targetBot.name}」的红线已永久冻结，无法追加新条目`,
+        message: `「${targetBot.name}」的禁止项已永久锁定，无法添加。`,
       });
       return;
     }
     const existing = targetBot.currentVersion?.avoidText ?? "";
     if (existing.includes(boundaryText)) {
-      setNotice(`「${targetBot.name}」的红线中已包含该边界条款`);
+      setNotice(`「${targetBot.name}」的禁止项中已包含该项`);
       return;
     }
-    const line = `绝不越界承接：${boundaryText}`;
+    const line = `禁止：${boundaryText}`;
     const nextAvoid = existing ? `${existing}\n${line}` : line;
     setError(null);
     const res = await fetchSuperfish<BotDetailDto>(
@@ -718,10 +746,10 @@ export function BotsFunctionsPage(props: {
       },
     );
     if (!res.ok) {
-      setError({ code: res.code, message: `写入硬红线失败：${res.message}` });
+      setError({ code: res.code, message: `添加禁止项失败：${res.message}` });
       return;
     }
-    setNotice(`已将边界条款「${boundaryText}」写入「${targetBot.name}」的硬拒绝红线`);
+    setNotice(`已添加到「${targetBot.name}」的禁止项`);
     await loadAll();
   };
 
@@ -736,13 +764,13 @@ export function BotsFunctionsPage(props: {
     });
     setImportBusy(false);
     if (!res.ok) {
-      setError({ code: res.code, message: `导入技能包失败：${res.message}` });
+      setError({ code: res.code, message: `导入职能失败：${res.message}` });
       return;
     }
     closeModal();
     setImportRaw("");
     setWorkbench("workshop");
-    setNotice(`已导入技能包「${res.data.name}」（v${res.data.revision}）`);
+    setNotice(`已导入职能「${res.data.name}」v${res.data.revision}`);
     setFnShelfQuery("");
     setFnView("scope");
     setImportPublish(false);
@@ -758,7 +786,7 @@ export function BotsFunctionsPage(props: {
       `/functions/${encodeURIComponent(fnDetail.functionId)}/export`,
     );
     if (!res.ok) {
-      setError({ code: res.code, message: `导出技能包失败：${res.message}` });
+      setError({ code: res.code, message: `导出职能失败：${res.message}` });
       return;
     }
     if (selectedFnRef.current !== fnDetail.functionId) return;
@@ -774,10 +802,10 @@ export function BotsFunctionsPage(props: {
       jsonRequestInit({ status, reason: "owner_console_transition" }, "PATCH"),
     );
     if (!res.ok) {
-      setError({ code: res.code, message: `变更职能状态失败：${res.message}` });
+      setError({ code: res.code, message: `更新职能状态失败：${res.message}` });
       return;
     }
-    setNotice(`职能「${res.data.name}」状态已更新为 ${FUNCTION_STATUS_META[status]?.label ?? status}`);
+    setNotice(`职能「${res.data.name}」已更新为「${FUNCTION_STATUS_META[status]?.label ?? status}」`);
     await Promise.all([loadAll(), loadFnDetail(fnDetail.functionId)]);
   };
 
@@ -801,7 +829,7 @@ export function BotsFunctionsPage(props: {
     );
     setSavingCase(false);
     if (!res.ok) {
-      setError({ code: res.code, message: `添加校准用例失败：${res.message}` });
+      setError({ code: res.code, message: `添加用例失败：${res.message}` });
       return;
     }
     if (selectedFnRef.current === fnDetail.functionId) {
@@ -810,7 +838,7 @@ export function BotsFunctionsPage(props: {
       setCaseExpected("");
       setCaseAvoid("");
     }
-    setNotice("已保存实战校准用例");
+    setNotice("已保存用例");
     await Promise.all([loadAll(), loadFnDetail(fnDetail.functionId)]);
   };
 
@@ -834,7 +862,7 @@ export function BotsFunctionsPage(props: {
     });
     setDelegationBusy(false);
     if (!res.ok) {
-      setError({ code: res.code, message: `派工试算失败：${res.message}` });
+      setError({ code: res.code, message: `分配测试失败：${res.message}` });
       return;
     }
     setDelegationPlan(res.data);
@@ -865,7 +893,6 @@ export function BotsFunctionsPage(props: {
     (selectedBot.currentVersion?.expectedText ?? "") !== expectedDraft ||
     (!selectedBot.avoidFrozen && (selectedBot.currentVersion?.avoidText ?? "") !== avoidDraft)
   );
-
   const revealSelection = (): void => {
     const node = viewAnchor.current;
     if (node && node.getBoundingClientRect().top < 0) node.scrollIntoView({ block: "start" });
@@ -905,25 +932,25 @@ export function BotsFunctionsPage(props: {
   return (
     <div className="sf-page sf-crew">
       <style>{CREW_CSS}</style>
-      <Seascape zone="beings" title="BOT 角色" subtitle={loading && !bots.length ? "正在读取名录…" :
-        `${activeBotCount} 个活跃角色 · ${functions.filter((f) => f.status === "published").length} 项已发布职能`}
+      <Seascape zone="beings" title="BOT 与职能" subtitle={loading && !bots.length ? "加载中…" :
+        `${activeBotCount} 个活跃 BOT · ${functions.filter((f) => f.status === "published").length} 项已发布职能`}
         actions={<>
           <button className="sf-btn sf-btn-sm sf-btn-primary" type="button" onClick={() => openDialog("create")}>
             <Mark name="plus"/>新建 BOT
           </button>
           <button className="sf-btn sf-btn-sm" type="button" onClick={() => openDialog("delegation")}>
-            <Mark name="compass"/>派工试算
+            <Mark name="compass"/>分配测试
           </button>
         </>}/>
       <div className="sf-crew-row sf-crew-apart" ref={viewAnchor}>
-        <CrewTabs<Workbench> label="角色与职能" value={workbench} onPick={setWorkbench}
+        <CrewTabs<Workbench> label="BOT 与职能" value={workbench} onPick={setWorkbench}
           items={[
-            ["entities", "角色名录", bots.length, <Mark name="roster"/>],
-            ["workshop", "职能工坊", functions.length, <Mark name="layers"/>],
+            ["entities", "BOT 列表", bots.length, <Mark name="roster"/>],
+            ["workshop", "职能管理", functions.length, <Mark name="layers"/>],
           ]}/>
         <div className="sf-crew-row">
           <button type="button" className="sf-btn sf-btn-sm" onClick={() => openDialog("import")}>
-            <Mark name="folder"/>导入技能包
+            <Mark name="folder"/>导入职能
           </button>
           <button type="button" className="sf-btn sf-btn-sm sf-btn-ghost" disabled={loading} onClick={() => void handleRefreshAll()}>
             <Mark name="sync"/><BusyLabel busy={loading} pending="刷新中…">刷新</BusyLabel>
@@ -933,12 +960,12 @@ export function BotsFunctionsPage(props: {
       {!modal && feedback}
 
       <section className="sf-crew-grid" hidden={!showRoster}>
-        <aside className="sf-crew-rail" aria-label="角色名录">
-          <SearchBar query={botQuery} onChange={setBotQuery} label="搜索角色或已装职能"/>
+        <aside className="sf-crew-rail" aria-label="BOT 列表">
+          <SearchBar query={botQuery} onChange={setBotQuery} label="搜索 BOT 或职能"/>
           <div className="sf-crew-list">
-            {loading && !bots.length ? <Blank busy>正在读取角色…</Blank> :
-              !bots.length ? <Blank>尚未创建角色</Blank> :
-              !visibleBots.length ? <Blank>没有匹配的角色</Blank> :
+            {loading && !bots.length ? <Blank busy>正在加载…</Blank> :
+              !bots.length ? <Blank>还没有 BOT</Blank> :
+              !visibleBots.length ? <Blank>没有匹配的 BOT</Blank> :
               visibleBots.map((bot) => (
                 <BotRow bot={bot} selected={bot.botId === selectedBotId} key={bot.botId}
                   onPick={() => { setSelectedBotId(bot.botId); revealSelection(); }}/>
@@ -946,8 +973,8 @@ export function BotsFunctionsPage(props: {
           </div>
         </aside>
         <section className="sf-crew-dossier">
-          {!selectedBot ? loading ? <Blank busy>正在读取角色档案…</Blank> :
-            <Blank>创建一个 BOT，选择它擅长的职能并定义工作边界。<br/>
+          {!selectedBot ? loading ? <Blank busy>正在加载…</Blank> :
+            <Blank>还没有 BOT。<br/>
               <button type="button" className="sf-btn sf-btn-primary" onClick={() => openDialog("create")}>新建 BOT</button>
             </Blank> : (
             <>
@@ -955,21 +982,31 @@ export function BotsFunctionsPage(props: {
                 onEditAvatar={() => openDialog("avatar")}
                 onRename={handleRenameBot}
                 onSetFlagship={handleSetFlagship} onOpenWriter={openWriterModal}/>
-              <CrewTabs<EntityView> label="角色档案" value={entityView} onPick={setEntityView}
+              <div
+                style={{
+                  margin: "0 var(--crew-pad) 10px",
+                  fontSize: 13,
+                  lineHeight: 1.6,
+                  color: "var(--sf-ink-3)",
+                  overflowWrap: "anywhere",
+                }}
+              >
+                运行位置按项目成员会话分别设置，可在「项目跟进 → 项目管理 → 运行位置」调整。运行位置仅决定该席位任务在本机或远端驻点执行；当前旧驻点一次性执行，不唤醒本地会话、非 remote avatar 持久分身。
+              </div>
+              <CrewTabs<EntityView> label="BOT 详情" value={entityView} onPick={setEntityView}
                 items={[
-                  ["rack", "职能装配", mountedFunctions.length],
-                  ["contract", "人格契约", undefined, dirtyContract ? <i className="sf-crew-dirty" role="img" title="未保存" aria-label="未保存" /> : null],
+                  ["rack", "职能配置", mountedFunctions.length],
+                  ["contract", "工作规则", undefined, dirtyContract ? <i className="sf-crew-dirty" role="img" title="未保存" aria-label="未保存" /> : null],
                   ["memory", "会话与经验", readingExtras ? null : botSessions.length + botMemories.length],
                 ]}/>
               <div className="sf-crew-pane" role="tabpanel" key={entityView}>
                 {entityView === "rack" && (
                   <>
                     <div className="sf-crew-row sf-crew-apart">
-                      <h3>已装配 <span className="sf-crew-meta">{mountedFunctions.length} / {functions.length}</span></h3>
-                      <span className="sf-crew-meta">变更将同步到 DSH 技能目录</span>
+                      <h3>已添加 <span className="sf-crew-meta">{mountedFunctions.length} / {functions.length}</span></h3>
                     </div>
                     {mountedFunctions.length > 0 ? mountedFunctions.map(renderSkill) :
-                      <Blank>从下方职能库选择要挂载的职能。</Blank>}
+                      <Blank>尚未添加职能，可从下方选择。</Blank>}
                     <div className="sf-crew-row sf-crew-apart sf-crew-library">
                       <h3>职能库 <span className="sf-crew-meta">{filteredCatalog.length} / {functions.length}</span></h3>
                       <div className="sf-crew-row">
@@ -983,7 +1020,7 @@ export function BotsFunctionsPage(props: {
                         </div>
                       </div>
                     </div>
-                    {!functions.length ? <Blank>导入技能包后，可在这里为角色装配职能。</Blank> :
+                    {!functions.length ? <Blank>暂无职能，请先导入。</Blank> :
                       !filteredCatalog.length ? (
                         <Blank>没有符合条件的职能。<button className="sf-btn sf-btn-ghost sf-btn-sm" type="button"
                           onClick={() => { setFnQuery(""); setFnStatusFilter("all"); }}>清除筛选</button></Blank>
@@ -998,41 +1035,36 @@ export function BotsFunctionsPage(props: {
                 {entityView === "contract" && (
                   <>
                     <div className="sf-crew-row sf-crew-apart">
-                      <h3>工作约定 <span className="sf-crew-meta">v{selectedBot.activeVersion}</span></h3>
-                      <span className="sf-crew-meta">保存后生成新版本，保留历史记录</span>
+                      <h3>工作规则 <span className="sf-crew-meta">v{selectedBot.activeVersion}</span></h3>
                     </div>
                     <label className="sf-crew-field">
                       <span><b>01</b>适用场景</span>
                       <textarea className="sf-textarea" rows={3} value={whenDraft} disabled={savingVersion}
-                        onChange={(e) => updateContract("when", e.target.value)} placeholder="哪些任务需要这个角色参与？"/>
-                      <small>写明触发条件，便于派工试算时匹配。</small>
+                        onChange={(e) => updateContract("when", e.target.value)} placeholder="哪些任务需要这个 BOT 参与？"/>
                     </label>
                     <label className="sf-crew-field">
-                      <span><b>02</b>预期交付与标准</span>
+                      <span><b>02</b>输出要求</span>
                       <textarea className="sf-textarea" rows={4} value={expectedDraft} disabled={savingVersion}
-                        onChange={(e) => updateContract("expected", e.target.value)} placeholder="例如，交付方案时一并提供验收标准和风险清单。"/>
-                      <small>将用于角色提示词和派工交接说明。</small>
+                        onChange={(e) => updateContract("expected", e.target.value)} placeholder="例如：交付方案时附验收标准和风险清单。"/>
                     </label>
                     <label className="sf-crew-field">
-                      <span><b>03</b>硬拒绝红线</span>
+                      <span><b>03</b>禁止项</span>
                       <textarea className="sf-textarea" rows={4} value={avoidDraft}
                         readOnly={selectedBot.avoidFrozen} disabled={savingVersion}
-                        onChange={(e) => updateContract("avoid", e.target.value)} placeholder="哪些事禁止这个角色承接？"/>
-                      {selectedBot.avoidFrozen && <small>已于 {formatIso(selectedBot.avoidFrozenAt, "minute")} 由
-                        {selectedBot.avoidFrozenBy ? labelSubject("human", selectedBot.avoidFrozenBy) : "所有者"}
-                        永久冻结。保存时将跳过此项。</small>}
+                        onChange={(e) => updateContract("avoid", e.target.value)} placeholder="哪些事禁止这个 BOT 承接？"/>
+                      {selectedBot.avoidFrozen && <small>已于 {formatIso(selectedBot.avoidFrozenAt, "minute")} 永久锁定，不可修改。</small>}
                     </label>
                     <div className="sf-crew-row sf-crew-apart">
-                      <span className="sf-crew-meta">{dirtyContract ? "有未保存的改动" : "正在查看当前版本"}</span>
+                      <span className="sf-crew-meta">{dirtyContract ? "有未保存的改动" : ""}</span>
                       <button type="button" className="sf-btn sf-btn-primary" onClick={() => void handleSaveBotVersion()}
                         disabled={savingVersion || freezing}><BusyLabel busy={savingVersion} pending="保存中…">保存新版本</BusyLabel></button>
                     </div>
                     {!selectedBot.avoidFrozen && (
                       <div className="sf-crew-warning sf-crew-row sf-crew-apart">
-                        <span>{dirtyContract ? "请先保存改动，再冻结红线。" : "冻结后，该角色的红线将永久无法更改。"}</span>
+                        <span>{dirtyContract ? "请先保存改动，再锁定禁止项。" : "锁定后，禁止项将永久无法更改。"}</span>
                         <SfConfirmAction key={contractKey + dirtyContract} busy={freezing}
-                          disabled={Boolean(dirtyContract) || savingVersion} label="永久冻结红线"
-                          confirmLabel="确认永久冻结" busyLabel="冻结中…" onConfirm={handleFreezeAvoid}/>
+                          disabled={Boolean(dirtyContract) || savingVersion} label="永久锁定禁止项"
+                          confirmLabel="确认永久锁定" busyLabel="锁定中…" onConfirm={handleFreezeAvoid}/>
                       </div>
                     )}
                   </>
@@ -1043,15 +1075,14 @@ export function BotsFunctionsPage(props: {
                     {botExtrasError && <ErrorBanner code={botExtrasError.code} message={botExtrasError.message}
                       onRetry={() => void loadBotExtras(selectedBotId)}/>}
                     <div className="sf-crew-row sf-crew-apart">
-                      <span className="sf-crew-meta">同一角色的会话可追加共享经验，无需持有写权。</span>
                       <button className="sf-btn sf-btn-sm" type="button" disabled={readingExtras}
                         onClick={() => void loadBotExtras(selectedBotId)}><BusyLabel busy={readingExtras} pending="刷新中…">刷新记录</BusyLabel></button>
                     </div>
-                    {readingExtras ? <Blank busy>正在读取会话与共享经验…</Blank> :
+                    {readingExtras ? <Blank busy>正在加载…</Blank> :
                       <div className="sf-crew-columns">
                         <section>
                           <h3>关联会话 <span className="sf-crew-meta">{botSessions.length}</span></h3>
-                          {!botSessions.length && <Blank>在 DSH 中为会话绑定「{selectedBot.name}」后即可查看。</Blank>}
+                          {!botSessions.length && <Blank>暂无关联会话。</Blank>}
                           {botSessions.map((s) => {
                             const meta = resolveSessionStatus(s.status);
                             return (
@@ -1072,19 +1103,19 @@ export function BotsFunctionsPage(props: {
                         </section>
                         <section>
                           <h3>共享经验 <span className="sf-crew-meta">{botMemories.length} · 最近 50 条</span></h3>
-                          {!botMemories.length && <Blank>「{selectedBot.name}」的会话还没有写入共享经验。</Blank>}
+                          {!botMemories.length && <Blank>暂无共享经验。</Blank>}
                           {botMemories.map((mem) => (
                             <article key={mem.entryId} className="sf-crew-log">
                               <div className="sf-crew-row">
                                 <Badge tone="accent">{MEMORY_KIND_ZH[mem.kind] ?? mem.kind}</Badge>
-                                <strong>{mem.title}</strong>{!mem.aiVisible && <Badge tone="warn">仅人类可见</Badge>}
+                                <strong>{mem.title}</strong>{!mem.aiVisible && <Badge tone="warn">对 AI 隐藏</Badge>}
                               </div>
                               <p>{clip(mem.body, 150) || "暂无正文"}</p>
                               <span className="sf-crew-meta">{resolveMemoryOriginLabel(mem, sessionsLookupMap, selectedBot.name)}</span>
                               <div className="sf-crew-row sf-crew-apart">
-                                <span className="sf-crew-meta">召回 {mem.accessCount} 次</span>
+                                <span className="sf-crew-meta">引用 {mem.accessCount} 次</span>
                                 <button className="sf-btn sf-btn-sm" type="button" disabled={!onInspectProvenance}
-                                  onClick={() => onInspectProvenance?.("memory", mem.entryId)}>两跳溯源</button>
+                                  onClick={() => onInspectProvenance?.("memory", mem.entryId)}>查看来源</button>
                               </div>
                             </article>
                           ))}
@@ -1098,10 +1129,10 @@ export function BotsFunctionsPage(props: {
         </section>
       </section>
       <section className="sf-crew-grid" hidden={showRoster}>
-        <aside className="sf-crew-rail" aria-label="职能名录">
+        <aside className="sf-crew-rail" aria-label="职能列表">
           <SearchBar query={fnShelfQuery} onChange={setFnShelfQuery} label="搜索职能或职责"/>
           <div className="sf-crew-list">
-            {loading && !functions.length ? <Blank busy>正在读取职能…</Blank> :
+            {loading && !functions.length ? <Blank busy>正在加载…</Blank> :
               !functions.length ? <Blank>尚未导入职能</Blank> :
               !Object.values(fnShelfGroups).some((list) => list.length) ? <Blank>没有匹配的职能</Blank> :
               ([
@@ -1121,44 +1152,44 @@ export function BotsFunctionsPage(props: {
         </aside>
         <section className="sf-crew-dossier">
           {!viewDetail ? (
-            loading || (selectedFnId && !error) ? <Blank busy>正在读取职能档案…</Blank> :
+            loading || (selectedFnId && !error) ? <Blank busy>正在加载…</Blank> :
               selectedFnId ? <Blank>职能读取失败。<button className="sf-btn sf-btn-sm" type="button"
                 onClick={() => void loadFnDetail(selectedFnId)}>重试</button></Blank> :
-                <Blank>导入 SuperFish 职能包或 DSH 的 SKILL.md，即可开始修订。<br/>
-                  <button type="button" className="sf-btn sf-btn-primary" onClick={() => openDialog("import")}>导入技能包</button>
+                <Blank>还没有职能。<br/>
+                  <button type="button" className="sf-btn sf-btn-primary" onClick={() => openDialog("import")}>导入职能</button>
                 </Blank>
           ) : (
             <>
               <SkillHeader key={selectedFnId} fn={viewDetail} brief={selectedFnBrief}
                 onStatus={handleFnStatus} onExport={() => void handleExportPackage()}/>
-              <CrewTabs<typeof fnView> value={fnView} onPick={setFnView} label="职能档案"
+              <CrewTabs<typeof fnView> value={fnView} onPick={setFnView} label="职能详情"
                 items={[
                   ["scope", "职责边界"],
                   ["steps", "执行步骤", viewDetail.steps.length],
-                  ["cases", "校准用例", viewDetail.cases.length],
+                  ["cases", "用例", viewDetail.cases.length],
                   ["revision", "版本修订", viewDetail.revisions?.length],
                 ]}/>
               <div className="sf-crew-pane" role="tabpanel">
                 {fnView === "scope" && (
                   <>
                     <h3>适用范围</h3>
-                    {!viewDetail.covers.length ? <span className="sf-crew-meta">尚未声明覆盖范围</span> :
+                    {!viewDetail.covers.length ? <span className="sf-crew-meta">暂无说明</span> :
                       <ul className="sf-crew-covers">{viewDetail.covers.map((c, i) => <li key={i}>{c}</li>)}</ul>}
                     <div className="sf-crew-row sf-crew-apart">
-                      <h3>不承接的工作</h3>
+                      <h3>不适用范围</h3>
                       {selectedBot && (
                         <div className="sf-crew-row">
-                          <span className="sf-crew-meta">写入目标</span>
-                          <SfSelect ariaLabel="选择红线写入目标" value={selectedBotId} onChange={setSelectedBotId}
+                          <span className="sf-crew-meta">目标 BOT</span>
+                          <SfSelect ariaLabel="选择目标 BOT" value={selectedBotId} onChange={setSelectedBotId}
                             options={bots.map((bot) => ({ value: bot.botId, label: bot.name }))}
                             style={{ width: "min(200px, 100%)" }}/>
                         </div>
                       )}
                     </div>
-                    {!viewDetail.doesNotCover.length ? <span className="sf-crew-meta">尚未声明排除范围</span> :
+                    {!viewDetail.doesNotCover.length ? <span className="sf-crew-meta">暂无说明</span> :
                       <>
-                        {selectedBot?.avoidFrozen && <div className="sf-crew-warning">此角色的红线已永久冻结，无法追加。</div>}
-                        {dirtyContract && <div className="sf-crew-warning">请先在角色名录保存当前角色的人格契约。</div>}
+                        {selectedBot?.avoidFrozen && <div className="sf-crew-warning">禁止项已永久锁定，无法添加。</div>}
+                        {dirtyContract && <div className="sf-crew-warning">请先保存当前 BOT 的工作规则。</div>}
                         {viewDetail.doesNotCover.map((c, i) => {
                           const included = Boolean(selectedBot?.currentVersion?.avoidText.includes(c));
                           return (
@@ -1166,15 +1197,15 @@ export function BotsFunctionsPage(props: {
                               <span>{c}</span>
                               <SfConfirmAction key={selectedBotId + selectedFnId + c + dirtyContract}
                                 disabled={!selectedBot || selectedBot.avoidFrozen || !!dirtyContract || included}
-                                label={included ? "已写入红线" : "写入硬红线"} confirmLabel="确认追加"
+                                label={included ? "已添加" : "添加到禁止项"} confirmLabel="确认添加"
                                 onConfirm={() => handleProjectBoundaryToBot(c)}/>
                             </div>
                           );
                         })}
                       </>}
                     <div className="sf-crew-row">
-                      <h3>已装配角色</h3>
-                      {viewDetail.mountedBots.length === 0 && <span className="sf-crew-meta">暂无角色挂载</span>}
+                      <h3>使用中的 BOT</h3>
+                      {viewDetail.mountedBots.length === 0 && <span className="sf-crew-meta">暂无 BOT 使用</span>}
                       {viewDetail.mountedBots.map((bot) => (
                         <button key={bot.botId} className="sf-btn sf-btn-sm" type="button"
                           onClick={() => { setBotQuery(""); setSelectedBotId(bot.botId); setWorkbench("entities"); setEntityView("rack"); revealSelection(); }}>
@@ -1189,13 +1220,13 @@ export function BotsFunctionsPage(props: {
                   </>
                 )}
                 {fnView === "steps" && (
-                  !viewDetail.steps.length ? <Blank>暂无步骤。选择「版本修订」编排执行指令与验收标准。</Blank> :
+                  !viewDetail.steps.length ? <Blank>暂无步骤，可在「版本修订」中添加。</Blank> :
                     viewDetail.steps.map((step) => (
                       <article key={step.stepId} className="sf-crew-step">
                         <span className="sf-crew-index">{String(step.ordinal).padStart(2, "0")}</span>
                         <div>
                           <div className="sf-crew-row">
-                            <h3>{step.title}</h3>{step.evidenceRequired && <Badge tone="accent">需留存实证</Badge>}
+                            <h3>{step.title}</h3>{step.evidenceRequired && <Badge tone="accent">需保留记录</Badge>}
                           </div>
                           <p>{step.instruction}</p>
                           <div className="sf-crew-accept">验收标准 · {step.acceptance || "未填写"}</div>
@@ -1213,7 +1244,7 @@ export function BotsFunctionsPage(props: {
                     </div>
                     {addingCase && (
                       <div className="sf-crew-form">
-                        <SfSelect ariaLabel="校准用例类型" value={caseKind} options={CASE_KIND_OPTIONS} onChange={setCaseKind}/>
+                        <SfSelect ariaLabel="用例类型" value={caseKind} options={CASE_KIND_OPTIONS} onChange={setCaseKind}/>
                         <input className="sf-input" autoFocus aria-label="用例标题" value={caseTitle}
                           placeholder="用例标题，例如「交付前附验收清单」" onChange={(e) => setCaseTitle(e.target.value)}
                           onKeyDown={createEnterHandler(() => void handleAddCase(), { guard: () => !!caseTitle.trim() && !savingCase })}/>
@@ -1228,7 +1259,7 @@ export function BotsFunctionsPage(props: {
                         </div>
                       </div>
                     )}
-                    {!viewDetail.cases.length ? <Blank>还没有用例。您可以手动添加，也可以从进化页和对话标注中积累。</Blank> :
+                    {!viewDetail.cases.length ? <Blank>暂无用例。</Blank> :
                       viewDetail.cases.map((item) => (
                         <article key={item.caseId} className="sf-crew-log">
                           <div className="sf-crew-row">
@@ -1275,9 +1306,7 @@ export function BotsFunctionsPage(props: {
 
       <SfGlassModal
         open={modal === "create"}
-        title="新建 BOT 角色"
-        coord="BOT.NEW"
-        subtitle="先为角色命名，其他约定可以在创建后补充。"
+        title="新建 BOT"
         width={640}
         onClose={closeModal}
         footer={
@@ -1304,34 +1333,34 @@ export function BotsFunctionsPage(props: {
           <input
             className="sf-input"
             data-dialog-focus
-            placeholder="如：研发线负责人 / 独立盲审官"
+            placeholder="如：代码评审、发布工程师"
             value={newBotName}
             onChange={(e) => setNewBotName(e.target.value)}
             onKeyDown={createEnterHandler(() => void handleCreateBot(), {
               guard: () => newBotName.trim().length > 0 && !creatingBot && !readingAvatar,
             })}
           />
-          <span style={FIELD_HINT}>同一范围内，角色名称需要唯一。</span>
+          <span style={FIELD_HINT}>BOT 名称不能重复。</span>
           </label>
         </AvatarPicker>
         <div className="sf-crew-columns">
         <label style={STACK}>
-          <span style={FIELD_LABEL}>01 · 何时由它出场</span>
+          <span style={FIELD_LABEL}>适用场景</span>
           <textarea
             className="sf-textarea"
             rows={3}
-            placeholder="例：当任务涉及跨工作线协调与对外统一口径时，由本 BOT 出面承接。"
+            placeholder="例：需要跨工作线统筹或统一对外口径时。"
             value={newBotWhen}
             onChange={(e) => setNewBotWhen(e.target.value)}
           />
         </label>
 
         <label style={STACK}>
-          <span style={FIELD_LABEL}>02 · 预期交付与标准</span>
+          <span style={FIELD_LABEL}>输出要求</span>
           <textarea
             className="sf-textarea"
             rows={3}
-            placeholder="例：先给方案骨架，再逐条推进；交付必须包含可核验的验收口径。"
+            placeholder="例：交付方案、验收标准与风险清单。"
             value={newBotExpected}
             onChange={(e) => setNewBotExpected(e.target.value)}
           />
@@ -1339,43 +1368,38 @@ export function BotsFunctionsPage(props: {
 
         </div>
         <label style={STACK}>
-          <span style={FIELD_LABEL}>03 · 硬拒绝红线</span>
+          <span style={FIELD_LABEL}>禁止项</span>
           <textarea
             className="sf-textarea"
             rows={3}
-            placeholder="例：绝不越界承接未授权的对外发布；绝不自行为验收标准签字。"
+            placeholder="例：不擅自对外发布，不代替用户验收。"
             value={newBotAvoid}
             onChange={(e) => setNewBotAvoid(e.target.value)}
           />
-          <span style={FIELD_HINT}>红线可后续在「人格契约」中补写，一经永久冻结即不可再改。</span>
+          <span style={FIELD_HINT}>禁止项可稍后补写；永久锁定后不可修改。</span>
         </label>
       </SfGlassModal>
 
       <SfGlassModal
         open={modal === "writer" && selectedBot !== null}
-        title="写权管理"
-        coord="WRITER.LEASE"
-        subtitle={
-          selectedBot
-            ? `「${selectedBot.name}」同一时间只有一个会话能更改人格契约和职能装配。`
-            : "选择一个 BOT 角色"
-        }
+        title="编辑权限"
+        subtitle="同一时间仅一个会话可编辑该 BOT。"
         width={660}
         onClose={closeModal}
         footer={
           <>
-            <SfConfirmAction label="强制释放当前持锁" confirmLabel="确认强制释放" busy={writerBusy}
-              disabled={!selectedBot?.activeWriter} onConfirm={() => handleWriterTakeover("release")}/>
+            <SfConfirmAction label="释放编辑权限" confirmLabel="确认释放" busy={writerBusy}
+              disabled={!selectedBot?.activeWriter} onConfirm={() => handleWriterRelease()}/>
             <button
               type="button"
               className="sf-btn sf-btn-sm sf-btn-primary"
               disabled={writerBusy || !selectedBot?.activeWriter || !writerTargetSession.trim()}
               onClick={() => void handleWriterTransfer()}
             >
-              <BusyLabel busy={writerBusy} pending="处理中…">平滑移交写权</BusyLabel>
+              <BusyLabel busy={writerBusy} pending="处理中…">移交编辑权限</BusyLabel>
             </button>
-            <SfConfirmAction key={writerTargetSession} label="强制接管写权" confirmLabel="确认强制接管" busy={writerBusy}
-              disabled={!writerTargetSession.trim()} onConfirm={() => handleWriterTakeover("takeover")}/>
+            <SfConfirmAction key={writerTargetSession} label="接管编辑权限" confirmLabel="确认接管" busy={writerBusy}
+              disabled={!writerTargetSession.trim()} onConfirm={() => handleWriterTakeover()}/>
           </>
         }
       >
@@ -1384,7 +1408,7 @@ export function BotsFunctionsPage(props: {
           <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
             <StatusDot tone={selectedBot?.activeWriter ? "accent" : "neutral"} />
             <span style={{ fontSize: 13, fontWeight: 600, color: "var(--sf-ink-2)" }}>
-              {selectedBot?.activeWriter ? "当前持锁会话" : "当前无会话持锁"}
+              {selectedBot?.activeWriter ? "当前编辑中" : "当前无人编辑"}
             </span>
           </div>
           {selectedBot?.activeWriter ? (
@@ -1393,28 +1417,24 @@ export function BotsFunctionsPage(props: {
                 {writerLeaseLabel}
               </span>
               <span className="sf-mono" style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
-                获锁于 {formatIso(selectedBot.activeWriter.acquiredAt, "minute")} · 租约{" "}
+                自 {formatIso(selectedBot.activeWriter.acquiredAt, "minute")} 起
                 {selectedBot.activeWriter.expiresAt
-                  ? `至 ${formatIso(selectedBot.activeWriter.expiresAt, "time")}`
-                  : "无自动过期"}
+                  ? ` · 有效期至 ${formatIso(selectedBot.activeWriter.expiresAt, "time")}`
+                  : " · 不自动过期"}
               </span>
             </>
-          ) : (
-            <span style={{ fontSize: 13, lineHeight: 1.55, color: "var(--sf-ink-3)" }}>
-              当前无人持锁。写权只保护人格 / 红线 / 职能装配等整包配置；共享经验采用追加式写入，多会话无需抢锁。
-            </span>
-          )}
+          ) : null}
         </div>
 
         <div style={STACK}>
           <span style={FIELD_LABEL}>目标会话</span>
           {sessionOptions.length > 0 ? (
             <SfSelect
-              ariaLabel="写权目标会话"
+              ariaLabel="目标会话"
               value={writerTargetSession}
               options={sessionOptions}
               onChange={setWriterTargetSession}
-              placeholder={sessionsLoading ? "正在读取宿主会话列表…" : "选择目标会话…"}
+              placeholder={sessionsLoading ? "正在读取会话列表…" : "选择目标会话…"}
               style={{ width: "100%" }}
             />
           ) : (
@@ -1422,40 +1442,30 @@ export function BotsFunctionsPage(props: {
               className="sf-input"
               placeholder={
                 sessionsLoading
-                  ? "正在读取宿主会话列表…"
-                  : "无登记会话，可直接输入目标会话标识（sessionUid）"
+                  ? "正在读取会话列表…"
+                  : "无登记会话，可输入目标会话标识"
               }
               value={writerTargetSession}
               onChange={(e) => setWriterTargetSession(e.target.value)}
             />
           )}
-          <span style={FIELD_HINT}>列表已自动排除当前持锁会话，避免自移交。</span>
         </div>
 
         <label style={STACK}>
-          <span style={FIELD_LABEL}>变更原因（写入审计台账）</span>
+          <span style={FIELD_LABEL}>变更原因</span>
           <input
             className="sf-input"
-            placeholder="如：原会话已结束，写权归还值班会话"
+            placeholder="如：原会话已结束，交回值班会话"
             value={writerReason}
             onChange={(e) => setWriterReason(e.target.value)}
           />
         </label>
-
-        <div className="sf-well" style={{ padding: "9px 11px", display: "flex", flexDirection: "column", gap: 3 }}>
-          <span style={{ fontSize: 13, fontWeight: 600, color: "var(--sf-ink-2)" }}>三种操作的区别</span>
-          <span style={{ fontSize: 13, lineHeight: 1.6, color: "var(--sf-ink-3)" }}>
-            平滑移交适合两个会话都在场时交接。<br/>
-            如果原会话已失联，可以强制释放，或强制接管到指定会话。强制操作都会记入审计。
-          </span>
-        </div>
       </SfGlassModal>
 
       <SfGlassModal
         open={modal === "delegation"}
-        title="派工试算"
-        coord="DELEGATION.PLAN"
-        subtitle="根据已装配职能和适用场景推荐活跃角色。试算不会派发任务。"
+        title="分配测试"
+        subtitle="根据职能和适用场景推荐 BOT，不会派发任务。"
         width={760}
         onClose={closeModal}
         footer={
@@ -1469,7 +1479,7 @@ export function BotsFunctionsPage(props: {
               disabled={!delegationTask.trim() || delegationBusy}
               onClick={() => void handlePlanDelegation()}
             >
-              <BusyLabel busy={delegationBusy} pending="试算中…">试算最佳人选</BusyLabel>
+              <BusyLabel busy={delegationBusy} pending="匹配中…">开始匹配</BusyLabel>
             </button>
           </>
         }
@@ -1481,7 +1491,7 @@ export function BotsFunctionsPage(props: {
             className="sf-textarea"
             rows={3}
             data-dialog-focus
-            placeholder="输入一个真实任务，例如：给 AI 漫剧第一集写分镜提示词并核查违禁词。Enter 试算 / Shift+Enter 换行"
+            placeholder="描述任务，如：写分镜并核查违禁词"
             value={delegationTask}
             disabled={delegationBusy}
             onChange={(e) => { setDelegationTask(e.target.value); setDelegationPlan(null); }}
@@ -1508,8 +1518,8 @@ export function BotsFunctionsPage(props: {
               >
                 <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
                   <Diver bot={bots.find((b) => b.botId === delegationPlan.recommendedBot?.botId) ?? { ...delegationPlan.recommendedBot, status: "active" }} size={50}/>
-                  <strong style={{ fontSize: 15 }}>推荐人选：{delegationPlan.recommendedBot.name}</strong>
-                  {delegationPlan.recommendedBot.isFlagship && <Badge tone="accent">默认主脑</Badge>}
+                  <strong style={{ fontSize: 15 }}>推荐 BOT：{delegationPlan.recommendedBot.name}</strong>
+                  {delegationPlan.recommendedBot.isFlagship && <Badge tone="accent">默认 BOT</Badge>}
                   <Badge tone="accent">匹配分 {delegationPlan.recommendedBot.score}</Badge>
                   <button type="button" className="sf-btn sf-btn-sm" onClick={() => {
                     if (!delegationPlan.recommendedBot) return;
@@ -1519,15 +1529,15 @@ export function BotsFunctionsPage(props: {
                     setEntityView("rack");
                     closeModal();
                     revealSelection();
-                  }}>查看角色<Mark name="arrow" size={14}/></button>
+                  }}>查看 BOT<Mark name="arrow" size={14}/></button>
                 </div>
                 <span style={{ fontSize: 13, lineHeight: 1.55, color: "var(--sf-ink-2)" }}>
-                  命中理由：
+                  匹配理由：
                   {delegationPlan.recommendedBot.matchReasons.join(" · ") || "综合能力最匹配"}
                 </span>
                 {delegationPlan.mountedFunctions.length > 0 && (
                   <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
-                    <span style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>将调用已装配职能</span>
+                    <span style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>将使用以下职能</span>
                     {delegationPlan.mountedFunctions.map((fn) => (
                       <Badge key={fn.functionId} tone="ok">
                         {fn.name}
@@ -1540,7 +1550,7 @@ export function BotsFunctionsPage(props: {
               {delegationPlan.candidates.length > 0 && (
                 <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
                   <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                    <span style={SECTION_TITLE}>候选成员评分对照 · {delegationPlan.candidates.length}</span>
+                    <span style={SECTION_TITLE}>候选 BOT 评分 · {delegationPlan.candidates.length}</span>
                     <span style={HAIRLINE_GROW} />
                   </div>
                   {delegationPlan.candidates.map((cand) => {
@@ -1564,7 +1574,7 @@ export function BotsFunctionsPage(props: {
                           <strong style={{ fontSize: 13 }}>{cand.name}</strong>
                           {isWinner && <Badge tone="ok">首选</Badge>}
                           <span style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
-                            {cand.reasons.length > 0 ? cand.reasons.join(" · ") : "未命中显式关键词，按默认兜底"}
+                            {cand.reasons.length > 0 ? cand.reasons.join(" · ") : "按默认规则匹配"}
                           </span>
                         </div>
                         <Badge tone={isWinner ? "accent" : "neutral"}>得分 {cand.score}</Badge>
@@ -1582,7 +1592,7 @@ export function BotsFunctionsPage(props: {
                     text={delegationPlan.handoffPrompt}
                     label="复制交接说明"
                     style={{ padding: "2px 8px", fontSize: 13 }}
-                    onFallback={() => setNotice("剪贴板不可用，请手动选中交接说明复制。")}
+                    onFallback={() => setNotice("复制失败，请手动选择文本。")}
                   />
                 </div>
                 <pre className="sf-pre sf-mono" style={{ maxHeight: 200 }}>
@@ -1591,20 +1601,15 @@ export function BotsFunctionsPage(props: {
               </div>
             </>
           ) : (
-            <Blank>没有匹配的活跃角色。请为角色装配相应职能，或补充任务描述后重试。</Blank>
+            <Blank>没有匹配的 BOT，请补充任务描述。</Blank>
           )
-        ) : (
-          <span style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
-            试算结果将展示推荐 BOT、匹配分、命中理由、将调用的职能与候选评分对照。
-          </span>
-        )}
+        ) : null}
       </SfGlassModal>
 
       <SfGlassModal
         open={modal === "import"}
-        title="导入技能包"
-        coord="FUNCTION.IMPORT"
-        subtitle="粘贴 SuperFish 职能包或 DSH 的 SKILL.md 原文。"
+        title="导入职能"
+        subtitle="粘贴职能的 Markdown 原文。"
         width={760}
         onClose={closeModal}
         footer={
@@ -1624,7 +1629,7 @@ export function BotsFunctionsPage(props: {
                 checked={importPublish}
                 onChange={(e) => setImportPublish(e.target.checked)}
               />
-              导入后直接上线并开放挂载
+              导入后直接发布
             </label>
             <button type="button" className="sf-btn sf-btn-sm sf-btn-ghost" onClick={closeModal}>
               取消
@@ -1635,7 +1640,7 @@ export function BotsFunctionsPage(props: {
               disabled={!importRaw.trim() || importBusy}
               onClick={() => void handleImportPackage()}
             >
-              <BusyLabel busy={importBusy} pending="导入中…">执行导入</BusyLabel>
+              <BusyLabel busy={importBusy} pending="导入中…">确认导入</BusyLabel>
             </button>
           </>
         }
@@ -1643,7 +1648,7 @@ export function BotsFunctionsPage(props: {
         {feedback}
         <label style={STACK}>
           <span className="sf-crew-row sf-crew-apart">
-            <span style={FIELD_LABEL}>技能包原文</span>
+            <span style={FIELD_LABEL}>职能原文</span>
             <span className="sf-crew-meta">{importRaw.length} 字符</span>
           </span>
           <textarea
@@ -1651,21 +1656,17 @@ export function BotsFunctionsPage(props: {
             rows={12}
             data-dialog-focus
             style={{ fontSize: 13, lineHeight: 1.6 }}
-            placeholder={"---\nname: super-agent-pm\ndescription: 通用大型项目总控与多智能体编排\n---\n\n# 核心工作流程\n..."}
+            placeholder={"---\nname: code-review\ndescription: 代码评审\n---\n\n# 执行步骤\n..."}
             value={importRaw}
             onChange={(e) => setImportRaw(e.target.value)}
           />
-          <span style={FIELD_HINT}>
-            系统会解析职能名称、正文、执行步骤和覆盖范围。勾选直接上线前，请核对原文。
-          </span>
         </label>
       </SfGlassModal>
 
       <SfGlassModal
         open={modal === "export" && exportedMd.length > 0}
-        title="导出技能包"
-        coord="FUNCTION.EXPORT"
-        subtitle={fnDetail ? `「${fnDetail.name}」v${fnDetail.revision} 的标准 Markdown 技能包` : "标准 Markdown 技能包"}
+        title="导出职能"
+        subtitle={fnDetail ? `「${fnDetail.name}」v${fnDetail.revision} 的 Markdown 原文` : "Markdown 原文"}
         width={780}
         onClose={closeModal}
         footer={
@@ -1677,7 +1678,7 @@ export function BotsFunctionsPage(props: {
               text={exportedMd}
               label="复制 Markdown"
               primary
-              onFallback={() => setNotice("剪贴板不可用，请手动选中下方 Markdown 内容复制。")}
+              onFallback={() => setNotice("复制失败，请手动选择内容。")}
             />
           </>
         }
@@ -1687,9 +1688,6 @@ export function BotsFunctionsPage(props: {
         <pre className="sf-pre sf-mono" style={{ maxHeight: "56vh" }}>
           {exportedMd}
         </pre>
-        <span style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
-          复制后可直接在另一台设备或另一个工作区通过「导入技能包」还原同一职能。
-        </span>
       </SfGlassModal>
     </div>
   );

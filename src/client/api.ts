@@ -16,6 +16,7 @@ import {
   peekSuperfishInflight,
   releaseSuperfishInflight,
   resolveSuperfishTimeoutMs,
+  superfishCacheEpoch,
   trackSuperfishInflight,
   writeSuperfishCache,
 } from "./cache.ts";
@@ -29,9 +30,22 @@ export interface ApiEnvelope<T> {
 
 export type DbHealthDto = import("../domain/types.ts").DbMigrationHealth;
 
+/** Plugin/build identity delivered by `/health` from `lib/build-stamp.json`. */
+export interface PluginBuildDto {
+  readonly packageVersion: string;
+  readonly gitCommit: string;
+  readonly gitDirty: boolean | null;
+  readonly buildId: string;
+  readonly builtAt: string;
+}
+
 export interface HealthDto {
   readonly ok: boolean;
+  /** Storage schema edition (e.g. v3.2-unified) — NOT the plugin/runtime version. */
   readonly edition: string;
+  /** Optional for compatibility with hosts predating build identity exposure. */
+  readonly pluginVersion?: string;
+  readonly build?: PluginBuildDto;
   readonly dataDir: string;
   readonly checkedAt: string;
   readonly databases: {
@@ -205,6 +219,13 @@ export interface ProjectMembershipDto {
   readonly createdAt: string;
   readonly updatedAt: string;
   readonly archived?: boolean;
+  /**
+   * 运行位置按项目成员会话设置：远程驻点 nodeId；缺省/null/空串 = 本机（旧成员默认本机）。
+   * 同一 BOT 在不同项目、不同岗位的成员会话可以各不相同。
+   */
+  readonly runtimeNodeId?: string | null;
+  /** 读时 JOIN 的驻点显示名；旧数据缺省时可用驻点列表或 nodeId 兜底。 */
+  readonly runtimeNodeName?: string | null;
 }
 
 export type GoalProposalStatus = "proposed" | "approved" | "rejected" | "superseded" | "withdrawn";
@@ -222,6 +243,16 @@ export type RoomMessageDeliveryStatus =
   | "unavailable";
 
 export type SteeringTargetDeliveryStatus = "queued" | "delivered" | "unavailable" | "failed" | "skipped";
+
+/** v3.2 remote-station task state carried by an additive `SteeringTargetReceiptDto.remoteState`. */
+export type SteeringRemoteTaskState =
+  | "queued"
+  | "submitted"
+  | "accepted"
+  | "running"
+  | "completed"
+  | "replied"
+  | "failed";
 
 /** One image attached to a steering-room message (`dataUrl` is a `data:image/...` URL). */
 export type RoomMessageAttachmentDto = import("../domain/projects.ts").RoomMessageAttachment;
@@ -264,6 +295,20 @@ export interface SteeringTargetReceiptDto {
   readonly acceptedAt?: string;
   /** ISO time when SuperFish observed the target Session actually consume/complete the turn. */
   readonly confirmedAt?: string;
+  /**
+   * v3.2 remote-station dispatch: additive receipt fields. Local BOT targets omit them and
+   * keep the original five-value `status` semantics untouched.
+   */
+  readonly taskId?: string;
+  readonly nodeId?: string;
+  readonly nodeName?: string;
+  readonly remoteState?: SteeringRemoteTaskState;
+  /**
+   * Additive v3.2 remote-station receipt warning: the remote side replied but some artifacts
+   * were not returned (e.g. workspace snapshot limit). Absent on normal / local targets and on
+   * old receipts; display only.
+   */
+  readonly artifactsWarning?: string;
 }
 
 export interface ProjectRosterDto {
@@ -280,6 +325,7 @@ export interface ProjectRosterDto {
 export type ProjectPatrolReportDto = import("../domain/projects.ts").ProjectPatrolReport;
 
 export interface ProjectDetailDto {
+  readonly libraryPending?: number;
   readonly project: ProjectSummaryDto;
   readonly goalDoc: (DocRecordDto & {
     readonly content: string;
@@ -316,6 +362,7 @@ export interface ProjectDetailDto {
 export interface BotBriefDto {
   readonly botId: string;
   readonly name: string;
+  readonly kind: import("../domain/bots-functions.ts").BotKind;
   readonly isFlagship: boolean;
   readonly status: string;
 }
@@ -373,6 +420,107 @@ export interface BotDetailDto extends BotBriefDto {
   readonly currentVersion: BotVersionDto | null;
   readonly activeWriter: BotWriterDto | null;
   readonly mountedFunctions: readonly FunctionBriefDto[];
+}
+
+// ── Remote Stations (设置 → 执行器与外发 → 远程驻点 / 项目管理 → 运行位置) ───
+
+/** Mirrors `RuntimeNodeProbeStatus`; unexpected runtime strings fall back to the "unknown" UI meta. */
+export type StationProbeStatusDto =
+  | "unknown"
+  | "needs_init"
+  | "ready"
+  | "offline"
+  | "incompatible"
+  | "error";
+
+/** `GET /stations` item / `StationView`. Fields beyond the core ones are tolerated as optional. */
+export interface StationDto {
+  readonly nodeId: string;
+  readonly name: string;
+  readonly transport?: string;
+  readonly host: string;
+  readonly sshUser: string;
+  readonly port?: number;
+  readonly workDir: string;
+  readonly nodeExe?: string;
+  readonly dshEntry?: string;
+  readonly dshHome?: string;
+  readonly profile?: string;
+  readonly enabled?: boolean;
+  readonly lastProbeStatus?: StationProbeStatusDto;
+  readonly lastProbeDetail?: string;
+  readonly lastProbeAt?: string | null;
+  readonly lastInitAt?: string | null;
+  /** Worker.json summary (object) or its raw JSON text — read defensively, never trusted as HTML. */
+  readonly workerState?: unknown;
+  readonly createdAt?: string;
+  readonly updatedAt?: string;
+  readonly pendingTaskCount?: number;
+  readonly runningTaskCount?: number;
+  readonly activeTaskCount?: number;
+  /** 当前绑定该驻点的活跃项目成员会话数（`GET /stations` 汇总）。 */
+  readonly boundMembershipCount?: number;
+  readonly lastError?: string | null;
+}
+
+/** `POST /stations/:nodeId/probe` response. Offline / needs_init arrive as HTTP 200 data. */
+export interface StationProbeResultDto {
+  readonly status: StationProbeStatusDto;
+  readonly detail?: string;
+  readonly probedAt?: string;
+  readonly station?: StationDto;
+  readonly checks?: unknown;
+}
+
+export interface StationInitStepDto {
+  readonly name?: string;
+  readonly status?: "ok" | "skipped" | "failed" | string;
+  readonly detail?: string;
+}
+
+/** `POST /stations/:nodeId/initialize` response — `ready:false` must never be shown as a success. */
+export interface StationInitializeResultDto {
+  readonly station?: StationDto;
+  readonly ready?: boolean;
+  readonly changed?: boolean;
+  readonly steps?: readonly StationInitStepDto[];
+  readonly worker?: unknown;
+}
+
+export type StationTaskStatusDto =
+  | "queued"
+  | "submitted"
+  | "accepted"
+  | "running"
+  | "completed"
+  | "replied"
+  | "failed";
+
+/** `GET /stations/:nodeId/tasks?limit=N` item (debug/receipt view, not a new task model). */
+export interface StationTaskDto {
+  readonly taskId: string;
+  readonly nodeId?: string | null;
+  readonly nodeName?: string;
+  readonly nodeNameSnapshot?: string;
+  readonly botId?: string;
+  readonly botName?: string;
+  readonly botNameSnapshot?: string;
+  readonly status?: StationTaskStatusDto;
+  readonly attempts?: number;
+  readonly lastError?: string;
+  readonly errorCode?: string;
+  readonly errorDetail?: string;
+  readonly createdAt?: string;
+  readonly updatedAt?: string;
+  readonly submittedAt?: string | null;
+  readonly acceptedAt?: string | null;
+  readonly startedAt?: string | null;
+  readonly completedAt?: string | null;
+  readonly repliedAt?: string | null;
+  readonly ackedAt?: string | null;
+  /** Additive: non-blocking artifacts warning surfaced from resultJson for the task row. */
+  readonly artifactsWarning?: string;
+  readonly resultJson?: Readonly<Record<string, unknown>>;
 }
 
 export type FunctionRevisionStatusDto =
@@ -1126,6 +1274,7 @@ export interface StartStorageRelocationResultDto {
 
 export type DiskReconcileIssueCodeDto =
   | "vault_file_missing"
+  | "vault_path_invalid"
   | "vault_root_missing"
   | "corpus_hot_missing"
   | "corpus_volume_missing"
@@ -1226,6 +1375,7 @@ export interface AnalysisAutoRunStateDto {
   readonly endedAt: string | null;
   readonly order: "newest" | "oldest";
   readonly includeSubagents: boolean;
+  readonly stopReason?: "max_batches" | "no_progress" | "time_limit" | null;
 }
 
 export interface AnalysisAutoRunListDto {
@@ -1366,7 +1516,7 @@ export async function fetchSuperfish<T>(
   const { timeoutMs: explicitTimeoutMs, ...requestInit } = init ?? {};
   const method = (requestInit.method ?? "GET").toUpperCase();
   // Private conversations and archive downloads never enter the shared renderer SWR cache.
-  if (path === "/companion" || path.startsWith("/companion/")) {
+  if (/^\/(?:companion|library)(?:[/?]|$)/.test(path)) {
     return executeSuperfishRequest<T>(path, requestInit, explicitTimeoutMs);
   }
   const isReadRequest = method === "GET";
@@ -1381,15 +1531,21 @@ export async function fetchSuperfish<T>(
   }
 
   const task = (async (): Promise<FetchResult<T>> => {
+    // Capture the cache generation before awaiting. A successful write bumps
+    // the epoch while this read is in flight; its (now stale) response must
+    // not be cached as if it were read after the write.
+    const epoch = superfishCacheEpoch();
     const result = await executeSuperfishRequest<T>(path, requestInit, explicitTimeoutMs);
     if (result.ok) {
       if (isReadRequest) {
-        writeSuperfishCache<T>(path, {
-          data: result.data,
-          ts: result.ts,
-          fetchedAt: Date.now(),
-          durationMs: result.durationMs,
-        });
+        if (superfishCacheEpoch() === epoch) {
+          writeSuperfishCache<T>(path, {
+            data: result.data,
+            ts: result.ts,
+            fetchedAt: Date.now(),
+            durationMs: result.durationMs,
+          });
+        }
       } else {
         invalidateSuperfishByMutation(path);
       }
@@ -1446,14 +1602,14 @@ async function executeSuperfishRequest<T>(
       return {
         ok: false,
         code: `HTTP_${res.status}`,
-        message: `非 JSON 响应 (HTTP ${res.status})`,
+        message: `服务返回格式异常（HTTP ${res.status}）`,
       };
     }
     if (!res.ok || !parsed.ok || parsed.data === undefined) {
       return {
         ok: false,
         code: parsed.error?.code ?? `HTTP_${res.status}`,
-        message: parsed.error?.message ?? `请求失败 (HTTP ${res.status})`,
+        message: parsed.error?.message ?? `请求失败（HTTP ${res.status}）`,
         ...(parsed.data !== null && parsed.data !== undefined ? { detailData: parsed.data } : {}),
       };
     }
@@ -1463,9 +1619,9 @@ async function executeSuperfishRequest<T>(
       durationMs: parsed.meta?.durationMs ?? 0,
       ts: parsed.meta?.ts ?? "",
     };
-  } catch (err) {
+  } catch {
     if (timedOut) {
-      return { ok: false, code: "TIMEOUT", message: "请求超时，请点击重试" };
+      return { ok: false, code: "TIMEOUT", message: "请求超时，请稍后重试" };
     }
     if (controller.signal.aborted) {
       return { ok: false, code: "ABORTED", message: "请求已取消" };
@@ -1473,7 +1629,7 @@ async function executeSuperfishRequest<T>(
     return {
       ok: false,
       code: "NETWORK_UNREACHABLE",
-      message: err instanceof Error ? err.message : "无法连接到 SuperFish 宿主接口",
+      message: "无法连接本地服务，请确认 DSH 正在运行",
     };
   } finally {
     clearTimeout(timer);
@@ -1551,11 +1707,6 @@ export interface SuperfishApiClient {
       readonly action?: CorpusAccessActionDto;
     },
   ): Promise<FetchResult<readonly CorpusAccessLogDto[]>>;
-  deleteCorpusSession(
-    host: string,
-    sessionId: string,
-    reason?: string,
-  ): Promise<FetchResult<DeleteCorpusSessionResultDto>>;
   getStorageLocations(): Promise<FetchResult<StorageLocationsOverviewDto>>;
   preflightStorageRelocation(body: {
     readonly kind: ManagedStorageKindDto;
@@ -1583,8 +1734,6 @@ export interface SuperfishApiClient {
   pullAnalysisBatch(
     body: PullAnalysisBatchRequestDto,
   ): Promise<FetchResult<PullAnalysisBatchResponseDto>>;
-  /** Owner-only: read the in-memory auto-run state for all supported groups. */
-  getAnalysisAutoRuns(): Promise<FetchResult<AnalysisAutoRunListDto>>;
   startAnalysisAutoRun(
     body: AnalysisAutoRunStartRequestDto,
   ): Promise<FetchResult<AnalysisAutoRunStateDto>>;
@@ -1595,23 +1744,6 @@ export interface SuperfishApiClient {
     readonly includeCorpus?: boolean;
     readonly actor?: string;
   }): Promise<FetchResult<BackupManifestDto>>;
-  listAttentionItems(filters?: {
-    readonly status?: AttentionStatusDto;
-    readonly projectId?: string;
-    readonly topicKey?: string;
-    readonly limit?: number;
-  }): Promise<FetchResult<readonly AttentionItemDto[]>>;
-  ackAttentionItem(
-    attentionId: string,
-    actor?: string,
-  ): Promise<FetchResult<AttentionItemDto>>;
-  dismissAttentionItem(
-    attentionId: string,
-    actor?: string,
-  ): Promise<FetchResult<AttentionItemDto>>;
-  dispatchNotification(
-    body: ChannelNotifyRequestDto,
-  ): Promise<FetchResult<ChannelDispatchResultDto>>;
   getDualBrainGraph(params?: {
     readonly humanDepth?: BrainGraphDepth;
     readonly aiDepth?: BrainGraphDepth;
@@ -1619,7 +1751,6 @@ export interface SuperfishApiClient {
     readonly aiFocusId?: string | null;
     readonly maxNodesPerSide?: number;
   }): Promise<FetchResult<DualBrainGraphDto>>;
-  listVaultTags(limit?: number): Promise<FetchResult<readonly VaultTagStatDto[]>>;
   backfillVaultTags(): Promise<FetchResult<VaultTagBackfillDto>>;
   buildMemoryLinks(body?: {
     readonly scopeKind?: string;
@@ -1735,12 +1866,6 @@ export function createSuperfishApi(fetcher: SuperfishFetcher = fetchSuperfish): 
         `/corpus/access-logs${suffix ? `?${suffix}` : ""}`,
       );
     },
-    deleteCorpusSession(host, sessionId, reason) {
-      return fetcher<DeleteCorpusSessionResultDto>(
-        `/corpus/sessions/${encodeURIComponent(host)}/${encodeURIComponent(sessionId)}`,
-        jsonRequestInit({ actor: "owner", ...(reason ? { reason } : {}) }, "DELETE"),
-      );
-    },
     getStorageLocations() {
       return fetcher<StorageLocationsOverviewDto>("/storage/locations");
     },
@@ -1788,9 +1913,6 @@ export function createSuperfishApi(fetcher: SuperfishFetcher = fetchSuperfish): 
         jsonRequestInit(body),
       );
     },
-    getAnalysisAutoRuns() {
-      return fetcher<AnalysisAutoRunListDto>("/analysis/auto-run");
-    },
     startAnalysisAutoRun(body) {
       return fetcher<AnalysisAutoRunStateDto>(
         "/analysis/auto-run",
@@ -1814,35 +1936,6 @@ export function createSuperfishApi(fetcher: SuperfishFetcher = fetchSuperfish): 
         }),
       );
     },
-    listAttentionItems(filters) {
-      const qs = new URLSearchParams();
-      if (filters?.status) qs.set("status", filters.status);
-      if (filters?.projectId) qs.set("projectId", filters.projectId);
-      if (filters?.topicKey) qs.set("topicKey", filters.topicKey);
-      if (typeof filters?.limit === "number" && Number.isFinite(filters.limit) && filters.limit > 0) {
-        qs.set("limit", String(Math.trunc(filters.limit)));
-      }
-      const suffix = qs.toString();
-      return fetcher<readonly AttentionItemDto[]>(`/attention${suffix ? `?${suffix}` : ""}`);
-    },
-    ackAttentionItem(attentionId, actor = "owner") {
-      return fetcher<AttentionItemDto>(
-        `/attention/${encodeURIComponent(attentionId)}/ack`,
-        jsonRequestInit({ actor }),
-      );
-    },
-    dismissAttentionItem(attentionId, actor = "owner") {
-      return fetcher<AttentionItemDto>(
-        `/attention/${encodeURIComponent(attentionId)}/dismiss`,
-        jsonRequestInit({ actor }),
-      );
-    },
-    dispatchNotification(body) {
-      return fetcher<ChannelDispatchResultDto>(
-        "/notify",
-        jsonRequestInit({ actor: "owner", ...body }),
-      );
-    },
     getDualBrainGraph(params) {
       const qs = new URLSearchParams();
       if (params?.humanDepth !== undefined) qs.set("humanDepth", String(params.humanDepth));
@@ -1854,12 +1947,6 @@ export function createSuperfishApi(fetcher: SuperfishFetcher = fetchSuperfish): 
       }
       const suffix = qs.toString();
       return fetcher<DualBrainGraphDto>(`/graph/dual-brain${suffix ? `?${suffix}` : ""}`);
-    },
-    listVaultTags(limit = 50) {
-      const qs = new URLSearchParams();
-      if (Number.isFinite(limit) && limit > 0) qs.set("limit", String(Math.trunc(limit)));
-      const suffix = qs.toString();
-      return fetcher<readonly VaultTagStatDto[]>(`/vault/tags${suffix ? `?${suffix}` : ""}`);
     },
     backfillVaultTags() {
       return fetcher<VaultTagBackfillDto>("/graph/backfill-tags", jsonRequestInit({ actor: "owner" }));
@@ -1985,23 +2072,6 @@ function krPath(projectKey: string, suffix: string): string {
   return `/projects/${encodeURIComponent(projectKey)}${suffix}`;
 }
 
-/** GET /projects/:key/key-result-proposals?status=… */
-export function listKrProposals(
-  projectKey: string,
-  status?: KrProposalStatusDto,
-): Promise<FetchResult<readonly KrProposalDto[]>> {
-  const qs = status ? `?status=${encodeURIComponent(status)}` : "";
-  return fetchSuperfish<readonly KrProposalDto[]>(krPath(projectKey, `/key-result-proposals${qs}`));
-}
-
-/** POST /projects/:key/key-result-proposals — Owner drafts a proposal (optional path; AI uses tools). */
-export function createKrProposal(
-  projectKey: string,
-  body: KrProposalCreateDto,
-): Promise<FetchResult<KrProposalDto>> {
-  return fetchSuperfish(krPath(projectKey, "/key-result-proposals"), jsonRequestInit(body));
-}
-
 /** POST /projects/:key/key-result-proposals/:proposalId/approve — Owner approves, optionally with edits. */
 export function approveKrProposal(
   projectKey: string,
@@ -2024,14 +2094,6 @@ export function rejectKrProposal(
     krPath(projectKey, `/key-result-proposals/${encodeURIComponent(proposalId)}/reject`),
     jsonRequestInit(body ?? {}),
   );
-}
-
-/** POST /projects/:key/key-results — Owner creates an active v1 KR (no legacy status/progress fields). */
-export function createKr(
-  projectKey: string,
-  body: KrDefinitionInputDto,
-): Promise<FetchResult<ProjectKeyResultDto>> {
-  return fetchSuperfish(krPath(projectKey, "/key-results"), jsonRequestInit(body));
 }
 
 /**
@@ -2085,26 +2147,6 @@ export function reopenKr(
   );
 }
 
-/** GET /projects/:key/key-results/:krId/deliveries — fresh delivery rows for one KR. */
-export function listKrDeliveries(
-  projectKey: string,
-  krId: string,
-): Promise<FetchResult<readonly KrDeliveryDto[]>> {
-  return fetchSuperfish(krPath(projectKey, `/key-results/${encodeURIComponent(krId)}/deliveries`));
-}
-
-/** POST /projects/:key/key-results/:krId/deliveries — submit evidence (link http/https, or path inside artifacts root). */
-export function submitKrDelivery(
-  projectKey: string,
-  krId: string,
-  body: KrDeliverySubmitDto,
-): Promise<FetchResult<KrDeliveryMutationResultDto>> {
-  return fetchSuperfish(
-    krPath(projectKey, `/key-results/${encodeURIComponent(krId)}/deliveries`),
-    jsonRequestInit(body),
-  );
-}
-
 /** POST …/deliveries/:deliveryId/accept — Owner acceptance (the ONLY path to `achieved`). */
 export function acceptKrDelivery(
   projectKey: string,
@@ -2127,42 +2169,6 @@ export function rejectKrDelivery(
 ): Promise<FetchResult<KrDeliveryMutationResultDto>> {
   return fetchSuperfish(
     krPath(projectKey, `/key-results/${encodeURIComponent(krId)}/deliveries/${encodeURIComponent(deliveryId)}/reject`),
-    jsonRequestInit(body ?? {}),
-  );
-}
-
-/** POST …/deliveries/:deliveryId/withdraw — withdraw a pending (submitted) delivery. */
-export function withdrawKrDelivery(
-  projectKey: string,
-  krId: string,
-  deliveryId: string,
-): Promise<FetchResult<KrDeliveryMutationResultDto>> {
-  return fetchSuperfish(
-    krPath(projectKey, `/key-results/${encodeURIComponent(krId)}/deliveries/${encodeURIComponent(deliveryId)}/withdraw`),
-    jsonRequestInit({}),
-  );
-}
-
-/** POST …/deliveries/:deliveryId/reverify — Owner-triggered evidence re-validation (size/sha256, path containment). */
-export function reverifyKrDelivery(
-  projectKey: string,
-  krId: string,
-  deliveryId: string,
-): Promise<FetchResult<{ readonly delivery: KrDeliveryDto; readonly changed: boolean; readonly code: string | null }>> {
-  return fetchSuperfish(
-    krPath(projectKey, `/key-results/${encodeURIComponent(krId)}/deliveries/${encodeURIComponent(deliveryId)}/reverify`),
-    jsonRequestInit({}),
-  );
-}
-
-/** POST /projects/:key/key-results/:krId/nudge {note?} — Owner nudge (steering or owner_attention). */
-export function nudgeKr(
-  projectKey: string,
-  krId: string,
-  body?: { readonly note?: string },
-): Promise<FetchResult<KrNudgeResultDto>> {
-  return fetchSuperfish(
-    krPath(projectKey, `/key-results/${encodeURIComponent(krId)}/nudge`),
     jsonRequestInit(body ?? {}),
   );
 }

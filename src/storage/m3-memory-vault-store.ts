@@ -1,6 +1,13 @@
 /**
  * M3 Storage Delegate — Memory CRUD, Federated Bigram Search, 2-Hop Provenance,
- * Personal Knowledge Base (Vault) AI Batch Ingestion & Rollback, InjectAssembler, & PushEngine.
+ * Personal Knowledge Base (Vault) AI Batch Ingestion & Rollback, & PushEngine.
+ *
+ * Wave-3 ADR-1 slices: `assembleInjectContext` (InjectAssembler) is implemented in
+ * `ContextInjectionStore` (`m3-context-injection-store.ts`), federated search
+ * (`searchFederated` + FTS union) in `FederatedSearchStore` (`m3-federated-search-store.ts`),
+ * and the PushEngine (`evaluatePushCandidates`) in `PushEngineStore`
+ * (`m3-push-engine-store.ts`); this facade keeps the original exported method signatures and
+ * delegates, so StoragePort callers need no change.
  */
 import {
   existsSync,
@@ -33,18 +40,15 @@ import {
   formatCorpusPointer,
   matchesCorpusSourceRef,
   parseCorpusPointer,
-  type CorpusPrivacyTier,
 } from "../domain/corpus-v3.ts";
 import { extractFrontmatterTags } from "../domain/frontmatter.ts";
 import { bodyHash, contentHash, sha256Hex } from "../domain/hashing.ts";
 import { nextId, nowIso } from "../domain/ids.ts";
 import {
   defaultDecayClassForMemoryKind,
-  type InjectContextMode,
   type MemoryDecayClass,
   type MemoryScopeKind,
 } from "../domain/memory-scope.ts";
-import { detectScopeOverlaps } from "../domain/presence-scope.ts";
 import {
   buildMatchPlan,
   ftsTerms,
@@ -52,17 +56,13 @@ import {
   splitBodyIntoChunks,
   tokenize,
   tokensColumn,
-  type FederatedSearchHit,
-  type MatchPlan,
   type ProvenanceEdge,
   type ProvenanceGraph,
   type ProvenanceNodeKind,
   type ProvenanceRef,
 } from "../domain/search-provenance.ts";
 import {
-  buildKvCacheSafePrompt,
   parseVaultMarkdown,
-  resolveInjectMemoryScopeLabel,
   type ExtractedVaultTag,
   type InjectContextBundle,
   type MemoryEntryView,
@@ -84,16 +84,25 @@ import {
   decodeVaultBytes,
   encodeVaultText,
   isValidUtf8String,
+  joinFrontmatterPrefixWithBody,
   splitFrontmatterRaw,
   toLfText,
   validateVaultRelPath,
   vaultRelPathKey,
   type VaultDecodedText,
 } from "../domain/vault-edit.ts";
+import {
+  ContextInjectionStore,
+  type AssembleInjectContextParams,
+} from "./m3-context-injection-store.ts";
+import {
+  FederatedSearchStore,
+  type ScopeNameCache,
+} from "./m3-federated-search-store.ts";
+import { PushEngineStore } from "./m3-push-engine-store.ts";
 import { inImmediateTx, type SqlDatabase } from "./sqlite-engine.ts";
 import {
   escapeLikePattern,
-  loadAnalystSessionIds,
   makeSnippet,
   parseJsonSafe,
   strOrNull,
@@ -108,14 +117,6 @@ import {
 function toVaultRelativePath(storageRel: string): string {
   const norm = storageRel.replace(/\\/g, "/").replace(/^\/+/, "");
   return norm.startsWith("vault/") ? norm.slice("vault/".length) : norm;
-}
-
-interface ScopeNameCache {
-  readonly projectsByKeyOrId: Map<string, string>;
-  readonly botsByIdOrName: Map<string, string>;
-  readonly botsByRoleKey: Map<string, string>;
-  readonly functionsByKey: Map<string, string>;
-  readonly sessionsById: Map<string, string>;
 }
 
 interface OverwrittenVaultDocRecord {
@@ -160,6 +161,9 @@ export class M3MemoryVaultStore {
   private readonly files: VersionedFileStore;
   private vaultFiles: VersionedFileStore;
   private vaultRootPath: string;
+  private readonly contextInjection: ContextInjectionStore;
+  private readonly federatedSearch: FederatedSearchStore;
+  private readonly pushEngine: PushEngineStore;
 
   constructor(deps: {
     readonly controlDb: SqlDatabase;
@@ -176,6 +180,28 @@ export class M3MemoryVaultStore {
     const defaultVaultRoot = deps.vaultRootPath ?? deps.vaultFiles?.rootDir ?? join(deps.files.rootDir, "vault");
     this.vaultRootPath = defaultVaultRoot;
     this.vaultFiles = deps.vaultFiles ?? new VersionedFileStore(defaultVaultRoot);
+    this.federatedSearch = new FederatedSearchStore({
+      controlDb: this.controlDb,
+      memoryDb: this.memoryDb,
+      corpusDb: this.corpusDb,
+      buildScopeNameCache: (sessionIds) => this.buildScopeNameCache(sessionIds),
+      resolveScopeDisplayName: (scopeKind, scopeId, cache) =>
+        this.resolveScopeDisplayName(scopeKind, scopeId, cache),
+      bumpMemoryUtilityInTx: (entryId, now) => this.bumpMemoryUtilityInTx(entryId, now),
+    });
+    this.contextInjection = new ContextInjectionStore({
+      controlDb: this.controlDb,
+      memoryDb: this.memoryDb,
+      files: this.files,
+      queryMemoryFtsUnion: (plan, whereSql, whereParams, fetchLimit, options) =>
+        this.federatedSearch.queryMemoryFtsUnion(plan, whereSql, whereParams, fetchLimit, options),
+      bumpMemoryUtilityInTx: (entryId, now) => this.bumpMemoryUtilityInTx(entryId, now),
+    });
+    this.pushEngine = new PushEngineStore({
+      controlDb: this.controlDb,
+      memoryDb: this.memoryDb,
+      searchFederated: (params) => this.searchFederated(params),
+    });
   }
 
   /**
@@ -408,6 +434,22 @@ export class M3MemoryVaultStore {
     readonly code: string;
     readonly message: string;
   } {
+    // Tool carriers are stateless tool-execution identities: they must never accumulate owner or
+    // long-term agent memory. Check both the target bot scope and a bot/worker caller id so a
+    // caller cannot route around the guard by writing into a project/role scope under a carrier id.
+    const touchedBotIds = new Set<string>();
+    if (input.scopeKind === "bot") touchedBotIds.add(input.scopeId);
+    if (input.createdByKind !== "human") touchedBotIds.add(input.createdById);
+    for (const botId of touchedBotIds) {
+      const row = this.controlDb.prepare("SELECT kind FROM sf_bots WHERE bot_id = ? LIMIT 1").get(botId);
+      if (row && String(row.kind ?? "agent") === "tool_carrier") {
+        return {
+          ok: false,
+          code: "TOOL_CARRIER_MEMORY_FORBIDDEN",
+          message: `工具载体 BOT「${botId}」不拥有记忆域，禁止写入或代理写入长期记忆`,
+        };
+      }
+    }
     const hash = contentHash(input.title, input.body);
     const entryId = nextId("memory");
     const now = nowIso();
@@ -815,460 +857,12 @@ export class M3MemoryVaultStore {
   // ── Federated Bigram Search (Memory + Vault + Corpus, KB-10 Isolated) ─────
 
   /**
-   * Shared `mem_fts` + `mem_chunk_fts` union query with TS `Set` coverage filtering
-   * and best-score-per-entry deduplication. Used by both `searchFederated` and `assembleInjectContext`.
+   * Delegates to `FederatedSearchStore.searchFederated` (Wave-3 ADR-1 slice). The extracted
+   * store owns the `mem_fts` + `mem_chunk_fts` union, memory/vault/corpus fan-out, KB-10
+   * isolation guards, cold-corpus cascade, bucket quota balancing and access-audit transactions.
    */
-  private queryMemoryFtsUnion(
-    plan: MatchPlan,
-    whereSql: string,
-    whereParams: readonly unknown[],
-    fetchLimit: number,
-    options?: {
-      readonly filterRow?: (row: Record<string, unknown>) => boolean;
-      readonly warnings?: string[];
-    },
-  ): {
-    readonly entries: ReadonlyArray<{
-      readonly row: Record<string, unknown>;
-      readonly score: number;
-      readonly updatedAt: string;
-    }>;
-    readonly rawRows: readonly Record<string, unknown>[];
-  } {
-    if (!plan.matchExpr) return { entries: [], rawRows: [] };
-    const memRows = this.memoryDb
-      .prepare(
-        `SELECT e.entry_id, e.title, e.body, e.kind, e.scope_kind, e.scope_id, e.ai_visible, e.updated_at,
-                mem_fts.tokens AS indexed_tokens, mem_fts.rank AS rank
-         FROM mem_fts
-         JOIN mem_entries e ON e.entry_id = mem_fts.entry_id
-         WHERE mem_fts MATCH ? AND ${whereSql}
-         ORDER BY mem_fts.rank LIMIT ?`,
-      )
-      .all(plan.matchExpr, ...whereParams, fetchLimit);
-
-    let chunkRows: Array<Record<string, unknown>> = [];
-    try {
-      chunkRows = this.memoryDb
-        .prepare(
-          `SELECT e.entry_id, e.title, e.body, e.kind, e.scope_kind, e.scope_id, e.ai_visible, e.updated_at,
-                  mem_chunk_fts.tokens_title, mem_chunk_fts.tokens_body,
-                  bm25(mem_chunk_fts, 0.0, 0.0, 0.0, 2.0, 1.0) AS rank
-           FROM mem_chunk_fts
-           JOIN mem_entries e ON e.entry_id = mem_chunk_fts.entry_id
-           WHERE mem_chunk_fts MATCH ? AND ${whereSql}
-           ORDER BY rank LIMIT ?`,
-        )
-        .all(plan.matchExpr, ...whereParams, fetchLimit);
-    } catch (err) {
-      options?.warnings?.push(`mem_chunk_fts_unavailable: ${err instanceof Error ? err.message : String(err)}`);
-    }
-
-    const bestByEntryId = new Map<
-      string,
-      { readonly row: Record<string, unknown>; readonly score: number; readonly updatedAt: string }
-    >();
-    const consider = (r: Record<string, unknown>, indexedTokens: string): void => {
-      if (options?.filterRow && !options.filterRow(r)) return;
-      if (!passesCoverageFilter(indexedTokens, plan.coverageTerms, plan.minMatches)) return;
-      const entryId = String(r.entry_id);
-      const score = Math.abs(Number(r.rank ?? 0));
-      const updatedAt = String(r.updated_at ?? "");
-      const existing = bestByEntryId.get(entryId);
-      if (!existing || score > existing.score) {
-        bestByEntryId.set(entryId, { row: r, score, updatedAt });
-      }
-    };
-
-    for (const r of memRows) {
-      consider(r, String(r.indexed_tokens ?? ""));
-    }
-    for (const r of chunkRows) {
-      consider(r, `${String(r.tokens_title ?? "")} ${String(r.tokens_body ?? "")}`);
-    }
-
-    return {
-      entries: [...bestByEntryId.values()],
-      rawRows: [...memRows, ...chunkRows],
-    };
-  }
-
   searchFederated(params: Parameters<StoragePort["searchFederated"]>[0]): ReturnType<StoragePort["searchFederated"]> {
-    // Recalling possible context must not count as successful memory use or copy a private
-    // question into access logs. This path cannot bypass the ordinary corpus/bot audit.
-    if (params.sharedPreview && (params.caller !== "ai" || params.includeCorpus !== false ||
-        params.liveSessionHits || params.extraCorpusHits || params.botId || params.sessionUid)) {
-      return { ok: false, code: "INVALID_PREVIEW", message: "共享知识预览只允许查询 AI 可见知识和公共记忆" };
-    }
-    const plan = buildMatchPlan(params.query);
-    if (!plan.ok) return plan;
-    const limit = Math.max(1, Math.min(60, Math.floor(params.limit ?? 20)));
-    if (plan.empty || !plan.matchExpr) {
-      return {
-        ok: true,
-        data: {
-          query: params.query,
-          total: 0,
-          hits: [],
-          countsBySource: { memory: 0, vault: 0, corpus: 0, liveSession: 0 },
-        },
-      };
-    }
-
-    const aiOnly = params.caller === "ai";
-    const memHits: FederatedSearchHit[] = [];
-    const vaultHits: FederatedSearchHit[] = [];
-    const corpusHits: FederatedSearchHit[] = [];
-    const warnings: string[] = [];
-
-    const kindZh: Record<string, string> = {
-      fact: "事实",
-      rule: "规则",
-      lesson: "教训",
-      procedure: "流程",
-      episode: "片段",
-      identity: "身份",
-      artifact: "产物",
-      preference: "偏好",
-    };
-
-    // 1. MemoryDB search (`mem_fts` + `mem_chunk_fts` union for long-memory recall + TS Set coverage filter)
-    const memFilterConds = ["e.status = 'active'"];
-    const memFilterParams: unknown[] = [];
-    if (aiOnly) memFilterConds.push("e.ai_visible = 1");
-    if (params.sharedPreview) memFilterConds.push("e.visibility = 'shared'");
-    if (params.scopeKind) {
-      memFilterConds.push("e.scope_kind = ?");
-      memFilterParams.push(params.scopeKind);
-    }
-    if (params.scopeId) {
-      memFilterConds.push("e.scope_id = ?");
-      memFilterParams.push(params.scopeId);
-    }
-    const memFilterSql = memFilterConds.join(" AND ");
-
-    const memUnion = this.queryMemoryFtsUnion(plan, memFilterSql, memFilterParams, limit * 4, {
-      warnings,
-    });
-    const sessionScopeIds = new Set<string>();
-    for (const r of memUnion.rawRows) {
-      if (String(r.scope_kind) === "session") sessionScopeIds.add(String(r.scope_id));
-    }
-    const scopeCache = this.buildScopeNameCache(sessionScopeIds);
-
-    memHits.push(
-      ...memUnion.entries
-        .slice()
-        .sort((a, b) => b.score - a.score)
-        .slice(0, limit)
-        .map(({ row: r, score }): FederatedSearchHit => {
-          const k = String(r.kind);
-          return {
-          source: "memory",
-          authoritative: true,
-          id: String(r.entry_id),
-          title: String(r.title),
-          snippet: makeSnippet(String(r.body)),
-          scopeLabel: `${this.resolveScopeDisplayName(String(r.scope_kind), String(r.scope_id), scopeCache)} · ${kindZh[k] ?? k}`,
-          aiVisible: Number(r.ai_visible ?? 1) === 1,
-          score,
-          provenanceKind: "memory",
-          };
-        }),
-    );
-
-    // 2. VaultDB search (Personal Knowledge Base)
-    const vaultConds = ["vault_fts MATCH ?"];
-    const vaultParams: unknown[] = [plan.matchExpr];
-    if (aiOnly) vaultConds.push("d.ai_visible = 1");
-    if (params.sharedPreview) vaultConds.push("d.presence = 'present'");
-    vaultParams.push(limit * 4);
-
-    const vaultRows = this.memoryDb
-      .prepare(
-        `SELECT d.doc_id, d.title, d.rel_path, d.ai_visible, d.current_version,
-                v.body, vault_fts.tokens_title, vault_fts.tokens_body,
-                bm25(vault_fts, 0.0, 0.0, 2.0, 1.0) AS rank
-         FROM vault_fts
-         JOIN vault_doc d ON d.doc_id = vault_fts.doc_id AND d.current_version = vault_fts.version
-         LEFT JOIN vault_version v ON v.doc_id = d.doc_id AND v.version = d.current_version
-         WHERE ${vaultConds.join(" AND ")}
-         ORDER BY rank LIMIT ?`,
-      )
-      .all(...vaultParams);
-
-    for (const r of vaultRows) {
-      const combinedTokens = `${String(r.tokens_title ?? "")} ${String(r.tokens_body ?? "")}`;
-      if (!passesCoverageFilter(combinedTokens, plan.coverageTerms, plan.minMatches)) continue;
-      vaultHits.push({
-        source: "vault",
-        authoritative: true,
-        id: String(r.doc_id),
-        title: String(r.title || r.rel_path),
-        snippet: makeSnippet(String(r.body ?? "")),
-        scopeLabel: `知识库 · ${String(r.rel_path)}`,
-        aiVisible: Number(r.ai_visible ?? 1) === 1,
-        score: Math.abs(Number(r.rank ?? 0)),
-        provenanceKind: "vault_doc",
-        meta: { relPath: String(r.rel_path), version: Number(r.current_version) },
-      });
-      if (vaultHits.length >= limit) break;
-    }
-
-    // 3. CorpusDB search (strictly KB-10 isolated: authoritative = false!)
-    if (params.includeCorpus !== false) {
-      try {
-        const analystSessionIds = loadAnalystSessionIds(this.controlDb);
-        const corpusConds: string[] = [
-          "corpus_segment_fts MATCH ?",
-          "c.shadowed = 0",
-          "c.record_kind = 'dialogue'",
-          "COALESCE(s.is_analyst, 0) = 0",
-        ];
-        const corpusSqlParams: unknown[] = [plan.matchExpr];
-        // v2.8: 默认排除子代理会话段（`s` 是 corpus_session 别名）；显式 opt-in 才包含。
-        if (params.includeSubagentCorpus !== true) {
-          corpusConds.push("COALESCE(s.delegation_depth, 0) = 0 AND COALESCE(s.origin, 'main') <> 'subagent'");
-        }
-        if (aiOnly && params.allowOwnerPrivateCorpus !== true) {
-          corpusConds.push("COALESCE(s.privacy_tier, 'owner_private') <> 'owner_private'");
-        }
-        const cleanScopeId = typeof params.scopeId === "string" ? params.scopeId.trim() : "";
-        if (params.scopeKind === "project" && cleanScopeId.length > 0) {
-          corpusConds.push("s.project_id = ?");
-          corpusSqlParams.push(cleanScopeId);
-        }
-        corpusSqlParams.push(limit * 4);
-
-        const corpusRows = this.corpusDb
-          .prepare(
-            `SELECT c.id, c.host, c.session_id, c.loc, c.part, c.role, c.occurred_at, c.text, c.fts_tokens,
-                    s.title AS session_title, s.privacy_tier, s.project_id, corpus_segment_fts.rank AS rank
-             FROM corpus_segment_fts
-             JOIN corpus_segment c ON c.id = corpus_segment_fts.rowid
-             JOIN corpus_session s ON s.host = c.host AND s.session_id = c.session_id
-             WHERE ${corpusConds.join(" AND ")}
-             ORDER BY corpus_segment_fts.rank LIMIT ?`,
-          )
-          .all(...corpusSqlParams);
-
-        const seenCorpusKeys = new Set<string>();
-        for (const r of corpusRows) {
-          const hostSid = String(r.session_id);
-          if (analystSessionIds.has(hostSid)) continue;
-          if (!passesCoverageFilter(String(r.fts_tokens ?? ""), plan.coverageTerms, plan.minMatches)) continue;
-          const segIdStr = String(r.id);
-          const loc = String(r.loc ?? "");
-          const part = Number(r.part ?? 0);
-          const pointer = formatCorpusPointer(String(r.host), hostSid, loc, part, "corpus");
-          seenCorpusKeys.add(segIdStr);
-          seenCorpusKeys.add(pointer);
-          corpusHits.push({
-            source: "corpus",
-            authoritative: false, // KB-10 hard isolation!
-            id: segIdStr,
-            title: String(r.session_title || `历史会话 ${hostSid.slice(0, 8)}`),
-            snippet: makeSnippet(String(r.text ?? "")),
-            scopeLabel: `历史语料（参考）· ${String(r.host)} · ${String(r.role)}`,
-            aiVisible: true,
-            score: Math.abs(Number(r.rank ?? 0)),
-            provenanceKind: "corpus_segment",
-            meta: {
-              host: String(r.host),
-              sessionId: hostSid,
-              loc,
-              part,
-              role: String(r.role),
-              occurredAt: String(r.occurred_at),
-              privacyTier: String(r.privacy_tier ?? "owner_private"),
-              projectId: strOrNull(r.project_id),
-              pointer,
-            },
-          });
-          if (corpusHits.length >= Math.min(10, limit)) break;
-        }
-
-        // Transparently cascade optional L2 read-only cold volume hits (strictly KB-10 isolated!)
-        if (params.extraCorpusHits && params.extraCorpusHits.length > 0) {
-          for (const extra of params.extraCorpusHits) {
-            const extraMeta = (extra.meta ?? {}) as Record<string, unknown>;
-            const extraSid = typeof extraMeta.sessionId === "string" ? extraMeta.sessionId : "";
-            if (extraSid && analystSessionIds.has(extraSid)) continue;
-            const extraPrivacy = typeof extraMeta.privacyTier === "string" ? extraMeta.privacyTier : "owner_private";
-            if (aiOnly && params.allowOwnerPrivateCorpus !== true && extraPrivacy === "owner_private") continue;
-            if (params.scopeKind === "project" && cleanScopeId.length > 0) {
-              const extraProj = typeof extraMeta.projectId === "string" ? extraMeta.projectId.trim() : "";
-              if (extraProj !== cleanScopeId) continue;
-            }
-            const extraPtr = typeof extraMeta.pointer === "string" ? extraMeta.pointer : "";
-            if (seenCorpusKeys.has(extra.id) || (extraPtr && seenCorpusKeys.has(extraPtr))) continue;
-            seenCorpusKeys.add(extra.id);
-            if (extraPtr) seenCorpusKeys.add(extraPtr);
-            corpusHits.push({
-              ...extra,
-              source: "corpus",
-              authoritative: false, // KB-10 hard isolation!
-              provenanceKind: "corpus_segment",
-            });
-          }
-          corpusHits.sort((a, b) => b.score - a.score);
-          if (corpusHits.length > Math.min(10, limit)) {
-            corpusHits.length = Math.min(10, limit);
-          }
-        }
-      } catch (err) {
-        // Corpus FTS optional if empty/rebuilding; never fail primary memory+vault search,
-        // but surface a structured warning instead of swallowing silently.
-        warnings.push(`corpus_search_unavailable: ${err instanceof Error ? err.message : String(err)}`);
-      }
-    }
-
-    const liveHits = [...(params.liveSessionHits ?? [])];
-    const maxTotal = limit * 2;
-    const buckets: Array<{ readonly key: "memory" | "vault" | "live" | "corpus"; readonly items: FederatedSearchHit[]; taken: FederatedSearchHit[] }> = [
-      { key: "memory", items: memHits, taken: [] },
-      { key: "vault", items: vaultHits, taken: [] },
-      { key: "live", items: liveHits, taken: [] },
-      { key: "corpus", items: corpusHits, taken: [] },
-    ];
-    const nonEmptyBuckets = buckets.filter((b) => b.items.length > 0);
-    let remaining = maxTotal;
-    if (nonEmptyBuckets.length > 0) {
-      const baseQuota = Math.max(1, Math.floor(maxTotal / nonEmptyBuckets.length));
-      for (const b of nonEmptyBuckets) {
-        if (remaining <= 0) break;
-        const takeN = Math.min(b.items.length, baseQuota, remaining);
-        b.taken = b.items.slice(0, takeN);
-        remaining -= takeN;
-      }
-      for (const b of nonEmptyBuckets) {
-        if (remaining <= 0) break;
-        const extraAvail = b.items.length - b.taken.length;
-        if (extraAvail <= 0) continue;
-        const takeMore = Math.min(extraAvail, remaining);
-        b.taken.push(...b.items.slice(b.taken.length, b.taken.length + takeMore));
-        remaining -= takeMore;
-      }
-    }
-    const combined: FederatedSearchHit[] = [
-      ...buckets[0]!.taken,
-      ...buckets[1]!.taken,
-      ...buckets[2]!.taken,
-      ...buckets[3]!.taken,
-    ];
-
-    let memoryCount = 0;
-    let vaultCount = 0;
-    let corpusCount = 0;
-    let liveSessionCount = 0;
-    for (const h of combined) {
-      if (h.source === "memory") memoryCount += 1;
-      else if (h.source === "vault") vaultCount += 1;
-      else if (h.source === "corpus") corpusCount += 1;
-      else if (h.source === "live_session") liveSessionCount += 1;
-    }
-
-    // Access Audit Trail: record `mem_access` ('search_hit') & `sf_corpus_access_log` ('search')
-    const explicitActor = typeof params.actorId === "string" && params.actorId.trim().length > 0 ? params.actorId.trim() : null;
-    const explicitBot = typeof params.botId === "string" && params.botId.trim().length > 0 ? params.botId.trim() : null;
-    const shouldAudit = !params.sharedPreview && (params.caller === "ai" || explicitActor !== null || explicitBot !== null);
-    if (shouldAudit) {
-      const now = nowIso();
-      const traceId = nextId("trace");
-      const actorKind = params.caller === "ai" ? (explicitBot ? "bot" : "ai") : "human";
-      const actorId = explicitActor ?? explicitBot ?? (params.caller === "ai" ? "ai:search" : "owner");
-      const sessionUid = typeof params.sessionUid === "string" && params.sessionUid.trim().length > 0 ? params.sessionUid.trim() : null;
-      const finalMemHits = combined.filter((h) => h.source === "memory");
-      if (finalMemHits.length > 0) {
-        try {
-          inImmediateTx(this.memoryDb, () => {
-            const insMemAccess = this.memoryDb.prepare(
-              `INSERT INTO mem_access (access_id, entry_id, actor_kind, actor_id, session_uid, action, ts, trace_id, context_json)
-               VALUES (?, ?, ?, ?, ?, 'search_hit', ?, ?, ?)`,
-            );
-            const ctxJson = JSON.stringify({
-              query: params.query.slice(0, 160),
-              caller: params.caller,
-              scopeKind: params.scopeKind ?? null,
-              scopeId: params.scopeId ?? null,
-            });
-            for (const h of finalMemHits) {
-              insMemAccess.run(nextId("access"), h.id, actorKind, actorId, sessionUid, now, traceId, ctxJson);
-              this.bumpMemoryUtilityInTx(h.id, now);
-            }
-          });
-        } catch (err) {
-          warnings.push(`mem_access_audit_failed: ${err instanceof Error ? err.message : String(err)}`);
-        }
-      }
-
-      if (params.includeCorpus !== false) {
-        const finalCorpusHits = combined.filter((h) => h.source === "corpus");
-        try {
-          inImmediateTx(this.controlDb, () => {
-            const insCorpusAccess = this.controlDb.prepare(
-              `INSERT INTO sf_corpus_access_log
-               (access_id, actor_kind, actor_id, bot_id, session_uid, action, target_kind, target_ref, privacy_tier, decision, reason, created_at)
-               VALUES (?, ?, ?, ?, ?, 'search', ?, ?, ?, 'allow', ?, ?)`,
-            );
-            if (finalCorpusHits.length > 0) {
-              for (const h of finalCorpusHits) {
-                const meta = (h.meta ?? {}) as Record<string, unknown>;
-                const targetRef = typeof meta.pointer === "string" && meta.pointer.length > 0
-                  ? meta.pointer
-                  : `corpus_segment:${h.id}`;
-                const rawTier = typeof meta.privacyTier === "string" ? meta.privacyTier : "owner_private";
-                const privacyTier: CorpusPrivacyTier =
-                  rawTier === "project_shared" || rawTier === "external_shared" ? rawTier : "owner_private";
-                insCorpusAccess.run(
-                  nextId("corpusAccess"),
-                  actorKind,
-                  actorId,
-                  explicitBot,
-                  sessionUid,
-                  "corpus_segment",
-                  targetRef,
-                  privacyTier,
-                  `search_hit:${params.query.slice(0, 80)}`,
-                  now,
-                );
-              }
-            } else {
-              insCorpusAccess.run(
-                nextId("corpusAccess"),
-                actorKind,
-                actorId,
-                explicitBot,
-                sessionUid,
-                "corpus_query",
-                params.query.slice(0, 160),
-                params.allowOwnerPrivateCorpus === true || !aiOnly ? "owner_private" : "project_shared",
-                "search_hits=0",
-                now,
-              );
-            }
-          });
-        } catch (err) {
-          warnings.push(`corpus_access_audit_failed: ${err instanceof Error ? err.message : String(err)}`);
-        }
-      }
-    }
-
-    return {
-      ok: true,
-      data: {
-        query: params.query,
-        total: combined.length,
-        hits: combined,
-        countsBySource: {
-          memory: memoryCount,
-          vault: vaultCount,
-          corpus: corpusCount,
-          liveSession: liveSessionCount,
-        },
-        ...(warnings.length > 0 ? { warnings } : {}),
-      },
-    };
+    return this.federatedSearch.searchFederated(params);
   }
 
   // ── Unified 2-Hop Provenance Graph Resolver ───────────────────────────────
@@ -2274,7 +1868,7 @@ export class M3MemoryVaultStore {
     if (!pathCheck.ok) return this.vaultFailure(pathCheck.code, pathCheck.message);
     const relPath = pathCheck.relPath;
     if (!isValidUtf8String(params.content)) {
-      return this.vaultFailure("INVALID_UTF8", "文档内容必须是有效的 UTF-8 文本");
+      return this.vaultFailure("INVALID_UTF8", "文档内容必须是有效的文本编码");
     }
     let absPath: string;
     try {
@@ -2400,13 +1994,13 @@ export class M3MemoryVaultStore {
   }): VaultDocEditResult {
     const base = typeof params.baseSha256 === "string" ? params.baseSha256.trim().toLowerCase() : "";
     if (!/^[0-9a-f]{64}$/.test(base)) {
-      return this.vaultFailure("INVALID_BASE_SHA256", "缺少或非法的 baseSha256（需为 64 位 SHA-256）");
+      return this.vaultFailure("INVALID_BASE_SHA256", "缺少或非法的 baseSha256（需为 64 位十六进制校验值）");
     }
     if (params.mode !== "source" && params.mode !== "body") {
       return this.vaultFailure("INVALID_EDIT_MODE", 'mode 必须是 "source" 或 "body"');
     }
     if (!isValidUtf8String(params.content)) {
-      return this.vaultFailure("INVALID_UTF8", "文档内容必须是有效的 UTF-8 文本");
+      return this.vaultFailure("INVALID_UTF8", "文档内容必须是有效的文本编码");
     }
     const row = this.readVaultDocRowForEdit(params.docId);
     if (!row) return this.vaultFailure("VAULT_DOC_NOT_FOUND", `未找到知识库文档：${params.docId}`);
@@ -2454,8 +2048,9 @@ export class M3MemoryVaultStore {
       newText = decoded.eol === "crlf" ? inputLf.replace(/\n/g, "\r\n") : inputLf;
     } else {
       const split = splitFrontmatterRaw(decoded.text);
-      const newBody = decoded.eol === "crlf" ? inputLf.replace(/\n/g, "\r\n") : inputLf;
-      newText = split.prefix + newBody;
+      // BUG-R9: never concatenate the body directly onto the closing fence. The helper inserts a
+      // missing EOL (in the prefix's own LF/CRLF style) before `encodeVaultText` re-applies EOL.
+      newText = joinFrontmatterPrefixWithBody(split.prefix, inputLf);
     }
     const newBuf = encodeVaultText(newText, decoded.hasBom, decoded.eol);
     const newSha = sha256Hex(newBuf);
@@ -2783,7 +2378,7 @@ export class M3MemoryVaultStore {
       return this.vaultFailure("VAULT_TRASH_FILE_CORRUPT", err instanceof Error ? err.message : String(err));
     }
     if (sha256Hex(buf) !== sourceSha) {
-      return this.vaultFailure("VAULT_TRASH_FILE_CORRUPT", "回收站文件校验失败（SHA-256 不匹配），无法恢复");
+      return this.vaultFailure("VAULT_TRASH_FILE_CORRUPT", "回收站文件校验失败（内容校验值不匹配），无法恢复");
     }
     try {
       this.moveVaultFile(trashAbs, targetAbs);
@@ -3049,6 +2644,18 @@ export class M3MemoryVaultStore {
     }
 
     const rootFp = this.ensureDefaultVaultRoot();
+    // BUG-R9 (Windows casing): vault identity is case-insensitive, exactly like createVaultDoc.
+    // Resolve every incoming path against the canonical `vault_doc.rel_path` BEFORE snapshotting
+    // or writing. Otherwise `note.md` misses an existing indexed `Note.md`, overwrites the same
+    // NTFS file and is recorded as "new" — rollback would then delete the user's original file.
+    const canonicalFiles = validatedFiles.map((item) => {
+      const existing = this.memoryDb
+        .prepare("SELECT rel_path FROM vault_doc WHERE root_fingerprint = ? AND lower(rel_path) = lower(?) LIMIT 1")
+        .get(rootFp, item.cleanRel);
+      if (!existing) return item;
+      const canonicalRel = String(existing.rel_path);
+      return { ...item, cleanRel: canonicalRel, storageRel: `vault/${canonicalRel}` };
+    });
     const batchId = nextId("vaultBatch");
     const now = nowIso();
     const createdFiles: string[] = [];
@@ -3070,14 +2677,14 @@ export class M3MemoryVaultStore {
       }
     >();
 
-    for (const item of validatedFiles) {
+    for (const item of canonicalFiles) {
       const { cleanRel } = item;
       if (preWriteSnapshots.has(cleanRel)) continue;
       const existingDoc = this.memoryDb
         .prepare(
           `SELECT doc_id, current_version, title, ai_visible, observed_sha256, observed_size
            FROM vault_doc
-           WHERE root_fingerprint = ? AND rel_path = ?`,
+           WHERE root_fingerprint = ? AND lower(rel_path) = lower(?)`,
         )
         .get(rootFp, cleanRel);
       if (existingDoc) {
@@ -3110,7 +2717,7 @@ export class M3MemoryVaultStore {
     // the disk still matches its DB-observed hash (external edits make ingest fail, never clobber).
     // Brand-new paths keep legacy overwrite semantics via the current on-disk hash (or null = absent).
     const expectedByRel = new Map<string, string | null>();
-    for (const item of validatedFiles) {
+    for (const item of canonicalFiles) {
       const prevBuffer = this.vaultFiles.readBuffer(item.cleanRel);
       const snap = preWriteSnapshots.get(item.cleanRel);
       if (prevBuffer !== null) {
@@ -3129,7 +2736,7 @@ export class M3MemoryVaultStore {
     }> = [];
 
     try {
-      const prepared = validatedFiles.map((item) => {
+      const prepared = canonicalFiles.map((item) => {
         const prevBuffer = this.vaultFiles.readBuffer(item.cleanRel);
         const existedBefore = prevBuffer !== null;
         const writeRes = this.vaultFiles.write(item.cleanRel, item.content, {
@@ -3155,7 +2762,9 @@ export class M3MemoryVaultStore {
       inImmediateTx(this.memoryDb, () => {
         for (const item of prepared) {
           const prev = this.memoryDb
-            .prepare("SELECT doc_id, current_version FROM vault_doc WHERE root_fingerprint = ? AND rel_path = ?")
+            .prepare(
+              "SELECT doc_id, current_version FROM vault_doc WHERE root_fingerprint = ? AND lower(rel_path) = lower(?) LIMIT 1",
+            )
             .get(rootFp, item.cleanRel);
           const docId = prev ? String(prev.doc_id) : nextId("vaultDoc");
           const nextVer = prev ? Number(prev.current_version) + 1 : 1;
@@ -3310,14 +2919,30 @@ export class M3MemoryVaultStore {
 
     // v3.1 rollback protection: never swallow later manual edits, trashed docs or external disk
     // changes. Only documents still exactly at the batch's version (and matching disk bytes) roll back.
-    const createdToDelete: Array<{ readonly docId: string; readonly relPath: string }> = [];
+    const createdToDelete: Array<{ readonly docId: string; readonly relPath: string; readonly batchSha256: string }> = [];
     for (const docId of createdDocIds) {
       const cur = this.memoryDb
         .prepare("SELECT rel_path, current_version, presence FROM vault_doc WHERE doc_id = ?")
         .get(docId);
       if (!cur || String(cur.presence) === "missing") continue;
       if (Number(cur.current_version ?? 0) !== 1) continue;
-      createdToDelete.push({ docId, relPath: String(cur.rel_path) });
+      const batchVer = this.memoryDb
+        .prepare("SELECT source_sha256 FROM vault_version WHERE doc_id = ? AND version = 1")
+        .get(docId);
+      if (!batchVer) continue;
+      const batchSha = String(batchVer.source_sha256);
+      // BUG-R9: never unlink a batch-created file whose on-disk bytes no longer match the bytes
+      // this batch wrote (e.g. the owner edited it externally before DB read-time sync ran).
+      // A missing file is safe to clean from the DB; a read error is treated as unknown -> keep.
+      let diskHash: string | null = null;
+      try {
+        const buf = this.vaultFiles.readBuffer(String(cur.rel_path));
+        diskHash = buf ? sha256Hex(buf) : null;
+      } catch {
+        continue;
+      }
+      if (diskHash !== null && diskHash !== batchSha) continue;
+      createdToDelete.push({ docId, relPath: String(cur.rel_path), batchSha256: batchSha });
     }
     const overwrittenToRestore: Array<{ readonly ov: OverwrittenVaultDocRecord; readonly batchSha256: string }> = [];
     for (const ov of overwrittenDocs) {
@@ -3341,18 +2966,18 @@ export class M3MemoryVaultStore {
       if (diskHash !== batchSha) continue;
       overwrittenToRestore.push({ ov, batchSha256: batchSha });
     }
-    const deletedCreatedPaths = new Set<string>();
+    const deletedCreatedPaths = new Map<string, string>();
 
     inImmediateTx(this.memoryDb, () => {
       // 1. Delete ONLY newly created docs belonging to this batch (`vault_tag` cascades too)
       for (const item of createdToDelete) {
-        const { docId, relPath } = item;
+        const { docId, relPath, batchSha256 } = item;
         this.memoryDb.prepare("DELETE FROM vault_fts WHERE doc_id = ?").run(docId);
         this.memoryDb.prepare("DELETE FROM vault_tag WHERE doc_id = ?").run(docId);
         this.memoryDb.prepare("DELETE FROM vault_link WHERE doc_id = ?").run(docId);
         this.memoryDb.prepare("DELETE FROM vault_version WHERE doc_id = ?").run(docId);
         this.memoryDb.prepare("DELETE FROM vault_doc WHERE doc_id = ?").run(docId);
-        deletedCreatedPaths.add(toVaultRelativePath(relPath));
+        deletedCreatedPaths.set(toVaultRelativePath(relPath), batchSha256);
       }
 
       // 2. Restore every pre-existing overwritten doc back to its pre-batch version, FTS & tags
@@ -3416,9 +3041,12 @@ export class M3MemoryVaultStore {
 
     // 4. Remove ONLY newly created disk files (guard against any overlap with overwritten files)
     const overwrittenPaths = new Set(overwrittenToRestore.map(({ ov }) => toVaultRelativePath(ov.relPath)));
-    for (const rel of deletedCreatedPaths) {
+    for (const [rel, batchSha256] of deletedCreatedPaths) {
       if (overwrittenPaths.has(rel)) continue;
       try {
+        // Re-check right before unlink: a disk edit between the DB transaction and here must win.
+        const curBuf = this.vaultFiles.readBuffer(rel);
+        if (curBuf !== null && sha256Hex(curBuf) !== batchSha256) continue;
         this.vaultFiles.remove(rel);
       } catch {
         // best-effort file removal after DB rollback
@@ -4461,390 +4089,22 @@ export class M3MemoryVaultStore {
   }
 
   // ── InjectAssembler (KV-Cache Safe) + mem_access Logging ─────────────────
+  // Wave-3 ADR-1 slice: implementation lives in ContextInjectionStore; facade keeps the
+  // original method signature/return so StoragePort callers need no change.
 
-  assembleInjectContext(params: {
-    readonly botId: string;
-    readonly projectId?: string | null;
-    readonly sessionUid?: string | null;
-    readonly query?: string;
-    readonly maxMemories?: number;
-    readonly mode?: InjectContextMode;
-    /** Set to `false` for pure read-only preview (skips `mem_access` insert & `access_count` increment). Default `true`. */
-    readonly recordAccess?: boolean;
-  }): InjectContextBundle | null {
-    const mode: InjectContextMode = params.mode ?? "full";
-    const bot = this.controlDb.prepare("SELECT * FROM sf_bots WHERE bot_id = ?").get(params.botId);
-    if (!bot) return null;
-    const ver = this.controlDb
-      .prepare("SELECT * FROM sf_bot_versions WHERE bot_id = ? AND version = ?")
-      .get(params.botId, Number(bot.active_version ?? 1));
-    const fns = this.controlDb
-      .prepare(
-        `SELECT f.name, f.slug, f.summary
-         FROM sf_functions f
-         JOIN sf_bot_functions bf ON bf.function_id = f.function_id
-         WHERE bf.bot_id = ? AND bf.unmounted_at IS NULL AND f.status = 'published'
-         ORDER BY f.slug ASC`,
-      )
-      .all(params.botId)
-      .map((f) => ({ name: String(f.name), slug: String(f.slug), summary: String(f.summary) }));
-
-    let projectName: string | null = null;
-    let projectGoalExcerpt: string | null = null;
-    const projectScopeIds = new Set<string>();
-    if (mode !== "bot-only" && params.projectId && params.projectId.trim().length > 0) {
-      const cleanProj = params.projectId.trim();
-      projectScopeIds.add(cleanProj);
-      const p = this.controlDb
-        .prepare("SELECT project_id, name, key FROM sf_projects WHERE project_id = ? OR key = ? LIMIT 1")
-        .get(cleanProj, cleanProj);
-      if (p) {
-        projectName = String(p.name);
-        projectScopeIds.add(String(p.project_id));
-        if (p.key) projectScopeIds.add(String(p.key));
-        const g = this.controlDb
-          .prepare("SELECT path FROM sf_docs WHERE project_id = ? AND status = 'active' AND path LIKE '%goal.v%.md' ORDER BY version DESC LIMIT 1")
-          .get(String(p.project_id));
-        if (g) projectGoalExcerpt = this.files.readText(String(g.path));
-      }
-    }
-
-    const cleanSessionUid = typeof params.sessionUid === "string" ? params.sessionUid.trim() : "";
-
-    const excludedPrivateCount = Number(
-      this.memoryDb.prepare("SELECT count(*) AS n FROM mem_entries WHERE status = 'active' AND ai_visible = 0").get()?.n ?? 0,
-    );
-
-    const maxMem = Math.max(1, Math.min(12, params.maxMemories ?? 5));
-    type SelectedInjectMemory = {
-      readonly entryId: string;
-      readonly kind: string;
-      readonly title: string;
-      readonly body: string;
-      readonly scopeKind: string;
-      readonly scopeLabel: string;
-    };
-    let selectedMemories: SelectedInjectMemory[] = [];
-    const trimmedQuery = typeof params.query === "string" ? params.query.trim() : "";
-
-    // Unified SQL scope pushdown for both `bot-only` and `full` modes (empty & non-empty query)
-    const scopeClauses: string[] = ["(e.scope_kind = 'bot' AND e.scope_id = ?)"];
-    const scopeSqlParams: unknown[] = [params.botId];
-    if (mode !== "bot-only") {
-      if (cleanSessionUid.length > 0) {
-        scopeClauses.push("(e.scope_kind = 'session' AND e.scope_id = ?)");
-        scopeSqlParams.push(cleanSessionUid);
-      }
-      if (projectScopeIds.size > 0) {
-        const ids = [...projectScopeIds];
-        const placeholders = ids.map(() => "?").join(", ");
-        scopeClauses.push(`(e.scope_kind = 'project' AND e.scope_id IN (${placeholders}))`);
-        scopeSqlParams.push(...ids);
-      }
-    }
-    const scopeWhereSql = `(${scopeClauses.join(" OR ")})`;
-
-    // Defense-in-depth fail-closed scope guard (project empty-set strictly rejected!)
-    const isAllowedInScope = (scopeKind: string, scopeId: string): boolean => {
-      if (mode === "bot-only") {
-        return scopeKind === "bot" && scopeId === params.botId;
-      }
-      if (scopeKind === "bot") return scopeId === params.botId;
-      if (scopeKind === "session") return cleanSessionUid.length > 0 && scopeId === cleanSessionUid;
-      if (scopeKind === "project") return projectScopeIds.size > 0 && projectScopeIds.has(scopeId);
-      return false;
-    };
-
-    const toSelectedMemory = (r: Record<string, unknown>): SelectedInjectMemory => {
-      const scopeKind = String(r.scope_kind);
-      return {
-        entryId: String(r.entry_id),
-        kind: String(r.kind),
-        title: String(r.title),
-        body: String(r.body),
-        scopeKind,
-        scopeLabel: resolveInjectMemoryScopeLabel(scopeKind) ?? scopeKind,
-      };
-    };
-
-    if (trimmedQuery.length > 0) {
-      const plan = buildMatchPlan(trimmedQuery);
-      if (plan.ok && !plan.empty && plan.matchExpr) {
-        const ftsLimit = Math.max(maxMem * 4, 20);
-        const memUnion = this.queryMemoryFtsUnion(
-          plan,
-          `e.status = 'active' AND e.ai_visible = 1 AND ${scopeWhereSql}`,
-          scopeSqlParams,
-          ftsLimit,
-          {
-            filterRow: (r) => isAllowedInScope(String(r.scope_kind), String(r.scope_id)),
-          },
-        );
-        selectedMemories = memUnion.entries
-          .map((e) => ({ item: toSelectedMemory(e.row), score: e.score, updatedAt: e.updatedAt }))
-          .sort(
-            (a, b) =>
-              b.score - a.score
-              || b.updatedAt.localeCompare(a.updatedAt)
-              || a.item.entryId.localeCompare(b.item.entryId),
-          )
-          .slice(0, maxMem)
-          .map((entry) => entry.item);
-      }
-
-      // Scoped SQL LIKE fallback when FTS yields 0 hits (strictly bounded & scope-pushed-down)
-      if (selectedMemories.length === 0 && Buffer.byteLength(trimmedQuery, "utf8") <= 256) {
-        const likeTerms = trimmedQuery
-          .split(/\s+/)
-          .map((t) => t.trim())
-          .filter((t) => t.length > 0)
-          .slice(0, 4);
-        if (likeTerms.length > 0) {
-          const likeConds = likeTerms.map(() => "(e.title LIKE ? ESCAPE '\\' OR e.body LIKE ? ESCAPE '\\')");
-          const likeParams: unknown[] = [];
-          for (const term of likeTerms) {
-            const pat = `%${escapeLikePattern(term)}%`;
-            likeParams.push(pat, pat);
-          }
-          const likeRows = this.memoryDb
-            .prepare(
-              `SELECT e.entry_id, e.kind, e.title, e.body, e.scope_kind, e.scope_id
-               FROM mem_entries e
-               WHERE e.status = 'active' AND e.ai_visible = 1
-                 AND ${scopeWhereSql}
-                 AND (${likeConds.join(" AND ")})
-               ORDER BY CASE e.scope_kind WHEN 'bot' THEN 0 WHEN 'session' THEN 1 WHEN 'project' THEN 2 ELSE 3 END,
-                        e.updated_at DESC, e.entry_id ASC
-               LIMIT ?`,
-            )
-            .all(...scopeSqlParams, ...likeParams, maxMem);
-          for (const r of likeRows) {
-            if (!isAllowedInScope(String(r.scope_kind), String(r.scope_id))) continue;
-            selectedMemories.push(toSelectedMemory(r));
-            if (selectedMemories.length >= maxMem) break;
-          }
-        }
-      }
-    } else {
-      // Never degrade to global recent-5 dump! Strictly scope to (botId | sessionUid | projectId/key)
-      const rows = this.memoryDb
-        .prepare(
-          `SELECT e.entry_id, e.kind, e.title, e.body, e.scope_kind, e.scope_id
-           FROM mem_entries e
-           WHERE e.status = 'active' AND e.ai_visible = 1
-             AND ${scopeWhereSql}
-           ORDER BY CASE e.scope_kind WHEN 'bot' THEN 0 WHEN 'session' THEN 1 WHEN 'project' THEN 2 ELSE 3 END,
-                    e.updated_at DESC, e.entry_id ASC
-           LIMIT ?`,
-        )
-        .all(...scopeSqlParams, maxMem);
-      selectedMemories = rows
-        .filter((r) => isAllowedInScope(String(r.scope_kind), String(r.scope_id)))
-        .slice(0, maxMem)
-        .map(toSelectedMemory);
-    }
-
-    // Log mem_access ('inject') & increment access_count inside one atomic transaction (unless pure preview)
-    const now = nowIso();
-    const traceId = nextId("trace");
-    if (params.recordAccess !== false && selectedMemories.length > 0) {
-      inImmediateTx(this.memoryDb, () => {
-        const insAccess = this.memoryDb.prepare(
-          `INSERT INTO mem_access (access_id, entry_id, actor_kind, actor_id, session_uid, action, ts, trace_id, context_json)
-           VALUES (?, ?, 'bot', ?, ?, 'inject', ?, ?, ?)`,
-        );
-        const incCount = this.memoryDb.prepare(
-          "UPDATE mem_entries SET access_count = access_count + 1, last_accessed_at = ? WHERE entry_id = ?",
-        );
-        const ctxJson = JSON.stringify({ projectId: params.projectId ?? null });
-        for (const m of selectedMemories) {
-          insAccess.run(nextId("access"), m.entryId, params.botId, params.sessionUid ?? null, now, traceId, ctxJson);
-          incCount.run(now, m.entryId);
-          this.bumpMemoryUtilityInTx(m.entryId, now);
-        }
-      });
-    }
-
-    return buildKvCacheSafePrompt({
-      botName: String(bot.name),
-      whenText: ver ? String(ver.when_text ?? "") : "",
-      expectedText: ver ? String(ver.expected_text ?? "") : "",
-      avoidText: ver ? String(ver.avoid_text ?? "") : "",
-      avoidFrozen: Number(bot.avoid_frozen ?? 0) === 1,
-      functions: fns,
-      projectName,
-      projectGoalExcerpt,
-      memories: selectedMemories,
-      excludedPrivateCount,
-    });
+  assembleInjectContext(params: AssembleInjectContextParams): InjectContextBundle | null {
+    return this.contextInjection.assembleInjectContext(params);
   }
 
   // ── PushEngine (Multi-Category Scoring + 24h Dedup + Silent Decay) ────────
+  // Wave-3 ADR-1 slice: implementation lives in PushEngineStore; facade keeps the
+  // original method signature/return so StoragePort callers need no change.
 
   evaluatePushCandidates(params: {
     readonly sessionUid?: string;
     readonly projectId?: string | null;
     readonly query?: string;
   }): readonly PushCandidate[] {
-    const raw: PushCandidate[] = [];
-    const now = nowIso();
-    const cutoff24h = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
-
-    const isDeduped24h = (dedupKey: string): boolean => {
-      const hit = this.memoryDb
-        .prepare("SELECT push_id FROM mem_push_log WHERE dedup_key = ? AND delivered_at >= ? LIMIT 1")
-        .get(dedupKey, cutoff24h);
-      return hit !== undefined;
-    };
-
-    const decayFactorFor = (topicKey: string): number => {
-      const st = this.controlDb
-        .prepare("SELECT consecutive_dismissals, downgrade_level FROM sf_attention_states WHERE topic_key = ? LIMIT 1")
-        .get(topicKey);
-      if (!st) return 1.0;
-      const lvl = Number(st.downgrade_level ?? 0);
-      if (lvl >= 2) return 0; // silent suppression
-      if (lvl === 1) return 0.5;
-      return Math.max(0.25, 1 - Number(st.consecutive_dismissals ?? 0) * 0.2);
-    };
-
-    /**
-     * v2.7 B2 — the DecisionHub bumps `bumpAttentionDecay("scope:" + scopeId)` whenever the owner
-     * rejects or repeatedly snoozes a proposal in that scope, while Push used to read only its own
-     * private topic keys (`write_scope_overlap` / `function_circuit_break` / `mem:<id>`). The
-     * downgrade was therefore written but never read: a silenced scope kept pushing at full volume.
-     * Both sides now share `scope:<scopeId>`; the effective factor is the MINIMUM of the local topic
-     * key and the scope key, and the reason names the scope that caused the down-weighting.
-     */
-    const combineDecay = (
-      localTopicKey: string,
-      scopeId?: string | null,
-    ): { readonly factor: number; readonly decayReason?: string } => {
-      const localFactor = decayFactorFor(localTopicKey);
-      const cleanScope = typeof scopeId === "string" ? scopeId.trim() : "";
-      if (!cleanScope) return { factor: localFactor };
-      const scopeTopicKey = `scope:${cleanScope}`;
-      const scopeFactor = decayFactorFor(scopeTopicKey);
-      const factor = Math.min(localFactor, scopeFactor);
-      return scopeFactor < localFactor
-        ? { factor, decayReason: `scope_decay:${scopeTopicKey}` }
-        : { factor };
-    };
-
-    const memoryScopeId = (entryId: string): string | null => {
-      const row = this.memoryDb
-        .prepare("SELECT scope_id FROM mem_entries WHERE entry_id = ? LIMIT 1")
-        .get(entryId);
-      return row ? String(row.scope_id) : null;
-    };
-
-    // Category 1: Write-scope overlap warning on board
-    const presRows = this.controlDb
-      .prepare(
-        `SELECT pr.*, s.session_id AS host_session_id, b.name AS bot_name
-         FROM sf_session_presence pr
-         JOIN sf_sessions s ON s.session_uid = pr.session_uid
-         LEFT JOIN sf_bots b ON b.bot_id = pr.bot_id
-         WHERE pr.status = 'active'
-           AND s.host <> 'subagent'
-           AND COALESCE(s.host_archived, 0) = 0
-           AND COALESCE(s.host_blank, 0) = 0`,
-      )
-      .all()
-      .map((r) => ({
-        sessionUid: String(r.session_uid),
-        hostSessionId: String(r.host_session_id),
-        projectId: strOrNull(r.project_id),
-        botId: String(r.bot_id),
-        botName: String(r.bot_name ?? r.bot_id),
-        writeScopes: parseJsonSafe<string[]>(r.write_scopes_json, []),
-        activeFiles: parseJsonSafe<string[]>(r.active_files_json, []),
-        status: "active" as const,
-        lastActivityAt: String(r.last_activity_at),
-        updatedAt: String(r.updated_at),
-      }));
-    const overlaps = detectScopeOverlaps(presRows);
-    for (const ov of overlaps) {
-      const dk = `overlap:${[ov.sessionA, ov.sessionB].sort().join(":")}`;
-      const factor = decayFactorFor("write_scope_overlap");
-      if (factor > 0 && !isDeduped24h(dk)) {
-        raw.push({
-          pushId: nextId("push"),
-          dedupKey: dk,
-          category: "write_scope_overlap",
-          title: "多会话物理写域重叠提醒",
-          body: ov.reason,
-          score: 95 * factor,
-        });
-      }
-    }
-
-    // Category 2: Circuit-broken functions
-    const brokenFns = this.controlDb
-      .prepare("SELECT function_id, name, slug, blocked_reason FROM sf_functions WHERE status = 'blocked' LIMIT 3")
-      .all();
-    for (const f of brokenFns) {
-      const dk = `fn_blocked:${String(f.function_id)}`;
-      // Function circuits and scope-level proposal decay share the function's slug as the scope id
-      // (`findLinkedFunction` resolves admission scopes through `slug` / `origin_role_key`).
-      const decay = combineDecay("function_circuit_break", strOrNull(f.slug));
-      if (decay.factor > 0 && !isDeduped24h(dk)) {
-        raw.push({
-          pushId: nextId("push"),
-          dedupKey: dk,
-          category: "function_circuit_break",
-          title: `职能「${String(f.name)}」已触发自动熔断`,
-          body: String(f.blocked_reason ?? "连续失败达到阈值，已自动从 DSH Skills 下架"),
-          score: 88 * decay.factor,
-          provenanceKind: "function",
-          provenanceId: String(f.function_id),
-          ...(decay.decayReason ? { decayReason: decay.decayReason } : {}),
-        });
-      }
-    }
-
-    // Category 3: Relevant AI-visible memories matching query
-    if (params.query && params.query.trim().length > 0) {
-      const search = this.searchFederated({
-        query: params.query,
-        caller: "ai",
-        includeCorpus: false,
-        limit: 3,
-      });
-      if (search.ok) {
-        for (const h of search.data.hits) {
-          if (h.source !== "memory") continue;
-          const dk = `mem:${h.id}:${params.sessionUid ?? "global"}`;
-          const decay = combineDecay(`mem:${h.id}`, memoryScopeId(h.id));
-          if (decay.factor > 0 && !isDeduped24h(dk)) {
-            raw.push({
-              pushId: nextId("push"),
-              dedupKey: dk,
-              category: "relevant_memory",
-              title: `相关经验：${h.title}`,
-              body: h.snippet,
-              score: 70 * decay.factor,
-              provenanceKind: "memory",
-              provenanceId: h.id,
-              ...(decay.decayReason ? { decayReason: decay.decayReason } : {}),
-            });
-          }
-        }
-      }
-    }
-
-    const sorted = raw.sort((a, b) => b.score - a.score).slice(0, 5);
-    if (sorted.length > 0) {
-      inImmediateTx(this.memoryDb, () => {
-        const insLog = this.memoryDb.prepare(
-          `INSERT INTO mem_push_log (push_id, dedup_key, session_uid, category, entry_id, score, status, delivered_at)
-           VALUES (?, ?, ?, ?, ?, ?, 'delivered', ?)`,
-        );
-        for (const item of sorted) {
-          insLog.run(item.pushId, item.dedupKey, params.sessionUid ?? "", item.category, item.provenanceId ?? item.dedupKey, item.score, now);
-        }
-      });
-    }
-    return sorted;
+    return this.pushEngine.evaluatePushCandidates(params);
   }
 }

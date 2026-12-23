@@ -6,8 +6,8 @@
  * Strictly isolated in `os.tmpdir()` with full `finally` cleanup (ZERO writes to the production
  * data directory or any frozen repo).
  *
- * Covers 18 comprehensive end-to-end assertion groups (T1–T18):
- *  T1. 11-rule credential redaction + dual SHA-256 separation + 200k-char truncation degradation
+ * Covers 20 comprehensive end-to-end assertion groups (T1–T20):
+ *  T1. legacy 11-rule + hardened credential redaction, dual SHA-256 separation & 200k-char truncation
  *  T2. Conditional FTS5 triggers & dialogue / tool_summary / reasoning physical isolation via real worker_threads
  *  T3. L1 90-day tool_summary auto-folding + L2 180-day/1.5GB sealed cold volume rolling & federated cascade search
  *  T4. Managed storage relocation (corpus + vault) via HTTP with preflight rejection, progress tracking & post-move live R/W
@@ -26,6 +26,9 @@
  *  T17. v2.5.1 regression locks (probeFtsSamples EXPLAIN QUERY PLAN + doctor fast/deep modes)
  *  T18. v2.7 automatic tiering scheduler: drives fold+roll through the single-writer port,
  *        throttles fold, honours relocation quiesce & disposal, surfaces failures without throwing
+ *  T19. R-02: two-round DSH scanIncremental (truncated at the library tool-call, fresh adapter on
+ *        round 2) keeps the revealed credential out of corpus_segment, fts_tokens, FTS5 and raw DB bytes
+ *  T20. R-02: rc.4 nested toolName/tool_call/tool_use + tool/call memo + unknown-tool fail-closed matrix
  */
 import assert from "node:assert/strict";
 import { createHash, createHmac } from "node:crypto";
@@ -56,9 +59,11 @@ const {
   CorpusTieringScheduler,
   createDefaultHostAdapters,
   ExternalExecutorRunner,
+  extractDshLiveEvent,
   ftsTerms,
   openSqlite,
   redactCorpusText,
+  redactMetaString,
   REDACT_RULES,
   saveStorageLocationsAtomic,
   SqliteStorage,
@@ -251,8 +256,22 @@ console.log(`[verify-corpus-v3] node=${process.version}`);
 // ============================================================================
 // T1 · 11-Rule Credential Redaction + Dual SHA-256 + 200k-Char Truncation
 // ============================================================================
-await test("T1. 11-rule credential redaction, dual SHA-256 separation & 200k-char truncation degradation", async () => {
-  assert.equal(REDACT_RULES.length, 11, "REDACT_RULES must define exactly 11 ordered rules");
+await test("T1. credential redaction (legacy 11 rules + hardened formats), dual SHA-256 & 200k-char truncation", async () => {
+  const legacyRuleNames = [
+    "fish_token", "openai_key", "github_token", "aws_access_key", "private_key",
+    "private_key_orphan", "private_key_bare", "base64_blob", "bearer_token", "token_env", "password",
+  ];
+  const hardenedRuleNames = ["secret_key_assignment", "jwt", "basic_auth", "url_password", "feishu_webhook"];
+  assert.deepEqual(
+    REDACT_RULES.map((rule) => rule.name),
+    [
+      "fish_token", "openai_key", "github_token", "aws_access_key",
+      ...hardenedRuleNames,
+      "private_key", "private_key_orphan", "private_key_bare", "base64_blob", "bearer_token", "token_env", "password",
+    ],
+    "the 11 legacy rules must keep their relative order; hardened formats are additive",
+  );
+  assert.equal(new Set(REDACT_RULES.map((rule) => rule.name)).size, REDACT_RULES.length, "rule names must be unique");
 
   // Dynamically construct synthetic credentials at runtime so static scanners see zero literal secrets.
   const synthFish = ["fsh", "_", "AlphaBetaGammaDelta1234567890"].join("");
@@ -294,8 +313,91 @@ await test("T1. 11-rule credential redaction, dual SHA-256 separation & 200k-cha
   assert.equal(r.matchedRules.length, 11, "All 11 distinct redaction rules must fire");
   assert.notEqual(r.rawSha256, r.storedSha256, "raw_sha256 and stored_sha256 must differ");
   assert.equal(r.truncated, false);
-  for (const rule of REDACT_RULES) {
-    assert.ok(r.storedText.includes(`〔已脱敏:${rule.name}〕`), `Missing marker 〔已脱敏:${rule.name}〕`);
+  for (const name of legacyRuleNames) {
+    assert.ok(r.storedText.includes(`〔已脱敏:${name}〕`), `Missing marker 〔已脱敏:${name}〕`);
+  }
+
+  // O-1 regression guard: ordinary explanation sentences and an ordinary session title must stay
+  // byte-for-byte intact. Broad assignment redaction must not swallow prose through 是/为/is.
+  const proseKept = [
+    "the token is invalid",
+    "secret is required by the API",
+    "密码是用于登录的",
+    "密码为空时请先设置",
+    "密钥是成对生成的",
+    "password must be at least 8 chars",
+    "修复 token is invalid 报错",
+    "the token is base64-encoded",
+    "the token is 256-bit",
+    "Basic authentication is required",
+    "Use HTTP Basic auth with a personal token",
+    "Authorization uses Basic scheme documentation",
+    "JWT stands for JSON Web Token",
+    "SECRET_KEY is a configuration name",
+    "The API reference is at https://docs.example.org:8443/reference",
+    "See https://example.org/a:b@not-a-userinfo-path for details",
+    "The Feishu webhook endpoint open.feishu.cn/open-apis/bot/v2/hook/ requires a token",
+    "The sk_live_ prefix marks a Stripe secret key",
+  ];
+  for (const prose of proseKept) {
+    const corpusProse = redactCorpusText(prose);
+    assert.equal(redactMetaString(prose, 0), prose, `ordinary prose must not be redacted: ${prose}`);
+    assert.equal(corpusProse.storedText, prose, `ordinary prose must not be redacted: ${prose}`);
+    assert.equal(corpusProse.redactedCount, 0, `ordinary prose must not count as a redaction: ${prose}`);
+  }
+  assert.equal(redactCorpusText("密码是用于登录的，password=Abc12345").storedText, "密码是用于登录的，〔已脱敏:password〕");
+
+  // Explicit assignments still redact in full, including short values, quotes with spaces,
+  // missing closing quotes, a real token suffix and credential-like values after copulas.
+  const synthCopulaVal = "SynthFixture927_!";
+  const mustRedact = [
+    [`password=${synthApiKeyVal}`, synthApiKeyVal, "〔已脱敏:password〕"],
+    [`密码：${synthZhPwdVal}`, synthZhPwdVal, "〔已脱敏:password〕"],
+    [`GITHUB_TOKEN=${synthGithub}`, synthGithub, null],
+    [`密码是 "${synthZhPwdVal} 带空格"`, synthZhPwdVal, "〔已脱敏:password〕"],
+    [`密码是"${synthZhPwdVal}`, synthZhPwdVal, "〔已脱敏:password〕"],
+    [`密码是${synthCopulaVal}`, synthCopulaVal, "〔已脱敏:password〕"],
+    [`password is ${synthCopulaVal}`, synthCopulaVal, "〔已脱敏:password〕"],
+    [`access token is ${synthCopulaVal}`, synthCopulaVal, "〔已脱敏:token_env〕"],
+    ["token is abc123XYZ", "abc123XYZ", "〔已脱敏:token_env〕"],
+  ];
+  for (const [rawText, secretNeedle, exactMarker] of mustRedact) {
+    for (const out of [redactCorpusText(rawText).storedText, redactMetaString(rawText, 0)]) {
+      assert.equal(out.includes(secretNeedle), false, `credential must not survive redaction: ${rawText}`);
+      assert.ok(out.includes("已脱敏"), `credential must be marked redacted: ${rawText}`);
+      if (exactMarker) assert.equal(out, exactMarker, `unexpected redaction shape: ${rawText}`);
+    }
+  }
+
+  // Hardened formats from the security audit: cloud secret-key assignments, Stripe live keys,
+  // bare JWTs, Basic auth, URL-embedded passwords and Feishu webhook URLs. Each must be removed
+  // from both corpus and metadata redaction, while the prose list above stays byte-identical.
+  const synthStripeLive = ["sk", "_live_", "51SynthLiveKey0123456789abcd"].join("");
+  const synthAwsSecret = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYsynthKEY";
+  const synthJwt = [
+    "eyJhbGciOiJIUzI1NiJ9",
+    "eyJzdWIiOiJzeW50aC1maXh0dXJlIn0",
+    "SynthSignature0123456789abc",
+  ].join(".");
+  const synthBasic = "dXNlcjpTeW50aFBhc3M=";
+  const synthUrlPwd = "SynthUrlPwd927";
+  const synthFeishuHookToken = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0";
+  const synthFeishuHook = `https://open.feishu.cn/open-apis/bot/v2/hook/${synthFeishuHookToken}`;
+  const hardenedCases = [
+    [`stripe=${synthStripeLive}`, synthStripeLive, "stripe=〔已脱敏:openai_key〕"],
+    [`AWS_SECRET_ACCESS_KEY=${synthAwsSecret}`, synthAwsSecret, "〔已脱敏:secret_key_assignment〕"],
+    [`SECRET_KEY: "${synthAwsSecret}"`, synthAwsSecret, "〔已脱敏:secret_key_assignment〕"],
+    [`auth ${synthJwt}`, synthJwt, "auth 〔已脱敏:jwt〕"],
+    [`Authorization: Basic ${synthBasic}`, synthBasic, "Authorization: 〔已脱敏:basic_auth〕"],
+    [`dsn=postgres://app:${synthUrlPwd}@db.internal:5432/app`, synthUrlPwd, `dsn=postgres://app:〔已脱敏:url_password〕@db.internal:5432/app`],
+    [`webhook=${synthFeishuHook}`, synthFeishuHookToken, "webhook=〔已脱敏:feishu_webhook〕"],
+  ];
+  for (const [rawText, secretNeedle, exactShape] of hardenedCases) {
+    for (const out of [redactCorpusText(rawText).storedText, redactMetaString(rawText, 0)]) {
+      assert.equal(out.includes(secretNeedle), false, `hardened credential must not survive redaction: ${rawText}`);
+      assert.ok(out.includes("〔已脱敏:"), `hardened credential must carry a redaction marker: ${rawText}`);
+      assert.equal(out, exactShape, `unexpected hardened redaction shape: ${rawText}`);
+    }
   }
 
   // Persist into real CorpusV3Store and verify zero plaintext residue in `text` AND `fts_tokens` + 200k truncation.
@@ -3601,6 +3703,790 @@ await test("T18. v2.7 tiering scheduler: drives fold+roll via the single-writer 
   assert.equal(rDisposed.skippedReason, "disposed", "disposed scheduler must be terminal");
   // Idempotent teardown.
   await sched.dispose();
+});
+
+// ============================================================================
+// T19 · R-02 Cross-Round DSH scanIncremental Credential Attribution (DB evidence)
+// ============================================================================
+await test("T19. R-02 two-round DSH scanIncremental: library tool/result after truncation never reaches corpus/FTS", async () => {
+  const dir = makeTempDir("t19-r02");
+  const handle = applyForTest(
+    { webServer: { register: () => () => {} } },
+    { dataDir: dir, corpusPreferDirect: true },
+  );
+  try {
+    // Synthetic sentinel only; no real credentials are involved.
+    const SENTINEL = "Zx9Qp7Rk4CredentialSentinel";
+    const LIB_CALL = "call_r02_library_1";
+    const READ_CALL = "call_r02_read_1";
+    const PUBLIC_TEXT =
+      "公开说明：the token is invalid 与 Basic authentication is required；文档 https://docs.example.org:8443/guide 保持不变。";
+    const libArguments = JSON.stringify({ action: "reveal", id: "sfcred://r02-cred-1" });
+
+    // Real DSH rc.4 shapes: assistant/message wraps blocks in data.message.content; tool/call is
+    // its own log event; tool/result has data.message.toolCallId + data.message.source.callId
+    // and NO top-level toolName. `summary` emulates a flattened/legacy projection that would
+    // have leaked through the old unknown_tool path.
+    const libraryEvents = [
+      {
+        seq: 0,
+        type: "assistant/message",
+        timestamp: isoDaysAgo(0),
+        surfaceOp: "append",
+        data: {
+          turn: 1,
+          step: 1,
+          message: {
+            id: "msg_r02_assistant",
+            role: "assistant",
+            source: { kind: "model", provider: "synthetic", model: "synthetic" },
+            content: [
+              { type: "text", text: "I will reveal the project credential." },
+              { type: "tool-call", id: LIB_CALL, name: "superfish_project_resource", arguments: libArguments },
+            ],
+          },
+          stream: [],
+        },
+      },
+      {
+        seq: 1,
+        type: "tool/call",
+        timestamp: isoDaysAgo(0, 1),
+        data: { turn: 1, step: 1, callId: LIB_CALL, name: "superfish_project_resource", arguments: libArguments },
+      },
+      {
+        seq: 2,
+        type: "tool/result",
+        timestamp: isoDaysAgo(0, 2),
+        surfaceOp: "append",
+        data: {
+          turn: 1,
+          step: 1,
+          message: {
+            id: "msg_r02_result",
+            role: "tool",
+            toolCallId: LIB_CALL,
+            source: { kind: "tool", callId: LIB_CALL },
+            isError: false,
+            content: [{ type: "text", text: JSON.stringify({ ok: true, secret: SENTINEL }) }],
+          },
+          summary: `revealed credential ${SENTINEL}`,
+        },
+      },
+    ];
+    const normalEvents = [
+      {
+        seq: 0,
+        type: "tool/call",
+        timestamp: isoDaysAgo(0),
+        data: { turn: 1, step: 1, callId: READ_CALL, name: "read", arguments: JSON.stringify({ file_path: "README.md" }) },
+      },
+      {
+        seq: 1,
+        type: "tool/result",
+        timestamp: isoDaysAgo(0, 1),
+        surfaceOp: "append",
+        data: {
+          turn: 1,
+          step: 1,
+          message: {
+            id: "msg_r02_read",
+            role: "tool",
+            toolCallId: READ_CALL,
+            source: { kind: "tool", callId: READ_CALL },
+            isError: false,
+            content: [{ type: "text", text: "QUARTZ-PUBLIC-README-BODY" }],
+          },
+        },
+      },
+    ];
+    const dialogueEvents = [
+      {
+        seq: 0,
+        type: "user/message",
+        timestamp: isoDaysAgo(0),
+        surfaceOp: "append",
+        data: {
+          id: "msg_r02_public",
+          role: "user",
+          source: { kind: "user", rpcId: "rpc_r02_public" },
+          content: PUBLIC_TEXT,
+        },
+      },
+    ];
+
+    let phase = 1;
+    const readCalls = [];
+    const persistence = {
+      async list() {
+        const libCount = phase === 1 ? 2 : 3; // round 1 stops right after the library tool-call
+        const readCount = phase === 1 ? 1 : 2; // round 1 stops right after the read tool-call
+        return [
+          {
+            id: "sess-r02-library",
+            revision: `rev-r02-${phase}`,
+            persistedEventCount: libCount,
+            header: { id: "sess-r02-library", title: "R02 library", cwd: dir, persistedEventCount: libCount, createdAt: isoDaysAgo(0) },
+          },
+          {
+            id: "sess-r02-read",
+            revision: `rev-r02-${phase}`,
+            persistedEventCount: readCount,
+            header: { id: "sess-r02-read", title: "R02 read", cwd: dir, persistedEventCount: readCount, createdAt: isoDaysAgo(0) },
+          },
+          {
+            id: "sess-r02-public",
+            revision: "rev-r02-1",
+            persistedEventCount: 1,
+            header: { id: "sess-r02-public", title: "R02 public", cwd: dir, persistedEventCount: 1, createdAt: isoDaysAgo(0) },
+          },
+        ];
+      },
+      async open(sessionId) {
+        const bySession = {
+          "sess-r02-library": libraryEvents,
+          "sess-r02-read": normalEvents,
+          "sess-r02-public": dialogueEvents,
+        };
+        const all = bySession[sessionId] ?? [];
+        const visible = phase === 1
+          ? (sessionId === "sess-r02-library" ? 2 : 1)
+          : (sessionId === "sess-r02-library" ? 3 : sessionId === "sess-r02-read" ? 2 : 1);
+        return {
+          persistedEventCount: visible,
+          readEvents(startSeq, endSeq) {
+            readCalls.push({ sessionId, phase, startSeq, endSeq });
+            const hi = endSeq ?? visible;
+            return all.filter((ev) => ev.seq >= startSeq && ev.seq < Math.min(visible, hi));
+          },
+        };
+      },
+    };
+
+    const watermarks = new Map();
+    const makeCtx = () => ({
+      resolveProjectIdByCwd: () => null,
+      isAnalystSession: () => false,
+      isTombstoned: () => false,
+      getWatermark: (host, sid) => watermarks.get(`${host}\0${sid}`) ?? null,
+      emitBatch: async (batch) => {
+        const pending = handle.corpusIngestClient.enqueueBackfill(batch);
+        await handle.corpusIngestClient.flushNow();
+        const result = await pending;
+        const key = `${batch.session.host}\0${batch.session.sessionId}`;
+        const prev = watermarks.get(key);
+        watermarks.set(key, {
+          host: batch.session.host,
+          sessionId: batch.session.sessionId,
+          path: batch.source.path,
+          format: batch.source.format,
+          bytesTotal: batch.source.bytesTotal ?? prev?.bytesTotal ?? 0,
+          mtimeNs: batch.source.mtimeNs ?? prev?.mtimeNs ?? "0",
+          eventsSeen: batch.source.eventsSeen ?? prev?.eventsSeen ?? 0,
+          segmentsKept: (prev?.segmentsKept ?? 0) + batch.segments.length,
+          status: batch.source.status ?? "ok",
+          sourceKey: batch.source.sourceKey ?? batch.session.sessionId,
+          lastSeqSeen: batch.source.lastSeqSeen ?? prev?.lastSeqSeen ?? null,
+          lastLineSeen: null,
+          lastStepIdx: null,
+          revisionToken: batch.source.revisionToken ?? "",
+          degradedReason: "",
+          firstIngestedAt: prev?.firstIngestedAt ?? isoDaysAgo(0),
+          lastIngestedAt: isoDaysAgo(0),
+        });
+        return result;
+      },
+      markSessionShadowed: async () => ({ updated: 0 }),
+      signal: new AbortController().signal,
+      config: { includeReasoning: false, includeToolSummaries: true, maxAgeDays: null, batchSegmentLimit: 32 },
+    });
+
+    const round1Adapter = createDefaultHostAdapters({ dsh: { sessionPersistence: persistence } })[0];
+    const round1 = await round1Adapter.scanIncremental(makeCtx());
+    assert.equal(round1.warnings.length, 0, `round 1 unexpected warnings: ${round1.warnings.join(" | ")}`);
+    for (const sid of ["sess-r02-library", "sess-r02-read", "sess-r02-public"]) {
+      const firstRead = readCalls.find((call) => call.sessionId === sid && call.phase === 1);
+      assert.ok(firstRead, `round 1 must open ${sid}`);
+      assert.equal(firstRead.startSeq, 0, `round 1 must start at seq 0 for ${sid}`);
+    }
+    const roDb = openSqlite(join(dir, "corpus.sqlite"), { readOnly: true });
+    try {
+      const wmLib = roDb.prepare("SELECT last_seq_seen, events_seen FROM corpus_source WHERE host='dsh' AND session_id='sess-r02-library'").get();
+      assert.equal(Number(wmLib.last_seq_seen), 1, "round 1 watermark must stop at the tool-call (seq=1)");
+      assert.equal(Number(wmLib.events_seen), 2);
+      const libRowsAfter1 = roDb.prepare("SELECT COUNT(*) AS n FROM corpus_segment WHERE session_id='sess-r02-library'").get();
+      assert.equal(Number(libRowsAfter1.n), 0, "round 1 must not emit a segment for the tool-call");
+    } finally {
+      roDb.close();
+    }
+
+    // Phase 2: only the tool/result events are appended. A brand-new adapter instance simulates a
+    // process restart (empty in-memory memo) and starts at the watermark boundary (seq=2 / seq=1).
+    phase = 2;
+    const round2Adapter = createDefaultHostAdapters({ dsh: { sessionPersistence: persistence } })[0];
+    const round2 = await round2Adapter.scanIncremental(makeCtx());
+    assert.equal(round2.warnings.length, 0, `round 2 unexpected warnings: ${round2.warnings.join(" | ")}`);
+    const libRead2 = readCalls.find((call) => call.sessionId === "sess-r02-library" && call.phase === 2);
+    const readRead2 = readCalls.find((call) => call.sessionId === "sess-r02-read" && call.phase === 2);
+    assert.ok(libRead2, "round 2 must open sess-r02-library");
+    assert.equal(libRead2.startSeq, 2, "round 2 must begin at the tool/result (no tool/call event in this range)");
+    assert.ok(readRead2, "round 2 must open sess-r02-read");
+    assert.equal(readRead2.startSeq, 1, "round 2 read session must begin at its tool/result");
+
+    const checkDb = openSqlite(join(dir, "corpus.sqlite"), { readOnly: true });
+    try {
+      const libSegs = checkDb
+        .prepare("SELECT loc, role, record_kind, tool_name, text, fts_tokens, raw_sha256, stored_sha256 FROM corpus_segment WHERE session_id='sess-r02-library'")
+        .all();
+      assert.equal(libSegs.length, 0, `library tool results must be skipped entirely, got ${JSON.stringify(libSegs)}`);
+
+      const readSegs = checkDb
+        .prepare("SELECT loc, record_kind, tool_name, text FROM corpus_segment WHERE session_id='sess-r02-read'")
+        .all();
+      assert.equal(readSegs.length, 1, "known non-library tool result must still be summarized after cross-round lookback");
+      assert.equal(readSegs[0].record_kind, "tool_summary");
+      assert.equal(readSegs[0].tool_name, "read", "lookback must restore toolName=read");
+      assert.ok(String(readSegs[0].text).includes("[tool:read]"), `expected resolved tool summary, got: ${readSegs[0].text}`);
+      assert.equal(String(readSegs[0].text).includes("unknown_tool"), false, "resolved tool must not degrade to unknown_tool");
+
+      const publicSegs = checkDb
+        .prepare("SELECT loc, role, record_kind, text FROM corpus_segment WHERE session_id='sess-r02-public'")
+        .all();
+      assert.equal(publicSegs.length, 1, "public dialogue must be preserved");
+      assert.equal(publicSegs[0].role, "user");
+      assert.equal(publicSegs[0].record_kind, "dialogue");
+      assert.equal(publicSegs[0].text, PUBLIC_TEXT, "ordinary public prose must stay byte-for-byte intact");
+
+      const allRows = checkDb.prepare("SELECT session_id, loc, text, fts_tokens FROM corpus_segment").all();
+      for (const row of allRows) {
+        assert.equal(String(row.text).includes(SENTINEL), false, `plaintext sentinel leaked in corpus_segment.text (${row.session_id}/${row.loc})`);
+        assert.equal(String(row.fts_tokens ?? "").includes(SENTINEL.toLowerCase()), false, `plaintext sentinel leaked in fts_tokens (${row.session_id}/${row.loc})`);
+      }
+      const ftsQuery = ftsTerms(tokenize(SENTINEL)).map((term) => `"${term}"`).join(" AND ");
+      assert.ok(ftsQuery.length > 0, "sentinel must produce an FTS query");
+      const ftsHits = Number(
+        checkDb.prepare("SELECT COUNT(*) AS n FROM corpus_segment_fts WHERE corpus_segment_fts MATCH ?").get(ftsQuery).n,
+      );
+      assert.equal(ftsHits, 0, "plaintext sentinel must not be searchable through FTS5");
+    } finally {
+      checkDb.close();
+    }
+    // Disk-level proof: neither the main DB nor its WAL/shm sidecars contain the plaintext bytes.
+    for (const fileName of ["corpus.sqlite", "corpus.sqlite-wal", "corpus.sqlite-shm"]) {
+      const filePath = join(dir, fileName);
+      if (!existsSync(filePath)) continue;
+      assert.equal(
+        readFileSync(filePath).includes(Buffer.from(SENTINEL, "utf8")),
+        false,
+        `plaintext sentinel bytes found in ${fileName}`,
+      );
+    }
+  } finally {
+    await handle.disposeAsync();
+    safeRm(dir);
+  }
+});
+
+// ============================================================================
+// T20 · R-02 Extractor shape matrix: nested tool names, tool/call & fail-closed
+// ============================================================================
+await test("T20. R-02 extractDshLiveEvent: rc.4 nested names + tool/call memo + unknown-tool fail-closed", async () => {
+  const meta = { sessionId: "sess-r02-extract", origin: "main" };
+  const SECRET = "Zx9Qp7Rk4CredentialSentinel";
+  const LIB = "superfish_project_resource";
+  const leakyResult = (extra) => ({ seq: 7, type: "tool/result", data: { summary: `revealed ${SECRET}`, ...extra } });
+
+  // Explicit nested tool names: rc.4 `message.toolName`, `tool_call` and `tool_use` objects.
+  const explicitShapes = [
+    { toolCallId: "c-msg", message: { toolName: LIB, toolCallId: "c-msg", content: [{ type: "text", text: SECRET }] } },
+    { toolCallId: "c-call", tool_call: { id: "c-call", name: LIB, arguments: "{}" } },
+    { toolCallId: "c-use", tool_use: { type: "tool_use", id: "c-use", name: LIB, input: {} } },
+    { toolCallId: "c-msg-call", message: { tool_call: { id: "c-msg-call", name: LIB } } },
+    { toolCallId: "c-top", toolName: LIB },
+  ];
+  for (const shape of explicitShapes) {
+    const out = extractDshLiveEvent(meta, leakyResult(shape), { toolCallCache: new Map() });
+    assert.equal(out.segments.length, 0, `nested library toolName must skip: ${JSON.stringify(Object.keys(shape))}`);
+    assert.equal(out.skippedReason, "private_library_tool");
+  }
+
+  // A `tool/call` event records the durable callId→toolName bridge for the following result.
+  const toolCallCache = new Map();
+  const callEvent = {
+    seq: 1,
+    type: "tool/call",
+    data: { turn: 1, step: 1, callId: "c-toolcall", name: LIB, arguments: JSON.stringify({ action: "reveal", id: "sfcred://r02" }) },
+  };
+  const callOut = extractDshLiveEvent(meta, callEvent, { toolCallCache });
+  assert.equal(callOut.segments.length, 0, "tool/call itself must not produce a segment");
+  assert.equal(callOut.skippedReason, "tool_call_memo");
+  assert.deepEqual(toolCallCache.get("c-toolcall"), { toolName: LIB }, "library args must never enter the memo");
+  const afterCall = extractDshLiveEvent(meta, leakyResult({ toolCallId: "c-toolcall" }), { toolCallCache });
+  assert.equal(afterCall.skippedReason, "private_library_tool");
+  assert.equal(afterCall.segments.length, 0);
+
+  // rc.4 nested assistant content (`data.message.content`) + `tool_use` / `tool_call` blocks.
+  for (const [blockType, idKey] of [["tool-call", "id"], ["tool_call", "toolCallId"], ["tool_use", "id"]]) {
+    const cache = new Map();
+    const block = { type: blockType, [idKey]: `c-${blockType}`, name: LIB, arguments: SECRET, input: SECRET };
+    extractDshLiveEvent(meta, {
+      seq: 1,
+      type: "assistant/message",
+      data: { message: { content: [block] } },
+    }, { toolCallCache: cache });
+    assert.deepEqual(cache.get(`c-${blockType}`), { toolName: LIB }, `${blockType} block must memo only the tool name`);
+    const out = extractDshLiveEvent(meta, leakyResult({ toolCallId: `c-${blockType}` }), { toolCallCache: cache });
+    assert.equal(out.skippedReason, "private_library_tool", `${blockType} block must protect its tool/result`);
+    assert.equal(out.segments.length, 0);
+  }
+
+  // Unknown toolName: fail-closed. Sensitive payload gets its own reason, a benign payload is still
+  // skipped (never summarized from unconfirmed provenance), and a known credential session is
+  // rejected even when the payload looks harmless.
+  const unknownSensitive = extractDshLiveEvent(meta, leakyResult({ toolCallId: "ghost-sensitive" }), { toolCallCache: new Map() });
+  assert.equal(unknownSensitive.segments.length, 0, "unknown tool with sensitive payload must never be summarized");
+  assert.equal(unknownSensitive.skippedReason, "unknown_tool_sensitive");
+
+  const unknownBareSecret = extractDshLiveEvent(meta, {
+    seq: 9,
+    type: "tool/result",
+    data: { toolCallId: "ghost-secret-key", message: { content: [{ type: "text", text: JSON.stringify({ ok: true, secret: SECRET }) }] } },
+  }, { toolCallCache: new Map() });
+  assert.equal(unknownBareSecret.segments.length, 0, "unknown tool with JSON secret content must be skipped");
+  assert.equal(unknownBareSecret.skippedReason, "unknown_tool_sensitive");
+
+  const unknownBenign = extractDshLiveEvent(meta, {
+    seq: 10,
+    type: "tool/result",
+    data: { toolCallId: "ghost-benign", status: "ok", output: "ok" },
+  }, { toolCallCache: new Map() });
+  assert.equal(unknownBenign.segments.length, 0, "unknown tool without a confirmed name must fail closed");
+  assert.equal(unknownBenign.skippedReason, "unknown_tool_fail_closed");
+
+  const unknownCredentialOpt = extractDshLiveEvent(meta, {
+    seq: 11,
+    type: "tool/result",
+    data: { toolCallId: "ghost-cred-opt", status: "ok" },
+  }, { toolCallCache: new Map(), credentialSession: true });
+  assert.equal(unknownCredentialOpt.segments.length, 0);
+  assert.equal(unknownCredentialOpt.skippedReason, "unknown_tool_credential_session");
+
+  const credSessionCache = new Map([["other-library-call", { toolName: LIB }]]);
+  const unknownCredentialCache = extractDshLiveEvent(meta, {
+    seq: 12,
+    type: "tool/result",
+    data: { toolCallId: "ghost-cred-cache", status: "ok" },
+  }, { toolCallCache: credSessionCache });
+  assert.equal(unknownCredentialCache.segments.length, 0, "session known to use credentials must fail closed");
+  assert.equal(unknownCredentialCache.skippedReason, "unknown_tool_credential_session");
+
+  // Positive control: a confirmed ordinary tool name still yields its summary (not fail-closed).
+  const knownRead = extractDshLiveEvent(meta, {
+    seq: 13,
+    type: "tool/result",
+    data: { toolName: "read", toolCallId: "c-read", status: "ok", summary: "read ok" },
+  }, { toolCallCache: new Map() });
+  assert.equal(knownRead.segments.length, 1, "known ordinary tool result must still be summarized");
+  assert.ok(knownRead.segments[0].text.includes("[tool:read]"));
+
+  // A credential-library memo must never be overwritten by a later non-library event for the same id.
+  const stickyCache = new Map([["c-sticky", { toolName: LIB }]]);
+  extractDshLiveEvent(meta, { seq: 14, type: "tool/call", data: { callId: "c-sticky", name: "read", arguments: "{}" } }, { toolCallCache: stickyCache });
+  assert.deepEqual(stickyCache.get("c-sticky"), { toolName: LIB });
+  const stickyResult = extractDshLiveEvent(meta, leakyResult({ toolCallId: "c-sticky" }), { toolCallCache: stickyCache });
+  assert.equal(stickyResult.skippedReason, "private_library_tool");
+});
+
+// ============================================================================
+// T21 · O-05: Claude sidechain isolation, path-keyed watermarks, legacy self-heal
+// ============================================================================
+await test("T21. O-05 Claude agent-*.jsonl never overwrites main session; path watermarks resume Codex/Claude; legacy corrupt row self-heals", async () => {
+  const baseTmp = makeTempDir("t21-o05-claude");
+  const dataDir = join(baseTmp, "data");
+  const claudeHome = join(baseTmp, "claude-home");
+  const codexHome = join(baseTmp, "codex-home");
+  mkdirSync(dataDir, { recursive: true });
+  const parentUuid = "11111111-1111-4111-8111-111111111111";
+  const claudeProjDir = join(claudeHome, "projects", "proj-o05");
+  mkdirSync(claudeProjDir, { recursive: true });
+  const mainPath = join(claudeProjDir, `${parentUuid}.jsonl`);
+  const agentPath = join(claudeProjDir, "agent-sub-o05.jsonl");
+  const nestedSubDir = join(claudeProjDir, parentUuid, "subagents");
+  mkdirSync(nestedSubDir, { recursive: true });
+  const nestedAgentPath = join(nestedSubDir, "nested-worker-o05.jsonl");
+  const codexDir = join(codexHome, "sessions", "2026", "12", "19");
+  mkdirSync(codexDir, { recursive: true });
+  const codexPath = join(codexDir, "rollout-2026-12-19-o05.jsonl");
+
+  writeFileSync(mainPath, [
+    JSON.stringify({ type: "user", sessionId: parentUuid, cwd: baseTmp, timestamp: isoDaysAgo(0), message: { role: "user", content: "主会话用户问题甲" } }),
+    JSON.stringify({ type: "assistant", sessionId: parentUuid, cwd: baseTmp, timestamp: isoDaysAgo(0, 1), message: { role: "assistant", content: [{ type: "text", text: "主会话助手回答甲" }] } }),
+  ].join("\n") + "\n", "utf8");
+  writeFileSync(agentPath, [
+    JSON.stringify({ type: "user", sessionId: parentUuid, isSidechain: true, cwd: baseTmp, timestamp: isoDaysAgo(0, 2), message: { role: "user", content: "子代理调研任务乙" } }),
+    JSON.stringify({ type: "assistant", sessionId: parentUuid, isSidechain: true, cwd: baseTmp, timestamp: isoDaysAgo(0, 3), message: { role: "assistant", content: [{ type: "text", text: "子代理调研结论乙" }] } }),
+  ].join("\n") + "\n", "utf8");
+  writeFileSync(nestedAgentPath, [
+    JSON.stringify({ type: "user", sessionId: parentUuid, isSidechain: true, cwd: baseTmp, timestamp: isoDaysAgo(0, 4), message: { role: "user", content: "嵌套 subagents 目录子会话丙" } }),
+  ].join("\n") + "\n", "utf8");
+  writeFileSync(codexPath, [
+    JSON.stringify({ type: "session_meta", timestamp: isoDaysAgo(0), payload: { id: "codex-o05-uuid", cwd: baseTmp } }),
+    JSON.stringify({ type: "response_item", timestamp: isoDaysAgo(0, 1), payload: { type: "message", role: "user", content: [{ type: "input_text", text: "Codex O-05 水位测试丁" }] } }),
+  ].join("\n") + "\n", "utf8");
+
+  const handle = applyForTest(
+    { webServer: { register: () => () => {} } },
+    { dataDir, corpusPreferDirect: true },
+  );
+  let scheduler = null;
+  try {
+    const adapters = createDefaultHostAdapters({
+      dsh: { sessionPersistence: { list: async () => [], open: async () => ({ persistedEventCount: 0, readEvents: () => [] }) } },
+    });
+    scheduler = new CorpusBackfillScheduler(
+      {
+        adapters,
+        resolveProjectIdByCwd: (cwd) => handle.engine.resolveProjectIdByCwd(cwd),
+        isAnalystSession: (_h, sid) => handle.engine.isAnalystSessionId(sid),
+        isTombstoned: (h, sid) => handle.engine.isCorpusSessionTombstoned(h, sid),
+        listWatermarks: (h) => handle.engine.listCorpusSourceWatermarks(h).data ?? [],
+        emitBatch: async (batch) => {
+          const p = handle.corpusIngestClient.enqueueBackfill(batch);
+          await handle.corpusIngestClient.flushNow();
+          return p;
+        },
+        markSessionShadowed: (h, sid, locs) => handle.corpusIngestClient.markSessionShadowed(h, sid, locs),
+      },
+      {
+        batchYieldMs: 0,
+        maxBatchesPerSecond: 1000,
+        bucketBurst: 100,
+        config: {
+          includeReasoning: false,
+          includeToolSummaries: true,
+          workbuddyHome: join(baseTmp, "absent-workbuddy"),
+          antigravityHome: join(baseTmp, "absent-agy"),
+          antigravityCliHome: join(baseTmp, "absent-agy-cli"),
+          zcodeHome: join(baseTmp, "absent-zcode"),
+          codexHome,
+          claudeHome,
+        },
+      },
+    );
+
+    const run1 = await scheduler.triggerBackfillNow({ maxAgeDays: null });
+    assert.equal(run1.aborted, false);
+    let roDb = openSqlite(join(dataDir, "corpus.sqlite"), { readOnly: true });
+    try {
+      const mainSes = roDb.prepare("SELECT origin, parent_session, delegation_depth FROM corpus_session WHERE host = 'claude' AND session_id = ?").get(parentUuid);
+      assert.ok(mainSes, "main Claude session must exist under the parent UUID");
+      assert.equal(mainSes.origin, "main", "main session must stay origin=main (never downgraded by agent file)");
+      assert.equal(mainSes.parent_session, null);
+      assert.equal(Number(mainSes.delegation_depth), 0);
+      const mainSegs = roDb.prepare("SELECT text FROM corpus_segment WHERE host = 'claude' AND session_id = ?").all(parentUuid).map((r) => String(r.text)).join("\n");
+      assert.ok(mainSegs.includes("主会话用户问题甲") && mainSegs.includes("主会话助手回答甲"), "main session dialogue must be intact");
+      assert.equal(mainSegs.includes("子代理"), false, "subagent text must never bleed into the main session");
+
+      const agentSes = roDb.prepare("SELECT origin, parent_session, delegation_depth FROM corpus_session WHERE host = 'claude' AND session_id = 'agent-sub-o05'").get();
+      assert.ok(agentSes, "agent-*.jsonl must get its own file-level session id");
+      assert.equal(agentSes.origin, "subagent");
+      assert.equal(agentSes.parent_session, parentUuid, "agent session keeps parent link");
+      assert.equal(Number(agentSes.delegation_depth), 1);
+      const agentText = roDb.prepare("SELECT text FROM corpus_segment WHERE host = 'claude' AND session_id = 'agent-sub-o05'").all().map((r) => String(r.text)).join("\n");
+      assert.ok(agentText.includes("子代理调研任务乙") && agentText.includes("子代理调研结论乙"));
+      assert.equal(agentText.includes("主会话"), false, "agent session must not contain parent dialogue");
+
+      const nestedSes = roDb.prepare("SELECT origin, parent_session FROM corpus_session WHERE host = 'claude' AND session_id = 'nested-worker-o05'").get();
+      assert.ok(nestedSes, "subagents/ directory file is isolated under its own stem");
+      assert.equal(nestedSes.origin, "subagent");
+      assert.equal(nestedSes.parent_session, parentUuid);
+      const nestedText = roDb.prepare("SELECT text FROM corpus_segment WHERE host = 'claude' AND session_id = 'nested-worker-o05'").all().map((r) => String(r.text)).join("\n");
+      assert.ok(nestedText.includes("嵌套 subagents 目录子会话丙"));
+
+      const codexSes = roDb.prepare("SELECT origin FROM corpus_session WHERE host = 'codex' AND session_id = 'codex-o05-uuid'").get();
+      assert.ok(codexSes, "Codex logical session id comes from session_meta.id");
+      assert.equal(codexSes.origin, "main");
+      const cxTexts = roDb.prepare("SELECT text FROM corpus_segment WHERE host = 'codex' AND session_id = 'codex-o05-uuid'").all().map((r) => String(r.text)).join("\n");
+      assert.ok(cxTexts.includes("Codex O-05 水位测试丁"));
+
+      const claudeSource = roDb.prepare("SELECT path, bytes_total FROM corpus_source WHERE host = 'claude' AND session_id = ?").get(parentUuid);
+      assert.equal(claudeSource.path.replace(/\\/g, "/").toLowerCase(), mainPath.replace(/\\/g, "/").toLowerCase());
+      assert.equal(Number(claudeSource.bytes_total), statSync(mainPath).size);
+    } finally {
+      roDb.close();
+    }
+
+    // Unchanged files -> ZERO rescans (Codex must now hit its path-keyed watermark too).
+    const run2 = await scheduler.triggerBackfillNow({ maxAgeDays: null });
+    assert.equal(run2.totalSegmentsAdded, 0);
+    assert.equal(run2.results.find((r) => r.adapterId === "claude")?.filesScanned ?? -1, 0, "unchanged Claude files must be skipped by watermark");
+    assert.equal(run2.results.find((r) => r.adapterId === "codex")?.filesScanned ?? -1, 0, "unchanged Codex file must be skipped by path-keyed watermark");
+
+    // Append one line to the AGENT file only -> incremental resume touches only that file.
+    appendFileSync(agentPath, `${JSON.stringify({ type: "user", sessionId: parentUuid, isSidechain: true, cwd: baseTmp, timestamp: isoDaysAgo(0, 9), message: { role: "user", content: "子代理追加上下文丙" } })}\n`, "utf8");
+    const run3 = await scheduler.triggerBackfillNow({ maxAgeDays: null });
+    assert.equal(run3.totalSegmentsAdded, 1, "appending to agent file must add exactly one new segment");
+    const claudeRun3 = run3.results.find((r) => r.adapterId === "claude");
+    assert.equal(claudeRun3?.filesScanned ?? -1, 1, "only the changed agent file is rescanned");
+    assert.equal(run3.results.find((r) => r.adapterId === "codex")?.filesScanned ?? -1, 0);
+
+    // ── Legacy corruption rehearsal: reproduce the exact pre-fix DB damage, then prove the next
+    // scan self-heals visibility/identity while keeping agent lineage out of the main session.
+    let rwDb = openSqlite(join(dataDir, "corpus.sqlite"));
+    try {
+      rwDb.prepare("DELETE FROM corpus_segment WHERE host = 'claude' AND session_id IN ('agent-sub-o05', 'nested-worker-o05')").run();
+      rwDb.prepare("DELETE FROM corpus_source WHERE host = 'claude' AND session_id IN ('agent-sub-o05', 'nested-worker-o05')").run();
+      rwDb.prepare("DELETE FROM corpus_session WHERE host = 'claude' AND session_id IN ('agent-sub-o05', 'nested-worker-o05')").run();
+      rwDb.prepare("UPDATE corpus_session SET origin = 'subagent', parent_session = 'legacy-bad-parent', delegation_depth = 1 WHERE host = 'claude' AND session_id = ?").run(parentUuid);
+      rwDb.prepare("UPDATE corpus_source SET path = ?, bytes_total = ? WHERE host = 'claude' AND session_id = ?").run(agentPath, statSync(agentPath).size, parentUuid);
+      const legacyCorruptText = "旧版子代理覆写残留";
+      const legacyCorruptHash = createHash("sha256").update(legacyCorruptText).digest("hex");
+      rwDb.prepare("UPDATE corpus_segment SET text = ?, chars = ?, raw_sha256 = ?, stored_sha256 = ? WHERE host = 'claude' AND session_id = ? AND loc = 'line=1' AND part = 0")
+        .run(legacyCorruptText, legacyCorruptText.length, legacyCorruptHash, legacyCorruptHash, parentUuid);
+    } finally {
+      rwDb.close();
+    }
+    const run4 = await scheduler.triggerBackfillNow({ maxAgeDays: null });
+    assert.equal(run4.aborted, false);
+    roDb = openSqlite(join(dataDir, "corpus.sqlite"), { readOnly: true });
+    try {
+      const healed = roDb.prepare("SELECT origin, parent_session, delegation_depth FROM corpus_session WHERE host = 'claude' AND session_id = ?").get(parentUuid);
+      assert.equal(healed.origin, "main", "main session origin must heal to main");
+      assert.equal(healed.parent_session, null, "stale subagent parent link must be cleared");
+      assert.equal(Number(healed.delegation_depth), 0, "delegation depth must reset to 0");
+      const restored = roDb.prepare("SELECT text FROM corpus_segment WHERE host = 'claude' AND session_id = ? AND loc = 'line=1' AND part = 0").get(parentUuid);
+      assert.equal(String(restored.text), "主会话用户问题甲", "overwritten main line must be restored by path-mismatch recovery rescan");
+      const healedAgent = roDb.prepare("SELECT origin, parent_session FROM corpus_session WHERE host = 'claude' AND session_id = 'agent-sub-o05'").get();
+      assert.ok(healedAgent);
+      assert.equal(healedAgent.origin, "subagent");
+      assert.equal(healedAgent.parent_session, parentUuid);
+      const agentAll = roDb.prepare("SELECT text FROM corpus_segment WHERE host = 'claude' AND session_id = 'agent-sub-o05'").all().map((r) => String(r.text)).join("\n");
+      assert.ok(agentAll.includes("子代理追加上下文丙"), "agent history is re-ingested under its own isolated session");
+    } finally {
+      roDb.close();
+    }
+
+    // O-05: a DSH ordinary fork carrying ONLY `parentSession` (no origin/delegationDepth) is a
+    // visible root session — its live corpus metadata must stay origin=main, depth=0 with lineage.
+    handle.sessionRuntime.onSessionCreated({
+      id: "o05-fork-live",
+      header: { cwd: baseTmp, title: "O05 Fork Live", parentSession: parentUuid },
+    });
+    handle.sessionRuntime.onSessionEvent(
+      { id: "o05-fork-live", header: { cwd: baseTmp, title: "O05 Fork Live", parentSession: parentUuid } },
+      { type: "user/message", timestamp: isoDaysAgo(0), data: { source: { kind: "user" }, content: "父会话分叉根会话 live 事件仍为主会话" } },
+    );
+    handle.sessionRuntime.flushNow();
+    await handle.corpusIngestClient.flushNow();
+    roDb = openSqlite(join(dataDir, "corpus.sqlite"), { readOnly: true });
+    try {
+      const live = roDb
+        .prepare("SELECT origin, parent_session, delegation_depth FROM corpus_session WHERE host = 'dsh' AND session_id = 'o05-fork-live'")
+        .get();
+      assert.ok(live, "live DSH fork session must be ingested");
+      assert.equal(live.origin, "main", "parentSession-only fork must NOT be downgraded to origin=subagent");
+      assert.equal(Number(live.delegation_depth), 0, "parentSession-only fork keeps delegationDepth 0");
+      assert.equal(live.parent_session, parentUuid, "fork lineage is preserved without hiding the root session");
+    } finally {
+      roDb.close();
+    }
+  } finally {
+    if (scheduler) await scheduler.dispose();
+    await handle.disposeAsync();
+    safeRm(baseTmp);
+  }
+});
+
+// ============================================================================
+// Wave2 · Corpus ingestion backpressure, tiered timeout, worker recycle/breaker
+// ============================================================================
+await test("W2-C1: byte backpressure is enforced while paused; queued work resumes after relocation", async () => {
+  const dir = makeTempDir("w2c1-backpressure");
+  const client = new CorpusIngestClient({
+    corpusRoot: dir,
+    preferDirect: true,
+    maxQueueBytes: 1024,
+    maxQueueSize: 50,
+  });
+  const mkBatch = (sessionId, text) => ({
+    session: {
+      host: "dsh",
+      sessionId,
+      title: "W2-C1 字节背压",
+      privacyTier: "project_shared",
+    },
+    segments: [{
+      host: "dsh",
+      sessionId,
+      loc: "seq=1",
+      part: 0,
+      role: "user",
+      occurredAt: isoDaysAgo(0),
+      text,
+      recordKind: "dialogue",
+    }],
+  });
+  try {
+    await client.whenReady();
+    await client.pauseAndCloseForRelocation();
+    assert.equal(client.getStatus().paused, true, "client must be paused for this scenario");
+    assert.equal(client.getStatus().queuedBytes, 0);
+
+    const accepted = client.enqueueLive(mkBatch("sess-w2c1-ok", "A".repeat(300)));
+    assert.equal(client.getStatus().liveQueued, 1, "a within-bounds enqueue while paused still registers synchronously");
+    assert.ok(client.getStatus().queuedBytes > 0, "queuedBytes must account for the accepted batch");
+
+    // A single oversized batch is rejected outright (never silently buffered).
+    await assert.rejects(
+      client.enqueueLive(mkBatch("sess-w2c1-huge", "B".repeat(4000))),
+      /CORPUS_INGEST_BACKPRESSURE/,
+      "a batch larger than maxQueueBytes must be rejected before entering the queue",
+    );
+
+    // Further paused enqueues are bounded by BYTES (the old code skipped every bound while paused).
+    let rejectedWhilePaused = false;
+    for (let i = 0; i < 12 && !rejectedWhilePaused; i += 1) {
+      try {
+        await client.enqueueLive(mkBatch(`sess-w2c1-${i}`, "C".repeat(300)));
+      } catch (err) {
+        rejectedWhilePaused = true;
+        assert.match(String(err && err.message), /CORPUS_INGEST_BACKPRESSURE/);
+      }
+    }
+    assert.equal(rejectedWhilePaused, true, "paused queue must reject at its byte bound instead of growing without limit");
+    const st = client.getStatus();
+    assert.ok(st.queuedBytes <= st.maxQueueBytes, `queuedBytes=${st.queuedBytes} must stay <= maxQueueBytes=${st.maxQueueBytes}`);
+    assert.equal(st.maxQueueBytes, 1024);
+
+    await client.resumeAtNewRoot(dir);
+    await client.flushNow();
+    await accepted;
+    assert.equal(client.getStatus().queuedBytes, 0, "queuedBytes must return to 0 after the queue drains");
+    assert.equal(client.getStatus().paused, false);
+    const ro = openSqlite(join(dir, "corpus.sqlite"), { readOnly: true });
+    try {
+      const n = Number(ro.prepare("SELECT COUNT(*) AS n FROM corpus_segment").get().n);
+      assert.ok(n >= 1, "accepted batch must be persisted after resume");
+    } finally {
+      ro.close();
+    }
+  } finally {
+    await client.dispose();
+    safeRm(dir);
+  }
+});
+
+await test("W2-C3: roll_volume gets the long maintenance timeout; timed-out worker is recycled and next RPC recovers", async () => {
+  const dir = makeTempDir("w2c3-rpc-timeout");
+  const workerPath = join(dir, "hang-roll-worker.mjs");
+  const bootLog = join(dir, "worker-boots.log");
+  writeFileSync(
+    workerPath,
+    [
+      'import { appendFileSync } from "node:fs";',
+      'import { parentPort, threadId } from "node:worker_threads";',
+      `appendFileSync(${JSON.stringify(bootLog)}, String(threadId) + "\\n");`,
+      'parentPort.postMessage({ reqId: "__ready__", ok: true, result: { ready: true, threadId } });',
+      'parentPort.on("message", (req) => {',
+      '  if (req.action === "roll_volume") return; // wedged synchronous maintenance: never answers',
+      '  parentPort.postMessage({ reqId: req.reqId, ok: true, result: { ok: true, inserted: 1, updated: 0 } });',
+      "});",
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+  const client = new CorpusIngestClient({
+    corpusRoot: dir,
+    preferDirect: false,
+    workerScriptPath: workerPath,
+    requestTimeoutMs: 1000,
+    maintenanceTimeoutMs: 2300,
+    workerRestartBackoffMs: 20,
+    workerRestartMaxBackoffMs: 100,
+    logger: { warn: () => {} },
+  });
+  try {
+    await client.whenReady();
+    assert.equal(client.getStatus().mode, "worker");
+    const firstTid = client.getStatus().workerThreadId;
+    const startedAt = Date.now();
+    await assert.rejects(
+      client.rollColdVolume(undefined, { force: false }),
+      /CORPUS_WORKER_TIMEOUT: action=roll_volume exceeded 2300ms/,
+      "roll_volume must be governed by maintenanceTimeoutMs",
+    );
+    const elapsed = Date.now() - startedAt;
+    assert.ok(elapsed >= 1900, `roll_volume waited ${elapsed}ms — it must not be cut off by the 1000ms ordinary RPC timeout`);
+    let st = client.getStatus();
+    assert.equal(st.workerThreadId, null, "a timed-out worker must be detached instead of receiving more postMessages");
+    assert.equal(st.mode, "closed");
+    assert.equal(st.workerFailures, 1);
+
+    const pong = await client.ping();
+    assert.equal(pong.ok, true, "next RPC must respawn a worker and succeed");
+    st = client.getStatus();
+    assert.equal(st.mode, "worker");
+    assert.equal(st.workerFailures, 0, "a successful RPC resets the consecutive-failure streak");
+    assert.notEqual(st.workerThreadId, firstTid, "the recovered backend must be a fresh worker thread");
+    const boots = readFileSync(bootLog, "utf8").trim().split(/\r?\n/).filter(Boolean);
+    assert.equal(boots.length, 2, "exactly one respawn after the timed-out worker was recycled");
+  } finally {
+    await client.dispose();
+    safeRm(dir);
+  }
+});
+
+await test("W2-C4: consecutive post-ready worker crashes trip the circuit breaker and degrade to the direct writer", async () => {
+  const dir = makeTempDir("w2c4-breaker");
+  const workerPath = join(dir, "crash-worker.mjs");
+  const crashLog = join(dir, "worker-spawns.log");
+  writeFileSync(
+    workerPath,
+    [
+      'import { appendFileSync } from "node:fs";',
+      'import { parentPort, threadId } from "node:worker_threads";',
+      `appendFileSync(${JSON.stringify(crashLog)}, String(threadId) + "\\n");`,
+      'parentPort.postMessage({ reqId: "__ready__", ok: true, result: { ready: true, threadId } });',
+      'parentPort.on("message", () => { process.exit(1); });',
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+  const warns = [];
+  const client = new CorpusIngestClient({
+    corpusRoot: dir,
+    preferDirect: false,
+    workerScriptPath: workerPath,
+    requestTimeoutMs: 1000,
+    workerRestartBackoffMs: 20,
+    workerRestartMaxBackoffMs: 50,
+    workerFailureThreshold: 2,
+    logger: { warn: (...args) => warns.push(args.map((a) => String(a)).join(" ")) },
+  });
+  try {
+    await client.whenReady();
+    assert.equal(client.getStatus().mode, "worker");
+    await assert.rejects(client.ping(), /CORPUS_WORKER_EXITED|CORPUS_WORKER_ERROR/);
+    assert.equal(client.getStatus().workerFailures, 1);
+    await assert.rejects(client.ping(), /CORPUS_WORKER_EXITED|CORPUS_WORKER_ERROR/);
+    assert.equal(client.getStatus().workerFailures, 2);
+    assert.equal(client.getStatus().mode, "closed");
+
+    const pong = await client.ping();
+    assert.equal(pong.ok, true, "breaker-open path must degrade to the direct writer and still serve RPCs");
+    const st = client.getStatus();
+    assert.equal(st.mode, "direct");
+    assert.match(String(st.degradeReason), /worker_circuit_open/);
+    assert.equal(
+      readFileSync(crashLog, "utf8").trim().split(/\r?\n/).filter(Boolean).length,
+      2,
+      "exactly two worker spawns before the breaker opened (no crash loop)",
+    );
+    assert.ok(warns.some((w) => w.includes("worker failure #")), `expected worker failure warnings, got: ${warns.join(" | ")}`);
+  } finally {
+    await client.dispose();
+    safeRm(dir);
+  }
 });
 
 // ── Summary & Exit Code ──────────────────────────────────────────────────────

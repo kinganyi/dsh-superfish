@@ -69,16 +69,14 @@ export function CorpusBackfillBanner(props: CorpusBackfillBannerProps): ReactNod
           }}
         >
           <span className="sf-num" style={{ color: "var(--sf-ink-2)" }}>
-            实时收录：对话 <strong>{corpusOverview.dialogueSegments}</strong> 段 · 工具摘要{" "}
-            <strong>{corpusOverview.toolSummarySegments}</strong> 段 · 会话{" "}
-            <strong>{corpusOverview.totalSessions}</strong> 个 · L2 冷分卷{" "}
-            <strong>{corpusOverview.coldVolumes.length}</strong> 个
+            已收录：对话 <strong>{corpusOverview.dialogueSegments}</strong> 条 · 会话{" "}
+            <strong>{corpusOverview.totalSessions}</strong> 个
           </span>
           <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
             <Badge tone={backfill.running ? "accent" : "ok"}>
               {backfill.running
-                ? `14 天断层补采中 ${backfill.processedFiles}/${backfill.totalFiles}`
-                : "实时收录就绪"}
+                ? `同步中 ${backfill.processedFiles}/${backfill.totalFiles}`
+                : "同步正常"}
             </Badge>
             {props.onTriggerBackfill && (
               <button
@@ -88,7 +86,7 @@ export function CorpusBackfillBanner(props: CorpusBackfillBannerProps): ReactNod
                 disabled={props.triggerBusy || backfill.running}
                 onClick={() => void props.onTriggerBackfill?.()}
               >
-                <BusyLabel busy={props.triggerBusy || backfill.running} pending="补采中…">立即补采</BusyLabel>
+                <BusyLabel busy={props.triggerBusy || backfill.running} pending="同步中…">立即同步</BusyLabel>
               </button>
             )}
           </div>
@@ -107,7 +105,7 @@ export function CorpusBackfillBanner(props: CorpusBackfillBannerProps): ReactNod
               }}
             >
               {backfill.currentAdapter ? `当前来源：${labelCorpusAdapter(backfill.currentAdapter)} · ` : ""}
-              新增 {backfill.totalSegmentsAdded} 段
+              新增 {backfill.totalSegmentsAdded} 条
               {backfill.currentFile ? ` · ${backfill.currentFile}` : ""}
             </div>
           </div>
@@ -126,12 +124,12 @@ export function CorpusBackfillBanner(props: CorpusBackfillBannerProps): ReactNod
         >
           <span>
             {backfill.lastCompletedAt
-              ? `最近补采完成：${formatIso(backfill.lastCompletedAt, "datetime")}`
-              : "仅在启动延后或手动触发时做 14 天断层补采"}
+              ? `上次同步：${formatIso(backfill.lastCompletedAt, "datetime")}`
+              : "尚未同步"}
           </span>
           {props.updatedAt && (
             <span className="sf-mono">
-              实时同步：{formatIso(props.updatedAt, "time")}
+              更新于 {formatIso(props.updatedAt, "time")}
             </span>
           )}
         </div>
@@ -163,16 +161,16 @@ export function CorpusBackfillBanner(props: CorpusBackfillBannerProps): ReactNod
       >
         <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
           <Badge tone={backfill.running ? "accent" : "ok"}>
-            {backfill.running ? "后台限流补采中" : "补采调度器就绪"}
+            {backfill.running ? `同步中 ${backfill.processedFiles}/${backfill.totalFiles}` : "同步正常"}
           </Badge>
           <span className="sf-num">
             已扫描文件 {backfill.processedFiles} / {backfill.totalFiles} · 本轮新增{" "}
-            {backfill.totalSegmentsAdded} 段
+            {backfill.totalSegmentsAdded} 条
           </span>
         </div>
         {backfill.lastCompletedAt && (
           <span style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
-            上次完成：{formatIso(backfill.lastCompletedAt, "datetime")}
+            上次同步：{formatIso(backfill.lastCompletedAt, "datetime")}
           </span>
         )}
       </div>

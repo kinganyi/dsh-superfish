@@ -2,6 +2,7 @@ import { Feedback, useFeedback } from "../components/Feedback.tsx";
 import { Glyph } from "../components/Icons.tsx";
 import { Seascape } from "../components/Seascape.tsx";
 import { SessionLog } from "./projects/SessionLog.tsx";
+import { ProjectLibrary } from "./projects/ProjectLibrary.tsx";
 import { projectStyles } from "./projects/styles.ts";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
@@ -102,6 +103,8 @@ const BOTS_BRIEF_STALE_MS = 60_000;
 
 export function ProjectsPage(props: {
   readonly requestedKey?: string | null;
+  readonly onCredential?: (id: string) => void;
+  readonly libraryItemId?: string | null;
   readonly onKeyHandled?: () => void;
   /** Keep-Alive gate: while the tab is hidden no polling / hidden refresh runs. */
   readonly isActive?: boolean;
@@ -136,6 +139,7 @@ export function ProjectsPage(props: {
   const [expandedAttentionId, setExpandedAttentionId] = useState<string | null>(null);
   // Unified Glass Drawer for all management / creation / editing actions
   const [drawerOpen, setDrawerOpen] = useState<boolean>(false);
+  const [library, setLibrary] = useState<{ projectKey: string; itemId?: string } | null>(null);
   const [drawerTab, setDrawerTab] = useState<ManageDrawerTab>("goal");
 
   // Selection changes synchronously, before its request resolves. Late detail,
@@ -444,8 +448,17 @@ export function ProjectsPage(props: {
   useEffect(() => {
     if (!props.requestedKey) return;
     setSelectedKey(props.requestedKey);
+    if (props.libraryItemId) {
+      setDrawerOpen(false);
+      setChatFocus(false);
+    }
+    setLibrary(props.libraryItemId ? { projectKey: props.requestedKey, itemId: props.libraryItemId } : null);
     props.onKeyHandled?.();
-  }, [props.requestedKey, props.onKeyHandled]);
+  }, [props.requestedKey, props.libraryItemId, props.onKeyHandled]);
+
+  useEffect(() => {
+    if (props.isActive === false) setLibrary(null);
+  }, [props.isActive]);
 
   // Remember the human's project so the next panel mount lands here directly.
   useEffect(() => {
@@ -463,7 +476,7 @@ export function ProjectsPage(props: {
       projects.map((p) => ({
         value: p.key,
         label: p.name,
-        hint: `${STATUS_ZH[p.status]?.label ?? p.status} · ${p.streamCount}线`,
+        hint: `${STATUS_ZH[p.status]?.label ?? p.status} · ${p.streamCount} 条工作线`,
       })),
     [projects],
   );
@@ -495,7 +508,7 @@ export function ProjectsPage(props: {
   });
   const pendingKrProposals = attention.pendingKrProposals;
   const ownerAttentionTotal = attention.total;
-  const attentionBreakdown = `必答 ${attention.openTickets} · 总目标草案 ${attention.pendingGoalProposals} · 待认可 KR 提案 ${attention.pendingKrProposals} · 历史待补审 ${attention.pendingLegacyKrs}`;
+  const attentionBreakdown = `必答 ${attention.openTickets} · 目标草案 ${attention.pendingGoalProposals} · 成果提案 ${attention.pendingKrProposals} · 旧版待确认 ${attention.pendingLegacyKrs}`;
 
   const activeStreams = (detail?.streams ?? []).filter((s) => s.status === "active");
   const overallProgress = project?.progress;
@@ -504,7 +517,7 @@ export function ProjectsPage(props: {
   const activePresenceCount = (detail?.presence ?? []).filter((x) => x.status === "active").length;
   const goalText = extractGoalHeadline(
     detail?.goalDoc?.content,
-    "尚未设定总目标，起草目标文档",
+    "尚未设定项目目标",
   );
   const krProjectKey = detail?.project.key ?? selectedKey;
 
@@ -547,7 +560,7 @@ export function ProjectsPage(props: {
     void runKrAction(
       `proposal-approve:${p.proposalId}`,
       () => approveKrProposal(krProjectKey, p.proposalId),
-      (data) => `已认可提案「${data.keyResult.title}」，已生成正式 KR（v${data.keyResult.version}）`,
+      (data) => `已认可「${data.keyResult.title}」`,
     );
   };
 
@@ -563,7 +576,7 @@ export function ProjectsPage(props: {
     void runKrAction(
       `legacy-adopt:${kr.krId}`,
       () => adoptLegacyKr(krProjectKey, kr.krId, buildLegacyAdoptPayload(kr)),
-      (data) => `已确认生效：「${data.keyResult.title}」成为正式 KR`,
+      (data) => `已确认生效：「${data.keyResult.title}」`,
     );
   };
 
@@ -579,7 +592,7 @@ export function ProjectsPage(props: {
     void runKrAction(
       `kr-reopen:${kr.krId}`,
       () => reopenKr(krProjectKey, kr.krId, { note: `owner_reopened_from_${kr.lifecycle}` }),
-      (data) => `已重新开启「${data.title}」，回到待交付（active）`,
+      (data) => `已重新开启「${data.title}」`,
     );
   };
 
@@ -589,7 +602,7 @@ export function ProjectsPage(props: {
       () => acceptKrDelivery(krProjectKey, kr.krId, delivery.deliveryId),
       (data) => data.achieved
         ? `已验收通过「${data.keyResult.title}」，关键成果已达成`
-        : `已验收通过该交付；「${data.keyResult.title}」仍待满足其他证据要求`,
+        : `已验收通过，「${data.keyResult.title}」还需提交其他交付物`,
     );
   };
 
@@ -597,7 +610,7 @@ export function ProjectsPage(props: {
     void runKrAction(
       `delivery-reject:${delivery.deliveryId}`,
       () => rejectKrDelivery(krProjectKey, kr.krId, delivery.deliveryId, { note: KR_DELIVERY_REJECT_NOTE }),
-      (data) => `已退回交付：「${data.keyResult.title}」进入需返工`,
+      (data) => `已退回交付，「${data.keyResult.title}」待返工`,
     );
   };
 
@@ -620,14 +633,17 @@ export function ProjectsPage(props: {
           <StatusDot tone={STATUS_ZH[project.status]?.tone ?? "neutral"}/>
           {STATUS_ZH[project.status]?.label ?? project.status}
           <span className="sf-proj-divider" />{activeStreams.length} 条工作线活跃
-          <span className="sf-proj-divider" />{activePresenceCount} 个会话在场
+          <span className="sf-proj-divider" />{activePresenceCount} 个活跃会话
           <span className="sf-proj-divider" title={attentionBreakdown}/>{ownerAttentionTotal} 项待你处理
         </>}
         actions={<>
           {projectReady && <>
             <button className="sf-btn sf-btn-sm sf-btn-primary" type="button" onClick={()=>openDrawer("goal")}><Glyph name="prefs" size={14}/>目标文档</button>
+            <button className="sf-btn sf-btn-sm" type="button" onClick={() => setLibrary({ projectKey: project.key })}>
+              <Glyph name="folder" size={14}/>项目资料{detail.libraryPending ? <span title="有新资料待确认" className="sf-mono">{detail.libraryPending}</span> : null}
+            </button>
             <button className="sf-btn sf-btn-sm" type="button" onClick={()=>openDrawer("sessions")}
-              title="管理本项目会话，认领尚未归属项目的会话">
+              title="管理项目会话">
               <Glyph name="link" size={14}/>会话归属
             </button>
             <button className="sf-btn sf-btn-sm" type="button" onClick={()=>openDrawer("roster")}><Glyph name="users" size={14}/>花名册 {memberships.filter(m=>m.status==="active").length}</button>
@@ -638,9 +654,13 @@ export function ProjectsPage(props: {
           )}
         </>} />
       {!drawerOpen && feedback}
+      {projectReady && props.isActive !== false && library?.projectKey === project.key && (
+        <ProjectLibrary key={project.projectId} projectId={project.projectId} projectName={project.name}
+          onCredential={props.onCredential} itemId={library.itemId} openSession={props.openSession} onClose={() => setLibrary(null)} />
+      )}
       {!projectReady && !error && (loading || selectedKey ?
         <div className="sf-logempty" role="status">正在同步项目与会话…</div> :
-        <div className="sf-glass sf-logempty"><Glyph name="projects" size={32}/><strong>还没有项目</strong>新建项目后，可归入已有会话，为 BOT 分配工作线并跟进任务。<button className="sf-btn sf-btn-primary" onClick={()=>openDrawer("create")}>新建项目</button></div>)}
+        <div className="sf-glass sf-logempty"><Glyph name="projects" size={32}/><strong>还没有项目</strong>创建项目以管理会话与工作线。<button className="sf-btn sf-btn-primary" onClick={()=>openDrawer("create")}>新建项目</button></div>)}
       {projectReady && (
         <div ref={projBodyRef} className="sf-proj-body" data-chat-focus={chatFocus ? "true" : undefined}>
           <div className="sf-proj-left" aria-hidden={chatFocus ? true : undefined}>
@@ -700,15 +720,15 @@ export function ProjectsPage(props: {
                   </button>
 
                   <strong style={{ fontSize: 13, fontWeight: 700 }}>关键成果 / KeyResult</strong>
-                  <CoordTag title="正式 KR = 当前有效且未删除的正式 KR（不含已退役）；仅 Owner 验收交付后才计已达成">
-                    {`正式 ${krCounts.formal} · 已达成 ${krCounts.achieved}`}
+                  <CoordTag title="仅统计已验收通过的关键成果">
+                    {`关键成果 ${krCounts.formal} · 已达成 ${krCounts.achieved}`}
                   </CoordTag>
-                  <CoordTag title="KR 提案须经 Owner 认可后才成为正式 KR">
+                  <CoordTag title="认可后生效">
                     {`待认可提案 ${pendingKrProposals}`}
                   </CoordTag>
                   {krCounts.legacy > 0 && (
-                    <CoordTag title="旧版 AI 创建的 KR 尚未经 Owner 补审：不计达成，也不计正式进度">
-                      {`历史待补审 ${krCounts.legacy}`}
+                    <CoordTag title="旧版自动生成，确认后计入进度">
+                      {`旧版待确认 ${krCounts.legacy}`}
                     </CoordTag>
                   )}
                 </div>
@@ -722,16 +742,16 @@ export function ProjectsPage(props: {
                 <div style={{ padding: "4px 13px 8px" }}>
                   {formalKrs.length === 0 && legacyKrs.length === 0 && proposedKrs.length === 0 ? (
                     <div style={{ padding: "10px 0", fontSize: 13, color: "var(--sf-ink-3)", lineHeight: 1.6 }}>
-                      还没有关键成果。AI 起草 KR 提案后会出现在这里等待你认可；正式 KR 的交付证据也可以直接在这里验收。
+                      暂无关键成果。
                     </div>
                   ) : (
                     <>
                       {proposedKrs.length > 0 && (
                         <div style={{ margin: "6px 0 2px" }}>
                           <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", marginBottom: 4 }}>
-                            <Badge tone="accent">待你认可</Badge>
+                            <Badge tone="accent">待认可</Badge>
                             <span style={{ fontSize: 12.5, color: "var(--sf-ink-3)" }}>
-                              {`${proposedKrs.length} 条 KR 提案等待你认可后才生效`}
+                              {`${proposedKrs.length} 条关键成果提案，认可后生效`}
                             </span>
                           </div>
                           {proposedKrs.map((p) => {
@@ -819,7 +839,7 @@ export function ProjectsPage(props: {
                                 </div>
                                 <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", marginTop: 5 }}>
                                   <span title={meta.hint}><Badge tone={meta.tone}>{meta.label}</Badge></span>
-                                  <Badge tone="neutral">{`有效证据 ${kr.validDeliveryCount}`}</Badge>
+                                  <Badge tone="neutral">{`有效交付 ${kr.validDeliveryCount}`}</Badge>
                                   {latest ? (
                                     <span title={`最新交付：${krKindLabel(latest.kind)} · ${formatKrTime(latest.createdAt)}`}>
                                       <Badge tone={krDeliveryLifecycleTone(latest.lifecycle)}>
@@ -934,7 +954,7 @@ export function ProjectsPage(props: {
                                           type="button"
                                           className="sf-btn sf-btn-primary sf-btn-sm"
                                           disabled={krBusy !== null || blockReason !== null}
-                                          title={blockReason ?? "验收通过该交付证据"}
+                                          title={blockReason ?? "验收通过此交付"}
                                           onClick={() => handleAcceptDelivery(kr, d)}
                                         >
                                           <BusyLabel busy={krBusy === acceptKey} pending="验收中…">验收通过</BusyLabel>
@@ -960,9 +980,9 @@ export function ProjectsPage(props: {
                       {legacyKrs.length > 0 && (
                         <div style={{ marginTop: 8, paddingTop: 8 }}>
                           <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", marginBottom: 2 }}>
-                            <Badge tone="warn">历史待审</Badge>
+                            <Badge tone="warn">旧版待确认</Badge>
                             <span style={{ fontSize: 12.5, color: "var(--sf-ink-3)" }}>
-                              {`${legacyKrs.length} 项旧版 KR 待补审`}
+                              {`${legacyKrs.length} 项旧版关键成果待确认`}
                             </span>
                           </div>
                           {legacyKrs.map((kr, index) => {
@@ -1059,9 +1079,9 @@ export function ProjectsPage(props: {
                   {attention.pendingKrProposals > 0 && (
                     <div className="sf-alert-strip" data-tone="warn" style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                       <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-                        <Badge tone="warn">KR 提案</Badge>
+                        <Badge tone="warn">成果提案</Badge>
                         <span style={{ fontSize: 13, fontWeight: 600, color: "var(--sf-ink)", overflowWrap: "anywhere" }}>
-                          {`${attention.pendingKrProposals} 条关键成果提案等待你认可`}
+                          {`${attention.pendingKrProposals} 条关键成果提案待认可`}
                         </span>
                       </div>
                       <button type="button" className="sf-btn sf-btn-sm sf-btn-primary" onClick={revealKrSection}>
@@ -1072,9 +1092,9 @@ export function ProjectsPage(props: {
                   {attention.pendingLegacyKrs > 0 && (
                     <div className="sf-alert-strip" data-tone="warn" style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                       <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-                        <Badge tone="warn">旧 KR 待补审</Badge>
+                        <Badge tone="warn">旧版待确认</Badge>
                         <span style={{ fontSize: 13, fontWeight: 600, color: "var(--sf-ink)", overflowWrap: "anywhere" }}>
-                          {`${attention.pendingLegacyKrs} 项旧版 KR 等待你补审或退役（不计正式达成）`}
+                          {`${attention.pendingLegacyKrs} 项旧版关键成果待确认，确认后计入进度`}
                         </span>
                       </div>
                       <button type="button" className="sf-btn sf-btn-sm" onClick={revealKrSection}>
@@ -1122,7 +1142,7 @@ export function ProjectsPage(props: {
                   {openTickets.map((ticket) => {
                     const key = `tk:${ticket.ticketId}`;
                     const open = expandedAttentionId === key;
-                    const headline = ticket.questions[0]?.question ?? "等待你拍板的升级提问";
+                    const headline = ticket.questions[0]?.question ?? "待答复的问题";
                     return (
                       <div key={ticket.ticketId} style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                         <div className="sf-alert-strip" data-tone="danger" style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>

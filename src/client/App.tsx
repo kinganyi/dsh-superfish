@@ -31,6 +31,7 @@ import { SettingsPage, type SettingsGroupId } from "./pages/SettingsPage.tsx";
 import { CommandPalette } from "./components/CommandPalette.tsx";
 import { ProvenanceDrawer } from "./components/ProvenanceDrawer.tsx";
 import { isWhaleBlankClick, useDualPixelWhale } from "./components/AmbientWhale.tsx";
+import { DB_LABEL_ZH } from "./i18n-labels.ts";
 
 /** Canonical request paths — the SWR cache is keyed by the exact path string. */
 const HEALTH_PATH = "/health";
@@ -47,7 +48,8 @@ export function SuperfishMainPanel(props: {
   // Restore the last visited tab from the module-level UI memory so returning
   // from a DSH conversation lands exactly where the human left off.
   const [quick, setQuick] = useState(false);
-  const [requestedProject, setRequestedProject] = useState<string | null>(null);
+  const [requestedCredential, setRequestedCredential] = useState<string>();
+  const [requestedProject, setRequestedProject] = useState<{ key: string; itemId?: string } | null>(null);
   const [compact, setCompact] = useState(uiMemory.compact);
   const [activeTab, setActiveTab] = useState<ConsoleTabId>(() => uiMemory.lastActiveTab);
   // Keep-Alive bookkeeping: once a tab has been visited it stays mounted and is
@@ -318,6 +320,16 @@ export function SuperfishMainPanel(props: {
     [whale.play, quick],
   );
 
+  const storageOk = health
+    ? (["control", "memory", "corpus"] as const).every((key) => health.databases[key].ok)
+    : null;
+  const storageTitle = storageOk === false
+    ? `存储异常：${(["control", "memory", "corpus"] as const)
+        .filter((key) => !health!.databases[key].ok)
+        .map((key) => DB_LABEL_ZH[key])
+        .join("、")}`
+    : "查看健康检查与备份";
+
   return (
     <div
       ref={rootRef}
@@ -337,7 +349,7 @@ export function SuperfishMainPanel(props: {
       </div>
       <header className="sf-mast">
         <div className="sf-inner">
-          <button className="sf-brand" type="button" aria-label="SuperFish · 鲸跃" title="鲸跃" onClick={() => whale.play()}>
+          <button className="sf-brand" type="button" aria-label="SuperFish" onClick={() => whale.play()}>
             <SuperfishBrandMark size={32} /><span>SuperFish</span>
           </button>
           <nav className="sf-global" aria-label="SuperFish 主导航" onKeyDown={e=>{
@@ -366,11 +378,11 @@ export function SuperfishMainPanel(props: {
               );
             })}
           </nav>
-          <button className="sf-finder" type="button" onClick={openSearchPalette} aria-label="联合检索">
-            <Glyph name="search" /><span>联合检索</span>
+          <button className="sf-finder" type="button" onClick={openSearchPalette} aria-label="全局搜索">
+            <Glyph name="search" /><span>全局搜索</span>
           </button>
           <button type="button" className="sf-density" aria-label="紧凑模式" aria-pressed={compact}
-            title={compact?"展开插画页头":"紧凑模式 · 收起插画页头"}
+            title={compact?"展开页头":"紧凑模式"}
             onClick={()=>{uiMemory.compact=!compact;setCompact(!compact);}}>
             <Glyph name={compact?"expand":"compact"} size={17}/>
           </button>
@@ -381,7 +393,7 @@ export function SuperfishMainPanel(props: {
       <main className="sf-main">
         {error && <ErrorBanner {...error} onRetry={() => void refreshCore()} />}
         {!error && partialWarnings.length > 0 && (
-          <Feedback tone="warn" heading="部分运行指标读取未完成" code={partialWarnings.map(w => w.code).join(", ")}
+          <Feedback tone="warn" heading="部分数据加载失败" code={partialWarnings.map(w => w.code).join(", ")}
             message={partialWarnings.map(w => w.text).join("；")}>
             <button type="button" className="sf-btn sf-btn-sm" onClick={() => void refreshCore()}>
               重新读取
@@ -392,16 +404,18 @@ export function SuperfishMainPanel(props: {
         {/* Keep-Alive: a visited tab stays mounted and is toggled by `display`,
             so re-entry is instant (state, scroll, selected rows and drafts all
             survive) while `isActive` gates polling and hidden requests. */}
-        <Home active={activeTab === "home"} quick={quick} onClose={() => setQuick(false)}
+        <Home active={activeTab === "home"} quick={quick} onClose={() => setQuick(false)} openSession={props.openSession}
           onTheme={setThemeMode} onNavigate={(tab, key) => {
-            if (tab === "projects" && key) setRequestedProject(key);
+            if (tab === "projects" && key) setRequestedProject({ key });
             activateTab(tab);
           }} onSource={(kind,id) => { setQuick(false); setProvenanceTarget({kind,id}); }} />
 
         {visitedTabs.has("projects") && (
           <WorkspaceView active={activeTab === "projects"}>
             <ProjectsPage
-              requestedKey={requestedProject} onKeyHandled={() => setRequestedProject(null)}
+              onCredential={id => { setRequestedCredential(id); activateTab("memory"); }}
+              requestedKey={requestedProject?.key} libraryItemId={requestedProject?.itemId}
+              onKeyHandled={() => setRequestedProject(null)}
               isActive={activeTab === "projects"}
               openSession={props.openSession}
               onOverviewChanged={() => void refreshOverviewOnly()}
@@ -412,6 +426,7 @@ export function SuperfishMainPanel(props: {
         {visitedTabs.has("memory") && (
           <WorkspaceView active={activeTab === "memory"}>
             <MemoryVaultPage
+              requestedCredential={requestedCredential} clearRequest={setRequestedCredential}
               isActive={activeTab === "memory"}
               onInspectProvenance={(kind, id) => setProvenanceTarget({ kind, id })}
               onOpenSearch={openSearchPalette}
@@ -478,14 +493,12 @@ export function SuperfishMainPanel(props: {
 
       <footer className="sf-statusbar">
         <div className="sf-inner">
-          <button className="sf-health" type="button" title="查看控制库、记忆库和语料库健康状态"
+          <button className="sf-health" type="button" title={storageTitle}
             onClick={() => navigateToSettingsGroup("health")}>
-            {(["control", "memory", "corpus"] as const).map((key, i) => (
-              <span key={key}>
-                <StatusDot tone={health ? (health.databases[key].ok ? "ok" : "danger") : "neutral"} />
-                {["控制库","记忆库","语料库"][i]}
-              </span>
-            ))}
+            <span>
+              <StatusDot tone={storageOk ? "ok" : storageOk === false ? "danger" : "neutral"} />
+              {storageOk ? "本地存储正常" : storageOk === false ? "本地存储异常" : "本地存储"}
+            </span>
           </button>
           {overview && <span className="sf-totals">项目 {overview.counts.projects}　记忆 {overview.counts.memories}　文档 {overview.counts.vaultDocs}　BOT {overview.counts.bots}</span>}
           {activeTab !== "home" && <button type="button" className="sf-quick-call" onClick={() => setQuick(true)}><Glyph name="chat" size={14}/>与 SuperFish 对话</button>}
@@ -496,6 +509,10 @@ export function SuperfishMainPanel(props: {
       <CommandPalette
         open={searchOpen}
         onClose={() => setSearchOpen(false)}
+        onOpenLibrary={(key, itemId) => {
+          setRequestedProject({ key, itemId });
+          activateTab("projects");
+        }}
         onInspectProvenance={(kind, id) => setProvenanceTarget({ kind, id })}
       />
       <ProvenanceDrawer

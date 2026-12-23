@@ -4,7 +4,9 @@
  */
 import type { StoredEventRow } from "./events-hashchain.ts";
 import type {
+  BotBriefView,
   BotDetailView,
+  BotKind,
   BotWriterView,
   CreateFunctionRevisionDraftInput,
   FunctionBriefView,
@@ -83,6 +85,15 @@ import type {
   PatrolUrgeView,
 } from "./patrol-followups.ts";
 import type { ObservedSummary, UtilityScore } from "./function-scorecard.ts";
+import type {
+  NormalizedRuntimeNodeProbe,
+  RuntimeNodeTransport,
+  RuntimeNodeView,
+  StationTaskArtifact,
+  StationTaskRowInsert,
+  StationTaskStatePatch,
+  StationTaskView,
+} from "./runtime-stations.ts";
 
 export interface AnalysisBatchReport extends AnalysisBatchItems {
   readonly batchId: string;
@@ -92,6 +103,8 @@ export interface AnalysisBatchReport extends AnalysisBatchItems {
 export interface AnalysisProgressWrite extends AnalysisBatchProgressPatch {
   readonly managedBy?: "analysis_runner" | "external_bot";
   readonly distilledSegmentIds?: readonly number[];
+  /** O-05: memory-consolidate entries fully persisted in this chunk (`mem:<entryId>[:hash]`). */
+  readonly completedEntryIds?: readonly string[];
 }
 
 export type FunctionOutcomeSource = "tool" | "api" | "manual" | "trial" | "legacy";
@@ -132,6 +145,7 @@ import type {
   TieredBackupManifestView,
 } from "./executors-policy.ts";
 import type {
+  AdmissionDecisionState,
   AiTaskRowView,
   AnalysisBatchItems,
   AnalysisBatchProgressPatch,
@@ -496,9 +510,11 @@ export interface StoragePort {
 
   // ── M1: Projects, Goals, Streams, Sessions, Presence, Timelines, Rooms ──
   getFlagshipBot(): { readonly botId: string; readonly name: string } | null;
-  listBotsBrief(): ReadonlyArray<{ readonly botId: string; readonly name: string; readonly isFlagship: boolean; readonly status: string }>;
+  listBotsBrief(): readonly BotBriefView[];
   listProjects(): readonly ProjectSummaryView[];
   getProjectDetail(projectKey: string): ProjectDetailView | null;
+  /** Side-effect-free project status read (`active` | `paused` | `archived`), null when missing. */
+  getProjectStatusById(projectId: string): string | null;
   createProject(input: CreateProjectInput): ProjectSummaryView;
   updateProject(projectKey: string, patch: UpdateProjectInput): ProjectSummaryView | null;
   deleteProject(projectKey: string): DeleteProjectResult | null;
@@ -622,6 +638,10 @@ export interface StoragePort {
     readonly treeUpdatedAt?: string | null;
     readonly metrics: TimelineMeasure;
   }): TimelineLinkView;
+  removeTimelineTree(params: {
+    readonly dshSessionId: string;
+    readonly dshTreeId: string;
+  }): boolean;
 
   upsertPresence(params: {
     readonly sessionUid: string;
@@ -641,6 +661,8 @@ export interface StoragePort {
     limit?: number,
     options?: { readonly threadId?: string | null },
   ): readonly RoomMessageView[];
+  /** Wave2 outbox reconciliation: rows left `pending` before this boot (host-only). */
+  listPendingRoomMessages?(limit?: number, createdBefore?: string): readonly RoomMessageView[];
   getRoomSteeringHopStats(
     roomId: string,
     threadId?: string | null,
@@ -784,6 +806,7 @@ export interface StoragePort {
   createBot(
     input: {
       readonly name: string;
+      readonly kind?: BotKind;
       readonly scopeKind?: "project" | "org";
       readonly scopeId?: string;
       readonly roleKey?: string | null;
@@ -818,6 +841,9 @@ export interface StoragePort {
     | { readonly ok: true; readonly writer: BotWriterView }
     | { readonly ok: false; readonly code: string; readonly message: string };
   takeoverBotWriter(botId: string, toSessionUid: string, reason: string, force?: boolean, ttlMs?: number):
+    | { readonly ok: true; readonly writer: BotWriterView }
+    | { readonly ok: false; readonly code: string; readonly message: string };
+  releaseBotWriter(botId: string, fromSessionUid: string, reason: string):
     | { readonly ok: true; readonly writer: BotWriterView }
     | { readonly ok: false; readonly code: string; readonly message: string };
   mountBotFunction(botId: string, functionId: string, note: string, actorId: string): boolean;
@@ -893,6 +919,8 @@ export interface StoragePort {
     actor: string,
     options?: FunctionOutcomeRecordOptions,
   ): FunctionOutcomeRecordResult | null;
+  /** ADR-4: rolling-window count of ledger samples attributed to one actor (silent-sampling cap). */
+  countFunctionOutcomeSamplesByActorSince(actorId: string, sinceIso: string): number;
   rollbackFunctionRevision(params: {
     readonly functionId: string;
     readonly targetRevisionId: string;
@@ -1064,6 +1092,8 @@ export interface StoragePort {
   }): DecisionProposalView;
   runPreflightForProposal(proposalId: string): DecisionProposalView | null;
   getProposal(proposalId: string): DecisionProposalView | null;
+  /** Narrow side-effect-free admission decision read (`status`, `ready_state`) without full view materialization. */
+  getAdmissionDecisionState(proposalId: string): AdmissionDecisionState | null;
   /** v2.7 B1 — ready proposals for one proposer (used by the analysis-batch ready dispatch). */
   listReadyProposalsByProposer(proposedBy: string, limit?: number): readonly DecisionProposalView[];
   getEvolutionInbox(): EvolutionInboxView;
@@ -1232,6 +1262,81 @@ export interface StoragePort {
   }): ExecutorView;
   updateExecutorProbe(executorId: string, status: ExecutorProbeStatus, detail: string): ExecutorView | null;
   deleteExecutor(executorId: string): boolean;
+
+  // ── v3.2 Remote Station: Runtime Nodes (`sf_runtime_nodes`) & Station Tasks ─
+  listRuntimeNodes(): readonly RuntimeNodeView[];
+  getRuntimeNode(nodeId: string): RuntimeNodeView | null;
+  /** Inserts a new node (storage assigns `stn_<ULID>` + timestamps); UNIQUE(name) is enforced by SQLite. */
+  insertRuntimeNode(input: {
+    readonly name: string;
+    readonly transport: RuntimeNodeTransport;
+    readonly host: string;
+    readonly sshUser: string;
+    readonly port: number;
+    readonly workDir: string;
+    readonly nodeExe: string;
+    readonly dshEntry: string;
+    readonly dshHome: string;
+    readonly profile: string;
+    readonly enabled: boolean;
+  }): RuntimeNodeView;
+  updateRuntimeNodeRow(
+    nodeId: string,
+    patch: {
+      readonly name?: string;
+      readonly host?: string;
+      readonly sshUser?: string;
+      readonly port?: number;
+      readonly workDir?: string;
+      readonly nodeExe?: string;
+      readonly dshEntry?: string;
+      readonly dshHome?: string;
+      readonly profile?: string;
+      readonly enabled?: boolean;
+      /** Connection-locating fields changed → old probe proof no longer applies. */
+      readonly resetProbe?: boolean;
+    },
+  ): RuntimeNodeView | null;
+  recordRuntimeNodeProbe(nodeId: string, update: NormalizedRuntimeNodeProbe): RuntimeNodeView | null;
+  /** Narrow cache write: only worker_state_json + updated_at (relay status snapshot). */
+  cacheRuntimeNodeWorkerState(nodeId: string, workerState: Record<string, unknown>): RuntimeNodeView | null;
+  deleteRuntimeNodeRow(nodeId: string): boolean;
+  /** Active project member sessions currently bound to this runtime node. */
+  countActiveMembershipsForRuntimeNode(nodeId: string): number;
+  /** Tasks in non-terminal statuses (`queued|submitted|accepted|running|completed`) bound to a node. */
+  countActiveStationTasksForNode(nodeId: string): number;
+  /** Membership runtime location setter — updates ONLY an active membership's runtime_node_id. */
+  setMembershipRuntimeNode(membershipId: string, runtimeNodeId: string | null): boolean;
+  /** Sync read for the dispatcher hot path: active membership runtime node id, else null. */
+  getMembershipRuntimeNode(membershipId: string): string | null;
+  createStationTaskRow(input: StationTaskRowInsert): StationTaskView;
+  findStationTaskByRoomMembership(roomMessageId: string, membershipId: string): StationTaskView | null;
+  getStationTask(taskId: string): StationTaskView | null;
+  listStationTasks(opts?: {
+    readonly nodeId?: string;
+    readonly activeOnly?: boolean;
+    readonly limit?: number;
+  }): readonly StationTaskView[];
+  /** Active = non-terminal OR `replied` with `acked_at IS NULL`; newest first. */
+  listActiveStationTasks(): readonly StationTaskView[];
+  /** Trusted raw row update; the Engine validates the transition and passes only changed columns. */
+  updateStationTaskRow(taskId: string, patch: StationTaskStatePatch): StationTaskView | null;
+  /**
+   * Atomic reply CAS: `UPDATE ... SET status='replied', reply_message_id = ?, ... WHERE task_id = ?
+   * AND reply_message_id IS NULL AND status NOT IN ('replied','failed')`. Null when the CAS loses.
+   */
+  markStationTaskReplied(
+    taskId: string,
+    update: {
+      readonly replyMessageId: string;
+      readonly repliedAt: string;
+      readonly completedAt: string;
+      readonly resultText: string;
+      readonly resultJson: Record<string, unknown>;
+      readonly artifacts: readonly StationTaskArtifact[];
+      readonly sessionId: string;
+    },
+  ): StationTaskView | null;
 
   listPolicies(): readonly PolicyView[];
   createPolicy(input: {

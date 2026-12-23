@@ -1,8 +1,8 @@
 {
-  "$doc": "SuperFish v2.5 static regex & brace-block host upgrade contract for DSH 0.3.0-alpha.1. Checks service registrations, class/interface/function source patterns, and event literals against DSH source via regex matching (NOT full TypeScript AST type-checking), paired with --self-test mutation verification.",
+  "$doc": "SuperFish v2.11 static regex & brace-block host upgrade contract for DSH 0.3.0-rc.4. Checks service registrations, class/interface/function source patterns, and event literals against DSH source via regex matching (NOT full TypeScript AST type-checking), paired with --self-test mutation verification.",
   "schema": "dsh-superfish/host-upgrade-contract@3",
-  "asOf": "2026-12-14",
-  "hostChecked": "0.3.0-alpha.1",
+  "asOf": "2026-12-19",
+  "hostChecked": "0.3.0-rc.4",
   "entries": [
     {
       "id": "service.agents",
@@ -476,6 +476,58 @@
       "aliases": ["get"],
       "signaturePattern": "\\bget\\s*\\(\\s*id\\s*:\\s*SessionId\\s*\\)\\s*:\\s*Agent\\s*\\|\\s*undefined\\b",
       "description": "AgentRegistry.get(id): looks up a live agent by SessionId."
+    },
+    {
+      "id": "event.sessionEvent",
+      "level": "P0",
+      "kind": "source-pattern",
+      "package": "@deepseek-ai/dsh-session",
+      "evidenceFile": "packages/core/session/src/index.ts",
+      "member": "session/event",
+      "pattern": "'session/event'\\(this: Scoped<Session>, session: Session, event: SessionEvent\\): void",
+      "description": "Events['session/event'](session, event): v2.11 session alerts observe turn/step/tool boundaries through this event."
+    },
+    {
+      "id": "event.agentError",
+      "level": "P0",
+      "kind": "source-pattern",
+      "package": "@deepseek-ai/dsh-agent",
+      "evidenceFile": "packages/core/agent/src/runtime-types.ts",
+      "member": "agent/error",
+      "pattern": "'agent/error'\\(this: Scoped<Agent>, payload: \\{ agent: Agent; turn: number; step: number; error: unknown \\}\\): void",
+      "description": "Events['agent/error'](payload): v2.11 session alerts fold agent failures into one error reminder."
+    },
+    {
+      "id": "event.userQuestionsRequest",
+      "level": "P0",
+      "kind": "source-pattern",
+      "package": "@deepseek-ai/dsh-user-questions",
+      "evidenceFile": "packages/interaction/user-questions/src/types.ts",
+      "member": "user-questions/request",
+      "pattern": "'user-questions/request'\\(",
+      "description": "Events['user-questions/request'] waterfall: v2.11 session alerts observe the question handed to a human."
+    },
+    {
+      "id": "event.approvalRequest",
+      "level": "P0",
+      "kind": "source-pattern",
+      "package": "@deepseek-ai/dsh-user-approval",
+      "evidenceFile": "packages/interaction/user-approval/src/types.ts",
+      "member": "approval/request",
+      "pattern": "'approval/request'\\(",
+      "description": "Events['approval/request'] waterfall: v2.11 session alerts observe approvals awaiting a human."
+    },
+    {
+      "id": "sessionProjections.stateOf",
+      "level": "P0",
+      "kind": "class-member",
+      "package": "@deepseek-ai/dsh-session-projection",
+      "evidenceFile": "packages/session/session-projection/src/index.ts",
+      "container": "SessionProjectionRegistry",
+      "member": "stateOf",
+      "aliases": ["stateOf"],
+      "signaturePattern": "\\bstateOf\\s*\\(\\s*session\\s*:\\s*Session\\s*,\\s*key\\s*:\\s*string\\s*\\)\\s*:\\s*unknown\\b",
+      "description": "SessionProjectionRegistry.stateOf(session, key): v2.11 session alerts read the projected title from the host registry."
     }
   ]
 }

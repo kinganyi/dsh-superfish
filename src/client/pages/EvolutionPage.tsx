@@ -27,12 +27,11 @@ import { Seascape } from "../components/Seascape.tsx";
 import { CorpusBackfillBanner } from "../components/managed-storage/CorpusBackfillBanner.tsx";
 import { usePolling } from "../hooks/usePolling.ts";
 import { useSwrSuperfish } from "../hooks/useSwrSuperfish.ts";
-import { AI_TASK_STATUS_META, ANALYSIS_GROUP_ZH, labelParkReason } from "../i18n-labels.ts";
 import { isImeComposing } from "../utils/keyboard.ts";
 import { Composer, Brewing, Signals, distilledSignalsTotal } from "./evolution/Activity.tsx";
 import { AnalysisLab, isBatchLive } from "./evolution/AnalysisLab.tsx";
 import { DecisionList, Approval, Proposal, RejectForm, DelegateForm, type QueueItem, type RiskFilter } from "./evolution/ReviewDesk.tsx";
-import { Glyph, QuietWater } from "./evolution/Shared.tsx";
+import { Glyph, QuietWater, analysisGroupLabel } from "./evolution/Shared.tsx";
 import { EVOLUTION_STYLES } from "./evolution/styles.ts";
 
 type ProposalKind = DecisionProposalDto["kind"];
@@ -43,6 +42,15 @@ function isTypingTarget(target: EventTarget | null): boolean {
   const tag = target.tagName;
   return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable;
 }
+
+const AUTO_RUN_STATUS_ZH: Readonly<Record<string, string>> = {
+  idle: "未运行",
+  running: "运行中",
+  stopping: "正在停止",
+  stopped: "已停止",
+  done: "已完成",
+  failed: "失败",
+};
 
 /** Two-hop provenance anchor; admission cards are the fallback whenever the id looks like `adm_…`. */
 function resolveProposalProvenance(p: DecisionProposalDto): { readonly kind: string; readonly id: string } {
@@ -349,16 +357,13 @@ export function EvolutionPage(props: {
       discardEdit();
       setRejecting(false);
       setAdmissionNote("");
-      const message = res.data.wasEdited
-        ? "已采纳修订版。原稿与定稿的差异已留档，偏好分析结果需你确认后生效。"
-        : "已采纳上线，后续相关协作会自动参考这条经验。";
-      setNotice(noteText ? message + " 录入说明已追加到记忆正文末尾。" : message);
+      setNotice(res.data.wasEdited ? "已采纳修订版。" : "已采纳。");
       await reloadAfterMutation();
       props.onOverviewChanged?.();
     } catch (err) {
       setError({
         code: "adopt_failed",
-        message: err instanceof Error ? err.message : "采纳请求未能送达宿主",
+        message: err instanceof Error ? err.message : "采纳失败，无法连接服务",
       });
     } finally {
       setBusyId(null);
@@ -387,13 +392,13 @@ export function EvolutionPage(props: {
       setRejectReason("");
       setAdmissionNote("");
       discardEdit();
-      setNotice("已拒绝并记为反例，同类提醒的频率已调低。");
+      setNotice("已拒绝。");
       await reloadAfterMutation();
       props.onOverviewChanged?.();
     } catch (err) {
       setError({
         code: "reject_failed",
-        message: err instanceof Error ? err.message : "拒绝请求未能送达宿主",
+        message: err instanceof Error ? err.message : "拒绝失败，无法连接服务",
       });
     } finally {
       setBusyId(null);
@@ -433,15 +438,15 @@ export function EvolutionPage(props: {
       );
       setNotice(
         res.data.downgradeLevel >= 2
-          ? "已暂缓并收起至「酝酿与暂缓」（该领域多次暂缓，已调低提醒频率），随时可恢复。"
-          : "已暂缓并收起至「酝酿与暂缓」，随时可恢复。",
+          ? "已移至「酝酿与暂缓」，并已调低该领域提醒频率。"
+          : "已移至「酝酿与暂缓」。",
       );
       await reloadAfterMutation();
       props.onOverviewChanged?.();
     } catch (err) {
       setError({
         code: "snooze_failed",
-        message: err instanceof Error ? err.message : "暂缓请求未能送达宿主",
+        message: err instanceof Error ? err.message : "暂缓失败，无法连接服务",
       });
     } finally {
       setBusyId(null);
@@ -475,11 +480,11 @@ export function EvolutionPage(props: {
       }
       setDelegatingId(null);
       setAdmissionNote("");
-      setNotice("已授权 AI 判断本条提案。系统将自动执行结果，授权记录、模型与裁决理由可在溯源中查看。");
+      setNotice("已提交 AI 判断。");
       await reloadAfterMutation();
       props.onOverviewChanged?.();
     } catch (err) {
-      setError({ code: "delegate_ai_failed", message: err instanceof Error ? err.message : "授权请求未能送达宿主" });
+      setError({ code: "delegate_ai_failed", message: err instanceof Error ? err.message : "授权失败，无法连接服务" });
     } finally {
       setBusyId(null);
     }
@@ -502,15 +507,15 @@ export function EvolutionPage(props: {
       }
       setNotice(
         decision === "approved"
-          ? "你已确认放行该操作，此次审批已记入不可变审计。"
-          : "已驳回该高风险操作请求。",
+          ? "已批准放行，审批已记录。"
+          : "已驳回该请求。",
       );
       await reloadAfterMutation();
       props.onOverviewChanged?.();
     } catch (err) {
       setError({
         code: "approval_failed",
-        message: err instanceof Error ? err.message : "审批结果未能送达宿主",
+        message: err instanceof Error ? err.message : "审批失败，无法连接服务",
       });
     } finally {
       setBusyId(null);
@@ -535,15 +540,15 @@ export function EvolutionPage(props: {
       setResultId(res.data.proposalId);
       setNotice(
         res.data.readyState === "ready"
-          ? `「${res.data.title}」已通过后台预检并进入待拍板队列。`
-          : `「${res.data.title}」暂留后台：${res.data.preflight?.blockingReason ?? "等待整理"}`,
+          ? `「${res.data.title}」已通过预检，进入「待拍板」。`
+          : `「${res.data.title}」已移至「酝酿与暂缓」：${res.data.preflight?.blockingReason ?? "等待整理"}`,
       );
       await reloadAfterMutation();
       props.onOverviewChanged?.();
     } catch (err) {
       setError({
         code: "preflight_failed",
-        message: err instanceof Error ? err.message : "预检请求未能送达宿主",
+        message: err instanceof Error ? err.message : "预检失败，无法连接服务",
       });
     } finally {
       setBusyId(null);
@@ -578,15 +583,15 @@ export function EvolutionPage(props: {
       setResultId(res.data.proposalId);
       setNotice(
         res.data.readyState === "ready"
-          ? `已提交并通过后台自动预检，「${res.data.title}」已就绪。`
-          : `已进入后台酝酿区：${res.data.preflight?.blockingReason ?? "等待预检或限流排队"}`,
+          ? `已提交并通过预检，「${res.data.title}」已进入「待拍板」。`
+          : `已进入「酝酿与暂缓」：${res.data.preflight?.blockingReason ?? "等待预检"}`,
       );
       await reloadAfterMutation();
       props.onOverviewChanged?.();
     } catch (err) {
       setError({
         code: "submit_failed",
-        message: err instanceof Error ? err.message : "提交请求未能送达宿主",
+        message: err instanceof Error ? err.message : "提交失败，无法连接服务",
       });
     } finally {
       setBusyId(null);
@@ -608,20 +613,18 @@ export function EvolutionPage(props: {
         setError({ code: res.code, message: res.message });
         return;
       }
-      const statusLabel = AI_TASK_STATUS_META[res.data.status]?.label ?? res.data.status;
-      const reasonLabel = res.data.reason ? labelParkReason(res.data.reason) : "";
       setNotice(
         res.data.status === "idle"
           ? brewingList.length > 0
-            ? `后台复盘队列空闲。可在「酝酿与暂缓」对 ${brewingList.length} 条提案重新预检。`
-            : "后台复盘队列当前空闲，暂无待执行的异步复盘任务。"
-          : `后台复盘已执行一步（${statusLabel}${reasonLabel ? ` · ${reasonLabel}` : ""}）。`,
+            ? `暂无待复盘任务。可在「酝酿与暂缓」重新预检 ${brewingList.length} 条提案。`
+            : "暂无待处理复盘任务。"
+          : "已执行一次复盘。",
       );
       await reloadAfterMutation();
     } catch (err) {
       setError({
         code: "tick_failed",
-        message: err instanceof Error ? err.message : "后台复盘触发失败",
+        message: err instanceof Error ? err.message : "复盘失败，请稍后重试",
       });
     } finally {
       setTicking(false);
@@ -642,8 +645,8 @@ export function EvolutionPage(props: {
       }
       setNotice(
         res.data.triggered
-          ? "语料补齐已在后台启动，进度会在本页实时刷新。"
-          : `本次无需补齐：${res.data.skippedReason ?? "没有待补齐的会话"}`,
+          ? "已启动历史对话同步。"
+          : `无需同步：${res.data.skippedReason ?? "暂无待同步的对话"}`,
       );
       // The POST already invalidated the `/corpus` domain; refresh the shared
       // `/corpus/overview` entry so the banner reflects the new run immediately.
@@ -651,7 +654,7 @@ export function EvolutionPage(props: {
     } catch (err) {
       setError({
         code: "backfill_failed",
-        message: err instanceof Error ? err.message : "语料补齐触发失败",
+        message: err instanceof Error ? err.message : "同步历史对话失败",
       });
     } finally {
       setBusyId(null);
@@ -680,19 +683,19 @@ export function EvolutionPage(props: {
         setError({ code: res.code, message: res.message });
         return;
       }
-      const groupLabel = ANALYSIS_GROUP_ZH[groupKind] ?? groupKind;
+      const groupLabel = analysisGroupLabel(groupKind);
       setNotice(
         res.data.items.length > 0
           ? res.data.running
-            ? `已启动「${groupLabel}」后台分析（共 ${res.data.items.length} 条样本${isCorpusGroup ? ` · ${corpusOrder === "newest" ? "最新对话优先" : "历史存量续跑"}${includeSubagents ? " · 含子代理" : " · 仅主会话"}` : ""}），实时进度将在下方持续刷新。`
-            : `已为「${groupLabel}」拉取新批次（共 ${res.data.items.length} 条只读样本，可断点续跑）。`
-          : `「${groupLabel}」当前没有待处理的未扫描样本。`,
+            ? `已启动「${groupLabel}」，共 ${res.data.items.length} 条。`
+            : `已为「${groupLabel}」处理 ${res.data.items.length} 条。`
+          : `「${groupLabel}」暂无待处理内容。`,
       );
       await reloadAfterMutation();
     } catch (err) {
       setError({
         code: "pull_failed",
-        message: err instanceof Error ? err.message : "分析批次拉取失败",
+        message: err instanceof Error ? err.message : "分析失败，无法连接服务",
       });
     } finally {
       setBusyId(null);
@@ -715,12 +718,12 @@ export function EvolutionPage(props: {
         setError({ code: res.code, message: res.message });
         return;
       }
-      setNotice("已请求中止该批次（已产出的只读样本仍保持留档）。");
+      setNotice("已请求中止该批次，已完成结果会保留。");
       await reloadAfterMutation();
     } catch (err) {
       setError({
         code: "abort_failed",
-        message: err instanceof Error ? err.message : "中止请求未能送达宿主",
+        message: err instanceof Error ? err.message : "中止失败，无法连接服务",
       });
     } finally {
       setBusyId(null);
@@ -744,25 +747,25 @@ export function EvolutionPage(props: {
         return;
       }
       applyAutoRunState(res.data);
-      const groupLabel = ANALYSIS_GROUP_ZH[kind] ?? kind;
+      const groupLabel = analysisGroupLabel(kind);
       if (res.data.status === "running" || res.data.status === "stopping") {
-        setNotice(`已启动「${groupLabel}」自动运行：将逐批处理直到没有待分析样本，可随时点「停止自动运行」。`);
+        setNotice(`已启动「${groupLabel}」自动运行。`);
       } else if (res.data.status === "done") {
-        setNotice(`「${groupLabel}」自动运行已完成：当前没有待处理样本。`);
+        setNotice(`「${groupLabel}」自动运行已完成。`);
       } else if (res.data.status === "failed") {
         setError({
           code: "auto_run_failed",
           message: res.data.lastError ?? `「${groupLabel}」自动运行失败`,
         });
       } else {
-        setNotice(`「${groupLabel}」自动运行未在运行中（当前状态：${res.data.status}）。`);
+        setNotice(`「${groupLabel}」当前未在自动运行（${AUTO_RUN_STATUS_ZH[res.data.status] ?? "未知状态"}）。`);
       }
       await reloadAfterMutation();
     } catch (err) {
       if (!mountedRef.current) return;
       setError({
         code: "auto_run_failed",
-        message: err instanceof Error ? err.message : "自动运行启动请求未能送达宿主",
+        message: err instanceof Error ? err.message : "启动失败，无法连接服务",
       });
     } finally {
       if (mountedRef.current) setAutoPending(null);
@@ -783,9 +786,9 @@ export function EvolutionPage(props: {
         return;
       }
       applyAutoRunState(res.data);
-      const groupLabel = ANALYSIS_GROUP_ZH[kind] ?? kind;
+      const groupLabel = analysisGroupLabel(kind);
       if (res.data.status === "stopping") {
-        setNotice(`已请求停止「${groupLabel}」自动运行：正在中止当前批次，不会再拉取下一批。`);
+        setNotice(`正在停止「${groupLabel}」自动运行。`);
       } else if (res.data.status === "stopped") {
         setNotice(`已停止「${groupLabel}」自动运行（已处理 ${res.data.itemsProcessed} 条）。`);
       } else if (res.data.status === "failed") {
@@ -800,7 +803,7 @@ export function EvolutionPage(props: {
       if (!mountedRef.current) return;
       setError({
         code: "auto_run_stop_failed",
-        message: err instanceof Error ? err.message : "停止自动运行请求未能送达宿主",
+        message: err instanceof Error ? err.message : "停止失败，无法连接服务",
       });
     } finally {
       if (mountedRef.current) setAutoPending(null);
@@ -893,10 +896,10 @@ export function EvolutionPage(props: {
   ]);
 
   const tabs: ReadonlyArray<{ id: EvolutionView; title: string; count: number }> = [
-    { id: "triage", title: "待我拍板", count: pendingDecisionCount },
+    { id: "triage", title: "待拍板", count: pendingDecisionCount },
     { id: "brewing", title: "酝酿与暂缓", count: brewingList.length },
     { id: "engine", title: "分析引擎", count: runningBatchCount },
-    { id: "signals", title: "进化信号", count: signalsTotal },
+    { id: "signals", title: "反馈记录", count: signalsTotal },
   ];
   const alert = error && <ErrorBanner {...error} onDismiss={() => setError(null)} />;
   const resultReady = resultId && readyList.some(p => p.proposalId === resultId);
@@ -915,7 +918,7 @@ export function EvolutionPage(props: {
         actions={
           <button type="button" className="sf-btn sf-btn-sm sf-btn-primary"
             disabled={busyId !== null} onClick={openComposer}>
-            <Glyph name="plus" />手动沉淀经验
+            <Glyph name="plus" />新建经验
           </button>
         }
       />
@@ -936,7 +939,7 @@ export function EvolutionPage(props: {
       </div>
 
       {inboxError && (
-        <ErrorBanner inline={!inbox} code={inboxError.code} message={`待拍板队列读取失败，应稍后重试。${inboxError.message}`}
+        <ErrorBanner inline={!inbox} code={inboxError.code} message={`待拍板读取失败，请稍后重试。${inboxError.message}`}
           onRetry={() => void refreshInbox()} />
       )}
       {!showComposer && !rejecting && !confirmingAi && alert}
@@ -950,7 +953,7 @@ export function EvolutionPage(props: {
               }
               setView(resultReady ? "triage" : "brewing");
               setNotice(null);
-            }}>{resultReady ? "查看待拍板提案" : "查看预检队列"}</button>
+            }}>{resultReady ? "查看提案" : "前往酝酿与暂缓"}</button>
           )}
         </Feedback>
       )}
@@ -967,10 +970,10 @@ export function EvolutionPage(props: {
             <section className="ev-panel">
               <QuietWater title="待办已清空" actions={
                 <button className="sf-btn" type="button" onClick={() => setView(brewingList.length ? "brewing" : "engine")}>
-                  {brewingList.length ? `查看 ${brewingList.length} 条酝酿中的提案` : "前往分析引擎"}
+                  {brewingList.length ? `查看 ${brewingList.length} 条提案` : "前往分析引擎"}
                   <Glyph name="caret" />
                 </button>
-              }>这里会收集通过预检的经验提案和需要你独立确认的高风险操作。</QuietWater>
+              } />
             </section>
           ) : (
             <div className="ev-desk">
@@ -994,7 +997,7 @@ export function EvolutionPage(props: {
                     <button type="button" className="sf-btn" onClick={() => setRiskFilter("all")}>
                       查看全部
                     </button>
-                  }>切换筛选条件即可查看其他等级。高风险审批会始终置顶。</QuietWater>
+                  } />
                 </section>
               )}
             </div>

@@ -69,6 +69,29 @@ export interface AskUserQuestionAnswerPayload {
   readonly answers: readonly QuestionAnswerItem[];
 }
 
+/**
+ * 路由最终把提问放行给人类回答者时的只读观察载荷。
+ * 只在 `next()` 真正被调用并成功返回后同步派发；被本路由静默拦截的提问不会产生该事件。
+ */
+export interface HumanQuestionPassObservation {
+  /** 原始 user-questions/request 请求（只读；观察者不得修改）。 */
+  readonly request: unknown;
+  /** 请求取消信号（若请求携带）。 */
+  readonly signal?: unknown;
+  /** `next()` 的原始返回值（通常为 Promise<AskUserQuestionAnswer>）。 */
+  readonly result: unknown;
+}
+
+export type HumanQuestionPassObserver = (observation: HumanQuestionPassObservation) => void;
+
+/**
+ * Phase II P4-A1: optional per-request gate called synchronously for a pass-to-human question.
+ * Returning a value replaces the awaited result (the gate races the original human promise);
+ * returning undefined leaves the original result untouched. A throw is swallowed so the
+ * human pass-through can never be broken by the gate.
+ */
+export type HumanQuestionGate = (observation: HumanQuestionPassObservation) => unknown | undefined;
+
 interface AgentsRegistryLike {
   get?(id: string): DshAgentLike | undefined;
   list?(): readonly DshAgentLike[];
@@ -121,6 +144,8 @@ export class QuestionRouterController {
   private readonly pendingTimeoutMs: number;
   private readonly pending = new Map<string, PendingSuspension>();
   private readonly disposers: Array<() => void> = [];
+  private readonly humanQuestionObservers = new Set<HumanQuestionPassObserver>();
+  private humanQuestionGate?: HumanQuestionGate;
 
   constructor(deps: {
     readonly ctx: HostContextLike;
@@ -148,6 +173,7 @@ export class QuestionRouterController {
       "user-questions/request",
       async (request: unknown, next: unknown) => {
         const proceed = typeof next === "function" ? (next as () => Promise<unknown>) : async () => undefined;
+        const passToHuman = (): Promise<unknown> => this.passToHuman(request, proceed) as Promise<unknown>;
         try {
           const req = (request && typeof request === "object" ? request : {}) as UserQuestionRequestLike;
           const dshQuestions = Array.isArray(req.questions) ? req.questions : null;
@@ -157,7 +183,7 @@ export class QuestionRouterController {
             dshQuestions
             && dshQuestions.some((q) => q.intent?.kind === "approval" || q.intent?.kind === "plan-review")
           ) {
-            return await proceed();
+            return await passToHuman();
           }
 
           // ── Path A: 4-Tier Governance Escalation Interception (`Worker -> Leader -> PM -> Human`) ──
@@ -172,14 +198,14 @@ export class QuestionRouterController {
           // ── Path B: Optional Explicit Preference Memory Auto-Answer (opt-in setting) ──
           const setting = this.engine.getSetting("auto_answer_questions");
           if (!setting.ok || setting.data?.enabled !== true) {
-            return await proceed();
+            return await passToHuman();
           }
           const qText = (
             dshQuestions && dshQuestions.length > 0
               ? dshQuestions.map((q) => q.question).join(" ")
               : (req.question ?? req.prompt ?? "")
           ).trim();
-          if (!qText || qText.length < 4) return await proceed();
+          if (!qText || qText.length < 4) return await passToHuman();
 
           const search = this.engine.searchFederated({
             query: qText,
@@ -187,7 +213,7 @@ export class QuestionRouterController {
             includeCorpus: false,
             limit: 3,
           });
-          if (!search.ok || search.data.hits.length === 0) return await proceed();
+          if (!search.ok || search.data.hits.length === 0) return await passToHuman();
 
           const ruleHit = search.data.hits.find(
             (h) =>
@@ -197,7 +223,7 @@ export class QuestionRouterController {
                 || h.scopeLabel.includes("· preference")
                 || h.scopeLabel.includes("· rule")),
           );
-          if (!ruleHit) return await proceed();
+          if (!ruleHit) return await passToHuman();
 
           const textAnswer = `${ruleHit.title}：${ruleHit.snippet}`;
           if (dshQuestions && dshQuestions.length > 0) {
@@ -214,7 +240,7 @@ export class QuestionRouterController {
           if (err && typeof err === "object" && (err as { code?: string }).code === "ASK_ABORTED") {
             throw err;
           }
-          return await proceed();
+          return await passToHuman();
         }
       },
       { prepend: true, global: true } as Record<string, unknown>,
@@ -234,6 +260,71 @@ export class QuestionRouterController {
     if (typeof offSessionDisposed === "function") this.disposers.push(offSessionDisposed);
 
     return () => this.dispose();
+  }
+
+  /**
+   * 订阅「最终放行给人类的提问」：只在本路由真正调用 `next()` 放行之后通知。
+   * 被 Leader/PM 静默拦截（未调用 next）的请求不会触发；观察者异常绝不影响放行。
+   * 返回取消订阅函数。
+   */
+  observeHumanQuestions(observer: HumanQuestionPassObserver): () => void {
+    if (typeof observer !== "function") return () => {};
+    this.humanQuestionObservers.add(observer);
+    return () => {
+      this.humanQuestionObservers.delete(observer);
+    };
+  }
+
+  /**
+   * Phase II P4-A1: install the single per-request gate that can substitute the awaited
+   * result of a pass-to-human question (used by SessionAnswerGate). Returns an uninstaller;
+   * it only clears the slot if a newer gate has not replaced it meanwhile. Undefined = none.
+   */
+  setHumanQuestionGate(gate: HumanQuestionGate | undefined): () => void {
+    this.humanQuestionGate = gate;
+    return () => {
+      if (this.humanQuestionGate === gate) this.humanQuestionGate = undefined;
+    };
+  }
+
+  /**
+   * 调用 `next()` 把请求交给下游人类回答者；仅在 `next()` 成功返回后通知旁听者。
+   * `next()` 同步抛错时不会通知（请求并未被放行），异常原样抛出。
+   */
+  private passToHuman(request: unknown, proceed: () => unknown): unknown {
+    let result = proceed();
+    let signal: unknown;
+    try {
+      signal = request !== null && typeof request === "object"
+        ? (request as { readonly signal?: unknown }).signal
+        : undefined;
+    } catch {
+      signal = undefined;
+    }
+    let observation: HumanQuestionPassObservation = {
+      request,
+      ...(signal !== undefined ? { signal } : {}),
+      result,
+    };
+    if (this.humanQuestionGate) {
+      try {
+        const gated = this.humanQuestionGate(observation);
+        if (gated !== undefined) {
+          result = gated;
+          observation = { ...observation, result };
+        }
+      } catch {
+        /* 回答门的失败绝不能影响向人类放行 */
+      }
+    }
+    for (const observer of [...this.humanQuestionObservers]) {
+      try {
+        observer(observation);
+      } catch {
+        /* 旁听失败绝不能影响向人类放行 */
+      }
+    }
+    return result;
   }
 
   private abortPendingForSession(hostSessionId: string): void {
@@ -362,7 +453,7 @@ export class QuestionRouterController {
         const escalated = this.engine.escalateQuestionTicket({
           ticketId: ticket.ticketId,
           target: "human",
-          leaderContext: `等待上级负责人答复已超时（${Math.round(this.pendingTimeoutMs / 1000)}s），已自动升级为人类必答并释放挂起状态。`,
+          leaderContext: "上级负责人超时未答复，已转交由你处理。",
           actorKind: "worker",
           actorId: "question-waterfall",
         });
@@ -429,15 +520,15 @@ export class QuestionRouterController {
 
     const targetLabel =
       route.action === "escalate_to_pm"
-        ? `项目经理 · ${route.targetBotName ?? "PM"}`
+        ? (route.targetBotName ? `项目经理 · ${route.targetBotName}` : "项目经理")
         : (route.targetBotName ?? "团队负责人");
     const nextEscalateHint =
       route.action === "escalate_to_pm"
-        ? `若需人类最终拍板，请调用 superfish_escalate_question(ticketId="${ticketId}", target="human")。`
+        ? `若需用户最终确认，请调用 superfish_escalate_question(ticketId="${ticketId}", target="human")。`
         : `若无法定夺或涉及总目标/跨线决策，请调用 superfish_escalate_question(ticketId="${ticketId}", target="pm" 或 "human")。`;
 
     const summary = questions.map((q) => `- [${q.id}] ${q.question}`).join("\n");
-    const text = `[SuperFish 提问路由 · ${targetLabel}] 下级执行会话发来提问（单号 ${ticketId}），执行已暂停等待答复：\n${summary}\n若您可直接裁决，请调用 superfish_answer_question；${nextEscalateHint}`;
+    const text = `[SuperFish 提问路由 · ${targetLabel}] 下级执行会话发来提问（单号 ${ticketId}），执行已暂停等待答复：\n${summary}\n若可直接答复，请调用 superfish_answer_question；${nextEscalateHint}`;
 
     // 1. Prefer exact live online agent steer
     try {
@@ -548,7 +639,7 @@ export class QuestionRouterController {
                 content: [
                   {
                     type: "text",
-                    text: `[SuperFish 升级工单 · 项目经理] 工作线负责人将提问单 ${res.data.ticketId} 升级给您把关：\n${summary}\n背景说明：${params.leaderContext}${params.recommendation ? `\n建议方案：${params.recommendation}` : ""}\n请调用 superfish_answer_question 答复，或 superfish_escalate_question(target="human") 升级给人类所有者。`,
+                    text: `[SuperFish 升级工单 · 项目经理] 工作线负责人将提问单 ${res.data.ticketId} 升级给你把关：\n${summary}\n背景说明：${params.leaderContext}${params.recommendation ? `\n建议方案：${params.recommendation}` : ""}\n请调用 superfish_answer_question 答复，或 superfish_escalate_question(target="human") 升级给用户。`,
                   },
                 ],
               });
@@ -556,17 +647,17 @@ export class QuestionRouterController {
               notifyReason = undefined;
             }
           } else if (!notifyReason) {
-            notifyReason = pmMember ? "PM 岗位尚未绑定可唤醒会话" : "项目尚未指派活跃项目经理（PM）";
+            notifyReason = pmMember ? "项目经理尚未创建会话" : "项目尚未指派项目经理";
           }
-        } catch (err) {
+        } catch {
           if (!notifyReason) {
-            notifyReason = err instanceof Error ? err.message : String(err);
+            notifyReason = "通知项目经理失败，请稍后重试";
           }
         }
       }
 
       if (!notifiedPm && !notifyReason) {
-        notifyReason = "无活跃项目经理或可唤醒宿主会话";
+        notifyReason = "没有可通知的项目经理会话";
       }
     }
 
@@ -670,6 +761,7 @@ export class QuestionRouterController {
       }
     }
     this.disposers.length = 0;
+    this.humanQuestionObservers.clear();
 
     for (const [id, susp] of [...this.pending.entries()]) {
       this.pending.delete(id);

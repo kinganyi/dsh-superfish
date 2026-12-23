@@ -220,7 +220,7 @@ export async function tryHandleEvolutionAnalysisRoutes(rctx: RouteContext): Prom
     if (action !== "requeue" && action !== "dismiss") {
       rctx.sendJson(400, false, null, {
         code: "INVALID_UNPARK_ACTION",
-        message: `action 必须是 requeue 或 dismiss（收到 ${action || "(empty)"}）`,
+        message: "不支持的操作，请重试",
       });
       return true;
     }
@@ -252,6 +252,7 @@ export async function tryHandleEvolutionAnalysisRoutes(rctx: RouteContext): Prom
         actorKind: attr.actorKind,
         actorId: actor,
         note: typeof b.note === "string" ? b.note : undefined,
+        humanApprovalVerified: isOwner,
         attribution: attr.attribution,
       }),
     );
@@ -266,7 +267,7 @@ export async function tryHandleEvolutionAnalysisRoutes(rctx: RouteContext): Prom
     if (!autoRunner) {
       rctx.sendJson(503, false, null, {
         code: "AUTO_RUN_UNAVAILABLE",
-        message: "分析自动运行尚未初始化",
+        message: "自动分析暂未就绪，请稍后重试",
       });
       return true;
     }
@@ -283,7 +284,7 @@ export async function tryHandleEvolutionAnalysisRoutes(rctx: RouteContext): Prom
     if (!action) {
       rctx.sendJson(400, false, null, {
         code: "INVALID_AUTO_RUN_ACTION",
-        message: "action 必须是 start 或 stop",
+        message: "不支持的操作，请重试",
       });
       return true;
     }
@@ -293,8 +294,8 @@ export async function tryHandleEvolutionAnalysisRoutes(rctx: RouteContext): Prom
         code: "AUTO_RUN_UNSUPPORTED",
         message:
           rawGroupKind === "corpus_distill"
-            ? "二阶深炼不支持自动运行，请从粗筛下拉菜单手动触发"
-            : `不支持自动运行的分组：${rawGroupKind || "(empty)"}`,
+            ? "深度提炼不支持自动运行，请在菜单中手动启动"
+            : "该分组不支持自动运行",
       });
       return true;
     }
@@ -302,7 +303,7 @@ export async function tryHandleEvolutionAnalysisRoutes(rctx: RouteContext): Prom
     if (!autoRunner) {
       rctx.sendJson(503, false, null, {
         code: "AUTO_RUN_UNAVAILABLE",
-        message: "分析自动运行尚未初始化",
+        message: "自动分析暂未就绪，请稍后重试",
       });
       return true;
     }
@@ -346,7 +347,7 @@ export async function tryHandleEvolutionAnalysisRoutes(rctx: RouteContext): Prom
     if (getAutoRunner(deps)?.hasActiveRun()) {
       rctx.sendJson(409, false, null, {
         code: "ANALYSIS_BUSY",
-        message: "自动运行进行中，请先停止自动运行后再手动拉取批次",
+        message: "自动运行进行中，请先停止自动运行",
       });
       return true;
     }
@@ -359,7 +360,7 @@ export async function tryHandleEvolutionAnalysisRoutes(rctx: RouteContext): Prom
     if (getAutoRunner(deps)?.hasActiveRun()) {
       rctx.sendJson(409, false, null, {
         code: "ANALYSIS_BUSY",
-        message: "自动运行进行中，请先停止自动运行后再手动拉取批次",
+        message: "自动运行进行中，请先停止自动运行",
       });
       return true;
     }
@@ -414,7 +415,7 @@ export async function tryHandleEvolutionAnalysisRoutes(rctx: RouteContext): Prom
     if (deps.analysisRunner) {
       const aborted = deps.analysisRunner.abortBatch(batchId);
       if (!aborted.ok) {
-        rctx.sendJson(404, false, null, { code: "BATCH_NOT_FOUND", message: aborted.message ?? `未找到分析批次：${batchId}` });
+        rctx.sendJson(404, false, null, { code: "BATCH_NOT_FOUND", message: aborted.message ?? "未找到该分析批次" });
         return true;
       }
       rctx.sendJson(200, true, aborted, null);

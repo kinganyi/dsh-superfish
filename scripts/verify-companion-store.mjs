@@ -1,13 +1,19 @@
 #!/usr/bin/env node
-/** Source-level storage invariants on Node 24+, using only disposable directories. */
+/** Built-artifact storage invariants on Node 24+, using only disposable directories. */
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { isMainThread, parentPort, Worker, workerData } from "node:worker_threads";
-import { CompanionStore } from "../src/storage/companion-store.ts";
-import { openSqlite } from "../src/storage/sqlite-engine.ts";
-import { SqliteStorage } from "../src/storage/sqlite-storage.ts";
+import { PLUGIN_DIR } from "./toolchain.mjs";
+
+// The race writers run in worker threads. Never load the full host bundle in a worker: its
+// corpus-worker channel keeps the thread alive and the main thread would wait forever for the
+// worker's `exit` event. The small test-exports artifact carries only the storage primitives.
+const { CompanionStore, openSqlite, SqliteStorage } = isMainThread
+  ? await import(pathToFileURL(join(PLUGIN_DIR, "lib", "index.js")).href)
+  : await import(pathToFileURL(join(PLUGIN_DIR, "lib", "test-exports.js")).href);
 
 const ask = { text: "请检查灯塔计划", requestId: "key-1" };
 const reply = {
@@ -122,6 +128,54 @@ function overviewDecisionCountTests(base) {
   }
 }
 
+/**
+ * R-10: model-facing recall (`includeDone=false`) must apply the same done filter on its
+ * FTS5 branch as on its due/fallback branches, and revoked/superseded rows must stay gone.
+ * `ownerRecall(includeDone=true)` remains the local-only path that can see completed items.
+ */
+function recallDoneAndConsistencyTests(base) {
+  const dataDir = join(base, "done-recall");
+  const storage = SqliteStorage.open({ dataDir });
+  try {
+    const store = new CompanionStore(storage.controlDb);
+    assert.deepEqual(store.recall("灯塔交付终章"), [], "allowContext=false denies model recall");
+    const openCommit = store.saveRecord({ kind: "commitment", text: "灯塔交付终章 保持未完成" });
+    const openMemory = store.saveRecord({ kind: "memory", text: "公开摘记 海底星光" });
+    store.configure({ allowContext: true });
+
+    assert.ok(store.recall("灯塔交付终章", 5).some(r => r.id === openCommit.id), "open commitment is recalled via FTS");
+    const nonFtsOpen = store.recall("！？", 20);
+    assert.ok(nonFtsOpen.some(r => r.id === openCommit.id), "non-FTS recall path returns the open commitment");
+    assert.ok(nonFtsOpen.every(r => r.kind !== "origin" && !r.done), "non-FTS path excludes origin and completed");
+
+    const doneCommit = store.saveRecord({ ...openCommit, done: true });
+    assert.equal(doneCommit.done, true);
+    assert.equal(doneCommit.version, 2);
+    const ftsDone = store.recall("灯塔交付终章", 20);
+    assert.equal(ftsDone.some(r => r.id === openCommit.id), false, "FTS branch must filter r.done=0 when includeDone=false");
+    assert.ok(store.recall("", 20).every(r => r.id !== openCommit.id && !r.done), "empty-query fallback filters done");
+    assert.ok(store.recall("！？", 20).every(r => r.id !== openCommit.id && !r.done), "non-FTS punctuation query filters done");
+    assert.ok(store.recall("灯塔交付终章", 1).every(r => r.id !== openCommit.id && !r.done), "a done FTS hit is not padded back from a filtered branch");
+    // Owner-local recall (includeDone=true) still finds the completed commitment; recall(false) matches recall().
+    assert.ok(store.ownerRecall("灯塔交付终章", 20, true).some(r => r.id === openCommit.id && r.done === true && r.version === 2), "owner local search still sees completed commitments");
+    assert.equal(store.ownerRecall("灯塔交付终章", 20, false).some(r => r.id === openCommit.id), false, "explicit includeDone=false matches recall()");
+    assert.ok(store.ownerRecall("灯塔交付终章", 20).some(r => r.id === openCommit.id), "default ownerRecall keeps completed for local answers");
+
+    const revoked = store.saveRecord({ kind: "memory", text: "已撤销暗语 航道北端" });
+    assert.ok(store.recall("航道北端", 5).some(r => r.id === revoked.id), "open memory is recalled before revocation");
+    store.deleteRecord(revoked.id);
+    assert.equal(store.recall("航道北端", 5).some(r => r.id === revoked.id), false, "deleted record leaves FTS recall");
+    assert.equal(store.recall("！？", 20).some(r => r.id === revoked.id), false, "deleted record leaves fallback recall");
+
+    const revised = store.saveRecord({ ...openMemory, text: "公开摘记 天际星光" });
+    assert.ok(store.recall("海底星光", 20).every(r => r.text !== "公开摘记 海底星光" && r.version === 2 || r.id !== openMemory.id), "superseded content/version cannot be recalled after revision");
+    assert.ok(store.recall("天际星光", 20).some(r => r.id === revised.id && r.version === 2), "current version is recalled after revision");
+    assert.ok(store.recall("天际星光", 20).every(r => !r.done && r.kind !== "origin"), "model recall only returns open, non-origin records");
+  } finally {
+    storage.close();
+  }
+}
+
 // Hold two independent SQLite writers at a barrier, then race a single request.
 // Production uses one handle under DirLock. This exercises the DB constraint too.
 function raceWriter(file, barrier, name) {
@@ -163,7 +217,14 @@ if (!isMainThread) {
     storage = SqliteStorage.open({ dataDir });
     const core = storage.getMigrationHealth().control;
     assert.ok(core.ok);
-    assert.equal(storage.controlDb.prepare("SELECT 1 FROM sqlite_schema WHERE name='sf_companion_profile'").get(), undefined);
+    // Wave2 Y-02: the companion schema is now created by control migration 0019 (no constructor
+    // DDL). It must exist after open, be empty, and never have a migration-invented identity.
+    assert.ok(storage.controlDb.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='sf_companion_profile'").get(),
+      "sf_companion_profile must exist via the numbered control migration");
+    assert.equal(Number(storage.controlDb.prepare("SELECT count(*) AS n FROM sf_companion_profile").get()?.n), 0,
+      "migration creates tables only; the owner identity is minted on first CompanionStore use");
+    assert.ok(storage.controlDb.prepare("SELECT 1 FROM sqlite_schema WHERE name='sf_companion_recall'").get(),
+      "contentless FTS5 sf_companion_recall must be created by the migration");
     const before = await storage.runOnlineBackup({ includeCorpus: false });
     const first = new CompanionStore(storage.controlDb);
     const identity = first.profile();
@@ -197,6 +258,19 @@ if (!isMainThread) {
     const next = first.commitTurn({
       threadId: turn.thread.id, previousId: turn.assistant.id, requestId: "key-2", text: "第二轮", reply,
     });
+    // O-10/O-21: replay must keep savedRecordId, while a stale previousId is refused inside the
+    // commit transaction (CAS) and leaves no partial user/assistant rows behind.
+    const replayRecord = first.saveRecord({ kind: "memory", text: "重放保留已保存记录", messageId: next.assistant.id });
+    assert.equal(first.replayTurn({ threadId: turn.thread.id, previousId: turn.assistant.id, requestId: "key-2", text: "第二轮" }).assistant.savedRecordId, replayRecord.id);
+    assert.equal(first.commitTurn({ threadId: turn.thread.id, previousId: turn.assistant.id, requestId: "key-2", text: "第二轮", reply }).assistant.savedRecordId, replayRecord.id);
+    assert.throws(
+      () => first.commitTurn({ threadId: turn.thread.id, previousId: turn.assistant.id, requestId: "key-stale", text: "过期前序", reply }),
+      { code: "CONFLICT" },
+      "stale previousId must be refused inside commitTurn (CAS)",
+    );
+    assert.equal(first.messages(turn.thread.id).length, 4, "stale commit wrote no rows");
+    assert.equal(first.replayTurn({ requestId: "key-stale", text: "过期前序", threadId: turn.thread.id, previousId: turn.assistant.id }), null);
+    assert.equal(first.deleteRecord(replayRecord.id), true, "temporary replay record removed so existing counts stay valid");
     const unlinked = first.commitTurn({ ...ask, requestId: "key-3", text: "第二段", reply: { ...reply, text: "LITERAL %_" } });
     assert.deepEqual(first.messages(turn.thread.id, { limit: 2 }), [next.user, next.assistant]);
     assert.deepEqual(first.messages(turn.thread.id, { limit: 2, offset: 2 }), [turn.user, turn.assistant]);
@@ -297,6 +371,7 @@ if (!isMainThread) {
       }
     }
     overviewDecisionCountTests(base);
+    recallDoneAndConsistencyTests(base);
     console.log("PASS companion store: schema, race, atomic turns, private recall, revisions, deletion, backup and restart");
   } finally {
     storage?.close();

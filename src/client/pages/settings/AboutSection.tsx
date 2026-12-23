@@ -1,17 +1,18 @@
 /**
  * 设置 · 07 关于（`src/client/pages/settings/AboutSection.tsx`）
  *
- * 顶栏退役后，插件身份与运行时坐标迁到这里：插件名、运行时版本、数据目录、
- * 三库落点。顶栏原本承载的「SuperFish + 版本号」由此处接管，不再占用主界面高度。
+ * 插件身份与运行环境：插件名、插件版本与构建（包版本 / 构建号 / 提交 / 时间）、
+ * 数据结构版本（schema edition / user_version）、数据目录与数据库状态。
  */
 import type { ReactNode } from "react";
 import type { DoctorDto, HealthDto } from "../../api.ts";
 import { CoordTag, StatusDot } from "../../components/Primitives.tsx";
+import { formatBuildTimeUtc, gitDirtyLabel, shortGitCommit } from "../../utils/build-info.ts";
 
 const DB_ROWS = [
-  ["control", "控制与治理库", "CTL"],
-  ["memory", "记忆与知识库", "MEM"],
-  ["corpus", "全域语料热库", "CRP"],
+  ["control", "配置与权限"],
+  ["memory", "记忆与知识"],
+  ["corpus", "历史对话"],
 ] as const;
 
 function Row(props: { readonly label: string; readonly children: ReactNode }): ReactNode {
@@ -39,10 +40,22 @@ export function AboutSection(props: {
   readonly doctorError?: string | null;
 }): ReactNode {
   const health = props.health;
+  const build = health?.build;
+  const pluginVersion = health?.pluginVersion ?? build?.packageVersion ?? null;
+  const shortCommit = shortGitCommit(build?.gitCommit);
+  const buildTime = formatBuildTimeUtc(build?.builtAt);
+  const dirtyNote = gitDirtyLabel(build?.gitDirty);
+  const versionTag =
+    health === null
+      ? "读取中"
+      : pluginVersion
+        ? `v${pluginVersion}${shortCommit ? ` · ${shortCommit}` : ""}`
+        : "版本未提供";
+  const controlSchema = health?.databases.control;
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-      {/* 身份牌：插件名 + 运行时版本 */}
+      {/* 身份牌：插件名 + 插件版本（短提交）；数据结构版本在下方单独列出 */}
       <section
         style={{
           display: "flex",
@@ -63,33 +76,67 @@ export function AboutSection(props: {
             <span style={{ fontSize: 13, fontWeight: 500, color: "var(--sf-ink-3)" }}>dsh-superfish</span>
           </div>
           <span style={{ fontSize: 13, color: "var(--sf-ink-2)", lineHeight: 1.5 }}>
-            「会话之外那颗人机共有的大脑」—— 你与 AI 共用的第二大脑。
+            本地知识记忆与 AI 协作插件。
           </span>
         </div>
         <div style={{ marginLeft: "auto", display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
           <StatusDot tone={health === null ? "neutral" : health.ok ? "ok" : "danger"} />
-          <CoordTag tone="accent">{health?.edition ?? "读取中"}</CoordTag>
+          <CoordTag tone="accent">{versionTag}</CoordTag>
         </div>
       </section>
 
       {/* 运行时坐标 */}
       <section style={{ padding: "2px 16px 12px", border: "1px solid var(--sf-hairline)", borderRadius: 3 }}>
-        <Row label="运行时版本">{health?.edition ?? "—"}</Row>
+        <Row label="插件版本">
+          {health === null ? "—" : pluginVersion ? `v${pluginVersion}` : "未提供"}
+        </Row>
+        <Row label="构建号">
+          <span className="sf-mono" style={{ fontSize: 13 }}>
+            {build?.buildId ?? (health === null ? "—" : "未提供")}
+          </span>
+        </Row>
+        <Row label="Git 提交">
+          {build && shortCommit ? (
+            <span title={build.gitCommit}>
+              <span className="sf-mono" style={{ fontSize: 13 }}>
+                {shortCommit}
+              </span>
+              {dirtyNote ? `（${dirtyNote}）` : ""}
+            </span>
+          ) : build ? (
+            "未知"
+          ) : health === null ? (
+            "—"
+          ) : (
+            "未提供"
+          )}
+        </Row>
+        <Row label="构建时间">
+          {build ? (
+            <span title={build.builtAt}>{buildTime || (build.builtAt !== "unknown" ? build.builtAt : "未知")}</span>
+          ) : health === null ? (
+            "—"
+          ) : (
+            "未提供"
+          )}
+        </Row>
+        <Row label="数据结构版本">
+          {health?.edition ?? "—"}
+          {controlSchema ? ` · user_version ${String(controlSchema.version)}` : ""}
+        </Row>
         <Row label="数据目录">
           <span className="sf-mono" style={{ fontSize: 13 }}>
             {health?.dataDir ?? "—"}
           </span>
         </Row>
-        <Row label="三库落点">
+        <Row label="数据库状态">
           <span style={{ display: "inline-flex", alignItems: "center", gap: 14, flexWrap: "wrap" }}>
-            {DB_ROWS.map(([key, label, tag]) => {
+            {DB_ROWS.map(([key, label]) => {
               const db = health ? health.databases[key] : null;
               return (
-                <span key={key} style={{ display: "inline-flex", alignItems: "center", gap: 6 }} title={label}>
+                <span key={key} style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
                   <StatusDot tone={db === null ? "neutral" : db.ok ? "ok" : "danger"} />
-                  <span className="sf-mono" style={{ fontSize: 13, letterSpacing: "0.03em" }}>
-                    {tag}
-                  </span>
+                  <span style={{ fontSize: 13 }}>{label}</span>
                   <span style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
                     {db === null ? "读取中" : db.ok ? "正常" : "异常"}
                   </span>
@@ -98,20 +145,14 @@ export function AboutSection(props: {
             })}
           </span>
         </Row>
-        <Row label="自检时刻">{health?.checkedAt ?? "—"}</Row>
-        <Row label="宿主体检">
+        <Row label="上次检查">{health?.checkedAt ?? "—"}</Row>
+        <Row label="服务诊断">
           {props.doctorError
-            ? `读取失败：${props.doctorError}`
+            ? "暂时无法读取诊断结果，请稍后重试"
             : props.doctor
-              ? "已连接，可前往「06 三库健康与热备」执行全量哈希链核验"
+              ? "已连接，可在「健康检查与备份」中校验数据完整性。"
               : "读取中"}
         </Row>
-      </section>
-
-      <section className="sf-well" style={{padding:14}}>
-        <strong>常用操作</strong>
-        <p>用顶部导航切换工作区。点击顶栏或知识记忆页的「联合检索」按钮检索记忆、文档和历史语料，按 Esc 关闭弹窗。</p>
-        <p>点击左上角的 SuperFish 标记可播放鲸跃。界面会遵循系统的减弱动态效果设置。</p>
       </section>
     </div>
   );

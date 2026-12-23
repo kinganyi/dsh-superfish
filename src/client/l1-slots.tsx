@@ -164,7 +164,7 @@ export function SuperfishSessionPanelSection(props: { readonly sessionId?: strin
       }}
     >
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-        <span style={{ display:"inline-flex", gap:5, alignItems:"center" }}><SuperfishBrandMark size={19}/> 绑定主脑</span>
+        <span style={{ display:"inline-flex", gap:5, alignItems:"center" }}><SuperfishBrandMark size={19}/> 当前 BOT</span>
         <strong>{session?.botName ?? overview.flagshipBot?.name ?? "超级肥鱼"}</strong>
       </div>
       {session?.projectKey && (
@@ -202,7 +202,7 @@ export function SuperfishSessionPanelSection(props: { readonly sessionId?: strin
               flexShrink: 0,
             }}
           />
-          <span>{pendingCount} 条待办提案</span>
+          <span>{pendingCount} 条待拍板提案</span>
         </div>
       )}
     </div>
@@ -325,7 +325,7 @@ export function SuperfishAssistantCaseTagger(props: {
         type="button"
         disabled={saving !== null}
         onClick={(e) => void tagMessage("golden", e)}
-        title="将此回答静默沉淀为好案例，供后续自动对照"
+        title="保存为正例"
         style={{
           fontSize: 13,
           padding: "2px 7px", minWidth: 85, justifyContent: "center",
@@ -343,7 +343,7 @@ export function SuperfishAssistantCaseTagger(props: {
         type="button"
         disabled={saving !== null}
         onClick={(e) => void tagMessage("negative", e)}
-        title="将此回答静默记为反例，避免以后再犯"
+        title="保存为反例"
         style={{
           fontSize: 13,
           padding: "2px 7px", minWidth: 85, justifyContent: "center",
@@ -479,13 +479,13 @@ export function SuperfishDecisionCardBody(props: ActionCardBodyProps): ReactNode
   const terminalLabel =
     doneText
     ?? (phase === "adopted"
-      ? "已采纳并同步到 SuperFish 共享大脑。"
+      ? "已采纳。"
       : phase === "rejected"
-        ? "已拒绝，系统已记录反例。"
+        ? "已拒绝。"
         : phase === "dismissed"
           ? "已忽略此提案卡片。"
           : phase === "snoozed"
-            ? "已暂缓处理，稍后再在合适时机提醒。"
+            ? "已暂缓处理。"
             : null);
 
   if (terminalLabel !== null) {
@@ -510,11 +510,11 @@ export function SuperfishDecisionCardBody(props: ActionCardBodyProps): ReactNode
         const failReason =
           res && typeof res.reason === "string" && res.reason.trim().length > 0
             ? res.reason.trim()
-            : "操作未能确认，请重试或前往 SuperFish 控制台处理";
+            : "操作失败，请重试或在 SuperFish 面板中处理";
         setActionError(failReason);
       }
     } catch (err) {
-      setActionError(err instanceof Error && err.message ? err.message : "操作未能确认，请重试或前往 SuperFish 控制台处理");
+      setActionError(err instanceof Error && err.message ? err.message : "操作失败，请重试或在 SuperFish 面板中处理");
     } finally {
       setBusy(false);
     }
@@ -564,11 +564,11 @@ export function SuperfishDecisionCardBody(props: ActionCardBodyProps): ReactNode
               type="button"
               disabled={busy || !title.trim() || !body.trim()}
               onClick={() =>
-                void runVerb("edit_adopt", { title, body }, "已按您的修订采纳上线，并静默记录您的偏好。")
+                void runVerb("edit_adopt", { title, body }, "已保存修改并采纳。")
               }
               style={{ ...L1_PRIMARY_BTN_STYLE, opacity: busy ? 0.6 : 1 }}
             >
-              {busy ? "提交中…" : "保存修订并采纳"}
+              {busy ? "提交中…" : "保存并采纳"}
             </button>
             <button type="button" disabled={busy} onClick={() => {setEditing(false);dirty.current=false;setTitle(live?.title??props.proposal.title);setBody(live?.body??props.proposal.brief);}} style={L1_BTN_STYLE}>
               取消
@@ -586,16 +586,16 @@ export function SuperfishDecisionCardBody(props: ActionCardBodyProps): ReactNode
             value={reason}
             onChange={(e) => setReason(e.target.value)}
             onKeyDown={createEnterHandler(
-              () => void runVerb("reject", { reason }, "已拒绝并沉淀为反例。"),
+              () => void runVerb("reject", { reason }, "已拒绝。"),
               { guard: () => !busy },
             )}
-            placeholder="一句话说明原因（静默沉淀为反例）"
+            placeholder="填写原因（选填）"
             style={{ ...L1_INPUT_STYLE, flex: 1, minWidth: 160 }}
           />
           <button
             type="button"
             disabled={busy}
-            onClick={() => void runVerb("reject", { reason }, "已拒绝并沉淀为反例。")}
+            onClick={() => void runVerb("reject", { reason }, "已拒绝。")}
             style={{...L1_PRIMARY_BTN_STYLE, background:"#b93931",borderColor:"#b93931"}}
           >
             {busy ? "提交中…" : "确认拒绝"}
@@ -611,10 +611,10 @@ export function SuperfishDecisionCardBody(props: ActionCardBodyProps): ReactNode
           <button
             type="button"
             disabled={busy}
-            onClick={() => void runVerb("adopt", undefined, "已采纳上线。")}
+            onClick={() => void runVerb("adopt", undefined, "已采纳。")}
             style={{ ...L1_PRIMARY_BTN_STYLE, opacity: busy ? 0.6 : 1 }}
           >
-            {busy ? "处理中…" : "采纳上线"}
+            {busy ? "处理中…" : "采纳"}
           </button>
           <button
             type="button"
@@ -633,7 +633,7 @@ export function SuperfishDecisionCardBody(props: ActionCardBodyProps): ReactNode
             onClick={() => void runVerb("snooze", undefined, "已暂缓处理。")}
             style={L1_BTN_STYLE}
           >
-            先放着
+            暂缓
           </button>
           <button
             type="button"
@@ -644,7 +644,7 @@ export function SuperfishDecisionCardBody(props: ActionCardBodyProps): ReactNode
             }}
             style={L1_BTN_STYLE}
           >
-            不采纳
+            拒绝
           </button>
         </div>
       )}

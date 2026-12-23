@@ -16,6 +16,7 @@ import {
   SuperfishSidebarBadge,
   type ActionCardBodyProps,
 } from "./l1-slots.tsx";
+import { startSessionOpenBridge } from "./companion/session-open-bridge.ts";
 
 export const name = "dsh-superfish";
 export const inject: readonly string[] = ["slots"];
@@ -126,14 +127,14 @@ export function apply(ctx: ClientContext): void {
         ? (ctx.get("uiWorkspace") as UiWorkspacePort | undefined)
         : undefined;
       if (!ws || typeof ws.openSession !== "function") {
-        return { ok: false, message: "当前环境不支持打开宿主对话" };
+        return { ok: false, message: "当前环境不支持打开对话" };
       }
       ws.openSession(sessionId);
       return { ok: true };
     } catch (err) {
       // Never throw into the panel; tell the caller why navigation failed instead of silently swallowing it.
       const detail = err instanceof Error && err.message ? err.message : "";
-      return { ok: false, message: detail || "宿主会话不存在或已归档" };
+      return { ok: false, message: detail && /[\u4e00-\u9fff]/.test(detail) ? detail : "该会话不存在或已归档" };
     }
   };
 
@@ -214,5 +215,19 @@ export function apply(ctx: ClientContext): void {
     ctx.inject(["actionCards"], (inner) => registerDecisionCardBody(inner));
   } else {
     registerDecisionCardBody(ctx);
+  }
+
+  // Phase II P4: DSH renderer half of the session-open bridge. A non-blocking long-poll that
+  // receives one pending open request at a time, verifies it against the session list, calls
+  // the existing uiWorkspace.openSession() and reports one fixed outcome. Started only here
+  // (the client plugin is loaded in the same owner page); failures never block panel activation.
+  try {
+    if (typeof ctx.effect === "function") {
+      ctx.effect(() => startSessionOpenBridge(ctx), "dsh-superfish: session-open bridge");
+    } else {
+      startSessionOpenBridge(ctx);
+    }
+  } catch {
+    // The bridge is optional; never let it break the SuperFish panel.
   }
 }

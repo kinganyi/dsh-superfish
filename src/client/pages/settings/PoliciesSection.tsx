@@ -1,5 +1,5 @@
 /**
- * Settings Group 5a: 6-Layer Security Policy Evaluator & Grants
+ * 设置 · 权限模拟测试与授权规则
  * (`src/client/pages/settings/PoliciesSection.tsx`).
  */
 import { useState, type ReactNode } from "react";
@@ -27,11 +27,11 @@ const SUBJECT_KIND_OPTIONS: readonly SfSelectOption<"bot" | "worker" | "panel" |
 
 const EFFECT_OPTIONS: readonly SfSelectOption<"allow" | "deny">[] = [
   { value: "allow", label: EFFECT_ZH.allow! },
-  { value: "deny", label: `${EFFECT_ZH.deny!}（优先级最高）` },
+  { value: "deny", label: EFFECT_ZH.deny!, hint: "优先级最高" },
 ];
 
 const CAPABILITY_OPTIONS: readonly SfSelectOption[] = [
-  { value: "project.root.bind", label: CAPABILITY_ZH["project.root.bind"]!, hint: "允许 PM / Leader BOT 自动挂载项目目录" },
+  { value: "project.root.bind", label: CAPABILITY_ZH["project.root.bind"]!, hint: "允许项目经理或工作线负责人自动绑定项目目录" },
   { value: "project.write", label: CAPABILITY_ZH["project.write"]! },
   { value: "project.read", label: CAPABILITY_ZH["project.read"]! },
   { value: "executor.dispatch", label: CAPABILITY_ZH["executor.dispatch"]! },
@@ -40,6 +40,9 @@ const CAPABILITY_OPTIONS: readonly SfSelectOption[] = [
   { value: "memory.forget", label: CAPABILITY_ZH["memory.forget"]! },
   { value: "outcome.read", label: CAPABILITY_ZH["outcome.read"]! },
 ];
+
+const LIBRARY_OPTIONS = ["credential.read", "credential.write", "library.read", "library.write"]
+  .map(value => ({ value, label: CAPABILITY_ZH[value]!, hint: "只在此处设置拒绝规则，授权在项目资料中管理。" }));
 
 export interface PoliciesSectionProps {
   readonly policies: readonly PolicyDto[];
@@ -54,7 +57,7 @@ export function PoliciesSection(props: PoliciesSectionProps): ReactNode {
   const [busyKey, setBusyKey] = useState<string | null>(null);
 
   const [testActorKind, setTestActorKind] = useState<"human" | "bot" | "worker" | "panel">("bot");
-  const [testActorId, setTestActorId] = useState("测试智能体");
+  const [testActorId, setTestActorId] = useState("示例成员");
   const [testCap, setTestCap] = useState("executor.outbound");
   const [testResult, setTestResult] = useState<{
     readonly allowed: boolean;
@@ -66,6 +69,7 @@ export function PoliciesSection(props: PoliciesSectionProps): ReactNode {
   const [polSubjectId, setPolSubjectId] = useState("*");
   const [polCap, setPolCap] = useState("project.root.bind");
   const [polEffect, setPolEffect] = useState<"allow" | "deny">("allow");
+  const libraryRule = LIBRARY_OPTIONS.some(option => option.value === polCap);
   const [polReason, setPolReason] = useState("");
 
   const evaluatePolicyTest = async (): Promise<void> => {
@@ -103,7 +107,7 @@ export function PoliciesSection(props: PoliciesSectionProps): ReactNode {
         capability: polCap.trim(),
         scopeKind: "global",
         scopeId: "*",
-        effect: polEffect,
+        effect: libraryRule ? "deny" : polEffect,
         reason: polReason.trim() || "设置页手动授权",
         actor: "owner",
       }),
@@ -114,7 +118,7 @@ export function PoliciesSection(props: PoliciesSectionProps): ReactNode {
       return;
     }
     setPolReason("");
-    props.onNotice("安全策略已生效并写入不可变审计日志。");
+    props.onNotice("授权规则已添加。");
     await props.onReload();
   };
 
@@ -130,7 +134,7 @@ export function PoliciesSection(props: PoliciesSectionProps): ReactNode {
       props.onError({ code: res.code, message: res.message });
       return;
     }
-    props.onNotice("策略已吊销并留痕。");
+    props.onNotice("规则已吊销。");
     await props.onReload();
   };
 
@@ -139,9 +143,9 @@ export function PoliciesSection(props: PoliciesSectionProps): ReactNode {
       <div className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
           <div>
-            <strong style={{ fontSize: 15 }}>权限安全校验试算</strong>
+            <strong style={{ fontSize: 15 }}>权限模拟测试</strong>
             <div style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
-              实时验证某个成员尝试执行某项操作时，6 层安全策略会放行还是拦截（含外发人工审批门与身份防伪造校验）。
+              模拟指定对象执行某项操作时，当前规则是否放行。
             </div>
           </div>
           <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 13, color: "var(--sf-ink-2)", cursor: "pointer" }}>
@@ -150,7 +154,7 @@ export function PoliciesSection(props: PoliciesSectionProps): ReactNode {
               checked={props.showTechIds}
               onChange={(e) => props.onShowTechIdsChange(e.target.checked)}
             />
-            显示底层技术编码
+            显示技术 ID
           </label>
         </div>
 
@@ -182,7 +186,7 @@ export function PoliciesSection(props: PoliciesSectionProps): ReactNode {
             disabled={busyKey === "evalPol"}
             onClick={() => void evaluatePolicyTest()}
           >
-            立即试算
+            开始测试
           </button>
         </div>
         {testResult && (
@@ -195,20 +199,23 @@ export function PoliciesSection(props: PoliciesSectionProps): ReactNode {
               fontSize: 13,
             }}
           >
-            <strong>{testResult.allowed ? "允许放行" : "拦截拒绝"}</strong> ·{" "}
+            <strong>{testResult.allowed ? "允许" : "拒绝"}</strong> ·{" "}
             {POLICY_LAYER_ZH[testResult.layer] ?? testResult.layer}：{testResult.reason}
           </div>
         )}
       </div>
 
       <div className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-        <strong style={{ fontSize: 15 }}>现役权限授权规则（{props.policies.length} 条）</strong>
+        <strong style={{ fontSize: 15 }}>授权规则（{props.policies.length} 条）</strong>
         <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
           <SfSelect
             ariaLabel="授权对象类型"
             value={polSubjectKind}
             options={SUBJECT_KIND_OPTIONS}
-            onChange={setPolSubjectKind}
+            onChange={value => {
+              setPolSubjectKind(value);
+              if (value !== "bot" && libraryRule) setPolCap("project.read");
+            }}
             style={{ minWidth: 138 }}
           />
           <input
@@ -216,19 +223,19 @@ export function PoliciesSection(props: PoliciesSectionProps): ReactNode {
             style={{ width: 115 }}
             value={polSubjectId}
             onChange={(e) => setPolSubjectId(e.target.value)}
-            placeholder="对象（* 表示全部）"
+            placeholder="授权对象或 *"
           />
           <SfSelect
             ariaLabel="操作权限"
             value={polCap}
-            options={CAPABILITY_OPTIONS}
+            options={polSubjectKind === "bot" ? [...CAPABILITY_OPTIONS, ...LIBRARY_OPTIONS] : CAPABILITY_OPTIONS}
             onChange={setPolCap}
             style={{ minWidth: 195 }}
           />
           <SfSelect
             ariaLabel="允许或拒绝"
-            value={polEffect}
-            options={EFFECT_OPTIONS}
+            value={libraryRule ? "deny" : polEffect}
+            options={libraryRule ? EFFECT_OPTIONS.filter(o => o.value === "deny") : EFFECT_OPTIONS}
             onChange={setPolEffect}
             style={{ minWidth: 110 }}
           />
@@ -237,7 +244,7 @@ export function PoliciesSection(props: PoliciesSectionProps): ReactNode {
             style={{ flex: 1, minWidth: 120 }}
             value={polReason}
             onChange={(e) => setPolReason(e.target.value)}
-            placeholder="备注原因（方便日后核查）"
+            placeholder="备注原因（选填）"
           />
           <button
             type="button"
@@ -249,6 +256,7 @@ export function PoliciesSection(props: PoliciesSectionProps): ReactNode {
           </button>
         </div>
 
+        {libraryRule && <p>拒绝规则优先于项目授权；指定会话或共享请在项目资料中设置。</p>}
         <div className="sf-pane-scroll" style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: 240 }}>
           {props.policies.map((p) => (
             <div

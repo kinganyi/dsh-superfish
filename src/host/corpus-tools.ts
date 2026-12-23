@@ -128,7 +128,7 @@ export function buildCorpusToolDefinitions(
               properties: {
                 loc: { type: "string", description: "会话内定位键（如 turn=1）" },
                 role: { type: "string", enum: ["user", "assistant", "system", "tool"] },
-                text: { type: "string", description: "正文内容（入库前自动执行 11 条凭证脱敏）" },
+                text: { type: "string", description: "正文内容（入库前自动执行凭证脱敏）" },
                 occurredAt: { type: "string", description: "可选：ISO8601 UTC 时间戳" },
                 recordKind: { type: "string", enum: ["dialogue", "tool_summary"] },
                 toolName: { type: "string" },

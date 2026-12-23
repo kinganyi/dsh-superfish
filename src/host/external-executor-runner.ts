@@ -14,8 +14,8 @@
  *    verified human owner checks + full 4-slot attribution (`recordedBy: "host:executor-runner"`).
  */
 import { execFile } from "node:child_process";
-import { existsSync, realpathSync, statSync } from "node:fs";
-import { isAbsolute, relative, resolve } from "node:path";
+import { accessSync, constants, existsSync, realpathSync, statSync } from "node:fs";
+import { isAbsolute, posix as posixPath, relative, resolve, win32 as win32Path } from "node:path";
 import {
   validateExecutorCommand,
   type AttributionEnvelope,
@@ -29,6 +29,9 @@ const MAX_EXTRA_ARGS = 32;
 const MAX_ARG_LENGTH = 2048;
 const SENSITIVE_ENV_KEY_RE = /(KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL|AUTH)/i;
 const WIN_BATCH_EXT_RE = /\.(cmd|bat)$/i;
+const WIN_EXEC_EXT_RE = /\.(exe|com)$/i;
+const WIN_DIRECT_EXEC_EXTENSIONS = new Set([".com", ".exe", ".bat", ".cmd"]);
+const WIN_DEFAULT_PATHEXT = [".COM", ".EXE", ".BAT", ".CMD"];
 const WIN_CMD_META_RE = /[&|<>^%;`$\r\n\0]/;
 const READONLY_FORBIDDEN_ARG_RE =
   /^(?:--write|-w|--fix|--in-place|-i|--delete|--remove|--force|--edit|--apply|--full-auto|--yolo|-y|--allow-write|--dangerously-bypass-approvals-and-sandbox|--dangerously-skip-permissions|--sandbox=(?:danger-full-access|workspace-write|full-access|unrestricted)|-s=(?:danger-full-access|workspace-write|full-access|unrestricted)|--approval-mode=(?:full-auto|yolo|auto-edit|never)|--ask-for-approval=(?:never|on-failure)|-a=(?:never)|--permission-mode=(?:bypasspermissions|acceptedits|dontask|yolo))$/i;
@@ -219,7 +222,7 @@ function validateReadonlyArgs(
       return {
         ok: false,
         code: "READONLY_POLICY_VIOLATION",
-        message: `只读策略（cwd_policy=readonly）禁止传递写权限模式参数：${raw} ${nextRaw}`,
+        message: `只读策略（cwd_policy=readonly）禁止传递写入模式参数：${raw} ${nextRaw}`,
       };
     }
   }
@@ -378,44 +381,134 @@ function runControlledExecFile(
   });
 }
 
-async function resolveExecutable(
-  cmd: string,
-): Promise<{ readonly found: boolean; readonly path: string | null; readonly detail: string }> {
-  // Support direct absolute/existing executable paths directly
-  if (existsSync(cmd)) {
-    try {
-      if (statSync(cmd).isFile()) {
-        return { found: true, path: cmd, detail: `已找到可执行文件：${cmd}` };
-      }
-    } catch {
-      /* continue to PATH lookup */
+export interface ExecutableResolution {
+  readonly found: boolean;
+  readonly path: string | null;
+  readonly detail: string;
+}
+
+export interface ResolveExecutableOptions {
+  /** Defaults to `process.platform`; injectable so Windows/POSIX rules can be unit-tested on any host. */
+  readonly platform?: NodeJS.Platform;
+  /** Defaults to `process.env`; keys are read case-insensitively (notably `Path` vs `PATH` on Windows). */
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  /** Test seam; production uses stat + POSIX X_OK. */
+  readonly isExecutableFile?: (candidate: string, platform: NodeJS.Platform) => boolean;
+}
+
+function readEnvCaseInsensitive(
+  env: Readonly<Record<string, string | undefined>>,
+  name: string,
+): string | undefined {
+  const wanted = name.toUpperCase();
+  for (const [key, value] of Object.entries(env)) {
+    if (key.toUpperCase() === wanted && typeof value === "string") return value;
+  }
+  return undefined;
+}
+
+function defaultIsExecutableFile(candidate: string, platform: NodeJS.Platform): boolean {
+  try {
+    if (!statSync(candidate).isFile()) return false;
+    if (platform !== "win32") accessSync(candidate, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function windowsExecutableExtensions(env: Readonly<Record<string, string | undefined>>): string[] {
+  const raw = readEnvCaseInsensitive(env, "PATHEXT") ?? WIN_DEFAULT_PATHEXT.join(";");
+  const found: string[] = [];
+  for (const part of raw.split(";")) {
+    const trimmed = part.trim();
+    if (!trimmed || !WIN_DIRECT_EXEC_EXTENSIONS.has(trimmed.toLowerCase())) continue;
+    if (!found.some((ext) => ext.toLowerCase() === trimmed.toLowerCase())) found.push(trimmed);
+  }
+  return found.length > 0 ? found : [...WIN_DEFAULT_PATHEXT];
+}
+
+/**
+ * Pure in-process PATH (+ PATHEXT on Windows) resolver. Never spawns `where.exe` / `which`,
+ * which can exceed a 3s timeout under Electron Node load.
+ *
+ * Safety invariants:
+ *  - Only regular executable files (and POSIX X_OK) are accepted.
+ *  - PATH entries must be absolute; empty/relative entries are ignored (no CWD hijack).
+ *  - A path-bearing command is only resolved directly, never searched through PATH.
+ *  - On Windows only the direct-executable extensions .EXE/.COM/.BAT/.CMD are honored, so
+ *    untrusted PATHEXT entries cannot point outside a PATH directory.
+ */
+export function resolveExecutableInPath(
+  rawCmd: string,
+  options: ResolveExecutableOptions = {},
+): ExecutableResolution {
+  const cmd = rawCmd.trim();
+  if (!cmd || cmd.includes("\0") || cmd.includes("\n") || cmd.includes("\r")) {
+    return { found: false, path: null, detail: `无效的可执行命令名：${rawCmd}` };
+  }
+  const platform = options.platform ?? process.platform;
+  const env = options.env ?? process.env;
+  const isExecutableFile = options.isExecutableFile ?? defaultIsExecutableFile;
+
+  // Support direct existing executable paths directly (absolute or explicit relative path).
+  if (isExecutableFile(cmd, platform)) {
+    return { found: true, path: cmd, detail: `已找到可执行文件：${cmd}` };
+  }
+
+  const pathApi = platform === "win32" ? win32Path : posixPath;
+  const hasPathSeparator = /[\\/]/.test(cmd) || /^[A-Za-z]:/.test(cmd);
+  if (hasPathSeparator) {
+    return { found: false, path: null, detail: `未找到可执行文件：${cmd}` };
+  }
+
+  const rawPath = readEnvCaseInsensitive(env, "PATH") ?? "";
+  const pathEntries = rawPath.split(platform === "win32" ? ";" : ":");
+  const dirs: string[] = [];
+  for (const rawEntry of pathEntries) {
+    const entry = platform === "win32"
+      ? rawEntry.trim().replace(/^"(.*)"$/, "$1")
+      : rawEntry;
+    if (!entry || !pathApi.isAbsolute(entry)) continue;
+    const key = platform === "win32" ? entry.toLowerCase() : entry;
+    if (!dirs.some((existing) => (platform === "win32" ? existing.toLowerCase() : existing) === key)) {
+      dirs.push(entry);
     }
   }
 
-  const finder = process.platform === "win32" ? "where.exe" : "which";
-  try {
-    const { stdout } = await runControlledExecFile(finder, [cmd], {
-      timeoutMs: 3_000,
-      maxBuffer: 32 * 1024,
-      env: buildSanitizedEnv(),
-    });
-    const candidates = stdout
-      .split(/\r?\n/)
-      .map((s) => s.trim())
-      .filter((s) => s.length > 0);
-    if (candidates.length === 0) {
-      return { found: false, path: null, detail: `PATH 中未找到命令 ${cmd}` };
-    }
-    const preferred =
-      process.platform === "win32"
-        ? (candidates.find((c) => /\.(exe|com)$/i.test(c))
-            ?? candidates.find((c) => /\.(cmd|bat)$/i.test(c))
-            ?? candidates[0]!)
-        : candidates[0]!;
-    return { found: true, path: preferred, detail: `已找到可执行文件：${preferred}` };
-  } catch {
-    return { found: false, path: null, detail: `当前环境未安装或 PATH 未包含 ${cmd}` };
+  const fileNames: string[] = [];
+  if (platform === "win32") {
+    const exts = windowsExecutableExtensions(env);
+    const currentExt = pathApi.extname(cmd).toLowerCase();
+    const exactOnly =
+      currentExt.length > 0
+      && (WIN_DIRECT_EXEC_EXTENSIONS.has(currentExt) || exts.some((ext) => ext.toLowerCase() === currentExt));
+    for (const ext of exactOnly ? [""] : exts) fileNames.push(cmd + ext);
+  } else {
+    fileNames.push(cmd);
   }
+
+  const candidates: string[] = [];
+  const seen = new Set<string>();
+  for (const dir of dirs) {
+    for (const fileName of fileNames) {
+      const candidate = pathApi.join(dir, fileName);
+      const key = platform === "win32" ? candidate.toLowerCase() : candidate;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      if (isExecutableFile(candidate, platform)) candidates.push(candidate);
+    }
+  }
+  if (candidates.length === 0) {
+    return { found: false, path: null, detail: `PATH 中未找到命令 ${cmd}` };
+  }
+  // Match the previous where.exe preference: native .exe/.com before .cmd/.bat shims.
+  const preferred = platform === "win32"
+    ? (candidates.find((c) => WIN_EXEC_EXT_RE.test(c))
+        ?? candidates.find((c) => WIN_BATCH_EXT_RE.test(c))
+        ?? candidates[0]!)
+    : candidates[0]!;
+  return { found: true, path: preferred, detail: `已找到可执行文件：${preferred}` };
 }
 
 export class ExternalExecutorRunner {
@@ -496,7 +589,7 @@ export class ExternalExecutorRunner {
     }
 
     // CLI executor probe
-    const located = await resolveExecutable(exec.command);
+    const located = resolveExecutableInPath(exec.command);
     if (!located.found) {
       this.engine.recordExecutorProbe(executorId, "unavailable", located.detail);
       return { executorId, status: "unavailable", detail: located.detail, resolvedPath: null };
@@ -684,7 +777,7 @@ export class ExternalExecutorRunner {
     // Resolve full path on Windows so `.cmd`/`.bat` shims are detected before execFile
     let targetCommand = exec.command;
     if (process.platform === "win32" && !WIN_BATCH_EXT_RE.test(targetCommand) && !/\.exe$/i.test(targetCommand)) {
-      const located = await resolveExecutable(targetCommand);
+      const located = resolveExecutableInPath(targetCommand);
       if (located.found && located.path) {
         targetCommand = located.path;
       }

@@ -31,19 +31,17 @@ const {
   parseSteeringMentions,
   resolveSteeringRecipients,
   syncExistingHostSessions,
+  isRoleRetirementCloseReason,
+  ROLE_RETIREMENT_CLOSE_REASONS,
 } = hostBundle;
 
-const roleRetirementMod = await import(pathToFileURL(join(PLUGIN_DIR, "src", "domain", "role-retirement.ts")).href);
-const { isRoleRetirementCloseReason, ROLE_RETIREMENT_CLOSE_REASONS } = roleRetirementMod;
-
-const clientScope = await import(pathToFileURL(join(PLUGIN_DIR, "src", "client", "pages", "projects", "sessionScope.ts")).href);
-const { classifySessionScope, groupProjectSessions } = clientScope;
-const rosterViewMod = await import(pathToFileURL(join(PLUGIN_DIR, "src", "client", "pages", "projects", "rosterView.ts")).href);
-const { deriveRosterRowView } = rosterViewMod;
-const floatingMod = await import(pathToFileURL(join(PLUGIN_DIR, "src", "client", "utils", "floatingGeometry.ts")).href);
-const { computeFloatingCoords } = floatingMod;
-const cacheMod = await import(pathToFileURL(join(PLUGIN_DIR, "src", "client", "cache.ts")).href);
-const { resolveSuperfishInvalidationPrefixes } = cacheMod;
+const {
+  classifySessionScope,
+  groupProjectSessions,
+  deriveRosterRowView,
+  computeFloatingCoords,
+  resolveSuperfishInvalidationPrefixes,
+} = await import(pathToFileURL(join(PLUGIN_DIR, "lib", "test-exports.js")).href);
 
 const results = [];
 const ONLY_TESTS = (process.env.SF_ONLY_TESTS ?? "").split(",").map((s) => s.trim()).filter(Boolean);
@@ -257,24 +255,37 @@ await test("T1. Pure helpers: three-factor validation, titles/BOT names, roster 
   };
   const unboundView = deriveRosterRowView(baseM);
   assert.equal(unboundView.botLabel, "小鱼");
-  assert.equal(unboundView.sessionLabel, "未拉起会话");
+  assert.equal(unboundView.sessionBound, false);
   assert.equal(unboundView.needsSpawn, true);
+  assert.equal(unboundView.primaryAction, "spawn");
+  assert.equal(typeof unboundView.sessionLabel, "string");
+  assert.ok(unboundView.sessionLabel.length > 0);
   assert.equal(unboundView.roleLabel, "工作线负责人");
   assert.equal(unboundView.streamLabel, "研发线");
-  assert.ok(unboundView.presetLabel.includes("super-agent-pm"));
-  assert.ok(unboundView.tooltip.includes("预设"));
+  assert.equal(typeof unboundView.presetLabel, "string");
+  assert.ok(unboundView.presetLabel.length > 0);
+  assert.equal(typeof unboundView.tooltip, "string");
+  assert.ok(unboundView.tooltip.length > 0);
+  assert.equal(deriveRosterRowView({ ...baseM, role: "worker" }).roleLabel, "执行成员");
   const untitled = deriveRosterRowView({ ...baseM, sessionUid: "u1", hostSessionId: "h1", sessionTitle: "  ", sessionStatus: "idle" });
-  assert.equal(untitled.sessionLabel, "未命名会话");
-  assert.equal(untitled.sessionStatusLabel, "空闲待命");
+  assert.equal(untitled.sessionBound, true);
   assert.equal(untitled.needsSpawn, false);
+  assert.equal(untitled.primaryAction, "open");
+  assert.equal(typeof untitled.sessionLabel, "string");
+  assert.ok(untitled.sessionLabel.length > 0);
+  assert.equal(typeof untitled.sessionStatusLabel, "string");
+  assert.ok(untitled.sessionStatusLabel.length > 0);
   const titled = deriveRosterRowView({ ...baseM, role: "pm", streamName: null, sessionUid: "u1", hostSessionId: "h1", sessionTitle: "PM 主会话", sessionStatus: "active" });
   assert.equal(titled.sessionLabel, "PM 主会话");
-  assert.equal(titled.sessionStatusLabel, "运行中");
+  assert.equal(titled.sessionBound, true);
+  assert.equal(titled.needsSpawn, false);
   assert.equal(titled.roleLabel, "项目经理");
   assert.equal(titled.streamLabel, null);
   const archived = deriveRosterRowView({ ...baseM, sessionUid: "u1", hostSessionId: "h1", sessionTitle: "旧会话", archived: true });
   assert.equal(archived.needsSpawn, true);
-  assert.equal(archived.sessionStatusLabel, "会话已归档");
+  assert.equal(archived.sessionTone, "danger");
+  assert.equal(typeof archived.sessionStatusLabel, "string");
+  assert.ok(archived.sessionStatusLabel.length > 0);
 
   // classifySessionScope / groupProjectSessions
   const streams = [{ streamId: "s1", status: "active" }, { streamId: "s2", status: "active" }];
@@ -639,6 +650,19 @@ await test("T6. AI tools: assign/spawn/session_spawn/manage_project require Bot+
     const wk = engine.createBot({ name: "T6-Worker" }, "owner").data;
     const proj = engine.createProject({ name: "T6-项目", type: "code" }, "owner").data;
     const stream = engine.createStream({ projectKey: proj.key, name: "T6-线", actorId: "owner" }).data;
+    // R-07: offline no-exec calls no longer inherit PM by default. This validation suite uses a
+    // real session-bound active PM membership as the caller context for every governance tool call.
+    const callerPmBot = engine.createBot({ name: "T6-CallerPM" }, "owner").data;
+    const callerPmSess = engine.upsertSession({
+      host: "dsh", sessionId: "t6-caller-pm-sess", botId: callerPmBot.botId, projectId: proj.projectId, title: "T6-CallerPM 会话",
+    }).data;
+    const callerPmAssign = engine.assignProjectRole({
+      projectKey: proj.key, botId: callerPmBot.botId, role: "pm", sessionTitle: "T6-CallerPM 会话",
+      sessionUid: callerPmSess.sessionUid, assignedBy: "owner",
+    });
+    assert.equal(callerPmAssign.ok, true, `T6 caller PM assignment failed: ${callerPmAssign.message ?? ""}`);
+    let pmExec = { callId: "t6-pm-call", agent: { id: callerPmSess.sessionId } };
+    const baselineMemberships = activeMemberships(engine, proj.key).length;
     const proxy = createToolsEngineProxy(engine);
     // Owner-only / compensation capabilities are physically absent from the AI tool proxy.
     for (const forbidden of ["renameBot", "rollbackProjectProvision", "rollbackStreamProvision", "retireRoleSessionIfUnbound"]) {
@@ -659,22 +683,22 @@ await test("T6. AI tools: assign/spawn/session_spawn/manage_project require Bot+
     assert.ok(assignTool.parameters.required.includes("botId") && assignTool.parameters.required.includes("role"));
 
     // missing fields → coded errors, zero writes, zero host creates
-    assert.equal((await assignTool.execute({ projectKey: proj.key, role: "worker", streamId: stream.streamId, sessionTitle: "x" })).error, "BOT_REQUIRED");
-    assert.equal((await assignTool.execute({ projectKey: proj.key, botId: wk.botId, sessionTitle: "x" })).error, "ROLE_REQUIRED");
-    assert.equal((await assignTool.execute({ projectKey: proj.key, botId: wk.botId, role: "worker", streamId: stream.streamId })).error, "SESSION_TITLE_REQUIRED");
-    assert.equal((await assignTool.execute({ projectKey: proj.key, botId: wk.botId, role: "worker", streamId: stream.streamId, sessionTitle: "bad\ntitle" })).error, "INVALID_SESSION_TITLE");
-    assert.equal((await spawnTool.execute({ projectKey: proj.key, role: "worker", botId: wk.botId, streamId: stream.streamId })).error, "SESSION_TITLE_REQUIRED");
-    assert.equal((await spawnTool.execute({ projectKey: proj.key, role: "worker", botId: wk.botId, streamId: stream.streamId, sessionTitle: "测".repeat(27) })).error, "INVALID_SESSION_TITLE");
-    assert.equal((await manageTool.execute({ projectKey: proj.key, action: "create_stream", name: "T6-无标题线", leaderBotId: ld.botId })).error, "SESSION_TITLE_REQUIRED");
+    assert.equal((await assignTool.execute({ projectKey: proj.key, role: "worker", streamId: stream.streamId, sessionTitle: "x" }, pmExec)).error, "BOT_REQUIRED");
+    assert.equal((await assignTool.execute({ projectKey: proj.key, botId: wk.botId, sessionTitle: "x" }, pmExec)).error, "ROLE_REQUIRED");
+    assert.equal((await assignTool.execute({ projectKey: proj.key, botId: wk.botId, role: "worker", streamId: stream.streamId }, pmExec)).error, "SESSION_TITLE_REQUIRED");
+    assert.equal((await assignTool.execute({ projectKey: proj.key, botId: wk.botId, role: "worker", streamId: stream.streamId, sessionTitle: "bad\ntitle" }, pmExec)).error, "INVALID_SESSION_TITLE");
+    assert.equal((await spawnTool.execute({ projectKey: proj.key, role: "worker", botId: wk.botId, streamId: stream.streamId }, pmExec)).error, "SESSION_TITLE_REQUIRED");
+    assert.equal((await spawnTool.execute({ projectKey: proj.key, role: "worker", botId: wk.botId, streamId: stream.streamId, sessionTitle: "测".repeat(27) }, pmExec)).error, "INVALID_SESSION_TITLE");
+    assert.equal((await manageTool.execute({ projectKey: proj.key, action: "create_stream", name: "T6-无标题线", leaderBotId: ld.botId }, pmExec)).error, "SESSION_TITLE_REQUIRED");
     assert.equal(engine.getProjectDetail(proj.key).data.streams.length, 1);
-    assert.equal(activeMemberships(engine, proj.key).length, 0);
+    assert.equal(activeMemberships(engine, proj.key).length, baselineMemberships);
     assert.equal(host.state.creates.length, 0);
 
     // superfish_session_spawn with projectKey enforces all three factors and writes nothing
-    assert.equal((await sessionSpawnTool.execute({ prompt: "做点事", projectKey: proj.key, botId: wk.botId, sessionTitle: "独立标题" })).error, "ROLE_REQUIRED");
-    assert.equal((await sessionSpawnTool.execute({ prompt: "做点事", projectKey: proj.key, botId: wk.botId, role: "worker" })).error, "SESSION_TITLE_REQUIRED");
-    assert.equal((await sessionSpawnTool.execute({ prompt: "做点事", projectKey: proj.key, role: "worker", sessionTitle: "独立标题" })).error, "BOT_REQUIRED");
-    assert.equal(activeMemberships(engine, proj.key).length, 0);
+    assert.equal((await sessionSpawnTool.execute({ prompt: "做点事", projectKey: proj.key, botId: wk.botId, sessionTitle: "独立标题" }, pmExec)).error, "ROLE_REQUIRED");
+    assert.equal((await sessionSpawnTool.execute({ prompt: "做点事", projectKey: proj.key, botId: wk.botId, role: "worker" }, pmExec)).error, "SESSION_TITLE_REQUIRED");
+    assert.equal((await sessionSpawnTool.execute({ prompt: "做点事", projectKey: proj.key, role: "worker", sessionTitle: "独立标题" }, pmExec)).error, "BOT_REQUIRED");
+    assert.equal(activeMemberships(engine, proj.key).length, baselineMemberships);
     assert.equal(host.state.creates.length, 0);
 
     // superfish_session_spawn without projectKey remains a free standalone spawn (prompt only)
@@ -682,24 +706,28 @@ await test("T6. AI tools: assign/spawn/session_spawn/manage_project require Bot+
     assert.equal(free.ok, true);
     assert.equal(free.projectId, null);
     assert.equal(host.state.creates.length, 1);
-    assert.equal(activeMemberships(engine, proj.key).length, 0);
+    assert.equal(activeMemberships(engine, proj.key).length, baselineMemberships);
 
     // happy path via AI tools
-    const assigned = await assignTool.execute({ projectKey: proj.key, botId: pm.botId, role: "pm", sessionTitle: "T6 PM 会话" });
+    const assigned = await assignTool.execute({ projectKey: proj.key, botId: pm.botId, role: "pm", sessionTitle: "T6 PM 会话" }, pmExec);
     assert.equal(assigned.ok, true);
     assert.equal(assigned.membership.role, "pm");
     assert.equal(assigned.membership.sessionTitle, "T6 PM 会话");
-    const spawned = await spawnTool.execute({ projectKey: proj.key, role: "leader", botId: ld.botId, streamId: stream.streamId, sessionTitle: "T6 负责人会话" });
+    // Assigning a new PM replaces the previous PM slot, so continue with the new PM's own session.
+    const newPmSess = engine.getSessionByUid(assigned.membership.sessionUid).data;
+    assert.ok(newPmSess && newPmSess.sessionId, "assigned PM membership must bind a live session");
+    pmExec = { callId: "t6-pm-call-new", agent: { id: newPmSess.sessionId } };
+    const spawned = await spawnTool.execute({ projectKey: proj.key, role: "leader", botId: ld.botId, streamId: stream.streamId, sessionTitle: "T6 负责人会话" }, pmExec);
     assert.equal(spawned.ok, true);
     assert.equal(spawned.membership.role, "leader");
     assert.equal(spawned.title, "T6 负责人会话");
-    const stRes = await manageTool.execute({ projectKey: proj.key, action: "create_stream", name: "T6-新线", leaderBotId: wk.botId, leaderSessionTitle: "T6 新线负责人会话" });
+    const stRes = await manageTool.execute({ projectKey: proj.key, action: "create_stream", name: "T6-新线", leaderBotId: wk.botId, leaderSessionTitle: "T6 新线负责人会话" }, pmExec);
     assert.equal(stRes.ok, true);
     assert.equal(stRes.stream.leaderBotId, wk.botId);
     assertNoRosterlessActiveSession(engine, proj.key);
 
-    // project-bound session_spawn via tool only needs PM caller context; offline default is PM
-    const projSpawn = await sessionSpawnTool.execute({ prompt: "开工", projectKey: proj.key, botId: wk.botId, role: "worker", streamId: stream.streamId, sessionTitle: "T6 AI 执行会话" });
+    // project-bound session_spawn via tool only needs PM caller context (a real active PM session)
+    const projSpawn = await sessionSpawnTool.execute({ prompt: "开工", projectKey: proj.key, botId: wk.botId, role: "worker", streamId: stream.streamId, sessionTitle: "T6 AI 执行会话" }, pmExec);
     assert.equal(projSpawn.ok, true);
     assert.equal(projSpawn.membership.role, "worker");
     assertNoRosterlessActiveSession(engine, proj.key);
@@ -750,7 +778,8 @@ await test("T7. Dispatch/escalation never silently spawn unbound targets; legacy
     assert.equal(dispatchRes.targets[0].status, "skipped");
     assert.equal(dispatchRes.targets[0].code, "NO_BOUND_SESSION");
     assert.equal(dispatchRes.targets[0].autoSpawned, false);
-    assert.ok(String(dispatchRes.targets[0].reason).includes("补拉"));
+    assert.equal(typeof dispatchRes.targets[0].reason, "string");
+    assert.ok(dispatchRes.targets[0].reason.length > 0, "skipped dispatch must explain the missing session without copy coupling");
     assert.equal(host.state.prompts.length, 0);
     assert.equal(activeMemberships(engine, proj.key).length, 2, "unbound roster rows remain, not deleted/auto-spawned");
 
@@ -1044,7 +1073,7 @@ await test("T9. Bot rename: owner-only PATCH /bots/:id, trim/control/80B, same-s
 });
 
 // ── T10. PM session scope server guard + HTTP claim + static UI classification assertions ──
-await test("T10. PM-bound session claim forbids streamId; ordinary/unbound session claim keeps old behavior; UI passes memberships & renders 项目级（PM）", async () => {
+await test("T10. PM-bound session claim forbids streamId; ordinary/unbound session claim keeps old behavior; UI passes memberships & renders the project-PM group", async () => {
   const rt = newRuntime("t10-pm-scope");
   try {
     const { engine, dispatcher, handle } = rt;
@@ -1095,8 +1124,7 @@ await test("T10. PM-bound session claim forbids streamId; ordinary/unbound sessi
   // static UI assertions (no React test harness in repo)
   const sessionLog = readSource("client/pages/projects/SessionLog.tsx");
   assert.ok(sessionLog.includes('groupProjectSessions'));
-  assert.ok(sessionLog.includes('项目级（PM）'));
-  assert.ok(sessionLog.includes('variant="pm"'));
+  assert.ok(sessionLog.includes('variant="pm"') && /variant="pm"[\s\S]{0,160}projectPm/.test(sessionLog));
   assert.ok(sessionLog.includes('readonly memberships?: readonly ProjectMembershipDto[]'));
   assert.equal(sessionLog.includes("data-pm"), false, "PM-derived group must not carry a special highlight hook");
   assert.equal(sessionLog.includes(">项目级</Badge>") || sessionLog.includes('tone="accent">项目级'), false, "PM group must not render an extra 项目级 badge");
@@ -1104,7 +1132,6 @@ await test("T10. PM-bound session claim forbids streamId; ordinary/unbound sessi
   assert.ok(projectsPage.includes('<SessionLog') && projectsPage.includes('memberships={memberships}'));
   const drawer = readSource("client/pages/projects/ProjectManageDrawer.tsx");
   assert.ok(drawer.includes('classifySessionScope'));
-  assert.ok(drawer.includes('项目级（PM）· 不挂工作线'));
   const pmBranchIdx = drawer.indexOf("isPmBound ?");
   const pmBranchEnd = drawer.indexOf(") : detail.streams.length > 0 && (", pmBranchIdx);
   assert.ok(pmBranchIdx > 0 && pmBranchEnd > pmBranchIdx);
@@ -1125,23 +1152,44 @@ await test("T11. UI static: roster fixed Grid columns (Bot→会话→角色), r
   assert.ok(roster.includes("@container (max-width:600px)"));
   assert.ok(roster.includes('"bot role" "session session" "actions actions"'));
   assert.ok(roster.includes("deriveRosterRowView"));
-  assert.ok(rosterView.includes("未拉起会话") && rosterView.includes("未命名会话"));
-  assert.ok(rosterView.includes("项目经理") && rosterView.includes("工作线负责人") && rosterView.includes("执行成员"));
-  assert.ok(rosterView.includes("预设") && rosterView.includes("tooltip"));
+  assert.ok(rosterView.includes("export function deriveRosterRowView(") && roster.includes("deriveRosterRowView(m,"),
+    "roster rows must render through the pure deriveRosterRowView model; labels may change with the copy policy");
   // assign form order Bot → 会话名 → 角色 & required markers
   const assignStart = roster.indexOf("sf-roster-assign");
   const assignEnd = roster.indexOf("sortedActive.length === 0");
   const assignBlock = roster.slice(assignStart, assignEnd);
-  const aBot = assignBlock.indexOf("指派 BOT 成员");
-  const aTitle = assignBlock.indexOf("会话名（必填）");
-  const aRole = assignBlock.indexOf("岗位角色（必填）");
-  assert.ok(aBot > 0 && aBot < aTitle && aTitle < aRole, "assign form order must be BOT → 会话名 → 角色");
+  const aBot = assignBlock.indexOf('ariaLabel="指派 BOT 成员"');
+  const aTitle = assignBlock.indexOf("value={sessionTitleDraft}");
+  const aRole = assignBlock.indexOf("value={roleDraft}");
+  assert.ok(aBot > 0 && aBot < aTitle && aTitle < aRole, "assign form control order must be BOT → 会话名 → 角色");
   assert.ok(assignBlock.includes("sessionTitle: title"));
   assert.ok(roster.includes('jsonRequestInit({ sessionTitle: title })'), "back-fill spawn must send an explicit sessionTitle");
-  assert.ok(roster.includes("逐条补拉") && roster.includes("不会批量拉起"));
-  assert.ok(roster.includes("改 Bot 名") && roster.includes("全局生效") && roster.includes("/bots/${encodeURIComponent(m.botId)}"));
-  assert.ok(roster.includes("补拉原生会话必须填写会话名"));
-  assert.ok(roster.includes("改绑会话") && roster.includes("改绑会话必须填写会话名"));
+  const spawnStart = roster.indexOf("const handleSpawn = async");
+  const spawnEnd = roster.indexOf("const handleRemove = async", spawnStart);
+  const spawnBlock = roster.slice(spawnStart, spawnEnd);
+  assert.ok(
+    spawnStart > 0 && spawnEnd > spawnStart
+      && spawnBlock.includes("SESSION_TITLE_REQUIRED")
+      && spawnBlock.includes("jsonRequestInit({ sessionTitle: title })")
+      && spawnBlock.includes("/memberships/${encodeURIComponent(m.membershipId)}/spawn"),
+    "per-row spawn must require a session title and call the single-membership spawn endpoint",
+  );
+  const rebindStart = roster.indexOf("const handleRebind = async");
+  const rebindEnd = roster.indexOf("const handleRenameBot = async", rebindStart);
+  const rebindBlock = roster.slice(rebindStart, rebindEnd);
+  assert.ok(
+    rebindStart > 0 && rebindEnd > rebindStart
+      && rebindBlock.includes("SESSION_TITLE_REQUIRED")
+      && rebindBlock.includes("sessionUid: rebindDraft")
+      && rebindBlock.includes("sessionTitle: title"),
+    "rebind must require a session title and send sessionUid + sessionTitle",
+  );
+  assert.ok(
+    roster.includes("handleRenameBot")
+      && roster.includes('jsonRequestInit({ name: clean }, "PATCH")')
+      && roster.includes("/bots/${encodeURIComponent(m.botId)}"),
+    "inline BOT rename must PATCH the selected bot endpoint",
+  );
 
   // Header actions order: 目标文档 → 会话归属 → 花名册 → 项目设置; persistent on both views
   const page = readSource("client/pages/ProjectsPage.tsx");
@@ -1191,13 +1239,58 @@ await test("T11. UI static: roster fixed Grid columns (Bot→会话→角色), r
   const geometry = readSource("client/utils/floatingGeometry.ts");
   assert.ok(geometry.includes("Math.min(maxHeight, Math.max(minHeight, available), available)"));
 
+  // Identity / membership UI: short host-session codes, binding states, safe role default & rebind confirmation.
+  const sessionLogSource = readSource("client/pages/projects/SessionLog.tsx");
+  const drawerSource = readSource("client/pages/projects/ProjectManageDrawer.tsx");
+  const runtimePanelSource = readSource("client/pages/projects/ProjectRuntimePanel.tsx");
+  assert.ok(rosterView.includes("sessionShortId") && rosterView.includes("shortHostSessionId"),
+    "deriveRosterRowView must expose sessionShortId (old fields kept)");
+  assert.ok(rosterView.includes("普通会话 · 未绑定岗位") && rosterView.includes("已绑定其他岗位")
+    && rosterView.includes("将替换当前") && rosterView.includes("旧会话将退役并归档")
+    && rosterView.includes("岗位的运行位置保留在该席位") && rosterView.includes("新会话继承该运行位置"),
+  "pure roster helpers must describe binding state, occupied-slot replacement and runtime inheritance");
+  assert.ok(roster.includes("sessionOptionLabel") && roster.includes("sessionOptionHint")
+    && roster.includes("deriveRebindCandidateView") && roster.includes("view.sessionShortId"),
+  "roster option labels/session column must use short codes + binding state");
+  const roleDefaultGuard = (text) => {
+    assert.equal(text.includes('setRoleDraft("pm")'), false, "roleDraft must never default/reset to pm");
+    assert.ok(text.includes('useState<ProjectMemberRole | "">("")') && text.includes('setRoleDraft("")')
+      && text.includes("Boolean(roleDraft)") && text.includes("请选择岗位角色"),
+    "roleDraft starts/resets empty and an unselected role disables confirm");
+  };
+  roleDefaultGuard(roster);
+  assert.throws(
+    () => roleDefaultGuard(roster + '\nsetRoleDraft("pm");'),
+    "mutation: restoring the pm default must turn the guard red",
+  );
+  assert.ok(roster.includes("REBIND_IMPACT_NOTICE") && roster.includes("SfConfirmAction")
+    && roster.includes("确认改绑并退役旧会话"),
+  "rebind must show the retirement/runtime-location notice and a second confirmation");
+  assert.equal(roster.includes("原空闲会话将自动解绑"), false, "old misleading rebind copy must be removed");
+  assert.ok(sessionLogSource.includes("shortHostSessionId") && sessionLogSource.includes("普通会话 · 未绑定岗位")
+    && sessionLogSource.includes("boundSessionUids"),
+  "SessionLog rows must show #short code + the neutral 普通会话 · 未绑定岗位 badge");
+  assert.ok(drawerSource.includes("shortHostSessionId") && drawerSource.includes("已绑定岗位：")
+    && drawerSource.includes("未绑定岗位 · 仅归属") && drawerSource.includes("仅项目归属，不等于成员岗位")
+    && drawerSource.includes("需到花名册绑定岗位"),
+  "sessions tab must show short code/binding state and clarify claim != membership seat");
+  assert.ok(runtimePanelSource.includes("shortHostSessionId")
+    && runtimePanelSource.includes("运行位置仅决定该席位任务在本机或远端驻点执行")
+    && runtimePanelSource.includes("不唤醒本地会话"),
+  "runtime panel must show #short code + accurate one-shot legacy-station note");
+
   // Inline BOT rename UI (Bots page + roster) & cache invalidation
   const crew = readSource("client/pages/bots/CrewUI.tsx");
   assert.ok(crew.includes("SfInlineEdit") && crew.includes("onRename"));
   const botsPage = readSource("client/pages/BotsFunctionsPage.tsx");
+  assert.ok(botsPage.includes("运行位置仅决定该席位任务在本机或远端驻点执行"),
+    "Bots page runtime note must not imply a persistent remote avatar");
   assert.ok(botsPage.includes("handleRenameBot") && botsPage.includes('jsonRequestInit({ name: clean }, "PATCH")'));
   assert.ok(botsPage.includes("/bots/${encodeURIComponent(selectedBot.botId)}"));
-  assert.ok(botsPage.includes("活跃会话标题联动"));
+  assert.ok(
+    botsPage.includes("sessionsRenamed") && botsPage.includes("sessionsFailed") && botsPage.includes("hostRenamed"),
+    "rename notice must summarize per-session rename outcomes from structured fields",
+  );
   const cacheSrc = readSource("client/cache.ts");
   assert.ok(cacheSrc.includes('"/projects", "/sessions"'));
 });
@@ -1271,9 +1364,10 @@ await test("T16. P1-1a: session_disposed keeps the role-retirement tombstone (no
     host.state.archiveFailIds.delete(wk2Res.hostSessionId);
 
     // 5) Explicit rebind + sync still resurrects the disposed tombstone and clears its local close markers.
-    const wk3 = engine.createBot({ name: "T16-Worker3" }, "owner").data;
-    engine.storage.assignProjectRole({ projectKey: proj.key, botId: wk3.botId, role: "worker", streamId: stream.streamId, assignedBy: "owner" });
-    const m3 = activeMemberships(engine, proj.key).find((m) => m.botId === wk3.botId && m.role === "worker");
+    // O-10: `oldUid` belongs to the original worker BOT `wk`; give it a matching fresh seat in a
+    // second workstream instead of the old cross-BOT membership bind (now refused).
+    const stream2 = engine.createStream({ projectKey: proj.key, name: "T16-线二", actorId: "owner" }).data;
+    const m3 = engine.storage.assignProjectRole({ projectKey: proj.key, botId: wk.botId, role: "worker", streamId: stream2.streamId, assignedBy: "owner" });
     assert.ok(m3, "synthetic active membership must exist for the explicit rebind");
     const bind3 = engine.bindMembershipSession(m3.membershipId, oldUid, "owner");
     assert.equal(bind3.ok, true);
@@ -1289,7 +1383,7 @@ await test("T16. P1-1a: session_disposed keeps the role-retirement tombstone (no
     assertNoRosterlessActiveSession(engine, proj.key);
 
     // 6) Ordinary non-tombstone sessions still record session_disposed on dispose.
-    engine.upsertSession({ host: "dsh", sessionId: "host-t16-plain", botId: wk3.botId, title: "T16 普通会话", cwd: rt.dir, status: "active", skipAutoMatch: true });
+    engine.upsertSession({ host: "dsh", sessionId: "host-t16-plain", botId: wk.botId, title: "T16 普通会话", cwd: rt.dir, status: "active", skipAutoMatch: true });
     handle.sessionRuntime.onSessionDisposed({ sessionId: "host-t16-plain" });
     const plain = sessionRow(engine, "host-t16-plain");
     assert.equal(plain.status, "closed");
@@ -1328,9 +1422,9 @@ await test("T17. P1-1b: explicit revival/rebind clears the archived outcome and 
 
     // 2) Simulate DSH unarchive + explicit rebind (active membership) + normal host sync back to active.
     host.workspaceRegistry.archivedSessionIds = host.workspaceRegistry.archivedSessionIds.filter((id) => id !== hostId);
-    const wk2 = engine.createBot({ name: "T17-Worker2" }, "owner").data;
-    engine.storage.assignProjectRole({ projectKey: proj.key, botId: wk2.botId, role: "worker", streamId: stream.streamId, assignedBy: "owner" });
-    const m2 = activeMemberships(engine, proj.key).find((m) => m.botId === wk2.botId && m.role === "worker");
+    // O-10: `uid` belongs to `wk`; after its first membership was removed, re-open a fresh
+    // active seat for that same BOT (the previous seat is inactive, so the slot is free).
+    const m2 = engine.storage.assignProjectRole({ projectKey: proj.key, botId: wk.botId, role: "worker", streamId: stream.streamId, assignedBy: "owner" });
     assert.ok(m2, "new active membership must exist for the explicit rebind");
     const bind = engine.bindMembershipSession(m2.membershipId, uid, "owner");
     assert.equal(bind.ok, true);
@@ -1393,7 +1487,7 @@ await test("T17. P1-1b: explicit revival/rebind clears the archived outcome and 
 
 // ── Summary ─────────────────────────────────────────────────────────────────
 // ── T12. Legacy unbound roster row: kept visible, explicit one-by-one back-fill requires session name ──
-await test("T12. Legacy unbound rows survive, are marked 未拉起会话, and only back-fill one-by-one with an explicit required session title (no batch spawn)", async () => {
+await test("T12. Legacy unbound rows survive, are marked as unbound, and only back-fill one-by-one with an explicit required session title (no batch spawn)", async () => {
   const rt = newRuntime("t12-legacy-backfill");
   try {
     const { engine, host, handle } = rt;
@@ -1623,9 +1717,11 @@ await test("T14. P1-1: live host / host events / cwd upsert never resurrect a re
     assert.equal(sessionRow(engine, oldHostId).status, "closed");
     assert.equal(sessionRow(engine, oldHostId).close_reason, "role_session_retired");
     assert.equal(engine.getHostSessionRetirement(oldUid)?.status, "archived");
-    const wk2 = engine.createBot({ name: "T14-Worker2" }, "owner").data;
-    engine.storage.assignProjectRole({ projectKey: proj.key, botId: wk2.botId, role: "worker", streamId: stream.streamId, assignedBy: "owner" });
-    const m2 = activeMemberships(engine, proj.key).find((m) => m.botId === wk2.botId && m.role === "worker");
+    // O-10: a seat only binds a session of its own BOT. `oldUid` belongs to `wk`, while
+    // `replacement` keeps `wk`'s first worker seat; a second workstream gives that same BOT a
+    // matching fresh active seat (no cross-BOT membership bind).
+    const stream2 = engine.createStream({ projectKey: proj.key, name: "T14-线二", actorId: "owner" }).data;
+    const m2 = engine.storage.assignProjectRole({ projectKey: proj.key, botId: wk.botId, role: "worker", streamId: stream2.streamId, assignedBy: "owner" });
     assert.ok(m2, "synthetic unbound active membership must exist before explicit rebind");
     const bind2 = engine.bindMembershipSession(m2.membershipId, oldUid, "owner");
     assert.equal(bind2.ok, true);

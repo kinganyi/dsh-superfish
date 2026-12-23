@@ -70,11 +70,11 @@ export function BotRow({ bot, selected, onPick }: {
         <strong className="sf-crew-clip">{bot.name}</strong>
         <span className="sf-crew-meta">
           v{bot.activeVersion} · {bot.mountedFunctions.length} 项职能
-          {bot.activeWriter && <span>持锁</span>}
-          {bot.avoidFrozen && <span>已冻结</span>}
+          {bot.activeWriter && <span>编辑中</span>}
+          {bot.avoidFrozen && <span>禁止项已锁定</span>}
         </span>
       </span>
-      {bot.isFlagship && <span className="sf-crew-star" title="默认主脑" aria-label="默认主脑"><Mark name="star"/></span>}
+      {bot.isFlagship && <span className="sf-crew-star" title="默认 BOT" aria-label="默认 BOT"><Mark name="star"/></span>}
     </button>
   );
 }
@@ -90,8 +90,8 @@ export function SkillRow({ fn, selected, onPick }: {
       <span className="sf-crew-fill">
         <strong className="sf-crew-clip">{fn.name}</strong>
         <span className="sf-crew-meta">
-          {fn.level} · v{fn.revision} · {fn.mountedBotCount} 个角色
-          {fn.failureStreak > 0 && <span className="sf-crew-danger">连败 {fn.failureStreak}</span>}
+          {fn.level} · v{fn.revision} · {fn.mountedBotCount} 个 BOT
+          {fn.failureStreak > 0 && <span className="sf-crew-danger">连续失败 {fn.failureStreak} 次</span>}
         </span>
       </span>
     </button>
@@ -123,24 +123,24 @@ export function Profile(props: {
               value={bot.name}
               onCommit={(next) => props.onRename(next)}
               style={{ font: "inherit", letterSpacing: "inherit" }}
-              title="点击改名（Owner 专属；全局生效：所有项目花名册/@提及同步更新，该 BOT 活跃会话标题中的旧名会自动替换为新名）"
+              title="点击重命名"
             />
           </h2>
-          {bot.isFlagship && <Badge tone="accent"><Mark name="star" size={13}/>默认主脑</Badge>}
-          {bot.avoidFrozen && <Badge tone="warn"><Mark name="lock" size={13}/>红线冻结</Badge>}
+          {bot.isFlagship && <Badge tone="accent"><Mark name="star" size={13}/>默认 BOT</Badge>}
+          {bot.avoidFrozen && <Badge tone="warn"><Mark name="lock" size={13}/>禁止项已锁定</Badge>}
         </div>
         <div className="sf-crew-meta">
           <StatusDot tone={active ? "ok" : "neutral"}/>{active ? "活跃" : bot.status === "paused" ? "已暂停" : "已退役"}
           <span>·</span> v{bot.activeVersion}
-          <span>·</span> {bot.scopeKind === "org" ? "组织" : "项目"}角色
-          {bot.activeWriter && <span>· 写权由「{props.writerLabel}」持有</span>}
+          <span>·</span> {bot.scopeKind === "org" ? "组织" : "项目"} BOT
+          {bot.activeWriter && <span>· 由「{props.writerLabel}」编辑中</span>}
         </div>
-        <p title={bot.currentVersion?.whenText}>{bot.currentVersion?.whenText || "在人格契约中填写该角色的适用场景。"}</p>
+        <p title={bot.currentVersion?.whenText}>{bot.currentVersion?.whenText || "尚未填写适用场景。"}</p>
       </div>
       <div className="sf-crew-row">
-        {!bot.isFlagship && <SfConfirmAction label="设为默认主脑" confirmLabel="确认切换" onConfirm={props.onSetFlagship}/>}
+        {!bot.isFlagship && <SfConfirmAction label="设为默认 BOT" confirmLabel="确认切换" onConfirm={props.onSetFlagship}/>}
         <button type="button" className="sf-btn sf-btn-sm" onClick={props.onOpenWriter}>
-          <Mark name="lock" size={14}/>写权管理
+          <Mark name="lock" size={14}/>编辑权限
         </button>
       </div>
     </div>
@@ -164,23 +164,23 @@ export function SkillCard(props: {
       <Insignia skill={fn}/>
       <div className="sf-crew-fill">
         <div className="sf-crew-row">
-          <button className="sf-crew-link" type="button" onClick={props.onInspect} title="在工坊查看职能">
+          <button className="sf-crew-link" type="button" onClick={props.onInspect} title="查看职能详情">
             {fn.name}
           </button>
-          <Badge tone={status?.tone}>{status?.label ?? fn.status}</Badge>
+          <Badge tone={status?.tone}>{status?.label ?? "未知"}</Badge>
           <span className="sf-crew-meta">{fn.level} · v{fn.revision}</span>
-          {fn.unmountCount > 0 && <Badge tone="warn">卸载过 {fn.unmountCount} 次</Badge>}
+          {fn.unmountCount > 0 && <Badge tone="warn">已移除 {fn.unmountCount} 次</Badge>}
         </div>
         {summary && <p title={summary}>{summary}</p>}
       </div>
       <div className="sf-crew-row">
         {equipped && <button type="button" className="sf-btn sf-btn-sm sf-btn-ghost" onClick={props.onInspect}>
-          去工坊<Mark name="arrow" size={14}/>
+          查看详情<Mark name="arrow" size={14}/>
         </button>}
         <button type="button" className="sf-btn sf-btn-sm" disabled={props.disabled}
-          aria-label={(equipped ? "卸载 " : "挂载 ") + fn.name} onClick={props.onToggle}>
+          aria-label={(equipped ? "移除 " : "添加 ") + fn.name} onClick={props.onToggle}>
           {!equipped && <Mark name="plus" size={14}/>}
-          {props.busy ? "同步中…" : equipped ? "卸载" : "挂载"}
+          {props.busy ? "处理中…" : equipped ? "移除" : "添加"}
         </button>
       </div>
     </div>
@@ -201,25 +201,25 @@ export function SkillHeader(props: {
       <div className="sf-crew-row sf-crew-apart">
         <div className="sf-crew-row">
           <Insignia skill={fn}/><h2>{fn.name}</h2>
-          <Badge tone={status?.tone}>{status?.label ?? fn.status}</Badge>
+          <Badge tone={status?.tone}>{status?.label ?? "未知"}</Badge>
           <span className="sf-crew-meta">{fn.level} · v{fn.revision}</span>
-          {fn.failureStreak > 0 && <Badge tone="danger">连败 {fn.failureStreak}</Badge>}
+          {fn.failureStreak > 0 && <Badge tone="danger">连续失败 {fn.failureStreak} 次</Badge>}
         </div>
         <div className="sf-crew-row">
-          <button type="button" className="sf-btn sf-btn-sm" onClick={props.onExport}>导出技能包</button>
-          <SfConfirmAction label={online ? "退回审阅" : fn.status === "blocked" ? "解除熔断并上线" : "发布上线"}
-            confirmLabel={online ? "确认退回" : "确认上线"} onConfirm={() => props.onStatus(online ? "review" : "published")}/>
+          <button type="button" className="sf-btn sf-btn-sm" onClick={props.onExport}>导出职能</button>
+          <SfConfirmAction label={online ? "退回审阅" : fn.status === "blocked" ? "恢复发布" : "发布"}
+            confirmLabel={online ? "确认退回" : "确认发布"} onConfirm={() => props.onStatus(online ? "review" : "published")}/>
         </div>
       </div>
       <p>{fn.summary}</p>
-      {fn.blockedReason && <div className="sf-crew-danger" role="alert">连续失败自动熔断 · {fn.blockedReason}</div>}
-      {fn.status === "blocked" && <span className="sf-crew-meta">解除熔断时服务器会重新检查准入条件，可在「版本修订」核对证据或记录实测结果。</span>}
+      {fn.blockedReason && <div className="sf-crew-danger" role="alert">已自动暂停 · {fn.blockedReason}</div>}
+      {fn.status === "blocked" && <span className="sf-crew-meta">恢复前可在「版本修订」检查校验结果或补充测试记录。</span>}
       {brief && (
         <div className="sf-crew-metrics">
-          <div><strong>{brief.mountedBotCount}</strong>当前挂载 · 累计 {brief.totalMountedEver}</div>
-          <div><strong>{brief.executionCount}</strong>实战次数</div>
+          <div><strong>{brief.mountedBotCount}</strong>当前使用 · 累计 {brief.totalMountedEver}</div>
+          <div><strong>{brief.executionCount}</strong>执行次数</div>
           <div><strong>{brief.executionCount > 0 ? Math.round(brief.successCount / brief.executionCount * 100) + "%" : "—"}</strong>成功率</div>
-          <div><strong>{brief.unmountCount}</strong>主动卸载</div>
+          <div><strong>{brief.unmountCount}</strong>主动移除</div>
         </div>
       )}
     </div>

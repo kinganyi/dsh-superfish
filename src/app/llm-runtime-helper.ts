@@ -14,10 +14,20 @@ import type { DeciderView } from "../domain/executors-policy.ts";
 
 export type DshFinishReasonKind = "stop" | "tool-calls" | "max-tokens" | "aborted" | "error";
 
+/** Optional per-stream token usage. Missing/null means unknown and is never defaulted to zero. */
+export interface DshLlmStreamUsage {
+  readonly inputTokens?: number | null;
+  readonly outputTokens?: number | null;
+  readonly cacheReadTokens?: number | null;
+  readonly cacheWriteTokens?: number | null;
+  readonly reasoningTokens?: number | null;
+}
+
 export interface DshLlmStreamChunk {
   readonly type: string;
   readonly text?: string;
   readonly delta?: string;
+  readonly usage?: DshLlmStreamUsage | null;
   readonly reason?: {
     readonly kind?: DshFinishReasonKind;
     readonly message?: string;
@@ -105,6 +115,40 @@ export interface LlmStreamTextResult {
   readonly errorMsg?: string;
   readonly timedOut?: boolean;
   readonly threw?: boolean;
+  /** Present only when the provider actually reported usage on a stream chunk. */
+  readonly usage?: DshLlmStreamUsage;
+}
+
+const USAGE_FIELDS = [
+  "inputTokens",
+  "outputTokens",
+  "cacheReadTokens",
+  "cacheWriteTokens",
+  "reasoningTokens",
+] as const;
+
+function sanitizeStreamUsage(value: unknown): DshLlmStreamUsage | null {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+  const raw = value as Record<string, unknown>;
+  const out: Partial<Record<(typeof USAGE_FIELDS)[number], number | null>> = {};
+  let seen = false;
+  for (const field of USAGE_FIELDS) {
+    const metric = raw[field];
+    if (metric === undefined) continue;
+    if (metric === null) {
+      out[field] = null;
+      seen = true;
+    } else if (typeof metric === "number" && Number.isSafeInteger(metric) && metric >= 0) {
+      out[field] = metric;
+      seen = true;
+    }
+  }
+  return seen ? out : null;
+}
+
+function mergeStreamUsage(previous: DshLlmStreamUsage | null, next: DshLlmStreamUsage | null): DshLlmStreamUsage | null {
+  if (!next) return previous;
+  return { ...(previous ?? {}), ...next };
 }
 
 const PLACEHOLDER_MODEL_REFS = new Set(["model:dsh-default", "dsh-default", "default", "auto"]);
@@ -599,14 +643,24 @@ export async function streamLlmText(
     readonly maxTokens?: number;
     readonly defaultFinishErrorMsg?: string;
     readonly defaultStreamErrorMsg?: string;
+    /**
+     * Observation of each raw provider text chunk as it arrives (the exact strings appended to
+     * the result text). Protocol parsing stays with the caller; a throwing observer is ignored
+     * and can never alter the collected text/finish result.
+     */
+    readonly onTextChunk?: (chunk: string) => void;
   },
 ): Promise<LlmStreamTextResult> {
   const { signal: combinedSignal, cleanup } = createCombinedAbortSignal(params.signal, params.timeoutMs);
 
   const runStream = async (): Promise<LlmStreamTextResult> => {
     let collected = "";
-    let finishKind: DshFinishReasonKind = "stop";
+    // No finish chunk has been observed yet. A clean end-of-stream without an explicit finish
+    // must NOT be treated as a complete "stop" answer: providers/transports can end a truncated
+    // stream this way (including after our internal timeout). See the null check below.
+    let finishKind: DshFinishReasonKind | null = null;
     let errorMsg: string | undefined;
+    let usage: DshLlmStreamUsage | null = null;
 
     const iterable = deps.llm.stream!({
       provider: params.provider,
@@ -623,8 +677,18 @@ export async function streamLlmText(
     });
 
     for await (const chunk of iterable) {
+      // Usage may ride on any chunk (usually the finish chunk); only explicit numeric counters count.
+      usage = mergeStreamUsage(usage, sanitizeStreamUsage(chunk.usage));
       if (chunk.type === "text-delta" || chunk.type === "text" || chunk.type === "delta") {
-        collected += chunk.delta ?? chunk.text ?? "";
+        const delta = chunk.delta ?? chunk.text ?? "";
+        collected += delta;
+        if (delta.length > 0 && params.onTextChunk) {
+          try {
+            params.onTextChunk(delta);
+          } catch {
+            /* Stream observation is best effort and must not change the model result. */
+          }
+        }
       } else if (chunk.type === "finish") {
         finishKind = chunk.reason?.kind ?? "stop";
         if (finishKind === "error") {
@@ -641,11 +705,24 @@ export async function streamLlmText(
       }
     }
 
+    if (finishKind === null) {
+      const timedOut = combinedSignal.aborted && !params.signal.aborted;
+      return {
+        ok: false,
+        text: collected,
+        finishKind: params.signal.aborted ? "aborted" : "error",
+        ...(timedOut ? { timedOut: true } : {}),
+        errorMsg: timedOut
+          ? (params.defaultStreamErrorMsg ?? "llm_stream_timeout_before_finish")
+          : (params.defaultFinishErrorMsg ?? "llm_finish_missing"),
+      };
+    }
     return {
       ok: finishKind === "stop" || finishKind === "tool-calls",
       text: collected,
       finishKind,
       errorMsg,
+      ...(usage ? { usage } : {}),
     };
   };
 

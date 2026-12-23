@@ -40,12 +40,54 @@ import {
   type CorpusAdapterConfig,
   type CorpusAdapterContext,
   type CorpusAdapterScanResult,
+  type CorpusSourceWatermark,
 } from "./types.ts";
 
 /** v2.6: async + cooperatively yielding JSONL discovery (never blocks the main thread). */
 async function walkJsonlFiles(roots: readonly string[], maxDepth: number = 6): Promise<string[]> {
   const walked = await walkFilesByExtensionAsync(roots, { ext: ".jsonl", maxDepth });
   return walked.map((entry) => entry.filePath);
+}
+
+/** O-05: normalized file-path comparison (Windows separators + case differences). */
+function sameFilePath(a: string | null | undefined, b: string): boolean {
+  if (typeof a !== "string" || a.trim().length === 0) return false;
+  const norm = (p: string): string => p.replace(/\\/g, "/").trim().toLowerCase();
+  return norm(a) === norm(b);
+}
+
+/**
+ * O-05: resolve the watermark for ONE physical JSONL file only.
+ * - `agent-*.jsonl` / `subagents/` files use the file stem as their stable sessionId and must
+ *   never read the parent session's watermark (legacy rows were mis-keyed under the parent UUID).
+ * - main files prefer the path index, then the file-stem id; any row whose stored path belongs to
+ *   a different file is rejected so a corrupted legacy row cannot make us seek into mid-line.
+ */
+function resolveClaudeWatermark(
+  ctx: CorpusAdapterContext,
+  filePath: string,
+  fallbackSessionId: string,
+  isSubagentFile: boolean,
+): CorpusSourceWatermark | null {
+  if (isSubagentFile) {
+    const own = ctx.getWatermark("claude", fallbackSessionId);
+    return own && (!own.path || sameFilePath(own.path, filePath)) ? own : null;
+  }
+  const byPath = ctx.getWatermarkByPath?.("claude", filePath) ?? null;
+  if (byPath) return byPath;
+  const byId = ctx.getWatermark("claude", fallbackSessionId);
+  return byId && (!byId.path || sameFilePath(byId.path, filePath)) ? byId : null;
+}
+
+function resolveCodexWatermark(
+  ctx: CorpusAdapterContext,
+  filePath: string,
+  fallbackSessionId: string,
+): CorpusSourceWatermark | null {
+  const byPath = ctx.getWatermarkByPath?.("codex", filePath) ?? null;
+  if (byPath) return byPath;
+  const byId = ctx.getWatermark("codex", fallbackSessionId);
+  return byId && (!byId.path || sameFilePath(byId.path, filePath)) ? byId : null;
 }
 
 // ── 1. Codex CLI Adapter ─────────────────────────────────────────────────────
@@ -114,7 +156,7 @@ export class CodexAdapter implements CorpusAdapter {
       }
 
       const fallbackSessionId = basename(filePath, ".jsonl");
-      const watermark = ctx.getWatermark("codex", fallbackSessionId);
+      const watermark = resolveCodexWatermark(ctx, filePath, fallbackSessionId);
 
       if (
         ctx.isTombstoned("codex", fallbackSessionId)
@@ -143,6 +185,7 @@ export class CodexAdapter implements CorpusAdapter {
 
       filesScanned += 1;
       let sessionId = fallbackSessionId;
+      let sessionIdLocked = false;
       let currentCwd: string | null = null;
       let startedAt: string | null = null;
 
@@ -172,6 +215,9 @@ export class CodexAdapter implements CorpusAdapter {
             if (!startedAt || occurredAt < startedAt) startedAt = occurredAt;
 
             const topType = String(obj.type ?? "").trim().toLowerCase();
+            // Any real record before session_meta locks the file-stem identity; never split one
+            // JSONL file across two session ids after a chunk flush.
+            if (topType !== "session_meta") sessionIdLocked = true;
             const payload =
               obj.payload && typeof obj.payload === "object"
                 ? (obj.payload as Record<string, unknown>)
@@ -181,8 +227,11 @@ export class CodexAdapter implements CorpusAdapter {
             if (topType === "session_meta") {
               const metaId = readStr(payload?.id) ?? readStr(obj.id);
               const metaCwd = readStr(payload?.cwd) ?? readStr(obj.cwd);
-              if (metaId && pendingSegments.length === 0) {
+              // O-05: resolve the logical id ONCE (never mid-file after a chunk flush). Watermark
+              // lookup is path-keyed so an id that differs from the file stem still resumes.
+              if (metaId && !sessionIdLocked) {
                 sessionId = metaId;
+                sessionIdLocked = true;
               }
               if (metaCwd) currentCwd = metaCwd;
               if (payload?.timestamp != null) {
@@ -376,6 +425,9 @@ export class ClaudeCodeAdapter implements CorpusAdapter {
       }
 
       const fallbackSessionId = basename(filePath, ".jsonl");
+      const pathSegments = filePath.split(/[\\/]/).map((seg) => seg.toLowerCase());
+      const isSubagentFile =
+        /^agent-/i.test(fallbackSessionId) || pathSegments.includes("subagents");
       if (
         ctx.isTombstoned("claude", fallbackSessionId)
         || ctx.isAnalystSession("claude", fallbackSessionId)
@@ -384,7 +436,7 @@ export class ClaudeCodeAdapter implements CorpusAdapter {
         continue;
       }
 
-      const watermark = ctx.getWatermark("claude", fallbackSessionId);
+      const watermark = resolveClaudeWatermark(ctx, filePath, fallbackSessionId, isSubagentFile);
       const skip = shouldSkipFileByWatermark(st, watermark, ctx.config.maxAgeDays);
       if (skip === "unchanged") {
         filesSkipped += 1;
@@ -404,9 +456,12 @@ export class ClaudeCodeAdapter implements CorpusAdapter {
 
       filesScanned += 1;
       let sessionId = fallbackSessionId;
+      // O-05: sidechain/agent files are isolated under their own file-level session id from the
+      // very first record; main files resolve their logical id once and never switch mid-file.
+      let sessionIdLocked = isSubagentFile;
       let currentTitle: string | null = null;
       let currentCwd: string | null = null;
-      let isSidechain = false;
+      let isSidechain = isSubagentFile;
       let parentSession: string | null = null;
       let startedAt: string | null = null;
 
@@ -433,12 +488,23 @@ export class ClaudeCodeAdapter implements CorpusAdapter {
           totalFiles: files.length, processedFiles: fIdx + 1,
           decode(obj, { lineNo, byteFrom, byteTo }, pendingSegments) {
             const explicitSid = readStr(obj.sessionId);
-            if (explicitSid && pendingSegments.length === 0) sessionId = explicitSid;
+            if (obj.isSidechain === true) isSidechain = true;
+            if (!sessionIdLocked) {
+              if (isSidechain) {
+                // Never adopt a subagent record's `sessionId` (Claude writes the PARENT UUID there).
+                sessionId = fallbackSessionId;
+              } else if (explicitSid) {
+                sessionId = explicitSid;
+              }
+              sessionIdLocked = true;
+            }
             const cwd = readStr(obj.cwd);
             if (cwd && !currentCwd) currentCwd = cwd;
-            if (obj.isSidechain === true) isSidechain = true;
             const pUuid = readStr(obj.parentSessionId);
             if (pUuid && !parentSession) parentSession = pUuid;
+            else if (isSidechain && explicitSid && explicitSid !== sessionId && !parentSession) {
+              parentSession = explicitSid;
+            }
 
             const occurredAt = normalizeTimestampIso(
               obj.timestamp ?? obj.createdAt,

@@ -218,7 +218,7 @@ try {
     .find((t) => t.name === "superfish_remember");
   assert.ok(rememberTool, "superfish_remember definition must exist");
   assert.ok(String(rememberTool.description).includes("待拍板"), "tool description must mention role proposals need human admission");
-  assert.ok(String(rememberTool.description).includes("四格"), "tool description must mention four-cell audit");
+  assert.ok(String(rememberTool.description).includes("安全审计日志"), "tool description must mention audit logging");
 
   const toolWrite = await rememberTool.execute(
     {
@@ -753,7 +753,287 @@ try {
     console.log("  [7] memory_consolidate maxTokens=8192 + concise prompt requirements OK");
   }
 
-  console.log("verify-v29-memory-closure PASS (7/7 sections; temp dir, four-cell audits, role proposals, mem_utility, gates_json, consolidate limits)");
+  // ── 8. BUG-R10: inject fairness across scopes (quota floors, spillover, isolation, random matrix)
+  {
+    const countScopes = (ids, sets) => ({
+      bot: ids.filter((id) => sets.bot.has(id)).length,
+      session: ids.filter((id) => sets.session.has(id)).length,
+      project: ids.filter((id) => sets.project.has(id)).length,
+    });
+    const writeVisible = (input, set) => {
+      const res = engine.writeMemory(input);
+      assert.equal(res.ok, true, `seed memory failed: ${res.code ?? ""} ${res.message ?? ""}`);
+      set.add(res.data.entry.entryId);
+      return res.data.entry;
+    };
+
+    // Fixed fixture mirroring the audit reproduction: BOT owns 10 memories, default maxMemories=5.
+    const caseBot = engine.createBot({ name: "O03配额固定BOT" }, "owner");
+    assert.equal(caseBot.ok, true);
+    const caseProj = engine.createProject({ name: "O03配额固定项目", type: "code" }, "owner");
+    assert.equal(caseProj.ok, true);
+    const fixedProjectId = caseProj.data.projectId;
+    const caseSess = engine.upsertSession({
+      host: "dsh",
+      sessionId: "o03-quota-fixed-session",
+      botId: caseBot.data.botId,
+      projectId: fixedProjectId,
+    });
+    assert.equal(caseSess.ok, true);
+    const fixedSets = { bot: new Set(), session: new Set(), project: new Set(), hidden: new Set() };
+    for (let i = 0; i < 10; i += 1) {
+      writeVisible({
+        botId: caseBot.data.botId,
+        kind: "lesson",
+        title: `O03固定BOT记忆${i}`,
+        body: `o03quota 固定测试 BOT 自身记忆 ${i}`,
+        aiVisible: true,
+        createdByKind: "bot",
+        createdById: caseBot.data.botId,
+      }, fixedSets.bot);
+    }
+    for (let i = 0; i < 3; i += 1) {
+      writeVisible({
+        scopeKind: "session",
+        scopeId: caseSess.data.sessionUid,
+        botId: caseBot.data.botId,
+        kind: "episode",
+        title: `O03固定会话记忆${i}`,
+        body: `o03quota 固定测试 会话记忆 ${i}`,
+        aiVisible: true,
+        createdByKind: "bot",
+        createdById: caseBot.data.botId,
+      }, fixedSets.session);
+    }
+    for (let i = 0; i < 8; i += 1) {
+      writeVisible({
+        scopeKind: "project",
+        scopeId: fixedProjectId,
+        kind: "lesson",
+        title: `O03固定项目记忆${i}`,
+        body: `o03quota 固定测试 项目记忆 ${i}`,
+        aiVisible: true,
+        createdByKind: "human",
+        createdById: "owner",
+      }, fixedSets.project);
+    }
+    writeVisible({
+      scopeKind: "project",
+      scopeId: fixedProjectId,
+      kind: "fact",
+      title: "O03固定私密项目记忆",
+      body: "o03quota 私密项目记忆 不可注入",
+      aiVisible: false,
+      createdByKind: "human",
+      createdById: "owner",
+    }, fixedSets.hidden);
+
+    for (const query of [undefined, "o03quota"]) {
+      const r = engine.assembleInjectContext({
+        botId: caseBot.data.botId,
+        projectId: fixedProjectId,
+        sessionUid: caseSess.data.sessionUid,
+        query,
+        maxMemories: 5,
+        recordAccess: false,
+      });
+      assert.equal(r.ok, true, `fixed ${query ?? "empty"} inject failed: ${r.message ?? ""}`);
+      const ids = r.data.injectedMemoryIds;
+      assert.equal(ids.length, 5, `total budget must be exactly 5: ${JSON.stringify(ids)}`);
+      assert.equal(new Set(ids).size, ids.length, "no duplicate injected ids");
+      assert.deepEqual(
+        countScopes(ids, fixedSets),
+        { bot: 2, session: 1, project: 2 },
+        `default quota (${query ?? "empty"}) must be project2/session1/bot2`,
+      );
+      assert.equal(ids.some((id) => fixedSets.hidden.has(id)), false, "ai_visible=0 memory must never be injected");
+      assert.ok(r.data.dynamicContext.includes("O03固定项目记忆"), "project memory must reach the dynamic prompt");
+      assert.ok(r.data.dynamicContext.includes("O03固定会话记忆"), "session memory must reach the dynamic prompt");
+    }
+
+    // Tiny budgets: total never exceeds the budget, project/session are prioritized over bot.
+    const edgeExpected = [
+      [1, { bot: 0, session: 0, project: 1 }],
+      [2, { bot: 0, session: 1, project: 1 }],
+      [3, { bot: 1, session: 1, project: 1 }],
+      [4, { bot: 1, session: 1, project: 2 }],
+    ];
+    for (const [budget, expected] of edgeExpected) {
+      const r = engine.assembleInjectContext({
+        botId: caseBot.data.botId,
+        projectId: fixedProjectId,
+        sessionUid: caseSess.data.sessionUid,
+        maxMemories: budget,
+        recordAccess: false,
+      });
+      assert.equal(r.ok, true);
+      assert.equal(r.data.injectedMemoryIds.length, budget, `budget ${budget} must be fully spent`);
+      assert.deepEqual(countScopes(r.data.injectedMemoryIds, fixedSets), expected, `budget ${budget} quota`);
+    }
+    for (const budget of [6, 8, 12]) {
+      const r = engine.assembleInjectContext({
+        botId: caseBot.data.botId,
+        projectId: fixedProjectId,
+        sessionUid: caseSess.data.sessionUid,
+        maxMemories: budget,
+        recordAccess: false,
+      });
+      assert.equal(r.ok, true);
+      const counts = countScopes(r.data.injectedMemoryIds, fixedSets);
+      assert.equal(r.data.injectedMemoryIds.length, budget, `budget ${budget} must be fully spent`);
+      assert.ok(counts.project >= 2 && counts.session >= 1 && counts.bot >= 1, `budget ${budget} floors: ${JSON.stringify(counts)}`);
+    }
+
+    // Negative scope guards: bot-only / missing projectId / missing sessionUid never leak the others.
+    const botOnly = engine.assembleInjectContext({
+      botId: caseBot.data.botId,
+      projectId: fixedProjectId,
+      sessionUid: caseSess.data.sessionUid,
+      mode: "bot-only",
+      maxMemories: 5,
+      recordAccess: false,
+    });
+    assert.equal(botOnly.ok, true);
+    assert.equal(botOnly.data.injectedMemoryIds.length, 5);
+    assert.ok(botOnly.data.injectedMemoryIds.every((id) => fixedSets.bot.has(id)), "bot-only must inject only BOT-scope rows");
+    const noProject = engine.assembleInjectContext({
+      botId: caseBot.data.botId,
+      projectId: null,
+      sessionUid: caseSess.data.sessionUid,
+      maxMemories: 5,
+      recordAccess: false,
+    });
+    assert.equal(noProject.ok, true);
+    assert.ok(noProject.data.injectedMemoryIds.every((id) => fixedSets.bot.has(id) || fixedSets.session.has(id)), "no projectId => zero project memories");
+    assert.ok(noProject.data.injectedMemoryIds.some((id) => fixedSets.session.has(id)), "session floor survives without projectId");
+    assert.equal(noProject.data.dynamicContext.includes("O03固定项目记忆"), false);
+    const noSession = engine.assembleInjectContext({
+      botId: caseBot.data.botId,
+      projectId: fixedProjectId,
+      sessionUid: null,
+      maxMemories: 5,
+      recordAccess: false,
+    });
+    assert.equal(noSession.ok, true);
+    assert.ok(noSession.data.injectedMemoryIds.every((id) => fixedSets.bot.has(id) || fixedSets.project.has(id)), "no sessionUid => zero session memories");
+    assert.ok(noSession.data.injectedMemoryIds.some((id) => fixedSets.project.has(id)), "project floor survives without sessionUid");
+    const otherBot = engine.createBot({ name: "O03配额旁观BOT" }, "owner");
+    assert.equal(otherBot.ok, true);
+    for (const query of [undefined, "o03quota"]) {
+      const otherView = engine.assembleInjectContext({
+        botId: otherBot.data.botId,
+        query,
+        maxMemories: 5,
+        recordAccess: false,
+      });
+      assert.equal(otherView.ok, true);
+      assert.equal(otherView.data.injectedMemoryIds.length, 0, "unrelated BOT must see none of the fixed fixture's memories");
+    }
+
+    // Seeded randomized matrix: zero-rich and bot-heavy populations across the three scopes.
+    let seed = 0x03c0ffee;
+    const nextRand = () => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return seed / 0x100000000;
+    };
+    const randInt = (lo, hi) => lo + Math.floor(nextRand() * (hi - lo + 1));
+    const matrix = [
+      { nBot: 10, nSession: 2, nProject: 5, maxMem: 5 },
+      { nBot: 12, nSession: 0, nProject: 3, maxMem: 5 },
+      { nBot: 12, nSession: 3, nProject: 0, maxMem: 5 },
+      { nBot: 0, nSession: 2, nProject: 4, maxMem: 5 },
+      { nBot: 6, nSession: 0, nProject: 0, maxMem: 5 },
+      { nBot: 0, nSession: 0, nProject: 3, maxMem: 5 },
+      { nBot: 1, nSession: 1, nProject: 1, maxMem: 5 },
+      ...Array.from({ length: 8 }, () => ({
+        nBot: randInt(0, 12),
+        nSession: randInt(0, 4),
+        nProject: randInt(0, 7),
+        maxMem: randInt(5, 12),
+      })),
+    ];
+    for (let c = 0; c < matrix.length; c += 1) {
+      const { nBot, nSession, nProject, maxMem } = matrix[c];
+      const token = `o03rand${c}tok`;
+      const b = engine.createBot({ name: `O03随机配额BOT${c}` }, "owner");
+      assert.equal(b.ok, true);
+      const p = engine.createProject({ name: `O03随机配额项目${c}`, type: "code" }, "owner");
+      assert.equal(p.ok, true);
+      const s = engine.upsertSession({
+        host: "dsh",
+        sessionId: `o03-random-session-${c}`,
+        botId: b.data.botId,
+        projectId: p.data.projectId,
+      });
+      assert.equal(s.ok, true);
+      const sets = { bot: new Set(), session: new Set(), project: new Set() };
+      for (let i = 0; i < nBot; i += 1) {
+        writeVisible({
+          botId: b.data.botId,
+          kind: "lesson",
+          title: `O03随机BOT记忆${c}-${i}`,
+          body: `${token} bot ${i}`,
+          aiVisible: true,
+          createdByKind: "bot",
+          createdById: b.data.botId,
+        }, sets.bot);
+      }
+      for (let i = 0; i < nSession; i += 1) {
+        writeVisible({
+          scopeKind: "session",
+          scopeId: s.data.sessionUid,
+          botId: b.data.botId,
+          kind: "episode",
+          title: `O03随机会话记忆${c}-${i}`,
+          body: `${token} session ${i}`,
+          aiVisible: true,
+          createdByKind: "bot",
+          createdById: b.data.botId,
+        }, sets.session);
+      }
+      for (let i = 0; i < nProject; i += 1) {
+        writeVisible({
+          scopeKind: "project",
+          scopeId: p.data.projectId,
+          kind: "fact",
+          title: `O03随机项目记忆${c}-${i}`,
+          body: `${token} project ${i}`,
+          aiVisible: true,
+          createdByKind: "human",
+          createdById: "owner",
+        }, sets.project);
+      }
+      const activeKinds = [nBot, nSession, nProject].filter((n) => n > 0).length;
+      const expectedTotal = Math.min(maxMem, nBot + nSession + nProject);
+      for (const query of [undefined, token]) {
+        const r = engine.assembleInjectContext({
+          botId: b.data.botId,
+          projectId: p.data.projectId,
+          sessionUid: s.data.sessionUid,
+          query,
+          maxMemories: maxMem,
+          recordAccess: false,
+        });
+        assert.equal(r.ok, true, `case ${c} ${query ?? "empty"} inject failed: ${r.message ?? ""}`);
+        const ids = r.data.injectedMemoryIds;
+        const counts = countScopes(ids, sets);
+        const label = `case#${c} counts=${JSON.stringify({ nBot, nSession, nProject, maxMem })} query=${query ?? "empty"}`;
+        assert.ok(ids.length <= maxMem, `${label}: total ${ids.length} exceeds maxMem ${maxMem}`);
+        assert.equal(ids.length, expectedTotal, `${label}: total budget not fully used`);
+        assert.equal(new Set(ids).size, ids.length, `${label}: duplicate ids`);
+        assert.equal(counts.bot + counts.session + counts.project, ids.length, `${label}: foreign-scope leak`);
+        if (maxMem >= activeKinds) {
+          if (nBot > 0) assert.ok(counts.bot >= 1, `${label}: bot floor starved`);
+          if (nSession > 0) assert.ok(counts.session >= 1, `${label}: session floor starved`);
+          if (nProject > 0) assert.ok(counts.project >= 1, `${label}: project floor starved`);
+        }
+        assert.equal(counts.bot <= nBot && counts.session <= nSession && counts.project <= nProject, true, `${label}: count overflow`);
+      }
+    }
+    console.log("  [8] inject quota fairness: default project2/session1/bot2, spillover, scope guards & seeded random matrix OK");
+  }
+
+  console.log("verify-v29-memory-closure PASS (8/8 sections; temp dir, four-cell audits, role proposals, mem_utility, gates_json, consolidate limits, inject fairness)");
 } catch (err) {
   exitCode = 1;
   console.error("verify-v29-memory-closure FAIL:", err);

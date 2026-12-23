@@ -26,6 +26,9 @@ export function mapMembershipRow(r: Record<string, unknown>): ProjectMembershipV
     streamName: r.stream_name === null || r.stream_name === undefined ? null : String(r.stream_name),
     botId: String(r.bot_id),
     botName: String(r.bot_name ?? r.bot_id),
+    runtimeNodeId: r.runtime_node_id === null || r.runtime_node_id === undefined ? null : String(r.runtime_node_id),
+    runtimeNodeName:
+      r.runtime_node_name === null || r.runtime_node_name === undefined ? null : String(r.runtime_node_name),
     role: String(r.role) as ProjectMemberRole,
     sessionUid: r.session_uid === null || r.session_uid === undefined ? null : String(r.session_uid),
     hostSessionId: r.host_session_id === null || r.host_session_id === undefined ? null : String(r.host_session_id),

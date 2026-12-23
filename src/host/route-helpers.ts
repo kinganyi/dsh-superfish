@@ -16,6 +16,8 @@ import type { AnalysisRunner } from "../app/analysis-runner.ts";
 import type { CorpusBackfillScheduler } from "../app/corpus-backfill-scheduler.ts";
 import type { CorpusIngestClient } from "../app/corpus-ingest-client.ts";
 import type { EffectsOutbox } from "../app/effects-outbox.ts";
+import type { StationProvisioner } from "../app/station-provisioner.ts";
+import type { StationRelay } from "../app/station-relay.ts";
 import type {
   DshAgentDefaultModelLike,
   DshLlmRuntimeLike,
@@ -29,6 +31,7 @@ import type { ActorKind } from "../domain/executors-policy.ts";
 import { nowIso } from "../domain/ids.ts";
 import type { DomainResult } from "../domain/types.ts";
 import type { ChannelNotifier } from "./channel-notifier.ts";
+import type { SessionAlert } from "./dsh-session-alerts.ts";
 import type { ExternalExecutorRunner } from "./external-executor-runner.ts";
 import type { HostContextLike } from "./host-ctx.ts";
 import type { QuestionRouterController } from "./question-waterfall.ts";
@@ -60,6 +63,14 @@ export interface WebServerLike {
   }): () => void;
 }
 
+/**
+ * Phase II P4: read-only view of the host's single in-memory DSH session-alert tracker.
+ * Routes may only take `activeItems()` snapshots; they never resolve, clear or ack alerts.
+ */
+export interface SessionAlertsReadSource {
+  activeItems(): readonly SessionAlert[];
+}
+
 export interface ApiEnvelope<T = unknown> {
   readonly ok: boolean;
   readonly data: T | null;
@@ -72,6 +83,7 @@ export type JsonBodyResult =
   | { readonly ok: false; readonly status: number; readonly code: string; readonly message: string };
 
 export interface PanelRouteDeps {
+  readonly library?: import("../app/library-service.ts").LibraryService;
   readonly home?: import("../app/home-service.ts").HomeService;
   readonly prefix: string;
   readonly engine: EngineForPanel;
@@ -87,6 +99,86 @@ export interface PanelRouteDeps {
     readonly skippedSubagentOrBlank: number;
   }>;
   readonly executorRunner?: ExternalExecutorRunner;
+  /** v3.2 remote stations: optional so old unit-test route deps keep compiling (routes answer 503). */
+  readonly stationProvisioner?: StationProvisioner;
+  readonly stationRelay?: StationRelay;
+  /** Remote Avatar Phase1A runtime: optional so old unit-test route deps keep compiling. */
+  readonly avatarService?: import("../app/avatar-service.ts").AvatarService;
+  readonly avatarRelay?: import("../app/avatar-relay.ts").AvatarRelay;
+  /** Gate1 P1-1 owner-only self-revision UI service; present only with enabled Companion V2 runtime. */
+  readonly companionSelf?: import("../app/companion-self-service.ts").CompanionSelfService;
+  /** Phase2 P2 owner-only core-memory UI service; present only with enabled Companion V2 runtime. */
+  readonly companionCoreMemoryService?: import("../app/companion-core-memory-service.ts").CompanionCoreMemoryService;
+  /** Phase2 P2 owner-only manual thread-summary service; present only with enabled Companion V2 runtime. */
+  readonly companionThreadSummaryService?: import("../app/companion-thread-summary-service.ts").CompanionThreadSummaryService;
+  /** Phase2 P2 owner-manual summary-candidate service; present only with enabled Companion V2 runtime. */
+  readonly companionSummaryCandidateService?: import("../app/companion-summary-candidate-service.ts").CompanionSummaryCandidateService;
+  /** Phase II P2 owner-manual self-revision suggestion service; present only with enabled Companion V2 runtime. */
+  readonly companionSelfSuggestionService?: import("../app/companion-self-suggestion-service.ts").CompanionSelfSuggestionService;
+  /** Phase II P2 opt-in auto-summary owner policy store; present only with enabled Companion V2 runtime. */
+  readonly companionSummaryAutoPolicy?: import("../storage/companion-summary-auto-policy-store.ts").CompanionSummaryAutoPolicyStore;
+  /** Host timer lifecycle hook invoked only after a successful owner auto-policy POST (never calls a model synchronously). */
+  readonly onCompanionSummaryAutoPolicyChanged?: () => void;
+  /** Phase II P2 owner-only forget propagation service; present only with enabled Companion V2 runtime. */
+  readonly companionForgetService?: import("../app/companion-forget-service.ts").CompanionForgetService;
+  /** Phase II P2 owner-only read access to the append-only forget audit (ids/counts/codes only). */
+  readonly companionForgetAuditStore?: import("../storage/companion-forget-audit-store.ts").CompanionForgetAuditStore;
+  /** Phase II P2 owner-only read access to the append-only model-call audit (ids/enums/counts/times only). */
+  readonly companionModelCallAuditStore?: import("../storage/companion-model-call-audit-store.ts").CompanionModelCallAuditStore;
+  /** Phase II P2 S2 owner-only read-only provenance view; present only with enabled Companion V2 runtime. */
+  readonly companionProvenanceView?: import("../app/companion-provenance-view.ts").CompanionProvenanceView;
+  /** Phase II P3 owner-only tool-capability configuration service; present only with enabled Companion V2 runtime. */
+  readonly companionToolCapabilitiesService?: import("../app/companion-tool-capabilities-service.ts").CompanionToolCapabilitiesService;
+  /**
+   * Owner-editable companion-v2.json `toolLoop.enabled` switch (default off; file-backed).
+   * Always mounted when dataDir is known so the page can show the setting even when Companion V2
+   * itself is not enabled; only the owner-authenticated tool-capabilities route may read/write it.
+   */
+  readonly companionToolLoopConfigService?: import("./companion-tool-loop-config.ts").CompanionToolLoopConfigService;
+  /**
+   * Owner-editable complete companion-v2.json runtime configuration (enabled/attempt/context),
+   * default off; always mounted so the page can show/edit it while Companion V2 is disabled.
+   * Only the owner-authenticated tool-capabilities route may read/write it.
+   */
+  readonly companionRuntimeConfigService?: import("./companion-runtime-config.ts").CompanionRuntimeConfigService;
+  /**
+   * Phase II P3 read-only tool carrier: the only formal owner-only provisioning entry.
+   * Always constructed by the host runtime; only the owner-authenticated
+   * `/companion/tool-carrier/provision` route reads it.
+   */
+  readonly toolCarrierProvisionService?: import("./tool-carrier-provision.ts").ToolCarrierProvisionService;
+  /**
+   * Phase II P2 owner-only change ledger: pure derived read model over the existing pending
+   * proposals, active session alerts and non-terminal attention items. Read-only, no storage of
+   * its own; reads happen only when `GET /companion/changes` is called by the owner.
+   */
+  readonly companionChangeLedger?: import("../app/companion-change-ledger-service.ts").CompanionChangeLedgerService;
+  /** P5-A-0 owner-only shadow-proposal inbox service; present only when autonomy.enabled. */
+  readonly companionAutonomyInbox?: import("../app/companion-autonomy-proposal-inbox.ts").CompanionAutonomyProposalInboxService;
+  /** P5-A-0 shadow-proposal store (owner-only contract read/create routes); present only when autonomy.enabled. */
+  readonly companionAutonomyStore?: import("../storage/companion-autonomy-store.ts").CompanionAutonomyStore;
+  /**
+   * Phase II P3 host-internal read-only capability Gateway; present only with enabled Companion V2
+   * runtime. The owner-authenticated tool-capabilities route is its only HTTP caller, and only for
+   * the explicit single owner-confirmed read-only invocation (`owner/invoke-readonly`).
+   */
+  readonly companionCapabilityGateway?: import("../app/companion-capability-gateway.ts").CompanionCapabilityGateway;
+  /** Phase II P3 owner-approval request service; present only with enabled Companion V2 runtime. */
+  readonly companionCapabilityGrantRequestService?: import("../app/companion-capability-grant-request-service.ts").CompanionCapabilityGrantRequestService;
+  /**
+   * Phase II P4 owner-only main-panel session alerts: the host's existing in-memory
+   * `DshSessionAlerts` instance (read-only accessor), injected unconditionally. Collection
+   * still only attaches when the existing desktop-presence collector is enabled.
+   */
+  readonly sessionAlerts?: SessionAlertsReadSource;
+  /**
+   * Phase II P4 owner-only session-open renderer bridge: the same in-memory ticket store the
+   * desktop-presence exporter uses. Present only when the desktop presence switch is on.
+   */
+  readonly sessionOpenTickets?: import("./session-open-tickets.ts").SessionOpenTicketStore;
+  /** Production enable: station provisioner + current-build asset provider (injectable for tests). */
+  readonly avatarProvisioner?: import("../app/avatar-provisioner.ts").AvatarStationProvisioner;
+  readonly avatarAssets?: import("../app/avatar-assets.ts").AvatarStationAssetProvider;
   readonly channelNotifier?: ChannelNotifier;
   readonly questionRouter?: QuestionRouterController;
   readonly steeringDispatcher?: SteeringDispatcher;

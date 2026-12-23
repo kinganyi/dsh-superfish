@@ -3,7 +3,7 @@
  * v3.1 KR Governance Verification Suite (`scripts/verify-v31-kr-governance.mjs`).
  *
  * Imports ONLY the compiled `../lib/index.js` runtime (identical to the real DSH host) and exercises:
- *  T1. control v12→v14 migration (isolated os.tmpdir DB; 0013 KR + 0014 patrol), legacy KRs preserved byte-for-byte but
+ *  T1. control v12→v15 migration (isolated os.tmpdir DB; 0013 KR + 0014 patrol + 0015 remote station), legacy KRs preserved byte-for-byte but
  *      lifecycle=legacy_unreviewed / not counted as achieved / readable / CHECK+FK / idempotent;
  *      legacy single-item Owner adopt (adopt_legacy proposal + events).
  *  T2. AI tool surface cannot reach human gates (allowlist + runtime Proxy), bot/tool-recorded/
@@ -380,7 +380,7 @@ async function main() {
 
   try {
     // ── T1 ────────────────────────────────────────────────────────────────────────────────
-await test("T1. control v12→v14 migration keeps legacy KRs as legacy_unreviewed (not achieved), CHECK/FK/idempotent, Owner adopt", async () => {
+await test("T1. control v12→v15 migration keeps legacy KRs as legacy_unreviewed (not achieved), CHECK/FK/idempotent, Owner adopt", async () => {
       const mdir = mkdtempSync(join(tmpdir(), "sf-v31-kr-mig-"));
       tempDirs.push(mdir);
       buildV12ControlDb(mdir);
@@ -388,9 +388,9 @@ await test("T1. control v12→v14 migration keeps legacy KRs as legacy_unreviewe
       let st = SqliteStorage.open({ dataDir: mdir });
       let health = st.getMigrationHealth();
       ok(health.control.ok === true, `control migration health: ${JSON.stringify(health.control)}`);
-    ok(health.control.version === 14, `control version must be exactly v14 (0013 KR + 0014 patrol), got ${health.control.version}`);
+  ok(health.control.version === 45, `control version must be exactly v30 (0013 KR + 0014 patrol + 0015 remote station + 0016 membership runtime + 0017 root-unbind + 0018 indexes + 0019 store adoption + 0020 delegations + 0021 bot kind + 0022 tool carrier grants + 0023 avatar phase1a + 0024 avatar phase1b + 0025 companion self + 0026 companion action capabilities + 0027 companion attempts + 0028 companion core memory + 0029 companion thread summaries + 0030 companion capability registry), got ${health.control.version}`);
       const edition = st.controlDb.prepare("SELECT value FROM sf_meta WHERE key = 'schema_edition'").get();
-      eq(String(edition?.value ?? ""), "v3.1-unified", "schema_edition updated by 0013");
+      eq(String(edition?.value ?? ""), "v3.2-unified", "schema_edition updated by 0015");
 
       const migrated = st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations WHERE version = 13").get();
       eq(Number(migrated?.n ?? 0), 1, "0013 recorded exactly once in sf_migrations ledger");
@@ -940,8 +940,12 @@ await test("T1. control v12→v14 migration keeps legacy KRs as legacy_unreviewe
       r = submit({ actorId: S.bots.ownerBot.botId, callerRole: "worker", callerStreamId: S.streamA.streamId, callerIsActiveMember: true, target: "https://example.com/perm-owner-bot" });
       expectOk(r, "KR responsible active-member BOT submits");
       eq(r.data.delivery.submittedById, S.bots.ownerBot.botId);
-      r = submit({ actorId: S.bots.ownerBot.botId, callerRole: null, callerIsActiveMember: false, target: "https://example.com/perm-owner-bot-inactive" });
-      expectErr(r, "ROLE_PERMISSION_DENIED", "KR responsible BOT must be active member");
+      // R-07: caller-supplied role flags are ignored; the active KR-owner membership is derived from the roster.
+      r = submit({ actorId: S.bots.ownerBot.botId, callerRole: null, callerIsActiveMember: false, target: "https://example.com/perm-owner-bot-derived" });
+      expectOk(r, "KR responsible active member submits even when caller-supplied role flags are omitted (derived from roster)");
+      // R-07: a Worker cannot self-promote by passing callerRole="pm" in the request.
+      r = submit({ actorId: S.bots.workerA.botId, callerRole: "pm", callerStreamId: S.streamA.streamId, callerIsActiveMember: true, target: "https://example.com/perm-worker-claims-pm" });
+      expectErr(r, "ROLE_PERMISSION_DENIED", "Worker claiming callerRole=pm flag is still denied (role derived from membership)");
       // human spoof via tool channel / bot-prefixed id
       r = engine.submitKeyResultDelivery({
         projectKey: S.proj.key, krId: S.krPerm.krId, kind: "link", target: "https://example.com/spoof", actorId: "owner", actorKind: "human", humanApprovalVerified: true,

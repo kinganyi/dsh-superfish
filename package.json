@@ -1,6 +1,6 @@
 {
   "name": "dsh-superfish",
-  "version": "2.10.0",
+  "version": "2.11.0",
   "type": "module",
   "description": "SuperFish: a second brain and project-governance plugin for DeepSeek Harness — persistent memory, BOT x Function evolution with human gates, and a live steering console.",
   "main": "./lib/index.js",
@@ -14,7 +14,17 @@
     "./package.json": "./package.json"
   },
   "files": [
-    "lib",
+    "lib/index.js",
+    "lib/index.d.ts",
+    "lib/client.js",
+    "lib/corpus-worker.js",
+    "lib/station-worker.mjs",
+    "lib/avatar-worker-v2.mjs",
+    "lib/avatar-bridge-mcp.mjs",
+    "lib/avatar-canary-adapter.mjs",
+    "lib/avatar-acl-probe.ps1",
+    "lib/build-stamp.json",
+    "lib/migrations",
     "src",
     "cordis.patch.yml",
     "package.json"
@@ -42,6 +52,10 @@
     "verify:contract:self-test": "node scripts/host-upgrade-check.mjs --self-test",
     "verify:boundary": "node scripts/boundary-check.mjs",
     "verify:artifacts": "node scripts/build-artifact-check.mjs",
+    "verify:privacy": "node scripts/privacy-check.mjs",
+    "verify:copy": "node scripts/copy-lint.mjs",
+    "verify:presence": "node scripts/verify-desktop-presence.mjs",
+    "verify:chat": "node scripts/verify-desktop-chat.mjs",
     "verify:m0": "node scripts/verify-m0.mjs",
     "verify:all": "node scripts/verify-all.mjs",
     "etl": "node scripts/run-etl.mjs"

@@ -78,11 +78,19 @@ export const ID_PREFIX = Object.freeze({
   patrolUrge: "pgu",
   timelineLink: "tml",
   executor: "exe",
+  /** v3.2 Remote Station — locally registered remote runtime node (`stn_<ULID>`). */
+  runtimeNode: "stn",
+  /** v3.2 Remote Station — durable task (`stask_<ULID>`). */
+  stationTask: "stask",
   event: "evt",
   audit: "aud",
   policy: "pol",
   approval: "apr",
   aiDelegation: "aid",
+  /** ADR-2 thin delegation ledger (`sf_delegations` / `sf_delegation_wakeups` / `sf_delegation_transitions`). */
+  delegation: "dlg",
+  delegationWakeup: "dlgw",
+  delegationTransition: "dlgt",
   aiTask: "ait",
   aiPending: "aip",
   decider: "dec",

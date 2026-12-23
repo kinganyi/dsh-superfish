@@ -16,7 +16,53 @@ import { ChatComposer, emptyDraft, type ChatDraft, type DraftPatch } from "./Cha
 import { ChatMessage, shortThreadTag } from "./ChatMessage.tsx";
 import { roomSessionLinkState } from "./roomSessionLinks.ts";
 import { steeringStyles } from "./steeringStyles.ts";
-import { hasSteeringDraftContent, loadSteeringDraft, saveSteeringDraft } from "./steeringDrafts.ts";
+import {
+  clearSteeringDraft,
+  hasSteeringDraftContent,
+  loadSteeringDraft,
+  saveSteeringDraft,
+  subscribeSteeringDraftChanges,
+} from "./steeringDrafts.ts";
+import {
+  runSteeringSendOnce,
+  steeringDraftSignature,
+  steeringPayloadSignature,
+  steeringRoomFlightKey,
+} from "./steeringSend.ts";
+
+const HOP_DISMISS_STORAGE_PREFIX = "superfish.steering.hop-dismissed.v1";
+const HOP_BLOCKED_TITLE = "为防止 BOT 互聊，达到自动流转上限的消息已停止自动派发。请点击对应消息下方的「仅放行本条一次」，或在本房间新发一条消息继续。仅放行一条不会重置后续跳数上限，系统不会自动绕过。";
+
+function hopDismissStorageKey(projectKey: string, roomId: string): string {
+  return `${HOP_DISMISS_STORAGE_PREFIX}:${encodeURIComponent(projectKey)}:${encodeURIComponent(roomId)}`;
+}
+
+function loadDismissedHopIds(projectKey: string, roomId: string): ReadonlySet<string> {
+  if (!roomId) return new Set();
+  try {
+    const raw = window.localStorage.getItem(hopDismissStorageKey(projectKey, roomId));
+    if (!raw) return new Set();
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return new Set();
+    return new Set(parsed.filter((id): id is string => typeof id === "string" && id.length > 0));
+  } catch {
+    return new Set();
+  }
+}
+
+function saveDismissedHopIds(projectKey: string, roomId: string, ids: ReadonlySet<string>): void {
+  try {
+    window.localStorage.setItem(hopDismissStorageKey(projectKey, roomId), JSON.stringify([...ids]));
+  } catch {
+    // Storage can be unavailable or full; dismissal still applies to this mount.
+  }
+}
+
+interface HopBarUi {
+  readonly scope: string;
+  readonly dismissedIds: ReadonlySet<string>;
+  readonly manualOpen: boolean;
+}
 
 function threadOf(message: RoomMessageDto) {
   return message.threadId || message.messageId;
@@ -103,12 +149,16 @@ export function SteeringConsole(props: {
   const [submittingRoom, setSubmittingRoom] = useState(false);
   const [createError, setCreateError] = useState("");
   const [threadFilter, setThreadFilter] = useState<{ room: string; id: string } | null>(null);
+  const draftsRef = useRef<Readonly<Record<string, ChatDraft>>>(drafts);
+  const aliveRef = useRef(true);
+  const sendingRef = useRef(false);
   const chatRef = useRef<HTMLElement>(null);
   const focusToggleRef = useRef<HTMLButtonElement>(null);
   const wasFocusedRef = useRef(props.focus);
   const modalOpenRef = useRef(false);
   modalOpenRef.current = creatingRoom || preview !== null;
   const roomId = props.selectedRoomId ?? "";
+  const hopScope = roomId ? `${props.projectKey}\u0000${roomId}` : "";
   const room = props.rooms.find(r => r.roomId === roomId);
   const main = Boolean(roomId && roomId === props.steeringRoomId);
   const draft = drafts[roomId] ?? loadSteeringDraft(props.projectKey, roomId) ?? emptyDraft;
@@ -118,6 +168,29 @@ export function SteeringConsole(props: {
   const messages = useMemo(() => props.messages.filter(m => m.roomId === roomId), [props.messages, roomId]);
   const threads = useMemo(() => threadChoices(messages), [messages]);
   const visible = useMemo(() => threadId ? messages.filter(m => threadOf(m) === threadId) : messages, [messages, threadId]);
+  const hopBlocked = useMemo(
+    () => messages.filter((m) => m.deliveryStatus === "skipped" && m.deliveryDetail?.blockedByHopLimit === true),
+    [messages],
+  );
+  const [hopUi, setHopUi] = useState<HopBarUi>(() => ({
+    scope: hopScope,
+    dismissedIds: loadDismissedHopIds(props.projectKey, roomId),
+    manualOpen: false,
+  }));
+  // Room/project switches take effect during render: read that room's dismissal
+  // record and reset any manual expansion immediately, before the effect syncs state.
+  const activeHopUi: HopBarUi = hopUi.scope === hopScope
+    ? hopUi
+    : { scope: hopScope, dismissedIds: loadDismissedHopIds(props.projectKey, roomId), manualOpen: false };
+  useEffect(() => {
+    setHopUi((prev) => prev.scope === hopScope
+      ? prev
+      : { scope: hopScope, dismissedIds: loadDismissedHopIds(props.projectKey, roomId), manualOpen: false });
+  }, [hopScope, props.projectKey, roomId]);
+  const allHopBlockedDismissed = hopBlocked.length > 0
+    && hopBlocked.every((m) => activeHopUi.dismissedIds.has(m.messageId));
+  const showHopBar = hopBlocked.length > 0 && (activeHopUi.manualOpen || !allHopBlockedDismissed);
+  const showHopChip = hopBlocked.length > 0 && allHopBlockedDismissed && !showHopBar;
   const scroll = useConversationScroll(roomId, threadId, visible, m => m.messageId);
   const activeSteeringMembers = useMemo(
     () =>
@@ -127,6 +200,31 @@ export function SteeringConsole(props: {
         .sort((a, b) => (a.role === b.role ? (a.streamName ?? "").localeCompare(b.streamName ?? "", "zh-CN") : a.role === "pm" ? -1 : 1)),
     [props.memberships],
   );
+
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
+
+  // Another mounted SteeringConsole for this project may finish an in-flight
+  // send and clear the durable draft after we remounted. Re-sync from storage
+  // so a project switch back never re-displays an already-sent message.
+  useEffect(() => subscribeSteeringDraftChanges((changedProjectKey) => {
+    if (changedProjectKey !== props.projectKey) return;
+    const previous = draftsRef.current;
+    const next: Record<string, ChatDraft> = {};
+    let changed = false;
+    for (const item of props.rooms) {
+      const saved = loadSteeringDraft(props.projectKey, item.roomId);
+      if (saved) next[item.roomId] = saved;
+      if (JSON.stringify(saved ?? null) !== JSON.stringify(previous[item.roomId] ?? null)) changed = true;
+    }
+    if (!changed) return;
+    draftsRef.current = next;
+    setDrafts(next);
+  }), [props.projectKey, props.rooms]);
 
   // The focus layer is the same SteeringConsole, only re-composed by CSS. The
   // room, drafts, composer instance and scroll hook above are never remounted.
@@ -194,12 +292,13 @@ export function SteeringConsole(props: {
   });
 
   function update(patch: DraftPatch) {
-    setDrafts(all => {
-      const current = all[roomId] ?? loadSteeringDraft(props.projectKey, roomId) ?? emptyDraft;
-      const next = { ...current, ...(typeof patch === "function" ? patch(current) : patch) };
-      saveSteeringDraft(props.projectKey, roomId, next);
-      return { ...all, [roomId]: next };
-    });
+    // Persist first, outside any setState updater: React may replay or skip
+    // updaters (StrictMode / unmount), and side effects there are not reliable.
+    const current = draftsRef.current[roomId] ?? loadSteeringDraft(props.projectKey, roomId) ?? emptyDraft;
+    const next = { ...current, ...(typeof patch === "function" ? patch(current) : patch) };
+    draftsRef.current = { ...draftsRef.current, [roomId]: next };
+    setDrafts(draftsRef.current);
+    saveSteeringDraft(props.projectKey, roomId, next);
   }
 
   async function createRoom() {
@@ -226,37 +325,74 @@ export function SteeringConsole(props: {
     }
   }
 
+  /**
+   * Clear the durable + in-memory draft for the exact room the message was
+   * sent from, without depending on this component instance still being
+   * mounted. If the owner typed something else meanwhile, keep the newer text.
+   */
+  function clearSentDraft(originProjectKey: string, originRoomId: string, snapshotSignature: string): void {
+    const stored = loadSteeringDraft(originProjectKey, originRoomId);
+    const stateDraft = draftsRef.current[originRoomId];
+    const storedMatches = stored === undefined || steeringDraftSignature(stored) === snapshotSignature;
+    const stateMatches = stateDraft === undefined || steeringDraftSignature(stateDraft) === snapshotSignature;
+    if (!storedMatches || !stateMatches) return;
+    clearSteeringDraft(originProjectKey, originRoomId);
+    if (!aliveRef.current || draftsRef.current[originRoomId] === undefined) return;
+    const next = { ...draftsRef.current };
+    delete next[originRoomId];
+    draftsRef.current = next;
+    setDrafts(next);
+  }
+
   async function send() {
-    const { body, recipient, attachments, reply } = draft;
-    if (!roomId || sending || (!body.trim() && !attachments.length) || attachments.some(att => !att.dataUrl)) return;
+    const draftSnapshot = draft;
+    const { body, recipient, attachments, reply } = draftSnapshot;
+    if (!roomId || sendingRef.current || (!body.trim() && !attachments.length) || attachments.some(att => !att.dataUrl)) return;
+    // Capture the origin before awaiting: switching projects unmounts this
+    // instance, and the eventual success must still clear this exact draft.
+    const originProjectKey = props.projectKey;
+    const originRoomId = roomId;
+    const originMain = main;
+    const originThreadId = threadId;
     // Human steering messages are plain broadcasts: the server defaults the category to broadcast.
     const payload: Record<string, unknown> = { body: body.trim() || "（图片）" };
     if (attachments.length) payload.attachments = attachments;
-    if (main) {
+    if (originMain) {
       if (reply) payload.threadId = reply.threadId;
       if (recipient !== "default") payload.mentions = [recipient];
       if (recipient === "none") payload.deliveryMode = "record_only";
     }
-    const path = main ? "/projects/" + encodeURIComponent(props.projectKey) + "/steering/post"
-      : "/rooms/" + encodeURIComponent(roomId) + "/messages";
+    const path = originMain ? "/projects/" + encodeURIComponent(originProjectKey) + "/steering/post"
+      : "/rooms/" + encodeURIComponent(originRoomId) + "/messages";
+    const snapshotSignature = steeringDraftSignature(draftSnapshot);
+    sendingRef.current = true;
     setSending(true);
     try {
-      const res = await fetchSuperfish<RoomMessageDto>(path, jsonRequestInit(payload));
+      // Shares an already in-flight POST for the same room + payload (rapid
+      // double submit, or re-entering the project before the first reply lands).
+      const res = await runSteeringSendOnce(
+        steeringRoomFlightKey(originProjectKey, originRoomId),
+        steeringPayloadSignature(payload),
+        () => fetchSuperfish<RoomMessageDto>(path, jsonRequestInit(payload)),
+      );
       if (!res.ok) {
         update({ error: "消息发送失败：" + res.message });
         return;
       }
-      update({ body: "", reply: null, attachments: [], error: "" });
-      if (threadId && threadId !== reply?.threadId) setThreadFilter(null);
+      clearSentDraft(originProjectKey, originRoomId, snapshotSignature);
+      if (originThreadId && originThreadId !== reply?.threadId) setThreadFilter(null);
       scroll.jump();
-      await Promise.all([props.onMessagesChanged(), main && props.onProjectChanged()]);
+      await Promise.all([props.onMessagesChanged(), originMain && props.onProjectChanged()]);
     } finally {
-      setSending(false);
+      sendingRef.current = false;
+      if (aliveRef.current) setSending(false);
     }
   }
 
   const handleRetry = async (messageId: string): Promise<void> => {
     if (retryingId) return;
+    const target = props.messages.find((m) => m.messageId === messageId);
+    const wasHopBlocked = target?.deliveryStatus === "skipped" && target.deliveryDetail?.blockedByHopLimit === true;
     setRetryingId(messageId);
     const res = await fetchSuperfish(
       `/projects/${encodeURIComponent(props.projectKey)}/steering/${encodeURIComponent(messageId)}/retry`,
@@ -267,8 +403,32 @@ export function SteeringConsole(props: {
       props.onError({ code: res.code, message: `重试投递失败：${res.message}` });
       return;
     }
-    props.onNotice("已重新尝试向目标成员投递该条推进消息");
+    if (wasHopBlocked) {
+      props.onNotice("已仅放行本条一次：仅获得一次人工放行，不重置后续跳数上限；继续推进请在本房间新发一条消息。");
+    } else {
+      props.onNotice("已重新尝试向目标成员投递该条推进消息");
+    }
     await Promise.all([props.onMessagesChanged(), props.onProjectChanged()]);
+  };
+
+  const revealHopBlocked = (): void => {
+    const first = hopBlocked[0];
+    if (!first) return;
+    setThreadFilter({ room: roomId, id: threadOf(first) });
+    const el = Array.from(chatRef.current?.querySelectorAll<HTMLElement>("[data-message-id]") ?? [])
+      .find((node) => node.dataset.messageId === first.messageId);
+    if (el && typeof el.scrollIntoView === "function") el.scrollIntoView({ block: "center" });
+  };
+
+  const dismissHopBar = (): void => {
+    const next = new Set(activeHopUi.dismissedIds);
+    for (const message of hopBlocked) next.add(message.messageId);
+    saveDismissedHopIds(props.projectKey, roomId, next);
+    setHopUi({ scope: hopScope, dismissedIds: next, manualOpen: false });
+  };
+
+  const reopenHopBar = (): void => {
+    setHopUi({ scope: hopScope, dismissedIds: activeHopUi.dismissedIds, manualOpen: true });
   };
 
   const openRoomSession = (link: RoomSessionLinkDto): void => {
@@ -317,9 +477,17 @@ export function SteeringConsole(props: {
                 props.onSelectRoom(id);
               }} />
             {main ? <small><span className="sf-led" data-tone={activeSteeringMembers.length ? "live" : undefined} />
-              {activeSteeringMembers.length} 位成员 · 可定向唤醒会话
+              {activeSteeringMembers.length} 位成员 · 未 @ 默认发给项目经理，可 @ 成员或角色唤醒
             </small> : <small title={room?.topic}>{room?.topic || "项目专项讨论组"}</small>}
           </div>
+          {showHopChip && (
+            <button type="button" className="sf-chat-hop-chip"
+              aria-label={`${hopBlocked.length} 条待放行，点击展开提示`}
+              title={`有 ${hopBlocked.length} 条消息待放行，点击展开提示`}
+              onClick={reopenHopBar}>
+              {hopBlocked.length} 条待放行
+            </button>
+          )}
           <button
             ref={focusToggleRef}
             type="button"
@@ -341,6 +509,21 @@ export function SteeringConsole(props: {
             <Glyph name="plus" size={17} />
           </button>
         </header>
+        {showHopBar && (
+          <div className="sf-chat-hopbar" role="status" aria-live="polite" data-count={hopBlocked.length}
+            title={HOP_BLOCKED_TITLE}>
+            <span className="sf-chat-hopbar-text">
+              有 {hopBlocked.length} 条 BOT 消息达到自动流转上限，待放行。
+            </span>
+            <div className="sf-chat-hopbar-actions">
+              <button type="button" className="sf-btn sf-btn-sm" onClick={revealHopBlocked}>查看待处理</button>
+              <button type="button" className="sf-btn sf-btn-ghost sf-btn-sm sf-chat-hopbar-close"
+                aria-label="关闭提示" title="关闭提示" onClick={dismissHopBar}>
+                <Glyph name="close" size={14} />
+              </button>
+            </div>
+          </div>
+        )}
         {filterOpen && <div className="sf-chat-filter">
           <span>只看</span>
           <SfSelect ariaLabel="选择讨论串" options={threads} value={threadId} placeholder="该讨论串暂无消息"

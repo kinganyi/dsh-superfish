@@ -6,6 +6,7 @@
  *  - GET    /projects/:key/roster
  *  - POST   /projects/:key/memberships
  *  - DELETE /projects/:key/memberships/:membershipId
+ *  - PATCH  /projects/:key/memberships/:membershipId/runtime-node
  *  - POST   /projects/:key/memberships/:membershipId/spawn
  *  - POST   /projects/:key/memberships/:membershipId/wake
  *  - GET    /projects/:key/goal-proposals
@@ -162,15 +163,15 @@ export async function tryHandleGovernanceRoute(gctx: GovernanceRouteContext): Pr
       gctx.sendJson(400, false, null, {
         code: roleRaw ? "INVALID_ROLE" : "ROLE_REQUIRED",
         message: roleRaw
-          ? `不支持的项目岗位角色：${roleRaw}（仅支持 pm / leader / worker）`
-          : "岗位角色必填：必须同时提供 Bot、会话名和角色（pm / leader / worker）",
+          ? "不支持该岗位角色，请重新选择"
+          : "请填写 BOT、会话名和岗位角色",
       });
       return true;
     }
     if (!steeringDispatcher) {
       gctx.sendJson(503, false, null, {
         code: "DISPATCHER_UNAVAILABLE",
-        message: "宿主会话编排器未就绪，无法完成三要素强校验与原生会话绑定",
+        message: "会话服务暂未就绪，请稍后重试",
       });
       return true;
     }
@@ -232,6 +233,78 @@ export async function tryHandleGovernanceRoute(gctx: GovernanceRouteContext): Pr
     return true;
   }
 
+  // ── PATCH /projects/:key/memberships/:membershipId/runtime-node ───────────
+  // Owner-only membership-scoped runtime location. Body must explicitly contain nodeId
+  // (remote node id string, or null to reset to local runtime).
+  if (
+    method === "PATCH"
+    && seg.length === 5
+    && seg[2] === "memberships"
+    && seg[4] === "runtime-node"
+    && SAFE_ID_RE.test(seg[3]!)
+  ) {
+    if (!isOwner) {
+      gctx.denyOwnerRequired();
+      return true;
+    }
+    const bodyRes = await gctx.readJsonBody(gctx.req);
+    if (!bodyRes.ok) {
+      gctx.sendJson(bodyRes.status, false, null, { code: bodyRes.code, message: bodyRes.message });
+      return true;
+    }
+    const b = bodyRes.body;
+    if (!Object.prototype.hasOwnProperty.call(b, "nodeId")) {
+      gctx.sendJson(400, false, null, {
+        code: "INVALID_RUNTIME_NODE_ID",
+        message: "请求体必须包含 nodeId（远程驻点字符串，或 null 表示本机默认）",
+      });
+      return true;
+    }
+    const rawNodeId = b.nodeId;
+    if (rawNodeId !== null && typeof rawNodeId !== "string") {
+      gctx.sendJson(400, false, null, { code: "INVALID_RUNTIME_NODE_ID", message: "nodeId 必须是字符串或 null" });
+      return true;
+    }
+    const detailRes = engine.getProjectDetail(projectKey);
+    if (!detailRes.ok) {
+      await gctx.respondDomain(detailRes);
+      return true;
+    }
+    const memListRes = engine.listProjectMemberships(detailRes.data.project.projectId, { includeInactive: true });
+    if (!memListRes.ok) {
+      await gctx.respondDomain(memListRes);
+      return true;
+    }
+    const member = memListRes.data.find((m) => m.membershipId === seg[3]!);
+    if (!member) {
+      gctx.sendJson(404, false, null, { code: "MEMBERSHIP_NOT_FOUND", message: "未找到该项目的岗位成员" });
+      return true;
+    }
+    const actor = gctx.actorFromBody(b, isOwner);
+    const res = engine.setMembershipRuntimeNode(
+      seg[3]!,
+      rawNodeId === null ? null : rawNodeId,
+      actor,
+      gctx.panelAttribution(isOwner, actor),
+    );
+    if (!res.ok) {
+      const status = res.code.endsWith("NOT_FOUND")
+        ? 404
+        : res.code === "RUNTIME_NODE_DISABLED" || res.code === "MEMBERSHIP_INACTIVE" || res.code === "RUNTIME_NODE_IN_USE"
+          ? 409
+          : 400;
+      gctx.sendJson(status, false, null, { code: res.code, message: res.message });
+      return true;
+    }
+    if (res.effects.length > 0) await outbox.flush(res.effects);
+    gctx.sendJson(200, true, {
+      membership: res.data.membership,
+      previousNodeId: res.data.previousNodeId,
+      changed: res.data.changed,
+    }, null);
+    return true;
+  }
+
   // ── DELETE /projects/:key/memberships/:membershipId ──────────────────────
   if (
     method === "DELETE"
@@ -266,7 +339,7 @@ export async function tryHandleGovernanceRoute(gctx: GovernanceRouteContext): Pr
     if (!steeringDispatcher) {
       gctx.sendJson(503, false, null, {
         code: "DISPATCHER_UNAVAILABLE",
-        message: "宿主会话编排器未就绪，无法拉起原生会话",
+        message: "会话服务暂未就绪，请稍后重试",
       });
       return true;
     }
@@ -285,7 +358,7 @@ export async function tryHandleGovernanceRoute(gctx: GovernanceRouteContext): Pr
     if (!member) {
       gctx.sendJson(404, false, null, {
         code: "MEMBERSHIP_NOT_FOUND",
-        message: `未找到活跃岗位记录：${seg[3]!}`,
+        message: "未找到该岗位成员",
       });
       return true;
     }
@@ -342,7 +415,7 @@ export async function tryHandleGovernanceRoute(gctx: GovernanceRouteContext): Pr
     if (!steeringDispatcher) {
       gctx.sendJson(503, false, null, {
         code: "DISPATCHER_UNAVAILABLE",
-        message: "宿主会话编排器未就绪，无法唤醒会话",
+        message: "会话服务暂未就绪，请稍后重试",
       });
       return true;
     }
@@ -354,7 +427,7 @@ export async function tryHandleGovernanceRoute(gctx: GovernanceRouteContext): Pr
     const b = bodyRes.body;
     const text = String(b.prompt ?? b.text ?? b.message ?? "").trim();
     if (!text) {
-      gctx.sendJson(400, false, null, { code: "EMPTY_PROMPT", message: "唤醒提示词不能为空" });
+      gctx.sendJson(400, false, null, { code: "EMPTY_PROMPT", message: "请输入要发送的内容" });
       return true;
     }
 
@@ -367,14 +440,14 @@ export async function tryHandleGovernanceRoute(gctx: GovernanceRouteContext): Pr
     if (!member) {
       gctx.sendJson(404, false, null, {
         code: "MEMBERSHIP_NOT_FOUND",
-        message: `未找到活跃岗位记录：${seg[3]!}`,
+        message: "未找到该岗位成员",
       });
       return true;
     }
     if (!member.hostSessionId) {
       gctx.sendJson(400, false, null, {
         code: "NO_BOUND_SESSION",
-        message: "该岗位尚未绑定宿主会话，请先点击拉起会话",
+        message: "该岗位尚未创建会话，请先创建会话",
       });
       return true;
     }
@@ -524,7 +597,7 @@ export async function tryHandleGovernanceRoute(gctx: GovernanceRouteContext): Pr
     if (!room) {
       gctx.sendJson(404, false, null, {
         code: "STEERING_ROOM_NOT_FOUND",
-        message: "该项目尚未初始化项目推进组房间",
+        message: "项目推进组尚未创建",
       });
       return true;
     }
@@ -615,7 +688,7 @@ export async function tryHandleGovernanceRoute(gctx: GovernanceRouteContext): Pr
     if (!steeringDispatcher) {
       gctx.sendJson(503, false, null, {
         code: "DISPATCHER_UNAVAILABLE",
-        message: "宿主会话编排器未就绪，无法重试投递",
+        message: "会话服务暂未就绪，请稍后重试",
       });
       return true;
     }
@@ -628,7 +701,7 @@ export async function tryHandleGovernanceRoute(gctx: GovernanceRouteContext): Pr
     if (!msgRes.ok || !msgRes.data) {
       gctx.sendJson(404, false, null, {
         code: "MESSAGE_NOT_FOUND",
-        message: `未找到项目推进组消息：${seg[3]!}`,
+        message: "未找到该消息",
       });
       return true;
     }

@@ -27,17 +27,35 @@ import {
   MAX_STEERING_HOPS,
   resolveSteeringRecipients,
   type ProjectMemberRole,
+  type SteeringDispatchTarget,
 } from "../domain/project-governance.ts";
 import {
   normalizeSessionTitle,
   replaceBotNameInTitle,
   validateProjectRoleProvisionDraft,
 } from "../domain/role-provisioning.ts";
-import type { RoomMessageDeliveryStatus } from "../domain/projects.ts";
+import type { RoomMessageDeliveryStatus, RoomMessageView } from "../domain/projects.ts";
 import type { BotDetailView } from "../domain/bots-functions.ts";
+import type { RuntimeNodeView, StationTaskView } from "../domain/runtime-stations.ts";
 import type { ProjectMembershipView } from "../domain/project-governance.ts";
 import type { CallAttributionOptions } from "../domain/engine.ts";
+import {
+  decideAvatarEndpointUsability,
+  type AvatarEndpointRecord,
+  type AvatarEndpointRouteSnapshot,
+} from "../domain/avatar.ts";
 import type { EffectsOutbox } from "./effects-outbox.ts";
+import {
+  persistDispatchReceipts,
+  persistTargetReceipt,
+  type TargetDeliveryStatus,
+  type TargetDispatchReceipt,
+} from "./steering-receipts.ts";
+import { buildStationTaskPrompt } from "./station-prompt.ts";
+import type { SteeringDelegationPort } from "../domain/delegation-intake.ts";
+
+export type { TargetDeliveryStatus, TargetDispatchReceipt } from "./steering-receipts.ts";
+export { aggregateSteeringDeliveryStatus } from "./steering-receipts.ts";
 import {
   detectSubagentFromHostRecord,
   extractHostSessionId,
@@ -139,6 +157,20 @@ export interface SteeringDispatcherOptions {
   readonly outbox?: EffectsOutbox;
   readonly promptTimeoutMs?: number;
   readonly logger?: SteeringDispatcherLoggerLike | null;
+  /** v3.2: called synchronously after a remote station task row is first persisted (relay kick). */
+  readonly onRemoteTaskEnqueued?: (task: StationTaskView) => void;
+  /**
+   * ADR-2 optional ledger bridge (honest no-op when absent, e.g. mock-engine dispatcher tests).
+   * Fire-and-record only: it can never alter recipient resolution, hop limits or delivery.
+   */
+  readonly delegationIntake?: SteeringDelegationPort | null;
+  /**
+   * v2 remote-avatar routing port: read-only snapshot of a membership's endpoint state.
+   * Provided by the host (AvatarService); absent in old mocks/unit tests keeps legacy behavior.
+   * Any current or historical v2 endpoint routes the target to its local host session instead
+   * of the legacy one-shot station task. Lookup errors fail closed (never fall back to v1).
+   */
+  readonly getAvatarEndpointRoute?: (membershipId: string) => AvatarEndpointRouteSnapshot | null;
 }
 
 export interface PromptSessionParams {
@@ -389,27 +421,6 @@ export type RenameSessionResult =
       readonly message: string;
     };
 
-export type TargetDeliveryStatus = "queued" | "delivered" | "unavailable" | "failed" | "skipped";
-
-export interface TargetDispatchReceipt {
-  readonly membershipId: string;
-  readonly botId: string;
-  readonly botName: string;
-  readonly role: ProjectMemberRole;
-  readonly hostSessionId: string | null;
-  readonly autoSpawned: boolean;
-  readonly status: TargetDeliveryStatus;
-  readonly code?: string;
-  readonly reason?: string;
-  readonly requestId?: string;
-  /** ISO time when the host accepted the prompt into the Session inbox. */
-  readonly acceptedAt?: string;
-  /** ISO time when SuperFish observed the target Session consume/finish or fail the turn. */
-  readonly confirmedAt?: string;
-  /** Observed run stage: accepted -> consumed (user/message entered turn) -> completed | error. */
-  readonly runStage?: "accepted" | "consumed" | "completed" | "error";
-}
-
 export interface DispatchSteeringResult {
   readonly messageId: string;
   readonly status: RoomMessageDeliveryStatus;
@@ -522,39 +533,6 @@ const MODEL_UNAVAILABLE_TURN_CODES: ReadonlySet<string> = new Set([
   "AUTH",
 ]);
 
-/**
- * Aggregates per-target receipts into the room-level status. `delivered` is only returned when every
- * target was CONFIRMED processed; pure inbox admission stays `queued`; an all-unavailable room is
- * `unavailable`; mixed accepted/failed outcomes are `partial`.
- */
-export function aggregateSteeringDeliveryStatus(
-  receipts: readonly TargetDispatchReceipt[],
-): RoomMessageDeliveryStatus {
-  if (receipts.length === 0) return "skipped";
-  const first = receipts[0]!.status;
-  if (receipts.every((r) => r.status === first)) return first;
-  const hasPositive = receipts.some((r) => r.status === "queued" || r.status === "delivered");
-  if (hasPositive) return "partial";
-  if (receipts.every((r) => r.status === "unavailable")) return "unavailable";
-  if (receipts.some((r) => r.status === "failed")) return "failed";
-  if (receipts.some((r) => r.status === "unavailable")) return "unavailable";
-  return "skipped";
-}
-
-function aggregateDeliveryReason(
-  receipts: readonly TargetDispatchReceipt[],
-  status: RoomMessageDeliveryStatus,
-): string | null {
-  if (status === "queued" || status === "delivered") return null;
-  const parts: string[] = [];
-  for (const r of receipts) {
-    if (r.status === "queued" || r.status === "delivered") continue;
-    const text = r.reason ? `${r.botName}：${r.reason}` : r.code ? `${r.botName}：${r.code}` : "";
-    if (text && !parts.includes(text)) parts.push(text);
-  }
-  return parts.length > 0 ? parts.join("；") : null;
-}
-
 interface TrackedOutcome {
   readonly requestId: string;
   readonly hostSessionId: string;
@@ -579,6 +557,9 @@ export class SteeringDispatcher {
   private readonly outbox?: EffectsOutbox;
   private readonly promptTimeoutMs: number;
   private readonly logger: SteeringDispatcherLoggerLike | null;
+  private readonly onRemoteTaskEnqueued: ((task: StationTaskView) => void) | null;
+  private readonly delegationIntake: SteeringDelegationPort | null;
+  private readonly getAvatarEndpointRoute: ((membershipId: string) => AvatarEndpointRouteSnapshot | null) | null;
   private readonly activeControllers = new Set<AbortController>();
   private readonly pendingOutcomes = new Map<string, TrackedOutcome>();
   private readonly sessionActiveTurns = new Map<string, { readonly turn: number; readonly startSeq: number | null }>();
@@ -600,6 +581,9 @@ export class SteeringDispatcher {
         ? options.promptTimeoutMs
         : DEFAULT_PROMPT_TIMEOUT_MS;
     this.logger = options.logger ?? null;
+    this.onRemoteTaskEnqueued = typeof options.onRemoteTaskEnqueued === "function" ? options.onRemoteTaskEnqueued : null;
+    this.delegationIntake = options.delegationIntake ?? null;
+    this.getAvatarEndpointRoute = typeof options.getAvatarEndpointRoute === "function" ? options.getAvatarEndpointRoute : null;
     let unsubscribe: (() => void) | null = null;
     if (typeof options.subscribeSessionEvents === "function") {
       try {
@@ -618,6 +602,41 @@ export class SteeringDispatcher {
     } catch {
       /* ignore */
     }
+  }
+
+  /**
+   * Structured routing hint appended only to the local promptSession text for targets whose seat
+   * has Remote Avatar v2 endpoint history. Uses the shared pure usability check so the reason
+   * matches what AvatarService.dispatch would return. Returns null when there is no v2 history.
+   */
+  private buildAvatarRouteHint(
+    runtimeNodeId: string | null,
+    endpoint: AvatarEndpointRecord | null,
+    hasAnyEndpoint: boolean,
+  ): string | null {
+    if (endpoint) {
+      const decision = decideAvatarEndpointUsability({ runtimeNodeId }, endpoint);
+      if (decision.ok) {
+        const nodeName = endpoint.nodeNameSnapshot?.trim() || "远端驻点";
+        return [
+          "〔推进组路由提示：远端分身〕",
+          `该岗位已启用远端持久分身（驻点：${nodeName}）。本条推进组消息已投递到本机会话，由本地前台 BOT 决定直接在本机回答，或调用 superfish_remote_avatar（action:"dispatch"）把需要远端执行的部分派出。`,
+          "同一条消息只能有一个最终可见回复，避免本地与远端重复回答。",
+        ].join("\n");
+      }
+      return [
+        "〔推进组路由提示：远端分身不可用〕",
+        `该岗位存在远端分身 endpoint，但当前不可用：${decision.error.message}（${decision.error.code}）。`,
+        "请勿回退旧远程驻点；请在本机回答，或如实告知用户。",
+      ].join("\n");
+    }
+    if (hasAnyEndpoint) {
+      return [
+        "〔推进组路由提示：远端分身已退役〕",
+        "该岗位的远端分身已退役，本条走本机会话；请勿回退旧驻点，请在本机回答并提醒所有者核对运行位置/重新绑定。",
+      ].join("\n");
+    }
+    return null;
   }
 
   private async runWithoutInitiator<T>(fn: () => Promise<T>): Promise<T> {
@@ -1364,14 +1383,23 @@ export class SteeringDispatcher {
         const rec = item as Record<string, unknown>;
         return rec.requestId === entry.requestId && rec.membershipId === entry.membershipId;
       };
-      if (!rawTargets.some(matches)) return;
-      const updated = rawTargets.map((item) => (matches(item) ? { ...(item as Record<string, unknown>), ...patch } : item)) as TargetDispatchReceipt[];
-      const aggregate = aggregateSteeringDeliveryStatus(updated);
-      this.engine.updateRoomMessageDelivery(entry.messageId, aggregate, {
-        targets: updated,
-        reason: aggregateDeliveryReason(updated, aggregate),
-        outcomeUpdatedAt: nowIso(),
-      });
+      const matched = rawTargets.find(matches);
+      if (!matched) return;
+      const matchedRecord = matched as Record<string, unknown>;
+      // O-05: go through the ONE shared read-modify-write helper (same as StationRelay). It patches
+      // only the matching target in the LATEST deliveryDetail, preserves every sibling detail field
+      // (hopCount/nextHop/threadId/blockedByHopLimit/dispatchedAt/ownerResumed/senderOrigin) and
+      // recomputes the aggregate status/reason instead of replacing the whole detail object.
+      persistTargetReceipt(
+        this.engine,
+        entry.messageId,
+        {
+          requestId: entry.requestId,
+          membershipId: entry.membershipId,
+          botId: typeof matchedRecord.botId === "string" ? matchedRecord.botId : "",
+        },
+        patch,
+      );
     } catch (err) {
       this.warn(`persistOutcomePatch(${entry.messageId}/${entry.requestId}) failed: ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -1381,7 +1409,27 @@ export class SteeringDispatcher {
     entry.patch = { ...entry.patch, ...patch };
     if (terminal) entry.terminal = true;
     this.persistOutcomePatch(entry, entry.patch);
-    if (terminal) this.removeTrackedOutcome(entry.requestId);
+    if (terminal) {
+      this.removeTrackedOutcome(entry.requestId);
+      // ADR-2: terminal local turn receipt (completed / failed / unavailable) is a trusted fact
+      // for the delegation ledger. Recorded as an event; never re-prompts or re-broadcasts.
+      if (this.delegationIntake) {
+        try {
+          const merged = entry.patch;
+          this.delegationIntake.recordTargetReceipt({
+            messageId: entry.messageId,
+            membershipId: entry.membershipId,
+            requestId: entry.requestId,
+            status: merged.status ?? "",
+            ...(merged.runStage ? { runStage: merged.runStage } : {}),
+            ...(merged.code ? { code: merged.code } : {}),
+            ...(merged.reason ? { reason: merged.reason } : {}),
+          });
+        } catch (err) {
+          this.warn(`delegation target receipt failed (${entry.messageId}/${entry.membershipId}): ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+    }
   }
 
   /**
@@ -2404,6 +2452,236 @@ export class SteeringDispatcher {
     );
   }
 
+  /** Maps an already-persisted remote task (idempotent replay) back to a target receipt. */
+  private existingTaskReceipt(target: SteeringDispatchTarget, task: StationTaskView): TargetDispatchReceipt {
+    const base = {
+      membershipId: target.membershipId,
+      botId: target.botId,
+      botName: target.botName,
+      role: target.role,
+      hostSessionId: target.hostSessionId ?? null,
+      autoSpawned: false,
+    };
+    const extra = {
+      taskId: task.taskId,
+      ...(task.nodeId ? { nodeId: task.nodeId } : {}),
+      nodeName: task.nodeName,
+    };
+    if (task.status === "failed") {
+      return {
+        ...base,
+        status: "failed",
+        ...extra,
+        remoteState: "failed",
+        code: task.errorCode || "STATION_TASK_FAILED",
+        reason: task.errorDetail || task.lastError || "远端任务失败",
+      };
+    }
+    if (task.status === "replied") {
+      return { ...base, status: "delivered", ...extra, remoteState: "replied" };
+    }
+    return { ...base, status: "queued", ...extra, remoteState: task.status };
+  }
+
+  /**
+   * Synchronous remote-task enqueue (DB only — no SSH, no await). Creates the durable task via
+   * `createStationTaskIfAbsent` (UNIQUE(room_message_id, membership_id)); an existing task is never
+   * reset or reassigned, even if the member session's runtime location has since changed. Disabled/missing nodes
+   * never fall back to local: disabled nodes yield a persisted failed task (`RUNTIME_NODE_DISABLED`).
+   */
+  private enqueueRemoteTarget(params: {
+    readonly msg: RoomMessageView;
+    readonly target: SteeringDispatchTarget;
+    readonly projectId: string;
+    readonly projectKey: string;
+    readonly projectName: string;
+    readonly effectiveThreadId: string;
+    readonly effectiveHop: number;
+    readonly senderKind: "human" | "bot" | "system";
+    readonly resumeBlockedByOwner: boolean;
+    readonly runtimeNodeId: string;
+  }): TargetDispatchReceipt {
+    const { msg, target, runtimeNodeId } = params;
+    const base = {
+      membershipId: target.membershipId,
+      botId: target.botId,
+      botName: target.botName,
+      role: target.role,
+      hostSessionId: target.hostSessionId ?? null,
+      autoSpawned: false,
+    };
+    let node: RuntimeNodeView | null = null;
+    try {
+      const nodeRes = this.engine.getRuntimeNode(runtimeNodeId);
+      node = nodeRes.ok ? nodeRes.data : null;
+    } catch (err) {
+      this.warn(`getRuntimeNode(${runtimeNodeId}) failed: ${err instanceof Error ? err.message : String(err)}`);
+      node = null;
+    }
+    if (!node) {
+      return {
+        ...base,
+        status: "failed",
+        code: "RUNTIME_NODE_NOT_FOUND",
+        reason: "成员会话绑定的远程驻点已不存在；不会回落本机，请所有者改回本机运行位置后重试",
+      };
+    }
+    let bot: BotDetailView | null = null;
+    try {
+      const botRes = this.engine.getBotDetail(target.botId);
+      bot = botRes.ok ? botRes.data : null;
+    } catch {
+      bot = null;
+    }
+    let promptText: string;
+    try {
+      promptText = buildStationTaskPrompt({
+        bot,
+        botId: target.botId,
+        botName: target.botName || bot?.name || target.botId,
+        role: target.role,
+        nodeName: node.name,
+        project: { projectId: params.projectId, key: params.projectKey, name: params.projectName },
+        roomId: msg.roomId,
+        threadId: params.effectiveThreadId,
+        effectiveHop: params.effectiveHop,
+        maxHops: MAX_STEERING_HOPS,
+        sender: { actor: msg.actor, kind: msg.kind, senderKind: params.senderKind },
+        body: msg.body,
+        attachmentCount: Array.isArray(msg.attachments) ? msg.attachments.length : 0,
+        ownerResume: params.resumeBlockedByOwner,
+      });
+    } catch (err) {
+      this.warn(`buildStationTaskPrompt failed: ${err instanceof Error ? err.message : String(err)}`);
+      promptText = [
+        "【SuperFish 远程驻点任务】",
+        `你是 BOT「${target.botName || target.botId}」，正在远程驻点「${node.name}」执行项目推进组任务。`,
+        "只允许在当前远程工作目录内创建/修改文件；不要访问工作目录之外的文件，不要对外发送消息或执行需人工确认的动作；本地 SuperFish 工具在这里不可用。",
+        "你的最终答复会由本地 SuperFish 自动发回原推进组线程，请直接给出最终答复。",
+        "",
+        `项目：${params.projectName}（${params.projectKey}）｜房间：${msg.roomId}｜讨论串 ID：${params.effectiveThreadId}｜发送人：${msg.actor}`,
+        "原始消息正文：",
+        msg.body,
+      ].join("\n");
+    }
+    const payload: Record<string, unknown> = {
+      source: "steering_dispatch",
+      role: target.role,
+      membershipId: target.membershipId,
+      presetId: target.presetId,
+      matchedBy: target.matchedBy,
+      streamId: target.streamId ?? null,
+      sender: { actor: msg.actor, kind: msg.kind, senderKind: params.senderKind },
+      effectiveHop: params.effectiveHop,
+      attachments: Array.isArray(msg.attachments) ? msg.attachments.length : 0,
+      nodeName: node.name,
+      messageId: msg.messageId,
+      threadId: params.effectiveThreadId,
+      ownerResumed: params.resumeBlockedByOwner === true,
+    };
+    const actor = "host:steering-dispatcher";
+    const attr: CallAttributionOptions = {
+      actorKind: "worker",
+      humanApprovalVerified: false,
+      attribution: {
+        actorKind: "worker",
+        actorId: actor,
+        onBehalfOf: null,
+        recordedBy: "host:steering-dispatcher",
+        delegationRef: msg.messageId,
+      },
+    };
+    let createdResult;
+    try {
+      createdResult = this.engine.createStationTaskIfAbsent(
+        {
+          nodeId: node.nodeId,
+          botId: target.botId,
+          projectId: params.projectId,
+          roomId: msg.roomId,
+          roomMessageId: msg.messageId,
+          membershipId: target.membershipId,
+          threadId: params.effectiveThreadId,
+          hopCount: params.effectiveHop,
+          promptText,
+          payload,
+        },
+        actor,
+        attr,
+      );
+    } catch (err) {
+      this.warn(`createStationTaskIfAbsent failed: ${err instanceof Error ? err.message : String(err)}`);
+      return { ...base, status: "failed", code: "STATION_ENQUEUE_FAILED", reason: "创建远端任务失败；不会回落本机" };
+    }
+    if (!createdResult.ok) {
+      return {
+        ...base,
+        status: "failed",
+        code: createdResult.code,
+        reason: createdResult.message,
+      };
+    }
+    let task = createdResult.data.task;
+    const created = createdResult.data.created;
+    if (!created) {
+      // A task already exists (concurrent dispatch / replay after location change): never reset it.
+      return this.existingTaskReceipt(target, task);
+    }
+    if (!node.enabled) {
+      const detail = `远程驻点「${node.name}」已停用，任务未投递；请启用驻点或把 BOT 的运行位置改回本机`;
+      try {
+        const localFailedAt = nowIso();
+        const failedRes = this.engine.updateStationTaskState(
+          task.taskId,
+          {
+            status: "failed",
+            errorCode: "RUNTIME_NODE_DISABLED",
+            errorDetail: detail,
+            lastError: detail,
+            completedAt: localFailedAt,
+            // Pre-send local failure: never enqueued remotely, so no remote Outbox will ever exist.
+            // Mark ackedAt upfront to keep the relay out of an endless ack -> outbox_missing loop;
+            // errorCode/errorDetail stay intact as the audit reason.
+            ackedAt: localFailedAt,
+          },
+          actor,
+          attr,
+        );
+        if (failedRes.ok) task = failedRes.data;
+      } catch (err) {
+        this.warn(`failed to mark disabled-node task ${task.taskId}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      if (task.status !== "failed") {
+        return {
+          ...base,
+          status: "failed",
+          taskId: task.taskId,
+          ...(task.nodeId ? { nodeId: task.nodeId } : {}),
+          nodeName: task.nodeName,
+          remoteState: "failed",
+          code: "RUNTIME_NODE_DISABLED",
+          reason: detail,
+        };
+      }
+      return this.existingTaskReceipt(target, task);
+    }
+    if (this.onRemoteTaskEnqueued) {
+      try {
+        this.onRemoteTaskEnqueued(task);
+      } catch (err) {
+        this.warn(`onRemoteTaskEnqueued callback failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    return {
+      ...base,
+      status: "queued",
+      taskId: task.taskId,
+      ...(task.nodeId ? { nodeId: task.nodeId } : {}),
+      nodeName: task.nodeName,
+      remoteState: task.status,
+    };
+  }
+
   async dispatchSteeringMessage(params: {
     readonly roomId: string;
     readonly messageId: string;
@@ -2556,10 +2834,39 @@ export class SteeringDispatcher {
       };
     }
 
+    // ADR-2: deterministic delegation-ledger auto-intake, strictly BEFORE delivery ("write the
+    // ledger first, then prompt"). Only messages passing the narrow strong-intent gates in
+    // `domain/delegation-intake.ts` create rows; this never changes who gets messaged.
+    if (this.delegationIntake) {
+      try {
+        this.delegationIntake.intakeSteeringAssignment({
+          projectId: detail.project.projectId,
+          senderKind,
+          targets: resolution.targets,
+          message: {
+            messageId: msg.messageId,
+            roomId: msg.roomId,
+            actor: msg.actor,
+            kind: msg.kind,
+            body: msg.body,
+            mentions: msg.mentions,
+            refs: msg.refs,
+            threadId: msg.threadId,
+            sessionUid: msg.sessionUid,
+            botId: msg.botId,
+            hopCount: msg.hopCount,
+            deliveryDetail: msg.deliveryDetail,
+          },
+        });
+      } catch (err) {
+        this.warn(`delegation intake failed for message ${msg.messageId}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+
     const promptText = [
       `[SuperFish 项目推进组消息]`,
       `项目：${detail.project.name}（${detail.project.key}）`,
-      `项目推进组房间：${msg.roomId}｜讨论串 threadId：${effectiveThreadId}｜当前跳数：${effectiveHop}/${MAX_STEERING_HOPS}`,
+      `项目推进组房间：${msg.roomId}｜讨论串 ID：${effectiveThreadId}｜当前跳数：${effectiveHop}/${MAX_STEERING_HOPS}`,
       `发送人：${msg.actor}（${msg.kind}）`,
       `正文：`,
       msg.body,
@@ -2567,7 +2874,7 @@ export class SteeringDispatcher {
         ? [`〔附件：图片×${msg.attachments.length}，请在 SuperFish「项目推进组」查看〕`]
         : []),
       ``,
-      `操作指引：如需回复，请调用 superfish_post_steering 并携带相同的 threadId="${effectiveThreadId}"；仅在确需下游岗位介入时使用 @ 点名，切勿无故循环点名。`,
+      `操作指引：如需回复，请调用 superfish_post_steering 并携带相同的讨论串 ID；仅在确需下游岗位介入时使用 @ 点名，切勿无故循环点名。`,
       ...(resumeBlockedByOwner
         ? ["发起人已在面板点击继续：本条被高频截断的消息获一次性放行；请仅处理本条，不要循环互聊。"]
         : []),
@@ -2579,6 +2886,95 @@ export class SteeringDispatcher {
     for (const target of resolution.targets) {
       const hostSessionId = target.hostSessionId;
       const autoSpawned = false;
+
+      // v3.3 membership-scoped remote routing: an already-persisted station task for this
+      // (message, membership) is replayed as-is; otherwise runtime_node_id decides the legacy v1
+      // route unless the seat has Remote Avatar v2 endpoint history (checked below, routes local).
+      // Sync DB only — no SSH and no await in this branch. Old mock engines without the runtime
+      // reader keep the historical local path untouched.
+      let runtimeNodeId: string | null = null;
+      const hasRuntimeReader = typeof (this.engine as { getMembershipRuntimeNode?: unknown }).getMembershipRuntimeNode === "function";
+      if (hasRuntimeReader) {
+        try {
+          runtimeNodeId = this.engine.getMembershipRuntimeNode(target.membershipId);
+        } catch (err) {
+          this.warn(`runtime location lookup failed for membership ${target.membershipId}: ${err instanceof Error ? err.message : String(err)}`);
+          receipts.push({
+            membershipId: target.membershipId,
+            botId: target.botId,
+            botName: target.botName,
+            role: target.role,
+            hostSessionId: hostSessionId ?? null,
+            autoSpawned: false,
+            status: "failed",
+            code: "RUNTIME_NODE_LOOKUP_FAILED",
+            reason: "读取成员会话的运行位置失败；为避免误投，不会回落本机",
+          });
+          continue;
+        }
+      }
+      if (hasRuntimeReader && typeof (this.engine as { findStationTaskByRoomMembership?: unknown }).findStationTaskByRoomMembership === "function") {
+        let existingTask: StationTaskView | null = null;
+        try {
+          existingTask = this.engine.findStationTaskByRoomMembership(msg.messageId, target.membershipId) ?? null;
+        } catch (err) {
+          this.warn(`existing station task lookup failed: ${err instanceof Error ? err.message : String(err)}`);
+          existingTask = null;
+        }
+        if (existingTask) {
+          // Replay idempotency & post-location-change safety: never create a second task, never
+          // redirect an existing remote task to local; report the task's CURRENT state.
+          receipts.push(this.existingTaskReceipt(target, existingTask));
+          continue;
+        }
+      }
+      // v2 remote avatar routing: any current/historical v2 endpoint for this seat means the
+      // message MUST reach the local host session (the local foreground BOT decides whether to
+      // call superfish_remote_avatar). Only seats with zero v2 endpoint history may still use
+      // the legacy v1 one-shot station path via runtime_node_id. A lookup error fails closed.
+      let avatarRoute: AvatarEndpointRouteSnapshot | null = null;
+      if (this.getAvatarEndpointRoute) {
+        try {
+          avatarRoute = this.getAvatarEndpointRoute(target.membershipId) ?? null;
+        } catch (err) {
+          this.warn(`avatar endpoint route lookup failed for membership ${target.membershipId}: ${err instanceof Error ? err.message : String(err)}`);
+          receipts.push({
+            membershipId: target.membershipId,
+            botId: target.botId,
+            botName: target.botName,
+            role: target.role,
+            hostSessionId: hostSessionId ?? null,
+            autoSpawned: false,
+            status: "failed",
+            code: "AVATAR_ROUTE_LOOKUP_FAILED",
+            reason: "读取成员远端分身状态失败；为避免误投旧驻点，不会改走旧远程路径",
+          });
+          continue;
+        }
+      }
+      const hasAvatarEndpointHistory =
+        avatarRoute !== null && (avatarRoute.endpoint != null || avatarRoute.hasAnyEndpoint === true);
+      const avatarRouteHint = hasAvatarEndpointHistory
+        ? this.buildAvatarRouteHint(runtimeNodeId, avatarRoute!.endpoint, avatarRoute!.hasAnyEndpoint)
+        : null;
+      const targetPromptText = avatarRouteHint ? `${promptText}\n\n${avatarRouteHint}` : promptText;
+      if (!hasAvatarEndpointHistory && runtimeNodeId) {
+        receipts.push(
+          this.enqueueRemoteTarget({
+            msg,
+            target,
+            projectId: detail.project.projectId,
+            projectKey: detail.project.key,
+            projectName: detail.project.name,
+            effectiveThreadId,
+            effectiveHop,
+            senderKind,
+            resumeBlockedByOwner,
+            runtimeNodeId,
+          }),
+        );
+        continue;
+      }
 
       // v3.1 — dispatch must NEVER silently synthesize a session title and auto-spawn an
       // unbound role. Targets without a bound native session are reported honestly as unbound.
@@ -2609,7 +3005,7 @@ export class SteeringDispatcher {
       tracker.accepted = true;
       const delivered = await this.promptSession({
         hostSessionId,
-        text: promptText,
+        text: targetPromptText,
         mode: deliveryMode,
         requestId,
         onPreflight: (info) => {
@@ -2652,19 +3048,42 @@ export class SteeringDispatcher {
       }
     }
 
-    const finalStatus = aggregateSteeringDeliveryStatus(receipts);
-    const finalReason = aggregateDeliveryReason(receipts, finalStatus);
-    this.engine.updateRoomMessageDelivery(msg.messageId, finalStatus, {
-      targets: receipts,
+    // v3.2: shared read-modify-write helper. Local-only messages keep the historical receipts
+    // exactly; messages involving a remote target merge against the latest persisted detail so a
+    // relay that already advanced that target during the loop is never overwritten with stale
+    // `queued` state. Aggregate status stays inside the historical five-value set.
+    const persisted = persistDispatchReceipts(this.engine, msg.messageId, receipts, {
       nextHop: resolution.nextHop,
       hopCount: effectiveHop,
       threadId: effectiveThreadId,
       blockedByHopLimit: false,
       dispatchedAt: nowIso(),
-      reason: finalReason,
       outcomeUpdatedAt: nowIso(),
       ...(resumeBlockedByOwner ? { ownerResumed: true, ownerResumedAt: nowIso() } : {}),
     });
+    const finalStatus = persisted.status;
+    const finalReason = persisted.reason;
+    // ADR-2: record the dispatcher's real per-target receipts as a trusted ledger event. The
+    // coordinator pump consumes it (queued -> active on acceptance; blocked on failure). No event
+    // is emitted when this message has no non-terminal delegation row.
+    if (this.delegationIntake) {
+      try {
+        this.delegationIntake.recordAssignmentDispatchOutcome({
+          projectId: detail.project.projectId,
+          messageId: msg.messageId,
+          roomId: msg.roomId,
+          targets: persisted.targets.map((t) => ({
+            membershipId: t.membershipId,
+            status: t.status,
+            ...(t.code ? { code: t.code } : {}),
+            ...(t.reason ? { reason: t.reason } : {}),
+            ...(t.requestId ? { requestId: t.requestId } : {}),
+          })),
+        });
+      } catch (err) {
+        this.warn(`delegation dispatch receipt failed for message ${msg.messageId}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
     for (const receipt of receipts) {
       if (receipt.requestId && receipt.status !== "queued") {
         this.removeTrackedOutcome(receipt.requestId);
@@ -2676,7 +3095,7 @@ export class SteeringDispatcher {
       status: finalStatus,
       blockedByHopLimit: false,
       nextHop: resolution.nextHop,
-      targets: receipts,
+      targets: persisted.targets,
       reason: finalReason,
     };
   }
@@ -2726,7 +3145,7 @@ export class SteeringDispatcher {
       ...(ticket.leaderContext ? [`负责人背景说明：${ticket.leaderContext}`] : []),
       ...(ticket.recommendation ? [`负责人建议方案：${ticket.recommendation}`] : []),
       ``,
-      `操作指引：若您可直接裁决，请调用 superfish_answer_question(ticketId="${ticket.ticketId}", ...)；若涉及项目总目标或需人类所有者最终拍板，请调用 superfish_escalate_question(ticketId="${ticket.ticketId}", target="human", ...)。`,
+      `操作指引：若你可直接裁决，请调用 superfish_answer_question(ticketId="${ticket.ticketId}", ...)；若涉及项目总目标或需你最终拍板，请调用 superfish_escalate_question(ticketId="${ticket.ticketId}", target="human", ...)。`,
     ].join("\n");
 
     const hostSessionId = pmMember.hostSessionId;

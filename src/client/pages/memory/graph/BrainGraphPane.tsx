@@ -32,8 +32,8 @@ function graphTransform(pan: { readonly x: number; readonly y: number }, scale: 
 
 const NODE_KIND_ZH: Readonly<Record<BrainGraphNodeKind, string>> = {
   vault_doc: "知识库文档",
-  function: "职能模块",
-  memory: "结构化记忆",
+  function: "职能",
+  memory: "记忆",
 };
 
 const DEPTH_SELECT_OPTIONS: readonly SfSelectOption<string>[] = BRAIN_DEPTH_OPTIONS.map((o) => ({
@@ -279,7 +279,6 @@ export function BrainGraphPane(props: BrainGraphPaneProps): ReactNode {
                 <><circle cx="12" cy="12" r="9" /><ellipse cx="12" cy="12" rx="4" ry="9" transform="rotate(35 12 12)" /><path d="m4 7 16 10" /></>}
             </svg>
             <strong>{props.title}</strong>
-            <span className="sf-mono">{ai ? "AI" : "HUMAN"}</span>
           </div>
           <button type="button" className="atlas-zoom-side" aria-pressed={props.solo} onClick={props.onSolo}
             aria-label={props.solo ? "返回并排视图" : `单独查看${props.title}`}>
@@ -314,8 +313,8 @@ export function BrainGraphPane(props: BrainGraphPaneProps): ReactNode {
       </div>
       <div className="atlas-sonar" data-dragging={dragging} onClick={e=>e.stopPropagation()}>
         {!nodes.length ? <div role="status" className="atlas-no-nodes">
-          {loading ? "正在构建图谱…" : !side ? "未加载图谱，请刷新重试" :
-            ai ? "暂无节点，可新建记忆与职能，再构建关联边。" : "暂无节点，可录入知识库文档或回填知识库标签。"}
+          {loading ? "正在加载图谱…" : !side ? "未加载图谱，请刷新重试" :
+            ai ? "暂无节点，可新建记忆或职能" : "暂无节点，可录入文档并更新标签"}
         </div> : (<>
           {/* v3.1: decorative bathymetry lives in its own inert layer (same viewBox, slice + soft
               CSS edge fades) so it can never be hard-cut by the interactive SVG viewport and never
@@ -326,7 +325,7 @@ export function BrainGraphPane(props: BrainGraphPaneProps): ReactNode {
             </svg>
           </div>
           <svg viewBox={`0 0 ${VIEW_W} ${VIEW_H}`} width="100%" height="100%"
-            role="group" tabIndex={-1} aria-label={`${props.title}交互式知识图谱`}
+            role="group" tabIndex={-1} aria-label={`${props.title}关系图谱`}
             onPointerDown={handleSvgMouseDown} onPointerMove={handleSvgMouseMove}
             onPointerUp={stopDragging} onPointerCancel={stopDragging} onLostPointerCapture={stopDragging}
             style={{touchAction:"none",cursor:dragging ? "grabbing" : "grab"}}>
@@ -368,7 +367,7 @@ export function BrainGraphPane(props: BrainGraphPaneProps): ReactNode {
                 const fn = node.kind === "function";
                 return <g key={node.id} transform={`translate(${x} ${y})`} data-graph-node="1"
                   role="button" tabIndex={i===Math.min(cursor, nodes.length-1) ? 0 : -1}
-                  aria-pressed={selected} aria-label={`${node.label}（${NODE_KIND_ZH[node.kind]}，连接度 ${node.degree}）`}
+                  aria-pressed={selected} aria-label={`${node.label}（${NODE_KIND_ZH[node.kind]}，${node.degree} 条关联）`}
                   onMouseEnter={()=>setHovered(node.id)} onMouseLeave={()=>setHovered("")}
                   onFocus={()=>{setCursor(i);setHovered(node.id)}} onBlur={()=>setHovered("")}
                   onClick={()=>select(node.id)}
@@ -382,7 +381,7 @@ export function BrainGraphPane(props: BrainGraphPaneProps): ReactNode {
                       focusNode(index);
                     }
                   }} opacity={muted && !active ? .2 : 1}>
-                  <title>{node.label} · {node.colorTag || NODE_KIND_ZH[node.kind]} · {node.hop} 跳 · 连接度 {node.degree}</title>
+                  <title>{node.label} · {node.colorTag || NODE_KIND_ZH[node.kind]} · {node.hop} 层 · {node.degree} 条关联</title>
                   <circle r={Math.max(9,r+3)} fill="transparent" />
                   <g pointerEvents="none">
                     <circle r={active ? r*5 : r*3.6} fill={halo} opacity={active ? 1 : .45+power*.46} />
@@ -415,7 +414,7 @@ export function BrainGraphPane(props: BrainGraphPaneProps): ReactNode {
             props.onFocusChange(focusId === effectiveSelectedId ? null : effectiveSelectedId);
           }}
           onTrace={()=>props.onOpenProvenance(selectedPoint.node.kind, effectiveSelectedId)} />}
-        {hover && hover.id !== effectiveSelectedId && !dragging && <div className="atlas-hover-label">{hover.label} · {NODE_KIND_ZH[hover.kind]} · 连接度 {hover.degree}</div>}
+        {hover && hover.id !== effectiveSelectedId && !dragging && <div className="atlas-hover-label">{hover.label} · {NODE_KIND_ZH[hover.kind]} · {hover.degree} 条关联</div>}
       </div>
       <div className="atlas-brain-foot">
         <div className="atlas-split">
@@ -435,8 +434,8 @@ export function BrainGraphPane(props: BrainGraphPaneProps): ReactNode {
           )}
         </div>
         <div className="atlas-meta">
-          {matchingTagIds && `${matchingTagIds.size} 匹配 · `}{nodes.length} 节点 · {edges.length} 边
-          {side?.truncated && <span> · 共 {side.totalNodesInDb} 个节点，按连接度截取</span>}
+          {matchingTagIds && `${matchingTagIds.size} 个匹配 · `}{nodes.length} 个节点 · {edges.length} 条关联
+          {side?.truncated && <span> · 仅显示关联最多的前 {nodes.length} 个（共 {side.totalNodesInDb} 个）</span>}
         </div>
       </div>
     </section>

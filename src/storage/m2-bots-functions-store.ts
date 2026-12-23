@@ -14,7 +14,9 @@ import {
   CIRCUIT_BREAKER_THRESHOLD,
   computeRevisionBodyHash,
   computeStepsHash,
+  isBotKind,
   normalizeSkillSlug,
+  type BotKind,
   type BotDetailView,
   type BotVersionView,
   type BotWriterView,
@@ -140,6 +142,7 @@ function parseUtilityFromStored(raw: unknown): UtilityScore | null {
 
 export interface CreateBotInput {
   readonly name: string;
+  readonly kind?: BotKind;
   readonly scopeKind?: "project" | "org";
   readonly scopeId?: string;
   readonly roleKey?: string | null;
@@ -192,12 +195,12 @@ interface FunctionBriefStatsBatch {
 }
 
 interface BotListBatchContext {
-  readonly versionsByBotId: Map<string, Record<string, unknown>[]>;
-  readonly docPathById: Map<string, string>;
-  readonly activeWriterByBotId: Map<string, BotWriterView>;
-  readonly mountedFunctionsByBotId: Map<string, Record<string, unknown>[]>;
-  readonly fnStats: FunctionBriefStatsBatch;
-}
+    readonly versionsByBotId: Map<string, Record<string, unknown>[]>;
+    readonly docPathById: Map<string, string>;
+    readonly activeWriterByBotId: Map<string, BotWriterView>;
+    readonly mountedFunctionsByBotId: Map<string, Record<string, unknown>[]>;
+    readonly fnStats: FunctionBriefStatsBatch;
+  }
 
 export class M2BotsFunctionsStore {
   private readonly db: SqlDatabase;
@@ -775,6 +778,7 @@ export class M2BotsFunctionsStore {
     return {
       botId,
       name: String(r.name),
+      kind: isBotKind(r.kind) ? r.kind : "agent",
       roleKey: strOrNull(r.role_key),
       scopeKind: String(r.scope_kind) as "project" | "org",
       scopeId: String(r.scope_id),
@@ -789,6 +793,8 @@ export class M2BotsFunctionsStore {
       owner: strOrNull(r.owner),
       createdAt: String(r.created_at),
       lastSeenAt: strOrNull(r.last_seen_at),
+      runtimeNodeId: null,
+      runtimeNodeName: null,
       currentVersion: verRow ? this.mapBotVersion(verRow, batch?.docPathById) : null,
       activeWriter,
       mountedFunctions: mountedRows.map((f) => this.mapFunctionBrief(f, batch?.fnStats)),
@@ -813,10 +819,16 @@ export class M2BotsFunctionsStore {
   }
 
   createBot(input: CreateBotInput, actorId: string): BotDetailView {
+    const rawKind: unknown = input.kind === undefined ? "agent" : input.kind;
+    if (!isBotKind(rawKind)) {
+      throw new Error(`INVALID_BOT_KIND: BOT kind must be one of agent/tool_carrier (got ${String(rawKind)})`);
+    }
+    const kind: BotKind = rawKind;
     const botId = nextId("bot");
     const now = nowIso();
     const scopeKind = input.scopeKind ?? "org";
     const scopeId = input.scopeId ?? "org:default";
+    const memoryScope = kind === "tool_carrier" ? null : `bot:${botId}`;
     let promptDocId: string | null = null;
 
     inImmediateTx(this.db, () => {
@@ -836,8 +848,8 @@ export class M2BotsFunctionsStore {
         .prepare(
           `INSERT INTO sf_bots
            (bot_id, name, role_key, scope_kind, scope_id, persona_ref, memory_scope, status,
-            is_flagship, active_version, avoid_frozen, created_by, created_at, owner)
-           VALUES (?, ?, ?, ?, ?, ?, ?, 'active', 0, 1, 0, ?, ?, ?)`,
+            is_flagship, active_version, avoid_frozen, created_by, created_at, owner, kind)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 'active', 0, 1, 0, ?, ?, ?, ?)`,
         )
         .run(
           botId,
@@ -846,10 +858,11 @@ export class M2BotsFunctionsStore {
           scopeKind,
           scopeId,
           input.personaRef ?? null,
-          `bot:${botId}`,
+          memoryScope,
           actorId,
           now,
           input.owner ?? actorId,
+          kind,
         );
 
       this.db
@@ -981,8 +994,11 @@ export class M2BotsFunctionsStore {
   }
 
   setFlagshipBot(botId: string): BotDetailView | null {
-    const target = this.db.prepare("SELECT bot_id, status FROM sf_bots WHERE bot_id = ?").get(botId);
+    const target = this.db.prepare("SELECT bot_id, status, kind FROM sf_bots WHERE bot_id = ?").get(botId);
     if (!target || String(target.status) !== "active") return null;
+    if (String(target.kind) === "tool_carrier") {
+      throw new Error("TOOL_CARRIER_FLAGSHIP_FORBIDDEN: 工具载体 BOT 不能成为旗舰 BOT");
+    }
     inImmediateTx(this.db, () => {
       this.db.prepare("UPDATE sf_bots SET is_flagship = 0 WHERE is_flagship = 1").run();
       this.db.prepare("UPDATE sf_bots SET is_flagship = 1 WHERE bot_id = ?").run(botId);
@@ -1018,7 +1034,7 @@ export class M2BotsFunctionsStore {
       return {
         ok: false,
         code: "BOT_WRITER_BUSY",
-        message: `BOT ${botId} 当前单写者被会话 ${current.sessionUid} 持有，需显式交接或等待过期接管`,
+        message: `BOT ${botId} 当前由会话 ${current.sessionUid} 占用写入，需显式交接或等待过期接管`,
       };
     }
 
@@ -1044,7 +1060,7 @@ export class M2BotsFunctionsStore {
       return {
         ok: false,
         code: "BOT_WRITER_NOT_HOLDER",
-        message: `会话 ${fromSessionUid} 并非 BOT ${botId} 的当前活跃单写者`,
+        message: `会话 ${fromSessionUid} 并非 BOT ${botId} 的当前活跃写入会话`,
       };
     }
     const now = nowIso();
@@ -1083,7 +1099,7 @@ export class M2BotsFunctionsStore {
         return {
           ok: false,
           code: "BOT_WRITER_NOT_EXPIRED",
-          message: `当前单写者尚未过期（expiresAt=${String(current.expiresAt)}），拒绝未授权抢占`,
+          message: `当前写入占用尚未过期（expiresAt=${String(current.expiresAt)}），拒绝未授权抢占`,
         };
       }
     }
@@ -1106,6 +1122,53 @@ export class M2BotsFunctionsStore {
         .run(nextId("botWriter"), botId, toSessionUid, now, now, expiresAt);
     });
     return { ok: true, writer: this.getActiveWriter(botId)! };
+  }
+
+  /**
+   * Release the active single-writer lease without granting it to a successor.
+   * `fromSessionUid` must still match the holder: a stale panel action must not
+   * release a lease that has just been transferred elsewhere. No new active
+   * row is inserted — the partial unique index stays free for the next real
+   * session to acquire. The historical terminal status value is reused because
+   * `sf_bot_writers.status` only allows ('active','transferred_out'); the
+   * release is recorded in `released_at` / `release_reason`.
+   */
+  releaseBotWriter(botId: string, fromSessionUid: string, reason: string): {
+    readonly ok: true;
+    readonly writer: BotWriterView;
+  } | {
+    readonly ok: false;
+    readonly code: string;
+    readonly message: string;
+  } {
+    const current = this.getActiveWriter(botId);
+    if (!current) {
+      return {
+        ok: false,
+        code: "BOT_WRITER_NOT_HELD",
+        message: `BOT ${botId} 当前没有可释放的编辑权限`,
+      };
+    }
+    if (!fromSessionUid || current.sessionUid !== fromSessionUid) {
+      return {
+        ok: false,
+        code: "BOT_WRITER_NOT_HOLDER",
+        message: `会话 ${fromSessionUid} 当前不持有 BOT ${botId} 的编辑权限`,
+      };
+    }
+    const now = nowIso();
+    const releaseReason = reason.trim() || "owner_panel_release";
+    this.db
+      .prepare(
+        `UPDATE sf_bot_writers
+         SET status = 'transferred_out', released_at = ?, release_reason = ?
+         WHERE writer_id = ? AND status = 'active'`,
+      )
+      .run(now, releaseReason, current.writerId);
+    return {
+      ok: true,
+      writer: { ...current, status: "transferred_out", releasedAt: now, releaseReason },
+    };
   }
 
   // ── Mount / Unmount BOT x Function ────────────────────────────────────────
@@ -1927,7 +1990,7 @@ export class M2BotsFunctionsStore {
           code: "MERGE_STRATEGY_REQUIRED",
           message:
             "合并提案必须显式声明 mergeStrategy='deep_copy' 及非空 mergeSourceIds；"
-            + "来源职能须从既有职能中选择（不允许自合并），且案例与步骤一律深拷贝而非共享引用",
+            + "来源职能须从既有职能中选择（不允许自合并），且案例与步骤一律完整复制而非共享引用",
         };
       }
     }
@@ -2269,7 +2332,7 @@ export class M2BotsFunctionsStore {
         status: targetStatus === "published" ? "draft" : "proposed",
         actorId: input.actorId,
         now,
-        whyChange: input.whyChange ?? `深拷贝合并职能：${sourceDetails.map((s) => s.name).join("、")}`,
+        whyChange: input.whyChange ?? `完整复制合并职能：${sourceDetails.map((s) => s.name).join("、")}`,
         predictionJson: input.predictionJson ?? { expectedImpact: "收敛重叠职能并保留全部历史案例与步骤" },
         contextJson: revContext,
         coversJson: mergedCovers,
@@ -2390,7 +2453,7 @@ export class M2BotsFunctionsStore {
     if (currentStatus === "blocked" && (status === "draft" || status === "review")) {
       throw new FunctionAdmissionError(
         "BLOCKED_FROZEN_UNTIL_UNBLOCK",
-        `职能当前处于熔断状态（blocked），不得降级为 ${status} 绕过解冻；必须由人类所有者绑定更高修复修订并发布（补齐 prediction / active 案例 / 实测样本后走统一解冻发布）`,
+        `职能当前处于熔断状态（blocked），不得降级为 ${status} 绕过解冻；必须由你本人绑定更高修复修订并发布（补齐 prediction / active 案例 / 实测样本后走统一解冻发布）`,
       );
     }
     if (currentStatus === "blocked" && status === "published") {
@@ -2710,6 +2773,23 @@ export class M2BotsFunctionsStore {
       observed: observedOut,
       utility: utilityOut,
     };
+  }
+
+  /**
+   * ADR-4 silent-sampling brake: count the ledger rows written by one sampler actor inside the
+   * rolling window. Backed by the existing `(revision_id, observed_at)` index; the ledger is
+   * append-only and tiny compared with events.
+   */
+  countFunctionOutcomeSamplesByActorSince(actorId: string, sinceIso: string): number {
+    const cleanActor = typeof actorId === "string" ? actorId.trim() : "";
+    const cleanSince = typeof sinceIso === "string" ? sinceIso.trim() : "";
+    if (!cleanActor || !cleanSince) return 0;
+    const row = this.db
+      .prepare(
+        "SELECT count(*) AS n FROM sf_function_outcome_samples WHERE actor_id = ? AND observed_at >= ?",
+      )
+      .get(cleanActor, cleanSince);
+    return Math.max(0, Number(row?.n ?? 0));
   }
 
   /**

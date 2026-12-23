@@ -13,12 +13,17 @@ interface Props {
   older: boolean;
   load: () => Promise<void>;
   save: (draft: CompanionRecordInput) => void;
+  dismiss: (messageId: string) => Promise<boolean>;
   apply: (mode: CompanionSetting) => Promise<boolean>;
   inspect: (s: CompanionSource) => void;
 }
-function Entry({item,save,apply,inspect,pending}: Pick<Props,"save"|"apply"|"inspect"|"pending">&{item:CompanionMessage}) {
+function Entry({item,save,dismiss,apply,inspect,pending}: Pick<Props,"save"|"dismiss"|"apply"|"inspect"|"pending">&{item:CompanionMessage}) {
   const user = item.role==="user";
-  const p = item.savedRecordId ? undefined : item.proposal;
+  const [dismissed,setDismissed] = useState(false);
+  // A forgotten source message hides the proposal actions entirely (no ignore / save / save-as-record);
+  // its original reply text, sources and copy button stay visible and unchanged.
+  const forgotten = item.forgotten === true;
+  const p = item.savedRecordId || item.proposalDismissed || dismissed || forgotten ? undefined : item.proposal;
   const [busy, setBusy] = useState(false);
   const [closed,setClosed] = useState(false);
   const change = async (mode: CompanionSetting) => {
@@ -39,7 +44,7 @@ function Entry({item,save,apply,inspect,pending}: Pick<Props,"save"|"apply"|"ins
     <p className="sf-hm-prose">{item.text}</p>
     {item.notice && <small>{item.notice}</small>}
     {!!item.sources?.length && <details className="sf-hm-evidence">
-      <summary>查看依据 · {item.sources.length}</summary>
+      <summary>来源 · {item.sources.length}</summary>
       {item.sources.map((s,i)=><div className="sf-hm-source" key={i}>
         <b>[{i+1}] {s.title}</b>
         <p>{s.excerpt}</p>
@@ -57,7 +62,10 @@ function Entry({item,save,apply,inspect,pending}: Pick<Props,"save"|"apply"|"ins
           </button>
           : <button className="sf-btn sf-btn-sm sf-btn-primary" disabled={!!pending}
             onClick={()=>save({kind:p.kind,text:p.text,dueAt:p.dueAt,messageId:item.id})}>核对并保存</button>}
-        <button className="sf-btn sf-btn-sm sf-btn-ghost" onClick={()=>setClosed(true)}>收起</button>
+        {p.kind==="theme" || p.kind==="quiet"
+          ? <button className="sf-btn sf-btn-sm sf-btn-ghost" disabled={busy} onClick={()=>setClosed(true)}>收起</button>
+          : <button className="sf-btn sf-btn-sm sf-btn-ghost" disabled={!!pending||busy} title="忽略后不再提示，原对话正文仍保留"
+              onClick={async()=>{setBusy(true);try{if(await dismiss(item.id)){setDismissed(true);setClosed(false);}}finally{setBusy(false);}}}>忽略</button>}
       </div>
     </div>}
     <div className="sf-hm-line">
@@ -65,10 +73,10 @@ function Entry({item,save,apply,inspect,pending}: Pick<Props,"save"|"apply"|"ins
       {p && closed && <button className="sf-btn sf-btn-sm sf-btn-ghost" onClick={()=>setClosed(false)}>查看建议</button>}
       {item.savedRecordId && <button className="sf-btn sf-btn-sm sf-btn-ghost" onClick={()=>
         inspect({kind:"record",id:item.savedRecordId!,title:"已存记录",excerpt:""})}>查看已存记录 <Glyph name="go" size={13}/></button>}
-      {!p && !item.savedRecordId && <button className="sf-btn sf-btn-sm sf-btn-ghost" disabled={!!pending}
-        title={item.text.length > 4000 ? "记录上限为 4000 字，将只保存前 4000 字；如需全文请先在输入框处理。" : undefined}
+      {!p && !item.savedRecordId && !item.proposalDismissed && !dismissed && !forgotten && <button className="sf-btn sf-btn-sm sf-btn-ghost" disabled={!!pending}
+        title={item.text.length > 4000 ? "超过 4000 字将自动截断" : undefined}
         onClick={()=>save({kind:user?"memory":"reflection",text:recordText,messageId:item.id})}>
-        {item.text.length > 4000 ? "存为记录（前 4000 字）" : "存为记录"}
+        存为记录
       </button>}
     </div>
   </article>;
@@ -93,11 +101,11 @@ export function Conversation(props: Props) {
           if(el) older.current=el.scrollHeight-el.scrollTop;
           setMore(true); await props.load(); setMore(false);
         }}>查看更早的消息</button>}
-        {!props.messages.length && !props.pending && <p className="sf-hm-empty">可以从当前的项目、约定或一个新想法开始。</p>}
+        {!props.messages.length && !props.pending && <p className="sf-hm-empty">开始新对话</p>}
         {props.messages.map(item=><Entry key={item.id} item={item} {...props}/>)}
         {props.pending && <>
           <article className="sf-hm-msg" data-own="true"><strong>我</strong><p className="sf-hm-prose">{props.pending}</p></article>
-          <p className="sf-hm-wait" role="status">正在核对上下文…</p>
+          <p className="sf-hm-wait" role="status">正在思考…</p>
         </>}
       </div>
     </div>

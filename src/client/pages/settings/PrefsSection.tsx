@@ -28,7 +28,7 @@ export function PrefsSection(props: PrefsSectionProps): ReactNode {
       return;
     }
     if (patch.themeMode) props.onThemeModeChange(patch.themeMode);
-    props.onNotice("偏好设置已保存到本地控制库。");
+    props.onNotice("偏好设置已保存。");
     await props.onReload();
   };
 
@@ -38,7 +38,7 @@ export function PrefsSection(props: PrefsSectionProps): ReactNode {
         <div>
           <strong style={{ fontSize: 15 }}>界面主题</strong>
           <div style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
-            跟随宿主时，DSH 切换外观后这里会同步更新。
+            选择「跟随 DSH」后，界面会随 DSH 外观切换。
           </div>
         </div>
         <div style={{ display: "flex", gap: 6 }}>
@@ -59,14 +59,14 @@ export function PrefsSection(props: PrefsSectionProps): ReactNode {
 
       <div style={{ borderTop: "1px solid var(--sf-border)", paddingTop: 14, display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
         <div>
-          <strong style={{ fontSize: 15 }}>静默免打扰模式</strong>
+          <strong style={{ fontSize: 15 }}>免打扰模式</strong>
           <div style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
-            开启后仅保留导航角标提示，减少工作过程中的主动打断。
+            开启后只保留导航角标提示，减少打扰。
           </div>
         </div>
         <button
           type="button"
-          className="sf-switch" role="switch" aria-checked={!!props.prefs?.quietMode} aria-label="静默免打扰"
+          className="sf-switch" role="switch" aria-checked={!!props.prefs?.quietMode} aria-label="免打扰模式"
           disabled={busy}
           onClick={() => void savePrefs({ quietMode: !props.prefs?.quietMode })}
         >
@@ -76,18 +76,18 @@ export function PrefsSection(props: PrefsSectionProps): ReactNode {
 
       <div style={{ borderTop: "1px solid var(--sf-border)", paddingTop: 14, display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
         <div>
-          <strong style={{ fontSize: 15 }}>基于个人偏好的自动代答（非工作线通用会话）</strong>
+          <strong style={{ fontSize: 15 }}>自动代答</strong>
           <div style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
-            仅在明确匹配已采纳且对 AI 可见的个人偏好或长期规则时自动代答。项目工作线内的 BOT 提问优先交给负责人。
+            在普通对话中按已采纳的偏好自动回答；工作线内的问题仍交给负责人。
           </div>
         </div>
         <button
           type="button"
-          className="sf-switch" role="switch" aria-checked={!!props.prefs?.autoAnswerQuestions} aria-label="基于个人偏好的自动代答"
+          className="sf-switch" role="switch" aria-checked={!!props.prefs?.autoAnswerQuestions} aria-label="自动代答"
           disabled={busy}
           onClick={() => void savePrefs({ autoAnswerQuestions: !props.prefs?.autoAnswerQuestions })}
         >
-          {props.prefs?.autoAnswerQuestions ? "已开启" : "默认关闭"}
+          {props.prefs?.autoAnswerQuestions ? "已开启" : "已关闭"}
         </button>
       </div>
     </div>
