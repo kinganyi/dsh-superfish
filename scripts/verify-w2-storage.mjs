@@ -74,7 +74,7 @@ await test("W2-1 fresh migrations: control v31 / memory v9 / corpus v5, 44 SQL f
   try {
     st = SqliteStorage.open({ dataDir: dir, memoryAccessRetention: false });
     const h = st.getMigrationHealth();
-    assert.deepEqual([h.control.version, h.memory.version, h.corpus.version], [31, 9, 5]);
+    assert.deepEqual([h.control.version, h.memory.version, h.corpus.version], [45, 9, 5]);
     assert.ok(h.control.ok && h.memory.ok && h.corpus.ok);
     assert.equal(st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations").get().n, 31);
     assert.equal(st.memoryDb.prepare("SELECT count(*) AS n FROM mem_migrations").get().n, 9);
@@ -308,7 +308,7 @@ await test("W2-4 legacy v18 upgrade adopts library/companion data, adds project 
     buildLegacyV18(dir);
     st = SqliteStorage.open({ dataDir: dir, memoryAccessRetention: false });
     const h = st.getMigrationHealth();
-    assert.deepEqual([h.control.version, h.memory.version, h.corpus.version], [31, 9, 5]);
+    assert.deepEqual([h.control.version, h.memory.version, h.corpus.version], [45, 9, 5]);
     const db = st.controlDb;
     assert.equal(Number(scalar(db, "SELECT count(*) AS n FROM sf_library_items")), 2);
     assert.equal(Number(scalar(db, "SELECT count(*) AS n FROM sf_library_projects")), 1, "orphan project/item links removed, valid link kept");

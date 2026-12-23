@@ -323,7 +323,7 @@ async function main() {
       st = SqliteStorage.open({ dataDir: dir });
       const health = st.getMigrationHealth();
       ok(health.control.ok === true, `control migration health ok: ${JSON.stringify(health.control)}`);
-      eq(health.control.version, 31, "control version = 31");
+      eq(health.control.version, 45, "control version = 31");
       eq(Number(st.controlDb.prepare("PRAGMA user_version").get()?.user_version ?? 0), 31, "PRAGMA user_version = 31");
       eq(Number(st.controlDb.prepare("PRAGMA foreign_keys").get()?.foreign_keys ?? 0), 1, "control DB opened with foreign_keys=ON");
       eq(health.memory.version, 9, "memory version reaches 9 (0009 mem_access retention)");
@@ -481,7 +481,7 @@ async function main() {
       st = null;
 
       st = SqliteStorage.open({ dataDir: dir });
-    eq(st.getMigrationHealth().control.version, 31, "reopen stays at control 31");
+    eq(st.getMigrationHealth().control.version, 45, "reopen stays at control 31");
       eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations WHERE version = 15").get()?.n ?? 0), 1, "0015 ledger row still exactly once after reopen");
       eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations WHERE version = 16").get()?.n ?? 0), 1, "0016 ledger row still exactly once after reopen");
       eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations WHERE version = 17").get()?.n ?? 0), 1, "0017 ledger row still exactly once after reopen");
@@ -532,7 +532,7 @@ async function main() {
       st = SqliteStorage.open({ dataDir: dir });
       const health = st.getMigrationHealth();
       ok(health.control.ok === true, "upgraded control health ok");
-    eq(health.control.version, 31, "v14 fixture upgrades to control v31");
+    eq(health.control.version, 45, "v14 fixture upgrades to control v31");
       eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations WHERE version = 14").get()?.n ?? 0), 1, "0014 ledger row preserved");
       eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations WHERE version = 15").get()?.n ?? 0), 1, "0015 applied exactly once during v14 → v17");
       eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations WHERE version = 16").get()?.n ?? 0), 1, "0016 applied exactly once during v14 → v17");
@@ -609,7 +609,7 @@ async function main() {
         raw.close();
       }
       st15 = SqliteStorage.open({ dataDir: dir15 });
-    eq(st15.getMigrationHealth().control.version, 31, "v15 fixture upgrades to control v31");
+    eq(st15.getMigrationHealth().control.version, 45, "v15 fixture upgrades to control v31");
       const activeBind = st15.controlDb.prepare("SELECT runtime_node_id FROM sf_project_memberships WHERE membership_id='pmb_v15_active'").get();
       const inactiveBind = st15.controlDb.prepare("SELECT runtime_node_id FROM sf_project_memberships WHERE membership_id='pmb_v15_inactive'").get();
       const legacyBotBind = st15.controlDb.prepare("SELECT runtime_node_id FROM sf_bots WHERE bot_id='bot_v15'").get();

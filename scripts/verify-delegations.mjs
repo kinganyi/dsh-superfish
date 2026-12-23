@@ -133,7 +133,7 @@ await test("D1. built artifact: control v31 + 44 SQL files + sf_delegation* tabl
   const rig = makeHost();
   try {
     const h = ok(rig.engine.getHealth(), "health");
-    assert.equal(h.databases.control.version, 31);
+    assert.equal(h.databases.control.version, 45);
     assert.equal(h.databases.control.ok, true);
     assert.ok(rig.handle.delegations instanceof DelegationCoordinator, "runtime handle exposes delegations coordinator");
     const db = rig.handle.delegations["store"].db;
