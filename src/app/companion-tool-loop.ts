@@ -184,6 +184,17 @@ export interface CompanionToolLoopDiagnostics {
   readonly pendingApprovals: number;
 }
 
+/**
+ * Read-only live-policy view for the host runner's turn preflight. No side effect: it never
+ * submits a request, issues a grant, writes an audit row or executes a handler.
+ */
+export interface CompanionToolLoopPolicySnapshot {
+  readonly outcome: "auto_allowed" | "owner_confirm" | "deny" | "unavailable";
+  readonly reasonCode: string;
+  readonly autoAllowed: boolean;
+  readonly budgetExhausted: boolean;
+}
+
 interface LoopIdentity {
   readonly agentId: string;
   readonly sessionId: string;
@@ -372,6 +383,33 @@ export class CompanionToolLoop {
 
   pendingApprovalCount(): number {
     return this.pendingApprovals.size;
+  }
+
+  /**
+   * Read-only preflight view of the same live policy `preExecute` reads. It is advisory only:
+   * the authoritative gate is still the scoped `preExecute`/`onApprovalRequest` path during the
+   * turn (a policy can change between this read and the actual call).
+   */
+  peekPolicy(): CompanionToolLoopPolicySnapshot {
+    try {
+      const decision = this.registryStore.resolveCapabilityPolicy(this.capabilityId, {
+        scope: COMPANION_TOOL_LOOP_SCOPE,
+        now: this.now(),
+      });
+      return Object.freeze({
+        outcome: decision.outcome,
+        reasonCode: decision.reasonCode,
+        autoAllowed: decision.autoAllowed === true,
+        budgetExhausted: this.budgetExhausted(decision.budget),
+      });
+    } catch {
+      return Object.freeze({
+        outcome: "unavailable" as const,
+        reasonCode: "CAPABILITY_POLICY_UNAVAILABLE",
+        autoAllowed: false,
+        budgetExhausted: false,
+      });
+    }
   }
 
   listPendingApprovals(): readonly CompanionToolLoopPendingApproval[] {

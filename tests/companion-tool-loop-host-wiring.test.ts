@@ -231,7 +231,9 @@ describe("Host opt-in wiring — companionToolLoop exists only with Companion V2
       expect(options.gateway).toBe(handle.companionCapabilityGateway);
       expect(options.grantRequestService).toBe(handle.companionCapabilityGrantRequestService);
       expect(options.registryStore).toBe(handle.companionCapabilityRegistry);
-      expect(options.invocationsStore).toBeUndefined();
+      // P3 real-provider runner: the shared invocation store is passed for the budget preflight.
+      expect(options.invocationsStore).toBeDefined();
+      expect((options.invocationsStore as { listInvocations: () => unknown[] }).listInvocations()).toEqual([]);
       expect(handle.companionCapabilityRegistry!.listOwnerConfigs()).toEqual([]);
       expect(handle.companionCapabilityRegistry!.listAudit()).toHaveLength(1);
       expect(host.llmCalls).toHaveLength(0);
@@ -448,6 +450,77 @@ describe("Host opt-in wiring — companionToolLoop exists only with Companion V2
       expect(cap.status).toBe(200);
       expect(cap.body.data.capabilities).toHaveLength(1);
       expect(cap.body.data.capabilities[0].ownerConfig).toBeNull();
+    } finally {
+      try { await handle?.disposeAsync(); } catch { /* best effort */ }
+    }
+  }, 30_000);
+
+  it("TLH13: default disabled boot creates no companionToolLoopRunner (same literal switch as the loop)", async () => {
+    const dir = tempDir("runner-off");
+    const host = hostContext();
+    let handle: SuperfishRuntimeHandle | undefined;
+    try {
+      handle = applyForTest(host.ctx as never, {
+        dataDir: dir, aiWorkerEnabled: false, corpusBackfillOnBoot: false, stationRelayOnBoot: false,
+      });
+      expect(handle.companionToolLoopRunner).toBeUndefined();
+    } finally {
+      try { await handle?.disposeAsync(); } catch { /* best effort */ }
+    }
+  }, 30_000);
+
+  it("TLH14: toolLoop.enabled true constructs the host runner paired with the same loop instance", async () => {
+    const dir = tempDir("runner-on");
+    writeFileSync(join(dir, "companion-v2.json"), JSON.stringify(enabledHostConfig({ enabled: true })), "utf8");
+    const host = hostContext();
+    let handle: SuperfishRuntimeHandle | undefined;
+    try {
+      handle = applyForTest(host.ctx as never, {
+        dataDir: dir, aiWorkerEnabled: false, corpusBackfillOnBoot: false, stationRelayOnBoot: false,
+      });
+      const runner = handle.companionToolLoopRunner;
+      expect(runner).toBeDefined();
+      expect(runner!.loop).toBe(handle.companionToolLoop);
+      expect(runner!.isDisposed()).toBe(false);
+      expect(runner!.getDiagnostics()).toEqual({ turns: 0, failures: 0, timeouts: 0, aborts: 0, activeTurns: 0 });
+      expect(host.llmCalls).toHaveLength(0);
+    } finally {
+      try { await handle?.disposeAsync(); } catch { /* best effort */ }
+    }
+  }, 30_000);
+
+  it("TLH15: handle disposeAsync disposes the companionToolLoopRunner too", async () => {
+    const dir = tempDir("runner-dispose");
+    writeFileSync(join(dir, "companion-v2.json"), JSON.stringify(enabledHostConfig({ enabled: true })), "utf8");
+    const host = hostContext();
+    let handle: SuperfishRuntimeHandle | undefined;
+    try {
+      handle = applyForTest(host.ctx as never, {
+        dataDir: dir, aiWorkerEnabled: false, corpusBackfillOnBoot: false, stationRelayOnBoot: false,
+      });
+      const runner = handle.companionToolLoopRunner!;
+      await handle.disposeAsync();
+      handle = undefined;
+      expect(runner.isDisposed()).toBe(true);
+      expect(await runner.runTurn({ text: "hello" })).toEqual({
+        ok: false, code: "TOOL_LOOP_RUNNER_DISPOSED",
+      });
+    } finally {
+      try { await handle?.disposeAsync(); } catch { /* best effort */ }
+    }
+  }, 30_000);
+
+  it("TLH16: toolLoop.enabled false leaves companionToolLoopRunner undefined (explicit false == default off)", async () => {
+    const dir = tempDir("runner-false");
+    writeFileSync(join(dir, "companion-v2.json"), JSON.stringify(enabledHostConfig({ enabled: false })), "utf8");
+    const host = hostContext();
+    let handle: SuperfishRuntimeHandle | undefined;
+    try {
+      handle = applyForTest(host.ctx as never, {
+        dataDir: dir, aiWorkerEnabled: false, corpusBackfillOnBoot: false, stationRelayOnBoot: false,
+      });
+      expect(handle.companionToolLoop).toBeUndefined();
+      expect(handle.companionToolLoopRunner).toBeUndefined();
     } finally {
       try { await handle?.disposeAsync(); } catch { /* best effort */ }
     }

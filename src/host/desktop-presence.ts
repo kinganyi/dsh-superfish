@@ -24,6 +24,12 @@ import type { AttentionItemView } from "../domain/storage-port.ts";
 import { join } from "node:path";
 import type { SessionAlert, SessionAlertKind } from "./dsh-session-alerts.ts";
 import { SESSION_OPEN_NONCE_RE, type SessionOpenTicketStore } from "./session-open-tickets.ts";
+import {
+  isSessionAnswerEligible,
+  sessionAnswerIssueInputForAlert,
+  SESSION_ANSWER_NONCE_RE,
+  type SessionAnswerTicketStore,
+} from "./session-answer-tickets.ts";
 
 export type PresenceKind = "question" | "approval" | "reminder" | "commitment" | "attention";
 export type ReceiptAction = "shown" | "dismissed";
@@ -46,6 +52,15 @@ export interface PresenceExportItem {
    * in the pairing-bearer presence snapshot/SSE. Never part of an owner-panel DTO.
    */
   readonly openTicket?: string;
+  /**
+   * Phase II P4-A1: opaque one-time session-answer ticket for a waiting_answer item that is
+   * exactly one single-select question with 2..12 options. The two snapshot fields are the
+   * exact question text / option labels the ticket's questionDigest covers (plain text only;
+   * never HTML). All three fields exist ONLY on the pairing-bearer presence channel.
+   */
+  readonly answerTicket?: string;
+  readonly answerQuestion?: string;
+  readonly answerOptions?: readonly string[];
 }
 
 export interface PresenceSnapshot {
@@ -112,6 +127,14 @@ export interface DesktopPresenceExportOptions {
   readonly sessionOpenTickets?: SessionOpenTicketStore;
   /** Per-clientId attempts allowed per minute on POST /v1/session-open (default 10). */
   readonly sessionOpenRateLimitPerMinute?: number;
+  /**
+   * Phase II P4-A1: one-time session-answer ticket store. When supplied, eligible active
+   * waiting_answer items gain `answerTicket` (plus answerQuestion/answerOptions) and
+   * `POST /v1/session-answer` redeems one option choice for the original question promise.
+   */
+  readonly sessionAnswerTickets?: SessionAnswerTicketStore;
+  /** Per-clientId attempts allowed per minute on POST /v1/session-answer (default 10). */
+  readonly sessionAnswerRateLimitPerMinute?: number;
   /** Override the snapshot serverInstanceId (tests); defaults to a fresh random UUID. */
   readonly serverInstanceId?: string;
 }
@@ -687,6 +710,12 @@ export interface PresenceProjectionOptions {
    * host's SessionOpenTicketStore wiring; absent means the pure projection stays ticket-free.
    */
   readonly openTicketFor?: (alert: SessionAlert, item: PresenceExportItem) => string | undefined;
+  /**
+   * Phase II P4-A1: optional answer-ticket source called for each active session-alert item.
+   * Returning a non-empty string adds `answerTicket` + the exact question/option snapshot only
+   * when the alert is the eligible single-question single-select waiting_answer shape.
+   */
+  readonly answerTicketFor?: (alert: SessionAlert, item: PresenceExportItem) => string | undefined;
 }
 
 export function projectPresenceFeed(
@@ -737,7 +766,24 @@ export function projectPresenceFeed(
     } catch {
       ticket = undefined;
     }
-    out.set(item.id, ticket ? Object.freeze({ ...item, openTicket: ticket }) : item);
+    let answerTicket: string | undefined;
+    try {
+      answerTicket = options.answerTicketFor?.(alert, item);
+    } catch {
+      answerTicket = undefined;
+    }
+    if (answerTicket && isSessionAnswerEligible(alert)) {
+      const question = alert.questions[0]!;
+      out.set(item.id, Object.freeze({
+        ...item,
+        ...(ticket ? { openTicket: ticket } : {}),
+        answerTicket,
+        answerQuestion: question.question,
+        answerOptions: Object.freeze([...question.options]),
+      }));
+    } else {
+      out.set(item.id, ticket ? Object.freeze({ ...item, openTicket: ticket }) : item);
+    }
   }
   return [...out.values()];
 }
@@ -770,6 +816,9 @@ export class DesktopPresenceExporter {
   private readonly sessionOpenTickets: SessionOpenTicketStore | undefined;
   private readonly sessionOpenRateLimit: number;
   private readonly sessionOpenAttempts = new Map<string, { windowStart: number; count: number }>();
+  private readonly sessionAnswerTickets: SessionAnswerTicketStore | undefined;
+  private readonly sessionAnswerRateLimit: number;
+  private readonly sessionAnswerAttempts = new Map<string, { windowStart: number; count: number }>();
   private readonly receiptFile: string;
   readonly tokenFile: string;
   readonly pairingFile: string;
@@ -803,6 +852,9 @@ export class DesktopPresenceExporter {
     this.sessionOpenTickets = opts.sessionOpenTickets;
     const sessionOpenLimit = opts.sessionOpenRateLimitPerMinute ?? 10;
     this.sessionOpenRateLimit = Number.isFinite(sessionOpenLimit) && sessionOpenLimit >= 1 ? Math.floor(sessionOpenLimit) : 10;
+    this.sessionAnswerTickets = opts.sessionAnswerTickets;
+    const sessionAnswerLimit = opts.sessionAnswerRateLimitPerMinute ?? 10;
+    this.sessionAnswerRateLimit = Number.isFinite(sessionAnswerLimit) && sessionAnswerLimit >= 1 ? Math.floor(sessionAnswerLimit) : 10;
     this.log = opts.log ?? (() => {});
     mkdirSync(opts.stateDirectory, { recursive: true });
     this.tokenFile = join(opts.stateDirectory, "presence-token");
@@ -867,9 +919,17 @@ export class DesktopPresenceExporter {
   refresh(): void {
     let next: Map<string, PresenceExportItem>;
     try {
-      const projection = this.sessionOpenTickets
-        ? { openTicketFor: (alert: SessionAlert, item: PresenceExportItem): string | undefined =>
-            this.sessionOpenTicketFor(alert, item) }
+      const projection = (this.sessionOpenTickets || this.sessionAnswerTickets)
+        ? {
+            ...(this.sessionOpenTickets
+              ? { openTicketFor: (alert: SessionAlert, item: PresenceExportItem): string | undefined =>
+                  this.sessionOpenTicketFor(alert, item) }
+              : {}),
+            ...(this.sessionAnswerTickets
+              ? { answerTicketFor: (alert: SessionAlert, item: PresenceExportItem): string | undefined =>
+                  this.sessionAnswerTicketFor(alert, item) }
+              : {}),
+          }
         : undefined;
       next = new Map(projectPresenceFeed(this.opts.feed(), this.clock(), projection).map((item) => [item.id, item]));
     } catch (error) {
@@ -903,6 +963,21 @@ export class DesktopPresenceExporter {
       sourceRevision: item.sourceRevision,
       clientId: DESKTOP_PRESENCE_CLIENT_ID,
     });
+    return lease.ticket;
+  }
+
+  /**
+   * Phase II P4-A1 ticket for one presence item: only the eligible single-question
+   * single-select waiting_answer shape (see isSessionAnswerEligible) gets one. The slot is
+   * alertId:revision:digest so ordinary refreshes keep the same ticket (byte-stable) until
+   * the store renews it near expiry.
+   */
+  private sessionAnswerTicketFor(alert: SessionAlert, item: PresenceExportItem): string | undefined {
+    const store = this.sessionAnswerTickets;
+    if (!store || !isSessionAnswerEligible(alert)) return undefined;
+    const input = sessionAnswerIssueInputForAlert(alert, item.sourceRevision, DESKTOP_PRESENCE_CLIENT_ID);
+    if (!input) return undefined;
+    const lease = store.issueForSlot(`session-answer:${alert.id}:${alert.revision}:${input.questionDigest}`, input);
     return lease.ticket;
   }
 
@@ -1006,6 +1081,17 @@ export class DesktopPresenceExporter {
       if (req.method === "POST" && url.pathname === "/v1/session-open") return await this.receiveSessionOpen(req, res);
       return this.failure(res, 404, "NOT_FOUND", "unknown route");
     }
+    // Phase II P4-A1: the one-time session-answer route has the same browser-trust fence and
+    // pairing Bearer as session-open; it is a different store and never reuses its ticket.
+    if (url.pathname === "/v1/session-answer" || url.pathname.startsWith("/v1/session-answer/")) {
+      if (!this.sessionOpenRequestTrusted(req)) return this.failure(res, 403, "FORBIDDEN_ORIGIN", "request source is not trusted");
+      if (!this.authorized(req)) {
+        res.setHeader("WWW-Authenticate", "Bearer");
+        return this.failure(res, 401, "UNAUTHORIZED", "missing or invalid token");
+      }
+      if (req.method === "POST" && url.pathname === "/v1/session-answer") return await this.receiveSessionAnswer(req, res);
+      return this.failure(res, 404, "NOT_FOUND", "unknown route");
+    }
     if (!this.authorized(req)) {
       res.setHeader("WWW-Authenticate", "Bearer");
       return this.failure(res, 401, "UNAUTHORIZED", "missing or invalid token");
@@ -1074,6 +1160,19 @@ export class DesktopPresenceExporter {
     return true;
   }
 
+  /** Fixed-window per-clientId throttle for the answer endpoint (default 10/min). */
+  private allowSessionAnswerAttempt(clientId: string): boolean {
+    const now = this.clock();
+    const current = this.sessionAnswerAttempts.get(clientId);
+    if (!current || now - current.windowStart >= 60_000 || current.windowStart > now) {
+      this.sessionAnswerAttempts.set(clientId, { windowStart: now, count: 1 });
+      return this.sessionAnswerRateLimit >= 1;
+    }
+    if (current.count >= this.sessionAnswerRateLimit) return false;
+    current.count += 1;
+    return true;
+  }
+
   /**
    * Phase II P4 POST /v1/session-open. Strict body: exactly `{ticket, clientId, nonce}` and no
    * other key. The only successful answer is `{ok:true,requestId,status}` — never the session id,
@@ -1130,6 +1229,74 @@ export class DesktopPresenceExporter {
         return this.failure(res, 409, "SESSION_ARCHIVED", "该会话已归档。");
       case "QUEUE_FULL":
         return this.failure(res, 503, "QUEUE_FULL", "待处理的打开请求过多，请稍后再试。");
+    }
+  }
+
+  /**
+   * Phase II P4-A1 POST /v1/session-answer. Strict body: exactly `{ticket, clientId, nonce,
+   * choice}`. `choice` is an index into the ticket's own option snapshot (the host takes the
+   * label; the caller never sends text). Success is `{ok:true,requestId,duplicate}` — never
+   * the ticket, question text, session id or any free text. No session state, DB or model.
+   */
+  private async receiveSessionAnswer(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const store = this.sessionAnswerTickets;
+    if (!store) return this.failure(res, 404, "NOT_FOUND", "unknown route");
+    let raw = "";
+    for await (const chunk of req) {
+      raw += Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk);
+      if (Buffer.byteLength(raw) > 2 * 1024) return this.failure(res, 413, "BODY_TOO_LARGE", "session-answer request body too large");
+    }
+    let value: unknown;
+    try {
+      value = JSON.parse(raw);
+    } catch {
+      return this.failure(res, 400, "BAD_REQUEST", "body must be JSON");
+    }
+    if (value === null || typeof value !== "object" || Array.isArray(value)) {
+      return this.failure(res, 400, "BAD_REQUEST", "body must be an object");
+    }
+    const body = value as Record<string, unknown>;
+    const keys = Object.keys(body);
+    if (
+      keys.length !== 4
+      || !keys.includes("ticket")
+      || !keys.includes("clientId")
+      || !keys.includes("nonce")
+      || !keys.includes("choice")
+    ) {
+      return this.failure(res, 400, "BAD_REQUEST", "body must contain exactly ticket, clientId, nonce, choice");
+    }
+    const { ticket, clientId, nonce, choice } = body;
+    if (typeof ticket !== "string" || ticket.length < 16 || ticket.length > 128 || !/^[A-Za-z0-9_-]+$/.test(ticket)) {
+      return this.failure(res, 400, "BAD_REQUEST", "invalid ticket");
+    }
+    if (typeof clientId !== "string" || !ITEM_ID.test(clientId)) {
+      return this.failure(res, 400, "BAD_REQUEST", "invalid clientId");
+    }
+    if (typeof nonce !== "string" || !SESSION_ANSWER_NONCE_RE.test(nonce)) {
+      return this.failure(res, 400, "BAD_REQUEST", "invalid nonce");
+    }
+    if (typeof choice !== "number" || !Number.isInteger(choice) || choice < 0 || choice > 11) {
+      return this.failure(res, 400, "BAD_REQUEST", "invalid choice");
+    }
+    if (!this.allowSessionAnswerAttempt(clientId)) return this.failure(res, 429, "RATE_LIMITED", "too many session-answer attempts");
+    const result = store.redeem({ ticket, clientId, nonce, choice });
+    if (result.ok) return this.reply(res, 202, { ok: true, requestId: result.requestId, duplicate: result.duplicate });
+    switch (result.code) {
+      case "TICKET_UNKNOWN":
+        return this.failure(res, 404, "TICKET_UNKNOWN", "会话回答票据无效。");
+      case "TICKET_EXPIRED":
+        return this.failure(res, 410, "TICKET_EXPIRED", "会话回答票据已过期。");
+      case "TICKET_USED":
+        return this.failure(res, 409, "TICKET_USED", "会话回答票据已使用。");
+      case "CLIENT_MISMATCH":
+        return this.failure(res, 403, "CLIENT_MISMATCH", "会话回答票据不属于该客户端。");
+      case "STALE_REVISION":
+        return this.failure(res, 409, "STALE_REVISION", "该会话提醒已更新，请重新回答。");
+      case "CHOICE_INVALID":
+        return this.failure(res, 400, "CHOICE_INVALID", "选项无效。");
+      case "ANSWER_UNAVAILABLE":
+        return this.failure(res, 409, "ANSWER_UNAVAILABLE", "该问题现在不能通过桌宠回答，请在主窗口处理。");
     }
   }
 

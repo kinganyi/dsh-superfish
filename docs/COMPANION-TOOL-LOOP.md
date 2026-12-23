@@ -25,15 +25,19 @@ DSH AgentLoop / Tools → 只读 capability（superfish_system_status）
 只有 `companion-v2.json` 根 `enabled:true` 且 `toolLoop.enabled === true` 时，`src/host/index.ts`
 的 `bootRuntime` 才在既有 Companion V2 block 内用已有 `capabilityGateway` /
 `capabilityGrantRequestService` / `capabilityRegistry` 调 `createCompanionToolLoop({ enabled: true,
-... })`，并把实例挂在可选句柄 `SuperfishRuntimeHandle.companionToolLoop`。默认/缺省/false/整个 V2
-未启用时**不调用 `createCompanionToolLoop`，句柄为 `undefined`，零构造零效果**。接线边界见 §5.1：
-不调用 `installCompanionToolLoop`、不注册工具或 host hook、不改 agent setup、不增 route/UI、
-不接 model/provider、也不自动启用任何 owner policy。现有 Companion 对话、Direct/V2 与
+... })`，并把实例挂在可选句柄 `SuperfishRuntimeHandle.companionToolLoop`；同一开关下还构造
+`SuperfishRuntimeHandle.companionToolLoopRunner`（§5.3：真实 DSH AgentLoop 的 host runner）。
+默认/缺省/false/整个 V2 未启用时**不调用 `createCompanionToolLoop`/runner，句柄为 `undefined`，
+零构造零效果**。§5.1 只构造 loop 对象（不调用 `installCompanionToolLoop`、不注册工具或 host
+hook、不改 agent setup）；§5.3 的 runner 在开启时才走 `ctx.agents.create` → agentCtx scoped 的
+`tools/pre-execute` / `approval/request` → `agent.followup` → `whenIdle` → `handle.dispose()`。
+不增 route/UI、不自动启用任何 owner policy。现有 Companion 对话、Direct/V2 与
 `streamLlmText` 的默认路径完全不变（未改 `llm-runtime-helper.ts`）。
 
 **不接真实 provider / 不写生产。** 没有真实模型调用、网络、profile、生产 DB、真实 DSH 包导入；
-测试全部是 `:memory:` SQLite + 脚本化 fake LLM + 内存里的 DSH 合约形状 harness。真实 rc.4
-AgentLoop 的隔离证据仍以 [`experiments/p31-tool-loop-spike/REPORT.md`](../experiments/p31-tool-loop-spike/REPORT.md)
+测试全部是 `:memory:` SQLite + 脚本化 fake LLM + 内存里的 DSH 合约形状 harness。§5.3 runner 的
+E2E 仍用 fake DSH AgentRegistry（不是真实 rc.4 包）；真实 rc.4 AgentLoop 的隔离证据仍以
+[`experiments/p31-tool-loop-spike/REPORT.md`](../experiments/p31-tool-loop-spike/REPORT.md)
 为准（本模块不改变其结论）。
 
 复用的既有宿主内部积木（未改其行为）：
@@ -325,3 +329,81 @@ true、disable、reloadRequired、missing/invalid fail-closed、no-op、no-store
 二次确认文案、确认 POST、取消零请求、关闭、失败安全文案、双击单飞、GET 重试、reload 提示、
 转义、CapabilityCenter 集成）。既有 `tests/companion-tool-capabilities-ui.test.ts` /
 `tests/companion-capability-grant-request-ui.test.ts` 的 fetch fake 只补该新 GET 的默认 200 分支。
+
+## 5.3 P3 真实 provider 工具循环 host runner（2026-12-23）
+
+新增 `src/host/companion-tool-loop-runner.ts`（全部 structural interface，无 `@deepseek-ai/*`
+import、无网络、无 provider 客户端）：把已有 `CompanionToolLoop` 挂到真实 DSH `ctx.agents.create`
+的 agent scope 上，补上 §5.1 明说「没有做」的 host 接线。**默认仍关闭**：只在
+`companionV2.enabled === true && companion-v2.json toolLoop.enabled === true` 时，`bootRuntime` 的
+Companion V2 block 才在 `companionToolLoop` 之后 `createCompanionToolLoopRunner({enabled:true,
+loop, getAgents, llm: dynamicLlm, agentDefaultModel: dynamicDefaultModel})`；挂在可选句柄
+`SuperfishRuntimeHandle.companionToolLoopRunner`（`CompanionV2Runtime.companionToolLoopRunner`
+同字段），`teardownServicesSync` 先 `runner.dispose()` 再 `loop.dispose()`。关闭/缺省/false 时
+runner 为 `undefined`：无 agent、无 hook、无模型调用。**没改 UI、没增 route、没改
+`HomeService` 的普通 Companion 对话**：本轮只给 host 调用方一个 `runTurn()` API，不自动从聊天入口
+触发（接线范围仍是待用户拍板的 §4.3 问题）。
+
+**一个 turn**（`runner.runTurn({text, signal?, sessionId?, timeoutMs?})`）：
+
+1. 预检（任一失败固定短码，不抛 raw 异常）：`disposed → TOOL_LOOP_RUNNER_DISPOSED`；并发 →
+   `BUSY`（**单飞**，同一 runner 同时只允许一个 turn）；空文本 → `INVALID_INPUT`；无
+   `agents.create` → `AGENTS_UNAVAILABLE`；`loop.peekPolicy()`（只读）→ `deny` →
+   `CAPABILITY_POLICY_DENIED:<reasonCode>`，`auto_allowed` → **`TOOL_LOOP_RUNNER_AUTO_ALLOWED_REFUSED`**，
+   `budgetExhausted` → `CAPABILITY_BUDGET_EXCEEDED`。`peekPolicy()` 是新增在
+   `CompanionToolLoop` 上的只读快照（`outcome/reasonCode/autoAllowed/budgetExhausted`），不写
+   request/grant/invocation/audit；权威门仍是 preExecute。
+2. 选路：`selectCompanionModelRoute({agentDefaultModel, modelRef})`（复用 live
+   `dynamicDefaultModel.currentSelection()`，或显式 `provider/model` modelRef）→ 无 route
+   `MODEL_ROUTE_UNAVAILABLE`；`llm.isModelInCatalog` 返回 false → `MODEL_NOT_IN_CATALOG`；
+   lookup 抛错 → `MODEL_LOOKUP_FAILED`。默认 selection 的 `reasoningEffort` 原样带进
+   `agentOptions`。
+3. `agents.create({ sessionId, meta: {origin:"subagent"}, agentOptions: {provider, model,
+   reasoningEffort?}, setup(agentCtx, agent) { ... } })`，`setup` 里**只在该 agent 的 scoped
+   agentCtx** 上：`agentCtx.tools.restrict({ allow: [] })`（隐藏**全部** inherited DSH 工具；空
+   allow 是合法 restriction，own registration 不受影响）→
+   `agentCtx.tools.register(loop.tool)`（不外泄到 root；别的 DSH agent 看不见）→
+   `agentCtx.on("tools/pre-execute", guardedPreExecute)` →
+   `agentCtx.on("approval/request", loop.onApprovalRequest)` →
+   `agentCtx.systemPrompt.section({name:"superfish:companion-tool-loop", text:...})`。
+   **不在 root ctx.on(...) 挂任何全局 hook**（全局 `preExecute` 会把其他 DSH 会话的工具全墙掉）。
+4. `agent.followup({id: randomUUID(), role:"user", content:[{type:"text",text}], source:{kind:"user"}})`
+   → 有界等待 `agent.whenIdle()`（默认 `turnTimeoutMs` 120000，最大 300000；`timeoutMs` 可逐次
+   覆盖；超时或 `signal` abort → `agent.cancel({kind:"user"})`，结果
+   `TOOL_LOOP_RUNNER_TURN_TIMEOUT` / `TOOL_LOOP_RUNNER_ABORTED`）→
+   `agent.session.readEvents()`：取最后一条非空 `assistant/message` 的 text blocks 为
+   `text`，数 `tool/call` 为 `toolCalls`，`turn/end.reason.kind !== "completed"` →
+   `TOOL_LOOP_RUNNER_TURN_INCOMPLETE`；成功返回 `{ok:true, text, sessionId, toolCalls}`。
+5. `finally` **一定** `await handle.dispose()`（成功/失败/超时都走，恰一次）；`runTurn` 的
+   `diagnostics` 只计数（turns/failures/timeouts/aborts/activeTurns）。
+
+**不绕过 auto_allowed 的两道闸**：`guardCompanionToolLoopPreDecision(decision)` 把
+`CompanionToolLoop.preExecute` 唯一的 `{kind:"allow"}`（= live policy `auto_allowed`）改为
+`{kind:"deny", reason:"TOOL_LOOP_RUNNER_AUTO_ALLOWED_REFUSED"}`；turn 预检的 `peekPolicy()`
+同样在 `auto_allowed` 时直接拒绝、不建 agent（策略可能在 turn 中间被改，所以两道都要）。
+**runner 只在 `owner_confirm → approval/request → grantRequestService.submit → owner 路由 allow
+→ grantStore.issue → redeemForToolCall → Gateway.executeWithOwnerGrant` 这条链上执行**；
+从不调 `gateway.execute`（auto 入口）、从不调 `executeOwnerConfirmed`，没有
+`ownerConfirmed:true` 字面量。`allow_auto=1` + `allowed_scopes` 含 `global:read` 的配置会被
+拒绝（要 owner_confirm 先把 `allowAuto` 设 false，allowedScopes 显式含 `global:read`）。
+
+**预算预检**：`bootRuntime` 现在显式建**一个** `CompanionCapabilityInvocationStore` 并同时传给
+`CompanionCapabilityGateway({invocationsStore})` 与 `createCompanionToolLoop({invocationsStore})`
+（之前两者都没传，loop 的 preExecute 预算预检为空）。因此 `preExecute` 在 `ask` 前就按同一个
+sliding window `countExecutedInWindow` 判 `CAPABILITY_BUDGET_EXCEEDED`（不写新 request）；Gateway
+仍是事后兜底。**TTL ≤ 60s**：沿用 `COMPANION_TOOL_LOOP_DEFAULT_REQUEST_TTL_MS = 60000` 与
+`COMPANION_TOOL_LOOP_DEFAULT_APPROVAL_TIMEOUT_MS = 55000` 的默认，不再放大；runner 的 turn timeout
+不是审批 TTL。空 args / 唯一只读 `superfish_system_status` 原样由 loop 的 `preExecute` +
+`tool.execute` 把守（`UNEXPECTED_TOOL_ARGUMENTS` / `TOOL_NOT_ALLOWED`）。
+
+**测试**：`tests/companion-tool-loop-runner.test.ts` 40 个 `it`（R01–R40）— 默认关闭/构造
+（R01–R05）、预检门（R06–R15）、owner-confirm 全链（R16–R26：restrict 只留一工具、allow 前
+handler=0/invocations=0/pending=1、allow 后 tool result JSON、OWNER_GRANT 两个审计同
+attemptId、dispose、system prompt、modelRef/reasoningEffort）、负例（R27–R35：deny/timeout/
+abort/伪造 args/其他工具名/预算/中途 allow_auto 仍拒）、scoped 隔离与超时（R36–R40：普通
+DSH agent 仍见 inherited 工具、无 root 全局 handler）。全是内存 fake DSH AgentRegistry +
+scripted fake LLM + `:memory:` SQLite，无 `@deepseek-ai/*`、无网络、无 provider。
+`tests/companion-tool-loop-host-wiring.test.ts` 增 TLH13–TLH16（共 16 个 `it`）：默认无
+runner、开启时 runner.loop 就是同一个 loop 实例、`disposeAsync` 处置 runner、显式 false 无
+runner；TLH04 改断言 `invocationsStore` 已传入。**本轮没跑真实 provider、没改生产
+`companion-v2.json`/control.sqlite、没新增 capability/迁移。**

@@ -84,6 +84,14 @@ export interface HumanQuestionPassObservation {
 
 export type HumanQuestionPassObserver = (observation: HumanQuestionPassObservation) => void;
 
+/**
+ * Phase II P4-A1: optional per-request gate called synchronously for a pass-to-human question.
+ * Returning a value replaces the awaited result (the gate races the original human promise);
+ * returning undefined leaves the original result untouched. A throw is swallowed so the
+ * human pass-through can never be broken by the gate.
+ */
+export type HumanQuestionGate = (observation: HumanQuestionPassObservation) => unknown | undefined;
+
 interface AgentsRegistryLike {
   get?(id: string): DshAgentLike | undefined;
   list?(): readonly DshAgentLike[];
@@ -137,6 +145,7 @@ export class QuestionRouterController {
   private readonly pending = new Map<string, PendingSuspension>();
   private readonly disposers: Array<() => void> = [];
   private readonly humanQuestionObservers = new Set<HumanQuestionPassObserver>();
+  private humanQuestionGate?: HumanQuestionGate;
 
   constructor(deps: {
     readonly ctx: HostContextLike;
@@ -267,11 +276,23 @@ export class QuestionRouterController {
   }
 
   /**
+   * Phase II P4-A1: install the single per-request gate that can substitute the awaited
+   * result of a pass-to-human question (used by SessionAnswerGate). Returns an uninstaller;
+   * it only clears the slot if a newer gate has not replaced it meanwhile. Undefined = none.
+   */
+  setHumanQuestionGate(gate: HumanQuestionGate | undefined): () => void {
+    this.humanQuestionGate = gate;
+    return () => {
+      if (this.humanQuestionGate === gate) this.humanQuestionGate = undefined;
+    };
+  }
+
+  /**
    * 调用 `next()` 把请求交给下游人类回答者；仅在 `next()` 成功返回后通知旁听者。
    * `next()` 同步抛错时不会通知（请求并未被放行），异常原样抛出。
    */
   private passToHuman(request: unknown, proceed: () => unknown): unknown {
-    const result = proceed();
+    let result = proceed();
     let signal: unknown;
     try {
       signal = request !== null && typeof request === "object"
@@ -280,11 +301,22 @@ export class QuestionRouterController {
     } catch {
       signal = undefined;
     }
-    const observation: HumanQuestionPassObservation = {
+    let observation: HumanQuestionPassObservation = {
       request,
       ...(signal !== undefined ? { signal } : {}),
       result,
     };
+    if (this.humanQuestionGate) {
+      try {
+        const gated = this.humanQuestionGate(observation);
+        if (gated !== undefined) {
+          result = gated;
+          observation = { ...observation, result };
+        }
+      } catch {
+        /* 回答门的失败绝不能影响向人类放行 */
+      }
+    }
     for (const observer of [...this.humanQuestionObservers]) {
       try {
         observer(observation);

@@ -360,13 +360,13 @@ function fingerprint(text: string): string {
   return hash.toString(16).padStart(16, "0");
 }
 
-interface QuestionSummary {
+export interface QuestionSummary {
   readonly questions: readonly SessionAlertQuestion[];
   readonly questionCount: number;
   readonly truncated: boolean;
 }
 
-function summarizeQuestions(input: UserQuestionRequestInput): QuestionSummary {
+export function summarizeQuestions(input: UserQuestionRequestInput): QuestionSummary {
   const rawQuestions = Array.isArray(input.questions) ? input.questions : [];
   const questions: SessionAlertQuestion[] = [];
   let truncated = rawQuestions.length > LIMITS.maxQuestions;

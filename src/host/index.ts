@@ -59,6 +59,12 @@ import { CompanionCapabilityGrantStore } from "../storage/companion-capability-g
 import { CompanionCapabilityGrantRequestStore } from "../storage/companion-capability-grant-request-store.ts";
 import { CompanionCapabilityGrantRequestService } from "../app/companion-capability-grant-request-service.ts";
 import { createCompanionToolLoop, type CompanionToolLoop } from "../app/companion-tool-loop.ts";
+import {
+  createCompanionToolLoopRunner,
+  type CompanionToolLoopRunner,
+  type CompanionToolLoopRunnerAgentsLike,
+} from "./companion-tool-loop-runner.ts";
+import { CompanionCapabilityInvocationStore } from "../storage/companion-capability-invocation-store.ts";
 import { createCarrierAdminService } from "./carrier-admin.ts";
 import { ToolCarrierProvisionService, loadToolCarrierProvisionConfig } from "./tool-carrier-provision.ts";
 import {
@@ -162,6 +168,8 @@ import { CompanionRuntimeConfigService } from "./companion-runtime-config.ts";
 import { createCompanionV2DesktopStreamCallbacks } from "./companion-v2-stream-adapter.ts";
 import { DshSessionAlerts, createDshSessionAlertsPlugin } from "./dsh-session-alerts.ts";
 import { SessionOpenTicketStore } from "./session-open-tickets.ts";
+import { SessionAnswerTicketStore, sessionAnswerQuestionDigest } from "./session-answer-tickets.ts";
+import { SessionAnswerGate } from "./session-answer-gate.ts";
 import {
   mountOptionalService,
   readArchivedSessionSet,
@@ -450,6 +458,8 @@ export { installL1ActionCards, SUPERFISH_DECISION_ACTION } from "./l1-action-car
 export { installQuestionWaterfall, QuestionRouterController } from "./question-waterfall.ts";
 export { DshSessionAlerts, createDshSessionAlertsPlugin } from "./dsh-session-alerts.ts";
 export { SessionOpenTicketStore } from "./session-open-tickets.ts";
+export { SessionAnswerTicketStore, sessionAnswerQuestionDigest, isSessionAnswerEligible } from "./session-answer-tickets.ts";
+export { SessionAnswerGate } from "./session-answer-gate.ts";
 export { installSteeringTools, buildSteeringToolDefinitions, resolveTrustedToolActor } from "./steering-tools.ts";
 export { installSuperfishTools, buildAllSuperfishToolDefinitions } from "./tool-registry.ts";
 export {
@@ -791,6 +801,32 @@ export type {
   CompanionToolLoopToolExecContext,
   CompanionToolLoopToolValue,
 } from "../app/companion-tool-loop.ts";
+export {
+  COMPANION_TOOL_LOOP_RUNNER_DEFAULT_TURN_TIMEOUT_MS,
+  COMPANION_TOOL_LOOP_RUNNER_ERROR_CODES,
+  COMPANION_TOOL_LOOP_RUNNER_MAX_TURN_TIMEOUT_MS,
+  COMPANION_TOOL_LOOP_RUNNER_SYSTEM_PROMPT_SECTION,
+  COMPANION_TOOL_LOOP_RUNNER_SYSTEM_PROMPT_TEXT,
+  CompanionToolLoopRunner,
+  createCompanionToolLoopRunner,
+  guardCompanionToolLoopPreDecision,
+} from "./companion-tool-loop-runner.ts";
+export type {
+  CompanionToolLoopRunnerAgentCtxLike,
+  CompanionToolLoopRunnerAgentHandleLike,
+  CompanionToolLoopRunnerAgentLike,
+  CompanionToolLoopRunnerAgentSessionLike,
+  CompanionToolLoopRunnerAgentsLike,
+  CompanionToolLoopRunnerCreateAgentOptions,
+  CompanionToolLoopRunnerDiagnostics,
+  CompanionToolLoopRunnerLlmLike,
+  CompanionToolLoopRunnerOptions,
+  CompanionToolLoopRunnerSessionEventLike,
+  CompanionToolLoopRunnerToolRestrictionLike,
+  CompanionToolLoopRunnerTurnInput,
+  CompanionToolLoopRunnerTurnResult,
+  CompanionToolLoopRunnerUserMessage,
+} from "./companion-tool-loop-runner.ts";
 export { CompanionCapabilityInvocationStore } from "../storage/companion-capability-invocation-store.ts";
 export type {
   CompanionCapabilityInvocationStoreOptions,
@@ -1296,6 +1332,8 @@ export interface SuperfishRuntimeHandle {
   readonly companionCapabilityGrantRequestService?: CompanionCapabilityGrantRequestService;
   /** Companion read-only tool loop; present only when Companion V2 and companion-v2.json toolLoop.enabled are both true. */
   readonly companionToolLoop?: CompanionToolLoop;
+  /** Companion tool-loop host runner (real DSH AgentLoop); present only with the loop, same switch. */
+  readonly companionToolLoopRunner?: CompanionToolLoopRunner;
   /** P5-A-0 shadow-proposal store; present only when Companion V2 is enabled and autonomy.enabled is true. */
   readonly companionAutonomyStore?: CompanionAutonomyStore;
   /** P5-A-0 shadow-proposal scheduler; present only when Companion V2 is enabled and autonomy.enabled is true. */
@@ -1309,6 +1347,10 @@ export interface SuperfishRuntimeHandle {
   readonly desktopPresence?: DesktopPresenceExporter;
   /** Phase II P4 in-memory session-open ticket store; present only with desktopPresence. */
   readonly sessionOpenTickets?: SessionOpenTicketStore;
+  /** Phase II P4-A1 in-memory session-answer ticket store; present only with desktopPresence. */
+  readonly sessionAnswerTickets?: SessionAnswerTicketStore;
+  /** Phase II P4-A1 per-request answer gate; present only with desktopPresence. */
+  readonly sessionAnswerGate?: SessionAnswerGate;
   dispose(): void;
   disposeAsync(): Promise<void>;
 }
@@ -1654,6 +1696,8 @@ interface CompanionV2HostRuntime {
   readonly capabilityGrantRequestService: CompanionCapabilityGrantRequestService;
   /** Optional read-only tool loop; constructed only when companion-v2.json sets toolLoop.enabled:true. */
   readonly companionToolLoop?: CompanionToolLoop;
+  /** Optional host runner paired with the tool loop; constructed only together with it. */
+  readonly companionToolLoopRunner?: CompanionToolLoopRunner;
   /** P5-A-0 shadow-proposal slice; constructed only when companion-v2.json autonomy.enabled:true. */
   readonly companionAutonomyStore?: CompanionAutonomyStore;
   readonly companionAutonomyScheduler?: CompanionAutonomyPulseScheduler;
@@ -2729,9 +2773,15 @@ function bootRuntime(
         const capabilityGrantStore = new CompanionCapabilityGrantStore(storage.controlDb, {
           ownerId: COMPANION_V2_OWNER_ID,
         });
+        // One shared invocation audit store: the Gateway's budget enforcement and the tool
+        // loop's read-only preflight (preExecute) must read the exact same sliding window.
+        const capabilityInvocationsStore = new CompanionCapabilityInvocationStore(storage.controlDb, {
+          ownerId: COMPANION_V2_OWNER_ID,
+        });
         const capabilityGateway = new CompanionCapabilityGateway({
           registryStore: capabilityRegistry,
           grantsStore: capabilityGrantStore,
+          invocationsStore: capabilityInvocationsStore,
           handlers: {
             [COMPANION_BUILTIN_SYSTEM_STATUS_STABLE_KEY]: readCompanionBuiltinSystemStatus,
           },
@@ -2758,6 +2808,22 @@ function bootRuntime(
             gateway: capabilityGateway,
             grantRequestService: capabilityGrantRequestService,
             registryStore: capabilityRegistry,
+            invocationsStore: capabilityInvocationsStore,
+          })
+          : undefined;
+        // Phase II P3 接续 (real provider tool loop): the host runner pairs with the loop and is
+        // constructed ONLY when both Companion V2 and toolLoop.enabled are true (same switch;
+        // default false -> no runner object, no agent, no hook, no model call). Per turn it uses
+        // the real DSH ctx.agents.create + agentCtx-scoped tools/pre-execute + approval/request,
+        // then agent.followup -> whenIdle -> dispose. It reuses the live agentDefaultModel
+        // selection (no new provider config) and refuses any auto_allowed policy path.
+        const companionToolLoopRunner = companionToolLoop
+          ? createCompanionToolLoopRunner({
+            enabled: true,
+            loop: companionToolLoop,
+            getAgents: () => getAgents() as unknown as CompanionToolLoopRunnerAgentsLike | null,
+            llm: dynamicLlm,
+            agentDefaultModel: dynamicDefaultModel,
           })
           : undefined;
         // P5-A-0 shadow-proposal slice: constructed ONLY when the enabled Companion V2 document
@@ -2822,6 +2888,7 @@ function bootRuntime(
           capabilityGrantRequestService,
           toolCapabilitiesService,
           ...(companionToolLoop ? { companionToolLoop } : {}),
+          ...(companionToolLoopRunner ? { companionToolLoopRunner } : {}),
           ...(companionAutonomyStore ? { companionAutonomyStore, companionAutonomyInbox, companionAutonomyScheduler } : {}),
           ...(stream ? { stream } : {}),
         };
@@ -2862,6 +2929,7 @@ function bootRuntime(
   const companionCapabilityGrantRequestService = companionV2Runtime?.capabilityGrantRequestService;
   const companionToolCapabilitiesService = companionV2Runtime?.toolCapabilitiesService;
   const companionToolLoop = companionV2Runtime?.companionToolLoop;
+  const companionToolLoopRunner = companionV2Runtime?.companionToolLoopRunner;
   const companionAutonomyStore = companionV2Runtime?.companionAutonomyStore;
   const companionAutonomyScheduler = companionV2Runtime?.companionAutonomyScheduler;
   const companionAutonomyInbox = companionV2Runtime?.companionAutonomyInbox;
@@ -2956,6 +3024,8 @@ function bootRuntime(
   });
   let desktopPresence: DesktopPresenceExporter | undefined;
   let sessionOpenTickets: SessionOpenTicketStore | undefined;
+  let sessionAnswerTickets: SessionAnswerTicketStore | undefined;
+  let sessionAnswerGate: SessionAnswerGate | undefined;
   if (process.env.SUPERFISH_DESKTOP_PRESENCE === "1") {
     const presenceLog = (level: "info" | "warn", event: string, fields: Record<string, unknown> = {}) => {
       if (level === "info") ctx.logger?.info?.(`[dsh-superfish] ${event}`, fields);
@@ -2964,6 +3034,11 @@ function bootRuntime(
     try {
       const rawPort = process.env.SUPERFISH_DESKTOP_PRESENCE_PORT?.trim();
       const port = rawPort ? Number(rawPort) : 4317;
+      // Phase II P4-A1: the per-request gate that only a redeemed answerTicket may settle.
+      // Installed only with desktop presence on; cleared on every failure path below.
+      const answerGate = new SessionAnswerGate();
+      sessionAnswerGate = answerGate;
+      questionRouter.setHumanQuestionGate((observation) => answerGate.offer(observation));
       // Admission-sourced reminders are verified against authoritative `mem_admissions` state
       // through the engine's existing read-only SQLite facade; only terminal ones are dropped.
       const admissionStateLookup = admissionStateLookupFromEngine(engine);
@@ -2988,11 +3063,25 @@ function bootRuntime(
           return Array.isArray(archived) && archived.includes(sessionId);
         },
       });
+      // Phase II P4-A1: separate from the open-ticket store (never reused). A ticket is bound
+      // to the full alert snapshot + pendingRef; isAlertCurrent re-checks live state at redeem.
+      const answerTickets = new SessionAnswerTicketStore({
+        serverInstanceId: sessionOpenInstanceId,
+        isAlertCurrent: (ticket) => {
+          const alert = sessionAlerts.getAlert(ticket.alertId);
+          if (alert === undefined || alert.status !== "active" || alert.revision !== ticket.alertRevision) return false;
+          if (alert.kind !== "waiting_answer") return false;
+          if (alert.pendingRef !== ticket.pendingRef) return false;
+          return sessionAnswerQuestionDigest(alert.questions) === ticket.questionDigest;
+        },
+        answer: (input) => answerGate.answer(input).ok,
+      });
       const exporter = new DesktopPresenceExporter({
         stateDirectory: join(dataDir, "desktop-presence"),
         port,
         serverInstanceId: sessionOpenInstanceId,
         sessionOpenTickets: openTickets,
+        sessionAnswerTickets: answerTickets,
         ...(streamCallbacks
           ? { streamChat: streamCallbacks.streamChat, resumeChatStream: streamCallbacks.resumeChatStream }
           : {}),
@@ -3036,18 +3125,25 @@ function bootRuntime(
       });
       desktopPresence = exporter;
       sessionOpenTickets = openTickets;
+      sessionAnswerTickets = answerTickets;
       void exporter.start().then((address) => {
         ctx.logger?.info?.(`[dsh-superfish] 桌宠提醒导出已启动：${address.baseUrl}；配对文件 ${exporter.pairingFile}`);
       }).catch((err: unknown) => {
         if (desktopPresence === exporter) {
           desktopPresence = undefined;
           sessionOpenTickets = undefined;
+          sessionAnswerTickets = undefined;
+          sessionAnswerGate = undefined;
+          questionRouter.setHumanQuestionGate(undefined);
         }
         ctx.logger?.warn?.(`[dsh-superfish] 桌宠提醒导出启动失败：${err instanceof Error ? err.message : String(err)}`);
       });
     } catch (err) {
       desktopPresence = undefined;
       sessionOpenTickets = undefined;
+      sessionAnswerTickets = undefined;
+      sessionAnswerGate = undefined;
+      questionRouter.setHumanQuestionGate(undefined);
       presenceLog("warn", "桌面提醒导出未启动", { error: err instanceof Error ? err.message : String(err) });
     }
   }
@@ -3341,6 +3437,7 @@ function bootRuntime(
     // In-memory replay buffers have no timer; expire and remove every known session at teardown.
     // Active inquiries observe the HomeService abort above and unregister their cancel handles.
     try { companionV2Runtime?.stream?.broker.sweep(Number.MAX_SAFE_INTEGER); } catch { /* ignore */ }
+    try { companionV2Runtime?.companionToolLoopRunner?.dispose(); } catch { /* ignore */ }
     try { companionV2Runtime?.companionToolLoop?.dispose(); } catch { /* ignore */ }
     try { sessionSyncAbort.abort(); } catch { /* ignore */ }
     try { disposeRoutes(); } catch { /* ignore */ }
@@ -3364,6 +3461,8 @@ function bootRuntime(
     try { sessionAlertsPlugin?.dispose(); } catch { /* ignore */ }
     try { sessionAlerts.clear(); } catch { /* ignore */ }
     try { sessionOpenTickets?.clear(); } catch { /* ignore */ }
+    try { sessionAnswerTickets?.clear(); } catch { /* ignore */ }
+    try { sessionAnswerGate?.clear(); } catch { /* ignore */ }
     try { disposeActionCards(); } catch { /* ignore */ }
     try { disposeSkills(); } catch { /* ignore */ }
     try { disposeProjectRoleContext(); } catch { /* ignore */ }
@@ -3472,12 +3571,15 @@ function bootRuntime(
     ...(companionCapabilityGateway ? { companionCapabilityGateway } : {}),
     ...(companionCapabilityGrantRequestService ? { companionCapabilityGrantRequestService } : {}),
     ...(companionToolLoop ? { companionToolLoop } : {}),
+    ...(companionToolLoopRunner ? { companionToolLoopRunner } : {}),
     ...(companionAutonomyStore ? { companionAutonomyStore } : {}),
     ...(companionAutonomyScheduler ? { companionAutonomyScheduler } : {}),
     ...(companionAutonomyInbox ? { companionAutonomyInbox } : {}),
     ...(toolCarrierProvisionService ? { toolCarrierProvisionService } : {}),
     desktopPresence,
     ...(sessionOpenTickets ? { sessionOpenTickets } : {}),
+    ...(sessionAnswerTickets ? { sessionAnswerTickets } : {}),
+    ...(sessionAnswerGate ? { sessionAnswerGate } : {}),
     toolRegistrationErrors: disposeSteeringTools.registrationErrors,
     dispose,
     disposeAsync,

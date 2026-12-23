@@ -1,0 +1,545 @@
+/**
+ * Phase II P3 接续 — Companion tool-loop host runner (real DSH AgentLoop, default OFF).
+ *
+ * The missing third seam between the read-only `CompanionToolLoop` and a real DSH host:
+ *
+ *   agents.create({ sessionId, agentOptions, setup(agentCtx) })
+ *     -> setup: agentCtx.tools.restrict({ allow: [] })   (all inherited tools hidden)
+ *        + agentCtx.tools.register(loop.tool)           (the ONE model-visible tool, agent-scoped)
+ *        + agentCtx.on("tools/pre-execute", guarded)   (auto_allowed is refused, never allowed)
+ *        + agentCtx.on("approval/request", loop.onApprovalRequest)
+ *     -> agent.followup(createUserMessage(text)) -> agent.whenIdle()
+ *     -> read the final assistant text from agent.session.readEvents() -> handle.dispose()
+ *
+ * Default OFF: the host constructs this runner only when Companion V2 is enabled AND
+ * companion-v2.json toolLoop.enabled === true (the same literal switch as the loop itself).
+ * If either is false/absent the host constructs no runner, installs no hook and calls no model.
+ *
+ * Model routing reuses the live DSH default selection through selectCompanionModelRoute (or an
+ * explicit modelRef); it never creates its own provider client. `isModelInCatalog` is checked
+ * when the host exposes it.
+ *
+ * No auto_allowed bypass: CompanionToolLoop.preExecute returns {kind:"allow"} only for a live
+ * auto_allowed owner policy. The runner refuses that outcome in BOTH places: runTurn's
+ * read-only preflight rejects an auto_allowed policy before any agent/model work, and the scoped
+ * pre-execute gate converts any {kind:"allow"} into a deny (policy can change mid-turn). Only
+ * the owner_confirm -> owner allow -> single-use grant -> Gateway.executeWithOwnerGrant path
+ * can execute the tool.
+ *
+ * All DSH shapes below are narrow structural interfaces — no @deepseek-ai/* import, no network,
+ * no provider call, no production config read/write.
+ */
+import { randomUUID } from "node:crypto";
+import { selectCompanionModelRoute } from "../app/companion-model-route.ts";
+import type { DshAgentDefaultModelLike, DshLlmRuntimeLike } from "../app/llm-runtime-helper.ts";
+import type {
+  CompanionToolLoop,
+  CompanionToolLoopPreToolDecision,
+  CompanionToolLoopToolDefinition,
+  CompanionToolLoopToolExecContext,
+} from "../app/companion-tool-loop.ts";
+
+export const COMPANION_TOOL_LOOP_RUNNER_DEFAULT_TURN_TIMEOUT_MS = 120_000;
+export const COMPANION_TOOL_LOOP_RUNNER_MAX_TURN_TIMEOUT_MS = 300_000;
+export const COMPANION_TOOL_LOOP_RUNNER_SYSTEM_PROMPT_SECTION = "superfish:companion-tool-loop";
+export const COMPANION_TOOL_LOOP_RUNNER_SYSTEM_PROMPT_TEXT =
+  "你是 SuperFish 伴侣的只读助手。你只有一个工具 superfish_system_status：读取本机只读运行状态摘要，"
+  + "不接受任何参数。需要时调用它，然后根据结果回答。没有其他工具。";
+
+/** Fixed short codes. Never include raw exception text, arguments or tokens. */
+export const COMPANION_TOOL_LOOP_RUNNER_ERROR_CODES = Object.freeze({
+  DISPOSED: "TOOL_LOOP_RUNNER_DISPOSED",
+  BUSY: "TOOL_LOOP_RUNNER_BUSY",
+  INVALID_INPUT: "TOOL_LOOP_RUNNER_INVALID_INPUT",
+  AGENTS_UNAVAILABLE: "TOOL_LOOP_RUNNER_AGENTS_UNAVAILABLE",
+  MODEL_ROUTE_UNAVAILABLE: "TOOL_LOOP_RUNNER_MODEL_ROUTE_UNAVAILABLE",
+  MODEL_NOT_IN_CATALOG: "TOOL_LOOP_RUNNER_MODEL_NOT_IN_CATALOG",
+  MODEL_LOOKUP_FAILED: "TOOL_LOOP_RUNNER_MODEL_LOOKUP_FAILED",
+  AUTO_ALLOWED_REFUSED: "TOOL_LOOP_RUNNER_AUTO_ALLOWED_REFUSED",
+  AGENT_CREATE_FAILED: "TOOL_LOOP_RUNNER_AGENT_CREATE_FAILED",
+  TURN_TIMEOUT: "TOOL_LOOP_RUNNER_TURN_TIMEOUT",
+  ABORTED: "TOOL_LOOP_RUNNER_ABORTED",
+  TURN_FAILED: "TOOL_LOOP_RUNNER_TURN_FAILED",
+  TURN_INCOMPLETE: "TOOL_LOOP_RUNNER_TURN_INCOMPLETE",
+} as const);
+
+/* ------------------------------------------------------------------------------------------------
+ * Narrow structural DSH AgentRegistry / agentCtx shapes (no @deepseek-ai/* import).
+ * ---------------------------------------------------------------------------------------------- */
+
+export interface CompanionToolLoopRunnerSessionEventLike {
+  readonly type?: string;
+  readonly data?: unknown;
+}
+
+export interface CompanionToolLoopRunnerAgentSessionLike {
+  readonly id: string;
+  readEvents(): Promise<readonly CompanionToolLoopRunnerSessionEventLike[]>;
+}
+
+export interface CompanionToolLoopRunnerUserMessage {
+  readonly id: string;
+  readonly role: "user";
+  readonly content: readonly { readonly type: "text"; readonly text: string }[];
+  readonly source: { readonly kind: "user" };
+}
+
+export interface CompanionToolLoopRunnerAgentLike {
+  readonly id: string;
+  readonly session: CompanionToolLoopRunnerAgentSessionLike;
+  followup(message: CompanionToolLoopRunnerUserMessage): void;
+  whenIdle(): Promise<void>;
+  cancel?(cause: { readonly kind: "user" }): void;
+}
+
+export interface CompanionToolLoopRunnerAgentHandleLike {
+  readonly agent: CompanionToolLoopRunnerAgentLike;
+  dispose(): Promise<void> | void;
+}
+
+export interface CompanionToolLoopRunnerToolRestrictionLike {
+  readonly allow?: readonly string[];
+  readonly deny?: readonly string[];
+}
+
+export interface CompanionToolLoopRunnerAgentCtxLike {
+  readonly tools: {
+    restrict(filter: CompanionToolLoopRunnerToolRestrictionLike): unknown;
+    register(tool: CompanionToolLoopToolDefinition): unknown;
+  };
+  on(event: string, handler: unknown): unknown;
+  readonly systemPrompt?: {
+    section(section: {
+      readonly name: string;
+      readonly order?: number;
+      readonly text: string;
+      readonly interpolate?: boolean;
+    }): unknown;
+  };
+}
+
+export interface CompanionToolLoopRunnerCreateAgentOptions {
+  readonly sessionId: string;
+  readonly meta?: Readonly<Record<string, unknown>>;
+  readonly agentOptions: {
+    readonly provider: string;
+    readonly model: string;
+    readonly reasoningEffort?: string;
+  };
+  readonly setup: (
+    agentCtx: CompanionToolLoopRunnerAgentCtxLike,
+    agent: CompanionToolLoopRunnerAgentLike,
+  ) => void | Promise<void>;
+}
+
+export interface CompanionToolLoopRunnerAgentsLike {
+  create(options: CompanionToolLoopRunnerCreateAgentOptions): Promise<CompanionToolLoopRunnerAgentHandleLike>;
+}
+
+export type CompanionToolLoopRunnerLlmLike = Pick<DshLlmRuntimeLike, "isModelInCatalog">;
+
+export interface CompanionToolLoopRunnerOptions {
+  /** Default-off gate: only the literal boolean true constructs a runner. */
+  readonly enabled?: boolean;
+  readonly loop: CompanionToolLoop;
+  /** Live lookup: the DSH agents service may be mounted after the plugin boots. */
+  readonly getAgents: () => CompanionToolLoopRunnerAgentsLike | null | undefined;
+  readonly llm?: CompanionToolLoopRunnerLlmLike | null;
+  readonly agentDefaultModel?: DshAgentDefaultModelLike | null;
+  /** Optional explicit `provider/model` override (same semantics as the Companion model route). */
+  readonly modelRef?: string | null;
+  readonly newSessionId?: () => string;
+  readonly turnTimeoutMs?: number;
+  readonly now?: () => string;
+}
+
+export interface CompanionToolLoopRunnerTurnInput {
+  readonly text: string;
+  readonly signal?: AbortSignal;
+  readonly sessionId?: string;
+  /** Per-call override (1..300000); default COMPANION_TOOL_LOOP_RUNNER_DEFAULT_TURN_TIMEOUT_MS. */
+  readonly timeoutMs?: number;
+}
+
+export type CompanionToolLoopRunnerTurnResult =
+  | { readonly ok: true; readonly text: string; readonly sessionId: string; readonly toolCalls: number }
+  | { readonly ok: false; readonly code: string; readonly sessionId?: string };
+
+export interface CompanionToolLoopRunnerDiagnostics {
+  readonly turns: number;
+  readonly failures: number;
+  readonly timeouts: number;
+  readonly aborts: number;
+  readonly activeTurns: number;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const proto: unknown = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function checkTurnTimeout(value: unknown, fallback: number): number {
+  if (value === undefined) return fallback;
+  if (typeof value !== "number" || !Number.isSafeInteger(value)
+    || value < 1 || value > COMPANION_TOOL_LOOP_RUNNER_MAX_TURN_TIMEOUT_MS) {
+    throw new TypeError("CompanionToolLoopRunner turnTimeoutMs is invalid");
+  }
+  return value;
+}
+
+/**
+ * The only bridge between CompanionToolLoop.preExecute and the model's tools pipeline.
+ * `{kind:"allow"}` from the loop means the live policy is auto_allowed — refused here so the
+ * runner can never take the auto_allowed (no owner confirmation) path. Everything else passes
+ * through unchanged (deny / ask / cancel).
+ */
+export function guardCompanionToolLoopPreDecision(
+  decision: CompanionToolLoopPreToolDecision,
+): CompanionToolLoopPreToolDecision {
+  if (decision && decision.kind === "allow") {
+    return { kind: "deny", reason: COMPANION_TOOL_LOOP_RUNNER_ERROR_CODES.AUTO_ALLOWED_REFUSED };
+  }
+  return decision;
+}
+
+function readAssistantText(events: readonly CompanionToolLoopRunnerSessionEventLike[]): {
+  readonly text: string;
+  readonly toolCalls: number;
+  readonly endKind: string | null;
+} {
+  let text = "";
+  let toolCalls = 0;
+  let endKind: string | null = null;
+  for (const event of events) {
+    if (!isPlainRecord(event)) continue;
+    const type = event.type;
+    if (type === "assistant/message") {
+      const data: unknown = event.data;
+      const message = isPlainRecord(data) ? data.message : undefined;
+      const content = isPlainRecord(message) ? message.content : undefined;
+      if (Array.isArray(content)) {
+        let chunk = "";
+        for (const block of content) {
+          if (isPlainRecord(block) && block.type === "text" && typeof block.text === "string") chunk += block.text;
+        }
+        if (chunk.length > 0) text = chunk;
+      }
+    } else if (type === "tool/call") {
+      toolCalls += 1;
+    } else if (type === "turn/end") {
+      const data: unknown = event.data;
+      const reason = isPlainRecord(data) ? data.reason : undefined;
+      endKind = isPlainRecord(reason) && typeof reason.kind === "string" ? reason.kind : "unknown";
+    }
+  }
+  return { text, toolCalls, endKind };
+}
+
+/**
+ * Default-off factory. `enabled` must be the literal boolean true; missing/false/anything else
+ * returns null before touching any other option.
+ */
+export function createCompanionToolLoopRunner(
+  options: CompanionToolLoopRunnerOptions | null | undefined,
+): CompanionToolLoopRunner | null {
+  if (!isPlainRecord(options) || options.enabled !== true) return null;
+  return new CompanionToolLoopRunner(options);
+}
+
+export class CompanionToolLoopRunner {
+  readonly loop: CompanionToolLoop;
+
+  private readonly getAgents: () => CompanionToolLoopRunnerAgentsLike | null | undefined;
+  private readonly llm: CompanionToolLoopRunnerLlmLike | null;
+  private readonly agentDefaultModel: DshAgentDefaultModelLike | null;
+  private readonly modelRef: string | null;
+  private readonly newSessionId: () => string;
+  private readonly turnTimeoutMs: number;
+
+  private readonly liveHandles = new Set<CompanionToolLoopRunnerAgentHandleLike>();
+  private activeTurn: object | null = null;
+  private disposed = false;
+  private diagnostics = { turns: 0, failures: 0, timeouts: 0, aborts: 0 };
+
+  constructor(options: CompanionToolLoopRunnerOptions) {
+    if (!isPlainRecord(options) || options.enabled !== true) {
+      throw new TypeError("CompanionToolLoopRunner requires enabled: true");
+    }
+    if (!options.loop || typeof options.loop.preExecute !== "function"
+      || typeof options.loop.onApprovalRequest !== "function" || typeof options.loop.tool?.name !== "string") {
+      throw new TypeError("CompanionToolLoopRunner requires a CompanionToolLoop");
+    }
+    if (typeof options.getAgents !== "function") {
+      throw new TypeError("CompanionToolLoopRunner requires getAgents");
+    }
+    this.loop = options.loop;
+    this.getAgents = options.getAgents;
+    this.llm = options.llm ?? null;
+    this.agentDefaultModel = options.agentDefaultModel ?? null;
+    this.modelRef = typeof options.modelRef === "string" && options.modelRef.trim().length > 0
+      ? options.modelRef.trim()
+      : null;
+    this.newSessionId = options.newSessionId ?? (() => `sf-companion-tool-loop-${randomUUID()}`);
+    this.turnTimeoutMs = checkTurnTimeout(options.turnTimeoutMs, COMPANION_TOOL_LOOP_RUNNER_DEFAULT_TURN_TIMEOUT_MS);
+  }
+
+  getDiagnostics(): CompanionToolLoopRunnerDiagnostics {
+    return Object.freeze({
+      ...this.diagnostics,
+      activeTurns: this.activeTurn === null ? 0 : 1,
+    });
+  }
+
+  isDisposed(): boolean {
+    return this.disposed;
+  }
+
+  /**
+   * One bounded Companion turn. Fail-closed at every step: a failure returns a fixed short code
+   * and never escapes a raw exception or provider text. Disposes its DSH AgentHandle in finally.
+   */
+  async runTurn(input: CompanionToolLoopRunnerTurnInput): Promise<CompanionToolLoopRunnerTurnResult> {
+    if (this.disposed) return this.fail(COMPANION_TOOL_LOOP_RUNNER_ERROR_CODES.DISPOSED);
+    if (this.activeTurn !== null) return this.fail(COMPANION_TOOL_LOOP_RUNNER_ERROR_CODES.BUSY);
+    if (!isPlainRecord(input) || typeof input.text !== "string" || input.text.trim().length === 0) {
+      return this.fail(COMPANION_TOOL_LOOP_RUNNER_ERROR_CODES.INVALID_INPUT);
+    }
+    if (input.signal?.aborted) return this.fail(COMPANION_TOOL_LOOP_RUNNER_ERROR_CODES.ABORTED);
+    let timeoutMs = this.turnTimeoutMs;
+    if (input.timeoutMs !== undefined) {
+      try {
+        timeoutMs = checkTurnTimeout(input.timeoutMs, this.turnTimeoutMs);
+      } catch {
+        return this.fail(COMPANION_TOOL_LOOP_RUNNER_ERROR_CODES.INVALID_INPUT);
+      }
+    }
+
+    const turnToken = {};
+    this.activeTurn = turnToken;
+    this.diagnostics.turns += 1;
+    let handle: CompanionToolLoopRunnerAgentHandleLike | null = null;
+    let sessionId: string | undefined;
+    try {
+      const agents = this.getAgents();
+      if (!agents || typeof agents.create !== "function") {
+        return this.fail(COMPANION_TOOL_LOOP_RUNNER_ERROR_CODES.AGENTS_UNAVAILABLE);
+      }
+
+      // Read-only preflight of the same live policy the scoped pre-execute gate reads.
+      // auto_allowed is refused here (never allowed through) — the runner has no auto path.
+      const policy = this.loop.peekPolicy();
+      if (policy.outcome === "unavailable") return this.fail("CAPABILITY_POLICY_UNAVAILABLE");
+      if (policy.outcome === "auto_allowed") {
+        return this.fail(COMPANION_TOOL_LOOP_RUNNER_ERROR_CODES.AUTO_ALLOWED_REFUSED);
+      }
+      if (policy.outcome === "deny") return this.fail(`CAPABILITY_POLICY_DENIED:${policy.reasonCode}`);
+      if (policy.budgetExhausted) return this.fail("CAPABILITY_BUDGET_EXCEEDED");
+
+      let route: { readonly provider: string; readonly model: string } | null = null;
+      try {
+        route = await selectCompanionModelRoute({
+          modelRef: this.modelRef,
+          agentDefaultModel: this.agentDefaultModel,
+        });
+      } catch {
+        return this.fail(COMPANION_TOOL_LOOP_RUNNER_ERROR_CODES.MODEL_ROUTE_UNAVAILABLE);
+      }
+      if (!route) return this.fail(COMPANION_TOOL_LOOP_RUNNER_ERROR_CODES.MODEL_ROUTE_UNAVAILABLE);
+      if (typeof this.llm?.isModelInCatalog === "function") {
+        let listed = false;
+        try {
+          listed = await this.llm.isModelInCatalog(route.provider, route.model);
+        } catch {
+          return this.fail(COMPANION_TOOL_LOOP_RUNNER_ERROR_CODES.MODEL_LOOKUP_FAILED);
+        }
+        if (!listed) return this.fail(COMPANION_TOOL_LOOP_RUNNER_ERROR_CODES.MODEL_NOT_IN_CATALOG);
+      }
+
+      sessionId = typeof input.sessionId === "string" && input.sessionId.trim().length > 0
+        ? input.sessionId.trim()
+        : this.newSessionId();
+
+      const reasoningEffort = this.modelRef === null
+        ? readReasoningEffort(this.agentDefaultModel)
+        : undefined;
+      try {
+        handle = await agents.create({
+          sessionId,
+          meta: { origin: "subagent" },
+          agentOptions: {
+            provider: route.provider,
+            model: route.model,
+            ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
+          },
+          setup: (agentCtx, agent) => this.composeAgent(agentCtx, agent),
+        });
+      } catch {
+        handle = null;
+        return this.fail(COMPANION_TOOL_LOOP_RUNNER_ERROR_CODES.AGENT_CREATE_FAILED, sessionId);
+      }
+      this.liveHandles.add(handle);
+
+      try {
+        handle.agent.followup({
+          id: randomUUID(),
+          role: "user",
+          content: [{ type: "text", text: input.text }],
+          source: { kind: "user" },
+        });
+      } catch {
+        return this.fail(COMPANION_TOOL_LOOP_RUNNER_ERROR_CODES.TURN_FAILED, sessionId);
+      }
+
+      const settle = await this.waitForIdle(handle.agent, timeoutMs, input.signal);
+      if (settle === "timeout") {
+        this.diagnostics.timeouts += 1;
+        return this.fail(COMPANION_TOOL_LOOP_RUNNER_ERROR_CODES.TURN_TIMEOUT, sessionId);
+      }
+      if (settle === "aborted") {
+        this.diagnostics.aborts += 1;
+        return this.fail(COMPANION_TOOL_LOOP_RUNNER_ERROR_CODES.ABORTED, sessionId);
+      }
+      if (settle === "failed") {
+        return this.fail(COMPANION_TOOL_LOOP_RUNNER_ERROR_CODES.TURN_FAILED, sessionId);
+      }
+
+      let events: readonly CompanionToolLoopRunnerSessionEventLike[] = [];
+      try {
+        events = await handle.agent.session.readEvents();
+      } catch {
+        return this.fail(COMPANION_TOOL_LOOP_RUNNER_ERROR_CODES.TURN_FAILED, sessionId);
+      }
+      const outcome = readAssistantText(events);
+      if (outcome.endKind !== null && outcome.endKind !== "completed") {
+        return this.fail(COMPANION_TOOL_LOOP_RUNNER_ERROR_CODES.TURN_INCOMPLETE, sessionId);
+      }
+      return { ok: true, text: outcome.text, sessionId, toolCalls: outcome.toolCalls };
+    } finally {
+      if (handle !== null) {
+        this.liveHandles.delete(handle);
+        try {
+          await handle.dispose();
+        } catch {
+          /* dispose failures are contained; a turn is already over */
+        }
+      }
+      if (this.activeTurn === turnToken) this.activeTurn = null;
+    }
+  }
+
+  /** Called inside DSH agent `setup(agentCtx, agent)` — scoped to this Companion agent only. */
+  private composeAgent(
+    agentCtx: CompanionToolLoopRunnerAgentCtxLike,
+    _agent: CompanionToolLoopRunnerAgentLike,
+  ): void {
+    const tools = agentCtx?.tools;
+    if (!tools || typeof tools.restrict !== "function" || typeof tools.register !== "function"
+      || typeof agentCtx.on !== "function") {
+      throw new TypeError("CompanionToolLoopRunner requires a DSH agentCtx with tools and on");
+    }
+    // Hide EVERY inherited DSH tool for this agent only (agent-scope restriction; own
+    // registrations are exempt). allow:[] is a valid restriction and admits no inherited name.
+    tools.restrict({ allow: [] });
+    // Register the ONE model-visible tool in this agent's own scope only — never root/global.
+    tools.register(this.loop.tool);
+    agentCtx.on("tools/pre-execute", this.guardedPreExecute);
+    agentCtx.on("approval/request", this.loop.onApprovalRequest);
+    agentCtx.systemPrompt?.section({
+      name: COMPANION_TOOL_LOOP_RUNNER_SYSTEM_PROMPT_SECTION,
+      text: COMPANION_TOOL_LOOP_RUNNER_SYSTEM_PROMPT_TEXT,
+      interpolate: false,
+    });
+  }
+
+  private readonly guardedPreExecute = async (
+    exec: CompanionToolLoopToolExecContext,
+    next?: () => Promise<CompanionToolLoopPreToolDecision> | CompanionToolLoopPreToolDecision,
+  ): Promise<CompanionToolLoopPreToolDecision> => {
+    const decision = await this.loop.preExecute(exec, next);
+    return guardCompanionToolLoopPreDecision(decision);
+  };
+
+  private waitForIdle(
+    agent: CompanionToolLoopRunnerAgentLike,
+    timeoutMs: number,
+    signal?: AbortSignal,
+  ): Promise<"idle" | "timeout" | "aborted" | "failed"> {
+    return new Promise((resolve) => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const cleanup = (): void => {
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        try { signal?.removeEventListener("abort", onAbort); } catch { /* ignore */ }
+      };
+      const finish = (value: "idle" | "timeout" | "aborted" | "failed"): void => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(value);
+      };
+      const cancel = (): void => {
+        try { agent.cancel?.({ kind: "user" }); } catch { /* fail closed below */ }
+      };
+      const onAbort = (): void => {
+        cancel();
+        finish("aborted");
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+      timer = setTimeout(() => {
+        cancel();
+        finish("timeout");
+      }, timeoutMs);
+      try {
+        Promise.resolve(agent.whenIdle()).then(
+          () => finish("idle"),
+          () => finish("failed"),
+        );
+      } catch {
+        finish("failed");
+      }
+    });
+  }
+
+  private fail(code: string, sessionId?: string): CompanionToolLoopRunnerTurnResult {
+    this.diagnostics.failures += 1;
+    return sessionId === undefined ? { ok: false, code } : { ok: false, code, sessionId };
+  }
+
+  /**
+   * Host teardown. Marks the runner disposed (new turns return TOOL_LOOP_RUNNER_DISPOSED) and
+   * asks every live DSH AgentHandle to dispose; the loop itself is disposed by the host block
+   * separately. Idempotent.
+   */
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    for (const handle of [...this.liveHandles]) {
+      this.liveHandles.delete(handle);
+      try {
+        const pending = handle.dispose();
+        if (pending && typeof (pending as Promise<unknown>).catch === "function") {
+          void (pending as Promise<unknown>).catch(() => {});
+        }
+      } catch {
+        /* best effort */
+      }
+    }
+  }
+}
+
+function readReasoningEffort(agentDefaultModel: DshAgentDefaultModelLike | null): string | undefined {
+  try {
+    const selection = agentDefaultModel?.currentSelection?.() as unknown;
+    if (isPlainRecord(selection) && typeof selection.reasoningEffort === "string"
+      && selection.reasoningEffort.length > 0) {
+      return selection.reasoningEffort;
+    }
+  } catch {
+    /* optional enrichment only */
+  }
+  return undefined;
+}
