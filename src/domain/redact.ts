@@ -147,7 +147,11 @@ function looksLikeAssignmentValue(rawValue: string): boolean {
   const isQuoted = QUOTE_START.test(rawValue);
   const value = rawValue
     .replace(/^["'“‘\x60]+|["'”’\x60]+$/g, "")
-    .replace(/[;,\s，。；]+$/u, "");
+    .replace(/[;,\s，。；]+$/u, "")
+    // A VALUE run inside prose punctuation is captured with its trailing closing brackets
+    // (e.g. "error (token=abc123)"). They are sentence punctuation, not code syntax: strip
+    // unmatched trailing closers before the CODE_VALUE_SYNTAX gate below.
+    .replace(/[)\]}]+$/u, "");
   if (value.length === 0 || value.length > 2048) return false;
   if (!isQuoted && value.length < 3) return false;
   if (NON_SECRET_WORDS.has(value.toLowerCase())) return false;

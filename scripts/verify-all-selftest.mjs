@@ -17,6 +17,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PLUGIN_DIR } from "./toolchain.mjs";
 import {
+  SUITES,
   UsageError,
   buildCatalog,
   checkRegistryDrift,
@@ -81,7 +82,8 @@ const collect = () => {
 // ── 2. selection against the real catalog (no runtime resolution / no process spawn) ───────
 {
   const catalog = buildCatalog();
-  check(catalog.length === 110, `catalog must hold 110 gates (10 shared + (49 suites + 1 Vitest) x 2), got ${catalog.length}`);
+  const expectedCatalogSize = 10 + (SUITES.length + 1) * 2;
+  check(catalog.length === expectedCatalogSize, `catalog must hold ${expectedCatalogSize} gates (10 shared + (${SUITES.length} suites + 1 Vitest) x 2), got ${catalog.length}`);
   check(checkRegistryDrift() === null, "suite registry has no drift");
 
   const typecheck = selectEntries(catalog, { only: ["typecheck"] });
@@ -111,7 +113,7 @@ const collect = () => {
 
   const fromM0 = selectEntries(catalog, { from: "verify-m0" });
   check(fromM0[0].id === "verify-m0@system", "--from verify-m0 starts at the system variant");
-  check(fromM0.length === 100, `--from verify-m0 must continue through both runtimes (50 system + 50 electron = 100), got ${fromM0.length}`);
+  check(fromM0.length === (SUITES.length + 1) * 2, `--from verify-m0 must continue through both runtimes (${SUITES.length + 1} per runtime), got ${fromM0.length}`);
   check(fromM0[fromM0.length - 1].id === "verify-vitest@electron", "--from resumes through the last gate");
 
   const combo = selectEntries(catalog, { only: ["typecheck", "copy-lint", "verify-m0"], from: "copy-lint" });

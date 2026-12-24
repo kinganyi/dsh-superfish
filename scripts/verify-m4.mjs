@@ -796,6 +796,9 @@ async function main() {
     let withoutInitiatorCalls = 0;
 
     const mockCtx = {
+      // P0-12: the card action caller is resolved from the Host-authenticated invocation
+      // (peer.principal.kind === "owner"), never from payload.actor.
+      invocation: { peer: { principal: { kind: "owner" } } },
       on(event, listener, opts) {
         if (event === "user-questions/request") {
           waterfallListeners.push({ listener, prepend: Boolean(opts?.prepend) });
@@ -1011,7 +1014,7 @@ async function main() {
         1,
         "B1: with no live agent the ready 熟件 MUST degrade into an sf_attention row (queue no longer永远 0)",
       );
-      assert.equal(readyAttention[0].dedupKey, `ready:${coldProp.data.proposalId}`);
+      assert.equal(readyAttention[0].dedupKey, `proposal-ready:${coldProp.data.proposalId}`);
       assert.equal(readyAttention[0].sourceKind, "admission");
       assert.equal(readyAttention[0].topicKey, "scope:brand-new-domain");
       console.log("  [1/5] Ready-Only pre-flight, negative replay guard, cold-start disclosure & plain-Chinese Story Cards OK");

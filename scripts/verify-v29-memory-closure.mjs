@@ -670,7 +670,8 @@ try {
     assert.equal(coldSnap.preflight.passed, true);
     assert.equal(coldSnap.row.ready_state, "ready");
 
-    // credential-shaped content -> structure fail, preflight passed=false, never ready
+    // P0-08 pre-persistence redaction: credential-shaped content is redacted before gates →
+    // the cleaned text reaches preflight and the stored body keeps no plaintext credential.
     const cred = engine.proposeEvolutionItem({
       scopeId: "v29-记忆门凭证拦截域",
       kind: "lesson",
@@ -681,13 +682,16 @@ try {
       autoPreflight: true,
     });
     assert.equal(cred.ok, true);
-    assert.equal(cred.data.readyState, "brewing");
+    assert.equal(cred.data.readyState, "ready");
+    assert.ok(Number(cred.data.redactedCount) > 0, "credential body must be redacted before gates");
     const credSnap = gatesOf(cred.data.proposalId);
-    assert.equal(credSnap.gates.structure.status, "fail");
+    assert.equal(credSnap.gates.structure.status, "pass");
     assert.equal(credSnap.gates.replay.status, "not_run");
-    assert.equal(credSnap.preflight.passed, false);
-    assert.notEqual(credSnap.row.ready_state, "ready");
-    assert.ok(String(credSnap.preflight.blockingReason ?? "").length > 0, "credential structure fail must set blockingReason");
+    assert.equal(credSnap.preflight.passed, true);
+    assert.equal(credSnap.row.ready_state, "ready");
+    const credBody = String(readMemory((db) => db.prepare("SELECT body FROM mem_admissions WHERE proposal_id = ?").get(cred.data.proposalId)?.body ?? ""));
+    assert.equal(credBody.includes("sk-" + "ABCDEFGH"), false, "stored proposal body must not contain plaintext credential");
+    assert.ok(credBody.includes("已脱敏"), "stored proposal body must contain redaction marker");
 
     // Linked-function replay: golden match -> pass; violated negative case -> fail
     const replayFn = engine.createFunction(
