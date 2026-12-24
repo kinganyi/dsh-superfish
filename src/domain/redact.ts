@@ -196,6 +196,9 @@ const DOTTED_IDENTIFIER_PATH = /^[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0
 const CODE_VALUE_SYNTAX = /[()[\]{}<>|]|=>|&&|\?\.|\$\{/;
 // Pure lowercase snake_case identifier without digits (`column_name`, `token_type`).
 const SNAKE_CASE_IDENTIFIER = /^[a-z]+(?:_[a-z]+)+$/;
+// Bare code only: require a real word transition, not just arbitrary mixed case.
+const CAMEL_CASE_IDENTIFIER = /^[a-z]+(?:[A-Z][a-z]+)+$/;
+const CREDENTIAL_TYPE_NAME = /^(?:Password|Token|Secret|ApiKey|AccessToken|ClientSecret)$/;
 const CJK_PROSE_VALUE = /^(?:否|不|怎么|怎样|如何|什么|谁|哪)|(?:用于|用来|请|设置|意思|的$|[\s\p{P}])/u;
 // Common pure-CJK explanatory phrases that must never be turned into a credential.
 const CJK_COMMON_NON_SECRET = /(?:不要告诉|别告诉|你的生日|我的生日|不能为空|不可为空|不用填|自动生成)/u;
@@ -253,6 +256,7 @@ function looksLikeAssignmentValue(rawValue: string): boolean {
   if (PROSE_TOKEN.test(value) || TEMPLATE_PLACEHOLDER.test(value) || SHELL_ENV_REFERENCE.test(value)) return false;
   if (isCodeEnvReference(value) || DOTTED_IDENTIFIER_PATH.test(value)) return false;
   if (isQuoted) return true;
+  if (!unwrapped.wrapped && (CAMEL_CASE_IDENTIFIER.test(value) || CREDENTIAL_TYPE_NAME.test(value))) return false;
   if (/[^\x21-\x7e]/.test(value)) {
     if (!/^[\u4e00-\u9fffA-Za-z0-9]+$/.test(value)) return false;
     if (/[A-Za-z0-9]/.test(value)) return true;
@@ -429,8 +433,12 @@ const SUPPLEMENTAL_REDACT_RULES: readonly RedactRule[] = Object.freeze([
       if (match[1] !== undefined) {
         const strongValue = match[1];
         if (/^(.)\1+$/.test(strongValue)) return false;
-        if (/^[a-z]+(?:_[a-z]+)+$/.test(strongValue)) return false;
-        if (/^[a-z]+(?:[A-Z][a-z]+){2,}$/.test(strongValue)) return false;
+        if (SNAKE_CASE_IDENTIFIER.test(strongValue)) return false;
+        // This supplemental rule also sees long apiKey assignments. Only skip
+        // complete bare identifiers, never a quoted value or a token prefix.
+        const afterValue = match.input[match.index + match[0].length];
+        if (CAMEL_CASE_IDENTIFIER.test(strongValue) && !/["']/.test(match[0])
+            && (afterValue === undefined || /[\s;,，。；)\]}]/u.test(afterValue))) return false;
         if (NON_SECRET_WORDS.has(strongValue.toLowerCase())) return false;
         return /\d/.test(strongValue) || /[A-Z]/.test(strongValue) || strongValue.length >= 32;
       }

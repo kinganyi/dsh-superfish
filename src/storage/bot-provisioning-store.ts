@@ -26,6 +26,7 @@ import {
   type QuickCreateStep,
   type QuickCreateStepKey,
 } from "../domain/bot-provisioning.ts";
+import { containsUnredactedCredential } from "../domain/redact.ts";
 import { inImmediateTx, type SqlDatabase } from "./sqlite-engine.ts";
 import {
   SAMPLE2_EXPLICIT_SOURCE_LABEL,
@@ -126,14 +127,28 @@ export class Sample2BotProvisioningService {
       );
   }
 
+  private friendlyStepError(step: QuickCreateStep | undefined, raw: string): string {
+    // Allow short Chinese business messages and the product terms they use, not
+    // arbitrary exception text (SQL, file paths, stack traces or opaque values).
+    const text = raw.trim();
+    if (text.length <= 160 && /\p{Script=Han}/u.test(text)
+        && /^(?:[\p{Script=Han} ，。！？、：；“”「」（）0-9]|Agent|BOT|AI|PM)+$/u.test(text)
+        && !/\d{8}/.test(text) && !containsUnredactedCredential(text)) {
+      return text;
+    }
+    return `「${step?.label ?? "建伙伴"}」这一步暂时没有完成，请再试一次`;
+  }
+
   private toResult(row: SagaRow): QuickCreateSagaResult {
     const bot = row.botId ? readBotRuntimeByBotId(this.db, row.botId) : null;
+    // Historical rows may predate write-time filtering. Polling must stay read-only.
+    const error = row.error && this.friendlyStepError(row.steps.find((s) => s.state === "failed"), row.error);
     return {
       clientRequestId: row.clientRequestId,
       status: row.status,
       steps: row.steps,
       ...(bot ? { bot } : {}),
-      ...(row.error ? { error: row.error } : {}),
+      ...(error ? { error } : {}),
     };
   }
 
@@ -218,22 +233,11 @@ export class Sample2BotProvisioningService {
       for (const step of steps) {
         if (step.state === "done") continue;
         steps = withQuickCreateStepState(steps, step.key, "running");
-        if (this.failAtStep === step.key) {
-          steps = withQuickCreateStepState(steps, step.key, "failed");
-          row = {
-            ...row,
-            status: "failed",
-            steps,
-            error: `「${step.label}」这一步暂时没有完成，请再试一次`,
-            updatedAt: this.now(),
-          };
-          this.saveSaga(row);
-          return { ok: true as const, data: this.toResult(row) };
-        }
-        const outcome = this.runStep(step.key, row);
+        const outcome = this.failAtStep === step.key ? { ok: false, message: "" } : this.runStep(step.key, row);
         if (!outcome.ok) {
           steps = withQuickCreateStepState(steps, step.key, "failed");
-          row = { ...row, status: "failed", steps, error: outcome.message, updatedAt: this.now() };
+          const error = this.friendlyStepError(step, outcome.message);
+          row = { ...row, status: "failed", steps, error, updatedAt: this.now() };
           this.saveSaga(row);
           return { ok: true as const, data: this.toResult(row) };
         }
@@ -252,7 +256,8 @@ export class Sample2BotProvisioningService {
       if (step === "bind_session") return this.stepBindSession(row);
       return this.stepJoinRoster(row);
     } catch (err) {
-      return { ok: false, code: "QUICK_CREATE_STEP_FAILED", message: err instanceof Error ? err.message : String(err) };
+      const message = err instanceof Error ? err.message : typeof err === "string" ? err : "";
+      return { ok: false, code: "QUICK_CREATE_STEP_FAILED", message };
     }
   }
 

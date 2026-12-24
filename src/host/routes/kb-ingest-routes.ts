@@ -23,6 +23,14 @@ function sendOk(rctx: RouteContext, data: unknown): true {
 
 function str(value: unknown): string { return typeof value === "string" ? value : ""; }
 
+function selectionIds(value: unknown): string[] {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value) || value.some((id) => typeof id !== "string")) {
+    throw new OnboardingError("INVALID_SELECTION", "勾选列表格式不正确，请检查后重试", 400);
+  }
+  return value;
+}
+
 export async function tryHandleKbIngestRoute(runtime: Sample3Runtime, rctx: RouteContext): Promise<boolean> {
   const path = rctx.subpath.replace(/\/+$/, "") || "/";
   if (!(path === "/ingest" || path.startsWith("/ingest/"))) return false;
@@ -52,8 +60,8 @@ export async function tryHandleKbIngestRoute(runtime: Sample3Runtime, rctx: Rout
       case "/ingest/runs/resume":
         return sendOk(rctx, runtime.ingest.resume(str(body.runId)));
       case "/ingest/runs/confirm": {
-        const noteIds = Array.isArray(body.selectedNoteIds) ? (body.selectedNoteIds as string[]) : [];
-        const memIds = Array.isArray(body.selectedMemoryIds) ? (body.selectedMemoryIds as string[]) : [];
+        const noteIds = selectionIds(body.selectedNoteIds);
+        const memIds = selectionIds(body.selectedMemoryIds);
         return sendOk(rctx, runtime.ingest.confirm(str(body.runId), noteIds, memIds, attributionOf(rctx, "ingest_confirm")));
       }
       case "/ingest/runs/rollback":
