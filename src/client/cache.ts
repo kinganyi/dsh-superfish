@@ -37,6 +37,58 @@ const cacheEntries = new Map<string, SuperfishCacheEntry<unknown>>();
 /** Shared GET promises, keyed by request path (query string included). */
 const inFlight = new Map<string, Promise<unknown>>();
 
+// ──────────────────────────────────────────────────────────────────────────────
+// Credential & sensitive key hard blacklist (`03` §6.2(3))
+// ──────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Paths/keys matching any pattern here NEVER enter the SWR memory map, never share an
+ * in-flight promise, never subscribe by cache key, and must never be persisted to
+ * localStorage / sessionStorage / IndexedDB. `fetch` already runs with `cache: 'no-store'`.
+ */
+export const NEVER_CACHE_PATTERNS: readonly RegExp[] = Object.freeze([
+  /\/credentials?(?:\/|[?#]|$)/i,
+  /\/library\/reveal(?:[/?#]|$)/i,
+  /\/credential[s]?\/.+\/reveal/i,
+  /\/(?:password|passwords|passwd|secret|secrets)(?:\/|[?#]|$)/i,
+  /\/(?:tokens?)(?:\/|[?#]|$)/i,
+  /(?:^|[\/_.?=&:-])(api[-_]?key|private[-_]?key|access[-_]?token|refresh[-_]?token)(?:$|[\/_.?=&:-])/i,
+  /[?&](?:password|passwd|secret|token|api_key|apikey|reveal|include_secret|includeSecret)(?:=|&|$)/i,
+  /(?:凭据|密码|密钥)/,
+  /^(?:credential|credentials|secret|token|sensitive):/i,
+]);
+
+/**
+ * Pure predicate: returns `true` when `key` (an API path, cache key or full URL) targets
+ * credentials/passwords/secrets/tokens or explicit sensitive markers and must never be cached.
+ * Exported for `api.ts` / `routes-cache-map.ts` wiring and direct unit verification.
+ */
+export function isCredentialCacheKey(key: string): boolean {
+  if (typeof key !== "string" || key.length === 0) return false;
+  let normalized = key;
+  try {
+    normalized = key.replace(/^[a-z][a-z0-9+.-]*:\/\/[^/]+/i, "");
+  } catch {
+    normalized = key;
+  }
+  if (!normalized.startsWith("/")) normalized = `/${normalized}`;
+  for (const pattern of NEVER_CACHE_PATTERNS) {
+    pattern.lastIndex = 0;
+    if (pattern.test(normalized) || pattern.test(key)) return true;
+  }
+  return false;
+}
+
+/** Convenience inverse of `isCredentialCacheKey` for route-to-cache mapping tables. */
+export function shouldSuperfishCachePath(path: string): boolean {
+  return path.length > 0 && !isCredentialCacheKey(path);
+}
+
+/** Always returns `RequestInit` with `cache: 'no-store'` for sensitive or explicit reads. */
+export function withSuperfishNoStoreInit(init: RequestInit = {}): RequestInit {
+  return { ...init, cache: "no-store" };
+}
+
 /**
  * Monotonic generation counter for the renderer cache. A write mutation bumps
  * it before dropping cache entries and in-flight reads, so a GET that was
@@ -90,11 +142,12 @@ export const uiMemory: {
 // ──────────────────────────────────────────────────────────────────────────────
 
 export function peekSuperfishCache<T>(path: string): SuperfishCacheEntry<T> | undefined {
+  if (isCredentialCacheKey(path)) return undefined;
   return cacheEntries.get(path) as SuperfishCacheEntry<T> | undefined;
 }
 
 export function writeSuperfishCache<T>(path: string, entry: SuperfishCacheEntry<T>): void {
-  if (!path) return;
+  if (!path || isCredentialCacheKey(path)) return;
   if (cacheEntries.has(path)) cacheEntries.delete(path);
   cacheEntries.set(path, entry as SuperfishCacheEntry<unknown>);
   while (cacheEntries.size > SUPERFISH_CACHE_LIMIT) {
@@ -136,6 +189,7 @@ export function superfishCacheKeys(): readonly string[] {
 
 /** Whether a held entry is still within its freshness window for `path`. */
 export function isSuperfishCacheFresh(path: string, staleTimeMs: number): boolean {
+  if (isCredentialCacheKey(path)) return false;
   const entry = cacheEntries.get(path);
   if (!entry) return false;
   if (staleTimeMs <= 0) return false;
@@ -147,6 +201,7 @@ export function isSuperfishCacheFresh(path: string, staleTimeMs: number): boolea
 // ──────────────────────────────────────────────────────────────────────────────
 
 export function subscribeSuperfishCache(path: string, listener: () => void): () => void {
+  if (isCredentialCacheKey(path)) return () => {};
   let bucket = cacheListeners.get(path);
   if (!bucket) {
     bucket = new Set<() => void>();
@@ -178,15 +233,22 @@ function notifySuperfishCache(path: string): void {
 // ──────────────────────────────────────────────────────────────────────────────
 
 export function peekSuperfishInflight<T>(path: string): Promise<T> | undefined {
+  if (isCredentialCacheKey(path)) return undefined;
   return inFlight.get(path) as Promise<T> | undefined;
 }
 
 export function trackSuperfishInflight<T>(path: string, promise: Promise<T>): void {
+  if (isCredentialCacheKey(path)) return;
   inFlight.set(path, promise as Promise<unknown>);
 }
 
 export function releaseSuperfishInflight(path: string, promise: unknown): void {
   if (inFlight.get(path) === promise) inFlight.delete(path);
+}
+
+/** Read-only view of in-flight keys (for diagnostics and privacy tests). */
+export function superfishInflightKeys(): readonly string[] {
+  return [...inFlight.keys()];
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
@@ -295,100 +357,370 @@ export function resolveSuperfishStaleTimeMs(path: string): number {
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
-// Write-after invalidation (6 resource domains)
+// Explicit prefix invalidation rule table & write-after invalidation (`03` §6.2)
 // ──────────────────────────────────────────────────────────────────────────────
 
-interface MutationDomainRule {
-  /** First path segment(s) whose successful writes fan out into `invalidate`. */
-  readonly resources: readonly string[];
-  /** Cache key prefixes to drop (and to revalidate on every live subscriber). */
-  readonly invalidate: readonly string[];
-}
-
-const MUTATION_DOMAIN_RULES: readonly MutationDomainRule[] = [
-  {
-    resources: ["projects", "rooms", "sessions", "key-results", "streams", "goals"],
-    invalidate: ["/projects", "/rooms", "/sessions", "/key-results", "/overview", "/stations"],
-  },
-  {
-    resources: ["bots", "functions"],
-    // BOT rename changes read-time JOIN names in rosters, sessions and stream leaders, so the
-    // write must also invalidate project/session caches (v3.1).
-    invalidate: ["/bots", "/functions", "/overview", "/graph/dual-brain", "/projects", "/sessions"],
-  },
-  {
-    resources: ["stations"],
-    // Station registry / probe / initialize / enable writes change the settings overview, the
-    // BOT runtime-location view and project rosters that read the station label (v3.2).
-    invalidate: ["/stations", "/settings/overview", "/overview", "/bots", "/projects"],
-  },
-  {
-    resources: ["memories", "vault", "graph"],
-    invalidate: ["/memories", "/vault", "/graph", "/overview"],
-  },
-  {
-    resources: ["evolution", "analysis", "approvals"],
-    invalidate: ["/evolution", "/analysis", "/approvals", "/overview", "/memories"],
-  },
-  {
-    resources: ["settings", "executors", "policies", "flagship", "backup"],
-    invalidate: ["/settings", "/executors", "/policies", "/flagship", "/backup", "/overview"],
-  },
-  {
-    resources: ["corpus", "storage"],
-    invalidate: ["/corpus", "/storage", "/overview", "/vault"],
-  },
-  {
-    resources: ["attention", "notify"],
-    invalidate: ["/attention", "/overview"],
-  },
-];
-
-const FALLBACK_INVALIDATION: readonly string[] = ["/overview"];
-
-function keyMatchesPrefix(key: string, prefix: string): boolean {
-  if (key === prefix) return true;
-  if (key.startsWith(`${prefix}?`)) return true;
-  return key.startsWith(`${prefix}/`);
-}
-
-export function resolveSuperfishInvalidationPrefixes(path: string): readonly string[] {
-  const { pathname } = splitRequestPath(path);
-  const head = (pathname.split("/").filter(Boolean)[0] ?? "").toLowerCase();
-  if (!head) return FALLBACK_INVALIDATION;
-  for (const rule of MUTATION_DOMAIN_RULES) {
-    if (rule.resources.includes(head)) return rule.invalidate;
-  }
-  return FALLBACK_INVALIDATION;
+/**
+ * Pure data rule: maps request route prefixes (and optional regex path patterns) to cache
+ * key prefixes that must be invalidated. Plain data so `routes-cache-map.ts` can merge or
+ * extend it without code changes.
+ */
+export interface CachePrefixInvalidationRule {
+  readonly id: string;
+  /** Route prefixes matched by segment boundary (`/projects` matches `/projects/p1`, not `/projects-x`). */
+  readonly fromPrefixes: readonly string[];
+  /** Optional regex matchers against pathname (union with `fromPrefixes`). */
+  readonly patterns?: readonly RegExp[];
+  /** Cache resource key prefixes to invalidate (and revalidate on live subscribers). */
+  readonly toPrefixes: readonly string[];
 }
 
 /**
- * Drop every cached GET under the mutated resource domain and tell live
- * subscribers to revalidate silently. Returns the invalidated prefixes so
- * callers (and tests) can assert the mapping.
+ * `03` §6.2(1) first-segment mappings (every listed target prefix is present) unioned with the
+ * pre-existing v2.x legacy cross-domain targets (`/stations` on projects/rooms, `/vault` on
+ * storage/corpus, `/rooms` on rooms, etc.) so no existing cache contract regresses.
+ * `03` §6.2(2) sub-path extras are appended as declarative `patterns` rules below.
  */
-export function invalidateSuperfishByMutation(path: string): readonly string[] {
-  const prefixes = resolveSuperfishInvalidationPrefixes(path);
+export const CACHE_PREFIX_INVALIDATION_RULES: readonly CachePrefixInvalidationRule[] = Object.freeze([
+  {
+    id: "projects",
+    fromPrefixes: ["/projects"],
+    toPrefixes: ["/projects", "/overview", "/sessions", "/bots", "/artifacts", "/one-self", "/stations", "/rooms", "/key-results"],
+  },
+  {
+    id: "artifacts",
+    fromPrefixes: ["/artifacts", "/artifact-versions", "/annotations", "/materials"],
+    toPrefixes: ["/artifacts", "/projects", "/overview", "/one-self", "/delivery"],
+  },
+  {
+    id: "memberships",
+    fromPrefixes: ["/memberships", "/agent-seats"],
+    toPrefixes: ["/projects", "/bots", "/sessions", "/overview", "/avatars", "/orchestration"],
+  },
+  {
+    id: "bots",
+    fromPrefixes: ["/bots", "/functions"],
+    toPrefixes: ["/bots", "/functions", "/skills", "/projects", "/overview", "/sessions", "/graph/dual-brain"],
+  },
+  {
+    id: "sessions",
+    fromPrefixes: ["/sessions", "/forward"],
+    toPrefixes: ["/sessions", "/projects", "/overview", "/steering"],
+  },
+  {
+    id: "steering",
+    fromPrefixes: ["/steering", "/rooms", "/room-messages"],
+    toPrefixes: ["/steering", "/projects", "/overview", "/inbox", "/tickets", "/rooms", "/stations", "/key-results"],
+  },
+  {
+    id: "vault",
+    fromPrefixes: ["/vault", "/knowledge"],
+    toPrefixes: ["/vault", "/graph", "/truth", "/search", "/overview", "/library-study"],
+  },
+  {
+    id: "memories",
+    fromPrefixes: ["/memories", "/evolution"],
+    toPrefixes: ["/memory", "/memories", "/evolution", "/graph", "/truth", "/one-self", "/overview"],
+  },
+  {
+    id: "truth",
+    fromPrefixes: ["/truth"],
+    toPrefixes: ["/truth", "/memory", "/vault", "/graph", "/overview", "/one-self"],
+  },
+  {
+    id: "library",
+    fromPrefixes: ["/credentials", "/library"],
+    toPrefixes: ["/library", "/projects", "/overview"],
+  },
+  {
+    id: "capabilities",
+    fromPrefixes: ["/capabilities", "/policies", "/approvals"],
+    toPrefixes: ["/capabilities", "/policies", "/inbox", "/tickets", "/one-self", "/overview", "/settings"],
+  },
+  {
+    id: "onboarding",
+    fromPrefixes: ["/onboarding", "/kb-ingest"],
+    toPrefixes: ["/onboarding", "/projects", "/streams", "/bots", "/sessions", "/vault", "/memory", "/overview", "/evolution"],
+  },
+  {
+    id: "orchestration",
+    fromPrefixes: ["/placements", "/orchestration", "/exec"],
+    toPrefixes: ["/orchestration", "/placements", "/sessions", "/projects", "/overview", "/runtime-options"],
+  },
+  {
+    id: "storage",
+    fromPrefixes: ["/backups", "/storage", "/backup"],
+    toPrefixes: ["/storage", "/backups", "/settings", "/overview", "/backup", "/vault", "/corpus"],
+  },
+  {
+    id: "companion",
+    fromPrefixes: ["/companion", "/one-self"],
+    toPrefixes: ["/companion", "/one-self", "/overview"],
+  },
+  {
+    id: "settings",
+    fromPrefixes: ["/settings"],
+    toPrefixes: ["/settings", "/overview", "/prefs"],
+  },
+  // Pre-existing v2.x resource heads retained so their writes keep invalidating their views.
+  {
+    id: "stations",
+    fromPrefixes: ["/stations"],
+    toPrefixes: ["/stations", "/settings/overview", "/overview", "/bots", "/projects"],
+  },
+  {
+    id: "executors",
+    fromPrefixes: ["/executors"],
+    toPrefixes: ["/executors", "/settings", "/overview"],
+  },
+  {
+    id: "flagship",
+    fromPrefixes: ["/flagship"],
+    toPrefixes: ["/flagship", "/settings", "/overview"],
+  },
+  {
+    id: "corpus",
+    fromPrefixes: ["/corpus"],
+    toPrefixes: ["/corpus", "/storage", "/overview", "/vault"],
+  },
+  {
+    id: "attention",
+    fromPrefixes: ["/attention", "/notify"],
+    toPrefixes: ["/attention", "/overview"],
+  },
+  {
+    id: "analysis",
+    fromPrefixes: ["/analysis"],
+    toPrefixes: ["/analysis", "/evolution", "/overview", "/memories"],
+  },
+  {
+    id: "key-results",
+    fromPrefixes: ["/key-results"],
+    toPrefixes: ["/key-results", "/projects", "/overview", "/rooms"],
+  },
+  {
+    id: "streams",
+    fromPrefixes: ["/streams", "/goals"],
+    toPrefixes: ["/streams", "/projects", "/overview", "/key-results"],
+  },
+  // `03` §6.2(2) / §6.2 table footnotes: cross-domain sub-path refinements (union on top).
+  {
+    id: "project-delivery-artifact-extra",
+    fromPrefixes: [],
+    patterns: [/^\/projects(?:\/|$)[^?]*\b(?:deliveries|artifacts)\b/],
+    toPrefixes: ["/artifacts"],
+  },
+  {
+    id: "project-kr-detail-extra",
+    fromPrefixes: [],
+    patterns: [/^\/projects(?:\/|$)[^?]*\b(?:key-results|proposals)\b/],
+    toPrefixes: ["/key-results"],
+  },
+  {
+    id: "one-self-model-config-extra",
+    fromPrefixes: [],
+    patterns: [/^\/(?:companion|one-self)(?:\/|$)[^?]*(?:model|config|pref)/i],
+    toPrefixes: ["/settings"],
+  },
+]);
+
+/** Alias names for callers importing rule tables under common names. */
+export const CACHE_INVALIDATION_RULES = CACHE_PREFIX_INVALIDATION_RULES;
+export const PREFIX_INVALIDATION_RULES = CACHE_PREFIX_INVALIDATION_RULES;
+
+/** `03` §6.2(3) wider safe fallback for unmapped write paths. */
+export const CACHE_FALLBACK_INVALIDATION_PREFIXES: readonly string[] = Object.freeze([
+  "/overview",
+  "/projects",
+  "/sessions",
+  "/bots",
+  "/one-self",
+]);
+
+function normalizeRulePrefix(prefix: string): string {
+  let p = prefix.trim();
+  if (!p) return "";
+  if (!p.startsWith("/")) p = `/${p}`;
+  while (p.length > 1 && p.endsWith("/")) p = p.slice(0, -1);
+  return p;
+}
+
+function normalizeRulePathname(prefixOrKey: string): string {
+  let s = String(prefixOrKey ?? "").trim();
+  s = s.replace(/^[a-z][a-z0-9+.-]*:\/\/[^/]+/i, "");
+  const qIdx = s.search(/[?#]/);
+  if (qIdx >= 0) s = s.slice(0, qIdx);
+  return normalizeRulePrefix(s);
+}
+
+/** Segment-boundary prefix match (`/projects` matches `/projects`, `/projects/1`, `/projects?x=1`). */
+export function matchesCacheKeyPrefix(key: string, prefix: string): boolean {
+  const p = normalizeRulePrefix(prefix);
+  if (!p || !key) return false;
+  if (key === p) return true;
+  if (key.startsWith(`${p}?`) || key.startsWith(`${p}#`)) return true;
+  return key.startsWith(`${p}/`);
+}
+
+function ruleMatchesPathname(rule: CachePrefixInvalidationRule, pathname: string): boolean {
+  for (const from of rule.fromPrefixes) {
+    const p = normalizeRulePrefix(from);
+    if (p && (pathname === p || pathname.startsWith(`${p}/`))) return true;
+  }
+  if (rule.patterns) {
+    for (const re of rule.patterns) {
+      re.lastIndex = 0;
+      if (re.test(pathname)) return true;
+    }
+  }
+  return false;
+}
+
+interface ResolvedRuleMatch {
+  readonly prefixes: readonly string[];
+  readonly ownDomainPrefixes: readonly string[];
+  readonly matchedAny: boolean;
+}
+
+function matchRulesForPath(pathname: string, rules: readonly CachePrefixInvalidationRule[]): ResolvedRuleMatch {
+  const targets = new Set<string>();
+  const ownDomains = new Set<string>();
+  let matchedAny = false;
+
+  for (const rule of rules) {
+    if (!ruleMatchesPathname(rule, pathname)) continue;
+    matchedAny = true;
+    for (const to of rule.toPrefixes) {
+      const t = normalizeRulePrefix(to);
+      if (t) targets.add(t);
+    }
+    // Own-domain in-flight cleanup only uses direct route prefix matches (not cross-domain fan-out).
+    for (const from of rule.fromPrefixes) {
+      const p = normalizeRulePrefix(from);
+      if (p && (pathname === p || pathname.startsWith(`${p}/`))) ownDomains.add(p);
+    }
+  }
+
+  if (!matchedAny) {
+    return {
+      prefixes: CACHE_FALLBACK_INVALIDATION_PREFIXES,
+      ownDomainPrefixes: [`/${(pathname.split("/").filter(Boolean)[0] ?? "").toLowerCase()}`],
+      matchedAny: false,
+    };
+  }
+  return {
+    prefixes: [...targets],
+    ownDomainPrefixes: ownDomains.size > 0 ? [...ownDomains] : [`/${pathname.split("/").filter(Boolean)[0] ?? ""}`],
+    matchedAny: true,
+  };
+}
+
+/**
+ * Pure resolution: given a route prefix or full key (`/settings/theme`, `projects/p1`, ...) and
+ * optional custom rule table, returns deduplicated cache key prefixes to invalidate. Pure
+ * over `(prefixOrKey, rules)` — never reads or mutates the live cache maps.
+ */
+export function resolveCacheInvalidation(
+  prefixOrKey: string,
+  rules: readonly CachePrefixInvalidationRule[] = CACHE_PREFIX_INVALIDATION_RULES,
+): readonly string[] {
+  const pathname = normalizeRulePathname(prefixOrKey);
+  if (!pathname) return rules === CACHE_PREFIX_INVALIDATION_RULES ? CACHE_FALLBACK_INVALIDATION_PREFIXES : [];
+  return matchRulesForPath(pathname, rules).prefixes;
+}
+
+/** Backward-compatible invalidation mapping entry used by `api.ts` and existing tests. */
+export function resolveSuperfishInvalidationPrefixes(path: string): readonly string[] {
+  return resolveCacheInvalidation(path);
+}
+
+/**
+ * Imperatively invalidate cache entries (and by default matching in-flight reads) under the
+ * given cache key prefix or list of prefixes, bumping `cacheEpoch` so pre-invalidation GETs
+ * cannot write back and notifying every live subscriber of matching keys immediately.
+ */
+export function invalidateByPrefix(
+  prefixOrPrefixes: string | readonly string[],
+  options?: { readonly dropInFlight?: boolean },
+): readonly string[] {
+  const raw = typeof prefixOrPrefixes === "string" ? [prefixOrPrefixes] : prefixOrPrefixes;
+  const prefixes: string[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    const p = normalizeRulePrefix(String(item ?? ""));
+    if (p && !seen.has(p)) {
+      seen.add(p);
+      prefixes.push(p);
+    }
+  }
+  if (prefixes.length === 0) return prefixes;
+
   cacheEpoch += 1;
+  const dropInFlight = options?.dropInFlight !== false;
   const touched = new Set<string>();
 
-  // A read started before this write must not be reused by a subscriber's
-  // revalidation, nor be allowed to repopulate the cache afterwards.
-  for (const key of [...inFlight.keys()]) {
-    if (prefixes.some((prefix) => keyMatchesPrefix(key, prefix))) inFlight.delete(key);
+  if (dropInFlight) {
+    for (const key of [...inFlight.keys()]) {
+      if (prefixes.some((p) => matchesCacheKeyPrefix(key, p))) inFlight.delete(key);
+    }
   }
   for (const key of [...cacheEntries.keys()]) {
-    if (prefixes.some((prefix) => keyMatchesPrefix(key, prefix))) {
+    if (prefixes.some((p) => matchesCacheKeyPrefix(key, p))) {
       cacheEntries.delete(key);
       touched.add(key);
     }
   }
   for (const key of cacheListeners.keys()) {
-    if (prefixes.some((prefix) => keyMatchesPrefix(key, prefix))) {
+    if (prefixes.some((p) => matchesCacheKeyPrefix(key, p))) touched.add(key);
+  }
+  for (const key of touched) notifySuperfishCache(key);
+  return prefixes;
+}
+
+const warnedUnmappedHeads = new Set<string>();
+
+/**
+ * Write-after invalidation (`api.ts` calls this after any successful non-GET request):
+ *  - Cached entries and live SWR subscribers are invalidated across the full rule-table target set
+ *    (plus sub-path extras), so users never keep looking at deleted/renamed items.
+ *  - In-flight promises are detached only for the request's own domain prefixes (`ownDomainPrefixes`)
+ *    to preserve unrelated domains' shared in-flight reads (`o02` BUG-FE1 contract); `cacheEpoch` is
+ *    still bumped so ANY pre-write in-flight response cannot write its stale payload back.
+ *  - Unmapped paths get the wider `CACHE_FALLBACK_INVALIDATION_PREFIXES` and a once-per-domain dev warning.
+ */
+export function invalidateSuperfishByMutation(path: string): readonly string[] {
+  const pathname = normalizeRulePathname(path);
+  const match = matchRulesForPath(pathname, CACHE_PREFIX_INVALIDATION_RULES);
+  const prefixes = match.prefixes;
+  cacheEpoch += 1;
+  const touched = new Set<string>();
+
+  for (const key of [...inFlight.keys()]) {
+    if (match.ownDomainPrefixes.some((p) => matchesCacheKeyPrefix(key, p))) inFlight.delete(key);
+  }
+  for (const key of [...cacheEntries.keys()]) {
+    if (prefixes.some((p) => matchesCacheKeyPrefix(key, p))) {
+      cacheEntries.delete(key);
       touched.add(key);
     }
   }
+  for (const key of cacheListeners.keys()) {
+    if (prefixes.some((p) => matchesCacheKeyPrefix(key, p))) touched.add(key);
+  }
   for (const key of touched) notifySuperfishCache(key);
+
+  if (!match.matchedAny) {
+    const head = (pathname.split("/").filter(Boolean)[0] ?? "").toLowerCase();
+    try {
+      const env = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.NODE_ENV;
+      if (env !== "production" && head && !warnedUnmappedHeads.has(head)) {
+        warnedUnmappedHeads.add(head);
+        console.warn(`[SuperFish cache] 写接口未配置精确失效规则，已执行宽失效：${pathname}`);
+      }
+    } catch {
+      // Diagnostics must never affect cache correctness.
+    }
+  }
   return prefixes;
 }
 
