@@ -264,7 +264,7 @@ const COMMAND_COLUMNS = [
 /** Pure synchronous SQL audit insert (safe inside an outer immediate transaction). */
 export function insertAuditRowSql(db: SqlDatabase, entry: GovernanceAuditEntry, tsIso: string): { auditId: string } {
   const auditId = nextId("audit");
-  db.prepare(`
+  const written = db.prepare(`
     INSERT INTO sf_audit (
       audit_id, ts, actor_kind, actor_id, action, target_kind, target_id,
       decision, reason, trace_id, event_id, on_behalf_of, recorded_by, delegation_ref
@@ -274,6 +274,7 @@ export function insertAuditRowSql(db: SqlDatabase, entry: GovernanceAuditEntry, 
     entry.decision, entry.reason, entry.traceId, entry.eventId ?? null,
     entry.onBehalfOf ?? null, entry.recordedBy ?? "dsh-superfish", entry.delegationRef ?? null,
   );
+  if (Number(written.changes) !== 1) throw new ApprovalTicketError("AUDIT_NOT_WRITTEN");
   return { auditId };
 }
 
@@ -317,6 +318,7 @@ function insertEventSql(
       event_id, ts, type, payload, cause_event_id, refs, schema, trace, prev_hash, hash, actor, subject
     ) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)
   `).run(eventId, input.tsIso, input.type, payload, refs, EVENT_SCHEMA, trace, prevHash, hash, actor, subject);
+  if (Number(res.changes) !== 1) throw new ApprovalTicketError("EVENT_NOT_WRITTEN");
   const seq = Number(res.lastInsertRowid);
   const refStmt = db.prepare("INSERT OR IGNORE INTO sf_event_refs (event_seq, ref_kind, ref_id) VALUES (?, ?, ?)");
   for (const ref of input.refs) refStmt.run(seq, ref.kind, ref.id);
@@ -533,62 +535,100 @@ export class ApprovalTicketStore {
     });
   }
 
+  /** Both delivery paths compete for the very same pending -> consumed transition. */
+  private markConsumedTx(ticketId: string, humanActorId: string, nowIso: string, commandId: string): ApprovalTicketRecord {
+    if (typeof humanActorId !== "string" || humanActorId.trim().length === 0) {
+      throw new ApprovalTicketError("OWNER_ACTOR_REQUIRED");
+    }
+    const updated = this.db.prepare(`
+      UPDATE sf_capability_approval_tickets
+         SET status = 'consumed', decision = 'allow', close_reason = 'CONSUMED', closed_by_kind = 'human',
+             human_actor_id = ?, decided_at = ?, consumed_at = ?, execution_command_id = ?
+       WHERE id = ? AND status = 'pending' AND expires_at > ?
+    `).run(humanActorId, nowIso, nowIso, commandId, ticketId, nowIso);
+
+    if (Number(updated.changes) !== 1) {
+      const existing = this.get(ticketId);
+      throw new ApprovalTicketError(existing ? "TICKET_ALREADY_SETTLED" : "GRANT_REQUEST_NOT_FOUND");
+    }
+
+    const ticket = this.get(ticketId);
+    if (!ticket) throw new ApprovalTicketError("GRANT_REQUEST_NOT_FOUND");
+    return ticket;
+  }
+
+  private recordConsumptionTx(ticket: ApprovalTicketRecord, humanActorId: string, nowIso: string, mode: "direct" | "queued"): void {
+    insertAuditRowSql(this.db, {
+      actorKind: "human",
+      actorId: humanActorId,
+      action: "capability_approval_ticket_consume",
+      targetKind: "capability_approval_ticket",
+      targetId: ticket.id,
+      decision: "allow",
+      reason: "CONSUMED",
+      traceId: nextId("trace"),
+      onBehalfOf: mode === "direct" ? ticket.ownerId : "human:owner",
+      recordedBy: mode === "direct" ? "capability_pep" : "panel:human_gate",
+      delegationRef: mode === "direct" ? `human_gate:ticket_direct:${ticket.id}` : `human_gate:ticket_consume:${ticket.actionDigest.slice(0, 16)}`,
+    }, nowIso);
+    insertEventSql(this.db, {
+      type: "capability_approval_ticket.consumed",
+      actorId: humanActorId,
+      subjectId: ticket.id,
+      payload: Object.freeze({
+        ticketId: ticket.id,
+        actionDigest: ticket.actionDigest,
+        human_actor_id: humanActorId,
+        ...(mode === "direct" ? { executionMode: mode } : {}),
+      }),
+      refs: [{ kind: "capability_approval_ticket", id: ticket.id }],
+      tsIso: nowIso,
+    });
+  }
+
+  /**
+   * For the trusted PEP adapter after human approval and caller binding checks. A successful
+   * return must be durable before the handler runs; a nested savepoint is not a commit.
+   * No command is enqueued and a failed/interrupted handler must not reuse this ticket.
+   */
+  consumeForDirectExecution(input: {
+    readonly ticketId: string;
+    readonly expectedActionDigest: string;
+    readonly humanActorId: string;
+    readonly nowIso?: string;
+  }): ApprovalTicketRecord {
+    const { ticketId, expectedActionDigest, humanActorId } = input;
+    if (this.db.isTransaction) throw new ApprovalTicketError("DIRECT_CONSUME_REQUIRES_COMMIT");
+    return inImmediateTx(this.db, () => {
+      const nowIso = parseIsoStrict(input.nowIso ?? this.currentIso(), "nowIso");
+      const ticket = this.get(ticketId);
+      if (!ticket) throw new ApprovalTicketError("GRANT_REQUEST_NOT_FOUND");
+      if (ticket.status !== "pending" || ticket.expiresAt <= nowIso) throw new ApprovalTicketError("TICKET_ALREADY_SETTLED");
+      if (ticket.actionDigest !== expectedActionDigest || recomputeTicketActionDigest(ticket) !== ticket.actionDigest) {
+        throw new ApprovalTicketError("ACTION_DIGEST_MISMATCH");
+      }
+      // Migration 0046 requires a unique non-null execution ID, not a command row.
+      const consumed = this.markConsumedTx(ticketId, humanActorId, nowIso, `direct:${ticketId}`);
+      this.recordConsumptionTx(consumed, humanActorId, nowIso, "direct");
+      return consumed;
+    });
+  }
+
   /**
    * Pure synchronous CAS ticket consumption + persistent command enqueue + hash-chain/audit write.
    * MUST be called inside an outer `inImmediateTx(db, ...)`. Zero async work, zero model/file I/O.
    */
   consumeTicketAndEnqueueCommandTx(input: ConsumeAndEnqueueInput): { ticket: ApprovalTicketRecord; command: CapabilityExecutionCommandRecord } {
     const nowIso = parseIsoStrict(input.nowIso ?? this.currentIso(), "nowIso");
-    if (typeof input.humanActorId !== "string" || input.humanActorId.trim().length === 0) {
-      throw new ApprovalTicketError("OWNER_ACTOR_REQUIRED");
-    }
     const commandId = input.commandId ?? this.newCommandIdFn();
-    const updated = this.db.prepare(`
-      UPDATE sf_capability_approval_tickets
-         SET status = 'consumed', decision = 'allow', close_reason = 'CONSUMED', closed_by_kind = 'human',
-             human_actor_id = ?, decided_at = ?, consumed_at = ?, execution_command_id = ?
-       WHERE id = ? AND status = 'pending' AND expires_at > ?
-    `).run(input.humanActorId, nowIso, nowIso, commandId, input.ticketId, nowIso);
-
-    if (Number(updated.changes) !== 1) {
-      const existing = this.get(input.ticketId);
-      throw new ApprovalTicketError(existing ? "TICKET_ALREADY_SETTLED" : "GRANT_REQUEST_NOT_FOUND");
-    }
-
-    const ticket = this.get(input.ticketId);
-    if (!ticket) throw new ApprovalTicketError("GRANT_REQUEST_NOT_FOUND");
+    const ticket = this.markConsumedTx(input.ticketId, input.humanActorId, nowIso, commandId);
     this.db.prepare(`
       INSERT INTO sf_capability_execution_commands (
         command_id, ticket_id, action_digest, state, attempt_count,
         result_summary_json, error_code, created_at, updated_at
       ) VALUES (?, ?, ?, 'queued', 0, NULL, NULL, ?, ?)
     `).run(commandId, input.ticketId, ticket.actionDigest, nowIso, nowIso);
-
-    insertAuditRowSql(this.db, {
-      actorKind: "human",
-      actorId: input.humanActorId,
-      action: "capability_approval_ticket_consume",
-      targetKind: "capability_approval_ticket",
-      targetId: input.ticketId,
-      decision: "allow",
-      reason: "CONSUMED",
-      traceId: nextId("trace"),
-      onBehalfOf: "human:owner",
-      recordedBy: "panel:human_gate",
-      delegationRef: `human_gate:ticket_consume:${ticket.actionDigest.slice(0, 16)}`,
-    }, nowIso);
-    insertEventSql(this.db, {
-      type: "capability_approval_ticket.consumed",
-      actorId: input.humanActorId,
-      subjectId: input.ticketId,
-      payload: Object.freeze({
-        ticketId: input.ticketId,
-        actionDigest: ticket.actionDigest,
-        human_actor_id: input.humanActorId,
-      }),
-      refs: [{ kind: "capability_approval_ticket", id: input.ticketId }],
-      tsIso: nowIso,
-    });
+    this.recordConsumptionTx(ticket, input.humanActorId, nowIso, "queued");
 
     const command = this.getCommand(commandId);
     if (!command) throw new ApprovalTicketError("COMMAND_INSERT_FAILED");
