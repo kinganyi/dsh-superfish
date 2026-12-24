@@ -19,7 +19,7 @@ import {
   type InjectContextBundle,
 } from "../domain/vault-push.ts";
 import { inImmediateTx, type SqlDatabase } from "./sqlite-engine.ts";
-import { escapeLikePattern } from "./store-helpers.ts";
+import { escapeLikePattern, strOrNull } from "./store-helpers.ts";
 import type { VersionedFileStore } from "./versioned-file-store.ts";
 
 export interface MemoryFtsUnionResult {
@@ -112,6 +112,49 @@ export class ContextInjectionStore {
     this.files = deps.files;
     this.queryMemoryFtsUnion = deps.queryMemoryFtsUnion;
     this.bumpMemoryUtilityInTx = deps.bumpMemoryUtilityInTx;
+  }
+
+  /**
+   * Reads the BOT's real persona text for the KV-cache stable prefix (read-only).
+   *
+   * Authoritative source (verified against live data): the active `sf_bot_versions` row's
+   * `prompt_doc_id` → `sf_docs.path` → file under the data root. `sf_bots.persona_ref` is only a
+   * reference: when it names a known doc id/path (or a relative file under the data root) it is
+   * used as a fallback; opaque identifiers are ignored rather than pasted into the prompt.
+   * Any missing/unreadable path yields null (the prefix simply omits the persona line).
+   */
+  private readBotPersonaText(
+    botRow: Record<string, unknown>,
+    versionRow: Record<string, unknown> | undefined,
+  ): string | null {
+    const readDocPath = (rawPath: unknown): string | null => {
+      const path = strOrNull(rawPath);
+      if (!path) return null;
+      try {
+        const text = this.files.readText(path);
+        return typeof text === "string" && text.trim().length > 0 ? text : null;
+      } catch {
+        return null;
+      }
+    };
+
+    let text: string | null = null;
+    const promptDocId = versionRow ? strOrNull(versionRow.prompt_doc_id) : null;
+    if (promptDocId) {
+      const doc = this.controlDb.prepare("SELECT path FROM sf_docs WHERE doc_id = ?").get(promptDocId);
+      if (doc) text = readDocPath(doc.path);
+    }
+    if (!text) {
+      const ref = strOrNull(botRow.persona_ref);
+      if (ref) {
+        const doc = this.controlDb
+          .prepare("SELECT path FROM sf_docs WHERE doc_id = ? OR path = ? LIMIT 1")
+          .get(ref, ref);
+        if (doc) text = readDocPath(doc.path);
+        if (!text) text = readDocPath(ref);
+      }
+    }
+    return text;
   }
 
   assembleInjectContext(params: {
@@ -402,6 +445,7 @@ export class ContextInjectionStore {
 
     return buildKvCacheSafePrompt({
       botName: String(bot.name),
+      personaExcerpt: this.readBotPersonaText(bot, ver),
       whenText: ver ? String(ver.when_text ?? "") : "",
       expectedText: ver ? String(ver.expected_text ?? "") : "",
       avoidText: ver ? String(ver.avoid_text ?? "") : "",

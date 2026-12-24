@@ -115,6 +115,50 @@ export class FunctionAdmissionError extends Error {
   }
 }
 
+/**
+ * Machine-readable error code raised when a mount is requested for a Function that is not
+ * effectively published: `sf_functions.status = 'published'` AND the current revision
+ * (`sf_functions.current_revision_id` → `sf_function_revisions.status = 'published'`) are both
+ * required before any NEW active mount row may be created (P0-10 / SEC-T09).
+ */
+export const FUNCTION_NOT_PUBLISHED_CODE = "FUNCTION_NOT_PUBLISHED";
+/** Alias of {@link FUNCTION_NOT_PUBLISHED_CODE} for callers that match the plan wording verbatim. */
+export const FUNCTION_NOT_PUBLISHED = FUNCTION_NOT_PUBLISHED_CODE;
+
+/** Resolved publication state of a Function at mount time. */
+export interface FunctionMountPublishState {
+  readonly functionId: string;
+  readonly functionStatus: string;
+  readonly currentRevisionId: string | null;
+  readonly revisionStatus: string | null;
+  readonly published: boolean;
+}
+
+/**
+ * Raised by `M2BotsFunctionsStore.mountBotFunction` when a new mount targets a Function that is
+ * not effectively published. Carries `code = 'FUNCTION_NOT_PUBLISHED'` so callers/tests can map
+ * it without parsing the message; the transaction rolls back and no mount row is written.
+ */
+export class FunctionNotPublishedError extends Error {
+  readonly code: string = FUNCTION_NOT_PUBLISHED_CODE;
+  readonly functionId: string;
+  readonly functionStatus: string;
+  readonly currentRevisionId: string | null;
+  readonly revisionStatus: string | null;
+
+  constructor(state: FunctionMountPublishState, detail?: string) {
+    super(
+      `${FUNCTION_NOT_PUBLISHED_CODE}: ${detail ?? "Function is not published; only published Functions with a published current revision may be mounted"}`
+        + ` (functionId=${state.functionId}, status=${state.functionStatus}, currentRevisionStatus=${state.revisionStatus ?? "missing"})`,
+    );
+    this.name = "FunctionNotPublishedError";
+    this.functionId = state.functionId;
+    this.functionStatus = state.functionStatus;
+    this.currentRevisionId = state.currentRevisionId;
+    this.revisionStatus = state.revisionStatus;
+  }
+}
+
 /** Same non-empty prediction rule as submit (extracted so publish and submit can never drift). */
 function hasNonEmptyPredictionObject(raw: unknown): boolean {
   if (raw === null || raw === undefined || typeof raw !== "object" || Array.isArray(raw)) return false;
@@ -1173,21 +1217,98 @@ export class M2BotsFunctionsStore {
 
   // ── Mount / Unmount BOT x Function ────────────────────────────────────────
 
-  mountBotFunction(botId: string, functionId: string, note: string, actorId: string): boolean {
-    const bot = this.db.prepare("SELECT bot_id FROM sf_bots WHERE bot_id = ?").get(botId);
-    const fn = this.db.prepare("SELECT function_id FROM sf_functions WHERE function_id = ?").get(functionId);
-    if (!bot || !fn) return false;
-    const already = this.db
-      .prepare("SELECT bot_id FROM sf_bot_functions WHERE bot_id = ? AND function_id = ? AND unmounted_at IS NULL")
-      .get(botId, functionId);
-    if (already) return true;
-    this.db
+  /** Read the Function + current-revision publication state used by the mount hard guard. */
+  private readFunctionMountPublishState(functionId: string): FunctionMountPublishState | null {
+    const row = this.db
       .prepare(
-        `INSERT INTO sf_bot_functions (bot_id, function_id, mounted_at, mounted_by, note)
-         VALUES (?, ?, ?, ?, ?)`,
+        `SELECT f.function_id, f.status AS function_status, f.current_revision_id, r.status AS revision_status
+           FROM sf_functions f
+           LEFT JOIN sf_function_revisions r ON r.revision_id = f.current_revision_id
+          WHERE f.function_id = ?`,
       )
-      .run(botId, functionId, nowIso(), actorId, note);
-    return true;
+      .get(functionId);
+    if (!row) return null;
+    const functionStatus = String(row.function_status ?? "");
+    const currentRevisionId = strOrNull(row.current_revision_id);
+    const revisionStatus = strOrNull(row.revision_status);
+    return {
+      functionId: String(row.function_id),
+      functionStatus,
+      currentRevisionId,
+      revisionStatus,
+      published:
+        functionStatus === "published"
+        && currentRevisionId !== null
+        && revisionStatus === "published",
+    };
+  }
+
+  /**
+   * Narrow bootstrap exemption for the shipped first-run factory preset ONLY.
+   *
+   * A brand-new empty database is seeded once by `applyFactoryPresetOnFirstRun()` (actor
+   * `"factory-preset"`): it intentionally mounts three NOT-yet-published role functions
+   * (security-audit: review, release-canary: draft, delivery-retro: draft) alongside the five
+   * published ones — that contract is locked by the existing factory-preset verification suite.
+   * Existing databases are never touched by that path (it is a no-op once any bot/function exists
+   * or once the `factory_preset_v1` marker is present).
+   *
+   * The exemption is derived from persisted rows inside the same immediate transaction — not from
+   * the caller-supplied `actorId` alone — so an owner API call passing `actor="factory-preset"`
+   * can never widen it:
+   *   - the `factory_preset_v1` marker is still absent (first-run seeding is in progress);
+   *   - the BOT row was created by `factory-preset`;
+   *   - the Function's `create` op was recorded with actor `factory-preset`;
+   *   - the Function is owned by that very BOT (`owner_bot_id = bot_id`).
+   * After the preset transaction commits the marker exists and every new unpublished mount is
+   * hard-rejected with FUNCTION_NOT_PUBLISHED.
+   */
+  private isFactoryPresetBootstrapMount(botId: string, functionId: string, actorId: string): boolean {
+    if (actorId !== "factory-preset") return false;
+    const marker = this.db
+      .prepare("SELECT 1 AS hit FROM sf_settings_kv WHERE key = 'factory_preset_v1' LIMIT 1")
+      .get();
+    if (marker) return false;
+    const bot = this.db.prepare("SELECT created_by FROM sf_bots WHERE bot_id = ?").get(botId);
+    if (!bot || String(bot.created_by ?? "") !== "factory-preset") return false;
+    const fn = this.db.prepare("SELECT owner_bot_id FROM sf_functions WHERE function_id = ?").get(functionId);
+    if (!fn || String(fn.owner_bot_id ?? "") !== botId) return false;
+    const createOp = this.db
+      .prepare(
+        "SELECT 1 AS hit FROM sf_function_ops WHERE function_id = ? AND op = 'create' AND actor = 'factory-preset' LIMIT 1",
+      )
+      .get(functionId);
+    return Boolean(createOp);
+  }
+
+  mountBotFunction(botId: string, functionId: string, note: string, actorId: string): boolean {
+    return inImmediateTx(this.db, () => {
+      const bot = this.db.prepare("SELECT bot_id FROM sf_bots WHERE bot_id = ?").get(botId);
+      const fn = this.db.prepare("SELECT function_id FROM sf_functions WHERE function_id = ?").get(functionId);
+      if (!bot || !fn) return false;
+      const already = this.db
+        .prepare("SELECT bot_id FROM sf_bot_functions WHERE bot_id = ? AND function_id = ? AND unmounted_at IS NULL")
+        .get(botId, functionId);
+      // An already-active mount is an idempotent no-op: legacy non-published mount rows stay as-is
+      // (never deleted) and this call creates no new mount.
+      if (already) return true;
+
+      // P0-10 hard guard: validate the Function + current-revision publication state inside the
+      // same immediate transaction before inserting any new mount row.
+      const publishState = this.readFunctionMountPublishState(functionId);
+      if (!publishState) return false;
+      if (!publishState.published && !this.isFactoryPresetBootstrapMount(botId, functionId, actorId)) {
+        throw new FunctionNotPublishedError(publishState);
+      }
+
+      this.db
+        .prepare(
+          `INSERT INTO sf_bot_functions (bot_id, function_id, mounted_at, mounted_by, note)
+           VALUES (?, ?, ?, ?, ?)`,
+        )
+        .run(botId, functionId, nowIso(), actorId, note);
+      return true;
+    });
   }
 
   unmountBotFunction(botId: string, functionId: string, actorId: string): boolean {

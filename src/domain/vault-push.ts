@@ -331,12 +331,48 @@ export function resolveInjectMemoryScopeLabel(scopeKind?: string | null): string
   return scopeKind!.trim();
 }
 
+/** Hard cap (Unicode code points) for the persona excerpt embedded in the KV-cache static prefix. */
+export const PERSONA_EXCERPT_MAX_CHARS = 400;
+
+/**
+ * Normalizes a BOT persona text into one deterministic single-line excerpt bounded to
+ * `maxChars` code points (default {@link PERSONA_EXCERPT_MAX_CHARS}).
+ *
+ * The excerpt sits in the KV-cache stable prefix next to the BOT name, so it must be:
+ *  - plain single-line text (markdown heading markers stripped, whitespace collapsed);
+ *  - bounded (an oversized persona doc can never bloat or destabilize the prefix);
+ *  - deterministic for identical input (truncation appends a single ellipsis).
+ * Returns null for non-string or blank input.
+ */
+export function normalizePersonaExcerpt(
+  raw: unknown,
+  maxChars: number = PERSONA_EXCERPT_MAX_CHARS,
+): string | null {
+  if (typeof raw !== "string") return null;
+  const cap = Number.isFinite(maxChars) && maxChars > 0 ? Math.floor(maxChars) : PERSONA_EXCERPT_MAX_CHARS;
+  const collapsed = raw
+    .replace(/^\uFEFF/, "")
+    .replace(/\r\n?/g, "\n")
+    .split("\n")
+    .map((line) => line.trim().replace(/^#{1,6}\s+/, "").replace(/\s+/g, " ").trim())
+    .filter((line) => line.length > 0)
+    .join(" ")
+    .trim();
+  if (collapsed.length === 0) return null;
+  const points = Array.from(collapsed);
+  if (points.length <= cap) return collapsed;
+  if (cap <= 1) return points.slice(0, cap).join("");
+  return `${points.slice(0, cap - 1).join("")}…`;
+}
+
 /**
  * Assembles KV-Cache-friendly prompt prefix + dynamic context suffix.
  * Static prefix is strictly invariant across turns for the same BOT + mounted functions!
  */
 export function buildKvCacheSafePrompt(params: {
   readonly botName: string;
+  /** Bounded persona excerpt placed in the stable prefix next to the BOT name (optional, backward compatible). */
+  readonly personaExcerpt?: string | null;
   readonly whenText: string;
   readonly expectedText: string;
   readonly avoidText: string;
@@ -354,8 +390,10 @@ export function buildKvCacheSafePrompt(params: {
   }>;
   readonly excludedPrivateCount: number;
 }): InjectContextBundle {
+  const personaExcerpt = normalizePersonaExcerpt(params.personaExcerpt);
   const staticLines = [
     `# SuperFish BOT 身份：${params.botName}`,
+    personaExcerpt ? `- 人设与口吻：${personaExcerpt}` : "",
     params.whenText ? `- 适用场景：${params.whenText}` : "",
     params.expectedText ? `- 期望产出：${params.expectedText}` : "",
     params.avoidText ? `- 红线禁忌${params.avoidFrozen ? "（已冻结）" : ""}：${params.avoidText}` : "",
