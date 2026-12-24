@@ -21,6 +21,7 @@ import {
 import { isEvolutionProposalKind, uniqueProposalTags } from "../domain/decision-evolution.ts";
 import type { EngineForTools } from "../domain/engine.ts";
 import { isToolCarrier } from "../domain/bots-functions.ts";
+import { redactCorpusText } from "../domain/redact.ts";
 import {
   AI_REMEMBER_ALLOWED_KINDS,
   defaultDecayClassForMemoryKind,
@@ -224,6 +225,7 @@ export function buildMemoryToolDefinitions(
             "AI 工具禁止写入 session 级记忆",
           );
         }
+        let normalizedScopeId = scopeRes.scopeId;
         if (scopeRes.scopeKind === "project") {
           const projectCheck = deps.engine.getProjectDetail(scopeRes.scopeId);
           if (!projectCheck.ok) {
@@ -233,6 +235,9 @@ export function buildMemoryToolDefinitions(
               `指定的项目作用域 '${scopeRes.scopeId}' 不存在或未登记，禁止凭空写入伪造项目 ID`,
             );
           }
+          // Normalize caller-supplied project key to canonical `prj_...` internal ID so
+          // downstream queries grouping by `scope_id` never split key vs internal ID.
+          normalizedScopeId = projectCheck.data.project.projectId;
         }
         if (scopeRes.scopeKind === "role") {
           const fnCheck = deps.engine.getFunctionDetail(scopeRes.scopeId);
@@ -245,21 +250,24 @@ export function buildMemoryToolDefinitions(
           }
         }
 
-        const title = typeof args.title === "string" ? args.title.trim() : "";
-        const body = typeof args.body === "string" ? args.body.trim() : "";
-        if (!title) {
+        const rawTitle = typeof args.title === "string" ? args.title.trim() : "";
+        const rawBody = typeof args.body === "string" ? args.body.trim() : "";
+        if (!rawTitle) {
           return toolErrorResponse("superfish_remember", "INVALID_MEMORY_TITLE", "记忆标题不能为空");
         }
-        if (!body) {
+        if (!rawBody) {
           return toolErrorResponse("superfish_remember", "INVALID_MEMORY_BODY", "记忆正文不能为空");
         }
 
-        // v2.9 memory admission hard gates: every scope (direct write AND role proposal) first
-        // passes the server-side size/structure gates; failure returns an explicit code and writes
-        // zero rows. Size is checked first so an over-limit body reports ADMISSION_SIZE_FAILED
-        // (the structure gate ALSO enforces the same byte ceiling, but the size code is the
-        // actionable one for oversized input); credential-shaped content reports
-        // ADMISSION_STRUCTURE_FAILED.
+        // P0-08 dual-gate policy: AI memory notes may casually quote a password or token from
+        // chat, so the tool auto-redacts title/body/tags BEFORE size/structure gates and before
+        // persistence. Structure/size gates then validate the clean text (byte ceilings use
+        // cleanBody bytes), keeping plaintext credentials out of `mem_entries`.
+        const titleRedaction = redactCorpusText(rawTitle, 0);
+        const bodyRedaction = redactCorpusText(rawBody, 0);
+        const title = titleRedaction.storedText.trim();
+        const body = bodyRedaction.storedText.trim();
+
         const sizeGate = evaluateSizeGate({ kind: rawKind, body });
         if (sizeGate.status !== "pass") {
           return toolErrorResponse(
@@ -277,7 +285,24 @@ export function buildMemoryToolDefinitions(
           );
         }
 
-        const tags = uniqueProposalTags(args.tags, 20);
+        let tagsRedactedCount = 0;
+        const tagsInput = Array.isArray(args.tags)
+          ? args.tags.map((tag) => {
+              if (typeof tag !== "string") return tag;
+              const r = redactCorpusText(tag, 0);
+              tagsRedactedCount += r.redactedCount;
+              return r.storedText;
+            })
+          : args.tags;
+        const tags = uniqueProposalTags(tagsInput, 20);
+        const redactedCount =
+          titleRedaction.redactedCount + bodyRedaction.redactedCount + tagsRedactedCount;
+        const privateKeyDetected = bodyRedaction.matchedRules.some(
+          (name) => name === "private_key" || name === "private_key_orphan" || name === "private_key_bare",
+        );
+        const securityNotice = privateKeyDetected
+          ? "私钥不宜存入记忆，请改用密码与凭证库加密保管"
+          : undefined;
         const supersedesEntryId =
           typeof args.supersedesEntryId === "string" && args.supersedesEntryId.trim().length > 0
             ? args.supersedesEntryId.trim()
@@ -326,6 +351,8 @@ export function buildMemoryToolDefinitions(
             scopeId: scopeRes.scopeId,
             readyState: proposed.data.readyState,
             title,
+            redactedCount,
+            ...(securityNotice ? { notice: securityNotice } : {}),
             recordedBy: "tool:superfish_remember",
             delegationRef: actor.delegationRef,
             message: "共享 role 域记忆已提交确认准入，尚未生效；你可在「待拍板」处理。",
@@ -337,7 +364,7 @@ export function buildMemoryToolDefinitions(
 
         const writeRes = deps.engine.writeMemory({
           scopeKind: scopeRes.scopeKind,
-          scopeId: scopeRes.scopeId,
+          scopeId: normalizedScopeId,
           botId: boundBotId,
           sessionUid: actor.sessionUid,
           kind: rawKind,
@@ -384,6 +411,8 @@ export function buildMemoryToolDefinitions(
           scopeKind: writeRes.data.entry.scopeKind,
           scopeId: writeRes.data.entry.scopeId,
           kind: writeRes.data.entry.kind,
+          redactedCount,
+          ...(securityNotice ? { notice: securityNotice } : {}),
           affectedFunctionIds: writeRes.data.affectedFunctionIds ?? [],
           recordedBy: "tool:superfish_remember",
           delegationRef: actor.delegationRef,

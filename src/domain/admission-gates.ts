@@ -9,7 +9,7 @@
  * Semantics are aligned to the legacy authority on purpose — do not invent new rules here:
  *
  *   structure     kind must be a known memory kind; title 1–200 chars; body 1–16 KiB (procedure up to
- *                 32 KiB); and NO credential-looking content (`-----BEGIN`, `sk-`, 32+ hex run).
+ *                 32 KiB); and NO unredacted credential content (detected via `redact.ts` rules).
  *   size          per-kind byte ceiling plus the per-scope quota check.
  *   replay        EVIDENCE-BASED. "Passed" means the replay command's stdout digest matched
  *                 byte-for-byte. This module cannot run a replay itself; without evidence the gate
@@ -20,6 +20,7 @@
  *
  * Layer discipline: pure domain, zero `@deepseek-ai/*` imports, no I/O, no clock, fully unit-testable.
  */
+import { containsUnredactedCredential, redactCorpusText } from "./redact.ts";
 
 /** Outcome of one gate. `not_run` is a first-class state — never fold it into `pass`. */
 export type GateStatus = "pass" | "fail" | "not_run";
@@ -74,12 +75,16 @@ export const TITLE_MAX_CHARS = 200;
 /** Default per-scope memory quota, aligned with the legacy `memory_quota["role"]`. */
 export const DEFAULT_SCOPE_QUOTA = 500;
 
-/** Credential-shaped content that must never enter the memory store. */
-const SUSPICIOUS_PATTERNS: readonly RegExp[] = [
-  /-----BEGIN/,
-  /sk-/,
-  /[0-9a-fA-F]{32,}/,
-];
+/**
+ * Active-write helper for callers that prefer auto-redacting text before persisting.
+ * Pure function: never mutates inputs and preserves surrounding non-secret prose.
+ * The structure gate itself rejects unredacted credentials via `containsUnredactedCredential`,
+ * keeping the original rejection reason while no longer false-positiving on `sk-learn` or hashes.
+ */
+export function redactMemoryTextForWrite(text: string): string {
+  if (typeof text !== "string" || text.length === 0) return "";
+  return redactCorpusText(text, 0).storedText;
+}
 
 function bodyLimitFor(kind: string): number {
   return kind === "procedure" ? PROCEDURE_BODY_LIMIT_BYTES : DEFAULT_BODY_LIMIT_BYTES;
@@ -126,10 +131,8 @@ export function evaluateStructureGate(params: {
     return { status: "fail", detail: `正文长度需在 1–${String(limit)} 字节之间（当前 ${String(bodyBytes)} 字节）` };
   }
 
-  for (const pattern of SUSPICIOUS_PATTERNS) {
-    if (pattern.test(params.body) || pattern.test(title)) {
-      return { status: "fail", detail: "疑似凭证：内容包含密钥或访问令牌，请删除后再试" };
-    }
+  if (containsUnredactedCredential(params.body) || containsUnredactedCredential(title)) {
+    return { status: "fail", detail: "疑似凭证：内容包含密钥或访问令牌，请删除后再试" };
   }
 
   return { status: "pass", detail: "结构检查通过" };
