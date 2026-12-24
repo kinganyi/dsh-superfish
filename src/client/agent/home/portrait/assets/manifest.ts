@@ -88,9 +88,9 @@ export const FINAL_PORTRAIT_ALLOWED_ASSETS: readonly FinalPortraitAssetEntry[] =
     sourceType: 'owner-created',
     width: 1280,
     height: 1048,
-    sha256: 'fa57ce4c46d34adb4cfed4d2377c60cdc1e4676a4ac501739b6cc67680efeda5',
+    sha256: 'ea107f1e20fe40290473937a11a9a68d3740c2bba2d2a2438a791e4c2aaac8ab',
     masterFile: 'logo-golden-whale.svg',
-    masterSha256: 'fa57ce4c46d34adb4cfed4d2377c60cdc1e4676a4ac501739b6cc67680efeda5',
+    masterSha256: 'ea107f1e20fe40290473937a11a9a68d3740c2bba2d2a2438a791e4c2aaac8ab',
   },
 ];
 
