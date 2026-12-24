@@ -4,7 +4,7 @@
 
 ## 环境
 
-- DeepSeek Harness（DSH）`>=0.3.0-rc.2 <0.4.0`（桌面端或 CLI profile 均可，跑完整测试需要宿主 Node）。
+- DeepSeek Harness（DSH）`>=0.3.0-rc.2 <0.5.0-0`（`0.3.0-rc.4` 稳定基线；`0.4.0-alpha.1` 已做兼容验证；桌面端或 CLI profile 均可，跑完整测试需要宿主 Node）。
 - Node `>=24.22.3`（需内置 `node:sqlite` 与 FTS5）。
 - 仓库无第三方运行时依赖，`git clone` 后不需要 `npm install`。
 

@@ -19,7 +19,9 @@ import {
   type WebServerPeerLike,
 } from "../src/host/panel-routes.ts";
 
-const T0 = Date.parse("2026-12-23T02:00:00.000Z");
+// Wall-clock inbox calls compare the proposal's TTL against Date.now(); use a moving test baseline
+// so the 24h proposal TTL does not expire merely because the suite runs on a later calendar day.
+const T0 = Date.now();
 const OWNER_PEER: WebServerPeerLike = { id: "human-peer-1", principal: { kind: "owner", id: "human-42" } };
 const PET_PEER: WebServerPeerLike = { id: "pet-peer-1", principal: { kind: "pet", id: "pet-1" } };
 const MEMBER_PEER: WebServerPeerLike = { id: "member-peer-1", principal: { kind: "member", id: "member-1" } };

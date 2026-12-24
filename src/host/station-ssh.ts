@@ -326,7 +326,7 @@ const REMOTE_FAILURE_MESSAGES: Readonly<Record<string, string>> = Object.freeze(
   STATION_WORKER_INSTALL_FAILED: "远端 worker 安装失败",
   STATION_ERR: "远端驻点脚本返回错误",
   NEED_NODE_EXE: "未找到可用的远端 Node（需要 >= 24.22.3），可在驻点高级设置中手填 nodeExe",
-  NEED_DSH_ENTRY: "未找到可用的远端 DSH 入口（0.3.0-rc.4），可在驻点高级设置中手填 dshEntry",
+  NEED_DSH_ENTRY: "未找到可用的远端 DSH 入口（0.3.0-rc.4 或 0.4.0-alpha.1），可在驻点高级设置中手填 dshEntry",
   INVALID_STATION_PROFILE_PATCH: "驻点 profile 补丁内容不合法",
   INVALID_STATION_CREDENTIALS_PATH: "远端凭据文件路径不是 USERPROFILE\\.dsh\\.credentials.yaml",
   INVALID_STATION_DSH_HOME: "驻点 DSH_HOME 必须是 <workDir>\\home",

@@ -144,6 +144,13 @@ flowchart TB
 
 ---
 
+## 2.11.1 兼容性更新（DSH 0.4.0-alpha.1，2026-12-24）
+
+- 适配 DSH `0.4.0-alpha.1`：实机验证加载、健康端点、已有会话/工具、三库、`workspace.json` v3 零丢失迁移与语料实时摄取；新事件 `environment/change` 与压缩检查点 `<compacted-summary>`/`<recent-messages>` 不会被误当人类对话写入语料/记忆。
+- 修复远端驻点/分身节点探测只接受 DSH `0.3.0-rc.4` 的问题：现在同时接受 `0.3.0-rc.4` 与 `0.4.0-alpha.1`，0.4 节点不再被误判为 `DSH_VERSION_MISMATCH`。
+- `engines.dsh` 调整为 `>=0.3.0-rc.2 <0.5.0-0`；SuperFish 配置键无需改名或增删。
+- 本版未发布到 npm（npm latest 仍为 `2.10.0`）。已知未实跑项：DSH 0.4 下的新建根会话实际拉起、`/compact` 实际触发与远端分身全链路；`0.3.0-rc.4` 仍是稳定基线。
+
 ## 2.11.0 新增功能（本地集成，尚未发布 npm）
 
 - 在「项目跟进 → 项目资料」找设备、工作区、依赖、文档、服务和产出。可以直接引用知识库、项目记忆、目标文档和交付物，在来源变更时核对更新。
@@ -157,7 +164,7 @@ flowchart TB
 
 ## 安装与上手
 
-**前置**：DeepSeek Harness（DSH）`0.3.0-rc.2` 或更新版本（`<0.4.0`）。
+**前置**：DeepSeek Harness（DSH）`>=0.3.0-rc.2 <0.5.0-0`（`0.3.0-rc.4` 为稳定基线；`0.4.0-alpha.1` 已做兼容验证）。
 
 ```sh
 dsh plugin --profile desktop add dsh-superfish
@@ -227,7 +234,7 @@ node scripts/verify-all.mjs --list
 
 ## 项目状态与路线
 
-- 当前版本 **2.11.0** 已合入本地 main（待重启验收），上一版本 **2.10.0** 已发布到 [npm](https://www.npmjs.com/package/dsh-superfish)（MIT）。
+- 当前版本 **2.11.1** 为 DSH `0.4.0-alpha.1` 兼容性更新（尚未发布到 npm）；npm 最新版本仍为 **2.10.0**（已发布到 [npm](https://www.npmjs.com/package/dsh-superfish)，MIT）。
 - 2.10.0 新增：全新空库首次启动自动出厂预置——9 个 BOT（超级肥鱼 + 8 个岗位）、9 份职能、4 个执行器入口、8 个模型决策器与后台任务预算 20，开箱即可使用。
 - 活跃开发中，功能集沿用 v3.1。
 - 规划中：开箱即用的演示数据与新手上手指引。

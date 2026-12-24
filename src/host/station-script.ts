@@ -233,7 +233,7 @@ function Test-NodeVersionSatisfies([string]$version) {
 
 function Test-DshVersionSatisfies([string]$version) {
   $v = ([string]$version).Trim()
-  if ($v -match '(?m)^v?0\.3\.0-rc\.4\s*$') { return $true }
+  if ($v -match '(?m)^v?(?:0\.3\.0-rc\.4|0\.4\.0-alpha\.1)\s*$') { return $true }
   return $false
 }
 

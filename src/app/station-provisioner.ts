@@ -43,6 +43,7 @@ export const STATION_WORKER_VERSION_FALLBACK = "1.0.0";
 export const STATION_TASK_TIMEOUT_MS = 900_000;
 export const STATION_WORKER_HEARTBEAT_MAX_AGE_MS = 120_000;
 export const STATION_MIN_NODE_VERSION = "24.22.3";
+/** Stable baseline version for station/avatar provisioning; 0.4.0-alpha.1 is also accepted. */
 export const STATION_REQUIRED_DSH_VERSION = "0.3.0-rc.4";
 
 const WORKER_VERSION_RE = /export\s+const\s+WORKER_VERSION\s*=\s*['"]([^'"]+)['"]/;
@@ -195,9 +196,9 @@ export function nodeVersionSatisfies(version: string): boolean {
   return major === 24 && minor === 22 && patch >= 3;
 }
 
-/** Only the 0.3.0-rc.4 DSH CLI line is accepted by this station phase. */
+/** Only DSH CLI versions validated for this station phase are accepted: 0.3.0-rc.4 and 0.4.0-alpha.1. */
 export function dshVersionSatisfies(version: string): boolean {
-  return /^v?0\.3\.0-rc\.4$/m.test(String(version ?? "").trim());
+  return /^v?(?:0\.3\.0-rc\.4|0\.4\.0-alpha\.1)$/.test(String(version ?? "").trim());
 }
 
 function trimTrailingSeparators(p: string): string {
@@ -538,7 +539,7 @@ export class StationProvisioner {
       const items: StationProbeCheckItem[] = [
         { name: "os", ok: isWindows, ...(isWindows ? {} : { code: code ?? "UNSUPPORTED_OS" }), detail: isWindows ? `Windows (${checks.os.name || "windows"})` : "仅支持 Windows 远端" },
         { name: "node", ok: nodeSatisfies, ...(nodeSatisfies ? {} : { code: "NODE_VERSION" }), detail: nodePath ? `${nodePath} ${nodeVersion}` : "未发现可用 Node（需 24.22.3 及以上）" },
-        { name: "dsh", ok: dshSatisfies, ...(dshSatisfies ? {} : { code: "DSH_VERSION" }), detail: dshPath ? `${dshPath} ${dshVersion}` : "未发现可用 DSH（需 0.3.0-rc.4）" },
+        { name: "dsh", ok: dshSatisfies, ...(dshSatisfies ? {} : { code: "DSH_VERSION" }), detail: dshPath ? `${dshPath} ${dshVersion}` : "未发现可用 DSH（需 0.3.0-rc.4 或 0.4.0-alpha.1）" },
         { name: "workDir", ok: !workDir.foreign && !workDir.unmanagedContent && !workDir.isReparse, detail: workDir.markerMine ? "已有本驻点标记" : workDir.foreign ? "属于其他驻点" : workDir.unmanagedContent ? "目录非空，无法确认归属" : "不存在或为空（待初始化）" },
         { name: "profile", ok: !(profile.exists && !profile.managed), detail: profile.exists ? (profile.managed ? "专用配置可用" : "存在同名配置但不受管理") : "尚不存在（待初始化）" },
         { name: "credentials", ok: credentials.exists, detail: credentials.exists ? "远端已有模型凭据" : "远端缺少模型凭据" },
@@ -579,11 +580,11 @@ export class StationProvisioner {
     } else if (!dshPath) {
       status = "needs_init";
       code = "NEED_DSH_ENTRY";
-      detail = "待初始化：未发现可用 DSH（需 0.3.0-rc.4）。请安装 DSH，或在「高级选项」中填写入口。";
+      detail = "待初始化：未发现可用 DSH（需 0.3.0-rc.4 或 0.4.0-alpha.1）。请安装 DSH，或在「高级选项」中填写入口。";
     } else if (!dshSatisfies) {
       status = "incompatible";
       code = "DSH_VERSION_MISMATCH";
-      detail = `不兼容：远端 DSH 版本 ${dshVersion || "（未知）"} 不符合要求，需要 0.3.0-rc.4。`;
+      detail = `不兼容：远端 DSH 版本 ${dshVersion || "（未知）"} 不符合要求，需要 0.3.0-rc.4 或 0.4.0-alpha.1。`;
     } else if (workDir.isReparse) {
       status = "incompatible";
       code = "STATION_UNSAFE_REPARSE";

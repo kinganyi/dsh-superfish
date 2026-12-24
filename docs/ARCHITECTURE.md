@@ -1,13 +1,13 @@
 # 技术架构
 
-> 适用版本：`dsh-superfish@2.11.0`（2.11.0 整合分支，2026-12-19）。
+> 适用版本：`dsh-superfish@2.11.1`（2026-12-24 DSH 0.4.0-alpha.1 兼容性更新）。
 > 本文给出整体架构、数据层、每个能力对应的模块与机制、权限模型与验证体系。
 
 ## 1. 形态与约束
 
 | 项 | 取值 |
 |---|---|
-| 宿主 | DeepSeek Harness（DSH）`>=0.3.0-rc.2 <0.4.0` |
+| 宿主 | DeepSeek Harness（DSH）`>=0.3.0-rc.2 <0.5.0-0`（`0.3.0-rc.4` 稳定基线；`0.4.0-alpha.1` 已做兼容验证） |
 | 运行时 | DSH 宿主 Node 进程；Node `>=24.22.3`（内置 `node:sqlite` + FTS5） |
 | 打包入口 | `lib/index.js`（宿主 ESM）· `lib/client.js`（浏览器 CJS）· `lib/corpus-worker.js`（语料写线程 ESM） |
 | 运行时依赖 | 无第三方 npm 依赖；`@deepseek-ai/*` 由宿主提供 |

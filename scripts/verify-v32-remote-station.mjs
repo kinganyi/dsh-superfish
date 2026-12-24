@@ -2905,6 +2905,10 @@ await test("T7. unit checks: versions, R1 patch, prompt cap/attachment/no dataUr
   eq(nodeVersionSatisfies("v25.0.0"), true);
   eq(nodeVersionSatisfies(""), false);
   eq(dshVersionSatisfies("0.3.0-rc.4"), true);
+  eq(dshVersionSatisfies("v0.4.0-alpha.1"), true);
+  eq(dshVersionSatisfies("0.4.0-alpha.1"), true);
+  eq(dshVersionSatisfies("0.4.0-alpha.2"), false);
+  eq(dshVersionSatisfies("0.4.0"), false);
   eq(dshVersionSatisfies("0.3.0-rc.2"), false);
   eq(dshVersionSatisfies("0.3.0"), false);
 
