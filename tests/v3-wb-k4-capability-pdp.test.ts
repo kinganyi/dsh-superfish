@@ -14,11 +14,17 @@ import { CAPABILITY_CATALOG_PREFIX, createCapabilityCatalogRouter } from "../src
 
 const time = "2026-12-24T22:00:00.000Z";
 const later = "2026-12-24T23:00:00.000Z";
-const drafts = ["0062_v77_capability_catalog.sql.draft", "0063_v78_capability_policy_audit.sql.draft"]
-  .map((name) => readFileSync(new URL(`../migration-handoff/wb-k4/${name}`, import.meta.url), "utf8"));
-function applyDrafts(db: SqlDatabase) {
+// Before promotion exercise the handoff files; after promotion exercise the exact same named control migrations.
+const definitions = ["0062_v77_capability_catalog.sql.draft", "0063_v78_capability_policy_audit.sql.draft"]
+  .map((name) => {
+    const promoted = loadMigrations("control").find((entry) => `${entry.name}.draft` === name);
+    return { promoted: !!promoted, sql: promoted?.sql ?? readFileSync(new URL(`../migration-handoff/wb-k4/${name}`, import.meta.url), "utf8") };
+  });
+function applyDrafts(db: SqlDatabase, fullControlInstalled = false) {
   db.exec("PRAGMA foreign_keys=ON");
-  for (const sql of drafts) inImmediateTx(db, () => db.exec(sql));
+  for (const { sql, promoted } of definitions) {
+    if (!fullControlInstalled || !promoted) inImmediateTx(db, () => db.exec(sql));
+  }
 }
 const root = "mcp.github";
 const id = `${root}.create_issue`;
@@ -53,7 +59,7 @@ it("applies all official control migrations, then both drafts in an isolated dat
     const migrated = ensureMigrations(db, "control");
     expect(migrated.applied).toBe(loadMigrations("control").length);
     expect(migrated.applied).toBeGreaterThan(0);
-    applyDrafts(db);
+    applyDrafts(db, true);
     expect(db.prepare("PRAGMA foreign_keys").get()?.foreign_keys).toBe(1);
     expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
     expect(db.prepare("PRAGMA integrity_check").all()).toEqual([{ integrity_check: "ok" }]);
