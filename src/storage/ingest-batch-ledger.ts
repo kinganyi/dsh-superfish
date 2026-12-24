@@ -113,7 +113,10 @@ function preview(input: Preview) {
   const skippedByScan = files?.filter((f) => f.status.startsWith("skipped_")).length;
   const skipped = count(input.skippedFiles ?? skippedByScan ?? 0);
   validInput(skipped <= total && (!files || (files.length === total && skippedByScan === skipped)));
-  return { json: JSON.stringify(files ?? []), total, skipped };
+  // Distinguish an explicitly empty manifest (no permissible files) from a counter-only
+  // scanner. When supplied, the manifest is authoritative even if the list is empty.
+  validInput(!files || new Set(files.map((f) => f.sourceRef)).size === files.length);
+  return { json: JSON.stringify(files ?? null), total, skipped };
 }
 
 function candidate(row: Record<string, unknown>): Candidate {
@@ -146,12 +149,15 @@ export class IngestBatchLedger {
 
   getRun(runId: string) { return inImmediateTx(this.db, () => this.readRun(runId)); }
 
-  getPreviewFiles(runId: string): PreviewFile[] {
+  private readManifest(runId: string, requireReady: boolean): PreviewFile[] | null {
     const row = inImmediateTx(this.db, () => this.db.prepare(
-      "SELECT preview_files_json FROM sf_ingest_batch_runs WHERE run_id=?").get(runId));
+      "SELECT scan_pending, preview_files_json FROM sf_ingest_batch_runs WHERE run_id=?").get(runId));
     if (!row) throw new IngestError("RUN_NOT_FOUND");
+    if (requireReady && row.scan_pending) throw new IngestError("RUN_STATE_CONFLICT");
     return JSON.parse(String(row.preview_files_json));
   }
+
+  getPreviewFiles(runId: string): PreviewFile[] { return this.readManifest(runId, false) ?? []; }
 
   createPreviewRun(input: CreatePreviewRun): IngestRun {
     const { runId, idempotencyKey, rootDirs, actor, onBehalfOf, delegationRef, recordedBy = "ingest-batch" } = input;
@@ -211,6 +217,9 @@ export class IngestBatchLedger {
       const processed = count(run.processedCount + count(change.deltaProcessed ?? 0));
       const spent = count(run.spentTokens + count(change.deltaTokens ?? 0));
       let status = change.status ?? run.status;
+      // A worker may report its pre-pause state while finishing the current chunk. Charge
+      // its usage, but never overwrite the pause request with that stale state.
+      if (run.status === "pausing" && (status === "running" || status === "ready_for_selection")) status = "pausing";
       if (status === "ready_for_selection" && processed < run.totalFiles - run.skippedFiles) return conflict;
       const allowed = run.status === "running" ? ["running", "pausing", "ready_for_selection"] : ["pausing", "paused"];
       if (!allowed.includes(status) && status !== "stopped_by_budget" && status !== "cancelled") return conflict;
@@ -253,9 +262,15 @@ export class IngestBatchLedger {
 
   upsertCandidates(runId: string, items: CandidateInput[]) {
     validInput(Array.isArray(items));
+    // Once scan_pending clears, no operation can change the manifest. Parse and check it
+    // outside the candidate write lock; an excluded source must never reach a commit port.
+    const files = this.readManifest(runId, true);
+    const allowed = files && new Set(files.filter((f) => f.status === "readable" || f.status === "needs_redaction")
+      .map((f) => f.sourceRef));
     const at = now();
     const rows = items.map((item) => {
       validInput(isId(item?.candidateId) && isKind(item.kind) && isId(item.title) && isId(item.sourceRef));
+      validInput(!allowed || allowed.has(item.sourceRef));
       validInput(item.excerptText === undefined || typeof item.excerptText === "string");
       validInput(isIds(item.tags ?? []) && isIds(item.sensitivityFlags ?? []));
       return [runId, item.candidateId, item.kind, item.title, item.sourceRef, item.excerptText ?? null,
@@ -345,12 +360,19 @@ export class IngestBatchLedger {
       if (!material.length && !memory.length) return { ok: false, code: "EMPTY_SELECTION" } as const;
       if (!run.scopeHash || !["ready_for_selection", "committed", "partially_committed"].includes(run.status)) return conflict;
       if (expected) {
-        const matches = (rows: Candidate[], ids: string[]) => {
+        const matches = (kind: CandidateKind, rows: Candidate[], ids: string[]) => {
           const requested = new Set(ids);
-          return requested.size === ids.length && rows.length === ids.length && rows.every((r) => requested.has(r.candidateId));
+          if (requested.size !== ids.length || rows.some((r) => !requested.delete(r.candidateId))) return false;
+          if (!requested.size) return true;
+          // A retry from the review screen may include still-checked successes from the
+          // previous attempt. They require no new writes; no other extra ID is allowed.
+          const prior = this.db.prepare(`SELECT candidate_id FROM sf_ingest_candidates
+            WHERE run_id=? AND kind=? AND user_selected=1 AND committed=1`).all(runId, kind);
+          for (const row of prior) requested.delete(String(row.candidate_id));
+          return !requested.size;
         };
         validInput(isIds(expected.selectedMaterialIds) && isIds(expected.selectedMemoryIds));
-        if (!matches(material, expected.selectedMaterialIds) || !matches(memory, expected.selectedMemoryIds)) {
+        if (!matches("material", material, expected.selectedMaterialIds) || !matches("memory", memory, expected.selectedMemoryIds)) {
           return { ok: false, code: "SELECTION_CONFLICT" } as const;
         }
       }

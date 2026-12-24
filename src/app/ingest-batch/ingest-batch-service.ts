@@ -103,9 +103,22 @@ export class IngestBatchService {
     this.ledger.recordCommittedItems(runId, refs, token);
   }
 
+  // Coalesce double clicks while the original request awaits a downstream adapter. The SQL
+  // reservation still excludes a competing service instance; receipts survive reconstruction.
+  private readonly pending = new Map<string, ReturnType<IngestBatchService["submitBatch"]>>();
+
   async commitSelected(runId: string, opts: { batchToken?: string; expectedSelection?: CommitSelection } = {}) {
-    const batchToken = opts.batchToken ?? randomUUID();
-    const start = this.ledger.beginCommit(runId, batchToken, opts.expectedSelection);
+    const token = opts.batchToken ?? randomUUID();
+    const key = JSON.stringify([runId, token]);
+    const pending = this.pending.get(key);
+    if (pending) return pending;
+    const submission = this.submitBatch(runId, token, opts.expectedSelection);
+    this.pending.set(key, submission);
+    try { return await submission; } finally { this.pending.delete(key); }
+  }
+
+  private async submitBatch(runId: string, batchToken: string, expected?: CommitSelection) {
+    const start = this.ledger.beginCommit(runId, batchToken, expected);
     if (!start.ok) return start;
     if (start.replay) return result(batchToken, start.receipt);
     await this.submitKind(runId, batchToken, "material", start.material);
