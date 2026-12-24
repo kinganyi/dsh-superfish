@@ -682,11 +682,19 @@ describe("PathGovernanceService — 外部根登记与路径防逃逸", () => {
     expect(service.resolveWithinRoot("no-such-root", "a.txt").code).toBe("ROOT_DISABLED");
     expect(service.resolveWithinRoot("r-ro", "a\0b").code).toBe("INVALID_PATH");
 
-    for (const bad of ["C:\\Windows", "C:\\Windows\\System32", "C:\\", "I:\\app\\DSH-Home\\.dsh-data"]) {
-      expectSyncCode(
-        () => service.registerRoot({ rootId: `bad-${bad}`, path: bad, label: "bad", purpose: "other", actor: "owner" }),
-        "ROOT_PROTECTED",
-      );
+    const prevDshHome = process.env.DSH_HOME;
+    const isolatedHomeParent = tempDir("sf-prod-guard-home-");
+    process.env.DSH_HOME = path.join(isolatedHomeParent, "home");
+    try {
+      for (const bad of ["C:\\Windows", "C:\\Windows\\System32", "C:\\", path.join(isolatedHomeParent, ".dsh-data")]) {
+        expectSyncCode(
+          () => service.registerRoot({ rootId: `bad-${bad}`, path: bad, label: "bad", purpose: "other", actor: "owner" }),
+          "ROOT_PROTECTED",
+        );
+      }
+    } finally {
+      if (prevDshHome === undefined) delete process.env.DSH_HOME;
+      else process.env.DSH_HOME = prevDshHome;
     }
     expectSyncCode(
       () => service.registerRoot({ rootId: "bad-purpose", path: root, label: "x", purpose: "nonsense", actor: "owner" }),
@@ -838,15 +846,23 @@ describe("createBackupRestoreRouter — 纯函数路由", () => {
     expect(okRes.status).toBe(200);
     expect(okRes.body.ok).toBe(true);
 
-    for (const badTarget of ["C:\\Windows\\System32\\restore-1", "I:\\app\\DSH-Home\\.dsh-data\\restore-1", path.join(fx.dir, "unregistered-target")]) {
-      const res = await router({
-        method: "POST",
-        path: `${BACKUP_RESTORE_ROUTE_PREFIX}/backups/restore-sandbox`,
-        isOwner: true,
-        body: { backupDir: fx.result.backupDir, targetDir: badTarget },
-      });
-      expect(res.status).toBe(403);
-      expect(res.body.error?.code).toBe("TARGET_DIR_FORBIDDEN");
+    const prevDshHome23 = process.env.DSH_HOME;
+    const isolatedHomeParent23 = tempDir("sf-prod-guard-restore-");
+    process.env.DSH_HOME = path.join(isolatedHomeParent23, "home");
+    try {
+      for (const badTarget of ["C:\\Windows\\System32\\restore-1", path.join(isolatedHomeParent23, ".dsh-data", "restore-1"), path.join(fx.dir, "unregistered-target")]) {
+        const res = await router({
+          method: "POST",
+          path: `${BACKUP_RESTORE_ROUTE_PREFIX}/backups/restore-sandbox`,
+          isOwner: true,
+          body: { backupDir: fx.result.backupDir, targetDir: badTarget },
+        });
+        expect(res.status).toBe(403);
+        expect(res.body.error?.code).toBe("TARGET_DIR_FORBIDDEN");
+      }
+    } finally {
+      if (prevDshHome23 === undefined) delete process.env.DSH_HOME;
+      else process.env.DSH_HOME = prevDshHome23;
     }
 
     const allowDir = newTempRoot("sf-v3-wb-k3-allowroot-");

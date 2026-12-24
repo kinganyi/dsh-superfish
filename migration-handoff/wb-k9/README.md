@@ -73,5 +73,5 @@
 ```
 node scripts/build.mjs
 node scripts/typecheck.mjs
-node "I:\app\dsh-build\src-0.4.0-alpha.1\node_modules\vitest\vitest.mjs" run --root I:\app\sf3-worktrees\wb-k9-runtime-detect --maxWorkers=2 tests/v3-wb-k9-runtime-detect.test.ts
+node node_modules/vitest/vitest.mjs run tests/v3-wb-k9-runtime-detect.test.ts
 ```
