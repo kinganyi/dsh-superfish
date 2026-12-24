@@ -17,7 +17,12 @@
  */
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { createReadStream, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  FINAL_PORTRAIT_ASSET_MAP,
+  findAllowedFinalAsset,
+} from "../../client/agent/home/portrait/assets/manifest.ts";
 import type { SqlDatabase } from "../../storage/sqlite-engine.ts";
 import { ensureArtifactSampleSchema } from "../../storage/artifact-store.ts";
 import { ensureSample2Schema } from "../../storage/placement-store.ts";
@@ -199,11 +204,77 @@ async function streamPreviewAsset(runtime: SampleV3Runtime, rctx: RouteContext, 
   return true;
 }
 
+/**
+ * Serve an owner-approved final art asset from the plugin bundle directory.
+ * Strictly whitelist-only (`findAllowedFinalAsset`), plus explicit traversal/separator rejection.
+ * Physical path resolution covers both built `lib/index.js` (`./portrait-assets/<file>`) and
+ * vitest / TS source execution (`src/host/routes/` -> `src/client/agent/home/portrait/assets/`).
+ */
+async function streamFinalAsset(rctx: RouteContext, name: string): Promise<true> {
+  if (!name || name.includes("..") || name.includes("/") || name.includes("\\") || name.includes("\0")) {
+    return sendPreviewError(rctx, 404, "FINAL_ASSET_NOT_FOUND", "定稿资产不存在");
+  }
+  const entry = findAllowedFinalAsset(name);
+  if (entry === undefined) {
+    return sendPreviewError(rctx, 404, "FINAL_ASSET_NOT_FOUND", "定稿资产不存在");
+  }
+  if (rctx.method !== "GET" && rctx.method !== "HEAD") {
+    return sendPreviewError(rctx, 405, "METHOD_NOT_ALLOWED", "该接口只支持读取");
+  }
+  // Resolve from `import.meta.url` filesystem directory via node:path (never global `new URL`,
+  // which jsdom rewrites against its http base URL). Works in both built lib/index.js and src tests.
+  const moduleDir = dirname(fileURLToPath(import.meta.url));
+  const candidatePaths = [
+    resolve(moduleDir, "portrait-assets", entry.file),
+    resolve(moduleDir, "..", "..", "client", "agent", "home", "portrait", "assets", entry.file),
+  ];
+  let filePath = "";
+  let size = -1;
+  for (const p of candidatePaths) {
+    try {
+      const st = statSync(p);
+      if (st.isFile() && st.size > 0) {
+        filePath = p;
+        size = st.size;
+        break;
+      }
+    } catch {
+      /* try next candidate location */
+    }
+  }
+  if (!filePath || size <= 0) {
+    return sendPreviewError(rctx, 404, "FINAL_ASSET_NOT_FOUND", "定稿资产不存在");
+  }
+  const contentType = entry.file.endsWith(".svg") ? "image/svg+xml" : "image/webp";
+  rctx.res.writeHead(200, {
+    "content-type": contentType,
+    "content-length": size,
+    "cache-control": "public, max-age=300",
+    "x-content-type-options": "nosniff",
+  });
+  if (rctx.method === "HEAD") {
+    rctx.res.end();
+    return true;
+  }
+  await new Promise<void>((resolveStream) => {
+    const stream = createReadStream(filePath);
+    stream.on("error", () => resolveStream());
+    stream.on("end", () => resolveStream());
+    stream.pipe(rctx.res);
+  });
+  return true;
+}
+
 async function handlePreviewRoutes(runtime: SampleV3Runtime, rctx: RouteContext): Promise<boolean> {
   const subpath = rctx.subpath;
   if (subpath === "/v3/preview-assets" || subpath.startsWith("/v3/preview-assets/")) {
     const name = subpath === "/v3/preview-assets" ? "" : subpath.slice("/v3/preview-assets/".length);
     await streamPreviewAsset(runtime, rctx, name);
+    return true;
+  }
+  if (subpath === "/v3/final-assets" || subpath.startsWith("/v3/final-assets/")) {
+    const name = subpath === "/v3/final-assets" ? "" : subpath.slice("/v3/final-assets/".length);
+    await streamFinalAsset(rctx, name);
     return true;
   }
   if (subpath === "/v3/preview-feedback") {
@@ -235,21 +306,16 @@ async function handlePreviewRoutes(runtime: SampleV3Runtime, rctx: RouteContext)
     rctx.sendJson(200, true, { saved: true, feedback }, null);
     return true;
   }
-  // The sample-3 service returns an empty portrait manifest. In the isolated preview (when the
-  // draft art files have been seeded) serve the two owner-created draft assets through the
-  // whitelist URLs so <SelfPortrait> can show them without any extra configuration.
+  // Serve the two owner-approved final calm portrait assets (full:calm + chibi:calm).
+  // Other moods intentionally omit their keys so <SelfPortrait> falls back to `${pose}:calm`.
   if (subpath === "/v3/home/portrait-manifest" && rctx.method === "GET") {
-    const hasDraft = existsSync(join(runtime.previewAssetsDir, "m1-full.png"))
-      || existsSync(join(runtime.previewAssetsDir, "m1-chibi.png"));
-    if (hasDraft) {
-      rctx.sendJson(200, true, {
-        assets: [
-          { key: "full:calm", url: "/superfish/api/v3/preview-assets/m1-full.png", sourceType: "owner-created", alt: "海洋蓝发金瞳 · 正比立绘初稿" },
-          { key: "chibi:calm", url: "/superfish/api/v3/preview-assets/m1-chibi.png", sourceType: "owner-created", alt: "Q 版立绘初稿" },
-        ],
-      }, null);
-      return true;
-    }
+    rctx.sendJson(200, true, {
+      assets: [
+        { key: "full:calm", url: FINAL_PORTRAIT_ASSET_MAP["full:calm"], sourceType: "owner-created", alt: "超级肥鱼正比立绘（定稿）" },
+        { key: "chibi:calm", url: FINAL_PORTRAIT_ASSET_MAP["chibi:calm"], sourceType: "owner-created", alt: "超级肥鱼Q版立绘（定稿）" },
+      ],
+    }, null);
+    return true;
   }
   return false;
 }

@@ -35,6 +35,8 @@ export interface OnboardingWizardProps {
   readonly initialStep?: 1 | 2 | 3 | 4;
   readonly initialRunId?: string;
   readonly initialDrafts?: readonly ProjectDraft[];
+  /** 可选第 1 屏引导插图 URL（不传时不渲染，保持组件独立使用原样）。 */
+  readonly illustrationUrl?: string;
 }
 
 function asRecord(v: unknown): Record<string, unknown> | null {
@@ -487,6 +489,16 @@ export function OnboardingWizard(props: OnboardingWizardProps): ReactElement {
       {/* Screen 1 */}
       {step === 1 ? (
         <section className="sf-ob-card" data-testid="onboarding-step-1" aria-labelledby="ob-s1-title">
+          {props.illustrationUrl ? (
+            <img
+              src={props.illustrationUrl}
+              width={96}
+              height={96}
+              style={{ width: 96, height: 96, objectFit: "contain", borderRadius: 16, display: "block", marginBottom: 12 }}
+              alt="新用户冷启动引导插图"
+              data-testid="onboarding-illustration"
+            />
+          ) : null}
           <h1 id="ob-s1-title" className="sf-ob-title">让我们用 10 分钟，把你已有的 AI 工作整理成家</h1>
           <ul className="sf-ob-lead-list" data-testid="plain-lead-list">
             <li className="sf-ob-lead-item" data-testid="lead-sentence-1">

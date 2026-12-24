@@ -194,6 +194,30 @@ function copyOnboardingScanner() {
 const onboardingScannerArtifact = copyOnboardingScanner();
 console.log("copied onboarding scanner into lib/host/assets/onboarding-scanner.mjs");
 
+// Final owner-approved portrait/background/onboarding/logo assets: copy only static WebP/SVG
+// files (never manifest.ts, which is TypeScript code compiled into the bundles).
+function copyPortraitAssets() {
+  const srcRoot = join(PLUGIN_DIR, "src", "client", "agent", "home", "portrait", "assets");
+  const dstRoot = join(LIB, "portrait-assets");
+  if (existsSync(dstRoot)) rmSync(dstRoot, { recursive: true, force: true });
+  mkdirSync(dstRoot, { recursive: true });
+  const copied = [];
+  for (const name of readdirSync(srcRoot).sort()) {
+    if (!name.endsWith(".webp") && !name.endsWith(".svg")) continue;
+    const src = join(srcRoot, name);
+    if (!statSync(src).isFile()) continue;
+    const dst = join(dstRoot, name);
+    copyFileSync(src, dst);
+    if (statSync(dst).size === 0) {
+      throw new Error(`build: copied portrait asset is 0 bytes: ${dst}`);
+    }
+    copied.push(`portrait-assets/${name}`);
+  }
+  return copied.sort();
+}
+const copiedPortraitAssets = copyPortraitAssets();
+console.log(`copied ${copiedPortraitAssets.length} final portrait assets into lib/portrait-assets/`);
+
 // `test-exports.js` is a non-shipped build artifact (pure client helpers for verification
 // suites). It is fingerprinted like every other artifact so a stale test build cannot pass.
 const artifactNames = [
@@ -201,6 +225,7 @@ const artifactNames = [
   stationWorkerArtifact, avatarWorkerArtifact, avatarBridgeMcpArtifact, avatarCanaryAdapterArtifact,
   avatarAclProbeArtifact,
   onboardingScannerArtifact,
+  ...copiedPortraitAssets,
   ...copiedMigrations,
 ];
 const sourceFp = sourceTreeFingerprint(PLUGIN_DIR);

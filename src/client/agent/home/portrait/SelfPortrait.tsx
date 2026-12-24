@@ -2,8 +2,9 @@
  * `<SelfPortrait>` bitmap-first portrait with geometric placeholder fallback
  * and `<PortraitDirectionShowcase>` interactive preview switcher.
  *
- * Owner persona anchor: ocean-blue hair, golden eyes, golden whale tail (owner-drawn art;
- * AI image generation paused). Fallback order: `${pose}:${mood}` -> `${pose}:calm` -> `full:calm`
+ * Owner persona anchor: ocean-blue hair, golden eyes, golden whale tail (owner-drawn final
+ * portrait approved by owner: `full:calm` is the everyday main frame and other moods reuse it
+ * until owner adds dedicated frames). Fallback order: `${pose}:${mood}` -> `${pose}:calm` -> `full:calm`
  * -> built-in lightweight geometric SVG emblem. Zero external image URLs or base64 payloads.
  */
 import { useEffect, useId, useState, type CSSProperties, type ReactElement } from "react";

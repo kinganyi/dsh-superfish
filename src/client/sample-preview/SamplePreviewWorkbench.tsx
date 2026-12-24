@@ -23,6 +23,12 @@ import { QuickCreateBotModal } from "../bots/QuickCreateBotModal.tsx";
 import { RuntimePicker } from "../runtime-picker/RuntimePicker.tsx";
 import { OnboardingWizard } from "../onboarding/OnboardingWizard.tsx";
 import { DirectoryIngestModal, IngestProgressCard } from "../onboarding/IngestProgressCard.tsx";
+import {
+  FINAL_HOME_BG_URL,
+  FINAL_LOGO_URL,
+  FINAL_ONBOARDING_ILLUSTRATION_URL,
+  FINAL_PORTRAIT_ASSET_MAP,
+} from "../agent/home/portrait/assets/manifest.ts";
 
 export interface SamplePreviewWorkbenchProps {
   readonly openSession?: (sessionId: string) => void;
@@ -32,11 +38,6 @@ export interface SamplePreviewWorkbenchProps {
 type WorkbenchTab = "home" | "results" | "steering" | "onboarding";
 
 const API_BASE = "/superfish/api/v3";
-
-const PREVIEW_PORTRAIT_MAP: Record<string, string> = {
-  "full:calm": "/superfish/api/v3/preview-assets/m1-full.png",
-  "chibi:calm": "/superfish/api/v3/preview-assets/m1-chibi.png",
-};
 
 const WORKBENCH_TABS: ReadonlyArray<{ readonly key: WorkbenchTab; readonly label: string }> = [
   { key: "home", label: "她 · 主页" },
@@ -130,8 +131,8 @@ function HomeTab(props: { readonly openSession?: (sessionId: string) => void }):
     <div data-testid="preview-panel-home">
       <HomeView
         apiBase={API_BASE}
-        portraitAssetMap={PREVIEW_PORTRAIT_MAP}
-        heroBackgroundUrl="/superfish/api/v3/preview-assets/m3-home-bg.png"
+        portraitAssetMap={FINAL_PORTRAIT_ASSET_MAP}
+        heroBackgroundUrl={FINAL_HOME_BG_URL}
         heroPortraitOverlay={true}
         heroGreetingLine="欢迎回来，今天想先看成果，还是跟我聊聊？"
         onOpenSession={props.openSession}
@@ -371,7 +372,7 @@ function OnboardingTab(): ReactElement {
       <section className="sfpv-card" style={{ marginTop: 0 }} data-testid="onboarding-ab-demo">
         <h2 className="sfpv-card-title">冷启动 A/B 交互演示</h2>
         <p className="sfpv-muted">commandview 冒泡与 shell.overlay 层级等 8 项真机项待复核。</p>
-        <OnboardingWizard apiBase={API_BASE} />
+        <OnboardingWizard apiBase={API_BASE} illustrationUrl={FINAL_ONBOARDING_ILLUSTRATION_URL} />
         <div className="sfpv-card" data-testid="ingest-demo">
           <h3 className="sfpv-card-title">冷启动 B · 装修资料整理演示</h3>
           <div className="sfpv-stack" style={{ flexDirection: "row", flexWrap: "wrap" }}>
@@ -396,10 +397,11 @@ function OnboardingTab(): ReactElement {
       </section>
 
       <section className="sfpv-card" data-testid="art-feedback-card">
-        <h2 className="sfpv-card-title">美术初稿拍板卡 · 立绘与插图初稿预览（未定稿）</h2>
-        <p className="sfpv-muted">选择会写到本隔离预览目录的本地拍板记录里，随时可以回看和更改。</p>
+        <h2 className="sfpv-card-title">美术定稿确认与偏好回看</h2>
+        <p className="sfpv-muted">这 4 项美术你已在素材专线确认定稿（都定稿），现已作为正式资产接入；如需调整仍可在此记录偏好或直接告诉 PM。</p>
+        <p className="sfpv-muted">偏好选择只在你点击后写入本隔离预览目录的本地记录，未点击前不会自动写入。</p>
         <div className="sfpv-card">
-          <div className="sfpv-card-title">① 正比立绘（张嘴微笑这张）用作</div>
+          <div className="sfpv-card-title">① 正比立绘定稿确认：日常就用这张开心主立绘</div>
           <div className="sfpv-stack" style={{ flexDirection: "row", flexWrap: "wrap" }}>
             <button
               type="button"
@@ -425,8 +427,8 @@ function OnboardingTab(): ReactElement {
           <div className="sfpv-card-title">② M4 冷启动插图选哪版</div>
           <div className="sfpv-art-grid">
             <div className="sfpv-art-tile">
-              <img src="/superfish/api/v3/preview-assets/m4-onboarding.png" alt="M4 冷启动插图 · 透明抠底版" />
-              <div className="sfpv-muted">透明抠底版</div>
+              <img src={FINAL_ONBOARDING_ILLUSTRATION_URL} alt="M4 冷启动插图 · 已定稿 · 透明抠底版" />
+              <div className="sfpv-muted">已定稿 · 透明抠底版</div>
               <button
                 type="button"
                 className="sfpv-btn"
@@ -438,8 +440,8 @@ function OnboardingTab(): ReactElement {
               </button>
             </div>
             <div className="sfpv-art-tile">
-              <img src="/superfish/api/v3/preview-assets/m4-onboarding-fade.png" alt="M4 冷启动插图 · 底部羽化版" />
-              <div className="sfpv-muted">底部羽化版</div>
+              <img src="/superfish/api/v3/preview-assets/m4-onboarding-fade.png" alt="M4 冷启动插图 · 备选未选 · 底部羽化版" />
+              <div className="sfpv-muted">备选未选 · 底部羽化版</div>
               <button
                 type="button"
                 className="sfpv-btn"
@@ -531,14 +533,14 @@ export function SamplePreviewWorkbench(props: SamplePreviewWorkbenchProps): Reac
     <div className="sfpv-root" data-testid="sample-preview-workbench" data-sfpv-theme={dark ? "dark" : "light"} style={tokensToStyle(t)}>
       <style>{WORKBENCH_CSS}</style>
       <header className="sfpv-topbar">
-        <img src="/superfish/api/v3/preview-assets/logo-golden-whale.svg" alt="" width={36} height={36} />
+        <img src={FINAL_LOGO_URL} alt="" width={36} height={36} />
         <div>
           <div className="sfpv-brand-title">超级肥鱼 · 潮汐来信</div>
           <div className="sfpv-brand-sub">3.0 样板预览 · 隔离合成数据</div>
         </div>
         <div className="sfpv-topbar-right">
-          <span className="sfpv-badge" style={{ background: t.accentSoft, color: t.accent }}>
-            立绘与插图初稿预览（未定稿）
+          <span className="sfpv-badge" data-testid="art-final-status-badge" style={{ background: dark ? "rgba(16, 185, 129, 0.18)" : "rgba(15, 115, 80, 0.12)", color: dark ? "#6ee7b7" : "#0f7350" }}>
+            立绘与插图已定稿
           </span>
           <button type="button" className="sfpv-btn" data-testid="workbench-theme-toggle" onClick={toggleTheme}>
             {dark ? "切到浅色" : "切到深色"}

@@ -142,8 +142,8 @@ const requiredMigrations = [
   "migrations/corpus/0004_v26_perf_indexes.sql",
   "migrations/corpus/0005_v35_tool_stats_json_guard.sql",
 ];
-// The build-artifact contract is exactly: 11 build outputs (10 shipped runtime + 1 non-shipped
-// test-exports artifact) + 67 SQL migrations = 78 files.
+// The build-artifact contract is exactly: 16 build outputs (15 shipped runtime + 1 non-shipped
+// test-exports artifact) + 67 SQL migrations = 83 files.
 // `lib/build-stamp.json` (the manifest) and source maps are build metadata rather than independently
 // shipped runtime artifacts, so they stay outside this set. The generated tsconfig lives in the
 // git-ignored `.tmp/` directory (it embeds machine-specific absolute `typeRoots`), never in `lib/`.
@@ -159,11 +159,16 @@ const requiredBuildArtifacts = [
   "avatar-acl-probe.ps1",
   "host/assets/onboarding-scanner.mjs",
   "test-exports.js",
+  "portrait-assets/m1-full-calm.webp",
+  "portrait-assets/m1-chibi-calm.webp",
+  "portrait-assets/m3-home-bg.webp",
+  "portrait-assets/m4-onboarding.webp",
+  "portrait-assets/logo-golden-whale.svg",
 ];
 const requiredArtifacts = [...requiredBuildArtifacts, ...requiredMigrations];
 check(
-  "build-artifact manifest is complete (78 files: 11 build outputs + 67 SQL migrations)",
-  requiredArtifacts.length === 78 && new Set(requiredArtifacts).size === 78,
+  "build-artifact manifest is complete (83 files: 16 build outputs + 67 SQL migrations)",
+  requiredArtifacts.length === 83 && new Set(requiredArtifacts).size === 83,
   `manifest lists ${String(requiredArtifacts.length)} entries / ${String(new Set(requiredArtifacts).size)} unique`,
 );
 check(
@@ -174,6 +179,13 @@ check(
 for (const m of requiredMigrations) {
   check(`lib/${m} exists & non-empty`, sizeOf(join(LIB, m)) > 0);
 }
+for (const rel of requiredBuildArtifacts.filter((name) => name.startsWith("portrait-assets/"))) {
+  check(`lib/${rel} exists & non-empty`, sizeOf(join(LIB, rel)) > 0);
+}
+check(
+  "lib/portrait-assets/manifest.ts is not shipped as a static asset",
+  !existsSync(join(LIB, "portrait-assets", "manifest.ts")),
+);
 
 // Guard against the opposite failure: a migration file that exists on disk but is missing from
 // the manifest above (i.e. shipped without being fingerprint-checked).
@@ -379,7 +391,7 @@ if (!existsSync(STAMP_PATH)) {
   );
   const unexpectedArtifacts = stampedKeys.filter((name) => !expectedSet.has(name)).sort();
   check(
-  "build-stamp artifact manifest equals the full 78-file build-artifact set",
+  "build-stamp artifact manifest equals the full 83-file build-artifact set",
     missingArtifacts.length === 0 && unexpectedArtifacts.length === 0 && stampedKeys.length === requiredArtifacts.length,
     `missing=[${missingArtifacts.join(", ")}] unexpected=[${unexpectedArtifacts.join(", ")}] stamped=${String(stampedKeys.length)}`,
   );
