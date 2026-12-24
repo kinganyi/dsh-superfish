@@ -604,3 +604,7 @@ export class HomeService {
     }
   }
 }
+
+// Sample 3 One Self home-page backend is a self-contained sibling module (see src/app/one-self/).
+export { OneSelfService, createOneSelfService } from "./one-self/service.ts";
+export type { HomeOverview, InboxItem, InboxView, HomeChatView, ProposalView } from "./one-self/types.ts";

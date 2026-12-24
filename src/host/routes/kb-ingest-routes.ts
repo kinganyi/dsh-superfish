@@ -1,0 +1,72 @@
+/**
+ * Cold-start B routes: /superfish/api/v3/ingest/* (directory preview + durable ingest runs).
+ */
+import type { RouteContext } from "../route-helpers.ts";
+import { readVerifiedOwnerContext } from "../route-helpers.ts";
+import type { Sample3Runtime } from "../../app/one-self/runtime.ts";
+import { OnboardingError } from "../../app/onboarding/scan-service.ts";
+
+function attributionOf(rctx: RouteContext, suffix: string) {
+  const verified = readVerifiedOwnerContext(rctx);
+  return {
+    actor: verified?.principalId && verified.principalId.trim().length > 0 ? verified.principalId : "owner",
+    onBehalfOf: "human:owner",
+    recordedBy: "panel:http",
+    delegationRef: `owner_panel:${suffix}`,
+  };
+}
+
+function sendOk(rctx: RouteContext, data: unknown): true {
+  rctx.sendJson(200, true, data, null);
+  return true;
+}
+
+function str(value: unknown): string { return typeof value === "string" ? value : ""; }
+
+export async function tryHandleKbIngestRoute(runtime: Sample3Runtime, rctx: RouteContext): Promise<boolean> {
+  const path = rctx.subpath.replace(/\/+$/, "") || "/";
+  if (!(path === "/ingest" || path.startsWith("/ingest/"))) return false;
+  if (!rctx.requireOwner()) return true;
+  try {
+    if (rctx.method === "GET") {
+      if (path === "/ingest/runs/status") return sendOk(rctx, runtime.ingest.getStatus(str(rctx.sp.get("runId"))));
+      return false;
+    }
+    if (rctx.method !== "POST") return false;
+    const parsed = await rctx.readJsonBodyOrReply();
+    if (!parsed) return true;
+    const body = parsed.body;
+    switch (path) {
+      case "/ingest/preview-directory":
+        return sendOk(rctx, runtime.ingest.previewDirectory({
+          source: str(body.source) || "synthetic", directoryName: body.directoryName === undefined ? undefined : str(body.directoryName),
+        }));
+      case "/ingest/runs/start":
+        return sendOk(rctx, runtime.ingest.startRun({
+          directoryName: str(body.directoryName) || undefined,
+          clientRequestId: body.clientRequestId === undefined ? undefined : str(body.clientRequestId),
+          maxTokens: body.maxTokens === undefined ? undefined : Number(body.maxTokens),
+        }));
+      case "/ingest/runs/pause":
+        return sendOk(rctx, runtime.ingest.pause(str(body.runId)));
+      case "/ingest/runs/resume":
+        return sendOk(rctx, runtime.ingest.resume(str(body.runId)));
+      case "/ingest/runs/confirm": {
+        const noteIds = Array.isArray(body.selectedNoteIds) ? (body.selectedNoteIds as string[]) : [];
+        const memIds = Array.isArray(body.selectedMemoryIds) ? (body.selectedMemoryIds as string[]) : [];
+        return sendOk(rctx, runtime.ingest.confirm(str(body.runId), noteIds, memIds, attributionOf(rctx, "ingest_confirm")));
+      }
+      case "/ingest/runs/rollback":
+        return sendOk(rctx, runtime.ingest.rollback(str(body.runId), attributionOf(rctx, "ingest_rollback")));
+      default:
+        return false;
+    }
+  } catch (err) {
+    if (err instanceof OnboardingError) {
+      rctx.sendJson(err.status, false, null, { code: err.code, message: err.message });
+      return true;
+    }
+    rctx.sendJson(500, false, null, { code: "INGEST_INTERNAL", message: "知识初建服务暂时没有完成这次操作。" });
+    return true;
+  }
+}
