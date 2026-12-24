@@ -129,6 +129,16 @@ const requiredMigrations = [
   "migrations/control/0053_v68_sample2_forward_provisioning_tables.sql",
   "migrations/control/0054_v69_one_self_onboarding_tables.sql",
   "migrations/control/0055_v70_binding_epoch.sql",
+  "migrations/control/0056_v71_session_ledger.sql",
+  "migrations/control/0057_v72_orchestration_kernel.sql",
+  "migrations/control/0058_v73_supervisor_units.sql",
+  "migrations/control/0059_v74_supervisor_events.sql",
+  "migrations/control/0060_v75_backup_catalog.sql",
+  "migrations/control/0061_v76_external_path_registry.sql",
+  "migrations/control/0062_v77_capability_catalog.sql",
+  "migrations/control/0063_v78_capability_policy_audit.sql",
+  "migrations/control/0064_v79_truth_provenance_tombstones.sql",
+  "migrations/control/0065_v80_vault_study.sql",
   "migrations/memory/0001_v21_memory.sql",
   "migrations/memory/0002_v23_memory_hardening.sql",
   "migrations/memory/0003_v24_memory_sharing.sql",
@@ -168,14 +178,14 @@ const requiredBuildArtifacts = [
 ];
 const requiredArtifacts = [...requiredBuildArtifacts, ...requiredMigrations];
 check(
-  "build-artifact manifest is complete (84 files: 16 build outputs + 68 SQL migrations)",
-  requiredArtifacts.length === 84 && new Set(requiredArtifacts).size === 84,
+  "build-artifact manifest is complete (94 files: 16 build outputs + 78 SQL migrations)",
+  requiredArtifacts.length === 94 && new Set(requiredArtifacts).size === 94,
   `manifest lists ${String(requiredArtifacts.length)} entries / ${String(new Set(requiredArtifacts).size)} unique`,
 );
 check(
-  "shipped migration manifest is complete (68 SQL files)",
-  requiredMigrations.length === 68,
-  `expected 68 migrations, manifest lists ${String(requiredMigrations.length)}`,
+  "shipped migration manifest is complete (78 SQL files)",
+  requiredMigrations.length === 78,
+  `expected 78 migrations, manifest lists ${String(requiredMigrations.length)}`,
 );
 for (const m of requiredMigrations) {
   check(`lib/${m} exists & non-empty`, sizeOf(join(LIB, m)) > 0);

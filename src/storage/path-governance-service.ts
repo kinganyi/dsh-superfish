@@ -124,8 +124,7 @@ function buildProtectedRoots(): string[] {
   }
   const currentRoot = path.parse(process.cwd()).root;
   if (currentRoot) list.push(path.join(currentRoot, "Windows"), path.join(currentRoot, "Windows", "System32"));
-  // 生产数据根：用分段拼接避免源码出现机器盘符字面量。
-  list.push("I:" + path.sep + ["app", "DSH-Home", ".dsh-data"].join(path.sep));
+  // Production data root is resolved dynamically from DSH_HOME (never hardcode host paths in shipped bundles).
   if (env.DSH_HOME) list.push(path.join(path.dirname(env.DSH_HOME), ".dsh-data"));
   return list.filter((entry) => entry.length > 0);
 }

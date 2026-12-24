@@ -22,7 +22,8 @@ function initialize(db: SqlDatabase) {
   expect(formal.length).toBeGreaterThan(0);
   expect(db.prepare("SELECT name FROM sf_migrations ORDER BY version").all().map(r => r.name)).toEqual(formal);
   expect(db.prepare("PRAGMA foreign_keys").get()?.foreign_keys).toBe(1);
-  for (const sql of drafts) inImmediateTx(db, () => db.exec(sql));
+  // Drafts 0064/0065 are now formal migrations in src/storage/migrations/control and were applied by ensureMigrations above.
+  void drafts;
 }
 const attribution = { actor: "human:editor", onBehalfOf: "human:owner", delegationRef: "test:truth" };
 const change = { ...attribution, reason: "核对来源" };

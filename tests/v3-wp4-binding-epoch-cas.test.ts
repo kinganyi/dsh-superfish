@@ -168,7 +168,8 @@ describe("P0-09 O6 binding_epoch CAS", () => {
     // 模拟运行时 ensureBindingEpochColumn()/ensureLeaseFenceSchema() 已自动补列但没写 55 号账本。
     db.exec("ALTER TABLE sf_project_memberships ADD COLUMN binding_epoch INTEGER NOT NULL DEFAULT 0 CHECK (typeof(binding_epoch) = 'integer' AND binding_epoch >= 0)");
     // 以前这里会抛 ERR_SQLITE_ERROR: duplicate column name: binding_epoch
-    expect(ensureMigrations(db, "control")).toEqual({ applied: 1, version: 55 });
+    const remainingFrom55 = migs.filter((m) => m.version >= 55);
+    expect(ensureMigrations(db, "control")).toEqual({ applied: remainingFrom55.length, version: migs[migs.length - 1]!.version });
     const mig55 = migs.find((m) => m.version === 55)!;
     const row = db.prepare("SELECT version, name, checksum FROM sf_migrations WHERE version = 55").get() as
       | { version: number; name: string; checksum: string }
@@ -177,6 +178,6 @@ describe("P0-09 O6 binding_epoch CAS", () => {
     expect(row?.name).toBe(mig55.name);
     expect(row?.checksum).toBe(mig55.checksum);
     expect(verifyMigrations(db, "control").ok).toBe(true);
-    expect(ensureMigrations(db, "control")).toEqual({ applied: 0, version: 55 });
+    expect(ensureMigrations(db, "control")).toEqual({ applied: 0, version: migs[migs.length - 1]!.version });
   });
 });

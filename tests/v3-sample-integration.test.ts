@@ -12,7 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { openSqlite, type SqlDatabase } from "../src/storage/sqlite-engine.ts";
-import { ensureMigrations } from "../src/storage/migrator.ts";
+import { ensureMigrations, loadMigrations } from "../src/storage/migrator.ts";
 import { seedSample1Preview } from "../src/app/artifacts/seed-sample1.ts";
 import { seedSample2Preview } from "../src/storage/placement-store.ts";
 import { seedSample3Preview } from "../src/host/routes/one-self-routes.ts";
@@ -108,7 +108,7 @@ afterAll(() => {
 describe("Gate-Sample 0052..0055 formal migrations", () => {
   it("control user_version is 55 and the three sample table families exist (48 new tables)", () => {
     const v = Number((db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version);
-    expect(v).toBe(55);
+    expect(v).toBe(Math.max(...loadMigrations("control").map((m) => m.version)));
 
     const files = [
       "../src/storage/migrations/control/0052_v67_sample1_artifact_tables.sql",

@@ -29,6 +29,7 @@ import { ensureSample2Schema } from "../../storage/placement-store.ts";
 import { ensureSelfAndOnboardingSchema } from "../../storage/onboarding-store.ts";
 import { createArtifactHttpHandler } from "./artifact-routes.ts";
 import { createSample2Backend, type Sample2BackendHandle } from "./forward-routes.ts";
+import { handleWaveBKernelsRequest } from "./waveb-kernel-dispatch.ts";
 import { createSample3RuntimeForRoutes, routeSample3Request } from "./one-self-routes.ts";
 import type { Sample3Runtime } from "../../app/one-self/runtime.ts";
 import type { RouteContext, WebServerPeerLike } from "../route-helpers.ts";
@@ -353,6 +354,8 @@ export async function handleSampleV3Request(runtime: SampleV3Runtime, rctx: Rout
 
   // Sample 1 owns the remaining `/superfish/api/v3` namespace and always writes a response
   // (JSON envelope, a Range-capable media stream, or its own JSON 404).
+  if (await handleWaveBKernelsRequest(runtime, rctx)) return true;
+
   await runtime.sample1Handler(rctx.req, rctx.res, rctx.peer);
   return true;
 }
