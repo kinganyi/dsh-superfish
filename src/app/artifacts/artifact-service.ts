@@ -491,7 +491,7 @@ export class ArtifactSampleService {
       const label = versionLabel && versionLabel.trim().length > 0
         ? versionLabel.trim()
         : nextVersionLabel(versions.map((v) => str(v.label)));
-      const newVersionId = makeNextVersionId(fromVersionId, label);
+      const newVersionId = makeNextVersionId(this.db, fromVersionId, label);
       const unresolved = this.db
         .prepare("SELECT * FROM sf_art_v3_annotations WHERE kr_id = ? AND version_id = ? AND verified_by_owner = 0 ORDER BY sort_order ASC, created_at ASC, annotation_id ASC")
         .all(krId, fromVersionId) as Row[];
@@ -585,7 +585,7 @@ export class ArtifactSampleService {
         const versions = this.listVersionRows(krId);
         const label = nextVersionLabel(versions.map((v) => str(v.label)));
         const from = versions.find((v) => str(v.version_id) === str(row.current_version_id));
-        const newVersionId = makeNextVersionId(str(row.current_version_id), label);
+        const newVersionId = makeNextVersionId(this.db, str(row.current_version_id), label);
         const maxSort = Math.max(0, ...versions.map((v) => Number(v.sort_order ?? 0)));
         this.db
           .prepare(
@@ -725,9 +725,13 @@ function swapVersionToken(url: string, label: string): string {
   return url;
 }
 
-function makeNextVersionId(fromVersionId: string, label: string): string {
+// Both callers hold an immediate transaction. The primary key spans all KRs, not just this list.
+function makeNextVersionId(db: SqlDatabase, fromVersionId: string, label: string): string {
   const lower = label.toLowerCase();
-  const m = /^(.*)v\d+$/.exec(fromVersionId);
-  if (m) return `${m[1]}${lower}`;
-  return `${fromVersionId}_${lower}`;
+  const m = /^(.*)v\d+(?:-\d+)?$/.exec(fromVersionId);
+  const base = m ? `${m[1]}${lower}` : `${fromVersionId}_${lower}`;
+  const exists = db.prepare("SELECT 1 FROM sf_art_v3_versions WHERE version_id = ?");
+  let candidate = base;
+  for (let suffix = 2; exists.get(candidate); suffix++) candidate = `${base}-${suffix}`;
+  return candidate;
 }

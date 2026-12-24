@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { HabitProposalCard } from "../src/client/agent/home/HabitProposalCard";
+import { artifactFailure } from "../src/host/routes/artifact-routes";
 import { createElement as h } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { openSqlite, type SqlDatabase } from "../src/storage/sqlite-engine";
@@ -228,5 +229,83 @@ describe("B3 · 习惯提案按编号隔离", () => {
     expect(onDecided).not.toHaveBeenCalled();
     expect(screen.getByTestId("habit-proposal-text").textContent).toContain(b.habitText);
     expect((screen.getByTestId("habit-adopt") as HTMLButtonElement).disabled).toBe(false);
+  });
+});
+describe("B4 · 版本号查重与接口错误净化", () => {
+  it("唯一约束与主键冲突映射为 409，不透出底层 SQL 原文", () => {
+    const started = Date.now();
+    for (const code of [1555, 2067]) {
+      const r = artifactFailure({ errcode: code, message: "UNIQUE constraint failed: sf_art_v3_versions.version_id" }, true, started);
+      expect(r.status).toBe(409);
+      expect(JSON.stringify(r.body)).not.toContain("UNIQUE constraint");
+      expect(JSON.stringify(r.body)).not.toContain("sf_art_v3");
+    }
+    const r2 = artifactFailure({ code: "SQLITE_CONSTRAINT_UNIQUE", message: "UNIQUE constraint failed: x" }, false, started);
+    expect(r2.status).toBe(409);
+    expect(JSON.stringify(r2.body)).not.toContain("UNIQUE constraint");
+  });
+
+  it("普通未知异常（含路径与英文错误细节）返回固定中文文案，不回显 err.message", () => {
+    const r = artifactFailure(new Error("SQLITE_ERROR near C:\\secret\\data.db syntax error token=sk-abcdef123456"), false, 1234);
+    expect(r.status).toBe(500);
+    const s = JSON.stringify(r.body);
+    expect(s).not.toContain("secret");
+    expect(s).not.toContain("sk-abcdef");
+    expect(s).not.toContain("SQLITE_ERROR");
+    expect(s).toContain("操作未成功");
+  });
+
+  it("另一 KR 占用预测 version_id 主键时，本 KR 新版本自动加后缀避让成功（旧逻辑必撞库）", async () => {
+    const { openSqlite } = await import("../src/storage/sqlite-engine");
+    const { ensureArtifactSampleSchema } = await import("../src/storage/artifact-store");
+    const { seedSample1Preview } = await import("../src/app/artifacts/seed-sample1");
+    const { createArtifactRouter } = await import("../src/host/routes/artifact-routes");
+    const db = openSqlite(":memory:");
+    try {
+      ensureArtifactSampleSchema(db);
+      seedSample1Preview(db);
+      const router = createArtifactRouter({ db, mediaDir: process.cwd() });
+      const krs = db.prepare("SELECT kr_id, current_version_id FROM sf_art_v3_krs ORDER BY sort_order ASC").all() as Array<{ kr_id: string; current_version_id: string }>;
+      expect(krs.length).toBeGreaterThanOrEqual(2);
+      const k1 = krs[0].kr_id;
+      const k2 = krs[1].kr_id;
+
+      // Predict base versionId for k1's next version labeled "V99": fromVersionId e.g. kr_video_v3 -> base kr_video_v99
+      const fromId = krs[0].current_version_id;
+      const m = /^(.*)v\d+(?:-\d+)?$/.exec(fromId);
+      const predictedBase = m ? `${m[1]}v99` : `${fromId}_v99`;
+
+      // Pre-occupy predictedBase under ANOTHER KR (k2), copying a real row's columns to satisfy NOT NULL constraints
+      const templateRow = db.prepare("SELECT * FROM sf_art_v3_versions WHERE kr_id = ? LIMIT 1").get(k2) as Record<string, unknown>;
+      const cols = Object.keys(templateRow);
+      const vals = cols.map((c) => {
+        if (c === "version_id") return predictedBase;
+        if (c === "kr_id") return k2;
+        if (c === "label") return "V99";
+        return templateRow[c];
+      });
+      db.prepare(`INSERT INTO sf_art_v3_versions (${cols.join(", ")}) VALUES (${cols.map(() => "?").join(", ")})`).run(...vals);
+
+      const r = router({ method: "POST", path: "/superfish/api/v3/kr-versions/simulate", body: { krId: k1, versionLabel: "V99" }, isOwner: true });
+      expect(r.kind).toBe("json");
+      if (r.kind !== "json") throw new Error("expected json");
+      expect(r.status).toBe(200);
+      expect(JSON.stringify(r.body)).not.toContain("UNIQUE constraint");
+      const newVerId = (r.body.data as { version: { versionId: string } }).version.versionId;
+      expect(newVerId).not.toBe(predictedBase);
+      expect(newVerId.startsWith(predictedBase + "-")).toBe(true);
+
+      // Repeated identical label calls on k1 also stay collision-free
+      // Repeat call with same label on k1 follows simulateVersion's own idempotent reuse branch (no duplicate row, 200)
+      const beforeCnt = (db.prepare("SELECT COUNT(*) AS c FROM sf_art_v3_versions WHERE kr_id = ?").get(k1) as { c: number }).c;
+      const r2 = router({ method: "POST", path: "/superfish/api/v3/kr-versions/simulate", body: { krId: k1, versionLabel: "V99" }, isOwner: true });
+      expect(r2.kind).toBe("json");
+      if (r2.kind !== "json") throw new Error("expected json");
+      expect(r2.status).toBe(200);
+      const afterCnt = (db.prepare("SELECT COUNT(*) AS c FROM sf_art_v3_versions WHERE kr_id = ?").get(k1) as { c: number }).c;
+      expect(afterCnt).toBe(beforeCnt);
+    } finally {
+      db.close();
+    }
   });
 });

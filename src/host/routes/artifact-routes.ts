@@ -88,6 +88,23 @@ function makeEnvelope<T>(ok: boolean, data: T | null, error: { code: string; mes
   return { ok, data, error, meta: { ts: new Date().toISOString(), durationMs: Math.max(0, Date.now() - startedAt) } };
 }
 
+export function artifactFailure(err: unknown, simulate: boolean, startedAt: number): Extract<ArtifactRouteResult, { kind: "json" }> {
+  const fail = (status: number, code: string, message: string) => ({
+    kind: "json" as const, status, body: makeEnvelope(false, null, { code, message }, startedAt),
+  });
+  if (err instanceof ArtifactApiError) return fail(err.status, err.code, err.message);
+  const dbError = asRecord(err);
+  // SQLite extended result codes: PRIMARYKEY and UNIQUE. Never echo driver text.
+  if (dbError.errcode === 1555 || dbError.errcode === 2067
+    || dbError.code === "SQLITE_CONSTRAINT_PRIMARYKEY" || dbError.code === "SQLITE_CONSTRAINT_UNIQUE"
+    || (typeof dbError.message === "string" && /^UNIQUE constraint failed(:|$)/i.test(dbError.message))) {
+    return simulate
+      ? fail(409, "ARTIFACT_VERSION_EXISTS", "版本已存在，请刷新后重试")
+      : fail(409, "ARTIFACT_CONFLICT", "记录已存在，请刷新后重试");
+  }
+  return fail(500, "INTERNAL_ERROR", simulate ? "模拟生成未成功，请稍后重试" : "操作未成功，请稍后重试");
+}
+
 function splitPath(pathWithQuery: string): { pathname: string; query: URLSearchParams } {
   const q = pathWithQuery.indexOf("?");
   const pathname = q >= 0 ? pathWithQuery.slice(0, q) : pathWithQuery;
@@ -266,8 +283,7 @@ export function createArtifactRouter(options: ArtifactRouterOptions): ArtifactRo
 
       return fail(404, "NOT_FOUND", "未知的接口路径");
     } catch (err) {
-      if (err instanceof ArtifactApiError) return fail(err.status, err.code, err.message);
-      return fail(500, "INTERNAL_ERROR", err instanceof Error ? err.message : String(err));
+      return artifactFailure(err, subpath === "/kr-versions/simulate", startedAt);
     }
   };
 }
@@ -313,26 +329,26 @@ export function createArtifactHttpHandler(
   return async (req, res, peer) => {
     const method = (req.method ?? "GET").toUpperCase();
     const url = typeof req.url === "string" && req.url.length > 0 ? req.url : "/";
-    let body: Record<string, unknown> | undefined;
-    if (method === "POST") {
-      const parsed = await readJsonBody(req);
-      if (!parsed.ok) {
-        res.writeHead(parsed.status, jsonHeaders);
-        res.end(JSON.stringify(makeEnvelope(false, null, { code: parsed.code, message: parsed.message }, Date.now())));
-        return;
-      }
-      body = parsed.body;
-    }
-    const isOwner = options.authorizeWrite
-      ? options.authorizeWrite(req, peer)
-      : isVerifiedHumanOwner(peer, options.allowLocalUnauthenticatedOwner === true);
+    const startedAt = Date.now();
     let result: ArtifactRouteResult;
     try {
+      let body: Record<string, unknown> | undefined;
+      if (method === "POST") {
+        const parsed = await readJsonBody(req);
+        if (!parsed.ok) {
+          const message = parsed.status === 413 ? "请求内容过大，请缩短后重试" : "无法读取请求内容，请检查后重试";
+          res.writeHead(parsed.status, jsonHeaders);
+          res.end(JSON.stringify(makeEnvelope(false, null, { code: parsed.code, message }, startedAt)));
+          return;
+        }
+        body = parsed.body;
+      }
+      const isOwner = options.authorizeWrite
+        ? options.authorizeWrite(req, peer)
+        : isVerifiedHumanOwner(peer, options.allowLocalUnauthenticatedOwner === true);
       result = router({ method, path: url, body, isOwner });
     } catch (err) {
-      res.writeHead(500, jsonHeaders);
-      res.end(JSON.stringify(makeEnvelope(false, null, { code: "INTERNAL_ERROR", message: err instanceof Error ? err.message : String(err) }, Date.now())));
-      return;
+      result = artifactFailure(err, splitPath(url).pathname === `${SAMPLE1_API_PREFIX}/kr-versions/simulate`, startedAt);
     }
     if (result.kind === "json") {
       res.writeHead(result.status, jsonHeaders);
