@@ -656,9 +656,13 @@ export async function tryHandleGovernanceRoute(gctx: GovernanceRouteContext): Pr
     if (refreshed.ok && refreshed.data) {
       latestMsg = refreshed.data;
     }
-    // Fallback if panelHandler was mounted standalone without outbox listener
+    // Fallback if panelHandler was mounted standalone without outbox listener.
+    // P0-13: this path converges on SteeringDispatcher.claimAndDispatchRoomMessage (atomic
+    // sf_delivery_claims claim); the returned dispatch carries the honest per-target stage
+    // (queued -> host_queued -> processing -> acknowledged) and any wakeBlockReason.
+    let fallbackDispatch: unknown = null;
     if (!recordOnly && latestMsg.deliveryStatus === "pending" && steeringDispatcher) {
-      await steeringDispatcher.dispatchSteeringMessage({
+      fallbackDispatch = await steeringDispatcher.dispatchSteeringMessage({
         roomId: room.roomId,
         messageId: latestMsg.messageId,
         projectId: detailRes.data.project.projectId,
@@ -669,7 +673,16 @@ export async function tryHandleGovernanceRoute(gctx: GovernanceRouteContext): Pr
       }
     }
 
-    gctx.sendJson(201, true, { message: latestMsg, ...latestMsg }, null);
+    gctx.sendJson(
+      201,
+      true,
+      {
+        message: latestMsg,
+        ...latestMsg,
+        ...(fallbackDispatch ? { dispatch: fallbackDispatch } : {}),
+      },
+      null,
+    );
     return true;
   }
 

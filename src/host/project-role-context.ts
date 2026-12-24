@@ -11,6 +11,9 @@
  *    AI turn (and called `listProjectMemberships()` twice). It is now memoized in a bounded
  *    (64-entry) LRU keyed by `(controlGen, hostSessionId)`: a hit costs <0.05 ms, and any role / goal /
  *    steering write bumps `controlGen`, so the cache can never serve a stale role context.
+ *    P0-13: `sf_delivery_claims` writes done through the wrapped `storage.controlDb` bump
+ *    `controlGen` as well, so folding an already-delivered room message into metadata
+ *    invalidates the memo on the very next turn (no stale body, no duplicate injection).
  */
 import { extractHostSessionId, isSubagentExecContext } from "../app/host-session-identity.ts";
 import type { LibraryService } from "../app/library-service.ts";
@@ -41,6 +44,15 @@ export interface ProjectRoleContextLoggerLike {
   warn?(...args: unknown[]): void;
 }
 
+/**
+ * v3.0 P0-13 — read-only view over `sf_delivery_claims` used to cut double injection: a room
+ * message already handed to this target session via `promptSession` must not have its body
+ * injected again. `M1DelegationsStore` implements this structurally.
+ */
+export interface RoomDeliveryClaimsReadPort {
+  listDeliveredRoomMessageIds(targetSessionUids: readonly string[]): readonly string[];
+}
+
 export interface InstallProjectRoleContextOptions {
   readonly ctx: HostContextLike;
   readonly library?: Pick<LibraryService, "forSession">;
@@ -53,6 +65,8 @@ export interface InstallProjectRoleContextOptions {
     | "listRoomMessages"
     | "getStorageGenerations"
   >;
+  /** P0-13: per-target-session delivered message ledger (fold delivered bodies in role context). */
+  readonly deliveryClaims?: RoomDeliveryClaimsReadPort | null;
   readonly logger?: ProjectRoleContextLoggerLike | null;
 }
 
@@ -136,6 +150,7 @@ function compactText(raw: string, maxChars: number): string {
 function renderRoleContext(
   engine: InstallProjectRoleContextOptions["engine"],
   hostSessionId: string,
+  deliveryClaims?: RoomDeliveryClaimsReadPort | null,
 ): string {
   const sessRes = engine.getSessionByHostId("dsh", hostSessionId);
   if (!sessRes || !sessRes.ok || !sessRes.data) {
@@ -205,11 +220,43 @@ function renderRoleContext(
   if (detail.steeringRoom) {
     const msgRes = engine.listRoomMessages(detail.steeringRoom.roomId, MAX_RECENT_STEERING_MESSAGES);
     if (msgRes.ok && msgRes.data.length > 0) {
-      const msgLines = msgRes.data.map((m) => {
-        const threadTag = m.threadId ? ` [thread:${m.threadId}]` : "";
-        return `- [${m.kind}] ${m.actor}${threadTag}：${compactText(m.body, MAX_MESSAGE_SNIPPET_CHARS)}`;
-      });
-      lines.push("项目推进组近期关键消息：\n" + msgLines.join("\n"));
+      // P0-13: messages already admitted to THIS target session's host queue via promptSession
+      // are folded out of the unread-context body (the prompt itself delivers the full text).
+      // Only lightweight metadata remains; genuinely un-delivered messages keep their snippet.
+      let deliveredIds: ReadonlySet<string> = new Set();
+      let ledgerUnavailable = false;
+      if (deliveryClaims) {
+        try {
+          const ids = deliveryClaims.listDeliveredRoomMessageIds([sess.sessionUid, hostSessionId]);
+          deliveredIds = new Set((Array.isArray(ids) ? ids : []).map((id) => String(id)));
+        } catch {
+          // Fail closed against double injection: when the ledger cannot be read, fold the
+          // bodies with honest wording (never claim they were delivered, never repeat them).
+          ledgerUnavailable = true;
+        }
+      }
+      if (ledgerUnavailable) {
+        lines.push(
+          `项目推进组近期关键消息：${msgRes.data.length} 条进展的投递状态暂不可查，正文已折叠；可在推进组查看。`,
+        );
+      } else {
+        const freshMessages = msgRes.data.filter((m) => !deliveredIds.has(m.messageId));
+        const foldedCount = msgRes.data.length - freshMessages.length;
+        if (freshMessages.length > 0) {
+          const msgLines = freshMessages.map((m) => {
+            const threadTag = m.threadId ? ` [thread:${m.threadId}]` : "";
+            return `- [${m.kind}] ${m.actor}${threadTag}：${compactText(m.body, MAX_MESSAGE_SNIPPET_CHARS)}`;
+          });
+          const header = foldedCount > 0
+            ? `项目推进组近期关键消息（另有 ${foldedCount} 条已通过会话队列递交，不再重复注入；可在推进组查看）：`
+            : "项目推进组近期关键消息：";
+          lines.push(header + "\n" + msgLines.join("\n"));
+        } else if (foldedCount > 0) {
+          lines.push(
+            `项目推进组近期关键消息：最近 ${foldedCount} 条已通过会话队列递交，不再重复注入；可在推进组查看。`,
+          );
+        }
+      }
     }
   }
 
@@ -264,7 +311,7 @@ export function installProjectRoleContext(
             const hit = cache.get(cacheKey);
             if (hit !== undefined) return hit;
           }
-          let rendered = renderRoleContext(options.engine, hostSessionId);
+          let rendered = renderRoleContext(options.engine, hostSessionId, options.deliveryClaims ?? null);
           // Check real session membership independently of role inference by BOT.
           // Keep resource bodies and credentials out of system context and its cache.
           if (options.library && !isSubagentExecContext(context) && options.library.forSession(hostSessionId)) {
