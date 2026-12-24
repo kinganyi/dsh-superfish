@@ -9,6 +9,7 @@
  */
 import fs from "node:fs";
 import path from "node:path";
+import os from "node:os";
 import crypto from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -308,54 +309,311 @@ function psEncoded(script) {
   return Buffer.from(script, "utf16le").toString("base64");
 }
 
-function runPowerShell(script, timeoutMs = 10_000) {
+export const PROCESS_INSPECT_TIMEOUT_MS = 5000;
+export const MIN_LEASE_TTL_MS = 5000;
+const DEFAULT_LEASE_TTL_MS = 30_000;
+const LEASE_MUTEX_STALE_MS = 15_000;
+
+function isThenable(value) {
+  return value !== null && (typeof value === "object" || typeof value === "function") && typeof value.then === "function";
+}
+
+function sleepSync(ms) {
+  try {
+    const sab = new SharedArrayBuffer(4);
+    Atomics.wait(new Int32Array(sab), 0, 0, Math.max(1, Math.floor(ms)));
+  } catch { /* best effort */ }
+}
+
+function delayMs(ms) {
+  return new Promise((resolveDelay) => setTimeout(resolveDelay, ms));
+}
+
+/**
+ * Asynchronous PowerShell runner used by process inspection and lease probing. It never blocks the
+ * worker event loop: the child is spawned with hidden window, stdout/stderr are collected as UTF-8
+ * and a hard timeout kills the child and settles with timedOut=true.
+ */
+export function runPowerShellAsync(script, timeoutMs = PROCESS_INSPECT_TIMEOUT_MS) {
   const sys = process.env.SystemRoot || process.env.SYSTEMROOT || "C:\\Windows";
   const exe = path.join(sys, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-  return spawnSync(exe, ["-NoProfile", "-NonInteractive", "-OutputFormat", "Text", "-EncodedCommand", psEncoded(script)], {
-    encoding: "utf8",
-    windowsHide: true,
-    timeout: timeoutMs,
-    maxBuffer: 2 * 1024 * 1024,
+  const limitMs = Math.max(100, Math.floor(Number(timeoutMs) || PROCESS_INSPECT_TIMEOUT_MS));
+  const args = ["-NoProfile", "-NonInteractive", "-OutputFormat", "Text", "-EncodedCommand", psEncoded(script)];
+  return new Promise((resolveRun) => {
+    let child = null;
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+    let timedOut = false;
+    let spawnError = null;
+    let closeTimer = null;
+    const finish = (status) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (closeTimer) clearTimeout(closeTimer);
+      resolveRun({ status: status === undefined ? null : status, stdout, stderr, timedOut, error: spawnError });
+    };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try { child?.kill(); } catch { /* ignore */ }
+      // If a killed child never emits close, settle after a short grace instead of hanging.
+      closeTimer = setTimeout(() => finish(null), 1000);
+      closeTimer.unref?.();
+    }, limitMs);
+    timer.unref?.();
+    try {
+      child = spawn(exe, args, { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+    } catch (error) {
+      spawnError = String(error?.message ?? error);
+      finish(null);
+      return;
+    }
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => { if (stdout.length < 2 * 1024 * 1024) stdout += chunk; });
+    child.stderr.on("data", (chunk) => { if (stderr.length < 64 * 1024) stderr += chunk; });
+    child.on("error", (error) => { spawnError = String(error?.message ?? error); finish(null); });
+    child.on("close", (code) => finish(code));
   });
 }
 
-/** Real Windows process identity inspection (PID + creation time + command line). */
-export function inspectProcess(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return null;
-  if (process.platform !== "win32") {
-    try {
-      return { pid, creationTimeMs: null, commandLine: fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").replace(/\0/g, " ").trim() };
-    } catch {
-      return null;
-    }
+function parseWinProcessJson(stdout, expectedPid) {
+  const text = String(stdout ?? "").replace(/^\uFEFF/, "").trim();
+  if (!text) return { ok: false, reason: "parse_error" };
+  let parsed;
+  try { parsed = JSON.parse(text); } catch { return { ok: false, reason: "parse_error" }; }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return { ok: false, reason: "parse_error" };
+  const pid = Number(parsed.pid);
+  if (!Number.isInteger(pid) || pid <= 0 || pid !== Number(expectedPid)) return { ok: false, reason: "parse_error" };
+  const creationRaw = parsed.creationDate ?? parsed.creationTime ?? null;
+  const startMs = creationRaw === null || creationRaw === undefined || creationRaw === "" ? null : Date.parse(String(creationRaw));
+  const startFinite = Number.isFinite(startMs) ? startMs : null;
+  return {
+    ok: true,
+    value: {
+      state: "alive",
+      pid,
+      startTimeMs: startFinite,
+      creationTimeMs: startFinite,
+      commandLine: String(parsed.commandLine ?? ""),
+      executablePath: String(parsed.executablePath ?? ""),
+    },
+  };
+}
+
+const WMI_PROBE_SCRIPT_LINES = [
+  "var pid=Number(WScript.Arguments(0));",
+  'var svc=GetObject("winmgmts:{impersonationLevel=impersonate}!\\\\\\\\.\\\\root\\\\cimv2");',
+  'var col=svc.ExecQuery("SELECT ProcessId,CreationDate,CommandLine,ExecutablePath FROM Win32_Process WHERE ProcessId="+pid);',
+  "if(col.Count===0){WScript.Quit(3);}",
+  "var e=new Enumerator(col);",
+  "for(;!e.atEnd();e.moveNext()){var p=e.item();WScript.StdOut.WriteLine(p.ProcessId+\"|\"+p.CreationDate+\"|\"+p.ExecutablePath);WScript.StdOut.WriteLine(String(p.CommandLine));}",
+];
+const WMI_PROBE_SCRIPT_FILE = "sf-avatar-wmi-probe-v1.js";
+
+function ensureWmiProbeScript() {
+  const file = path.join(os.tmpdir(), WMI_PROBE_SCRIPT_FILE);
+  try {
+    if (!fs.existsSync(file)) fs.writeFileSync(file, WMI_PROBE_SCRIPT_LINES.join("\r\n"), { encoding: "utf8", flag: "wx" });
+  } catch (error) {
+    if (!error || error.code !== "EEXIST") throw error;
   }
+  return file;
+}
+
+/** Parses CIM datetime (YYYYMMDDHHMMSS.ffffff+UUU) into epoch milliseconds. */
+export function parseCimDateTimeMs(value) {
+  const text = String(value ?? "").trim();
+  const m = /^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})\.(\d+)([+-])(\d+)$/.exec(text);
+  if (!m) return null;
+  const [, y, mo, d, h, mi, s, frac, sign, offset] = m;
+  const base = Date.UTC(Number(y), Number(mo) - 1, Number(d), Number(h), Number(mi), Number(s));
+  const ms = Math.round(Number(`0.${frac}`) * 1000);
+  const offsetMinutes = (sign === "-" ? -1 : 1) * Number(offset);
+  const value2 = base + ms - offsetMinutes * 60_000;
+  return Number.isFinite(value2) ? value2 : null;
+}
+
+function parseWmiProbeOutput(text, expectedPid) {
+  const normalized = String(text ?? "").replace(/^\uFEFF/, "");
+  const nl = normalized.indexOf("\n");
+  const header = (nl === -1 ? normalized : normalized.slice(0, nl)).replace(/\r$/, "");
+  const rest = nl === -1 ? "" : normalized.slice(nl + 1).replace(/\r\n/g, "\n").replace(/\n+$/, "");
+  const parts = header.split("|");
+  if (parts.length < 3) return { ok: false, reason: "parse_error" };
+  const pid = Number(parts[0]);
+  if (!Number.isInteger(pid) || pid <= 0 || pid !== Number(expectedPid)) return { ok: false, reason: "parse_error" };
+  const startMs = parseCimDateTimeMs(parts[1]);
+  return {
+    ok: true,
+    value: {
+      state: "alive",
+      pid,
+      startTimeMs: startMs,
+      creationTimeMs: startMs,
+      commandLine: rest,
+      executablePath: parts.slice(2).join("|"),
+    },
+  };
+}
+
+/** Pure classifier for the fast WMI probe result (exported for unit/self tests). */
+export function interpretWmiProbeResult(expectedPid, input = {}) {
+  if (input.error) return { state: "unknown", reason: "query_error" };
+  if (input.timedOut) return { state: "unknown", reason: "timeout" };
+  const status = input.status === undefined ? null : input.status;
+  if (status === 3) return { state: "dead" };
+  if (status !== 0) return { state: "unknown", reason: "query_error" };
+  const parsed = parseWmiProbeOutput(input.output, expectedPid);
+  if (!parsed.ok) return { state: "unknown", reason: "parse_error" };
+  return parsed.value;
+}
+
+/** Pure classifier for the async PowerShell fallback result (exported for unit/self tests). */
+export function interpretWinProbeResult(expectedPid, input = {}) {
+  if (input.error) return { state: "unknown", reason: "query_error" };
+  if (input.timedOut) return { state: "unknown", reason: "timeout" };
+  const status = input.status === undefined ? null : input.status;
+  if (status === 3) return { state: "dead" };
+  if (status !== 0) return { state: "unknown", reason: "query_error" };
+  const parsed = parseWinProcessJson(input.stdout, expectedPid);
+  if (!parsed.ok) return { state: "unknown", reason: "parse_error" };
+  return parsed.value;
+}
+
+/**
+ * Fast async process identity probe: spawns cscript.exe (JScript WMI) with a hard timeout and
+ * UTF-16 output. Measured ~1s per call versus PowerShell cold start of 5-9s on loaded hosts.
+ * Returns { handled: false } only when cscript.exe itself cannot be started (caller falls back).
+ */
+function inspectViaCscriptWmiAsync(pid, timeoutMs) {
+  return new Promise((resolveProbe) => {
+    let scriptFile;
+    try {
+      scriptFile = ensureWmiProbeScript();
+    } catch {
+      resolveProbe({ handled: false });
+      return;
+    }
+    let child;
+    let chunks = [];
+    let stderrText = "";
+    let settled = false;
+    let timedOut = false;
+    let spawnError = null;
+    let closeTimer = null;
+    const finish = (status) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (closeTimer) clearTimeout(closeTimer);
+      if (spawnError) { resolveProbe({ handled: false }); return; }
+      resolveProbe({
+        handled: true,
+        result: interpretWmiProbeResult(pid, {
+          status, output: Buffer.concat(chunks).toString("utf16le"), timedOut, error: null, stderr: stderrText,
+        }),
+      });
+    };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try { child?.kill(); } catch { /* ignore */ }
+      closeTimer = setTimeout(() => finish(null), 1000);
+      closeTimer.unref?.();
+    }, timeoutMs);
+    timer.unref?.();
+    try {
+      child = spawn("cscript.exe", ["//nologo", "//E:JScript", "//U", scriptFile, String(pid)], {
+        windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
+      });
+    } catch (error) {
+      spawnError = String(error?.message ?? error);
+      finish(null);
+      return;
+    }
+    child.stdout.on("data", (chunk) => { if (chunks.length < 64) chunks.push(chunk); });
+    child.stderr.on("data", (chunk) => { if (stderrText.length < 4096) stderrText += chunk.toString("utf8"); });
+    child.on("error", (error) => { spawnError = String(error?.message ?? error); finish(null); });
+    child.on("close", (code) => finish(code === undefined ? null : code));
+  });
+}
+
+function inspectPosixProcessAsync(pid) {
+  return new Promise((resolveInspect) => {
+    if (!fs.existsSync("/proc/self/stat")) {
+      resolveInspect({ state: "unknown", reason: "query_error" });
+      return;
+    }
+    let statText;
+    try {
+      statText = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+    } catch (error) {
+      if (error && error.code === "ENOENT") resolveInspect({ state: "dead" });
+      else resolveInspect({ state: "unknown", reason: "query_error" });
+      return;
+    }
+    let commandLine = "";
+    try {
+      commandLine = fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").replace(/\0/g, " ").trim();
+    } catch (error) {
+      if (error && error.code === "ENOENT") { resolveInspect({ state: "dead" }); return; }
+      resolveInspect({ state: "unknown", reason: "query_error" });
+      return;
+    }
+    let startTimeMs = null;
+    try {
+      const closeParen = statText.lastIndexOf(")");
+      const fields = statText.slice(closeParen + 2).trim().split(/\s+/);
+      const startTicks = Number(fields[19]);
+      let bootMs = null;
+      try {
+        const btime = fs.readFileSync("/proc/stat", "utf8").split("\n").find((line) => line.startsWith("btime "));
+        if (btime) bootMs = Number(btime.split(/\s+/)[1]) * 1000;
+      } catch { bootMs = null; }
+      if (bootMs !== null && Number.isFinite(startTicks)) startTimeMs = bootMs + startTicks * 10;
+    } catch { startTimeMs = null; }
+    const startFinite = Number.isFinite(startTimeMs) ? startTimeMs : null;
+    resolveInspect({
+      state: "alive", pid, startTimeMs: startFinite, creationTimeMs: startFinite, commandLine,
+    });
+  });
+}
+
+/**
+ * Three-state asynchronous process inspection.
+ *   - { state: 'alive', pid, startTimeMs, commandLine, executablePath } when the OS reports the PID
+ *   - { state: 'dead' } only when the OS positively reports that the PID does not exist
+ *   - { state: 'unknown', reason } for every timeout, permission/query error, malformed output or bad PID
+ * It never blocks the event loop and never turns an inconclusive answer into 'dead'.
+ */
+export async function inspectProcessAsync(pid, options = {}) {
+  const numericPid = Number(pid);
+  if (!Number.isInteger(numericPid) || numericPid <= 0 || numericPid > 0xffffffff) return { state: "unknown", reason: "bad_pid" };
+  if (process.platform !== "win32") return inspectPosixProcessAsync(numericPid);
+  const timeoutMs = Math.max(100, Math.floor(Number(options.timeoutMs) || PROCESS_INSPECT_TIMEOUT_MS));
+  const fast = await inspectViaCscriptWmiAsync(numericPid, timeoutMs);
+  if (fast.handled) return fast.result;
+  // Fallback: asynchronous PowerShell query with the same hard timeout (never spawnSync).
   const script = [
     "$ProgressPreference='SilentlyContinue'",
-    "$ErrorActionPreference='SilentlyContinue'",
-    `[Console]::OutputEncoding=[Text.Encoding]::UTF8`,
-    `$p=Get-CimInstance Win32_Process -Filter "ProcessId=${Number(pid)}" | Select-Object -First 1`,
-    "if($null -eq $p){exit 3}",
+    "$ErrorActionPreference='Stop'",
+    "[Console]::OutputEncoding=[Text.Encoding]::UTF8",
+    "try {",
+    `  $p=@(Get-CimInstance Win32_Process -Filter "ProcessId=${numericPid}" -ErrorAction Stop)`,
+    "} catch {",
+    "  [Console]::Error.WriteLine($_.Exception.Message)",
+    "  exit 4",
+    "}",
+    "if($p.Count -eq 0){exit 3}",
+    "$p=$p[0]",
     "$d=$null; try{$d=$p.CreationDate.ToUniversalTime().ToString('o')}catch{}",
     "$o=[ordered]@{pid=[int]$p.ProcessId;creationDate=$d;commandLine=[string]$p.CommandLine;executablePath=[string]$p.ExecutablePath}",
     "$o|ConvertTo-Json -Compress",
+    "exit 0",
   ].join("\n");
-  // Windows PowerShell can take >8s to start under heavy CPU load. A timeout here is treated as
-  // "identity unverifiable" (never as a match), so give the identity query enough room to return
-  // a truthful PID/start-time/command-line answer before refusing a kill.
-  const res = runPowerShell(script, 30_000);
-  if (!res || res.status !== 0) return null;
-  try {
-    const parsed = JSON.parse(String(res.stdout ?? "").trim().replace(/^\uFEFF/, ""));
-    const creationTimeMs = parsed.creationDate ? Date.parse(parsed.creationDate) : null;
-    return {
-      pid: Number(parsed.pid),
-      creationTimeMs: Number.isFinite(creationTimeMs) ? creationTimeMs : null,
-      commandLine: String(parsed.commandLine ?? ""),
-      executablePath: String(parsed.executablePath ?? ""),
-    };
-  } catch {
-    return null;
-  }
+  const res = await runPowerShellAsync(script, timeoutMs);
+  return interpretWinProbeResult(numericPid, res);
 }
 
 function processStartTimeIso() {
@@ -422,12 +680,9 @@ function acquireGlobalWorkerLock(L, meta = {}) {
       try { current = readJson(L.globalLock); } catch { current = null; }
       const alive = current && isPidAlive(Number(current.pid));
       if (alive) {
-        const actual = current.pid === process.pid ? current : inspectProcess(Number(current.pid));
-        // An existing lock naming a live process must be treated as busy unless the inspector
-        // positively proves PID reuse (different process start time/command line).
-        const reused = actual && current.creationTimeMs != null && actual.creationTimeMs != null
-          && Math.abs(actual.creationTimeMs - current.creationTimeMs) > 2500;
-        if (!reused) throw new WorkerError("WORKER_LOCKED", `worker lock held by pid ${current.pid}`);
+        // The holder record written above carries no start-time, so a live PID is always busy.
+        // (Process inspection is asynchronous and never used on this synchronous fast path.)
+        throw new WorkerError("WORKER_LOCKED", `worker lock held by pid ${current.pid}`);
       }
       const stale = `${L.globalLock}.stale-${Date.now()}-${crypto.randomBytes(2).toString("hex")}`;
       try { fs.renameSync(L.globalLock, stale); } catch (e) { if (!e || e.code !== "ENOENT") throw e; }
@@ -436,131 +691,452 @@ function acquireGlobalWorkerLock(L, meta = {}) {
   throw new WorkerError("WORKER_LOCKED", "could not acquire single-instance worker lock");
 }
 
+function acquireLeaseMutexSync(lockPath, maxWaitMs = 100) {
+  ensureDir(path.dirname(lockPath));
+  const started = Date.now();
+  for (;;) {
+    try {
+      fs.writeFileSync(lockPath, JSON.stringify({ pid: process.pid, acquiredAt: nowIso() }), { flag: "wx", encoding: "utf8" });
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        try { fs.unlinkSync(lockPath); } catch { /* ignore */ }
+      };
+    } catch (error) {
+      if (!error || error.code !== "EEXIST") throw error;
+      try {
+        const st = fs.statSync(lockPath);
+        if (Date.now() - st.mtimeMs > LEASE_MUTEX_STALE_MS) {
+          try { fs.unlinkSync(lockPath); } catch { /* ignore */ }
+          continue;
+        }
+      } catch (e) {
+        if (e && e.code === "ENOENT") continue;
+        throw e;
+      }
+      if (Date.now() - started >= Math.max(0, maxWaitMs)) return null;
+      sleepSync(8);
+    }
+  }
+}
+
+function stationEpochFile(L) {
+  return path.join(L.avatars, "epoch.json");
+}
+
+/**
+ * Station-global, persisted, never-decreasing lease epoch allocator. Considers the persisted
+ * station counter plus every endpoint lease on disk, so losing the counter file or restarting the
+ * whole station can never lower a previously issued epoch.
+ */
+function allocateStationEpochSync(L, floor = 0) {
+  ensureDir(L.avatars);
+  const epochFile = stationEpochFile(L);
+  const release = acquireLeaseMutexSync(path.join(L.avatars, "epoch.lock"), 250);
+  if (!release) throw new WorkerError("WORKER_LEASE_IDENTITY_UNKNOWN", "station epoch counter is busy; refusing to guess a fencing epoch");
+  try {
+    let observed = 0;
+    const current = readJsonIf(epochFile);
+    if (current && Number.isInteger(current.epoch) && current.epoch > observed) observed = current.epoch;
+    try {
+      for (const name of fs.readdirSync(L.avatars)) {
+        if (!safeId(name)) continue;
+        const dir = path.join(L.avatars, name);
+        let st;
+        try { st = fs.statSync(dir); } catch { continue; }
+        if (!st.isDirectory()) continue;
+        let lease = null;
+        try { lease = readJsonIf(path.join(dir, "lease.json")); } catch { lease = null; }
+        if (!lease) continue;
+        if (Number.isInteger(lease.epoch) && lease.epoch > observed) observed = lease.epoch;
+        if (Number.isInteger(lease.token) && lease.token > observed) observed = lease.token;
+      }
+    } catch { /* best effort */ }
+    const floorValue = Number.isInteger(Number(floor)) ? Number(floor) : 0;
+    const epoch = Math.max(observed, floorValue) + 1;
+    atomicWriteJson(epochFile, { schemaVersion: 3, kind: "station-lease-epoch", epoch, updatedAt: nowIso() });
+    return epoch;
+  } finally {
+    release();
+  }
+}
+
+function resolveMinLeaseTtl(value) {
+  const n = Number(value);
+  return Number.isFinite(n) && n >= MIN_LEASE_TTL_MS ? Math.floor(n) : MIN_LEASE_TTL_MS;
+}
+
+function effectiveLeaseTtlMs(recordedTtlMs, minTtlMs) {
+  const floor = resolveMinLeaseTtl(minTtlMs);
+  const recorded = Number(recordedTtlMs);
+  const value = Number.isFinite(recorded) && recorded >= 0 ? Math.floor(recorded) : DEFAULT_LEASE_TTL_MS;
+  return Math.max(floor, value);
+}
+
+function newLeaseTtlMs(requestedTtlMs, minTtlMs) {
+  const floor = resolveMinLeaseTtl(minTtlMs);
+  const requested = Number(requestedTtlMs);
+  const base = Number.isFinite(requested) && requested > 0 ? Math.floor(requested) : DEFAULT_LEASE_TTL_MS;
+  return Math.max(floor, base);
+}
+
+/** Converts a tap result (new three-state or legacy object) into a live-identity shape or null. */
+function normalizeLiveObservation(pid, raw) {
+  if (!raw || typeof raw !== "object") return null;
+  if (raw.state === "dead" || raw.state === "unknown") return null;
+  if (raw.state !== "alive" && raw.pid === undefined) return null;
+  const actualPid = Number(raw.pid ?? pid);
+  if (!Number.isFinite(actualPid) || actualPid <= 0) return null;
+  const startRaw = raw.startTimeMs ?? raw.creationTimeMs ?? null;
+  const start = startRaw === null || startRaw === undefined ? null : Number(startRaw);
+  return {
+    pid: actualPid,
+    creationTimeMs: Number.isFinite(start) ? start : null,
+    commandLine: String(raw.commandLine ?? ""),
+  };
+}
+
+function normalizeInspectionResult(pid, raw) {
+  if (raw === null || raw === undefined) return { state: "dead" }; // legacy sync inspector contract (() => null)
+  if (typeof raw !== "object") return { state: "unknown", reason: "parse_error" };
+  if (raw.state === "dead") return { state: "dead" };
+  if (raw.state === "unknown") return { state: "unknown", reason: String(raw.reason ?? "query_error") };
+  if (raw.state !== undefined && raw.state !== "alive") return { state: "unknown", reason: "parse_error" };
+  const actualPid = Number(raw.pid ?? pid);
+  if (!Number.isFinite(actualPid) || actualPid <= 0) return { state: "unknown", reason: "parse_error" };
+  const startRaw = raw.startTimeMs ?? raw.creationTimeMs ?? null;
+  const start = startRaw === null || startRaw === undefined ? null : Number(startRaw);
+  return {
+    state: "alive",
+    pid: actualPid,
+    startTimeMs: Number.isFinite(start) ? start : null,
+    commandLine: String(raw.commandLine ?? ""),
+    legacy: raw.state === undefined,
+  };
+}
+
+/**
+ * Three-state classification of a recorded holder (expected identity) against a live observation.
+ * alive only on a positive identity match; dead only on `{state:'dead'}` or positive proof of PID
+ * reuse; every inconclusive observation stays `unknown` so lease takeover fails closed.
+ */
+function classifyRecordedProcess(expected, kind, observation) {
+  if (!observation || observation.state === "unknown") return { status: "unknown", reason: observation?.reason ?? "query_error" };
+  if (observation.state === "dead") return { status: "dead" };
+  const expPid = Number(expected?.pid);
+  const actPid = Number(observation.pid);
+  if (Number.isInteger(expPid) && expPid > 0 && actPid !== expPid) return { status: "unknown", reason: "query_error" };
+  const expStartRaw = expected?.creationTimeMs;
+  const expStart = expStartRaw === null || expStartRaw === undefined || !Number.isFinite(Number(expStartRaw)) ? null : Number(expStartRaw);
+  const actStart = observation.startTimeMs === null || observation.startTimeMs === undefined || !Number.isFinite(Number(observation.startTimeMs))
+    ? null : Number(observation.startTimeMs);
+  if (expStart !== null && actStart !== null) {
+    // Both start times known: far apart proves PID reuse (the recorded holder is dead), close together
+    // proves the same process instance even if the command-line text is unavailable.
+    return Math.abs(expStart - actStart) > 2500 ? { status: "dead" } : { status: "alive" };
+  }
+  const actCmd = normalizeCommandLine(observation.commandLine);
+  if (kind === "child") {
+    const expCmd = normalizeCommandLine(expected?.commandLine);
+    if (expCmd && actCmd) return expCmd === actCmd ? { status: "alive" } : { status: "unknown", reason: "parse_error" };
+    if (actCmd && expected?.dshEntry) {
+      const matched = matchesIdentity({
+        pid: expPid, creationTimeMs: null, dshEntry: expected.dshEntry, profile: expected.profile,
+      }, { pid: actPid, creationTimeMs: null, commandLine: observation.commandLine }, "dsh");
+      return matched ? { status: "alive" } : { status: "unknown", reason: "parse_error" };
+    }
+    return { status: "unknown", reason: "parse_error" };
+  }
+  const marker = String(expected?.workerMarker ?? "avatar-worker-v2.mjs").toLowerCase();
+  if (actCmd.includes(marker)) return { status: "alive" };
+  if (actCmd) return { status: "dead" }; // readable command line lacks the worker marker: PID was reused
+  return { status: "unknown", reason: "parse_error" };
+}
+
+function inspectRecordedHolder(inspector, expected, kind) {
+  if (expected?.pid === null || expected?.pid === undefined) return { status: "dead" };
+  let raw;
+  try {
+    raw = inspector(Number(expected.pid));
+  } catch {
+    return { status: "unknown", reason: "query_error" };
+  }
+  const finish = (value) => {
+    try {
+      return classifyRecordedProcess(expected, kind, normalizeInspectionResult(expected.pid, value));
+    } catch {
+      return { status: "unknown", reason: "parse_error" };
+    }
+  };
+  if (isThenable(raw)) return Promise.resolve(raw).then(finish, () => ({ status: "unknown", reason: "query_error" }));
+  return finish(raw);
+}
+
+function settlePair(first, second, fn) {
+  if (isThenable(first) || isThenable(second)) {
+    return Promise.all([first, second]).then(([a, b]) => fn(a, b));
+  }
+  return fn(first, second);
+}
+
+function leaseHolderExpectations(current) {
+  const ownerExpected = {
+    pid: Number(current.pid),
+    creationTimeMs: current.processStartTimeMs ?? null,
+    workerMarker: "avatar-worker-v2.mjs",
+  };
+  const childExpected = current.childPid
+    ? {
+        pid: Number(current.childPid),
+        creationTimeMs: current.childStartTimeMs ?? null,
+        commandLine: current.childCommandLine ?? "",
+      }
+    : null;
+  return { ownerExpected, childExpected };
+}
+
+function observeLeaseHolders(current, inspector) {
+  const { ownerExpected, childExpected } = leaseHolderExpectations(current);
+  const ownerObs = inspectRecordedHolder(inspector, ownerExpected, "worker");
+  const childObs = childExpected ? inspectRecordedHolder(inspector, childExpected, "child") : { status: "dead" };
+  return { ownerObs, childObs };
+}
+
+function refusalFromHolders(ownerObs, childObs, prefix) {
+  if (ownerObs.status === "alive" || childObs.status === "alive") {
+    return new WorkerError("REMOTE_SESSION_BUSY", `${prefix}: owner or recorded DSH child is still alive; a live process is never preempted`);
+  }
+  if (ownerObs.status === "unknown" || childObs.status === "unknown") {
+    const reasons = [
+      ownerObs.status === "unknown" ? `owner=${ownerObs.reason}` : null,
+      childObs.status === "unknown" ? `child=${childObs.reason}` : null,
+    ].filter(Boolean).join(",");
+    return new WorkerError("WORKER_LEASE_IDENTITY_UNKNOWN", `${prefix}: process identity is unknown (${reasons}); refusing to preempt without positive proof`);
+  }
+  return null;
+}
+
+function parseLeaseSnapshot(raw) {
+  if (raw === null) return null;
+  let current;
+  try { current = JSON.parse(raw.replace(/^\uFEFF/, "")); } catch {
+    throw new WorkerError("LEASE_CORRUPTED", "lease.json is not valid JSON; refusing to advance fencing token");
+  }
+  if (!isPlainObject(current) || (!Number.isInteger(current.token) && !Number.isInteger(current.fencingToken))) {
+    throw new WorkerError("LEASE_CORRUPTED", "lease.json has no valid integer token");
+  }
+  const tokenValue = Number.isInteger(current.token) ? current.token : current.fencingToken;
+  if (current.fencingToken !== undefined && current.fencingToken !== tokenValue) {
+    throw new WorkerError("LEASE_CORRUPTED", "lease token aliases disagree");
+  }
+  if (current.state !== "active" && current.state !== "released") {
+    throw new WorkerError("LEASE_CORRUPTED", `unknown lease state ${String(current.state)}`);
+  }
+  return current;
+}
+
+function leaseTokenOf(current) {
+  if (!current) return 0;
+  return Number.isInteger(current.token) ? current.token : current.fencingToken;
+}
+
+function readLeaseRaw(file) {
+  try {
+    return fs.readFileSync(file, "utf8");
+  } catch (error) {
+    if (!error || error.code !== "ENOENT") throw error;
+    return null;
+  }
+}
+
+/**
+ * Acquires a new endpoint lease generation. Takeover of an active lease requires BOTH recorded
+ * processes to be positively proven dead AND the recorded heartbeat TTL to have elapsed; any
+ * unknown identity fails closed as WORKER_LEASE_IDENTITY_UNKNOWN without touching lease.json.
+ * Returns a lease synchronously when a sync inspector is injected (legacy tests) and a Promise when
+ * the inspector is asynchronous (the production inspectProcessAsync path).
+ */
 export function acquireEndpointLease(L, options = {}) {
   ensureDir(L.endpoint);
   const workerId = options.workerId ?? `worker-${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
   const jobId = options.jobId ?? null;
-  const inspector = options.processInspector ?? inspectProcess;
-  let current = null;
-  let raw = null;
-  try {
-    raw = fs.readFileSync(L.lease, "utf8");
-  } catch (error) {
-    if (!error || error.code !== "ENOENT") throw error;
-  }
-  if (raw !== null) {
-    try { current = JSON.parse(raw.replace(/^\uFEFF/, "")); } catch {
-      throw new WorkerError("LEASE_CORRUPTED", "lease.json is not valid JSON; refusing to advance fencing token");
-    }
-    if (!isPlainObject(current) || !Number.isInteger(current.token) && !Number.isInteger(current.fencingToken)) {
-      throw new WorkerError("LEASE_CORRUPTED", "lease.json has no valid integer token");
-    }
-    const tokenValue = Number.isInteger(current.token) ? current.token : current.fencingToken;
-    if (current.fencingToken !== undefined && current.fencingToken !== tokenValue) {
-      throw new WorkerError("LEASE_CORRUPTED", "lease token aliases disagree");
-    }
-    if (current.state === "active") {
-      const ownerAlive = Number(current.pid) === process.pid && current.ownerWorkerId === workerId
-        ? true
-        : (() => {
-            const actual = inspector(Number(current.pid));
-            return Boolean(actual && matchesIdentity({
-              pid: current.pid,
-              creationTimeMs: current.processStartTimeMs,
-              workerMarker: "avatar-worker-v2.mjs",
-            }, actual, "worker"));
-          })();
-      let childAlive = false;
-      if (current.childPid) {
-        const childActual = inspector(Number(current.childPid));
-        childAlive = Boolean(childActual && sameIdentity({
-          pid: current.childPid,
-          creationTimeMs: current.childStartTimeMs,
-          commandLine: current.childCommandLine,
-        }, childActual));
+  const inspector = options.processInspector ?? inspectProcessAsync;
+  const maxAttempts = Math.max(1, Math.floor(Number(options.maxAttempts ?? 8)));
+  let attempts = 0;
+
+  function attempt() {
+    attempts += 1;
+    const raw = readLeaseRaw(L.lease);
+    const current = parseLeaseSnapshot(raw);
+    let asyncBranch = false;
+    const tokenValue = leaseTokenOf(current);
+
+    function retryLater(delay) {
+      if (attempts >= maxAttempts) {
+        if (delay > 0) return delayMs(delay).then(() => { throw new WorkerError("WORKER_LEASE_IDENTITY_UNKNOWN", "lease acquisition is contended; retry shortly"); });
+        throw new WorkerError("WORKER_LEASE_IDENTITY_UNKNOWN", "lease acquisition is contended; retry shortly");
       }
-      if (ownerAlive || childAlive) {
-        throw new WorkerError("REMOTE_SESSION_BUSY",
-          `active lease token=${tokenValue} owner pid=${current.pid} is still alive; TTL never preempts`);
-      }
-      // Both the prior worker and its recorded DSH child were positively proved absent.
-    } else if (current.state !== "released") {
-      throw new WorkerError("LEASE_CORRUPTED", `unknown lease state ${String(current.state)}`);
+      return delay > 0 ? delayMs(delay).then(attempt) : attempt();
     }
+
+    function commit(mode) {
+      const release = acquireLeaseMutexSync(`${L.lease}.acquire.lock`, asyncBranch ? 0 : 120);
+      if (!release) {
+        if (asyncBranch) return retryLater(8);
+        return retryLater(0);
+      }
+      try {
+        const rawNow = readLeaseRaw(L.lease);
+        if (rawNow !== raw) return asyncBranch ? retryLater(5) : attempt(); // another actor changed the lease; re-evaluate
+        const acquiredAt = nowIso();
+        if (mode === "renew") {
+          const renewed = {
+            ...current,
+            schemaVersion: 3,
+            epoch: Number.isInteger(current.epoch) ? current.epoch : allocateStationEpochSync(L, Math.max(tokenValue, 0)),
+            heartbeatAt: acquiredAt,
+          };
+          renewed.token = tokenValue;
+          renewed.fencingToken = tokenValue;
+          atomicWriteJson(L.lease, renewed);
+          return renewed;
+        }
+        const token = tokenValue + 1;
+        const processStartTime = processStartTimeIso();
+        const lease = {
+          schemaVersion: 3,
+          protocolVersion: 2,
+          token,
+          fencingToken: token,
+          epoch: allocateStationEpochSync(L, Number.isInteger(current?.epoch) ? current.epoch : 0),
+          ownerWorkerId: workerId,
+          pid: process.pid,
+          processStartTime,
+          processStartTimeMs: Date.parse(processStartTime),
+          leaseId: `lease-${crypto.randomUUID()}`,
+          state: "active",
+          jobId,
+          heartbeatAt: acquiredAt,
+          ttlMs: newLeaseTtlMs(options.ttlMs ?? options.leaseTtlMs, options.minLeaseTtlMs),
+          acquiredAt,
+          childPid: null,
+          childStartTimeMs: null,
+          childCommandLine: null,
+        };
+        atomicWriteJson(L.lease, lease);
+        return lease;
+      } finally {
+        release();
+      }
+    }
+
+    if (!current) return commit("new");
+    if (current.state === "released") return commit("new");
+    // Same worker process renewing the SAME job lease directly.
+    if (Number(current.pid) === process.pid && current.ownerWorkerId === workerId && (current.jobId ?? null) === (jobId ?? null)) {
+      return commit("renew");
+    }
+    const { ownerObs, childObs } = observeLeaseHolders(current, inspector);
+    if (isThenable(ownerObs) || isThenable(childObs)) asyncBranch = true;
+    return settlePair(ownerObs, childObs, (owner, child) => {
+      const refusal = refusalFromHolders(owner, child, `active lease token=${tokenValue}`);
+      if (refusal) throw refusal;
+      const heartbeatMs = Date.parse(String(current.heartbeatAt ?? ""));
+      if (!Number.isFinite(heartbeatMs)) {
+        throw new WorkerError("WORKER_LEASE_IDENTITY_UNKNOWN", "active lease heartbeatAt is missing/invalid; refusing to preempt");
+      }
+      const ttlMs = effectiveLeaseTtlMs(current.ttlMs, options.minLeaseTtlMs);
+      const ageMs = Date.now() - heartbeatMs;
+      if (ageMs < ttlMs) {
+        throw new WorkerError("REMOTE_SESSION_BUSY", `active lease token=${tokenValue} owner and child are dead but heartbeat TTL has not elapsed (age=${ageMs}ms ttl=${ttlMs}ms)`);
+      }
+      return commit("new");
+    });
   }
-  const token = (current ? Number.isInteger(current.token) ? current.token : current.fencingToken : 0) + 1;
-  const lease = {
-    protocolVersion: 2,
-    token,
-    fencingToken: token,
-    ownerWorkerId: workerId,
-    pid: process.pid,
-    processStartTime: processStartTimeIso(),
-    processStartTimeMs: Date.now() - Math.processUptimeFallback(),
-    leaseId: `lease-${crypto.randomUUID()}`,
-    state: "active",
-    jobId,
-    heartbeatAt: nowIso(),
-    ttlMs: Number(options.ttlMs ?? 30_000),
-    acquiredAt: nowIso(),
-    childPid: null,
-    childStartTimeMs: null,
-    childCommandLine: null,
-  };
-  lease.processStartTimeMs = Date.parse(lease.processStartTime);
-  atomicWriteJson(L.lease, lease);
-  return lease;
+  return attempt();
 }
 
 /**
  * B1: recovery of an already-claimed job must emit the fencing token the local job/endpoint
  * already knows. We may re-acquire that SAME token only after positively proving the recorded
- * worker + DSH child are dead (or the previous lease was explicitly released); no token+1 is
- * consumed for a recovery-only receipt. The next normal job still advances to oldToken+1, matching
- * the local endpoint generation after owner reconciliation.
+ * worker + DSH child are dead AND the recorded heartbeat TTL elapsed (or the previous lease was
+ * explicitly released); no token+1 is consumed for a recovery-only receipt. The next normal job
+ * still advances to oldToken+1. The lease keeps the same station epoch.
  */
 export function acquireRecoveryLease(L, options = {}) {
   ensureDir(L.endpoint);
   const token = Number(options.token);
   const jobId = options.jobId ?? null;
   const workerId = options.workerId ?? `worker-${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
-  const inspector = options.processInspector ?? inspectProcess;
+  const inspector = options.processInspector ?? inspectProcessAsync;
   if (!Number.isInteger(token) || token < 1) throw new WorkerError("LEASE_CORRUPTED", "claimed job has no valid fencing token");
-  let current;
-  try { current = JSON.parse(fs.readFileSync(L.lease, "utf8").replace(/^\uFEFF/, "")); } catch (error) {
-    throw new WorkerError("LEASE_CORRUPTED", `claim recovery requires an intact lease (${error?.code ?? error?.message ?? error})`);
-  }
-  if (!isPlainObject(current)) throw new WorkerError("LEASE_CORRUPTED", "lease is not an object");
-  const currentToken = Number.isInteger(current.token) ? current.token : current.fencingToken;
-  if (current.fencingToken !== undefined && current.fencingToken !== currentToken) throw new WorkerError("LEASE_CORRUPTED", "lease token aliases disagree");
-  if (currentToken !== token) throw new WorkerError("STALE_FENCING", `claim token ${token} differs from lease token ${currentToken}; refusing ambiguous recovery`);
-  if (current.state === "active") {
-    const ownerActual = inspector(Number(current.pid));
-    const ownerAlive = Boolean(ownerActual && matchesIdentity({
-      pid: current.pid, creationTimeMs: current.processStartTimeMs, workerMarker: "avatar-worker-v2.mjs",
-    }, ownerActual, "worker"));
-    let childAlive = false;
-    if (current.childPid) {
-      const childActual = inspector(Number(current.childPid));
-      childAlive = Boolean(childActual && sameIdentity({
-        pid: current.childPid, creationTimeMs: current.childStartTimeMs, commandLine: current.childCommandLine,
-      }, childActual));
+  const maxAttempts = Math.max(1, Math.floor(Number(options.maxAttempts ?? 8)));
+  let attempts = 0;
+
+  function attempt() {
+    attempts += 1;
+    const raw = readLeaseRaw(L.lease);
+    if (raw === null) throw new WorkerError("LEASE_CORRUPTED", "claim recovery requires an intact lease (ENOENT)");
+    const current = parseLeaseSnapshot(raw);
+    const currentToken = leaseTokenOf(current);
+    if (currentToken !== token) throw new WorkerError("STALE_FENCING", `claim token ${token} differs from lease token ${currentToken}; refusing ambiguous recovery`);
+    let asyncBranch = false;
+
+    function retryLater(delay) {
+      if (attempts >= maxAttempts) {
+        if (delay > 0) return delayMs(delay).then(() => { throw new WorkerError("WORKER_LEASE_IDENTITY_UNKNOWN", "lease acquisition is contended; retry shortly"); });
+        throw new WorkerError("WORKER_LEASE_IDENTITY_UNKNOWN", "lease acquisition is contended; retry shortly");
+      }
+      return delay > 0 ? delayMs(delay).then(attempt) : attempt();
     }
-    if (ownerAlive || childAlive) throw new WorkerError("REMOTE_SESSION_BUSY", "recovery refused: prior worker or DSH child is still alive");
-  } else if (current.state !== "released") {
-    throw new WorkerError("LEASE_CORRUPTED", `unknown lease state ${String(current.state)}`);
+
+    function commit() {
+      const release = acquireLeaseMutexSync(`${L.lease}.acquire.lock`, asyncBranch ? 0 : 120);
+      if (!release) return asyncBranch ? retryLater(8) : retryLater(0);
+      try {
+        const rawNow = readLeaseRaw(L.lease);
+        if (rawNow !== raw) return asyncBranch ? retryLater(5) : attempt();
+        const acquiredAt = nowIso();
+        const processStartTime = processStartTimeIso();
+        const lease = {
+          schemaVersion: 3,
+          protocolVersion: 2, token, fencingToken: token,
+          epoch: Number.isInteger(current.epoch) ? current.epoch : allocateStationEpochSync(L, currentToken),
+          ownerWorkerId: workerId, pid: process.pid,
+          processStartTime, processStartTimeMs: Date.parse(processStartTime),
+          leaseId: `lease-recovery-${crypto.randomUUID()}`, state: "active", jobId,
+          heartbeatAt: acquiredAt,
+          ttlMs: newLeaseTtlMs(options.ttlMs ?? options.leaseTtlMs, options.minLeaseTtlMs),
+          acquiredAt,
+          childPid: null, childStartTimeMs: null, childCommandLine: null, recovery: true,
+        };
+        atomicWriteJson(L.lease, lease);
+        return lease;
+      } finally {
+        release();
+      }
+    }
+
+    if (current.state !== "active") return commit(); // explicitly released
+    const { ownerObs, childObs } = observeLeaseHolders(current, inspector);
+    if (isThenable(ownerObs) || isThenable(childObs)) asyncBranch = true;
+    return settlePair(ownerObs, childObs, (owner, child) => {
+      const refusal = refusalFromHolders(owner, child, `recovery refused for lease token=${token}`);
+      if (refusal) throw refusal;
+      const heartbeatMs = Date.parse(String(current.heartbeatAt ?? ""));
+      if (!Number.isFinite(heartbeatMs)) {
+        throw new WorkerError("WORKER_LEASE_IDENTITY_UNKNOWN", "active lease heartbeatAt is missing/invalid; refusing recovery");
+      }
+      const ttlMs = effectiveLeaseTtlMs(current.ttlMs, options.minLeaseTtlMs);
+      const ageMs = Date.now() - heartbeatMs;
+      if (ageMs < ttlMs) {
+        throw new WorkerError("REMOTE_SESSION_BUSY", `recovery refused for lease token=${token}: owner and child are dead but heartbeat TTL has not elapsed (age=${ageMs}ms ttl=${ttlMs}ms)`);
+      }
+      return commit();
+    });
   }
-  const acquiredAt = nowIso();
-  const processStartTime = processStartTimeIso();
-  const lease = {
-    protocolVersion: 2, token, fencingToken: token, ownerWorkerId: workerId, pid: process.pid,
-    processStartTime, processStartTimeMs: Date.parse(processStartTime),
-    leaseId: `lease-recovery-${crypto.randomUUID()}`, state: "active", jobId,
-    heartbeatAt: acquiredAt, ttlMs: Number(options.ttlMs ?? 30_000), acquiredAt,
-    childPid: null, childStartTimeMs: null, childCommandLine: null, recovery: true,
-  };
-  atomicWriteJson(L.lease, lease);
-  return lease;
+  return attempt();
 }
 
 // A small helper kept separate so process start time can be approximated consistently.
@@ -595,6 +1171,9 @@ export function assertFence(L, fence) {
   if (fence.leaseId && current.leaseId !== fence.leaseId) {
     throw new WorkerError("STALE_FENCING", "leaseId mismatch");
   }
+  if (fence.epoch !== undefined && fence.epoch !== null && Number(fence.epoch) !== Number(current.epoch)) {
+    throw new WorkerError("STALE_FENCING", `stale epoch ${String(fence.epoch)} current ${String(current.epoch)}`);
+  }
   return current;
 }
 
@@ -602,6 +1181,7 @@ function updateLeaseChild(L, lease, childIdentity) {
   const current = assertFence(L, lease);
   atomicWriteJson(L.lease, {
     ...current,
+    schemaVersion: 3,
     childPid: childIdentity?.pid ?? null,
     childStartTimeMs: childIdentity?.creationTimeMs ?? null,
     childCommandLine: childIdentity?.commandLine ?? null,
@@ -609,18 +1189,21 @@ function updateLeaseChild(L, lease, childIdentity) {
   });
 }
 
-function heartbeatLease(L, lease) {
+export function heartbeatLease(L, lease) {
   const current = assertFence(L, lease);
   if (current.ownerWorkerId !== lease.ownerWorkerId || current.leaseId !== lease.leaseId) {
     throw new WorkerError("STALE_FENCING", "lease identity changed");
   }
-  atomicWriteJson(L.lease, { ...current, heartbeatAt: nowIso() });
+  const renewed = { ...current, schemaVersion: 3, heartbeatAt: nowIso() };
+  atomicWriteJson(L.lease, renewed);
+  return renewed;
 }
 
 export function releaseEndpointLease(L, lease) {
   const current = assertFence(L, lease);
   atomicWriteJson(L.lease, {
     ...current,
+    schemaVersion: 3,
     state: "released",
     releasedAt: nowIso(),
     heartbeatAt: nowIso(),
@@ -1715,7 +2298,7 @@ function makeCleanEnvForProbe(cfg, workDir) {
 
 export async function runDshHeadless({
   cfg, workDir, jobId, jobDir, envelope, prompt, requestedSessionId, cancelPath,
-  processInspector = inspectProcess,
+  processInspector = inspectProcessAsync,
   onChildIdentity,
 }) {
   ensureDir(jobDir);
@@ -1779,11 +2362,12 @@ export async function runDshHeadless({
   });
   const intended = { pid: child.pid, creationTimeMs: null, commandLine: "", dshEntry: cfg.dshEntry, profile: cfg.profile };
   let childIdentity = null;
-  for (let i = 0; i < 4; i += 1) {
-    const actual = processInspector(child.pid);
+  for (let i = 0; i < 4 && !childIdentity; i += 1) {
+    let observed;
+    try { observed = await processInspector(child.pid); } catch { observed = null; }
+    const actual = normalizeLiveObservation(child.pid, observed);
     if (actual && actual.pid === child.pid) {
       childIdentity = { pid: actual.pid, creationTimeMs: actual.creationTimeMs, commandLine: actual.commandLine };
-      break;
     }
   }
   if (childIdentity) {
@@ -1800,21 +2384,27 @@ export async function runDshHeadless({
   let killRequested = false;
   let killConfirmed = false;
   let killRefused = false;
+  let killDispatched = false;
   let cancelDetectedAt = null;
-  function killVerified() {
+  async function killVerified() {
     if (killing || closed) return;
     killing = true;
     if (!childIdentity) { killRefused = true; killing = false; return; }
-    const actual = processInspector(child.pid);
+    let observed;
+    try { observed = await processInspector(child.pid); } catch { observed = null; }
+    const actual = normalizeLiveObservation(child.pid, observed);
     if (!actual || !sameIdentity(intended, actual) || !matchesIdentity(intended, actual, "dsh")) {
       killRefused = true;
       killing = false;
       return;
     }
+    if (closed) return;
     try {
       if (process.platform === "win32") {
+        killDispatched = true;
         spawnSync("taskkill.exe", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
       } else {
+        killDispatched = true;
         try { process.kill(child.pid, "SIGKILL"); } catch { /* ignore */ }
       }
     } catch { /* close event / timeout below */ }
@@ -1830,32 +2420,42 @@ export async function runDshHeadless({
       cancelled = true;
       cancelDetectedAt = Date.now();
       killRequested = true;
-      killVerified();
+      void killVerified();
       return;
     }
     if (!killRequested && Date.now() - startedMs > timeoutMs) {
       timedOut = true;
       killRequested = true;
-      killVerified();
-      if (killRefused) {
-        // Identity mismatch means we must not kill an unrelated process. Stop waiting and let
-        // the final result be indeterminate; no signal was sent.
-        closed = true;
-        closeResolve({ code: null, signal: null });
-      }
+      void killVerified().then(() => {
+        if (killRefused && !closed) {
+          // Identity mismatch means we must not kill an unrelated process. Stop waiting and let
+          // the final result be indeterminate; no signal was sent.
+          closed = true;
+          closeResolve({ code: null, signal: null });
+        }
+      });
       return;
     }
     if (killRequested && !closed && !killing) {
       // retry identity-verified kill briefly
-      const actual = processInspector(child.pid);
-      if (!actual) return;
-      if (sameIdentity(intended, actual) && matchesIdentity(intended, actual, "dsh")) {
-        killing = true;
-        try {
-          if (process.platform === "win32") spawnSync("taskkill.exe", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
-          else try { process.kill(child.pid, "SIGKILL"); } catch { /* ignore */ }
-        } catch { /* ignore */ }
-      }
+      void (async () => {
+        let observed;
+        try { observed = await processInspector(child.pid); } catch { observed = null; }
+        const actual = normalizeLiveObservation(child.pid, observed);
+        if (!actual || closed || killing) return;
+        if (sameIdentity(intended, actual) && matchesIdentity(intended, actual, "dsh")) {
+          killing = true;
+          try {
+            if (process.platform === "win32") {
+              killDispatched = true;
+              spawnSync("taskkill.exe", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
+            } else {
+              killDispatched = true;
+              try { process.kill(child.pid, "SIGKILL"); } catch { /* ignore */ }
+            }
+          } catch { /* ignore */ }
+        }
+      })();
     }
   }, 100);
   const closedResult = await closePromise;
@@ -1867,18 +2467,17 @@ export async function runDshHeadless({
   let exitUnconfirmed = false;
   if (!killRefused && childIdentity) {
     for (let attempt = 0; attempt < 3; attempt += 1) {
-      const actual = processInspector(child.pid);
+      let observed;
+      try { observed = await processInspector(child.pid); } catch { observed = null; }
+      const actual = normalizeLiveObservation(child.pid, observed);
       const stillSame = Boolean(actual && sameIdentity(intended, actual));
       if (!stillSame) { exitUnconfirmed = false; break; }
       exitUnconfirmed = true;
       if (attempt < 2) await new Promise((resolve) => setTimeout(resolve, 150));
     }
   }
-  if (killRequested && !killRefused) {
-    // The process `close` event has already fired after a taskkill that was preceded by a fresh
-    // PID+start-time+command-line match. Do not spawn another slow WMI query on the result path.
-    killConfirmed = true;
-  }
+  // Only a kill that was actually dispatched after an identity-verified match counts as confirmed.
+  killConfirmed = killDispatched && !killRefused;
   const events = [];
   let parseErrors = 0;
   for (const line of stdout.split(/\r?\n/)) {
@@ -2205,7 +2804,7 @@ export async function runWorkerJob(options) {
     runner = runDshHeadless,
     preflightCheck,
     workerId = `worker-${process.pid}-${crypto.randomBytes(4).toString("hex")}`,
-    processInspector = inspectProcess,
+    processInspector = inspectProcessAsync,
     aclProbe = runAclProbe,
     aclRepair = repairProtectedRootAcl,
     skipWorkerLock = false,
@@ -2271,15 +2870,16 @@ export async function runWorkerJob(options) {
     }
     // Claim/replay detection happens only after structural validation.
     const existingClaim = readJsonIf(L.claimFile(jobId));
-    lease = existingClaim
+    lease = await (existingClaim
       ? acquireRecoveryLease(L, { workerId, jobId, token: Number(existingClaim.fencingToken), ttlMs: cfg.leaseTtlMs, processInspector })
-      : acquireEndpointLease(L, { workerId, jobId, ttlMs: cfg.leaseTtlMs, processInspector });
+      : acquireEndpointLease(L, { workerId, jobId, ttlMs: cfg.leaseTtlMs, processInspector }));
     const base = {
       protocolVersion: 2,
       protocol: "avatar-worker-v2",
       jobId,
       endpointId,
       fencingToken: lease.token,
+      epoch: Number.isInteger(lease.epoch) ? lease.epoch : null,
       workerId,
       workerVersion: AVATAR_WORKER_V2_VERSION,
       idempotencyKey: envelope.idempotencyKey,
@@ -2449,7 +3049,7 @@ export async function runWorkerJob(options) {
     }
     if (!rr || typeof rr !== "object") throw new WorkerError("RUNNER_INVALID", "runner returned no result");
     const exitUnconfirmed = rr.exitUnconfirmed === true || rr.childStillAlive === true;
-    if (rr.killRefused === false && rr.runnerThrew !== true && !exitUnconfirmed) runnerActiveOrUnknown = false;
+    if (rr.killRefused !== true && rr.runnerThrew !== true && !exitUnconfirmed) runnerActiveOrUnknown = false;
     if (rr.killRefused || exitUnconfirmed) holdLease = true;
     try { fs.rmSync(L.bridgeContext, { force: true }); } catch { /* next job overwrites */ }
     const cancelRequestedAfter = fs.existsSync(L.cancelFile(jobId));
@@ -2510,7 +3110,7 @@ export async function runWorkerJob(options) {
     // N9: every positively exited DSH (normal completed/needs_local, failed, cancelled, timedOut)
     // is followed by a real ACL probe + exact-allowlist repair when needed. The guard NEVER runs
     // for killRefused/runnerThrew/exitUnconfirmed; those paths hold the lease above (B2/N1).
-    const dshExitConfirmed = rr.killRefused === false && rr.runnerThrew !== true && !exitUnconfirmed;
+    const dshExitConfirmed = rr.killRefused !== true && rr.runnerThrew !== true && !exitUnconfirmed;
     if (dshExitConfirmed && cfg.repairWorkspaceAclOnKill !== false) {
       workspaceAclRepair = verifyAndRepairWorkspaceAclAfterExit(cfg, workDir, {
         probe: aclProbe, repair: aclRepair,
@@ -2658,67 +3258,132 @@ export async function runWorkerJob(options) {
 }
 
 export function recoverEndpoint(options) {
-  const { workDir, endpointId, workerId = `recover-${process.pid}-${crypto.randomBytes(3).toString("hex")}`, processInspector = inspectProcess, config: configOverride } = options ?? {};
+  const {
+    workDir, endpointId,
+    workerId = `recover-${process.pid}-${crypto.randomBytes(3).toString("hex")}`,
+    processInspector = inspectProcessAsync,
+    config: configOverride,
+    minLeaseTtlMs,
+  } = options ?? {};
   const L = avatarLayout(workDir, endpointId);
   for (const dir of [L.inbox, L.outbox, L.state, L.bridge, L.logs]) ensureDir(dir);
   const cfg = configOverride ?? loadConfig(workDir);
   const lock = acquireGlobalWorkerLock(L, { workerId });
-  let lease = null;
   const actions = [];
-  try {
-    // If an active lease exists and its owner/child are verified absent, recoverEndpoint may
-    // release it explicitly. It never advances fencing just because TTL expired.
+  const chainMaybe = (value, fn) => (isThenable(value) ? Promise.resolve(value).then(fn) : fn(value));
+
+  // If an active lease exists and its owner/child are positively dead AND the recorded heartbeat
+  // TTL has elapsed, recoverEndpoint may release it explicitly. Unknown identity never releases.
+  const releaseStaleIfAllowed = () => {
     const current = readLease(L);
-    if (current) {
-      if (current.state === "active") {
-        const owner = processInspector(Number(current.pid));
-        const ownerAlive = Boolean(owner && matchesIdentity({ pid: current.pid, creationTimeMs: current.processStartTimeMs, workerMarker: "avatar-worker-v2.mjs" }, owner, "worker"));
-        let childAlive = false;
-        if (current.childPid) {
-          const child = processInspector(Number(current.childPid));
-          childAlive = Boolean(child && sameIdentity({ pid: current.childPid, creationTimeMs: current.childStartTimeMs, commandLine: current.childCommandLine }, child));
-        }
-        if (ownerAlive || childAlive) {
-          return { ok: false, code: "REMOTE_SESSION_BUSY", actions, message: "active lease owner or child still alive; no takeover" };
-        }
-        atomicWriteJson(L.lease, { ...current, state: "released", releasedAt: nowIso() });
-        actions.push({ action: "stale_active_lease_released_after_identity_dead", token: current.token });
+    if (!current || current.state !== "active") return { stop: null };
+    const { ownerObs, childObs } = observeLeaseHolders(current, processInspector);
+    return settlePair(ownerObs, childObs, (owner, child) => {
+      if (owner.status === "alive" || child.status === "alive") {
+        return { stop: { ok: false, code: "REMOTE_SESSION_BUSY", actions, message: "active lease owner or child still alive; no takeover" } };
       }
-    }
-    for (const name of fs.existsSync(L.state) ? fs.readdirSync(L.state) : []) {
+      if (owner.status === "unknown" || child.status === "unknown") {
+        return { stop: { ok: false, code: "WORKER_LEASE_IDENTITY_UNKNOWN", actions, message: "active lease owner/child identity unknown; refusing to release" } };
+      }
+      const heartbeatMs = Date.parse(String(current.heartbeatAt ?? ""));
+      if (!Number.isFinite(heartbeatMs)) {
+        return { stop: { ok: false, code: "WORKER_LEASE_IDENTITY_UNKNOWN", actions, message: "active lease heartbeatAt invalid; refusing to release" } };
+      }
+      const ttlMs = effectiveLeaseTtlMs(current.ttlMs, minLeaseTtlMs);
+      if (Date.now() - heartbeatMs < ttlMs) {
+        return { stop: { ok: false, code: "REMOTE_SESSION_BUSY", actions, message: "active lease owner/child gone but heartbeat TTL not elapsed; refusing to release" } };
+      }
+      const release = acquireLeaseMutexSync(`${L.lease}.acquire.lock`, 120);
+      if (!release) {
+        return { stop: { ok: false, code: "WORKER_LEASE_IDENTITY_UNKNOWN", actions, message: "lease file is busy; retry shortly" } };
+      }
+      try {
+        const rawNow = fs.readFileSync(L.lease, "utf8");
+        const fresh = JSON.parse(rawNow.replace(/^\uFEFF/, ""));
+        if (fresh.leaseId !== current.leaseId || leaseTokenOf(fresh) !== leaseTokenOf(current) || fresh.state !== "active") {
+          return { stop: { ok: false, code: "REMOTE_SESSION_BUSY", actions, message: "lease changed during recovery; retry" } };
+        }
+        atomicWriteJson(L.lease, {
+          ...fresh,
+          schemaVersion: 3,
+          epoch: Number.isInteger(fresh.epoch) ? fresh.epoch : allocateStationEpochSync(L, leaseTokenOf(fresh)),
+          state: "released",
+          releasedAt: nowIso(),
+        });
+      } finally {
+        release();
+      }
+      actions.push({ action: "stale_active_lease_released_after_identity_dead", token: current.token });
+      return { stop: null };
+    });
+  };
+
+  const processJobs = () => {
+    const names = fs.existsSync(L.state) ? fs.readdirSync(L.state) : [];
+    const next = (index) => {
+      if (index >= names.length) return { ok: true, actions };
+      const name = names[index];
       const dir = path.join(L.state, name);
       let st;
-      try { st = fs.statSync(dir); } catch { continue; }
-      if (!st.isDirectory()) continue;
-      if (!fs.existsSync(L.claimFile(name))) continue;
-      if (fs.existsSync(L.outboxFile(name))) { actions.push({ jobId: name, action: "outbox_present_kept" }); continue; }
+      try { st = fs.statSync(dir); } catch { return next(index + 1); }
+      if (!st.isDirectory()) return next(index + 1);
+      if (!fs.existsSync(L.claimFile(name))) return next(index + 1);
+      if (fs.existsSync(L.outboxFile(name))) {
+        actions.push({ jobId: name, action: "outbox_present_kept" });
+        return next(index + 1);
+      }
       const envelope = readJsonIf(path.join(dir, "envelope.json")) ?? readJsonIf(L.inboxFile(name));
       const claim = readJsonIf(L.claimFile(name));
-      lease = acquireRecoveryLease(L, { workerId, jobId: name, token: Number(claim?.fencingToken), ttlMs: cfg.leaseTtlMs, processInspector });
-      const result = {
-        protocolVersion: 2, protocol: "avatar-worker-v2", jobId: name, endpointId,
-        fencingToken: lease.token, workerId, workerVersion: AVATAR_WORKER_V2_VERSION,
-        idempotencyKey: envelope?.idempotencyKey ?? null,
-        requestedSessionId: envelope?.requestedSessionId ?? null,
-        envelopeSha256: envelope?.envelopeSha256 ?? null,
-        status: "indeterminate", reason: "CLAIMED_NO_RESULT_ON_WORKER_RESTART",
-        errorCode: "CLAIMED_NO_RESULT_ON_WORKER_RESTART",
-        errorDetail: "claimed job has no outbox after worker restart; not rerun",
-        exitCode: null, finalText: "", remoteSessionId: null,
-        artifactCount: 0, artifacts: [], skippedArtifacts: [],
-        cancelRequested: fs.existsSync(L.cancelFile(name)),
-        durationMs: null, finalizedAt: nowIso(), recoveredAt: nowIso(),
-      };
-      const w = writeOutboxFenced(L, lease, result);
-      releaseEndpointLease(L, lease);
-      lease = null;
-      actions.push({ jobId: name, action: "indeterminate_outbox_written", outboxSha256: w.sha256 });
-    }
-    return { ok: true, actions };
-  } finally {
-    if (lease) { try { releaseEndpointLease(L, lease); } catch { /* ignore */ } }
+      const acquired = acquireRecoveryLease(L, {
+        workerId, jobId: name, token: Number(claim?.fencingToken), ttlMs: cfg.leaseTtlMs, processInspector, minLeaseTtlMs,
+      });
+      return chainMaybe(acquired, (lease) => {
+        let released = false;
+        try {
+          const result = {
+            protocolVersion: 2, protocol: "avatar-worker-v2", jobId: name, endpointId,
+            fencingToken: lease.token, epoch: Number.isInteger(lease.epoch) ? lease.epoch : null,
+            workerId, workerVersion: AVATAR_WORKER_V2_VERSION,
+            idempotencyKey: envelope?.idempotencyKey ?? null,
+            requestedSessionId: envelope?.requestedSessionId ?? null,
+            envelopeSha256: envelope?.envelopeSha256 ?? null,
+            status: "indeterminate", reason: "CLAIMED_NO_RESULT_ON_WORKER_RESTART",
+            errorCode: "CLAIMED_NO_RESULT_ON_WORKER_RESTART",
+            errorDetail: "claimed job has no outbox after worker restart; not rerun",
+            exitCode: null, finalText: "", remoteSessionId: null,
+            artifactCount: 0, artifacts: [], skippedArtifacts: [],
+            cancelRequested: fs.existsSync(L.cancelFile(name)),
+            durationMs: null, finalizedAt: nowIso(), recoveredAt: nowIso(),
+          };
+          const w = writeOutboxFenced(L, lease, result);
+          releaseEndpointLease(L, lease);
+          released = true;
+          actions.push({ jobId: name, action: "indeterminate_outbox_written", outboxSha256: w.sha256 });
+        } finally {
+          if (!released) { try { releaseEndpointLease(L, lease); } catch { /* ignore */ } }
+        }
+        return next(index + 1);
+      });
+    };
+    return next(0);
+  };
+
+  let outcome;
+  try {
+    const released = releaseStaleIfAllowed();
+    outcome = chainMaybe(released, (state) => (state.stop ? state.stop : processJobs()));
+  } catch (error) {
     lock.release();
+    throw error;
   }
+  if (isThenable(outcome)) {
+    return Promise.resolve(outcome).then(
+      (value) => { lock.release(); return value; },
+      (error) => { lock.release(); throw error; },
+    );
+  }
+  lock.release();
+  return outcome;
 }
 
 export function writeCancelMarker(L, jobId, requestedAt = nowIso()) {
@@ -2863,8 +3528,9 @@ export async function selftest(workDir) {
   check("outbox-idempotent-same", a.wrote && b.idempotent);
   check("outbox-reject-different", conflict);
   fs.unlinkSync(L.outboxFile(jid));
-  const lease = acquireEndpointLease(L, { workerId: "selftest-worker", jobId: jid, ttlMs: 1000, processInspector: () => null });
+  const lease = await acquireEndpointLease(L, { workerId: "selftest-worker", jobId: jid, ttlMs: 1000, processInspector: () => null });
   check("lease-token-1", lease.token === 1);
+  check("lease-schema-v3", lease.schemaVersion === 3 && Number.isInteger(lease.epoch) && lease.epoch >= 1);
   writeOutboxFenced(L, lease, { jobId: jid, status: "completed", fencingToken: 1 });
   let stale = false;
   try { assertFence(L, { token: 99, jobId: jid }); } catch (e) { stale = e?.code === "STALE_FENCING"; }
@@ -2873,8 +3539,19 @@ export async function selftest(workDir) {
   let releasedRejected = false;
   try { writeOutboxFenced(L, lease, { jobId: jid, status: "failed", fencingToken: 1 }); } catch (e) { releasedRejected = e?.code === "STALE_FENCING" || e?.code === "IMMUTABLE_FILE_CONFLICT"; }
   check("released-fence-rejected", releasedRejected);
-  const lease2 = acquireEndpointLease(L, { workerId: "selftest-worker-2", jobId: jid, ttlMs: 1000, processInspector: () => null });
+  const lease2 = await acquireEndpointLease(L, { workerId: "selftest-worker-2", jobId: jid, ttlMs: 1000, processInspector: () => null });
   check("lease-token-monotonic", lease2.token === 2);
+  check("lease-epoch-monotonic", lease2.epoch > lease.epoch);
+  // A live holder whose identity cannot be confirmed must refuse takeover and leave lease bytes intact.
+  const unknownBefore = fs.readFileSync(L.lease, "utf8");
+  let identityUnknown = false;
+  try {
+    await acquireEndpointLease(L, {
+      workerId: "selftest-worker-3", jobId: jid, ttlMs: 1000,
+      processInspector: async () => ({ state: "unknown", reason: "timeout" }),
+    });
+  } catch (e) { identityUnknown = e?.code === "WORKER_LEASE_IDENTITY_UNKNOWN"; }
+  check("unknown-identity-fails-closed", identityUnknown && fs.readFileSync(L.lease, "utf8") === unknownBefore);
   releaseEndpointLease(L, lease2);
   return { ok: true, workerVersion: AVATAR_WORKER_V2_VERSION, protocolVersion: 2, checks, root };
 }
@@ -2957,7 +3634,7 @@ async function cliMain() {
     return;
   }
   if (cmd === "recover") {
-    const r = recoverEndpoint({ workDir, endpointId });
+    const r = await recoverEndpoint({ workDir, endpointId });
     process.stdout.write(JSON.stringify({ command: "recover", ...r }) + "\n");
     if (!r.ok) process.exitCode = 2;
     return;
@@ -2983,7 +3660,23 @@ async function cliMain() {
   throw new WorkerError("UNKNOWN_COMMAND", cmd || "(empty)");
 }
 
-const isMain = process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+function canonicalScriptPath(target) {
+  try {
+    return fs.realpathSync.native(target).toLowerCase();
+  } catch {
+    return path.resolve(target).toLowerCase();
+  }
+}
+
+// Importing this module for tests must never start the worker main loop; only a direct CLI run does.
+const isMain = (() => {
+  if (!process.argv[1]) return false;
+  try {
+    return canonicalScriptPath(fileURLToPath(import.meta.url)) === canonicalScriptPath(process.argv[1]);
+  } catch {
+    return false;
+  }
+})();
 if (isMain) {
   cliMain().catch((error) => {
     process.stderr.write(`${error?.code ? `[${error.code}] ` : ""}${error?.message ?? error}\n`);
