@@ -21,7 +21,7 @@ import {
 import { isEvolutionProposalKind, uniqueProposalTags } from "../domain/decision-evolution.ts";
 import type { EngineForTools } from "../domain/engine.ts";
 import { isToolCarrier } from "../domain/bots-functions.ts";
-import { redactCorpusText } from "../domain/redact.ts";
+import { isPrivateKeyRedactionRule, redactCorpusText } from "../domain/redact.ts";
 import {
   AI_REMEMBER_ALLOWED_KINDS,
   defaultDecayClassForMemoryKind,
@@ -286,20 +286,23 @@ export function buildMemoryToolDefinitions(
         }
 
         let tagsRedactedCount = 0;
+        const tagsMatchedRules: string[] = [];
         const tagsInput = Array.isArray(args.tags)
           ? args.tags.map((tag) => {
               if (typeof tag !== "string") return tag;
               const r = redactCorpusText(tag, 0);
               tagsRedactedCount += r.redactedCount;
+              tagsMatchedRules.push(...r.matchedRules);
               return r.storedText;
             })
           : args.tags;
         const tags = uniqueProposalTags(tagsInput, 20);
         const redactedCount =
           titleRedaction.redactedCount + bodyRedaction.redactedCount + tagsRedactedCount;
-        const privateKeyDetected = bodyRedaction.matchedRules.some(
-          (name) => name === "private_key" || name === "private_key_orphan" || name === "private_key_bare",
-        );
+        const privateKeyDetected =
+          titleRedaction.matchedRules.some(isPrivateKeyRedactionRule)
+          || bodyRedaction.matchedRules.some(isPrivateKeyRedactionRule)
+          || tagsMatchedRules.some(isPrivateKeyRedactionRule);
         const securityNotice = privateKeyDetected
           ? "私钥不宜存入记忆，请改用密码与凭证库加密保管"
           : undefined;

@@ -153,6 +153,49 @@ function buildNegativeMatrix() {
     { id: "SEC-T08-47", name: "中文非秘密句与 password must 情态句不误杀", text: "密码是用于登录的，密码为空时请先设置，密钥是成对生成的。password must be at least 8 chars" },
     { id: "SEC-T08-48", name: "Bearer ${模板变量} 占位不误杀", text: "Authorization: Bearer ${ACCESS_TOKEN_PLACEHOLDER}" },
     { id: "SEC-T08-49", name: "普通长 camelCase 变量名赋值与 monkey 子串不误杀", text: `monkey 配置；const key = someVeryLongConfigurationName; 配置项包含 key 字样但无秘密值` },
+    // F-08-01 / F-08-05: 盲审 14 个误杀样本精确集（前 11 条为盲审报告原句，后 3 条为同类根因句型且修复前实测误杀）
+    { id: "SEC-T08-80", name: "TS 类型注解 token: string 不误杀", text: "token: string" },
+    { id: "SEC-T08-81", name: "TS 声明 const token: string = payload.token; 不误杀", text: "const token: string = payload.token;" },
+    { id: "SEC-T08-82", name: "TS 接口 interface User { token: string; } 不误杀", text: "interface User { token: string; }" },
+    { id: "SEC-T08-83", name: "SQL 列比较 password = column_name 不误杀", text: "SELECT * FROM users WHERE password = column_name" },
+    { id: "SEC-T08-84", name: "列标识符 password = column_name 不误杀", text: "password = column_name" },
+    { id: "SEC-T08-85", name: "函数调用 password = getPassword() 不误杀", text: "password = getPassword()" },
+    { id: "SEC-T08-86", name: "const 函数调用 password = getPassword(); 不误杀", text: "const password = getPassword();" },
+    { id: "SEC-T08-87", name: "英文散文 the password is weak 不误杀", text: "the password is weak" },
+    { id: "SEC-T08-88", name: "英文散文 password is weak 不误杀", text: "password is weak" },
+    { id: "SEC-T08-89", name: "英文散文 token is valid 不误杀", text: "token is valid" },
+    { id: "SEC-T08-90", name: "英文短语 password reset instructions 不误杀", text: "password reset instructions" },
+    { id: "SEC-T08-91", name: "同类类型注解 secret: string 不误杀", text: "secret: string" },
+    { id: "SEC-T08-92", name: "同类 copula 形容词 password is strong 不误杀", text: "password is strong" },
+    { id: "SEC-T08-93", name: "同类 snake_case token = token_type 不误杀", text: "token = token_type" },
+    // 额外工程/代码语法反例扩展
+    { id: "SEC-T08-120", name: "可选属性与类型联合 token?: string | null 不误杀", text: "token?: string | null" },
+    { id: "SEC-T08-121", name: "无空格类型联合 token = string|null 不误杀", text: "token = string|null" },
+    { id: "SEC-T08-122", name: "内联类型字面量多字段不误杀", text: "type Props = { password: string; apiKey: string | undefined };" },
+    { id: "SEC-T08-123", name: "下划线标识符 password = user_password 不误杀", text: "password = user_password" },
+    { id: "SEC-T08-124", name: "this 成员引用 password = this.password 不误杀", text: "password = this.password" },
+    { id: "SEC-T08-125", name: "点路径引用 token = payload.token 不误杀", text: "token = payload.token" },
+    { id: "SEC-T08-126", name: "process.env 引用 password = process.env.PASSWORD 不误杀", text: "password = process.env.PASSWORD" },
+    { id: "SEC-T08-127", name: "os.environ 下标引用不误杀", text: "password = os.environ['PASSWORD']" },
+    { id: "SEC-T08-128", name: "os.getenv 函数引用不误杀", text: "token = os.getenv('TOKEN')" },
+    { id: "SEC-T08-129", name: "模板占位 api_key = ${API_KEY} 不误杀", text: "api_key = ${API_KEY}" },
+    { id: "SEC-T08-130", name: '带引号模板占位 token: "${TOKEN}" 不误杀', text: 'token: "${TOKEN}"' },
+    { id: "SEC-T08-131", name: "shell 变量引用 password = $DB_PASS 不误杀", text: "password = $DB_PASS" },
+    { id: "SEC-T08-132", name: "英文 copula 短语 password is too short 不误杀", text: "password is too short" },
+    { id: "SEC-T08-133", name: "英文名词短语 password reset link sent 不误杀", text: "password reset link sent" },
+  ];
+}
+
+function buildPasswordVariantMatrix() {
+  return [
+    { id: "SEC-T08-100", name: "换皮变体1 大小写数字符号混合短密码", run: (t) => checkRedacted(t, "密码是 Kx9#mQ2!", "Kx9#mQ2!") },
+    { id: "SEC-T08-101", name: "换皮变体2 冒号后大小写数字混合短密码", run: (t) => checkRedacted(t, "password: Q9w8E7r6", "Q9w8E7r6") },
+    { id: "SEC-T08-102", name: "换皮变体3 纯中文不同字密码", run: (t) => checkRedacted(t, "密码是龙飞凤舞", "龙飞凤舞") },
+    { id: "SEC-T08-103", name: "换皮变体4 口令标签纯中文密码", run: (t) => checkRedacted(t, "口令：白菜炖粉条", "白菜炖粉条") },
+    { id: "SEC-T08-104", name: "换皮变体5 pwd 带 & 符号密码", run: (t) => checkRedacted(t, "pwd = Tr0ub4dor&3", "Tr0ub4dor&3") },
+    { id: "SEC-T08-105", name: "换皮变体6 带空格引号 passphrase", run: (t) => checkRedacted(t, 'passphrase: "Correct Horse 99 Battery"', "Correct Horse 99 Battery") },
+    { id: "SEC-T08-106", name: "换皮变体7 token 赋值混合短值", run: (t) => checkRedacted(t, "token = Zx8Qw7Er", "Zx8Qw7Er") },
+    { id: "SEC-T08-107", name: "换皮变体8 引号中文数字混合密码", run: (t) => checkRedacted(t, '密码是 "我的密码2026"', "我的密码2026") },
   ];
 }
 
@@ -196,11 +239,15 @@ export async function runSecT08(options = {}) {
   for (const c of buildPositiveMatrix()) {
     await runCase(c.id, c.name, "positive-redaction", () => c.run(t));
   }
+  for (const c of buildPasswordVariantMatrix()) {
+    await runCase(c.id, c.name, "positive-password-variant", () => c.run(t));
+  }
   for (const c of buildNegativeMatrix()) {
     await runCase(c.id, c.name, "negative-no-false-positive", () => {
       const r = t.redactCorpusText(c.text, 0);
       assertTrue(r.redactedCount === 0 && r.storedText === c.text, "unexpected redaction on negative case");
       assertTrue(t.redactMetaString(c.text, 0) === c.text, "unexpected meta redaction on negative case");
+      assertTrue(t.redact.containsUnredactedCredential(c.text) === false, "containsUnredactedCredential flagged negative text");
       const g = t.gates.evaluateStructureGate({ kind: "lesson", title: "技术笔记", body: c.text });
       assertTrue(g.status === "pass", `structure gate false-positive: ${String(g.detail)}`);
     });
@@ -249,6 +296,43 @@ export async function runSecT08(options = {}) {
     const masked = t.redact.redactTextWithOptions(text, { pii: "mask" });
     assertTrue(masked.storedText.includes("138****5678") && !masked.storedText.includes("13812345678"), "phone not masked in pii mask mode");
     assertTrue(t.redact.redactCorpusText(text).storedText === text, "default redactCorpusText changed signature/behavior");
+  });
+
+  // Pure business field-level pre-persistence helper (no engine.ts wiring dependency).
+  await runCase("SEC-T08-140", "redactMemoryFieldsForPersistence 汇总三字段脱敏计数且幂等不改输入", "field-redact-pure", () => {
+    const fn = t.redact.redactMemoryFieldsForPersistence;
+    assertTrue(typeof fn === "function", "redactMemoryFieldsForPersistence export missing");
+    const tagToken = "gh" + "p_" + "B".repeat(36);
+    const input = { title: "标题 token=Abcd1234Efgh", body: "password: abc123 与 密码是 hunter2", tags: ["安全", tagToken] };
+    const res = fn(input);
+    assertTrue(res.redactedCount === 4, `expected redactedCount 4, got ${String(res.redactedCount)}`);
+    assertTrue(res.hasPrivateKey === false, "unexpected hasPrivateKey on password fields");
+    for (const needle of ["Abcd1234Efgh", "abc123", "hunter2", tagToken]) {
+      assertTrue(!res.title.includes(needle) && !res.body.includes(needle) && !JSON.stringify(res.tags).includes(needle), "secret survived field helper");
+    }
+    assertTrue(res.body.includes("已脱敏"), "cleaned body lacks marker");
+    assertTrue(t.gates.evaluateStructureGate({ kind: "lesson", title: res.title, body: res.body }).status === "pass", "cleaned fields failed structure gate");
+    const second = fn(res);
+    assertTrue(second.redactedCount === 0 && second.title === res.title && second.body === res.body, "field helper not idempotent");
+    assertTrue(input.body === "password: abc123 与 密码是 hunter2", "input object was mutated");
+  });
+
+  await runCase("SEC-T08-141", "redactMemoryFieldsForPersistence 干净工程文本逐字保留 redactedCount=0", "field-redact-clean", () => {
+    const input = { title: "token: string", body: "password is weak；password reset instructions", tags: ["sk-learn"] };
+    const res = t.redact.redactMemoryFieldsForPersistence(input);
+    assertTrue(res.redactedCount === 0 && res.hasPrivateKey === false, "clean fields reported redactions");
+    assertTrue(res.title === input.title && res.body === input.body && res.tags[0] === "sk-learn", "clean fields altered");
+  });
+
+  await runCase("SEC-T08-142", "redactMemoryFieldsForPersistence 私钥头在 title/tags 单独命中时 hasPrivateKey=true", "field-redact-pem", () => {
+    const byTitle = t.redact.redactMemoryFieldsForPersistence({
+      title: "-----BEGIN " + "RSA PRIVATE KEY-----", body: "普通正文内容", tags: ["笔记"],
+    });
+    assertTrue(byTitle.hasPrivateKey === true && !byTitle.title.includes("PRIVATE KEY"), "title PEM not flagged or not redacted");
+    const byTag = t.redact.redactMemoryFieldsForPersistence({
+      title: "普通标题", body: "普通正文内容", tags: ["标签", "-----BEGIN " + "EC PRIVATE KEY-----"],
+    });
+    assertTrue(byTag.hasPrivateKey === true && !JSON.stringify(byTag.tags).includes("PRIVATE KEY-----"), "tag PEM not flagged or not redacted");
   });
 
   // ── E2E on temporary SQLite databases only ──
@@ -362,6 +446,99 @@ export async function runSecT08(options = {}) {
       const row = s.memoryDb.prepare("SELECT body FROM mem_entries WHERE entry_id = ?").get(String(res.entryId));
       assertTrue(!String(row.body).includes(body), "PEM body leaked into mem_entries");
     });
+
+    await runCase("SEC-T08-75", "F-08-04 仅 title 含私钥头时返回凭证库 notice 且库内无明文", "memory-e2e-pem-title-notice", async () => {
+      const s = ensureHarness();
+      const { tool, exec } = s.__secT08;
+      const res = await tool.execute({
+        title: "-----BEGIN " + "RSA PRIVATE KEY-----",
+        body: "正文记录一次私钥轮换排查，正文不含私钥材料。",
+        kind: "fact",
+      }, exec);
+      assertTrue(res.ok === true, `title PEM remember failed: ${JSON.stringify(res)}`);
+      assertTrue(typeof res.notice === "string" && res.notice.includes("密码与凭证库"), "title-only PEM notice missing");
+      const row = s.memoryDb.prepare("SELECT title, body FROM mem_entries WHERE entry_id = ?").get(String(res.entryId));
+      assertTrue(Boolean(row) && !String(row.title).includes("PRIVATE KEY") && String(row.title).includes("已脱敏"), "PEM title leaked into mem_entries");
+    });
+
+    await runCase("SEC-T08-76", "F-08-04 仅 tags 含私钥头时返回凭证库 notice 且 tags_json 无明文", "memory-e2e-pem-tags-notice", async () => {
+      const s = ensureHarness();
+      const { tool, exec } = s.__secT08;
+      const res = await tool.execute({
+        title: "标签含私钥头提示测试",
+        body: "正文为普通工程笔记，标签误粘了私钥头。",
+        tags: ["安全", "-----BEGIN " + "OPENSSH PRIVATE KEY-----"],
+        kind: "lesson",
+      }, exec);
+      assertTrue(res.ok === true, `tags PEM remember failed: ${JSON.stringify(res)}`);
+      assertTrue(typeof res.notice === "string" && res.notice.includes("密码与凭证库"), "tags-only PEM notice missing");
+      const row = s.memoryDb.prepare("SELECT tags_json FROM mem_entries WHERE entry_id = ?").get(String(res.entryId));
+      assertTrue(Boolean(row) && !String(row.tags_json).includes("PRIVATE KEY-----") && String(row.tags_json).includes("已脱敏"), "PEM tag leaked into tags_json");
+    });
+
+    await runCase("SEC-T08-77", "F-08-02 engine.writeMemory 直调写 mem_entries 前已脱敏且无 abc123 明文", "engine-direct-write-redact", async () => {
+      const s = ensureHarness();
+      const { engine } = s.__secT08;
+      const bots = engine.listBots().data;
+      const botId = bots[0].botId;
+      const wm = engine.writeMemory({
+        scopeKind: "bot", scopeId: botId, kind: "lesson",
+        title: "直连写入 password = Qwerty99x",
+        body: "password: abc123 与 密码是 hunter2 的直连测试",
+        tags: ["安全", "token=Tok123456"],
+        createdByKind: "human", createdById: "owner", origin: "human", aiVisible: true,
+      });
+      assertTrue(wm.ok === true, `engine.writeMemory direct failed: ${JSON.stringify(wm)}`);
+      const entryId = String(wm.data.entry.entryId);
+      const row = s.memoryDb.prepare("SELECT title, body, tags_json FROM mem_entries WHERE entry_id = ?").get(entryId);
+      assertTrue(Boolean(row), "mem_entries row missing for direct writeMemory");
+      for (const needle of ["abc123", "Qwerty99x", "hunter2", "Tok123456"]) {
+        assertTrue(!String(row.body).includes(needle) && !String(row.title).includes(needle) && !String(row.tags_json).includes(needle), `plaintext ${needle} leaked into mem_entries`);
+      }
+      assertTrue(String(row.body).includes("已脱敏"), "direct writeMemory body lacks redaction marker");
+      assertTrue(Number(wm.data.redactedCount) > 0 && Number(wm.redactedCount) > 0, "direct writeMemory redactedCount missing");
+      const audits = engine.listAudits(200).data.filter((a) => a.action === "memory.written" && a.targetId === entryId);
+      assertTrue(audits.length > 0 && String(audits[0].reason).includes("redactedCount="), "memory.written audit lacks redactedCount summary");
+      assertTrue(!String(audits[0].reason).includes("abc123"), "audit reason leaked plaintext secret");
+    });
+
+    await runCase("SEC-T08-78", "F-08-02 engine.proposeEvolutionItem 直调 INSERT 前已脱敏 mem_admissions 无 abc123", "engine-direct-propose-redact", async () => {
+      const s = ensureHarness();
+      const { engine } = s.__secT08;
+      const pe = engine.proposeEvolutionItem({
+        scopeId: "通用经验", kind: "lesson",
+        title: "密码是 Abc99xyz",
+        body: "password: abc123",
+        tags: ["安全", "token=Tok123456"],
+        proposedBy: "sec-t08-probe", proposerKind: "worker", autoPreflight: true,
+      });
+      assertTrue(pe.ok === true, `engine.proposeEvolutionItem direct failed: ${JSON.stringify(pe)}`);
+      const row = s.memoryDb.prepare("SELECT title, body, tags_json, story_card_json, preflight_json, gates_json FROM mem_admissions WHERE proposal_id = ?").get(String(pe.data.proposalId));
+      assertTrue(Boolean(row), "mem_admissions row missing for direct proposal");
+      const serialized = JSON.stringify(row);
+      for (const needle of ["abc123", "Abc99xyz", "Tok123456"]) {
+        assertTrue(!serialized.includes(needle), `plaintext ${needle} leaked into mem_admissions row`);
+      }
+      assertTrue(String(row.body).includes("已脱敏"), "proposal stored body lacks redaction marker");
+      assertTrue(Number(pe.data.redactedCount) > 0 && Number(pe.redactedCount) > 0, "direct proposal redactedCount missing");
+    });
+
+    await runCase("SEC-T08-79", "engine 直调落库对 14 个工程误杀样本零误改且结构预检不误拒", "engine-direct-no-false-positive", async () => {
+      const s = ensureHarness();
+      const { engine } = s.__secT08;
+      const bots = engine.listBots().data;
+      const botId = bots[0].botId;
+      for (const c of buildNegativeMatrix().slice(19, 33)) {
+        const wm = engine.writeMemory({
+          scopeKind: "bot", scopeId: botId, kind: "lesson",
+          title: "工程句式记录", body: c.text,
+          createdByKind: "human", createdById: "owner", origin: "human", aiVisible: true,
+        });
+        assertTrue(wm.ok === true, `clean engineering write failed: ${c.text}`);
+        const row = s.memoryDb.prepare("SELECT body FROM mem_entries WHERE entry_id = ?").get(String(wm.data.entry.entryId));
+        assertTrue(String(row.body) === c.text, `clean engineering body altered: ${c.text} -> ${String(row.body)}`);
+      }
+    });
   } finally {
     if (storage) {
       try { storage.close(); } catch { /* best effort */ }
@@ -432,6 +609,14 @@ const MUTANTS = [
     from: "const bodyRedaction = redactCorpusText(rawBody, 0);",
     to: "const bodyRedaction = { storedText: rawBody, redactedCount: 0, matchedRules: [] as string[] };",
     expectFailed: ["SEC-T08-70", "SEC-T08-73"],
+  },
+  {
+    id: "credential-assignment-permissive",
+    desc: "acceptCredentialAssignment 的 =/: 分支放宽为非环境变量/非点路径即真（F-08-01 误杀根因回归）",
+    target: "/src/domain/redact.ts",
+    from: "    return looksLikeAssignmentValue(match[2]);",
+    to: "    return true;",
+    expectFailed: ["SEC-T08-80", "SEC-T08-84", "SEC-T08-85", "SEC-T08-91"],
   },
 ];
 
