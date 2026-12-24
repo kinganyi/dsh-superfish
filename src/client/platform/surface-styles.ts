@@ -1,0 +1,381 @@
+/**
+ * Shell surface & primitive styles (`src/client/platform/surface-styles.ts`).
+ *
+ * Pure TS CSS constant strings — never an external `.css` file (the build pipeline does not copy
+ * `.css` assets). Injected idempotently as one `<style data-sf-surface-styles="v3">` tag per Document,
+ * ref-counted so concurrent scopes/portals share the single tag and pre-existing external tags are
+ * never removed or rewritten by us.
+ */
+import { SCOPED_PANEL_CSS } from "../theme.ts";
+
+export const SURFACE_STYLE_ATTR = "data-sf-surface-styles";
+export const SURFACE_STYLE_VERSION = "v3";
+export const SURFACE_STYLE_SELECTOR = 'style[data-sf-surface-styles="v3"]';
+export const SURFACE_STYLE_DEFAULT_HEIGHT = "800px";
+
+const SHELL_BASE_CSS = `
+.sf-root.sf-surface-scope {
+  container-name: sf;
+  container-type: inline-size;
+  height: auto;
+  min-height: 0;
+  overflow: visible;
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  --sf-height: 800px;
+}
+.sf-root.sf-surface-scope.sf-app-shell {
+  height: 100%;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+.sf-surface-scope[data-density="compact"] .sf-grid-4,
+.sf-surface-scope[data-density="compact"] .sf-grid-3,
+.sf-surface-scope[data-density="compact"] .sf-brain-grid {
+  grid-template-columns: repeat(auto-fit, minmax(min(140px, 100%), 1fr));
+}
+.sf-surface-scope[data-density="compact"] .sf-split {
+  grid-template-columns: minmax(0, 1fr);
+}
+@container sf (max-width: 980px) {
+  .sf-surface-scope .sf-grid-4 {
+    grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr));
+  }
+}
+:where(.sf-surface-scope, .sf-select-popover, .sf-dialog-portal-root) :where(button, a, input, textarea, select, [tabindex]):focus-visible {
+  outline: 2px solid var(--sf-zone-accent, var(--sf-accent));
+  outline-offset: 2px;
+}
+`;
+
+const DIALOG_CSS = `
+.sf-root.sf-surface-scope.sf-dialog-portal-root {
+  position: fixed;
+  inset: 0;
+  width: auto;
+  max-width: none;
+  height: auto;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  display: block;
+  overflow: visible;
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+  pointer-events: none;
+}
+.sf-dialog-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: auto;
+  background: rgb(5 14 19 / 46%);
+}
+.sf-dialog-positioner {
+  position: fixed;
+  inset: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  pointer-events: none;
+}
+.sf-dialog-panel {
+  pointer-events: auto;
+  width: min(var(--sf-dialog-w, 560px), calc(100vw - 32px));
+  max-width: calc(100vw - 32px);
+  max-height: min(calc(var(--sf-height, 800px) * 0.86), calc(100vh - 32px));
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--sf-surface, #ffffff);
+  color: var(--sf-ink, #16242c);
+  border: 1px solid var(--sf-border);
+  border-radius: 8px;
+  box-shadow: var(--sf-shadow-md);
+  outline: none;
+  overflow: hidden;
+}
+.sf-dialog-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  flex: none;
+  padding: 13px 16px;
+  border-bottom: 1px solid var(--sf-hairline);
+}
+.sf-dialog-head h2 {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 650;
+  line-height: 1.35;
+  color: var(--sf-ink);
+  overflow-wrap: anywhere;
+}
+.sf-dialog-head-text {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.sf-dialog-subtitle {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--sf-ink-3);
+}
+.sf-dialog-head-side {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+.sf-dialog-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--sf-ink-2);
+  cursor: pointer;
+}
+.sf-dialog-close:hover {
+  color: var(--sf-ink);
+  background: var(--sf-surface-hover);
+}
+.sf-dialog-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  color: var(--sf-ink);
+}
+.sf-dialog-foot {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 11px 16px;
+  border-top: 1px solid var(--sf-hairline);
+  background: var(--sf-surface-subtle);
+}
+`;
+
+const SELECT_CSS = `
+.sf-select-primitive {
+  position: relative;
+  display: inline-block;
+  min-width: 0;
+  max-width: 100%;
+  width: 100%;
+}
+.sf-select-popover {
+  position: fixed;
+  pointer-events: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 4px;
+  min-width: 0;
+  color: var(--sf-ink);
+  background: var(--sf-surface);
+  border: 1px solid var(--sf-border-strong);
+  border-radius: 8px;
+  box-shadow: var(--sf-shadow-md);
+  font: 13px/1.5 var(--sf-font-sans);
+  overflow: hidden;
+}
+.sf-select-popover .sf-select-menu-list {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  overflow-y: auto;
+  min-height: 0;
+  max-height: inherit;
+}
+.sf-select-popover .sf-select-option {
+  cursor: pointer;
+  font: inherit;
+  min-height: 30px;
+}
+.sf-select-popover .sf-select-option:focus-visible {
+  outline: 2px solid var(--sf-zone-accent);
+  outline-offset: -2px;
+}
+.sf-select-empty {
+  padding: 8px 10px;
+  font-size: 12px;
+  color: var(--sf-ink-3);
+}
+.sf-select-search-row {
+  padding: 2px 2px 4px;
+  flex: none;
+}
+`;
+
+const NARROW_STACK_CSS = `
+.sf-narrow-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  color: var(--sf-ink);
+}
+.sf-narrow-stack-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  min-height: 30px;
+}
+.sf-narrow-stack-back {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+  min-height: 28px;
+  padding: 3px 8px 3px 6px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--sf-zone-accent, var(--sf-accent));
+  font-size: 13px;
+  font-weight: 550;
+  cursor: pointer;
+}
+.sf-narrow-stack-back:hover {
+  background: var(--sf-zone-soft, var(--sf-accent-soft));
+}
+.sf-narrow-stack-title {
+  min-width: 0;
+  flex: 1 1 auto;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--sf-ink);
+  overflow-wrap: anywhere;
+}
+.sf-narrow-stack-view {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  outline: none;
+}
+.sf-narrow-stack-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: 100%;
+  min-width: 0;
+}
+`;
+
+const REDUCED_MOTION_CSS = `
+@media (prefers-reduced-motion: reduce) {
+  .sf-surface-scope *, .sf-dialog-panel, .sf-select-popover {
+    animation: none !important;
+    transition: none !important;
+  }
+}
+`;
+
+export const SURFACE_STYLES_CSS = [
+  SCOPED_PANEL_CSS,
+  SHELL_BASE_CSS,
+  DIALOG_CSS,
+  SELECT_CSS,
+  NARROW_STACK_CSS,
+  REDUCED_MOTION_CSS,
+].join("\n");
+
+interface SurfaceStyleRecord {
+  readonly el: HTMLStyleElement;
+  refs: number;
+  readonly owned: boolean;
+}
+
+const styleRecords = new WeakMap<Document, SurfaceStyleRecord>();
+
+function resolveDoc(doc?: Document | null): Document | null {
+  if (doc) return doc;
+  return typeof document !== "undefined" ? document : null;
+}
+
+/**
+ * Ensure the single `<style data-sf-surface-styles="v3">` tag exists and increment its usage count.
+ * Reuses an existing tag with that attribute (never inserts a duplicate, never rewrites its text).
+ */
+export function acquireSurfaceStyles(doc?: Document | null): HTMLStyleElement | null {
+  const d = resolveDoc(doc);
+  if (!d) return null;
+
+  const existingRecord = styleRecords.get(d);
+  if (existingRecord && existingRecord.el.isConnected) {
+    existingRecord.refs += 1;
+    return existingRecord.el;
+  }
+
+  const parent = d.head ?? d.documentElement;
+  if (!parent) return null;
+
+  const preexisting = parent.querySelector<HTMLStyleElement>(SURFACE_STYLE_SELECTOR)
+    ?? d.querySelector<HTMLStyleElement>(SURFACE_STYLE_SELECTOR);
+  if (preexisting) {
+    styleRecords.set(d, { el: preexisting, refs: 1, owned: false });
+    return preexisting;
+  }
+
+  const el = d.createElement("style");
+  el.setAttribute(SURFACE_STYLE_ATTR, SURFACE_STYLE_VERSION);
+  el.textContent = SURFACE_STYLES_CSS;
+  parent.appendChild(el);
+  styleRecords.set(d, { el, refs: 1, owned: true });
+  return el;
+}
+
+/**
+ * Decrement usage count for a previously acquired tag. Only removes a tag that this module
+ * created itself once the count reaches zero; externally supplied tags are never removed.
+ */
+export function releaseSurfaceStyles(doc?: Document | null): void {
+  const d = resolveDoc(doc);
+  if (!d) return;
+  const rec = styleRecords.get(d);
+  if (!rec) return;
+  rec.refs -= 1;
+  if (rec.refs > 0) return;
+  styleRecords.delete(d);
+  if (rec.owned && rec.el.isConnected) rec.el.remove();
+}
+
+/** Non-mutating helper: ensure style tag once without reference counting (for one-shot renders). */
+export function ensureSurfaceStyles(doc?: Document | null): HTMLStyleElement | null {
+  const d = resolveDoc(doc);
+  if (!d) return null;
+  const found = d.querySelector<HTMLStyleElement>(SURFACE_STYLE_SELECTOR);
+  if (found) return found;
+  const parent = d.head ?? d.documentElement;
+  if (!parent) return null;
+  const el = d.createElement("style");
+  el.setAttribute(SURFACE_STYLE_ATTR, SURFACE_STYLE_VERSION);
+  el.textContent = SURFACE_STYLES_CSS;
+  parent.appendChild(el);
+  return el;
+}
