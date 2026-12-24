@@ -239,8 +239,128 @@ export interface NewTransitionRow {
 
 const SELECT_DELEGATION = "SELECT * FROM sf_delegations";
 
+// ── Delivery claims (P0-13 / SEC-T12) ──────────────────────────────────────────────────────
+//
+// `sf_delivery_claims` is the durable atomic claim + honest stage ledger for room-message
+// delivery to local host sessions. The promoted SQL lives in
+// `migration-handoff/wp4-delivery/0001_sf_delivery_claims.sql.draft`; `ensureDeliveryClaimsSchema`
+// mirrors that DDL with `IF NOT EXISTS` so the frozen formal migration directory does not block
+// the host/tests before the handoff draft is promoted.
+//
+// Claim granularity = (room message, target session). `claim_key` and `host_request_id` are the
+// same deterministic string `room:<roomMessageId>:<targetSessionUid>`; the latter is handed to
+// `promptSession` as `requestId` so host-side de-duplication agrees with this ledger.
+//
+// State semantics:
+//   claimed   -> one caller holds the in-flight attempt (lease_expires_at bounds it)
+//   accepted  -> promptSession returned ok:true (host SESSION INBOX admitted; NOT peer processed)
+//   running   -> host turn evidence observed (user/message consumed for this requestId)
+//   delivered -> target turn completed / host explicitly confirmed
+//   failed    -> prompt NOT admitted; lease_expires_at is the retry backoff-until timestamp
+// Only `claimed` with an expired lease, or `failed` with an expired backoff, may be taken over.
+// `accepted` / `running` / `delivered` are already-delivered states and are never re-claimed.
+export type DeliveryClaimState = "claimed" | "running" | "accepted" | "delivered" | "failed";
+
+export interface DeliveryClaimView {
+  readonly claimKey: string;
+  readonly targetSessionUid: string;
+  readonly hostRequestId: string;
+  readonly state: DeliveryClaimState;
+  readonly leaseExpiresAt: string;
+  readonly attemptCount: number;
+  readonly lastError: string | null;
+  readonly alreadyDeliveredViaPrompt: boolean;
+  readonly roomMessageId: string | null;
+  readonly membershipId: string | null;
+  readonly acceptedAt: string | null;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface ClaimDeliveryInput {
+  readonly claimKey: string;
+  readonly targetSessionUid: string;
+  readonly hostRequestId: string;
+  readonly roomMessageId?: string | null;
+  readonly membershipId?: string | null;
+  readonly now: string;
+  readonly leaseMs: number;
+}
+
+export interface DeliveryClaimAttemptResult {
+  readonly acquired: boolean;
+  readonly claim: DeliveryClaimView;
+  /** State observed before a takeover; null when this call created the row. */
+  readonly previousState: DeliveryClaimState | null;
+}
+
+export interface MarkDeliveryAcceptedInput {
+  readonly claimKey: string;
+  readonly attemptCount: number;
+  readonly now: string;
+  /** promptSession ok:true status: `queued` = host inbox admitted; `delivered` = explicit host confirmation. */
+  readonly hostStatus?: string;
+}
+
+export interface MarkDeliveryFailedInput {
+  readonly claimKey: string;
+  readonly attemptCount: number;
+  readonly now: string;
+  readonly retryBackoffMs: number;
+  readonly error: string;
+}
+
+export interface DeliveryClaimFilter {
+  readonly targetSessionUid?: string;
+  readonly roomMessageId?: string;
+  readonly state?: DeliveryClaimState;
+}
+
+const DELIVERY_CLAIMS_SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS sf_delivery_claims (
+  claim_key TEXT PRIMARY KEY,
+  target_session_uid TEXT NOT NULL,
+  host_request_id TEXT NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('claimed', 'running', 'accepted', 'delivered', 'failed')),
+  lease_expires_at TEXT NOT NULL,
+  attempt_count INTEGER NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
+  last_error TEXT,
+  already_delivered_via_prompt INTEGER NOT NULL DEFAULT 0 CHECK (already_delivered_via_prompt IN (0, 1)),
+  room_message_id TEXT,
+  membership_id TEXT,
+  accepted_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sf_delivery_claims_target ON sf_delivery_claims (target_session_uid, state);
+CREATE INDEX IF NOT EXISTS idx_sf_delivery_claims_message ON sf_delivery_claims (room_message_id, state);
+CREATE INDEX IF NOT EXISTS idx_sf_delivery_claims_lease ON sf_delivery_claims (state, lease_expires_at);
+`;
+
+/** Terminal-for-claiming lease marker on accepted/running/delivered rows (state already blocks takeover). */
+const DELIVERY_CLAIM_SETTLED_LEASE = "9999-12-31T23:59:59.999Z";
+
+export function mapDeliveryClaimRow(r: Record<string, unknown>): DeliveryClaimView {
+  return {
+    claimKey: String(r.claim_key),
+    targetSessionUid: String(r.target_session_uid),
+    hostRequestId: String(r.host_request_id),
+    state: String(r.state) as DeliveryClaimState,
+    leaseExpiresAt: String(r.lease_expires_at),
+    attemptCount: Number(r.attempt_count ?? 0),
+    lastError: r.last_error === null || r.last_error === undefined ? null : String(r.last_error),
+    alreadyDeliveredViaPrompt: Number(r.already_delivered_via_prompt ?? 0) === 1,
+    roomMessageId: r.room_message_id === null || r.room_message_id === undefined ? null : String(r.room_message_id),
+    membershipId: r.membership_id === null || r.membership_id === undefined ? null : String(r.membership_id),
+    acceptedAt: r.accepted_at === null || r.accepted_at === undefined ? null : String(r.accepted_at),
+    createdAt: String(r.created_at),
+    updatedAt: String(r.updated_at),
+  };
+}
+
 export class M1DelegationsStore {
   private readonly db: SqlDatabase;
+  private deliveryClaimsSchemaReady = false;
 
   constructor(db: SqlDatabase) {
     this.db = db;
@@ -724,6 +844,212 @@ export class M1DelegationsStore {
       subject: asRecord(parseJsonSafe<unknown>(r.subject, {})),
       actor: asRecord(parseJsonSafe<unknown>(r.actor, {})),
     }));
+  }
+
+  // ── Delivery claims (P0-13 / SEC-T12) ──────────────────────────────────────────────────────
+
+  /** Idempotent schema bootstrap mirroring the handoff draft SQL (see file header). */
+  ensureDeliveryClaimsSchema(): void {
+    if (this.deliveryClaimsSchemaReady) return;
+    this.db.exec(DELIVERY_CLAIMS_SCHEMA_SQL);
+    this.deliveryClaimsSchemaReady = true;
+  }
+
+  /**
+   * Atomic claim / conditional takeover in one `BEGIN IMMEDIATE` transaction.
+   * Exactly one concurrent caller can win a fresh claim; takeover is only possible for
+   * `claimed` rows with an expired lease or `failed` rows whose retry backoff elapsed.
+   */
+  claimOrTakeoverDelivery(input: ClaimDeliveryInput): DeliveryClaimAttemptResult {
+    this.ensureDeliveryClaimsSchema();
+    const leaseMs = Number.isFinite(input.leaseMs) && input.leaseMs > 0 ? Math.floor(input.leaseMs) : 30_000;
+    const parsedNow = Date.parse(input.now);
+    const nowMs = Number.isFinite(parsedNow) ? parsedNow : Date.now();
+    const leaseUntil = new Date(nowMs + leaseMs).toISOString();
+    return inImmediateTx(this.db, () => {
+      const inserted = this.db
+        .prepare(
+          `INSERT INTO sf_delivery_claims
+             (claim_key, target_session_uid, host_request_id, state, lease_expires_at, attempt_count,
+              last_error, already_delivered_via_prompt, room_message_id, membership_id, accepted_at,
+              created_at, updated_at)
+           VALUES (?, ?, ?, 'claimed', ?, 1, NULL, 0, ?, ?, NULL, ?, ?)
+           ON CONFLICT(claim_key) DO NOTHING`,
+        )
+        .run(
+          input.claimKey,
+          input.targetSessionUid,
+          input.hostRequestId,
+          leaseUntil,
+          input.roomMessageId ?? null,
+          input.membershipId ?? null,
+          input.now,
+          input.now,
+        );
+      if (Number(inserted.changes) === 1) {
+        return { acquired: true, claim: this.getDeliveryClaim(input.claimKey)!, previousState: null };
+      }
+      const existing = this.getDeliveryClaim(input.claimKey);
+      if (!existing) {
+        // Cannot happen inside this transaction; fail closed rather than prompting without a row.
+        throw new Error(`DELIVERY_CLAIM_MISSING: ${input.claimKey}`);
+      }
+      const observedState = existing.state;
+      const leaseExpired = existing.leaseExpiresAt <= input.now;
+      const takeover = (observedState === "claimed" || observedState === "failed") && leaseExpired;
+      if (!takeover) {
+        return { acquired: false, claim: existing, previousState: observedState };
+      }
+      // Guarded by the observed state + attempt_count: a losing concurrent writer never mutates.
+      const taken = this.db
+        .prepare(
+          `UPDATE sf_delivery_claims
+              SET state = 'claimed', lease_expires_at = ?, attempt_count = attempt_count + 1,
+                  last_error = NULL, updated_at = ?
+            WHERE claim_key = ? AND state = ? AND attempt_count = ?`,
+        )
+        .run(leaseUntil, input.now, input.claimKey, observedState, existing.attemptCount);
+      if (Number(taken.changes) !== 1) {
+        return {
+          acquired: false,
+          claim: this.getDeliveryClaim(input.claimKey) ?? existing,
+          previousState: observedState,
+        };
+      }
+      return { acquired: true, claim: this.getDeliveryClaim(input.claimKey)!, previousState: observedState };
+    });
+  }
+
+  /**
+   * Host inbox admitted (`promptSession` ok:true). Sets `already_delivered_via_prompt = 1` so the
+   * role-context injector never repeats this body; the state stays honest (`accepted`, or
+   * `delivered` only when the host explicitly returned that status).
+   */
+  markDeliveryAccepted(input: MarkDeliveryAcceptedInput): DeliveryClaimView | null {
+    this.ensureDeliveryClaimsSchema();
+    const explicit = input.hostStatus === "delivered";
+    const res = this.db
+      .prepare(
+        `UPDATE sf_delivery_claims
+            SET state = ?, already_delivered_via_prompt = 1, accepted_at = ?, last_error = NULL,
+                lease_expires_at = ?, updated_at = ?
+          WHERE claim_key = ? AND attempt_count = ? AND state = 'claimed'`,
+      )
+      .run(
+        explicit ? "delivered" : "accepted",
+        input.now,
+        DELIVERY_CLAIM_SETTLED_LEASE,
+        input.now,
+        input.claimKey,
+        input.attemptCount,
+      );
+    return Number(res.changes) === 1 ? this.getDeliveryClaim(input.claimKey) : null;
+  }
+
+  /** Prompt NOT admitted to the host queue: `failed` + retry backoff until lease_expires_at. */
+  markDeliveryFailed(input: MarkDeliveryFailedInput): DeliveryClaimView | null {
+    this.ensureDeliveryClaimsSchema();
+    const backoffMs =
+      Number.isFinite(input.retryBackoffMs) && input.retryBackoffMs >= 0
+        ? Math.floor(input.retryBackoffMs)
+        : 5_000;
+    const parsedNow = Date.parse(input.now);
+    const nowMs = Number.isFinite(parsedNow) ? parsedNow : Date.now();
+    const backoffUntil = new Date(nowMs + backoffMs).toISOString();
+    const res = this.db
+      .prepare(
+        `UPDATE sf_delivery_claims
+            SET state = 'failed', lease_expires_at = ?, last_error = ?, updated_at = ?
+          WHERE claim_key = ? AND attempt_count = ? AND state = 'claimed'`,
+      )
+      .run(backoffUntil, input.error.slice(0, 1000), input.now, input.claimKey, input.attemptCount);
+    return Number(res.changes) === 1 ? this.getDeliveryClaim(input.claimKey) : null;
+  }
+
+  /** Real turn evidence (host `user/message` matched this requestId): accepted -> running. */
+  markDeliveryConsumed(claimKey: string, now: string): DeliveryClaimView | null {
+    this.ensureDeliveryClaimsSchema();
+    const res = this.db
+      .prepare(
+        `UPDATE sf_delivery_claims SET state = 'running', updated_at = ?
+          WHERE claim_key = ? AND state = 'accepted'`,
+      )
+      .run(now, claimKey);
+    return Number(res.changes) === 1 ? this.getDeliveryClaim(claimKey) : null;
+  }
+
+  /** Target turn completed (or host explicit confirmation): accepted/running -> delivered. */
+  markDeliveryDelivered(claimKey: string, now: string): DeliveryClaimView | null {
+    this.ensureDeliveryClaimsSchema();
+    const res = this.db
+      .prepare(
+        `UPDATE sf_delivery_claims SET state = 'delivered', updated_at = ?
+          WHERE claim_key = ? AND state IN ('accepted', 'running', 'claimed')`,
+      )
+      .run(now, claimKey);
+    return Number(res.changes) === 1 ? this.getDeliveryClaim(claimKey) : null;
+  }
+
+  /**
+   * Turn error AFTER host admission: record the audit error but keep the delivered-state row
+   * (never flip back to `failed`, which would allow the same prompt to be sent again).
+   */
+  recordDeliveryTurnError(claimKey: string, now: string, error: string): boolean {
+    this.ensureDeliveryClaimsSchema();
+    const res = this.db
+      .prepare(
+        `UPDATE sf_delivery_claims SET last_error = ?, updated_at = ?
+          WHERE claim_key = ? AND state IN ('accepted', 'running')`,
+      )
+      .run(error.slice(0, 1000), now, claimKey);
+    return Number(res.changes) === 1;
+  }
+
+  getDeliveryClaim(claimKey: string): DeliveryClaimView | null {
+    this.ensureDeliveryClaimsSchema();
+    const row = this.db.prepare("SELECT * FROM sf_delivery_claims WHERE claim_key = ?").get(claimKey);
+    return row ? mapDeliveryClaimRow(row) : null;
+  }
+
+  listDeliveryClaims(filter: DeliveryClaimFilter = {}): DeliveryClaimView[] {
+    this.ensureDeliveryClaimsSchema();
+    const where: string[] = [];
+    const params: unknown[] = [];
+    if (filter.targetSessionUid) {
+      where.push("target_session_uid = ?");
+      params.push(filter.targetSessionUid);
+    }
+    if (filter.roomMessageId) {
+      where.push("room_message_id = ?");
+      params.push(filter.roomMessageId);
+    }
+    if (filter.state) {
+      where.push("state = ?");
+      params.push(filter.state);
+    }
+    const sql = `SELECT * FROM sf_delivery_claims${where.length > 0 ? ` WHERE ${where.join(" AND ")}` : ""} ORDER BY created_at ASC, claim_key ASC`;
+    return this.db.prepare(sql).all(...params).map(mapDeliveryClaimRow);
+  }
+
+  /**
+   * Room messages already handed to any of the given target sessions via promptSession.
+   * Used by project-role-context to avoid injecting the same body a second time.
+   */
+  listDeliveredRoomMessageIds(targetSessionUids: readonly string[]): string[] {
+    this.ensureDeliveryClaimsSchema();
+    const clean = [...new Set(targetSessionUids.map((s) => (typeof s === "string" ? s.trim() : "")).filter((s) => s.length > 0))];
+    if (clean.length === 0) return [];
+    const placeholders = clean.map(() => "?").join(", ");
+    const rows = this.db
+      .prepare(
+        `SELECT DISTINCT room_message_id FROM sf_delivery_claims
+          WHERE target_session_uid IN (${placeholders})
+            AND already_delivered_via_prompt = 1
+            AND state IN ('accepted', 'running', 'delivered')
+            AND room_message_id IS NOT NULL AND room_message_id <> ''`,
+      )
+      .all(...clean);
+    return rows.map((r) => String(r.room_message_id));
   }
 }
 

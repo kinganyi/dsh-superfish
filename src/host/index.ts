@@ -291,6 +291,11 @@ export {
 } from "./project-role-context.ts";
 export {
   SteeringDispatcher,
+  DELIVERY_STAGE_HINTS,
+  resolveHonestDeliveryStage,
+  buildRoomDeliveryClaimKey,
+  describeWakeBlockReason,
+  InMemoryDeliveryClaims,
   truncateUtf8Bytes,
   presetExistsOnDisk,
   resolveAgentPresetsDir,
@@ -309,6 +314,9 @@ export {
   type PromptSessionParams,
   type PromptSessionResult,
   type DispatchSteeringResult,
+  type DeliveryStage,
+  type HonestTargetDispatchReceipt,
+  type SteeringDeliveryClaimsPort,
   type NotifyEscalatedTicketResult,
   type ProvisionProjectRoleParams,
   type ProvisionProjectRoleResult,
@@ -2340,6 +2348,8 @@ function bootRuntime(
     // Fire-and-record only; recipient resolution / hop limit / permissions are unchanged.
     delegationIntake: delegationCoordinator,
     getAvatarEndpointRoute: (membershipId) => avatarService.getEndpointRoutingSnapshot(membershipId),
+    // P0-13 wiring: SQLite-backed atomic delivery claims (M1DelegationsStore implements the port).
+    deliveryClaims: delegationStore,
   });
 
   const collectAllowedProjectRoots = (): readonly string[] => {
@@ -2549,6 +2559,8 @@ function bootRuntime(
     ctx,
     library,
     engine: runtimeEngine,
+    // P0-13 wiring: fold room bodies already delivered via promptSession to this target session.
+    deliveryClaims: delegationStore,
     logger: ctx.logger,
   });
 
