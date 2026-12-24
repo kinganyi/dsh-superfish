@@ -3261,7 +3261,7 @@ function bootRuntime(
   const disposeSkills = mountOptionalService(
     ctx,
     "skills",
-    (subCtx) => installSuperfishSkillsProvider({ ctx: subCtx, engine: runtimeEngine, outbox }),
+    (subCtx) => installSuperfishSkillsProvider({ ctx: subCtx, engine: runtimeEngine, outbox, controlDb: storage.controlDb }),
     isDisposed,
   );
   const disposeActionCards = mountOptionalService(
