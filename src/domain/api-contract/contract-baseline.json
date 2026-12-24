@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "frozenAt": "2026-12-24T15:40:07.934Z",
+  "baseCommit": "52ddf89",
+  "canonicalization": "LF-normalized-utf8",
+  "files": {
+    "src/domain/api-contract/contract-artifacts.ts": "45a9ed981a54bac5c1e7a348c3f75b6afec897e131b991b689a798a12070fbe3",
+    "src/domain/api-contract/contract-bots.ts": "e42f62bccd13d6c01db685e52b6c4487c7c9d16132b58dab96a4d236bfcf0148",
+    "src/domain/api-contract/contract-capabilities.ts": "41d8747d62c23290f03f7909f972c3ab6aef96d6ab3e5fca8802ae62f1abbb78",
+    "src/domain/api-contract/contract-forward.ts": "68da27e71a793983e99400176bfbd22d9db4da59b2d105f38ff849b9b243dd69",
+    "src/domain/api-contract/contract-onboarding.ts": "97be46bfadd9152d9b259c50c6ca3110f5172b70534335c2f07d206c17b34f70",
+    "src/domain/api-contract/contract-oneself.ts": "ae4361b2756b8438e5307e152f774817e2313a07c934422d4e962e1354aef6db",
+    "src/domain/api-contract/contract-orchestration.ts": "2bb97e03c7dea2eceb072272d6eb71db3196cc3daa097b5880f540cf625ec30b",
+    "src/domain/api-contract/contract-storage.ts": "b3b513f53765fc6972e48e609a99e63761bbd8552e29f7e4898ced1c3e1d437d",
+    "src/domain/api-contract/contract-truth.ts": "2ac87612c5c96412fc878eea526acc6378c9ff31e2c1b7728d918b6eaa242b77",
+    "src/domain/api-contract/contract-vault-study.ts": "b8ef64cd92fe169ef26a8f44dfe2bd3ef72f61456dddf7e5ead9991f11d01a14",
+    "src/domain/api-contract/index.ts": "2736aa61e32cebc207cfe1b6e1f87aecc7ab1d0e2987187088bae3d1f45e7583",
+    "src/domain/api-contract/routes-cache-map.ts": "bdb26fbdbff3ce9c11b05e266fbb619ff002e430b169f840829d57a9b15f21a5"
+  }
+}
