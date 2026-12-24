@@ -9972,8 +9972,11 @@ export class SuperfishEngine {
       const totalRedactedCount =
         preRedactedCount + Number((res as unknown as { readonly redactedCount?: number }).redactedCount ?? 0);
 
-      const originalTitle = beforeSnapshot?.title ?? res.proposal.title;
-      const originalBody = beforeSnapshot?.body ?? res.proposal.body;
+      // REV-FIX-A3: beforeSnapshot is the pre-edit original (append-only evidence and may predate
+      // read-side redaction). Clean only the derived taste_distill prompt inputs; the proposal /
+      // revision ledger (mem_admissions, mem_admission_edits) keeps its original bytes untouched.
+      const originalTitle = readCorpusTextSafe(beforeSnapshot?.title ?? res.proposal.title);
+      const originalBody = readCorpusTextSafe(beforeSnapshot?.body ?? res.proposal.body);
       const editedTitle = res.proposal.title;
       const editedBody = res.proposal.body;
       const effects: Effect[] = [
