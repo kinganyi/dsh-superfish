@@ -65,7 +65,7 @@ describe("Wave B kernels integrated into unified v3 dispatch", () => {
     const v = verifyMigrations(db, "control");
     expect(v.ok).toBe(true);
     const tables = new Set((db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as Array<{ name: string }>).map((r) => r.name));
-    for (const t of ["sf_session_ledger", "sf_orch_runs", "sf_orch_steps", "sf_sup_units", "sf_sup_leadership", "sf_backup_runs", "sf_external_roots", "sf_capability_catalog", "sf_capability_policy_rules", "sf_capability_decision_audit", "sf_truth_nodes", "sf_forgotten_tombstones", "sf_vault_notes", "sf_kg_relations", "sf_partner_onboarding_sagas", "sf_partner_saga_events", "sf_handoff_receipts", "sf_loop_guard_chains", "sf_loop_guard_grants", "sf_ingest_batch_runs", "sf_ingest_candidates"]) {
+    for (const t of ["sf_session_ledger", "sf_orch_runs", "sf_orch_steps", "sf_sup_units", "sf_sup_leadership", "sf_backup_runs", "sf_external_roots", "sf_capability_catalog", "sf_capability_policy_rules", "sf_capability_decision_audit", "sf_truth_nodes", "sf_forgotten_tombstones", "sf_vault_notes", "sf_kg_relations", "sf_partner_onboarding_sagas", "sf_partner_saga_events", "sf_handoff_receipts", "sf_loop_guard_chains", "sf_loop_guard_grants", "sf_ingest_batch_runs", "sf_ingest_candidates", "sf_runtime_node_catalog", "sf_runtime_models", "sf_runtime_probe_runs", "sf_runtime_assist_plans", "sf_self_focus", "sf_self_promises", "sf_self_attention_rules", "sf_self_attention_events"]) {
       expect(tables.has(t), t).toBe(true);
     }
     expect(String(db.prepare("PRAGMA integrity_check").get().integrity_check)).toBe("ok");
@@ -117,6 +117,15 @@ describe("Wave B kernels integrated into unified v3 dispatch", () => {
         excerptText: "测试交接摘录", originActor: "bot-a", onBehalfOf: "human:owner", recordedBy: "super-agent-pm", delegationRef: "test:handoff",
       });
       expect(handoffOwner.status).toBe(200);
+      const runtimeSummary = await callDispatch(db, dir, "GET", "/superfish/api/v3/runtime", false);
+      expect(runtimeSummary.status).toBe(200);
+      expect(runtimeSummary.json?.data?.nodeCount).toBe(0);
+
+      const focusOwner = await callDispatch(db, dir, "GET", "/superfish/api/v3/self-continuity/focus", true);
+      expect(focusOwner.status).toBe(200);
+
+      const focusNonOwnerPost = await callDispatch(db, dir, "POST", "/superfish/api/v3/self-continuity/focus", false, { subjectId: "x" });
+      expect(focusNonOwnerPost.status).toBe(403);
     });
   });
 });

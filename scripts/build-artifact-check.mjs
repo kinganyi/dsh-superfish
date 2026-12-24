@@ -145,6 +145,10 @@ const requiredMigrations = [
   "migrations/control/0069_v84_loop_guard_budget.sql",
   "migrations/control/0070_v85_ingest_batch_runs.sql",
   "migrations/control/0071_v86_ingest_batch_candidates.sql",
+  "migrations/control/0072_v87_runtime_node_catalog.sql",
+  "migrations/control/0073_v88_runtime_probe_log.sql",
+  "migrations/control/0074_v89_self_focus_and_promises.sql",
+  "migrations/control/0075_v90_self_attention_budget.sql",
   "migrations/memory/0001_v21_memory.sql",
   "migrations/memory/0002_v23_memory_hardening.sql",
   "migrations/memory/0003_v24_memory_sharing.sql",
@@ -184,14 +188,14 @@ const requiredBuildArtifacts = [
 ];
 const requiredArtifacts = [...requiredBuildArtifacts, ...requiredMigrations];
 check(
-  "build-artifact manifest is complete (100 files: 16 build outputs + 84 SQL migrations)",
-  requiredArtifacts.length === 100 && new Set(requiredArtifacts).size === 100,
+  "build-artifact manifest is complete (104 files: 16 build outputs + 88 SQL migrations)",
+  requiredArtifacts.length === 104 && new Set(requiredArtifacts).size === 104,
   `manifest lists ${String(requiredArtifacts.length)} entries / ${String(new Set(requiredArtifacts).size)} unique`,
 );
 check(
-  "shipped migration manifest is complete (84 SQL files)",
-  requiredMigrations.length === 84,
-  `expected 84 migrations, manifest lists ${String(requiredMigrations.length)}`,
+  "shipped migration manifest is complete (88 SQL files)",
+  requiredMigrations.length === 88,
+  `expected 88 migrations, manifest lists ${String(requiredMigrations.length)}`,
 );
 for (const m of requiredMigrations) {
   check(`lib/${m} exists & non-empty`, sizeOf(join(LIB, m)) > 0);

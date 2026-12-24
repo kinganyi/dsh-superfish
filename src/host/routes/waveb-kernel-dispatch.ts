@@ -1,5 +1,5 @@
 /**
- * Wave B backend-kernel HTTP dispatcher (K1, K3, K4, K5, K6, K7, K8).
+ * Wave B backend-kernel HTTP dispatcher (K1, K3, K4, K5, K6, K7, K8, K9, K10).
  * Mounted inside `handleSampleV3Request` before Sample 1's catch-all fallback.
  * `rctx.isOwner` is computed by the host verified-owner boundary, never read from JSON.
  */
@@ -25,6 +25,11 @@ import { createTruthProvenanceRouter, TRUTH_PROVENANCE_PREFIX } from "./truth-pr
 import { createPartnerProvisioningRouter } from "./partner-provisioning-routes.ts";
 import { createHandoffReceiptRouter, HANDOFF_RECEIPT_ROUTE_PREFIX } from "./handoff-receipt-routes.ts";
 import { createIngestBatchRouter } from "./ingest-batch-routes.ts";
+import { RuntimeCatalogService } from "../../app/runtime-detect/runtime-catalog-service.ts";
+import { PartnerAssistService } from "../../app/runtime-detect/partner-assist-service.ts";
+import { createRuntimeDetectRouter, RUNTIME_DETECT_PREFIX } from "./runtime-detect-routes.ts";
+import { SelfContinuityStore } from "../../storage/self-continuity-store.ts";
+import { createSelfContinuityRouter, SELF_CONTINUITY_PREFIX } from "./self-continuity-routes.ts";
 import type { SampleV3Runtime } from "./sample-v3-dispatch.ts";
 import type { RouteContext } from "../route-helpers.ts";
 import type { ServerResponse } from "node:http";
@@ -40,6 +45,8 @@ interface KernelHandlers {
   prov: ReturnType<typeof createPartnerProvisioningRouter>;
   handoff: ReturnType<typeof createHandoffReceiptRouter>;
   ingest: ReturnType<typeof createIngestBatchRouter>;
+  runtime: ReturnType<typeof createRuntimeDetectRouter>;
+  selfc: ReturnType<typeof createSelfContinuityRouter>;
 }
 
 const handlersByDb = new WeakMap<SqlDatabase, KernelHandlers>();
@@ -84,6 +91,11 @@ function getHandlers(db: SqlDatabase): KernelHandlers {
       ledger: ingestLedger,
       service: new IngestBatchService(ingestLedger),
     }),
+    runtime: createRuntimeDetectRouter({
+      catalog: new RuntimeCatalogService(db),
+      assist: new PartnerAssistService(db),
+    }),
+    selfc: createSelfContinuityRouter({ store: new SelfContinuityStore(db) }),
   };
   handlersByDb.set(db, handlers);
   return handlers;
@@ -117,6 +129,8 @@ export async function handleWaveBKernelsRequest(runtime: SampleV3Runtime, rctx: 
     : matchesPrefix(normPath, PROVISIONING_PREFIX) ? "prov"
     : matchesPrefix(normPath, HANDOFF_RECEIPT_ROUTE_PREFIX) ? "handoff"
     : matchesPrefix(normPath, INGEST_BATCHES_PREFIX) ? "ingest"
+    : matchesPrefix(normPath, RUNTIME_DETECT_PREFIX) ? "runtime"
+    : matchesPrefix(normPath, SELF_CONTINUITY_PREFIX) ? "selfc"
     : null;
   if (!kind) return false;
 
@@ -139,7 +153,9 @@ export async function handleWaveBKernelsRequest(runtime: SampleV3Runtime, rctx: 
       : kind === "truth" ? h.truth(reqPayload)
       : kind === "prov" ? h.prov(reqPayload)
       : kind === "handoff" ? h.handoff(reqPayload)
-      : h.ingest(reqPayload));
+      : kind === "ingest" ? h.ingest(reqPayload)
+      : kind === "runtime" ? h.runtime(reqPayload)
+      : h.selfc(reqPayload));
     writeJson(rctx.res, res.status, res.body);
   } catch {
     writeJson(rctx.res, 500, { ok: false, data: null, error: { code: "INTERNAL_ERROR", message: "暂时无法处理，请稍后重试" } });
