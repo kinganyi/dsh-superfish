@@ -78,6 +78,12 @@ export interface CapabilityExecutionCommandRecord {
   readonly updatedAt: string;
 }
 
+/** C1: one boot-time snapshot row of a command still `running` from a previous runtime. */
+export interface LegacyRunningCommandSnapshot {
+  readonly commandId: string;
+  readonly updatedAtMs: number;
+}
+
 export interface CreatePendingTicketInput {
   readonly ownerId: string;
   readonly botId?: string | null;
@@ -663,6 +669,49 @@ export class ApprovalTicketStore {
            SET state = 'failed', error_code = 'EXECUTOR_LOST_UNCERTAIN', result_summary_json = NULL, updated_at = ?
          WHERE state = 'running' AND updated_at <= ?
       `).run(nowIso, staleBeforeIso);
+      return Number(res.changes);
+    });
+  }
+
+  /**
+   * C1: synchronous boot-time snapshot of every command that is `running` when a new runtime
+   * starts. Callers must invoke this before their pump can claim anything: any such row belongs
+   * to the previous (already exited) runtime because the data-dir lock allows one live host.
+   * The returned small set is the ONLY input a periodic legacy sweep may ever converge — the
+   * 2s tick must never run a whole-table `updated_at` age scan over live commands.
+   */
+  listRunningCommandSnapshots(): LegacyRunningCommandSnapshot[] {
+    const rows = this.db.prepare(
+      "SELECT command_id, updated_at FROM sf_capability_execution_commands WHERE state = 'running' ORDER BY command_id ASC",
+    ).all();
+    const out: LegacyRunningCommandSnapshot[] = [];
+    for (const row of rows) {
+      const updatedAtMs = Date.parse(String(row.updated_at));
+      if (Number.isFinite(updatedAtMs)) out.push({ commandId: String(row.command_id), updatedAtMs });
+    }
+    return out;
+  }
+
+  /**
+   * C1: targeted convergence for ONE command already recorded in the runtime's
+   * `legacyRunningAtBoot` snapshot. Unlike `reconcileStaleRunningCommands` (startup-only,
+   * whole-table by age alone), this is a single-row UPDATE that re-checks
+   * `state='running'` and the age threshold atomically. Never called for freshly claimed rows.
+   */
+  reconcileLegacyRunningCommand(
+    commandId: string,
+    nowIsoInput?: string,
+    staleAfterMs: number = DEFAULT_STALE_RUNNING_MS,
+  ): number {
+    const nowIso = parseIsoStrict(nowIsoInput ?? this.currentIso(), "nowIso");
+    const ageMs = Number.isFinite(staleAfterMs) && staleAfterMs >= 0 ? staleAfterMs : DEFAULT_STALE_RUNNING_MS;
+    const staleBeforeIso = new Date(Date.parse(nowIso) - ageMs).toISOString();
+    return inImmediateTx(this.db, () => {
+      const res = this.db.prepare(`
+        UPDATE sf_capability_execution_commands
+           SET state = 'failed', error_code = 'EXECUTOR_LOST_UNCERTAIN', result_summary_json = NULL, updated_at = ?
+         WHERE command_id = ? AND state = 'running' AND updated_at <= ?
+      `).run(nowIso, commandId, staleBeforeIso);
       return Number(res.changes);
     });
   }

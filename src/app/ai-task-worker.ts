@@ -18,6 +18,7 @@ import type { EngineForWorker } from "../domain/engine.ts";
 import { nextId, nowIso } from "../domain/ids.ts";
 import type { Effect } from "../domain/types.ts";
 import { inImmediateTx, type SqlDatabase } from "../storage/sqlite-engine.ts";
+import { completeAiTaskAtAttempt, parkAiTaskAtAttempt } from "../storage/m4-decision-evolution-store.ts";
 import type { EffectsOutbox } from "./effects-outbox.ts";
 import {
   createCombinedAbortSignal,
@@ -147,6 +148,84 @@ export function assertRegisteredAiTaskKind(kind: unknown): asserts kind is strin
   if (!isRegisteredAiTaskKind(kind)) {
     throw createAiTaskKindUnregisteredError(kind);
   }
+}
+
+function aiTaskAttemptsOf(task: LeasedAiTask): number | null {
+  const value = (task as unknown as { readonly attempts?: unknown }).attempts;
+  return typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : null;
+}
+
+function controlDbHasAiTaskAttemptsColumn(db: SqlDatabase): boolean {
+  try {
+    return db.prepare("PRAGMA table_info(sf_ai_tasks)").all().some((row) => String(row.name ?? "") === "attempts");
+  } catch {
+    return false;
+  }
+}
+
+function warnAiTaskClaimLost(taskId: string, phase: string): void {
+  try {
+    console.warn(`[dsh-superfish] ai-task ${phase} write-back skipped: claim generation is stale (task=${taskId})`);
+  } catch {
+    /* logging must never break the worker loop */
+  }
+}
+
+/**
+ * C2: every post-lease write-back carries the claim generation (`attempts`) captured from the
+ * leased row. On a control DB this is the attempt-fenced SQL `WHERE task_id = ? AND attempts = ?
+ * AND status = 'running'`: a stale slot gets `{ applied: false }` and only a warning, leaving the
+ * new slot's row untouched and never throwing through the worker loop. The unwrapped legacy call
+ * is used only when no control DB handle exists (narrow test stubs).
+ */
+function completeAiTaskWithFence(
+  engine: EngineForWorker,
+  task: LeasedAiTask,
+  actualUnits: number,
+  result: Record<string, unknown>,
+): boolean {
+  const attempts = aiTaskAttemptsOf(task);
+  const db = resolveEngineControlDb(engine);
+  if (attempts !== null && db !== null && controlDbHasAiTaskAttemptsColumn(db)) {
+    try {
+      const out = completeAiTaskAtAttempt(db, task.taskId, actualUnits, result, attempts);
+      if (!out.applied) {
+        warnAiTaskClaimLost(task.taskId, "complete");
+        return false;
+      }
+      return true;
+    } catch {
+      warnAiTaskClaimLost(task.taskId, "complete");
+      return false;
+    }
+  }
+  engine.completeAiTask(task.taskId, actualUnits, result);
+  return true;
+}
+
+function parkAiTaskWithFence(
+  engine: EngineForWorker,
+  task: LeasedAiTask,
+  reasonCode: string,
+  detail: Record<string, unknown>,
+): boolean {
+  const attempts = aiTaskAttemptsOf(task);
+  const db = resolveEngineControlDb(engine);
+  if (attempts !== null && db !== null && controlDbHasAiTaskAttemptsColumn(db)) {
+    try {
+      const out = parkAiTaskAtAttempt(db, task.taskId, reasonCode, detail, attempts);
+      if (!out.applied) {
+        warnAiTaskClaimLost(task.taskId, "park");
+        return false;
+      }
+      return true;
+    } catch {
+      warnAiTaskClaimLost(task.taskId, "park");
+      return false;
+    }
+  }
+  engine.parkAiTask(task.taskId, reasonCode, detail);
+  return true;
 }
 
 const DEFAULT_JUDGE_SYSTEM_PROMPT =
@@ -559,7 +638,7 @@ function createFunctionDraftTaskHandler(): AiTaskHandler<ParsedFunctionDraft> {
         };
       }
 
-      engine.completeAiTask(task.taskId, task.estimateUnits, {
+      completeAiTaskWithFence(engine, task, task.estimateUnits, {
         action: "FUNCTION_DRAFT_PROPOSED",
         provider: route.provider,
         model: route.model,
@@ -587,7 +666,7 @@ function commitJudgeVerdict(
   forceProposalKind?: "preference",
 ): AiTaskCommitOutcome {
   if (verdict.action === "NONE") {
-    engine.completeAiTask(task.taskId, task.estimateUnits, {
+    completeAiTaskWithFence(engine, task, task.estimateUnits, {
       action: "NONE",
       provider: route.provider,
       model: route.model,
@@ -637,7 +716,7 @@ function commitJudgeVerdict(
     };
   }
 
-  engine.completeAiTask(task.taskId, task.estimateUnits, {
+  completeAiTaskWithFence(engine, task, task.estimateUnits, {
     action: verdict.action,
     provider: route.provider,
     model: route.model,
@@ -724,7 +803,7 @@ function createAdmissionJudgeTaskHandler(): AiTaskHandler<AdmissionJudgeVerdict>
           parkMeta: { code: finalized.code, message: finalized.message, proposalId, authorizationId },
         };
       }
-      engine.completeAiTask(task.taskId, task.estimateUnits, {
+      completeAiTaskWithFence(engine, task, task.estimateUnits, {
         action: verdict.action,
         decision: verdict.action,
         proposalId,
@@ -1046,14 +1125,22 @@ export class AiTaskWorker {
     }
   }
 
-  private stampLeaseExpiry(taskId: string): void {
+  private stampLeaseExpiry(taskId: string, expectedAttempts?: number | null): void {
     const db = this.controlDb;
     if (!db || !this.hasLeaseColumns()) return;
     try {
       const expiresAt = nowIso(new Date(Date.now() + this.effectiveLeaseTtlMs()));
-      db
-        .prepare("UPDATE sf_ai_tasks SET lease_expires_at = ? WHERE task_id = ? AND status = 'running'")
-        .run(expiresAt, taskId);
+      if (expectedAttempts === undefined || expectedAttempts === null) {
+        db
+          .prepare("UPDATE sf_ai_tasks SET lease_expires_at = ? WHERE task_id = ? AND status = 'running'")
+          .run(expiresAt, taskId);
+      } else {
+        // C2: the first lease stamp is also attempt-fenced so a stale slot can never extend or
+        // overwrite the lease of a newer claim for the same task.
+        db
+          .prepare("UPDATE sf_ai_tasks SET lease_expires_at = ? WHERE task_id = ? AND status = 'running' AND attempts = ?")
+          .run(expiresAt, taskId, expectedAttempts);
+      }
     } catch {
       // best-effort bookkeeping; never blocks Stage 2 execution
     }
@@ -1129,7 +1216,7 @@ export class AiTaskWorker {
 
   private startSlot(task: LeasedAiTask): Promise<WorkerTickOutcome> {
     this.activeSlots += 1;
-    this.stampLeaseExpiry(task.taskId);
+    this.stampLeaseExpiry(task.taskId, aiTaskAttemptsOf(task));
     const core = (async (): Promise<WorkerTickOutcome> => {
       try {
         return await this.executeLeasedTask(task);
@@ -1140,7 +1227,7 @@ export class AiTaskWorker {
         const unregistered = isAiTaskKindUnregisteredError(err);
         const reasonCode = unregistered ? AI_TASK_KIND_UNREGISTERED_PARK_REASON : "worker_task_exception";
         try {
-          this.engine.parkAiTask(task.taskId, reasonCode, {
+          parkAiTaskWithFence(this.engine, task, reasonCode, {
             code: unregistered ? AI_TASK_KIND_UNREGISTERED_CODE : "WORKER_TASK_EXCEPTION",
             message: err instanceof Error ? err.message : String(err),
           });
@@ -1183,7 +1270,7 @@ export class AiTaskWorker {
       handler = this.resolveHandler(task.kind);
     } catch (err) {
       if (isAiTaskKindUnregisteredError(err)) {
-        this.engine.parkAiTask(task.taskId, AI_TASK_KIND_UNREGISTERED_PARK_REASON, {
+        parkAiTaskWithFence(this.engine, task, AI_TASK_KIND_UNREGISTERED_PARK_REASON, {
           code: AI_TASK_KIND_UNREGISTERED_CODE,
           taskKind: task.kind,
         });
@@ -1195,7 +1282,7 @@ export class AiTaskWorker {
 
     if (!this.llm || typeof this.llm.stream !== "function") {
       if (this.disposed) return { status: "idle", taskId: task.taskId, reason: "worker_disposed" };
-      this.engine.parkAiTask(task.taskId, "llm_service_unavailable", {
+      parkAiTaskWithFence(this.engine, task, "llm_service_unavailable", {
         note: "ctx.llm.stream is unavailable in current host",
       });
       this.clearSettledLeaseExpiry(task.taskId);
@@ -1216,7 +1303,7 @@ export class AiTaskWorker {
     });
     if (this.disposed) return { status: "idle", taskId: task.taskId, reason: "worker_disposed" };
     if (!route) {
-      this.engine.parkAiTask(task.taskId, "llm_route_unavailable", {
+      parkAiTaskWithFence(this.engine, task, "llm_route_unavailable", {
         taskKind: task.kind,
         note: "No valid provider/model resolved from payload, sf_deciders, agentDefaultModel, or llm catalog",
       });
@@ -1247,7 +1334,7 @@ export class AiTaskWorker {
     if (!streamOutcome.ok) {
       if (streamOutcome.threw) {
         const reasonCode = streamOutcome.timedOut ? "llm_timeout" : "llm_exception";
-        this.engine.parkAiTask(task.taskId, reasonCode, {
+        parkAiTaskWithFence(this.engine, task, reasonCode, {
           provider: route.provider,
           model: route.model,
           message: streamOutcome.errorMsg ?? "",
@@ -1261,7 +1348,7 @@ export class AiTaskWorker {
           : streamOutcome.finishKind === "aborted"
             ? "llm_aborted"
             : "llm_provider_error";
-      this.engine.parkAiTask(task.taskId, code, {
+      parkAiTaskWithFence(this.engine, task, code, {
         provider: route.provider,
         model: route.model,
         finishKind: streamOutcome.finishKind,
@@ -1274,7 +1361,7 @@ export class AiTaskWorker {
     const parsed = handler.parseAndValidate(streamOutcome.text, task);
     if (!parsed.ok) {
       const parkReason = parsed.parkReason ?? "invalid_judge_output";
-      this.engine.parkAiTask(task.taskId, parkReason, {
+      parkAiTaskWithFence(this.engine, task, parkReason, {
         parseError: parsed.reason,
         excerpt: streamOutcome.text.slice(0, 160),
       });
@@ -1289,7 +1376,7 @@ export class AiTaskWorker {
     const commit = handler.commitResult(this.engine, task, parsed.data, route);
     if (!commit.ok) {
       const parkReason = commit.parkReason ?? "proposal_insert_failed";
-      this.engine.parkAiTask(task.taskId, parkReason, commit.parkMeta ?? {});
+      parkAiTaskWithFence(this.engine, task, parkReason, commit.parkMeta ?? {});
       this.clearSettledLeaseExpiry(task.taskId);
       return { status: "parked", taskId: task.taskId, reason: parkReason };
     }
