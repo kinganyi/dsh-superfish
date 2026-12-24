@@ -231,7 +231,7 @@ describe("ForwardDialog tab 2 — 另一个会话 (draft first)", () => {
 describe("ForwardDialog tab 3 — 跨工具转达", () => {
   it("F04: shows generated transfer card and copy button becomes 已复制到剪贴板", async () => {
     const copyMarkdown = `### 跨工具转达卡\n来源：${SOURCE_LABEL}\n时间：2026-12-25 01:00\n\n正文：\n${LONG_TEXT}`;
-    installFetch((_url, body) => {
+    const calls = installFetch((_url, body) => {
       if (body?.kind === "cross_tool") {
         return {
           forwardId: "fwd_4",
@@ -257,12 +257,14 @@ describe("ForwardDialog tab 3 — 跨工具转达", () => {
       }),
     );
     fireEvent.click(screen.getByTestId("forward-tab-cross"));
-    await waitFor(() => expect(screen.getByTestId("cross-tool-card").textContent).toBe(copyMarkdown));
+    expect(calls).toHaveLength(0);
     expect(screen.getByTestId("cross-tool-card").textContent).toContain(SOURCE_LABEL);
     expect(screen.getByTestId("cross-tool-card").textContent).toContain(LONG_TEXT);
 
     fireEvent.click(screen.getByTestId("forward-copy-button"));
     await waitFor(() => expect(screen.getByTestId("forward-copy-button").textContent).toBe("已复制到剪贴板"));
+    expect(calls.map((call) => call.body?.kind)).toEqual(["cross_tool"]);
+    expect(screen.getByTestId("cross-tool-card").textContent).toBe(copyMarkdown);
     expect(writeText).toHaveBeenCalledWith(copyMarkdown);
   });
 

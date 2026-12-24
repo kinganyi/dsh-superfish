@@ -1,8 +1,8 @@
 /**
  * `<ForwardDialog>` — three-level forwarding: 发给伙伴 / 另一个会话 / 跨工具转达.
  *
- * The `requestId` is fixed for the whole dialog-open session (one per open), so double-clicks and
- * retries never produce a second delivery. "另一个会话" defaults to a draft placement; only an
+ * Within one open dialog each distinct operation has its own stable retry key.
+ * "另一个会话" defaults to a draft placement; only an
  * explicit checkbox adds `immediateSend: true`.
  */
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -56,12 +56,11 @@ export function ForwardDialog(props: ForwardDialogProps): ReactElement {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [receipt, setReceipt] = useState<ForwardResult | null>(null);
-  const [crossMarkdown, setCrossMarkdown] = useState<string>("");
-  const [crossLoadedForKey, setCrossLoadedForKey] = useState<string | null>(null);
+  const [crossMarkdown, setCrossMarkdown] = useState("");
   const [copied, setCopied] = useState(false);
   const [copiedFallback, setCopiedFallback] = useState(false);
   const busyRef = useRef(false);
-  const requestIdRef = useRef<string>(makeSample2RequestId("fwd"));
+  const requestIds = useRef(new Map<string, string>());
 
   useEffect(() => {
     if (!props.open) return;
@@ -73,13 +72,18 @@ export function ForwardDialog(props: ForwardDialogProps): ReactElement {
     setBusy(false);
     setError(null);
     setReceipt(null);
+    busyRef.current = false;
+    requestIds.current = new Map();
+    return () => { requestIds.current = new Map(); };
+  }, [props.open]);
+
+  useEffect(() => {
+    setReceipt(null);
+    setError(null);
     setCrossMarkdown("");
-    setCrossLoadedForKey(null);
     setCopied(false);
     setCopiedFallback(false);
-    busyRef.current = false;
-    requestIdRef.current = makeSample2RequestId("fwd");
-  }, [props.open]);
+  }, [props.open, props.selectedText, props.sourceLabel, props.sourceSessionUid, tab, peerChoice, sessionChoice, immediate, note]);
 
   const defaultPeerId = useMemo(() => {
     const preferred = peers.find((p) => p.name.includes("老白"));
@@ -106,23 +110,42 @@ export function ForwardDialog(props: ForwardDialogProps): ReactElement {
   );
   const cardMarkdown = crossMarkdown || localMarkdown;
 
-  const submit = async (payload: Omit<ForwardRequest, "requestId">): Promise<ForwardResult | null> => {
-    if (busyRef.current) return null;
+  const submit = async (payload: Omit<ForwardRequest, "requestId">): Promise<void> => {
+    if (busyRef.current) return;
+    const ids = requestIds.current;
     busyRef.current = true;
     setBusy(true);
     setError(null);
+    setReceipt(null);
     try {
-      const body: ForwardRequest = { ...payload, requestId: requestIdRef.current };
+      const signature = JSON.stringify([
+        payload.kind, payload.immediateSend === true, payload.targetBotId, payload.targetSessionUid,
+        payload.text.replace(/\r\n?/g, "\n"), payload.note?.trim() ?? "", payload.sourceLabel, payload.sourceSessionUid,
+      ]);
+      const requestId = ids.get(signature) ?? makeSample2RequestId("fwd");
+      ids.set(signature, requestId);
+      const body: ForwardRequest = { ...payload, requestId };
+      if (body.kind === "cross_tool") {
+        setCopied(false);
+        setCopiedFallback(false);
+        const result = await sample2PostJson<ForwardResult>(apiBase, "/forward", body).catch(() => null);
+        if (requestIds.current !== ids) return;
+        const markdown = result?.copyMarkdown || cardMarkdown;
+        setCrossMarkdown(markdown);
+        await handleCopy(markdown);
+        return;
+      }
       const result = await sample2PostJson<ForwardResult>(apiBase, "/forward", body);
+      if (requestIds.current !== ids) return;
       setReceipt(result);
       props.onDone?.(result);
-      return result;
     } catch {
-      setError("转发未成功，请再试一次");
-      return null;
+      if (requestIds.current === ids) setError("转发未成功，请再试一次");
     } finally {
-      busyRef.current = false;
-      setBusy(false);
+      if (requestIds.current === ids) {
+        busyRef.current = false;
+        setBusy(false);
+      }
     }
   };
 
@@ -160,32 +183,8 @@ export function ForwardDialog(props: ForwardDialogProps): ReactElement {
     void submit(payload);
   };
 
-  const loadCrossCard = async (): Promise<void> => {
-    const key = requestIdRef.current;
-    if (crossLoadedForKey === key) return;
-    setCrossLoadedForKey(key);
-    try {
-      const result = await sample2PostJson<ForwardResult>(apiBase, "/forward", {
-        kind: "cross_tool",
-        text: props.selectedText,
-        sourceLabel: props.sourceLabel,
-        ...(props.sourceSessionUid ? { sourceSessionUid: props.sourceSessionUid } : {}),
-        requestId: requestIdRef.current,
-      });
-      if (result?.copyMarkdown) setCrossMarkdown(result.copyMarkdown);
-    } catch {
-      /* local cross-tool card remains available as fallback */
-    }
-  };
-
-  useEffect(() => {
-    if (!props.open || tab !== "cross") return;
-    void loadCrossCard();
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- one request per dialog-open requestId
-  }, [props.open, tab]);
-
-  const handleCopy = async (): Promise<void> => {
-    const text = cardMarkdown;
+  const handleCopy = async (text: string): Promise<void> => {
+    const ids = requestIds.current;
     let ok = false;
     try {
       if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
@@ -195,6 +194,7 @@ export function ForwardDialog(props: ForwardDialogProps): ReactElement {
     } catch {
       ok = false;
     }
+    if (requestIds.current !== ids) return;
     if (!ok && typeof document !== "undefined") {
       try {
         const area = document.createElement("textarea");
@@ -224,6 +224,7 @@ export function ForwardDialog(props: ForwardDialogProps): ReactElement {
       role="tab"
       aria-selected={tab === value}
       data-testid={testId}
+      disabled={busy}
       onClick={() => setTab(value)}
       style={{ fontWeight: tab === value ? 700 : 400, padding: "4px 8px" }}
     >
@@ -251,6 +252,7 @@ export function ForwardDialog(props: ForwardDialogProps): ReactElement {
                 aria-label="发给伙伴"
                 data-testid="forward-peer-select"
                 value={peerId}
+                disabled={busy}
                 onChange={(event) => setPeerChoice(event.target.value)}
               >
                 {peers.map((peer) => (
@@ -266,6 +268,7 @@ export function ForwardDialog(props: ForwardDialogProps): ReactElement {
                 aria-label="附言"
                 data-testid="forward-note-input"
                 value={note}
+                disabled={busy}
                 placeholder="按这段改成 6 个镜头"
                 onChange={(event) => setNote(event.target.value)}
               />
@@ -284,7 +287,8 @@ export function ForwardDialog(props: ForwardDialogProps): ReactElement {
                 aria-label="目标会话"
                 data-testid="forward-session-select"
                 value={targetSession?.botId ?? ""}
-                onChange={(event) => setSessionChoice(event.target.value)}
+                disabled={busy}
+                onChange={(event) => { setSessionChoice(event.target.value); setImmediate(false); }}
               >
                 {peers
                   .filter((peer) => Boolean(peer.sessionUid))
@@ -303,6 +307,7 @@ export function ForwardDialog(props: ForwardDialogProps): ReactElement {
                 type="checkbox"
                 data-testid="forward-immediate-checkbox"
                 checked={immediate}
+                disabled={busy}
                 onChange={(event) => setImmediate(event.target.checked)}
               />
               立即发送（我已确认目标会话无误）
@@ -322,7 +327,13 @@ export function ForwardDialog(props: ForwardDialogProps): ReactElement {
               type="button"
               data-testid="forward-copy-button"
               data-copy-fallback={copiedFallback ? "exec-command" : undefined}
-              onClick={() => void handleCopy()}
+              disabled={busy}
+              onClick={() => void submit({
+                kind: "cross_tool",
+                text: props.selectedText,
+                sourceLabel: props.sourceLabel,
+                ...(props.sourceSessionUid ? { sourceSessionUid: props.sourceSessionUid } : {}),
+              })}
             >
               {copied ? "已复制到剪贴板" : "一键复制转达内容"}
             </button>
