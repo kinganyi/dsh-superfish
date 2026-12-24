@@ -9,8 +9,6 @@
  * be UPDATE-d back to pending).
  */
 import { describe, expect, it } from "vitest";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
 import { openSqlite } from "../src/storage/sqlite-engine.ts";
 import { ensureMigrations } from "../src/storage/migrator.ts";
 import { ApprovalTicketStore } from "../src/storage/approval-ticket-store.ts";
@@ -23,6 +21,7 @@ import { CompanionCapabilityGateway } from "../src/app/companion-capability-gate
 import { CompanionCapabilityGrantRequestService } from "../src/app/companion-capability-grant-request-service.ts";
 import { registerCompanionBuiltinCapabilities } from "../src/app/companion-capability-builtin.ts";
 import {
+  applyHandoffDrafts,
   runP0BuiltInSecurityCases,
   runSecT01,
   runSecT02,
@@ -32,13 +31,10 @@ import {
   runSecT13,
 } from "../scripts/verify-3.0-p0-security.mjs";
 
-const DDL_PATH = join(process.cwd(), "migration-handoff", "wp3", "approval-tickets.sql.draft");
-const DDL = readFileSync(DDL_PATH, "utf8");
-
 function freshDb(): ReturnType<typeof openSqlite> {
   const db = openSqlite(":memory:");
   ensureMigrations(db, "control");
-  db.exec(DDL);
+  applyHandoffDrafts(db);
   return db;
 }
 
@@ -131,9 +127,12 @@ describe("v3-wp3 P0 security · SEC-T01..05 / SEC-T13 built-in gates", () => {
     expect(r.status, r.failures.join("\n")).toBe("pass");
   }, 120_000);
 
-  it("aggregate registry returns exactly the six built-in caseIds and all pass", async () => {
+  it("aggregate registry returns exactly the fifteen SEC-T caseIds and all pass", async () => {
     const results = await runP0BuiltInSecurityCases();
-    expect(results.map((r) => r.caseId)).toEqual(["SEC-T01", "SEC-T02", "SEC-T03", "SEC-T04", "SEC-T05", "SEC-T13"]);
+    expect(results.map((r) => r.caseId)).toEqual([
+      "SEC-T01", "SEC-T02", "SEC-T03", "SEC-T04", "SEC-T05", "SEC-T06", "SEC-T07", "SEC-T08",
+      "SEC-T09", "SEC-T10", "SEC-T11", "SEC-T12", "SEC-T13", "SEC-T14", "SEC-T15",
+    ]);
     expect(results.every((r) => r.status === "pass")).toBe(true);
   }, 180_000);
 });
@@ -176,7 +175,7 @@ describe("v3-wp3 P0 security · DSH 0.4.0-alpha.1 built-in owner principal has n
     const db = openSqlite(":memory:");
     try {
       ensureMigrations(db, "control");
-      db.exec(DDL);
+      applyHandoffDrafts(db);
       const ownerId = "owner-dsh-shape";
       const registry = new CompanionCapabilityRegistryStore(db, { ownerId });
       const registered = registerCompanionBuiltinCapabilities(registry);

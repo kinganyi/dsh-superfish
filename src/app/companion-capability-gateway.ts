@@ -61,6 +61,7 @@ import {
 } from "../domain/companion-capability-registry.ts";
 import { errResult, okResult, type DomainResult } from "../domain/types.ts";
 import { sha256Hex } from "../domain/hashing.ts";
+import { canonicalJson } from "../domain/events-hashchain.ts";
 import { nextId } from "../domain/ids.ts";
 import type { CompanionCapabilityInvocationStore } from "../storage/companion-capability-invocation-store.ts";
 import { CompanionCapabilityInvocationStore as InvocationStore } from "../storage/companion-capability-invocation-store.ts";
@@ -70,7 +71,7 @@ import type { CompanionCapabilityRegistryStore } from "../storage/companion-capa
 import { storeDatabaseOf } from "../storage/store-database.ts";
 import { insertAuditRowSql } from "../storage/approval-ticket-store.ts";
 
-export type CompanionCapabilityHandler = () => unknown | Promise<unknown>;
+export type CompanionCapabilityHandler = (args?: unknown) => unknown | Promise<unknown>;
 
 export type ToolPolicyPdpDecision =
   | { readonly kind: "allow_policy"; readonly policyId: string; readonly policyVersion: number }
@@ -244,6 +245,21 @@ export interface CompanionCapabilityOwnerGrantExecuteOptions {
   readonly now?: string;
 }
 
+/**
+ * Options for the host-internal ticket-authorized read-only channel. The persistent ticket
+ * execution pump calls it after an owner-approved approval ticket was atomically consumed and
+ * its command claimed. `args` is the persisted ticket argument value (digest-bound to the
+ * ticket action digest before the pump dispatches it); omitted means `{}`.
+ */
+export interface CompanionCapabilityTicketExecuteOptions {
+  /** Exact requested scope; must be one of the live owner config's allowedScopes. */
+  readonly scope: string;
+  /** Persisted ticket arguments (the approval ticket action digest binds them). */
+  readonly args?: unknown;
+  /** Optional explicit UTC instant for policy expiry and budget accounting. */
+  readonly now?: string;
+}
+
 /** Safe output whitelist shared by the validator, DTO and tests. */
 export const COMPANION_CAPABILITY_OUTPUT_ALLOWED_KEYS = Object.freeze([
   "service", "companion", "status", "readOnly", "version",
@@ -312,6 +328,7 @@ const OWNER_GRANT_DENIAL_REASONS: Readonly<Record<string, CompanionCapabilityInv
   GRANT_EXPIRED: "OWNER_GRANT_EXPIRED",
   GRANT_ALREADY_CONSUMED: "OWNER_GRANT_ALREADY_CONSUMED",
   GRANT_BINDING_MISMATCH: "OWNER_GRANT_BINDING_MISMATCH",
+  GRANT_CUTOVER_CLOSED: "OWNER_GRANT_ALREADY_CONSUMED",
 });
 
 type ValidationResult =
@@ -680,6 +697,34 @@ export class CompanionCapabilityGateway {
   }
 
   /**
+   * Host-internal, ticket-authorized read-only execution channel. Called only by the persistent
+   * capability execution pump after an owner-approved approval ticket was atomically consumed
+   * and a durable execution command was enqueued. It applies the same safe read-only gates
+   * (live owner policy, safe read-only manifest triple, shared sliding-window budget) as
+   * `executeOwnerConfirmed()` and additionally runs the ticket's persisted arguments (`args`).
+   * Its `started` / `executed` audit rows use the OWNER_GRANT provenance marker; the
+   * signed ticket + command rows are the separate owner-decision record.
+   */
+  async executeTicketAuthorized(
+    capabilityId: string,
+    options: CompanionCapabilityTicketExecuteOptions,
+  ): Promise<DomainResult<CompanionCapabilityGatewayExecuted>> {
+    if (typeof capabilityId !== "string" || capabilityId.length > CAPABILITY_LIMITS.idMaxChars
+      || !CAPABILITY_ID_RE.test(capabilityId)) {
+      return errResult("CAPABILITY_INVALID", COMPANION_CAPABILITY_GATEWAY_MESSAGES.CAPABILITY_INVALID);
+    }
+    const result = await this.withCapabilityQueue(
+      capabilityId,
+      () => this.executeQueued(capabilityId, options, "ticket_authorized"),
+    );
+    if (!result.ok) return result;
+    if (result.data.outcome !== "executed") {
+      return errResult("CAPABILITY_UNSUPPORTED", COMPANION_CAPABILITY_GATEWAY_MESSAGES.CAPABILITY_UNSUPPORTED);
+    }
+    return okResult(result.data);
+  }
+
+  /**
    * Unified policy-gateway execution entry (`authorizeAndExecute`). Delegates the policy decision
    * exclusively to `evaluateToolPolicy` (PDP), never to caller-supplied flags:
    *  - `allow_policy` (safe read-only floor only, live and unrevoked) executes once with
@@ -794,8 +839,9 @@ export class CompanionCapabilityGateway {
     options:
       | CompanionCapabilityExecuteOptions
       | CompanionCapabilityOwnerConfirmedExecuteOptions
-      | CompanionCapabilityOwnerGrantExecuteOptions,
-    mode: "auto" | "owner_confirmed" | "owner_grant" | "allow_policy",
+      | CompanionCapabilityOwnerGrantExecuteOptions
+      | CompanionCapabilityTicketExecuteOptions,
+    mode: "auto" | "owner_confirmed" | "owner_grant" | "allow_policy" | "ticket_authorized",
   ): Promise<DomainResult<CompanionCapabilityGatewayData>> {
     const invalid = <T = never>(): DomainResult<T> =>
       errResult<T>("CAPABILITY_INVALID", COMPANION_CAPABILITY_GATEWAY_MESSAGES.CAPABILITY_INVALID);
@@ -806,6 +852,7 @@ export class CompanionCapabilityGateway {
     if (mode === "owner_grant") {
       for (const key of ["grantId", "callId", "agentId", "sessionId", "ownerId"]) allowedOptionKeys.add(key);
     }
+    if (mode === "ticket_authorized") allowedOptionKeys.add("args");
     for (const key of Object.keys(rawOptions)) {
       if (!allowedOptionKeys.has(key)) return invalid();
     }
@@ -817,6 +864,16 @@ export class CompanionCapabilityGateway {
         || !GRANT_ID_RE.test(rawOptions.grantId)) return invalid();
     }
     if (typeof rawOptions.scope !== "string" || rawOptions.scope.length > 256) return invalid();
+    let ticketArgs: unknown;
+    let auditArgsDigest: string = COMPANION_CAPABILITY_EMPTY_ARGS_DIGEST;
+    if (mode === "ticket_authorized") {
+      ticketArgs = rawOptions.args === undefined ? {} : rawOptions.args;
+      try {
+        auditArgsDigest = sha256Hex(canonicalJson(ticketArgs));
+      } catch {
+        return invalid();
+      }
+    }
     const rawNow = rawOptions.now === undefined ? this.now() : rawOptions.now;
     const start = parseIso(rawNow);
     if (!start) return invalid();
@@ -924,7 +981,8 @@ export class CompanionCapabilityGateway {
     }
 
     const executionReason: CompanionCapabilityInvocationReasonCode =
-      mode === "owner_grant" ? "OWNER_GRANT" : mode === "owner_confirmed" ? "OWNER_CONFIRMED" : "AUTO_ALLOWED";
+      mode === "owner_grant" || mode === "ticket_authorized" ? "OWNER_GRANT"
+        : mode === "owner_confirmed" ? "OWNER_CONFIRMED" : "AUTO_ALLOWED";
     // `allow_policy` has already passed PDP eligibility above; for non-auto decision rows the
     // shared execution path requires enabled config/budget but skips only the raw auto_allowed flag.
 
@@ -999,7 +1057,7 @@ export class CompanionCapabilityGateway {
       outcome: "started",
       reasonCode: executionReason,
       startedAt: start.iso,
-      argsDigest: COMPANION_CAPABILITY_EMPTY_ARGS_DIGEST,
+      argsDigest: auditArgsDigest,
       resultDigest: null,
       resultBytes: null,
     });
@@ -1009,7 +1067,7 @@ export class CompanionCapabilityGateway {
     let rawOutput: unknown;
     let handlerThrew = false;
     try {
-      rawOutput = await handler();
+      rawOutput = mode === "ticket_authorized" ? await handler(ticketArgs) : await handler();
     } catch {
       handlerThrew = true;
     }
@@ -1061,7 +1119,7 @@ export class CompanionCapabilityGateway {
       startedAt: started.startedAt,
       endedAt,
       durationMs,
-      argsDigest: COMPANION_CAPABILITY_EMPTY_ARGS_DIGEST,
+      argsDigest: auditArgsDigest,
       resultDigest: validated.digest,
       resultBytes: validated.bytes,
     });
@@ -1077,7 +1135,8 @@ export class CompanionCapabilityGateway {
       output: validated.output,
       auditId: executed.id,
       durationMs: executed.durationMs ?? durationMs,
-      executedVia: mode === "owner_grant" ? "owner_grant" : mode === "owner_confirmed" ? "owner_confirmed" : "auto_allowed",
+      executedVia: mode === "owner_grant" || mode === "ticket_authorized"
+        ? "owner_grant" : mode === "owner_confirmed" ? "owner_confirmed" : "auto_allowed",
     });
   }
 }

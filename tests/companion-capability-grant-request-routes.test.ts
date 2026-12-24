@@ -15,8 +15,11 @@ import { CompanionCapabilityGrantRequestService } from "../src/app/companion-cap
 import { CompanionToolCapabilitiesService } from "../src/app/companion-tool-capabilities-service.ts";
 import { COMPANION_BUILTIN_SYSTEM_STATUS_STABLE_KEY, registerCompanionBuiltinCapabilities } from "../src/app/companion-capability-builtin.ts";
 import { createPanelRequestHandler, DEFAULT_PANEL_API_PREFIX, type PanelRequestHandler } from "../src/host/panel-routes.ts";
-import type { WebServerPeerLike } from "../src/host/route-helpers.ts";
+import { createRouteContext, type WebServerPeerLike } from "../src/host/route-helpers.ts";
 import { applyForTest } from "../src/host/index.ts";
+import { ensureMigrations } from "../src/storage/migrator.ts";
+import { SqliteStorage } from "../src/storage/sqlite-storage.ts";
+import { applyHandoffDrafts } from "../scripts/verify-3.0-p0-security.mjs";
 
 const OWNER = "owner";
 const P = "/superfish/api/companion/tool-capabilities";
@@ -69,6 +72,8 @@ interface Env {
 function makeEnv(): Env {
   const db = openSqlite(":memory:");
   cleanups.push(() => { try { db.close(); } catch { /* closed */ } });
+  ensureMigrations(db, "control");
+  applyHandoffDrafts(db);
   const clock = makeClock();
   const registry = new CompanionCapabilityRegistryStore(db, { ownerId: OWNER, now: clock.now });
   const reg = registerCompanionBuiltinCapabilities(registry);
@@ -128,7 +133,7 @@ describe("owner request routes — auth / strict body / statuses (T27)", () => {
     expect(detail.status).toBe(200); expectEnvelope(detail);
     const noSubmit = await invokePanel(e.handler, OWNER_PEER, "POST", REQ, { confirm: true });
     expect(noSubmit.status).not.toBe(200);
-    expect(e.requests.get(id)!.state).toBe("pending");
+    expect(e.service.get(id)!.state).toBe("pending");
   });
 
   it("T27b: allow/deny/cancel require POST and body exactly {confirm:true}; unknown fields 400 with zero write", async () => {
@@ -137,13 +142,13 @@ describe("owner request routes — auth / strict body / statuses (T27)", () => {
       const res = await invokePanel(e.handler, OWNER_PEER, "POST", `${REQ}/${id}/allow`, body);
       expect(res.status).toBe(400);
       expect(res.body.error.code).toBe("GRANT_REQUEST_INVALID");
-      expect(e.requests.get(id)!.state).toBe("pending");
+      expect(e.service.get(id)!.state).toBe("pending");
     }
     const getAllow = await invokePanel(e.handler, OWNER_PEER, "GET", `${REQ}/${id}/allow`);
     expect(getAllow.status).not.toBe(200);
     const ok = await invokePanel(e.handler, OWNER_PEER, "POST", `${REQ}/${id}/allow`, { confirm: true });
     expect(ok.status).toBe(200); expectEnvelope(ok);
-    expect(ok.body.data.state).toBe("allowed");
+    expect(ok.body.data.state).toBe("consumed");
     expect(JSON.stringify(ok.body)).not.toMatch(/grantId|grantRef|token/i);
   });
 
@@ -155,26 +160,31 @@ describe("owner request routes — auth / strict body / statuses (T27)", () => {
     expect(unknown.status).toBe(404); expect(unknown.body.error.code).toBe("GRANT_REQUEST_NOT_FOUND");
     await invokePanel(e.handler, OWNER_PEER, "POST", `${REQ}/${id}/deny`, { confirm: true });
     const again = await invokePanel(e.handler, OWNER_PEER, "POST", `${REQ}/${id}/allow`, { confirm: true });
-    expect(again.status).toBe(409); expect(again.body.error.code).toBe("GRANT_REQUEST_NOT_PENDING");
+    expect(again.status).toBe(409); expect(again.body.error.code).toBe("TICKET_ALREADY_SETTLED");
     const e2 = makeEnv(); const id2 = submit(e2, { ttlMs: 1000 }); e2.clock.advance(1000);
     const expired = await invokePanel(e2.handler, OWNER_PEER, "POST", `${REQ}/${id2}/allow`, { confirm: true });
-    expect(expired.status).toBe(410); expect(expired.body.error.code).toBe("GRANT_REQUEST_EXPIRED");
+    expect(expired.status).toBe(409); expect(expired.body.error.code).toBe("TICKET_ALREADY_SETTLED");
     expect(e2.grants.list().length).toBe(0);
+    expect(e2.service.expireDue().expiredPending).toBe(1);
+    expect(e2.service.getTicket(id2)!.status).toBe("expired");
     expectEnvelope(expired);
     const badQuery = await invokePanel(e.handler, OWNER_PEER, "GET", `${REQ}?state=bogus`);
     expect(badQuery.status).toBe(400);
   });
 
-  it("T27d: GET list never mints a grant, and allowed→consumed after owner confirm/redeem (route does not issue twice)", async () => {
+  it("T27d: GET list never mints a grant, and owner confirm consumes ticket → queued command → gateway executes once", async () => {
     const e = makeEnv(); const id = submit(e);
     await invokePanel(e.handler, OWNER_PEER, "GET", REQ);
     expect(e.grants.list().length).toBe(0);
     await invokePanel(e.handler, OWNER_PEER, "POST", `${REQ}/${id}/allow`, { confirm: true });
-    expect(e.grants.list().length).toBe(1);
+    expect(e.grants.list().length).toBe(0);
     const got = await invokePanel(e.handler, OWNER_PEER, "GET", `${REQ}/${id}`);
-    expect(got.body.data.state).toBe("allowed");
-    const redeemed = await e.service.redeemForToolCall(id, BINDING(e));
-    expect(redeemed.ok).toBe(true);
+    expect(got.body.data.state).toBe("consumed");
+    const exec = await e.gateway.executeTicketAuthorized(e.builtinId, { scope: "global:read", args: {} });
+    expect(exec.ok).toBe(true);
+    expect(e.readHandler).toHaveBeenCalledTimes(1);
+    const again = await invokePanel(e.handler, OWNER_PEER, "POST", `${REQ}/${id}/allow`, { confirm: true });
+    expect(again.status).toBe(409);
     expect(e.readHandler).toHaveBeenCalledTimes(1);
   });
 });
@@ -203,6 +213,9 @@ describe("host wiring and reconciliation (T28)", () => {
       context: { inputWindowTokens: 14848, outputReserveTokens: 1024, safetyMarginTokens: 512, toolSchemaReserveTokens: 0, stream: false, windowSource: "host-capability-test-window" },
       attempt: true,
     }), "utf8");
+    const pre = SqliteStorage.open({ dataDir: dir, lock: false, memoryAccessRetention: false });
+    applyHandoffDrafts(pre.controlDb);
+    pre.close();
     const h = applyForTest(hostContext() as never, { dataDir: dir, aiWorkerEnabled: false, corpusBackfillOnBoot: false, stationRelayOnBoot: false });
     try {
       expect(h.companionCapabilityGrantRequestService).toBeDefined();
@@ -219,9 +232,21 @@ describe("host wiring and reconciliation (T28)", () => {
       const sub = s.submit({ capabilityId: builtinId, scope: "global:read", callId: "host-call-1", agentId: "host-a", sessionId: "host-s" });
       expect(sub.ok).toBe(true);
       if (!sub.ok) throw new Error(sub.code);
-      expect(s.decideAsOwner(sub.data.requestId, "allow").ok).toBe(true);
-      const red = await s.redeemForToolCall(sub.data.requestId, { capabilityId: builtinId, scope: "global:read", callId: "host-call-1", agentId: "host-a", sessionId: "host-s" });
-      expect(red.ok).toBe(true);
+      const rctx = createRouteContext({
+        req: {}, res: {}, peer: { principal: { kind: "owner", id: "human-42" } },
+        method: "POST", subpath: "/x", seg: [], sp: new URLSearchParams(), isOwner: true,
+        startedMs: Date.now(), deps: { engine: {}, outbox: {} },
+      });
+      expect(rctx.requireOwner()).toBe(true);
+      expect(s.decideFromAuthenticatedOwnerRoute(rctx, sub.data.requestId, "allow").ok).toBe(true);
+      let info: ReturnType<typeof s.getTicketExecutionResult> = null;
+      for (let i = 0; i < 200; i += 1) {
+        info = s.getTicketExecutionResult(sub.data.requestId);
+        if (info?.commandState === "succeeded" || info?.commandState === "failed") break;
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      expect(info?.commandState).toBe("succeeded");
+      expect(info?.ticketStatus).toBe("consumed");
       const rec = s.reconcile();
       expect(rec.linkViolations).toBe(0); expect(rec.fieldViolations).toBe(0); expect(rec.consumptionViolations).toBe(0);
       expect(rec.auditViolations).toBe(0); expect(rec.ghostGrants).toBe(0); expect(rec.pendingOverdue).toBe(0);

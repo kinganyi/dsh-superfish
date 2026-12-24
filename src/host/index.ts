@@ -141,6 +141,12 @@ import { isRoleRetirementCloseReason } from "../domain/role-retirement.ts";
 import { sampleSilentOutcomes } from "../domain/outcome-sampling.ts";
 import { DirLockError } from "../storage/dir-lock.ts";
 import { SqliteStorage, type MemoryAccessRetentionOptions } from "../storage/sqlite-storage.ts";
+import type { SqlDatabase } from "../storage/sqlite-engine.ts";
+import {
+  ApprovalTicketStore,
+  CapabilityExecutionPump,
+  type CapabilityCommandHandlerExecutor,
+} from "../storage/approval-ticket-store.ts";
 import { installAgentScopeGuards } from "./agent-scope-guard.ts";
 import { ChannelNotifier } from "./channel-notifier.ts";
 import {
@@ -1342,6 +1348,8 @@ export interface SuperfishRuntimeHandle {
   readonly companionCapabilityGateway?: CompanionCapabilityGateway;
   /** Owner-approval request service (pending capability grant requests); present only when Companion V2 is enabled. */
   readonly companionCapabilityGrantRequestService?: CompanionCapabilityGrantRequestService;
+  /** 3.0 P0-06 persistent ticket execution pump runtime; present only when the ticket tables exist. */
+  readonly companionCapabilityTicketRuntime?: CompanionCapabilityTicketExecutionRuntime;
   /** Companion read-only tool loop; present only when Companion V2 and companion-v2.json toolLoop.enabled are both true. */
   readonly companionToolLoop?: CompanionToolLoop;
   /** Companion tool-loop host runner (real DSH AgentLoop); present only with the loop, same switch. */
@@ -1706,6 +1714,8 @@ interface CompanionV2HostRuntime {
   readonly capabilityGrantRequestStore: CompanionCapabilityGrantRequestStore;
   /** Owner-approval request service; the only submit/decide/redeem orchestrator for grant requests. */
   readonly capabilityGrantRequestService: CompanionCapabilityGrantRequestService;
+  /** 3.0 P0-06 persistent ticket execution pump runtime over the same control DB. */
+  readonly capabilityTicketRuntime?: CompanionCapabilityTicketExecutionRuntime;
   /** Optional read-only tool loop; constructed only when companion-v2.json sets toolLoop.enabled:true. */
   readonly companionToolLoop?: CompanionToolLoop;
   /** Optional host runner paired with the tool loop; constructed only together with it. */
@@ -1718,6 +1728,82 @@ interface CompanionV2HostRuntime {
     readonly broker: CompanionTurnStreamBroker;
     readonly cancellation: CompanionTurnCancellationRegistry;
   };
+}
+
+/**
+ * 3.0 P0-06 — host-side assembly for the persistent capability execution pump.
+ *
+ * `CompanionCapabilityGrantRequestService` only enqueues a durable
+ * `sf_capability_execution_commands` row when an owner-approved ticket is consumed; the command
+ * is executed exactly once by this pump. The handler executor is a controlled PEP:
+ * `gateway.executeTicketAuthorized` re-checks the live manifest/policy and the shared budget
+ * before calling the capability handler with the ticket's persisted arguments.
+ */
+export interface CompanionCapabilityTicketExecutionRuntimeOptions {
+  readonly db: SqlDatabase;
+  readonly registryStore: CompanionCapabilityRegistryStore;
+  readonly gateway: CompanionCapabilityGateway;
+  readonly now?: () => string;
+}
+
+export interface CompanionCapabilityTicketExecutionRuntime {
+  readonly ticketStore: ApprovalTicketStore;
+  readonly pump: CapabilityExecutionPump;
+  runOnce(): Promise<{ claimed: number; succeeded: number; failed: number }>;
+  tick(): Promise<{ claimed: number; succeeded: number; failed: number }>;
+  startup(): Promise<void>;
+  kick(): void;
+  dispose(): void;
+  isDisposed(): boolean;
+}
+
+export function createCompanionCapabilityTicketExecutionRuntime(
+  options: CompanionCapabilityTicketExecutionRuntimeOptions,
+): CompanionCapabilityTicketExecutionRuntime {
+  const now = options.now ?? (() => new Date().toISOString());
+  const ticketStore = new ApprovalTicketStore(options.db, { now });
+  let disposed = false;
+  const handlerExecutor: CapabilityCommandHandlerExecutor = async (args, context) => {
+    const result = await options.gateway.executeTicketAuthorized(context.capabilityId, {
+      scope: context.scope ?? "",
+      args,
+      now: now(),
+    });
+    if (!result.ok) {
+      const error = new Error(result.code) as Error & { code: string };
+      error.code = result.code;
+      throw error;
+    }
+    if (result.data.outcome !== "executed") {
+      const error = new Error("CAPABILITY_UNSUPPORTED") as Error & { code: string };
+      error.code = "CAPABILITY_UNSUPPORTED";
+      throw error;
+    }
+    return result.data.output;
+  };
+  const pump = new CapabilityExecutionPump({ store: ticketStore, handlerExecutor, now });
+  const runOnce = async (): Promise<{ claimed: number; succeeded: number; failed: number }> => {
+    if (disposed) return { claimed: 0, succeeded: 0, failed: 0 };
+    return await pump.runOnce();
+  };
+  const tick = async (): Promise<{ claimed: number; succeeded: number; failed: number }> => {
+    if (disposed) return { claimed: 0, succeeded: 0, failed: 0 };
+    try { ticketStore.sweepExpiredTickets(now()); } catch { /* next tick retries */ }
+    return await runOnce();
+  };
+  const startup = async (): Promise<void> => {
+    if (disposed) return;
+    ticketStore.reconcileStaleRunningCommands(now());
+    ticketStore.sweepExpiredTickets(now());
+    ticketStore.cleanupLegacyOpenGrants(now());
+    await runOnce();
+  };
+  const kick = (): void => {
+    if (disposed) return;
+    queueMicrotask(() => { void runOnce().catch(() => { /* surfaced by next tick */ }); });
+  };
+  const dispose = (): void => { disposed = true; };
+  return { ticketStore, pump, runOnce, tick, startup, kick, dispose, isDisposed: () => disposed };
 }
 
 function bootRuntime(
@@ -2661,6 +2747,13 @@ function bootRuntime(
   let companionV2Runtime: CompanionV2HostRuntime | undefined;
   let companionSummaryAutoTimer: ReturnType<typeof setInterval> | null = null;
   let companionSummaryAutoTickAbort: AbortController | null = null;
+  let companionCapabilityTicketTimer: ReturnType<typeof setInterval> | null = null;
+  const stopCompanionCapabilityTicketTimer = (): void => {
+    if (companionCapabilityTicketTimer) {
+      clearInterval(companionCapabilityTicketTimer);
+      companionCapabilityTicketTimer = null;
+    }
+  };
   try {
     const companionStore = new CompanionStore(storage.controlDb);
     if (companionV2Config.enabled) {
@@ -2806,12 +2899,57 @@ function bootRuntime(
         const capabilityGrantRequestStore = new CompanionCapabilityGrantRequestStore(storage.controlDb, {
           ownerId: COMPANION_V2_OWNER_ID,
         });
+        // 3.0 P0-06: only when the approval-ticket tables exist (they are created by the
+        // formal migration) does the ticket-mode service switch on. In a pre-migration DB the
+        // legacy path stays byte-for-byte the same.
+        const capabilityApprovalTicketTablesReady = (() => {
+          try {
+            const row = storage.controlDb.prepare(
+              "SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name IN ('sf_capability_approval_tickets', 'sf_capability_execution_commands')",
+            ).get() as { n?: number } | undefined;
+            return Number(row?.n ?? 0) === 2;
+          } catch {
+            return false;
+          }
+        })();
+        const capabilityTicketRuntime = capabilityApprovalTicketTablesReady
+          ? createCompanionCapabilityTicketExecutionRuntime({
+              db: storage.controlDb,
+              registryStore: capabilityRegistry,
+              gateway: capabilityGateway,
+            })
+          : undefined;
         const capabilityGrantRequestService = new CompanionCapabilityGrantRequestService({
           requestStore: capabilityGrantRequestStore,
           grantStore: capabilityGrantStore,
           registryStore: capabilityRegistry,
           gateway: capabilityGateway,
+          ...(capabilityTicketRuntime
+            ? {
+                approvalTicketStore: capabilityTicketRuntime.ticketStore,
+                onCommandEnqueued: () => { capabilityTicketRuntime.kick(); },
+              }
+            : {}),
         });
+        if (capabilityTicketRuntime) {
+          companionCapabilityTicketTimer = setInterval(() => {
+            if (disposed) return;
+            void capabilityTicketRuntime.tick().catch((err: unknown) => {
+              ctx.logger?.warn?.(
+                `[dsh-superfish] capability ticket pump tick failed: ${err instanceof Error ? err.message : String(err)}`,
+              );
+            });
+          }, 2_000);
+          companionCapabilityTicketTimer.unref?.();
+          queueMicrotask(() => {
+            if (disposed) return;
+            void capabilityTicketRuntime.startup().catch((err: unknown) => {
+              ctx.logger?.warn?.(
+                `[dsh-superfish] capability ticket startup cleanup failed: ${err instanceof Error ? err.message : String(err)}`,
+              );
+            });
+          });
+        }
         // Phase II P3 接续: default-off host wiring for the read-only companion tool loop.
         // The loop is constructed only when the explicit `toolLoop.enabled === true` config switch
         // is present inside an enabled Companion V2 document (absent/false never reaches here).
@@ -2911,6 +3049,7 @@ function bootRuntime(
           capabilityGrantStore,
           capabilityGrantRequestStore,
           capabilityGrantRequestService,
+          ...(capabilityTicketRuntime ? { capabilityTicketRuntime } : {}),
           toolCapabilitiesService,
           ...(companionToolLoop ? { companionToolLoop } : {}),
           ...(companionToolLoopRunner ? { companionToolLoopRunner } : {}),
@@ -2952,6 +3091,7 @@ function bootRuntime(
   const companionCapabilityRegistry = companionV2Runtime?.capabilityRegistry;
   const companionCapabilityGateway = companionV2Runtime?.capabilityGateway;
   const companionCapabilityGrantRequestService = companionV2Runtime?.capabilityGrantRequestService;
+  const companionCapabilityTicketRuntime = companionV2Runtime?.capabilityTicketRuntime;
   const companionToolCapabilitiesService = companionV2Runtime?.toolCapabilitiesService;
   const companionToolLoop = companionV2Runtime?.companionToolLoop;
   const companionToolLoopRunner = companionV2Runtime?.companionToolLoopRunner;
@@ -3446,6 +3586,7 @@ function bootRuntime(
   const teardownServicesSync = (): void => {
     stopCompanionSummaryAutoTimer();
     stopCompanionAutonomyTimer();
+    stopCompanionCapabilityTicketTimer();
     if (memoryRetentionTimer) {
       clearInterval(memoryRetentionTimer);
       memoryRetentionTimer = null;
@@ -3464,6 +3605,7 @@ function bootRuntime(
     try { companionV2Runtime?.stream?.broker.sweep(Number.MAX_SAFE_INTEGER); } catch { /* ignore */ }
     try { companionV2Runtime?.companionToolLoopRunner?.dispose(); } catch { /* ignore */ }
     try { companionV2Runtime?.companionToolLoop?.dispose(); } catch { /* ignore */ }
+    try { companionCapabilityTicketRuntime?.dispose(); } catch { /* ignore */ }
     try { sessionSyncAbort.abort(); } catch { /* ignore */ }
     try { disposeRoutes(); } catch { /* ignore */ }
     try { disposeScheduleAiTask(); } catch { /* ignore */ }
@@ -3595,6 +3737,7 @@ function bootRuntime(
     ...(companionCapabilityRegistry ? { companionCapabilityRegistry } : {}),
     ...(companionCapabilityGateway ? { companionCapabilityGateway } : {}),
     ...(companionCapabilityGrantRequestService ? { companionCapabilityGrantRequestService } : {}),
+    ...(companionCapabilityTicketRuntime ? { companionCapabilityTicketRuntime } : {}),
     ...(companionToolLoop ? { companionToolLoop } : {}),
     ...(companionToolLoopRunner ? { companionToolLoopRunner } : {}),
     ...(companionAutonomyStore ? { companionAutonomyStore } : {}),

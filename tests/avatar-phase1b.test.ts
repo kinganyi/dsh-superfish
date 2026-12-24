@@ -948,7 +948,7 @@ describe("Phase1A review regressions B1-B3", () => {
     writeFileSync(L.lease, JSON.stringify({
       protocolVersion: 2, token: 1, fencingToken: 1, ownerWorkerId: "dead-worker", pid: 999999,
       processStartTime: now, processStartTimeMs: Date.parse(now), leaseId: "dead-lease", state: "active",
-      jobId: d.data.jobId, heartbeatAt: now, ttlMs: 30000, acquiredAt: now,
+      jobId: d.data.jobId, heartbeatAt: new Date(Date.now() - 60_000).toISOString(), ttlMs: 30000, acquiredAt: now,
       childPid: null, childStartTimeMs: null, childCommandLine: null,
     }), "utf8");
     const firstPoll = await relay.pollJob({ job: rig.service.getJobForRuntime(d.data.jobId)!, endpoint: rig.service.getEndpointById(rig.endpointId)! });
@@ -1009,6 +1009,8 @@ describe("Phase1A review regressions B1-B3", () => {
     expect(lease.childPid).toBe(childIdentity.pid);
     expect(lease.childStartTimeMs).toBe(childIdentity.creationTimeMs);
     expect(lease.childCommandLine).toBe(childIdentity.commandLine);
+    lease.heartbeatAt = new Date(Date.now() - 60_000).toISOString();
+    writeFileSync(L.lease, JSON.stringify(lease), "utf8");
     const inspectorAlive = (pid: number) => pid === childIdentity.pid ? { pid: childIdentity.pid, creationTimeMs: childIdentity.creationTimeMs, commandLine: childIdentity.commandLine } : null;
     expect(() => worker.acquireEndpointLease(L, { workerId: "next-worker", jobId: "job-next", processInspector: inspectorAlive })).toThrow(/REMOTE_SESSION_BUSY/);
     // Only after positive proof both old owner and child are absent can token advance and proceed.
@@ -1047,6 +1049,8 @@ describe("Phase1A review regressions B1-B3", () => {
     expect(lease.childPid).toBe(childIdentity.pid);
     expect(lease.childStartTimeMs).toBe(childIdentity.creationTimeMs);
     expect(lease.childCommandLine).toBe(childIdentity.commandLine);
+    lease.heartbeatAt = new Date(Date.now() - 60_000).toISOString();
+    writeFileSync(L.lease, JSON.stringify(lease), "utf8");
     // An unrelated/unknown still-live child identity must block takeover with REMOTE_SESSION_BUSY.
     const inspectorAlive = (pid: number) => pid === childIdentity.pid
       ? { pid: childIdentity.pid, creationTimeMs: childIdentity.creationTimeMs, commandLine: childIdentity.commandLine }
