@@ -186,7 +186,7 @@ function installActionCardInvocationBridge(actionCards: ActionCardsServiceLike):
     return () => {
       if (!active) return;
       active = false;
-      if (host.act === wrapped) delete host.act;
+      if (host.act === wrapped) host.act = originalAct;
     };
   } catch {
     return () => {};
