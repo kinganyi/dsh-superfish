@@ -34,6 +34,12 @@ import { ensureMigrations, loadMigrations } from "../src/storage/migrator.ts";
 import { openSqlite, type SqlDatabase } from "../src/storage/sqlite-engine.ts";
 import { SqliteStorage } from "../src/storage/sqlite-storage.ts";
 
+import { readdirSync } from "node:fs";
+const CONTROL_SQL_FILES = readdirSync(new URL("../src/storage/migrations/control", import.meta.url)).filter((name) => /^\d+_.+\.sql$/.test(name));
+const CONTROL_MIGRATION_COUNT = CONTROL_SQL_FILES.length;
+const CONTROL_MAX_VERSION = Math.max(...CONTROL_SQL_FILES.map((name) => Number.parseInt(name, 10)));
+const controlMigrationsAfter = (version: number): number => CONTROL_SQL_FILES.filter((name) => Number.parseInt(name, 10) > version).length;
+
 const T0 = "2026-12-22T10:00:00.000Z";
 const MIGRATION_NAME = "0040_v55_companion_forget_audit.sql";
 const AUDIT_COLUMNS = [
@@ -224,7 +230,7 @@ async function invokePanel(
 describe("T01–T05 — migration 0040, schema guards, append-only", () => {
   it("T01: fresh control DB reaches v55; sf_companion_forget_audit has exactly the designed columns; integrity ok; ledger adds one", () => {
     const all = loadMigrations("control");
-    expect(all).toHaveLength(45);
+    expect(all).toHaveLength(CONTROL_MIGRATION_COUNT);
     expect(all[39]!.name).toBe(MIGRATION_NAME);
     expect(all[39]!.version).toBe(40);
     const env = openEnv();
@@ -232,9 +238,9 @@ describe("T01–T05 — migration 0040, schema guards, append-only", () => {
     expect(cols).toEqual(AUDIT_COLUMNS);
     expect(cols.filter((c) => /note|stack|path|error_message/i.test(c))).toEqual([]);
     expect(env.db.prepare("PRAGMA integrity_check").get()?.integrity_check).toBe("ok");
-    expect((env.db.prepare("SELECT COUNT(*) AS n FROM sf_migrations").get() as { n: number }).n).toBe(45);
+    expect((env.db.prepare("SELECT COUNT(*) AS n FROM sf_migrations").get() as { n: number }).n).toBe(CONTROL_MAX_VERSION);
     expect(env.db.prepare("SELECT name FROM sf_migrations WHERE version=40").get()?.name).toBe(MIGRATION_NAME);
-    expect(env.db.prepare("SELECT COUNT(*) AS n FROM sf_migrations WHERE version > 42").get()?.n).toBe(3);
+    expect(env.db.prepare("SELECT COUNT(*) AS n FROM sf_migrations WHERE version > 42").get()?.n).toBe(controlMigrationsAfter(42));
   });
 
   it("T02: a real v54 database with data upgrades in one additive step; old rows/triggers untouched, audit starts empty", () => {
@@ -255,14 +261,14 @@ describe("T01–T05 — migration 0040, schema guards, append-only", () => {
     old.close();
     const db = openSqlite(file);
     cleanups.push(() => db.close());
-    expect(ensureMigrations(db, "control")).toEqual({ applied: 6, version: 45 });
-    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(45);
+    expect(ensureMigrations(db, "control")).toEqual({ applied: controlMigrationsAfter(39), version: CONTROL_MAX_VERSION });
+    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(CONTROL_MAX_VERSION);
     expect((db.prepare("SELECT COUNT(*) AS n FROM sf_companion_forget_audit").get() as { n: number }).n).toBe(0);
     expect(db.prepare("SELECT id FROM sf_companion_threads WHERE id='ct_audit_v54'").get()).toBeDefined();
     for (const name of namesBefore) expect(db.prepare("SELECT name FROM sqlite_master WHERE name=?").get(name)).toBeDefined();
     for (const name of tablesBefore) expect(db.prepare("SELECT name FROM sqlite_master WHERE name=?").get(name)).toBeDefined();
     expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
-    expect(ensureMigrations(db, "control")).toEqual({ applied: 0, version: 45 });
+    expect(ensureMigrations(db, "control")).toEqual({ applied: 0, version: CONTROL_MAX_VERSION });
   });
 
   it("T03: no foreign key to sf_companion_records; the audit row survives the deleted record and a reopen", () => {

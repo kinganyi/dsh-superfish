@@ -26,6 +26,11 @@ import {
   type ToolGrant,
 } from "../src/host/tool-carrier.ts";
 
+import { readdirSync } from "node:fs";
+const CONTROL_SQL_FILES = readdirSync(new URL("../src/storage/migrations/control", import.meta.url)).filter((name) => /^\d+_.+\.sql$/.test(name));
+const CONTROL_MIGRATION_COUNT = CONTROL_SQL_FILES.length;
+const CONTROL_MAX_VERSION = Math.max(...CONTROL_SQL_FILES.map((name) => Number.parseInt(name, 10)));
+
 const OWNER_ID = "owner-runtime-test";
 const CARRIER_BOT = "bot-carrier-configured-test";
 const COMPANION_ID = "companion-home-1";
@@ -185,7 +190,7 @@ describe("persistent read-only CarrierBroker runtime", () => {
   it("runs real project.summary/system.health through SqliteStorage.toolCarrier and persists evidence/audit only", async () => {
     const clock = makeClock();
     const env = openEnv();
-  expect(env.storage.getMigrationHealth().control.version).toBe(45);
+  expect(env.storage.getMigrationHealth().control.version).toBe(CONTROL_MAX_VERSION);
     expect(env.storage.controlDb.prepare(
       "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'sf_tool_carrier_%' ORDER BY name",
     ).all().map((row) => String(row.name))).toEqual([

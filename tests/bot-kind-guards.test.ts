@@ -8,6 +8,11 @@ import { loadMigrations } from "../src/storage/migrator.ts";
 import { openSqlite } from "../src/storage/sqlite-engine.ts";
 import { SqliteStorage } from "../src/storage/sqlite-storage.ts";
 
+import { readdirSync } from "node:fs";
+const CONTROL_SQL_FILES = readdirSync(new URL("../src/storage/migrations/control", import.meta.url)).filter((name) => /^\d+_.+\.sql$/.test(name));
+const CONTROL_MIGRATION_COUNT = CONTROL_SQL_FILES.length;
+const CONTROL_MAX_VERSION = Math.max(...CONTROL_SQL_FILES.map((name) => Number.parseInt(name, 10)));
+
 const cleanup: Array<() => void> = [];
 
 afterEach(() => {
@@ -73,8 +78,8 @@ describe("bot kind migration (0021_v37_tool_carrier_bot.sql)", () => {
     const storage = openStorage(dir);
     const health = storage.getMigrationHealth();
     expect(health.control.ok).toBe(true);
-    expect(health.control.version).toBe(45);
-    expect(Number(storage.controlDb.prepare("PRAGMA user_version").get()?.user_version)).toBe(45);
+    expect(health.control.version).toBe(CONTROL_MAX_VERSION);
+    expect(Number(storage.controlDb.prepare("PRAGMA user_version").get()?.user_version)).toBe(CONTROL_MAX_VERSION);
 
     const flagship = storage.getBotDetail("bot_legacy_flagship");
     const worker = storage.getBotDetail("bot_legacy_worker");

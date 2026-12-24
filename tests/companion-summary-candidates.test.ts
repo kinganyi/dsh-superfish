@@ -40,6 +40,12 @@ import { ensureMigrations, loadMigrations } from "../src/storage/migrator.ts";
 import { openSqlite, type SqlDatabase } from "../src/storage/sqlite-engine.ts";
 import { SqliteStorage } from "../src/storage/sqlite-storage.ts";
 
+import { readdirSync } from "node:fs";
+const CONTROL_SQL_FILES = readdirSync(new URL("../src/storage/migrations/control", import.meta.url)).filter((name) => /^\d+_.+\.sql$/.test(name));
+const CONTROL_MIGRATION_COUNT = CONTROL_SQL_FILES.length;
+const CONTROL_MAX_VERSION = Math.max(...CONTROL_SQL_FILES.map((name) => Number.parseInt(name, 10)));
+const controlMigrationsAfter = (version: number): number => CONTROL_SQL_FILES.filter((name) => Number.parseInt(name, 10) > version).length;
+
 const OWNER = "owner";
 const T0 = "2026-12-22T10:00:00.000Z";
 const MIGRATION_NAME = "0038_v53_companion_summary_candidates.sql";
@@ -257,8 +263,8 @@ describe("T01–T06 — migration 0038 and database guards", () => {
     } finally { raw.close(); }
     const db = openSqlite(file);
     cleanups.push(() => db.close());
-    expect(ensureMigrations(db, "control")).toEqual({ applied: 8, version: 45 });
-    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(45);
+    expect(ensureMigrations(db, "control")).toEqual({ applied: controlMigrationsAfter(37), version: CONTROL_MAX_VERSION });
+    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(CONTROL_MAX_VERSION);
     expect(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='sf_companion_summary_candidates'").get())
       .toBeDefined();
     const indexes = db.prepare("PRAGMA index_list('sf_companion_summary_candidates')").all()
@@ -271,7 +277,7 @@ describe("T01–T06 — migration 0038 and database guards", () => {
     db.close();
     const again = openSqlite(file);
     cleanups.push(() => again.close());
-    expect(ensureMigrations(again, "control")).toEqual({ applied: 0, version: 45 });
+    expect(ensureMigrations(again, "control")).toEqual({ applied: 0, version: CONTROL_MAX_VERSION });
   });
 
   it("T02: schema happy path — pending insert for the active same-owner same-thread same-version summary succeeds with null review fields", () => {

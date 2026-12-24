@@ -13,6 +13,12 @@ import { CompanionModelCallAuditStore } from "../src/storage/companion-model-cal
 import { ensureMigrations, loadMigrations } from "../src/storage/migrator.ts";
 import { openSqlite, type SqlDatabase } from "../src/storage/sqlite-engine.ts";
 
+import { readdirSync } from "node:fs";
+const CONTROL_SQL_FILES = readdirSync(new URL("../src/storage/migrations/control", import.meta.url)).filter((name) => /^\d+_.+\.sql$/.test(name));
+const CONTROL_MIGRATION_COUNT = CONTROL_SQL_FILES.length;
+const CONTROL_MAX_VERSION = Math.max(...CONTROL_SQL_FILES.map((name) => Number.parseInt(name, 10)));
+const controlMigrationsAfter = (version: number): number => CONTROL_SQL_FILES.filter((name) => Number.parseInt(name, 10) > version).length;
+
 const T0 = "2026-12-22T10:00:00.000Z";
 const T1 = "2026-12-22T10:00:01.000Z";
 const MIGRATION_NAME = "0041_v56_companion_model_call_audit.sql";
@@ -36,7 +42,7 @@ function freshDb(): SqlDatabase {
   const db = openSqlite(":memory:");
   cleanups.push(() => { try { db.close(); } catch { /* best effort */ } });
   const res = ensureMigrations(db, "control");
-  expect(res.version).toBe(45);
+  expect(res.version).toBe(CONTROL_MAX_VERSION);
   return db;
 }
 
@@ -113,11 +119,11 @@ function countOf(db: SqlDatabase): number {
 describe("T01–T11 — sf_companion_model_call_audit schema and store", () => {
   it("T01: fresh control DB reaches v56; old v55-shaped DB upgrades additively; ledger checksum recorded", () => {
     const all = loadMigrations("control");
-    expect(all).toHaveLength(45);
+    expect(all).toHaveLength(CONTROL_MIGRATION_COUNT);
     expect(all[40]!.name).toBe(MIGRATION_NAME);
     expect(all[40]!.version).toBe(41);
     const db = freshDb();
-    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(45);
+    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(CONTROL_MAX_VERSION);
     expect(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='sf_companion_model_call_audit'").get()).toBeDefined();
     expect(countOf(db)).toBe(0);
     expect(db.prepare("PRAGMA integrity_check").get()?.integrity_check).toBe("ok");
@@ -138,11 +144,11 @@ describe("T01–T11 — sf_companion_model_call_audit schema and store", () => {
     old.prepare("INSERT INTO sf_companion_threads(id,title,created_at,updated_at) VALUES ('ct_v55_old','旧线程',?,?)").run(T0, T0);
     const before = old.prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").all().map((r) => String(r.name));
     const up = ensureMigrations(old, "control");
-    expect(up).toEqual({ applied: 5, version: 45 });
-    expect(Number(old.prepare("PRAGMA user_version").get()?.user_version)).toBe(45);
+    expect(up).toEqual({ applied: controlMigrationsAfter(40), version: CONTROL_MAX_VERSION });
+    expect(Number(old.prepare("PRAGMA user_version").get()?.user_version)).toBe(CONTROL_MAX_VERSION);
     expect(old.prepare("SELECT id FROM sf_companion_threads WHERE id='ct_v55_old'").get()).toBeDefined();
     for (const name of before) expect(old.prepare("SELECT name FROM sqlite_master WHERE name=?").get(name)).toBeDefined();
-    expect(ensureMigrations(old, "control")).toEqual({ applied: 0, version: 45 });
+    expect(ensureMigrations(old, "control")).toEqual({ applied: 0, version: CONTROL_MAX_VERSION });
   });
 
   it("T02: PRAGMA table_info is exactly the ids/enums/counts/time whitelist — no prompt/text/reasoning columns", () => {

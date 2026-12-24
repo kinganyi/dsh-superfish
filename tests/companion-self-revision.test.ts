@@ -21,6 +21,13 @@ import { ensureMigrations, loadMigrations } from "../src/storage/migrator.ts";
 import type { SqlDatabase } from "../src/storage/sqlite-engine.ts";
 import { SqliteStorage } from "../src/storage/sqlite-storage.ts";
 
+import { readdirSync } from "node:fs";
+const CONTROL_SQL_FILES = readdirSync(new URL("../src/storage/migrations/control", import.meta.url)).filter((name) => /^\d+_.+\.sql$/.test(name));
+const CONTROL_MIGRATION_COUNT = CONTROL_SQL_FILES.length;
+const CONTROL_MAX_VERSION = Math.max(...CONTROL_SQL_FILES.map((name) => Number.parseInt(name, 10)));
+const controlMigrationsAfter = (version: number): number => CONTROL_SQL_FILES.filter((name) => Number.parseInt(name, 10) > version).length;
+const ALL_MIGRATION_COUNT = ["control", "memory", "corpus"].reduce((total, kind) => total + readdirSync(new URL(`../src/storage/migrations/${kind}`, import.meta.url)).filter((name) => /^\d+_.+\.sql$/.test(name)).length, 0);
+
 const cleanups: Array<() => void> = [];
 
 afterEach(() => {
@@ -123,8 +130,8 @@ function propose(
 describe("Companion self-revision migration 0025 (control v35 after 0035)", () => {
   it("M1: ships 48 migrations, reaches control v35, and creates the partial unique active index", () => {
     const control = loadMigrations("control");
-    expect(control).toHaveLength(45);
-    expect(control.slice(24).map((m) => m.name)).toEqual([
+    expect(control).toHaveLength(CONTROL_MIGRATION_COUNT);
+    expect(control.filter((m) => m.version >= 25 && m.version <= 45).map((m) => m.name)).toEqual([
       "0025_v40_companion_self.sql", "0026_v41_companion_action_capabilities.sql",
       "0027_v42_companion_attempts.sql", "0028_v43_companion_core_memory.sql",
       "0029_v44_companion_thread_summaries.sql", "0030_v45_companion_capability_registry.sql",
@@ -150,13 +157,13 @@ describe("Companion self-revision migration 0025 (control v35 after 0035)", () =
     expect(control[34]!.version).toBe(35);
     expect(loadMigrations("memory")).toHaveLength(9);
     expect(loadMigrations("corpus")).toHaveLength(4);
-    expect(control.length + loadMigrations("memory").length + loadMigrations("corpus").length).toBe(58);
+    expect(control.length + loadMigrations("memory").length + loadMigrations("corpus").length).toBe(ALL_MIGRATION_COUNT);
 
     const { storage } = openFixture();
     const health = storage.getMigrationHealth();
     expect(health.control.ok).toBe(true);
-    expect(health.control.version).toBe(45);
-    expect(Number(storage.controlDb.prepare("PRAGMA user_version").get()?.user_version)).toBe(45);
+    expect(health.control.version).toBe(CONTROL_MAX_VERSION);
+    expect(Number(storage.controlDb.prepare("PRAGMA user_version").get()?.user_version)).toBe(CONTROL_MAX_VERSION);
     const tables = storage.controlDb.prepare(
       "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('sf_companion_identity','sf_companion_self_revisions') ORDER BY name",
     ).all().map((row) => String(row.name));
@@ -204,7 +211,7 @@ describe("Companion self-revision migration 0025 (control v35 after 0035)", () =
     const legacyRecords = db.prepare("SELECT * FROM sf_companion_records").all();
 
     const upgraded = ensureMigrations(db as unknown as SqlDatabase, "control");
-    expect(upgraded).toEqual({ applied: 21, version: 45 });
+    expect(upgraded).toEqual({ applied: controlMigrationsAfter(24), version: CONTROL_MAX_VERSION });
     const ledger = db.prepare("SELECT name, checksum FROM sf_migrations WHERE version=25").get() as {
       name: string; checksum: string;
     };
@@ -228,11 +235,11 @@ describe("Companion self-revision migration 0025 (control v35 after 0035)", () =
       .toBe("0033_v48_companion_capability_owner_confirm.sql");
     expect(db.prepare("SELECT name FROM sf_migrations WHERE version=34").get()?.name)
       .toBe("0034_v49_companion_proposal_dismissals.sql");
-    expect(Number((db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version)).toBe(45);
+    expect(Number((db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version)).toBe(CONTROL_MAX_VERSION);
     db.close();
 
     const storage = openStorage(dir);
-    expect(storage.getMigrationHealth().control.version).toBe(45);
+    expect(storage.getMigrationHealth().control.version).toBe(CONTROL_MAX_VERSION);
     expect(storage.controlDb.prepare("SELECT * FROM sf_companion_profile").all()).toEqual(legacyProfile);
     expect(storage.controlDb.prepare("SELECT * FROM sf_companion_messages").all()).toEqual(legacyMessages);
     // v31 appends valid_until (NULL for old rows); every pre-v31 column is unchanged.

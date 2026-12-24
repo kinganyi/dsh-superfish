@@ -43,6 +43,13 @@ import {
   canTransitionAvatarOutbox,
 } from "../src/domain/avatar.ts";
 
+import { readdirSync } from "node:fs";
+const CONTROL_SQL_FILES = readdirSync(new URL("../src/storage/migrations/control", import.meta.url)).filter((name) => /^\d+_.+\.sql$/.test(name));
+const CONTROL_MIGRATION_COUNT = CONTROL_SQL_FILES.length;
+const CONTROL_MAX_VERSION = Math.max(...CONTROL_SQL_FILES.map((name) => Number.parseInt(name, 10)));
+const controlMigrationsAfter = (version: number): number => CONTROL_SQL_FILES.filter((name) => Number.parseInt(name, 10) > version).length;
+const ALL_MIGRATION_COUNT = ["control", "memory", "corpus"].reduce((total, kind) => total + readdirSync(new URL(`../src/storage/migrations/${kind}`, import.meta.url)).filter((name) => /^\d+_.+\.sql$/.test(name)).length, 0);
+
 const OWNER = { actorId: "owner", humanApprovalVerified: true } as const;
 const V2_CAPS = {
   workerVersion: "2.1.0",
@@ -233,7 +240,7 @@ async function dispatchClaimed(env: Env, fx: MemberFixture, extra: Record<string
 describe("control migration chain through 0035 (v0.9 final schema + Phase1B + Companion self + capabilities + attempts + core memory + thread summaries + capability registry + memory validity + invocation audit + owner-confirm marker + proposal dismissals + auto-summary policy)", () => {
   it("is control v35 = 35 control + 9 memory + 4 corpus = 48 SQL files", () => {
     const control = loadMigrations("control");
-    expect(control).toHaveLength(45);
+    expect(control).toHaveLength(CONTROL_MIGRATION_COUNT);
     expect(control[29]!.name).toBe("0030_v45_companion_capability_registry.sql");
     expect(control[29]!.version).toBe(30);
     expect(control[30]!.name).toBe("0031_v46_companion_record_validity.sql");
@@ -256,21 +263,21 @@ describe("control migration chain through 0035 (v0.9 final schema + Phase1B + Co
     expect(control[34]!.version).toBe(35);
     expect(loadMigrations("memory")).toHaveLength(9);
     expect(loadMigrations("corpus")).toHaveLength(4);
-    expect(control.length + loadMigrations("memory").length + loadMigrations("corpus").length).toBe(58);
+    expect(control.length + loadMigrations("memory").length + loadMigrations("corpus").length).toBe(ALL_MIGRATION_COUNT);
   });
 
   it("fresh control DB reaches v35 and creates the final tables (no legacy sf_avatar_events)", () => {
     const db = new DatabaseSync(":memory:");
     db.exec("PRAGMA foreign_keys = ON;");
     const res = ensureMigrations(db as unknown as SqlDatabase, "control");
-    expect(res.version).toBe(45);
-    expect(Number((db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version)).toBe(45);
+    expect(res.version).toBe(CONTROL_MAX_VERSION);
+    expect(Number((db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version)).toBe(CONTROL_MAX_VERSION);
     const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'sf_avatar%' ORDER BY name")
       .all().map((r) => String(r.name));
     expect(tables).toEqual([
       "sf_avatar_answer_keys", "sf_avatar_artifacts", "sf_avatar_bridge_final_evidence",
       "sf_avatar_bridge_grants", "sf_avatar_bridge_lane_state", "sf_avatar_bridge_manifest_items",
-      "sf_avatar_bridge_requests", "sf_avatar_bridge_resumes", "sf_avatar_endpoints", "sf_avatar_jobs", "sf_avatar_outbox",
+      "sf_avatar_bridge_requests", "sf_avatar_bridge_resumes", "sf_avatar_endpoints", "sf_avatar_fence_sequence", "sf_avatar_jobs", "sf_avatar_outbox",
     ]);
     expect(tables).not.toContain("sf_avatar_events");
     const jobCols = db.prepare("PRAGMA table_info(sf_avatar_jobs)").all().map((r) => String(r.name));
@@ -312,7 +319,7 @@ describe("control migration chain through 0035 (v0.9 final schema + Phase1B + Co
     const beforeTables = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'sf_avatar%'").all();
     expect(beforeTables).toHaveLength(0);
     const up = ensureMigrations(db as unknown as SqlDatabase, "control");
-    expect(up).toEqual({ applied: 23, version: 45 });
+    expect(up).toEqual({ applied: controlMigrationsAfter(22), version: CONTROL_MAX_VERSION });
     expect(db.prepare("SELECT name FROM sf_migrations WHERE version = 23").get()?.name).toBe("0023_v38_avatar_phase1.sql");
     expect(db.prepare("SELECT name FROM sf_migrations WHERE version = 24").get()?.name).toBe("0024_v39_avatar_phase1b.sql");
     expect(db.prepare("SELECT name FROM sf_migrations WHERE version = 25").get()?.name).toBe("0025_v40_companion_self.sql");

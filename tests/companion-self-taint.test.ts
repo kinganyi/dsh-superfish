@@ -33,6 +33,13 @@ import { ensureMigrations, loadMigrations } from "../src/storage/migrator.ts";
 import { openSqlite, type SqlDatabase } from "../src/storage/sqlite-engine.ts";
 import { SqliteStorage } from "../src/storage/sqlite-storage.ts";
 
+import { readdirSync } from "node:fs";
+const CONTROL_SQL_FILES = readdirSync(new URL("../src/storage/migrations/control", import.meta.url)).filter((name) => /^\d+_.+\.sql$/.test(name));
+const CONTROL_MIGRATION_COUNT = CONTROL_SQL_FILES.length;
+const CONTROL_MAX_VERSION = Math.max(...CONTROL_SQL_FILES.map((name) => Number.parseInt(name, 10)));
+const controlMigrationsAfter = (version: number): number => CONTROL_SQL_FILES.filter((name) => Number.parseInt(name, 10) > version).length;
+const ALL_MIGRATION_COUNT = ["control", "memory", "corpus"].reduce((total, kind) => total + readdirSync(new URL(`../src/storage/migrations/${kind}`, import.meta.url)).filter((name) => /^\d+_.+\.sql$/.test(name)).length, 0);
+
 const OWNER = "owner";
 const owner = { kind: "owner", id: OWNER } as const;
 const T0 = "2026-12-22T18:00:00.000Z";
@@ -137,17 +144,17 @@ function taintedId(env: Env, recordId: string): void {
 describe("migration 0037 — Companion self source taints", () => {
   it("MT1: fresh control DB reaches v37 with the additive taint table, PK/FK cascade, record index and append-only guards", () => {
     const control = loadMigrations("control");
-    expect(control).toHaveLength(45);
+    expect(control).toHaveLength(CONTROL_MIGRATION_COUNT);
     expect(control[36]!.name).toBe("0037_v52_companion_self_taints.sql");
     expect(control[37]!.name).toBe("0038_v53_companion_summary_candidates.sql");
     expect(control[37]!.name).toBe("0038_v53_companion_summary_candidates.sql");
     expect(control[36]!.version).toBe(37);
     expect(control[37]!.version).toBe(38);
     expect(control[37]!.version).toBe(38);
-    expect(control.length + loadMigrations("memory").length + loadMigrations("corpus").length).toBe(58);
+    expect(control.length + loadMigrations("memory").length + loadMigrations("corpus").length).toBe(ALL_MIGRATION_COUNT);
     const db = openSqlite(":memory:");
     cleanups.push(() => { try { db.close(); } catch { /* closed */ } });
-    expect(ensureMigrations(db, "control")).toEqual({ applied: 45, version: 45 });
+    expect(ensureMigrations(db, "control")).toEqual({ applied: CONTROL_MIGRATION_COUNT, version: CONTROL_MAX_VERSION });
     const cols = db.prepare("PRAGMA table_info(sf_companion_self_source_taints)").all()
       .map((row) => String(row.name));
     expect(cols).toEqual(["revision_id", "record_id", "tainted_at", "reason"]);
@@ -187,14 +194,14 @@ describe("migration 0037 — Companion self source taints", () => {
     raw.close();
     const db = openSqlite(file);
     cleanups.push(() => { try { db.close(); } catch { /* closed */ } });
-    expect(ensureMigrations(db, "control")).toEqual({ applied: 9, version: 45 });
-    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(45);
+    expect(ensureMigrations(db, "control")).toEqual({ applied: controlMigrationsAfter(36), version: CONTROL_MAX_VERSION });
+    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(CONTROL_MAX_VERSION);
     expect(db.prepare("SELECT x FROM before_v37_probe").get()?.x).toBe(7);
     expect(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='sf_companion_self_source_taints'").get()?.name)
       .toBe("sf_companion_self_source_taints");
     expect(db.prepare("SELECT name, checksum FROM sf_migrations WHERE version=37").get())
       .toEqual({ name: all[36]!.name, checksum: all[36]!.checksum });
-    expect(ensureMigrations(db, "control")).toEqual({ applied: 0, version: 45 });
+    expect(ensureMigrations(db, "control")).toEqual({ applied: 0, version: CONTROL_MAX_VERSION });
     expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
   });
 });

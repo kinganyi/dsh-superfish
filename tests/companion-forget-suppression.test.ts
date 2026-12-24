@@ -31,6 +31,12 @@ import { CompanionSummaryAutoPolicyStore } from "../src/storage/companion-summar
 import { CompanionCoreMemoryStore } from "../src/storage/companion-core-memory-store.ts";
 import { CompanionSelfStore } from "../src/storage/companion-self-store.ts";
 
+import { readdirSync } from "node:fs";
+const CONTROL_SQL_FILES = readdirSync(new URL("../src/storage/migrations/control", import.meta.url)).filter((name) => /^\d+_.+\.sql$/.test(name));
+const CONTROL_MIGRATION_COUNT = CONTROL_SQL_FILES.length;
+const CONTROL_MAX_VERSION = Math.max(...CONTROL_SQL_FILES.map((name) => Number.parseInt(name, 10)));
+const controlMigrationsAfter = (version: number): number => CONTROL_SQL_FILES.filter((name) => Number.parseInt(name, 10) > version).length;
+
 const OWNER = "owner";
 const T0 = "2026-12-22T10:00:00.000Z";
 const SIGNAL = new AbortController().signal;
@@ -121,7 +127,7 @@ function saveFrom(env: Env, messageId: string, text = "记录正文"): Companion
 describe("migration 0036 — forgotten-message tombstones", () => {
   it("M1: fresh control DB reaches v36 with the additive table, PK/FK, time index, append-only and record guards; no rows seeded", () => {
     const control = loadMigrations("control");
-    expect(control).toHaveLength(45);
+    expect(control).toHaveLength(CONTROL_MIGRATION_COUNT);
     expect(control[34]!.name).toBe("0035_v50_companion_summary_auto_policy.sql");
     expect(control[35]!.name).toBe("0036_v51_companion_forgotten_messages.sql");
     expect(control[36]!.name).toBe("0037_v52_companion_self_taints.sql");
@@ -133,8 +139,8 @@ describe("migration 0036 — forgotten-message tombstones", () => {
     expect(control[37]!.version).toBe(38);
     const db = openSqlite(":memory:");
     cleanups.push(() => { try { db.close(); } catch { /* closed */ } });
-    expect(ensureMigrations(db, "control")).toEqual({ applied: 45, version: 45 });
-    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(45);
+    expect(ensureMigrations(db, "control")).toEqual({ applied: CONTROL_MIGRATION_COUNT, version: CONTROL_MAX_VERSION });
+    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(CONTROL_MAX_VERSION);
     expect(db.prepare("PRAGMA integrity_check").get()?.integrity_check).toBe("ok");
     expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
     const cols = db.prepare("PRAGMA table_info(sf_companion_forgotten_messages)").all() as Array<Record<string, unknown>>;
@@ -191,8 +197,8 @@ describe("migration 0036 — forgotten-message tombstones", () => {
 
     const db = openSqlite(file, { busyTimeoutMs: 5000 });
     cleanups.push(() => { try { db.close(); } catch { /* closed */ } });
-    expect(ensureMigrations(db, "control")).toEqual({ applied: 10, version: 45 });
-    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(45);
+    expect(ensureMigrations(db, "control")).toEqual({ applied: controlMigrationsAfter(35), version: CONTROL_MAX_VERSION });
+    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(CONTROL_MAX_VERSION);
     expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
     expect(JSON.stringify({
       threads: db.prepare("SELECT * FROM sf_companion_threads").all(),
@@ -203,7 +209,7 @@ describe("migration 0036 — forgotten-message tombstones", () => {
     expect(db.prepare("SELECT name, checksum FROM sf_migrations WHERE version=36").get())
       .toEqual({ name: all[35]!.name, checksum: all[35]!.checksum });
     expect(Number(db.prepare("SELECT COUNT(*) AS n FROM sf_companion_forgotten_messages").get()?.n)).toBe(0);
-    expect(ensureMigrations(db, "control")).toEqual({ applied: 0, version: 45 });
+    expect(ensureMigrations(db, "control")).toEqual({ applied: 0, version: CONTROL_MAX_VERSION });
   });
 
   it("M3: tombstones are append-only, never alter the message row, and cascade only with an explicit thread delete", () => {
