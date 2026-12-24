@@ -44,8 +44,14 @@ function asRecord(raw: unknown): Record<string, unknown> {
   return {};
 }
 
+export interface MembershipRuntimeNodeCasOptions {
+  readonly expectedRuntimeNodeId?: string | null;
+  readonly expectedBindingEpoch?: number;
+}
+
 export class M5RuntimeStationStore {
   private readonly db: SqlDatabase;
+  private bindingEpochColumnReady = false;
 
   constructor(db: SqlDatabase) {
     this.db = db;
@@ -257,21 +263,72 @@ export class M5RuntimeStationStore {
     return Number(row?.n ?? 0);
   }
 
-  setMembershipRuntimeNode(membershipId: string, runtimeNodeId: string | null): boolean {
+  /**
+   * P0-09 O6: `sf_project_memberships.binding_epoch` is handed over as the SQL draft
+   * `migration-handoff/p0-redact-r2/0001_binding_epoch.sql.draft`. On a control DB that has
+   * not applied the draft yet, add the column at first use (PRAGMA checked, own short statement,
+   * synchronous only, never awaited).
+   */
+  ensureBindingEpochColumn(): void {
+    if (this.bindingEpochColumnReady) return;
+    const columns = this.db.prepare("PRAGMA table_info(sf_project_memberships)").all() as Array<Record<string, unknown>>;
+    const hasColumn = columns.some((c) => String(c.name ?? "") === "binding_epoch");
+    if (!hasColumn) {
+      this.db.exec(
+        "ALTER TABLE sf_project_memberships ADD COLUMN binding_epoch INTEGER NOT NULL DEFAULT 0 CHECK (typeof(binding_epoch) = 'integer' AND binding_epoch >= 0)",
+      );
+    }
+    this.bindingEpochColumnReady = true;
+  }
+
+  getMembershipBindingEpoch(membershipId: string): number {
+    this.ensureBindingEpochColumn();
+    const row = this.db
+      .prepare("SELECT COALESCE(binding_epoch, 0) AS binding_epoch FROM sf_project_memberships WHERE membership_id = ?")
+      .get(membershipId);
+    const value = Number(row?.binding_epoch ?? 0);
+    return Number.isFinite(value) ? value : 0;
+  }
+
+  /**
+   * CAS-aware membership runtime-node switch. All reads and the UPDATE happen in the caller's
+   * control transaction. `binding_epoch` increments on every accepted change; a stale
+   * `expectedBindingEpoch` or `expectedRuntimeNodeId` refuses the write without touching the row.
+   */
+  setMembershipRuntimeNode(
+    membershipId: string,
+    runtimeNodeId: string | null,
+    options: MembershipRuntimeNodeCasOptions = {},
+  ): boolean {
+    this.ensureBindingEpochColumn();
+    const row = this.db
+      .prepare(
+        "SELECT runtime_node_id, COALESCE(binding_epoch, 0) AS binding_epoch FROM sf_project_memberships WHERE membership_id = ?",
+      )
+      .get(membershipId) as Record<string, unknown> | undefined;
+    if (!row) return false;
+    const previousNodeId = strOrNull(row.runtime_node_id);
+    const previousEpoch = Number(row.binding_epoch ?? 0);
+    if (options.expectedBindingEpoch !== undefined && options.expectedBindingEpoch !== previousEpoch) return false;
+    if (options.expectedRuntimeNodeId !== undefined && (options.expectedRuntimeNodeId ?? null) !== previousNodeId) return false;
     // Binding requires a routable seat (active + project not archived + BOT not retired); clearing
     // back to local stays possible for any active seat so stale legacy bindings can be released.
     const info = runtimeNodeId === null
       ? this.db
           .prepare(
-            "UPDATE sf_project_memberships SET runtime_node_id = NULL, updated_at = ? WHERE membership_id = ? AND status = 'active'",
+            `UPDATE sf_project_memberships
+             SET runtime_node_id = NULL, binding_epoch = COALESCE(binding_epoch, 0) + 1, updated_at = ?
+             WHERE membership_id = ? AND status = 'active' AND runtime_node_id IS ? AND COALESCE(binding_epoch, 0) = ?`,
           )
-          .run(nowIso(), membershipId)
+          .run(nowIso(), membershipId, previousNodeId, previousEpoch)
       : this.db
           .prepare(
-            `UPDATE sf_project_memberships SET runtime_node_id = ?, updated_at = ?
-             WHERE membership_id = ? AND ${ROUTABLE_MEMBERSHIP_PREDICATE}`,
+            `UPDATE sf_project_memberships
+             SET runtime_node_id = ?, binding_epoch = COALESCE(binding_epoch, 0) + 1, updated_at = ?
+             WHERE membership_id = ? AND ${ROUTABLE_MEMBERSHIP_PREDICATE}
+               AND runtime_node_id IS ? AND COALESCE(binding_epoch, 0) = ?`,
           )
-          .run(runtimeNodeId, nowIso(), membershipId);
+          .run(runtimeNodeId, nowIso(), membershipId, previousNodeId, previousEpoch);
     return Number(info.changes ?? 0) > 0;
   }
 

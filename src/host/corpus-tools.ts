@@ -15,6 +15,7 @@ import type {
 } from "../domain/corpus-v3.ts";
 import type { EngineForTools } from "../domain/engine.ts";
 import { nowIso } from "../domain/ids.ts";
+import { readCorpusTextSafe } from "../domain/redact.ts";
 import {
   DEFAULT_TOOL_OUTPUT,
   resolveTrustedToolActor,
@@ -329,6 +330,16 @@ export function buildCorpusToolDefinitions(
             return String(m.host ?? "") === hostFilter;
           })
           .slice(0, limit);
+        // P0-08 O4: every corpus hit returned to the model goes through the read-side second
+        // gate (credential redaction + PII mask); historical corpus rows stay untouched.
+        const safeCorpusHits = corpusHits.map((h) => {
+          const rec = h as unknown as Record<string, unknown>;
+          const out: Record<string, unknown> = { ...rec };
+          if (typeof rec.snippet === "string") out.snippet = readCorpusTextSafe(rec.snippet);
+          if (typeof rec.text === "string") out.text = readCorpusTextSafe(rec.text);
+          if (typeof rec.title === "string") out.title = readCorpusTextSafe(rec.title);
+          return out as unknown as typeof h;
+        });
         // 隐私供数留痕：成功检索也必须逐笔落账。
         // 此前仅在「拒绝 owner_private」路径写 sf_corpus_access_log，成功路径完全不写，
         // 导致真实使用中该表恒为 0 行——「语料全量采但喂给谁逐笔留痕」的红线在正向路径上失守。
@@ -374,7 +385,7 @@ export function buildCorpusToolDefinitions(
           ok: true,
           query,
           total: corpusHits.length,
-          hits: corpusHits,
+          hits: safeCorpusHits,
           ...(searchRes.data.warnings && searchRes.data.warnings.length > 0
             ? { warnings: searchRes.data.warnings }
             : {}),

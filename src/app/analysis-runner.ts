@@ -27,6 +27,7 @@ import {
 } from "../domain/decision-evolution.ts";
 import type { EngineForWorker } from "../domain/engine.ts";
 import { nowIso } from "../domain/ids.ts";
+import { readCorpusTextSafe } from "../domain/redact.ts";
 import type { EffectsOutbox } from "./effects-outbox.ts";
 import {
   extractJsonObject,
@@ -705,7 +706,9 @@ const CORPUS_TRIAGE_HANDLER: AnalysisGroupHandler<BaseAnalysisContext, void> = {
       segmentId: Number(it.segmentId),
       role: String(it.role ?? ""),
       occurredAt: String(it.occurredAt ?? ""),
-      excerpt: String(it.excerpt ?? "").slice(0, 360),
+      // P0-08 O4: corpus text sent to an external LLM must pass the read-side gate
+      // (credential redaction + PII mask) before it is embedded in the prompt.
+      excerpt: readCorpusTextSafe(String(it.excerpt ?? "")).slice(0, 360),
     }));
     const memBlock = formatExistingMemoriesBlock(context.existingMemories);
     return {
@@ -749,7 +752,7 @@ const CORPUS_DISTILL_HANDLER: AnalysisGroupHandler<BaseAnalysisContext, void> = 
       role: String(it.role ?? ""),
       occurredAt: String(it.occurredAt ?? ""),
       triageReason: String(it.triageReason ?? ""),
-      excerpt: String(it.text ?? it.excerpt ?? "").slice(0, 1000),
+      excerpt: readCorpusTextSafe(String(it.text ?? it.excerpt ?? "")).slice(0, 1000),
     }));
     const memBlock = formatExistingMemoriesBlock(context.existingMemories);
     return {

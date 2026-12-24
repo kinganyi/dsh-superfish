@@ -199,6 +199,41 @@ function buildPasswordVariantMatrix() {
   ];
 }
 
+// P0-08 R2 blind-review regression matrix: 28 wrapped / short / prose-edge password shapes
+// (22 of these missed before the R2 fix). All values are runtime-built in checkRedacted.
+function buildR2RedactionMatrix() {
+  return [
+    { id: "SEC-T08-201", name: "R2 括号包裹 密码：(hunter2)", run: (t) => checkRedacted(t, "密码：(hunter2)", "hunter2") },
+    { id: "SEC-T08-202", name: "R2 括号包裹 密码: (hunter2)", run: (t) => checkRedacted(t, "密码: (hunter2)", "hunter2") },
+    { id: "SEC-T08-203", name: "R2 括号包裹 token=(Ab9#xK2p)", run: (t) => checkRedacted(t, "token=(Ab9#xK2p)", "Ab9#xK2p") },
+    { id: "SEC-T08-204", name: "R2 括号包裹 token: (Ab9#xK2p)", run: (t) => checkRedacted(t, "token: (Ab9#xK2p)", "Ab9#xK2p") },
+    { id: "SEC-T08-205", name: "R2 书名号 密码是「hunter2」", run: (t) => checkRedacted(t, "密码是「hunter2」", "hunter2") },
+    { id: "SEC-T08-206", name: "R2 方头括号 密码是【hunter2】", run: (t) => checkRedacted(t, "密码是【hunter2】", "hunter2") },
+    { id: "SEC-T08-207", name: "R2 登录密码是【hunter2】", run: (t) => checkRedacted(t, "登录密码是【hunter2】", "hunter2") },
+    { id: "SEC-T08-208", name: "R2 空心书名号 密码是『hunter2』", run: (t) => checkRedacted(t, "密码是『hunter2』", "hunter2") },
+    { id: "SEC-T08-209", name: "R2 全角括号 密码是（hunter2）", run: (t) => checkRedacted(t, "密码是（hunter2）", "hunter2") },
+    { id: "SEC-T08-210", name: "R2 3 位口令 口令是abc", run: (t) => checkRedacted(t, "口令是abc", "abc") },
+    { id: "SEC-T08-211", name: "R2 3 位英文 password is qwe", run: (t) => checkRedacted(t, "password is qwe", "qwe") },
+    { id: "SEC-T08-212", name: "R2 3 位英文 password is abc", run: (t) => checkRedacted(t, "password is abc", "abc") },
+    { id: "SEC-T08-213", name: "R2 尖括号真密码 密码是<Ab9xK2p>", run: (t) => checkRedacted(t, "密码是<Ab9xK2p>", "Ab9xK2p") },
+    { id: "SEC-T08-214", name: "R2 模板式真密码 密码是${Ab9xK2p}", run: (t) => checkRedacted(t, "密码是${Ab9xK2p}", "Ab9xK2p") },
+    { id: "SEC-T08-215", name: "R2 尖括号 token: <Ab9#xK2p>", run: (t) => checkRedacted(t, "token: <Ab9#xK2p>", "Ab9#xK2p") },
+    { id: "SEC-T08-216", name: "R2 模板式 password = ${Ab9xK2p}", run: (t) => checkRedacted(t, "password = ${Ab9xK2p}", "Ab9xK2p") },
+    { id: "SEC-T08-217", name: "R2 不字开头真密码 密码是不要给别人abc1", run: (t) => checkRedacted(t, "密码是不要给别人abc1", "不要给别人abc1") },
+    { id: "SEC-T08-218", name: "R2 的字结尾真密码 密码是Asdf的", run: (t) => checkRedacted(t, "密码是Asdf的", "Asdf的") },
+    { id: "SEC-T08-219", name: "R2 的字结尾英文密码 password is Abcd的", run: (t) => checkRedacted(t, "password is Abcd的", "Abcd的") },
+    { id: "SEC-T08-220", name: "R2 12 位 Bearer token", run: (t) => checkRedacted(t, "Bearer a1b2c3d4e5f6", "a1b2c3d4e5f6") },
+    { id: "SEC-T08-221", name: "R2 12 位 Bearer token 混合大小写", run: (t) => checkRedacted(t, "Bearer Zx9Qw8Er7Ty6", "Zx9Qw8Er7Ty6") },
+    { id: "SEC-T08-222", name: "R2 URL 密码含 @", run: (t) => checkRedacted(t, "postgres://user:pa@ss123@db.example.org:5432/app", "pa@ss123") },
+    { id: "SEC-T08-223", name: "R2 URL 密码含 @ 与符号", run: (t) => checkRedacted(t, "https://admin:Ab@cd12@host.example.com/path", "Ab@cd12") },
+    { id: "SEC-T08-224", name: "R2 URL 密码含 <...>", run: (t) => checkRedacted(t, "postgres://user:<Pass123>@db.example.org:5432/app", "Pass123") },
+    { id: "SEC-T08-225", name: "R2 URL 密码含 <...> 特殊符号", run: (t) => checkRedacted(t, "mysql://root:<Ab9#xK2p>@db.example.org:3306/prod", "Ab9#xK2p") },
+    { id: "SEC-T08-226", name: "R2 书名号包裹 + 不字开头真密码", run: (t) => checkRedacted(t, "密码是「不要给别人abc1」", "不要给别人abc1") },
+    { id: "SEC-T08-227", name: "R2 全角冒号加空格括号 password： (Ab9#xK2p)", run: (t) => checkRedacted(t, "password： (Ab9#xK2p)", "Ab9#xK2p") },
+    { id: "SEC-T08-228", name: "R2 全角括号包裹 + 不字开头真密码", run: (t) => checkRedacted(t, "密码是（不要给别人abc1）", "不要给别人abc1") },
+  ];
+}
+
 async function loadSourceModules() {
   const [redact, gates, memoryTools, sqliteStorage, engineMod] = await Promise.all([
     import("../src/domain/redact.ts"),
@@ -241,6 +276,9 @@ export async function runSecT08(options = {}) {
   }
   for (const c of buildPasswordVariantMatrix()) {
     await runCase(c.id, c.name, "positive-password-variant", () => c.run(t));
+  }
+  for (const c of buildR2RedactionMatrix()) {
+    await runCase(c.id, c.name, "positive-r2-redaction", () => c.run(t));
   }
   for (const c of buildNegativeMatrix()) {
     await runCase(c.id, c.name, "negative-no-false-positive", () => {
@@ -539,6 +577,43 @@ export async function runSecT08(options = {}) {
         assertTrue(String(row.body) === c.text, `clean engineering body altered: ${c.text} -> ${String(row.body)}`);
       }
     });
+
+    await runCase("SEC-T08-150", "R2 E2E：engine.writeMemory 对括号/书名号包裹密码落库前脱敏且 mem_entries 无明文", "memory-e2e-r2-writeMemory", async () => {
+      const s = ensureHarness();
+      const { engine } = s.__secT08;
+      const bots = engine.listBots().data;
+      const botId = bots[0].botId;
+      const samples = [
+        { text: "密码：(hunter2)", needle: "hunter2" },
+        { text: "登录密码是「hunter2」", needle: "hunter2" },
+        { text: "password: (Q9w8E7r6)", needle: "Q9w8E7r6" },
+      ];
+      for (const sample of samples) {
+        const wm = engine.writeMemory({
+          scopeKind: "bot", scopeId: botId, kind: "lesson",
+          title: "R2 脱敏写入", body: sample.text,
+          createdByKind: "human", createdById: "owner", origin: "human", aiVisible: true,
+        });
+        assertTrue(wm.ok === true, `writeMemory failed: ${JSON.stringify(wm)}`);
+        assertTrue(Number(wm.data.redactedCount) > 0, "writeMemory redactedCount should be > 0 for R2 sample");
+        const row = s.memoryDb.prepare("SELECT title, body, tags_json FROM mem_entries WHERE entry_id = ?").get(String(wm.data.entry.entryId));
+        assertTrue(Boolean(row), "mem_entries row missing for R2 write");
+        const serial = JSON.stringify(row);
+        assertTrue(!serial.includes(sample.needle), "R2 plaintext password leaked into mem_entries");
+        assertTrue(String(row.body).includes("已脱敏"), "R2 body lacks redaction marker");
+      }
+    });
+
+    await runCase("SEC-T08-151", "R2 E2E：superfish_remember 提交 token=(Ab9#xK2p) 返回 redactedCount 且 mem_entries 无明文", "memory-e2e-r2-tool", async () => {
+      const s = ensureHarness();
+      const { tool, exec } = s.__secT08;
+      const res = await tool.execute({ title: "R2 工具脱敏", body: "备注：token=(Ab9#xK2p) 用于本地联调", kind: "lesson" }, exec);
+      assertTrue(res.ok === true, `remember failed: ${JSON.stringify(res)}`);
+      assertTrue(Number(res.redactedCount) > 0, `expected redactedCount > 0, got ${String(res.redactedCount)}`);
+      const row = s.memoryDb.prepare("SELECT title, body, tags_json FROM mem_entries WHERE entry_id = ?").get(String(res.entryId));
+      assertTrue(Boolean(row), "mem_entries row missing for R2 tool write");
+      assertTrue(!JSON.stringify(row).includes("Ab9#xK2p"), "R2 tool plaintext password leaked into mem_entries");
+    });
   } finally {
     if (storage) {
       try { storage.close(); } catch { /* best effort */ }
@@ -590,8 +665,8 @@ const MUTANTS = [
     id: "cjk-password-off",
     desc: "无引号中文密码判定恒假（关闭中文密码脱敏）",
     target: "/src/domain/redact.ts",
-    from: "return !CJK_PROSE_VALUE.test(value);",
-    to: "return false;",
+    from: "    if (/[A-Za-z0-9]/.test(value)) return true;",
+    to: "    if (true) return false;",
     expectFailed: ["SEC-T08-02", "SEC-T08-03"],
   },
   {
