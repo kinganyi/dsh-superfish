@@ -8,6 +8,7 @@
  */
 import { Component, type ReactNode } from "react";
 import { SuperfishBrandMark, SuperfishMainPanel } from "./App.tsx";
+import { SamplePreviewRoot } from "./sample-preview/SamplePreviewWorkbench.tsx";
 import type { SessionOpenResult } from "./utils/sessionOpen.ts";
 import {
   SuperfishAssistantCaseTagger,
@@ -138,7 +139,13 @@ export function apply(ctx: ClientContext): void {
     }
   };
 
-  const MainWithWorkspace = (): ReactNode => <SuperfishMainPanel openSession={openSession} />;
+  // Gate-Sample: the main panel root defaults to the 3.0 preview workbench; `?classic=1`
+  // (or its 切回经典界面 button) renders the original SuperfishMainPanel unchanged.
+  const MainWithWorkspace = (): ReactNode => (
+    <SamplePreviewRoot openSession={openSession}>
+      <SuperfishMainPanel openSession={openSession} />
+    </SamplePreviewRoot>
+  );
 
   ctx.slots.inject("main", () =>
     ctx.slots.register(

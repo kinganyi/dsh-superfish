@@ -50,6 +50,12 @@ export interface HomeViewProps {
   readonly initialInboxItems?: readonly InboxItem[];
   readonly initialProposal?: HabitProposalPayload | null;
   readonly portraitAssetMap?: Record<string, string>;
+  /** Gate-Sample 预览：16:9 纯背景底图 URL（不传时保持原 hero 行为）。 */
+  readonly heroBackgroundUrl?: string;
+  /** Gate-Sample 预览：在背景底图上独立叠放立绘（约 left 61% 底边，不裁金尾）。 */
+  readonly heroPortraitOverlay?: boolean;
+  /** Gate-Sample 预览：hero 区左侧的一行温暖问候引导短句（不新增 h1）。 */
+  readonly heroGreetingLine?: string;
   readonly onOpenProjectResult?: (projectKey: string, krHint?: string) => void;
   readonly onOpenSession?: (sessionId: string) => void;
   readonly onOpenSource?: (source: PortableSourceRef) => void;
@@ -802,17 +808,66 @@ export function HomeView(props: HomeViewProps): ReactElement {
         ) : null}
 
         {/* 3A Step 1: Hero first impression — exactly one <h1> on the whole page */}
-        <section className="sf-home-hero" data-testid="home-hero" aria-label="她的问候">
-          <SelfPortrait
-            pose="full"
-            mood={proposal ? "thinking" : "calm"}
-            assetMap={portraitAssetMap}
-            apiBase={apiBase}
-            size={176}
-          />
-          <div className="sf-home-hero-copy">
-            <h1>{overview.greeting || DEFAULT_HOME_GREETING}</h1>
-            <p className="sf-home-hero-sub">
+        <section
+          className="sf-home-hero"
+          data-testid="home-hero"
+          aria-label="她的问候"
+          style={
+            props.heroBackgroundUrl
+              ? { position: "relative", overflow: "hidden", aspectRatio: "16 / 9", minHeight: 320, alignItems: "flex-end" }
+              : undefined
+          }
+        >
+          {props.heroBackgroundUrl ? (
+            <>
+              <img
+                src={props.heroBackgroundUrl}
+                alt=""
+                aria-hidden="true"
+                data-testid="home-hero-bg"
+                style={{ position: "absolute", inset: 0, width: "100%", height: "100%", objectFit: "cover", zIndex: 0 }}
+              />
+              <div
+                aria-hidden="true"
+                data-testid="home-hero-shade"
+                style={{
+                  position: "absolute",
+                  inset: 0,
+                  zIndex: 1,
+                  background: "linear-gradient(90deg, rgba(8, 18, 36, 0.78) 0%, rgba(8, 18, 36, 0.45) 48%, rgba(8, 18, 36, 0.05) 72%)",
+                }}
+              />
+            </>
+          ) : null}
+          {props.heroBackgroundUrl && props.heroPortraitOverlay ? (
+            <div
+              data-testid="home-hero-portrait-overlay"
+              style={{ position: "absolute", left: "61%", bottom: 0, zIndex: 2, pointerEvents: "none" }}
+            >
+              <SelfPortrait pose="full" mood="calm" assetMap={portraitAssetMap} apiBase={apiBase} size={220} height={350} />
+            </div>
+          ) : (
+            <SelfPortrait
+              pose="full"
+              mood={proposal ? "thinking" : "calm"}
+              assetMap={portraitAssetMap}
+              apiBase={apiBase}
+              size={176}
+            />
+          )}
+          <div
+            className="sf-home-hero-copy"
+            style={props.heroBackgroundUrl ? { position: "relative", zIndex: 3, maxWidth: "55%" } : undefined}
+          >
+            {props.heroGreetingLine ? (
+              <p style={{ margin: 0, fontSize: 14, color: props.heroBackgroundUrl ? "#dbe8ff" : undefined }}>
+                {props.heroGreetingLine}
+              </p>
+            ) : null}
+            <h1 style={props.heroBackgroundUrl ? { color: "#ffffff" } : undefined}>
+              {overview.greeting || DEFAULT_HOME_GREETING}
+            </h1>
+            <p className="sf-home-hero-sub" style={props.heroBackgroundUrl ? { color: "#dbe8ff" } : undefined}>
               成果、授权、想记住的事和想问你的话，都先放在这里等你。我不急着把屏幕填满，只陪你把眼前这件事做好。
             </p>
           </div>
