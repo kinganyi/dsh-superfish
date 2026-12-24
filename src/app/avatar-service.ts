@@ -153,6 +153,59 @@ export interface AvatarServiceConfig {
   readonly bridgeRequestTtlMs?: number;
   /** Maximum requests accepted per job (1..1000). */
   readonly bridgeMaxRequestsPerJob?: number;
+  /** Quarantine window for jobs in the recoverable review state before they are abandoned (default 72h). */
+  readonly indeterminateReviewQuarantineMs?: number;
+  /** Per-job timeout for one remote evidence query during startup recovery (default 10s). */
+  readonly recoveryEvidenceTimeoutMs?: number;
+}
+
+/**
+ * Read-only remote evidence returned by a `RemoteEvidenceReader` during startup reconciliation.
+ *   - `terminal_result`: a validated terminal outbox exists (optionally with raw text + sha256 and claim receipt)
+ *   - `still_running`: the remote durable claim/heartbeat proves the job is still being worked on
+ *   - `absent`: the remote was reachable but holds no evidence for this job
+ *   - `unknown`: the remote could not be queried (timeout / transport error / ambiguous answer)
+ */
+export interface AvatarRemoteJobEvidence {
+  readonly state: "terminal_result" | "still_running" | "absent" | "unknown";
+  readonly reason?: string;
+  readonly claim?: { readonly fencingToken: number; readonly workerId?: string } | null;
+  readonly outbox?: Record<string, unknown> | null;
+  readonly outboxSha256?: string | null;
+  readonly outboxRaw?: string | null;
+}
+
+/** Injectable read-only evidence reader used by `recoverOnStartup` (tests inject a fake). */
+export interface AvatarRemoteEvidenceReader {
+  readJobEvidence(input: {
+    readonly job: AvatarJobRecord;
+    readonly endpoint: AvatarEndpointRecord;
+  }): AvatarRemoteJobEvidence | Promise<AvatarRemoteJobEvidence>;
+}
+
+export interface AvatarStartupRecoverySummary {
+  readonly scanned: number;
+  /** Jobs that ended in `indeterminate` review state during this pass (kept for compatibility). */
+  readonly markedIndeterminate: number;
+  /** Dispatched jobs whose outbox was never claimed: still deliverable by the relay. */
+  readonly retryable: number;
+  /** Jobs whose terminal result was recovered from remote evidence via the normal final path. */
+  readonly completed: number;
+  /** Jobs confirmed still running remotely and left attached to the runtime poller. */
+  readonly reattached: number;
+  /** Jobs quarantined as `indeterminate_review` during this pass (released from write slots). */
+  readonly indeterminateReview: number;
+  /** Review jobs older than the quarantine window moved to `abandoned_quarantined`. */
+  readonly abandonedQuarantined: number;
+  /** Evidence queries that failed/timed out and therefore fell back to review state. */
+  readonly evidenceErrors: number;
+}
+
+export interface AvatarIndeterminateReviewJobView {
+  readonly job: AvatarJobRecord;
+  readonly endpoint: AvatarEndpointRecord | null;
+  readonly reviewState: "indeterminate_review" | "abandoned_quarantined";
+  readonly reviewEnteredAt: string | null;
 }
 
 export interface AvatarServiceDeps {
@@ -160,6 +213,7 @@ export interface AvatarServiceDeps {
   readonly config?: AvatarServiceConfig;
   readonly now?: () => string;
   readonly relay?: AvatarRelayPort;
+  readonly evidenceReader?: AvatarRemoteEvidenceReader;
 }
 
 export interface AvatarOwnerAction {
@@ -277,6 +331,8 @@ export class AvatarService {
   private readonly now: () => string;
   private readonly answerKeys: AvatarAnswerKeyManager;
   private relay: AvatarRelayPort | undefined;
+  private evidenceReader: AvatarRemoteEvidenceReader | undefined;
+  private leaseFenceSchemaReady = false;
 
   constructor(deps: AvatarServiceDeps) {
     this.storage = deps.storage;
@@ -300,15 +356,23 @@ export class AvatarService {
       bridgeGrantTtlMs: Math.max(1, Math.trunc(c.bridgeGrantTtlMs ?? 24 * 60 * 60 * 1000)),
       bridgeRequestTtlMs: Math.max(1, Math.trunc(c.bridgeRequestTtlMs ?? AVATAR_BRIDGE_DEFAULT_EXPIRES_MS)),
       bridgeMaxRequestsPerJob: Math.max(1, Math.min(1000, Math.trunc(c.bridgeMaxRequestsPerJob ?? 1000))),
+      indeterminateReviewQuarantineMs: Math.max(1, Math.trunc(c.indeterminateReviewQuarantineMs ?? 72 * 60 * 60 * 1000)),
+      recoveryEvidenceTimeoutMs: Math.max(1, Math.trunc(c.recoveryEvidenceTimeoutMs ?? 10_000)),
     };
     this.now = deps.now ?? (() => new Date().toISOString());
     this.answerKeys = new AvatarAnswerKeyManager(deps.storage.controlDb, this.config.avatarRoot);
     this.relay = deps.relay;
+    this.evidenceReader = deps.evidenceReader;
   }
 
   /** Inject/swap the Relay transport port (Worker v2 / Relay milestone). */
   setRelay(relay: AvatarRelayPort | undefined): void {
     this.relay = relay;
+  }
+
+  /** Inject/swap the read-only remote evidence reader used by `recoverOnStartup`. */
+  setEvidenceReader(reader: AvatarRemoteEvidenceReader | undefined): void {
+    this.evidenceReader = reader;
   }
 
   get enabled(): boolean {
@@ -317,6 +381,89 @@ export class AvatarService {
 
   get avatarRoot(): string {
     return this.config.avatarRoot;
+  }
+
+  // ── Lease fence schema & global monotonic fencing epoch ────────────────────────────────────
+
+  /**
+   * Idempotently applies the additive `migration-handoff/wp4/lease-fencing-epoch.sql.draft`
+   * columns/table when a control DB was migrated only by the shipped migrations (test sandboxes and
+   * deployments before WP4 applies the draft officially). Safe to call repeatedly.
+   */
+  private ensureLeaseFenceSchema(): void {
+    if (this.leaseFenceSchemaReady) return;
+    const db = this.storage.controlDb;
+    const columnsOf = (table: string): Set<string> => new Set(
+      db.prepare(`PRAGMA table_info(${table})`).all().map((row) => String(row.name)),
+    );
+    this.store.runInTx(() => {
+      const endpointColumns = columnsOf("sf_avatar_endpoints");
+      if (!endpointColumns.has("fencing_epoch")) {
+        db.exec("ALTER TABLE sf_avatar_endpoints ADD COLUMN fencing_epoch INTEGER NOT NULL DEFAULT 0 CHECK (typeof(fencing_epoch) = 'integer' AND fencing_epoch >= 0)");
+        db.exec("UPDATE sf_avatar_endpoints SET fencing_epoch = fencing_token WHERE fencing_token > fencing_epoch");
+      }
+      db.exec(
+        "CREATE TABLE IF NOT EXISTS sf_avatar_fence_sequence (name TEXT PRIMARY KEY CHECK (length(name) > 0), value INTEGER NOT NULL CHECK (typeof(value) = 'integer' AND value >= 0), updated_at TEXT NOT NULL DEFAULT '')",
+      );
+      db.prepare(
+        "INSERT OR IGNORE INTO sf_avatar_fence_sequence (name, value, updated_at) VALUES ('global', COALESCE((SELECT MAX(fencing_epoch) FROM sf_avatar_endpoints), 0), ?)",
+      ).run(this.now());
+      db.prepare(
+        "UPDATE sf_avatar_fence_sequence SET value = (SELECT COALESCE(MAX(fencing_epoch), 0) FROM sf_avatar_endpoints) WHERE name = 'global' AND value < (SELECT COALESCE(MAX(fencing_epoch), 0) FROM sf_avatar_endpoints)",
+      ).run();
+      const jobColumns = columnsOf("sf_avatar_jobs");
+      if (!jobColumns.has("fencing_epoch")) {
+        db.exec("ALTER TABLE sf_avatar_jobs ADD COLUMN fencing_epoch INTEGER CHECK (fencing_epoch IS NULL OR (typeof(fencing_epoch) = 'integer' AND fencing_epoch >= 0))");
+        db.exec("UPDATE sf_avatar_jobs SET fencing_epoch = (SELECT e.fencing_epoch FROM sf_avatar_endpoints e WHERE e.endpoint_id = sf_avatar_jobs.endpoint_id) WHERE fencing_epoch IS NULL");
+      }
+      if (!jobColumns.has("review_state")) {
+        db.exec("ALTER TABLE sf_avatar_jobs ADD COLUMN review_state TEXT CHECK (review_state IS NULL OR review_state IN ('indeterminate_review', 'abandoned_quarantined'))");
+      }
+      if (!jobColumns.has("review_entered_at")) {
+        db.exec("ALTER TABLE sf_avatar_jobs ADD COLUMN review_entered_at TEXT");
+      }
+    });
+    this.leaseFenceSchemaReady = true;
+  }
+
+  /** Atomically allocates the next strictly increasing global fencing epoch (inside the caller's tx). */
+  private allocateFencingEpochTx(now: string): number {
+    const db = this.storage.controlDb;
+    const res = db.prepare("UPDATE sf_avatar_fence_sequence SET value = value + 1, updated_at = ? WHERE name = 'global'").run(now);
+    if (Number(res.changes) !== 1) throw new AvatarTxError("AVATAR_INTERNAL_ERROR", "fencing epoch sequence row is missing");
+    const row = db.prepare("SELECT value FROM sf_avatar_fence_sequence WHERE name = 'global'").get();
+    const value = Number(row?.value);
+    if (!Number.isSafeInteger(value) || value < 1) throw new AvatarTxError("AVATAR_INTERNAL_ERROR", "fencing epoch sequence value is invalid");
+    return value;
+  }
+
+  private getEndpointFencingEpochTx(endpointId: string): number {
+    const row = this.storage.controlDb.prepare("SELECT fencing_epoch FROM sf_avatar_endpoints WHERE endpoint_id = ?").get(endpointId);
+    const value = Number(row?.fencing_epoch ?? 0);
+    return Number.isInteger(value) && value >= 0 ? value : 0;
+  }
+
+  private setEndpointFencingEpochTx(endpointId: string, epoch: number): void {
+    this.storage.controlDb.prepare("UPDATE sf_avatar_endpoints SET fencing_epoch = ? WHERE endpoint_id = ?").run(epoch, endpointId);
+  }
+
+  private setJobFencingEpochTx(jobId: string, epoch: number): void {
+    this.storage.controlDb.prepare("UPDATE sf_avatar_jobs SET fencing_epoch = ? WHERE job_id = ?").run(epoch, jobId);
+  }
+
+  private getJobFencingEpochTx(jobId: string): number | null {
+    const row = this.storage.controlDb.prepare("SELECT fencing_epoch FROM sf_avatar_jobs WHERE job_id = ?").get(jobId);
+    if (!row || row.fencing_epoch === null || row.fencing_epoch === undefined) return null;
+    const value = Number(row.fencing_epoch);
+    return Number.isInteger(value) && value >= 0 ? value : null;
+  }
+
+  private getJobReviewTx(jobId: string): { readonly reviewState: string | null; readonly reviewEnteredAt: string | null } {
+    const row = this.storage.controlDb.prepare("SELECT review_state, review_entered_at FROM sf_avatar_jobs WHERE job_id = ?").get(jobId);
+    return {
+      reviewState: row && row.review_state !== null && row.review_state !== undefined ? String(row.review_state) : null,
+      reviewEnteredAt: row && row.review_entered_at !== null && row.review_entered_at !== undefined ? String(row.review_entered_at) : null,
+    };
   }
 
   // ── Internal helpers ─────────────────────────────────────────────────────────────────────
@@ -501,6 +648,7 @@ export class AvatarService {
     if (!gate.ok) return gate.error;
     const now = this.now();
     try {
+      this.ensureLeaseFenceSchema();
       return this.store.runInTx(() => {
         const membershipId = typeof input?.membershipId === "string" ? input.membershipId.trim() : "";
         const nodeId = typeof input?.nodeId === "string" ? input.nodeId.trim() : "";
@@ -583,6 +731,10 @@ export class AvatarService {
           }
         }
         this.store.insertEndpoint(endpoint);
+        // Global monotonic fencing epoch: every bind consumes the next station-wide value (never per-endpoint 0).
+        const fencingEpoch = this.allocateFencingEpochTx(now);
+        this.setEndpointFencingEpochTx(endpointId, fencingEpoch);
+        const endpointWithEpoch = { ...endpoint, fencingEpoch } as AvatarEndpointRecord & { readonly fencingEpoch: number };
         const traceId = this.trace("avatar-endpoint");
         const ev = this.storage.appendEvent({
           type: "avatar.endpoint.bound",
@@ -595,6 +747,7 @@ export class AvatarService {
             enabled: wantsEnabled,
             protocolVersion,
             avatarState: endpoint.avatarState,
+            fencingEpoch,
           },
           refs: [{ kind: "avatar_endpoint", id: endpointId }, { kind: "avatar_membership", id: membershipId }, { kind: "runtime_node", id: node.nodeId }],
           traceId,
@@ -613,7 +766,7 @@ export class AvatarService {
           recordedBy: gate.attr.recordedBy,
           delegationRef: gate.attr.delegationRef,
         });
-        return avatarOk({ endpoint });
+        return avatarOk({ endpoint: endpointWithEpoch });
       });
     } catch (err) {
       return this.mapError(err);
@@ -630,6 +783,7 @@ export class AvatarService {
     if (!gate.ok) return gate.error;
     const now = this.now();
     try {
+      this.ensureLeaseFenceSchema();
       return this.store.runInTx(() => {
         const membershipId = typeof input?.membershipId === "string" ? input.membershipId.trim() : "";
         const nodeId = typeof input?.nodeId === "string" ? input.nodeId.trim() : "";
@@ -713,6 +867,11 @@ export class AvatarService {
           throw new AvatarTxError("ENDPOINT_CONFLICT", "成员 runtime_node_id 在切换中被并发修改，整体回滚");
         }
         this.store.insertEndpoint(endpoint);
+        // The replacement endpoint consumes the next station-wide fencing epoch; the retired old
+        // endpoint keeps its historical epoch and can never finalize again (retired check at final).
+        const fencingEpoch = this.allocateFencingEpochTx(now);
+        this.setEndpointFencingEpochTx(endpointId, fencingEpoch);
+        const endpointWithEpoch = { ...endpoint, fencingEpoch } as AvatarEndpointRecord & { readonly fencingEpoch: number };
         const traceId = this.trace("avatar-switch");
         const ev = this.storage.appendEvent({
           type: "avatar.endpoint.switched",
@@ -726,6 +885,7 @@ export class AvatarService {
             nodeId: node.nodeId,
             enabled: wantsEnabled,
             protocolVersion,
+            fencingEpoch,
           },
           refs: [
             { kind: "avatar_endpoint", id: endpointId },
@@ -749,7 +909,7 @@ export class AvatarService {
           recordedBy: gate.attr.recordedBy,
           delegationRef: gate.attr.delegationRef,
         });
-        return avatarOk({ endpoint, supersededEndpointId: old.endpointId });
+        return avatarOk({ endpoint: endpointWithEpoch, supersededEndpointId: old.endpointId });
       });
     } catch (err) {
       return this.mapError(err);
@@ -934,6 +1094,7 @@ export class AvatarService {
     if (!this.config.enabled) {
       return avatarErr("AVATAR_UNAVAILABLE", "远端分身功能未启用（avatarEnabled=false，默认关闭）；旧本地/v1 行为保持不变");
     }
+    this.ensureLeaseFenceSchema();
     const resolved = this.resolveCallerMembership(caller);
     if (!resolved.ok) return resolved;
     const { session, membership, detail } = resolved.data;
@@ -1122,6 +1283,8 @@ export class AvatarService {
           updatedAt: now,
         };
         this.store.insertJob(job);
+        // Bind the queued job to the endpoint's current global fencing epoch (claim advances it).
+        this.setJobFencingEpochTx(jobId, this.getEndpointFencingEpochTx(ep.endpointId));
         const deliveryId = newId("avo");
         this.store.insertOutbox({
           deliveryId,
@@ -1431,7 +1594,9 @@ export class AvatarService {
     if (!this.config.enabled) return avatarOk({ items: [] });
     try {
       const items: { readonly job: AvatarJobRecord; readonly endpoint: AvatarEndpointRecord }[] = [];
-      for (const job of this.store.listJobsByStatuses(["dispatched", "running"])) {
+      // `finalizing` jobs are still owned by the runtime poller (bridge manifest convergence) and
+      // must remain visible; `indeterminate_review` jobs are terminal `indeterminate` rows excluded here.
+      for (const job of this.store.listJobsByStatuses(["dispatched", "running", "finalizing"])) {
         const endpoint = this.store.getEndpoint(job.endpointId);
         if (endpoint) items.push({ job, endpoint });
       }
@@ -1480,10 +1645,13 @@ export class AvatarService {
       readonly leaseOwner: string;
       readonly leaseExpiresAt?: string;
       readonly remoteExecutionId?: string;
+      /** Optional global fencing epoch the worker observed; when present it must match the endpoint's current epoch. */
+      readonly fencingEpoch?: number;
     },
   ): AvatarResult<{ readonly job: AvatarJobRecord; readonly endpoint: AvatarEndpointRecord }> {
     const now = this.now();
     try {
+      this.ensureLeaseFenceSchema();
       return this.store.runInTx(() => {
         const job = this.store.getJob(jobId);
         if (!job) return avatarErr("JOB_NOT_FOUND", "job 不存在");
@@ -1492,6 +1660,9 @@ export class AvatarService {
         const traceId = this.trace("avatar-claim");
         const token = Number(input?.fencingToken);
         const leaseOwner = typeof input?.leaseOwner === "string" ? input.leaseOwner.trim() : "";
+        const currentEpoch = this.getEndpointFencingEpochTx(endpoint.endpointId);
+        const suppliedEpochRaw = input?.fencingEpoch;
+        const suppliedEpoch = suppliedEpochRaw === undefined || suppliedEpochRaw === null ? null : Number(suppliedEpochRaw);
         const reject = (code: AvatarErrorCode, message: string, reason: string): AvatarError => {
           this.audit({
             actorKind: "worker", actorId: leaseOwner || "unknown", action: "avatar.worker.claim",
@@ -1502,7 +1673,10 @@ export class AvatarService {
             type: "avatar.worker.claim_rejected",
             actor: { kind: "worker", id: leaseOwner || "unknown" },
             subject: { kind: "avatar_job", id: jobId },
-            payload: { jobId, code, suppliedToken: Number.isFinite(token) ? token : null, currentToken: endpoint.fencingToken },
+            payload: {
+              jobId, code, suppliedToken: Number.isFinite(token) ? token : null, currentToken: endpoint.fencingToken,
+              suppliedEpoch, currentEpoch,
+            },
             refs: [{ kind: "avatar_job", id: jobId }, { kind: "avatar_endpoint", id: endpoint.endpointId }],
             traceId,
           });
@@ -1515,6 +1689,9 @@ export class AvatarService {
         }
         if (!Number.isInteger(token) || token !== endpoint.fencingToken + 1) {
           return reject("STALE_FENCING_TOKEN", `fencingToken 必须等于当前 endpoint 代际+1 (${endpoint.fencingToken + 1})`, "token mismatch");
+        }
+        if (suppliedEpoch !== null && (!Number.isInteger(suppliedEpoch) || suppliedEpoch !== currentEpoch)) {
+          return reject("STALE_FENCING_TOKEN", `fencingEpoch 必须等于当前 endpoint 的生效代次 (${currentEpoch})`, "epoch mismatch");
         }
         if (!leaseOwner || leaseOwner.length > 128) return reject("INVALID_ARGUMENT", "leaseOwner 必填（<=128 字符）", "leaseOwner");
         if (endpoint.avatarState === "retired" || endpoint.avatarState === "paused" || endpoint.avatarState === "offline" || endpoint.avatarState === "error") {
@@ -1539,11 +1716,18 @@ export class AvatarService {
           updatedAt: now,
         });
         if (!ep2) throw new AvatarTxError("STALE_ROW_VERSION", "endpoint 并发修改，claim 回滚");
+        // A new claim generation consumes the next global fence epoch; the previous generation's
+        // jobs become permanently stale for final acceptance.
+        const nextEpoch = this.allocateFencingEpochTx(now);
+        this.setEndpointFencingEpochTx(endpoint.endpointId, nextEpoch);
         const ev = this.storage.appendEvent({
           type: "avatar.job.claimed",
           actor: { kind: "worker", id: leaseOwner },
           subject: { kind: "avatar_job", id: jobId },
-          payload: { jobId, endpointId: endpoint.endpointId, fencingToken: token, leaseOwner, taskOrdinal: job.taskOrdinal },
+          payload: {
+            jobId, endpointId: endpoint.endpointId, fencingToken: token, fencingEpoch: nextEpoch,
+            leaseOwner, taskOrdinal: job.taskOrdinal,
+          },
           refs: [{ kind: "avatar_job", id: jobId }, { kind: "avatar_endpoint", id: endpoint.endpointId }],
           traceId,
           causeEventId: job.lastEventId,
@@ -1562,6 +1746,7 @@ export class AvatarService {
           updatedAt: now,
         });
         if (!job2) throw new AvatarTxError("STALE_ROW_VERSION", "job 并发修改，claim 回滚");
+        this.setJobFencingEpochTx(jobId, nextEpoch);
         if (outbox.state === "sent") {
           const out2 = this.store.updateOutboxCas(outbox.deliveryId, outbox.state, {
             state: "claimed", claimedAt: now, leaseOwner, leaseExpiresAt, attempt: outbox.attempt + 1, updatedAt: now,
@@ -1571,10 +1756,12 @@ export class AvatarService {
         this.audit({
           actorKind: "worker", actorId: leaseOwner, action: "avatar.worker.claim",
           targetKind: "avatar_job", targetId: jobId, decision: "allow",
-          reason: `fencingToken=${token}`, traceId, eventId: ev.eventId, onBehalfOf: null,
+          reason: `fencingToken=${token} fencingEpoch=${nextEpoch}`, traceId, eventId: ev.eventId, onBehalfOf: null,
           recordedBy: "relay:avatar", delegationRef: jobId,
         });
-        return avatarOk({ job: job2, endpoint: ep2 });
+        const jobWithEpoch = { ...job2, fencingEpoch: nextEpoch } as AvatarJobRecord & { readonly fencingEpoch: number };
+        const endpointWithEpoch = { ...ep2, fencingEpoch: nextEpoch } as AvatarEndpointRecord & { readonly fencingEpoch: number };
+        return avatarOk({ job: jobWithEpoch, endpoint: endpointWithEpoch });
       });
     } catch (err) {
       return this.mapError(err);
@@ -1603,10 +1790,13 @@ export class AvatarService {
       readonly expectedCount?: number;
       readonly manifestHash?: string;
       readonly bridgeManifest?: unknown;
+      /** Optional global fencing epoch the worker observed; when present it must equal job and endpoint epoch. */
+      readonly fencingEpoch?: number;
     },
   ): AvatarResult<{ readonly job: AvatarJobRecord; readonly endpoint: AvatarEndpointRecord; readonly eventId: string; readonly duplicate: boolean }> {
     const now = this.now();
     try {
+      this.ensureLeaseFenceSchema();
       return this.store.runInTx(() => {
         const job = this.store.getJob(jobId);
         if (!job) return avatarErr("JOB_NOT_FOUND", "job 不存在");
@@ -1614,9 +1804,19 @@ export class AvatarService {
         if (!endpoint) return avatarErr("ENDPOINT_NOT_FOUND", "endpoint 不存在");
         const traceId = this.trace("avatar-final");
         const suppliedToken = Number(input?.fencingToken);
+        const suppliedEpochRaw = input?.fencingEpoch;
+        const suppliedEpoch = suppliedEpochRaw === undefined || suppliedEpochRaw === null ? null : Number(suppliedEpochRaw);
+        const jobEpoch = this.getJobFencingEpochTx(jobId);
+        const endpointEpoch = this.getEndpointFencingEpochTx(endpoint.endpointId);
+        const endpointRetired = endpoint.avatarState === "retired";
+        // Final acceptance requires the job's claim-time epoch to still be the endpoint's current
+        // effective epoch, the endpoint not retired, and (when supplied) the worker's epoch to match.
+        const epochOk = !endpointRetired && jobEpoch !== null && jobEpoch === endpointEpoch
+          && (suppliedEpoch === null || (Number.isInteger(suppliedEpoch) && suppliedEpoch === jobEpoch));
         const tokenOk = Number.isInteger(suppliedToken)
           && job.fencingToken !== null && suppliedToken === job.fencingToken
-          && suppliedToken === endpoint.fencingToken;
+          && suppliedToken === endpoint.fencingToken
+          && epochOk;
         if (isTerminalAvatarJobStatus(job.status)) {
           this.audit({
             actorKind: "worker", actorId: endpoint.leaseOwner ?? "worker", action: "avatar.worker.late_final",
@@ -1628,7 +1828,11 @@ export class AvatarService {
             type: "avatar.job.late_final_evidence",
             actor: { kind: "worker", id: endpoint.leaseOwner ?? "worker" },
             subject: { kind: "avatar_job", id: jobId },
-            payload: { jobId, currentStatus: job.status, lateStatus: String(input?.status ?? ""), fencingToken: Number.isFinite(suppliedToken) ? suppliedToken : null },
+            payload: {
+              jobId, currentStatus: job.status, lateStatus: String(input?.status ?? ""),
+              fencingToken: Number.isFinite(suppliedToken) ? suppliedToken : null,
+              fencingEpoch: suppliedEpoch, currentEpoch: endpointEpoch, jobEpoch, endpointRetired,
+            },
             refs: [{ kind: "avatar_job", id: jobId }],
             traceId,
           });
@@ -1638,18 +1842,23 @@ export class AvatarService {
           this.audit({
             actorKind: "worker", actorId: endpoint.leaseOwner ?? "worker", action: "avatar.worker.final",
             targetKind: "avatar_job", targetId: jobId, decision: "deny",
-            reason: `STALE_FENCING_TOKEN supplied=${Number.isFinite(suppliedToken) ? suppliedToken : "NaN"} current=${endpoint.fencingToken} jobToken=${job.fencingToken ?? "null"}`,
+            reason: `STALE_FENCING_TOKEN supplied=${Number.isFinite(suppliedToken) ? suppliedToken : "NaN"} current=${endpoint.fencingToken} jobToken=${job.fencingToken ?? "null"} jobEpoch=${jobEpoch ?? "null"} currentEpoch=${endpointEpoch} retired=${endpointRetired}`,
             traceId, onBehalfOf: null, recordedBy: "relay:avatar", delegationRef: jobId,
           });
           this.storage.appendEvent({
             type: "avatar.worker.stale_receipt_rejected",
             actor: { kind: "worker", id: endpoint.leaseOwner ?? "worker" },
             subject: { kind: "avatar_job", id: jobId },
-            payload: { jobId, code: "STALE_FENCING_TOKEN", suppliedToken: Number.isFinite(suppliedToken) ? suppliedToken : null, currentToken: endpoint.fencingToken, jobToken: job.fencingToken },
+            payload: {
+              jobId, code: "STALE_FENCING_TOKEN",
+              suppliedToken: Number.isFinite(suppliedToken) ? suppliedToken : null, currentToken: endpoint.fencingToken, jobToken: job.fencingToken,
+              suppliedEpoch, jobEpoch, currentEpoch: endpointEpoch, endpointRetired,
+              lateStatus: String(input?.status ?? ""),
+            },
             refs: [{ kind: "avatar_job", id: jobId }, { kind: "avatar_endpoint", id: endpoint.endpointId }],
             traceId,
           });
-          return avatarErr("STALE_FENCING_TOKEN", "worker 回执的 fencingToken 不是当前 endpoint/job 代际，已丢弃旧 token 的迟到结果");
+          return avatarErr("STALE_FENCING_TOKEN", "worker 回执的 fencingToken/fencingEpoch 不是当前 endpoint/job 代际或 endpoint 已 retired，已拒收并留档");
         }
         const finalStatus = input?.status;
         const allowed: readonly AvatarJobStatus[] = ["completed", "needs_local", "failed", "cancelled", "interrupted"];
@@ -1920,28 +2129,425 @@ export class AvatarService {
   }
 
   /**
-   * Startup reconciliation (no auto-replay): running/finalizing jobs, or dispatched jobs whose
-   * outbox is already claimed, become `indeterminate` (owner must reconcile). Jobs whose outbox is
-   * still queued/sent (never claimed) stay deliverable — relay may retry the same outbox row.
+   * Moves an active job into the recoverable review state `indeterminate_review` (recorded in the
+   * additive `review_state` column; `status` stays the terminal `indeterminate` value allowed by
+   * the original CHECK constraint). The endpoint/seat write slots are released immediately: the
+   * endpoint returns to idle/queued (NOT error) and the job is excluded from active polling and
+   * non-terminal counts. The job is never auto-retried.
    */
-  recoverOnStartup(): AvatarResult<{ readonly scanned: number; readonly markedIndeterminate: number; readonly retryable: number }> {
-    if (!this.config.enabled) return avatarOk({ scanned: 0, markedIndeterminate: 0, retryable: 0 });
+  markJobIndeterminateReview(
+    jobId: string,
+    input: { readonly reason?: string; readonly nowMs?: number } = {},
+  ): AvatarResult<{
+    readonly job: AvatarJobRecord;
+    readonly endpoint: AvatarEndpointRecord | null;
+    readonly reviewState: "indeterminate_review";
+    readonly reviewEnteredAt: string;
+  }> {
+    const nowMs = Number.isFinite(Number(input?.nowMs)) ? Number(input.nowMs) : Date.parse(this.now());
+    const now = new Date(nowMs).toISOString();
+    try {
+      this.ensureLeaseFenceSchema();
+      return this.store.runInTx(() => {
+        const job = this.store.getJob(jobId);
+        if (!job) return avatarErr("JOB_NOT_FOUND", "job 不存在");
+        const review = this.getJobReviewTx(jobId);
+        if (review.reviewState === "indeterminate_review") {
+          return avatarOk({
+            job, endpoint: this.store.getEndpoint(job.endpointId),
+            reviewState: "indeterminate_review" as const, reviewEnteredAt: review.reviewEnteredAt ?? now,
+          });
+        }
+        if (review.reviewState === "abandoned_quarantined" || isTerminalAvatarJobStatus(job.status)) {
+          return avatarErr("JOB_ALREADY_TERMINAL", `job 已是终态 ${job.status}${review.reviewState ? ` (${review.reviewState})` : ""}，不自动改判审查态`);
+        }
+        if (!["dispatched", "running", "finalizing"].includes(job.status)) {
+          return avatarErr("INVALID_JOB_TRANSITION", `job 状态 ${job.status} 不能标为 indeterminate_review`);
+        }
+        const endpoint = this.store.getEndpoint(job.endpointId);
+        if (!endpoint) return avatarErr("ENDPOINT_NOT_FOUND", "endpoint 不存在");
+        const reasonRaw = typeof input?.reason === "string" && input.reason.trim().length > 0 ? input.reason.trim() : "indeterminate_review";
+        const reason = redactMetaString(reasonRaw.slice(0, 500), 500);
+        const traceId = this.trace("avatar-review");
+        const ev = this.storage.appendEvent({
+          type: "avatar.job.indeterminate_review",
+          actor: { kind: "plugin", id: "avatar-relay" },
+          subject: { kind: "avatar_job", id: jobId },
+          payload: {
+            jobId, endpointId: job.endpointId, status: "indeterminate_review", errorCode: "INDETERMINATE_REVIEW",
+            errorDetail: previewText(reason, this.config.maxEventPreviewChars),
+            quarantineMs: this.config.indeterminateReviewQuarantineMs, priorStatus: job.status,
+          },
+          refs: [{ kind: "avatar_job", id: jobId }, { kind: "avatar_endpoint", id: job.endpointId }],
+          traceId, causeEventId: job.lastEventId,
+        });
+        const job2 = this.store.updateJobCas(jobId, job.rowVersion, {
+          status: "indeterminate",
+          errorCode: "INDETERMINATE_REVIEW",
+          errorDetail: reason,
+          finishedAt: now,
+          lastEventId: ev.eventId,
+          updatedAt: now,
+        });
+        if (!job2) throw new AvatarTxError("STALE_ROW_VERSION", "job 并发修改，review 回滚");
+        this.storage.controlDb.prepare(
+          "UPDATE sf_avatar_jobs SET review_state = 'indeterminate_review', review_entered_at = ? WHERE job_id = ?",
+        ).run(now, jobId);
+        const outbox = this.store.getJobDispatchOutbox(jobId);
+        if (outbox && ["queued", "sent", "claimed", "cancelling"].includes(outbox.state)) {
+          this.store.updateOutboxCas(outbox.deliveryId, outbox.state, {
+            state: "failed", attempt: outbox.attempt + 1,
+            lastError: `INDETERMINATE_REVIEW: ${reason}`.slice(0, 500), finalizedAt: now, updatedAt: now,
+          });
+        }
+        let ep2: AvatarEndpointRecord | null = endpoint;
+        if (endpoint.avatarState !== "retired") {
+          // Release the endpoint write slot right away: idle (or queued when other jobs wait), never error.
+          const hasWaiting = this.store.countNonTerminalJobs({ endpointId: endpoint.endpointId }) > 0;
+          const nextState: AvatarEndpointState = hasWaiting ? "queued" : "idle";
+          const updated = this.store.updateEndpointCas(endpoint.endpointId, endpoint.rowVersion, {
+            avatarState: nextState, leaseOwner: null, leaseExpiresAt: null, lastError: "", updatedAt: now,
+          });
+          ep2 = updated ?? endpoint;
+        }
+        this.appendInboxDeliveryTx(job2, ev.eventId, "indeterminate_review", "INDETERMINATE_REVIEW", reason, now);
+        this.audit({
+          actorKind: "plugin", actorId: "avatar-relay", action: "avatar.worker.indeterminate_review",
+          targetKind: "avatar_job", targetId: jobId, decision: "allow", reason,
+          traceId, eventId: ev.eventId, onBehalfOf: null, recordedBy: "relay:avatar", delegationRef: jobId,
+        });
+        return avatarOk({ job: job2, endpoint: ep2, reviewState: "indeterminate_review" as const, reviewEnteredAt: now });
+      });
+    } catch (err) {
+      return this.mapError(err);
+    }
+  }
+
+  /**
+   * Quarantine sweep: `indeterminate_review` jobs older than the quarantine window (default 72h,
+   * injectable clock) become `abandoned_quarantined` (still terminal indeterminate; never rerun).
+   */
+  sweepIndeterminateReview(nowMs?: number): AvatarResult<{ readonly abandoned: number; readonly remaining: number }> {
+    if (!this.config.enabled) return avatarOk({ abandoned: 0, remaining: 0 });
+    const clockMs = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.parse(this.now());
+    try {
+      this.ensureLeaseFenceSchema();
+      const rows = this.storage.controlDb.prepare(
+        "SELECT job_id, review_entered_at FROM sf_avatar_jobs WHERE review_state = 'indeterminate_review' ORDER BY created_at ASC",
+      ).all();
+      let abandoned = 0;
+      let remaining = 0;
+      const quarantineMs = this.config.indeterminateReviewQuarantineMs;
+      for (const row of rows) {
+        const jobId = String(row.job_id);
+        const enteredRaw = row.review_entered_at === null || row.review_entered_at === undefined ? "" : String(row.review_entered_at);
+        const enteredMs = Date.parse(enteredRaw);
+        if (!Number.isFinite(enteredMs) || clockMs - enteredMs < quarantineMs) {
+          remaining += 1;
+          continue;
+        }
+        const now = new Date(clockMs).toISOString();
+        const did = this.store.runInTx(() => {
+          const job = this.store.getJob(jobId);
+          if (!job) return false;
+          const review = this.getJobReviewTx(jobId);
+          if (review.reviewState !== "indeterminate_review") return false;
+          const traceId = this.trace("avatar-quarantine");
+          const ev = this.storage.appendEvent({
+            type: "avatar.job.abandoned_quarantined",
+            actor: { kind: "plugin", id: "avatar-relay" },
+            subject: { kind: "avatar_job", id: jobId },
+            payload: {
+              jobId, endpointId: job.endpointId, status: "abandoned_quarantined", errorCode: "ABANDONED_QUARANTINED",
+              reviewEnteredAt: enteredRaw, quarantineMs, neverAutoRetry: true,
+            },
+            refs: [{ kind: "avatar_job", id: jobId }, { kind: "avatar_endpoint", id: job.endpointId }],
+            traceId, causeEventId: job.lastEventId,
+          });
+          this.storage.controlDb.prepare(
+            "UPDATE sf_avatar_jobs SET review_state = 'abandoned_quarantined', error_code = 'ABANDONED_QUARANTINED', error_detail = ?, last_event_id = ?, updated_at = ?, row_version = row_version + 1 WHERE job_id = ? AND review_state = 'indeterminate_review'",
+          ).run(`quarantined review abandoned after ${quarantineMs}ms without resolution; never auto-rerun`, ev.eventId, now, jobId);
+          this.audit({
+            actorKind: "plugin", actorId: "avatar-relay", action: "avatar.worker.abandoned_quarantined",
+            targetKind: "avatar_job", targetId: jobId, decision: "allow",
+            reason: `quarantineMs=${quarantineMs} reviewEnteredAt=${enteredRaw}`,
+            traceId, eventId: ev.eventId, onBehalfOf: null, recordedBy: "relay:avatar", delegationRef: jobId,
+          });
+          return true;
+        });
+        if (did) abandoned += 1;
+        else remaining += 1;
+      }
+      return avatarOk({ abandoned, remaining });
+    } catch (err) {
+      return this.mapError(err);
+    }
+  }
+
+  /** Read-only queue of review jobs ("执行异常待核对") for the owner inbox / diagnostics. */
+  listIndeterminateReviewJobs(): AvatarResult<{ readonly items: readonly AvatarIndeterminateReviewJobView[] }> {
+    try {
+      this.ensureLeaseFenceSchema();
+      const rows = this.storage.controlDb.prepare(
+        "SELECT job_id, review_state, review_entered_at FROM sf_avatar_jobs WHERE review_state IN ('indeterminate_review', 'abandoned_quarantined') ORDER BY COALESCE(review_entered_at, created_at) ASC",
+      ).all();
+      const items: AvatarIndeterminateReviewJobView[] = [];
+      for (const row of rows) {
+        const job = this.store.getJob(String(row.job_id));
+        if (!job) continue;
+        const reviewState = String(row.review_state) === "abandoned_quarantined" ? "abandoned_quarantined" : "indeterminate_review";
+        items.push({
+          job,
+          endpoint: this.store.getEndpoint(job.endpointId),
+          reviewState,
+          reviewEnteredAt: row.review_entered_at === null || row.review_entered_at === undefined ? null : String(row.review_entered_at),
+        });
+      }
+      return avatarOk({ items });
+    } catch (err) {
+      return this.mapError(err);
+    }
+  }
+
+  private async withEvidenceTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      return await Promise.race([
+        promise,
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => reject(Object.assign(new Error("EVIDENCE_QUERY_TIMEOUT"), { code: "EVIDENCE_QUERY_TIMEOUT" })), timeoutMs);
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  /**
+   * Applies a validated terminal outbox supplied by an evidence reader through the normal
+   * `recordWorkerFinal` path (so epoch/token/retired checks and audit remain authoritative).
+   */
+  private applyRecoveredTerminalEvidence(
+    job: AvatarJobRecord,
+    endpoint: AvatarEndpointRecord,
+    evidence: AvatarRemoteJobEvidence,
+  ): boolean {
+    const outbox = evidence.outbox;
+    if (!outbox || typeof outbox !== "object" || Array.isArray(outbox)) return false;
+    if (typeof evidence.outboxRaw === "string" && typeof evidence.outboxSha256 === "string" && evidence.outboxSha256.length > 0) {
+      const actual = "sha256:" + createHash("sha256").update(Buffer.from(evidence.outboxRaw, "utf8")).digest("hex");
+      const expected = evidence.outboxSha256.startsWith("sha256:") ? evidence.outboxSha256 : `sha256:${evidence.outboxSha256}`;
+      if (actual !== expected) return false;
+    }
+    if (outbox.protocolVersion !== 2 || outbox.jobId !== job.jobId || outbox.endpointId !== endpoint.endpointId) return false;
+    if (outbox.idempotencyKey !== job.idempotencyKey) return false;
+    const outboxToken = Number(outbox.fencingToken);
+    if (!Number.isInteger(outboxToken)) return false;
+    const status = String(outbox.status ?? "");
+    if (!["completed", "needs_local", "failed", "cancelled", "interrupted"].includes(status)) return false;
+    let fresh = this.store.getJob(job.jobId);
+    if (!fresh) return false;
+    if (fresh.status === "dispatched") {
+      const claimToken = Number(evidence.claim?.fencingToken);
+      if (!Number.isInteger(claimToken) || claimToken !== outboxToken) return false;
+      const claimed = this.claimJob(fresh.jobId, {
+        fencingToken: claimToken,
+        leaseOwner: String(evidence.claim?.workerId ?? "recovered-worker").slice(0, 128),
+      });
+      if (!claimed.ok) return false;
+      fresh = this.store.getJob(fresh.jobId);
+      if (!fresh) return false;
+    }
+    const remoteSessionId = typeof outbox.remoteSessionId === "string" && outbox.remoteSessionId.trim().length > 0
+      && (status === "completed" || status === "needs_local")
+      ? outbox.remoteSessionId.trim().slice(0, 128) : undefined;
+    const resultJson: Record<string, unknown> = {
+      recoveredFromRemoteOutbox: true,
+      outboxSha256: evidence.outboxSha256 ?? null,
+      exitCode: outbox.exitCode ?? null,
+      durationMs: outbox.durationMs ?? null,
+      finalizedAt: outbox.finalizedAt ?? null,
+    };
+    const manifestHash = typeof outbox.bridgeManifestHash === "string" && outbox.bridgeManifestHash.length > 0
+      ? outbox.bridgeManifestHash
+      : (typeof outbox.manifestHash === "string" ? outbox.manifestHash : "");
+    const res = this.recordWorkerFinal(fresh.jobId, {
+      fencingToken: outboxToken,
+      status: status as "completed" | "needs_local" | "failed" | "cancelled" | "interrupted",
+      resultPreview: typeof outbox.finalText === "string" ? outbox.finalText : "",
+      resultJson,
+      ...(typeof outbox.errorCode === "string" && outbox.errorCode ? { errorCode: outbox.errorCode } : {}),
+      ...(typeof outbox.errorDetail === "string" && outbox.errorDetail ? { errorDetail: outbox.errorDetail } : {}),
+      ...(remoteSessionId ? { remoteSessionId } : {}),
+      ...(status === "needs_local" ? {
+        deferredRequestIds: Array.isArray(outbox.deferredRequestIds) ? outbox.deferredRequestIds as readonly string[] : [],
+        expectedCount: Number(outbox.expectedCount),
+        manifestHash,
+        bridgeManifest: outbox.bridgeManifest,
+      } : {}),
+    });
+    return res.ok;
+  }
+
+  private recoverJobsWithoutEvidenceSync(
+    jobs: readonly AvatarJobRecord[],
+    nowMs: number,
+    abandonedQuarantined: number,
+  ): AvatarStartupRecoverySummary {
     let scanned = 0;
     let marked = 0;
     let retryable = 0;
-    try {
-      const jobs = this.store.listJobsByStatuses(["dispatched", "running", "finalizing"]);
-      for (const job of jobs) {
-        scanned += 1;
-        const outbox = this.store.getJobDispatchOutbox(job.jobId);
-        if (job.status === "dispatched" && outbox && (outbox.state === "queued" || outbox.state === "sent")) {
-          retryable += 1;
-          continue;
-        }
-        const res = this.markJobIndeterminate(job.jobId, { reason: "LOCAL_RESTART_RESULT_UNKNOWN" });
-        if (res.ok) marked += 1;
+    for (const job of jobs) {
+      scanned += 1;
+      const outbox = this.store.getJobDispatchOutbox(job.jobId);
+      if (job.status === "dispatched" && outbox && (outbox.state === "queued" || outbox.state === "sent")) {
+        retryable += 1;
+        continue;
       }
-      return avatarOk({ scanned, markedIndeterminate: marked, retryable });
+      const res = this.markJobIndeterminateReview(job.jobId, { reason: "LOCAL_RESTART_EVIDENCE_UNAVAILABLE", nowMs });
+      if (res.ok) marked += 1;
+    }
+    return {
+      scanned, markedIndeterminate: marked, retryable, completed: 0, reattached: 0,
+      indeterminateReview: marked, abandonedQuarantined, evidenceErrors: 0,
+    };
+  }
+
+  private async recoverJobsWithEvidenceAsync(
+    jobs: readonly AvatarJobRecord[],
+    nowMs: number,
+    abandonedQuarantined: number,
+    reader: AvatarRemoteEvidenceReader | undefined,
+    relayPoller: ((input: { job: AvatarJobRecord; endpoint: AvatarEndpointRecord }) => Promise<{ ok?: boolean; action?: string; status?: string; code?: string; message?: string }>) | null,
+  ): Promise<AvatarStartupRecoverySummary> {
+    let scanned = 0;
+    let marked = 0;
+    let retryable = 0;
+    let completed = 0;
+    let reattached = 0;
+    let evidenceErrors = 0;
+    const timeoutMs = this.config.recoveryEvidenceTimeoutMs;
+    for (const job of jobs) {
+      scanned += 1;
+      const outbox = this.store.getJobDispatchOutbox(job.jobId);
+      if (job.status === "dispatched" && outbox && (outbox.state === "queued" || outbox.state === "sent")) {
+        retryable += 1;
+        continue;
+      }
+      const freshJob = this.store.getJob(job.jobId) ?? job;
+      const endpoint = this.store.getEndpoint(freshJob.endpointId);
+      let outcome: "completed" | "reattached" | "review" = "review";
+      let reason = "LOCAL_RESTART_EVIDENCE_UNAVAILABLE";
+      if (endpoint) {
+        try {
+          if (reader) {
+            const evidence = await this.withEvidenceTimeout(
+              Promise.resolve().then(() => reader.readJobEvidence({ job: freshJob, endpoint })), timeoutMs,
+            );
+            const state = evidence && typeof evidence === "object" ? evidence.state : "unknown";
+            if (state === "still_running") {
+              let attached = true;
+              if (freshJob.status === "dispatched" && evidence && evidence.claim && Number.isInteger(Number(evidence.claim.fencingToken))) {
+                const claimed = this.claimJob(freshJob.jobId, {
+                  fencingToken: Number(evidence.claim.fencingToken),
+                  leaseOwner: String(evidence.claim.workerId ?? "recovered-worker").slice(0, 128),
+                });
+                attached = claimed.ok;
+              }
+              if (attached) outcome = "reattached";
+              else reason = "RECOVERY_CLAIM_REJECTED";
+            } else if (state === "terminal_result" && evidence && evidence.outbox) {
+              const applied = this.applyRecoveredTerminalEvidence(freshJob, endpoint, evidence);
+              if (applied) outcome = "completed";
+              else reason = "RECOVERY_TERMINAL_EVIDENCE_INVALID";
+            } else {
+              reason = evidence && typeof evidence.reason === "string" && evidence.reason.length > 0
+                ? evidence.reason.slice(0, 200) : `RECOVERY_EVIDENCE_${String(state).toUpperCase()}`;
+            }
+          } else if (relayPoller) {
+            const poll = await this.withEvidenceTimeout(
+              Promise.resolve().then(() => relayPoller({ job: freshJob, endpoint })), timeoutMs,
+            );
+            const after = this.store.getJob(freshJob.jobId) ?? freshJob;
+            if (poll && poll.ok === true && poll.action === "finalized") {
+              outcome = "completed";
+            } else if (poll && poll.ok === true && (poll.action === "claimed" || poll.action === "finalizing")) {
+              outcome = "reattached";
+            } else if (poll && poll.ok === true && poll.action === "indeterminate") {
+              reason = `RECOVERY_RELAY_INDETERMINATE:${poll.code ?? "result_unknown"}`.slice(0, 200);
+            } else if (poll && poll.ok === true && after.status === "finalizing") {
+              outcome = "reattached";
+            } else {
+              reason = `RECOVERY_RELAY_${String(poll?.code ?? poll?.action ?? "WAITING").toUpperCase()}`.slice(0, 200);
+              evidenceErrors += 1;
+            }
+          }
+        } catch (err) {
+          evidenceErrors += 1;
+          const code = (err as { code?: unknown } | null)?.code;
+          reason = code === "EVIDENCE_QUERY_TIMEOUT" ? "RECOVERY_EVIDENCE_TIMEOUT" : "RECOVERY_EVIDENCE_QUERY_FAILED";
+        }
+      }
+      if (outcome === "completed") {
+        completed += 1;
+        continue;
+      }
+      if (outcome === "reattached") {
+        reattached += 1;
+        continue;
+      }
+      const res = this.markJobIndeterminateReview(freshJob.jobId, { reason, nowMs });
+      if (res.ok) marked += 1;
+    }
+    return {
+      scanned, markedIndeterminate: marked, retryable, completed, reattached,
+      indeterminateReview: marked, abandonedQuarantined, evidenceErrors,
+    };
+  }
+
+  /**
+   * Startup reconciliation (no auto-replay).
+   *  - Jobs in indeterminate_review past the quarantine window become abandoned_quarantined.
+   *  - Never-claimed dispatched jobs whose outbox is still queued/sent stay deliverable.
+   *  - For claimed/running/finalizing jobs remote evidence is checked FIRST when a relay poller or
+   *    an injected evidence reader exists: a terminal outbox is recovered through the normal final
+   *    path (completed etc.); evidence of a live claim reattaches the job to the runtime poller;
+   *    absent/unknown/contradictory evidence parks the job in indeterminate_review, releasing its
+   *    write slots immediately. With no evidence source at all the review state is applied directly.
+   * Returns a Promise only when asynchronous remote evidence has to be queried.
+   */
+  recoverOnStartup(options: { readonly nowMs?: number; readonly evidenceReader?: AvatarRemoteEvidenceReader } = {}):
+    AvatarResult<AvatarStartupRecoverySummary> | Promise<AvatarResult<AvatarStartupRecoverySummary>> {
+    const empty: AvatarStartupRecoverySummary = {
+      scanned: 0, markedIndeterminate: 0, retryable: 0, completed: 0, reattached: 0,
+      indeterminateReview: 0, abandonedQuarantined: 0, evidenceErrors: 0,
+    };
+    if (!this.config.enabled) return avatarOk(empty);
+    const nowMs = Number.isFinite(Number(options?.nowMs)) ? Number(options.nowMs) : Date.parse(this.now());
+    let abandonedQuarantined = 0;
+    try {
+      this.ensureLeaseFenceSchema();
+      const swept = this.sweepIndeterminateReview(nowMs);
+      if (swept.ok) abandonedQuarantined = swept.data.abandoned;
+    } catch { /* sweep is retried on the next runner tick */ }
+    let jobs: AvatarJobRecord[];
+    try {
+      jobs = this.store.listJobsByStatuses(["dispatched", "running", "finalizing"]);
+    } catch (err) {
+      return this.mapError(err);
+    }
+    const reader = options?.evidenceReader ?? this.evidenceReader;
+    const relayPoller = this.relay && typeof (this.relay as unknown as { pollJob?: unknown }).pollJob === "function"
+      ? (this.relay as unknown as { pollJob(input: { job: AvatarJobRecord; endpoint: AvatarEndpointRecord }): Promise<{ ok?: boolean; action?: string; status?: string; code?: string; message?: string }> }).pollJob.bind(this.relay)
+      : null;
+    if (reader || relayPoller) {
+      return this.recoverJobsWithEvidenceAsync(jobs, nowMs, abandonedQuarantined, reader, relayPoller).then(
+        (summary) => avatarOk(summary),
+        (err) => this.mapError(err),
+      );
+    }
+    try {
+      return avatarOk(this.recoverJobsWithoutEvidenceSync(jobs, nowMs, abandonedQuarantined));
     } catch (err) {
       return this.mapError(err);
     }
@@ -3012,6 +3618,7 @@ export class AvatarService {
   applyBridgeLifecycle(nowMs?: number): AvatarResult<{ readonly expired: number; readonly needsLocal: number; readonly failed: number }> {
     if (!this.config.enabled) return avatarOk({ expired: 0, needsLocal: 0, failed: 0 });
     const nowClock = nowMs ?? Date.parse(this.now());
+    try { this.sweepIndeterminateReview(nowClock); } catch { /* retried next tick */ }
     const now = new Date(nowClock).toISOString();
     let expired = 0;
     const deadline = this.applyBridgeDeadlineTick(nowClock);
@@ -3995,6 +4602,7 @@ export class AvatarService {
     readonly now: string;
     readonly triggerKind: "resume_from_bridge" | "retry";
   }): { readonly job: AvatarJobRecord; readonly outbox: AvatarOutboxRecord; readonly resumeKey: string; readonly endpoint: AvatarEndpointRecord } {
+    this.ensureLeaseFenceSchema();
     const { parentJob, request, answerText, answerVersion, answerHash, childJobId, now } = params;
     const epFresh = this.store.getEndpoint(request.endpointId);
     if (!epFresh) throw new AvatarTxError("ENDPOINT_NOT_FOUND", "endpoint 不存在");
@@ -4055,6 +4663,7 @@ export class AvatarService {
       startedAt: null, finishedAt: null, lastEventId: null, rowVersion: 1, createdAt: now, updatedAt: now,
     };
     this.store.insertJob(child);
+    this.setJobFencingEpochTx(childJobId, this.getEndpointFencingEpochTx(child.endpointId));
     const outbox: AvatarOutboxRecord = {
       deliveryId: newId("avo"), topic: "job_dispatch", refId: childJobId, targetKind: "station_inbox",
       targetId: request.endpointId, state: "queued", attempt: 0, leaseOwner: null, leaseExpiresAt: null,
