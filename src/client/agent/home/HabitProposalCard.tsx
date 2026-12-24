@@ -2,7 +2,7 @@
  * 「她想养成的习惯」提案卡 — always stays `proposed` until explicit human click.
  * No timer or background tick ever mutates a proposal into an active rule.
  */
-import { useState, type ReactElement } from "react";
+import { useEffect, useRef, useState, type ReactElement } from "react";
 import { apiPost } from "../api.ts";
 import type { HabitProposalPayload } from "../types.ts";
 
@@ -23,18 +23,33 @@ export function HabitProposalCard(props: HabitProposalCardProps): ReactElement {
     readonly habitText: string;
   } | null>(null);
 
+  // Invalidate late replies even for A -> B -> A or an unmounted card.
+  const generation = useRef(0);
+  useEffect(() => {
+    setBusy(false);
+    setEditing(false);
+    setEditedText(proposal.habitText);
+    setErrorText("");
+    setLocalOverride(null);
+    return () => { generation.current += 1; };
+    // Keep a draft across refreshes of the same proposal.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [proposal.proposalId]);
+
   const status = localOverride?.status ?? proposal.status;
   const habitText = localOverride?.habitText ?? proposal.habitText;
   const isProposed = status === "proposed";
 
   const decide = async (action: "adopt" | "edit_adopt" | "reject"): Promise<void> => {
     if (busy) return;
+    const started = generation.current;
     setBusy(true);
     setErrorText("");
     try {
       const body: Record<string, unknown> = { proposalId: proposal.proposalId, action };
       if (action === "edit_adopt") body["editedText"] = editedText.trim() || habitText;
       const res = await apiPost<Partial<HabitProposalPayload> | null>(apiBase, "/home/producers/decide", body);
+      if (started !== generation.current) return;
       const nextStatus = typeof res?.status === "string" && res.status
         ? res.status
         : action === "reject"
@@ -49,9 +64,9 @@ export function HabitProposalCard(props: HabitProposalCardProps): ReactElement {
       setEditing(false);
       props.onDecided?.({ ...proposal, status: nextStatus, habitText: nextHabit }, action);
     } catch {
-      setErrorText("提交没有成功，提案仍保留待你拍板。");
+      if (started === generation.current) setErrorText("提交没有成功，提案仍保留待你拍板。");
     } finally {
-      setBusy(false);
+      if (started === generation.current) setBusy(false);
     }
   };
 

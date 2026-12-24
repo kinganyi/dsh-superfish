@@ -39,14 +39,11 @@ export function DecisionControls(props: DecisionControlsProps): ReactElement {
     if (busy) return;
     setBusy("accept");
     setErrorText(null);
+    setInfoText(null);
+    setReceipt(null);
     try {
       const res = await api.postDecision({ krId: kr.krId, decision: "accept" });
-      const merged: KrCard = {
-        ...kr,
-        ...(res.kr ?? {}),
-        status: "accepted",
-      };
-      setReceipt(null);
+      const merged = { ...kr, ...res.kr };
       setRejectOpen(false);
       setInfoText("已通过验收");
       props.onKrChanged?.(merged, res);
@@ -59,27 +56,30 @@ export function DecisionControls(props: DecisionControlsProps): ReactElement {
 
   const handleRejectConfirm = async (): Promise<void> => {
     if (busy) return;
-    const finalReason = reason.trim() || "需要修改后再交付";
+    const finalReason = reason.trim();
+    if (!finalReason) return;
     setBusy("reject");
     setErrorText(null);
+    setInfoText(null);
+    setReceipt(null);
     try {
       const res = await api.postDecision({ krId: kr.krId, decision: "reject", reason: finalReason });
-      const merged: KrCard = {
-        ...kr,
-        ...(res.kr ?? {}),
-        status: "rejected",
-        rejectReason: res.kr?.rejectReason ?? finalReason,
-      };
-      setReceipt(
-        res.deliveryReceipt ?? {
-          queued: true,
-          deliveryState: "queued",
-          message: "已通过统一投递队列通知负责伙伴",
-        },
-      );
-      setInfoText(null);
+      let merged = { ...kr, ...res.kr, rejectReason: res.kr.rejectReason ?? finalReason };
       setRejectOpen(false);
       setReason("");
+      if (res.deliveryReceipt) {
+        setReceipt(res.deliveryReceipt);
+      } else {
+        setInfoText("结果已提交，投递状态待核实");
+        try {
+          const fresh = await api.getKrDetail(kr.krId);
+          if (fresh.kr.krId === kr.krId && fresh.kr.status === res.kr.status) {
+            merged = { ...merged, ...fresh.kr, rejectReason: fresh.kr.rejectReason ?? merged.rejectReason };
+          }
+        } catch {
+          // The validated decision is still authoritative even if this read failed.
+        }
+      }
       props.onKrChanged?.(merged, res);
     } catch (err) {
       setErrorText(err instanceof Error ? err.message : "退回请求失败，请重试");
@@ -92,6 +92,8 @@ export function DecisionControls(props: DecisionControlsProps): ReactElement {
     if (busy) return;
     setBusy("iterate");
     setErrorText(null);
+    setInfoText(null);
+    setReceipt(null);
     try {
       const res = await api.postDecision({ krId: kr.krId, decision: "iterate" });
       const newVersion = res.newVersion;
@@ -161,9 +163,11 @@ export function DecisionControls(props: DecisionControlsProps): ReactElement {
             aria-label="退回理由"
             data-testid={`reject-reason-${kr.krId}`}
             placeholder="写一句退回修改理由"
+            required
             value={reason}
             onChange={(e) => setReason(e.target.value)}
           />
+          {!reason.trim() ? <span role="status" style={{ fontSize: 15 }}>请填写退回原因</span> : null}
           <div style={{ display: "flex", flexWrap: "wrap", gap: 5 }}>
             {DEFAULT_REJECT_CHIPS.map((chip) => (
               <button
@@ -185,7 +189,7 @@ export function DecisionControls(props: DecisionControlsProps): ReactElement {
               type="button"
               className="sf-dl-btn sf-dl-btn-sm sf-dl-btn-danger"
               data-testid={`confirm-reject-${kr.krId}`}
-              disabled={busy !== null}
+              disabled={busy !== null || !reason.trim()}
               onClick={() => void handleRejectConfirm()}
             >
               确认退回
@@ -194,7 +198,7 @@ export function DecisionControls(props: DecisionControlsProps): ReactElement {
         </div>
       ) : null}
 
-      {infoText ? <div className="sf-dl-notice-ok" data-testid={`decision-notice-${kr.krId}`}>{infoText}</div> : null}
+      {infoText ? <div role="status" style={{ fontSize: 15 }} data-testid={`decision-notice-${kr.krId}`}>{infoText}</div> : null}
       {receipt ? (
         <div className="sf-dl-notice-ok" data-testid={`delivery-receipt-${kr.krId}`} role="status">
           <div>{receipt.message}</div>

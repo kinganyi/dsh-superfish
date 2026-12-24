@@ -241,6 +241,7 @@ export class ForwardService {
       body.note ?? "",
       body.sourceLabel ?? "",
       body.sourceSessionUid ?? "",
+      ...(body.immediateSend === true ? [true] : []),
     ]);
     return `auto_${stableSampleKey(`forward:${fingerprint}`)}`;
   }
@@ -300,7 +301,19 @@ export class ForwardService {
       const existing = this.db
         .prepare(`SELECT * FROM sf_forward_records WHERE request_id = ?`)
         .get(request.requestId) as ForwardRecordRow | undefined;
-      if (existing) return { ok: true as const, data: rowToResult(existing, true) };
+      if (existing) {
+        if (existing.kind !== request.kind
+          || (Number(existing.immediate_send) === 1) !== (request.immediateSend === true)
+          || existing.target_bot_id !== (request.targetBotId ?? null)
+          || existing.target_session_uid !== (request.targetSessionUid ?? null)
+          || existing.source_label !== (request.sourceLabel ?? null)
+          || existing.source_session_uid !== (request.sourceSessionUid ?? null)
+          || existing.text.replace(/\r\n?/g, "\n") !== request.text.replace(/\r\n?/g, "\n")
+          || (existing.note?.trim() ?? "") !== (request.note?.trim() ?? "")) {
+          return { ok: false as const, code: "FORWARD_REQUEST_CONFLICT", message: "转发内容或目标已变化，请重新发起转发" };
+        }
+        return { ok: true as const, data: rowToResult(existing, true) };
+      }
 
       const createdAt = this.now();
       const facts = readSourceFacts(this.db, request, createdAt);

@@ -958,7 +958,12 @@ export function HomeView(props: HomeViewProps): ReactElement {
 
         {/* Habit proposal card (3A step 8) — shown above chat when present */}
         {proposal ? (
-          <HabitProposalCard proposal={proposal} apiBase={apiBase} onDecided={(next) => setProposal(next)} />
+          <HabitProposalCard
+            key={proposal.proposalId}
+            proposal={proposal}
+            apiBase={apiBase}
+            onDecided={(next) => setProposal((current) => current?.proposalId === next.proposalId ? next : current)}
+          />
         ) : null}
 
         {/* 3A Step 4: Pinned projects */}

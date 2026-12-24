@@ -165,8 +165,25 @@ export function createDeliveryApi(apiBase?: string): DeliveryApi {
     postVerdict(input) {
       return post("/kr-annotations/verdict", input);
     },
-    postDecision(input) {
-      return post("/kr-decision", input);
+    async postDecision(input) {
+      const result = await post<KrDecisionResponse & { krId?: string }>("/kr-decision", input);
+      const status = result?.kr?.status;
+      const matches = input.decision === "accept" ? status === "accepted"
+        : input.decision === "reject" ? status === "rejected"
+        : status === "pending_acceptance" || status === "delivered";
+      if (!matches || (result.krId !== undefined && result.krId !== input.krId)
+        || (result.kr.krId !== undefined && result.kr.krId !== input.krId)) {
+        throw new DeliveryApiError("DECISION_RESULT_INVALID", "返回的成果或状态不符，请刷新后核实");
+      }
+      const receipt = result.deliveryReceipt;
+      if (receipt !== undefined && (!receipt || typeof receipt.queued !== "boolean"
+        || typeof receipt.deliveryState !== "string" || !receipt.deliveryState.trim()
+        || typeof receipt.message !== "string" || !receipt.message.trim()
+        || (!receipt.queued && ["host_queued", "queued"].includes(receipt.deliveryState)))) {
+        const { deliveryReceipt: _invalid, ...withoutReceipt } = result;
+        return withoutReceipt;
+      }
+      return result;
     },
     getAssetDirectory(projectKey = DEFAULT_SAMPLE1_PROJECT_KEY, signal) {
       return request<{ items: AssetDirEntry[] }>(
