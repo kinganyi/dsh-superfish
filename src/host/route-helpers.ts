@@ -527,10 +527,24 @@ export function readVerifiedOwnerContext(rctx: unknown): Readonly<VerifiedOwnerC
   return VERIFIED_OWNER_CTX.get(rctx as object);
 }
 
+/**
+ * Resolve the authenticated human principal id from a peer that passed the isOwner gate.
+ *
+ * DSH 0.4.0-alpha.1's built-in owner principal has NO `id` field: `PrincipalMap.owner`
+ * in packages/typert/protocol/src/types.ts:455-458 is exactly `{ readonly kind: 'owner' }`
+ * and the real browser owner peer is created as
+ * `new Peer(ctx, { principal: { kind: 'owner' } })` in
+ * packages/client/connection/src/rpc-host.ts:81. For that standard owner principal the
+ * canonical human principal id is the protocol-conventional literal "owner".
+ *
+ * If a caller-supplied string `principal.id` does exist, trim/non-empty/NON_HUMAN_ACTOR_ID_RE
+ * still apply; empty, non-string or bot-like ids fail closed.
+ */
 function verifiedPrincipalIdFromPeer(peer: WebServerPeerLike | undefined, isOwner: boolean): string | null {
   if (!isOwner || peer === undefined) return null;
   if (peer.principal?.kind !== "owner") return null;
   const raw = peer.principal.id;
+  if (raw === undefined) return "owner";
   if (typeof raw !== "string") return null;
   const principalId = raw.trim();
   if (principalId.length === 0 || NON_HUMAN_ACTOR_ID_RE.test(principalId)) return null;

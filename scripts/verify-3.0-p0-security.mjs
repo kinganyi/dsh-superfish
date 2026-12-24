@@ -400,6 +400,33 @@ export async function runSecT02(options = {}) {
     details.tsExpectErrorGuards = typeGuards;
     if (typeGuards < 6) throw new Error("compile-time EngineForTools/EngineForPanel @ts-expect-error guard missing");
 
+    // DSH 0.4.0-alpha.1 real-shape owner peer: PrincipalMap.owner has only `kind` and no id
+    // (packages/typert/protocol/src/types.ts:455-458; rpc-host.ts:81 new Peer(ctx, { principal: { kind: 'owner' } })).
+    const dshOwnerRoute = m.createRouteContext({
+      req: {}, res: {}, peer: { id: "peer_test_1", principal: { kind: "owner" } },
+      method: "POST", subpath: "/companion/tool-capabilities/owner/requests/x/allow",
+      seg: [], sp: new URLSearchParams(), isOwner: true, startedMs: Date.now(), deps: { engine: {}, outbox: {} },
+    });
+    const dshOwnerRequire = dshOwnerRoute.requireOwner();
+    const dshOwnerCtx = m.readVerifiedOwnerContext(dshOwnerRoute);
+    details.dshOwnerRequireOwner = dshOwnerRequire;
+    details.dshOwnerPrincipalId = dshOwnerCtx ? dshOwnerCtx.principalId : null;
+    if (dshOwnerRequire !== true || !dshOwnerCtx || dshOwnerCtx.principalId !== "owner") {
+      throw new Error(`DSH built-in owner peer without principal.id was rejected: requireOwner=${String(dshOwnerRequire)} principalId=${String(details.dshOwnerPrincipalId)}`);
+    }
+    for (const badPrincipal of [{ kind: "owner", id: "bot_123" }, { kind: "guest" }, { kind: "owner", id: "" }]) {
+      const badRes = { writeHead() {}, end() {} };
+      const badRoute = m.createRouteContext({
+        req: {}, res: badRes, peer: { id: "peer_test_1", principal: badPrincipal },
+        method: "POST", subpath: "/x", seg: [], sp: new URLSearchParams(), isOwner: true,
+        startedMs: Date.now(), deps: { engine: {}, outbox: {} },
+      });
+      const passed = badRoute.requireOwner();
+      if (passed !== false || m.readVerifiedOwnerContext(badRoute) !== undefined) {
+        throw new Error(`bad principal shape was accepted: ${JSON.stringify(badPrincipal)}`);
+      }
+    }
+
     env = await newEnv(root);
     const submit = env.service.submit({
       capabilityId: env.builtinId, scope: SCOPE, callId: "call-t02-1", agentId: "agent-t02", sessionId: "sess-t02",
@@ -449,6 +476,19 @@ export async function runSecT02(options = {}) {
     if (again.ok || again.code !== "TICKET_ALREADY_SETTLED") throw new Error(`second submit not rejected: ${JSON.stringify(again)}`);
     const cmds = Number(env.db.prepare("SELECT COUNT(*) AS n FROM sf_capability_execution_commands WHERE ticket_id=?").get(ticketId).n);
     if (cmds !== 1) throw new Error(`expected exactly 1 command after legit allow + replay, got ${cmds}`);
+    // The no-id DSH owner route must drive a real ticket signing/consumption flow end-to-end.
+    const dshSubmit = env.service.submit({
+      capabilityId: env.builtinId, scope: SCOPE, callId: "call-t02-dsh-owner", agentId: "agent-t02", sessionId: "sess-t02-dsh",
+    });
+    if (!dshSubmit.ok) throw new Error(`dsh owner submit failed: ${dshSubmit.code}`);
+    const dshDecision = env.service.decideFromAuthenticatedOwnerRoute(dshOwnerRoute, dshSubmit.data.requestId, "allow");
+    details.dshOwnerDecisionOk = dshDecision.ok;
+    if (!dshDecision.ok) throw new Error(`dsh owner decision failed: ${dshDecision.code}`);
+    const dshRow = env.db.prepare("SELECT status, human_actor_id FROM sf_capability_approval_tickets WHERE id=?").get(dshSubmit.data.requestId);
+    details.dshOwnerHumanActorId = String(dshRow.human_actor_id);
+    if (dshRow.status !== "consumed" || String(dshRow.human_actor_id) !== "owner") {
+      throw new Error(`dsh owner flow did not bind human_actor_id=owner: ${JSON.stringify(dshRow)}`);
+    }
     return passResult("SEC-T02", details);
   } catch (error) {
     return failResult("SEC-T02", details, error);
@@ -1083,6 +1123,13 @@ export async function runSelfTest(options = {}) {
     mutateSandboxFile(dir, "src/app/companion-capability-grant-request-service.ts",
       "this.ticketStore.closePendingTicket(requestId, \"REQUEST_ABORTED\", { nowIso: now.iso })",
       "this.ticketStore.closePendingTicket(requestId, \"OWNER_CANCELLED\", { nowIso: now.iso })");
+  });
+
+  // M7: require a string principal.id again -> the real DSH owner peer (no id) must be refused.
+  await attempt("owner-principal-id-required-again", "SEC-T02", async (dir) => {
+    mutateSandboxFile(dir, "src/host/route-helpers.ts",
+      "  if (raw === undefined) return \"owner\";",
+      "  if (raw === undefined) return null;");
   });
 
   // M6: drop the approval-ticket INSERT guard trigger in a sandbox DB -> direct consumed INSERT succeeds.

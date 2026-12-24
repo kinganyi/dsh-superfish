@@ -14,6 +14,14 @@ import { join } from "node:path";
 import { openSqlite } from "../src/storage/sqlite-engine.ts";
 import { ensureMigrations } from "../src/storage/migrator.ts";
 import { ApprovalTicketStore } from "../src/storage/approval-ticket-store.ts";
+import { createRouteContext, readVerifiedOwnerContext } from "../src/host/route-helpers.ts";
+import { CompanionCapabilityRegistryStore } from "../src/storage/companion-capability-registry-store.ts";
+import { CompanionCapabilityInvocationStore } from "../src/storage/companion-capability-invocation-store.ts";
+import { CompanionCapabilityGrantStore } from "../src/storage/companion-capability-grant-store.ts";
+import { CompanionCapabilityGrantRequestStore } from "../src/storage/companion-capability-grant-request-store.ts";
+import { CompanionCapabilityGateway } from "../src/app/companion-capability-gateway.ts";
+import { CompanionCapabilityGrantRequestService } from "../src/app/companion-capability-grant-request-service.ts";
+import { registerCompanionBuiltinCapabilities } from "../src/app/companion-capability-builtin.ts";
 import {
   runP0BuiltInSecurityCases,
   runSecT01,
@@ -128,4 +136,87 @@ describe("v3-wp3 P0 security · SEC-T01..05 / SEC-T13 built-in gates", () => {
     expect(results.map((r) => r.caseId)).toEqual(["SEC-T01", "SEC-T02", "SEC-T03", "SEC-T04", "SEC-T05", "SEC-T13"]);
     expect(results.every((r) => r.status === "pass")).toBe(true);
   }, 180_000);
+});
+
+describe("v3-wp3 P0 security · DSH 0.4.0-alpha.1 built-in owner principal has no id", () => {
+  function dshOwnerRoute(principal: Record<string, unknown>) {
+    return createRouteContext({
+      req: {},
+      res: { writeHead() {}, end() {} },
+      peer: { id: "peer_test_1", principal },
+      method: "POST",
+      subpath: "/companion/tool-capabilities/owner/requests/x/allow",
+      seg: [],
+      sp: new URLSearchParams(),
+      isOwner: true,
+      startedMs: Date.now(),
+      deps: { engine: {}, outbox: {} },
+    });
+  }
+
+  it("accepts the real DSH shape {id:'peer_test_1', principal:{kind:'owner'}} (no principal.id) and brands it principalId 'owner'", () => {
+    const rctx = dshOwnerRoute({ kind: "owner" });
+    expect(Object.prototype.hasOwnProperty.call((rctx.peer as { principal: object }).principal, "id")).toBe(false);
+    expect(rctx.requireOwner()).toBe(true);
+    const verified = readVerifiedOwnerContext(rctx);
+    expect(verified).toBeTruthy();
+    expect(verified?.principalId).toBe("owner");
+    expect(verified?.authSource).toBe("http.requireOwner");
+  });
+
+  it("rejects bot id / guest kind / empty id owner principals and records no WeakMap entry", () => {
+    for (const bad of [{ kind: "owner", id: "bot_123" }, { kind: "guest" }, { kind: "owner", id: "" }]) {
+      const rctx = dshOwnerRoute(bad as Record<string, unknown>);
+      expect(rctx.requireOwner()).toBe(false);
+      expect(readVerifiedOwnerContext(rctx)).toBeUndefined();
+    }
+  });
+
+  it("drives a real ticket issue -> consume -> command flow with the no-id DSH owner route", () => {
+    const db = openSqlite(":memory:");
+    try {
+      ensureMigrations(db, "control");
+      db.exec(DDL);
+      const ownerId = "owner-dsh-shape";
+      const registry = new CompanionCapabilityRegistryStore(db, { ownerId });
+      const registered = registerCompanionBuiltinCapabilities(registry);
+      expect(registered.ok).toBe(true);
+      const cap = registry.listCapabilities()[0]!;
+      expect(registry.configureCapabilityOwner({
+        capabilityId: cap.id, enabled: true, allowAuto: false, allowedScopes: ["global:read"],
+      }).ok).toBe(true);
+      const invocations = new CompanionCapabilityInvocationStore(db, { ownerId });
+      const grants = new CompanionCapabilityGrantStore(db, { ownerId });
+      const gateway = new CompanionCapabilityGateway({
+        registryStore: registry,
+        invocationsStore: invocations,
+        grantsStore: grants,
+        handlers: { [cap.stableKey]: () => ({ service: "superfish", readOnly: true }) },
+      });
+      const requestStore = new CompanionCapabilityGrantRequestStore(db, { ownerId });
+      const service = new CompanionCapabilityGrantRequestService({
+        requestStore, grantStore: grants, registryStore: registry, gateway,
+        approvalTicketStore: new ApprovalTicketStore(db),
+      });
+      const submitted = service.submit({
+        capabilityId: cap.id, scope: "global:read", callId: "call-dsh-owner-1",
+        agentId: "agent-dsh-owner", sessionId: "sess-dsh-owner",
+      });
+      expect(submitted.ok).toBe(true);
+      const rctx = dshOwnerRoute({ kind: "owner" });
+      expect(rctx.requireOwner()).toBe(true);
+      const decided = service.decideFromAuthenticatedOwnerRoute(rctx, submitted.data.requestId, "allow");
+      expect(decided.ok).toBe(true);
+      const row = db.prepare(
+        "SELECT status, human_actor_id FROM sf_capability_approval_tickets WHERE id = ?",
+      ).get(submitted.data.requestId) as { status: string; human_actor_id: string };
+      expect(row.status).toBe("consumed");
+      expect(row.human_actor_id).toBe("owner");
+      expect(Number(db.prepare(
+        "SELECT COUNT(*) AS n FROM sf_capability_execution_commands WHERE ticket_id = ?",
+      ).get(submitted.data.requestId).n)).toBe(1);
+    } finally {
+      db.close();
+    }
+  });
 });
