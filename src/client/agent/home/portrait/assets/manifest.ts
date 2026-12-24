@@ -8,7 +8,7 @@
  * 本文件同时被前端组件与后端 `sample-v3-dispatch` 白名单路由引用，保持单源不漂移。
  */
 
-export type FinalAssetSourceType = 'owner-created' | 'ai-generated' | 'owner-provided' | 'oss-licensed';
+export type FinalAssetSourceType = 'owner-created';
 
 export interface FinalPortraitAssetEntry {
   readonly file: string;
