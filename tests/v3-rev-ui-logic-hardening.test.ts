@@ -1,11 +1,15 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { createElement as h } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { openSqlite, type SqlDatabase } from "../src/storage/sqlite-engine";
 import { ensureSample2Schema } from "../src/storage/placement-store";
 import { ForwardService } from "../src/app/forward-service";
 import { ForwardDialog } from "../src/client/forward/ForwardDialog";
+import { DecisionControls } from "../src/client/delivery/DecisionControls";
+import { DeliveryReader } from "../src/client/delivery/DeliveryReader";
+import { createDeliveryApi } from "../src/client/delivery/api";
+import type { DeliveryDetail, KrCard } from "../src/client/delivery/types";
 
 const databases: SqlDatabase[] = [];
 function memoryDb(): SqlDatabase {
@@ -107,5 +111,82 @@ describe("B1 · 转发操作与网络重试", () => {
     expect(service.submit(input)).toMatchObject({ ok: true, data: { mode: "placed_in_draft" } });
     expect(service.submit({ ...input, immediateSend: true })).toMatchObject({ ok: true, data: { mode: "sent_to_session" } });
     expect(promptSession).toHaveBeenCalledTimes(1);
+  });
+});
+const version = { versionId: "v3", label: "V3", snapshotUrl: "", createdAt: "", changeNote: "" };
+const kr: KrCard = {
+  krId: "review", title: "分镜", kind: "markdown", status: "pending_acceptance", streamId: "story",
+  streamName: "剧本", ownerAgentName: "编剧", versions: [version], currentVersionId: "v3", summaryText: "正文", annotationCount: 1,
+};
+const detail: DeliveryDetail = {
+  kr, activeVersion: version, annotations: [{
+    annotationId: "a", krId: kr.krId, versionId: "v3", kind: "text", author: "作者",
+    body: "开头缩短", mentions: [], createdAt: "", verifiedByOwner: true,
+  }],
+};
+
+describe("B2 · 声明、核对与投递分开显示", () => {
+  it("无其他版本、补取失败时均不推算；重试只显示真实声明，人工核对单独保留", async () => {
+    const fetch = vi.fn().mockRejectedValueOnce(new Error("断线")).mockResolvedValueOnce(reply({
+      ...detail, compareSummary: {
+        fromVersionLabel: "V3", toVersionLabel: "V4", declaredDoneCount: 0, declaredOpenCount: 1,
+        items: [{ annotationId: "a", body: "开头缩短", authorClaim: "open", verifiedByOwner: true }],
+      },
+    }));
+    vi.stubGlobal("fetch", fetch);
+    render(h(DeliveryReader, { detail }));
+    click("compare-v3-v4-btn");
+    expect(screen.getByText("暂无作者声明对比摘要")).toBeTruthy();
+    expect(screen.getByTestId("annotation-verified-a").textContent).toContain("已确认");
+    expect(screen.queryByTestId("compare-summary-banner")).toBeNull();
+    fireEvent.click(screen.getByText("重新获取"));
+    await screen.findByText("暂无作者声明对比摘要");
+    expect(screen.queryByTestId("compare-summary-banner")).toBeNull();
+    fireEvent.click(screen.getByText("重新获取"));
+    expect((await screen.findByTestId("compare-summary-banner")).textContent).toContain("作者声明已处理 0 条、未处理 1 条");
+    expect(screen.getByTestId("compare-verified-a").textContent).toContain("已确认");
+    expect(fetch).toHaveBeenCalledTimes(2);
+    click("reject-annotation-btn-a");
+    expect((screen.getByTestId("confirm-reject-annotation-a") as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("空白理由不能退回；缺回执只回读一次，不把退回当作通知", async () => {
+    const rejected = { ...kr, status: "rejected" };
+    const fetch = vi.fn().mockResolvedValueOnce(reply({ kr: rejected }))
+      .mockResolvedValueOnce(reply({ ...detail, kr: { ...rejected, title: "回读结果" } }));
+    vi.stubGlobal("fetch", fetch);
+    const onKrChanged = vi.fn();
+    render(h(DecisionControls, { kr, onKrChanged }));
+    click("open-reject-review");
+    change("reject-reason-review", "   ");
+    expect((screen.getByTestId("confirm-reject-review") as HTMLButtonElement).disabled).toBe(true);
+    click("confirm-reject-review");
+    expect(fetch).not.toHaveBeenCalled();
+    change("reject-reason-review", "  补齐镜头  ");
+    click("confirm-reject-review");
+    await screen.findByText("结果已提交，投递状态待核实");
+    await waitFor(() => expect(onKrChanged).toHaveBeenCalledTimes(1));
+    expect(onKrChanged.mock.calls[0][0]).toMatchObject({ title: "回读结果", status: "rejected" });
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(JSON.parse(fetch.mock.calls[0][1].body).reason).toBe("补齐镜头");
+    expect(fetch.mock.calls[1][0]).toContain("/kr-detail?krId=review");
+    expect(fetch.mock.calls[1][1].method).toBe("GET");
+    expect(screen.queryByTestId("delivery-receipt-review")).toBeNull();
+    expect(document.body.textContent).not.toMatch(/已通知|通知负责伙伴|已进入统一投递队列/);
+  });
+
+  it("空结果、错对象、未变更、未知或相反状态均不能报告验收成功", async () => {
+    const api = createDeliveryApi();
+    for (const data of [null, {}, { kr }, { kr: { status: "other" } }, { kr: { status: "rejected" } },
+      { kr: { krId: "other", status: "accepted" } }, { krId: "other", kr: { status: "accepted" } }]) {
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(reply(data)));
+      await expect(api.postDecision({ krId: kr.krId, decision: "accept" })).rejects.toMatchObject({ code: "DECISION_RESULT_INVALID" });
+    }
+    const onKrChanged = vi.fn();
+    render(h(DecisionControls, { kr, onKrChanged }));
+    click("accept-kr-review");
+    await screen.findByRole("alert");
+    expect(onKrChanged).not.toHaveBeenCalled();
+    expect(screen.queryByText("已通过验收")).toBeNull();
   });
 });

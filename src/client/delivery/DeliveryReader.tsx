@@ -204,10 +204,11 @@ export function DeliveryReader(props: DeliveryReaderProps): ReactElement {
     if (!detail || versionId === detail.activeVersion.versionId) return;
     const localVer = detail.kr.versions.find((v) => v.versionId === versionId);
     if (localVer) {
-      setDetail((prev) => (prev ? { ...prev, activeVersion: localVer } : prev));
+      setDetail((prev) => (prev ? { ...prev, activeVersion: localVer, compareSummary: null } : prev));
     }
     setCountOverride(null);
     setComparing(false);
+    setCompareData(null);
     try {
       const fresh = await api.getKrDetail(detail.kr.krId, versionId);
       applyDetailToState(fresh, true);
@@ -256,54 +257,25 @@ export function DeliveryReader(props: DeliveryReaderProps): ReactElement {
     }
   };
 
-  const handleOpenCompare = async (): Promise<void> => {
+  const handleOpenCompare = async (retry = false): Promise<void> => {
     if (!detail || compareBusy) return;
-    if (comparing) {
+    if (comparing && !retry) {
       setComparing(false);
       return;
     }
-    if (detail.compareSummary) {
-      setCompareData(detail.compareSummary);
-      setComparing(true);
-      return;
-    }
-    if (compareData) {
-      setComparing(true);
-      return;
-    }
+    setComparing(true);
+    if (compareData) return;
+    const target = detail.kr.versions.find((v) => v.label === "V4") ?? detail.kr.versions.at(-1);
+    const alternate = target && target.versionId !== currentVersionId ? target.versionId : undefined;
+    if (!alternate && !retry) return;
     setCompareBusy(true);
     try {
-      const targetVersion =
-        detail.kr.versions.find((v) => v.label === "V4" && v.versionId !== detail.activeVersion.versionId)
-        ?? detail.kr.versions[detail.kr.versions.length - 1];
-      if (targetVersion && targetVersion.versionId !== detail.activeVersion.versionId) {
-        try {
-          const fresh = await api.getKrDetail(detail.kr.krId, targetVersion.versionId);
-          if (fresh.compareSummary) {
-            setCompareData(fresh.compareSummary);
-            setComparing(true);
-            return;
-          }
-        } catch {
-          // 落入本地推导兜底
-        }
+      const fresh = await api.getKrDetail(detail.kr.krId, alternate);
+      if (fresh.kr.krId === detail.kr.krId && (!alternate || fresh.activeVersion.versionId === alternate)) {
+        setCompareData(fresh.compareSummary ?? null);
       }
-      // 兜底：按现有批注生成对比结构（绝不自动置绿）
-      const derived: CompareSummary = {
-        fromVersionLabel: detail.kr.versions.find((v) => v.label === "V3")?.label ?? "V3",
-        toVersionLabel: targetVersion?.label ?? "V4",
-        items: annotations.map((a) => ({
-          annotationId: a.annotationId,
-          body: a.body,
-          authorClaim: a.verifiedByOwner ? "declared_done" : "open",
-          verifiedByOwner: a.verifiedByOwner,
-          ...(a.ownerVerdict ? { ownerVerdict: a.ownerVerdict } : {}),
-        })),
-        declaredDoneCount: annotations.filter((a) => a.verifiedByOwner).length,
-        declaredOpenCount: annotations.filter((a) => !a.verifiedByOwner).length,
-      };
-      setCompareData(derived);
-      setComparing(true);
+    } catch {
+      setCompareData(null);
     } finally {
       setCompareBusy(false);
     }
@@ -628,6 +600,15 @@ export function DeliveryReader(props: DeliveryReaderProps): ReactElement {
         {loadError ? <div className="sf-dl-notice-err" role="alert">{loadError}</div> : null}
 
         {/* V3 -> V4 版本对比采纳核对 */}
+        {comparing && !compareData ? (
+          <div className="sf-dl-panel" style={{ padding: 12, fontSize: 15 }}>
+            <span role="status">{compareBusy ? "正在获取对比摘要…" : "暂无作者声明对比摘要"}</span>{" "}
+            <button type="button" className="sf-dl-btn" style={{ fontSize: 15 }} disabled={compareBusy}
+              onClick={() => void handleOpenCompare(true)}>
+              重新获取
+            </button>
+          </div>
+        ) : null}
         {compareOpen && compareData ? (
           <div className="sf-dl-panel" data-testid="compare-panel" style={{ padding: 12, display: "flex", flexDirection: "column", gap: 10 }}>
             <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
@@ -738,12 +719,12 @@ export function DeliveryReader(props: DeliveryReaderProps): ReactElement {
                           type="button"
                           className="sf-dl-btn sf-dl-btn-sm sf-dl-btn-danger"
                           data-testid={`confirm-reject-annotation-${item.annotationId}`}
-                          disabled={verdictBusyId !== null}
+                          disabled={verdictBusyId !== null || !rejectNoteDraft.trim()}
                           onClick={() =>
                             void handleVerdict(
                               item.annotationId,
                               "rejected",
-                              rejectNoteDraft.trim() || "尚未改好，请继续修改",
+                              rejectNoteDraft.trim(),
                             )
                           }
                         >
@@ -776,6 +757,7 @@ export function DeliveryReader(props: DeliveryReaderProps): ReactElement {
         {/* 底部直接验收与退回 */}
         <div className="sf-dl-panel" style={{ padding: compact ? 10 : 12 }} data-testid="reader-decision-bar">
           <DecisionControls
+            key={detail.kr.krId}
             kr={{ ...detail.kr, annotationCount: displayCount }}
             {...(props.apiBase !== undefined ? { apiBase: props.apiBase } : {})}
             compact={compact}
