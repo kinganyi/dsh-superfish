@@ -494,6 +494,60 @@ describe("explicit time and lifecycle", () => {
     expect(x.events("stop_pending")).toHaveLength(1);
   });
 
+  it("enforces the shared budget when an adapter probe never answers", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(base);
+    const x = fixture();
+    await x.boot();
+    const late = Promise.withResolvers<AdapterProbe>();
+    x.probe.mockReturnValueOnce(late.promise);
+    const shutdown = x.service.stopAll(20);
+    await vi.advanceTimersByTimeAsync(19);
+    expect(x.stop).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await shutdown).toEqual({ ok: true });
+    expect(x.stop.mock.calls[0][1]).toEqual({ graceMs: 0 });
+    late.resolve(exited);
+    expect(await x.tick(21)).toMatchObject({ skipped: false, processed: 0 });
+    expect(x.events("stopped")).toHaveLength(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("never writes a late stop acknowledgement after shutdown returns pending", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(base);
+    const x = fixture();
+    await x.boot();
+    x.probe.mockResolvedValueOnce(idle);
+    const late = Promise.withResolvers<{ stopped: boolean; forced: boolean }>();
+    x.stop.mockReturnValueOnce(late.promise);
+    const shutdown = x.service.stopAll(25);
+    await vi.advanceTimersByTimeAsync(25);
+    expect(await shutdown).toEqual({ ok: false, code: "SHUTDOWN_PENDING" });
+    late.resolve({ stopped: true, forced: false });
+    await vi.advanceTimersByTimeAsync(1);
+    expect(x.events("stopped")).toHaveLength(0);
+    expect(x.unit().status).toBe("draining");
+    expect(await x.tick(26)).toMatchObject({ skipped: false, stopped: 1 });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("fences the follow-up stop when a takeover occurs while awaiting idle", async () => {
+    const x = fixture();
+    await x.boot();
+    x.service.drainUnit("u", 50, iso());
+    const pending = Promise.withResolvers<AdapterProbe>();
+    x.probe.mockReturnValueOnce(pending.promise);
+    const running = x.service.tick(ms(10));
+    const replacement = fixture(x.db, "B");
+    expect(replacement.service.acquireLeadership(iso(120_000), 1000)).toMatchObject({ epoch: 2 });
+    pending.resolve(idle);
+    expect(await running).toEqual(stale);
+    expect(x.stop).not.toHaveBeenCalled();
+    expect(x.unit().status).toBe("draining");
+    expect(await replacement.tick(120_001)).toMatchObject({ stopped: 1 });
+  });
+
   it("drains active units under one stopAll budget and cancels scheduled retries", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(base);

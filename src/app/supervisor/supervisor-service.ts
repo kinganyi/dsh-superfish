@@ -47,7 +47,20 @@ export class SupervisorService {
   private readonly stopping = new Set<string>();
   private readonly validateCwd?: (cwd: string) => boolean;
   private ticking = false;
-  private shuttingDown = false;
+  private shutdownClock?: () => number;
+  private get shuttingDown(): boolean { return this.shutdownClock !== undefined; }
+
+  /** Bound only the adapter await, never abandon a tick that can still write to a disposed DB. */
+  private async withinShutdown<T>(action: Promise<T>, deadline: number | null): Promise<T | undefined> {
+    if (!this.shutdownClock || deadline === null) return action;
+    const remaining = Math.max(0, deadline - this.shutdownClock());
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([action, new Promise<undefined>(resolve => {
+        timer = setTimeout(() => resolve(undefined), remaining);
+      })]);
+    } finally { clearTimeout(timer); }
+  }
 
   constructor(options: SupervisorOptions) {
     this.now = options.now ?? Date.now;
@@ -244,8 +257,10 @@ export class SupervisorService {
       if (u.handle) {
         const current = this.ledger.unit(u.unit_id);
         if (current.status !== "draining" || current.handle?.handleId !== u.handle.handleId) return "pending";
-        try { result = await this.adapters[u.adapter_kind].stop(u.handle, { graceMs }); }
-        catch { result = { stopped: false, forced: false }; }
+        try {
+          const stop = this.adapters[u.adapter_kind].stop(u.handle, { graceMs });
+          result = (await this.withinShutdown(stop, u.drain_deadline)) ?? { stopped: false, forced: false };
+        } catch { result = { stopped: false, forced: false }; }
       }
       return this.ledger.tx(f, () => {
         if (!result.stopped) {
@@ -265,15 +280,20 @@ export class SupervisorService {
       if (u.desired_state !== "running" || this.shuttingDown || u.next_retry_at == null || u.next_retry_at > f.ms) return "pending";
       return (await this.launch(f, u)).step;
     }
+    if (this.shuttingDown && u.status !== "draining") return "pending";
+    if (this.shutdownClock) f = { ...f, ms: Math.max(f.ms, this.shutdownClock()) };
     if (u.status === "draining" && (!u.handle || f.ms >= u.drain_deadline!)) {
       return this.close(f, u, 0, !!u.handle);
     }
     if (!u.handle || this.stopping.has(u.unit_id)) return "pending";
     this.ledger.check(f);
-    let probe: AdapterProbe;
-    try { probe = await this.adapters[u.adapter_kind].probe(u.handle); }
+    let probe: AdapterProbe | undefined;
+    try { probe = await this.withinShutdown(this.adapters[u.adapter_kind].probe(u.handle), u.drain_deadline); }
     catch { probe = { alive: false, state: "unreachable" }; }
+    if (this.shutdownClock) f = { ...f, ms: Math.max(f.ms, this.shutdownClock()) };
     this.ledger.check(f);
+    if (u.status === "draining" && (!probe || f.ms >= u.drain_deadline!)) return this.close(f, u, 0, true);
+    if (!probe) return "unreachable";
     if (u.status === "draining") {
       if (probe.alive && probe.state !== "idle") return "pending";
       return this.close(f, u, Math.min(1000, u.drain_deadline! - f.ms), false, probe.exitCode);
@@ -320,9 +340,10 @@ export class SupervisorService {
       const f = this.ledger.fence(start);
       if (!duration(timeoutMs)) throw new SupervisorFault("INVALID_ARGUMENT");
       if (this.shuttingDown) throw new SupervisorFault("SHUTDOWN_PENDING");
-      this.shuttingDown = true;
       const deadline = start + timeoutMs;
       const wallStart = Date.now();
+      const readClock = () => Math.max(this.now(), start + (Date.now() - wallStart));
+      this.shutdownClock = readClock;
       let ms = start;
       try {
         for (;;) {
@@ -331,23 +352,17 @@ export class SupervisorService {
             try { this.drain({ ...f, ms }, id, Math.max(0, deadline - ms)); }
             catch (error) { if (!(error instanceof SupervisorFault) || error.code !== "UNIT_BUSY") throw error; }
           }
-          const remaining = Math.max(0, deadline - ms);
-          let timer: ReturnType<typeof setTimeout> | undefined;
-          try {
-            const result = await Promise.race([
-              this.tick(ms),
-              new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new SupervisorFault("SHUTDOWN_PENDING")), remaining); }),
-            ]);
-            if (!result.ok) return result;
-          } finally { clearTimeout(timer); }
+          const result = await this.tick(ms);
+          if (!result.ok) return result;
           if (!this.ledger.activeIds().length) return { ok: true };
-          if (ms >= deadline) throw new SupervisorFault("SHUTDOWN_PENDING");
-          const readClock = () => Math.max(this.now(), start + Date.now() - wallStart);
+          if (ms >= deadline || (readClock() >= deadline && result.pending > 0 && result.stopped === 0)) {
+            throw new SupervisorFault("SHUTDOWN_PENDING");
+          }
           const wait = Math.min(25, deadline - readClock());
           if (wait > 0) await new Promise<void>(resolve => setTimeout(resolve, wait));
           ms = readClock();
         }
-      } finally { this.shuttingDown = false; }
+      } finally { this.shutdownClock = undefined; }
     } catch (error) { return failure(error); }
   }
 }
