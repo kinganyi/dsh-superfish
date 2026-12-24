@@ -53,7 +53,7 @@ import {
 } from "../domain/corpus-v3.ts";
 import { sha256Hex } from "../domain/hashing.ts";
 import { nextId, nowIso } from "../domain/ids.ts";
-import { redactCorpusText, redactMetaString } from "../domain/redact.ts";
+import { readCorpusTextSafe, redactCorpusText, redactMetaString } from "../domain/redact.ts";
 import {
   buildMatchPlan,
   ftsTerms,
@@ -317,13 +317,16 @@ function mapSearchHit(
   const sessionId = String(row.session_id ?? "");
   const loc = String(row.loc ?? "");
   const part = Number(row.part ?? 0);
-  const text = String(row.text ?? "");
+  // A cold hit reaches federated search as just a snippet. Clean the full historical
+  // text here, before the first cut; never rewrite the stored evidence.
+  const text = readCorpusTextSafe(String(row.text ?? ""));
+  const title = strOrNull(row.session_title);
   return {
     volumeId,
     segmentId: Number(row.id ?? 0),
     host,
     sessionId,
-    sessionTitle: strOrNull(row.session_title),
+    sessionTitle: title === null ? null : readCorpusTextSafe(title),
     loc,
     part,
     pointer: formatCorpusPointer(host, sessionId, loc, part),

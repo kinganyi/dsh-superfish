@@ -318,9 +318,9 @@ export class FederatedSearchStore {
             source: "corpus",
             authoritative: false, // KB-10 hard isolation!
             id: segIdStr,
-            title: String(r.session_title || `历史会话 ${hostSid.slice(0, 8)}`),
-            // P0-08 O4 second gate: never hand historical corpus plaintext to a caller.
-            snippet: readCorpusTextSafe(makeSnippet(String(r.text ?? ""))),
+            title: r.session_title ? readCorpusTextSafe(String(r.session_title)) : `历史会话 ${hostSid.slice(0, 8)}`,
+            // Redact before truncation so the cut cannot hide part of a credential from the matcher.
+            snippet: makeSnippet(readCorpusTextSafe(String(r.text ?? "")), 180),
             scopeLabel: `历史语料（参考）· ${String(r.host)} · ${String(r.role)}`,
             aiVisible: true,
             score: Math.abs(Number(r.rank ?? 0)),
@@ -361,7 +361,8 @@ export class FederatedSearchStore {
               source: "corpus",
               authoritative: false, // KB-10 hard isolation!
               provenanceKind: "corpus_segment",
-              snippet: readCorpusTextSafe(String(extra.snippet ?? "")),
+              title: readCorpusTextSafe(String(extra.title ?? "")),
+              snippet: makeSnippet(readCorpusTextSafe(String(extra.snippet ?? "")), 180),
             });
           }
           corpusHits.sort((a, b) => b.score - a.score);
