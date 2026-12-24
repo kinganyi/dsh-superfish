@@ -44,6 +44,7 @@ import {
 import { extractFrontmatterTags } from "../domain/frontmatter.ts";
 import { bodyHash, contentHash, sha256Hex } from "../domain/hashing.ts";
 import { nextId, nowIso } from "../domain/ids.ts";
+import { redactMemoryFieldsForPersistence } from "../domain/redact.ts";
 import {
   defaultDecayClassForMemoryKind,
   type MemoryDecayClass,
@@ -450,7 +451,18 @@ export class M3MemoryVaultStore {
         };
       }
     }
-    const hash = contentHash(input.title, input.body);
+    // P0-08 R3 last-line fallback: every path that reaches the single mem_entries INSERT
+    // (including storage-direct callers that bypass engine.writeMemory) is redacted here.
+    // The helper is idempotent: already-redacted text passes through byte-for-byte with count 0.
+    const redactedFields = redactMemoryFieldsForPersistence({
+      title: input.title,
+      body: input.body,
+      tags: input.tags,
+    });
+    const safeTitle = redactedFields.title;
+    const safeBody = redactedFields.body;
+    const safeTags = redactedFields.tags ?? [];
+    const hash = contentHash(safeTitle, safeBody);
     const entryId = nextId("memory");
     const now = nowIso();
     const traceId = input.traceId ?? nextId("trace");
@@ -497,7 +509,7 @@ export class M3MemoryVaultStore {
           }
           // Phase v2.7 (W3.2): tag inheritance — when superseding without explicit tags, carry
           // over the predecessor's tags so that refinement never silently drops graph coloring.
-          const explicitTags = input.tags ?? [];
+          const explicitTags = safeTags;
           if (explicitTags.length === 0) {
             const oldTagsJson = typeof oldEntry.tags_json === "string" ? oldEntry.tags_json.trim() : "";
             if (oldTagsJson.length > 2) inheritedTagsJson = oldTagsJson;
@@ -526,9 +538,9 @@ export class M3MemoryVaultStore {
               input.scopeKind,
               input.scopeId,
               input.kind,
-              input.title.trim(),
-              input.body,
-              inheritedTagsJson ?? JSON.stringify(input.tags ?? []),
+              safeTitle.trim(),
+              safeBody,
+              inheritedTagsJson ?? JSON.stringify(safeTags),
               JSON.stringify(input.sourceRefs ?? []),
               aiVisible,
               cleanSupersedesId,
@@ -587,7 +599,7 @@ export class M3MemoryVaultStore {
         }
 
         this.memoryDb.prepare("INSERT INTO mem_utility (entry_id) VALUES (?)").run(entryId);
-        this.indexMemoryEntry(entryId, input.title, input.body);
+        this.indexMemoryEntry(entryId, safeTitle, safeBody);
         return { status: "inserted", entryId, supersededId: cleanSupersedesId };
       },
     );

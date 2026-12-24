@@ -50,7 +50,7 @@ import type {
   VaultTagStatView,
 } from "./cognitive-graph.ts";
 import { verifyHashCaliber } from "./hashing.ts";
-import { redactMemoryFieldsForPersistence } from "./redact.ts";
+import { readCorpusTextSafe, redactMemoryFieldsForPersistence } from "./redact.ts";
 import { nextId, nowIso } from "./ids.ts";
 import { sampleSilentOutcomes, type SilentOutcomeCause } from "./outcome-sampling.ts";
 import type { ObservedSummary, UtilityScore } from "./function-scorecard.ts";
@@ -330,6 +330,12 @@ export interface CallAttributionOptions {
   readonly actorKind?: ActorKind;
   readonly humanApprovalVerified?: boolean;
   readonly attribution?: Partial<AttributionEnvelope>;
+}
+
+/** P0-09 O6: optional CAS expectations for `setMembershipRuntimeNode`. */
+export interface SetMembershipRuntimeNodeOptions extends CallAttributionOptions {
+  readonly expectedRuntimeNodeId?: string | null;
+  readonly expectedBindingEpoch?: number;
 }
 
 /**
@@ -9114,14 +9120,22 @@ export class SuperfishEngine {
         ...(extraCorpusHits.length > 0 ? { extraCorpusHits } : {}),
       });
       if (!res.ok) return errResult(res.code, res.message);
+      // P0-08 O4: corpus text is historical evidence and is never rewritten in place; the
+      // second gate is applied to every corpus hit that leaves the engine (snippet + title).
+      const safeHits = res.data.hits.map((h) =>
+        h.source === "corpus"
+          ? { ...h, snippet: readCorpusTextSafe(h.snippet), title: readCorpusTextSafe(h.title) }
+          : h,
+      );
+      const safeData = { ...res.data, hits: safeHits };
       if (coldWarnings.length > 0) {
         const mergedWarnings = [...new Set([...(res.data.warnings ?? []), ...coldWarnings])];
         return okResult({
-          ...res.data,
+          ...safeData,
           warnings: mergedWarnings,
         });
       }
-      return okResult(res.data);
+      return okResult(safeData);
     } catch (err) {
       return errResult("SEARCH_FAILED", err instanceof Error ? err.message : String(err));
     }
@@ -9895,6 +9909,8 @@ export class SuperfishEngine {
     readonly signalId: string;
     readonly distilledCaseId: string | null;
     readonly tasteTaskId?: string | null;
+    readonly redactedCount: number;
+    readonly notice?: string;
   }> {
     const attr = resolveAttributionEnvelope({
       actorKind: params.actorKind ?? "human",
@@ -9914,8 +9930,7 @@ export class SuperfishEngine {
       {
         actorId: attr.actorId,
         actorKind: attr.actorKind,
-        humanApprovalVerified:
-          admissionActorKind === "human" && params.humanApprovalVerified !== false,
+        humanApprovalVerified: params.humanApprovalVerified === true,
         attribution: attr,
       },
       {
@@ -9928,22 +9943,34 @@ export class SuperfishEngine {
         denyReason: `HUMAN_GATE_REQUIRED: 跨会话记忆准入仅限你本人签字（actorKind=${admissionActorKind}）`,
         recordedBy: attr.recordedBy,
         delegationRef: attr.delegationRef ?? undefined,
-        legacyAttributionSlots: true,
-        legacyKindOnly: true,
+        // P0-08 O7: never let the legacy bypass weaken this admission gate; the caller must
+        // carry a complete four-slot attribution and an explicit transport-verified flag.
+        forbidLegacyKindOnly: true,
       },
     );
     if (!admissionGate.ok) return admissionGate.result;
     try {
+      // P0-08 R3 defence in depth: pre-redact caller-supplied edit fields and the admission
+      // note here too, so the count/notice reflects what was scrubbed before storage adopts.
+      const preTitle = redactMemoryFieldsForPersistence({ title: params.editedTitle, tags: [] });
+      const preBody = redactMemoryFieldsForPersistence({ body: params.editedBody, tags: [] });
+      const preNote = redactMemoryFieldsForPersistence({ body: params.admissionNote, tags: [] });
+      const preRedactedCount = preTitle.redactedCount + preBody.redactedCount + preNote.redactedCount;
+      const safeEditedTitle = params.editedTitle !== undefined ? preTitle.title : undefined;
+      const safeEditedBody = params.editedBody !== undefined ? preBody.body : undefined;
+      const safeAdmissionNote = params.admissionNote !== undefined ? preNote.body : undefined;
       const beforeSnapshot = this.storage.getProposal(params.proposalId);
       const res = this.storage.adoptProposal({
         proposalId: params.proposalId,
-        editedTitle: params.editedTitle,
-        editedBody: params.editedBody,
+        editedTitle: safeEditedTitle,
+        editedBody: safeEditedBody,
         note: params.note,
-        admissionNote: params.admissionNote,
+        admissionNote: safeAdmissionNote,
         actorId: params.actorId,
       });
       if (!res.ok) return errResult(res.code, res.message);
+      const totalRedactedCount =
+        preRedactedCount + Number((res as unknown as { readonly redactedCount?: number }).redactedCount ?? 0);
 
       const originalTitle = beforeSnapshot?.title ?? res.proposal.title;
       const originalBody = beforeSnapshot?.body ?? res.proposal.body;
@@ -9963,7 +9990,7 @@ export class SuperfishEngine {
             action: res.wasEdited ? "evolution.edit_adopt" : "evolution.adopt",
             targetKind: "admission",
             targetId: params.proposalId,
-            reason: params.note ?? "human_decision",
+            reason: `${params.note ?? "human_decision"}${totalRedactedCount > 0 ? `,redactedCount=${String(totalRedactedCount)}` : ""}`,
           }),
           event: () => ({
             type: res.wasEdited ? "evolution.edit_adopted" : "evolution.adopted",
@@ -9973,7 +10000,7 @@ export class SuperfishEngine {
               wasEdited: res.wasEdited,
               signalId: res.signalId,
               distilledCaseId: res.distilledCaseId,
-              ...(params.admissionNote?.trim() ? { admissionNote: params.admissionNote.trim() } : {}),
+              ...(safeAdmissionNote?.trim() ? { admissionNote: safeAdmissionNote.trim() } : {}),
               ...(tasteTaskId ? { tasteTaskId } : {}),
             },
             refs: [
@@ -9988,7 +10015,7 @@ export class SuperfishEngine {
               action: "memory.written",
               targetKind: "memory",
               targetId: res.publishedEntryId,
-              reason: `scope=${res.proposal.scopeId} kind=${res.proposal.kind} via=admission:${params.proposalId}${res.wasEdited ? " edited" : ""}`,
+              reason: `scope=${res.proposal.scopeId} kind=${res.proposal.kind} via=admission:${params.proposalId}${res.wasEdited ? " edited" : ""}${totalRedactedCount > 0 ? `,redactedCount=${String(totalRedactedCount)}` : ""}`,
             },
           ],
         },
@@ -10037,6 +10064,8 @@ export class SuperfishEngine {
           signalId: res.signalId,
           distilledCaseId: res.distilledCaseId,
           tasteTaskId,
+          redactedCount: totalRedactedCount,
+          ...(totalRedactedCount > 0 ? { notice: "已对采纳内容中检测到的敏感信息进行脱敏处理" } : {}),
         },
         effects,
       );
@@ -12162,7 +12191,15 @@ export class SuperfishEngine {
 
   searchCorpusCascade(params: CorpusCascadeSearchPortParams): DomainResult<CorpusCascadeSearchPortResult> {
     try {
-      return okResult(this.storage.searchCorpusCascade(params));
+      const res = this.storage.searchCorpusCascade(params);
+      return okResult({
+        ...res,
+        hits: res.hits.map((h) => ({
+          ...h,
+          text: readCorpusTextSafe(h.text),
+          snippet: readCorpusTextSafe(h.snippet),
+        })),
+      });
     } catch (err) {
       return errResult("CORPUS_SEARCH_FAILED", err instanceof Error ? err.message : String(err));
     }
@@ -12176,7 +12213,13 @@ export class SuperfishEngine {
     try {
       const detail = this.storage.readCorpusSegmentWithContext(segmentId, volumeId, contextRadius);
       if (!detail) return errResult("CORPUS_SEGMENT_NOT_FOUND", `未找到语料片段：${String(segmentId)}`);
-      return okResult(detail);
+      const scrubDetail = (d: typeof detail.segment) => ({ ...d, text: readCorpusTextSafe(d.text) });
+      return okResult({
+        ...detail,
+        segment: scrubDetail(detail.segment),
+        before: detail.before.map(scrubDetail),
+        after: detail.after.map(scrubDetail),
+      });
     } catch (err) {
       return errResult("CORPUS_READ_FAILED", err instanceof Error ? err.message : String(err));
     }
@@ -13402,8 +13445,8 @@ export class SuperfishEngine {
     membershipId: string,
     rawNodeId: string | null,
     actorId: string,
-    options?: CallAttributionOptions,
-  ): DomainResult<SetMembershipRuntimeNodeResult> {
+    options?: SetMembershipRuntimeNodeOptions,
+  ): DomainResult<SetMembershipRuntimeNodeResult & { readonly bindingEpoch: number }> {
     const id = typeof membershipId === "string" ? membershipId.trim() : "";
     if (!id) return errResult("MEMBERSHIP_NOT_FOUND", "项目成员会话不存在");
     let nextNodeId: string | null;
@@ -13421,27 +13464,53 @@ export class SuperfishEngine {
     const attrCheck = validateAttributionEnvelope(attr);
     if (!attrCheck.ok) return errResult("INVALID_ATTRIBUTION", attrCheck.reason ?? "四格归属留痕校验失败");
     try {
-      const existing = this.storage.getProjectMembership(id);
-      if (!existing) return errResult("MEMBERSHIP_NOT_FOUND", `项目成员会话不存在：${id}`);
-      if (existing.status !== "active") return errResult("MEMBERSHIP_INACTIVE", `项目成员会话已停用：${id}`);
-      if (nextNodeId !== null) {
-        if (this.storage.getProjectStatusById(existing.projectId) === "archived") {
-          return errResult("PROJECT_ARCHIVED", `项目已归档，不能为成员会话绑定远端驻点：${existing.projectId}`);
+      const stationStore = (this.storage as unknown as {
+        m5Stations?: {
+          ensureBindingEpochColumn?: () => void;
+          getMembershipBindingEpoch?: (membershipId: string) => number;
+        };
+      }).m5Stations;
+      stationStore?.ensureBindingEpochColumn?.();
+      // P0-09 O6: read + expectation check + CAS update all live in ONE runControlTx; any
+      // concurrent switch loses the CAS instead of overwriting the winner.
+      const outcome = this.storage.runControlTx(() => {
+        const existing = this.storage.getProjectMembership(id);
+        if (!existing) throw codedError("MEMBERSHIP_NOT_FOUND", `项目成员会话不存在：${id}`);
+        if (existing.status !== "active") throw codedError("MEMBERSHIP_INACTIVE", `项目成员会话已停用：${id}`);
+        if (nextNodeId !== null) {
+          if (this.storage.getProjectStatusById(existing.projectId) === "archived") {
+            throw codedError("PROJECT_ARCHIVED", `项目已归档，不能为成员会话绑定远端驻点：${existing.projectId}`);
+          }
+          const boundBot = this.storage.getBotDetail(existing.botId);
+          if (!boundBot || boundBot.status === "retired") {
+            throw codedError("BOT_RETIRED", `BOT 已退役，不能为其成员会话绑定远端驻点：${existing.botId}`);
+          }
+          const node = this.storage.getRuntimeNode(nextNodeId);
+          if (!node) throw codedError("RUNTIME_NODE_NOT_FOUND", `驻点不存在：${nextNodeId}`);
+          if (!node.enabled) throw codedError("RUNTIME_NODE_DISABLED", `驻点已停用，不能绑定：${node.name}`);
         }
-        const boundBot = this.storage.getBotDetail(existing.botId);
-        if (!boundBot || boundBot.status === "retired") {
-          return errResult("BOT_RETIRED", `BOT 已退役，不能为其成员会话绑定远端驻点：${existing.botId}`);
+        const bindingEpoch = stationStore?.getMembershipBindingEpoch?.(id) ?? 0;
+        if (options?.expectedBindingEpoch !== undefined && options.expectedBindingEpoch !== bindingEpoch) {
+          throw codedError("BINDING_EPOCH_CONFLICT", `席位绑定代次已变更（expected=${String(options.expectedBindingEpoch)}, actual=${String(bindingEpoch)}），请刷新后重试`);
         }
-        const node = this.storage.getRuntimeNode(nextNodeId);
-        if (!node) return errResult("RUNTIME_NODE_NOT_FOUND", `驻点不存在：${nextNodeId}`);
-        if (!node.enabled) return errResult("RUNTIME_NODE_DISABLED", `驻点已停用，不能绑定：${node.name}`);
-      }
-      if (existing.runtimeNodeId === nextNodeId) {
-        return okResult({ membership: existing, previousNodeId: existing.runtimeNodeId, changed: false }, []);
-      }
-      const updated = this.storage.runControlTx(() => {
-        const matched = this.storage.setMembershipRuntimeNode(id, nextNodeId);
-        if (!matched) throw codedError("MEMBERSHIP_NOT_FOUND", `项目成员会话不存在、已停用，或其所属项目已归档 / BOT 已退役：${id}`);
+        if (options?.expectedRuntimeNodeId !== undefined
+          && (options.expectedRuntimeNodeId ?? null) !== (existing.runtimeNodeId ?? null)) {
+          throw codedError("RUNTIME_NODE_CONFLICT", `席位运行位置已变更（expected=${String(options.expectedRuntimeNodeId)}, actual=${String(existing.runtimeNodeId)}），请刷新后重试`);
+        }
+        if (existing.runtimeNodeId === nextNodeId) {
+          return { membership: existing, previousNodeId: existing.runtimeNodeId, changed: false, bindingEpoch };
+        }
+        const matched = (this.storage as unknown as {
+          setMembershipRuntimeNode: (
+            membershipId: string,
+            runtimeNodeId: string | null,
+            cas?: { readonly expectedRuntimeNodeId?: string | null; readonly expectedBindingEpoch?: number },
+          ) => boolean;
+        }).setMembershipRuntimeNode(id, nextNodeId, {
+          ...(options?.expectedRuntimeNodeId !== undefined ? { expectedRuntimeNodeId: options.expectedRuntimeNodeId } : {}),
+          ...(options?.expectedBindingEpoch !== undefined ? { expectedBindingEpoch: options.expectedBindingEpoch } : {}),
+        });
+        if (!matched) throw codedError("MEMBERSHIP_RUNTIME_NODE_CONFLICT", `项目成员会话不存在、已停用，或其所属项目已归档 / BOT 已退役：${id}`);
         const traceId = nextId("trace");
         const refs: Array<{ readonly kind: string; readonly id: string }> = [
           { kind: "membership", id },
@@ -13459,6 +13528,7 @@ export class SuperfishEngine {
             botId: existing.botId,
             previousNodeId: existing.runtimeNodeId,
             runtimeNodeId: nextNodeId,
+            bindingEpoch: bindingEpoch + 1,
           },
           refs,
           traceId,
@@ -13479,9 +13549,9 @@ export class SuperfishEngine {
         });
         const fresh = this.storage.getProjectMembership(id);
         if (!fresh) throw codedError("MEMBERSHIP_NOT_FOUND", `项目成员会话不存在：${id}`);
-        return fresh;
+        return { membership: fresh, previousNodeId: existing.runtimeNodeId, changed: true, bindingEpoch: bindingEpoch + 1 };
       });
-      return okResult({ membership: updated, previousNodeId: existing.runtimeNodeId, changed: true }, [
+      return okResult(outcome, [
         { kind: "refresh_panel", scope: "projects" },
         { kind: "refresh_panel", scope: "stations" },
         { kind: "refresh_panel", scope: "bots" },

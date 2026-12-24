@@ -427,6 +427,11 @@ export class AvatarService {
       if (!jobColumns.has("review_entered_at")) {
         db.exec("ALTER TABLE sf_avatar_jobs ADD COLUMN review_entered_at TEXT");
       }
+      // P0-09 O6: membership binding_epoch (SQL draft migration-handoff/p0-redact-r2/).
+      const membershipColumns = columnsOf("sf_project_memberships");
+      if (!membershipColumns.has("binding_epoch")) {
+        db.exec("ALTER TABLE sf_project_memberships ADD COLUMN binding_epoch INTEGER NOT NULL DEFAULT 0 CHECK (typeof(binding_epoch) = 'integer' AND binding_epoch >= 0)");
+      }
     });
     this.leaseFenceSchemaReady = true;
   }
@@ -768,7 +773,7 @@ export class AvatarService {
         if (!endpoint.localSessionUid) return avatarErr("NO_ACTIVE_MEMBERSHIP", "成员席位尚未精确绑定本地会话");
         if (currentRuntime === null) {
           const res = this.storage.controlDb.prepare(
-            `UPDATE sf_project_memberships SET runtime_node_id = ?, updated_at = ?
+            `UPDATE sf_project_memberships SET runtime_node_id = ?, binding_epoch = COALESCE(binding_epoch, 0) + 1, updated_at = ?
               WHERE membership_id = ? AND status = 'active' AND runtime_node_id IS NULL`,
           ).run(node.nodeId, now, membershipId);
           if (Number(res.changes) !== 1) {
@@ -902,12 +907,17 @@ export class AvatarService {
           updatedAt: now,
         };
         if (!endpoint.localSessionUid) return avatarErr("NO_ACTIVE_MEMBERSHIP", "成员席位尚未精确绑定本地会话");
-        // membership has no row_version (§14.7 Y1): CAS on the old runtime_node_id value.
+        // P0-09 O6: CAS on the old runtime_node_id value + monotonic binding_epoch (the old
+        // "membership has no row_version" comment is superseded by binding_epoch).
         const oldRuntimeNodeId = member.runtimeNodeId ?? null;
+        const oldEpochRow = this.storage.controlDb.prepare(
+          "SELECT COALESCE(binding_epoch, 0) AS binding_epoch FROM sf_project_memberships WHERE membership_id = ?",
+        ).get(membershipId);
+        const oldBindingEpoch = Number(oldEpochRow?.binding_epoch ?? 0);
         const res = this.storage.controlDb.prepare(
-          `UPDATE sf_project_memberships SET runtime_node_id = ?, updated_at = ?
-            WHERE membership_id = ? AND status = 'active' AND runtime_node_id IS ?`,
-        ).run(node.nodeId, now, membershipId, oldRuntimeNodeId);
+          `UPDATE sf_project_memberships SET runtime_node_id = ?, binding_epoch = COALESCE(binding_epoch, 0) + 1, updated_at = ?
+            WHERE membership_id = ? AND status = 'active' AND runtime_node_id IS ? AND COALESCE(binding_epoch, 0) = ?`,
+        ).run(node.nodeId, now, membershipId, oldRuntimeNodeId, oldBindingEpoch);
         if (Number(res.changes) !== 1) {
           throw new AvatarTxError("ENDPOINT_CONFLICT", "成员 runtime_node_id 在切换中被并发修改，整体回滚");
         }

@@ -42,11 +42,18 @@ export interface CredentialAssignmentOptions {
 
 const SEP_STRONG = /["']?[ \t]*[=:：][ \t]*(?:\r?\n[ \t]*)?/;
 const SEP_COPULA = /["']?[ \t]*(?:是|为|\bis\b)(?:[ \t]*[=:：])?[ \t]*(?:\r?\n[ \t]*)?/;
-const VALUE = /(?:"[^"\r\n]*"?|'[^'\r\n]*'?|“[^”\r\n]*”?|‘[^’\r\n]*’?|\x60[^\x60\r\n]*\x60?|[^\s"'“‘\x60，。；、！？：（）【】《》]+)/;
+const WRAPPED_VALUE_SOURCE =
+  "\\([^()\\r\\n]{1,200}\\)|\\[[^\\[\\]\\r\\n]{1,200}\\]|\\{[^{}\\r\\n]{1,200}\\}|<[^<>\\r\\n]{1,200}>"
+  + "|「[^「」\\r\\n]{1,200}」|【[^【】\\r\\n]{1,200}】|『[^『』\\r\\n]{1,200}』|（[^（）\\r\\n]{1,200}）"
+  + "|\\$\\{[^{}\\r\\n]{1,200}\\}";
+const QUOTED_VALUE_SOURCE = String.raw`"[^"\r\n]*"?|'[^'\r\n]*'?|“[^”\r\n]*”?|‘[^’\r\n]*’?|\x60[^\x60\r\n]*\x60?`;
+const VALUE = new RegExp(`(?:${QUOTED_VALUE_SOURCE}|${WRAPPED_VALUE_SOURCE}|[^\\s"'“‘\\x60，。；、！？：（）【】《》]+)`);
 // Copulas take quoted values, a single ASCII graphic run, or an unquoted CJK/alnum run
 // (bounded to 64 chars and stopping before whitespace or any sentence punctuation so
 // trailing explanation text such as "，请牢记" is never swallowed).
-const COPULA_VALUE_STRICT = /(?:"[^"\r\n]*"?|'[^'\r\n]*'?|“[^”\r\n]*”?|‘[^’\r\n]*’?|\x60[^\x60\r\n]*\x60?|[\x21-\x7e]+|[\u4e00-\u9fff][\u4e00-\u9fffA-Za-z0-9]{0,63})/;
+const COPULA_VALUE_STRICT = new RegExp(
+  `(?:${QUOTED_VALUE_SOURCE}|${WRAPPED_VALUE_SOURCE}|[A-Za-z0-9][\\u4e00-\\u9fffA-Za-z0-9]{1,63}|[\\x21-\\x7e]+|[\\u4e00-\\u9fff][\\u4e00-\\u9fffA-Za-z0-9]{0,63})`,
+);
 const QUOTE_START = /^["'“‘\x60]/;
 const SENTENCE_TAIL = /[.,;:!?]+$/u;
 // Common technical prose like "base64-encoded" / "256-bit" must stay readable.
@@ -73,7 +80,7 @@ const NON_SECRET_WORDS: ReadonlySet<string> = new Set([
   "await", "return", "implements", "extends", "public", "private", "protected",
   // Ordinary English adjectives/nouns/verbs used after copulas or after a password label
   // in prose (`password is weak`, `token is valid`, `password reset instructions`).
-  "weak", "weakly", "weaker", "strong", "stronger", "strength", "valid", "correct",
+  "weak", "weakly", "weaker", "strong", "stronger", "strength", "valid", "correct", "too",
   "right", "short", "shorter", "long", "longer", "length", "simple", "complex",
   "complexity", "easy", "hard", "secure", "insecure", "safe", "unsafe", "good", "bad",
   "better", "best", "worst", "common", "random", "unique", "reused", "shared",
@@ -96,6 +103,76 @@ const NON_SECRET_WORDS: ReadonlySet<string> = new Set([
   "avoid", "prevent", "share", "expose", "leak", "always", "never", "still",
 ]);
 const TEMPLATE_PLACEHOLDER = /^(?:\$\{[^}]*\}|\{\{[^}]*\}\}|<[^>]+>)$/i;
+// P0-08 R2: a password/token value is often written inside a paired wrapper
+// (`(hunter2)`, `「…」`, `【…】`, `<…>`, `${…}`). Strip one layer at a time before the
+// value gates inspect the content; only a plain template/identifier placeholder is skipped.
+const CREDENTIAL_WRAPPER_PAIRS: ReadonlyArray<readonly [string, string]> = [
+  ["\"", "\""], ["'", "'"], ["“", "”"], ["‘", "’"], ["`", "`"],
+  ["(", ")"], ["[", "]"], ["{", "}"], ["<", ">"],
+  ["「", "」"], ["【", "】"], ["『", "』"], ["（", "）"],
+];
+const TEMPLATE_PLACEHOLDER_WORD_RE =
+  /^(?:password|passwd|pwd|passphrase|token|secret|api[_-]?key|access[_-]?token|your[-_ ]?(?:password|passwd|token|secret|key|name|value)|my[-_ ]?(?:password|passwd|token|secret|key|name)|value|name|example|sample|placeholder|changeme|change[-_]?me)$/i;
+
+interface UnwrappedCredentialValue {
+  readonly value: string;
+  readonly quoted: boolean;
+  readonly wrapped: boolean;
+}
+
+function unwrapCredentialValue(raw: string): UnwrappedCredentialValue {
+  let value = raw.trim();
+  let quoted = QUOTE_START.test(value);
+  let wrapped = false;
+  for (let depth = 0; depth < 3; depth += 1) {
+    if (value.length >= 4 && value.startsWith("${") && value.endsWith("}")) {
+      value = value.slice(2, -1).trim();
+      wrapped = true;
+      continue;
+    }
+    let hit = false;
+    for (const [open, close] of CREDENTIAL_WRAPPER_PAIRS) {
+      if (value.length >= open.length + close.length && value.startsWith(open) && value.endsWith(close)) {
+        value = value.slice(open.length, value.length - close.length).trim();
+        if (open === "\"" || open === "'" || open === "“" || open === "‘" || open === "`") quoted = true;
+        else wrapped = true;
+        hit = true;
+        break;
+      }
+    }
+    if (!hit) break;
+  }
+  if (quoted && QUOTE_START.test(value)) {
+    value = value.slice(1).replace(/["'”’`]$/, "").trim();
+  }
+  return { value, quoted, wrapped };
+}
+
+/**
+ * Whether a `<…>` / `${…}` / `{{…}}` wrapped value is only a template placeholder name
+ * (`<your-token>`, `${TOKEN}`, `{token}`) rather than a real secret. Values that carry
+ * high-entropy signals (digits, mixed case, symbols) are treated as real credential text.
+ */
+function isPlaceholderCore(inner: string): boolean {
+  const text = inner.trim();
+  if (text.length === 0) return true;
+  if (/\s/.test(text)) return true;
+  if (/[0-9]/.test(text)) return false;
+  if (/[A-Z]/.test(text) && /[a-z]/.test(text)) return false;
+  if (/[-_]/.test(text)) return true;
+  if (/^[A-Z]+$/.test(text)) return true;
+  return TEMPLATE_PLACEHOLDER_WORD_RE.test(text) || NON_SECRET_WORDS.has(text.toLowerCase()) || /^[a-z]+$/.test(text);
+}
+
+function isTemplatePlaceholderLike(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!TEMPLATE_PLACEHOLDER.test(trimmed)) return false;
+  let inner = trimmed;
+  if (trimmed.startsWith("${") && trimmed.endsWith("}")) inner = trimmed.slice(2, -1);
+  else if (trimmed.startsWith("{{") && trimmed.endsWith("}}")) inner = trimmed.slice(2, -2);
+  else inner = trimmed.slice(1, -1);
+  return isPlaceholderCore(inner);
+}
 const CODE_ENV_REFERENCE = /^(?:process\.env|import\.meta\.env|os\.environ|env)\.[A-Za-z_][A-Za-z0-9_]*$/i;
 const CODE_ENV_LOOKUP = /^(?:process\.env|import\.meta\.env|os\.environ|Deno\.env|env)(?:\.|\[|$)/i;
 const SHELL_ENV_REFERENCE = /^(?:\$\{?[A-Za-z_][A-Za-z0-9_]*\}?|%[A-Za-z_][A-Za-z0-9_]*%)$/;
@@ -106,6 +183,8 @@ const CODE_VALUE_SYNTAX = /[()[\]{}<>|]|=>|&&|\?\.|\$\{/;
 // Pure lowercase snake_case identifier without digits (`column_name`, `token_type`).
 const SNAKE_CASE_IDENTIFIER = /^[a-z]+(?:_[a-z]+)+$/;
 const CJK_PROSE_VALUE = /^(?:否|不|怎么|怎样|如何|什么|谁|哪)|(?:用于|用来|请|设置|意思|的$|[\s\p{P}])/u;
+// Common pure-CJK explanatory phrases that must never be turned into a credential.
+const CJK_COMMON_NON_SECRET = /(?:不要告诉|别告诉|你的生日|我的生日|不能为空|不可为空|不用填|自动生成)/u;
 
 function isCodeEnvReference(value: string): boolean {
   return CODE_ENV_REFERENCE.test(value) || CODE_ENV_LOOKUP.test(value);
@@ -119,16 +198,21 @@ function isCodeEnvReference(value: string): boolean {
  * `payload.token`, `getPassword()`). Quoted values remain accepted from length >= 2.
  */
 export function looksLikeCredentialValue(raw: string): boolean {
-  if (QUOTE_START.test(raw)) return raw.length >= 2;
-  const value = raw.replace(SENTENCE_TAIL, "");
+  const unwrapped = unwrapCredentialValue(raw);
+  if (unwrapped.quoted || QUOTE_START.test(raw)) return raw.length >= 2;
+  const value = unwrapped.value.replace(SENTENCE_TAIL, "");
   if (value.length > 2048) return false;
-  if (TEMPLATE_PLACEHOLDER.test(value)) return false;
+  if (isTemplatePlaceholderLike(raw) || (unwrapped.wrapped && isPlaceholderCore(value))) return false;
   if (/[^\x21-\x7e]/.test(value)) {
     if (value.length < 3 || value.length > 64) return false;
     if (!/^[\u4e00-\u9fffA-Za-z0-9]+$/.test(value)) return false;
+    // Mixed CJK+ASCII values with digits/letters are real passwords, not Chinese prose
+    // (e.g. `不要给别人abc1`); pure-CJK explanatory phrases remain preserved below.
+    if (/[A-Za-z0-9]/.test(value)) return true;
+    if (CJK_COMMON_NON_SECRET.test(value)) return false;
     return !CJK_PROSE_VALUE.test(value);
   }
-  if (value.length < 4 || !/^[\x21-\x7e]+$/.test(value)) return false;
+  if (value.length < 3 || !/^[\x21-\x7e]+$/.test(value)) return false;
   if (NON_SECRET_WORDS.has(value.toLowerCase())) return false;
   if (PROSE_TOKEN.test(value)) return false;
   if (TEMPLATE_PLACEHOLDER.test(value) || SHELL_ENV_REFERENCE.test(value)) return false;
@@ -144,22 +228,21 @@ export function looksLikeCredentialValue(raw: string): boolean {
  * `password = column_name`, `password = getPassword()`).
  */
 function looksLikeAssignmentValue(rawValue: string): boolean {
-  const isQuoted = QUOTE_START.test(rawValue);
-  const value = rawValue
-    .replace(/^["'“‘\x60]+|["'”’\x60]+$/g, "")
-    .replace(/[;,\s，。；]+$/u, "")
-    // A VALUE run inside prose punctuation is captured with its trailing closing brackets
-    // (e.g. "error (token=abc123)"). They are sentence punctuation, not code syntax: strip
-    // unmatched trailing closers before the CODE_VALUE_SYNTAX gate below.
-    .replace(/[)\]}]+$/u, "");
+  const trimmedTail = rawValue.replace(/[;,\s，。；]+$/u, "");
+  const unwrapped = unwrapCredentialValue(trimmedTail);
+  const isQuoted = QUOTE_START.test(rawValue) || unwrapped.quoted;
+  const value = unwrapped.value.replace(/[;,\s，。；]+$/u, "");
   if (value.length === 0 || value.length > 2048) return false;
   if (!isQuoted && value.length < 3) return false;
   if (NON_SECRET_WORDS.has(value.toLowerCase())) return false;
+  if (isTemplatePlaceholderLike(trimmedTail) || (unwrapped.wrapped && isPlaceholderCore(value))) return false;
   if (PROSE_TOKEN.test(value) || TEMPLATE_PLACEHOLDER.test(value) || SHELL_ENV_REFERENCE.test(value)) return false;
   if (isCodeEnvReference(value) || DOTTED_IDENTIFIER_PATH.test(value)) return false;
   if (isQuoted) return true;
   if (/[^\x21-\x7e]/.test(value)) {
     if (!/^[\u4e00-\u9fffA-Za-z0-9]+$/.test(value)) return false;
+    if (/[A-Za-z0-9]/.test(value)) return true;
+    if (CJK_COMMON_NON_SECRET.test(value)) return false;
     return !CJK_PROSE_VALUE.test(value);
   }
   if (CODE_VALUE_SYNTAX.test(value) || SNAKE_CASE_IDENTIFIER.test(value)) return false;
@@ -208,6 +291,16 @@ function acceptBasicAuth(match: RegExpExecArray): boolean {
 }
 
 /**
+ * P0-08 R2: short `Bearer` tokens (>=10 chars with digit+letter mix) are real credentials;
+ * ordinary English prose such as "Bearer authentication" has no digit and is left untouched.
+ */
+function acceptBearerToken(match: RegExpExecArray): boolean {
+  const token = match[0].replace(/^Bearer[ \t]+/i, "");
+  if (token.length < 10) return false;
+  return /[A-Za-z]/.test(token) && /[0-9]/.test(token);
+}
+
+/**
  * Ordered credential redaction rules (the 11 legacy rules retained in order + hardened formats).
  * Always executed in order; every match is replaced with `〔已脱敏:<ruleName>〕`.
  */
@@ -249,7 +342,9 @@ export const REDACT_RULES: readonly RedactRule[] = Object.freeze([
   Object.freeze({
     name: "url_password",
     // Redact only the password segment of `scheme://user:password@host`, preserving the URL.
-    pattern: /(?<=[a-z][a-z0-9+.-]{1,15}:\/\/[^\s/@:]{1,64}:)[^\s/:@]{2,128}(?=@)/gi,
+    // Greedy across `@` so a password that itself contains `@` is fully covered up to the last
+    // `@` that introduces the host; `<...>`-wrapped passwords are covered by the same class.
+    pattern: /(?<=[a-z][a-z0-9+.-]{1,15}:\/\/[^\s/@:]{1,64}:)[^\s/:]{2,128}(?=@)/gi,
   }),
   Object.freeze({
     name: "feishu_webhook",
@@ -273,8 +368,10 @@ export const REDACT_RULES: readonly RedactRule[] = Object.freeze([
   }),
   Object.freeze({
     name: "bearer_token",
-    // Long token payload only: never swallow trailing CJK sentence punctuation or `${VAR}` templates.
-    pattern: /\bBearer[ \t]+(?!\$\{)[A-Za-z0-9._~+/=-]{20,}(?![A-Za-z0-9._~+/=-])/gi,
+    // Token payload only: never swallow trailing CJK sentence punctuation or `${VAR}` templates.
+    // 10+ chars with digit+letter mix (a 12-char Bearer token must be redacted); prose stays.
+    pattern: /\bBearer[ \t]+(?!\$\{)[A-Za-z0-9._~+/=-]{10,}(?![A-Za-z0-9._~+/=-])/gi,
+    accept: acceptBearerToken,
   }),
   Object.freeze({
     name: "token_env",
@@ -595,4 +692,16 @@ export function redactTextWithOptions(raw: string, options: RedactTextOptions = 
     matchedRules,
     truncated,
   };
+}
+
+/**
+ * P0-08 corpus exit second gate (`readCorpusTextSafe`).
+ * All paths that hand corpus text to a model, a draft, an export or a tool result call this
+ * instead of touching `corpus_segment` historical bytes (which stay immutable as evidence).
+ * It composes the unified credential redaction with `pii: 'mask'` (mobile / ID card / bank
+ * card) and is idempotent for already-safe text.
+ */
+export function readCorpusTextSafe(text: string): string {
+  if (typeof text !== "string" || text.length === 0) return text;
+  return redactTextWithOptions(text, { pii: "mask" }).storedText;
 }

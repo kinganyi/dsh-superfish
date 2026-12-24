@@ -14,6 +14,7 @@
  */
 import { formatCorpusPointer, type CorpusPrivacyTier } from "../domain/corpus-v3.ts";
 import { nextId, nowIso } from "../domain/ids.ts";
+import { readCorpusTextSafe } from "../domain/redact.ts";
 import {
   buildMatchPlan,
   passesCoverageFilter,
@@ -318,7 +319,8 @@ export class FederatedSearchStore {
             authoritative: false, // KB-10 hard isolation!
             id: segIdStr,
             title: String(r.session_title || `历史会话 ${hostSid.slice(0, 8)}`),
-            snippet: makeSnippet(String(r.text ?? "")),
+            // P0-08 O4 second gate: never hand historical corpus plaintext to a caller.
+            snippet: readCorpusTextSafe(makeSnippet(String(r.text ?? ""))),
             scopeLabel: `历史语料（参考）· ${String(r.host)} · ${String(r.role)}`,
             aiVisible: true,
             score: Math.abs(Number(r.rank ?? 0)),
@@ -359,6 +361,7 @@ export class FederatedSearchStore {
               source: "corpus",
               authoritative: false, // KB-10 hard isolation!
               provenanceKind: "corpus_segment",
+              snippet: readCorpusTextSafe(String(extra.snippet ?? "")),
             });
           }
           corpusHits.sort((a, b) => b.score - a.score);

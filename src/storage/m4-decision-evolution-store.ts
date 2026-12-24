@@ -46,6 +46,7 @@ import { DETERMINISTIC_REPLAY_METHOD, matchCaseContract } from "../domain/functi
 import type { AnalysisBatchReport, AnalysisProgressWrite } from "../domain/storage-port.ts";
 import { contentHash } from "../domain/hashing.ts";
 import { nextId, nowIso } from "../domain/ids.ts";
+import { readCorpusTextSafe, redactMemoryFieldsForPersistence } from "../domain/redact.ts";
 import { inImmediateTx, type SqlDatabase } from "./sqlite-engine.ts";
 import type { M3MemoryVaultStore } from "./m3-memory-vault-store.ts";
 import { M5CorpusGovernanceStore } from "./m5-corpus-governance-store.ts";
@@ -922,6 +923,7 @@ export class M4DecisionEvolutionStore {
     readonly wasEdited: boolean;
     readonly signalId: string;
     readonly distilledCaseId: string | null;
+    readonly redactedCount?: number;
   } | {
     readonly ok: false;
     readonly code: string;
@@ -951,12 +953,26 @@ export class M4DecisionEvolutionStore {
 
     const origTitle = String(row.title);
     const origBody = String(row.body);
-    const finalTitle = params.editedTitle !== undefined && params.editedTitle.trim().length > 0 ? params.editedTitle.trim() : origTitle;
+    const admissionTagsRaw = parseJsonSafe<string[]>(row.tags_json, []);
+    const rawFinalTitle = params.editedTitle !== undefined && params.editedTitle.trim().length > 0 ? params.editedTitle.trim() : origTitle;
     const baseBody = params.editedBody !== undefined && params.editedBody.trim().length > 0 ? params.editedBody : origBody;
-    const admissionNote = typeof params.admissionNote === "string" ? params.admissionNote.trim() : "";
-    const finalBody = admissionNote.length > 0 ? `${baseBody}\n\n录入说明：${admissionNote}` : baseBody;
+    const rawAdmissionNote = typeof params.admissionNote === "string" ? params.admissionNote.trim() : "";
+    const rawFinalBody = rawAdmissionNote.length > 0 ? `${baseBody}\n\n录入说明：${rawAdmissionNote}` : baseBody;
+    const wasEdited = rawFinalTitle !== origTitle || rawFinalBody !== origBody;
+    // P0-08 R3: adoptProposal bypasses engine.writeMemory and writes mem_entries directly.
+    // Redact the final title/body (incl. admissionNote) and tags right before the insert so a
+    // historical ready proposal or an edited body / admission note can never leak plaintext.
+    const finalRedacted = redactMemoryFieldsForPersistence({
+      title: rawFinalTitle,
+      body: rawFinalBody,
+      tags: admissionTagsRaw,
+    });
+    const finalTitle = finalRedacted.title;
+    const finalBody = finalRedacted.body;
+    const admissionTags = finalRedacted.tags ?? admissionTagsRaw;
+    const admissionNote = redactMemoryFieldsForPersistence({ body: rawAdmissionNote }).body;
+    const redactedCount = finalRedacted.redactedCount;
     const finalHash = contentHash(finalTitle, finalBody);
-    const wasEdited = finalTitle !== origTitle || finalBody !== origBody;
     const now = nowIso();
     let adoptedEditId: string | null = null;
 
@@ -992,7 +1008,6 @@ export class M4DecisionEvolutionStore {
     const scopeId = String(row.scope_id);
     let scopeKind = this.resolveMemoryScopeKind(scopeId);
     const admissionSourceRefs = parseJsonSafe<unknown[]>(row.source_refs_json, []);
-    const admissionTags = parseJsonSafe<string[]>(row.tags_json, []);
     const admissionSupersedesId = strOrNull(row.supersedes_entry_id);
     if (admissionSupersedesId) {
       const targetRow = this.memoryDb
@@ -1083,6 +1098,7 @@ export class M4DecisionEvolutionStore {
       wasEdited,
       signalId: signalInfo.signalId,
       distilledCaseId: signalInfo.distilledCaseId,
+      redactedCount,
     };
   }
 
@@ -2184,7 +2200,8 @@ export class M4DecisionEvolutionStore {
               occurredAt: String(r.occurred_at),
               sessionTitle: strOrNull(r.session_title),
               pointer: formatCorpusPointer(host, hostSid, loc, part, "corpus"),
-              excerpt: String(r.text ?? "").slice(0, 500),
+              // P0-08 O4: the batch item excerpt is an exit to the analysis prompt/LLM.
+              excerpt: readCorpusTextSafe(String(r.text ?? "")).slice(0, 500),
             });
             claimedItems.push({ itemKey: `seg:${segId}`, segmentId: segId, docId: null });
             if (items.length >= limit) break;
@@ -2339,7 +2356,7 @@ export class M4DecisionEvolutionStore {
             const host = String(seg.host);
             const loc = String(seg.loc ?? "");
             const part = Number(seg.part ?? 0);
-            const fullText = String(seg.text ?? "");
+            const fullText = readCorpusTextSafe(String(seg.text ?? ""));
             items.push({
               segmentId: segId,
               host,
