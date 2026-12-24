@@ -842,9 +842,9 @@ export function HomeView(props: HomeViewProps): ReactElement {
           {props.heroBackgroundUrl && props.heroPortraitOverlay ? (
             <div
               data-testid="home-hero-portrait-overlay"
-              style={{ position: "absolute", left: "61%", bottom: 0, zIndex: 2, pointerEvents: "none" }}
+              style={{ position: "absolute", left: "62%", bottom: 4, zIndex: 2, pointerEvents: "none" }}
             >
-              <SelfPortrait pose="full" mood="calm" assetMap={portraitAssetMap} apiBase={apiBase} size={220} height={350} />
+              <SelfPortrait pose="full" mood="calm" assetMap={portraitAssetMap} apiBase={apiBase} size={290} height={510} />
             </div>
           ) : (
             <SelfPortrait

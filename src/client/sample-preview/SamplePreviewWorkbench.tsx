@@ -72,6 +72,11 @@ const WORKBENCH_CSS = `
 .sfpv-art-tile img { display: block; width: 220px; height: 220px; object-fit: contain; border-radius: 10px; }
 .sfpv-note-area { width: 100%; max-width: 520px; min-height: 54px; border-radius: 8px; border: 1px solid var(--sfpv-border); background: var(--sfpv-panel); color: var(--sfpv-ink); padding: 8px; font: inherit; }
 .sfpv-orb-box { position: relative; height: 540px; border: 1px dashed var(--sfpv-border); border-radius: 12px; overflow: hidden; }
+.sfpv-s2-skin button { border-radius: 8px; border: 1px solid var(--sfpv-border); background: var(--sfpv-panel); color: var(--sfpv-ink); padding: 5px 11px; font-size: 12.5px; font-family: inherit; cursor: pointer; white-space: nowrap; transition: border-color 0.15s ease, background 0.15s ease; }
+.sfpv-s2-skin button:hover { border-color: var(--sfpv-accent); background: var(--sfpv-accent-soft); }
+.sfpv-s2-skin textarea, .sfpv-s2-skin input, .sfpv-s2-skin select { border-radius: 8px; border: 1px solid var(--sfpv-border); background: var(--sfpv-panel); color: var(--sfpv-ink); font-family: inherit; font-size: 13px; padding: 6px 9px; box-sizing: border-box; }
+.sfpv-s2-skin textarea:focus, .sfpv-s2-skin input:focus, .sfpv-s2-skin select:focus { outline: 2px solid var(--sfpv-accent-soft); border-color: var(--sfpv-accent); }
+.sfpv-s2-skin { font-size: 13px; line-height: 1.55; }
 `;
 
 interface ThemeTokens {
@@ -133,9 +138,9 @@ function HomeTab(props: { readonly openSession?: (sessionId: string) => void }):
       />
       <section className="sfpv-card" data-testid="companion-orb-preview">
         <h2 className="sfpv-card-title">随身短聊（随身球预览演示框）</h2>
-        <p className="sfpv-muted">真机为屏幕角落悬浮球，此处为可见预览容器</p>
+        <p className="sfpv-muted">真机为屏幕角落悬浮球，此处默认收起不遮挡页面；点开下方随身球可展开 360×480 短聊气泡与随身记录抽屉</p>
         <div className="sfpv-orb-box">
-          <CompanionOrb apiBase={API_BASE} containerMode="relative" initialDrawerOpen={true} />
+          <CompanionOrb apiBase={API_BASE} containerMode="relative" initialDrawerOpen={false} />
         </div>
       </section>
     </div>
@@ -194,7 +199,7 @@ function SteeringTab(props: { readonly openSession?: (sessionId: string) => void
 
   return (
     <div className="sfpv-row" data-testid="preview-panel-steering">
-      <div className="sfpv-rail" data-testid="ds-right-rail-sim">
+      <div className="sfpv-rail sfpv-s2-skin" data-testid="ds-right-rail-sim">
         <div className="sfpv-rail-label">模拟 DSH 右栏（380px 预览演示框）</div>
         <div className="sfpv-stack">
           <SteeringPanel
