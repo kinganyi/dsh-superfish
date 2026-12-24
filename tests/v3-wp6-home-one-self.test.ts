@@ -150,7 +150,10 @@ describe("WP6 One Self home — overview and four-in-one inbox", () => {
     const audit = f.db.prepare("SELECT * FROM sf_os_audit_log WHERE category = 'home_inbox_decide' AND target_id = ?").get(grant.id) as any;
     expect(audit).toBeTruthy();
     expect(audit.action).toBe("allow_once");
-    expect(audit.actor).toBe("owner-wp6-test");
+    // R1: createRouteContext only brands a genuine Node HTTP exchange; this fake in-process
+    // RouteContext is not branded, so readVerifiedOwnerContext() falls back to the standard
+    // DSH owner principal id "owner" (no arbitrary self-supplied id is honoured as a human actor).
+    expect(audit.actor).toBe("owner");
     expect(audit.on_behalf_of).toBe("human:owner");
     expect(audit.recorded_by).toBe("panel:http");
     expect(String(audit.delegation_ref).length).toBeGreaterThan(0);

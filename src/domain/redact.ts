@@ -44,10 +44,15 @@ const SEP_STRONG = /["']?[ \t]*[=:：][ \t]*(?:\r?\n[ \t]*)?/;
 const SEP_COPULA = /["']?[ \t]*(?:是|为|\bis\b)(?:[ \t]*[=:：])?[ \t]*(?:\r?\n[ \t]*)?/;
 const WRAPPED_VALUE_SOURCE =
   "\\([^()\\r\\n]{1,200}\\)|\\[[^\\[\\]\\r\\n]{1,200}\\]|\\{[^{}\\r\\n]{1,200}\\}|<[^<>\\r\\n]{1,200}>"
-  + "|「[^「」\\r\\n]{1,200}」|【[^【】\\r\\n]{1,200}】|『[^『』\\r\\n]{1,200}』|（[^（）\\r\\n]{1,200}）"
+  + "|「[^「」\\r\\n]{1,200}」|【[^【】\\r\\n]{1,200}】|『[^『』\\r\\n]{1,200}』|《[^《》\\r\\n]{1,200}》|（[^（）\\r\\n]{1,200}）"
   + "|\\$\\{[^{}\\r\\n]{1,200}\\}";
 const QUOTED_VALUE_SOURCE = String.raw`"[^"\r\n]*"?|'[^'\r\n]*'?|“[^”\r\n]*”?|‘[^’\r\n]*’?|\x60[^\x60\r\n]*\x60?`;
-const VALUE = new RegExp(`(?:${QUOTED_VALUE_SOURCE}|${WRAPPED_VALUE_SOURCE}|[^\\s"'“‘\\x60，。；、！？：（）【】《》]+)`);
+// P0-08 R2: a bare value must stop before a stray closing bracket that has no matching opener
+// inside the value — `(token=abc123)` must capture `abc123`, not `abc123)`, or the
+// CODE_VALUE_SYNTAX gate would misread a sentence paren as function-call syntax and skip the
+// redaction. Paired wrappers are still covered by WRAPPED_VALUE_SOURCE above.
+const BARE_VALUE_SOURCE = "[^\\s\"'“‘\\x60，。；、！？：（）【】《》)\\]}]+";
+const VALUE = new RegExp(`(?:${QUOTED_VALUE_SOURCE}|${WRAPPED_VALUE_SOURCE}|${BARE_VALUE_SOURCE})`);
 // Copulas take quoted values, a single ASCII graphic run, or an unquoted CJK/alnum run
 // (bounded to 64 chars and stopping before whitespace or any sentence punctuation so
 // trailing explanation text such as "，请牢记" is never swallowed).
@@ -109,7 +114,7 @@ const TEMPLATE_PLACEHOLDER = /^(?:\$\{[^}]*\}|\{\{[^}]*\}\}|<[^>]+>)$/i;
 const CREDENTIAL_WRAPPER_PAIRS: ReadonlyArray<readonly [string, string]> = [
   ["\"", "\""], ["'", "'"], ["“", "”"], ["‘", "’"], ["`", "`"],
   ["(", ")"], ["[", "]"], ["{", "}"], ["<", ">"],
-  ["「", "」"], ["【", "】"], ["『", "』"], ["（", "）"],
+  ["「", "」"], ["【", "】"], ["『", "』"], ["《", "》"], ["（", "）"],
 ];
 const TEMPLATE_PLACEHOLDER_WORD_RE =
   /^(?:password|passwd|pwd|passphrase|token|secret|api[_-]?key|access[_-]?token|your[-_ ]?(?:password|passwd|token|secret|key|name|value)|my[-_ ]?(?:password|passwd|token|secret|key|name)|value|name|example|sample|placeholder|changeme|change[-_]?me)$/i;
@@ -161,7 +166,7 @@ function isPlaceholderCore(inner: string): boolean {
   if (/[A-Z]/.test(text) && /[a-z]/.test(text)) return false;
   if (/[-_]/.test(text)) return true;
   if (/^[A-Z]+$/.test(text)) return true;
-  return TEMPLATE_PLACEHOLDER_WORD_RE.test(text) || NON_SECRET_WORDS.has(text.toLowerCase()) || /^[a-z]+$/.test(text);
+  return TEMPLATE_PLACEHOLDER_WORD_RE.test(text) || NON_SECRET_WORDS.has(text.toLowerCase());
 }
 
 function isTemplatePlaceholderLike(raw: string): boolean {

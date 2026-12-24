@@ -83,10 +83,10 @@ describe("Gate-Sample SamplePreviewWorkbench", () => {
     expect(screen.getByTestId("sample-preview-workbench")).toBeTruthy();
     expect(screen.getByText("超级肥鱼 · 潮汐来信")).toBeTruthy();
     expect(screen.getByText("3.0 样板预览 · 隔离合成数据")).toBeTruthy();
-    expect(screen.getByText("立绘与插图初稿预览（未定稿）")).toBeTruthy();
+    expect(screen.getByText("立绘与插图已定稿")).toBeTruthy();
     expect(screen.getByTestId("workbench-tab-home").getAttribute("aria-selected")).toBe("true");
     expect(screen.getByTestId("preview-panel-home")).toBeTruthy();
-    expect(screen.getByTestId("home-hero-bg").getAttribute("src")).toBe("/superfish/api/v3/preview-assets/m3-home-bg.png");
+    expect(screen.getByTestId("home-hero-bg").getAttribute("src")).toBe("/superfish/api/v3/final-assets/m3-home-bg.webp");
     expect(screen.getByTestId("home-hero-portrait-overlay")).toBeTruthy();
   });
 

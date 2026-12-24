@@ -1091,36 +1091,47 @@ describe("Gateway refuses non-read capabilities even when a handler and owner co
 describe("Gateway owner-confirmed single read-only execution channel", () => {
   const confirm = (scope = "global:read") => ({ scope, ownerConfirmed: true as const });
 
-  it("OC1: allowAuto=false + enabled + exact scope executes once; safe DTO + started/executed carry OWNER_CONFIRMED; execute() stays approval_required", async () => {
+  it("OC1: O3 — allowAuto=false 的裸 ownerConfirmed:true 直批被拒（CAPABILITY_UNSUPPORTED）；合法 ticket 授权通道执行一次（OWNER_GRANT 审计）；execute() stays approval_required", async () => {
     const env = makeEnv("sf-cap-gw-oc-exec");
     const id = builtinId(env);
     configure(env, id, { allowAuto: false });
     const handler = vi.fn(safeOutput);
     const gateway = makeGateway(env, { [COMPANION_BUILTIN_SYSTEM_STATUS_STABLE_KEY]: handler });
-    const result = await gateway.executeOwnerConfirmed(id, confirm());
+
+    // O3 negative lock: the old bare boolean ownerConfirmed:true channel is refused for an
+    // owner_confirm decision and writes a denied UNSUPPORTED_CAPABILITY audit row (zero handler).
+    const blocked = expectFail(await gateway.executeOwnerConfirmed(id, confirm()), "CAPABILITY_UNSUPPORTED");
+    expect(blocked.reasonCode).toBe("UNSUPPORTED_CAPABILITY");
+    expect(handler).not.toHaveBeenCalled();
+    expect(rows(env).map((r) => `${String(r.outcome)}:${String(r.reason_code)}`)).toEqual([
+      "denied:UNSUPPORTED_CAPABILITY",
+    ]);
+
+    // The new legal path for an owner_confirm decision is the ticket-authorized channel.
+    const result = await gateway.executeTicketAuthorized(id, { scope: "global:read", args: {} });
     const data = expectOk(result);
     expect(data.outcome).toBe("executed");
-    expect(data.executedVia).toBe("owner_confirmed");
+    expect(data.executedVia).toBe("owner_grant");
     expect(data.output).toEqual({ service: "superfish", companion: "online", readOnly: true });
     expect(Object.isFrozen(data.output)).toBe(true);
     expect(typeof data.auditId).toBe("string");
     expect(handler).toHaveBeenCalledTimes(1);
-    expect(handler).toHaveBeenCalledWith();
+    expect(handler).toHaveBeenCalledWith({});
     const dtoText = JSON.stringify(result);
     expect(dtoText).not.toMatch(/ownerId|owner_id|owner-cap-gw|global:read|argsDigest/i);
-    const audit = rows(env);
+    const audit = rows(env).slice(1);
     expect(audit.map((r) => `${String(r.outcome)}:${String(r.reason_code)}`)).toEqual([
-      "started:OWNER_CONFIRMED", "executed:OWNER_CONFIRMED",
+      "started:OWNER_GRANT", "executed:OWNER_GRANT",
     ]);
     expect(audit[0]).toMatchObject({
-      id: audit[0]!.attempt_id, outcome: "started", reason_code: "OWNER_CONFIRMED",
+      id: audit[0]!.attempt_id, outcome: "started", reason_code: "OWNER_GRANT",
       capability_id: id, owner_id: OWNER, config_version: 1,
       ended_at: null, duration_ms: null, result_digest: null, result_bytes: null,
       args_digest: COMPANION_CAPABILITY_EMPTY_ARGS_DIGEST, started_at: T0,
     });
     const canonical = '{"companion":"online","readOnly":true,"service":"superfish"}';
     expect(audit[1]).toMatchObject({
-      id: data.auditId, attempt_id: audit[0]!.attempt_id, outcome: "executed", reason_code: "OWNER_CONFIRMED",
+      id: data.auditId, attempt_id: audit[0]!.attempt_id, outcome: "executed", reason_code: "OWNER_GRANT",
       capability_id: id, owner_id: OWNER, config_version: 1,
       started_at: T0, ended_at: T0, duration_ms: data.durationMs,
       result_digest: sha256Hex(canonical), result_bytes: Buffer.byteLength(canonical, "utf8"),
@@ -1134,7 +1145,8 @@ describe("Gateway owner-confirmed single read-only execution channel", () => {
     expect(auto.outcome).toBe("approval_required");
     expect(handler).toHaveBeenCalledTimes(1);
     expect(rows(env).map((r) => `${String(r.outcome)}:${String(r.reason_code)}`)).toEqual([
-      "started:OWNER_CONFIRMED", "executed:OWNER_CONFIRMED", "approval_required:OWNER_CONFIRM_REQUIRED",
+      "denied:UNSUPPORTED_CAPABILITY",
+      "started:OWNER_GRANT", "executed:OWNER_GRANT", "approval_required:OWNER_CONFIRM_REQUIRED",
     ]);
   });
 
@@ -1306,18 +1318,22 @@ describe("Gateway owner-confirmed single read-only execution channel", () => {
     expect(rows(env)[0]).toMatchObject({ outcome: "denied", reason_code: "HANDLER_NOT_FOUND", config_version: 1 });
   });
 
-  it("OC10: budget max 1 / 60s — first owner-confirmed execution succeeds, second is budget_exceeded with zero handler", async () => {
+  it("OC10: O3 直批被拒；ticket 授权通道 budget max 1 / 60s — 首次执行一次，第二次 budget_exceeded with zero handler", async () => {
     const env = makeEnv("sf-cap-gw-oc-budget");
     const id = builtinId(env);
     configure(env, id, { allowAuto: false, budget: { maxCallsPerWindow: 1, windowSeconds: 60 } });
     const handler = vi.fn(safeOutput);
     const gateway = makeGateway(env, { [COMPANION_BUILTIN_SYSTEM_STATUS_STABLE_KEY]: handler });
-    expect(expectOk(await gateway.executeOwnerConfirmed(id, confirm())).executedVia).toBe("owner_confirmed");
-    const second = expectFail(await gateway.executeOwnerConfirmed(id, confirm()), "CAPABILITY_BUDGET_EXCEEDED");
+    expect(expectOk(await gateway.executeTicketAuthorized(id, { scope: "global:read", args: {} })).executedVia).toBe("owner_grant");
+    const second = expectFail(await gateway.executeTicketAuthorized(id, { scope: "global:read", args: {} }), "CAPABILITY_BUDGET_EXCEEDED");
     expect(second.reasonCode).toBe("BUDGET_EXCEEDED");
     expect(handler).toHaveBeenCalledTimes(1);
+    const blocked = expectFail(await gateway.executeOwnerConfirmed(id, confirm()), "CAPABILITY_UNSUPPORTED");
+    expect(blocked.reasonCode).toBe("UNSUPPORTED_CAPABILITY");
+    expect(handler).toHaveBeenCalledTimes(1);
     expect(rows(env).map((r) => `${String(r.outcome)}:${String(r.reason_code)}`)).toEqual([
-      "started:OWNER_CONFIRMED", "executed:OWNER_CONFIRMED", "budget_exceeded:BUDGET_EXCEEDED",
+      "started:OWNER_GRANT", "executed:OWNER_GRANT", "budget_exceeded:BUDGET_EXCEEDED",
+      "denied:UNSUPPORTED_CAPABILITY",
     ]);
   });
 
@@ -1348,7 +1364,7 @@ describe("Gateway owner-confirmed single read-only execution channel", () => {
     const firstSpy = vi.spyOn(env.invocations, "append").mockReturnValueOnce(
       errResult("INVOCATION_STORAGE_FAILED", "injected audit failure"),
     );
-    const failedStart = await gateway.executeOwnerConfirmed(id, confirm());
+    const failedStart = await gateway.executeTicketAuthorized(id, { scope: "global:read", args: {} });
     expectFail(failedStart, "CAPABILITY_AUDIT_FAILED");
     expect(JSON.stringify(failedStart)).not.toMatch(/injected|sk-|Bearer/);
     expect(handler).not.toHaveBeenCalled();
@@ -1359,7 +1375,7 @@ describe("Gateway owner-confirmed single read-only execution channel", () => {
     const spy = vi.spyOn(env.invocations, "append");
     spy.mockImplementationOnce((input: AppendCompanionCapabilityInvocationInput) => original(input));
     spy.mockImplementationOnce(() => errResult("INVOCATION_STORAGE_FAILED", "injected audit failure"));
-    const failedEnd = await gateway.executeOwnerConfirmed(id, confirm());
+    const failedEnd = await gateway.executeTicketAuthorized(id, { scope: "global:read", args: {} });
     const detail = expectFail(failedEnd, "CAPABILITY_AUDIT_FAILED");
     expect(typeof detail.startedAuditId).toBe("string");
     expect(failedEnd.ok ? failedEnd.data : null).toBeNull();
@@ -1367,7 +1383,7 @@ describe("Gateway owner-confirmed single read-only execution channel", () => {
     expect(handler).toHaveBeenCalledTimes(1);
     expect(spy).toHaveBeenCalledTimes(2);
     const audit = rows(env);
-    expect(audit.map((r) => `${String(r.outcome)}:${String(r.reason_code)}`)).toEqual(["started:OWNER_CONFIRMED"]);
+    expect(audit.map((r) => `${String(r.outcome)}:${String(r.reason_code)}`)).toEqual(["started:OWNER_GRANT"]);
     expect(audit.some((r) => r.outcome === "executed")).toBe(false);
   });
 
@@ -1377,7 +1393,7 @@ describe("Gateway owner-confirmed single read-only execution channel", () => {
     configure(env, id, { allowAuto: false });
     const handler = vi.fn(() => { throw new Error("RAW_HANDLER_ERROR sk-secret123 Bearer abcdefghijkl"); });
     const gateway = makeGateway(env, { [COMPANION_BUILTIN_SYSTEM_STATUS_STABLE_KEY]: handler });
-    const result = await gateway.executeOwnerConfirmed(id, confirm());
+    const result = await gateway.executeTicketAuthorized(id, { scope: "global:read", args: {} });
     const detail = expectFail(result, "CAPABILITY_EXECUTION_FAILED");
     expect(detail.reasonCode).toBe("HANDLER_ERROR");
     expect(typeof detail.auditId).toBe("string");
@@ -1385,7 +1401,7 @@ describe("Gateway owner-confirmed single read-only execution channel", () => {
     expect(handler).toHaveBeenCalledTimes(1);
     const audit = rows(env);
     expect(audit.map((r) => `${String(r.outcome)}:${String(r.reason_code)}`)).toEqual([
-      "started:OWNER_CONFIRMED", "error:HANDLER_ERROR",
+      "started:OWNER_GRANT", "error:HANDLER_ERROR",
     ]);
     expect(audit[1]).toMatchObject({
       id: detail.auditId, attempt_id: audit[0]!.attempt_id, result_digest: null, result_bytes: null,
@@ -1399,7 +1415,7 @@ describe("Gateway owner-confirmed single read-only execution channel", () => {
     configure(env, id, { allowAuto: false });
     const handler = vi.fn(() => ({ service: "superfish", readOnly: true, token: "sk-secret123", html: "<script>alert(1)</script>" }));
     const gateway = makeGateway(env, { [COMPANION_BUILTIN_SYSTEM_STATUS_STABLE_KEY]: handler });
-    const result = await gateway.executeOwnerConfirmed(id, confirm());
+    const result = await gateway.executeTicketAuthorized(id, { scope: "global:read", args: {} });
     const detail = expectFail(result, "CAPABILITY_OUTPUT_REJECTED");
     expect(detail.reasonCode).toBe("OUTPUT_INVALID");
     expect(typeof detail.auditId).toBe("string");
@@ -1407,7 +1423,7 @@ describe("Gateway owner-confirmed single read-only execution channel", () => {
     expect(handler).toHaveBeenCalledTimes(1);
     const audit = rows(env);
     expect(audit.map((r) => `${String(r.outcome)}:${String(r.reason_code)}`)).toEqual([
-      "started:OWNER_CONFIRMED", "error:OUTPUT_INVALID",
+      "started:OWNER_GRANT", "error:OUTPUT_INVALID",
     ]);
     expect(audit.some((r) => r.outcome === "executed")).toBe(false);
     expect(rowText(audit)).not.toContain("sk-secret123");

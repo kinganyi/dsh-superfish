@@ -19,7 +19,7 @@ import { CompanionCapabilityGrantRequestService } from "../src/app/companion-cap
 import { ApprovalTicketStore, CapabilityExecutionPump } from "../src/storage/approval-ticket-store.ts";
 import { ensureMigrations } from "../src/storage/migrator.ts";
 import { createRouteContext } from "../src/host/route-helpers.ts";
-import { applyHandoffDrafts } from "../scripts/verify-3.0-p0-security.mjs";
+import { applyHandoffDrafts, openOwnerRouteLoopback } from "../scripts/verify-3.0-p0-security.mjs";
 import {
   COMPANION_BUILTIN_SYSTEM_STATUS_STABLE_KEY,
   registerCompanionBuiltinCapabilities,
@@ -76,6 +76,7 @@ interface EnvOptions {
   readonly approvalTimeoutMs?: number;
   readonly requestTtlMs?: number;
   readonly withBudgetPreflight?: boolean;
+  readonly pollIntervalMs?: number;
 }
 
 interface Env {
@@ -156,34 +157,44 @@ function makeEnv(options: EnvOptions = {}): Env {
     capabilityId: builtinId,
     requestTtlMs: options.requestTtlMs ?? 60_000,
     approvalTimeoutMs: options.approvalTimeoutMs ?? 55_000,
-    pollIntervalMs: 5,
+    // R1 loopback owner routes are async (real HTTP round-trip). A 100ms poll interval leaves
+    // room for the awaited allow + pump.runOnce() to finish before the next poll observes
+    // "consumed" and the loop reads the ticket execution result (avoids OWNER_EXECUTION_PENDING).
+    pollIntervalMs: options.pollIntervalMs ?? 100,
   });
   if (!loop) throw new Error("loop was not constructed");
   cleanups.push(() => { loop.dispose(); });
   return { db, registry, invocations, grants, requestStore, service, ticketStore, pump, gateway, handler, builtinId, loop };
 }
 
-function ownerRoute(principalId = "human-owner-tool-loop-runner-test") {
-  const rctx = createRouteContext({
-    req: {}, res: {}, peer: { principal: { kind: "owner", id: principalId } },
-    method: "POST", subpath: "/companion/tool-capabilities/owner/requests/x/allow",
-    seg: [], sp: new URLSearchParams(), isOwner: true, startedMs: Date.now(),
-    deps: { engine: {}, outbox: {} },
-  });
-  if (!rctx.requireOwner()) throw new Error("owner route requireOwner() false");
-  return rctx;
+/**
+ * R1: the owner decision services only accept a RouteContext branded by a real Node HTTP
+ * exchange. A pure-JS `createRouteContext({req:{},res:{}})` can no longer self-sign the
+ * human-gate brand (FORGED_OWNER_PEER), so owner decisions here go through a real node:http
+ * loopback server (127.0.0.1:0) with genuine IncomingMessage / ServerResponse instances.
+ */
+async function withOwnerRoute<T>(
+  fn: (rctx: ReturnType<typeof createRouteContext>) => T | Promise<T>,
+  principalId = "human-owner-tool-loop-runner-test",
+): Promise<T> {
+  const loop = await openOwnerRouteLoopback({ createRouteContext }, { principalId });
+  try {
+    return await loop.call(fn);
+  } finally {
+    await loop.close();
+  }
 }
 
-function allowTicket(env: Env, requestId: string) {
-  return env.service.decideFromAuthenticatedOwnerRoute(ownerRoute(), requestId, "allow");
+async function allowTicket(env: Env, requestId: string) {
+  return withOwnerRoute((rctx) => env.service.decideFromAuthenticatedOwnerRoute(rctx, requestId, "allow"));
 }
 
-function denyTicket(env: Env, requestId: string) {
-  return env.service.decideFromAuthenticatedOwnerRoute(ownerRoute(), requestId, "deny");
+async function denyTicket(env: Env, requestId: string) {
+  return withOwnerRoute((rctx) => env.service.decideFromAuthenticatedOwnerRoute(rctx, requestId, "deny"));
 }
 
 async function allowTicketAndPump(env: Env, requestId: string) {
-  const result = allowTicket(env, requestId);
+  const result = await allowTicket(env, requestId);
   if (result.ok) await env.pump.runOnce();
   return result;
 }
@@ -600,7 +611,8 @@ describe("CompanionToolLoopRunner — default-off gate & construction", () => {
     const env = makeEnv();
     expect(COMPANION_TOOL_LOOP_RUNNER_DEFAULT_TURN_TIMEOUT_MS).toBe(120_000);
     expect(COMPANION_TOOL_LOOP_RUNNER_MAX_TURN_TIMEOUT_MS).toBe(300_000);
-    expect(COMPANION_TOOL_LOOP_DEFAULT_REQUEST_TTL_MS).toBe(60_000);
+    // O2: the default approval-wait ticket TTL is 24h (the old 60s value created a zombie window).
+    expect(COMPANION_TOOL_LOOP_DEFAULT_REQUEST_TTL_MS).toBe(24 * 60 * 60 * 1000);
     expect(COMPANION_TOOL_LOOP_DEFAULT_APPROVAL_TIMEOUT_MS).toBe(55_000);
     expect(() => createCompanionToolLoopRunner({
       enabled: true, loop: env.loop, getAgents: () => null, turnTimeoutMs: 0,
@@ -1036,7 +1048,7 @@ describe("CompanionToolLoopRunner — negative gates", () => {
     const promise = runner.runTurn({ text: "读状态", sessionId: "r27-session" });
     await waitPending(env);
     const pending = env.loop.listPendingApprovals()[0]!;
-    expect(expectOk(denyTicket(env, pending.requestId)).state).toBe("denied");
+    expect(expectOk(await denyTicket(env, pending.requestId)).state).toBe("denied");
     const result = await promise;
     expect(result).toMatchObject({ ok: true, text: "R27 denied final" });
     expect(env.handler).not.toHaveBeenCalled();

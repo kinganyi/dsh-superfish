@@ -254,7 +254,10 @@ describe("WP10 cold-start A — draft cards, budget gate, merge and commit/rollb
     const batch = f.db.prepare("SELECT * FROM sf_ob3_commit_batches WHERE batch_id = ?").get(batchId) as any;
     expect(batch.proposed_by_kind).toBe("bot");
     expect(batch.on_behalf_of).toBe("human:owner");
-    expect(batch.actor).toBe("owner-wp10-test");
+    // R1: createRouteContext only brands a genuine Node HTTP exchange; this fake in-process
+    // RouteContext is not branded, so readVerifiedOwnerContext() falls back to the standard
+    // DSH owner principal id "owner" (no arbitrary self-supplied id is honoured as a human actor).
+    expect(batch.actor).toBe("owner");
   });
 });
 

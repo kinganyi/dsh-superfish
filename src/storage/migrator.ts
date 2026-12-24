@@ -106,6 +106,38 @@ function hasDisableForeignKeysDirective(sql: string): boolean {
   return false;
 }
 
+/**
+ * P0-09 0055 startup fix: `ALTER TABLE ... ADD COLUMN` has no SQLite IF NOT EXISTS. A database
+ * that already got the column from a runtime auto-add (`ensureBindingEpochColumn`,
+ * `ensureLeaseFenceSchema`) but has no ledger row for the migration would otherwise fail with
+ * `duplicate column name: binding_epoch` when the formal 0055 migration runs.
+ *
+ * This narrowly recognises ONE single-statement `ALTER TABLE <table> ADD COLUMN <column> ...`
+ * migration (after stripping comments) and reports whether the column already exists. When
+ * true the caller skips `db.exec(mig.sql)` but still records the original checksum in the
+ * ledger and advances user_version exactly like a normal apply. Anything else returns false.
+ */
+function isIdempotentAddColumnNoop(db: SqlDatabase, sql: string): boolean {
+  const body = sql
+    .split(/\r?\n/)
+    .filter((line) => !line.trim().startsWith("--"))
+    .join("\n")
+    .trim()
+    .replace(/;+\s*$/, "");
+  if (body.length === 0 || body.includes(";")) return false;
+  const match = /^ALTER\s+TABLE\s+(?:"([^"]+)"|\[([^\]]+)\]|`([^`]+)`|([A-Za-z_][A-Za-z0-9_]*))\s+ADD\s+COLUMN\s+(?:"([^"]+)"|\[([^\]]+)\]|`([^`]+)`|([A-Za-z_][A-Za-z0-9_]*))[\s\S]*$/i.exec(body);
+  if (!match) return false;
+  const table = match[1] ?? match[2] ?? match[3] ?? match[4] ?? "";
+  const column = match[5] ?? match[6] ?? match[7] ?? match[8] ?? "";
+  if (table.length === 0 || column.length === 0) return false;
+  try {
+    const rows = db.prepare("SELECT name FROM pragma_table_info(?)").all(table) as Array<{ name?: unknown }>;
+    return rows.some((row) => String(row.name ?? "").toLowerCase() === column.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
 export function loadMigrations(kind: DbKind): MigrationFile[] {
   const cached = migrationFileCache.get(kind);
   if (cached) return cached;
@@ -253,7 +285,7 @@ export function ensureMigrations(db: SqlDatabase, kind: DbKind): {
       continue;
     }
     const applyInTx = (): void => {
-      db.exec(mig.sql);
+      if (!isIdempotentAddColumnNoop(db, mig.sql)) db.exec(mig.sql);
       if (hasDisableForeignKeysDirective(mig.sql)) {
         const violations = readForeignKeyViolations(db);
         if (violations.length > 0) {

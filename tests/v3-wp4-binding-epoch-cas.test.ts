@@ -9,6 +9,8 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { SqliteStorage } from "../src/storage/sqlite-storage.ts";
 import { SuperfishEngine } from "../src/domain/engine.ts";
+import { openSqlite } from "../src/storage/sqlite-engine.ts";
+import { ensureMigrations, loadMigrations, verifyMigrations } from "../src/storage/migrator.ts";
 
 const cleanup: Array<() => void> = [];
 afterEach(() => {
@@ -146,5 +148,35 @@ describe("P0-09 O6 binding_epoch CAS", () => {
     expect(cols).toContain("binding_epoch");
     const def = storage.controlDb.prepare("SELECT dflt_value FROM pragma_table_info('sf_project_memberships') WHERE name = 'binding_epoch'").get();
     expect(String(def?.dflt_value ?? "")).toBe("0");
+  });
+
+  it("0055 迁移与运行时自动补列顺序 A：已存在 binding_epoch 列（无 55 账本）时 ensureMigrations 幂等跳过并补记 55 行", () => {
+    const dir = mkdtempSync(join(tmpdir(), "sf-v3-wp4-binding-epoch-order-a-"));
+    cleanup.push(() => rmSync(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 60 }));
+    const db = openSqlite(join(dir, "control.sqlite"));
+    cleanup.push(() => { try { db.close(); } catch { /* closed */ } });
+    db.exec("PRAGMA journal_mode = WAL;");
+    db.exec("PRAGMA foreign_keys = ON;");
+    const migs = loadMigrations("control");
+    const before55 = migs.filter((m) => m.version < 55);
+    for (const m of before55) {
+      db.exec(m.sql);
+      db.prepare("INSERT INTO sf_migrations (version, name, checksum, applied_at) VALUES (?, ?, ?, ?)")
+        .run(m.version, m.name, m.checksum, new Date().toISOString());
+    }
+    db.exec("PRAGMA user_version = 54");
+    // 模拟运行时 ensureBindingEpochColumn()/ensureLeaseFenceSchema() 已自动补列但没写 55 号账本。
+    db.exec("ALTER TABLE sf_project_memberships ADD COLUMN binding_epoch INTEGER NOT NULL DEFAULT 0 CHECK (typeof(binding_epoch) = 'integer' AND binding_epoch >= 0)");
+    // 以前这里会抛 ERR_SQLITE_ERROR: duplicate column name: binding_epoch
+    expect(ensureMigrations(db, "control")).toEqual({ applied: 1, version: 55 });
+    const mig55 = migs.find((m) => m.version === 55)!;
+    const row = db.prepare("SELECT version, name, checksum FROM sf_migrations WHERE version = 55").get() as
+      | { version: number; name: string; checksum: string }
+      | undefined;
+    expect(row?.version).toBe(55);
+    expect(row?.name).toBe(mig55.name);
+    expect(row?.checksum).toBe(mig55.checksum);
+    expect(verifyMigrations(db, "control").ok).toBe(true);
+    expect(ensureMigrations(db, "control")).toEqual({ applied: 0, version: 55 });
   });
 });

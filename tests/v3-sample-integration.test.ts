@@ -1,7 +1,7 @@
 /**
  * Gate-Sample 单点总装 integration test (v3 unified dispatch).
  *
- * Covers: 0052..0054 migrations reach control user_version 54; the `/superfish/api/v3`
+ * Covers: 0052..0055 migrations reach control user_version 55; the `/superfish/api/v3`
  * dispatcher rejects non-owner peers; a plain HTTP request never auto-seeds demo data;
  * the preview-asset whitelist rejects unknown names; preview-feedback persists a round-trip;
  * and the three sample backends are reachable through the single panel protocol path.
@@ -105,10 +105,10 @@ afterAll(() => {
   while (cleanupTasks.length > 0) cleanupTasks.pop()!();
 });
 
-describe("Gate-Sample 0052..0054 formal migrations", () => {
-  it("control user_version is 54 and the three sample table families exist (48 new tables)", () => {
+describe("Gate-Sample 0052..0055 formal migrations", () => {
+  it("control user_version is 55 and the three sample table families exist (48 new tables)", () => {
     const v = Number((db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version);
-    expect(v).toBe(54);
+    expect(v).toBe(55);
 
     const files = [
       "../src/storage/migrations/control/0052_v67_sample1_artifact_tables.sql",

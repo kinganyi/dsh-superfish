@@ -34,6 +34,7 @@ import type { SessionAlertView } from "../src/domain/session-alert-view.ts";
 const HOME_PATH = "/superfish/api/companion";
 const ALERTS_PATH = "/superfish/api/companion/session-alerts";
 const CHANGES_PATH = "/superfish/api/companion/changes";
+const CAPABILITY_GRANT_REQUESTS_PATH = "/superfish/api/companion/tool-capabilities/owner/requests";
 const T0 = Date.UTC(2026, 11, 22, 4, 0, 0);
 
 const MEMORY_PROPOSAL: CompanionPendingProposal = {
@@ -162,6 +163,9 @@ function installFetch(): void {
     if (parsed.pathname === HOME_PATH && method === "GET") reply = await env.home(init?.signal ?? null);
     else if (parsed.pathname === ALERTS_PATH && method === "GET") reply = await env.alerts(init?.signal ?? null);
     else if (parsed.pathname === CHANGES_PATH && method === "GET") reply = await env.changes(init?.signal ?? null);
+    // O5: Home now also mounts CapabilityGrantRequestsSection on first screen -> one extra GET
+    // for the pending one-shot capability grant requests; empty list -> renders nothing.
+    else if (parsed.pathname === CAPABILITY_GRANT_REQUESTS_PATH && method === "GET") reply = okReply({ pendingCount: 0, items: [] });
     else reply = failReply(404, "TEST_UNHANDLED", "unexpected fetch " + url);
     const text = typeof reply.body === "string" ? reply.body : JSON.stringify(reply.body);
     return { ok: reply.status >= 200 && reply.status < 300, status: reply.status, text: async () => text } as unknown as Response;
@@ -341,7 +345,8 @@ describe("Home attention changes — read-only rendering", () => {
     expect(callsTo(HOME_PATH)).toHaveLength(1);
     expect(callsTo(ALERTS_PATH)).toHaveLength(1);
     expect(callsTo(CHANGES_PATH)).toHaveLength(1);
-    expect(env.calls).toHaveLength(3);
+    expect(callsTo(CAPABILITY_GRANT_REQUESTS_PATH)).toHaveLength(1);
+    expect(env.calls).toHaveLength(4);
     for (const call of env.calls) {
       expect(call.method).toBe("GET");
       expect(call.body).toBeUndefined();
@@ -509,7 +514,7 @@ describe("Home attention changes — read-only rendering", () => {
     expect(region.querySelectorAll("[onclick],[onchange],[onsubmit]")).toHaveLength(0);
 
     const before = env.calls.length;
-    expect(before).toBe(3);
+    expect(before).toBe(4);
     fireEvent.click(region);
     fireEvent.keyDown(region, { key: "Enter" });
     fireEvent.mouseDown(region);
@@ -649,6 +654,7 @@ describe("Home attention changes — failures, latency and refresh isolation", (
     expect(callsTo(HOME_PATH)).toHaveLength(1);
     expect(callsTo(ALERTS_PATH)).toHaveLength(1);
     expect(callsTo(CHANGES_PATH)).toHaveLength(1);
+    expect(callsTo(CAPABILITY_GRANT_REQUESTS_PATH)).toHaveLength(1);
   });
 
   it("times out a stuck changes request on the client guard and degrades silently with no retry", async () => {

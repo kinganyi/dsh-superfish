@@ -19,7 +19,7 @@ import { CompanionCapabilityGrantRequestService } from "../src/app/companion-cap
 import { ApprovalTicketStore, CapabilityExecutionPump } from "../src/storage/approval-ticket-store.ts";
 import { ensureMigrations } from "../src/storage/migrator.ts";
 import { createRouteContext } from "../src/host/route-helpers.ts";
-import { applyHandoffDrafts } from "../scripts/verify-3.0-p0-security.mjs";
+import { applyHandoffDrafts, openOwnerRouteLoopback } from "../scripts/verify-3.0-p0-security.mjs";
 import {
   registerCompanionBuiltinCapabilities,
   COMPANION_BUILTIN_SYSTEM_STATUS_STABLE_KEY,
@@ -74,6 +74,7 @@ interface EnvOptions {
   readonly requestTtlMs?: number;
   readonly approvalTimeoutMs?: number;
   readonly withBudgetPreflight?: boolean;
+  readonly pollIntervalMs?: number;
 }
 
 interface Env {
@@ -159,34 +160,45 @@ function makeEnv(options: EnvOptions = {}): Env {
     now: clock.now,
     requestTtlMs: options.requestTtlMs ?? 60_000,
     approvalTimeoutMs: options.approvalTimeoutMs ?? 55_000,
-    pollIntervalMs: 5,
+    // R1 loopback owner routes are async (real HTTP round-trip). A 100ms poll interval leaves
+    // room for the awaited allow + pump.runOnce() to finish before the next poll observes
+    // "consumed" and the loop reads the ticket execution result (avoids OWNER_EXECUTION_PENDING).
+    pollIntervalMs: options.pollIntervalMs ?? 100,
   });
   if (!loop) throw new Error("loop was not constructed");
   cleanups.push(() => { loop.dispose(); });
   return { db, clock, registry, invocations, grants, requestStore, service, ticketStore, pump, gateway, handler, builtinId, loop };
 }
 
-function ownerRoute(principalId = "human-owner-tool-loop-test") {
-  const rctx = createRouteContext({
-    req: {}, res: {}, peer: { principal: { kind: "owner", id: principalId } },
-    method: "POST", subpath: "/companion/tool-capabilities/owner/requests/x/allow",
-    seg: [], sp: new URLSearchParams(), isOwner: true, startedMs: Date.now(),
-    deps: { engine: {}, outbox: {} },
-  });
-  if (!rctx.requireOwner()) throw new Error("owner route requireOwner() false");
-  return rctx;
+/**
+ * R1: the owner decision services only accept a RouteContext branded by a real Node HTTP
+ * exchange. `createRouteContext({req:{},res:{}})` can no longer self-sign the human-gate brand
+ * (FORGED_OWNER_PEER), so every owner decision in this file goes through a real node:http
+ * loopback server (127.0.0.1:0) whose request callback owns genuine IncomingMessage /
+ * ServerResponse instances.
+ */
+async function withOwnerRoute<T>(
+  fn: (rctx: ReturnType<typeof createRouteContext>) => T | Promise<T>,
+  principalId = "human-owner-tool-loop-test",
+): Promise<T> {
+  const loop = await openOwnerRouteLoopback({ createRouteContext }, { principalId });
+  try {
+    return await loop.call(fn);
+  } finally {
+    await loop.close();
+  }
 }
 
-function allowTicket(env: Env, requestId: string) {
-  return env.service.decideFromAuthenticatedOwnerRoute(ownerRoute(), requestId, "allow");
+async function allowTicket(env: Env, requestId: string) {
+  return withOwnerRoute((rctx) => env.service.decideFromAuthenticatedOwnerRoute(rctx, requestId, "allow"));
 }
 
-function denyTicket(env: Env, requestId: string) {
-  return env.service.decideFromAuthenticatedOwnerRoute(ownerRoute(), requestId, "deny");
+async function denyTicket(env: Env, requestId: string) {
+  return withOwnerRoute((rctx) => env.service.decideFromAuthenticatedOwnerRoute(rctx, requestId, "deny"));
 }
 
-function cancelTicketByOwner(env: Env, requestId: string) {
-  return env.service.cancelFromAuthenticatedOwnerRoute(ownerRoute(), requestId);
+async function cancelTicketByOwner(env: Env, requestId: string) {
+  return withOwnerRoute((rctx) => env.service.cancelFromAuthenticatedOwnerRoute(rctx, requestId));
 }
 
 function invocationAudit(env: Env) {
@@ -391,7 +403,7 @@ function makeKernel(env: Env, steps: FakeStep[], opts: { agentId?: string; sessi
 async function allowPending(env: Env) {
   await vi.waitFor(() => expect(env.loop.pendingApprovalCount()).toBe(1));
   const pending = env.loop.listPendingApprovals()[0]!;
-  expect(allowTicket(env, pending.requestId).ok).toBe(true);
+  expect((await allowTicket(env, pending.requestId)).ok).toBe(true);
   await env.pump.runOnce();
   return pending;
 }
@@ -646,7 +658,7 @@ describe("CompanionToolLoop — approval/request 桥（owner grant request 账�
     expect(rowCount(env.db, "sf_companion_capability_invocations")).toBe(0);
     expect(env.loop.getDiagnostics().approvalRequests).toBe(1);
     expect(JSON.stringify(env.loop.listPendingApprovals())).not.toContain("grt_");
-    expect(allowTicket(env, pending.requestId).ok).toBe(true);
+    expect((await allowTicket(env, pending.requestId)).ok).toBe(true);
     await expect(p).resolves.toBe("allowed-once");
   });
 
@@ -655,7 +667,7 @@ describe("CompanionToolLoop — approval/request 桥（owner grant request 账�
     const p = env.loop.onApprovalRequest({ toolName: COMPANION_TOOL_LOOP_TOOL_NAME, callId: "call-a04", agent: agentOf() });
     await vi.waitFor(() => expect(env.loop.pendingApprovalCount()).toBe(1));
     const pending = env.loop.listPendingApprovals()[0]!;
-    expect(allowTicket(env, pending.requestId).ok).toBe(true);
+    expect((await allowTicket(env, pending.requestId)).ok).toBe(true);
     await expect(p).resolves.toBe("allowed-once");
     expect(rowCount(env.db, "sf_companion_capability_grants")).toBe(0);
     expect(rowCount(env.db, "sf_capability_execution_commands")).toBe(1);
@@ -668,7 +680,7 @@ describe("CompanionToolLoop — approval/request 桥（owner grant request 账�
     const p = env.loop.onApprovalRequest({ toolName: COMPANION_TOOL_LOOP_TOOL_NAME, callId: "call-a05", agent: agentOf() });
     await vi.waitFor(() => expect(env.loop.pendingApprovalCount()).toBe(1));
     const pending = env.loop.listPendingApprovals()[0]!;
-    expect(expectOk(denyTicket(env, pending.requestId)).state).toBe("denied");
+    expect(expectOk(await denyTicket(env, pending.requestId)).state).toBe("denied");
     await expect(p).resolves.toBe("rejected");
     expect(rowCount(env.db, "sf_companion_capability_grants")).toBe(0);
     expect(env.handler).not.toHaveBeenCalled();
@@ -679,7 +691,7 @@ describe("CompanionToolLoop — approval/request 桥（owner grant request 账�
     const p = env.loop.onApprovalRequest({ toolName: COMPANION_TOOL_LOOP_TOOL_NAME, callId: "call-a06", agent: agentOf() });
     await vi.waitFor(() => expect(env.loop.pendingApprovalCount()).toBe(1));
     const pending = env.loop.listPendingApprovals()[0]!;
-    expect(expectOk(cancelTicketByOwner(env, pending.requestId)).state).toBe("cancelled");
+    expect(expectOk(await cancelTicketByOwner(env, pending.requestId)).state).toBe("cancelled");
     await expect(p).resolves.toBe("cancelled");
     expect(rowCount(env.db, "sf_companion_capability_grants")).toBe(0);
   });
@@ -710,12 +722,22 @@ describe("CompanionToolLoop — approval/request 桥（owner grant request 账�
     expect(env.loop.getDiagnostics().approvalCancellations).toBe(1);
   });
 
-  it("A09 approvalTimeoutMs 到点 → 主动 service.cancel → cancelled（DSH 无原生 timeout，宿主包装）", async () => {
+  it("A09 approvalTimeoutMs 到点 → cancelled 且票据同步关为 APPROVAL_TIMEOUT，迟到 allow 被拒（O2 防僵尸执行）", async () => {
     const env = makeEnv({ approvalTimeoutMs: 30 });
     const p = env.loop.onApprovalRequest({ toolName: COMPANION_TOOL_LOOP_TOOL_NAME, callId: "call-a09", agent: agentOf() });
+    await vi.waitFor(() => expect(env.loop.pendingApprovalCount()).toBe(1));
+    const pending = env.loop.listPendingApprovals()[0]!;
     await expect(p).resolves.toBe("cancelled");
-    // 新的票据语义：本地等待窗口到点只结束等待，未过期的票据保持 pending 供后续决定。
-    expect(env.service.listPending({ state: "pending" }).data!.items.length).toBe(1);
+    // O2 新语义：本地等待窗口到点即把仍 pending 的票据关为 APPROVAL_TIMEOUT（runtime），
+    // 不留「模型已收到 cancelled 但 owner 还能点批准」的僵尸窗口。
+    const closed = env.ticketStore.get(pending.requestId)!;
+    expect(closed.status).toBe("expired");
+    expect(closed.closeReason).toBe("APPROVAL_TIMEOUT");
+    expect(closed.closedByKind).toBe("runtime");
+    expect(closed.humanActorId).toBeNull();
+    expect(env.service.listPending({ state: "pending" }).data!.items.length).toBe(0);
+    expect((await allowTicket(env, pending.requestId)).ok).toBe(false);
+    expect(env.handler).not.toHaveBeenCalled();
     expect(env.loop.getDiagnostics().approvalTimeouts).toBeGreaterThanOrEqual(1);
     expect(rowCount(env.db, "sf_companion_capability_grants")).toBe(0);
   });
@@ -725,7 +747,7 @@ describe("CompanionToolLoop — approval/request 桥（owner grant request 账�
     const p = env.loop.onApprovalRequest({ toolName: COMPANION_TOOL_LOOP_TOOL_NAME, callId: "call-a10", agent: agentOf() });
     await vi.waitFor(() => expect(env.loop.pendingApprovalCount()).toBe(1));
     const pending = env.loop.listPendingApprovals()[0]!;
-    expect(allowTicket(env, pending.requestId).ok).toBe(true);
+    expect((await allowTicket(env, pending.requestId)).ok).toBe(true);
     await expect(p).resolves.toBe("allowed-once");
     expect(await env.loop.onApprovalRequest({ toolName: COMPANION_TOOL_LOOP_TOOL_NAME, callId: "call-a10", agent: agentOf() })).toBe("rejected");
     expect(rowCount(env.db, "sf_capability_approval_tickets")).toBe(1);
@@ -764,7 +786,7 @@ describe("CompanionToolLoop — fake LLM 端到端（fake DSH AgentLoop/Tools）
     expect(pending.callId).toBe("call-e01");
     expect(env.handler).not.toHaveBeenCalled();
     expect(rowCount(env.db, "sf_companion_capability_invocations")).toBe(0);
-    expect(allowTicket(env, pending.requestId).ok).toBe(true);
+    expect((await allowTicket(env, pending.requestId)).ok).toBe(true);
     await env.pump.runOnce();
 
     const out = await turn;
@@ -794,7 +816,7 @@ describe("CompanionToolLoop — fake LLM 端到端（fake DSH AgentLoop/Tools）
     const turn = kernel.followup("try");
     await vi.waitFor(() => expect(env.loop.pendingApprovalCount()).toBe(1));
     const pending = env.loop.listPendingApprovals()[0]!;
-    expectOk(denyTicket(env, pending.requestId));
+    expectOk(await denyTicket(env, pending.requestId));
     expect((await turn).finalText).toBe("E02_DENIED_FINAL_OK");
     expect(kernel.toolResults[0]!.isError).toBe(true);
     expect(kernel.toolResults[0]!.text).toContain("rejected");
@@ -936,7 +958,7 @@ describe("CompanionToolLoop — budget 与 replay", () => {
     const second = kernel.followup("second");
     await vi.waitFor(() => expect(env.loop.pendingApprovalCount()).toBe(1));
     const pending = env.loop.listPendingApprovals()[0]!;
-    expect(allowTicket(env, pending.requestId).ok).toBe(true);
+    expect((await allowTicket(env, pending.requestId)).ok).toBe(true);
     await env.pump.runOnce();
     const out = await second;
     expect(out.finalText).toBe("B01_BUDGET_FINAL_OK");
@@ -972,7 +994,7 @@ describe("CompanionToolLoop — budget 与 replay", () => {
     const turn = kernel.followup("first");
     await vi.waitFor(() => expect(env.loop.pendingApprovalCount()).toBe(1));
     const pending = env.loop.listPendingApprovals()[0]!;
-    expect(allowTicket(env, pending.requestId).ok).toBe(true);
+    expect((await allowTicket(env, pending.requestId)).ok).toBe(true);
     await env.pump.runOnce();
     await turn;
     const again = await env.service.redeemForToolCall(pending.requestId, {

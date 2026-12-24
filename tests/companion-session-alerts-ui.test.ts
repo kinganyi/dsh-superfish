@@ -23,6 +23,7 @@ import type { OpenSessionHandler } from "../src/client/utils/sessionOpen.ts";
 
 const HOME_PATH = "/superfish/api/companion";
 const ALERTS_PATH = "/superfish/api/companion/session-alerts";
+const CAPABILITY_GRANT_REQUESTS_PATH = "/superfish/api/companion/tool-capabilities/owner/requests";
 const T0 = Date.UTC(2026, 11, 22, 4, 0, 0);
 
 const FIVE_ALERTS: readonly SessionAlertView[] = [
@@ -104,6 +105,9 @@ function installFetch(): void {
     let reply: FakeReply;
     if (parsed.pathname === HOME_PATH && method === "GET") reply = await env.home();
     else if (parsed.pathname === ALERTS_PATH && method === "GET") reply = await env.alerts();
+    // O5: Home also mounts CapabilityGrantRequestsSection on first screen -> one extra GET for
+    // pending one-shot capability grant requests; an empty list renders nothing.
+    else if (parsed.pathname === CAPABILITY_GRANT_REQUESTS_PATH && method === "GET") reply = okReply({ pendingCount: 0, items: [] });
     else reply = failReply(404, "TEST_UNHANDLED", "unexpected fetch " + url);
     const text = typeof reply.body === "string" ? reply.body : JSON.stringify(reply.body);
     return { ok: reply.status >= 200 && reply.status < 300, status: reply.status, text: async () => text } as unknown as Response;
@@ -188,8 +192,11 @@ describe("Session alerts center — read-only rendering", () => {
     expect(within(region).getByText("只打开原会话；回答、审批请在 DSH 中处理。")).toBeTruthy();
     // Rendering never opens anything by itself.
     expect(openSession).not.toHaveBeenCalled();
-    // Only the three read-only GETs happened: home snapshot, session alerts and the change ledger.
-    expect(env.calls).toHaveLength(3);
+    // Four read-only GETs: home snapshot, session alerts, change ledger and the O5 capability
+    // grant requests list that Home now mounts on the first screen.
+    await waitFor(() => expect(callsTo(CAPABILITY_GRANT_REQUESTS_PATH)).toHaveLength(1));
+    expect(callsTo(CAPABILITY_GRANT_REQUESTS_PATH)).toHaveLength(1);
+    expect(env.calls).toHaveLength(4);
     expect(env.calls.every((call) => call.method === "GET")).toBe(true);
     expect(callsTo(HOME_PATH)).toHaveLength(1);
     expect(callsTo(ALERTS_PATH)).toHaveLength(1);
@@ -264,6 +271,7 @@ describe("打开会话 — native openSession only, no writes", () => {
     const windowOpen = vi.spyOn(window, "open").mockImplementation(() => null);
     const { openSession } = renderHome();
     const region = await alertsRegion();
+    await waitFor(() => expect(callsTo(CAPABILITY_GRANT_REQUESTS_PATH)).toHaveLength(1));
     const before = env.calls.length;
 
     const approvalButton = within(region).getAllByRole("button", { name: "打开会话" })[0]!;
@@ -294,6 +302,7 @@ describe("打开会话 — native openSession only, no writes", () => {
     const openSession = vi.fn<OpenSessionHandler>(() => ({ ok: false, message: "TOPSECRET_HANDLER_MESSAGE" }));
     renderHome({ openSession });
     const region = await alertsRegion();
+    await waitFor(() => expect(callsTo(CAPABILITY_GRANT_REQUESTS_PATH)).toHaveLength(1));
     const before = env.calls.length;
     fireEvent.click(within(region).getAllByRole("button", { name: "打开会话" })[0]!);
     const alert = await within(region).findByRole("alert");

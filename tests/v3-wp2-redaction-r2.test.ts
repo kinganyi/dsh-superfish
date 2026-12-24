@@ -77,6 +77,43 @@ describe("P0-08 R2 强密码包裹/短密码 28 向量全部脱敏", () => {
       expect(redactCorpusText(text, 0).redactedCount, text).toBe(0);
     }
   });
+
+  it("括号包住整段赋值：`(token=abc123)` 也脱敏，尾部括号原样保留（P0-08 R2 漏网回归）", () => {
+    for (const [text, needle] of [
+      ["上游鉴权失败 (token=abc123)", "abc123"],
+      ["日志： (password=Q9w8E7r6)", "Q9w8E7r6"],
+    ] as const) {
+      const res = redactCorpusText(text, 0);
+      expect(res.redactedCount, text).toBeGreaterThan(0);
+      expect(res.storedText.includes(needle)).toBe(false);
+      expect(res.storedText).toContain("已脱敏");
+      expect(res.storedText.endsWith(")")).toBe(true);
+      expect(containsUnredactedCredential(text)).toBe(true);
+    }
+  });
+
+  it("《》包裹与纯小写字母包裹密码均脱敏；占位词仍不误杀（R2 复审追加回归）", () => {
+    for (const [text, needle] of [
+      ["密码是《Ab9xK2》", "Ab9xK2"],
+      ["口令：《Ab9xK2p》", "Ab9xK2p"],
+      ["token=《Ab9xK2》", "Ab9xK2"],
+      ["密码=\"《Ab9xK2》\"", "Ab9xK2"],
+      ["password=<hunterpass>", "hunterpass"],
+      ["password={hunterpass}", "hunterpass"],
+      ["password=[hunterpass]", "hunterpass"],
+      ["password=（hunterpass）", "hunterpass"],
+      ["password=<supersecret>", "supersecret"],
+    ] as const) {
+      const res = redactCorpusText(text, 0);
+      expect(res.redactedCount, text).toBeGreaterThan(0);
+      expect(res.storedText.includes(needle), text).toBe(false);
+      expect(res.storedText).toContain("已脱敏");
+      expect(containsUnredactedCredential(text), text).toBe(true);
+    }
+    for (const text of ["<your-token>", "<token>", "${API_KEY}", "{password}"]) {
+      expect(redactCorpusText(text, 0).redactedCount, text).toBe(0);
+    }
+  });
 });
 
 function makeHarness() {

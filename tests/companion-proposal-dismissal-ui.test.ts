@@ -24,6 +24,19 @@ vi.mock("../src/client/companion/client.ts", async (importOriginal) => {
   };
 });
 
+// O5: Home now mounts CapabilityGrantRequestsSection on the first screen -> it calls
+// fetchToolCapabilityGrantRequests() on load. Answer with a valid empty list so the section
+// renders nothing and does not add an extra role="alert" to these proposal-inbox tests.
+vi.mock("../src/client/companion/tool-capabilities-client.ts", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/client/companion/tool-capabilities-client.ts")>();
+  return {
+    ...actual,
+    fetchToolCapabilityGrantRequests: vi.fn(async () => ({
+      ok: true as const, data: { pendingCount: 0, items: [] }, durationMs: 1, ts: "2026-12-22T00:00:00.000Z",
+    })),
+  };
+});
+
 import { Conversation } from "../src/client/companion/Conversation.tsx";
 import { Home } from "../src/client/companion/Home.tsx";
 

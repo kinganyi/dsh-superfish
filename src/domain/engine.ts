@@ -11606,6 +11606,10 @@ export class SuperfishEngine {
     readonly executorId: string;
     readonly summary: string;
     readonly requestedBy: string;
+    /** P0-07: digest of the exact action this approval allows (bound at request time). */
+    readonly boundActionDigest?: string | null;
+    /** P0-07: ISO expiry of this approval (null = no expiry). */
+    readonly expiresAt?: string | null;
   }): DomainResult<{ readonly approvalId: string; readonly status: string }> {
     try {
       return okResult(this.storage.createOutboundApproval(params));
