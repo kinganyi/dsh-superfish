@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { HabitProposalCard } from "../src/client/agent/home/HabitProposalCard";
 import { createElement as h } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { openSqlite, type SqlDatabase } from "../src/storage/sqlite-engine";
@@ -188,5 +189,44 @@ describe("B2 · 声明、核对与投递分开显示", () => {
     await screen.findByRole("alert");
     expect(onKrChanged).not.toHaveBeenCalled();
     expect(screen.queryByText("已通过验收")).toBeNull();
+  });
+});
+describe("B3 · 习惯提案按编号隔离", () => {
+  const a = { proposalId: "A", status: "proposed", habitText: "甲的正文", evidenceQuote: "原话甲" };
+  const b = { proposalId: "B", status: "proposed", habitText: "乙的正文", evidenceQuote: "原话乙" };
+
+  it("同位置先后换卡时，草稿和已采纳状态均不串台", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(reply({ status: "active", habitText: "已改甲" })));
+    const card = (proposal: typeof a) => h(HabitProposalCard, { proposal });
+    const view = render(card(a));
+    click("habit-edit-adopt");
+    change("habit-edit-input", "甲的草稿");
+    view.rerender(card({ ...a }));
+    expect((screen.getByTestId("habit-edit-input") as HTMLInputElement).value).toBe("甲的草稿");
+    view.rerender(card(b));
+    expect(screen.queryByTestId("habit-edit-input")).toBeNull();
+    click("habit-edit-adopt");
+    expect((screen.getByTestId("habit-edit-input") as HTMLInputElement).value).toBe(b.habitText);
+    view.rerender(card(a));
+    click("habit-adopt");
+    await screen.findByTestId("habit-decided-note");
+    view.rerender(card(b));
+    expect(screen.getByTestId("habit-proposal-text").textContent).toContain(b.habitText);
+    expect(screen.getByTestId("habit-proposal-badge").textContent).toBe("proposed");
+    expect(screen.getByTestId("habit-adopt")).toBeTruthy();
+    expect(screen.queryByTestId("habit-decided-note")).toBeNull();
+  });
+
+  it("上一张的采纳响应晚到，不触发回调也不覆盖新卡", async () => {
+    let resolve!: (value: ReturnType<typeof reply>) => void;
+    vi.stubGlobal("fetch", () => new Promise<ReturnType<typeof reply>>((done) => { resolve = done; }));
+    const onDecided = vi.fn();
+    const view = render(h(HabitProposalCard, { proposal: a, onDecided }));
+    click("habit-adopt");
+    view.rerender(h(HabitProposalCard, { proposal: b, onDecided }));
+    await act(async () => { resolve(reply({ ...a, status: "active" })); });
+    expect(onDecided).not.toHaveBeenCalled();
+    expect(screen.getByTestId("habit-proposal-text").textContent).toContain(b.habitText);
+    expect((screen.getByTestId("habit-adopt") as HTMLButtonElement).disabled).toBe(false);
   });
 });
