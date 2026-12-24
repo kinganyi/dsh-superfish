@@ -1,12 +1,14 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { localTime } from "./client.ts";
 import {
   decideToolCapabilityGrantRequest,
+  fetchToolCapabilities,
   fetchToolCapabilityGrantRequests,
   type ToolCapabilityDto,
   type ToolCapabilityGrantRequestDecision,
   type ToolCapabilityGrantRequestDto,
   type ToolCapabilityGrantRequestListDto,
+  type ToolCapabilitiesSnapshotDto,
 } from "./tool-capabilities-client.ts";
 
 /**
@@ -16,9 +18,14 @@ import {
  * those fields and never copies unknown server fields (no token, no grant id). Every decision is
  * an explicit click: 「允许一次」 first opens an inline local confirmation step and only the
  * second click POSTs `{confirm:true}` to `.../owner/requests/:requestId/allow`. 拒绝 / 取消 POST
- * to the other two routes directly. There is no auto approval, no auto grant, no polling and no
- * auto retry. The countdown is local-only, derived from the loaded `expiresAt`; at zero the row
- * is hidden (the server's TTL is the authority).
+ * to the other routes directly. There is no auto approval and no auto grant.
+ *
+ * P0-12 fixes: (1) poll on a real cadence — 2s while any request is pending, 15s heartbeat while
+ * idle, paused while the document is hidden and refreshed immediately when it becomes visible
+ * again; (2) when the caller's `capabilities` prop is empty or missing a capability, the
+ * component fetches the real registry list itself (short module cache) instead of falling back
+ * to a wrong name; (3) list rows show a human capability name and a readable impact summary,
+ * with raw ids kept in a `title` tooltip and the「复制诊断信息」button rather than prose.
  */
 export const CAPABILITY_GRANT_SECTION_TITLE = "待你确认的一次性工具授权";
 
@@ -34,6 +41,20 @@ export const CAPABILITY_GRANT_CANCELLED_NOTICE = "已取消（cancelled）：这
 export const CAPABILITY_GRANT_LOAD_ERROR_TEXT = "暂时无法读取待确认的一次性工具授权，请稍后重试。";
 export const CAPABILITY_GRANT_BAD_RESPONSE_TEXT = "能力授权申请返回的结果不符合预期，已忽略。";
 export const CAPABILITY_GRANT_CONNECT_ERROR_TEXT = "暂时无法连接本地服务，请稍后重试。";
+export const CAPABILITY_GRANT_REGISTRY_ERROR_TEXT = "能力清单暂时读不到，无法显示能力名称。";
+export const CAPABILITY_GRANT_NAME_UNKNOWN_TEXT = "未识别的能力";
+
+/** Poll cadence: a pending request is chased every 2s; an idle list is a 15s heartbeat. */
+export const CAPABILITY_GRANT_PENDING_POLL_MS = 2_000;
+export const CAPABILITY_GRANT_IDLE_POLL_MS = 15_000;
+/** Short registry cache: enough to stop each poll from re-reading the whole capability list. */
+export const CAPABILITY_GRANT_REGISTRY_CACHE_MS = 30_000;
+
+/** Built-in capability human names. Keyed by stableKey (the manifest's stable identity). */
+export const CAPABILITY_GRANT_BUILTIN_HUMAN_NAMES: Readonly<Record<string, string>> = Object.freeze({
+  "superfish:builtin.system_status.v1": "查看 SuperFish 运行状态",
+  "builtin.system_status.v1": "查看 SuperFish 运行状态",
+});
 
 /** Fixed, safe error copy for a failed request action (never raw server text or exception detail). */
 export function capabilityGrantRequestErrorText(code: string): string {
@@ -139,9 +160,126 @@ export function pickToolCapabilityGrantRequestList(raw: unknown): ToolCapability
   return { pendingCount: r.pendingCount, items };
 }
 
+/** Next poll delay in ms: 2s while a request is pending, otherwise the 15s heartbeat. */
+export function capabilityGrantPollDelayMs(pendingCount: number): number {
+  return pendingCount > 0 ? CAPABILITY_GRANT_PENDING_POLL_MS : CAPABILITY_GRANT_IDLE_POLL_MS;
+}
+
+const HAN_TEXT_RE = /\p{Script=Han}/u;
+const MACHINE_TOKEN_RE = /^[A-Za-z0-9_.:/@-]+$/;
+
+function externalToolNameToChinese(raw: string): string {
+  const tokens = raw.split(/[_.:/\-@]+/).filter((part) => part.length > 0);
+  const words: Record<string, string> = {
+    read: "读取", list: "列表", get: "查看", view: "查看", search: "搜索", query: "查询",
+    write: "写入", create: "新建", add: "添加", update: "更新", edit: "编辑", delete: "删除",
+    remove: "删除", send: "发送", post: "提交", run: "运行", exec: "执行", file: "文件",
+    files: "文件", note: "笔记", notes: "笔记", project: "项目", projects: "项目",
+    message: "消息", messages: "消息", mail: "邮件", calendar: "日程", event: "日程",
+  };
+  const translated = tokens.map((token) => words[token.toLowerCase()] ?? token);
+  return translated.join(" ");
+}
+
+/**
+ * A human capability name for a grant row. Preference: manifest `displayNameZh`, then the
+ * built-in Chinese name table, then a clear business displayName; machine-looking external
+ * tool names get a safe Chinese rendering; never the shared wrong fallback name.
+ */
+export function capabilityGrantDisplayName(
+  manifest: ToolCapabilityDto | null | undefined,
+  capabilityId?: string,
+): string {
+  if (manifest) {
+    const zh = manifest.displayNameZh?.trim();
+    if (zh) return zh;
+    const stableKey = manifest.stableKey?.trim();
+    if (stableKey && CAPABILITY_GRANT_BUILTIN_HUMAN_NAMES[stableKey]) {
+      return CAPABILITY_GRANT_BUILTIN_HUMAN_NAMES[stableKey];
+    }
+    const raw = manifest.displayName?.trim();
+    if (raw) {
+      if (HAN_TEXT_RE.test(raw) || !MACHINE_TOKEN_RE.test(raw) || !/[_.:/\-@]/.test(raw)) return raw;
+      const chinese = externalToolNameToChinese(raw);
+      return chinese.length > 0 ? `外部工具：${chinese}` : `外部工具：${raw}`;
+    }
+  }
+  if (capabilityId && CAPABILITY_GRANT_BUILTIN_HUMAN_NAMES[capabilityId]) {
+    return CAPABILITY_GRANT_BUILTIN_HUMAN_NAMES[capabilityId];
+  }
+  return CAPABILITY_GRANT_NAME_UNKNOWN_TEXT;
+}
+
+/** One readable line for the capability's own description ("为什么需要"). */
+export function capabilityGrantDescription(manifest: ToolCapabilityDto | null | undefined): string {
+  const zh = manifest?.descriptionZh?.trim();
+  if (zh) return zh;
+  const raw = manifest?.description?.trim();
+  return raw && raw.length > 0 ? raw : "你的伙伴想在你的会话里使用这项能力。";
+}
+
+/** "可读 / 可改哪些": a readable scope summary derived from the request's scope token. */
+export function capabilityGrantImpactSummary(scope: string): string {
+  const text = scope.trim();
+  if (text.length === 0) return "影响范围未注明";
+  const lower = text.toLowerCase();
+  const canWrite = /(write|edit|update|create|delete|remove|append|send|post|exec|run|apply|put|patch)/.test(lower);
+  const canRead = /(read|list|get|view|search|query|open|fetch|select)/.test(lower);
+  if (canWrite && canRead) return `可读可改：${text}`;
+  if (canWrite) return `可改：${text}`;
+  if (canRead) return `可读：${text}`;
+  return `按申请范围使用：${text}`;
+}
+
+/** Full diagnostic payload for the「复制诊断信息」button and the title tooltip (never prose). */
+export function capabilityGrantDiagnosticText(request: ToolCapabilityGrantRequestDto): string {
+  return [
+    `requestId=${request.requestId}`,
+    `capabilityId=${request.capabilityId}`,
+    `scope=${request.scope}`,
+    `callId=${request.callId}`,
+    `agentId=${request.agentId}`,
+    `sessionId=${request.sessionId}`,
+    `requestedAt=${request.requestedAt}`,
+    `expiresAt=${request.expiresAt}`,
+  ].join("\n");
+}
+
+interface CapabilityRegistryCacheEntry {
+  readonly loadedAt: number;
+  readonly byId: ReadonlyMap<string, ToolCapabilityDto>;
+}
+
+let capabilityRegistryCache: CapabilityRegistryCacheEntry | null = null;
+
+/** Test seam: drop the short capability registry cache between renders. */
+export function clearCapabilityGrantRegistryCache(): void {
+  capabilityRegistryCache = null;
+}
+
+function readFreshCapabilityRegistryCache(nowMs: number): CapabilityRegistryCacheEntry | null {
+  if (capabilityRegistryCache === null) return null;
+  if (nowMs - capabilityRegistryCache.loadedAt > CAPABILITY_GRANT_REGISTRY_CACHE_MS) return null;
+  return capabilityRegistryCache;
+}
+
+function rememberCapabilityRegistry(snapshot: ToolCapabilitiesSnapshotDto): ReadonlyMap<string, ToolCapabilityDto> {
+  const byId = new Map<string, ToolCapabilityDto>();
+  for (const capability of snapshot.capabilities) byId.set(capability.id, capability);
+  capabilityRegistryCache = { loadedAt: Date.now(), byId };
+  return byId;
+}
+
 export interface CapabilityGrantRequestsSectionProps {
   readonly capabilities: readonly ToolCapabilityDto[];
   readonly onNotice: (notice: string) => void;
+}
+
+export interface CapabilityGrantRequestsViewProps {
+  readonly density?: "full" | "compact";
+  /** Optional preloaded capability manifests; missing ids are fetched from the real registry. */
+  readonly capabilities?: readonly ToolCapabilityDto[];
+  readonly onNotice?: (notice: string) => void;
 }
 
 function decisionNotice(decision: ToolCapabilityGrantRequestDecision): string {
@@ -156,57 +294,151 @@ function decisionState(decision: ToolCapabilityGrantRequestDecision): string {
   return decision === "allow" ? "allowed" : decision === "deny" ? "denied" : "cancelled";
 }
 
-export function CapabilityGrantRequestsSection({
+/**
+ * Self-sufficient grant request view. Mount with `density="compact"` in a home inbox or badge
+ * bubble; both densities share the same data source (the owner requests endpoint) and disappear
+ * together once a decision settles.
+ */
+export function CapabilityGrantRequestsView({
+  density = "full",
   capabilities,
   onNotice,
-}: CapabilityGrantRequestsSectionProps): ReactNode {
+}: CapabilityGrantRequestsViewProps): ReactNode {
   const mounted = useRef(true);
   const busyRef = useRef(false);
-  const hasPendingRef = useRef(false);
+  const timerRef = useRef<number | null>(null);
+  const loadRef = useRef<() => Promise<void>>(async () => {});
   const [list, setList] = useState<ToolCapabilityGrantRequestListDto | null>(null);
   const [loadError, setLoadError] = useState("");
   const [error, setError] = useState("");
   const [busyId, setBusyId] = useState<string | null>(null);
   const [confirmingId, setConfirmingId] = useState<string | null>(null);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [registryById, setRegistryById] = useState<ReadonlyMap<string, ToolCapabilityDto>>(() => new Map());
+  const [registryError, setRegistryError] = useState(false);
+  const [registryAttempt, setRegistryAttempt] = useState(0);
+
+  const clearTimer = useCallback((): void => {
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+  }, []);
+
+  const armNext = useCallback((pendingCount: number): void => {
+    clearTimer();
+    if (!mounted.current) return;
+    if (document.visibilityState === "hidden") return;
+    timerRef.current = window.setTimeout(() => {
+      timerRef.current = null;
+      void loadRef.current();
+    }, capabilityGrantPollDelayMs(pendingCount));
+  }, [clearTimer]);
 
   const load = useCallback(async (): Promise<void> => {
-    setLoadError("");
     try {
       const result = await fetchToolCapabilityGrantRequests();
       if (!mounted.current) return;
       if (!result.ok) {
         setLoadError(CAPABILITY_GRANT_LOAD_ERROR_TEXT);
+        armNext(0);
         return;
       }
       const picked = pickToolCapabilityGrantRequestList(result.data);
       if (!picked) {
         setLoadError(CAPABILITY_GRANT_LOAD_ERROR_TEXT);
+        armNext(0);
         return;
       }
-      hasPendingRef.current = picked.pendingCount > 0;
+      setLoadError("");
       setList(picked);
       setNowMs(Date.now());
+      armNext(picked.pendingCount);
     } catch {
-      if (mounted.current) setLoadError(CAPABILITY_GRANT_LOAD_ERROR_TEXT);
+      if (mounted.current) {
+        setLoadError(CAPABILITY_GRANT_LOAD_ERROR_TEXT);
+        armNext(0);
+      }
     }
-  }, []);
+  }, [armNext]);
 
   useEffect(() => {
     mounted.current = true;
+    loadRef.current = load;
     void load();
-    // A pending request can appear while this modal is already open (the 工具能力 tab is
-    // disabled during the turn). Keep the owner-facing list fresh with a light local poll;
-    // every decision still needs the explicit 允许一次 → 确认允许一次 click.
-    const timer = window.setInterval(() => { if (!hasPendingRef.current) void load(); }, 1000);
-    return () => { mounted.current = false; window.clearInterval(timer); };
-  }, [load]);
+    const onVisibility = (): void => {
+      if (document.visibilityState === "hidden") clearTimer();
+      else void load();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      mounted.current = false;
+      clearTimer();
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [load, clearTimer]);
 
   useEffect(() => {
     if (!list || list.items.length === 0) return;
     const timer = window.setInterval(() => setNowMs(Date.now()), 500);
     return () => window.clearInterval(timer);
   }, [list]);
+
+  // The caller may pass `capabilities={[]}` (or omit a capability): fetch the real registry
+  // list ourselves and build the capabilityId → manifest map. A short module cache keeps the
+  // per-poll path from re-reading the whole registry.
+  const passedById = useMemo(() => {
+    const map = new Map<string, ToolCapabilityDto>();
+    for (const capability of capabilities ?? []) map.set(capability.id, capability);
+    return map;
+  }, [capabilities]);
+
+  const mergedById = useMemo(() => {
+    const map = new Map<string, ToolCapabilityDto>(passedById);
+    for (const [id, manifest] of registryById) if (!map.has(id)) map.set(id, manifest);
+    return map;
+  }, [passedById, registryById]);
+
+  const missingCapabilityIds = useMemo(() => {
+    if (!list) return [] as string[];
+    const missing = new Set<string>();
+    for (const request of list.items) {
+      if (request.state !== "pending") continue;
+      if (!mergedById.has(request.capabilityId)) missing.add(request.capabilityId);
+    }
+    return [...missing].sort();
+  }, [list, mergedById]);
+
+  const missingCapabilityKey = missingCapabilityIds.join("|");
+
+  useEffect(() => {
+    if (missingCapabilityKey.length === 0) return;
+    const cached = readFreshCapabilityRegistryCache(Date.now());
+    if (cached && missingCapabilityIds.every((id) => cached.byId.has(id))) {
+      setRegistryById(cached.byId);
+      setRegistryError(false);
+      return;
+    }
+    let cancelled = false;
+    setRegistryError(false);
+    void (async () => {
+      try {
+        const result = await fetchToolCapabilities();
+        if (cancelled) return;
+        if (!result.ok || !result.data || !Array.isArray(result.data.capabilities)) {
+          setRegistryError(true);
+          return;
+        }
+        const byId = rememberCapabilityRegistry(result.data);
+        if (cancelled) return;
+        setRegistryById(byId);
+      } catch {
+        if (!cancelled) setRegistryError(true);
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [missingCapabilityKey, registryAttempt]);
 
   const runDecision = async (requestId: string, decision: ToolCapabilityGrantRequestDecision): Promise<void> => {
     if (busyRef.current) return;
@@ -225,21 +457,30 @@ export function CapabilityGrantRequestsSection({
         return;
       }
       setList((prev) => prev
-        ? (() => {
-          const next = { pendingCount: Math.max(0, prev.pendingCount - 1), items: prev.items.filter((item) => item.requestId !== requestId) };
-          hasPendingRef.current = next.pendingCount > 0;
-          return next;
-        })()
+        ? {
+          pendingCount: Math.max(0, prev.pendingCount - 1),
+          items: prev.items.filter((item) => item.requestId !== requestId),
+        }
         : prev);
       setConfirmingId(null);
       setError("");
-      onNotice(decisionNotice(decision));
+      onNotice?.(decisionNotice(decision));
     } catch {
       if (mounted.current) setError(CAPABILITY_GRANT_CONNECT_ERROR_TEXT);
     } finally {
       busyRef.current = false;
       if (mounted.current) setBusyId(null);
     }
+  };
+
+  const copyDiagnostic = (request: ToolCapabilityGrantRequestDto): void => {
+    const text = capabilityGrantDiagnosticText(request);
+    try {
+      void navigator.clipboard?.writeText(text);
+    } catch {
+      /* clipboard unavailable: the same text is available from the title tooltip */
+    }
+    setCopiedId(request.requestId);
   };
 
   if (!list) {
@@ -254,35 +495,47 @@ export function CapabilityGrantRequestsSection({
     item.state === "pending" && grantRequestRemainingSeconds(item.expiresAt, nowMs) > 0);
   if (visible.length === 0) return null;
 
+  const compact = density === "compact";
+
   return <section className="sf-self-section sf-cap-grant-section" aria-label={CAPABILITY_GRANT_SECTION_TITLE}
-    data-testid="capability-grant-requests-section">
+    data-testid="capability-grant-requests-section" data-density={density}>
     <div className="sf-self-section-head">
       <h3>{`${CAPABILITY_GRANT_SECTION_TITLE}（${visible.length}）`}</h3>
       <span className="sf-self-pill" data-status="draft">仅主人可见</span>
     </div>
-    <p className="sf-cap-grant-notice">{CAPABILITY_GRANT_NOTICE}</p>
+    {!compact && <p className="sf-cap-grant-notice">{CAPABILITY_GRANT_NOTICE}</p>}
     {error && <div className="sf-self-error" role="alert">{error}</div>}
+    {registryError && <div className="sf-self-error sf-cap-grant-registry-error" role="alert">
+      <span>{CAPABILITY_GRANT_REGISTRY_ERROR_TEXT}</span>
+      <button type="button" className="sf-btn sf-btn-sm" onClick={() => setRegistryAttempt((n) => n + 1)}>重试</button>
+    </div>}
     <ul className="sf-cap-grant-list" aria-label="待你确认的一次性工具授权列表">
       {visible.map((request) => {
         const remaining = grantRequestRemainingSeconds(request.expiresAt, nowMs);
-        const capabilityName = capabilities.find((cap) => cap.id === request.capabilityId)?.displayName
-          ?? "超级肥鱼运行状态（只读）";
+        const manifest = mergedById.get(request.capabilityId);
+        const capabilityName = capabilityGrantDisplayName(manifest, request.capabilityId);
+        const diagnostic = capabilityGrantDiagnosticText(request);
+        const impact = capabilityGrantImpactSummary(request.scope);
         const confirming = confirmingId === request.requestId;
         return <li key={request.requestId} className="sf-cap-grant-item" data-request-id={request.requestId}>
           <div className="sf-cap-grant-head">
-            <strong className="sf-cap-grant-name">{capabilityName}</strong>
+            <strong className="sf-cap-grant-name" title={diagnostic}>{capabilityName}</strong>
             <span className="sf-self-pill" data-status="draft">待你确认 · pending</span>
             <time dateTime={request.expiresAt}>{localTime(request.expiresAt)}</time>
           </div>
+          {!compact && <p className="sf-cap-grant-subtitle">
+            你的伙伴会话想使用这项能力：{capabilityGrantDescription(manifest)}
+          </p>}
           <dl className="sf-cap-grant-facts">
-            <div><dt>能力 ID</dt><dd>{request.capabilityId}</dd></div>
-            <div><dt>exact scope</dt><dd>{request.scope}</dd></div>
-            <div><dt>callId</dt><dd>{request.callId}</dd></div>
-            <div><dt>agentId</dt><dd>{request.agentId}</dd></div>
-            <div><dt>sessionId</dt><dd>{request.sessionId}</dd></div>
+            <div><dt>影响范围</dt><dd className="sf-cap-grant-impact">{impact}</dd></div>
             <div><dt>过期倒计时</dt><dd className="sf-cap-grant-countdown"
               data-testid={`capability-grant-countdown-${request.requestId}`}>剩余 {remaining} 秒</dd></div>
           </dl>
+          <div className="sf-cap-grant-diagnostic-row">
+            <button type="button" className="sf-btn sf-btn-sm sf-cap-grant-copy"
+              title={diagnostic} onClick={() => copyDiagnostic(request)}>复制诊断信息</button>
+            {copiedId === request.requestId && <span className="sf-cap-grant-copied">已复制</span>}
+          </div>
           {confirming
             ? <div className="sf-cap-confirm" role="group" aria-label={`确认允许一次：${request.requestId}`}>
               <p className="sf-cap-confirm-text">{CAPABILITY_GRANT_ALLOW_CONFIRM_TEXT}</p>
@@ -306,4 +559,12 @@ export function CapabilityGrantRequestsSection({
       })}
     </ul>
   </section>;
+}
+
+/** Backwards-compatible owner section: same props as before, now backed by the self-healing view. */
+export function CapabilityGrantRequestsSection({
+  capabilities,
+  onNotice,
+}: CapabilityGrantRequestsSectionProps): ReactNode {
+  return <CapabilityGrantRequestsView density="full" capabilities={capabilities} onNotice={onNotice} />;
 }

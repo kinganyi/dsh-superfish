@@ -33,7 +33,11 @@ export interface ToolCapabilityDto {
   readonly id: string;
   readonly stableKey: string;
   readonly displayName: string;
+  /** Optional human Chinese name supplied by the manifest (P0-12 human-named grant cards). */
+  readonly displayNameZh?: string;
   readonly description: string;
+  /** Optional human Chinese description supplied by the manifest. */
+  readonly descriptionZh?: string;
   readonly source: ToolCapabilitySourceDto;
   readonly sourceRef: string;
   readonly riskClass: ToolCapabilityRiskClassDto;
