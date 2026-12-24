@@ -1,0 +1,431 @@
+/**
+ * Sample 2 Backend — three-level forward service (WP8 / SAMPLE-2 API contract).
+ *
+ * `POST /forward` kind semantics (frozen contract):
+ *  - `to_peer`      -> `sent_to_peer` (one delivery record; requestId is idempotency anchor);
+ *  - `to_session`   -> default `placed_in_draft`: format a readable quote block, persist it in
+ *                      `sf_forward_drafts` for the target session, and NEVER call `promptSession`;
+ *                      only explicit `immediateSend === true` becomes `sent_to_session` (one call);
+ *  - `cross_tool`   -> `copy_card`: clean readable Markdown forwarding card (`copyMarkdown`).
+ *
+ * Idempotency is enforced by `sf_forward_records.request_id UNIQUE`: the whole check-and-write
+ * runs in one synchronous `inImmediateTx` (no await inside), so a repeated requestId returns the
+ * first `forwardId` with `deduplicated:true` and never re-writes a record or re-runs delivery.
+ */
+import { stableSampleKey, SAMPLE2_PROJECT_NAME } from "../domain/bot-provisioning.ts";
+import { inImmediateTx, type SqlDatabase } from "../storage/sqlite-engine.ts";
+
+export const FORWARD_KINDS = ["to_peer", "to_session", "cross_tool"] as const;
+export type ForwardKind = (typeof FORWARD_KINDS)[number];
+
+export const FORWARD_MODES = ["sent_to_peer", "placed_in_draft", "sent_to_session", "copy_card"] as const;
+export type ForwardMode = (typeof FORWARD_MODES)[number];
+
+export interface ForwardRequestInput {
+  readonly kind: ForwardKind;
+  readonly targetBotId?: string;
+  readonly targetSessionUid?: string;
+  readonly text: string;
+  readonly note?: string;
+  readonly sourceLabel: string;
+  readonly sourceSessionUid?: string;
+  readonly immediateSend?: boolean;
+  readonly requestId?: string;
+}
+
+export interface ForwardResult {
+  readonly forwardId: string;
+  readonly requestId: string;
+  readonly mode: ForwardMode;
+  readonly draftText?: string;
+  readonly targetSessionUid?: string;
+  readonly openSessionUrl?: string;
+  readonly copyMarkdown?: string;
+  readonly deduplicated: boolean;
+  readonly receiptMessage: string;
+}
+
+export interface ForwardRecordItem {
+  readonly forwardId: string;
+  readonly requestId: string;
+  readonly kind: ForwardKind;
+  readonly sourceLabel: string;
+  readonly sourceSessionUid: string | null;
+  readonly text: string;
+  readonly note: string | null;
+  readonly targetBotId: string | null;
+  readonly targetSessionUid: string | null;
+  readonly immediateSend: boolean;
+  readonly mode: ForwardMode;
+  readonly draftText: string | null;
+  readonly copyMarkdown: string | null;
+  readonly openSessionUrl: string | null;
+  readonly deliveryCount: number;
+  readonly receiptMessage: string;
+  readonly createdAt: string;
+}
+
+export type ForwardOutcome =
+  | { readonly ok: true; readonly data: ForwardResult }
+  | { readonly ok: false; readonly code: string; readonly message: string };
+
+export interface ForwardServiceOptions {
+  readonly db: SqlDatabase;
+  readonly now?: () => string;
+  /** Only ever called for explicit `to_session` + `immediateSend === true` (never for drafts). */
+  readonly promptSession?: (input: { readonly sessionUid: string; readonly text: string; readonly requestId: string }) => void;
+  /** Sandbox delivery spy for `to_peer` (record-only in the isolated preview environment). */
+  readonly deliverPeer?: (input: { readonly botId: string; readonly text: string; readonly requestId: string; readonly forwardId: string }) => void;
+}
+
+function isForwardKind(value: unknown): value is ForwardKind {
+  return typeof value === "string" && (FORWARD_KINDS as readonly string[]).includes(value);
+}
+
+export function forwardSessionUrl(sessionUid: string): string {
+  return `superfish://session/${encodeURIComponent(sessionUid)}`;
+}
+
+function displayTime(iso: string): string {
+  if (/^\d{4}-\d{2}-\d{2}T/.test(iso)) return `${iso.slice(0, 10)} ${iso.slice(11, 16)}`;
+  return iso;
+}
+
+function quoteBlock(text: string): string {
+  return text
+    .split(/\r?\n/)
+    .map((line) => (line.length > 0 ? `> ${line}` : ">"))
+    .join("\n");
+}
+
+interface SourceFacts {
+  readonly projectName: string;
+  readonly sessionTitle: string;
+  readonly timeText: string;
+  readonly sourceUrl: string;
+}
+
+function readSourceFacts(db: SqlDatabase, request: ForwardRequestInput, createdAt: string): SourceFacts {
+  let projectName: string = SAMPLE2_PROJECT_NAME;
+  let sessionTitle = request.sourceLabel.trim();
+  if (request.sourceSessionUid) {
+    const row = db
+      .prepare(`SELECT project_name, session_title FROM sf_s2_session_streams WHERE session_uid = ?`)
+      .get(request.sourceSessionUid) as { project_name?: string; session_title?: string } | undefined;
+    if (row) {
+      if (row.project_name) projectName = String(row.project_name);
+      if (row.session_title) sessionTitle = String(row.session_title);
+    }
+  }
+  if (sessionTitle.length === 0) sessionTitle = "当前会话";
+  return {
+    projectName,
+    sessionTitle,
+    timeText: displayTime(createdAt),
+    sourceUrl: request.sourceSessionUid ? forwardSessionUrl(request.sourceSessionUid) : "superfish://session/current",
+  };
+}
+
+export function buildForwardDraftText(
+  request: ForwardRequestInput,
+  facts: SourceFacts,
+): string {
+  const lines: string[] = [];
+  lines.push(`> 转发自「${facts.projectName}」/ 会话「${facts.sessionTitle}」（${facts.timeText}）：`);
+  lines.push(quoteBlock(request.text));
+  if (typeof request.note === "string" && request.note.trim().length > 0) {
+    lines.push(`> 附言：${request.note.trim()}`);
+  }
+  lines.push(`查看来源：${facts.sourceUrl}`);
+  return lines.join("\n");
+}
+
+export function buildForwardCopyMarkdown(
+  request: ForwardRequestInput,
+  facts: SourceFacts,
+): string {
+  const note = typeof request.note === "string" && request.note.trim().length > 0 ? request.note.trim() : "（无）";
+  return [
+    "【跨工具转达卡】",
+    "",
+    `转发来源：项目《${facts.projectName}》 · 会话《${facts.sessionTitle}》 · 时间 ${facts.timeText}`,
+    "",
+    `转发背景/附言：${note}`,
+    "",
+    "核心内容：",
+    quoteBlock(request.text),
+    "",
+    `相关上下文/来源跳转：[打开来源会话](${facts.sourceUrl})`,
+  ].join("\n");
+}
+
+interface ForwardRecordRow extends Record<string, unknown> {
+  readonly forward_id: string;
+  readonly request_id: string;
+  readonly kind: string;
+  readonly source_label: string;
+  readonly source_session_uid: string | null;
+  readonly text: string;
+  readonly note: string | null;
+  readonly target_bot_id: string | null;
+  readonly target_session_uid: string | null;
+  readonly immediate_send: number | bigint;
+  readonly mode: string;
+  readonly draft_text: string | null;
+  readonly copy_markdown: string | null;
+  readonly open_session_url: string | null;
+  readonly delivery_count: number | bigint;
+  readonly receipt_message: string;
+  readonly created_at: string;
+}
+
+function rowToResult(row: ForwardRecordRow, deduplicated: boolean): ForwardResult {
+  return {
+    forwardId: row.forward_id,
+    requestId: row.request_id,
+    mode: row.mode as ForwardMode,
+    ...(row.draft_text !== null && row.draft_text !== undefined ? { draftText: String(row.draft_text) } : {}),
+    ...(row.target_session_uid !== null && row.target_session_uid !== undefined
+      ? { targetSessionUid: String(row.target_session_uid) }
+      : {}),
+    ...(row.open_session_url !== null && row.open_session_url !== undefined
+      ? { openSessionUrl: String(row.open_session_url) }
+      : {}),
+    ...(row.copy_markdown !== null && row.copy_markdown !== undefined ? { copyMarkdown: String(row.copy_markdown) } : {}),
+    deduplicated,
+    receiptMessage: String(row.receipt_message ?? ""),
+  };
+}
+
+function rowToRecordItem(row: ForwardRecordRow): ForwardRecordItem {
+  return {
+    forwardId: row.forward_id,
+    requestId: row.request_id,
+    kind: row.kind as ForwardKind,
+    sourceLabel: row.source_label,
+    sourceSessionUid: row.source_session_uid ?? null,
+    text: row.text,
+    note: row.note ?? null,
+    targetBotId: row.target_bot_id ?? null,
+    targetSessionUid: row.target_session_uid ?? null,
+    immediateSend: Number(row.immediate_send) === 1,
+    mode: row.mode as ForwardMode,
+    draftText: row.draft_text ?? null,
+    copyMarkdown: row.copy_markdown ?? null,
+    openSessionUrl: row.open_session_url ?? null,
+    deliveryCount: Number(row.delivery_count ?? 0),
+    receiptMessage: String(row.receipt_message ?? ""),
+    createdAt: row.created_at,
+  };
+}
+
+export class ForwardService {
+  private readonly db: SqlDatabase;
+  private readonly now: () => string;
+  private readonly promptSession?: ForwardServiceOptions["promptSession"];
+  private readonly deliverPeer?: ForwardServiceOptions["deliverPeer"];
+
+  constructor(options: ForwardServiceOptions) {
+    this.db = options.db;
+    this.now = options.now ?? (() => new Date().toISOString());
+    this.promptSession = options.promptSession;
+    this.deliverPeer = options.deliverPeer;
+  }
+
+  private deriveRequestId(body: Record<string, unknown>): string {
+    const fingerprint = JSON.stringify([
+      body.kind,
+      body.targetBotId ?? "",
+      body.targetSessionUid ?? "",
+      body.text ?? "",
+      body.note ?? "",
+      body.sourceLabel ?? "",
+      body.sourceSessionUid ?? "",
+    ]);
+    return `auto_${stableSampleKey(`forward:${fingerprint}`)}`;
+  }
+
+  private validate(raw: unknown): { ok: true; value: ForwardRequestInput & { requestId: string } } | { ok: false; code: string; message: string } {
+    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+      return { ok: false, code: "FORWARD_INVALID_INPUT", message: "请求内容格式不对" };
+    }
+    const body = raw as Record<string, unknown>;
+    if (!isForwardKind(body.kind)) {
+      return { ok: false, code: "FORWARD_INVALID_KIND", message: "请选择转发方式" };
+    }
+    const text = typeof body.text === "string" ? body.text : "";
+    if (text.trim().length === 0) {
+      return { ok: false, code: "FORWARD_TEXT_REQUIRED", message: "请先选择要转发的内容" };
+    }
+    const kind = body.kind;
+    const targetBotId = typeof body.targetBotId === "string" ? body.targetBotId.trim() : "";
+    const targetSessionUid = typeof body.targetSessionUid === "string" ? body.targetSessionUid.trim() : "";
+    if (kind === "to_peer" && targetBotId.length === 0) {
+      return { ok: false, code: "FORWARD_TARGET_REQUIRED", message: "请选择要发给的伙伴" };
+    }
+    if (kind === "to_session" && targetSessionUid.length === 0) {
+      return { ok: false, code: "FORWARD_TARGET_REQUIRED", message: "请选择目标会话" };
+    }
+    const requestIdRaw = typeof body.requestId === "string" ? body.requestId.trim() : "";
+    const requestId = requestIdRaw.length > 0 ? requestIdRaw : this.deriveRequestId(body);
+    if (requestId.length > 200) {
+      return { ok: false, code: "FORWARD_INVALID_REQUEST_ID", message: "请求编号过长" };
+    }
+    const sourceLabel = typeof body.sourceLabel === "string" && body.sourceLabel.trim().length > 0
+      ? body.sourceLabel.trim()
+      : "来源会话";
+    return {
+      ok: true,
+      value: {
+        kind,
+        targetBotId: targetBotId || undefined,
+        targetSessionUid: targetSessionUid || undefined,
+        text,
+        note: typeof body.note === "string" && body.note.length > 0 ? body.note : undefined,
+        sourceLabel,
+        sourceSessionUid: typeof body.sourceSessionUid === "string" && body.sourceSessionUid.trim().length > 0 ? body.sourceSessionUid.trim() : undefined,
+        immediateSend: body.immediateSend === true,
+        requestId,
+      },
+    };
+  }
+
+  /** POST /forward — validate, dedupe by requestId, write record, run the one allowed delivery. */
+  submit(raw: unknown): ForwardOutcome {
+    const validated = this.validate(raw);
+    if (!validated.ok) return validated;
+    const request = validated.value;
+
+    return inImmediateTx(this.db, () => {
+      const existing = this.db
+        .prepare(`SELECT * FROM sf_forward_records WHERE request_id = ?`)
+        .get(request.requestId) as ForwardRecordRow | undefined;
+      if (existing) return { ok: true as const, data: rowToResult(existing, true) };
+
+      const createdAt = this.now();
+      const facts = readSourceFacts(this.db, request, createdAt);
+      const forwardId = `fw_${stableSampleKey(`forward-id:${request.requestId}`)}`;
+
+      let mode: ForwardMode;
+      let draftText: string | null = null;
+      let copyMarkdown: string | null = null;
+      let openSessionUrl: string | null = null;
+      let deliveryCount = 0;
+      let receiptMessage = "";
+      let targetName = "";
+
+      if (request.kind === "to_peer") {
+        mode = "sent_to_peer";
+        const botRow = this.db.prepare(`SELECT name FROM sf_s2_bot_runtime WHERE bot_id = ?`).get(request.targetBotId) as { name?: string } | undefined;
+        targetName = botRow?.name ? String(botRow.name) : String(request.targetBotId);
+        receiptMessage = `已发给伙伴「${targetName}」`;
+      } else if (request.kind === "to_session") {
+        targetName = this.sessionDisplayName(request.targetSessionUid!);
+        openSessionUrl = forwardSessionUrl(request.targetSessionUid!);
+        if (request.immediateSend === true) {
+          mode = "sent_to_session";
+          receiptMessage = `已立即发送给「${targetName}」`;
+        } else {
+          mode = "placed_in_draft";
+          draftText = buildForwardDraftText(request, facts);
+          receiptMessage = `已放入「${targetName}」的输入框草稿，由你确认后再发送`;
+        }
+      } else {
+        mode = "copy_card";
+        copyMarkdown = buildForwardCopyMarkdown(request, facts);
+        receiptMessage = "跨工具转达卡已生成，可一键复制";
+      }
+
+      this.db
+        .prepare(
+          `INSERT INTO sf_forward_records
+             (forward_id, request_id, kind, source_label, source_session_uid, text, note, target_bot_id, target_session_uid,
+              immediate_send, mode, draft_text, copy_markdown, open_session_url, delivery_count, receipt_message, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          forwardId,
+          request.requestId,
+          request.kind,
+          request.sourceLabel,
+          request.sourceSessionUid ?? null,
+          request.text,
+          request.note ?? null,
+          request.targetBotId ?? null,
+          request.targetSessionUid ?? null,
+          request.immediateSend === true ? 1 : 0,
+          mode,
+          draftText,
+          copyMarkdown,
+          openSessionUrl,
+          deliveryCount,
+          receiptMessage,
+          createdAt,
+        );
+
+      if (mode === "sent_to_peer") {
+        if (this.deliverPeer) {
+          this.deliverPeer({ botId: request.targetBotId!, text: request.text, requestId: request.requestId, forwardId });
+        }
+        deliveryCount = 1;
+      } else if (mode === "sent_to_session") {
+        if (this.promptSession) {
+          this.promptSession({ sessionUid: request.targetSessionUid!, text: draftText ?? request.text, requestId: request.requestId });
+        }
+        deliveryCount = 1;
+      } else if (mode === "placed_in_draft") {
+        this.mergeDraft(request.targetSessionUid!, draftText ?? "", request.requestId, request.sourceLabel, createdAt);
+      }
+
+      if (deliveryCount > 0) {
+        this.db.prepare(`UPDATE sf_forward_records SET delivery_count = ? WHERE forward_id = ?`).run(deliveryCount, forwardId);
+      }
+
+      const row = this.db.prepare(`SELECT * FROM sf_forward_records WHERE forward_id = ?`).get(forwardId) as ForwardRecordRow;
+      return { ok: true as const, data: rowToResult(row, false) };
+    });
+  }
+
+  private sessionDisplayName(sessionUid: string): string {
+    const row = this.db.prepare(`SELECT session_title FROM sf_s2_session_streams WHERE session_uid = ?`).get(sessionUid) as { session_title?: string } | undefined;
+    if (row?.session_title) return String(row.session_title);
+    const botRow = this.db.prepare(`SELECT name FROM sf_s2_bot_runtime WHERE session_uid = ?`).get(sessionUid) as { name?: string } | undefined;
+    if (botRow?.name) return String(botRow.name);
+    return sessionUid;
+  }
+
+  /**
+   * Draft merge rule (documented in the report): one pending draft per target session.
+   * A second, different draft is appended after a blank line (never overwrites an unsent draft);
+   * an identical draft is kept as is (no duplicate).
+   */
+  private mergeDraft(targetSessionUid: string, draftText: string, requestId: string, sourceLabel: string, now: string): void {
+    const existing = this.db
+      .prepare(`SELECT draft_text FROM sf_forward_drafts WHERE target_session_uid = ?`)
+      .get(targetSessionUid) as { draft_text?: string } | undefined;
+    if (!existing) {
+      this.db
+        .prepare(`INSERT INTO sf_forward_drafts (target_session_uid, draft_text, request_id, source_label, updated_at) VALUES (?, ?, ?, ?, ?)`)
+        .run(targetSessionUid, draftText, requestId, sourceLabel, now);
+      return;
+    }
+    const prev = String(existing.draft_text ?? "");
+    const merged = prev.includes(draftText) ? prev : `${prev}\n\n${draftText}`;
+    this.db
+      .prepare(`UPDATE sf_forward_drafts SET draft_text = ?, request_id = ?, source_label = ?, updated_at = ? WHERE target_session_uid = ?`)
+      .run(merged, requestId, sourceLabel, now, targetSessionUid);
+  }
+
+  listRecords(limit: number = 20): ForwardRecordItem[] {
+    const safeLimit = Number.isFinite(limit) && limit > 0 ? Math.min(Math.floor(limit), 200) : 20;
+    const rows = this.db
+      .prepare(`SELECT * FROM sf_forward_records ORDER BY created_at DESC, rowid DESC LIMIT ?`)
+      .all(safeLimit) as ForwardRecordRow[];
+    return rows.map(rowToRecordItem);
+  }
+
+  getRecord(forwardId: string): ForwardRecordItem | null {
+    const row = this.db.prepare(`SELECT * FROM sf_forward_records WHERE forward_id = ?`).get(forwardId) as ForwardRecordRow | undefined;
+    return row ? rowToRecordItem(row) : null;
+  }
+}
