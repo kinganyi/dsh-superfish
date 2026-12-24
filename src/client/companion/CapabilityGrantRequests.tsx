@@ -30,14 +30,14 @@ import {
 export const CAPABILITY_GRANT_SECTION_TITLE = "待你确认的一次性工具授权";
 
 export const CAPABILITY_GRANT_NOTICE =
-  "仅这一次、不自动调用：只有你手动确认后才会发放一次性授权；不会自动批准，也不会自动执行任何工具。";
+  "只有你确认后，她才会立即执行这一次操作；不会永久放开权限。";
 
 export const CAPABILITY_GRANT_ALLOW_CONFIRM_TEXT =
-  "仅这一次、不自动调用：确认后才会向本地宿主发出这一张一次性授权（grant）的「允许一次」请求。";
+  "确认后，她才会立即执行这一次操作；仅此一次，不会永久放开权限。";
 
-export const CAPABILITY_GRANT_ALLOWED_NOTICE = "已允许一次（allowed）：一次性授权 grant 已发放，仅这一次有效。";
-export const CAPABILITY_GRANT_DENIED_NOTICE = "已拒绝（denied）：这次申请不会发放授权。";
-export const CAPABILITY_GRANT_CANCELLED_NOTICE = "已取消（cancelled）：这次申请不会发放授权。";
+export const CAPABILITY_GRANT_ALLOWED_NOTICE = "已允许，她正在执行这一次操作。";
+export const CAPABILITY_GRANT_DENIED_NOTICE = "已拒绝：这次申请不会执行。";
+export const CAPABILITY_GRANT_CANCELLED_NOTICE = "已取消：这次申请不会执行。";
 export const CAPABILITY_GRANT_LOAD_ERROR_TEXT = "暂时无法读取待确认的一次性工具授权，请稍后重试。";
 export const CAPABILITY_GRANT_BAD_RESPONSE_TEXT = "能力授权申请返回的结果不符合预期，已忽略。";
 export const CAPABILITY_GRANT_CONNECT_ERROR_TEXT = "暂时无法连接本地服务，请稍后重试。";
@@ -295,6 +295,18 @@ function decisionState(decision: ToolCapabilityGrantRequestDecision): string {
 }
 
 /**
+ * P0-12/O5: the ticket-mode allow response returns the ticket status `consumed` (not the legacy
+ * grant-world `allowed`). Accept both for an allow click; deny/cancel keep their exact states.
+ */
+export function capabilityGrantDecisionAccepted(
+  decision: ToolCapabilityGrantRequestDecision,
+  state: string,
+): boolean {
+  if (decision === "allow") return state === "consumed" || state === "allowed";
+  return state === decisionState(decision);
+}
+
+/**
  * Self-sufficient grant request view. Mount with `density="compact"` in a home inbox or badge
  * bubble; both densities share the same data source (the owner requests endpoint) and disappear
  * together once a decision settles.
@@ -452,7 +464,7 @@ export function CapabilityGrantRequestsView({
         setError(capabilityGrantRequestErrorText(result.code));
         return;
       }
-      if (!result.data || result.data.state !== decisionState(decision)) {
+      if (!result.data || !capabilityGrantDecisionAccepted(decision, result.data.state)) {
         setError(CAPABILITY_GRANT_BAD_RESPONSE_TEXT);
         return;
       }
@@ -553,7 +565,7 @@ export function CapabilityGrantRequestsView({
                 onClick={() => void runDecision(request.requestId, "deny")}>拒绝</button>
               <button type="button" className="sf-btn sf-btn-sm" disabled={busyId !== null}
                 onClick={() => void runDecision(request.requestId, "cancel")}>取消</button>
-              <span className="sf-cap-hint">仅这一次、不自动调用。</span>
+              <span className="sf-cap-hint">仅这一次，确认后立即执行。</span>
             </div>}
         </li>;
       })}

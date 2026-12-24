@@ -173,20 +173,28 @@ function installActionCardInvocationBridge(actionCards: ActionCardsServiceLike):
     const original = (actionCards as unknown as Record<PropertyKey, unknown>)[Symbol.for("cordis.original")];
     if (original === null || original === undefined || typeof original !== "object") return () => {};
     const host = original as { act?: unknown };
+    const hostRecord = original as Record<string, unknown>;
     const originalAct = host.act;
     if (typeof originalAct !== "function") return () => {};
+    const hadOwnAct = Object.prototype.hasOwnProperty.call(hostRecord, "act");
+    const originalDescriptor = Object.getOwnPropertyDescriptor(hostRecord, "act");
     const wrapped = function (this: unknown, ...args: unknown[]): unknown {
       const receiver = this as { readonly ctx?: { readonly invocation?: unknown } } | null | undefined;
       const invocation = receiver?.ctx?.invocation;
       return actionCardInvocationStore.run(invocation, () =>
         (originalAct as (...callArgs: unknown[]) => unknown).apply(this, args));
     };
-    host.act = wrapped;
+    hostRecord.act = wrapped;
     let active = true;
     return () => {
       if (!active) return;
       active = false;
-      if (host.act === wrapped) host.act = originalAct;
+      if (hostRecord.act === wrapped) {
+        // Y6: only restore an own property when the original really was one. Otherwise delete
+        // the own shadow so the prototype method is visible again (no permanent own shadow).
+        if (hadOwnAct && originalDescriptor) Object.defineProperty(hostRecord, "act", originalDescriptor);
+        else delete hostRecord.act;
+      }
     };
   } catch {
     return () => {};
@@ -212,10 +220,10 @@ export function installL1ActionCards(deps: L1ActionCardsInstallDeps): () => void
     action: SUPERFISH_DECISION_ACTION,
     details: detailsValidator,
     verbs: {
-      adopt: {},
-      edit_adopt: {},
-      reject: {},
-      snooze: {},
+      adopt: { writes: true },
+      edit_adopt: { writes: true },
+      reject: { writes: true },
+      snooze: { writes: true },
     },
     openPhases: ["ready", "snoozed"],
     statusGuidance: "已记录该决策反馈并更新相关记忆。",
@@ -265,6 +273,10 @@ export function installL1ActionCards(deps: L1ActionCardsInstallDeps): () => void
           note: typeof payload?.note === "string" ? payload.note : "",
           actorKind: "human",
           actorId: actor,
+          // The caller was verified above by resolveActionCardCaller (host-authenticated
+          // peer.principal.kind === "owner"): pass the explicit owner-verified flag so the
+          // fail-closed human gate accepts this legitimate L1 owner decision.
+          humanApprovalVerified: true,
           attribution,
         });
         if (!res.ok) return { status: "refused", reason: res.message };

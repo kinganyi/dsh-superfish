@@ -11,6 +11,7 @@
  *  - Unified envelope & domain response helper (`sendJson`, `createEnvelope`, `respondDomain`)
  */
 import { createHmac, timingSafeEqual } from "node:crypto";
+import * as nodeHttp from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { NON_HUMAN_ACTOR_ID_RE } from "../domain/governance-kernel.ts";
 import type { AnalysisRunner } from "../app/analysis-runner.ts";
@@ -523,6 +524,25 @@ export interface VerifiedOwnerContextRecord {
 const VERIFIED_OWNER_CTX = new WeakMap<object, Readonly<VerifiedOwnerContextRecord>>();
 
 /**
+ * R1: true only for a genuine Node HTTP request/response pair. `createRouteContext` is a module
+ * export any in-process caller can invoke; without this check a pure-JS caller could pass literal
+ * `isOwner: true` / `peer` objects and mint itself into `VERIFIED_OWNER_CTX`.
+ */
+function isRealHttpExchange(req: unknown, res: unknown): boolean {
+  return req instanceof nodeHttp.IncomingMessage && res instanceof nodeHttp.ServerResponse;
+}
+
+/**
+ * Read-only check that a RouteContext carries a human-gate brand AND is backed by a real Node
+ * HTTP exchange. Human-gate protected services call this after `rctx.requireOwner()` returns true.
+ */
+export function isVerifiedOwnerHttpContext(rctx: unknown): boolean {
+  if ((typeof rctx !== "object" && typeof rctx !== "function") || rctx === null) return false;
+  const rec = rctx as { readonly req?: unknown; readonly res?: unknown };
+  return isRealHttpExchange(rec.req, rec.res) && VERIFIED_OWNER_CTX.has(rctx as object);
+}
+
+/**
  * Read-only lookup for proof issuance. Cannot register or mutate entries; returns undefined when
  * `rctx` is not an object reference registered by a successful `requireOwner()`.
  */
@@ -689,7 +709,10 @@ export function createRouteContext(params: {
       }
       const ok = requireOwner(isOwner, denyOwnerRequired);
       if (!ok) return false;
-      if (principalId !== null) {
+      // R1: the human-gate brand is written ONLY for a genuine Node HTTP exchange. A pure-JS
+      // caller building literal objects can still get plain RouteContext semantics but never
+      // the WeakMap brand human-gate services require.
+      if (principalId !== null && isRealHttpExchange(req, res)) {
         VERIFIED_OWNER_CTX.set(rctx, Object.freeze({
           principalId,
           authSource: "http.requireOwner",

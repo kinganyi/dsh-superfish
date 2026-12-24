@@ -2,6 +2,7 @@
  * Phase II P3 owner-approval flow — owner routes (T27) and host wiring/reconcile (T28).
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
+import * as http from "node:http";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -15,11 +16,12 @@ import { CompanionCapabilityGrantRequestService } from "../src/app/companion-cap
 import { CompanionToolCapabilitiesService } from "../src/app/companion-tool-capabilities-service.ts";
 import { COMPANION_BUILTIN_SYSTEM_STATUS_STABLE_KEY, registerCompanionBuiltinCapabilities } from "../src/app/companion-capability-builtin.ts";
 import { createPanelRequestHandler, DEFAULT_PANEL_API_PREFIX, type PanelRequestHandler } from "../src/host/panel-routes.ts";
-import { createRouteContext, type WebServerPeerLike } from "../src/host/route-helpers.ts";
+import type { WebServerPeerLike } from "../src/host/route-helpers.ts";
+import * as routeHelpers from "../src/host/route-helpers.ts";
 import { applyForTest } from "../src/host/index.ts";
 import { ensureMigrations } from "../src/storage/migrator.ts";
 import { SqliteStorage } from "../src/storage/sqlite-storage.ts";
-import { applyHandoffDrafts } from "../scripts/verify-3.0-p0-security.mjs";
+import { applyHandoffDrafts, openOwnerRouteLoopback } from "../scripts/verify-3.0-p0-security.mjs";
 
 const OWNER = "owner";
 const P = "/superfish/api/companion/tool-capabilities";
@@ -40,26 +42,32 @@ function makeClock(start = "2026-12-21T00:00:00.000Z") {
 
 interface PanelResponse { status: number; headers: Record<string, string>; body: any; text: string }
 
+/**
+ * R1: the panel handler is an HTTP boundary — drive it with a REAL node:http loopback server
+ * (real IncomingMessage/ServerResponse), so createRouteContext can obtain the WeakMap brand.
+ * (A plain JS req/res object must never be able to self-sign the human-gate brand.)
+ */
 async function invokePanel(handler: PanelRequestHandler, peer: WebServerPeerLike | undefined, method: string, url: string, body?: unknown): Promise<PanelResponse> {
-  const result: PanelResponse = { status: 0, headers: {}, body: null, text: "" };
-  const req = { method, url, headers: {}, ...(body !== undefined ? { body } : {}) } as never;
-  const res: any = {
-    destroyed: false,
-    writeHead(status: number, headers: Record<string, string> = {}) {
-      result.status = status;
-      result.headers = Object.fromEntries(Object.entries(headers).map(([k, v]) => [k.toLowerCase(), String(v)]));
-      return this;
-    },
-    setHeader(key: string, value: unknown) { result.headers[key.toLowerCase()] = String(value); },
-    end(payload: unknown) {
-      result.text = typeof payload === "string" ? payload : String(payload ?? "");
-      try { result.body = JSON.parse(result.text); } catch { result.body = null; }
-      return this;
-    },
-    on() { return this; }, once() { return this; }, off() { return this; },
-  };
-  await handler(req, res, peer);
-  return result;
+  const server = http.createServer((req, res) => {
+    void Promise.resolve(handler(req, res, peer)).catch(() => { try { res.writeHead(500); res.end("{}"); } catch { /* ignore */ } });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const addr = server.address();
+  const port = addr && typeof addr === "object" ? addr.port : 0;
+  try {
+    const response = await fetch(`http://127.0.0.1:${port}${url}`, {
+      method,
+      ...(body !== undefined ? { headers: { "content-type": "application/json" }, body: JSON.stringify(body) } : {}),
+    });
+    const text = await response.text();
+    let parsed: any = null;
+    try { parsed = JSON.parse(text); } catch { parsed = null; }
+    const headers: Record<string, string> = {};
+    response.headers.forEach((v, k) => { headers[k.toLowerCase()] = v; });
+    return { status: response.status, headers, body: parsed, text };
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
 }
 
 interface Env {
@@ -232,13 +240,11 @@ describe("host wiring and reconciliation (T28)", () => {
       const sub = s.submit({ capabilityId: builtinId, scope: "global:read", callId: "host-call-1", agentId: "host-a", sessionId: "host-s" });
       expect(sub.ok).toBe(true);
       if (!sub.ok) throw new Error(sub.code);
-      const rctx = createRouteContext({
-        req: {}, res: {}, peer: { principal: { kind: "owner", id: "human-42" } },
-        method: "POST", subpath: "/x", seg: [], sp: new URLSearchParams(), isOwner: true,
-        startedMs: Date.now(), deps: { engine: {}, outbox: {} },
-      });
-      expect(rctx.requireOwner()).toBe(true);
-      expect(s.decideFromAuthenticatedOwnerRoute(rctx, sub.data.requestId, "allow").ok).toBe(true);
+      const ownerLoop = await openOwnerRouteLoopback(routeHelpers, { principalId: "human-42" });
+      const decision = await ownerLoop.call((rctx: any) =>
+        s.decideFromAuthenticatedOwnerRoute(rctx, sub.data.requestId, "allow"));
+      await ownerLoop.close();
+      expect(decision.ok).toBe(true);
       let info: ReturnType<typeof s.getTicketExecutionResult> = null;
       for (let i = 0; i < 200; i += 1) {
         info = s.getTicketExecutionResult(sub.data.requestId);

@@ -945,9 +945,11 @@ export class CompanionCapabilityGateway {
     }
 
     // 4b. Automatic path: only an explicit auto_allowed decision executes; owner_confirm remains a
-    // hard stop (approval_required, zero handler). Owner-confirmed channel: the explicit evidence
-    // was validated above; a live enabled safe read-only manifest may execute even with allowAuto
-    // false. Both channels still require the narrow read + idempotent + none_read policy triple.
+    // hard stop (approval_required, zero handler).
+    // O3: `ownerConfirmed:true` is NOT owner-gate evidence for an owner_confirm decision anymore.
+    // The boolean-only owner-confirmed channel may only run an already-auto_allowed decision.
+    // Owner-grant and ticket-authorized channels keep the broad owner-confirm allowance because
+    // their single-use grant / ticket is the actual authority.
     if (mode === "auto" || mode === "allow_policy") {
       if (mode === "auto" && !this.policyAllowsAutomaticExecution(decision)) {
         const audit = this.singleDecision({
@@ -964,6 +966,19 @@ export class CompanionCapabilityGateway {
           durationMs: 0,
         });
       }
+    } else if (mode === "owner_confirmed" && decision.outcome !== "auto_allowed") {
+      const audit = this.singleDecision({
+        capabilityId,
+        configVersion: decision.configVersion,
+        outcome: "denied",
+        reasonCode: "UNSUPPORTED_CAPABILITY",
+        at: start.iso,
+      });
+      if (!audit) return auditFailed();
+      return errResult("CAPABILITY_UNSUPPORTED", COMPANION_CAPABILITY_GATEWAY_MESSAGES.CAPABILITY_UNSUPPORTED, {
+        reasonCode: "UNSUPPORTED_CAPABILITY",
+        auditId: audit.id,
+      });
     } else if (!this.policyAllowsOwnerConfirmedReadOnly(decision)) {
       // Defense in depth: an unexpected/non-read policy decision is denied with zero handler.
       const audit = this.singleDecision({

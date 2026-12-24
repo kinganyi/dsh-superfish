@@ -80,6 +80,8 @@ export interface ConsumeOutboundApprovalInput {
   readonly approvalId: string;
   readonly actionDigest: string;
   readonly consumerRef: string;
+  /** Optional executor subject binding: when set the approval must belong to this executor id. */
+  readonly executorId?: string;
   readonly nowIso?: string;
 }
 
@@ -615,12 +617,15 @@ export class M5ExecutorsPolicyStore {
   }
 
   isOutboundApprovalVerified(approvalId: string, executorId: string): boolean {
+    // P0-07/R2: a consumed or expired approval is NOT valid evidence — otherwise an approval
+    // consumed by ChannelNotifier could be re-used by ExternalExecutorRunner (cross-consumer).
     const row = this.controlDb
       .prepare(
         `SELECT approval_id FROM sf_approvals
-         WHERE approval_id = ? AND subject_kind = 'executor_outbound' AND subject_id = ? AND status = 'approved'`,
+         WHERE approval_id = ? AND subject_kind = 'executor_outbound' AND subject_id = ? AND status = 'approved'
+           AND consumed_at IS NULL AND (expires_at IS NULL OR expires_at > ?)`,
       )
-      .get(approvalId, executorId);
+      .get(approvalId, executorId, nowIso());
     return Boolean(row);
   }
 
@@ -636,24 +641,24 @@ export class M5ExecutorsPolicyStore {
     const approvalId = typeof input?.approvalId === "string" ? input.approvalId.trim() : "";
     const actionDigest = typeof input?.actionDigest === "string" ? input.actionDigest.trim().toLowerCase() : "";
     const consumerRef = typeof input?.consumerRef === "string" ? input.consumerRef.trim() : "";
+    const executorId = typeof input?.executorId === "string" ? input.executorId.trim() : "";
     const now = typeof input?.nowIso === "string" && input.nowIso.trim().length > 0 ? input.nowIso.trim() : nowIso();
     if (!approvalId || !actionDigest || !consumerRef) {
       throw new OutboundApprovalConsumeError("外发审批核销参数缺失（approvalId/actionDigest/consumerRef）");
     }
     this.ensureOutboundApprovalSchema();
     return inImmediateTx(this.controlDb, () => {
-      const info = this.controlDb
-        .prepare(
-          `UPDATE sf_approvals
+      const sql = `UPDATE sf_approvals
            SET consumed_at = ?, consumed_by_action = ?
            WHERE approval_id = ?
              AND subject_kind = 'executor_outbound'
              AND status = 'approved'
              AND consumed_at IS NULL
              AND bound_action_digest = ?
-             AND (expires_at IS NULL OR expires_at > ?)`,
-        )
-        .run(now, consumerRef, approvalId, actionDigest, now);
+             AND (expires_at IS NULL OR expires_at > ?)${executorId ? "\n             AND subject_id = ?" : ""}`;
+      const info = executorId
+        ? this.controlDb.prepare(sql).run(now, consumerRef, approvalId, actionDigest, now, executorId)
+        : this.controlDb.prepare(sql).run(now, consumerRef, approvalId, actionDigest, now);
       if (Number(info.changes ?? 0) !== 1) {
         throw new OutboundApprovalConsumeError(`外发审批核销失败：${OUTBOUND_APPROVAL_INVALID_OR_CONSUMED}`);
       }

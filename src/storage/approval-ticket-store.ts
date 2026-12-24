@@ -37,6 +37,8 @@ export type ApprovalTicketCloseReason =
 export const DEFAULT_APPROVAL_WAIT_TTL_MS = 24 * 60 * 60 * 1000;
 export const MIN_APPROVAL_WAIT_TTL_MS = 5 * 60 * 1000;
 export const MAX_APPROVAL_WAIT_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+/** Y1: a `running` command whose row has not been touched for this long is stale (executor lost). */
+export const DEFAULT_STALE_RUNNING_MS = 60_000;
 export const APPROVAL_TICKET_ARGS_JSON_MAX_CHARS = 65_536;
 export const APPROVAL_TICKET_ARGS_JSON_MAX_BYTES = 65_536;
 
@@ -426,8 +428,10 @@ export class ApprovalTicketStore {
       throw new ApprovalTicketError("TICKET_TTL_INVALID");
     }
     const expiresIso = new Date(requestedMs + ttlMs).toISOString();
+    // Y2: `args: undefined` must serialize to a valid envelope whose `args` key exists (`{}`).
+    const ticketArgs = input.args === undefined ? {} : input.args;
     const argsJson = serializeTicketArgsEnvelope({
-      args: input.args,
+      args: ticketArgs,
       scope: input.scope ?? null,
       stableKey: input.stableKey ?? null,
       targetSessionId: input.targetSessionId ?? input.sessionId,
@@ -437,7 +441,7 @@ export class ApprovalTicketStore {
       capabilityId: input.capabilityId,
       stableKey: input.stableKey ?? null,
       scope: input.scope ?? null,
-      args: input.args,
+      args: ticketArgs,
       targetSessionId: input.targetSessionId ?? input.sessionId,
       originThreadId: input.originThreadId ?? null,
     });
@@ -492,6 +496,21 @@ export class ApprovalTicketStore {
          SET status = ?, decision = ?, close_reason = ?, closed_by_kind = ?, human_actor_id = ?, decided_at = ?
        WHERE id = ? AND status = 'pending' AND expires_at ${cmp} ?
     `).run(status, decision, reason, closedByKind, humanActorId, nowIso, ticketId, nowIso);
+    return { changed: Number(res.changes) === 1, ticket: this.get(ticketId) };
+  }
+
+  /**
+   * Runtime wait-window timeout: close a still-pending ticket as APPROVAL_TIMEOUT now (without
+   * waiting for expires_at). Used when the loop's local wait ends and the model is told cancelled.
+   */
+  expirePendingTicketOnWaitTimeout(ticketId: string, nowIsoInput?: string): { changed: boolean; ticket: ApprovalTicketRecord | null } {
+    const nowIso = parseIsoStrict(nowIsoInput ?? this.currentIso(), "nowIso");
+    const res = this.db.prepare(`
+      UPDATE sf_capability_approval_tickets
+         SET status = 'expired', decision = NULL, close_reason = 'APPROVAL_TIMEOUT', closed_by_kind = 'runtime',
+             human_actor_id = NULL, decided_at = ?
+       WHERE id = ? AND status = 'pending'
+    `).run(nowIso, ticketId);
     return { changed: Number(res.changes) === 1, ticket: this.get(ticketId) };
   }
 
@@ -629,15 +648,21 @@ export class ApprovalTicketStore {
     return updated;
   }
 
-  /** Mark abandoned `running` commands failed without re-running side effects (explicit startup reconciliation only). */
-  reconcileStaleRunningCommands(nowIsoInput?: string): number {
+  /**
+   * Mark abandoned `running` commands failed without re-running side effects (explicit startup
+   * reconciliation only). Y1: only rows whose `updated_at` is older than `staleAfterMs` count —
+   * a healthy command claimed a millisecond ago must never be flipped to failed.
+   */
+  reconcileStaleRunningCommands(nowIsoInput?: string, staleAfterMs: number = DEFAULT_STALE_RUNNING_MS): number {
     const nowIso = parseIsoStrict(nowIsoInput ?? this.currentIso(), "nowIso");
+    const ageMs = Number.isFinite(staleAfterMs) && staleAfterMs >= 0 ? staleAfterMs : DEFAULT_STALE_RUNNING_MS;
+    const staleBeforeIso = new Date(Date.parse(nowIso) - ageMs).toISOString();
     return inImmediateTx(this.db, () => {
       const res = this.db.prepare(`
         UPDATE sf_capability_execution_commands
            SET state = 'failed', error_code = 'EXECUTOR_LOST_UNCERTAIN', result_summary_json = NULL, updated_at = ?
-         WHERE state = 'running'
-      `).run(nowIso);
+         WHERE state = 'running' AND updated_at <= ?
+      `).run(nowIso, staleBeforeIso);
       return Number(res.changes);
     });
   }
@@ -694,6 +719,8 @@ export interface CapabilityExecutionPumpOptions {
   readonly now?: () => string;
   /** Test fault-injection seam run before claiming the next queued command; throwing aborts the pass. */
   readonly afterTicketCommitBeforeHandler?: () => void;
+  /** Y1: checked at the top of every loop iteration; returning true stops the pass (runtime disposed). */
+  readonly shouldStop?: () => boolean;
   readonly onCommandSettled?: (info: {
     commandId: string;
     ticketId: string;
@@ -708,6 +735,7 @@ export class CapabilityExecutionPump {
   private readonly handlerExecutor: CapabilityCommandHandlerExecutor;
   private readonly nowFn: () => string;
   private readonly afterTicketCommitBeforeHandler: (() => void) | undefined;
+  private readonly shouldStop: (() => boolean) | undefined;
   private readonly onCommandSettled: CapabilityExecutionPumpOptions["onCommandSettled"];
 
   constructor(options: CapabilityExecutionPumpOptions) {
@@ -720,6 +748,7 @@ export class CapabilityExecutionPump {
     this.handlerExecutor = options.handlerExecutor;
     this.nowFn = options.now ?? (() => options.store.nowIso());
     this.afterTicketCommitBeforeHandler = options.afterTicketCommitBeforeHandler;
+    this.shouldStop = options.shouldStop;
     this.onCommandSettled = options.onCommandSettled;
   }
 
@@ -730,7 +759,32 @@ export class CapabilityExecutionPump {
     let failed = 0;
     const cap = Math.max(1, Math.min(1000, Math.trunc(maxCommands)));
 
+    const settle = (
+      commandId: string,
+      ticketId: string,
+      outcome: "succeeded" | "failed",
+      opts: { resultSummaryJson?: string | null; errorCode?: string | null; nowIso: string },
+    ): void => {
+      let settledOutcome: "succeeded" | "failed" = outcome;
+      let settledErrorCode = opts.errorCode ?? null;
+      try {
+        this.store.completeCommand(commandId, outcome, opts);
+      } catch (error) {
+        // Y1: a concurrent settlement must never abort the whole batch; the task was claimed.
+        settledOutcome = "failed";
+        const code = (error as { code?: unknown } | null)?.code;
+        settledErrorCode = typeof code === "string" && code.length > 0 ? code : "COMMAND_SETTLE_FAILED";
+      } finally {
+        try {
+          this.onCommandSettled?.({ commandId, ticketId, state: settledOutcome, errorCode: settledErrorCode });
+        } catch { /* a callback failure must never abort the batch */ }
+      }
+      if (settledOutcome === "succeeded") succeeded += 1;
+      else failed += 1;
+    };
+
     while (claimed < cap) {
+      if (this.shouldStop?.()) break;
       if (this.afterTicketCommitBeforeHandler) {
         // Fault injection before claiming: command remains `queued` for restart recovery.
         this.afterTicketCommitBeforeHandler();
@@ -742,22 +796,29 @@ export class CapabilityExecutionPump {
 
       const ticket = this.store.get(cmd.ticketId);
       if (!ticket) {
-        this.store.completeCommand(cmd.commandId, "failed", { errorCode: "GRANT_REQUEST_NOT_FOUND", nowIso });
-        failed += 1;
-        this.onCommandSettled?.({ commandId: cmd.commandId, ticketId: cmd.ticketId, state: "failed", errorCode: "GRANT_REQUEST_NOT_FOUND" });
+        settle(cmd.commandId, cmd.ticketId, "failed", { errorCode: "GRANT_REQUEST_NOT_FOUND", nowIso });
         continue;
       }
 
-      const recomputedDigest = recomputeTicketActionDigest(ticket);
-      const digestMatches = recomputedDigest === cmd.actionDigest && recomputedDigest === ticket.actionDigest;
+      let digestMatches = false;
+      try {
+        const recomputedDigest = recomputeTicketActionDigest(ticket);
+        digestMatches = recomputedDigest === cmd.actionDigest && recomputedDigest === ticket.actionDigest;
+      } catch {
+        digestMatches = false;
+      }
       if (!digestMatches) {
-        this.store.completeCommand(cmd.commandId, "failed", { errorCode: "GRANT_ARGUMENT_MISMATCH", nowIso });
-        failed += 1;
-        this.onCommandSettled?.({ commandId: cmd.commandId, ticketId: cmd.ticketId, state: "failed", errorCode: "GRANT_ARGUMENT_MISMATCH" });
+        settle(cmd.commandId, cmd.ticketId, "failed", { errorCode: "GRANT_ARGUMENT_MISMATCH", nowIso });
         continue;
       }
 
-      const envelope = parseTicketArgsEnvelope(ticket.argsJson);
+      let envelope: TicketArgsEnvelope;
+      try {
+        envelope = parseTicketArgsEnvelope(ticket.argsJson);
+      } catch {
+        settle(cmd.commandId, cmd.ticketId, "failed", { errorCode: "GRANT_ARGUMENT_MISMATCH", nowIso });
+        continue;
+      }
       let outcome: "succeeded" | "failed" = "succeeded";
       let resultJson: string | null = null;
       let errorCode: string | null = null;
@@ -782,10 +843,7 @@ export class CapabilityExecutionPump {
       }
 
       const settledNowIso = new Date(Date.parse(this.nowFn())).toISOString();
-      this.store.completeCommand(cmd.commandId, outcome, { resultSummaryJson: resultJson, errorCode, nowIso: settledNowIso });
-      if (outcome === "succeeded") succeeded += 1;
-      else failed += 1;
-      this.onCommandSettled?.({ commandId: cmd.commandId, ticketId: cmd.ticketId, state: outcome, errorCode });
+      settle(cmd.commandId, cmd.ticketId, outcome, { resultSummaryJson: resultJson, errorCode, nowIso: settledNowIso });
     }
     return { claimed, succeeded, failed };
   }

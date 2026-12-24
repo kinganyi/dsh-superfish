@@ -13,6 +13,7 @@ import { openSqlite } from "../src/storage/sqlite-engine.ts";
 import { ensureMigrations } from "../src/storage/migrator.ts";
 import { ApprovalTicketStore } from "../src/storage/approval-ticket-store.ts";
 import { createRouteContext, readVerifiedOwnerContext } from "../src/host/route-helpers.ts";
+import * as routeHelpers from "../src/host/route-helpers.ts";
 import { CompanionCapabilityRegistryStore } from "../src/storage/companion-capability-registry-store.ts";
 import { CompanionCapabilityInvocationStore } from "../src/storage/companion-capability-invocation-store.ts";
 import { CompanionCapabilityGrantStore } from "../src/storage/companion-capability-grant-store.ts";
@@ -22,6 +23,7 @@ import { CompanionCapabilityGrantRequestService } from "../src/app/companion-cap
 import { registerCompanionBuiltinCapabilities } from "../src/app/companion-capability-builtin.ts";
 import {
   applyHandoffDrafts,
+  openOwnerRouteLoopback,
   runP0BuiltInSecurityCases,
   runSecT01,
   runSecT02,
@@ -137,8 +139,9 @@ describe("v3-wp3 P0 security · SEC-T01..05 / SEC-T13 built-in gates", () => {
   }, 180_000);
 });
 
-describe("v3-wp3 P0 security · DSH 0.4.0-alpha.1 built-in owner principal has no id", () => {
-  function dshOwnerRoute(principal: Record<string, unknown>) {
+describe("v3-wp3 P0 security · DSH 0.4.0-alpha.1 built-in owner principal has no id (real loopback HTTP only)", () => {
+  /** Pure-JS createRouteContext literal (old R1 exploit shape). */
+  function forgedRoute(principal: Record<string, unknown>) {
     return createRouteContext({
       req: {},
       res: { writeHead() {}, end() {} },
@@ -153,26 +156,43 @@ describe("v3-wp3 P0 security · DSH 0.4.0-alpha.1 built-in owner principal has n
     });
   }
 
-  it("accepts the real DSH shape {id:'peer_test_1', principal:{kind:'owner'}} (no principal.id) and brands it principalId 'owner'", () => {
-    const rctx = dshOwnerRoute({ kind: "owner" });
-    expect(Object.prototype.hasOwnProperty.call((rctx.peer as { principal: object }).principal, "id")).toBe(false);
-    expect(rctx.requireOwner()).toBe(true);
-    const verified = readVerifiedOwnerContext(rctx);
-    expect(verified).toBeTruthy();
-    expect(verified?.principalId).toBe("owner");
-    expect(verified?.authSource).toBe("http.requireOwner");
+  it("accepts the real DSH shape {id:'peer_test_1', principal:{kind:'owner'}} (no principal.id) over real loopback HTTP and brands it principalId 'owner'", async () => {
+    const loop = await openOwnerRouteLoopback(routeHelpers, {
+      peer: { id: "peer_test_1", principal: { kind: "owner" } },
+    });
+    try {
+      const requireResult = await loop.call((rctx) => rctx.requireOwner());
+      expect(requireResult).toBe(true);
+      const rctx = loop.lastCtx!;
+      expect(Object.prototype.hasOwnProperty.call((rctx.peer as { principal: object }).principal, "id")).toBe(false);
+      const verified = readVerifiedOwnerContext(rctx);
+      expect(verified).toBeTruthy();
+      expect(verified?.principalId).toBe("owner");
+      expect(verified?.authSource).toBe("http.requireOwner");
+    } finally {
+      await loop.close();
+    }
+  });
+
+  it("R1: a pure-JS createRouteContext literal with isOwner:true is NOT branded and cannot pass a human-gate service", () => {
+    const rctx = forgedRoute({ kind: "owner" });
+    expect(rctx.requireOwner()).toBe(true); // plain context semantics only
+    expect(readVerifiedOwnerContext(rctx)).toBeUndefined();
   });
 
   it("rejects bot id / guest kind / empty id owner principals and records no WeakMap entry", () => {
     for (const bad of [{ kind: "owner", id: "bot_123" }, { kind: "guest" }, { kind: "owner", id: "" }]) {
-      const rctx = dshOwnerRoute(bad as Record<string, unknown>);
+      const rctx = forgedRoute(bad as Record<string, unknown>);
       expect(rctx.requireOwner()).toBe(false);
       expect(readVerifiedOwnerContext(rctx)).toBeUndefined();
     }
   });
 
-  it("drives a real ticket issue -> consume -> command flow with the no-id DSH owner route", () => {
+  it("drives a real ticket issue -> consume -> command flow with the no-id DSH owner route over loopback HTTP", async () => {
     const db = openSqlite(":memory:");
+    const loop = await openOwnerRouteLoopback(routeHelpers, {
+      peer: { id: "peer_test_1", principal: { kind: "owner" } },
+    });
     try {
       ensureMigrations(db, "control");
       applyHandoffDrafts(db);
@@ -202,9 +222,8 @@ describe("v3-wp3 P0 security · DSH 0.4.0-alpha.1 built-in owner principal has n
         agentId: "agent-dsh-owner", sessionId: "sess-dsh-owner",
       });
       expect(submitted.ok).toBe(true);
-      const rctx = dshOwnerRoute({ kind: "owner" });
-      expect(rctx.requireOwner()).toBe(true);
-      const decided = service.decideFromAuthenticatedOwnerRoute(rctx, submitted.data.requestId, "allow");
+      const decided = await loop.call((rctx) =>
+        service.decideFromAuthenticatedOwnerRoute(rctx, submitted.data.requestId, "allow"));
       expect(decided.ok).toBe(true);
       const row = db.prepare(
         "SELECT status, human_actor_id FROM sf_capability_approval_tickets WHERE id = ?",
@@ -215,6 +234,7 @@ describe("v3-wp3 P0 security · DSH 0.4.0-alpha.1 built-in owner principal has n
         "SELECT COUNT(*) AS n FROM sf_capability_execution_commands WHERE ticket_id = ?",
       ).get(submitted.data.requestId).n)).toBe(1);
     } finally {
+      await loop.close();
       db.close();
     }
   });
