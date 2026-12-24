@@ -128,6 +128,7 @@ const requiredMigrations = [
   "migrations/control/0052_v67_sample1_artifact_tables.sql",
   "migrations/control/0053_v68_sample2_forward_provisioning_tables.sql",
   "migrations/control/0054_v69_one_self_onboarding_tables.sql",
+  "migrations/control/0055_v70_binding_epoch.sql",
   "migrations/memory/0001_v21_memory.sql",
   "migrations/memory/0002_v23_memory_hardening.sql",
   "migrations/memory/0003_v24_memory_sharing.sql",
@@ -167,14 +168,14 @@ const requiredBuildArtifacts = [
 ];
 const requiredArtifacts = [...requiredBuildArtifacts, ...requiredMigrations];
 check(
-  "build-artifact manifest is complete (83 files: 16 build outputs + 67 SQL migrations)",
-  requiredArtifacts.length === 83 && new Set(requiredArtifacts).size === 83,
+  "build-artifact manifest is complete (84 files: 16 build outputs + 68 SQL migrations)",
+  requiredArtifacts.length === 84 && new Set(requiredArtifacts).size === 84,
   `manifest lists ${String(requiredArtifacts.length)} entries / ${String(new Set(requiredArtifacts).size)} unique`,
 );
 check(
-  "shipped migration manifest is complete (67 SQL files)",
-  requiredMigrations.length === 67,
-  `expected 67 migrations, manifest lists ${String(requiredMigrations.length)}`,
+  "shipped migration manifest is complete (68 SQL files)",
+  requiredMigrations.length === 68,
+  `expected 68 migrations, manifest lists ${String(requiredMigrations.length)}`,
 );
 for (const m of requiredMigrations) {
   check(`lib/${m} exists & non-empty`, sizeOf(join(LIB, m)) > 0);

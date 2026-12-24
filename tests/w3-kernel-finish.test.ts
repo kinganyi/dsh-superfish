@@ -411,7 +411,7 @@ describe("engine remaining gates use the governance kernel with equivalent outco
     const unverifiedAdopt = e.adoptEvolutionProposal({ proposalId: p1.proposalId, actorId: "owner", actorKind: "human", humanApprovalVerified: false });
     expect(unverifiedAdopt).toMatchObject({ ok: false, code: "HUMAN_GATE_REQUIRED" });
     expect(e.getEvolutionProposal(p1.proposalId).data?.status).toBe("proposed");
-    const adopted = e.adoptEvolutionProposal({ proposalId: p1.proposalId, actorId: "owner" });
+    const adopted = e.adoptEvolutionProposal({ proposalId: p1.proposalId, actorId: "owner", actorKind: "human", humanApprovalVerified: true, attribution: { actorKind: "human", actorId: "owner", onBehalfOf: "human:owner", recordedBy: "panel:evolution", delegationRef: "human_gate:evolution.adopt" } });
     expect(adopted.ok).toBe(true);
 
     const p2 = proposeReady("w3finish-delegate", "待授权 AI 提案");
@@ -441,7 +441,7 @@ describe("engine remaining gates use the governance kernel with equivalent outco
       const adoptAllow = control.audits("evolution.adopt").filter((row) => row.target_id === p1.proposalId).at(-1)!;
       expect(adoptAllow).toMatchObject({
         actor_kind: "human", actor_id: "owner", on_behalf_of: "human:owner",
-        recorded_by: "panel:evolution", delegation_ref: null,
+        recorded_by: "panel:evolution", delegation_ref: "human_gate:evolution.adopt",
       });
       expectAllowEvent(control, adoptAllow, "evolution.adopted");
 

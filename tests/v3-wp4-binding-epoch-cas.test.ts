@@ -3,7 +3,7 @@
  * 初始 0 → 连续改运行位置 1、2 → 过期 expectedBindingEpoch / 旧 expectedRuntimeNodeId
  * 的第二次写入被拒且数据库保持第一次写入的值不被覆盖。
  */
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync , existsSync} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -65,11 +65,18 @@ function epochOf(storage: SqliteStorage, membershipId: string): number {
 describe("P0-09 O6 binding_epoch CAS", () => {
   it("初始 binding_epoch=0，连续改运行位置递增为 1、2 并返回 bindingEpoch", () => {
     const env = makeEnv("main");
+    // Formal migration 0055 already adds the column on fresh DBs; drop it to simulate a pre-0055 legacy DB
+    // and prove ensureBindingEpochColumn() still backfills it correctly and idempotently.
+    env.storage.controlDb.exec("ALTER TABLE sf_project_memberships DROP COLUMN binding_epoch");
     const colsBefore = env.storage.controlDb.prepare("PRAGMA table_info(sf_project_memberships)").all()
       .map((r) => String((r as Record<string, unknown>).name));
     expect(colsBefore).not.toContain("binding_epoch");
     const stationStore = (env.storage as unknown as { m5Stations: { ensureBindingEpochColumn(): void } }).m5Stations;
     stationStore.ensureBindingEpochColumn();
+    stationStore.ensureBindingEpochColumn(); // repeat call must be a safe no-op
+    const colsAfter = env.storage.controlDb.prepare("PRAGMA table_info(sf_project_memberships)").all()
+      .map((r) => String((r as Record<string, unknown>).name)).filter((n) => n === "binding_epoch");
+    expect(colsAfter).toEqual(["binding_epoch"]);
     expect(epochOf(env.storage, env.membershipId)).toBe(0);
 
     const r1 = env.engine.setMembershipRuntimeNode(env.membershipId, env.nodeA, "owner");
@@ -124,8 +131,15 @@ describe("P0-09 O6 binding_epoch CAS", () => {
     cleanup.push(() => rmSync(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 60 }));
     const storage = SqliteStorage.open({ dataDir: dir, memoryAccessRetention: false });
     cleanup.push(() => storage.close());
-    const draft = readFileSync(join(process.cwd(), "migration-handoff", "p0-redact-r2", "0001_binding_epoch.sql.draft"), "utf8");
+    // Draft was promoted to formal migration 0055; prefer formal SQL file with draft fallback for branch isolation.
+    const formalPath = join(process.cwd(), "src", "storage", "migrations", "control", "0055_v70_binding_epoch.sql");
+    const draftPath = join(process.cwd(), "migration-handoff", "p0-redact-r2", "0001_binding_epoch.sql.draft");
+    const sqlSource = existsSync(formalPath) ? formalPath : draftPath;
+    expect(existsSync(sqlSource)).toBe(true);
+    const draft = readFileSync(sqlSource, "utf8");
     expect(draft).toContain("ALTER TABLE sf_project_memberships ADD COLUMN binding_epoch INTEGER NOT NULL DEFAULT 0");
+    // Simulate pre-migration column state since fresh SqliteStorage.open may already run 0055
+    storage.controlDb.exec("ALTER TABLE sf_project_memberships DROP COLUMN binding_epoch");
     storage.controlDb.exec(draft);
     const cols = storage.controlDb.prepare("PRAGMA table_info(sf_project_memberships)").all()
       .map((r) => String((r as Record<string, unknown>).name));
