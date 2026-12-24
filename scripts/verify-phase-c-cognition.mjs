@@ -353,6 +353,9 @@ await test("T1. FK-Safe table-rebuild migrations (control/0006 & memory/0005) + 
       ctrl.exec("DROP TABLE IF EXISTS sf_avatar_bridge_requests;");
       ctrl.exec("DROP TABLE IF EXISTS sf_avatar_jobs;");
       ctrl.exec("DROP TABLE IF EXISTS sf_avatar_endpoints;");
+      // Drop 0046 view BEFORE dropping its base tables below: a dangling view would make the silent
+      // DROP COLUMN try/catch blocks below (e.g. sf_companion_records.valid_until) fail schema re-parse.
+      ctrl.exec("DROP VIEW IF EXISTS approval_history_v;");
       for (const table of ["sf_companion_capability_owner_binding","sf_companion_capability_registry","sf_companion_capability_owner_configs","sf_companion_capability_audit","sf_companion_capability_invocations","sf_companion_proposal_dismissals","sf_companion_summary_auto_policy","sf_companion_forgotten_messages","sf_companion_forget_audit","sf_companion_model_call_audit","sf_companion_capability_grants","sf_companion_capability_grant_requests","sf_companion_purge_intents","sf_companion_purge_receipts","sf_autonomy_contracts","sf_autonomy_state","sf_autonomy_candidates","sf_autonomy_proposals","sf_autonomy_audit"]) ctrl.exec(`DROP TABLE IF EXISTS ${table};`);
       for (const trigger of ["trg_sf_companion_records_not_dismissed_bi","trg_sf_companion_records_not_dismissed_bu","trg_sf_companion_records_not_forgotten_bi","trg_sf_companion_records_not_forgotten_bu","trg_sf_companion_records_validity_bi","trg_sf_companion_records_validity_bu"]) ctrl.exec(`DROP TRIGGER IF EXISTS ${trigger};`);
       try { ctrl.exec("ALTER TABLE sf_companion_records DROP COLUMN valid_until;"); } catch { /* older fixture */ }
@@ -376,6 +379,36 @@ await test("T1. FK-Safe table-rebuild migrations (control/0006 & memory/0005) + 
       ctrl.exec("DROP TABLE IF EXISTS sf_companion_thread_summaries;");
       ctrl.exec("DROP TABLE IF EXISTS sf_companion_thread_summary_binding;");
       ctrl.exec("DELETE FROM sf_migrations WHERE version >= 6;");
+      // 0046..0051 additive view/triggers/indexes/tables/columns: strip so v6..v51 replay never hits
+      // dangling views (ALTER TABLE reparses views) or duplicate columns/triggers on surviving tables.
+      ctrl.exec("DROP VIEW IF EXISTS approval_history_v;");
+      for (const trig of ["trg_sf_approvals_outbound_consume_guard", "trg_sf_approvals_consumed_immutable", "trg_sf_approvals_bound_digest_immutable"]) {
+        ctrl.exec(`DROP TRIGGER IF EXISTS ${trig};`);
+      }
+      ctrl.exec("DROP INDEX IF EXISTS idx_sf_approvals_outbound_bound;");
+      ctrl.exec("DROP INDEX IF EXISTS idx_sf_ai_tasks_status_lease;");
+      ctrl.exec("DROP INDEX IF EXISTS idx_sf_avatar_jobs_revocation_pending;");
+      for (const t of ["sf_capability_execution_commands", "sf_capability_approval_tickets", "sf_delivery_claims", "sf_policy_revocation_commands", "sf_avatar_fence_sequence"]) {
+        ctrl.exec(`DROP TABLE IF EXISTS ${t};`);
+      }
+      ctrl.exec("DELETE FROM sf_meta WHERE key = 'policy_epoch';");
+      for (const col of ["consumed_at", "consumed_by_action", "bound_action_digest"]) {
+        ctrl.exec(`ALTER TABLE sf_approvals DROP COLUMN ${col};`);
+      }
+      for (const col of ["attempts", "lease_expires_at"]) {
+        ctrl.exec(`ALTER TABLE sf_ai_tasks DROP COLUMN ${col};`);
+      }
+      for (const [tbl, col] of [
+        ["sf_avatar_endpoints", "fencing_epoch"],
+        ["sf_avatar_jobs", "fencing_epoch"],
+        ["sf_avatar_jobs", "review_state"],
+        ["sf_avatar_jobs", "review_entered_at"],
+        ["sf_avatar_jobs", "revocation_pending"],
+        ["sf_avatar_bridge_grants", "revocation_pending"],
+        ["sf_avatar_bridge_requests", "revocation_pending"],
+      ]) {
+        try { ctrl.exec(`ALTER TABLE ${tbl} DROP COLUMN ${col};`); } catch { /* avatar table already dropped above */ }
+      }
       // v2.8: the v5 downgrade must also strip the additive `0009_v28_session_visibility`
       // columns/index, otherwise the replayed 0009 hits "duplicate column name: host_archived".
       ctrl.exec("DROP INDEX IF EXISTS idx_sf_sessions_visible;");
@@ -1535,12 +1568,32 @@ await test("T8. Phase C3/C4 Function HTTP PATCH edit, publish->skills sync, 409 
     assert.equal(detailAfterPub.revisions.find((r) => r.revisionId === rev1Id)?.status, "superseded");
     assert.equal(detailAfterPub.revisions.find((r) => r.revisionId === rev2Id)?.status, "published");
 
-    // Verify ctx.skills immediately reflects the newly published body!
-    const skillCatalog = await host.registeredSkillsProvider.list();
+    // Verify ctx.skills immediately reflects the newly published body for a BOT session that mounts it,
+    // while keeping P0-10 per-BOT filtering intact (unmounted/unbound sessions never get global exposure).
+    const unmountedCatalog = await host.registeredSkillsProvider.list();
+    assert.equal(
+      unmountedCatalog.some((s) => s.name === "video-review"),
+      false,
+      "Unmounted function must NOT be globally exposed via ctx.skills (P0-10)",
+    );
+    const skillBotA = engine.createBot({ name: "视频评审技能BOT" }, "owner").data;
+    const skillBotB = engine.createBot({ name: "未挂载视频评审BOT" }, "owner").data;
+    assert.ok(engine.upsertSession({ host: "dsh", sessionId: "t8-skill-sess-a", botId: skillBotA.botId, status: "active" }).ok);
+    assert.ok(engine.upsertSession({ host: "dsh", sessionId: "t8-skill-sess-b", botId: skillBotB.botId, status: "active" }).ok);
+    const mountSkill = engine.mountBotFunction(skillBotA.botId, fnMain.functionId, "T8 技能过滤验证挂载", "owner");
+    assert.equal(mountSkill.ok, true, `mountBotFunction failed: ${mountSkill.message ?? ""}`);
+    await handle.outbox.flush(mountSkill.effects ?? []);
+    const skillScopeA = { scope: { session: { id: "t8-skill-sess-a" }, id: "t8-skill-sess-a" } };
+    const skillScopeB = { scope: { session: { id: "t8-skill-sess-b" }, id: "t8-skill-sess-b" } };
+
+    const skillCatalog = await host.registeredSkillsProvider.list(skillScopeA);
     const skillEntry = skillCatalog.find((s) => s.name === "video-review");
-    assert.ok(skillEntry, "Published function must be exposed via ctx.skills");
-    const skillDef = await host.registeredSkillsProvider.get(skillEntry);
+    assert.ok(skillEntry, "Published & mounted function must be exposed via ctx.skills for owning BOT session");
+    const skillDef = await host.registeredSkillsProvider.get(skillEntry, skillScopeA);
     assert.ok(skillDef && String(skillDef.content).includes("SENTINEL_V2_SKILL_BODY"), "ctx.skills MUST immediately reflect newly published body");
+    const skillCatalogB = await host.registeredSkillsProvider.list(skillScopeB);
+    assert.equal(skillCatalogB.some((s) => s.name === "video-review"), false, "BOT B without mount must not see video-review");
+    assert.equal(await host.registeredSkillsProvider.get(skillEntry, skillScopeB), undefined, "get must refuse video-review for unmounted BOT B");
 
     // 8c. PATCH on already published revision -> MUST return 409 PUBLISHED_REVISION_IMMUTABLE!
     const patchPublished = await callApi(
@@ -2027,6 +2080,7 @@ await test("T10. Blind review adversarial probes: R1 readonly-POST side-effect l
         try { ctrl.exec("ALTER TABLE sf_project_memberships DROP COLUMN runtime_node_id;"); } catch { /* older fixture */ }
         ctrl.exec("DROP INDEX IF EXISTS idx_sf_bots_runtime_node;");
         ctrl.exec("ALTER TABLE sf_bots DROP COLUMN runtime_node_id;");
+        ctrl.exec("DROP VIEW IF EXISTS approval_history_v;");
         for (const table of ["sf_companion_capability_owner_binding","sf_companion_capability_registry","sf_companion_capability_owner_configs","sf_companion_capability_audit","sf_companion_capability_invocations","sf_companion_proposal_dismissals","sf_companion_summary_auto_policy","sf_companion_forgotten_messages","sf_companion_forget_audit","sf_companion_model_call_audit","sf_companion_capability_grants","sf_companion_capability_grant_requests","sf_companion_purge_intents","sf_companion_purge_receipts","sf_autonomy_contracts","sf_autonomy_state","sf_autonomy_candidates","sf_autonomy_proposals","sf_autonomy_audit"]) ctrl.exec(`DROP TABLE IF EXISTS ${table};`);
       for (const trigger of ["trg_sf_companion_records_not_dismissed_bi","trg_sf_companion_records_not_dismissed_bu","trg_sf_companion_records_not_forgotten_bi","trg_sf_companion_records_not_forgotten_bu","trg_sf_companion_records_validity_bi","trg_sf_companion_records_validity_bu"]) ctrl.exec(`DROP TRIGGER IF EXISTS ${trigger};`);
       try { ctrl.exec("ALTER TABLE sf_companion_records DROP COLUMN valid_until;"); } catch { /* older fixture */ }
@@ -2050,6 +2104,35 @@ await test("T10. Blind review adversarial probes: R1 readonly-POST side-effect l
       ctrl.exec("DROP TABLE IF EXISTS sf_companion_thread_summaries;");
       ctrl.exec("DROP TABLE IF EXISTS sf_companion_thread_summary_binding;");
         ctrl.exec("DELETE FROM sf_migrations WHERE version >= 6;");
+        // 0046..0051 additive objects cleanup (same strip as T1 so ALTER TABLE never reparses dangling views)
+        ctrl.exec("DROP VIEW IF EXISTS approval_history_v;");
+        for (const trig of ["trg_sf_approvals_outbound_consume_guard", "trg_sf_approvals_consumed_immutable", "trg_sf_approvals_bound_digest_immutable"]) {
+          ctrl.exec(`DROP TRIGGER IF EXISTS ${trig};`);
+        }
+        ctrl.exec("DROP INDEX IF EXISTS idx_sf_approvals_outbound_bound;");
+        ctrl.exec("DROP INDEX IF EXISTS idx_sf_ai_tasks_status_lease;");
+        ctrl.exec("DROP INDEX IF EXISTS idx_sf_avatar_jobs_revocation_pending;");
+        for (const t of ["sf_capability_execution_commands", "sf_capability_approval_tickets", "sf_delivery_claims", "sf_policy_revocation_commands", "sf_avatar_fence_sequence"]) {
+          ctrl.exec(`DROP TABLE IF EXISTS ${t};`);
+        }
+        ctrl.exec("DELETE FROM sf_meta WHERE key = 'policy_epoch';");
+        for (const col of ["consumed_at", "consumed_by_action", "bound_action_digest"]) {
+          ctrl.exec(`ALTER TABLE sf_approvals DROP COLUMN ${col};`);
+        }
+        for (const col of ["attempts", "lease_expires_at"]) {
+          ctrl.exec(`ALTER TABLE sf_ai_tasks DROP COLUMN ${col};`);
+        }
+        for (const [tbl, col] of [
+          ["sf_avatar_endpoints", "fencing_epoch"],
+          ["sf_avatar_jobs", "fencing_epoch"],
+          ["sf_avatar_jobs", "review_state"],
+          ["sf_avatar_jobs", "review_entered_at"],
+          ["sf_avatar_jobs", "revocation_pending"],
+          ["sf_avatar_bridge_grants", "revocation_pending"],
+          ["sf_avatar_bridge_requests", "revocation_pending"],
+        ]) {
+          try { ctrl.exec(`ALTER TABLE ${tbl} DROP COLUMN ${col};`); } catch { /* optional fixture table */ }
+        }
         // v2.8: same additive-migration strip as T1 so the ledger truly matches a v5 schema.
         ctrl.exec("DROP INDEX IF EXISTS idx_sf_sessions_visible;");
         ctrl.exec("ALTER TABLE sf_sessions DROP COLUMN host_blank;");

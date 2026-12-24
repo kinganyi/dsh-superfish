@@ -196,12 +196,47 @@ await test("3. sffunction@1 / SKILL.md import/export, live ctx.skills provider &
     assert.equal(impRes.json.data.steps.length, 2);
     assert.ok(invalidateCount >= 1);
 
-    // Live ctx.skills provider lists & loads full Markdown body!
-    const candidates = await registeredProvider.list();
+    // P0-10 (SEC-T09): ctx.skills exposes published functions per-partner (session -> BOT -> mounts),
+    // never as a global dump. Unbound/unscoped lookups fall back to active flagship mounts only.
+    const botA = handle.engine.createBot({ name: "技能拥有者BOT" }, "owner").data;
+    const botB = handle.engine.createBot({ name: "未挂载技能BOT" }, "owner").data;
+    const sessA = handle.engine.upsertSession({ host: "dsh", sessionId: "m2-skill-sess-a", botId: botA.botId, status: "active" });
+    const sessB = handle.engine.upsertSession({ host: "dsh", sessionId: "m2-skill-sess-b", botId: botB.botId, status: "active" });
+    assert.equal(sessA.ok && sessB.ok, true);
+    const scopeA = { scope: { session: { id: "m2-skill-sess-a" }, id: "m2-skill-sess-a" } };
+    const scopeB = { scope: { session: { id: "m2-skill-sess-b" }, id: "m2-skill-sess-b" } };
+
+    // Before any mount or flagship: unscoped and bound-session lookups both fail closed (empty).
+    assert.equal((await registeredProvider.list()).length, 0, "no flagship + no mounts -> unscoped catalog must be empty");
+    assert.equal((await registeredProvider.list(scopeA)).length, 0, "BOT with zero mounts must see zero skills");
+
+    // Mount ONLY to BOT A and flush invalidate_skills effects.
+    const mountA = handle.engine.mountBotFunction(botA.botId, fnId, "M2 专属挂载", "owner");
+    assert.equal(mountA.ok, true, `mountBotFunction failed: ${mountA.message ?? ""}`);
+    await handle.outbox.flush(mountA.effects ?? []);
+
+    // BOT A's bound session lists & loads the published skill; BOT B neither lists nor gets it.
+    const candidates = await registeredProvider.list(scopeA);
     assert.equal(candidates.length, 1);
     assert.equal(candidates[0].name, "dsh-super-pm");
-    const def = await registeredProvider.get(candidates[0]);
+    const def = await registeredProvider.get(candidates[0], scopeA);
     assert.ok(def && def.content.includes("澄清真实业务目标"));
+    assert.equal((await registeredProvider.list(scopeB)).length, 0, "BOT B must not see BOT A's private mount");
+    assert.equal(await registeredProvider.get(candidates[0], scopeB), undefined, "get must re-check BOT B allowance");
+    assert.equal(
+      (await registeredProvider.list({ scope: { session: { id: "m2-unbound-sess" } } })).length,
+      0,
+      "unbound session without flagship must see zero skills",
+    );
+
+    // Once BOT A is flagship, unscoped/unbound lookups see ONLY flagship mounts; BOT B still sees 0.
+    const flag = handle.engine.setFlagshipBot(botA.botId, "owner");
+    assert.equal(flag.ok, true);
+    await handle.outbox.flush(flag.effects ?? []);
+    const flagshipDefaults = await registeredProvider.list();
+    assert.equal(flagshipDefaults.length, 1);
+    assert.equal(flagshipDefaults[0].name, "dsh-super-pm");
+    assert.equal((await registeredProvider.list(scopeB)).length, 0, "bound non-flagship BOT must not inherit flagship mounts");
 
     // Export -> re-parse round-trip
     const expRes = await callApi(handle.panelHandler, "GET", `/superfish/api/functions/${fnId}/export`);
@@ -222,8 +257,8 @@ await test("3. sffunction@1 / SKILL.md import/export, live ctx.skills provider &
     await handle.outbox.flush(third.effects);
     assert.ok(invalidateCount > beforeBreakInvalidations);
 
-    // Blocked function is IMMEDIATELY removed from DSH skills catalog
-    const afterBreakList = await registeredProvider.list();
+    // Blocked function is IMMEDIATELY removed from DSH skills catalog (checked on BOT A scope which saw it above)
+    const afterBreakList = await registeredProvider.list(scopeA);
     assert.equal(afterBreakList.length, 0);
 
     // v2.7 C2 (#4): lifting the circuit breaker now requires a revision NEWER than the live one,
@@ -254,7 +289,7 @@ await test("3. sffunction@1 / SKILL.md import/export, live ctx.skills provider &
     assert.equal(noPredUnblock.json?.ok, false);
     assert.equal(noPredUnblock.json?.error?.code, "PREDICTION_REQUIRED");
     assert.equal(handle.engine.getFunctionDetail(fnId).data.status, "blocked", "refused unfreeze must leave the breaker tripped");
-    assert.equal((await registeredProvider.list()).length, 0, "refused unfreeze must not re-admit the skill");
+    assert.equal((await registeredProvider.list(scopeA)).length, 0, "refused unfreeze must not re-admit the skill");
 
     // Add a non-empty prediction (no case / no samples yet). Self-reported evidence is not a thing
     // here: the server recomputes replay and no_regression, both `not_run`, so the gate still blocks.
@@ -328,7 +363,7 @@ await test("3. sffunction@1 / SKILL.md import/export, live ctx.skills provider &
     assert.equal(unblockedRev.gatesJson._policy.baselineRevisionId, liveRevBeforeUnblock);
     assert.equal(unblockedRev.gatesJson._policy.candidateRevisionId, fixDraftId);
     assert.equal(unblockedRev.gatesJson.no_regression.baseline, liveRevBeforeUnblock);
-    const afterUnblockList = await registeredProvider.list();
+    const afterUnblockList = await registeredProvider.list(scopeA);
     assert.equal(afterUnblockList.length, 1);
 
     // Invalid non-kebab-case slug directly in DB must be filtered out safely (never crashes host validateCandidate!)
@@ -344,7 +379,7 @@ await test("3. sffunction@1 / SKILL.md import/export, live ctx.skills provider &
     } finally {
       rawDb.close();
     }
-    const filteredList = await registeredProvider.list();
+    const filteredList = await registeredProvider.list(scopeA);
     assert.equal(filteredList.length, 1);
     assert.ok(filteredList.every((c) => VALID_SKILL_NAME_RE.test(c.name) && c.description.trim().length > 0));
     assert.equal(filteredList[0].name, "dsh-super-pm");
