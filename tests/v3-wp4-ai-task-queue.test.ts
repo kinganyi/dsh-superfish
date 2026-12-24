@@ -8,7 +8,7 @@
  *  - No network model calls: every LLM interaction goes through an in-memory mock `ctx.llm.stream`.
  */
 import { afterEach, describe, expect, it } from "vitest";
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -64,6 +64,9 @@ function tempDir(tag: string): string {
 }
 
 function applyQueueDraftSql(db: SqlDatabase | DatabaseSync): void {
+  // Post-promotion: the formal 0049_v64_ai_tasks_attempts_lease.sql is applied by
+  // ensureMigrations, so the handoff draft is gone and must not be exec'd again.
+  if (!existsSync(DRAFT_PATH)) return;
   const sql = readFileSync(DRAFT_PATH, "utf8");
   db.exec(sql);
 }

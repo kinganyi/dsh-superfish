@@ -4,7 +4,7 @@
  * fake fetch (never a real Feishu/webhook address).
  */
 import { afterEach, describe, expect, it } from "vitest";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -52,7 +52,7 @@ function newStorage(tag: string): { storage: SqliteStorage; dir: string } {
   mkdirSync(dataDir, { recursive: true });
   const storage = SqliteStorage.open({ dataDir, lock: false, memoryAccessRetention: false });
   cleanups.push(() => storage.close());
-  storage.controlDb.exec(readFileSync(DRAFT_SQL_PATH, "utf8"));
+  if (existsSync(DRAFT_SQL_PATH)) storage.controlDb.exec(readFileSync(DRAFT_SQL_PATH, "utf8"));
   return { storage, dir };
 }
 
@@ -274,7 +274,7 @@ function makeRig(tag: string): Rig {
   mkdirSync(projectRoot, { recursive: true });
   const storage = SqliteStorage.open({ dataDir, lock: false, memoryAccessRetention: false });
   cleanups.push(() => storage.close());
-  storage.controlDb.exec(readFileSync(DRAFT_SQL_PATH, "utf8"));
+  if (existsSync(DRAFT_SQL_PATH)) storage.controlDb.exec(readFileSync(DRAFT_SQL_PATH, "utf8"));
   const engine = new SuperfishEngine(storage);
   const project = engine.createProject({ key: `wp3-rev-${tag}-${rigSeq}`, name: `WP3 REV ${tag}`, type: "code", rootPath: projectRoot }, "owner");
   if (!project.ok) throw new Error(project.message);

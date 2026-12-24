@@ -90,9 +90,15 @@ function draftMigrationSubcase(hostMod, details) {
       db.exec(sql);
       if (disablesFk) db.exec("PRAGMA foreign_keys = ON;");
     }
-    const draft = readFileSync(DRAFT_SQL_PATH, "utf8");
-    db.exec(draft);
-    db.exec(draft); // idempotent re-application
+    // Post-promotion worktrees have the formal 0047_v62_delivery_claims.sql applied by
+    // ensureMigrations; the handoff draft file is gone. Only exec the draft when it still
+    // exists so a missing file never throws (the outer catch would skip coreScenario).
+    const draftPresent = existsSync(DRAFT_SQL_PATH);
+    if (draftPresent) {
+      const draft = readFileSync(DRAFT_SQL_PATH, "utf8");
+      db.exec(draft);
+      db.exec(draft); // idempotent re-application
+    }
     const cols = db.prepare("PRAGMA table_info(sf_delivery_claims)").all().map((r) => String(r.name));
     const indexes = db.prepare("PRAGMA index_list(sf_delivery_claims)").all().map((r) => String(r.name));
     const required = [
@@ -112,7 +118,8 @@ function draftMigrationSubcase(hostMod, details) {
       columns: cols.length,
       hasRequiredColumns: required.every((c) => cols.includes(c)),
       hasTargetIndex: indexes.includes("idx_sf_delivery_claims_target"),
-      draftReapply: true,
+      draftPresent,
+      draftReapply: draftPresent,
     };
     return required.every((c) => cols.includes(c)) && indexes.includes("idx_sf_delivery_claims_target");
   } finally {

@@ -19,7 +19,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import * as worker from "../src/host/station/avatar-worker-v2.mjs";
 import { openSqlite } from "../src/storage/sqlite-engine.ts";
-import { ensureMigrations } from "../src/storage/migrator.ts";
+import { ensureMigrations, loadMigrations } from "../src/storage/migrator.ts";
 import { SqliteStorage } from "../src/storage/sqlite-storage.ts";
 import { SuperfishEngine } from "../src/domain/engine.ts";
 import { AvatarService } from "../src/app/avatar-service.ts";
@@ -69,8 +69,19 @@ describe("migration-handoff/wp4/lease-fencing-epoch.sql.draft", () => {
     const dir = tempDir("draft");
     const db = openSqlite(join(dir, "control.sqlite"), { profile: "control" });
     cleanups.push(() => { try { db.close(); } catch { /* ignore */ } });
-    const applied = ensureMigrations(db, "control");
-    expect(applied.applied).toBeGreaterThan(20);
+    if (existsSync(DRAFT_SQL_PATH)) {
+      const applied = ensureMigrations(db, "control");
+      expect(applied.applied).toBeGreaterThan(20);
+    } else {
+      // Post-promotion: formal 0048_v63_lease_fencing_epoch.sql is the shipped migration.
+      // Rebuild the pre-0048 baseline (through 0047) then let ensureMigrations backfill epochs.
+      for (const m of loadMigrations("control").filter((m) => m.version <= 47)) {
+        db.exec(m.sql);
+        db.prepare("INSERT INTO sf_migrations (version, name, checksum, applied_at) VALUES (?, ?, ?, ?)")
+          .run(m.version, m.name, m.checksum, new Date().toISOString());
+        db.exec(`PRAGMA user_version = ${m.version}`);
+      }
+    }
     // Legacy rows predate the draft: foreign_keys off only for the minimal fixture rows.
     db.exec("PRAGMA foreign_keys = OFF;");
     const now = new Date().toISOString();
@@ -92,10 +103,16 @@ describe("migration-handoff/wp4/lease-fencing-epoch.sql.draft", () => {
     insertJob.run("job-legacy-a", "ep-legacy-a", "mem-a", "proj-a", "bot-a", "sess-a", hash, "idem-a", hash, 2, now, now);
     insertJob.run("job-legacy-b", "ep-legacy-b", "mem-b", "proj-b", "bot-b", "sess-b", hash, "idem-b", hash, 5, now, now);
     db.exec("PRAGMA foreign_keys = ON;");
+    if (!existsSync(DRAFT_SQL_PATH)) {
+      const applied = ensureMigrations(db, "control");
+      expect(applied.applied).toBeGreaterThan(0);
+    }
 
-    const draftSql = readFileSync(DRAFT_SQL_PATH, "utf8");
+    const draftSql = existsSync(DRAFT_SQL_PATH)
+      ? readFileSync(DRAFT_SQL_PATH, "utf8")
+      : loadMigrations("control").find((m) => m.name.startsWith("0048_"))!.sql;
     expect(draftSql).toContain("sf_avatar_fence_sequence");
-    db.exec(draftSql);
+    if (existsSync(DRAFT_SQL_PATH)) db.exec(draftSql);
 
     expect(columnsOf(db, "sf_avatar_endpoints")).toContain("fencing_epoch");
     expect(columnsOf(db, "sf_avatar_jobs")).toEqual(expect.arrayContaining(["fencing_epoch", "review_state", "review_entered_at"]));
@@ -149,8 +166,8 @@ describe("migration-handoff/wp4/lease-fencing-epoch.sql.draft", () => {
       scopeId: project.data.projectId, effect: "allow", grantedBy: "owner", reason: "lazy upgrade test",
     });
     const service1 = new AvatarService({ storage, config: { enabled: true, avatarRoot: join(dataDir, "avatar") } });
-    // Shipped migrations do not contain the draft columns; constructing the service must not break anything.
-    expect(columnsOf(storage.controlDb, "sf_avatar_endpoints")).not.toContain("fencing_epoch");
+    // Post-promotion: the formal 0048 migration has already added the fence columns.
+    expect(columnsOf(storage.controlDb, "sf_avatar_endpoints")).toContain("fencing_epoch");
     const bound = service1.bindEndpoint(OWNER, {
       membershipId: membership.data.membershipId, nodeId: node.data.nodeId,
       protocolVersion: 2, enabled: true, capabilities: V2_CAPS,

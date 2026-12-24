@@ -13,7 +13,7 @@
  * Everything runs against os.tmpdir() / :memory: sandboxes — never the production data dir.
  */
 import { afterEach, describe, expect, it } from "vitest";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -36,7 +36,7 @@ import { installProjectRoleContext, type RoomDeliveryClaimsReadPort } from "../s
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const DRAFT_SQL_PATH = join(HERE, "..", "migration-handoff", "wp4-delivery", "0001_sf_delivery_claims.sql.draft");
-const DRAFT_SQL = readFileSync(DRAFT_SQL_PATH, "utf8");
+const DRAFT_SQL = existsSync(DRAFT_SQL_PATH) ? readFileSync(DRAFT_SQL_PATH, "utf8") : null;
 
 const cleanup: Array<() => void> = [];
 afterEach(() => {
@@ -54,7 +54,12 @@ const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
 
 function createSandboxClaims() {
   const raw = openSqlite(":memory:");
-  raw.exec(DRAFT_SQL);
+  if (DRAFT_SQL !== null) {
+    raw.exec(DRAFT_SQL);
+  } else {
+    // Post-promotion: formal 0047_v62_delivery_claims.sql is applied by ensureMigrations.
+    ensureMigrations(raw, "control");
+  }
   let controlGen = 0;
   const tracked = wrapMutationTrackingDatabase(raw, () => {
     controlGen += 1;
@@ -219,8 +224,10 @@ describe("P0-13 / SEC-T12 delivery idempotency", () => {
     expect(ensured.applied).toBeGreaterThan(0);
     expect(verifyMigrations(db, "control").ok).toBe(true);
 
-    db.exec(DRAFT_SQL);
-    db.exec(DRAFT_SQL); // idempotent re-run (IF NOT EXISTS)
+    if (DRAFT_SQL !== null) {
+      db.exec(DRAFT_SQL);
+      db.exec(DRAFT_SQL); // idempotent re-run (IF NOT EXISTS)
+    }
 
     const columns = db.prepare("PRAGMA table_info(sf_delivery_claims)").all().map((r) => String(r.name));
     for (const col of [

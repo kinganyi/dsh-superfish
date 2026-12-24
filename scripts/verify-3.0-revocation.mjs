@@ -101,7 +101,10 @@ async function loadModules(repoRoot) {
     computeChannelDispatchActionDigest: notifierModule.computeChannelDispatchActionDigest,
     computeOutboundActionDigest: storeModule.computeOutboundActionDigest,
     OUTBOUND_APPROVAL_INVALID_OR_CONSUMED: storeModule.OUTBOUND_APPROVAL_INVALID_OR_CONSUMED,
-    readDraft: () => fs.readFileSync(path.join(root, DRAFT_REL), "utf8"),
+    readDraft: () => {
+      const draftPath = path.join(root, DRAFT_REL);
+      return fs.existsSync(draftPath) ? fs.readFileSync(draftPath, "utf8") : null;
+    },
   };
 }
 
@@ -109,7 +112,8 @@ function freshStorage(modules, root, tag) {
   const dataDir = path.join(root, `data-${tag}`);
   fs.mkdirSync(dataDir, { recursive: true });
   const storage = modules.SqliteStorage.open({ dataDir, lock: false, memoryAccessRetention: false });
-  storage.controlDb.exec(modules.readDraft());
+  const draftSql = modules.readDraft();
+  if (draftSql) storage.controlDb.exec(draftSql);
   return storage;
 }
 
@@ -283,7 +287,8 @@ function makeAvatarRig(modules, root, tag) {
   fs.mkdirSync(dataDir, { recursive: true });
   fs.mkdirSync(projectRoot, { recursive: true });
   const storage = modules.SqliteStorage.open({ dataDir, lock: false, memoryAccessRetention: false });
-  storage.controlDb.exec(modules.readDraft());
+  const draftSql = modules.readDraft();
+  if (draftSql) storage.controlDb.exec(draftSql);
   const engine = new modules.SuperfishEngine(storage);
   const project = engine.createProject({ key: `sec-t07-${tag}`, name: `SEC-T07 ${tag}`, type: "code", rootPath: projectRoot }, "owner");
   if (!project.ok) throw new Error(project.message);
@@ -490,8 +495,10 @@ function copyTreeForMutation(sandbox, name, replacements) {
   const dest = path.join(sandbox, `mut-${name}`);
   fs.mkdirSync(dest, { recursive: true });
   fs.cpSync(path.join(REPO_ROOT, "src"), path.join(dest, "src"), { recursive: true });
-  fs.mkdirSync(path.join(dest, "migration-handoff", "wp3-egress"), { recursive: true });
-  fs.copyFileSync(path.join(REPO_ROOT, DRAFT_REL), path.join(dest, DRAFT_REL));
+  if (fs.existsSync(path.join(REPO_ROOT, DRAFT_REL))) {
+    fs.mkdirSync(path.join(dest, "migration-handoff", "wp3-egress"), { recursive: true });
+    fs.copyFileSync(path.join(REPO_ROOT, DRAFT_REL), path.join(dest, DRAFT_REL));
+  }
   for (const r of replacements) {
     const file = path.join(dest, r.file);
     let source = fs.readFileSync(file, "utf8");
