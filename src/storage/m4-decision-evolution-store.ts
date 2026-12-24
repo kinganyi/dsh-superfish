@@ -55,8 +55,68 @@ import { loadAnalystSessionIds, parseJsonSafe, strOrNull } from "./store-helpers
 export type { CorpusAdapterStateRow, MarkSessionAnalystResult };
 
 export const DEFAULT_AI_TASK_STALE_LEASE_MS = 180_000;
+/** C2: conflict code for an attempt-fenced AI task write-back that matched no row. */
+export const AI_TASK_CLAIM_STALE_CODE = "AI_TASK_CLAIM_STALE" as const;
+export interface AiTaskAttemptFenceResult {
+  readonly applied: boolean;
+  readonly code: typeof AI_TASK_CLAIM_STALE_CODE | null;
+}
 const ZOMBIE_ANALYSIS_BATCH_MS = 30 * 60_000;
 const EXTERNAL_BOT_STALE_MIN_MS = 60 * 60_000;
+
+/**
+ * C2: attempt-fenced completion for callers that hold only the control DB handle (the AI task
+ * worker's write-back path). Matches 0 rows when the task was re-queued/re-claimed (attempts
+ * advanced) or is no longer running, so a stale slot cannot overwrite the new slot's state.
+ */
+export function completeAiTaskAtAttempt(
+  db: SqlDatabase,
+  taskId: string,
+  actualUnits: number,
+  result: Record<string, unknown>,
+  expectedAttempts: number,
+): AiTaskAttemptFenceResult {
+  const now = nowIso();
+  const res = db
+    .prepare(
+      `UPDATE sf_ai_tasks
+       SET status = 'done', actual_units = ?, finished_at = ?, result_json = ?, updated_at = ?
+       WHERE task_id = ? AND attempts = ? AND status = 'running'`,
+    )
+    .run(Math.max(0, Math.floor(actualUnits)), now, JSON.stringify(result), now, taskId, expectedAttempts);
+  return Number(res.changes ?? 0) === 1
+    ? { applied: true, code: null }
+    : { applied: false, code: AI_TASK_CLAIM_STALE_CODE };
+}
+
+/**
+ * C2: attempt-fenced parking (mirror of `parkAiTask` with `AND attempts = ? AND status =
+ * 'running'`). A stale slot neither parks the new claim nor adds an `sf_ai_pending` diagnostic.
+ */
+export function parkAiTaskAtAttempt(
+  db: SqlDatabase,
+  taskId: string,
+  reasonCode: string,
+  detail: Record<string, unknown>,
+  expectedAttempts: number,
+): AiTaskAttemptFenceResult {
+  const now = nowIso();
+  return inImmediateTx(db, () => {
+    const res = db
+      .prepare(
+        `UPDATE sf_ai_tasks
+         SET status = 'parked', park_reason = ?, parked_at = ?, updated_at = ?
+         WHERE task_id = ? AND attempts = ? AND status = 'running'`,
+      )
+      .run(reasonCode, now, now, taskId, expectedAttempts);
+    if (Number(res.changes ?? 0) !== 1) return { applied: false, code: AI_TASK_CLAIM_STALE_CODE };
+    db.prepare(
+      `INSERT INTO sf_ai_pending (pending_id, task_id, kind, reason_code, detail_json, status, created_at)
+       VALUES (?, ?, 'judge', ?, ?, 'open', ?)`,
+    ).run(nextId("aiPending"), taskId, reasonCode, JSON.stringify(detail), now);
+    return { applied: true, code: null };
+  });
+}
 
 export class AnalysisBatchConflictError extends Error {
   readonly code = "ANALYSIS_BATCH_CONFLICT";
@@ -1322,7 +1382,10 @@ export class M4DecisionEvolutionStore {
       result: parseJsonSafe<Record<string, unknown>>(r.result_json, {}),
       createdAt: String(r.created_at),
       updatedAt: String(r.updated_at),
-    };
+      // C2: the claim generation this lease belongs to. The worker passes it back as
+      // `expectedAttempts` so a stale slot's late write-back cannot overwrite a newer claim.
+      attempts: Number(r.attempts ?? 0),
+    } as AiTaskRowView & { readonly attempts: number };
   }
 
   setAdmissionAiDelegation(proposalId: string, delegation: AiDelegationView | null): boolean {
@@ -1473,35 +1536,79 @@ export class M4DecisionEvolutionStore {
     });
   }
 
-  /** Stage 3a (sync short tx): settles completed task. */
-  completeAiTask(taskId: string, actualUnits: number, result: Record<string, unknown>): void {
+  /**
+   * Stage 3a (sync short tx): settles completed task.
+   * C2: when `expectedAttempts` is given the UPDATE is attempt-fenced (`AND attempts = ? AND
+   * status = 'running'`); a stale/foreign claim matches 0 rows and returns `{ applied: false,
+   * code: 'AI_TASK_CLAIM_STALE' }` without touching the newer claim's row. Omitting it keeps the
+   * original unconditional behavior for legacy callers/tests.
+   */
+  completeAiTask(
+    taskId: string,
+    actualUnits: number,
+    result: Record<string, unknown>,
+    expectedAttempts?: number,
+  ): AiTaskAttemptFenceResult {
     const now = nowIso();
-    this.controlDb
-      .prepare(
-        `UPDATE sf_ai_tasks
-         SET status = 'done', actual_units = ?, finished_at = ?, result_json = ?, updated_at = ?
-         WHERE task_id = ?`,
-      )
-      .run(Math.max(0, Math.floor(actualUnits)), now, JSON.stringify(result), now, taskId);
+    if (expectedAttempts === undefined) {
+      const res = this.controlDb
+        .prepare(
+          `UPDATE sf_ai_tasks
+           SET status = 'done', actual_units = ?, finished_at = ?, result_json = ?, updated_at = ?
+           WHERE task_id = ?`,
+        )
+        .run(Math.max(0, Math.floor(actualUnits)), now, JSON.stringify(result), now, taskId);
+      return Number(res.changes ?? 0) > 0
+        ? { applied: true, code: null }
+        : { applied: false, code: null };
+    }
+    return completeAiTaskAtAttempt(this.controlDb, taskId, actualUnits, result, expectedAttempts);
   }
 
-  /** Stage 3b (sync short tx): fail-closed parking + pending diagnostic record. */
-  parkAiTask(taskId: string, reasonCode: string, detail: Record<string, unknown>): void {
+  /**
+   * Stage 3b (sync short tx): fail-closed parking + pending diagnostic record.
+   * C2: `expectedAttempts` adds the same attempt fence; only an applied UPDATE writes the
+   * `sf_ai_pending` diagnostic row (a stale slot must not add a diagnostic to the new slot's task).
+   */
+  parkAiTask(
+    taskId: string,
+    reasonCode: string,
+    detail: Record<string, unknown>,
+    expectedAttempts?: number,
+  ): AiTaskAttemptFenceResult {
     const now = nowIso();
-    inImmediateTx(this.controlDb, () => {
-      this.controlDb
+    return inImmediateTx(this.controlDb, () => {
+      if (expectedAttempts === undefined) {
+        this.controlDb
+          .prepare(
+            `UPDATE sf_ai_tasks
+             SET status = 'parked', park_reason = ?, parked_at = ?, updated_at = ?
+             WHERE task_id = ?`,
+          )
+          .run(reasonCode, now, now, taskId);
+        this.controlDb
+          .prepare(
+            `INSERT INTO sf_ai_pending (pending_id, task_id, kind, reason_code, detail_json, status, created_at)
+             VALUES (?, ?, 'judge', ?, ?, 'open', ?)`,
+          )
+          .run(nextId("aiPending"), taskId, reasonCode, JSON.stringify(detail), now);
+        return { applied: true, code: null } as AiTaskAttemptFenceResult;
+      }
+      const res = this.controlDb
         .prepare(
           `UPDATE sf_ai_tasks
            SET status = 'parked', park_reason = ?, parked_at = ?, updated_at = ?
-           WHERE task_id = ?`,
+           WHERE task_id = ? AND attempts = ? AND status = 'running'`,
         )
-        .run(reasonCode, now, now, taskId);
+        .run(reasonCode, now, now, taskId, expectedAttempts);
+      if (Number(res.changes ?? 0) !== 1) return { applied: false, code: AI_TASK_CLAIM_STALE_CODE };
       this.controlDb
         .prepare(
           `INSERT INTO sf_ai_pending (pending_id, task_id, kind, reason_code, detail_json, status, created_at)
            VALUES (?, ?, 'judge', ?, ?, 'open', ?)`,
         )
         .run(nextId("aiPending"), taskId, reasonCode, JSON.stringify(detail), now);
+      return { applied: true, code: null };
     });
   }
 

@@ -145,6 +145,7 @@ import type { SqlDatabase } from "../storage/sqlite-engine.ts";
 import {
   ApprovalTicketStore,
   CapabilityExecutionPump,
+  DEFAULT_STALE_RUNNING_MS,
   type CapabilityCommandHandlerExecutor,
 } from "../storage/approval-ticket-store.ts";
 import { installAgentScopeGuards } from "./agent-scope-guard.ts";
@@ -1769,6 +1770,39 @@ export function createCompanionCapabilityTicketExecutionRuntime(
   const now = options.now ?? (() => new Date().toISOString());
   const ticketStore = new ApprovalTicketStore(options.db, { now });
   let disposed = false;
+  // C1 (N-01/N-02): `legacyRunningAtBoot` is a small per-runtime snapshot, captured synchronously
+  // at the top of startup() before this runtime's pump can claim anything. The 2s tick may only
+  // converge rows in this set (single-row targeted UPDATE) — never a whole-table age scan, so a
+  // command this runtime claimed and is still running can never be aged out mid-flight.
+  const legacyRunningAtBoot = new Map<string, number>();
+  let legacyRunningBootCaptured = false;
+  const captureLegacyRunningAtBoot = (): void => {
+    if (legacyRunningBootCaptured) return;
+    legacyRunningBootCaptured = true;
+    try {
+      for (const snapshot of ticketStore.listRunningCommandSnapshots()) {
+        legacyRunningAtBoot.set(snapshot.commandId, snapshot.updatedAtMs);
+      }
+    } catch { /* snapshot best-effort; startup's reconcile call still runs */ }
+  };
+  const sweepLegacyRunningAtBoot = (): void => {
+    if (legacyRunningAtBoot.size === 0) return;
+    const nowMs = Date.parse(now());
+    if (!Number.isFinite(nowMs)) return;
+    for (const [commandId, updatedAtMs] of Array.from(legacyRunningAtBoot.entries())) {
+      const current = ticketStore.getCommand(commandId);
+      if (!current || current.state !== "running") {
+        legacyRunningAtBoot.delete(commandId);
+        continue;
+      }
+      if (nowMs - updatedAtMs < DEFAULT_STALE_RUNNING_MS) continue;
+      let changed = 0;
+      try {
+        changed = ticketStore.reconcileLegacyRunningCommand(commandId, now(), DEFAULT_STALE_RUNNING_MS);
+      } catch { continue; /* next tick retries */ }
+      if (changed > 0) legacyRunningAtBoot.delete(commandId);
+    }
+  };
   const handlerExecutor: CapabilityCommandHandlerExecutor = async (args, context) => {
     const result = await options.gateway.executeTicketAuthorized(context.capabilityId, {
       scope: context.scope ?? "",
@@ -1809,12 +1843,16 @@ export function createCompanionCapabilityTicketExecutionRuntime(
   };
   const tick = async (): Promise<{ claimed: number; succeeded: number; failed: number }> => {
     if (disposed) return { claimed: 0, succeeded: 0, failed: 0 };
+    try { sweepLegacyRunningAtBoot(); } catch { /* next tick retries */ }
     try { ticketStore.sweepExpiredTickets(now()); } catch { /* next tick retries */ }
     return await runOnce();
   };
   let startupJob: Promise<void> | null = null;
   const startup = (): Promise<void> => {
     if (disposed) return Promise.resolve();
+    // C1: synchronous and before any claim this runtime could start — every running row seen
+    // here belongs to the previous (exited) runtime and enters the bounded legacy set only.
+    captureLegacyRunningAtBoot();
     if (startupJob === null) {
       startupJob = (async () => {
         if (disposed) return;
