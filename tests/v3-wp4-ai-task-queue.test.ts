@@ -545,18 +545,19 @@ describe("D. .sql.draft migration & crash lease recovery (attempts + lease_expir
         .get("idx_sf_ai_tasks_status_lease");
       expect(idx).toBeDefined();
 
-      const preserved = db.prepare("SELECT attempts, lease_expires_at, status FROM sf_ai_tasks WHERE task_id = ?").get(legacyId) as Record<string, unknown>;
+      const readTask = db.prepare("SELECT attempts, lease_expires_at, status FROM sf_ai_tasks WHERE task_id = ?");
+      const preserved = readTask.get(legacyId) as Record<string, unknown>;
       expect(Number(preserved.attempts)).toBe(0);
       expect(preserved.lease_expires_at).toBeNull();
       expect(preserved.status).toBe("done");
 
-      // Draft CHECK constraints are live.
-      expect(() => {
-        db.prepare("UPDATE sf_ai_tasks SET attempts = -1 WHERE task_id = ?").run(legacyId);
-      }).toThrow();
-      expect(() => {
-        db.prepare("UPDATE sf_ai_tasks SET lease_expires_at = 'not-a-date' WHERE task_id = ?").run(legacyId);
-      }).toThrow();
+      // SQL must compile; only the target column's CHECK at execution counts as a refusal.
+      const badAttempts = db.prepare("UPDATE sf_ai_tasks SET attempts = -1 WHERE task_id = ?");
+      expect(() => badAttempts.run(legacyId)).toThrow(/CHECK constraint failed:\s*attempts\s*>=\s*0\b/);
+      expect(readTask.get(legacyId)).toEqual(preserved);
+      const badLease = db.prepare("UPDATE sf_ai_tasks SET lease_expires_at = 'not-a-date' WHERE task_id = ?");
+      expect(() => badLease.run(legacyId)).toThrow(/CHECK constraint failed:\s*lease_expires_at IS NULL\s+OR lease_expires_at GLOB\b/);
+      expect(readTask.get(legacyId)).toEqual(preserved);
 
       const fkViolations = db.prepare("PRAGMA foreign_key_check").all();
       expect(fkViolations).toEqual([]);

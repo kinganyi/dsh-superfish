@@ -121,9 +121,9 @@ describe("SessionAnswerTicketStore — ticket lifecycle", () => {
 
   it("rejects unsafe issue inputs instead of minting a ticket", () => {
     const { store } = makeStore();
-    expect(() => store.issue({ ...INPUT(), sessionId: "bad/session" })).toThrow();
-    expect(() => store.issue({ ...INPUT(), optionLabels: ["only"] })).toThrow();
-    expect(() => store.issue({ ...INPUT(), questionDigest: "not-a-digest" })).toThrow();
+    expect(() => store.issue({ ...INPUT(), sessionId: "bad/session" })).toThrow(/^session-answer: unsafe sessionId$/);
+    expect(() => store.issue({ ...INPUT(), optionLabels: ["only"] })).toThrow(/^session-answer: invalid optionLabels$/);
+    expect(() => store.issue({ ...INPUT(), questionDigest: "not-a-digest" })).toThrow(/^session-answer: invalid questionDigest$/);
     expect(store.size).toBe(0);
   });
 });

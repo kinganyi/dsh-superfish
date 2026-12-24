@@ -1782,12 +1782,89 @@ async function refreshSandboxBuildStamp(dir) {
   writeFileSync(stampPath, JSON.stringify(stamp, null, 2));
 }
 
+// Bind each mutation to its own assertion, not merely to a failing case. Several mutations
+// share SEC-T02, SEC-T05 or SEC-T13. M6 has direct SQLite evidence instead of a runner.
+const MUTATION_ASSERTIONS = Object.freeze({
+  "flag-hook-readded": "flag-present direct probe: tool.execute was not refused (null)",
+  "sec-t15-join-obfuscated-flag": "flag filename found in build outputs: lib/index.js",
+  "weakmap-check-removed": "bad principal shape was accepted:",
+  "ticket-status-cas-removed": "concurrency: winners=",
+  "action-digest-check-removed": "tamper digest check failed:",
+  "abort-reason-owner-cancelled": "abort close fields wrong:",
+  "owner-principal-id-required-again": "DSH built-in owner peer without principal.id was rejected:",
+  "insert-guard-trigger-dropped": null,
+  "cutover-guard-removed": "cutover-closed legacy open grant still redeemed",
+  "ai_task_guard_disabled": "assertRegisteredAiTaskKind unknown code=null",
+  "action-card-caller-accepts-missing": "resolveActionCardCaller mismatch for undefined:",
+});
+const EXPECTED_MUTATION_NAMES = Object.freeze(Object.keys(MUTATION_ASSERTIONS));
+
+const NON_ASSERTION_FAILURES = [
+  /\b(?:SyntaxError|ReferenceError|TypeError|RangeError|TimeoutError|TransformError|AbortError)\b/i,
+  /\b(?:unexpected (?:token|identifier|end of input)|cannot find (?:module|package)|failed to (?:load|resolve|import)|does not provide an export)\b/i,
+  /\b(?:ERR_(?:MODULE_NOT_FOUND|UNKNOWN_FILE_EXTENSION|INVALID_TYPESCRIPT_SYNTAX|PACKAGE_PATH_NOT_EXPORTED|REQUIRE_ESM)|MODULE_NOT_FOUND|ENOENT|ETIMEDOUT|ECONNREFUSED)\b/,
+  /\b(?:timed out|test timeout|timeout (?:after|exceeded|of)|uncaught|unhandled (?:exception|rejection)|top[- ]level|script execution failed|build-artifact-check exit)\b/i,
+  /^(?:Error:\s*)?(?:timeout\s*$|(?:script|process|runner) exited\b|command failed:|node:internal\/modules\/)/im,
+];
+
+export function isExpectedMutationFailure(res, mutationName = undefined) {
+  if (res?.status !== "fail" || !Array.isArray(res.failures) || res.failures.length === 0) return false;
+  const expected = mutationName === undefined ? undefined : MUTATION_ASSERTIONS[mutationName];
+  if (mutationName !== undefined && typeof expected !== "string") return false;
+  for (const failure of res.failures) {
+    if (typeof failure !== "string") return false;
+    // failResult stores error.stack. Ignore frame paths but not a second diagnostic or cause.
+    const message = failure.split(/\r?\n/).filter((line) => !/^\s+at\s/.test(line)).join("\n").trim();
+    if (!message || NON_ASSERTION_FAILURES.some((pattern) => pattern.test(message))) return false;
+    if (expected !== undefined) {
+      if (!message.startsWith(`Error: ${expected}`)) return false;
+    } else if (!/^(?:AssertionError\b|Error:\s*\S|expected\b|assertion failed\b)/i.test(message)) return false;
+  }
+  return true;
+}
+
+export function summarizeMutationResults(baseline, mutations) {
+  const names = new Set(mutations.map((m) => m.name));
+  const manifestOk = EXPECTED_MUTATION_NAMES.length === 11 && mutations.length === 11 && names.size === 11
+    && EXPECTED_MUTATION_NAMES.every((name) => names.has(name));
+  const allCaught = mutations.every((m) => m.caught === true);
+  return {
+    ok: baseline.ok === true && allCaught && manifestOk,
+    manifestOk,
+    baseline: { ok: baseline.ok, passed: baseline.passedCases },
+    mutations,
+  };
+}
+
+// In M7 requireOwner writes its own HTTP 403 before loop.call can send its wrapper. The
+// wrapper expects body.threw and reports a bare Error. Never accept that as proof: recheck
+// the actual response and the boolean result on the same sandbox's real loopback route.
+async function runOwnerIdMutation(options) {
+  const res = await runSecT02(options);
+  if (res.status !== "fail" || res.failures.length !== 1 || !/^Error\r?\n\s+at Object\.call\b/.test(res.failures[0])
+    || !/^Error(?:\r?\n\s+at [^\r\n]+)+$/.test(res.failures[0])) return res;
+  const m = await loadSrc(rootOf(options));
+  let allowed;
+  const loop = await openOwnerRouteLoopback(m, {
+    peer: { id: "peer_test_1", principal: { kind: "owner" } },
+    handler: (ctx) => { allowed = ctx.requireOwner(); return allowed; },
+  });
+  try {
+    const response = await fetch(`http://127.0.0.1:${loop.port}/owner-route`, { method: "POST" });
+    const body = await response.json();
+    if (allowed === false && response.status === 403 && body.ok === false && body.error?.code === "OWNER_REQUIRED") {
+      return failResult("SEC-T02", res.details, new Error("DSH built-in owner peer without principal.id was rejected: HTTP 403 OWNER_REQUIRED"));
+    }
+    return res;
+  } finally { await loop.close(); }
+}
+
 export async function runSelfTest(options = {}) {
   const root = rootOf(options);
   const mutations = [];
   const baseline = summarizeResults(await runP0BuiltInSecurityCases(options));
   if (!baseline.ok) {
-    return { ok: false, reason: "baseline_not_green", baseline, mutations };
+    return { ok: false, manifestOk: false, reason: "baseline_not_green", baseline, mutations };
   }
 
   const attempt = async (name, expectedCase, apply, run) => {
@@ -1798,8 +1875,16 @@ export async function runSelfTest(options = {}) {
       await apply(dir);
       await refreshSandboxBuildStamp(dir);
       const res = await (run ?? CASE_RUNNERS[expectedCase])({ ...options, root: dir });
-      caught = res.status === "fail";
-      detail = caught ? (res.failures[0] ?? "").slice(0, 300) : "mutation was NOT caught";
+      caught = res?.caseId === expectedCase && isExpectedMutationFailure(res, name);
+      if (caught) detail = res.failures[0].slice(0, 300);
+      else if (res?.status === "pass") detail = "mutation was NOT caught";
+      else {
+        const reason = Array.isArray(res?.failures)
+          ? res.failures.map((failure) => String(failure).split(/\r?\n/, 1)[0]).join("; ") : "";
+        detail = `non-assertion failure or wrong target (${res?.caseId}): ${reason || "missing failure evidence"}`.slice(0, 300);
+      }
+    } catch (error) {
+      detail = `self-test interrupted before a target assertion: ${String(error)}`.slice(0, 300);
     } finally {
       try { rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
     }
@@ -1871,7 +1956,7 @@ export async function runSelfTest(options = {}) {
     mutateSandboxFile(dir, "src/host/route-helpers.ts",
       "  if (raw === undefined) return \"owner\";",
       "  if (raw === undefined) return null;");
-  });
+  }, runOwnerIdMutation);
 
   // M6: drop the approval-ticket INSERT guard trigger in a sandbox DB -> direct consumed INSERT succeeds.
   {
@@ -1883,9 +1968,7 @@ export async function runSelfTest(options = {}) {
       const s = env6.service.submit({ capabilityId: env6.builtinId, scope: SCOPE, callId: "call-selftest-trg", agentId: "a-st", sessionId: "s-st" });
       if (!s.ok) throw new Error("selftest submit failed");
       env6.db.exec("DROP TRIGGER trg_cap_approval_tickets_insert_guard");
-      let inserted = false;
-      try {
-        env6.db.prepare(`
+      const insert = env6.db.prepare(`
           INSERT INTO sf_capability_approval_tickets
             (id, owner_id, bot_id, session_id, agent_id, call_id, capability_id, action_digest, args_json, summary_zh,
              risk_class, status, decision, close_reason, closed_by_kind, human_actor_id, requested_at, expires_at,
@@ -1894,11 +1977,12 @@ export async function runSelfTest(options = {}) {
                  args_json, summary_zh, risk_class, 'consumed', 'allow', 'CONSUMED', 'human', 'human-x',
                  requested_at, expires_at, requested_at, requested_at, 'cec_selftest_bad'
           FROM sf_capability_approval_tickets WHERE id = ?
-        `).run(s.data.requestId);
-        inserted = true;
-      } catch (e) { detail = String(e.message); }
-      caught = inserted;
-      detail = inserted ? "trigger dropped -> direct consumed INSERT succeeded (guard was the only barrier)" : detail;
+      `);
+      const { changes } = insert.run(s.data.requestId);
+      caught = changes === 1;
+      detail = `trigger dropped -> direct consumed INSERT changes=${changes} (expected 1)`;
+    } catch (error) {
+      detail = `insert-guard self-test interrupted: ${String(error)}`.slice(0, 300);
     } finally {
       if (env6) env6.close();
     }
@@ -1926,8 +2010,7 @@ export async function runSelfTest(options = {}) {
       "return { ok: true, actorId: \"owner\" };");
   });
 
-  const allCaught = mutations.every((x) => x.caught === true);
-  return { ok: allCaught, baseline: { ok: baseline.ok, passed: baseline.passedCases }, mutations };
+  return summarizeMutationResults(baseline, mutations);
 }
 
 /* =============================================================================================

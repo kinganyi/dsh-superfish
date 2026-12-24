@@ -362,12 +362,19 @@ describe("Y2 · args:undefined normalization + DomainResult error contract", () 
       });
       expect(sub.ok).toBe(true);
       if (!sub.ok) return;
-      // Corrupt args_json in a copy-level check: the service catch path must yield a DomainResult code.
       const ticket = env.ticketStore.get(sub.data.requestId)!;
       const malformed = { ...ticket, argsJson: "{}" };
-      expect(() => recomputeTicketActionDigest(malformed as never)).toThrow();
-      const srcText = readFileSync(new URL("../src/app/companion-capability-grant-request-service.ts", import.meta.url), "utf8");
-      expect(srcText).toContain("INVALID_TICKET_ARGS");
+      expect(() => recomputeTicketActionDigest(malformed)).toThrow(/^TICKET_ARGS_ENVELOPE_INVALID$/);
+      // Inject one malformed read, not a mocked decision. The real route must translate the
+      // parser error to a DomainResult and leave the stored ticket available for a valid call.
+      const get = vi.spyOn(env.ticketStore, "get").mockReturnValueOnce(malformed);
+      const rejected = await loop.call((rctx: any) => env.service.authorizeAndExecuteFromOwnerRoute(rctx, ticket.id));
+      expect(get).toHaveBeenCalledWith(ticket.id);
+      get.mockRestore();
+      expect(rejected).toMatchObject({ ok: false, code: "INVALID_TICKET_ARGS" });
+      expect(env.ticketStore.get(ticket.id)).toEqual(ticket);
+      expect(env.ticketStore.getCommandByTicket(ticket.id)).toBeNull();
+      expect(env.handlerCalls()).toBe(0);
       const ok = await loop.call((rctx: any) => env.service.decideFromAuthenticatedOwnerRoute(rctx, sub.data.requestId, "allow"));
       expect(ok.ok).toBe(true);
     } finally { await loop.close(); env.close(); }
@@ -405,22 +412,30 @@ describe("Y1 · stale reconciliation has an age condition; settlement failures d
   it("completeCommand throwing on one row does not abort the batch and onCommandSettled is still called for both", async () => {
     const env = makeLoopEnv();
     try {
-      enqueueOne(env, "a");
-      enqueueOne(env, "b");
-      const orig = env.ticketStore.completeCommand.bind(env.ticketStore);
-      let first = true;
-      vi.spyOn(env.ticketStore, "completeCommand").mockImplementation((...args: Parameters<typeof orig>) => {
-        if (first) { first = false; const e = new Error("COMMAND_CLAIM_LOST") as Error & { code?: string }; e.code = "COMMAND_CLAIM_LOST"; throw e; }
-        return orig(...args);
+      const queued = [enqueueOne(env, "a"), enqueueOne(env, "b")];
+      const claims = vi.spyOn(env.ticketStore, "claimNextQueuedCommand");
+      vi.spyOn(env.ticketStore, "completeCommand").mockImplementationOnce(() => {
+        throw Object.assign(new Error("COMMAND_CLAIM_LOST"), { code: "COMMAND_CLAIM_LOST" });
       });
-      const settled: string[] = [];
+      const settled: Array<{ commandId: string; state: string; errorCode: string | null }> = [];
       const pump = new CapabilityExecutionPump({
         store: env.ticketStore, handlerExecutor: () => ({ ok: true }), now: env.clock.now,
-        onCommandSettled: (i) => { settled.push(i.state); },
+        onCommandSettled: (info) => { settled.push(info); },
       });
       const out = await pump.runOnce();
-      expect(out.claimed).toBe(2);
-      expect(settled.length).toBe(2);
+      expect(out).toEqual({ claimed: 2, failed: 1, succeeded: 1 });
+      const claimedIds = claims.mock.results.flatMap((r) => r.type === "return" && r.value ? [r.value.commandId] : []);
+      const settledIds = settled.map((info) => info.commandId);
+      expect(claimedIds).toHaveLength(out.claimed);
+      expect(new Set(claimedIds).size).toBe(claimedIds.length);
+      expect(new Set(claimedIds)).toEqual(new Set(queued));
+      expect(settledIds).toHaveLength(claimedIds.length);
+      expect(new Set(settledIds).size).toBe(settledIds.length);
+      expect(new Set(settledIds)).toEqual(new Set(claimedIds));
+      expect(settled).toEqual(expect.arrayContaining([
+        expect.objectContaining({ commandId: claimedIds[0], state: "failed", errorCode: "COMMAND_CLAIM_LOST" }),
+        expect.objectContaining({ commandId: claimedIds[1], state: "succeeded", errorCode: null }),
+      ]));
     } finally { env.close(); }
   });
 });
