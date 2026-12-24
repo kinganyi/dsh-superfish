@@ -13,6 +13,7 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 import * as nodeHttp from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import * as nodeNet from "node:net";
 import { NON_HUMAN_ACTOR_ID_RE } from "../domain/governance-kernel.ts";
 import type { AnalysisRunner } from "../app/analysis-runner.ts";
 import type { CorpusBackfillScheduler } from "../app/corpus-backfill-scheduler.ts";
@@ -527,9 +528,21 @@ const VERIFIED_OWNER_CTX = new WeakMap<object, Readonly<VerifiedOwnerContextReco
  * R1: true only for a genuine Node HTTP request/response pair. `createRouteContext` is a module
  * export any in-process caller can invoke; without this check a pure-JS caller could pass literal
  * `isOwner: true` / `peer` objects and mint itself into `VERIFIED_OWNER_CTX`.
+ *
+ * REV-FIX-A1: `instanceof` alone is only a prototype-label check — `Object.create(IncomingMessage
+ * .prototype)` / `Object.create(ServerResponse.prototype)` (or a Proxy getPrototypeOf trap) passes
+ * it without any real transport. A genuine Node server exchange always carries the same live
+ * net.Socket on both the request and response side, in an open, connected state with a numeric
+ * remote port. Verify those real transport characteristics too.
  */
 function isRealHttpExchange(req: unknown, res: unknown): boolean {
-  return req instanceof nodeHttp.IncomingMessage && res instanceof nodeHttp.ServerResponse;
+  if (!(req instanceof nodeHttp.IncomingMessage) || !(res instanceof nodeHttp.ServerResponse)) return false;
+  const reqSocket = (req as { readonly socket?: unknown }).socket;
+  const resSocket = (res as { readonly socket?: unknown }).socket;
+  if (!(reqSocket instanceof nodeNet.Socket) || resSocket !== reqSocket) return false;
+  if (reqSocket.connecting !== false || reqSocket.readyState !== "open") return false;
+  if (typeof reqSocket.remotePort !== "number") return false;
+  return true;
 }
 
 /**

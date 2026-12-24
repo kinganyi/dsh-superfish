@@ -236,9 +236,9 @@ function prefetchExistingMemories(
             .slice(0, limit)
             .map((h) => ({
               entryId: String(h.id).trim(),
-              title: String(h.title ?? "").replace(/\s+/g, " ").trim().slice(0, 120),
+              title: readCorpusTextSafe(String(h.title ?? "")).replace(/\s+/g, " ").trim().slice(0, 120),
               kind: String((h.meta as Record<string, unknown> | undefined)?.kind ?? "memory"),
-              summary: String(h.snippet ?? "").replace(/\s+/g, " ").trim().slice(0, 160),
+              summary: readCorpusTextSafe(String(h.snippet ?? "")).replace(/\s+/g, " ").trim().slice(0, 160),
             }));
           if (digests.length > 0) return digests;
         }
@@ -252,9 +252,9 @@ function prefetchExistingMemories(
     if (!res.ok) return [];
     return res.data.slice(0, limit).map((m) => ({
       entryId: m.entryId,
-      title: m.title,
+      title: readCorpusTextSafe(String(m.title ?? "")),
       kind: m.kind,
-      summary: (m.body ?? "").replace(/\s+/g, " ").trim().slice(0, 160),
+      summary: readCorpusTextSafe(String(m.body ?? "")).replace(/\s+/g, " ").trim().slice(0, 160),
     }));
   } catch {
     return [];
@@ -308,9 +308,9 @@ function prefetchActiveFunctions(engine: EngineForWorker): readonly FunctionSumm
       .map((f: FunctionBriefView) => ({
         functionId: f.functionId,
         slug: f.slug,
-        name: f.name,
+        name: readCorpusTextSafe(String(f.name ?? "")),
         status: f.status,
-        covers: Array.isArray(f.covers) ? f.covers.slice(0, 8) : [],
+        covers: Array.isArray(f.covers) ? f.covers.slice(0, 8).map((c: unknown) => readCorpusTextSafe(String(c))) : [],
       }));
   } catch {
     return [];
@@ -320,7 +320,7 @@ function prefetchActiveFunctions(engine: EngineForWorker): readonly FunctionSumm
 function formatExistingMemoriesBlock(memories: readonly ExistingMemoryDigest[]): string {
   if (memories.length === 0) return "";
   const lines = memories.map(
-    (m) => `- [${m.entryId}] (${m.kind}) ${m.title}：${m.summary}`,
+    (m) => `- [${m.entryId}] (${m.kind}) ${readCorpusTextSafe(m.title)}：${readCorpusTextSafe(m.summary)}`,
   );
   return (
     "\n\n【已有活跃记忆 Top-15（去重参照：若候选结论与以下任一条语义重复，请返回 duplicate 判定而非新提案）】\n"
@@ -330,7 +330,7 @@ function formatExistingMemoriesBlock(memories: readonly ExistingMemoryDigest[]):
 
 function formatCategoryVocabularyBlock(vocab: readonly VaultCategoryVocabularyItem[]): string {
   if (vocab.length === 0) return "";
-  const formatted = vocab.map((v) => `${v.category} (${v.count})`).join("、");
+  const formatted = vocab.map((v) => `${readCorpusTextSafe(v.category)} (${v.count})`).join("、");
   return (
     "\n\n【已有分类词表（请优先从下列已有分类中选择，确需新建时才起新名并输出 tags）】\n"
     + formatted
@@ -648,9 +648,9 @@ const VAULT_ANALYSIS_HANDLER: AnalysisGroupHandler<VaultAnalysisContext, void> =
   buildPrompt(chunk, context) {
     const docsPayload = chunk.map((it) => ({
       documentId: String(it.docId ?? ""),
-      relPath: String(it.relPath ?? ""),
-      title: String(it.title ?? ""),
-      excerpt: String(it.excerpt ?? "").slice(0, 1100),
+      relPath: readCorpusTextSafe(String(it.relPath ?? "")),
+      title: readCorpusTextSafe(String(it.title ?? "")),
+      excerpt: readCorpusTextSafe(String(it.excerpt ?? "")).slice(0, 1100),
     }));
     const vocabBlock = formatCategoryVocabularyBlock(context.categoryVocabulary);
     const memBlock = formatExistingMemoriesBlock(context.existingMemories);
@@ -704,8 +704,8 @@ const CORPUS_TRIAGE_HANDLER: AnalysisGroupHandler<BaseAnalysisContext, void> = {
   buildPrompt(chunk, context) {
     const segsPayload = chunk.map((it) => ({
       segmentId: Number(it.segmentId),
-      role: String(it.role ?? ""),
-      occurredAt: String(it.occurredAt ?? ""),
+      role: readCorpusTextSafe(String(it.role ?? "")),
+      occurredAt: readCorpusTextSafe(String(it.occurredAt ?? "")),
       // P0-08 O4: corpus text sent to an external LLM must pass the read-side gate
       // (credential redaction + PII mask) before it is embedded in the prompt.
       excerpt: readCorpusTextSafe(String(it.excerpt ?? "")).slice(0, 360),
@@ -746,12 +746,14 @@ const CORPUS_DISTILL_HANDLER: AnalysisGroupHandler<BaseAnalysisContext, void> = 
   buildPrompt(chunk, context) {
     const distillPayload = chunk.map((it) => ({
       segmentId: Number(it.segmentId),
-      host: String(it.host ?? ""),
-      sessionId: String(it.sessionId ?? ""),
-      loc: String(it.loc ?? ""),
-      role: String(it.role ?? ""),
-      occurredAt: String(it.occurredAt ?? ""),
-      triageReason: String(it.triageReason ?? ""),
+      host: readCorpusTextSafe(String(it.host ?? "")),
+      sessionId: readCorpusTextSafe(String(it.sessionId ?? "")),
+      loc: readCorpusTextSafe(String(it.loc ?? "")),
+      role: readCorpusTextSafe(String(it.role ?? "")),
+      occurredAt: readCorpusTextSafe(String(it.occurredAt ?? "")),
+      // REV-FIX-A3: triageReason is free text produced by the triage model and may quote
+      // the original segment verbatim — it must pass the same read-side gate as excerpt.
+      triageReason: readCorpusTextSafe(String(it.triageReason ?? "")).slice(0, 300),
       excerpt: readCorpusTextSafe(String(it.text ?? it.excerpt ?? "")).slice(0, 1000),
     }));
     const memBlock = formatExistingMemoriesBlock(context.existingMemories);
@@ -1043,8 +1045,8 @@ const MEMORY_CONSOLIDATE_HANDLER: AnalysisGroupHandler<MemoryConsolidateContext,
       scopeKind: String(it.scopeKind ?? ""),
       scopeId: String(it.scopeId ?? ""),
       kind: String(it.kind ?? ""),
-      title: String(it.title ?? ""),
-      excerpt: String(it.excerpt ?? it.body ?? "").slice(0, 800),
+      title: readCorpusTextSafe(String(it.title ?? "")),
+      excerpt: readCorpusTextSafe(String(it.excerpt ?? it.body ?? "")).slice(0, 800),
       tags: Array.isArray(it.tags) ? it.tags : [],
       supersedesEntryId: it.supersedesEntryId ?? null,
       updatedAt: String(it.updatedAt ?? ""),
@@ -1052,7 +1054,7 @@ const MEMORY_CONSOLIDATE_HANDLER: AnalysisGroupHandler<MemoryConsolidateContext,
     const fnBlock =
       context.existingFunctions.length > 0
         ? "\n\n【当前活跃职能清单（existingFunctions）】\n"
-          + JSON.stringify(context.existingFunctions, null, 2)
+          + readCorpusTextSafe(JSON.stringify(context.existingFunctions, null, 2))
         : "\n\n【当前活跃职能清单】暂无活跃职能";
     const memBlock = formatExistingMemoriesBlock(context.existingMemories);
     return {

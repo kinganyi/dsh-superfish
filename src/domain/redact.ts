@@ -40,13 +40,22 @@ export interface CredentialAssignmentOptions {
   readonly naturalLanguage?: "strict" | "loose";
 }
 
-const SEP_STRONG = /["']?[ \t]*[=:：][ \t]*(?:\r?\n[ \t]*)?/;
-const SEP_COPULA = /["']?[ \t]*(?:是|为|\bis\b)(?:[ \t]*[=:：])?[ \t]*(?:\r?\n[ \t]*)?/;
+// REV-FIX-A2: `＝` (full-width equals) and the URL percent-encoded separators `%3D` / `%3A`
+// are the same assignment syntax as `=` / `:`. Also allow an optional JSON-escaped quote
+// (`\"password\":…`) before the separator in a serialized JSON string.
+const SEP_STRONG = /(?:\\?["'])?[ \t]*(?:[=:：＝]|%3[dDaA])[ \t]*(?:\r?\n[ \t]*)?/;
+const SEP_COPULA = /(?:\\?["'])?[ \t]*(?:是|为|\bis\b)(?:[ \t]*[=:：＝])?[ \t]*(?:\r?\n[ \t]*)?/;
+// REV-FIX-A2: accept up to 3 nested bracket layers around the value (e.g. `((Ab9xK2p))`).
+// The extra alternatives are bounded and only apply to the ASCII round bracket family.
+const PAREN_WRAPPED_VALUE_SOURCE =
+  "\\([^()\\r\\n]{1,200}\\)"
+  + "|\\((?:[^()\\r\\n]|\\([^()\\r\\n]{1,200}\\)){1,200}\\)"
+  + "|\\((?:[^()\\r\\n]|\\([^()\\r\\n]{1,200}\\)|\\((?:[^()\\r\\n]|\\([^()\\r\\n]{1,200}\\)){1,200}\\)){1,200}\\)";
 const WRAPPED_VALUE_SOURCE =
-  "\\([^()\\r\\n]{1,200}\\)|\\[[^\\[\\]\\r\\n]{1,200}\\]|\\{[^{}\\r\\n]{1,200}\\}|<[^<>\\r\\n]{1,200}>"
+  PAREN_WRAPPED_VALUE_SOURCE + "|\\[[^\\[\\]\\r\\n]{1,200}\\]|\\{[^{}\\r\\n]{1,200}\\}|<[^<>\\r\\n]{1,200}>"
   + "|「[^「」\\r\\n]{1,200}」|【[^【】\\r\\n]{1,200}】|『[^『』\\r\\n]{1,200}』|《[^《》\\r\\n]{1,200}》|（[^（）\\r\\n]{1,200}）"
   + "|\\$\\{[^{}\\r\\n]{1,200}\\}";
-const QUOTED_VALUE_SOURCE = String.raw`"[^"\r\n]*"?|'[^'\r\n]*'?|“[^”\r\n]*”?|‘[^’\r\n]*’?|\x60[^\x60\r\n]*\x60?`;
+const QUOTED_VALUE_SOURCE = String.raw`"[^"\r\n]*"?|'[^'\r\n]*'?|“[^”\r\n]*”?|‘[^’\r\n]*’?|\x60[^\x60\r\n]*\x60?|\\"[^"\r\n]*?\\"|\\'[^'\r\n]*?\\'`;
 // P0-08 R2: a bare value must stop before a stray closing bracket that has no matching opener
 // inside the value — `(token=abc123)` must capture `abc123`, not `abc123)`, or the
 // CODE_VALUE_SYNTAX gate would misread a sentence paren as function-call syntax and skip the
@@ -129,7 +138,7 @@ function unwrapCredentialValue(raw: string): UnwrappedCredentialValue {
   let value = raw.trim();
   let quoted = QUOTE_START.test(value);
   let wrapped = false;
-  for (let depth = 0; depth < 3; depth += 1) {
+  for (let depth = 0; depth < 8; depth += 1) {
     if (value.length >= 4 && value.startsWith("${") && value.endsWith("}")) {
       value = value.slice(2, -1).trim();
       wrapped = true;
@@ -411,7 +420,7 @@ const SUPPLEMENTAL_REDACT_RULES: readonly RedactRule[] = Object.freeze([
   Object.freeze({
     name: "key_api_assignment",
     pattern: new RegExp(
-      "(?:" + BARE_KEY_LABEL_SOURCE + "[ \\t]*[:=：][ \\t]*[\"']?([A-Za-z0-9_\\-+/=]{16,})"
+      "(?:" + BARE_KEY_LABEL_SOURCE + "[ \\t]*[:=：＝][ \\t]*[\"']?([A-Za-z0-9_\\-+/=]{16,})"
         + "|" + BARE_KEY_LABEL_SOURCE + "[ \\t]+([A-Za-z0-9+/]{20,}={0,2})(?![A-Za-z0-9+/=]))",
       "gi",
     ),
