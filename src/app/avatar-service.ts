@@ -106,7 +106,7 @@ import { redactCorpusText, redactMetaString } from "../domain/redact.ts";
 import { matchActiveSessionMembership } from "../domain/session-membership.ts";
 import type { ProjectMembershipView } from "../domain/project-governance.ts";
 import type { ProjectDetailView, SessionView } from "../domain/projects.ts";
-import { evaluateSixLayerPolicy } from "../domain/executors-policy.ts";
+import { evaluateSixLayerPolicy, type PolicyView } from "../domain/executors-policy.ts";
 import type { SqliteStorage } from "../storage/sqlite-storage.ts";
 import {
   AvatarStore,
@@ -333,6 +333,11 @@ export class AvatarService {
   private relay: AvatarRelayPort | undefined;
   private evidenceReader: AvatarRemoteEvidenceReader | undefined;
   private leaseFenceSchemaReady = false;
+  /**
+   * P0-07 policy-epoch snapshot: the cache CARRIES the epoch it was read at. Any mismatch with
+   * the persistent sf_meta.policy_epoch forces a fresh listPolicies() read immediately.
+   */
+  private policyEpochCache: { readonly epoch: number; readonly policies: readonly PolicyView[] } | null = null;
 
   constructor(deps: AvatarServiceDeps) {
     this.storage = deps.storage;
@@ -466,6 +471,33 @@ export class AvatarService {
     };
   }
 
+  // ── P0-07 policy epoch snapshot ───────────────────────────────────────────────────────────
+
+  private readPolicyEpoch(): number {
+    try {
+      const row = this.storage.controlDb.prepare("SELECT value FROM sf_meta WHERE key = 'policy_epoch'").get();
+      const value = Number(row?.value ?? 0);
+      return Number.isFinite(value) && value >= 0 ? Math.trunc(value) : 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  private getPolicySnapshot(): { readonly epoch: number; readonly policies: readonly PolicyView[] } {
+    const epoch = this.readPolicyEpoch();
+    if (this.policyEpochCache !== null && this.policyEpochCache.epoch === epoch) return this.policyEpochCache;
+    const policies = this.storage.listPolicies();
+    this.policyEpochCache = { epoch, policies };
+    return this.policyEpochCache;
+  }
+
+  /** Read-only diagnostics for P0-07 tests: what the in-memory snapshot is pinned to. */
+  peekPolicyEpochCache(): { readonly epoch: number; readonly policyCount: number } | null {
+    return this.policyEpochCache === null
+      ? null
+      : { epoch: this.policyEpochCache.epoch, policyCount: this.policyEpochCache.policies.length };
+  }
+
   // ── Internal helpers ─────────────────────────────────────────────────────────────────────
 
   private trace(prefix = "avatar"): string {
@@ -519,7 +551,8 @@ export class AvatarService {
   private evaluateUse(member: ProjectMembershipView, action: string): { readonly allowed: boolean; readonly reason: string } {
     if (!this.config.requirePolicy) return { allowed: true, reason: "policy check disabled by test config" };
     try {
-      const policies = this.storage.listPolicies();
+      // P0-07: policy snapshot carries the global policy_epoch; a stale epoch re-reads the DB.
+      const policies = this.getPolicySnapshot().policies;
       const verdict = evaluateSixLayerPolicy(policies, {
         actorKind: "bot",
         actorId: member.botId,
@@ -543,7 +576,19 @@ export class AvatarService {
       });
       const runtimeNodeId = typeof member.runtimeNodeId === "string" ? member.runtimeNodeId.trim() : "";
       if (!hasRelevantPolicyRecord && runtimeNodeId.length > 0) {
-        return { allowed: true, reason: "owner_runtime_placement: member is assigned to a remote station" };
+        // P0-07 convergence of the old "runtime_node_id non-empty => implicitly allowed" inference:
+        // the shipped schema has no Placement table/field (grep 0). The explicit record that the
+        // owner really bound this seat to this station is an enabled, non-retired
+        // sf_avatar_endpoints row created only by the ownerGate-protected bindEndpoint / switchEndpoint.
+        // No endpoint row => no implicit allow.
+        const ownerBoundPlacement = this.store.listEndpoints().some((ep) =>
+          ep.membershipId === member.membershipId
+          && ep.nodeId === runtimeNodeId
+          && ep.enabled === true
+          && ep.avatarState !== "retired");
+        if (ownerBoundPlacement) {
+          return { allowed: true, reason: "owner_bound_endpoint: explicit owner-bound placement endpoint is active" };
+        }
       }
       return { allowed: verdict.allowed, reason: verdict.reason };
     } catch (err) {
@@ -1683,6 +1728,66 @@ export class AvatarService {
           return avatarErr(code, message);
         };
         if (isTerminalAvatarJobStatus(job.status)) return reject("JOB_ALREADY_TERMINAL", "job 已终态，拒绝 claim", job.status);
+        // P0-07 / SEC-T07: every claim re-evaluates the CURRENT avatar.use policy against the
+        // policy-epoch snapshot (a stale cached epoch re-reads the DB immediately in evaluateUse).
+        // After a policy revocation the queued/dispatched job is denied and marked cancelled.
+        {
+          const claimMember = this.storage.getProjectMembership(job.membershipId);
+          const claimPolicy = claimMember
+            ? this.evaluateUse(claimMember, "avatar.claim")
+            : { allowed: false, reason: "membership missing" };
+          if (!claimPolicy.allowed) {
+            this.storage.appendEvent({
+              type: "avatar.worker.claim_rejected",
+              actor: { kind: "worker", id: leaseOwner || "unknown" },
+              subject: { kind: "avatar_job", id: jobId },
+              payload: {
+                jobId, code: "GRANT_REVOKED", reason: claimPolicy.reason,
+                suppliedToken: Number.isFinite(token) ? token : null, currentToken: endpoint.fencingToken,
+                suppliedEpoch, currentEpoch,
+              },
+              refs: [{ kind: "avatar_job", id: jobId }, { kind: "avatar_endpoint", id: endpoint.endpointId }],
+              traceId,
+            });
+            if (job.status === "queued" || job.status === "dispatched") {
+              const ev2 = this.storage.appendEvent({
+                type: "avatar.job.cancelled",
+                actor: { kind: "worker", id: leaseOwner || "unknown" },
+                subject: { kind: "avatar_job", id: jobId },
+                payload: {
+                  jobId, endpointId: endpoint.endpointId, status: "cancelled", errorCode: "GRANT_REVOKED",
+                  reason: "policy_revoked_before_claim", taskOrdinal: job.taskOrdinal,
+                },
+                refs: [{ kind: "avatar_job", id: jobId }, { kind: "avatar_endpoint", id: endpoint.endpointId }],
+                traceId, causeEventId: job.lastEventId,
+              });
+              const job2 = this.store.updateJobCas(jobId, job.rowVersion, {
+                status: "cancelled", cancelRequested: true, cancelRequestedAt: now, cancelledBy: "policy_revoked",
+                errorCode: "GRANT_REVOKED", errorDetail: "avatar.use policy revoked before claim",
+                finishedAt: now, lastEventId: ev2.eventId, updatedAt: now,
+              });
+              if (!job2) throw new AvatarTxError("STALE_ROW_VERSION", "job 并发修改，撤权取消回滚");
+              const cancelOutbox = this.store.getJobDispatchOutbox(jobId);
+              if (cancelOutbox && (cancelOutbox.state === "queued" || cancelOutbox.state === "sent")) {
+                this.store.updateOutboxCas(cancelOutbox.deliveryId, cancelOutbox.state, {
+                  state: "cancelled", lastError: "GRANT_REVOKED", updatedAt: now,
+                });
+              } else if (cancelOutbox && cancelOutbox.state === "claimed") {
+                this.store.updateOutboxCas(cancelOutbox.deliveryId, cancelOutbox.state, {
+                  state: "cancelling", updatedAt: now,
+                });
+              }
+            }
+            this.audit({
+              actorKind: "worker", actorId: leaseOwner || "unknown", action: "avatar.worker.claim",
+              targetKind: "avatar_job", targetId: jobId, decision: "deny",
+              reason: `GRANT_REVOKED: ${claimPolicy.reason}`.slice(0, 500),
+              traceId, onBehalfOf: "human:owner", recordedBy: "host:avatar-policy-guard",
+              delegationRef: `policy_epoch:${this.readPolicyEpoch()}`,
+            });
+            return avatarErr("GRANT_REVOKED" as AvatarErrorCode, "avatar.use 策略已撤销，拒绝领取并已把该 job 标记 cancelled（GRANT_REVOKED）");
+          }
+        }
         if (job.status !== "dispatched") {
           return reject(job.status === "running" ? "REMOTE_SESSION_BUSY" : "INVALID_JOB_TRANSITION",
             `job 状态 ${job.status} 不能 claim（需先 markJobSent → dispatched）`, job.status);
