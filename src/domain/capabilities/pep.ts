@@ -42,6 +42,8 @@ export interface PolicyEnforcementDeps {
     getRules(): PolicyRule[];
     insertAudit(entry: CapabilityAuditEntry): void;
   };
+  /** Trusted, pure adapter for ApprovalTicketStore.actionDigest; defaults to SHA-256 of canonical JSON. */
+  computeActionDigest?: (capabilityId: string, args: Record<string, unknown>) => string;
   /** A trusted, synchronous verify-and-consume operation. Never a client assertion. */
   verifyTicket(ticketId: string, expected: {
     capabilityId: string; argsSha256: string; actorBotId: string; onBehalfOf?: string;
@@ -82,7 +84,9 @@ export class PolicyEnforcementPoint {
       // Execute only the JSON that was actually verified. No mutable caller reference survives.
       const json = canonicalJson(args);
       snapshot = JSON.parse(json);
-      argsSha256 = createHash("sha256").update(json).digest("hex");
+      argsSha256 = this.deps.computeActionDigest
+        ? this.deps.computeActionDigest(capabilityId, snapshot)
+        : createHash("sha256").update(json).digest("hex");
       argKeys = Object.keys(args).slice(0, 20);
     } catch {
       throw new CapabilityDeniedError("INVALID_ARGUMENTS");
