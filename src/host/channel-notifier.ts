@@ -142,6 +142,8 @@ export type OutboundApprovalConsumer = (input: {
   readonly approvalId: string;
   readonly actionDigest: string;
   readonly consumerRef: string;
+  /** Optional executor subject binding passed through to consumeOutboundApprovalTx. */
+  readonly executorId?: string;
   readonly nowIso?: string;
 }) => unknown;
 
@@ -610,7 +612,7 @@ export class ChannelNotifier {
     }
 
     const { item: attentionItem, downgradeLevel, deduplicated } = enqueueRes.data;
-    const hasApprovalRetry = Boolean(req.humanApprovalId?.trim()) || req.humanConfirmed === true;
+    const hasApprovalRetry = Boolean(req.humanApprovalId?.trim());
 
     // Step 2: Mandatory 6-layer `channel.send` policy & Layer 5 Human Gate for external channels
     // MUST execute BEFORE 24h `DEDUPLICATED` short-circuit so unauthorized replays always hit
@@ -625,13 +627,9 @@ export class ChannelNotifier {
             verifyFn.call(this.engine, approvalId, `channel:${channel}`)
             || verifyFn.call(this.engine, approvalId, channel);
         }
-      } else if (
-        req.actorKind === "human"
-        && req.humanConfirmed === true
-        && req.verifiedHumanOwner === true
-      ) {
-        humanApprovalVerified = true;
       }
+      // P0-07 Y3: the old humanConfirmed:true boolean bypass is removed. External delivery
+      // always requires a valid, unconsumed, unexpired requestApprovalId.
 
       const attribution: Partial<AttributionEnvelope> = {
         actorKind: req.actorKind,
@@ -662,6 +660,32 @@ export class ChannelNotifier {
       if (!policyRes.ok || !policyRes.data.allowed) {
         const verdict = policyRes.ok ? policyRes.data : null;
         if (verdict?.requiresHumanGate) {
+          if (approvalId.length > 0) {
+            // A supplied approvalId that could not be verified (consumed / expired / wrong
+            // channel) is a typed single-use refusal — never mint a fresh approval here.
+            this.recordOutboundConsumptionAudit({
+              decision: "deny",
+              reason: "OUTBOUND_APPROVAL_INVALID_OR_CONSUMED: supplied approval not verified",
+              actorKind: req.actorKind,
+              actorId: req.actorId,
+              channel,
+              approvalId,
+            });
+            return {
+              ok: false,
+              code: "OUTBOUND_APPROVAL_INVALID_OR_CONSUMED",
+              message: "外发审批无效、已过期或已被消费，已拦截本次发送",
+              channel,
+              style,
+              delivered: false,
+              attentionId: attentionItem.attentionId,
+              attentionStatus: attentionItem.status,
+              deliveryMode: attentionItem.deliveryMode,
+              downgradeLevel,
+              deduplicated,
+              dryRun,
+            };
+          }
           // P0-07: bind the exact action digest and a bounded expiry to the approval request, so
           // the eventual approval can only ever be consumed by this exact action.
           const boundDigest = computeChannelDispatchActionDigest({
@@ -824,6 +848,7 @@ export class ChannelNotifier {
           approvalId: requestApprovalId,
           actionDigest,
           consumerRef: `channel-notifier:${channel}`,
+          executorId: `channel:${channel}`,
         });
         approvalConsumed = true;
         this.recordOutboundConsumptionAudit({

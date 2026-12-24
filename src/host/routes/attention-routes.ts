@@ -90,7 +90,6 @@ export async function tryHandleAttentionRoutes(rctx: RouteContext): Promise<bool
       actorKind,
       actorId: actor,
       humanApprovalId: typeof b.humanApprovalId === "string" ? b.humanApprovalId : undefined,
-      humanConfirmed: b.humanConfirmed === true,
       verifiedHumanOwner: isOwner,
       dryRun: b.dryRun === true,
       attribution: {

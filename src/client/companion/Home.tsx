@@ -323,6 +323,8 @@ export function Home(props:Props):ReactNode {
       <div className="sf-hm-body">
         {controls}
         {composer}
+        <CapabilityGrantRequestsSection capabilities={[]}
+          onNotice={(message: string) => { setNotice(message); setError(null); }} />
         <div className="sf-hm-prompts">{prompts.map(([icon,title,text])=>
           <button key={icon} disabled={busy} onClick={()=>{setText(text);focus();}}><Glyph name={icon} size={15}/>{title}</button>)}</div>
         {suggestions.length>0 && <section className="sf-hm-inbox" aria-labelledby="sf-hm-inbox-title">

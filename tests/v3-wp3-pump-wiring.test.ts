@@ -23,10 +23,10 @@ import {
   COMPANION_BUILTIN_SYSTEM_STATUS_STABLE_KEY,
   registerCompanionBuiltinCapabilities,
 } from "../src/app/companion-capability-builtin.ts";
-import { createRouteContext } from "../src/host/route-helpers.ts";
+import * as routeHelpers from "../src/host/route-helpers.ts";
 import { applyForTest, createCompanionCapabilityTicketExecutionRuntime } from "../src/host/index.ts";
 import { SqliteStorage } from "../src/storage/sqlite-storage.ts";
-import { applyHandoffDrafts } from "../scripts/verify-3.0-p0-security.mjs";
+import { applyHandoffDrafts, openOwnerRouteLoopback } from "../scripts/verify-3.0-p0-security.mjs";
 
 const OWNER = "owner-pump-wiring-test";
 const T0 = "2026-12-24T00:00:00.000Z";
@@ -37,16 +37,15 @@ afterEach(() => {
   while (cleanups.length > 0) { try { cleanups.pop()!(); } catch { /* best effort */ } }
 });
 
-function ownerRoute(principalId = "human-owner-pump") {
-  const rctx = createRouteContext({
-    req: {}, res: {},
-    peer: { principal: { kind: "owner", id: principalId } },
-    method: "POST", subpath: "/companion/tool-capabilities/owner/requests/x/allow",
-    seg: [], sp: new URLSearchParams(), isOwner: true, startedMs: Date.now(),
-    deps: { engine: {}, outbox: {} },
-  });
-  if (!rctx.requireOwner()) throw new Error("owner route requireOwner() false");
-  return rctx;
+/** R1: real loopback HTTP owner route (a pure-JS createRouteContext literal is no longer branded). */
+async function ownerAllow(service: CompanionCapabilityGrantRequestService, ticketId: string) {
+  const ownerLoop = await openOwnerRouteLoopback(routeHelpers, { principalId: "human-owner-pump" });
+  try {
+    return await ownerLoop.call((rctx: any) =>
+      service.decideFromAuthenticatedOwnerRoute(rctx, ticketId, "allow"));
+  } finally {
+    await ownerLoop.close();
+  }
 }
 
 interface Wiring {
@@ -119,7 +118,7 @@ describe("3.0 P0-06 ticket execution pump host wiring", () => {
     expect(submitted.ok).toBe(true);
     if (!submitted.ok) return;
     const ticketId = submitted.data.requestId;
-    const allowed = g.service.decideFromAuthenticatedOwnerRoute(ownerRoute(), ticketId, "allow");
+    const allowed = await ownerAllow(g.service, ticketId);
     expect(allowed.ok).toBe(true);
     if (!allowed.ok) return;
 
@@ -145,7 +144,7 @@ describe("3.0 P0-06 ticket execution pump host wiring", () => {
     expect(submitted.ok).toBe(true);
     if (!submitted.ok) return;
     const ticketId = submitted.data.requestId;
-    const allowed = g.service.decideFromAuthenticatedOwnerRoute(ownerRoute(), ticketId, "allow");
+    const allowed = await ownerAllow(g.service, ticketId);
     expect(allowed.ok).toBe(true);
     if (!allowed.ok) return;
     const queued = g.runtime.ticketStore.getCommandByTicket(ticketId);
@@ -216,7 +215,7 @@ describe("3.0 P0-06 ticket execution pump host wiring", () => {
       });
       expect(submitted.ok).toBe(true);
       if (!submitted.ok) return;
-      const allowed = service.decideFromAuthenticatedOwnerRoute(ownerRoute(), submitted.data.requestId, "allow");
+      const allowed = await ownerAllow(service, submitted.data.requestId);
       expect(allowed.ok).toBe(true);
       let info: ReturnType<typeof service.getTicketExecutionResult> = null;
       for (let i = 0; i < 200; i += 1) {

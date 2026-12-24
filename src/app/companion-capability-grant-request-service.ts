@@ -37,7 +37,7 @@ import {
   recomputeTicketActionDigest,
   type ApprovalTicketRecord,
 } from "../storage/approval-ticket-store.ts";
-import { readVerifiedOwnerContext, type RouteContext } from "../host/route-helpers.ts";
+import { isVerifiedOwnerHttpContext, readVerifiedOwnerContext, type RouteContext } from "../host/route-helpers.ts";
 import type { CompanionCapabilityGateway, CompanionCapabilityGatewayExecuted } from "./companion-capability-gateway.ts";
 import type { CompanionCapabilityRegistryStore } from "../storage/companion-capability-registry-store.ts";
 import type { CompanionCapabilityGrantStore } from "../storage/companion-capability-grant-store.ts";
@@ -50,7 +50,7 @@ const REQUEST_ID_RE = /^crq_[A-Za-z0-9_-]{1,124}$/;
 const CAPABILITY_ID_RE = /^cp_[A-Za-z0-9_-]{1,125}$/;
 const SCOPE_TOKEN_RE = /^[A-Za-z0-9][A-Za-z0-9_.:@/-]{0,127}$/;
 const UNSAFE_CONTROL_RE = /[\u0000-\u001F\u007F-\u009F\u2028\u2029]/u;
-const SUBMIT_KEYS = new Set(["capabilityId", "scope", "callId", "agentId", "sessionId", "ttlMs"]);
+const SUBMIT_KEYS = new Set(["capabilityId", "scope", "callId", "agentId", "sessionId", "ttlMs", "args"]);
 const BINDING_KEYS = new Set(["capabilityId", "scope", "callId", "agentId", "sessionId"]);
 const LIST_KEYS = new Set(["state", "limit", "offset"]);
 
@@ -166,6 +166,8 @@ export interface CompanionCapabilityGrantRequestSubmitInput {
   readonly agentId: string;
   readonly sessionId: string;
   readonly ttlMs?: number;
+  /** P0-06: the exact tool arguments this ticket authorizes (persisted snapshot, never logged). */
+  readonly args?: unknown;
 }
 
 export interface CompanionCapabilityGrantRequestBinding {
@@ -289,6 +291,21 @@ function isSafeReadOnlyManifest(manifest: {
     && manifest.idempotent === true
     && manifest.effectKind === "none_read"
     && manifest.riskFloor === "auto_allowed_candidate";
+}
+
+/**
+ * P0-06/O2: human-readable summary for a submit ticket. Only the scope, the argument key names
+ * and a short digest are shown — never argument values (which may carry secrets).
+ */
+function describeSubmitSummary(scope: string, args: unknown): string {
+  let digest = "";
+  try { digest = sha256Hex(canonicalJson(args)); } catch { digest = ""; }
+  const keys = (typeof args === "object" && args !== null && !Array.isArray(args))
+    ? Object.keys(args as Record<string, unknown>).slice(0, 6)
+    : [];
+  const keyPart = keys.length > 0 ? `；参数键 ${keys.join("、")}` : "";
+  const digestPart = digest.length >= 12 ? `；参数摘要 ${digest.slice(0, 12)}` : "";
+  return `能力调用授权确认（${scope}${keyPart}${digestPart}）`;
 }
 
 function ticketDbOf(store: ApprovalTicketStore): SqlDatabase {
@@ -438,6 +455,7 @@ export class CompanionCapabilityGrantRequestService {
       if (pendingAll.filter((t) => t.sessionId === sessionId).length >= LIMITS.pendingMaxPerSession) {
         return fail("GRANT_REQUEST_LIMIT_EXCEEDED");
       }
+      const ticketArgs = input.args === undefined ? {} : input.args;
       const created = tickets.createPendingTicket({
         ownerId,
         sessionId,
@@ -445,8 +463,8 @@ export class CompanionCapabilityGrantRequestService {
         callId,
         capabilityId,
         scope,
-        args: {},
-        summaryZh: `能力调用授权确认（${scope}）`,
+        args: ticketArgs,
+        summaryZh: describeSubmitSummary(scope, ticketArgs),
         riskClass: manifest.riskClass,
         requestedAt: now.iso,
         ttlMs,
@@ -635,6 +653,9 @@ export class CompanionCapabilityGrantRequestService {
     }
     const verified = readVerifiedOwnerContext(rctx);
     if (!verified) throwGateError("FORGED_OWNER_PEER");
+    // R1: a WeakMap brand alone is not enough — the context must also be backed by a genuine
+    // Node HTTP request/response pair (a pure-JS createRouteContext literal never brands).
+    if (!isVerifiedOwnerHttpContext(rctx)) throwGateError("FORGED_OWNER_PEER");
     const proof = options && options.proof !== undefined
       ? options.proof
       : issueOwnerDecisionProof(rctx, targetId, actionDigest);
@@ -739,7 +760,14 @@ export class CompanionCapabilityGrantRequestService {
       rctx, String(ticketId), expectedDigest, "capability_authorize_and_execute", options,
     );
     if (!ticket || ticket.actionDigest !== expectedDigest) return fail("GRANT_REQUEST_NOT_FOUND");
-    if (recomputeTicketActionDigest(ticket) !== ticket.actionDigest) {
+    let recomputedDigest: string;
+    try {
+      recomputedDigest = recomputeTicketActionDigest(ticket);
+    } catch {
+      // Y2: a malformed args envelope must surface as a standard DomainResult, never a raw throw.
+      return errResult("INVALID_TICKET_ARGS", "授权票据的参数信封无效，已拒绝执行。");
+    }
+    if (recomputedDigest !== ticket.actionDigest) {
       return errResult("GRANT_ARGUMENT_MISMATCH", "授权参数摘要不一致，已拒绝执行。");
     }
     const executed = this.executeTicketAuthorization(ticketId, principalId, now.iso);
@@ -786,6 +814,28 @@ export class CompanionCapabilityGrantRequestService {
     const counts = this.requestStore.expireDue(parsed.iso);
     this.purgeVault(parsed.ms);
     return counts;
+  }
+
+  /**
+   * Runtime wait-window timeout close: the loop's local wait ended with `cancelled`, so the
+   * still-pending ticket is closed now as APPROVAL_TIMEOUT (runtime, no human actor) — a late
+   * "allow" click can never approve it and the pump can never execute it.
+   */
+  closePendingTicketOnWaitTimeout(requestId: string): DomainResult<CompanionCapabilityGrantRequestView> {
+    if (typeof requestId !== "string" || !REQUEST_ID_RE.test(requestId)) return fail("GRANT_REQUEST_NOT_FOUND");
+    const now = this.nowValue();
+    if (!now) return fail("GRANT_REQUEST_INVALID");
+    if (!this.ticketStore) return fail("GRANT_REQUEST_UNSUPPORTED");
+    try {
+      const ticket = this.ticketStore.get(requestId);
+      if (!ticket) return fail("GRANT_REQUEST_NOT_FOUND");
+      if (ticket.status !== "pending") return fail("GRANT_REQUEST_NOT_PENDING");
+      const closed = this.ticketStore.expirePendingTicketOnWaitTimeout(requestId, now.iso);
+      if (!closed.changed || !closed.ticket) return fail("GRANT_REQUEST_NOT_PENDING");
+      return okResult(toViewFromTicket(closed.ticket));
+    } catch {
+      return fail("GRANT_REQUEST_STORAGE_FAILED");
+    }
   }
 
   /**

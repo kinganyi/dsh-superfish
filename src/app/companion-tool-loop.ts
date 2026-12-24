@@ -62,6 +62,7 @@ import type {
 } from "./companion-capability-grant-request-service.ts";
 import type { CompanionCapabilityRegistryStore } from "../storage/companion-capability-registry-store.ts";
 import type { CompanionCapabilityInvocationStore } from "../storage/companion-capability-invocation-store.ts";
+import { DEFAULT_APPROVAL_WAIT_TTL_MS, MAX_APPROVAL_WAIT_TTL_MS } from "../storage/approval-ticket-store.ts";
 import { COMPANION_BUILTIN_SYSTEM_STATUS_STABLE_KEY } from "./companion-capability-builtin.ts";
 
 /** The only model-facing tool name in this loop. Never derived from a manifest or model input. */
@@ -70,7 +71,7 @@ export const COMPANION_TOOL_LOOP_TOOL_NAME = "superfish_system_status" as const;
 /** The only exact scope this loop ever passes to the policy resolver and the Gateway. */
 export const COMPANION_TOOL_LOOP_SCOPE = "global:read" as const;
 
-export const COMPANION_TOOL_LOOP_DEFAULT_REQUEST_TTL_MS = 60_000;
+export const COMPANION_TOOL_LOOP_DEFAULT_REQUEST_TTL_MS = DEFAULT_APPROVAL_WAIT_TTL_MS;
 export const COMPANION_TOOL_LOOP_DEFAULT_APPROVAL_TIMEOUT_MS = 55_000;
 export const COMPANION_TOOL_LOOP_DEFAULT_POLL_INTERVAL_MS = 20;
 export const COMPANION_TOOL_LOOP_TOOL_DESCRIPTION =
@@ -129,6 +130,8 @@ export interface CompanionToolLoopApprovalRequest {
   readonly reason?: string;
   readonly displayReason?: string;
   readonly signal?: AbortSignal;
+  /** Optional: the exact arguments of the tool call this approval request is about. */
+  readonly arguments?: unknown;
 }
 
 /** Value returned by `tool.execute`; also the JSON text the model sees as the tool result. */
@@ -287,6 +290,8 @@ export class CompanionToolLoop {
   private readonly callRecords = new Map<string, LoopCallRecord>();
   /** callKeys whose preExecute already returned owner_confirm/ask (DSH runs execute only after an allow). */
   private readonly askedCallKeys = new Set<string>();
+  private readonly askedCallArguments = new Map<string, unknown>();
+  private readonly cancelledCallKeys = new Set<string>();
   private readonly executedCallKeys = new Set<string>();
   private readonly pendingApprovals = new Map<string, CompanionToolLoopPendingApproval>();
   private readonly pendingSettlers = new Map<string, (outcome: CompanionToolLoopApprovalOutcome) => void>();
@@ -346,7 +351,7 @@ export class CompanionToolLoop {
     this.capabilityId = capabilityId;
     this.now = options.now ?? (() => new Date().toISOString());
     this.requestTtlMs = checkNonNegativeInteger(
-      options.requestTtlMs, COMPANION_TOOL_LOOP_DEFAULT_REQUEST_TTL_MS, 1, 120_000, "requestTtlMs",
+      options.requestTtlMs, COMPANION_TOOL_LOOP_DEFAULT_REQUEST_TTL_MS, 1, MAX_APPROVAL_WAIT_TTL_MS, "requestTtlMs",
     );
     this.approvalTimeoutMs = checkNonNegativeInteger(
       options.approvalTimeoutMs, COMPANION_TOOL_LOOP_DEFAULT_APPROVAL_TIMEOUT_MS, 1, 120_000, "approvalTimeoutMs",
@@ -487,7 +492,11 @@ export class CompanionToolLoop {
         return { kind: "deny", reason: COMPANION_TOOL_LOOP_ERROR_CODES.CAPABILITY_BUDGET_EXCEEDED };
       }
       const callId = typeof exec.callId === "string" ? exec.callId : "";
-      if (callId.length > 0) this.askedCallKeys.add(callKeyOf(identity.sessionId, callId));
+      if (callId.length > 0) {
+        const askKey = callKeyOf(identity.sessionId, callId);
+        this.askedCallKeys.add(askKey);
+        this.askedCallArguments.set(askKey, exec.arguments === undefined ? {} : exec.arguments);
+      }
       return { kind: "ask", reason: COMPANION_TOOL_LOOP_ASK_REASON };
     }
     return { kind: "deny", reason: "CAPABILITY_POLICY_UNSUPPORTED" };
@@ -535,8 +544,10 @@ export class CompanionToolLoop {
       sessionId: identity.sessionId,
     };
     let view;
+    const argsSnapshot = this.askedCallArguments.get(key)
+      ?? (isPlainRecord(req.arguments) ? req.arguments : {});
     try {
-      const submitted = this.grantRequestService.submit({ ...binding, ttlMs: this.requestTtlMs });
+      const submitted = this.grantRequestService.submit({ ...binding, ttlMs: this.requestTtlMs, args: argsSnapshot });
       if (!submitted.ok) {
         if (submitted.code === "GRANT_REQUEST_POLICY_DENIED"
           || submitted.code === "GRANT_REQUEST_NOT_FOUND"
@@ -559,7 +570,9 @@ export class CompanionToolLoop {
       expiresAt: view.expiresAt,
     }));
     try {
-      return await this.waitForApproval(view.requestId, binding, req.signal);
+      const outcome = await this.waitForApproval(view.requestId, binding, req.signal);
+      if (outcome === "cancelled") this.cancelledCallKeys.add(key);
+      return outcome;
     } finally {
       this.pendingApprovals.delete(view.requestId);
       this.pendingSettlers.delete(view.requestId);
@@ -612,9 +625,17 @@ export class CompanionToolLoop {
         if (Number.isFinite(nowMs) && Number.isFinite(expiresMs) && nowMs >= expiresMs) {
           try { this.grantRequestService.expireDue(this.now()); } catch { /* next check re-reads */ }
         } else if (Date.now() - startedEpochMs >= this.approvalTimeoutMs) {
-          // Local wait window ended: never label a timeout as owner cancellation. Sweep genuinely
-          // expired tickets to APPROVAL_TIMEOUT; any still-live ticket stays pending for later decision.
+          // Local wait window ended: the model is told "cancelled" now, so the still-pending
+          // ticket MUST be closed in the same place — no zombie pending window a late owner
+          // click could still approve. Runtime close (APPROVAL_TIMEOUT), never owner-labelled.
           try { this.grantRequestService.expireDue(this.now()); } catch { /* fail closed */ }
+          try {
+            if (typeof this.grantRequestService.closePendingTicketOnWaitTimeout === "function") {
+              this.grantRequestService.closePendingTicketOnWaitTimeout(requestId);
+            } else {
+              this.grantRequestService.cancel(requestId, binding);
+            }
+          } catch { /* fail closed */ }
           this.diagnostics.approvalTimeouts += 1;
           finish("cancelled");
           return;
@@ -643,6 +664,9 @@ export class CompanionToolLoop {
     if (identity === null || callId.length === 0) throw new Error(COMPANION_TOOL_LOOP_ERROR_CODES.NO_AGENT);
     const key = callKeyOf(identity.sessionId, callId);
     if (this.executedCallKeys.has(key)) throw new Error(COMPANION_TOOL_LOOP_ERROR_CODES.CALL_ID_REPLAYED);
+    // O2: this call's approval wait was already reported to the model as `cancelled`/timeout.
+    // A late execution result must never be returned as ok:true.
+    if (this.cancelledCallKeys.has(key)) throw new Error(COMPANION_TOOL_LOOP_ERROR_CODES.CAPABILITY_APPROVAL_REQUIRED);
 
     let decision: ReturnType<CompanionCapabilityRegistryStore["resolveCapabilityPolicy"]>;
     try {

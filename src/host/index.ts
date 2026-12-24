@@ -1781,26 +1781,51 @@ export function createCompanionCapabilityTicketExecutionRuntime(
     }
     return result.data.output;
   };
-  const pump = new CapabilityExecutionPump({ store: ticketStore, handlerExecutor, now });
-  const runOnce = async (): Promise<{ claimed: number; succeeded: number; failed: number }> => {
-    if (disposed) return { claimed: 0, succeeded: 0, failed: 0 };
-    return await pump.runOnce();
+  const pump = new CapabilityExecutionPump({ store: ticketStore, handlerExecutor, now, shouldStop: () => disposed });
+
+  // Y1: single in-flight Promise mutex — the 2s timer, kick() and startup() all go through
+  // runOnce(); a tick that arrives while a pass is running joins that same Promise (never a
+  // second concurrent pump.runOnce over the same store).
+  let inFlight: Promise<{ claimed: number; succeeded: number; failed: number }> | null = null;
+  const runOnce = (): Promise<{ claimed: number; succeeded: number; failed: number }> => {
+    if (disposed) return Promise.resolve({ claimed: 0, succeeded: 0, failed: 0 });
+    if (inFlight !== null) return inFlight;
+    let current: Promise<{ claimed: number; succeeded: number; failed: number }> | null = null;
+    current = (async () => {
+      try {
+        return await pump.runOnce();
+      } finally {
+        if (inFlight === current) inFlight = null;
+      }
+    })();
+    inFlight = current;
+    return current;
   };
   const tick = async (): Promise<{ claimed: number; succeeded: number; failed: number }> => {
     if (disposed) return { claimed: 0, succeeded: 0, failed: 0 };
     try { ticketStore.sweepExpiredTickets(now()); } catch { /* next tick retries */ }
     return await runOnce();
   };
-  const startup = async (): Promise<void> => {
-    if (disposed) return;
-    ticketStore.reconcileStaleRunningCommands(now());
-    ticketStore.sweepExpiredTickets(now());
-    ticketStore.cleanupLegacyOpenGrants(now());
-    await runOnce();
+  let startupJob: Promise<void> | null = null;
+  const startup = (): Promise<void> => {
+    if (disposed) return Promise.resolve();
+    if (startupJob === null) {
+      startupJob = (async () => {
+        if (disposed) return;
+        ticketStore.reconcileStaleRunningCommands(now());
+        ticketStore.sweepExpiredTickets(now());
+        ticketStore.cleanupLegacyOpenGrants(now());
+        await runOnce();
+      })();
+    }
+    return startupJob;
   };
   const kick = (): void => {
     if (disposed) return;
-    queueMicrotask(() => { void runOnce().catch(() => { /* surfaced by next tick */ }); });
+    queueMicrotask(() => {
+      if (disposed) return;
+      void runOnce().catch(() => { /* surfaced by next tick */ });
+    });
   };
   const dispose = (): void => { disposed = true; };
   return { ticketStore, pump, runOnce, tick, startup, kick, dispose, isDisposed: () => disposed };
