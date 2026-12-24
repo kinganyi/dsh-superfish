@@ -139,6 +139,12 @@ const requiredMigrations = [
   "migrations/control/0063_v78_capability_policy_audit.sql",
   "migrations/control/0064_v79_truth_provenance_tombstones.sql",
   "migrations/control/0065_v80_vault_study.sql",
+  "migrations/control/0066_v81_partner_onboarding_saga.sql",
+  "migrations/control/0067_v82_placement_preview_ledger.sql",
+  "migrations/control/0068_v83_handoff_receipts.sql",
+  "migrations/control/0069_v84_loop_guard_budget.sql",
+  "migrations/control/0070_v85_ingest_batch_runs.sql",
+  "migrations/control/0071_v86_ingest_batch_candidates.sql",
   "migrations/memory/0001_v21_memory.sql",
   "migrations/memory/0002_v23_memory_hardening.sql",
   "migrations/memory/0003_v24_memory_sharing.sql",
@@ -178,14 +184,14 @@ const requiredBuildArtifacts = [
 ];
 const requiredArtifacts = [...requiredBuildArtifacts, ...requiredMigrations];
 check(
-  "build-artifact manifest is complete (94 files: 16 build outputs + 78 SQL migrations)",
-  requiredArtifacts.length === 94 && new Set(requiredArtifacts).size === 94,
+  "build-artifact manifest is complete (100 files: 16 build outputs + 84 SQL migrations)",
+  requiredArtifacts.length === 100 && new Set(requiredArtifacts).size === 100,
   `manifest lists ${String(requiredArtifacts.length)} entries / ${String(new Set(requiredArtifacts).size)} unique`,
 );
 check(
-  "shipped migration manifest is complete (78 SQL files)",
-  requiredMigrations.length === 78,
-  `expected 78 migrations, manifest lists ${String(requiredMigrations.length)}`,
+  "shipped migration manifest is complete (84 SQL files)",
+  requiredMigrations.length === 84,
+  `expected 84 migrations, manifest lists ${String(requiredMigrations.length)}`,
 );
 for (const m of requiredMigrations) {
   check(`lib/${m} exists & non-empty`, sizeOf(join(LIB, m)) > 0);

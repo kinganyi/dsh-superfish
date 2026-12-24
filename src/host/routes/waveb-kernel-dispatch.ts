@@ -1,8 +1,7 @@
 /**
- * Wave B backend-kernel HTTP dispatcher (K1 orchestration, K3 backup/paths, K4 capabilities, K5 truth/vault).
- *
- * Mounted inside `handleSampleV3Request` before Sample 1's catch-all fallback. The host passes
- * `rctx.isOwner` computed from the verified owner WeakMap; request bodies never carry trust.
+ * Wave B backend-kernel HTTP dispatcher (K1, K3, K4, K5, K6, K7, K8).
+ * Mounted inside `handleSampleV3Request` before Sample 1's catch-all fallback.
+ * `rctx.isOwner` is computed by the host verified-owner boundary, never read from JSON.
  */
 import type { SqlDatabase } from "../../storage/sqlite-engine.ts";
 import { SessionLedgerStore } from "../../storage/session-ledger-store.ts";
@@ -13,27 +12,48 @@ import { PathGovernanceService } from "../../storage/path-governance-service.ts"
 import { CapabilityCatalogStore } from "../../storage/capability-catalog-store.ts";
 import { TruthProvenanceStore } from "../../storage/truth-provenance-store.ts";
 import { VaultStudyStore } from "../../storage/vault-study-store.ts";
+import { PartnerOnboardingSaga } from "../../app/provisioning/partner-onboarding-saga.ts";
+import { RuntimePlacementPreview } from "../../app/provisioning/runtime-placement-preview.ts";
+import { HandoffReceiptStore } from "../../storage/handoff-receipt-store.ts";
+import { SteeringLoopGuard } from "../../app/steering-handoff/loop-guard-service.ts";
+import { IngestBatchLedger } from "../../storage/ingest-batch-ledger.ts";
+import { IngestBatchService } from "../../app/ingest-batch/ingest-batch-service.ts";
 import { createOrchestrationKernelRouter, ORCHESTRATION_PREFIX } from "./orchestration-kernel-routes.ts";
 import { createBackupRestoreRouter, BACKUP_RESTORE_ROUTE_PREFIX } from "./backup-restore-routes.ts";
 import { createCapabilityCatalogRouter, CAPABILITY_CATALOG_PREFIX } from "./capability-catalog-routes.ts";
 import { createTruthProvenanceRouter, TRUTH_PROVENANCE_PREFIX } from "./truth-provenance-routes.ts";
+import { createPartnerProvisioningRouter } from "./partner-provisioning-routes.ts";
+import { createHandoffReceiptRouter, HANDOFF_RECEIPT_ROUTE_PREFIX } from "./handoff-receipt-routes.ts";
+import { createIngestBatchRouter } from "./ingest-batch-routes.ts";
 import type { SampleV3Runtime } from "./sample-v3-dispatch.ts";
 import type { RouteContext } from "../route-helpers.ts";
 import type { ServerResponse } from "node:http";
 
-interface KernelHandlerSet {
+const PROVISIONING_PREFIX = "/superfish/api/v3/provisioning";
+const INGEST_BATCHES_PREFIX = "/superfish/api/v3/ingest-batches";
+
+interface KernelHandlers {
   orch: ReturnType<typeof createOrchestrationKernelRouter>;
   backup: ReturnType<typeof createBackupRestoreRouter>;
   cap: ReturnType<typeof createCapabilityCatalogRouter>;
   truth: ReturnType<typeof createTruthProvenanceRouter>;
+  prov: ReturnType<typeof createPartnerProvisioningRouter>;
+  handoff: ReturnType<typeof createHandoffReceiptRouter>;
+  ingest: ReturnType<typeof createIngestBatchRouter>;
 }
 
-const handlersByDb = new WeakMap<SqlDatabase, KernelHandlerSet>();
+const handlersByDb = new WeakMap<SqlDatabase, KernelHandlers>();
 
-function getHandlers(db: SqlDatabase): KernelHandlerSet {
+/** Explicit safe port: refuses rather than fabricating profile/session/membership creation before host wiring. */
+async function unconfiguredProvisioningPort(): Promise<never> {
+  throw new Error("PROVISIONING_PORT_NOT_CONFIGURED");
+}
+
+function getHandlers(db: SqlDatabase): KernelHandlers {
   const cached = handlersByDb.get(db);
   if (cached) return cached;
-  const handlers: KernelHandlerSet = {
+  const ingestLedger = new IngestBatchLedger(db);
+  const handlers: KernelHandlers = {
     orch: createOrchestrationKernelRouter({
       ledger: new SessionLedgerStore(db),
       kernel: new OrchestrationKernelStore(db),
@@ -47,6 +67,22 @@ function getHandlers(db: SqlDatabase): KernelHandlerSet {
     truth: createTruthProvenanceRouter({
       truth: new TruthProvenanceStore(db),
       vault: new VaultStudyStore(db),
+    }),
+    prov: createPartnerProvisioningRouter({
+      saga: new PartnerOnboardingSaga(db, {
+        profile: { createProfile: unconfiguredProvisioningPort },
+        session: { ensureSession: unconfiguredProvisioningPort },
+        membership: { ensureMembership: unconfiguredProvisioningPort },
+      }),
+      preview: new RuntimePlacementPreview(db),
+    }),
+    handoff: createHandoffReceiptRouter({
+      store: new HandoffReceiptStore(db),
+      guard: new SteeringLoopGuard(db),
+    }),
+    ingest: createIngestBatchRouter({
+      ledger: ingestLedger,
+      service: new IngestBatchService(ingestLedger),
     }),
   };
   handlersByDb.set(db, handlers);
@@ -67,7 +103,6 @@ export async function handleWaveBKernelsRequest(runtime: SampleV3Runtime, rctx: 
   const rawUrl = rctx.req.url || "/";
   const q = rawUrl.indexOf("?");
   const pathname = q < 0 ? rawUrl : rawUrl.slice(0, q);
-  // Also accept the stripped `/v3/...` form used by createPanelRequestHandler's subpath view.
   const pathForKernel = pathname.startsWith("/superfish/api/v3")
     ? rawUrl
     : pathname.startsWith("/v3")
@@ -75,11 +110,15 @@ export async function handleWaveBKernelsRequest(runtime: SampleV3Runtime, rctx: 
       : rawUrl;
   const normPath = pathForKernel.split("?")[0] ?? pathForKernel;
 
-  const isOrch = matchesPrefix(normPath, ORCHESTRATION_PREFIX);
-  const isBackup = matchesPrefix(normPath, BACKUP_RESTORE_ROUTE_PREFIX);
-  const isCap = matchesPrefix(normPath, CAPABILITY_CATALOG_PREFIX);
-  const isTruth = matchesPrefix(normPath, TRUTH_PROVENANCE_PREFIX);
-  if (!isOrch && !isBackup && !isCap && !isTruth) return false;
+  const kind = matchesPrefix(normPath, ORCHESTRATION_PREFIX) ? "orch"
+    : matchesPrefix(normPath, BACKUP_RESTORE_ROUTE_PREFIX) ? "backup"
+    : matchesPrefix(normPath, CAPABILITY_CATALOG_PREFIX) ? "cap"
+    : matchesPrefix(normPath, TRUTH_PROVENANCE_PREFIX) ? "truth"
+    : matchesPrefix(normPath, PROVISIONING_PREFIX) ? "prov"
+    : matchesPrefix(normPath, HANDOFF_RECEIPT_ROUTE_PREFIX) ? "handoff"
+    : matchesPrefix(normPath, INGEST_BATCHES_PREFIX) ? "ingest"
+    : null;
+  if (!kind) return false;
 
   const h = getHandlers(runtime.db);
   const method = (rctx.method || rctx.req.method || "GET").toUpperCase();
@@ -94,19 +133,14 @@ export async function handleWaveBKernelsRequest(runtime: SampleV3Runtime, rctx: 
   }
   const reqPayload = { method, path: pathForKernel, isOwner: rctx.isOwner === true, ...(body !== undefined ? { body } : {}) };
   try {
-    if (isOrch) {
-      const res = h.orch(reqPayload);
-      writeJson(rctx.res, res.status, res.body);
-    } else if (isBackup) {
-      const res = await h.backup(reqPayload);
-      writeJson(rctx.res, res.status, res.body);
-    } else if (isCap) {
-      const res = h.cap(reqPayload);
-      writeJson(rctx.res, res.status, res.body);
-    } else {
-      const res = h.truth(reqPayload);
-      writeJson(rctx.res, res.status, res.body);
-    }
+    const res = await (kind === "orch" ? h.orch(reqPayload)
+      : kind === "backup" ? h.backup(reqPayload)
+      : kind === "cap" ? h.cap(reqPayload)
+      : kind === "truth" ? h.truth(reqPayload)
+      : kind === "prov" ? h.prov(reqPayload)
+      : kind === "handoff" ? h.handoff(reqPayload)
+      : h.ingest(reqPayload));
+    writeJson(rctx.res, res.status, res.body);
   } catch {
     writeJson(rctx.res, 500, { ok: false, data: null, error: { code: "INTERNAL_ERROR", message: "暂时无法处理，请稍后重试" } });
   }

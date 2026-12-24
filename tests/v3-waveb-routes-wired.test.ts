@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { openSqlite, type SqlDatabase } from "../src/storage/sqlite-engine.ts";
-import { ensureMigrations, verifyMigrations } from "../src/storage/migrator.ts";
+import { ensureMigrations, verifyMigrations, loadMigrations } from "../src/storage/migrator.ts";
 import { getOrCreateSampleV3Runtime, handleSampleV3Request } from "../src/host/routes/sample-v3-dispatch.ts";
 import type { RouteContext } from "../src/host/route-helpers.ts";
 
@@ -61,11 +61,11 @@ function withWalDb(fn: (db: SqlDatabase, dir: string) => Promise<void> | void): 
 describe("Wave B kernels integrated into unified v3 dispatch", () => {
   it("formal migrations 56..65 apply cleanly on top of 55 with verifyMigrations ok and new tables present", () => withWalDb((db) => {
     const m = ensureMigrations(db, "control");
-    expect(m.version).toBe(65);
+    expect(m.version).toBe(Math.max(...loadMigrations("control").map((x) => x.version)));
     const v = verifyMigrations(db, "control");
     expect(v.ok).toBe(true);
     const tables = new Set((db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as Array<{ name: string }>).map((r) => r.name));
-    for (const t of ["sf_session_ledger", "sf_orch_runs", "sf_orch_steps", "sf_sup_units", "sf_sup_leadership", "sf_backup_runs", "sf_external_roots", "sf_capability_catalog", "sf_capability_policy_rules", "sf_capability_decision_audit", "sf_truth_nodes", "sf_forgotten_tombstones", "sf_vault_notes", "sf_kg_relations"]) {
+    for (const t of ["sf_session_ledger", "sf_orch_runs", "sf_orch_steps", "sf_sup_units", "sf_sup_leadership", "sf_backup_runs", "sf_external_roots", "sf_capability_catalog", "sf_capability_policy_rules", "sf_capability_decision_audit", "sf_truth_nodes", "sf_forgotten_tombstones", "sf_vault_notes", "sf_kg_relations", "sf_partner_onboarding_sagas", "sf_partner_saga_events", "sf_handoff_receipts", "sf_loop_guard_chains", "sf_loop_guard_grants", "sf_ingest_batch_runs", "sf_ingest_candidates"]) {
       expect(tables.has(t), t).toBe(true);
     }
     expect(String(db.prepare("PRAGMA integrity_check").get().integrity_check)).toBe("ok");
@@ -96,6 +96,27 @@ describe("Wave B kernels integrated into unified v3 dispatch", () => {
       const sessionsOwnerList = await callDispatch(db, dir, "GET", "/superfish/api/v3/orchestration/sessions", false);
       expect(sessionsOwnerList.status).toBe(200);
       expect(sessionsOwnerList.json?.ok).toBe(true);
+      const handoffNonOwner = await callDispatch(db, dir, "POST", "/superfish/api/v3/handoff/create", false, { handoffId: "h1" });
+      expect(handoffNonOwner.status).toBe(403);
+
+      const provNonOwner = await callDispatch(db, dir, "POST", "/superfish/api/v3/provisioning/partner-saga/start", false, {});
+      expect(provNonOwner.status).toBe(403);
+
+      const ingestNonOwner = await callDispatch(db, dir, "POST", "/superfish/api/v3/ingest-batches/create-preview", false, {});
+      expect(ingestNonOwner.status).toBe(403);
+
+      const previewOwner = await callDispatch(db, dir, "POST", "/superfish/api/v3/provisioning/placement-preview/preview", true, {
+        actor: "owner", onBehalfOf: "human:owner", recordedBy: "super-agent-pm", delegationRef: "test:preview",
+        targetSessionUids: ["s1"], currentBySession: { s1: { device: "local", agent: "root", model: "m1", busy: false } },
+        proposed: { model: "m2" }, mode: "session_override",
+      });
+      expect(previewOwner.status).toBe(200);
+
+      const handoffOwner = await callDispatch(db, dir, "POST", "/superfish/api/v3/handoff/create", true, {
+        handoffId: "h-owner-1", idempotencyKey: "ik-owner-1", targetKind: "session", targetRef: "sess-t1",
+        excerptText: "测试交接摘录", originActor: "bot-a", onBehalfOf: "human:owner", recordedBy: "super-agent-pm", delegationRef: "test:handoff",
+      });
+      expect(handoffOwner.status).toBe(200);
     });
   });
 });

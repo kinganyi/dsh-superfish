@@ -41,7 +41,7 @@ function freshDb(): SqlDatabase {
   db.exec("PRAGMA foreign_keys = ON");
   const control = readdirSync(CONTROL_DIR).filter((name) => /^\d+_.+\.sql$/.test(name)).sort();
   for (const name of control) db.exec(readFileSync(join(CONTROL_DIR, name), "utf8"));
-  for (const name of DRAFT_FILES) db.exec(readFileSync(join(DRAFT_DIR, name), "utf8"));
+  for (const name of DRAFT_FILES) { if (!control.includes(name.replace(/\.draft$/, ""))) db.exec(readFileSync(join(DRAFT_DIR, name), "utf8")); }
   return db;
 }
 

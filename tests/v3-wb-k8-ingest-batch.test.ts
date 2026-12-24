@@ -7,10 +7,13 @@ import { createIngestBatchRouter } from "../src/host/routes/ingest-batch-routes.
 
 const control = new URL("../src/storage/migrations/control/", import.meta.url);
 const drafts = new URL("../migration-handoff/wb-k8/", import.meta.url);
+const formalSqlNames = readdirSync(control).filter((file) => file.endsWith(".sql")).sort();
+const pendingDraftUrls = ["0070_v85_ingest_batch_runs.sql.draft", "0071_v86_ingest_batch_candidates.sql.draft"]
+  .filter((name) => !formalSqlNames.includes(name.slice(0, -".draft".length)))
+  .map((name) => new URL(name, drafts));
 const migrations = [
-  ...readdirSync(control).filter((file) => file.endsWith(".sql")).sort().map((file) => new URL(file, control)),
-  new URL("0070_v85_ingest_batch_runs.sql.draft", drafts),
-  new URL("0071_v86_ingest_batch_candidates.sql.draft", drafts),
+  ...formalSqlNames.map((file) => new URL(file, control)),
+  ...pendingDraftUrls,
 ].map((file) => readFileSync(file, "utf8"));
 const base = { runId: "r", idempotencyKey: "preview-1", rootDirs: ["notes"], budgetCapTokens: 100,
   actor: "human:owner", onBehalfOf: "human:owner", delegationRef: "test/run", recordedBy: "test" };
