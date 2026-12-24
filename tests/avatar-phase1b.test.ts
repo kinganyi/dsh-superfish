@@ -911,7 +911,11 @@ function fakeAclProbeResult(cfg: Record<string, unknown>, workDir: string, unsaf
 
 interface BridgeRelayRig { readonly rig: Rig; readonly target: AvatarTransportTarget; readonly relay: AvatarRelay; readonly cfg: Record<string, unknown>; readonly remoteRoot: string; readonly transport: FileAvatarTransport; readonly node: AvatarRelayNode; }
 
-function makeBridgeRelayRig(tag: string, overrides: Partial<AvatarServiceConfig> = {}): BridgeRelayRig {
+function makeBridgeRelayRig(
+  tag: string,
+  overrides: Partial<AvatarServiceConfig> = {},
+  relayOverrides: { readonly bridgeOpTimeoutMs?: number } = {},
+): BridgeRelayRig {
   const rig = makeRig(tag, overrides);
   const remoteRoot = join(rig.dir, "remote-root");
   mkdirSync(remoteRoot, { recursive: true });
@@ -922,7 +926,7 @@ function makeBridgeRelayRig(tag: string, overrides: Partial<AvatarServiceConfig>
   const relay = new AvatarRelay({
     service: rig.service, transport, avatarRoot: rig.avatarRoot,
     resolveNode: (id) => id === node.nodeId ? node : null,
-    resultGraceMs: 500, bridgeOpTimeoutMs: 300, bridgeMaxItemsPerPoll: 16,
+    resultGraceMs: 500, bridgeOpTimeoutMs: relayOverrides.bridgeOpTimeoutMs ?? 300, bridgeMaxItemsPerPoll: 16,
   });
   rig.service.setRelay(relay);
   return { rig, target: { nodeId: node.nodeId, host: node.host, sshUser: node.sshUser, port: node.port, workDir: node.workDir }, relay, cfg, remoteRoot, transport, node };
@@ -1502,7 +1506,10 @@ describe("Phase1B independent-review fixes N2-N7", () => {
   });
 
   it("N2 same tick: a relay poll whose list crosses the deadline ingests the last item only as late/expired and fails the job", async () => {
-    const rr = makeBridgeRelayRig("n2-tick", { bridgeFinalizingDeadlineMs: 140 });
+    // Wall-clock-sensitive: 140ms was shorter than the setup between recordWorkerFinal and the
+    // poll under full-suite load (the lifecycle would expire the job before list_dir ran).
+    // Same semantics with a load-tolerant window: deadline 2000ms, delayed list 2600ms.
+    const rr = makeBridgeRelayRig("n2-tick", { bridgeFinalizingDeadlineMs: 2000 }, { bridgeOpTimeoutMs: 5000 });
     const { rig, remoteRoot, relay } = rr;
     const sessionId = await seedCompletedSession(rig);
     const start = await startRunning(rig, "N2 tick crossing parent");
@@ -1521,10 +1528,10 @@ describe("Phase1B independent-review fixes N2-N7", () => {
     mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, `${req.requestId}.req.json`), JSON.stringify(req), "utf8");
     // list_dir resolves successfully after the wall-clock deadline (tick started before deadline).
-    rr.transport.listResolveDelayMs = 260;
+    rr.transport.listResolveDelayMs = 2600;
     const started = Date.now();
     const lane = await relay.pollBridgeOnce();
-    expect(Date.now() - started).toBeGreaterThanOrEqual(200);
+    expect(Date.now() - started).toBeGreaterThanOrEqual(2000);
     void lane;
     const job = rig.service.getJobForRuntime(start.jobId)!;
     expect(job.status).toBe("failed");
