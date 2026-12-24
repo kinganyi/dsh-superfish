@@ -49,6 +49,7 @@
  * this file: the flag name is assembled at runtime from pieces (same discipline as the P0 gate).
  */
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -61,7 +62,8 @@ const T0 = "2026-12-24T00:00:00.000Z";
 const SCOPE = "global:read";
 
 export const P0_SECURITY_CASE_IDS = Object.freeze([
-  "SEC-T01", "SEC-T02", "SEC-T03", "SEC-T04", "SEC-T05", "SEC-T13",
+  "SEC-T01", "SEC-T02", "SEC-T03", "SEC-T04", "SEC-T05", "SEC-T06", "SEC-T07", "SEC-T08",
+  "SEC-T09", "SEC-T10", "SEC-T11", "SEC-T12", "SEC-T13", "SEC-T14", "SEC-T15",
 ]);
 
 const CASE_TITLES = Object.freeze({
@@ -70,7 +72,16 @@ const CASE_TITLES = Object.freeze({
   "SEC-T03": "P0-03 host approval -> OWNER grant fallback removed",
   "SEC-T04": "P0-04 auto_allowed branch converged to the single PDP",
   "SEC-T05": "P0-05 close-reason split via new approval ticket table",
+  "SEC-T06": "P0-07 outbound approval one-time consumption",
+  "SEC-T07": "P0-07 revocation propagation",
+  "SEC-T08": "P0-08 pre-write redaction",
+  "SEC-T09": "P0-10 skill filtering",
+  "SEC-T10": "P0-11 ai-task queue unknown-kind fail-closed",
+  "SEC-T11": "P0-12 L1 action cards and owner-confirmed grant cards",
+  "SEC-T12": "P0-13 delivery idempotency",
   "SEC-T13": "P0-06 atomic consume + persistent execution command pump",
+  "SEC-T14": "P0-09 lease fencing",
+  "SEC-T15": "P0-14 build artifact scan and migration manifest sync",
 });
 
 export function listBuiltInSecurityCases() {
@@ -106,6 +117,41 @@ function ddlPathOf(root, options) {
   return options && typeof options.ddlPath === "string"
     ? options.ddlPath
     : join(root, "migration-handoff", "wp3", "approval-tickets.sql.draft");
+}
+
+/**
+ * WP3/WP4 migration handoff drafts and their fixed formal migration file names.
+ * A worktree may be in either state:
+ *  - pre-promotion: the formal file is absent and the .sql.draft file exists -> exec the draft;
+ *  - post-promotion: the formal file exists (ensureMigrations already applied it) -> skip.
+ * If neither exists the schema is silently incomplete: fail loudly.
+ */
+export const HANDOFF_MIGRATIONS = Object.freeze([
+  ["0046_v61_capability_approval_tickets.sql", "migration-handoff/wp3/approval-tickets.sql.draft"],
+  ["0047_v62_delivery_claims.sql", "migration-handoff/wp4-delivery/0001_sf_delivery_claims.sql.draft"],
+  ["0048_v63_lease_fencing_epoch.sql", "migration-handoff/wp4/lease-fencing-epoch.sql.draft"],
+  ["0049_v64_ai_tasks_attempts_lease.sql", "migration-handoff/wp4-ai/0001_ai_tasks_attempts_lease.sql.draft"],
+  ["0050_v65_outbound_consume_and_revoke.sql", "migration-handoff/wp3-egress/0001_outbound_consume_and_revoke.sql.draft"],
+  ["0051_v66_legacy_open_grant_cutover.sql", "migration-handoff/wp3/legacy-open-grant-cutover-cleanup.sql.draft"],
+]);
+
+export function applyHandoffDraftIfNeeded(db, formalFileName, draftRelPath, root = DEFAULT_ROOT) {
+  const formalPath = join(root, "src", "storage", "migrations", "control", formalFileName);
+  if (existsSync(formalPath)) return "formal";
+  const draftPath = join(root, draftRelPath);
+  if (existsSync(draftPath)) {
+    db.exec(readFileSync(draftPath, "utf8"));
+    return "draft";
+  }
+  throw new Error(`missing handoff migration: ${formalFileName} and ${draftRelPath}`);
+}
+
+export function applyHandoffDrafts(db, root = DEFAULT_ROOT) {
+  const applied = [];
+  for (const [formalFileName, draftRelPath] of HANDOFF_MIGRATIONS) {
+    applied.push(applyHandoffDraftIfNeeded(db, formalFileName, draftRelPath, root));
+  }
+  return applied;
 }
 
 function urlOf(root, rel) {
@@ -163,7 +209,8 @@ async function newEnv(root, opts = {}) {
   const m = await loadSrc(root);
   const db = m.openSqlite(":memory:");
   m.ensureMigrations(db, "control");
-  db.exec(readFileSync(ddlPathOf(root, opts), "utf8"));
+  if (opts.ddlPath) db.exec(readFileSync(ddlPathOf(root, opts), "utf8"));
+  else applyHandoffDrafts(db, root);
   const clock = makeClock(T0);
   const registry = new m.CompanionCapabilityRegistryStore(db, { ownerId: OWNER, now: clock.now });
   const reg = m.registerCompanionBuiltinCapabilities(registry);
@@ -798,11 +845,305 @@ export async function runSecT05(options = {}) {
     }
     details.negativeGuards = Object.fromEntries(Object.entries(neg).map(([k, v]) => [k, v.slice(0, 120)]));
     details.guardProbeStatus = env.ticketStore.get(probeId)?.status ?? null;
+
+    // ---- P0-06 legacy open-grant cutover: cleanupLegacyOpenGrants() -> redeem MUST be refused ----
+    const cutOpen = env.grants.issue({
+      capabilityId: env.builtinId, scope: SCOPE, callId: "call-t05-cut-open",
+      agentId: "agent-t05-cut", sessionId: "sess-t05-cut", ttlMs: 300000, now: env.clock.now(),
+    });
+    if (!cutOpen.ok) throw new Error(`cutover open grant issue failed: ${cutOpen.code}`);
+    const cutConsumed = env.grants.issue({
+      capabilityId: env.builtinId, scope: SCOPE, callId: "call-t05-cut-consumed",
+      agentId: "agent-t05-cut", sessionId: "sess-t05-cut", ttlMs: 300000, now: env.clock.now(),
+    });
+    if (!cutConsumed.ok) throw new Error(`cutover consumed grant issue failed: ${cutConsumed.code}`);
+    const cutRedeemBefore = env.grants.redeem(cutConsumed.data.grantId, {
+      capabilityId: env.builtinId, scope: SCOPE, callId: "call-t05-cut-consumed",
+      agentId: "agent-t05-cut", sessionId: "sess-t05-cut", now: env.clock.now(),
+    });
+    if (!cutRedeemBefore.ok) throw new Error(`historical consumed grant should redeem once: ${cutRedeemBefore.code}`);
+    const cutCleaned = env.ticketStore.cleanupLegacyOpenGrants(env.clock.now());
+    const cutCleanedAgain = env.ticketStore.cleanupLegacyOpenGrants(env.clock.now());
+    details.cutoverCleaned = cutCleaned;
+    details.cutoverCleanedAgain = cutCleanedAgain;
+    if (cutCleaned !== 1 || cutCleanedAgain !== 0) {
+      throw new Error(`cutover cleanup not exact/idempotent: first=${cutCleaned} second=${cutCleanedAgain}`);
+    }
+    const cutAuditRows = Number(db.prepare(
+      "SELECT COUNT(*) AS n FROM sf_audit WHERE action = 'P0_CUTOVER_LEGACY_OPEN_GRANT' AND target_id = ?",
+    ).get(cutOpen.data.id).n);
+    details.cutoverAuditRows = cutAuditRows;
+    if (cutAuditRows !== 1) throw new Error(`cutover audit row count=${cutAuditRows}`);
+    const cutRedeem = env.grants.redeem(cutOpen.data.grantId, {
+      capabilityId: env.builtinId, scope: SCOPE, callId: "call-t05-cut-open",
+      agentId: "agent-t05-cut", sessionId: "sess-t05-cut", now: env.clock.now(),
+    });
+    details.cutoverRedeemCode = cutRedeem.ok ? "ok" : cutRedeem.code;
+    if (cutRedeem.ok) throw new Error("cutover-closed legacy open grant still redeemed");
+    const cutRow = db.prepare(
+      "SELECT outcome, consumed_at, reason_code FROM sf_companion_capability_grants WHERE id = ?",
+    ).get(cutOpen.data.id);
+    details.cutoverRowOutcome = String(cutRow.outcome);
+    details.cutoverRowConsumedAt = cutRow.consumed_at === null ? null : String(cutRow.consumed_at);
+    if (cutRow.outcome !== "issued" || cutRow.consumed_at !== null) {
+      throw new Error(`cutover-refused grant row changed: ${JSON.stringify(cutRow)}`);
+    }
+    const cutConsumedAgain = env.grants.redeem(cutConsumed.data.grantId, {
+      capabilityId: env.builtinId, scope: SCOPE, callId: "call-t05-cut-consumed",
+      agentId: "agent-t05-cut", sessionId: "sess-t05-cut", now: env.clock.now(),
+    });
+    details.cutoverConsumedAgainCode = cutConsumedAgain.ok ? "ok" : cutConsumedAgain.code;
+    if (cutConsumedAgain.ok || cutConsumedAgain.code !== "GRANT_ALREADY_CONSUMED") {
+      throw new Error(`historical consumed grant changed semantically: ${cutConsumedAgain.ok ? "ok" : cutConsumedAgain.code}`);
+    }
     return passResult("SEC-T05", details);
   } catch (error) {
     return failResult("SEC-T05", details, error);
   } finally {
     if (env) env.close();
+  }
+}
+
+/* =============================================================================================
+ * SEC-T10 · P0-11 sf_ai_tasks unknown kind fail-closed
+ * ============================================================================================= */
+export async function runSecT10(options = {}) {
+  const root = rootOf(options);
+  const details = {};
+  let storage = null;
+  let worker = null;
+  let tmp = null;
+  try {
+    const wk = await import(urlOf(root, "src/app/ai-task-worker.ts"));
+    const kinds = [...wk.REGISTERED_AI_TASK_KINDS].sort();
+    details.registeredKinds = kinds.join(",");
+    if (JSON.stringify(kinds) !== JSON.stringify(["admission_judge", "function_draft", "judge", "taste_distill"])) {
+      throw new Error(`REGISTERED_AI_TASK_KINDS unexpected: ${details.registeredKinds}`);
+    }
+    let unknownCode = null;
+    try { wk.assertRegisteredAiTaskKind("folder_ingest_fake_test"); } catch (err) { unknownCode = err && err.code; }
+    details.assertUnknownCode = unknownCode ?? null;
+    if (unknownCode !== "AI_TASK_KIND_UNREGISTERED") throw new Error(`assertRegisteredAiTaskKind unknown code=${unknownCode}`);
+    if (wk.isRegisteredAiTaskKind("folder_ingest_fake_test") !== false) throw new Error("isRegisteredAiTaskKind accepts fake kind");
+    if (wk.isRegisteredAiTaskKind("judge") !== true) throw new Error("isRegisteredAiTaskKind rejects judge");
+
+    // Blind-review F-11-02: engine.ts's literal guard array must equal REGISTERED_AI_TASK_KINDS.
+    const engineText = readFileSync(join(root, "src/domain/engine.ts"), "utf8");
+    const lit = /const registeredKinds: readonly string\[\] = \[([^\]]*)\]/.exec(engineText);
+    if (!lit) throw new Error("engine.ts registeredKinds literal not found");
+    const literals = [...lit[1].matchAll(/"([^"]+)"/g)].map((x) => x[1]).sort();
+    details.engineWiringKinds = literals.join(",");
+    if (JSON.stringify(literals) !== JSON.stringify(kinds)) {
+      throw new Error("engine.ts enqueueAiTask wiring literal differs from REGISTERED_AI_TASK_KINDS");
+    }
+
+    const storageMod = await import(urlOf(root, "src/storage/sqlite-storage.ts"));
+    const engineMod = await import(urlOf(root, "src/domain/engine.ts"));
+    const outboxMod = await import(urlOf(root, "src/app/effects-outbox.ts"));
+    tmp = mkdtempSync(join(tmpdir(), "sf-p0-t10-"));
+    storage = storageMod.SqliteStorage.open({ dataDir: tmp, lock: false, memoryAccessRetention: false });
+    applyHandoffDrafts(storage.controlDb, root);
+    const engine = new engineMod.SuperfishEngine(storage);
+    const countTasks = () => Number(storage.controlDb.prepare("SELECT COUNT(*) AS n FROM sf_ai_tasks").get().n);
+    const before = countTasks();
+    const rejected = engine.enqueueAiTask({
+      kind: "folder_ingest_fake_test", scope: "global", payload: {}, estimateUnits: 1,
+    });
+    details.engineUnknownOk = rejected.ok;
+    details.engineUnknownCode = rejected.ok ? null : rejected.code;
+    details.tasksAfterUnknown = countTasks();
+    if (rejected.ok) throw new Error("engine.enqueueAiTask accepted an unknown kind");
+    if (rejected.code !== "AI_TASK_KIND_UNREGISTERED") throw new Error(`engine unknown code=${rejected.code}`);
+    if (details.tasksAfterUnknown !== before) throw new Error("engine unknown kind inserted a sf_ai_tasks row");
+
+    // function_draft with a mock LLM -> proposed only, never auto-published.
+    const created = engine.createFunction({
+      slug: `qa-sec-t10-draft-${Date.now()}`,
+      name: "发布验收职能",
+      summary: "发布前校验构建与数据完整性",
+      body: "# 原始职能正文\n\n发布前必须核对构建产物并保留记录。",
+      status: "published",
+    }, "owner");
+    if (!created.ok) throw new Error(`createFunction failed: ${created.code ?? created.message}`);
+    const functionId = created.data.functionId;
+    const beforeDetail = engine.getFunctionDetail(functionId);
+    if (!beforeDetail.ok) throw new Error("getFunctionDetail failed");
+    const liveRevisionId = String(beforeDetail.data.currentRevisionId ?? "");
+    const enq = engine.enqueueAiTask({
+      kind: "function_draft", scope: "global",
+      payload: { functionId, whyChange: "吸收近期验收经验", proposalKind: "improve" }, estimateUnits: 1,
+    });
+    if (!enq.ok) throw new Error(`enqueue function_draft failed: ${enq.code}`);
+    const validDraft = JSON.stringify({
+      body: "# 修订后的职能正文\n\n发布前必须核对构建产物指纹、执行双运行时回归并保留可核查记录，任何一项失败都不得切换。",
+      covers: ["发布验收", "回归核查"],
+      doesNotCover: ["直接修改生产数据"],
+      steps: [{
+        title: "核对构建产物", instruction: "逐项检查构建时间戳与产物清单是否齐全。",
+        acceptance: "产物清单完整且无缺失项", evidenceRequired: true,
+      }],
+      whyChange: "补齐产物核查步骤",
+      rootCause: "旧版步骤描述较粗，缺少可核查验收口径",
+      prediction: { expectedImpact: "减少漏检导致的发布回滚", metrics: ["发布前核查覆盖率"] },
+    });
+    const requests = [];
+    const mockLlm = {
+      stream(req) {
+        requests.push(req);
+        return (async function* gen() {
+          yield { type: "text-delta", delta: validDraft };
+          yield { type: "finish", reason: { kind: "stop" } };
+        })();
+      },
+    };
+    worker = new wk.AiTaskWorker({
+      engine, llm: mockLlm, outbox: new outboxMod.EffectsOutbox(),
+      agentDefaultModel: { currentSelection: () => ({ provider: "mock-provider", model: "mock-model-v1" }) },
+    });
+    const out = await worker.tick();
+    details.functionDraftStatus = out.status;
+    details.functionDraftAction = out.action ?? null;
+    if (out.status !== "done" || out.action !== "FUNCTION_DRAFT_PROPOSED" || !out.proposalId) {
+      throw new Error(`function_draft tick outcome unexpected: ${JSON.stringify(out)}`);
+    }
+    if (requests.length !== 1 || requests[0].maxTokens !== 4096) {
+      throw new Error(`function_draft requests/maxTokens wrong: n=${requests.length} max=${requests[0]?.maxTokens}`);
+    }
+    const afterDetail = engine.getFunctionDetail(functionId);
+    if (!afterDetail.ok) throw new Error("getFunctionDetail after failed");
+    if (String(afterDetail.data.currentRevisionId ?? "") !== liveRevisionId) {
+      throw new Error("function_draft auto-published live revision");
+    }
+    const proposed = afterDetail.data.revisions.find((r) => r.revisionId === out.proposalId);
+    details.functionDraftProposalStatus = proposed?.status ?? null;
+    if (!proposed || proposed.status !== "proposed" || (proposed.publishedAt ?? null) !== null) {
+      throw new Error("function_draft proposal missing or not proposed-only");
+    }
+    return passResult("SEC-T10", details);
+  } catch (error) {
+    return failResult("SEC-T10", details, error);
+  } finally {
+    try { worker?.dispose(); } catch { /* ignore */ }
+    try { storage?.close(); } catch { /* ignore */ }
+    if (tmp) { try { rmSync(tmp, { recursive: true, force: true, maxRetries: 6, retryDelay: 40 }); } catch { /* ignore */ } }
+  }
+}
+
+/* =============================================================================================
+ * SEC-T11 · P0-12 L1 action cards + owner-confirmed grant card
+ * ============================================================================================= */
+export async function runSecT11(options = {}) {
+  const root = rootOf(options);
+  const details = {};
+  try {
+    const mod = await import(urlOf(root, "src/host/l1-action-cards.ts"));
+    // (1) notify_proposal_ready: always enqueue the attention reminder (dedup key stable),
+    // even with no assistant action-card fence; a throwing sink never escapes.
+    const enqueued = [];
+    const warned = [];
+    const handler = mod.createProposalReadyDispatchHandler({
+      enqueueAttention: (e) => { enqueued.push(e); },
+      warn: (m) => { warned.push(m); },
+    });
+    const effect = {
+      proposalId: "prop-sec-t11", scopeId: "scope-1",
+      headline: "把这条经验记下来", summary: "上周的结论可以复用",
+    };
+    handler(effect);
+    details.notifyCalls = enqueued.length;
+    if (enqueued.length !== 1) throw new Error(`proposal-ready dispatch did not enqueue attention: ${enqueued.length}`);
+    const attn = mod.proposalReadyAttentionInput(effect);
+    details.dedupKey = attn.dedupKey;
+    if (attn.dedupKey !== "proposal-ready:prop-sec-t11") throw new Error(`dedupKey not stable: ${attn.dedupKey}`);
+    if (attn.dedupKey !== mod.proposalReadyAttentionInput({ ...effect, headline: "另一条" }).dedupKey) {
+      throw new Error("dedupKey changes with wording");
+    }
+    handler(effect);
+    if (enqueued.length !== 2) throw new Error("second proposal-ready notification was swallowed");
+    let escaped = false;
+    const throwing = mod.createProposalReadyDispatchHandler({
+      enqueueAttention: () => { throw new Error("boom"); },
+      warn: (m) => { warned.push(m); },
+    });
+    try { throwing(effect); } catch { escaped = true; }
+    details.throwEscaped = escaped;
+    if (escaped || warned.length < 1) throw new Error("proposal-ready dispatch throw escaped / no warn");
+
+    // (2) resolveActionCardCaller: only peer.principal.kind === 'owner' is accepted; payload.actor never read.
+    const callerCases = [
+      [undefined, false], [{}, false],
+      [{ peer: { principal: { kind: "share-viewer", id: "viewer-1" } } }, false],
+      [{ peer: { principal: { kind: "owner", id: "owner-1" } } }, true],
+      [{ peer: { principal: { kind: "owner" } } }, true],
+      [{ peer: { principal: { kind: "owner", id: "bot_fake" } } }, false],
+    ];
+    details.callerCases = [];
+    for (const [inv, expectOk] of callerCases) {
+      const got = mod.resolveActionCardCaller(inv);
+      details.callerCases.push(got.ok);
+      if (got.ok !== expectOk) throw new Error(`resolveActionCardCaller mismatch for ${JSON.stringify(inv)}: ${JSON.stringify(got)}`);
+    }
+
+    // (3) installL1ActionCards handler: forged payload.actor refused (no human-gate write);
+    // authenticated owner principal signs as actorId=owner-42.
+    let registered = null;
+    const recordCalls = [];
+    const adoptCalls = [];
+    const actionCards = {
+      register(kind) { registered = kind; return () => {}; },
+      record(...args) { recordCalls.push(args); },
+    };
+    const engine = {
+      adoptEvolutionProposal(arg) {
+        adoptCalls.push(arg);
+        return {
+          ok: true,
+          data: { publishedEntryId: "entry-1", wasEdited: false, distilledCaseId: "case-1", tasteTaskId: null },
+          effects: [],
+        };
+      },
+    };
+    const ctx = { get(name) { return name === "actionCards" ? actionCards : undefined; }, logger: { warn() {} } };
+    const dispose = mod.installL1ActionCards({ ctx, engine, outbox: { flush: async () => {} } });
+    if (!registered || typeof registered.act !== "function") throw new Error("installL1ActionCards did not register a kind");
+    const agent = { id: "agent-1" };
+    const proposal = { cardId: "card-1", details: { proposalId: "prop-x" } };
+    const refused = await registered.act(agent, proposal, "adopt", { actor: "bot_fake" });
+    details.forgedStatus = refused.status;
+    if (refused.status !== "refused") throw new Error("forged payload.actor was not refused");
+    if (adoptCalls.length !== 0 || recordCalls.length !== 0) throw new Error("forged call wrote human-gate state");
+    ctx.invocation = { peer: { principal: { kind: "share-viewer", id: "v1" } } };
+    const nonOwner = await registered.act(agent, proposal, "adopt", {});
+    details.nonOwnerStatus = nonOwner.status;
+    if (nonOwner.status !== "refused" || adoptCalls.length !== 0) throw new Error("non-owner principal was accepted");
+    ctx.invocation = { peer: { principal: { kind: "owner", id: "owner-42" } } };
+    const settled = await registered.act(agent, proposal, "adopt", { actor: "bot_fake" });
+    details.ownerStatus = settled.status;
+    if (settled.status !== "settled" || adoptCalls.length !== 1) throw new Error("authenticated owner principal was refused");
+    const arg = adoptCalls[0];
+    if (arg.actorKind !== "human" || arg.actorId !== "owner-42"
+      || !arg.attribution || arg.attribution.recordedBy !== "l1:action-card") {
+      throw new Error("owner action attribution wrong");
+    }
+    if (JSON.stringify(arg).includes("bot_fake")) throw new Error("payload.actor leaked into the human-gate record");
+    dispose();
+
+    // (4) grant-card UI pure helpers exist (name mapping + pending poll cadence).
+    const uiText = readFileSync(join(root, "src/client/companion/CapabilityGrantRequests.tsx"), "utf8");
+    for (const needle of [
+      "export function capabilityGrantPollDelayMs",
+      "export function capabilityGrantDisplayName",
+      "CAPABILITY_GRANT_BUILTIN_HUMAN_NAMES",
+      "CAPABILITY_GRANT_PENDING_POLL_MS",
+      "CAPABILITY_GRANT_IDLE_POLL_MS",
+      "export function pickToolCapabilityGrantRequestList",
+    ]) {
+      if (!uiText.includes(needle)) throw new Error(`grant-card UI pure helper missing: ${needle}`);
+    }
+    details.uiHelpersPresent = true;
+    return passResult("SEC-T11", details);
+  } catch (error) {
+    return failResult("SEC-T11", details, error);
   }
 }
 
@@ -1002,6 +1343,124 @@ export async function runSecT13(options = {}) {
 }
 
 /* =============================================================================================
+ * SEC-T15 · P0-14 build artifact self-approval scan + migration manifest sync
+ * ============================================================================================= */
+export async function runSecT15(options = {}) {
+  const root = rootOf(options);
+  const details = {};
+  try {
+    // (1) lib/build-stamp.json must match the current src fingerprint (build before the gate).
+    const stampPath = join(root, "lib", "build-stamp.json");
+    if (!existsSync(stampPath)) throw new Error("lib/build-stamp.json missing; run node scripts/build.mjs first");
+    const stamp = JSON.parse(readFileSync(stampPath, "utf8"));
+    const fpMod = await import(pathToFileURL(join(root, "scripts", "fingerprint.mjs")).href);
+    const fp = fpMod.sourceTreeFingerprint(root);
+    details.stampSrcSha = String(stamp.src?.sha256 ?? "").slice(0, 16);
+    details.currentSrcSha = String(fp.sha256).slice(0, 16);
+    details.stampSrcMatches = stamp.src?.sha256 === fp.sha256;
+    details.stampSrcFiles = Number(stamp.src?.files ?? -1);
+    details.currentSrcFiles = fp.files;
+    details.stampSrcBytes = Number(stamp.src?.bytes ?? -1);
+    details.currentSrcBytes = fp.bytes;
+    if (!details.stampSrcMatches) throw new Error("lib/build-stamp.json src fingerprint is stale; run node scripts/build.mjs first");
+    if (details.stampSrcFiles !== fp.files || details.stampSrcBytes !== fp.bytes) {
+      throw new Error("lib/build-stamp.json src file count/bytes mismatch");
+    }
+
+    // (2) build-artifact-check.mjs: migration manifest and its four hard-coded counts equal the
+    // real src/storage/migrations/** SQL file count (dynamic: works at 58 and after promotion at 64).
+    const bacPath = join(root, "scripts", "build-artifact-check.mjs");
+    const bacText = readFileSync(bacPath, "utf8");
+    const actual = [];
+    for (const db of ["control", "memory", "corpus"]) {
+      const dir = join(root, "src", "storage", "migrations", db);
+      if (!existsSync(dir)) continue;
+      for (const name of readdirSync(dir)) if (name.endsWith(".sql")) actual.push(`migrations/${db}/${name}`);
+    }
+    const listMatch = /const requiredMigrations = \[([\s\S]*?)\n\];/.exec(bacText);
+    if (!listMatch) throw new Error("build-artifact-check requiredMigrations list not found");
+    const listed = [...listMatch[1].matchAll(/"migrations\/[^"]+\.sql"/g)].map((mm) => mm[0].slice(1, -1));
+    const actualSet = new Set(actual);
+    const listedSet = new Set(listed);
+    const missing = actual.filter((x) => !listedSet.has(x));
+    const extra = listed.filter((x) => !actualSet.has(x));
+    details.actualSqlFiles = actual.length;
+    details.listedSqlFiles = listed.length;
+    if (listed.length !== actual.length || missing.length > 0 || extra.length > 0) {
+      throw new Error(`build-artifact-check migration manifest drift: actual=${actual.length} listed=${listed.length} missing=${missing.slice(0, 5)} extra=${extra.slice(0, 5)}`);
+    }
+    const total = actual.length + 10;
+    const need = [
+      `build-artifact manifest is complete (${total} files: 10 build outputs + ${actual.length} SQL migrations)`,
+      `requiredArtifacts.length === ${total} && new Set(requiredArtifacts).size === ${total}`,
+      `shipped migration manifest is complete (${actual.length} SQL files)`,
+      `requiredMigrations.length === ${actual.length}`,
+    ];
+    for (const snippet of need) {
+      if (!bacText.includes(snippet)) throw new Error(`build-artifact-check hard-coded count stale: ${snippet}`);
+    }
+    details.hardcodedCountsMatch = true;
+    const run = spawnSync(process.execPath, [bacPath], { cwd: root, encoding: "utf8", timeout: 120000, env: { ...process.env } });
+    details.buildArtifactCheckStatus = run.status;
+    if (run.status !== 0) {
+      throw new Error(`build-artifact-check exit ${String(run.status)}: ${String(run.stderr ?? "").slice(0, 300)}`);
+    }
+
+    // (3) lib/index.js + lib/client.js: zero runtime-concatenated flag-file-name hits.
+    const flag = flagFileName();
+    const hits = [];
+    for (const rel of ["lib/index.js", "lib/client.js"]) {
+      const p = join(root, rel);
+      if (!existsSync(p)) throw new Error(`missing build output: ${rel}`);
+      if (readFileSync(p, "utf8").includes(flag)) hits.push(rel);
+    }
+    details.libFlagHits = hits.length;
+    if (hits.length > 0) throw new Error(`flag filename found in build outputs: ${hits.join(",")}`);
+    return passResult("SEC-T15", details);
+  } catch (error) {
+    return failResult("SEC-T15", details, error);
+  }
+}
+
+/* =============================================================================================
+ * Imported specialty runners (SEC-T06/T07/T08/T09/T12/T14) — thin normalising adapters.
+ * They keep owning their assertions; this file only normalises the top-level result shape.
+ * ============================================================================================= */
+async function runSecT06(options = {}) {
+  const mod = await import(new URL("./verify-3.0-revocation.mjs", import.meta.url).href);
+  return mod.runSecT06(options);
+}
+async function runSecT07(options = {}) {
+  const mod = await import(new URL("./verify-3.0-revocation.mjs", import.meta.url).href);
+  return mod.runSecT07(options);
+}
+async function runSecT08(options = {}) {
+  const mod = await import(new URL("./verify-3.0-p0-redaction.mjs", import.meta.url).href);
+  const r = await mod.runSecT08({ ...options, quiet: true });
+  return { caseId: "SEC-T08", status: r && r.status === "pass" ? "pass" : "fail", details: r, failures: Array.isArray(r?.failures) ? r.failures : [] };
+}
+async function runSecT09(options = {}) {
+  const mod = await import(new URL("./verify-3.0-bot-provisioning.mjs", import.meta.url).href);
+  return mod.runSecT09(options);
+}
+async function runSecT12(options = {}) {
+  const mod = await import(new URL("./verify-3.0-delivery-idempotency.mjs", import.meta.url).href);
+  return mod.runSecT12(options);
+}
+async function runSecT14(options = {}) {
+  const mod = await import(new URL("./verify-3.0-lease-fence.mjs", import.meta.url).href);
+  const r = await mod.runSecT14(options);
+  const ok = Boolean(r && r.ok === true);
+  return {
+    caseId: "SEC-T14",
+    status: ok ? "pass" : "fail",
+    ok,
+    details: r,
+    failures: ok ? [] : [`SEC-T14 lease fence failed: ${JSON.stringify({ passed: r?.passed, failed: r?.failed })}`],
+  };
+}
+
+/* =============================================================================================
  * Case registry / aggregation (the ONE extension point for later SEC numbers)
  * ============================================================================================= */
 const CASE_RUNNERS = Object.freeze({
@@ -1010,7 +1469,16 @@ const CASE_RUNNERS = Object.freeze({
   "SEC-T03": runSecT03,
   "SEC-T04": runSecT04,
   "SEC-T05": runSecT05,
+  "SEC-T06": runSecT06,
+  "SEC-T07": runSecT07,
+  "SEC-T08": runSecT08,
+  "SEC-T09": runSecT09,
+  "SEC-T10": runSecT10,
+  "SEC-T11": runSecT11,
+  "SEC-T12": runSecT12,
   "SEC-T13": runSecT13,
+  "SEC-T14": runSecT14,
+  "SEC-T15": runSecT15,
 });
 
 export async function runCase(caseId, options = {}) {
@@ -1163,6 +1631,27 @@ export async function runSelfTest(options = {}) {
     }
     mutations.push({ name: "insert-guard-trigger-dropped", expectedCase: "SEC-T05", caught, detail });
   }
+
+  // M8: short-circuit the P0-06 legacy open-grant cutover audit check in redeem() -> SEC-T05 must go red.
+  await attempt("cutover-guard-removed", "SEC-T05", async (dir) => {
+    mutateSandboxFile(dir, "src/storage/companion-capability-grant-store.ts",
+      "        if (cutoverClosed) {",
+      "        if (false && cutoverClosed) {");
+  });
+
+  // M9: disable the unknown-kind assert guard -> SEC-T10 must go red.
+  await attempt("ai_task_guard_disabled", "SEC-T10", async (dir) => {
+    mutateSandboxFile(dir, "src/app/ai-task-worker.ts",
+      "export function assertRegisteredAiTaskKind(kind: unknown): asserts kind is string {\n  if (!isRegisteredAiTaskKind(kind)) {",
+      "export function assertRegisteredAiTaskKind(kind: unknown): asserts kind is string {\n  if (false) {");
+  });
+
+  // M10: make resolveActionCardCaller accept an absent invocation -> SEC-T11 must go red.
+  await attempt("action-card-caller-accepts-missing", "SEC-T11", async (dir) => {
+    mutateSandboxFile(dir, "src/host/l1-action-cards.ts",
+      "return { ok: false, reason: ACTION_CARD_CALLER_REQUIRED_REASON };",
+      "return { ok: true, actorId: \"owner\" };");
+  });
 
   const allCaught = mutations.every((x) => x.caught === true);
   return { ok: allCaught, baseline: { ok: baseline.ok, passed: baseline.passedCases }, mutations };

@@ -16,6 +16,10 @@ import { CompanionCapabilityGrantStore } from "../src/storage/companion-capabili
 import { CompanionCapabilityGrantRequestStore } from "../src/storage/companion-capability-grant-request-store.ts";
 import { CompanionCapabilityGateway } from "../src/app/companion-capability-gateway.ts";
 import { CompanionCapabilityGrantRequestService } from "../src/app/companion-capability-grant-request-service.ts";
+import { ApprovalTicketStore, CapabilityExecutionPump } from "../src/storage/approval-ticket-store.ts";
+import { ensureMigrations } from "../src/storage/migrator.ts";
+import { createRouteContext } from "../src/host/route-helpers.ts";
+import { applyHandoffDrafts } from "../scripts/verify-3.0-p0-security.mjs";
 import {
   COMPANION_BUILTIN_SYSTEM_STATUS_STABLE_KEY,
   registerCompanionBuiltinCapabilities,
@@ -81,6 +85,8 @@ interface Env {
   readonly grants: CompanionCapabilityGrantStore;
   readonly requestStore: CompanionCapabilityGrantRequestStore;
   readonly service: CompanionCapabilityGrantRequestService;
+  readonly ticketStore: ApprovalTicketStore;
+  readonly pump: CapabilityExecutionPump;
   readonly gateway: CompanionCapabilityGateway;
   readonly handler: ReturnType<typeof vi.fn>;
   readonly builtinId: string;
@@ -90,6 +96,8 @@ interface Env {
 function makeEnv(options: EnvOptions = {}): Env {
   const db = openSqlite(":memory:");
   cleanups.push(() => { try { db.close(); } catch { /* closed */ } });
+  ensureMigrations(db, "control");
+  applyHandoffDrafts(db);
   const registry = new CompanionCapabilityRegistryStore(db, { ownerId: OWNER });
   const registered = registerCompanionBuiltinCapabilities(registry);
   if (!registered.ok) throw new Error(`builtin registration failed: ${registered.code}`);
@@ -122,11 +130,22 @@ function makeEnv(options: EnvOptions = {}): Env {
     ownerId: OWNER,
     newId: () => `crq_runner_${String(++seq).padStart(4, "0")}`,
   });
+  const ticketStore = new ApprovalTicketStore(db);
   const service = new CompanionCapabilityGrantRequestService({
     requestStore,
     grantStore: grants,
     registryStore: registry,
     gateway,
+    approvalTicketStore: ticketStore,
+  });
+  const pump = new CapabilityExecutionPump({
+    store: ticketStore,
+    handlerExecutor: async (args, ctx) => {
+      const r = await gateway.executeTicketAuthorized(ctx.capabilityId, { scope: ctx.scope ?? "", args });
+      if (!r.ok) throw Object.assign(new Error(r.code), { code: r.code });
+      if (r.data.outcome !== "executed") throw Object.assign(new Error("CAPABILITY_UNSUPPORTED"), { code: "CAPABILITY_UNSUPPORTED" });
+      return r.data.output;
+    },
   });
   const loop = createCompanionToolLoop({
     enabled: true,
@@ -141,7 +160,32 @@ function makeEnv(options: EnvOptions = {}): Env {
   });
   if (!loop) throw new Error("loop was not constructed");
   cleanups.push(() => { loop.dispose(); });
-  return { db, registry, invocations, grants, requestStore, service, gateway, handler, builtinId, loop };
+  return { db, registry, invocations, grants, requestStore, service, ticketStore, pump, gateway, handler, builtinId, loop };
+}
+
+function ownerRoute(principalId = "human-owner-tool-loop-runner-test") {
+  const rctx = createRouteContext({
+    req: {}, res: {}, peer: { principal: { kind: "owner", id: principalId } },
+    method: "POST", subpath: "/companion/tool-capabilities/owner/requests/x/allow",
+    seg: [], sp: new URLSearchParams(), isOwner: true, startedMs: Date.now(),
+    deps: { engine: {}, outbox: {} },
+  });
+  if (!rctx.requireOwner()) throw new Error("owner route requireOwner() false");
+  return rctx;
+}
+
+function allowTicket(env: Env, requestId: string) {
+  return env.service.decideFromAuthenticatedOwnerRoute(ownerRoute(), requestId, "allow");
+}
+
+function denyTicket(env: Env, requestId: string) {
+  return env.service.decideFromAuthenticatedOwnerRoute(ownerRoute(), requestId, "deny");
+}
+
+async function allowTicketAndPump(env: Env, requestId: string) {
+  const result = allowTicket(env, requestId);
+  if (result.ok) await env.pump.runOnce();
+  return result;
 }
 
 /* ------------------------------------------------------------------------------------------------
@@ -722,16 +766,15 @@ describe("CompanionToolLoopRunner — turn preflight gates", () => {
     expect(invocationRows(env)).toHaveLength(0);
   });
 
-  it("R08: allow_auto=1 且有 scope → TOOL_LOOP_RUNNER_AUTO_ALLOWED_REFUSED（拒绝启动，不绕过审查）", async () => {
+  it("R08: allow_auto=1 → 经单一 PDP allow_policy 允许（allowPolicy 标记通过 guard，handler 1）", async () => {
     const env = makeEnv({ allowAuto: true });
     expect(env.loop.peekPolicy().outcome).toBe("auto_allowed");
     const { host, runner } = makeRunner(env);
-    const result = await runner.runTurn({ text: "你好" });
-    expect(result).toEqual({ ok: false, code: COMPANION_TOOL_LOOP_RUNNER_ERROR_CODES.AUTO_ALLOWED_REFUSED });
-    expect(host.createCalls).toBe(0);
-    expect(host.requests).toHaveLength(0);
-    expect(env.handler).not.toHaveBeenCalled();
-    expect(invocationRows(env)).toHaveLength(0);
+    host.script = [callStep("r08-call-1"), { kind: "text", text: "R08 ok" }];
+    const result = await runner.runTurn({ text: "你好", sessionId: "r08-session" });
+    expect(result).toEqual({ ok: true, text: "R08 ok", sessionId: "r08-session", toolCalls: 1 });
+    expect(env.handler).toHaveBeenCalledTimes(1);
+    expect(invocationRows(env)).toHaveLength(2);
   });
 
   it("R09: 无默认模型 selection（且无 modelRef）→ MODEL_ROUTE_UNAVAILABLE，零 agent", async () => {
@@ -776,7 +819,7 @@ describe("CompanionToolLoopRunner — turn preflight gates", () => {
       ok: false, code: COMPANION_TOOL_LOOP_RUNNER_ERROR_CODES.BUSY,
     });
     const pending = env.loop.listPendingApprovals()[0]!;
-    expect(expectOk(env.service.decideAsOwner(pending.requestId, "allow")).state).toBe("allowed");
+    expect((await allowTicketAndPump(env, pending.requestId)).ok).toBe(true);
     const result = await first;
     expect(result).toMatchObject({ ok: true, text: "第一轮完成", sessionId: "busy-session-1" });
     expect(runner.getDiagnostics().activeTurns).toBe(0);
@@ -822,7 +865,7 @@ describe("CompanionToolLoopRunner — owner-confirm full E2E", () => {
     expect(host.inherited.has("dsh_shell")).toBe(true);
     expect(host.inherited.has(COMPANION_TOOL_LOOP_TOOL_NAME)).toBe(false);
     const pending = env.loop.listPendingApprovals()[0]!;
-    expectOk(env.service.decideAsOwner(pending.requestId, "allow"));
+    expect((await allowTicketAndPump(env, pending.requestId)).ok).toBe(true);
     await promise;
     expect(host.requests[1]!.tools).toEqual([COMPANION_TOOL_LOOP_TOOL_NAME]);
   });
@@ -839,7 +882,7 @@ describe("CompanionToolLoopRunner — owner-confirm full E2E", () => {
     const pending = env.loop.listPendingApprovals()[0]!;
     expect(pending.callId).toBe("r17-call-1");
     expect(pending.agentId).toBe("r17-session");
-    expect(expectOk(env.service.decideAsOwner(pending.requestId, "allow")).state).toBe("allowed");
+    expect((await allowTicketAndPump(env, pending.requestId)).ok).toBe(true);
     const result = await promise;
     expect(result).toEqual({ ok: true, text: "R17 最终回答", sessionId: "r17-session", toolCalls: 1 });
     expect(env.handler).toHaveBeenCalledTimes(1);
@@ -859,7 +902,7 @@ describe("CompanionToolLoopRunner — owner-confirm full E2E", () => {
     const promise = runner.runTurn({ text: "读状态", sessionId: "r18-session" });
     await waitPending(env);
     const pending = env.loop.listPendingApprovals()[0]!;
-    expectOk(env.service.decideAsOwner(pending.requestId, "allow"));
+    expect((await allowTicketAndPump(env, pending.requestId)).ok).toBe(true);
     expect((await promise).ok).toBe(true);
     const rows = invocationRows(env).slice().reverse();
     expect(rows).toHaveLength(2);
@@ -875,7 +918,7 @@ describe("CompanionToolLoopRunner — owner-confirm full E2E", () => {
     const promise = runner.runTurn({ text: "读状态", sessionId: "r19-session" });
     await waitPending(env);
     const pending = env.loop.listPendingApprovals()[0]!;
-    expectOk(env.service.decideAsOwner(pending.requestId, "allow"));
+    expect((await allowTicketAndPump(env, pending.requestId)).ok).toBe(true);
     expect((await promise).ok).toBe(true);
     expect(host.records[0]!.disposeCalls).toBe(1);
     expect(host.records[0]!.disposed).toBe(true);
@@ -947,7 +990,7 @@ describe("CompanionToolLoopRunner — owner-confirm full E2E", () => {
     const promise = runner.runTurn({ text: "读状态", sessionId: "r24-session" });
     await waitPending(env);
     const pending = env.loop.listPendingApprovals()[0]!;
-    expectOk(env.service.decideAsOwner(pending.requestId, "allow"));
+    expect((await allowTicketAndPump(env, pending.requestId)).ok).toBe(true);
     const result = await promise;
     expect(result.ok).toBe(true);
     expect(env.handler).toHaveBeenCalledTimes(1);
@@ -993,7 +1036,7 @@ describe("CompanionToolLoopRunner — negative gates", () => {
     const promise = runner.runTurn({ text: "读状态", sessionId: "r27-session" });
     await waitPending(env);
     const pending = env.loop.listPendingApprovals()[0]!;
-    expect(expectOk(env.service.decideAsOwner(pending.requestId, "deny")).state).toBe("denied");
+    expect(expectOk(denyTicket(env, pending.requestId)).state).toBe("denied");
     const result = await promise;
     expect(result).toMatchObject({ ok: true, text: "R27 denied final" });
     expect(env.handler).not.toHaveBeenCalled();
@@ -1062,7 +1105,7 @@ describe("CompanionToolLoopRunner — negative gates", () => {
     const first = runner.runTurn({ text: "第一次", sessionId: "r32-session-1" });
     await waitPending(env);
     const pending = env.loop.listPendingApprovals()[0]!;
-    expectOk(env.service.decideAsOwner(pending.requestId, "allow"));
+    expect((await allowTicketAndPump(env, pending.requestId)).ok).toBe(true);
     expect((await first).ok).toBe(true);
     expect(invocationRows(env)).toHaveLength(2);
     expect(env.loop.peekPolicy().budgetExhausted).toBe(true);
@@ -1075,7 +1118,7 @@ describe("CompanionToolLoopRunner — negative gates", () => {
     expect(env.handler).toHaveBeenCalledTimes(1);
   });
 
-  it("R33: 中途把 owner policy 改成 allow_auto → 作用域内 pre-execute 仍拒绝（AUTO_ALLOWED_REFUSED），不绕过审查", async () => {
+  it("R33: 中途把 owner policy 改成 allow_auto → pre-execute 经单一 PDP allow_policy 允许（handler 1）", async () => {
     const env = makeEnv();
     const { host, runner } = makeRunner(env);
     host.script = [
@@ -1101,10 +1144,9 @@ describe("CompanionToolLoopRunner — negative gates", () => {
     const result = await runner.runTurn({ text: "读状态", sessionId: "r33-session" });
     expect(result.ok).toBe(true);
     expect(env.loop.getDiagnostics().approvalRequests).toBe(0);
-    expect(env.handler).not.toHaveBeenCalled();
-    expect(host.records[0]!.toolResults[0]!.isError).toBe(true);
-    expect(host.records[0]!.toolResults[0]!.text).toContain("AUTO_ALLOWED_REFUSED");
-    expect(invocationRows(env)).toHaveLength(0);
+    expect(env.handler).toHaveBeenCalledTimes(1);
+    expect(host.records[0]!.toolResults[0]!.isError).toBe(false);
+    expect(invocationRows(env)).toHaveLength(2);
   });
 
   it("R34: agent create rejects → TOOL_LOOP_RUNNER_AGENT_CREATE_FAILED，不泄露 raw 异常", async () => {

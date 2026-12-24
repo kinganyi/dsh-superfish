@@ -286,7 +286,7 @@ describe("Host opt-in wiring — companionToolLoop exists only with Companion V2
         capabilityId: builtinId, enabled: true, allowAuto: true, allowedScopes: ["global:read"], expectedConfigVersion: 0,
       });
       expect(configured.ok).toBe(true);
-      expect(await loop.preExecute(loopExec("pre-allow-1"))).toEqual({ kind: "allow" });
+      expect(await loop.preExecute(loopExec("pre-allow-1"))).toMatchObject({ kind: "allow", allowPolicy: true });
       const value = await loop.tool.execute({}, loopExec("exec-allow-1"));
       expect(value).toMatchObject({
         ok: true,

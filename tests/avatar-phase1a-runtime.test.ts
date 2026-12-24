@@ -213,7 +213,7 @@ describe("Worker v2 protocol", () => {
     const liveLease = {
       protocolVersion: 2, token: 5, fencingToken: 5, ownerWorkerId: "old-worker", pid: 4242,
       processStartTime: new Date().toISOString(), processStartTimeMs: Date.now(), leaseId: "lease-old",
-      state: "active", jobId: "job_x", heartbeatAt: new Date().toISOString(), ttlMs: 1, acquiredAt: new Date().toISOString(),
+      state: "active", jobId: "job_x", heartbeatAt: new Date(Date.now() - 60_000).toISOString(), ttlMs: 1, acquiredAt: new Date().toISOString(),
       childPid: null, childStartTimeMs: null, childCommandLine: null,
     };
     writeFileSync(L.lease, JSON.stringify(liveLease), "utf8");

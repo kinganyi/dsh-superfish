@@ -218,11 +218,15 @@ describe("CapabilityCenter — 待你确认的一次性工具授权", () => {
     expect(within(section).getAllByRole("listitem")).toHaveLength(2);
     const first = rowOf(section, "crq_ui_request_0001");
     expect(within(first).getByText("只读笔记")).toBeTruthy();
-    expect(within(first).getByText("cp_readnotes")).toBeTruthy();
-    expect(within(first).getByText("notes:read")).toBeTruthy();
-    expect(within(first).getByText("call-1")).toBeTruthy();
-    expect(within(first).getByText("agent-1")).toBeTruthy();
-    expect(within(first).getByText("sess-1")).toBeTruthy();
+    // P0-12 授权卡文案：人话能力名是正文主标题，裸内部 ID 只留在 title 诊断信息里（可排查）。
+    expect(within(first).queryByText("cp_readnotes")).toBeNull();
+    expect(within(first).getByText("只读笔记").getAttribute("title")).toContain("capabilityId=cp_readnotes");
+    expect(within(first).getByRole("button", { name: "复制诊断信息" }).getAttribute("title")).toContain("capabilityId=cp_readnotes");
+    expect(first.textContent).toContain("notes:read");
+    const firstDiag = within(first).getByRole("button", { name: "复制诊断信息" }).getAttribute("title") ?? "";
+    expect(firstDiag).toContain("callId=call-1");
+    expect(firstDiag).toContain("agentId=agent-1");
+    expect(firstDiag).toContain("sessionId=sess-1");
     expect(within(first).getByTestId("capability-grant-countdown-crq_ui_request_0001").textContent).toMatch(/剩余 \d+ 秒/);
     expect(dialog.textContent).not.toContain("sk-ui-secret");
     expect(dialog.textContent).not.toContain("grt_secret_123");
