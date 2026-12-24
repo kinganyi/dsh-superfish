@@ -7557,7 +7557,8 @@ export class SuperfishEngine {
         ],
       );
     } catch (err) {
-      return errResult("MOUNT_FAILED", err instanceof Error ? err.message : String(err));
+      // [local-wiring-do-not-merge] propagate coded storage failures (FUNCTION_NOT_PUBLISHED).
+      return errResult(errorCodeOf(err) ?? "MOUNT_FAILED", err instanceof Error ? err.message : String(err));
     }
   }
 
