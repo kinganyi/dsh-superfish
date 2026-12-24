@@ -42,40 +42,58 @@ export interface CredentialAssignmentOptions {
 
 const SEP_STRONG = /["']?[ \t]*[=:：][ \t]*(?:\r?\n[ \t]*)?/;
 const SEP_COPULA = /["']?[ \t]*(?:是|为|\bis\b)(?:[ \t]*[=:：])?[ \t]*(?:\r?\n[ \t]*)?/;
-const VALUE = /(?:"[^"\r\n]*"?|'[^'\r\n]*'?|“[^”\r\n]*”?|‘[^’\r\n]*’?|\x60[^\x60\r\n]*\x60?|[^\s"'“‘\x60]+)/;
-// Copulas only take quoted values or a single ASCII graphic run; CJK prose after a copula
-// therefore never matches at all, instead of being swallowed and later rejected.
-const COPULA_VALUE_STRICT = /(?:"[^"\r\n]*"?|'[^'\r\n]*'?|“[^”\r\n]*”?|‘[^’\r\n]*’?|\x60[^\x60\r\n]*\x60?|[\x21-\x7e]+)/;
+const VALUE = /(?:"[^"\r\n]*"?|'[^'\r\n]*'?|“[^”\r\n]*”?|‘[^’\r\n]*’?|\x60[^\x60\r\n]*\x60?|[^\s"'“‘\x60，。；、！？：（）【】《》]+)/;
+// Copulas take quoted values, a single ASCII graphic run, or an unquoted CJK/alnum run
+// (bounded to 64 chars and stopping before whitespace or any sentence punctuation so
+// trailing explanation text such as "，请牢记" is never swallowed).
+const COPULA_VALUE_STRICT = /(?:"[^"\r\n]*"?|'[^'\r\n]*'?|“[^”\r\n]*”?|‘[^’\r\n]*’?|\x60[^\x60\r\n]*\x60?|[\x21-\x7e]+|[\u4e00-\u9fff][\u4e00-\u9fffA-Za-z0-9]{0,63})/;
 const QUOTE_START = /^["'“‘\x60]/;
 const SENTENCE_TAIL = /[.,;:!?]+$/u;
 // Common technical prose like "base64-encoded" / "256-bit" must stay readable.
 const PROSE_TOKEN = /^(?:(?:utf|sha|md|ip|http|tls|ssl|base|oauth|rs|aes|ec|hmac|bcrypt|argon|v)\d+(?:[-_][a-z0-9]+)?|\d+(?:[._-]\d+)*(?:[-_](?:bit|bits|bytes?|chars?|characters?|kb|mb|gb|tb|px|ms|secs?|seconds?|mins?|minutes?|hours?|days?|weeks?|months?|years?|percent|times?)))$/i;
 
 /**
- * Whether the value after a natural-language copula is clearly a credential rather than
- * prose. Quoted values are always accepted (the quote is an explicit assignment marker).
- * Unquoted values need to be ASCII and token-like: 8+ characters with mixed case,
- * letters + digits, or a password-ish symbol (short 6–7 char forms require letters,
- * digits and an uppercase letter). Plain words such as "invalid", "required",
- * "密码是用于登录的" (CJK) and "the token is base64-encoded" are left alone.
+ * Non-secret placeholder / documentation words that commonly appear after a copula
+ * (`password is required`, `the token is invalid`, `SECRET_KEY is a configuration name`).
+ * Compared case-insensitively; real weak secrets such as `abc123` / `hunter2` are never listed here.
+ */
+const NON_SECRET_WORDS: ReadonlySet<string> = new Set([
+  "true", "false", "null", "nil", "none", "undefined", "yes", "no", "unknown",
+  "example", "placeholder", "required", "invalid", "configuration", "config", "optional",
+  "mandatory", "missing", "empty", "expired", "wrong", "incorrect", "string", "value",
+  "number", "integer", "boolean", "object", "array", "field", "parameter", "param",
+  "setting", "settings", "option", "enabled", "disabled", "needed", "used", "same",
+  "default", "changeme", "change-me", "change_me", "your-password", "your_password",
+  "yourpassword", "template", "variable", "reference", "deprecated", "readonly",
+  "must", "should", "shall", "will", "would", "could", "might", "have", "been",
+  "this", "that", "with", "from", "your", "their", "there", "here", "only", "just",
+]);
+const TEMPLATE_PLACEHOLDER = /^(?:\$\{[^}]*\}|\{\{[^}]*\}\}|<[^>]+>)$/i;
+const CODE_ENV_REFERENCE = /^(?:process\.env|import\.meta\.env|os\.environ|env)\.[A-Za-z_][A-Za-z0-9_]*$/i;
+const DOTTED_IDENTIFIER_PATH = /^[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*)+$/;
+const CJK_PROSE_VALUE = /^(?:否|不|怎么|怎样|如何|什么|谁|哪)|(?:用于|用来|请|设置|意思|的$|[\s\p{P}])/u;
+
+/**
+ * Whether the value after a natural-language copula (`是` / `为` / `is`) is a credential.
+ * The label itself already declares the secret context, so an unquoted value only needs
+ * length >= 4 (>= 3 for CJK runs) and to not be a common placeholder/prose word or code
+ * reference (`process.env.API_KEY`). Quoted values remain accepted from length >= 2.
  */
 export function looksLikeCredentialValue(raw: string): boolean {
   if (QUOTE_START.test(raw)) return raw.length >= 2;
   const value = raw.replace(SENTENCE_TAIL, "");
-  if (value.length < 6 || value.length > 2048 || !/^[\x21-\x7e]+$/.test(value)) return false;
-  if (/^\d+$/.test(value)) return true;
+  if (value.length > 2048) return false;
+  if (TEMPLATE_PLACEHOLDER.test(value)) return false;
+  if (/[^\x21-\x7e]/.test(value)) {
+    if (value.length < 3 || value.length > 64) return false;
+    if (!/^[\u4e00-\u9fffA-Za-z0-9]+$/.test(value)) return false;
+    return !CJK_PROSE_VALUE.test(value);
+  }
+  if (value.length < 4 || !/^[\x21-\x7e]+$/.test(value)) return false;
+  if (NON_SECRET_WORDS.has(value.toLowerCase())) return false;
   if (PROSE_TOKEN.test(value)) return false;
-  const hasLower = /[a-z]/.test(value);
-  const upperCount = (value.match(/[A-Z]/g) ?? []).length;
-  const hasDigit = /\d/.test(value);
-  const hasSymbol = /[^A-Za-z0-9]/.test(value);
-  const hasPasswordSymbol = /[^A-Za-z0-9\-_.]/.test(value);
-  const mixedCase = hasLower && (upperCount >= 2 || (/^[a-z]/.test(value) && upperCount >= 1));
-  if (value.length < 8) return hasDigit && hasLower && upperCount >= 1;
-  if (mixedCase) return true;
-  if (hasDigit && (hasLower || hasSymbol)) return true;
-  if (hasPasswordSymbol && (hasLower || hasDigit)) return true;
-  return false;
+  if (CODE_ENV_REFERENCE.test(value) || DOTTED_IDENTIFIER_PATH.test(value)) return false;
+  return true;
 }
 
 /**
@@ -94,8 +112,17 @@ export function credentialAssignment(label: RegExp, options: CredentialAssignmen
   );
 }
 
-const acceptCredentialAssignment = (match: RegExpExecArray): boolean =>
-  match[2] !== undefined || looksLikeCredentialValue(match[3] ?? "");
+const acceptCredentialAssignment = (match: RegExpExecArray): boolean => {
+  if (match[2] !== undefined) {
+    // Explicit `=` / `:` / `：` assignment: redact even short values, but never rewrite
+    // environment lookups or dotted property references (`apiKey = process.env.API_KEY`).
+    const unquoted = match[2]
+      .replace(/^["'“‘\x60]|["'”’\x60]$/g, "")
+      .replace(/[;,\s，。；]+$/u, "");
+    return !CODE_ENV_REFERENCE.test(unquoted) && !DOTTED_IDENTIFIER_PATH.test(unquoted);
+  }
+  return looksLikeCredentialValue(match[3] ?? "");
+};
 
 /**
  * Basic-auth payloads are base64 credentials. Reject dictionary prose ("Basic authentication")
@@ -119,8 +146,9 @@ export const REDACT_RULES: readonly RedactRule[] = Object.freeze([
   }),
   Object.freeze({
     name: "openai_key",
-    // `sk-…` plus Stripe-style `sk_live_` / `sk_test_` / `rk_live_` secret keys.
-    pattern: /(?:sk-[A-Za-z0-9_-]{20,}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9_-]{16,})/g,
+    // `sk-…` (>=20 suffix chars, excluding hyphenated library words like `sk-learn`/`sk-image`),
+    // `sk-proj-…` / `sk-ant-…` prefixes, plus Stripe-style `sk_live_` / `sk_test_` / `rk_live_` keys.
+    pattern: /(?:\bsk-(?:proj|ant)-[A-Za-z0-9_-]{16,}|\bsk-(?!learn(?:-|$)|image(?:-|$))[A-Za-z0-9_-]{20,}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9_-]{16,})(?![A-Za-z0-9_-])/g,
   }),
   Object.freeze({
     name: "github_token",
@@ -173,7 +201,8 @@ export const REDACT_RULES: readonly RedactRule[] = Object.freeze([
   }),
   Object.freeze({
     name: "bearer_token",
-    pattern: /\bBearer\s+\S{8,}/gi,
+    // Long token payload only: never swallow trailing CJK sentence punctuation or `${VAR}` templates.
+    pattern: /\bBearer[ \t]+(?!\$\{)[A-Za-z0-9._~+/=-]{20,}(?![A-Za-z0-9._~+/=-])/gi,
   }),
   Object.freeze({
     name: "token_env",
@@ -185,6 +214,73 @@ export const REDACT_RULES: readonly RedactRule[] = Object.freeze([
     pattern: credentialAssignment(PASSWORD_LABEL),
     accept: acceptCredentialAssignment,
   }),
+]);
+
+/**
+ * Supplemental P0-08 rules applied by `applyAllRules` after `REDACT_RULES`.
+ * Kept separate from the exported `REDACT_RULES` array so its historical 16-name ordered
+ * contract (asserted by corpus-v3 gates) stays byte-for-byte compatible, while markers
+ * keep the unified `〔已脱敏:<ruleName>〕` shape (also stripped by `presence-redact.ts`).
+ */
+const BARE_KEY_LABEL_SOURCE =
+  "(?<![A-Za-z0-9_])(?:[A-Za-z_][A-Za-z0-9_]*[_-])?(?:api[_-]?key|secret[_-]?key|access[_-]?key|api|key)(?![A-Za-z0-9_])";
+
+const SUPPLEMENTAL_REDACT_RULES: readonly RedactRule[] = Object.freeze([
+  Object.freeze({
+    name: "slack_token",
+    pattern: /\bxox[baprs]-[A-Za-z0-9-]{15,}(?![A-Za-z0-9-])/g,
+  }),
+  Object.freeze({
+    name: "google_api_key",
+    pattern: /\bAIza[0-9A-Za-z_-]{35,}(?![0-9A-Za-z_-])/g,
+  }),
+  Object.freeze({
+    name: "key_api_assignment",
+    pattern: new RegExp(
+      "(?:" + BARE_KEY_LABEL_SOURCE + "[ \\t]*[:=：][ \\t]*[\"']?([A-Za-z0-9_\\-+/=]{16,})"
+        + "|" + BARE_KEY_LABEL_SOURCE + "[ \\t]+([A-Za-z0-9+/]{20,}={0,2})(?![A-Za-z0-9+/=]))",
+      "gi",
+    ),
+    accept: (match: RegExpExecArray) => {
+      // Branch 1 (`=` / `:` / `：` separator) captures group 1; branch 2 (whitespace separator) captures group 2.
+      if (match[1] !== undefined) {
+        const strongValue = match[1];
+        if (/^(.)\1+$/.test(strongValue)) return false;
+        if (/^[a-z]+(?:_[a-z]+)+$/.test(strongValue)) return false;
+        if (/^[a-z]+(?:[A-Z][a-z]+){2,}$/.test(strongValue)) return false;
+        if (NON_SECRET_WORDS.has(strongValue.toLowerCase())) return false;
+        return /\d/.test(strongValue) || /[A-Z]/.test(strongValue) || strongValue.length >= 32;
+      }
+      const spacedValue = match[2] ?? "";
+      if (spacedValue.length < 20) return false;
+      return (/\d/.test(spacedValue) && /[A-Za-z]/.test(spacedValue)) || spacedValue.length >= 32;
+    },
+  }),
+  Object.freeze({
+    name: "labeled_sk_token",
+    // Explicitly labelled `token sk-...` / `密钥 sk-...` (16+ suffix chars): label supplies
+    // the credential context, while bare `sk-` still requires >=20 chars.
+    pattern: /(?<![A-Za-z0-9_])(?:token|api[_-]?key|secret|密钥|令牌)[ \t]+sk-[A-Za-z0-9_-]{16,}(?![A-Za-z0-9_-])/gi,
+  }),
+  Object.freeze({
+    name: "password_space",
+    // Space-separated password notation (`密码 hunter2`, `password abc123`): ASCII tokens
+    // of 4–64 chars, excluding placeholder words; CJK prose after a space is never swallowed.
+    pattern: new RegExp(
+      "(?<![A-Za-z0-9_])(?:password|passwd|pwd|密码|口令)(?![A-Za-z0-9_])[ \\t]+"
+        + "([A-Za-z0-9_~!@#$%^&*+=-]{4,64})(?![A-Za-z0-9_~!@#$%^&*+=-])",
+      "gi",
+    ),
+    accept: (match: RegExpExecArray) => {
+      const val = match[1] ?? "";
+      return !NON_SECRET_WORDS.has(val.toLowerCase()) && !PROSE_TOKEN.test(val);
+    },
+  }),
+]);
+
+const ALL_ACTIVE_RULES: readonly RedactRule[] = Object.freeze([
+  ...REDACT_RULES,
+  ...SUPPLEMENTAL_REDACT_RULES,
 ]);
 
 export interface RedactCorpusResult {
@@ -206,7 +302,7 @@ function applyAllRules(input: string): {
   let redactedCount = 0;
   const matchedRules: string[] = [];
 
-  for (const rule of REDACT_RULES) {
+  for (const rule of ALL_ACTIVE_RULES) {
     // Clone RegExp per invocation so `lastIndex` never leaks across calls.
     const re = new RegExp(rule.pattern.source, rule.pattern.flags);
     let ruleHits = 0;
@@ -236,11 +332,11 @@ function applyAllRules(input: string): {
 }
 
 /**
- * Redacts raw corpus segment text through all 11 rules and enforces max length.
+ * Redacts raw corpus segment text through the ordered credential rules and enforces max length.
  *
  * Order of operations (strictly preserved for auditability):
  *  1. Compute `rawSha256 = sha256Hex(raw)` over the original unredacted string.
- *  2. Run all 11 ordered redaction rules, counting hits and recording matched rule names.
+ *  2. Run the ordered redaction rules, counting hits and recording matched rule names.
  *  3. If `maxChars > 0` and text exceeds `maxChars`, truncate and mark `truncated = true`.
  *  4. Compute `storedSha256 = sha256Hex(storedText)` over the final persisted string.
  */
@@ -286,4 +382,73 @@ export function redactMetaString(
     return text.slice(0, effectiveMax);
   }
   return text;
+}
+
+/**
+ * Unified credential detection for admission gates: returns true only when at least one
+ * unredacted credential is present. Already-redacted markers (`〔已脱敏:...〕`) do not match,
+ * so text that passed through `redactCorpusText` is idempotently clean.
+ */
+export function containsUnredactedCredential(text: string): boolean {
+  if (typeof text !== "string" || text.length === 0) return false;
+  return applyAllRules(text).redactedCount > 0;
+}
+
+export interface RedactTextOptions {
+  readonly maxChars?: number;
+  readonly pii?: "off" | "mask";
+}
+
+/**
+ * Extended entry point (additive export; `redactCorpusText` signature stays untouched).
+ * `pii: 'mask'` additionally masks mainland mobile numbers, 18-digit IDs and bank-card
+ * numbers while keeping the first/last digits for recognition; emails are left readable.
+ * Cold-start prompts sent to external models can opt into `pii: 'mask'`.
+ */
+export function redactTextWithOptions(raw: string, options: RedactTextOptions = {}): RedactCorpusResult {
+  const rawSha256 = sha256Hex(raw);
+  const base = applyAllRules(raw);
+  let text = base.text;
+  let redactedCount = base.redactedCount;
+  const matchedRules = [...base.matchedRules];
+
+  if (options.pii === "mask") {
+    const piiRules: ReadonlyArray<{ readonly name: string; readonly re: RegExp; readonly mask: (p1: string, p2: string) => string }> = [
+      { name: "pii_id_card", re: /(?<![A-Za-z0-9])(\d{6})\d{8}(\d{3}[\dXx])(?![A-Za-z0-9])/g, mask: (p1, p2) => `${p1}********${p2}` },
+      { name: "pii_mobile", re: /(?<![A-Za-z0-9])(1[3-9]\d)\d{4}(\d{4})(?![A-Za-z0-9])/g, mask: (p1, p2) => `${p1}****${p2}` },
+      { name: "pii_bank_card", re: /(?<![A-Za-z0-9])(\d{4})\d{8,11}(\d{4})(?![A-Za-z0-9])/g, mask: (p1, p2) => `${p1}********${p2}` },
+    ];
+    for (const rule of piiRules) {
+      const re = new RegExp(rule.re.source, rule.re.flags);
+      let hits = 0;
+      text = text.replace(re, (_full: string, p1: string, p2: string) => {
+        hits += 1;
+        return rule.mask(p1, p2);
+      });
+      if (hits > 0) {
+        redactedCount += hits;
+        matchedRules.push(rule.name);
+      }
+    }
+  }
+
+  const effectiveMax =
+    options.maxChars !== undefined && Number.isFinite(options.maxChars) && options.maxChars > 0
+      ? Math.floor(options.maxChars)
+      : 0;
+  let storedText = text;
+  let truncated = false;
+  if (effectiveMax > 0 && storedText.length > effectiveMax) {
+    storedText = storedText.slice(0, effectiveMax);
+    truncated = true;
+  }
+  return {
+    storedText,
+    rawSha256,
+    storedSha256: sha256Hex(storedText),
+    chars: storedText.length,
+    redactedCount,
+    matchedRules,
+    truncated,
+  };
 }
