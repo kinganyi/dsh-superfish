@@ -7,7 +7,7 @@
  */
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createHash } from "node:crypto";
-import { copyFileSync, existsSync, mkdtempSync, rmSync, statSync } from "node:fs";
+import { copyFileSync, existsSync, mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { IncomingMessage, ServerResponse } from "node:http";
@@ -27,14 +27,16 @@ const ROOT_TMP = mkdtempSync(join(tmpdir(), "sf-s1-art-"));
 const MEDIA_DIR = join(ROOT_TMP, "seed-media");
 const TEMPLATE_DB_PATH = join(ROOT_TMP, "template-control.sqlite");
 const cleanupTasks: Array<() => void> = [];
+const CONTROL_SQL_FILES = readdirSync(new URL("../src/storage/migrations/control", import.meta.url)).filter((name) => /^\d+_.+\.sql$/.test(name));
+const CONTROL_MAX_VERSION = Math.max(...CONTROL_SQL_FILES.map((name) => Number.parseInt(name, 10)));
 
 beforeAll(() => {
   // One-off warm-up: ffmpeg testsrc generation (42s 1280x720) takes several seconds once.
   ensureSampleMedia(MEDIA_DIR);
-  // One migrated control DB template (51 formal migrations), copied per sandbox test.
+  // One migrated control DB template (all formal migrations), copied per sandbox test.
   const template = openSqlite(TEMPLATE_DB_PATH);
   const migrated = ensureMigrations(template, "control");
-  expect(migrated.version).toBe(51);
+  expect(migrated.version).toBe(CONTROL_MAX_VERSION);
   template.exec("PRAGMA wal_checkpoint(TRUNCATE);");
   template.close();
 }, 180_000);

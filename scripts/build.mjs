@@ -177,12 +177,30 @@ function copyAvatarAclProbe() {
 const avatarAclProbeArtifact = copyAvatarAclProbe();
 console.log("copied avatar ACL probe into lib/avatar-acl-probe.ps1");
 
+// v3.0 Gate-Sample: cold-start onboarding scanner is a self-contained worker_threads script
+// (not TS-compiled) copied verbatim to lib/host/assets/ — resolveOnboardingScannerPath() looks
+// for lib/host/assets/onboarding-scanner.mjs in the built layout.
+function copyOnboardingScanner() {
+  const src = join(PLUGIN_DIR, "src", "host", "assets", "onboarding-scanner.mjs");
+  const dst = join(LIB, "host", "assets", "onboarding-scanner.mjs");
+  if (!existsSync(src) || statSync(src).size === 0) {
+    throw new Error(`build: onboarding scanner source is missing or empty: ${src}`);
+  }
+  mkdirSync(dirname(dst), { recursive: true });
+  copyFileSync(src, dst);
+  if (statSync(dst).size === 0) throw new Error(`build: copied onboarding scanner is 0 bytes: ${dst}`);
+  return "host/assets/onboarding-scanner.mjs";
+}
+const onboardingScannerArtifact = copyOnboardingScanner();
+console.log("copied onboarding scanner into lib/host/assets/onboarding-scanner.mjs");
+
 // `test-exports.js` is a non-shipped build artifact (pure client helpers for verification
 // suites). It is fingerprinted like every other artifact so a stale test build cannot pass.
 const artifactNames = [
   "index.js", "client.js", "index.d.ts", "corpus-worker.js", "test-exports.js",
   stationWorkerArtifact, avatarWorkerArtifact, avatarBridgeMcpArtifact, avatarCanaryAdapterArtifact,
   avatarAclProbeArtifact,
+  onboardingScannerArtifact,
   ...copiedMigrations,
 ];
 const sourceFp = sourceTreeFingerprint(PLUGIN_DIR);

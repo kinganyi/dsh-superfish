@@ -55,6 +55,7 @@ const avatarWorkerPath = join(LIB, "avatar-worker-v2.mjs");
 const avatarBridgePath = join(LIB, "avatar-bridge-mcp.mjs");
 const avatarCanaryPath = join(LIB, "avatar-canary-adapter.mjs");
 const avatarAclProbePath = join(LIB, "avatar-acl-probe.ps1");
+const onboardingScannerPath = join(LIB, "host", "assets", "onboarding-scanner.mjs");
 const testExportsPath = join(LIB, "test-exports.js");
 
 check("lib/index.js exists & non-empty", sizeOf(hostPath) > 0, `size=${sizeOf(hostPath)}`);
@@ -66,9 +67,10 @@ check("lib/avatar-worker-v2.mjs exists & non-empty", sizeOf(avatarWorkerPath) > 
 check("lib/avatar-bridge-mcp.mjs exists & non-empty", sizeOf(avatarBridgePath) > 0, `size=${sizeOf(avatarBridgePath)}`);
 check("lib/avatar-canary-adapter.mjs exists & non-empty", sizeOf(avatarCanaryPath) > 0, `size=${sizeOf(avatarCanaryPath)}`);
 check("lib/avatar-acl-probe.ps1 exists & non-empty", sizeOf(avatarAclProbePath) > 0, `size=${sizeOf(avatarAclProbePath)}`);
+check("lib/host/assets/onboarding-scanner.mjs exists & non-empty", sizeOf(onboardingScannerPath) > 0, `size=${sizeOf(onboardingScannerPath)}`);
 check("lib/test-exports.js (non-shipped test artifact) exists & non-empty", sizeOf(testExportsPath) > 0, `size=${sizeOf(testExportsPath)}`);
 
-// The full shipped migration set (64 SQL files / 3 databases: control 51, memory 9, corpus 4). Every one of these MUST be present
+// The full shipped migration set (67 SQL files / 3 databases: control 54, memory 9, corpus 4). Every one of these MUST be present
 // in `lib/migrations/` — a missing file silently degrades a fresh install to an older schema, so
 // this list is part of the artifact fingerprint contract, not a convenience.
 const requiredMigrations = [
@@ -123,6 +125,9 @@ const requiredMigrations = [
   "migrations/control/0049_v64_ai_tasks_attempts_lease.sql",
   "migrations/control/0050_v65_outbound_consume_and_revoke.sql",
   "migrations/control/0051_v66_legacy_open_grant_cutover.sql",
+  "migrations/control/0052_v67_sample1_artifact_tables.sql",
+  "migrations/control/0053_v68_sample2_forward_provisioning_tables.sql",
+  "migrations/control/0054_v69_one_self_onboarding_tables.sql",
   "migrations/memory/0001_v21_memory.sql",
   "migrations/memory/0002_v23_memory_hardening.sql",
   "migrations/memory/0003_v24_memory_sharing.sql",
@@ -137,8 +142,8 @@ const requiredMigrations = [
   "migrations/corpus/0004_v26_perf_indexes.sql",
   "migrations/corpus/0005_v35_tool_stats_json_guard.sql",
 ];
-// The build-artifact contract is exactly: 10 build outputs (9 shipped runtime + 1 non-shipped
-// test-exports artifact) + 64 SQL migrations = 74 files.
+// The build-artifact contract is exactly: 11 build outputs (10 shipped runtime + 1 non-shipped
+// test-exports artifact) + 67 SQL migrations = 78 files.
 // `lib/build-stamp.json` (the manifest) and source maps are build metadata rather than independently
 // shipped runtime artifacts, so they stay outside this set. The generated tsconfig lives in the
 // git-ignored `.tmp/` directory (it embeds machine-specific absolute `typeRoots`), never in `lib/`.
@@ -152,18 +157,19 @@ const requiredBuildArtifacts = [
   "avatar-bridge-mcp.mjs",
   "avatar-canary-adapter.mjs",
   "avatar-acl-probe.ps1",
+  "host/assets/onboarding-scanner.mjs",
   "test-exports.js",
 ];
 const requiredArtifacts = [...requiredBuildArtifacts, ...requiredMigrations];
 check(
-  "build-artifact manifest is complete (74 files: 10 build outputs + 64 SQL migrations)",
-  requiredArtifacts.length === 74 && new Set(requiredArtifacts).size === 74,
+  "build-artifact manifest is complete (78 files: 11 build outputs + 67 SQL migrations)",
+  requiredArtifacts.length === 78 && new Set(requiredArtifacts).size === 78,
   `manifest lists ${String(requiredArtifacts.length)} entries / ${String(new Set(requiredArtifacts).size)} unique`,
 );
 check(
-  "shipped migration manifest is complete (64 SQL files)",
-  requiredMigrations.length === 64,
-  `expected 64 migrations, manifest lists ${String(requiredMigrations.length)}`,
+  "shipped migration manifest is complete (67 SQL files)",
+  requiredMigrations.length === 67,
+  `expected 67 migrations, manifest lists ${String(requiredMigrations.length)}`,
 );
 for (const m of requiredMigrations) {
   check(`lib/${m} exists & non-empty`, sizeOf(join(LIB, m)) > 0);
@@ -203,6 +209,7 @@ const avatarBridgeText = existsSync(avatarBridgePath) ? readFileSync(avatarBridg
 const avatarCanaryText = existsSync(avatarCanaryPath) ? readFileSync(avatarCanaryPath, "utf8") : "";
 const avatarAclProbeBuf = existsSync(avatarAclProbePath) ? readFileSync(avatarAclProbePath) : Buffer.alloc(0);
 const avatarAclProbeText = avatarAclProbeBuf.toString("utf8");
+const onboardingScannerText = existsSync(onboardingScannerPath) ? readFileSync(onboardingScannerPath, "utf8") : "";
 const testExportsText = existsSync(testExportsPath) ? readFileSync(testExportsPath, "utf8") : "";
 const dtsText = existsSync(dtsPath) ? readFileSync(dtsPath, "utf8") : "";
 
@@ -281,6 +288,12 @@ check(
   && avatarWorkerText.includes("AVATAR_WORKER_CAPABILITIES")
   && !avatarWorkerText.includes("from \"../")
   && !avatarWorkerText.includes("from '../"),
+);
+check(
+  "onboarding-scanner asset is standalone worker ESM exporting scanOnboardingSessions",
+  /\bexport\b/.test(onboardingScannerText)
+  && onboardingScannerText.includes("scanOnboardingSessions")
+  && onboardingScannerText.includes("worker_threads"),
 );
 
 check(
@@ -366,7 +379,7 @@ if (!existsSync(STAMP_PATH)) {
   );
   const unexpectedArtifacts = stampedKeys.filter((name) => !expectedSet.has(name)).sort();
   check(
-  "build-stamp artifact manifest equals the full 74-file build-artifact set",
+  "build-stamp artifact manifest equals the full 78-file build-artifact set",
     missingArtifacts.length === 0 && unexpectedArtifacts.length === 0 && stampedKeys.length === requiredArtifacts.length,
     `missing=[${missingArtifacts.join(", ")}] unexpected=[${unexpectedArtifacts.join(", ")}] stamped=${String(stampedKeys.length)}`,
   );

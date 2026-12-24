@@ -413,14 +413,14 @@ describe("WP10 cold-start B — preview and persistent ingest ledger", () => {
   });
 });
 
-describe("WP10 schema handoff draft", () => {
-  it("migration-handoff/wp10 sql draft applies idempotently on a fresh control DB and ensureSelfAndOnboardingSchema is repeatable", () => {
+describe("WP10 schema handoff draft (promoted to formal 0054)", () => {
+  it("formal 0054 one-self/onboarding SQL applies idempotently on a fresh control DB and ensureSelfAndOnboardingSchema is repeatable", () => {
     const dir = mkdtempSync(join(tmpdir(), "sf3-wp10-sqldraft-"));
     cleanups.push(() => { try { rmSync(dir, { recursive: true, force: true, maxRetries: 6, retryDelay: 20 }); } catch { /* ignore */ } });
     const db = openSqlite(join(dir, "control.sqlite"));
     cleanups.push(() => { try { db.close(); } catch { /* ignore */ } });
     ensureMigrations(db, "control");
-    const path = join(process.cwd(), "migration-handoff", "wp10", "0052-s3-one-self-onboarding.sql.draft");
+    const path = join(process.cwd(), "src", "storage", "migrations", "control", "0054_v69_one_self_onboarding_tables.sql");
     expect(existsSync(path)).toBe(true);
     const sql = readFileSync(path, "utf8");
     db.exec(sql);
