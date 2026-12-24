@@ -743,35 +743,94 @@ export async function streamLlmText(
   }
 }
 
-/**
- * Extracts a plain JSON object from raw LLM text (strips ```json fences and falls back to outermost `{...}`).
- */
-export function extractJsonObject(rawText: string): Record<string, unknown> | null {
-  const trimmed = rawText.trim();
-  if (!trimmed) return null;
-  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  const candidate = fenced ? fenced[1]!.trim() : trimmed;
+function tryParsePlainJsonObject(text: string): Record<string, unknown> | null {
   try {
-    const parsed = JSON.parse(candidate) as unknown;
+    const parsed = JSON.parse(text) as unknown;
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
       return parsed as Record<string, unknown>;
     }
   } catch {
-    // fallback to outermost braces extraction
+    // not a standalone JSON object
   }
-  const firstBrace = candidate.indexOf("{");
-  const lastBrace = candidate.lastIndexOf("}");
-  if (firstBrace >= 0 && lastBrace > firstBrace) {
-    try {
-      const parsed = JSON.parse(candidate.slice(firstBrace, lastBrace + 1)) as unknown;
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        return parsed as Record<string, unknown>;
+  return null;
+}
+
+/**
+ * Finds the first complete balanced `{...}` span that parses as a plain JSON object.
+ * Tracks JSON string state and `\` escapes so braces inside string values (for example a
+ * `body` containing `{functionName}` templates) never unbalance the span. Falls back from a
+ * non-JSON outer `{` to nested `{` starts so wrappers with non-JSON text still yield the inner object.
+ */
+function extractBalancedJsonObject(text: string): Record<string, unknown> | null {
+  for (let start = 0; start < text.length; start += 1) {
+    if (text[start] !== "{") continue;
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    for (let i = start; i < text.length; i += 1) {
+      const ch = text[i]!;
+      if (inString) {
+        if (escaped) {
+          escaped = false;
+        } else if (ch === "\\") {
+          escaped = true;
+        } else if (ch === '"') {
+          inString = false;
+        }
+        continue;
       }
-    } catch {
-      return null;
+      if (ch === '"') {
+        inString = true;
+      } else if (ch === "{") {
+        depth += 1;
+      } else if (ch === "}") {
+        depth -= 1;
+        if (depth <= 0) {
+          if (depth === 0) {
+            const candidate = text.slice(start, i + 1);
+            const parsed = tryParsePlainJsonObject(candidate);
+            if (parsed) return parsed;
+          }
+          break;
+        }
+      }
     }
   }
   return null;
+}
+
+/**
+ * Extracts a JSON object from raw LLM text without loosening validation:
+ *  1. Direct `JSON.parse` on the trimmed text;
+ *  2. Markdown code fences (prioritizing ```json, then untagged, then other fences, never stopping
+ *     at a non-JSON leading fence);
+ *  3. String-aware balanced `{...}` spans over the full text (handles prose before/after JSON).
+ * Only objects that genuinely pass `JSON.parse` are returned; malformed/truncated output returns null.
+ */
+export function extractJsonObject(rawText: string): Record<string, unknown> | null {
+  const trimmed = rawText.trim();
+  if (!trimmed) return null;
+
+  const direct = tryParsePlainJsonObject(trimmed);
+  if (direct) return direct;
+
+  const fences: Array<{ rank: number; body: string }> = [];
+  const fenceRe = /```([a-zA-Z0-9_-]*)\s*([\s\S]*?)```/g;
+  let match: RegExpExecArray | null;
+  while ((match = fenceRe.exec(trimmed)) !== null) {
+    const lang = (match[1] ?? "").toLowerCase();
+    const body = (match[2] ?? "").trim();
+    if (!body) continue;
+    const rank = lang === "json" || lang === "jsonc" ? 0 : lang === "" ? 1 : 2;
+    fences.push({ rank, body });
+  }
+  fences.sort((a, b) => a.rank - b.rank);
+  for (const fence of fences) {
+    const inFence = tryParsePlainJsonObject(fence.body) ?? extractBalancedJsonObject(fence.body);
+    if (inFence) return inFence;
+  }
+
+  return extractBalancedJsonObject(trimmed);
 }
 
 /**

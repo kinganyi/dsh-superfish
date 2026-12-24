@@ -2,6 +2,7 @@
  * DecisionHub Evolution, High-Risk Approvals & Analysis Batches HTTP Routes
  * (`src/host/routes/evolution-analysis-routes.ts`).
  */
+import { isRegisteredAiTaskKind } from "../../app/ai-task-worker.ts";
 import { normalizeScopeIdZh } from "../../app/llm-runtime-helper.ts";
 import {
   isAnalysisAutoRunGroupKind,
@@ -184,9 +185,17 @@ export async function tryHandleEvolutionAnalysisRoutes(rctx: RouteContext): Prom
     const parsedBody = await rctx.readJsonBodyOrReply();
     if (!parsedBody) return true;
     const b = parsedBody.body;
+    const rawKind: unknown = b.kind === undefined ? "judge" : b.kind;
+    if (!isRegisteredAiTaskKind(rawKind)) {
+      rctx.sendJson(400, false, null, {
+        code: "AI_TASK_KIND_UNREGISTERED",
+        message: "不支持的后台任务类型",
+      });
+      return true;
+    }
     await rctx.respondDomain(
       deps.engine.enqueueAiTask({
-        kind: String(b.kind ?? "judge"),
+        kind: rawKind,
         scope: typeof b.scope === "string" ? b.scope : "global",
         payload: (b.payload && typeof b.payload === "object" ? b.payload : {}) as Record<string, unknown>,
         estimateUnits: typeof b.estimateUnits === "number" ? b.estimateUnits : 1,

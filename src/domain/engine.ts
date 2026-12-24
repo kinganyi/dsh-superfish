@@ -10577,6 +10577,13 @@ export class SuperfishEngine {
 
   enqueueAiTask(params: Parameters<StoragePort["enqueueAiTask"]>[0]): DomainResult<ReturnType<StoragePort["enqueueAiTask"]>> {
     try {
+      // P0-11 local wiring guard (PM replays at integration; canonical predicate is
+      // isRegisteredAiTaskKind in src/app/ai-task-worker.ts — kept literal here because
+      // boundary-check forbids domain -> app imports).
+      const registeredKinds: readonly string[] = ["judge", "taste_distill", "admission_judge", "function_draft"];
+      if (typeof params.kind !== "string" || !registeredKinds.includes(params.kind)) {
+        return errResult("AI_TASK_KIND_UNREGISTERED", `AI_TASK_KIND_UNREGISTERED: ${String(params.kind).slice(0, 120)}`);
+      }
       const task = this.storage.enqueueAiTask(params);
       return okResult(task, [{ kind: "schedule_ai_task", taskId: task.taskId, taskKind: task.kind }]);
     } catch (err) {

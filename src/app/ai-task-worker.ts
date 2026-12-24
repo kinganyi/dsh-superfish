@@ -15,7 +15,9 @@
 import type { FunctionProposalKind, FunctionStepDraft } from "../domain/bots-functions.ts";
 import { parseJudgeVerdict, type JudgeVerdict } from "../domain/decision-evolution.ts";
 import type { EngineForWorker } from "../domain/engine.ts";
+import { nextId, nowIso } from "../domain/ids.ts";
 import type { Effect } from "../domain/types.ts";
+import { inImmediateTx, type SqlDatabase } from "../storage/sqlite-engine.ts";
 import type { EffectsOutbox } from "./effects-outbox.ts";
 import {
   createCombinedAbortSignal,
@@ -89,6 +91,63 @@ export interface AiTaskHandler<TParsed = unknown> {
 }
 
 const DEFAULT_STREAM_TIMEOUT_MS = 60_000;
+export const DEFAULT_AI_TASK_CONCURRENCY = 3;
+export const MAX_AI_TASK_CONCURRENCY = 16;
+export const DEFAULT_AI_TASK_LEASE_TTL_MS = 180_000;
+export const MAX_AI_TASK_ATTEMPTS = 3;
+export const FUNCTION_DRAFT_MAX_TOKENS = 4096;
+export const AI_TASK_KIND_UNREGISTERED_CODE = "AI_TASK_KIND_UNREGISTERED" as const;
+export const AI_TASK_KIND_UNREGISTERED_PARK_REASON = "kind_unregistered" as const;
+export const AI_TASK_ATTEMPTS_PARK_REASON = "attempts_exceeded" as const;
+
+/**
+ * Closed built-in whitelist of `sf_ai_tasks.kind` values backed by real business handlers.
+ * - `judge`: general DecisionHub judge (default of `POST /evolution/tasks/enqueue`, internal callers).
+ * - `taste_distill`: edit-adopt preference distillation.
+ * - `admission_judge`: owner-authorized AI memory admission judgment.
+ * - `function_draft`: function revision drafting (produces `proposed` only, never auto-publishes).
+ *
+ * Never add a placeholder kind here without a dedicated handler: unknown kinds must fail closed.
+ */
+export const REGISTERED_AI_TASK_KINDS: readonly string[] = Object.freeze([
+  "judge",
+  "taste_distill",
+  "admission_judge",
+  "function_draft",
+]);
+
+export function isRegisteredAiTaskKind(kind: unknown): kind is string {
+  return typeof kind === "string" && REGISTERED_AI_TASK_KINDS.includes(kind);
+}
+
+export interface AiTaskKindUnregisteredError extends Error {
+  readonly code: typeof AI_TASK_KIND_UNREGISTERED_CODE;
+  readonly taskKind: string;
+}
+
+export function createAiTaskKindUnregisteredError(kind: unknown): AiTaskKindUnregisteredError {
+  const taskKind = typeof kind === "string" ? kind.slice(0, 120) : `(${typeof kind})`;
+  const err = new Error(`${AI_TASK_KIND_UNREGISTERED_CODE}: ${taskKind}`) as AiTaskKindUnregisteredError & {
+    code: string;
+  };
+  err.code = AI_TASK_KIND_UNREGISTERED_CODE;
+  Object.defineProperty(err, "taskKind", { value: taskKind, enumerable: false });
+  return err;
+}
+
+export function isAiTaskKindUnregisteredError(err: unknown): err is AiTaskKindUnregisteredError {
+  return Boolean(
+    err
+    && typeof err === "object"
+    && (err as { code?: unknown }).code === AI_TASK_KIND_UNREGISTERED_CODE,
+  );
+}
+
+export function assertRegisteredAiTaskKind(kind: unknown): asserts kind is string {
+  if (!isRegisteredAiTaskKind(kind)) {
+    throw createAiTaskKindUnregisteredError(kind);
+  }
+}
 
 const DEFAULT_JUDGE_SYSTEM_PROMPT =
   "你是 SuperFish 进化评审助手。scopeId 请使用简洁中文领域名（如「通用经验」「AI漫剧」「软件研发」「内容运营」「个人偏好」，或沿用输入指定的职能/领域标识），严禁随意输出英文 general。" +
@@ -113,6 +172,7 @@ const ADMISSION_JUDGE_SYSTEM_PROMPT =
 const FUNCTION_DRAFT_SYSTEM_PROMPT =
   "你是 SuperFish 职能修订起草助手。请结合给定职能的当前版本正文、步骤、边界（covers / doesNotCover）、修订动机（whyChange）以及相关活跃记忆，起草一份高质量的职能修订草案（仅进入 proposed 待审态，绝不宣称已发布）。" +
   "必须输出非空 prediction 对象（包含预期改善效果与可观测指标）。" +
+  "正文须输出完整修订稿而非局部片段，且不要写入完整提交哈希、连续 32 位以上十六进制串或形似密钥的字符串，引用版本请用简短编号或日期。" +
   "必须仅输出严格 JSON（不要输出解释性文字）：" +
   '{"body":"修订后的完整职能正文（Markdown）","covers":["覆盖范围1"],"doesNotCover":["明确排除边界1"],"steps":[{"title":"步骤标题","instruction":"具体执行说明","acceptance":"验收标准","evidenceRequired":true}],"whyChange":"本次修订原因","rootCause":"问题根因分析","prediction":{"expectedImpact":"预期收益说明","metrics":["可观测指标1"]}}';
 
@@ -328,7 +388,7 @@ function createFunctionDraftTaskHandler(): AiTaskHandler<ParsedFunctionDraft> {
               revision: fn.revision,
               covers: fn.covers,
               doesNotCover: fn.doesNotCover,
-              body: fn.body.slice(0, 4000),
+              body: fn.body.slice(0, 16_000),
               steps: fn.steps.map((s) => ({
                 ordinal: s.ordinal,
                 title: s.title,
@@ -404,7 +464,7 @@ function createFunctionDraftTaskHandler(): AiTaskHandler<ParsedFunctionDraft> {
         ]
           .filter(Boolean)
           .join("\n\n"),
-        maxTokens: 4096,
+        maxTokens: FUNCTION_DRAFT_MAX_TOKENS,
       };
     },
     parseAndValidate(rawText) {
@@ -604,14 +664,24 @@ function createJudgeTaskHandler(options: {
     buildPrompt: (task) => ({
       system: options.isTasteDistill ? TASTE_DISTILL_SYSTEM_PROMPT : DEFAULT_JUDGE_SYSTEM_PROMPT,
       prompt: buildJudgePrompt(task.kind, task.payload),
-      maxTokens: 1200,
+      maxTokens: options.isTasteDistill ? 2048 : 1200,
     }),
     parseAndValidate: (rawText) => {
-      const parsed = parseJudgeVerdict(rawText);
-      if (!parsed.ok) {
-        return { ok: false, parkReason: "invalid_judge_output", reason: parsed.reason };
+      const direct = parseJudgeVerdict(rawText);
+      if (direct.ok) {
+        return { ok: true, data: direct.verdict };
       }
-      return { ok: true, data: parsed.verdict };
+      // Root-cause fix: `parseJudgeVerdict` alone runs JSON.parse on the whole text / first fence,
+      // so unfenced prose around valid JSON used to false-park as `invalid_judge_output`.
+      // Retry via `extractJsonObject` boundary extraction; genuinely invalid output still parks.
+      const extracted = extractJsonObject(rawText);
+      if (extracted) {
+        const retry = parseJudgeVerdict(JSON.stringify(extracted));
+        if (retry.ok) {
+          return { ok: true, data: retry.verdict };
+        }
+      }
+      return { ok: false, parkReason: "invalid_judge_output", reason: direct.reason };
     },
     commitResult: (engine, task, verdict, route) =>
       commitJudgeVerdict(engine, task, verdict, route, options.isTasteDistill ? "preference" : undefined),
@@ -676,18 +746,26 @@ function createAdmissionJudgeTaskHandler(): AiTaskHandler<AdmissionJudgeVerdict>
 }
 
 export class AiTaskWorker {
+  readonly concurrency: number;
   private readonly engine: EngineForWorker;
   private readonly llm: DshLlmRuntimeLike | null;
   private readonly outbox: EffectsOutbox;
   private readonly agents: DshAgentsRuntimeLike | null;
   private readonly agentDefaultModel: DshAgentDefaultModelLike | null;
   private readonly streamTimeoutMs: number;
+  private readonly leaseTtlMs: number;
+  private readonly maxAttempts: number;
   private readonly handlers = new Map<string, AiTaskHandler>();
   private readonly abortController = new AbortController();
-  private running = false;
+  private readonly slotPromises = new Set<Promise<WorkerTickOutcome>>();
+  private readonly controlDb: SqlDatabase | null;
+  private leaseColumnsPresent = false;
+  private activeSlots = 0;
+  private pendingWake = false;
+  private wakeScheduled = false;
   private disposed = false;
-  private inFlight: Promise<WorkerTickOutcome> | null = null;
   private timer: ReturnType<typeof setInterval> | null = null;
+  private disposeOutboxSubscription: (() => void) | null = null;
 
   constructor(deps: {
     readonly engine: EngineForWorker;
@@ -697,6 +775,11 @@ export class AiTaskWorker {
     readonly agentDefaultModel?: DshAgentDefaultModelLike | null;
     readonly streamTimeoutMs?: number;
     readonly handlers?: readonly AiTaskHandler[];
+    readonly concurrency?: number;
+    readonly controlDb?: SqlDatabase | null;
+    readonly leaseTtlMs?: number;
+    readonly maxAttempts?: number;
+    readonly subscribeOutbox?: boolean;
   }) {
     this.engine = deps.engine;
     this.llm = deps.llm;
@@ -707,8 +790,22 @@ export class AiTaskWorker {
       typeof deps.streamTimeoutMs === "number" && Number.isFinite(deps.streamTimeoutMs) && deps.streamTimeoutMs > 0
         ? deps.streamTimeoutMs
         : DEFAULT_STREAM_TIMEOUT_MS;
+    this.concurrency =
+      typeof deps.concurrency === "number" && Number.isFinite(deps.concurrency)
+        ? Math.min(MAX_AI_TASK_CONCURRENCY, Math.max(1, Math.floor(deps.concurrency)))
+        : DEFAULT_AI_TASK_CONCURRENCY;
+    this.leaseTtlMs =
+      typeof deps.leaseTtlMs === "number" && Number.isFinite(deps.leaseTtlMs) && deps.leaseTtlMs >= 1_000
+        ? Math.floor(deps.leaseTtlMs)
+        : DEFAULT_AI_TASK_LEASE_TTL_MS;
+    this.maxAttempts =
+      typeof deps.maxAttempts === "number" && Number.isFinite(deps.maxAttempts) && deps.maxAttempts >= 1
+        ? Math.floor(deps.maxAttempts)
+        : MAX_AI_TASK_ATTEMPTS;
+    this.controlDb = deps.controlDb !== undefined ? deps.controlDb : resolveEngineControlDb(deps.engine);
 
-    // Built-in strategy handlers (`taste_distill` + Phase C `function_draft`)
+    // Built-in strategy handlers — closed set, never falls back to generic judge.
+    this.registerHandler(createJudgeTaskHandler({ kind: "judge", isTasteDistill: false }));
     this.registerHandler(createJudgeTaskHandler({ kind: "taste_distill", isTasteDistill: true }));
     this.registerHandler(createAdmissionJudgeTaskHandler());
     this.registerHandler(createFunctionDraftTaskHandler());
@@ -717,18 +814,45 @@ export class AiTaskWorker {
         this.registerHandler(h);
       }
     }
+
+    if (deps.subscribeOutbox === true) {
+      this.disposeOutboxSubscription = this.outbox.on("schedule_ai_task", () => {
+        if (this.disposed) return;
+        void this.tick().catch(() => {});
+      });
+    }
+  }
+
+  /** Number of currently occupied concurrency slots. */
+  get runningCount(): number {
+    return this.activeSlots;
+  }
+
+  /** Whether a busy-time wake-up was deferred until a running slot settles. */
+  get hasPendingWake(): boolean {
+    return this.pendingWake;
   }
 
   registerHandler(handler: AiTaskHandler): void {
+    if (!handler || typeof handler.kind !== "string" || handler.kind.trim().length === 0) {
+      throw new Error("AiTaskHandler.kind must be a non-empty string");
+    }
     this.handlers.set(handler.kind, handler);
   }
 
   private resolveHandler(taskKind: string): AiTaskHandler {
-    return this.handlers.get(taskKind) ?? createJudgeTaskHandler({ kind: taskKind, isTasteDistill: false });
+    const handler = this.handlers.get(taskKind);
+    if (!handler) {
+      throw createAiTaskKindUnregisteredError(taskKind);
+    }
+    return handler;
   }
 
   startPolling(intervalMs: number = 15_000): () => void {
     if (this.timer) return () => this.dispose();
+    if (!this.disposed) {
+      this.runMaintenanceSafe();
+    }
     this.timer = setInterval(() => {
       if (this.disposed) return;
       void this.tick().catch(() => {});
@@ -738,52 +862,343 @@ export class AiTaskWorker {
   }
 
   async waitForIdle(): Promise<void> {
-    if (this.inFlight) {
-      try {
-        await this.inFlight;
-      } catch {
-        // ignore
+    for (let round = 0; round < 1_000; round += 1) {
+      const pending = Array.from(this.slotPromises);
+      if (pending.length > 0) {
+        await Promise.allSettled(pending);
+        continue;
       }
+      if (this.activeSlots === 0 && !this.wakeScheduled && !this.pendingWake) {
+        return;
+      }
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
     }
   }
 
-  async tick(): Promise<WorkerTickOutcome> {
-    if (this.running || this.disposed || this.abortController.signal.aborted) {
-      return { status: "idle" };
-    }
-    this.running = true;
-    const runPromise = this.runTickInternal();
-    this.inFlight = runPromise;
+  private effectiveLeaseTtlMs(): number {
+    return Math.max(this.leaseTtlMs, this.streamTimeoutMs + 15_000, 60_000);
+  }
+
+  private hasLeaseColumns(): boolean {
+    if (this.leaseColumnsPresent) return true;
+    if (!this.controlDb) return false;
     try {
-      return await runPromise;
-    } finally {
-      if (this.inFlight === runPromise) {
-        this.inFlight = null;
-      }
-      this.running = false;
+      const rows = this.controlDb.prepare("PRAGMA table_info(sf_ai_tasks)").all();
+      const names = new Set(rows.map((r) => String(r.name ?? "")));
+      this.leaseColumnsPresent = names.has("attempts") && names.has("lease_expires_at");
+    } catch {
+      this.leaseColumnsPresent = false;
+    }
+    return this.leaseColumnsPresent;
+  }
+
+  /**
+   * Crash-lease recovery: moves `running` rows whose `lease_expires_at` has expired back to
+   * `queued` with `attempts + 1`, or to `parked` once attempts reach `maxAttempts` (default 3).
+   * Also handles legacy `lease_expires_at IS NULL` rows older than the lease TTL.
+   * Pure synchronous short SQL transaction; never touches LLM and never throws for missing columns.
+   */
+  recoverExpiredLeases(): { reclaimed: number; parked: number } {
+    const result = { reclaimed: 0, parked: 0 };
+    const db = this.controlDb;
+    if (!db || !this.hasLeaseColumns()) return result;
+
+    try {
+      return inImmediateTx(db, () => {
+        const nowMs = Date.now();
+        const now = nowIso(new Date(nowMs));
+        const staleCutoff = nowIso(new Date(nowMs - this.effectiveLeaseTtlMs()));
+        const rows = db
+          .prepare(
+            `SELECT task_id, kind, attempts
+             FROM sf_ai_tasks
+             WHERE status = 'running'
+               AND (
+                 (lease_expires_at IS NOT NULL AND lease_expires_at <= ?)
+                 OR (lease_expires_at IS NULL AND started_at IS NOT NULL AND started_at < ?)
+               )
+             LIMIT 200`,
+          )
+          .all(now, staleCutoff);
+
+        for (const row of rows) {
+          const taskId = String(row.task_id ?? "");
+          if (!taskId) continue;
+          const nextAttempts = Math.max(0, Number(row.attempts ?? 0)) + 1;
+          if (nextAttempts >= this.maxAttempts) {
+            const updated = db
+              .prepare(
+                `UPDATE sf_ai_tasks
+                 SET status = 'parked', attempts = ?, park_reason = ?, parked_at = ?,
+                     lease_expires_at = NULL, updated_at = ?
+                 WHERE task_id = ? AND status = 'running'`,
+              )
+              .run(nextAttempts, AI_TASK_ATTEMPTS_PARK_REASON, now, now, taskId);
+            if (Number(updated.changes ?? 0) > 0) {
+              this.insertAiPendingRow(
+                db,
+                taskId,
+                String(row.kind || "judge"),
+                AI_TASK_ATTEMPTS_PARK_REASON,
+                { attempts: nextAttempts, maxAttempts: this.maxAttempts },
+                now,
+              );
+              result.parked += 1;
+            }
+          } else {
+            const updated = db
+              .prepare(
+                `UPDATE sf_ai_tasks
+                 SET status = 'queued', attempts = ?, lease_expires_at = NULL, started_at = NULL,
+                     park_reason = NULL, parked_at = NULL, updated_at = ?
+                 WHERE task_id = ? AND status = 'running'`,
+              )
+              .run(nextAttempts, now, taskId);
+            if (Number(updated.changes ?? 0) > 0) {
+              result.reclaimed += 1;
+            }
+          }
+        }
+        return result;
+      });
+    } catch {
+      return { reclaimed: 0, parked: 0 };
     }
   }
 
-  private async runTickInternal(): Promise<WorkerTickOutcome> {
-    // ── Stage 1: short synchronous DB lease & prompt preparation ─────────
-    if (this.disposed) return { status: "idle" };
-    const leaseRes = this.engine.leaseNextAiTask();
-    if (!leaseRes.ok) return { status: "idle", reason: leaseRes.message };
-    if (!leaseRes.data.leased) {
-      if (leaseRes.data.parkedTaskId) {
-        return { status: "parked", taskId: leaseRes.data.parkedTaskId, reason: "budget_exhausted" };
-      }
-      return { status: "idle" };
+  /**
+   * Idempotent backlog sweep: moves `queued` rows whose `kind` is not registered in this worker's
+   * handler registry to `parked` with `park_reason='kind_unregistered'` and an `sf_ai_pending` row.
+   * Re-running never duplicates pending rows (only `status='queued'` rows transition).
+   */
+  sweepUnregisteredBacklog(): number {
+    const db = this.controlDb;
+    if (!db) return 0;
+    const kinds = Array.from(this.handlers.keys());
+    if (kinds.length === 0) return 0;
+    const placeholders = kinds.map(() => "?").join(", ");
+    let count = 0;
+    try {
+      return inImmediateTx(db, () => {
+        const now = nowIso();
+        const rows = db
+          .prepare(
+            `SELECT task_id, kind FROM sf_ai_tasks
+             WHERE status = 'queued' AND kind NOT IN (${placeholders})
+             LIMIT 200`,
+          )
+          .all(...kinds);
+        for (const row of rows) {
+          const taskId = String(row.task_id ?? "");
+          if (!taskId) continue;
+          const updated = db
+            .prepare(
+              `UPDATE sf_ai_tasks
+               SET status = 'parked', park_reason = ?, parked_at = ?, updated_at = ?
+               WHERE task_id = ? AND status = 'queued'`,
+            )
+            .run(AI_TASK_KIND_UNREGISTERED_PARK_REASON, now, now, taskId);
+          if (Number(updated.changes ?? 0) > 0) {
+            this.insertAiPendingRow(
+              db,
+              taskId,
+              String(row.kind || "judge"),
+              AI_TASK_KIND_UNREGISTERED_PARK_REASON,
+              { code: AI_TASK_KIND_UNREGISTERED_CODE, taskKind: String(row.kind ?? "") },
+              now,
+            );
+            count += 1;
+          }
+        }
+        return count;
+      });
+    } catch {
+      return count;
+    }
+  }
+
+  private insertAiPendingRow(
+    db: SqlDatabase,
+    taskId: string,
+    kind: string,
+    reasonCode: string,
+    detail: Record<string, unknown>,
+    createdAt: string,
+  ): void {
+    db
+      .prepare(
+        `INSERT INTO sf_ai_pending (pending_id, task_id, kind, reason_code, detail_json, status, created_at)
+         VALUES (?, ?, ?, ?, ?, 'open', ?)`,
+      )
+      .run(nextId("aiPending"), taskId, kind.trim() || "judge", reasonCode, JSON.stringify(detail), createdAt);
+  }
+
+  private runMaintenanceSafe(): void {
+    try {
+      this.recoverExpiredLeases();
+    } catch {
+      // maintenance is best-effort; per-task fail-closed guards remain authoritative
+    }
+    try {
+      this.sweepUnregisteredBacklog();
+    } catch {
+      // same: never let maintenance break scheduling
+    }
+  }
+
+  private stampLeaseExpiry(taskId: string): void {
+    const db = this.controlDb;
+    if (!db || !this.hasLeaseColumns()) return;
+    try {
+      const expiresAt = nowIso(new Date(Date.now() + this.effectiveLeaseTtlMs()));
+      db
+        .prepare("UPDATE sf_ai_tasks SET lease_expires_at = ? WHERE task_id = ? AND status = 'running'")
+        .run(expiresAt, taskId);
+    } catch {
+      // best-effort bookkeeping; never blocks Stage 2 execution
+    }
+  }
+
+  private clearSettledLeaseExpiry(taskId: string): void {
+    const db = this.controlDb;
+    if (!db || !this.hasLeaseColumns()) return;
+    try {
+      db
+        .prepare("UPDATE sf_ai_tasks SET lease_expires_at = NULL WHERE task_id = ? AND status <> 'running'")
+        .run(taskId);
+    } catch {
+      // best-effort bookkeeping; reclaim SQL also filters by status='running'
+    }
+  }
+
+  /**
+   * Non-blocking pool tick:
+   *  - Synchronously runs short DB maintenance, then fills up to `concurrency` free slots.
+   *  - Resolves with the first dispatched task's `WorkerTickOutcome` (legacy single-task contract).
+   *  - When pool is full, sets `pendingWake = true` and resolves `{ status: "idle" }` immediately;
+   *    completion callbacks (`finally`) immediately re-dispatch without losing tail tasks.
+   */
+  tick(): Promise<WorkerTickOutcome> {
+    if (this.disposed || this.abortController.signal.aborted) {
+      return Promise.resolve({ status: "idle" });
     }
 
-    const task = leaseRes.data.leased;
-    const handler = this.resolveHandler(task.kind);
+    this.runMaintenanceSafe();
+
+    const dispatched: Array<Promise<WorkerTickOutcome>> = [];
+    let firstBudgetParked: WorkerTickOutcome | null = null;
+    let firstLeaseError: string | null = null;
+    let iterations = 0;
+
+    while (!this.disposed && this.activeSlots < this.concurrency && iterations < 128) {
+      iterations += 1;
+      const leaseRes = this.engine.leaseNextAiTask({ staleLeaseMs: this.effectiveLeaseTtlMs() });
+      if (!leaseRes.ok) {
+        firstLeaseError ??= leaseRes.message;
+        break;
+      }
+      const task = leaseRes.data.leased;
+      if (!task) {
+        if (leaseRes.data.parkedTaskId) {
+          // Budget-parked row no longer occupies `queued`; keep leasing so one oversized task
+          // never starves healthy tasks queued behind it (each loop shrinks `queued` by >=1).
+          firstBudgetParked ??= {
+            status: "parked",
+            taskId: leaseRes.data.parkedTaskId,
+            reason: "budget_exhausted",
+          };
+          continue;
+        }
+        break;
+      }
+      dispatched.push(this.startSlot(task));
+    }
+
+    if (dispatched.length > 0) {
+      this.pendingWake = false;
+      return dispatched[0]!;
+    }
+    if (this.activeSlots >= this.concurrency) {
+      this.pendingWake = true;
+      return Promise.resolve({ status: "idle" });
+    }
+    if (firstBudgetParked) return Promise.resolve(firstBudgetParked);
+    if (firstLeaseError !== null) return Promise.resolve({ status: "idle", reason: firstLeaseError });
+    return Promise.resolve({ status: "idle" });
+  }
+
+  private startSlot(task: LeasedAiTask): Promise<WorkerTickOutcome> {
+    this.activeSlots += 1;
+    this.stampLeaseExpiry(task.taskId);
+    const core = (async (): Promise<WorkerTickOutcome> => {
+      try {
+        return await this.executeLeasedTask(task);
+      } catch (err) {
+        if (this.disposed || this.abortController.signal.aborted) {
+          return { status: "idle", taskId: task.taskId, reason: "worker_disposed" };
+        }
+        const unregistered = isAiTaskKindUnregisteredError(err);
+        const reasonCode = unregistered ? AI_TASK_KIND_UNREGISTERED_PARK_REASON : "worker_task_exception";
+        try {
+          this.engine.parkAiTask(task.taskId, reasonCode, {
+            code: unregistered ? AI_TASK_KIND_UNREGISTERED_CODE : "WORKER_TASK_EXCEPTION",
+            message: err instanceof Error ? err.message : String(err),
+          });
+          this.clearSettledLeaseExpiry(task.taskId);
+        } catch {
+          // parking failure must never escape the slot wrapper
+        }
+        return { status: "parked", taskId: task.taskId, reason: reasonCode };
+      }
+    })();
+    const slotsRef: { current: Promise<WorkerTickOutcome> | null } = { current: null };
+    const slotPromise = core.finally(() => {
+      this.activeSlots -= 1;
+      if (slotsRef.current) this.slotPromises.delete(slotsRef.current);
+      this.onSlotSettled();
+    });
+    slotsRef.current = slotPromise;
+    this.slotPromises.add(slotPromise);
+    return slotPromise;
+  }
+
+  private onSlotSettled(): void {
+    if (this.disposed || this.abortController.signal.aborted) return;
+    this.pendingWake = false;
+    if (this.wakeScheduled) return;
+    this.wakeScheduled = true;
+    queueMicrotask(() => {
+      this.wakeScheduled = false;
+      if (this.disposed || this.abortController.signal.aborted) return;
+      void this.tick().catch(() => {});
+    });
+  }
+
+  private async executeLeasedTask(task: LeasedAiTask): Promise<WorkerTickOutcome> {
+    if (this.disposed) return { status: "idle", taskId: task.taskId, reason: "worker_disposed" };
+
+    // Fail-closed handler lookup BEFORE prompt build or any LLM route/stream call.
+    let handler: AiTaskHandler;
+    try {
+      handler = this.resolveHandler(task.kind);
+    } catch (err) {
+      if (isAiTaskKindUnregisteredError(err)) {
+        this.engine.parkAiTask(task.taskId, AI_TASK_KIND_UNREGISTERED_PARK_REASON, {
+          code: AI_TASK_KIND_UNREGISTERED_CODE,
+          taskKind: task.kind,
+        });
+        this.clearSettledLeaseExpiry(task.taskId);
+        return { status: "parked", taskId: task.taskId, reason: AI_TASK_KIND_UNREGISTERED_PARK_REASON };
+      }
+      throw err;
+    }
 
     if (!this.llm || typeof this.llm.stream !== "function") {
       if (this.disposed) return { status: "idle", taskId: task.taskId, reason: "worker_disposed" };
       this.engine.parkAiTask(task.taskId, "llm_service_unavailable", {
         note: "ctx.llm.stream is unavailable in current host",
       });
+      this.clearSettledLeaseExpiry(task.taskId);
       return { status: "parked", taskId: task.taskId, reason: "llm_service_unavailable" };
     }
 
@@ -805,6 +1220,7 @@ export class AiTaskWorker {
         taskKind: task.kind,
         note: "No valid provider/model resolved from payload, sf_deciders, agentDefaultModel, or llm catalog",
       });
+      this.clearSettledLeaseExpiry(task.taskId);
       return { status: "parked", taskId: task.taskId, reason: "llm_route_unavailable" };
     }
 
@@ -836,6 +1252,7 @@ export class AiTaskWorker {
           model: route.model,
           message: streamOutcome.errorMsg ?? "",
         });
+        this.clearSettledLeaseExpiry(task.taskId);
         return { status: "parked", taskId: task.taskId, reason: reasonCode };
       }
       const code =
@@ -850,6 +1267,7 @@ export class AiTaskWorker {
         finishKind: streamOutcome.finishKind,
         error: streamOutcome.errorMsg ?? "",
       });
+      this.clearSettledLeaseExpiry(task.taskId);
       return { status: "parked", taskId: task.taskId, reason: code };
     }
 
@@ -860,6 +1278,7 @@ export class AiTaskWorker {
         parseError: parsed.reason,
         excerpt: streamOutcome.text.slice(0, 160),
       });
+      this.clearSettledLeaseExpiry(task.taskId);
       return { status: "parked", taskId: task.taskId, reason: parkReason };
     }
 
@@ -871,12 +1290,14 @@ export class AiTaskWorker {
     if (!commit.ok) {
       const parkReason = commit.parkReason ?? "proposal_insert_failed";
       this.engine.parkAiTask(task.taskId, parkReason, commit.parkMeta ?? {});
+      this.clearSettledLeaseExpiry(task.taskId);
       return { status: "parked", taskId: task.taskId, reason: parkReason };
     }
 
     if (commit.effects && commit.effects.length > 0 && !this.disposed) {
       await this.outbox.flush(commit.effects);
     }
+    this.clearSettledLeaseExpiry(task.taskId);
 
     return {
       status: "done",
@@ -888,12 +1309,37 @@ export class AiTaskWorker {
 
   dispose(): void {
     this.disposed = true;
+    this.pendingWake = false;
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
     }
+    if (this.disposeOutboxSubscription) {
+      try {
+        this.disposeOutboxSubscription();
+      } catch {
+        // ignore unsubscribe errors during dispose
+      }
+      this.disposeOutboxSubscription = null;
+    }
     this.abortController.abort();
   }
+}
+
+function resolveEngineControlDb(engine: EngineForWorker): SqlDatabase | null {
+  try {
+    const candidate = (engine as unknown as { storage?: { controlDb?: unknown } | null } | null)?.storage?.controlDb;
+    if (
+      candidate
+      && typeof (candidate as SqlDatabase).prepare === "function"
+      && typeof (candidate as SqlDatabase).exec === "function"
+    ) {
+      return candidate as SqlDatabase;
+    }
+  } catch {
+    // Engine does not expose a SqliteStorage control handle (e.g. narrow test stub).
+  }
+  return null;
 }
 
 function buildJudgePrompt(kind: string, payload: Record<string, unknown>): string {
