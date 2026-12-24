@@ -49,16 +49,16 @@ export interface PolicyEnforcementDeps {
 }
 
 export class CapabilityDeniedError extends Error {
-  readonly name = "CapabilityDeniedError";
+  override readonly name = "CapabilityDeniedError";
   constructor(readonly code: string, readonly decision?: PolicyDecision) { super("未获授权，操作未执行"); }
 }
 export class CapabilityApprovalRequiredError extends Error {
-  readonly name = "CapabilityApprovalRequiredError";
+  override readonly name = "CapabilityApprovalRequiredError";
   constructor(readonly code: string, readonly decision: PolicyDecision) { super("需要人工确认后才能执行"); }
 }
 /** Never report a completed side effect as a retryable pre-execution denial. */
 export class CapabilityResultAuditError extends Error {
-  readonly name = "CapabilityResultAuditError";
+  override readonly name = "CapabilityResultAuditError";
   readonly code = "RESULT_AUDIT_UNAVAILABLE";
   readonly executed = true;
   constructor() { super("操作已执行，但结果未能记录，请勿重复执行"); }
