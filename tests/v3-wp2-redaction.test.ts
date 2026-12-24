@@ -5,10 +5,12 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import * as redactModule from "../src/domain/redact.ts";
 import {
+  containsUnredactedCredential,
   credentialAssignment,
   looksLikeCredentialValue,
   PASSWORD_LABEL,
   REDACT_RULES,
+  redactMemoryFieldsForPersistence,
   redactCorpusText,
   redactMetaString,
   TOKEN_LABEL,
@@ -273,6 +275,83 @@ const POSITIVE_CASES: ReadonlyArray<{ id: string; label: string; build: () => { 
       return { text: `api_key: ${h}`, needle: h };
     },
   },
+  {
+    id: "SEC-T08-100",
+    label: "换皮变体1：大小写数字符号混合短密码",
+    build: () => ({ text: "密码是 Kx9#mQ2!", needle: "Kx9#mQ2!" }),
+  },
+  {
+    id: "SEC-T08-101",
+    label: "换皮变体2：冒号后大小写数字混合短密码",
+    build: () => ({ text: "password: Q9w8E7r6", needle: "Q9w8E7r6" }),
+  },
+  {
+    id: "SEC-T08-102",
+    label: "换皮变体3：纯中文不同字密码",
+    build: () => ({ text: "密码是龙飞凤舞", needle: "龙飞凤舞" }),
+  },
+  {
+    id: "SEC-T08-103",
+    label: "换皮变体4：口令标签纯中文密码",
+    build: () => ({ text: "口令：白菜炖粉条", needle: "白菜炖粉条" }),
+  },
+  {
+    id: "SEC-T08-105",
+    label: "换皮变体5：带空格引号 passphrase",
+    build: () => ({ text: 'passphrase: "Correct Horse 99 Battery"', needle: "Correct Horse 99 Battery" }),
+  },
+  {
+    id: "SEC-T08-106",
+    label: "换皮变体6：token 赋值混合短值",
+    build: () => ({ text: "token = Zx8Qw7Er", needle: "Zx8Qw7Er" }),
+  },
+  {
+    id: "SEC-T08-107",
+    label: "换皮变体7：引号内中文数字混合密码",
+    build: () => ({ text: '密码是 "我的密码2026"', needle: "我的密码2026" }),
+  },
+];
+
+const SYMBOL_PASSWORD_CASE = {
+  id: "SEC-T08-104",
+  label: "换皮变体：pwd 带 & 符号密码",
+  build: () => ({ text: "pwd = Tr0ub4dor&3", needle: "Tr0ub4dor&3" }),
+};
+
+// 盲审 14 个误杀样本精确集：前 11 条为盲审报告 §1 点名原句，后 3 条为同类根因句型补测
+// （type 注解 / copula 形容词 / 纯小写下划线标识符），14 条在修复前代码上均已实测误杀。
+const ENGINEERING_FALSE_POSITIVES_14: ReadonlyArray<{ id: string; label: string; text: () => string }> = [
+  { id: "SEC-T08-80", label: "TS 类型注解 token: string", text: () => "token: string" },
+  { id: "SEC-T08-81", label: "TS 声明赋值 const token: string = payload.token;", text: () => "const token: string = payload.token;" },
+  { id: "SEC-T08-82", label: "TS 接口字段 interface User { token: string; }", text: () => "interface User { token: string; }" },
+  { id: "SEC-T08-83", label: "SQL 列比较 password = column_name", text: () => "SELECT * FROM users WHERE password = column_name" },
+  { id: "SEC-T08-84", label: "列标识符赋值 password = column_name", text: () => "password = column_name" },
+  { id: "SEC-T08-85", label: "函数调用赋值 password = getPassword()", text: () => "password = getPassword()" },
+  { id: "SEC-T08-86", label: "const 函数调用赋值", text: () => "const password = getPassword();" },
+  { id: "SEC-T08-87", label: "英文散文 the password is weak", text: () => "the password is weak" },
+  { id: "SEC-T08-88", label: "英文散文 password is weak", text: () => "password is weak" },
+  { id: "SEC-T08-89", label: "英文散文 token is valid", text: () => "token is valid" },
+  { id: "SEC-T08-90", label: "英文名词短语 password reset instructions", text: () => "password reset instructions" },
+  { id: "SEC-T08-91", label: "同类补测 secret: string", text: () => "secret: string" },
+  { id: "SEC-T08-92", label: "同类补测 password is strong", text: () => "password is strong" },
+  { id: "SEC-T08-93", label: "同类补测 token = token_type", text: () => "token = token_type" },
+];
+
+const EXTRA_ENGINEERING_NEGATIVES: ReadonlyArray<{ id: string; label: string; text: () => string }> = [
+  { id: "SEC-T08-120", label: "可选属性与类型联合 token?: string | null", text: () => "token?: string | null" },
+  { id: "SEC-T08-121", label: "无空格类型联合 token = string|null", text: () => "token = string|null" },
+  { id: "SEC-T08-122", label: "内联类型字面量多字段", text: () => "type Props = { password: string; apiKey: string | undefined };" },
+  { id: "SEC-T08-123", label: "下划线标识符 password = user_password", text: () => "password = user_password" },
+  { id: "SEC-T08-124", label: "this 成员引用 password = this.password", text: () => "password = this.password" },
+  { id: "SEC-T08-125", label: "点路径引用 token = payload.token", text: () => "token = payload.token" },
+  { id: "SEC-T08-126", label: "process.env 引用 password = process.env.PASSWORD", text: () => "password = process.env.PASSWORD" },
+  { id: "SEC-T08-127", label: "os.environ 下标引用", text: () => "password = os.environ['PASSWORD']" },
+  { id: "SEC-T08-128", label: "os.getenv 函数引用", text: () => "token = os.getenv('TOKEN')" },
+  { id: "SEC-T08-129", label: "模板占位 api_key = ${API_KEY}", text: () => "api_key = ${API_KEY}" },
+  { id: "SEC-T08-130", label: "带引号模板占位 token: \"${TOKEN}\"", text: () => 'token: "${TOKEN}"' },
+  { id: "SEC-T08-131", label: "shell 变量引用 password = $DB_PASS", text: () => "password = $DB_PASS" },
+  { id: "SEC-T08-132", label: "英文 copula 短语 password is too short", text: () => "password is too short" },
+  { id: "SEC-T08-133", label: "英文名词短语 password reset link sent", text: () => "password reset link sent" },
 ];
 
 const NEGATIVE_CASES: ReadonlyArray<{ id: string; label: string; text: () => string }> = [
@@ -299,10 +378,12 @@ const NEGATIVE_CASES: ReadonlyArray<{ id: string; label: string; text: () => str
   { id: "SEC-T08-N17", label: "中文密码说明句不回归", text: () => "密码是用于登录的，密码为空时请先设置，密钥是成对生成的" },
   { id: "SEC-T08-N18", label: "key 子串单词不误伤", text: () => `monkey 别名 ${"mon" + "key"} 配置 keyboard shortcut` },
   { id: "SEC-T08-N19", label: "Bearer 模板占位不吞", text: () => "Authorization: Bearer ${ACCESS_TOKEN_PLACEHOLDER}" },
+  ...ENGINEERING_FALSE_POSITIVES_14,
+  ...EXTRA_ENGINEERING_NEGATIVES,
 ];
 
 describe("P0-08 统一增强脱敏 redact.ts", () => {
-  for (const c of POSITIVE_CASES) {
+  for (const c of [...POSITIVE_CASES, SYMBOL_PASSWORD_CASE]) {
     it(`${c.id} 正例脱敏：${c.label}`, () => {
       const { text, needle } = c.build();
       const res = redactCorpusText(text, 0);
@@ -331,8 +412,47 @@ describe("P0-08 统一增强脱敏 redact.ts", () => {
       expect(res.storedText).toBe(text);
       expect(res.redactedCount).toBe(0);
       expect(redactMetaString(text, 0)).toBe(text);
+      expect(containsUnredactedCredential(text)).toBe(false);
+      const gate = evaluateStructureGate({ kind: "lesson", title: text, body: text });
+      expect(gate.status, `structure gate false positive on ${text}: ${String(gate.detail)}`).toBe("pass");
     });
   }
+
+  it("F-08-01 精确核对 14 个曾误杀样本集（11 盲审原句 + 3 同类实测误杀补测）", () => {
+    const verbatim11 = [
+      "token: string",
+      "const token: string = payload.token;",
+      "interface User { token: string; }",
+      "SELECT * FROM users WHERE password = column_name",
+      "password = column_name",
+      "password = getPassword()",
+      "const password = getPassword();",
+      "the password is weak",
+      "password is weak",
+      "token is valid",
+      "password reset instructions",
+    ];
+    const all14 = ENGINEERING_FALSE_POSITIVES_14.map((c) => c.text());
+    expect(all14.length).toBe(14);
+    expect(all14.slice(0, 11)).toEqual(verbatim11);
+    for (const text of all14) {
+      expect(redactCorpusText(text, 0).storedText).toBe(text);
+      expect(evaluateStructureGate({ kind: "lesson", title: "技术笔记", body: text }).status).toBe("pass");
+    }
+  });
+
+  it("8 条换皮真密码变体在原文上被结构门拦截、脱敏后可过结构门", () => {
+    const variants = [...POSITIVE_CASES.filter((c) => Number(c.id.slice("SEC-T08-".length)) >= 100), SYMBOL_PASSWORD_CASE];
+    expect(variants.length).toBe(8);
+    for (const c of variants) {
+      const { text, needle } = c.build();
+      const rawGate = evaluateStructureGate({ kind: "lesson", title: "变体密码", body: text });
+      expect(rawGate.status, `raw secret must fail structure gate: ${text}`).toBe("fail");
+      const clean = redactMemoryTextForWrite!(text);
+      expect(clean).not.toContain(needle);
+      expect(evaluateStructureGate({ kind: "lesson", title: "变体密码", body: clean }).status).toBe("pass");
+    }
+  });
 
   it("保留既有导出签名与 REDACT_RULES 16 条固定顺序兼容", () => {
     expect(typeof redactCorpusText).toBe("function");
@@ -506,5 +626,125 @@ describe("P0-08 记忆工具写入前强制脱敏与 scope_id 规范化（ATK-07
       body: "password = abc123 不应明文传播",
     });
     expect(res.ok).toBe(false);
+  });
+
+  it("F-08-04 仅 title 含 PEM 私钥头时脱敏并返回凭证库 notice，库内无明文", async () => {
+    const h = makeRememberHarness();
+    const pemHead = "-----BEGIN " + "RSA PRIVATE KEY-----";
+    const res = await h.remember({
+      title: pemHead,
+      body: "正文只记录私钥排查过程，正文本身不含私钥材料。",
+      kind: "fact",
+    });
+    expect(res.ok, JSON.stringify(res)).toBe(true);
+    expect(typeof res.notice).toBe("string");
+    expect(String(res.notice)).toContain("密码与凭证库");
+    expect(Number(res.redactedCount)).toBeGreaterThan(0);
+    const row = h.storage.memoryDb
+      .prepare("SELECT title, body FROM mem_entries WHERE entry_id = ?")
+      .get(String(res.entryId))!;
+    expect(String(row.title)).not.toContain("PRIVATE KEY");
+    expect(String(row.title)).toContain("已脱敏");
+  });
+
+  it("F-08-04 仅 tags 含 PEM 私钥头时脱敏并返回凭证库 notice，tags_json 无明文", async () => {
+    const h = makeRememberHarness();
+    const pemHead = "-----BEGIN " + "OPENSSH PRIVATE KEY-----";
+    const res = await h.remember({
+      title: "标签夹带私钥头测试",
+      body: "正文为普通安全笔记，标签里误粘了私钥头。",
+      tags: ["安全", pemHead],
+      kind: "lesson",
+    });
+    expect(res.ok, JSON.stringify(res)).toBe(true);
+    expect(typeof res.notice).toBe("string");
+    expect(String(res.notice)).toContain("密码与凭证库");
+    const row = h.storage.memoryDb
+      .prepare("SELECT tags_json FROM mem_entries WHERE entry_id = ?")
+      .get(String(res.entryId))!;
+    expect(String(row.tags_json)).not.toContain("PRIVATE KEY-----");
+    expect(String(row.tags_json)).toContain("已脱敏");
+  });
+});
+
+describe("P0-08 纯函数 redactMemoryFieldsForPersistence 字段级预落库脱敏（不依赖 engine wiring）", () => {
+  it("title/body/tags 分别脱敏、redactedCount 汇总准确、幂等且不修改原输入", () => {
+    const tagToken = "gh" + "p_" + "B".repeat(36);
+    const input = {
+      title: "标题 token=Abcd1234Efgh",
+      body: "password: abc123 与 密码是 hunter2",
+      tags: ["安全", tagToken],
+    };
+    const snapshot = JSON.parse(JSON.stringify(input));
+    const res = redactMemoryFieldsForPersistence(input);
+    expect(res.redactedCount).toBe(4);
+    expect(res.hasPrivateKey).toBe(false);
+    for (const needle of ["Abcd1234Efgh", "abc123", "hunter2", tagToken]) {
+      expect(res.title).not.toContain(needle);
+      expect(res.body).not.toContain(needle);
+      expect(JSON.stringify(res.tags)).not.toContain(needle);
+    }
+    expect(res.body).toContain("已脱敏");
+    expect(res.tags).toEqual(["安全", "〔已脱敏:github_token〕"]);
+    expect(evaluateStructureGate({ kind: "lesson", title: res.title, body: res.body }).status).toBe("pass");
+
+    const second = redactMemoryFieldsForPersistence(res);
+    expect(second.redactedCount).toBe(0);
+    expect(second.title).toBe(res.title);
+    expect(second.body).toBe(res.body);
+    expect(second.tags).toEqual(res.tags);
+    expect(input).toEqual(snapshot);
+  });
+
+  it("干净工程文本零改动且 redactedCount=0", () => {
+    const input = {
+      title: "token: string",
+      body: "password is weak；password reset instructions 与 password = column_name",
+      tags: ["sk-learn", "typescript"],
+    };
+    const res = redactMemoryFieldsForPersistence(input);
+    expect(res).toEqual({
+      title: input.title,
+      body: input.body,
+      tags: [...input.tags],
+      redactedCount: 0,
+      hasPrivateKey: false,
+    });
+  });
+
+  it("title 或 tags 单独命中 PEM 私钥规则时 hasPrivateKey=true 且无明文残留", () => {
+    const titleOnly = redactMemoryFieldsForPersistence({
+      title: "-----BEGIN " + "RSA PRIVATE KEY-----",
+      body: "普通正文内容",
+      tags: ["笔记"],
+    });
+    expect(titleOnly.hasPrivateKey).toBe(true);
+    expect(titleOnly.title).not.toContain("PRIVATE KEY");
+    expect(titleOnly.redactedCount).toBeGreaterThan(0);
+
+    const tagOnly = redactMemoryFieldsForPersistence({
+      title: "普通标题",
+      body: "普通正文内容",
+      tags: ["标签", "-----BEGIN " + "EC PRIVATE KEY-----"],
+    });
+    expect(tagOnly.hasPrivateKey).toBe(true);
+    expect(JSON.stringify(tagOnly.tags)).not.toContain("PRIVATE KEY-----");
+  });
+
+  it("非字符串/缺失字段容错且不抛异常", () => {
+    expect(redactMemoryFieldsForPersistence({})).toEqual({
+      title: "",
+      body: "",
+      tags: undefined,
+      redactedCount: 0,
+      hasPrivateKey: false,
+    });
+    expect(redactMemoryFieldsForPersistence({ title: 123, body: null, tags: "not-array" })).toEqual({
+      title: "",
+      body: "",
+      tags: undefined,
+      redactedCount: 0,
+      hasPrivateKey: false,
+    });
   });
 });

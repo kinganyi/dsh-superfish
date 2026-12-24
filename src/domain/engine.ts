@@ -50,6 +50,7 @@ import type {
   VaultTagStatView,
 } from "./cognitive-graph.ts";
 import { verifyHashCaliber } from "./hashing.ts";
+import { redactMemoryFieldsForPersistence } from "./redact.ts";
 import { nextId, nowIso } from "./ids.ts";
 import { sampleSilentOutcomes, type SilentOutcomeCause } from "./outcome-sampling.ts";
 import type { ObservedSummary, UtilityScore } from "./function-scorecard.ts";
@@ -8682,6 +8683,9 @@ export class SuperfishEngine {
     readonly entry: MemoryEntryView;
     readonly deduplicated: boolean;
     readonly affectedFunctionIds?: readonly string[];
+    readonly redactedCount: number;
+    readonly hasPrivateKey: boolean;
+    readonly notice?: string;
   }> {
     if (!input.title || input.title.trim().length === 0) {
       return errResult("INVALID_MEMORY_TITLE", "Memory title is required");
@@ -8743,13 +8747,20 @@ export class SuperfishEngine {
         ? input.supersedesEntryId.trim()
         : null;
     try {
+      // P0-08 unified pre-persistence redaction: direct engine / HTTP callers must never
+      // persist plaintext credentials into `mem_entries` (and size/dedup run on clean text).
+      const redacted = redactMemoryFieldsForPersistence({
+        title: input.title,
+        body: input.body,
+        tags: input.tags,
+      });
       const res = this.storage.writeMemory({
         scopeKind: resolvedScope.scopeKind,
         scopeId: resolvedScope.scopeId,
         kind: input.kind,
-        title: input.title,
-        body: input.body,
-        tags: input.tags,
+        title: redacted.title,
+        body: redacted.body,
+        tags: redacted.tags,
         sourceRefs: input.sourceRefs,
         aiVisible: input.aiVisible,
         supersedesEntryId: cleanSupersedesId,
@@ -8818,6 +8829,7 @@ export class SuperfishEngine {
             kind: input.kind,
             aiVisible: res.entry.aiVisible,
             decayClass: res.entry.decayClass,
+            ...(redacted.redactedCount > 0 ? { redactedCount: redacted.redactedCount } : {}),
             ...(cleanSupersedesId ? { supersedesEntryId: cleanSupersedesId } : {}),
             ...(affectedFunctionIds.length > 0 ? { affectedFunctionIds } : {}),
           },
@@ -8844,22 +8856,30 @@ export class SuperfishEngine {
         targetKind: "memory",
         targetId: res.entry.entryId,
         decision: "allow",
-        reason: `scope=${resolvedScope.scopeKind}:${resolvedScope.scopeId} kind=${input.kind}${res.deduplicated ? ",deduplicated=true" : ""}`,
+        reason: `scope=${resolvedScope.scopeKind}:${resolvedScope.scopeId} kind=${input.kind}${res.deduplicated ? ",deduplicated=true" : ""}${redacted.redactedCount > 0 ? `,redactedCount=${String(redacted.redactedCount)}` : ""}`,
         traceId: memoryTraceId,
         onBehalfOf: auditOnBehalfOf,
         recordedBy: auditRecordedBy,
         delegationRef: auditDelegationRef,
       });
-      return okResult(
-        {
-          entry: res.entry,
-          deduplicated: res.deduplicated,
-          ...(affectedFunctionIds.length > 0 ? { affectedFunctionIds } : {}),
-        },
-        [
-          { kind: "refresh_panel", scope: "memory" },
-          ...(affectedFunctionIds.length > 0 ? [{ kind: "refresh_panel" as const, scope: "bots" as const }] : []),
-        ],
+      return Object.assign(
+        okResult(
+          {
+            entry: res.entry,
+            deduplicated: res.deduplicated,
+            redactedCount: redacted.redactedCount,
+            hasPrivateKey: redacted.hasPrivateKey,
+            ...(redacted.hasPrivateKey
+              ? { notice: "私钥不宜存入记忆，请改用密码与凭证库加密保管" }
+              : {}),
+            ...(affectedFunctionIds.length > 0 ? { affectedFunctionIds } : {}),
+          },
+          [
+            { kind: "refresh_panel", scope: "memory" },
+            ...(affectedFunctionIds.length > 0 ? [{ kind: "refresh_panel" as const, scope: "bots" as const }] : []),
+          ],
+        ),
+        { redactedCount: redacted.redactedCount, hasPrivateKey: redacted.hasPrivateKey },
       );
     } catch (err) {
       return errResult("MEMORY_WRITE_FAILED", err instanceof Error ? err.message : String(err));
@@ -9743,22 +9763,38 @@ export class SuperfishEngine {
     // NEVER infer "human" from `proposedBy.startsWith("human:")`! Only explicit `proposerKind: "human"` counts.
     const proposerKind: ActorKind = input.proposerKind ?? "worker";
     try {
-      const created = this.storage.createProposal(input);
+      // P0-08: redact BEFORE `createProposal` INSERT — `createProposal` inserts into
+      // `mem_admissions` first and runs preflight afterwards, so a post-INSERT structure
+      // gate failure cannot remove plaintext secrets already written to SQLite.
+      const redacted = redactMemoryFieldsForPersistence({
+        title: input.title,
+        body: input.body,
+        tags: input.tags,
+      });
+      const created = this.storage.createProposal({
+        ...input,
+        title: redacted.title,
+        body: redacted.body,
+        tags: redacted.tags,
+      });
       this.storage.appendEvent({
         type: "evolution.proposed",
         actor: { kind: proposerKind, id: input.proposedBy },
         subject: { kind: "admission", id: created.proposalId },
-        payload: { scopeId: created.scopeId, kind: created.kind, readyState: created.readyState, coldStart: created.coldStart },
+        payload: { scopeId: created.scopeId, kind: created.kind, readyState: created.readyState, coldStart: created.coldStart, redactedCount: redacted.redactedCount },
         refs: [{ kind: "admission", id: created.proposalId }],
         traceId: nextId("trace"),
       });
       const readyEffect = this.proposalReadyEffect(created);
       if (readyEffect) this.announcedReadyProposals.add(created.proposalId);
-      return okResult(
-        created,
-        readyEffect
-          ? [{ kind: "refresh_panel", scope: "evolution" }, readyEffect]
-          : [{ kind: "refresh_panel", scope: "evolution" }],
+      return Object.assign(
+        okResult(
+          { ...created, redactedCount: redacted.redactedCount, hasPrivateKey: redacted.hasPrivateKey },
+          readyEffect
+            ? [{ kind: "refresh_panel", scope: "evolution" }, readyEffect]
+            : [{ kind: "refresh_panel", scope: "evolution" }],
+        ),
+        { redactedCount: redacted.redactedCount, hasPrivateKey: redacted.hasPrivateKey },
       );
     } catch (err) {
       return errResult("PROPOSAL_CREATE_FAILED", err instanceof Error ? err.message : String(err));

@@ -27,7 +27,7 @@ export const DEFAULT_MAX_META_CHARS = 1_024;
 // so ordinary explanation sentences are never rewritten. Explicit assignments and quoted
 // values are still redacted in full (including short values and missing closing quotes).
 export const TOKEN_LABEL = /(?:\b[A-Za-z_][A-Za-z0-9_]{0,63})?(?:api[ _-]?key|access[ _-]?token|token|secret|密钥|令牌)/i;
-export const PASSWORD_LABEL = /(?:password|passwd|pwd|密码|口令)/i;
+export const PASSWORD_LABEL = /(?:password|passwd|pwd|passphrase|密码|口令)/i;
 /** Cloud/secret-key assignments that the original generic labels did not span (e.g. `AWS_SECRET_ACCESS_KEY=`). */
 const SECRET_KEY_LABEL = /(?:\b[A-Za-z_][A-Za-z0-9_]{0,48})?(?:secret[ _-]?(?:access[ _-]?)?key|client[ _-]?secret)/i;
 
@@ -67,17 +67,56 @@ const NON_SECRET_WORDS: ReadonlySet<string> = new Set([
   "yourpassword", "template", "variable", "reference", "deprecated", "readonly",
   "must", "should", "shall", "will", "would", "could", "might", "have", "been",
   "this", "that", "with", "from", "your", "their", "there", "here", "only", "just",
+  // TypeScript / language keywords and type names (`token: string`, `secret: boolean`).
+  "any", "void", "never", "symbol", "bigint", "type", "interface", "const", "let",
+  "var", "enum", "class", "function", "typeof", "keyof", "import", "export", "async",
+  "await", "return", "implements", "extends", "public", "private", "protected",
+  // Ordinary English adjectives/nouns/verbs used after copulas or after a password label
+  // in prose (`password is weak`, `token is valid`, `password reset instructions`).
+  "weak", "weakly", "weaker", "strong", "stronger", "strength", "valid", "correct",
+  "right", "short", "shorter", "long", "longer", "length", "simple", "complex",
+  "complexity", "easy", "hard", "secure", "insecure", "safe", "unsafe", "good", "bad",
+  "better", "best", "worst", "common", "random", "unique", "reused", "shared",
+  "personal", "plain", "plaintext", "cleartext", "hashed", "encrypted", "decrypted",
+  "salted", "encoded", "base64", "masked", "hidden", "visible", "redacted",
+  "unprotected", "stored", "saved", "cached", "cleared", "removed", "deleted",
+  "revoked", "rotated", "refreshed", "renewed", "generated", "regenerated", "created",
+  "updated", "changed", "modified", "set", "unset", "configured", "unconfigured",
+  "initialized", "uninitialized", "defined", "present", "absent", "available",
+  "unavailable", "active", "inactive", "locked", "unlocked", "verified", "unverified",
+  "expiring", "expiry", "fresh", "stale", "leaked", "compromised", "exposed",
+  "forgotten", "lost", "reset", "instructions", "instruction", "guidelines", "guide",
+  "policy", "policies", "rule", "rules", "requirement", "requirements", "format",
+  "pattern", "hint", "prompt", "column", "table", "name", "key", "very", "quite",
+  "really", "often", "sometimes", "usually", "generally", "typically", "can", "may",
+  "need", "needs", "want", "wants", "try", "tries", "enter", "provide", "supply",
+  "input", "choose", "pick", "use", "using", "reuse", "change", "update", "rotate",
+  "refresh", "revoke", "recover", "verify", "validate", "check", "confirm",
+  "reenter", "re-enter", "forgot", "forget", "remember", "store", "save", "keep",
+  "avoid", "prevent", "share", "expose", "leak", "always", "never", "still",
 ]);
 const TEMPLATE_PLACEHOLDER = /^(?:\$\{[^}]*\}|\{\{[^}]*\}\}|<[^>]+>)$/i;
 const CODE_ENV_REFERENCE = /^(?:process\.env|import\.meta\.env|os\.environ|env)\.[A-Za-z_][A-Za-z0-9_]*$/i;
+const CODE_ENV_LOOKUP = /^(?:process\.env|import\.meta\.env|os\.environ|Deno\.env|env)(?:\.|\[|$)/i;
+const SHELL_ENV_REFERENCE = /^(?:\$\{?[A-Za-z_][A-Za-z0-9_]*\}?|%[A-Za-z_][A-Za-z0-9_]*%)$/;
 const DOTTED_IDENTIFIER_PATH = /^[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*)+$/;
+// Code syntax / call / lookup / type-union markers inside unquoted assignment values.
+// Deliberately excludes `+`, `/`, `=`, `-`, `_`, `!` which appear in real base64 / token secrets.
+const CODE_VALUE_SYNTAX = /[()[\]{}<>|]|=>|&&|\?\.|\$\{/;
+// Pure lowercase snake_case identifier without digits (`column_name`, `token_type`).
+const SNAKE_CASE_IDENTIFIER = /^[a-z]+(?:_[a-z]+)+$/;
 const CJK_PROSE_VALUE = /^(?:否|不|怎么|怎样|如何|什么|谁|哪)|(?:用于|用来|请|设置|意思|的$|[\s\p{P}])/u;
+
+function isCodeEnvReference(value: string): boolean {
+  return CODE_ENV_REFERENCE.test(value) || CODE_ENV_LOOKUP.test(value);
+}
 
 /**
  * Whether the value after a natural-language copula (`是` / `为` / `is`) is a credential.
  * The label itself already declares the secret context, so an unquoted value only needs
- * length >= 4 (>= 3 for CJK runs) and to not be a common placeholder/prose word or code
- * reference (`process.env.API_KEY`). Quoted values remain accepted from length >= 2.
+ * length >= 4 (>= 3 for CJK runs) and to not be a common placeholder/prose word, English
+ * dictionary adjective/noun (`weak`, `valid`, `strong`), or code reference (`process.env.API_KEY`,
+ * `payload.token`, `getPassword()`). Quoted values remain accepted from length >= 2.
  */
 export function looksLikeCredentialValue(raw: string): boolean {
   if (QUOTE_START.test(raw)) return raw.length >= 2;
@@ -92,7 +131,34 @@ export function looksLikeCredentialValue(raw: string): boolean {
   if (value.length < 4 || !/^[\x21-\x7e]+$/.test(value)) return false;
   if (NON_SECRET_WORDS.has(value.toLowerCase())) return false;
   if (PROSE_TOKEN.test(value)) return false;
-  if (CODE_ENV_REFERENCE.test(value) || DOTTED_IDENTIFIER_PATH.test(value)) return false;
+  if (TEMPLATE_PLACEHOLDER.test(value) || SHELL_ENV_REFERENCE.test(value)) return false;
+  if (isCodeEnvReference(value) || DOTTED_IDENTIFIER_PATH.test(value)) return false;
+  if (CODE_VALUE_SYNTAX.test(value) || SNAKE_CASE_IDENTIFIER.test(value)) return false;
+  return true;
+}
+
+/**
+ * Value gate for explicit `=` / `:` / `：` assignments. Keeps short credential-shaped
+ * secrets (`password = abc123`, `token=supersecret`) while rejecting code annotations,
+ * identifiers, function calls, env lookups and placeholders (`token: string`,
+ * `password = column_name`, `password = getPassword()`).
+ */
+function looksLikeAssignmentValue(rawValue: string): boolean {
+  const isQuoted = QUOTE_START.test(rawValue);
+  const value = rawValue
+    .replace(/^["'“‘\x60]+|["'”’\x60]+$/g, "")
+    .replace(/[;,\s，。；]+$/u, "");
+  if (value.length === 0 || value.length > 2048) return false;
+  if (!isQuoted && value.length < 3) return false;
+  if (NON_SECRET_WORDS.has(value.toLowerCase())) return false;
+  if (PROSE_TOKEN.test(value) || TEMPLATE_PLACEHOLDER.test(value) || SHELL_ENV_REFERENCE.test(value)) return false;
+  if (isCodeEnvReference(value) || DOTTED_IDENTIFIER_PATH.test(value)) return false;
+  if (isQuoted) return true;
+  if (/[^\x21-\x7e]/.test(value)) {
+    if (!/^[\u4e00-\u9fffA-Za-z0-9]+$/.test(value)) return false;
+    return !CJK_PROSE_VALUE.test(value);
+  }
+  if (CODE_VALUE_SYNTAX.test(value) || SNAKE_CASE_IDENTIFIER.test(value)) return false;
   return true;
 }
 
@@ -114,12 +180,14 @@ export function credentialAssignment(label: RegExp, options: CredentialAssignmen
 
 const acceptCredentialAssignment = (match: RegExpExecArray): boolean => {
   if (match[2] !== undefined) {
-    // Explicit `=` / `:` / `：` assignment: redact even short values, but never rewrite
-    // environment lookups or dotted property references (`apiKey = process.env.API_KEY`).
+    // Explicit `=` / `:` / `：` assignment: never rewrite environment lookups or dotted
+    // property references (`apiKey = process.env.API_KEY`); other values must still look
+    // like credentials rather than code types, identifiers, calls or English prose.
     const unquoted = match[2]
       .replace(/^["'“‘\x60]|["'”’\x60]$/g, "")
       .replace(/[;,\s，。；]+$/u, "");
-    return !CODE_ENV_REFERENCE.test(unquoted) && !DOTTED_IDENTIFIER_PATH.test(unquoted);
+    if (isCodeEnvReference(unquoted) || DOTTED_IDENTIFIER_PATH.test(unquoted)) return false;
+    return looksLikeAssignmentValue(match[2]);
   }
   return looksLikeCredentialValue(match[3] ?? "");
 };
@@ -265,15 +333,22 @@ const SUPPLEMENTAL_REDACT_RULES: readonly RedactRule[] = Object.freeze([
   Object.freeze({
     name: "password_space",
     // Space-separated password notation (`密码 hunter2`, `password abc123`): ASCII tokens
-    // of 4–64 chars, excluding placeholder words; CJK prose after a space is never swallowed.
+    // of 6–64 chars with genuine credential entropy (letters+digits, or mixed case + symbol);
+    // never ordinary English word sequences (`password reset instructions`).
     pattern: new RegExp(
-      "(?<![A-Za-z0-9_])(?:password|passwd|pwd|密码|口令)(?![A-Za-z0-9_])[ \\t]+"
+      "(?<![A-Za-z0-9_])(?:password|passwd|pwd|passphrase|密码|口令)(?![A-Za-z0-9_])[ \\t]+"
         + "([A-Za-z0-9_~!@#$%^&*+=-]{4,64})(?![A-Za-z0-9_~!@#$%^&*+=-])",
       "gi",
     ),
     accept: (match: RegExpExecArray) => {
       const val = match[1] ?? "";
-      return !NON_SECRET_WORDS.has(val.toLowerCase()) && !PROSE_TOKEN.test(val);
+      if (val.length < 6 || NON_SECRET_WORDS.has(val.toLowerCase()) || PROSE_TOKEN.test(val)) return false;
+      if (SNAKE_CASE_IDENTIFIER.test(val) || TEMPLATE_PLACEHOLDER.test(val)) return false;
+      const hasLetter = /[A-Za-z]/.test(val);
+      const hasDigit = /\d/.test(val);
+      const hasSymbol = /[~!@#$%^&*+=_-]/.test(val);
+      return (hasLetter && hasDigit)
+        || (/[a-z]/.test(val) && /[A-Z]/.test(val) && (hasDigit || hasSymbol));
     },
   }),
 ]);
@@ -392,6 +467,71 @@ export function redactMetaString(
 export function containsUnredactedCredential(text: string): boolean {
   if (typeof text !== "string" || text.length === 0) return false;
   return applyAllRules(text).redactedCount > 0;
+}
+
+const PRIVATE_KEY_RULE_NAMES: ReadonlySet<string> = new Set([
+  "private_key",
+  "private_key_orphan",
+  "private_key_bare",
+]);
+
+/** Whether a matched redaction rule name belongs to the PEM private-key family. */
+export function isPrivateKeyRedactionRule(name: string): boolean {
+  return PRIVATE_KEY_RULE_NAMES.has(name);
+}
+
+export interface RedactMemoryFieldsInput {
+  readonly title?: unknown;
+  readonly body?: unknown;
+  readonly tags?: unknown;
+}
+
+export interface RedactMemoryFieldsResult {
+  readonly title: string;
+  readonly body: string;
+  readonly tags: string[] | undefined;
+  readonly redactedCount: number;
+  readonly hasPrivateKey: boolean;
+}
+
+/**
+ * Pure pre-persistence field redaction for memory `title` / `body` / `tags`.
+ * Used by engine persistence entry points before any INSERT so plaintext secrets never
+ * reach `mem_entries` or `mem_admissions`. Returns aggregate `redactedCount` (a count
+ * summary only — never plaintext values) and `hasPrivateKey` across all three fields.
+ * Clean input passes through byte-for-byte and yields `redactedCount = 0`.
+ */
+export function redactMemoryFieldsForPersistence(input: RedactMemoryFieldsInput): RedactMemoryFieldsResult {
+  const titleRedaction = typeof input?.title === "string" ? redactCorpusText(input.title, 0) : null;
+  const bodyRedaction = typeof input?.body === "string" ? redactCorpusText(input.body, 0) : null;
+  let redactedCount = (titleRedaction?.redactedCount ?? 0) + (bodyRedaction?.redactedCount ?? 0);
+  let hasPrivateKey =
+    (titleRedaction?.matchedRules.some(isPrivateKeyRedactionRule) ?? false)
+    || (bodyRedaction?.matchedRules.some(isPrivateKeyRedactionRule) ?? false);
+
+  let tags: string[] | undefined;
+  if (Array.isArray(input?.tags)) {
+    const redactedTags: string[] = [];
+    for (const tag of input.tags as readonly unknown[]) {
+      if (typeof tag !== "string") {
+        redactedTags.push(String(tag));
+        continue;
+      }
+      const r = redactCorpusText(tag, 0);
+      redactedTags.push(r.storedText);
+      redactedCount += r.redactedCount;
+      if (!hasPrivateKey && r.matchedRules.some(isPrivateKeyRedactionRule)) hasPrivateKey = true;
+    }
+    tags = redactedTags;
+  }
+
+  return {
+    title: titleRedaction?.storedText ?? "",
+    body: bodyRedaction?.storedText ?? "",
+    tags,
+    redactedCount,
+    hasPrivateKey,
+  };
 }
 
 export interface RedactTextOptions {
