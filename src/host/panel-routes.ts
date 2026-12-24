@@ -57,6 +57,7 @@ import { tryHandleSettingsExecutorsRoutes } from "./routes/settings-executors-ro
 import { tryHandleStationsRoutes } from "./routes/stations-routes.ts";
 import { tryHandleAvatarsRoutes } from "./routes/avatars-routes.ts";
 import { listToolsSafe, type DshToolsServiceLike } from "./tool-presence.ts";
+import { getOrCreateSampleV3Runtime, handleSampleV3Request } from "./routes/sample-v3-dispatch.ts";
 
 export {
   DEFAULT_PANEL_API_PREFIX,
@@ -225,6 +226,25 @@ export function createPanelRequestHandler(deps: PanelRouteDeps): PanelRequestHan
       // ── Defense-in-depth peer gate: whenever DSH supplies `peer`, non-owners are denied on all routes ──
       if (peer !== undefined && !isOwner) {
         rctx.denyOwnerRequired();
+        return;
+      }
+
+      // ── Gate-Sample 3.0 unified /v3 dispatch (sample 3 -> sample 2 -> sample 1) ─────────
+      // All three sample backends share the one `/superfish/api/v3` prefix which can only be
+      // registered once; this branch is their only entry. The dispatcher never writes seeds.
+      if (parsed.subpath === "/v3" || parsed.subpath.startsWith("/v3/")) {
+        const v3db = deps.controlDb;
+        const v3dataDir = deps.dataDir;
+        if (!v3db || !v3dataDir) {
+          rctx.sendJson(503, false, null, { code: "V3_UNAVAILABLE", message: "3.0 样板路由暂不可用" });
+          return;
+        }
+        const v3runtime = getOrCreateSampleV3Runtime({
+          db: v3db,
+          dataDir: v3dataDir,
+          allowLocalUnauthenticatedOwner: allowLocalOwner,
+        });
+        await handleSampleV3Request(v3runtime, rctx);
         return;
       }
 

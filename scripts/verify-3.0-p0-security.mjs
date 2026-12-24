@@ -1368,7 +1368,8 @@ export async function runSecT15(options = {}) {
     }
 
     // (2) build-artifact-check.mjs: migration manifest and its four hard-coded counts equal the
-    // real src/storage/migrations/** SQL file count (dynamic: works at 58 and after promotion at 64).
+    // real src/storage/migrations/** SQL file count and the requiredBuildArtifacts manifest
+    // size (dynamic: works at 58, 64 and after the Gate-Sample promotion at 67).
     const bacPath = join(root, "scripts", "build-artifact-check.mjs");
     const bacText = readFileSync(bacPath, "utf8");
     const actual = [];
@@ -1389,9 +1390,13 @@ export async function runSecT15(options = {}) {
     if (listed.length !== actual.length || missing.length > 0 || extra.length > 0) {
       throw new Error(`build-artifact-check migration manifest drift: actual=${actual.length} listed=${listed.length} missing=${missing.slice(0, 5)} extra=${extra.slice(0, 5)}`);
     }
-    const total = actual.length + 10;
+    const buildListMatch = /const requiredBuildArtifacts = \[([\s\S]*?)\n\];/.exec(bacText);
+    if (!buildListMatch) throw new Error("build-artifact-check requiredBuildArtifacts list not found");
+    const buildOutputsCount = [...buildListMatch[1].matchAll(/"[^"]+"/g)].length;
+    details.buildOutputsCount = buildOutputsCount;
+    const total = actual.length + buildOutputsCount;
     const need = [
-      `build-artifact manifest is complete (${total} files: 10 build outputs + ${actual.length} SQL migrations)`,
+      `build-artifact manifest is complete (${total} files: ${buildOutputsCount} build outputs + ${actual.length} SQL migrations)`,
       `requiredArtifacts.length === ${total} && new Set(requiredArtifacts).size === ${total}`,
       `shipped migration manifest is complete (${actual.length} SQL files)`,
       `requiredMigrations.length === ${actual.length}`,

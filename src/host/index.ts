@@ -493,6 +493,12 @@ export { contentHash, bodyHash, normalizeText, verifyHashCaliber } from "../doma
 export { parseSafeSubpath, createPanelRequestHandler, isVerifiedHumanOwner } from "./panel-routes.ts";
 export { panelAttribution } from "./route-helpers.ts";
 export { listToolsSafe, hasToolSafe } from "./tool-presence.ts";
+// Gate-Sample 3.0: seed helpers re-exported for scripts/seed-3.0-preview.mjs (all idempotent).
+export { ensureArtifactSampleSchema } from "../storage/artifact-store.ts";
+export { seedSample1Preview } from "../app/artifacts/seed-sample1.ts";
+export { ensureSample2Schema, seedSample2Preview } from "../storage/placement-store.ts";
+export { ensureSelfAndOnboardingSchema } from "../storage/onboarding-store.ts";
+export { seedSample3Preview } from "./routes/one-self-routes.ts";
 export {
   DEFAULT_CORPUS_TIERING_CONFIG,
   formatToolSummaryText,
@@ -3388,6 +3394,8 @@ function bootRuntime(
       backfillScheduler.markPanelActivity();
     },
     allowUnauthenticatedLocalOwner,
+    controlDb: storage.controlDb,
+    dataDir,
   };
   const panelHandler = createPanelRequestHandler(routeDeps);
 

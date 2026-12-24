@@ -1,0 +1,292 @@
+/**
+ * Gate-Sample unified `/superfish/api/v3` dispatcher.
+ *
+ * The host `webServer.register` rejects duplicate (kind, path) registrations, so the three
+ * sample backends must never register their own prefix. This module is called from
+ * `createPanelRequestHandler` (after the owner gate) for any `/v3` subpath and owns the one
+ * shared dispatch path:
+ *   1. preview whitelist assets + local preview feedback (Gate-Sample only)
+ *   2. sample 3 (One Self / onboarding / ingest) — `routeSample3Request` boolean miss -> next
+ *   3. sample 2 (forward / steering / runtime options / quick-create) — boolean miss -> next
+ *   4. sample 1 (artifact review) — full HTTP handler; by construction it owns the rest of
+ *      the `/superfish/api/v3` namespace and returns its own JSON 404 for unknown paths.
+ *
+ * The unified handler only runs idempotent `ensure...Schema` (CREATE TABLE IF NOT EXISTS)
+ * work. It NEVER writes any demo seed: seeds live exclusively in `scripts/seed-3.0-preview.mjs`
+ * and only ever target an isolated `project-library-*` directory.
+ */
+import type { IncomingMessage, ServerResponse } from "node:http";
+import { createReadStream, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import type { SqlDatabase } from "../../storage/sqlite-engine.ts";
+import { ensureArtifactSampleSchema } from "../../storage/artifact-store.ts";
+import { ensureSample2Schema } from "../../storage/placement-store.ts";
+import { ensureSelfAndOnboardingSchema } from "../../storage/onboarding-store.ts";
+import { createArtifactHttpHandler } from "./artifact-routes.ts";
+import { createSample2Backend, type Sample2BackendHandle } from "./forward-routes.ts";
+import { createSample3RuntimeForRoutes, routeSample3Request } from "./one-self-routes.ts";
+import type { Sample3Runtime } from "../../app/one-self/runtime.ts";
+import type { RouteContext, WebServerPeerLike } from "../route-helpers.ts";
+
+export const SAMPLE_V3_PREFIX = "/superfish/api/v3" as const;
+export const SAMPLE_V3_SUBPATH = "/v3" as const;
+
+/** Fixed preview-asset whitelist: an exact name -> content-type map. Never accept anything else. */
+export const PREVIEW_ASSET_TYPES: Readonly<Record<string, string>> = Object.freeze({
+  "m1-full.png": "image/png",
+  "m1-chibi.png": "image/png",
+  "m3-home-bg.png": "image/png",
+  "m4-onboarding.png": "image/png",
+  "m4-onboarding-fade.png": "image/png",
+  "logo-golden-whale.svg": "image/svg+xml",
+  "logo-golden-whale.png": "image/png",
+});
+
+/** The only feedback choice keys the local preview workbench may persist. */
+export const PREVIEW_FEEDBACK_KEYS = Object.freeze([
+  "portraitMainRole",
+  "m4IllustrationVariant",
+  "sample1VisualPreset",
+  "sample1FeedbackNote",
+] as const);
+
+export interface SampleV3RuntimeOptions {
+  readonly db: SqlDatabase;
+  readonly dataDir: string;
+  readonly previewAssetsDir?: string;
+  readonly allowLocalUnauthenticatedOwner?: boolean;
+  readonly now?: () => string;
+  readonly realSessionsRoot?: string;
+}
+
+export interface SampleV3Runtime {
+  readonly db: SqlDatabase;
+  readonly dataDir: string;
+  readonly previewAssetsDir: string;
+  readonly sample1Handler: (req: IncomingMessage, res: ServerResponse, peer?: WebServerPeerLike) => Promise<void>;
+  readonly sample2: Sample2BackendHandle;
+  readonly sample3: Sample3Runtime;
+  dispose(): void;
+}
+
+const runtimeByDb = new WeakMap<SqlDatabase, SampleV3Runtime>();
+
+/**
+ * One shared sample-v3 runtime per control DB instance: idempotent schema bootstrap +
+ * the three sample runtimes/handlers. No seed data is ever written here.
+ */
+export function getOrCreateSampleV3Runtime(options: SampleV3RuntimeOptions): SampleV3Runtime {
+  const cached = runtimeByDb.get(options.db);
+  if (cached) return cached;
+
+  ensureArtifactSampleSchema(options.db);
+  ensureSample2Schema(options.db);
+  ensureSelfAndOnboardingSchema(options.db);
+
+  const previewAssetsDir = options.previewAssetsDir ?? join(options.dataDir, "preview-assets");
+  const now = options.now;
+  const sample1Handler = createArtifactHttpHandler({
+    db: options.db,
+    mediaDir: join(options.dataDir, "seed-media"),
+    allowLocalUnauthenticatedOwner: options.allowLocalUnauthenticatedOwner === true,
+    ...(now !== undefined ? { now } : {}),
+  });
+  const sample2 = createSample2Backend({
+    db: options.db,
+    autoInit: false,
+    allowUnauthenticatedLocalOwner: options.allowLocalUnauthenticatedOwner === true,
+    ...(now !== undefined ? { now } : {}),
+  });
+  const sample3 = createSample3RuntimeForRoutes({
+    db: options.db,
+    dataDir: options.dataDir,
+    autoStart: true,
+    ...(now !== undefined ? { now } : {}),
+    ...(options.realSessionsRoot !== undefined ? { realSessionsRoot: options.realSessionsRoot } : {}),
+  });
+
+  const runtime: SampleV3Runtime = {
+    db: options.db,
+    dataDir: options.dataDir,
+    previewAssetsDir,
+    sample1Handler,
+    sample2,
+    sample3,
+    dispose(): void {
+      try {
+        sample2.dispose();
+      } catch {
+        /* ignore close errors */
+      }
+      try {
+        sample3.dispose();
+      } catch {
+        /* ignore close errors */
+      }
+      runtimeByDb.delete(options.db);
+    },
+  };
+  runtimeByDb.set(options.db, runtime);
+  return runtime;
+}
+
+export function getCachedSampleV3Runtime(db: SqlDatabase): SampleV3Runtime | undefined {
+  return runtimeByDb.get(db);
+}
+
+export function disposeSampleV3Runtime(db: SqlDatabase): void {
+  const runtime = runtimeByDb.get(db);
+  if (runtime) runtime.dispose();
+}
+
+function sendPreviewError(rctx: RouteContext, status: number, code: string, message: string): true {
+  rctx.sendJson(status, false, null, { code, message });
+  return true;
+}
+
+function previewFeedbackPath(runtime: SampleV3Runtime): string {
+  return join(runtime.previewAssetsDir, "preview-feedback.json");
+}
+
+function readPreviewFeedback(runtime: SampleV3Runtime): Record<string, string> {
+  try {
+    const raw = readFileSync(previewFeedbackPath(runtime), "utf8");
+    const parsed = JSON.parse(raw) as unknown;
+    if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const out: Record<string, string> = {};
+      for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+        if (typeof v === "string") out[k] = v;
+      }
+      return out;
+    }
+  } catch {
+    /* missing / unreadable file reads as an empty feedback map */
+  }
+  return {};
+}
+
+async function streamPreviewAsset(runtime: SampleV3Runtime, rctx: RouteContext, name: string): Promise<true> {
+  const contentType = PREVIEW_ASSET_TYPES[name];
+  if (contentType === undefined) return sendPreviewError(rctx, 404, "PREVIEW_ASSET_NOT_FOUND", "预览资产不存在");
+  if (rctx.method !== "GET" && rctx.method !== "HEAD") {
+    return sendPreviewError(rctx, 405, "METHOD_NOT_ALLOWED", "该接口只支持读取");
+  }
+  const filePath = join(runtime.previewAssetsDir, name);
+  let size = -1;
+  try {
+    const st = statSync(filePath);
+    if (st.isFile()) size = st.size;
+  } catch {
+    size = -1;
+  }
+  if (size < 0) return sendPreviewError(rctx, 404, "PREVIEW_ASSET_NOT_FOUND", "预览资产不存在");
+  rctx.res.writeHead(200, {
+    "content-type": contentType,
+    "content-length": size,
+    "cache-control": "no-store",
+    "x-content-type-options": "nosniff",
+  });
+  if (rctx.method === "HEAD") {
+    rctx.res.end();
+    return true;
+  }
+  await new Promise<void>((resolveStream) => {
+    const stream = createReadStream(filePath);
+    stream.on("error", () => resolveStream());
+    stream.on("end", () => resolveStream());
+    stream.pipe(rctx.res);
+  });
+  return true;
+}
+
+async function handlePreviewRoutes(runtime: SampleV3Runtime, rctx: RouteContext): Promise<boolean> {
+  const subpath = rctx.subpath;
+  if (subpath === "/v3/preview-assets" || subpath.startsWith("/v3/preview-assets/")) {
+    const name = subpath === "/v3/preview-assets" ? "" : subpath.slice("/v3/preview-assets/".length);
+    await streamPreviewAsset(runtime, rctx, name);
+    return true;
+  }
+  if (subpath === "/v3/preview-feedback") {
+    if (rctx.method === "GET") {
+      rctx.sendJson(200, true, readPreviewFeedback(runtime), null);
+      return true;
+    }
+    if (rctx.method !== "POST") return sendPreviewError(rctx, 405, "METHOD_NOT_ALLOWED", "该接口只支持读取");
+    if (rctx.isOwner !== true) return sendPreviewError(rctx, 403, "OWNER_REQUIRED", "需要宿主所有者授权后才能操作");
+    const parsed = await rctx.readJsonBodyOrReply();
+    if (parsed === null) return true;
+    const body = parsed.body;
+    const choiceKey = typeof body.choiceKey === "string" ? body.choiceKey : "";
+    const optionValue = typeof body.optionValue === "string" ? body.optionValue : null;
+    if (!(PREVIEW_FEEDBACK_KEYS as readonly string[]).includes(choiceKey)) {
+      return sendPreviewError(rctx, 400, "PREVIEW_FEEDBACK_KEY_INVALID", "拍板选项标识不在允许范围内");
+    }
+    if (optionValue === null || optionValue.length > 500) {
+      return sendPreviewError(rctx, 400, "PREVIEW_FEEDBACK_VALUE_INVALID", "拍板选项值必须是不超过 500 字的文本");
+    }
+    const feedback = readPreviewFeedback(runtime);
+    feedback[choiceKey] = optionValue;
+    try {
+      if (!existsSync(runtime.previewAssetsDir)) mkdirSync(runtime.previewAssetsDir, { recursive: true });
+      writeFileSync(previewFeedbackPath(runtime), `${JSON.stringify(feedback, null, 2)}\n`, "utf8");
+    } catch {
+      return sendPreviewError(rctx, 500, "PREVIEW_FEEDBACK_SAVE_FAILED", "本地拍板记录未能写入");
+    }
+    rctx.sendJson(200, true, { saved: true, feedback }, null);
+    return true;
+  }
+  // The sample-3 service returns an empty portrait manifest. In the isolated preview (when the
+  // draft art files have been seeded) serve the two owner-created draft assets through the
+  // whitelist URLs so <SelfPortrait> can show them without any extra configuration.
+  if (subpath === "/v3/home/portrait-manifest" && rctx.method === "GET") {
+    const hasDraft = existsSync(join(runtime.previewAssetsDir, "m1-full.png"))
+      || existsSync(join(runtime.previewAssetsDir, "m1-chibi.png"));
+    if (hasDraft) {
+      rctx.sendJson(200, true, {
+        assets: [
+          { key: "full:calm", url: "/superfish/api/v3/preview-assets/m1-full.png", sourceType: "owner-created", alt: "海洋蓝发金瞳 · 正比立绘初稿" },
+          { key: "chibi:calm", url: "/superfish/api/v3/preview-assets/m1-chibi.png", sourceType: "owner-created", alt: "Q 版立绘初稿" },
+        ],
+      }, null);
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Dispatch a `/superfish/api/v3/...` request from `createPanelRequestHandler` (whose subpath
+ * includes the `/v3` segment). Order: preview whitelist -> sample 3 -> sample 2 -> sample 1.
+ */
+export async function handleSampleV3Request(runtime: SampleV3Runtime, rctx: RouteContext): Promise<boolean> {
+  if (await handlePreviewRoutes(runtime, rctx)) return true;
+
+  const strippedSubpath = rctx.subpath === "/v3" ? "/" : rctx.subpath.slice("/v3".length) || "/";
+  const strippedSeg = rctx.seg.slice(1);
+
+  // Sample 3 routes read rctx.subpath directly; use the same context object (so the
+  // verified-owner WeakMap identity stays intact) with a temporarily stripped subpath view.
+  const mutable = rctx as unknown as { subpath: string; seg: readonly string[] };
+  const originalSubpath = mutable.subpath;
+  const originalSeg = mutable.seg;
+  let handled3 = false;
+  try {
+    mutable.subpath = strippedSubpath;
+    mutable.seg = strippedSeg;
+    handled3 = await routeSample3Request(runtime.sample3, rctx);
+  } finally {
+    mutable.subpath = originalSubpath;
+    mutable.seg = originalSeg;
+  }
+  if (handled3) return true;
+
+  // Sample 2 reads rctx.subpath/sp/isOwner/sendJson only: a shallow copy is enough and does
+  // not depend on the owner-verification WeakMap.
+  const rctxFor2 = { ...rctx, subpath: strippedSubpath, seg: strippedSeg } as RouteContext;
+  if (await runtime.sample2.handleSample2Api(rctx.req, rctx.res, rctxFor2)) return true;
+
+  // Sample 1 owns the remaining `/superfish/api/v3` namespace and always writes a response
+  // (JSON envelope, a Range-capable media stream, or its own JSON 404).
+  await runtime.sample1Handler(rctx.req, rctx.res, rctx.peer);
+  return true;
+}

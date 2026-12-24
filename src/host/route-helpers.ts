@@ -36,6 +36,7 @@ import type { SessionAlert } from "./dsh-session-alerts.ts";
 import type { ExternalExecutorRunner } from "./external-executor-runner.ts";
 import type { HostContextLike } from "./host-ctx.ts";
 import type { QuestionRouterController } from "./question-waterfall.ts";
+import type { SqlDatabase } from "../storage/sqlite-engine.ts";
 
 export const DEFAULT_PANEL_API_PREFIX = "/superfish/api";
 export const MAX_JSON_BODY_BYTES = 1024 * 1024;
@@ -197,6 +198,9 @@ export interface PanelRouteDeps {
    */
   readonly onPanelActivity?: () => void;
   readonly allowUnauthenticatedLocalOwner?: boolean;
+  /** Gate-Sample unified `/superfish/api/v3` dispatcher: control DB handle and preview data dir. */
+  readonly controlDb?: SqlDatabase;
+  readonly dataDir?: string;
 }
 
 export interface RouteContext {
