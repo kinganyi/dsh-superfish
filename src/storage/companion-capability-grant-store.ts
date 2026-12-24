@@ -367,6 +367,16 @@ export class CompanionCapabilityGrantStore {
         if (record.consumedAt !== null || record.outcome === "consumed") {
           return errResult("GRANT_ALREADY_CONSUMED", MESSAGES.GRANT_ALREADY_CONSUMED);
         }
+        // P0-06 legacy open-grant cutover closure: cleanupLegacyOpenGrants() writes one deny
+        // audit row (action P0_CUTOVER_LEGACY_OPEN_GRANT, target_id = this grant id). That row
+        // is the closure record: a grant it names can never be redeemed again. Checked in the
+        // same immediate transaction, before the single-use UPDATE.
+        const cutoverClosed = this.db.prepare(
+          "SELECT 1 AS closed FROM sf_audit WHERE action = 'P0_CUTOVER_LEGACY_OPEN_GRANT' AND target_id = ? LIMIT 1",
+        ).get(record.id);
+        if (cutoverClosed) {
+          return errResult("GRANT_CUTOVER_CLOSED", "该能力授权凭证已在安全切换时关闭。");
+        }
         if (now.ms >= Date.parse(record.expiresAt)) {
           return errResult("GRANT_EXPIRED", MESSAGES.GRANT_EXPIRED);
         }
