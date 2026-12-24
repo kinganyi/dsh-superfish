@@ -12,6 +12,7 @@
  */
 import { createHmac, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { NON_HUMAN_ACTOR_ID_RE } from "../domain/governance-kernel.ts";
 import type { AnalysisRunner } from "../app/analysis-runner.ts";
 import type { CorpusBackfillScheduler } from "../app/corpus-backfill-scheduler.ts";
 import type { CorpusIngestClient } from "../app/corpus-ingest-client.ts";
@@ -505,6 +506,37 @@ export function requireOwner(
   return true;
 }
 
+export interface VerifiedOwnerContextRecord {
+  readonly principalId: string;
+  readonly authSource: string;
+}
+
+/**
+ * Module-private brand registry of HTTP requests that passed `rctx.requireOwner()` with a real
+ * non-empty, non-bot `peer.principal.id`. The WeakMap and its writer are never exported.
+ * Keyed by the exact per-request `RouteContext` object reference created once by `createRouteContext`.
+ */
+const VERIFIED_OWNER_CTX = new WeakMap<object, Readonly<VerifiedOwnerContextRecord>>();
+
+/**
+ * Read-only lookup for proof issuance. Cannot register or mutate entries; returns undefined when
+ * `rctx` is not an object reference registered by a successful `requireOwner()`.
+ */
+export function readVerifiedOwnerContext(rctx: unknown): Readonly<VerifiedOwnerContextRecord> | undefined {
+  if ((typeof rctx !== "object" && typeof rctx !== "function") || rctx === null) return undefined;
+  return VERIFIED_OWNER_CTX.get(rctx as object);
+}
+
+function verifiedPrincipalIdFromPeer(peer: WebServerPeerLike | undefined, isOwner: boolean): string | null {
+  if (!isOwner || peer === undefined) return null;
+  if (peer.principal?.kind !== "owner") return null;
+  const raw = peer.principal.id;
+  if (typeof raw !== "string") return null;
+  const principalId = raw.trim();
+  if (principalId.length === 0 || NON_HUMAN_ACTOR_ID_RE.test(principalId)) return null;
+  return principalId;
+}
+
 export async function respondDomain<T>(
   res: ServerResponse,
   outbox: EffectsOutbox,
@@ -611,7 +643,7 @@ export function createRouteContext(params: {
     });
   };
 
-  return {
+  const rctx: RouteContext = {
     req,
     res,
     peer,
@@ -630,10 +662,27 @@ export function createRouteContext(params: {
     envelope: makeEnvelope,
     sendJson: sendReply,
     denyOwnerRequired,
-    requireOwner: () => requireOwner(isOwner, denyOwnerRequired),
+    requireOwner: () => {
+      const principalId = verifiedPrincipalIdFromPeer(peer, isOwner);
+      // Fail closed when a supplied peer claims owner without a valid human principal id.
+      if (isOwner && peer !== undefined && principalId === null) {
+        denyOwnerRequired();
+        return false;
+      }
+      const ok = requireOwner(isOwner, denyOwnerRequired);
+      if (!ok) return false;
+      if (principalId !== null) {
+        VERIFIED_OWNER_CTX.set(rctx, Object.freeze({
+          principalId,
+          authSource: "http.requireOwner",
+        }));
+      }
+      return true;
+    },
     respondDomain: <T>(result: DomainResult<T>, okStatus = 200) =>
       respondDomain(res, deps.outbox, startedMs, result, okStatus),
     actorFromBody,
     panelAttribution,
   };
+  return rctx;
 }
