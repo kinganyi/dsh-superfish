@@ -1,0 +1,508 @@
+import { randomUUID } from 'node:crypto';
+import type { CallAttributionOptions, EngineForPanel } from '../../domain/engine.ts';
+import { validateAttributionEnvelope } from '../../domain/governance-kernel.ts';
+import { nowIso } from '../../domain/ids.ts';
+import { readCorpusTextSafe, redactMetaString } from '../../domain/redact.ts';
+import type { DomainResult, Effect } from '../../domain/types.ts';
+import type {
+  N1AskPushInput, N1DeliverableKind, N1DeviceGroup, N1ExecutorKind, N1ExecutorOption, N1OutcomeCreateInput,
+  N1OutcomeItem, N1OutcomeVersion, N1ProjectDetail, N1ProjectSettings, N1PushPerSession, N1PushReceipt,
+  N1SessionBinding, N1SessionBindingPatch, N1SessionBindInput, StageN1ProjectApiClient,
+} from '../../shared/stage-n1-contracts.ts';
+import { N1OutcomeStore, type N1DispatchTarget, type N1EventInput, type N1TurnSource } from '../../storage/n1-outcome-store.ts';
+import type { SqlDatabase } from '../../storage/sqlite-engine.ts';
+import type { PromptAndConfirmRunningResult } from './project-conversation-service.ts';
+import { ProjectOutcomesService } from './project-outcomes-service.ts';
+
+type Intake = Parameters<StageN1ProjectApiClient['intakeOutcomeVersion']>[1];
+type ProjectEngine = Pick<EngineForPanel, 'createProject' | 'updateProject' | 'deleteProject' | 'saveProjectGoal' | 'readDocContent'
+  | 'claimSessionToProject' | 'unclaimSessionFromProject' | 'switchSessionBot'>;
+export interface N1TurnEnd {
+  seq: number;
+  /** IDs consumed in this turn only. The host adapter supplies these even for silent turns. */
+  requestIds?: readonly string[];
+  text?: string;
+  presented?: readonly { path: string; description?: string }[];
+}
+export interface N1FollowPorts {
+  controlDb: SqlDatabase;
+  engine: ProjectEngine;
+  actor?: CallAttributionOptions;
+  flush?: (effects: readonly Effect[]) => Promise<unknown>;
+  prompt: (input: { hostSessionId: string; text: string; requestId: string }) => Promise<PromptAndConfirmRunningResult>;
+  readTurn?: (hostSessionId: string) => Promise<N1TurnEnd | null>;
+  models?: () => Promise<string[]>;
+  dshAvailable?: boolean;
+  archived?: ReadonlySet<string>;
+}
+export class N1RequestError extends Error {
+  readonly code: string;
+  readonly status: number;
+  constructor(message: string, code = 'INVALID_INPUT', status = 400) {
+    super(message);
+    this.code = code;
+    this.status = status;
+  }
+}
+function check(condition: unknown, message: string): asserts condition {
+  if (!condition) throw new N1RequestError(message);
+}
+function text(value: unknown, max = 100_000): string {
+  check(typeof value === 'string' && value.trim() && value.length <= max && !value.includes('\0'), '请填写有效内容，长度不能超过限制');
+  return value.trim();
+}
+function ids(value: unknown): string[] {
+  check(Array.isArray(value) && value.length <= 100, '请选择有效的会话列表，一次最多 100 个');
+  return [...new Set(value.map(v => text(v, 512)))];
+}
+function domain<T>(result: DomainResult<T>, effects: Effect[] = []): T {
+  if (!result.ok) {
+    const denied = ['POLICY_DENIED', 'HUMAN_GATE_REQUIRED', 'HUMAN_GATE_VIOLATION'].includes(result.code);
+    throw new N1RequestError(denied ? '当前操作未获授权' : '项目操作未完成，请确认项目状态和关联记录',
+      result.code, denied ? 403 : result.code.endsWith('NOT_FOUND') ? 404 : 409);
+  }
+  effects.push(...result.effects);
+  return result.data;
+}
+function validateRequirement(input: N1OutcomeCreateInput): N1OutcomeCreateInput {
+  return { name: text(input.name, 200), spec: text(input.spec), teamSessionUids: ids(input.teamSessionUids) };
+}
+function validateMedia(kind: N1DeliverableKind, uri: string) {
+  check(['text','image','audio','video','file','link'].includes(kind), '不支持这种交付类型');
+  if (kind === 'text') return;
+  check(!/[\r\n]/.test(uri), '请提供有效路径或网址');
+  if (/^https?:\/\//i.test(uri)) {
+    const link = URL.canParse(uri) ? new URL(uri) : null;
+    check(link && !link.username && !link.password, '请输入不带账户信息的有效网址');
+  } else {
+    check(kind !== 'link' && /^(?:[a-z]:[\\/]|\/(?!\/))/i.test(uri), '请提供文件绝对路径或有效网址');
+  }
+}
+function fileKind(uri: string): N1DeliverableKind {
+  const path = uri.split(/[?#]/)[0]!;
+  if (/\.(png|jpe?g|webp|gif|avif)$/i.test(path)) return 'image';
+  if (/\.(mp4|mov|webm|m4v)$/i.test(path)) return 'video';
+  if (/\.(aac|mp3|wav|m4a|ogg|flac)$/i.test(path)) return 'audio';
+  return /^https?:/i.test(uri) ? 'link' : 'file';
+}
+function summarize(perSession: N1PushPerSession[]): N1PushReceipt {
+  const count = (s: N1PushPerSession['status']) => perSession.filter(r => r.status === s).length;
+  const confirmedRunningCount = count('running');
+  const queuedUnconfirmedCount = count('queued_unconfirmed');
+  const failedCount = count('failed');
+  const summary = [confirmedRunningCount && `${confirmedRunningCount} 个已开跑`,
+    queuedUnconfirmedCount && `${queuedUnconfirmedCount} 个已入队，暂未确认开跑`, failedCount && `${failedCount} 个投递失败`];
+  return { requestedCount: perSession.length, confirmedRunningCount, queuedUnconfirmedCount, failedCount, perSession,
+    honestSummary: `共选 ${perSession.length} 个会话：${summary.filter(Boolean).join('，')}` };
+}
+function groupLabel(index: number): string {
+  let label = '';
+  for (let n = index + 1; n > 0; n = Math.floor((n - 1) / 26)) label = String.fromCharCode(65 + (n - 1) % 26) + label;
+  return `方案 ${label}`;
+}
+
+/** Explicit anchors prevent a busy conversation's unrelated replies being collected as a delivery. */
+function classify(turn: N1TurnEnd, id: string, correlated: boolean) {
+  const reply = readCorpusTextSafe(turn.text ?? '').trim();
+  const anchors = [...reply.matchAll(/成果编号\s*[:：]\s*([\w-]+)/g)].map(m => m[1]);
+  if (anchors.length && (!anchors.includes(id) || new Set(anchors).size !== 1)) return null;
+  const anchored = anchors.includes(id) || correlated;
+  const note = reply.replace(/【?成果编号\s*[:：]\s*[\w-]+】?/g, '').trim();
+  const presented = anchored && turn.presented?.find(f => f.path?.trim());
+  if (presented) {
+    const uri = readCorpusTextSafe(presented.path.trim());
+    return { kind: 'delivery' as const, uri, media: fileKind(uri), title: readCorpusTextSafe(presented.description ?? ''), note };
+  }
+  if (/(?:受阻|阻塞|卡在|无法(?:完成|继续|交付)|缺少(?:凭证|权限|资料)|需要(?:授权|权限)|blocked\b)/i.test(note)) {
+    return { kind: 'blocked' as const, note };
+  }
+  const report = /(?:进度|进展|正在|目前|已完成|完成了|还需|下一步|尚未|未交付|progress\b)/i.test(note);
+  const marker = /(?:【(?:正式交付|成果交付|交付回执|交付)】|(?:正式交付|成果交付|交付回执|交付物|已交付|交付)\s*[:：])\s*([\s\S]+)/.exec(note);
+  if (anchored && (!report || marker) && !/(?:未交付|暂不交付|非交付|尚未完成)/.test(note)) {
+    const path = /(?:^|[\s(（<`：:])((?:[A-Za-z]:[\\/]|\/(?!\/)|https?:\/\/)[^\r\n<>`"()（）]+?\.[a-zA-Z0-9]{1,10}(?:\?[^\s<>`]+)?)(?=$|[\s,，。;；`>)）])/m.exec(note)?.[1];
+    const content = marker?.[1]?.trim();
+    const uri = path || content;
+    if (uri) return { kind: 'delivery' as const, uri, media: path || /^https?:\/\//i.test(uri) ? fileKind(uri) : 'text' as const, note, title: '' };
+  }
+  if (report && note.replace(/^(?:【?(?:进展|进度|progress)】?[:：]?)\s*/i, '').length >= 3) return { kind: 'progress' as const, note };
+  return { kind: 'silent' as const };
+}
+
+export class N1ProjectFollowService {
+  private readonly store: N1OutcomeStore;
+  private readonly ports: N1FollowPorts;
+  constructor(ports: N1FollowPorts) {
+    this.ports = ports;
+    this.store = new N1OutcomeStore(ports.controlDb);
+  }
+
+  private owner(): CallAttributionOptions {
+    const auth = this.ports.actor;
+    if (!auth?.humanApprovalVerified || auth.actorKind !== 'human' || auth.attribution?.actorId !== 'owner'
+        || !validateAttributionEnvelope(auth.attribution, { requireAllFourSlots: true }).ok) {
+      throw new N1RequestError('仅限本人操作', 'OWNER_REQUIRED', 403);
+    }
+    return auth;
+  }
+
+  private write<T>(action: string, id: string, apply: () => T): T {
+    this.owner();
+    return this.store.tx(() => {
+      this.store.audit(action, id);
+      return apply();
+    });
+  }
+
+  private projectName(pid: string) {
+    const name = this.store.projectName(pid);
+    if (!name) throw new N1RequestError('没有找到项目', 'PROJECT_NOT_FOUND', 404);
+    return name;
+  }
+
+  listProjects() { return this.store.projects(); }
+  getProject(pid: string): N1ProjectDetail {
+    const summary = this.store.projects(pid)[0];
+    if (!summary) throw new N1RequestError('没有找到项目', 'PROJECT_NOT_FOUND', 404);
+    const { rootPaths, goalId, goalVersion } = this.store.projectInfo(pid);
+    const goalContent = goalId ? domain(this.ports.engine.readDocContent(goalId)).content : null;
+    return { ...summary, rootPaths, goalVersion, goalContent };
+  }
+
+  async createProject(input: { name: string; goal?: string }) {
+    const name = text(input.name, 200);
+    const goal = input.goal === undefined || input.goal === '' ? null : text(input.goal);
+    const auth = this.owner();
+    const effects: Effect[] = [];
+    const pid = this.store.tx(() => {
+      const project = domain(this.ports.engine.createProject({ name, type: 'mixed' }, 'owner', auth), effects);
+      if (goal) this.saveGoal(project.projectId, goal, effects);
+      return project.projectId;
+    });
+    await this.ports.flush?.(effects);
+    return this.getProject(pid);
+  }
+
+  async renameProject(pid: string, name: string) {
+    this.projectName(pid);
+    const result = this.ports.engine.updateProject(pid, { name: text(name, 200) }, 'owner', this.owner());
+    domain(result);
+    await this.ports.flush?.(result.effects);
+    return this.getProject(pid);
+  }
+  async archiveProject(pid: string, archived: boolean) {
+    check(typeof archived === 'boolean', '请指定归档或恢复');
+    this.projectName(pid);
+    const result = this.ports.engine.updateProject(pid, { status: archived ? 'archived' : 'active' }, 'owner', this.owner());
+    domain(result);
+    await this.ports.flush?.(result.effects);
+    return { archived };
+  }
+  async deleteProject(pid: string) {
+    this.projectName(pid);
+    // Explicit owner DELETE is the confirmation. The engine retains policy checks, audit and FK-safe detach.
+    const result = this.ports.engine.deleteProject(pid, { ...this.owner(), actorId: 'owner', confirmed: true });
+    domain(result);
+    await this.ports.flush?.(result.effects);
+    return { deleted: true };
+  }
+  private saveGoal(pid: string, content: string, effects: Effect[]) {
+    const title = `${this.projectName(pid)} · 项目目标`;
+    return this.write('goal.save', pid, () => domain(this.ports.engine.saveProjectGoal(pid, title, text(content), 'owner', this.owner()), effects));
+  }
+  async saveProjectGoal(pid: string, content: string) {
+    const effects: Effect[] = [];
+    const { version } = this.saveGoal(pid, content, effects);
+    await this.ports.flush?.(effects);
+    return { version };
+  }
+  listProjectResources(pid: string) {
+    this.projectName(pid);
+    const result = new ProjectOutcomesService({ controlDb: this.ports.controlDb }).listProjectOutcomes(pid);
+    const artifacts = result.items.filter(r => r.sourceKind === 'project_resource').map(r => ({
+      id: r.id, kind: r.libraryKind, location: r.location ?? '', title: r.title, note: r.note,
+    }));
+    return [...artifacts, ...this.store.resources(pid)];
+  }
+
+  async getExecutorCatalog(): Promise<N1DeviceGroup[]> {
+    const models = await this.ports.models?.().catch(() => []) ?? [];
+    const probes = this.store.executorProbes();
+    const options = (local: boolean, online: boolean): N1ExecutorOption[] => {
+      const ready = (kind: N1ExecutorKind) => local && probes.some(r => r.kind === `cli_${kind}` && r.last_probe_status === 'ready');
+      const options: N1ExecutorOption[] = [
+        { kind: 'dsh', label: 'DSH 原生', models: models.length ? models : ['默认模型'],
+          available: online && (local ? !!this.ports.dshAvailable : false),
+          note: !local ? '仅保存设备配置，尚未接入远端执行' : models.length ? '宿主模型目录' : '暂未取得模型目录，使用会话默认模型' },
+        { kind: 'codex', label: 'Codex', models: ['gpt-5-codex', 'gpt-5.2-codex'], available: ready('codex'), note: '预置可选目录' },
+        { kind: 'claude', label: 'Claude', models: ['claude-sonnet-4-5', 'claude-opus-4-5'], available: ready('claude'), note: '预置可选目录' },
+      ];
+      if (ready('custom')) options.push({ kind: 'custom', label: '自定义代理', models: ['默认模型'], available: true });
+      return options;
+    };
+    return [{ group: 'default', label: '默认', online: true, deviceId: null, executors: options(true, true) },
+      { group: 'local', label: '本设备', online: true, deviceId: null, executors: options(true, true) },
+      ...this.store.devices().map(device => ({ group: 'device' as const, ...device, executors: options(false, device.online) }))];
+  }
+  listBots() { return this.store.botOptions(); }
+  listProjectSessions(pid: string) { this.projectName(pid); return this.store.bindings(pid); }
+  listCandidateSessions(pid: string) {
+    this.projectName(pid);
+    return this.store.candidates().filter(s => !this.ports.archived?.has(s.hostSessionId));
+  }
+
+  private binding(pid: string, uid: string) {
+    const row = this.listProjectSessions(pid).find(s => s.sessionUid === uid);
+    check(row, '请先将该会话绑定到当前项目');
+    return row;
+  }
+
+  private configure(pid: string, uid: string, bot: string | null, patch: N1SessionBindingPatch, effects: Effect[], old?: N1SessionBinding) {
+    const botId = patch.botId === undefined ? bot : text(patch.botId, 512);
+    check(botId && this.store.botOptions().some(b => b.botId === botId), '请选择可用的伙伴');
+    const roleTitle = patch.roleTitle === undefined ? old?.roleTitle ?? '执行成员' : text(patch.roleTitle, 80);
+    const locationGroup = patch.locationGroup === undefined ? old?.locationGroup ?? 'default' : patch.locationGroup;
+    const executorKind = patch.executorKind === undefined ? old?.executorKind ?? 'dsh' : patch.executorKind;
+    const shareRule = patch.shareRule === undefined ? old?.shareRule ?? 'confirm_each' : patch.shareRule;
+    check(['default','local','device'].includes(locationGroup) && ['dsh','codex','claude','custom'].includes(executorKind)
+      && ['confirm_each','selected_only','none'].includes(shareRule), '请选择有效的执行位置、代理与资料授权');
+    const deviceId = locationGroup === 'device' ? (patch.deviceId === undefined ? old?.deviceId ?? null : patch.deviceId) : null;
+    if (locationGroup === 'device') check(this.store.devices().some(d => d.deviceId === deviceId), '请选择有效的远端设备');
+    const executorModel = patch.executorModel === undefined
+      ? (old?.executorKind === executorKind ? old.executorModel : '默认模型') : text(patch.executorModel, 256);
+    const manager = this.store.settings(pid).managerSessionUid;
+    const roleKey = (roleTitle === '项目经理' && manager === uid) || (old?.roleKey === 'pm' && old.roleTitle === roleTitle) ? 'pm' : 'worker';
+    this.store.saveBinding(pid, { sessionUid: uid, botId, roleTitle, roleKey, locationGroup, deviceId, executorKind,
+      executorModel, shareRule, membershipId: old?.membershipId ?? null });
+    // Update the seat first, then use the domain operations to maintain presence and release the old writer.
+    if (!old || !old.membershipId) domain(this.ports.engine.claimSessionToProject(uid, pid, null, 'owner', this.owner()), effects);
+    if (bot !== botId) domain(this.ports.engine.switchSessionBot(uid, botId, 'owner', this.owner()), effects);
+  }
+
+  async bindProjectSessions(pid: string, input: N1SessionBindInput) {
+    this.projectName(pid);
+    const hosts = ids(input.hostSessionIds);
+    check(hosts.length, '请至少选择一个会话');
+    const effects: Effect[] = [];
+    this.write('sessions.bind', pid, () => {
+      for (const host of hosts) {
+        const s = this.store.bindable(host);
+        check(s && !this.ports.archived?.has(host), '会话不存在、已绑定或不是可用的原生会话');
+        this.configure(pid, s.uid, s.bot, input, effects);
+      }
+    });
+    await this.ports.flush?.(effects);
+    return this.listProjectSessions(pid);
+  }
+  async updateProjectSession(pid: string, uid: string, patch: N1SessionBindingPatch) {
+    const old = this.binding(pid, uid);
+    const effects: Effect[] = [];
+    this.write('sessions.update', pid, () => this.configure(pid, uid, old.botId, patch, effects, old));
+    await this.ports.flush?.(effects);
+    return this.binding(pid, uid);
+  }
+  async unbindProjectSession(pid: string, uid: string) {
+    this.binding(pid, uid);
+    const effects: Effect[] = [];
+    this.write('sessions.unbind', pid, () => {
+      this.store.unbind(pid, uid);
+      domain(this.ports.engine.unclaimSessionFromProject(uid, 'owner', this.owner()), effects);
+    });
+    await this.ports.flush?.(effects);
+    return { unbound: true };
+  }
+  getProjectSettings(pid: string) { this.projectName(pid); return this.store.settings(pid); }
+  saveProjectSettings(pid: string, settings: N1ProjectSettings) {
+    this.projectName(pid);
+    const { managerSessionUid: manager, maxNudgeRounds: max } = settings;
+    check(Number.isInteger(max) && max >= 0 && max <= 10, '自动催收轮数必须是 0 到 10 的整数');
+    const chosen = manager === null ? null : this.binding(pid, text(manager, 512));
+    this.write('settings.save', pid, () => {
+      const previous = this.store.settings(pid).managerSessionUid;
+      if (previous !== manager) {
+        const former = this.store.bindings(pid).find(s => s.roleKey === 'pm' && (s.sessionUid === previous || chosen?.roleTitle === '项目经理'));
+        if (former && former.sessionUid !== manager) this.store.saveBinding(pid, { ...former, roleKey: 'worker' });
+        if (chosen?.roleTitle === '项目经理') this.store.saveBinding(pid, { ...chosen, roleKey: 'pm' });
+      }
+      this.store.saveSettings(pid, { managerSessionUid: manager, maxNudgeRounds: max });
+    });
+    return this.store.settings(pid);
+  }
+
+  listOutcomes(pid: string) { this.projectName(pid); return this.store.outcomes({ pid }); }
+  private outcome(id: string) {
+    const item = this.store.outcomes({ id })[0];
+    if (!item) throw new N1RequestError('没有找到成果需求', 'OUTCOME_NOT_FOUND', 404);
+    return item;
+  }
+  private targets(pid: string, uids: string[]) {
+    const bindings = new Map(this.listProjectSessions(pid).map(b => [b.sessionUid, b]));
+    return uids.map(uid => {
+      const b = bindings.get(uid);
+      check(b, '收件会话不属于当前项目');
+      return b;
+    });
+  }
+
+  /** Write request IDs before calling the host. A very fast turn can end before prompt() resolves. */
+  private commission(id: string, targets: N1SessionBinding[], event: N1EventInput) {
+    const dispatch = targets.map<N1DispatchTarget>(t => ({ uid: t.sessionUid, requestId: `n1-${randomUUID()}`, status: null }));
+    const eventId = this.store.addEvent(id, { ...event, targets, dispatch });
+    return { eventId, dispatch, targets, event };
+  }
+  private async send(item: N1OutcomeItem, task: ReturnType<N1ProjectFollowService['commission']>) {
+    const { event, dispatch, targets, eventId } = task;
+    const heading = `【成果委托 · 项目：${this.projectName(item.projectId)} · 成果：${item.name} · 成果编号：${item.id}】`;
+    const prompt = [heading, `成果要求：${item.spec}`, event.kind === 'requirement' ? '请按要求完成并交付。' : event.text,
+      event.kind === 'ask' && (event.isRevision ? '请修改并交付新一版' : '本次仅了解进展/回答问题，可不改动成果'),
+      event.timecodeSec != null && `时间点标记：${event.timecodeSec}s`,
+      `请在回复中注明「成果编号：${item.id}」，并用「交付：」「进展：」或「受阻：」说明结果。`].filter(Boolean).join('\n');
+    const perSession = await Promise.all(targets.map(async (b, i): Promise<N1PushPerSession> => {
+      const pending = dispatch[i]!;
+      const failed = (message: string): N1PushPerSession => ({ sessionUid: b.sessionUid, status: 'failed', message });
+      if (!b.hostSessionId || !['idle','active','opening'].includes(b.status) || this.ports.archived?.has(b.hostSessionId)) {
+        return failed('会话已归档或不可用，未投递');
+      }
+      if (b.locationGroup === 'device' || b.executorKind !== 'dsh') return failed('当前仅支持本机原生会话执行，未投递');
+      try {
+        const result = await this.ports.prompt({ hostSessionId: b.hostSessionId, text: readCorpusTextSafe(prompt), requestId: pending.requestId });
+        const status = result.status === 'running' && result.confirmed ? 'running'
+          : result.status === 'queued_unconfirmed' || result.status === 'running' ? 'queued_unconfirmed' : 'failed';
+        return { sessionUid: b.sessionUid, status, message: status === 'running' ? '已确认开跑'
+          : status === 'queued_unconfirmed' ? '已入队，暂未确认开跑' : '投递失败，请检查会话是否可用' };
+      } catch { return failed('会话投递未成功'); }
+    }));
+    const receipt = summarize(perSession);
+    dispatch.forEach((d, i) => { d.status = perSession[i]!.status; });
+    this.store.recordReceipt(eventId, dispatch, receipt.honestSummary);
+    return receipt;
+  }
+
+  async createOutcome(pid: string, input: N1OutcomeCreateInput) {
+    const value = validateRequirement(input);
+    const targets = this.targets(pid, value.teamSessionUids);
+    const { id, task } = this.store.tx(() => {
+      this.owner();
+      const id = this.store.insert(pid, value);
+      this.store.audit('outcome.create', id);
+      const event = { kind: 'requirement', text: `${value.name}：${value.spec}`, isRevision: true } as const;
+      if (targets.length) return { id, task: this.commission(id, targets, event) };
+      this.store.addEvent(id, event);
+      return { id, task: null };
+    });
+    if (task) await this.send(this.outcome(id), task);
+    return this.outcome(id);
+  }
+  updateOutcomeRequirement(id: string, input: N1OutcomeCreateInput) {
+    const value = validateRequirement(input);
+    const targets = this.targets(this.outcome(id).projectId, value.teamSessionUids);
+    this.write('outcome.edit', id, () => {
+      this.store.updateRequirement(id, value);
+      this.store.addEvent(id, { kind: 'requirement', text: `需求已更新：${value.name} · ${value.spec}`, targets });
+    });
+    return this.outcome(id);
+  }
+  async pushOutcomeAsk(id: string, input: N1AskPushInput) {
+    const item = this.outcome(id);
+    const targets = this.targets(item.projectId, ids(input.targetSessionUids));
+    check(targets.length, '请至少选择一个收件会话');
+    const { isRevision, timecodeSec } = input;
+    check(typeof isRevision === 'boolean', '请明确是否要求修改');
+    check(timecodeSec == null || (Number.isFinite(timecodeSec) && timecodeSec >= 0), '时间点必须为非负秒数');
+    const task = this.write('outcome.ask', id, () => {
+      if (isRevision) this.store.state(id, 'running', 0);
+      return this.commission(id, targets, { kind: 'ask', text: text(input.text), isRevision, timecodeSec });
+    });
+    const receipt = await this.send(item, task);
+    return { outcome: this.outcome(id), receipt };
+  }
+  acceptOutcomeVersion(id: string, versionId: string) {
+    const chosen = this.outcome(id).versions.find(v => v.id === versionId);
+    check(chosen, '请选择该成果已有的版本');
+    this.write('outcome.accept', id, () => {
+      this.store.state(id, 'done', 0, null, null, chosen.id);
+      this.store.addEvent(id, { kind: 'accept', text: `已定稿：${chosen.versionLabel} · ${chosen.title}`, deliveryId: chosen.id });
+    });
+    return this.outcome(id);
+  }
+
+  private deliver(item: N1OutcomeItem, input: Intake, author?: N1SessionBinding, source?: N1TurnSource, summary = '') {
+    const kind = input.kind === undefined ? 'text' : input.kind;
+    const uri = text(input.content, 750_000);
+    validateMedia(kind, uri);
+    const v: N1OutcomeVersion = { id: `od_${randomUUID()}`, groupId: `og_${randomUUID()}`,
+      versionLabel: `第 ${new Set(item.versions.map(v => v.groupId)).size + 1} 版`, kind, title: text(input.title, 300),
+      uri, summary, bySessionUid: author?.sessionUid ?? null, byHostSessionId: author?.hostSessionId ?? null,
+      byBotName: author?.botName ?? null, createdAt: nowIso() };
+    this.store.addVersion(item.id, v, source ? 'turn' : 'manual', source?.seq);
+    this.store.state(item.id, 'review', 0);
+    this.store.addEvent(item.id, { kind: 'delivery', text: `收到${v.versionLabel}：${v.title}`, deliveryId: v.id,
+      targets: author ? [author] : [], source });
+  }
+  intakeOutcomeVersion(id: string, input: Intake) {
+    const item = this.outcome(id);
+    const author = input.fromSessionUid == null ? undefined : this.binding(item.projectId, input.fromSessionUid);
+    this.write('outcome.intake', id, () => this.deliver(item, input, author));
+    return this.outcome(id);
+  }
+  organizeOutcomeGroups(id: string, input: { mode: 'linear' | 'parallel'; reason?: string }) {
+    check(input.mode === 'linear' || input.mode === 'parallel', '请选择整理方式');
+    const item = this.outcome(id);
+    // Keep previous rounds intact. The latest intake batch begins after the last revision/acceptance.
+    const start = item.events.findLastIndex(e => e.kind === 'accept' || (e.kind === 'ask' && e.isRevision));
+    const batch = new Set(item.events.slice(start + 1).filter(e => e.kind === 'delivery').map(e => e.deliveryId));
+    const versions = item.versions.filter(v => batch.has(v.id));
+    check(versions.length > 1, '本轮至少需要两份交付才能整理');
+    const prior = new Set(item.versions.filter(v => !batch.has(v.id)).map(v => v.groupId)).size;
+    const shared = versions[0]!.groupId;
+    const parallel = input.mode === 'parallel';
+    versions.forEach((v, i) => {
+      v.groupId = parallel ? shared : `og_${randomUUID()}`;
+      v.versionLabel = parallel ? groupLabel(i) : `第 ${prior + i + 1} 版`;
+    });
+    const reason = input.reason ? `：${text(input.reason, 2000)}` : '';
+    this.write('outcome.organize', id, () => {
+      this.store.groupVersions(id, versions);
+      this.store.addEvent(id, { kind: 'pm_sort', text: (parallel ? '已整理为并列方案' : '已按时间整理版本') + reason });
+    });
+    return this.outcome(id);
+  }
+
+  async handleSessionTurnEnd(hostSessionId: string, supplied?: N1TurnEnd): Promise<void> {
+    const turn = supplied ?? await this.ports.readTurn?.(hostSessionId);
+    if (!turn || !Number.isSafeInteger(turn.seq) || turn.seq < 0) return;
+    // The transaction commits the unique turn marker before any async prompt, including reentrant callbacks.
+    const sends = this.store.tx(() => {
+      const pending = this.store.pendingTurns(hostSessionId, turn.seq, turn.requestIds);
+      const tasks = [];
+      for (const { id, uid, pid } of pending) {
+        const correlated = !!turn.requestIds?.length && pending.length === 1;
+        if (pending.length > 1 && !turn.text?.includes(id)) continue;
+        const evidence = classify(turn, id, correlated);
+        if (!evidence) continue;
+        const item = this.outcome(id);
+        const author = this.binding(pid, uid);
+        const source = { uid, seq: turn.seq };
+        const targets = [author];
+        this.store.audit('outcome.turn', id, true);
+        if (evidence.kind === 'delivery') {
+          this.deliver(item, { kind: evidence.media, content: evidence.uri, title: evidence.title.slice(0, 300) || item.name },
+            author, source, redactMetaString(evidence.note, 500));
+        } else if (evidence.kind === 'progress') {
+          const note = evidence.note.slice(0, 1000);
+          this.store.state(id, 'running', item.nudgeCount, null, note);
+          this.store.addEvent(id, { kind: 'progress', text: note, targets, source });
+        } else if (evidence.kind === 'blocked' || item.nudgeCount >= item.maxNudgeRounds) {
+          const reason = evidence.kind === 'blocked' ? evidence.note.slice(0, 1000) : '自动催收已达上限仍未收到交付或有效交代';
+          this.store.state(id, 'blocked', item.nudgeCount, reason, item.progressNote);
+          this.store.addEvent(id, { kind: 'blocked', text: reason, targets, source });
+        } else {
+          this.store.state(id, 'running', item.nudgeCount + 1, null, item.progressNote);
+          const task = this.commission(id, targets, { kind: 'nudge', text: '请提交交付物、具体进展或受阻原因。', source });
+          tasks.push({ item, task });
+        }
+      }
+      return tasks;
+    });
+    await Promise.all(sends.map(({ item, task }) => this.send(item, task)));
+  }
+}
