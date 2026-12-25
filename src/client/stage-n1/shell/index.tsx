@@ -61,6 +61,15 @@ export function StageN1Shell(props: StageN1ShellProps) {
   function select(id: Tab) {
     setActive(id);
     setVisited(previous => previous.includes(id) ? previous : [...previous, id]);
+    try {
+      if (typeof window !== "undefined" && window.location && typeof window.history?.replaceState === "function") {
+        const url = new URL(window.location.href);
+        if (url.searchParams.get("tab") !== id) {
+          url.searchParams.set("tab", id);
+          window.history.replaceState(null, "", url.toString());
+        }
+      }
+    } catch { /* URL sync must never break tab switching */ }
   }
 
   function navigate(event: KeyboardEvent<HTMLButtonElement>, index: number) {
@@ -79,7 +88,7 @@ export function StageN1Shell(props: StageN1ShellProps) {
   }
 
   const pages = {
-    project: <ProjectPage client={props.projectClient} />,
+    project: <ProjectPage client={props.projectClient} openSession={props.openSession} />,
     knowledge: <KnowledgePage client={props.knowledgeClient} openSession={props.openSession} />,
     bot: <BotPage client={props.botClient} openSession={props.openSession} />,
   };

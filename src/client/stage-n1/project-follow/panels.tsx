@@ -85,7 +85,7 @@ function routeKey(group: N1LocationGroup, device: string | null, kind: N1Executo
 function SessionEditor({ session, catalog, bots, workspace, close }: {
   session: N1SessionBinding; catalog: N1DeviceGroup[]; bots: N1BotOption[]; workspace: Workspace; close: () => void;
 }) {
-  const { client, data: { project, sessions }, run, patch, busy } = workspace;
+  const { client, data: { project, sessions }, run, patch, busy, openSession } = workspace;
   const routes = catalog.flatMap(group => group.executors.map(executor => ({
     group, executor, key: routeKey(group.group, group.deviceId, executor.kind),
   })));
@@ -98,7 +98,7 @@ function SessionEditor({ session, catalog, bots, workspace, close }: {
   const selected = routes.find(r => r.key === route);
   const models = selected?.executor.models ?? [];
   const remote = selected?.group.group === 'device';
-  const canSave = selected?.executor.available && selected.group.online && models.includes(model);
+  const canSave = !!selected && selected.group.online && models.includes(model) && role.trim().length > 0;
   return <form className="pf-stack pf-editor" onSubmit={e => {
     e.preventDefault();
     if (!selected || !canSave) return;
@@ -120,7 +120,7 @@ function SessionEditor({ session, catalog, bots, workspace, close }: {
       {!selected && <option disabled value={route}>当前配置不可用，请重新选择</option>}
       {catalog.map(group => <optgroup key={`${group.group}:${group.deviceId}`} label={group.label}>
         {routes.filter(r => r.group === group).map(({ key, executor }) => <option key={key} value={key}>
-          {group.label} · {executor.label}{!group.online ? '（离线）' : !executor.available ? '（不可用）' : ''}
+          {group.label} · {executor.label}{!group.online ? '（离线）' : !executor.available ? '（当前未连接，仅保存配置）' : ''}
         </option>)}
       </optgroup>)}
     </select></label>
@@ -140,6 +140,7 @@ function SessionEditor({ session, catalog, bots, workspace, close }: {
     </select></label>
     <label>角色头衔<input disabled={busy} placeholder="例如：项目经理、视觉设计" value={role} onChange={e => setRole(e.target.value)} /></label>
     <div className="pf-row"><button className="pf-primary" disabled={busy || !canSave}>保存会话设置</button>
+      {openSession && <button type="button" disabled={busy || !session.hostSessionId} onClick={() => { if (session.hostSessionId) openSession(session.hostSessionId); }}>打开对话 ↗</button>}
       <button type="button" className="pf-danger" disabled={busy} onClick={() => setConfirm(!confirm)}>解除绑定</button></div>
     {confirm && <div className="pf-stack"><p>解除绑定后，保留这个会话及已有交付和跟进记录。</p>
       <div className="pf-row"><button type="button" className="pf-danger" disabled={busy} onClick={() => run(async () => {

@@ -386,6 +386,7 @@ export interface StageN1ProjectApiClient {
 export interface StageN1ProjectPageProps {
   client: StageN1ProjectApiClient;
   initialProjectId?: string;
+  openSession?: (hostSessionId: string) => void;
 }
 
 export interface StageN1KnowledgePageProps {

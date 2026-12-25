@@ -118,9 +118,10 @@ export function Graph(props: Props) {
   const [labels, setLabels] = useState(true);
   const [size, setSize] = useState({ w: 1100, h: 300 });
   const canvas = useRef<HTMLDivElement>(null);
+  const seaRef = useRef<HTMLElement>(null);
   const { peers, links } = useMemo(() => indexGraph(graph), [graph]);
   useEffect(() => {
-    const area = canvas.current;
+    const area = seaRef.current ?? canvas.current;
     if (!area || typeof ResizeObserver === 'undefined') return;
     const observer = new ResizeObserver(([entry]) => {
       const { width: w, height: h } = entry.contentRect;
@@ -141,7 +142,7 @@ export function Graph(props: Props) {
   const groups = sides.map(side => {
     const nodes = visible.filter(n => n.side === side);
     const node = pair(side);
-    const points = positionNodes(nodes, node, size.w, size.h);
+    const points = positionNodes(nodes, node, fw, fh);
     return { side, node, points, total: nodes.length };
   });
   const points = groups.flatMap(g => g.points);
@@ -153,19 +154,27 @@ export function Graph(props: Props) {
     onSelect(node.id);
   };
   const { knowledgeCount: left, memoryCount: right } = graph;
+  const ART_W = 2061, ART_H = 763;
+  const scale = Math.min(size.w / ART_W, size.h / ART_H) || 1;
+  const fw = Math.max(1, Math.round(ART_W * scale)), fh = Math.max(1, Math.round(ART_H * scale));
+  const fl = Math.round((size.w - fw) / 2), ft = Math.round((size.h - fh) / 2);
+  const highlightOn = Boolean(selected || anchor);
   return <div className="n1k-spread" inert={props.locked} aria-busy={props.locked}>
-    <section className="n1k-sea" aria-label="双图谱">
-      <img src={pelagic} alt="深海里相映的两只水母，左侧暖金，右侧青蓝" draggable={false} />
+    <section className="n1k-sea" aria-label="双图谱" ref={seaRef}>
+      <img className="n1k-ambient" src={pelagic} alt="" aria-hidden="true" draggable={false} />
+      <div className="n1k-art-frame" style={{ position: 'absolute', left: fl, top: ft, width: fw, height: fh }}>
+      <img className="n1k-clear-art" src={pelagic} alt="深海里相映的两只水母，左侧暖金，右侧青蓝" draggable={false} />
       <div className="n1k-plane" ref={canvas}>
         <Connections points={points} links={links} selected={selectedIds} />
         {points.map(({ node, x, y, labelled }) => <button type="button" className="n1k-dot" key={node.id}
-          aria-label={`${kindName[node.kind]} · ${node.title}`} aria-pressed={selectedIds.has(node.id)}
+          aria-label={`${kindName[node.kind]} · ${node.title}`} aria-pressed={highlightOn && selectedIds.has(node.id)}
           data-side={node.side} data-kind={node.kind} data-layer={node.layer} data-pending={node.pendingCheck}
           style={{ left: `${x / 10}%`, top: `${y / 3}%` }} onClick={() => choose(node)}>
           <span className="n1k-star" />
           <span className="n1k-tooltip n1k-cut" data-show={labels && labelled} aria-hidden="true"
-            style={{ maxWidth: Math.min(170, size.w * .19, Math.min(x, 1000 - x) * size.w / 500 - 8) }}>{node.title}</span>
+            style={{ maxWidth: Math.min(170, fw * .19, Math.min(x, 1000 - x) * fw / 500 - 8) }}>{node.title}</span>
         </button>)}
+      </div>
       </div>
       {groups.map(({ side, points: shown, total }) => <div key={side} className="n1k-lobe" data-side={side}>
         <button type="button" className="n1k-name" onClick={() => onRead(side)}>

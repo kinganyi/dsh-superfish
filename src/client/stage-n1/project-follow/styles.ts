@@ -151,18 +151,21 @@ export const projectStyles = `
 .pf-caption {justify-content:space-between; color:var(--pf-muted); font-size:15px; padding:4px}
 .pf-caption a {flex:none; display:inline-flex; align-items:center; gap:4px}
 .pf-organize {justify-content:flex-end}
-.pf-rail {border-left:1px solid var(--pf-line); background:var(--pf-paper); overflow-y:auto}
-.pf-summary,.pf-ask {display:flex; flex-direction:column; gap:10px; padding:16px 24px; overflow:visible; min-width:0}
-.pf-summary {flex:none; min-height:0}
+.pf-rail {border-left:1px solid var(--pf-line); background:var(--pf-paper); overflow:hidden; display:flex; flex-direction:column}
+.pf-summary,.pf-ask {display:flex; flex-direction:column; min-width:0}
+.pf-summary {flex:1 1 auto; min-height:0; overflow-y:auto; gap:10px; padding:14px 20px}
 .pf-summary > *,.pf-ask > * {flex:none}
-.pf-summary summary {padding-block:8px; font-weight:600}
-.pf-copy {white-space:pre-wrap; line-height:1.7}
-.pf-delivery,.pf-progress,.pf-receipt {display:grid; gap:6px; background:var(--pf-base); padding:12px 16px; border-radius:8px; font-size:15px}
+.pf-summary summary {padding-block:6px; font-weight:600}
+.pf-copy {white-space:pre-wrap; line-height:1.6}
+.pf-progress-banner {position:absolute; left:12px; bottom:10px; right:12px; padding:6px 10px; border-radius:8px; background:#fffdf4e8; color:#5b4a1f; font-size:15px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+.pf-thumb {position:relative}
+.pf-delivery,.pf-progress,.pf-receipt {display:grid; gap:4px; background:var(--pf-base); padding:8px 12px; border-radius:8px; font-size:15px}
 .pf-receipt {background:var(--pf-selection)}
-.pf-ask {border-top:1px solid var(--pf-line); padding-block:12px; gap:6px; flex:none; max-height:none}
-.pf-ask textarea {height:60px; min-height:52px; resize:vertical}
+.pf-ask {border-top:1px solid var(--pf-line); padding-block:12px; gap:6px; flex:0 0 auto; max-height:none; overflow:visible}
+.pf-ask textarea {height:52px; min-height:44px; max-height:96px; resize:vertical}
 .pf-ask .pf-choices legend {margin-bottom:2px}
 .pf-ask .pf-choices .pf-row {display:flex; flex-direction:row; flex-wrap:wrap; align-items:center; max-height:none; overflow:visible; gap:6px}
+.pf-ask .pf-choice {padding:4px 10px; min-height:30px}
 .pf-root .pf-ask button.pf-quiet {padding:4px 6px; color:var(--pf-brand)}
 .pf-root button.pf-time {background:var(--pf-selection); border-radius:24px}
 @container pf (min-width: 1151px) {
@@ -185,7 +188,7 @@ export const projectStyles = `
   .pf-follow {display:flex; flex-direction:column; min-height:0}
   .pf-stage {min-height:520px; flex:none}
   .pf-rail {overflow:visible; border:0; flex:none}
-  .pf-summary,.pf-ask {max-height:none; overflow:visible; flex:none}
+  .pf-summary {overflow:visible} .pf-ask {overflow:visible}
   .pf-scroll > .pf-requirement {display:flex}
   .pf-panes[data-compare=true] {overflow-x:auto}
   .pf-panes[data-compare=true] .pf-pane {min-width:230px}

@@ -13,6 +13,7 @@ interface Projects {
   select: (id?: string) => void;
   setList: (list: N1ProjectSummary[]) => void;
   command: ReturnType<typeof useCommand>;
+  openSession?: (hostSessionId: string) => void;
 }
 
 function Switcher({ current, client, list, setList, select, command: { busy, run } }: Projects) {
@@ -103,7 +104,7 @@ function Project({ projects }: { projects: Projects }) {
     return () => document.removeEventListener('pointerdown', outside);
   }, [switching, busy]);
   const workspace: Workspace | undefined = data ? {
-    client, data, busy, run,
+    client, data, busy, run, openSession: projects.openSession,
     patch: next => setValue(previous => previous ? { ...previous, ...next } : previous),
   } : undefined;
   const item = data?.outcomes.find(o => o.id === outcomeId);
@@ -168,13 +169,13 @@ function Project({ projects }: { projects: Projects }) {
   </section>;
 }
 
-function ProjectList({ client, initialProjectId }: StageN1ProjectPageProps) {
+function ProjectList({ client, initialProjectId, openSession }: StageN1ProjectPageProps) {
   const { value: list, setValue: setList, pending } = useLoad(() => client.listProjects(), '项目列表');
   const command = useCommand();
   const [active, select] = useState(initialProjectId);
   if (!list) return <div className="pf-root"><style>{projectStyles}</style>{pending}</div>;
   const current = list.find(p => !p.archived && p.id === active) ?? list.find(p => !p.archived);
-  return <Project key={current?.id} projects={{ client, list, current, select, setList, command }} />;
+  return <Project key={current?.id} projects={{ client, list, current, select, setList, command, openSession }} />;
 }
 
 export function ProjectFollowPage(props: StageN1ProjectPageProps) {

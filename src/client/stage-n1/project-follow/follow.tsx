@@ -113,10 +113,10 @@ function Ask({ workspace, item, version, media, time, memory, apply, bind }: {
     {changed && <p className="pf-reason">会话配置已变化，草稿已保留，请重新选择收件人。</p>}
     <SessionChoices sessions={sessions} selected={targets} label="推给会话" disabled={busy} change={ids => edit({ targetSessionUids: ids })}
       empty={<button disabled={busy} onClick={bind}>先绑定项目会话</button>} />
+    {receipt && <div className="pf-receipt" role="status">{receipt.honestSummary}</div>}
     <div className="pf-row"><span className="pf-grow pf-hint">{draft.isRevision ? '要求修改并交付新版' : '只问进展，不要求改稿'}</span>
       <button className="pf-primary" disabled={busy || !draft.text.trim() || !targets.length} onClick={push}><Icon name="send" />{sending ? '发送中…' : '推送'}</button>
     </div>
-    {receipt && <div className="pf-receipt" role="status">{receipt.honestSummary}</div>}
   </section>;
 }
 
@@ -180,7 +180,7 @@ export function Follow({ workspace, item, back, bind, refresh, memory }: {
               <div className="pf-row"><strong>{records[e.kind]}</strong><When date={e.createdAt} /></div>
               <p className="pf-hint">{(e.targetLabels.length ? e.targetLabels : e.targetSessionUids.map(label)).join('、')}
                 {e.timecodeSec != null && ` · ${e.timecodeSec.toFixed(1)} 秒`}</p>
-              <p className="pf-copy">{e.text}</p>
+              <p className="pf-copy">{delivery ? e.text.replace(/第\s*\d+\s*版/g, versionName(groups, delivery)) : e.text}</p>
               {delivery && <button disabled={busy} onClick={() => select(delivery)}>查看{versionName(groups, delivery)}</button>}
             </article>;
           })}

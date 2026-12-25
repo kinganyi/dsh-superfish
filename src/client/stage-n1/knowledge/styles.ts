@@ -54,12 +54,15 @@ export const knowledgeCss = `
 .n1k-spread,.n1k-reader { margin:0 clamp(12px,2.1cqw,32px) 16px; display:grid; min-width:0; min-height:0; border-radius:16px; overflow:hidden; box-shadow:0 8px 22px #092e3b10,0 0 0 1px #0d364b18; background:#fffefa }
 .n1k-spread { grid-template-rows:minmax(0,1fr) auto }
 .n1k-sea { position:relative; isolation:isolate; overflow:hidden; color:white; background:#032a3d }
-.n1k-sea > img,.n1k-sea::after { position:absolute; inset:0; width:100%; height:100%; pointer-events:none; user-select:none; z-index:-2 }
-.n1k-sea::after { content:''; z-index:-1; background:linear-gradient(180deg,#021926c7,transparent 27%,transparent 65%,#021727bf),linear-gradient(90deg,#03182588,transparent 26% 74%,#03182588) }
+.n1k-sea > .n1k-ambient { position:absolute; inset:-32px; width:calc(100% + 64px); height:calc(100% + 64px); object-fit:cover; filter:blur(26px) brightness(.72); pointer-events:none; user-select:none; z-index:-2 }
+.n1k-art-frame { z-index:0; box-shadow:0 0 50px 18px #032a3d66 }
+.n1k-art-frame .n1k-clear-art { position:absolute; inset:0; width:100%; height:100%; object-fit:fill; pointer-events:none; user-select:none; z-index:-1; -webkit-mask-image:linear-gradient(90deg,transparent 0%,#000 5%,#000 95%,transparent 100%); mask-image:linear-gradient(90deg,transparent 0%,#000 5%,#000 95%,transparent 100%) }
+.n1k-sea::after { content:''; position:absolute; inset:0; pointer-events:none; z-index:1; background:linear-gradient(180deg,#021926b8,transparent 22%,transparent 78%,#021727b0) }
+.n1k-art-frame .n1k-plane { z-index:2 }
 .n1k-sea [data-side=knowledge] { color:#ffcf78 }
 .n1k-sea [data-side=memory] { color:#77f4ff }
 .n1k-sea button:focus-visible { outline-color:#fff }
-.n1k-lobe { position:absolute; inset:12px auto 16px 20px; display:flex; flex-direction:column; justify-content:space-between; align-items:flex-start; pointer-events:none; max-width:48% }
+.n1k-lobe { position:absolute; z-index:3; inset:12px auto 16px 20px; display:flex; flex-direction:column; justify-content:space-between; align-items:flex-start; pointer-events:none; max-width:48% }
 .n1k-lobe[data-side=memory] { left:auto; right:20px; align-items:flex-end; text-align:right }
 .n1k-root .n1k-name { display:grid; gap:2px; justify-items:inherit; text-align:inherit; color:inherit; text-shadow:0 2px 5px #00121e; pointer-events:auto; padding:3px 6px; max-width:100% }
 .n1k-root .n1k-name strong { font-size:20px; line-height:1.4 }
@@ -71,9 +74,9 @@ export const knowledgeCss = `
 .n1k-root .n1k-lens [aria-pressed=true] { background:currentColor; color:#062536; font-weight:700 }
 .n1k-root [data-side=knowledge] .n1k-lens [aria-pressed=true] { background:#ffdc96 }
 .n1k-root [data-side=memory] .n1k-lens [aria-pressed=true] { background:#9aefef }
-.n1k-root .n1k-labels { position:absolute; bottom:16px; left:50%; transform:translateX(-50%); min-height:42px; padding:6px 16px; gap:6px; color:#ecfbfc }
+.n1k-root .n1k-labels { position:absolute; z-index:3; bottom:16px; left:50%; transform:translateX(-50%); min-height:42px; padding:6px 16px; gap:6px; color:#ecfbfc }
 .n1k-root .n1k-lens button[aria-pressed=false]:hover,.n1k-root .n1k-labels:hover { color:white; background:#224659 }
-.n1k-plane { position:absolute; inset:72px 0 96px }
+.n1k-plane { position:absolute; inset:0 }
 .n1k-links { position:absolute; inset:0; width:100%; height:100%; overflow:visible; pointer-events:none; fill:none }
 .n1k-current { animation:n1k-flow 5s linear infinite }
 @keyframes n1k-flow { to { stroke-dashoffset:-90 } }
@@ -171,7 +174,7 @@ export const knowledgeCss = `
   .n1k-leaf + .n1k-leaf { border-top:1px solid var(--line); border-left:0 }
   .n1k-spread { grid-template-rows:minmax(380px,1fr) auto; overflow:auto }
   .n1k-root .n1k-labels { top:96px; bottom:auto; min-height:34px }
-  .n1k-plane { inset:134px 0 92px }
+  .n1k-plane { inset:0 }
   .n1k-root .n1k-name strong { font-size:16px }
   .n1k-root .n1k-lens button { min-width:30px; padding:4px 2px }
   .n1k-root .n1k-dot { width:28px; height:28px }

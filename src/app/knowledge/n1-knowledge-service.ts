@@ -58,6 +58,23 @@ function splitReaderId(raw: string): { prefix: string; id: string } {
   return { prefix: decoded.slice(0, idx), id: decoded.slice(idx + 1) };
 }
 
+function stripYamlFrontmatter(md: string): string {
+  return (md || '').replace(/^\uFEFF?---[ \t]*\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/, '');
+}
+
+function cleanPreviewText(raw: string, title = ''): string {
+  let text = stripYamlFrontmatter(raw || '').replace(/\r?\n/g, ' ');
+  text = text
+    .replace(/(?:^|\s+)#{1,6}\s+/g, ' ')
+    .replace(/\[\[([^\]|]+)\|([^\]]+)\]\]/g, '$2')
+    .replace(/\[\[([^\]]+)\]\]/g, '$1')
+    .replace(/\*\*/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (title && text.startsWith(title + ' ')) text = text.slice(title.length + 1).trim();
+  return text;
+}
+
 function directoryOf(relPath: string): string {
   const normalized = relPath.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
   const idx = normalized.lastIndexOf("/");
@@ -193,7 +210,7 @@ export class N1KnowledgeService implements KnowledgeApiClient {
         kind: "doc",
         title: safe(doc.title, 120),
         subtitle: safe(doc.category || doc.relPath, 120),
-        preview: safe(detail.body || doc.analysisSummary || doc.title),
+        preview: safe(cleanPreviewText(detail.body || doc.analysisSummary || doc.title, doc.title)),
         layer: meta.hop,
         clusterKey: meta.groupKey || directoryOf(doc.relPath),
         pendingCheck: false,
@@ -217,6 +234,21 @@ export class N1KnowledgeService implements KnowledgeApiClient {
         pendingCheck: meta.pending,
         tags: [...new Set([...asStringArray(memory.tags), kindLabel(memory.kind)])],
         readerRef: `mem:${memory.entryId}`,
+      });
+    }
+    for (const proposal of this.listPendingAdmissionProposals()) {
+      nodes.push({
+        id: `proposal:${proposal.proposalId}`,
+        side: "memory",
+        kind: "memory",
+        title: safe(proposal.title, 120),
+        subtitle: "摘录 · 待核对",
+        preview: cleanPreviewText(proposal.body, proposal.title),
+        layer: 1,
+        clusterKey: proposal.scopeId || "admission:pending",
+        pendingCheck: true,
+        tags: ["待核对", ...(proposal.tags ?? [])],
+        readerRef: `adm:${proposal.proposalId}`,
       });
     }
     for (const skill of functions) {
@@ -308,7 +340,7 @@ export class N1KnowledgeService implements KnowledgeApiClient {
       category: safe(detail.category || "文档", 120),
       versionLabel: `v${detail.currentVersion}`,
       directory: directoryOf(detail.relPath),
-      bodyMarkdown: readCorpusTextSafe(detail.body),
+      bodyMarkdown: readCorpusTextSafe(stripYamlFrontmatter(detail.body).trim()),
       relatedIds: [...new Set(relatedIds)],
       relatedTitles: [...new Set(relatedTitles.map((value) => safe(value, 120)))],
       tags: asStringArray(detail.tags),
@@ -377,7 +409,11 @@ export class N1KnowledgeService implements KnowledgeApiClient {
       for (const folder of folderPathSet(docs.map((doc) => doc.relPath))) items.push(await this.folderItem(folder));
     }
     if (!input.side || input.side === "memory") {
-      for (const memory of this.listMemories()) items.push(this.memoryItem(memory.entryId));
+      const memIds = new Set<string>();
+      for (const memory of this.listMemories()) { memIds.add(memory.entryId); items.push(this.memoryItem(memory.entryId)); }
+      for (const proposal of this.listPendingAdmissionProposals()) {
+        if (!memIds.has(proposal.proposalId)) items.push(this.proposalItem(proposal.proposalId));
+      }
       for (const skill of this.listFunctions()) items.push(this.skillItem(skill.functionId));
     }
     return items.filter((item) => {
@@ -387,8 +423,69 @@ export class N1KnowledgeService implements KnowledgeApiClient {
     });
   }
 
+  private listPendingAdmissionProposals(): Array<{ proposalId: string; title: string; body: string; scopeId: string; tags?: readonly string[] }> {
+    try {
+      const fn = (this.engine as unknown as { getEvolutionInbox?: () => DomainResult<{ ready: readonly any[]; brewing: readonly any[] }> }).getEvolutionInbox;
+      if (typeof fn !== "function") return [];
+      const inbox = fn.call(this.engine);
+      if (!inbox || !inbox.ok || !inbox.data) return [];
+      const all = [...(inbox.data.ready ?? []), ...(inbox.data.brewing ?? [])].filter((p: any) => p && p.status === "proposed");
+      const seen = new Set<string>();
+      const out: Array<{ proposalId: string; title: string; body: string; scopeId: string; tags?: readonly string[] }> = [];
+      for (const p of all) {
+        const id = String(p.proposalId ?? "");
+        if (!id || seen.has(id)) continue;
+        seen.add(id);
+        out.push({ proposalId: id, title: String(p.title ?? "待核对记忆"), body: String(p.body ?? ""), scopeId: String(p.scopeId ?? ""), tags: Array.isArray(p.tags) ? p.tags : undefined });
+      }
+      return out;
+    } catch {
+      return [];
+    }
+  }
+
+  private proposalItem(proposalId: string): N1ReaderItem {
+    const found = this.listPendingAdmissionProposals().find(p => p.proposalId === proposalId);
+    if (found) {
+      return {
+        id: `proposal:${found.proposalId}`,
+        side: "memory",
+        title: safe(found.title, 120),
+        category: "待核对记忆",
+        versionLabel: "待核对",
+        directory: "待核对",
+        bodyMarkdown: readCorpusTextSafe(found.body),
+        relatedIds: [],
+        relatedTitles: [],
+        tags: ["待核对"],
+        sourceFilePath: null,
+        sourceSessionId: null,
+        sourceSessionTitle: null,
+        provenanceText: "来自知识页摘录的记忆准入提案，采纳后才会成为正式记忆。",
+        updatedAt: new Date().toISOString(),
+        canEdit: false,
+      };
+    }
+    const getter = (this.engine as unknown as { getEvolutionProposal?: (id: string) => DomainResult<any> }).getEvolutionProposal;
+    if (typeof getter === "function") {
+      const r = getter.call(this.engine, proposalId);
+      if (r && r.ok && r.data && r.data.status === "proposed") {
+        const p = r.data;
+        return {
+          id: `proposal:${p.proposalId}`, side: "memory", title: safe(p.title, 120), category: "待核对记忆", versionLabel: "待核对",
+          directory: "待核对", bodyMarkdown: readCorpusTextSafe(String(p.body ?? "")), relatedIds: [], relatedTitles: [], tags: ["待核对"],
+          sourceFilePath: null, sourceSessionId: null, sourceSessionTitle: null,
+          provenanceText: "来自知识页摘录的记忆准入提案，采纳后才会成为正式记忆。",
+          updatedAt: String(p.proposedAt ?? new Date().toISOString()), canEdit: false,
+        };
+      }
+    }
+    throw new N1KnowledgeError("READER_ITEM_NOT_FOUND", "找不到这条待核对记录（可能已处理）", 404);
+  }
+
   async getReaderItem(id: string): Promise<N1ReaderItem> {
     const { prefix, id: rawId } = splitReaderId(id);
+    if (prefix === "proposal" || prefix === "adm") return this.proposalItem(rawId);
     if (prefix === "doc") return this.docItem(rawId);
     if (prefix === "folder") return this.folderItem(rawId);
     if (prefix === "mem" || prefix === "memory") return this.memoryItem(rawId);
@@ -402,9 +499,24 @@ export class N1KnowledgeService implements KnowledgeApiClient {
     if (prefix === "skill") return { title: "职能来源", body: "该职能来自真实职能表与版本记录。" };
     const kind = prefix === "doc" ? "vault_doc" : "memory";
     const graph = unwrap(this.engine.resolveProvenance2Hop(kind, rawId));
-    const lines = [safe(graph.root.title, 160), safe(graph.root.excerpt, 600)];
+    const relLabels: Record<string, string> = {
+      belongs_to_project: "所属项目", derived_from: "来源出处", proposed_from: "摘录自",
+      written_by: "写入记录", edited_in: "修改记录", related_to: "相关条目", references: "引用了",
+    };
+    const humanExcerpt = (raw: string, limit: number) => {
+      const s = String(raw ?? "")
+        .replace(/\{[^{}]{0,300}\}/g, " ")
+        .replace(/sha256:[a-f0-9]+|[a-f0-9]{40,}/gi, " ")
+        .replace(/\bscopeId\s*[:=]\s*\S+/g, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+      return safe(s, limit);
+    };
+    const lines = [safe(graph.root.title, 160), humanExcerpt(graph.root.excerpt, 600)].filter(Boolean);
     for (const edge of [...graph.hop1, ...graph.hop2]) {
-      lines.push(`- ${safe(edge.rel, 80)} · ${safe(edge.node.title, 160)}：${safe(edge.node.excerpt, 400)}`);
+      const relName = relLabels[String(edge.rel)] ?? "相关记录";
+      const excerpt = humanExcerpt(edge.node.excerpt, 240);
+      lines.push(`- ${relName} · ${safe(edge.node.title, 160)}${excerpt && excerpt !== edge.node.title ? `：${excerpt}` : ""}`);
     }
     return { title: `来源：${safe(graph.root.title, 120)}`, body: readCorpusTextSafe(lines.join("\n")) };
   }
@@ -422,15 +534,31 @@ export class N1KnowledgeService implements KnowledgeApiClient {
       body: text,
       proposedBy: "panel:knowledge",
       proposerKind: "panel",
-      autoPreflight: false,
+      autoPreflight: true,
       sourceRefs: [{ kind: sourceKind, id }],
     }));
+    const pf = (this.engine as unknown as { preflightEvolutionProposal?: (id: string) => DomainResult<unknown> }).preflightEvolutionProposal;
+    if (typeof pf === "function" && (created as { readyState?: string }).readyState !== "ready") {
+      try { pf.call(this.engine, created.proposalId); } catch { /* proposal still appears in pending list */ }
+    }
     return { memoryId: created.proposalId };
   }
 
   async reviewMemoryItem(input: { memoryId: string; action: "approve" | "reject" }, actorId = "human:owner", attribution?: ServiceAttribution): Promise<void> {
-    const memoryId = clean(input.memoryId);
+    const memoryId = clean(input.memoryId).replace(/^(?:proposal|memory):/, "");
     if (!memoryId) throw new N1KnowledgeError("INVALID_MEMORY_ID", "记忆标识不能为空", 400);
+    if (input.action === "approve") {
+      const pf = (this.engine as unknown as { preflightEvolutionProposal?: (id: string) => DomainResult<unknown> }).preflightEvolutionProposal;
+      const propGetter = (this.engine as unknown as { getEvolutionProposal?: (id: string) => DomainResult<{ readyState?: string; status?: string }> }).getEvolutionProposal;
+      if (typeof pf === "function" && typeof propGetter === "function") {
+        try {
+          const current = propGetter.call(this.engine, memoryId);
+          if (current?.ok && current.data && current.data.readyState !== "ready" && current.data.status !== undefined) {
+            pf.call(this.engine, memoryId);
+          }
+        } catch { /* proceed to adopt gate, which enforces ready state honestly */ }
+      }
+    }
     const result = input.action === "approve"
       ? this.engine.adoptEvolutionProposal({
           proposalId: memoryId,

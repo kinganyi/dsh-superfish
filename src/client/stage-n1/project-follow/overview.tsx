@@ -72,12 +72,13 @@ export function Overview({ workspace, bots, open, refresh }: {
         const team = sessions.filter(s => o.teamSessionUids.includes(s.sessionUid));
         return <button className="pf-card" key={o.id} aria-label={`跟进 ${o.name} · ${N1_OUTCOME_STATUS_LABELS[o.status]}`} disabled={busy} onClick={() => open(o)}>
           <Thumbnail key={current?.id} version={current} />
+          {!current && o.progressNote ? <span className="pf-progress-banner" title={o.progressNote}>进展（非交付）：{o.progressNote}</span> : null}
           <span className="pf-card-body">
             <span className="pf-row"><strong className="pf-clip pf-grow" title={o.name}>{o.name}</strong><Badge status={o.status} /></span>
             {o.status === 'blocked' && o.blockReason && <span className="pf-clip pf-reason" title={o.blockReason}>{o.blockReason}</span>}
             <span className="pf-meta">
               <Avatars team={team} bots={bots} />
-              <span className="pf-clip pf-grow">{current ? versionName(groups, current) + (count > 1 ? ` · 共${count}案` : '') : team.length ? `${team.length} 个负责会话` : '未指定会话'}</span>
+              <span className="pf-clip pf-grow">{current ? versionName(groups, current) + (count > 1 ? ` · 共${count}案` : '') : o.progressNote ? '已有进展 · 非正式交付' : team.length ? `${team.length} 个负责会话` : '未指定会话'}</span>
               <When date={o.updatedAt} />
             </span>
           </span>

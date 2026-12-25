@@ -18,6 +18,7 @@ export interface Workspace {
   patch: (next: Partial<ProjectData>) => void;
   busy: boolean;
   run: (work: () => Promise<void>) => void;
+  openSession?: (hostSessionId: string) => void;
 }
 
 function failure(reason: unknown, fallback: string) {
