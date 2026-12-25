@@ -9966,7 +9966,7 @@ export class SuperfishEngine {
         editedBody: safeEditedBody,
         note: params.note,
         admissionNote: safeAdmissionNote,
-        actorId: params.actorId,
+        actorId: admissionGate.attr.actorId,
       });
       if (!res.ok) return errResult(res.code, res.message);
       const totalRedactedCount =
@@ -10842,7 +10842,7 @@ export class SuperfishEngine {
             refs: [{ kind: "approval", id: params.approvalId }],
           }),
         },
-        () => (this.storage.decideHighRiskApproval(params) ? true : null),
+        () => (this.storage.decideHighRiskApproval({ ...params, actorId: attr.actorId }) ? true : null),
       );
       if (!ok) return errResult("APPROVAL_NOT_FOUND", `未找到待处理高风险审批单：${params.approvalId}`);
       return okResult(
