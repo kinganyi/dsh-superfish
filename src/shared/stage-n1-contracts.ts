@@ -1,0 +1,414 @@
+import type { ComponentType } from 'react';
+
+/**
+ * Stage N1 · 核心三页（项目跟进 / 知识记忆 / 伙伴 BOT）共享类型契约（冻结基线 v1）。
+ *
+ * 本文件为纯类型与少量字面量常量，无任何副作用与运行时依赖，供后端路由与服务、
+ * 前端三页组件及壳/预览客户端共同 import。
+ * 修改纪律：仅由 PM 在集成窗口统一修订并同步所有在跑线，严禁各线私自改字段名或语义。
+ */
+
+// ---------------------------------------------------------------------------
+// 通用与项目
+// ---------------------------------------------------------------------------
+
+export type N1LocationGroup = 'default' | 'local' | 'device';
+export type N1ExecutorKind = 'dsh' | 'codex' | 'claude' | 'custom';
+export type N1ShareRule = 'confirm_each' | 'selected_only' | 'none';
+export type N1RoleKey = 'pm' | 'worker';
+export type N1OutcomeStatus = 'pending' | 'running' | 'review' | 'blocked' | 'done';
+
+export const N1_OUTCOME_STATUS_LABELS: Record<N1OutcomeStatus, string> = {
+  pending: '待开工',
+  running: '在做',
+  review: '待你看',
+  blocked: '受阻',
+  done: '已定稿',
+};
+
+export interface N1ProjectSummary {
+  id: string;
+  name: string;
+  description: string;
+  archived: boolean;
+  updatedAt: string | null;
+  sessionCount: number;
+  outcomeCounts: Record<N1OutcomeStatus, number>;
+}
+
+export interface N1ProjectDetail extends N1ProjectSummary {
+  rootPaths: string[];
+  goalContent: string | null;
+  goalVersion: number | null;
+}
+
+export interface N1ProjectResourceItem {
+  id: string;
+  title: string;
+  kind: string;
+  location: string;
+  note: string;
+}
+
+// ---------------------------------------------------------------------------
+// 执行位置 / 代理 / 模型目录 与 项目会话四件套
+// ---------------------------------------------------------------------------
+
+export interface N1BotOption {
+  botId: string;
+  name: string;
+  description: string | null;
+  avatarUrl: string | null;
+}
+
+export interface N1ExecutorOption {
+  kind: N1ExecutorKind;
+  label: string;
+  models: readonly string[];
+  available: boolean;
+  note?: string;
+}
+
+export interface N1DeviceGroup {
+  group: N1LocationGroup;
+  label: string;
+  deviceId: string | null;
+  online: boolean;
+  executors: readonly N1ExecutorOption[];
+}
+
+export interface N1SessionBinding {
+  sessionUid: string;
+  hostSessionId: string | null;
+  name: string;
+  status: string;
+  botId: string | null;
+  botName: string | null;
+  roleKey: N1RoleKey;
+  roleTitle: string;
+  locationGroup: N1LocationGroup;
+  deviceId: string | null;
+  executorKind: N1ExecutorKind;
+  executorModel: string;
+  shareRule: N1ShareRule;
+  membershipId: string | null;
+}
+
+export interface N1CandidateSession {
+  hostSessionId: string;
+  title: string;
+  cwd: string;
+  updatedAt: string | null;
+}
+
+export interface N1SessionBindInput {
+  hostSessionIds: string[];
+  botId?: string;
+  roleTitle?: string;
+  locationGroup?: N1LocationGroup;
+  deviceId?: string | null;
+  executorKind?: N1ExecutorKind;
+  executorModel?: string;
+  shareRule?: N1ShareRule;
+}
+
+export interface N1SessionBindingPatch {
+  botId?: string;
+  roleTitle?: string;
+  locationGroup?: N1LocationGroup;
+  deviceId?: string | null;
+  executorKind?: N1ExecutorKind;
+  executorModel?: string;
+  shareRule?: N1ShareRule;
+}
+
+export interface N1ProjectSettings {
+  managerSessionUid: string | null;
+  /** 自动催收最大轮数（0 = 关闭自动催收），范围 0..10，默认 2。 */
+  maxNudgeRounds: number;
+}
+
+// ---------------------------------------------------------------------------
+// 成果需求、交付版本分组、追问与推送
+// ---------------------------------------------------------------------------
+
+export type N1DeliverableKind = 'image' | 'video' | 'audio' | 'text' | 'link' | 'file';
+
+export interface N1OutcomeVersion {
+  id: string;
+  /** 分组标识：同 groupId 内的多条记录属于同一轮的并列对比方案，跨 groupId 属于新旧版本迭代。 */
+  groupId: string;
+  versionLabel: string;
+  kind: N1DeliverableKind;
+  title: string;
+  /** 文件绝对路径 / 可预览 URL / 链接；当 kind === 'text' 时存放文稿正文。 */
+  uri: string;
+  summary: string;
+  bySessionUid: string | null;
+  byHostSessionId: string | null;
+  byBotName: string | null;
+  createdAt: string;
+}
+
+export type N1FollowEventKind =
+  | 'requirement'
+  | 'delivery'
+  | 'ask'
+  | 'progress'
+  | 'nudge'
+  | 'blocked'
+  | 'accept'
+  | 'pm_sort';
+
+export interface N1FollowEvent {
+  id: string;
+  outcomeId: string;
+  kind: N1FollowEventKind;
+  text: string;
+  timecodeSec: number | null;
+  isRevision: boolean | null;
+  targetSessionUids: string[];
+  targetLabels: string[];
+  deliveryId: string | null;
+  createdAt: string;
+}
+
+export interface N1OutcomeItem {
+  id: string;
+  projectId: string;
+  name: string;
+  spec: string;
+  status: N1OutcomeStatus;
+  teamSessionUids: string[];
+  versions: N1OutcomeVersion[];
+  events: N1FollowEvent[];
+  deliveryCount: number;
+  nudgeCount: number;
+  maxNudgeRounds: number;
+  blockReason: string | null;
+  progressNote: string | null;
+  updatedAt: string;
+}
+
+export interface N1OutcomeCreateInput {
+  name: string;
+  spec: string;
+  teamSessionUids: string[];
+}
+
+export interface N1AskPushInput {
+  text: string;
+  targetSessionUids: string[];
+  /** true = 要求交新版；false = 只追问/了解进展。 */
+  isRevision: boolean;
+  timecodeSec?: number | null;
+}
+
+export interface N1PushPerSession {
+  sessionUid: string;
+  status: 'running' | 'queued_unconfirmed' | 'failed';
+  message: string;
+}
+
+export interface N1PushReceipt {
+  requestedCount: number;
+  confirmedRunningCount: number;
+  queuedUnconfirmedCount: number;
+  failedCount: number;
+  perSession: N1PushPerSession[];
+  honestSummary: string;
+}
+
+// ---------------------------------------------------------------------------
+// 知识记忆页：双图谱与查阅
+// ---------------------------------------------------------------------------
+
+export interface N1GraphNode {
+  id: string;
+  side: 'knowledge' | 'memory';
+  kind: 'doc' | 'folder' | 'memory' | 'skill';
+  title: string;
+  subtitle: string;
+  preview: string;
+  layer: 1 | 2 | 3;
+  /** 视觉聚类键（同组节点前端聚到同一簇/水母触手位置），由后端按真实归属给出。 */
+  clusterKey: string;
+  pendingCheck: boolean;
+  tags: string[];
+  /** 指向阅读器条目 id（getReaderItem 的参数）。 */
+  readerRef: string;
+}
+
+export interface N1GraphEdge {
+  id: string;
+  side: 'knowledge' | 'memory';
+  from: string;
+  to: string;
+}
+
+export interface N1KnowledgeGraphPayload {
+  knowledgeCount: { docs: number; links: number };
+  memoryCount: { memories: number; skills: number };
+  nodes: N1GraphNode[];
+  edges: N1GraphEdge[];
+}
+
+export interface N1ReaderItem {
+  id: string;
+  side: 'knowledge' | 'memory';
+  title: string;
+  category: string;
+  versionLabel: string;
+  directory: string;
+  bodyMarkdown: string;
+  relatedIds: string[];
+  relatedTitles: string[];
+  tags: string[];
+  sourceFilePath: string | null;
+  sourceSessionId: string | null;
+  sourceSessionTitle: string | null;
+  provenanceText: string | null;
+  updatedAt: string;
+  canEdit: boolean;
+}
+
+export interface KnowledgeApiClient {
+  getKnowledgeGraph(): Promise<N1KnowledgeGraphPayload>;
+  listReaderItems(input?: { side?: 'knowledge' | 'memory'; query?: string; directory?: string }): Promise<N1ReaderItem[]>;
+  getReaderItem(id: string): Promise<N1ReaderItem>;
+  getItemProvenance(id: string): Promise<{ title: string; body: string }>;
+  excerptToMemory(input: { sourceId: string; text: string; title?: string }): Promise<{ memoryId: string }>;
+  reviewMemoryItem(input: { memoryId: string; action: 'approve' | 'reject' }): Promise<void>;
+  updateReaderDocument(id: string, bodyMarkdown: string): Promise<N1ReaderItem>;
+  trashReaderItem(id: string): Promise<void>;
+}
+
+// ---------------------------------------------------------------------------
+// 伙伴 BOT 页（纯职能与记忆载体）
+// ---------------------------------------------------------------------------
+
+export interface N1BotSummary {
+  botId: string;
+  name: string;
+  tagline: string;
+  avatarUrl: string | null;
+  skillCount: number;
+  memoryCount: number;
+}
+
+export interface N1BotSkillItem {
+  skillId: string;
+  title: string;
+  summary: string;
+  version: string;
+  enabled: boolean;
+}
+
+export interface N1BotMemoryItem {
+  id: string;
+  scopeLabel: string;
+  projectId: string | null;
+  kindLabel: string;
+  body: string;
+  updatedAt: string;
+  pinned: boolean;
+}
+
+export interface N1BotActiveSession {
+  projectId: string | null;
+  projectName: string | null;
+  sessionUid: string;
+  hostSessionId: string | null;
+  sessionTitle: string;
+  roleTitle: string;
+  status: string;
+}
+
+export interface N1BotDetail {
+  botId: string;
+  name: string;
+  tagline: string;
+  bio: string;
+  avatarUrl: string | null;
+  skills: N1BotSkillItem[];
+  longTermMemories: N1BotMemoryItem[];
+  projectMemories: N1BotMemoryItem[];
+  activeSessions: N1BotActiveSession[];
+}
+
+export interface BotPageApiClient {
+  listBotSummaries(): Promise<N1BotSummary[]>;
+  getBotDetail(botId: string): Promise<N1BotDetail>;
+  updateBotProfile(botId: string, input: { name?: string; bio?: string }): Promise<N1BotDetail>;
+  forgetBotMemory(botId: string, memoryId: string): Promise<void>;
+}
+
+// ---------------------------------------------------------------------------
+// 项目跟进页专用接口
+// ---------------------------------------------------------------------------
+
+export interface StageN1ProjectApiClient {
+  listProjects(): Promise<N1ProjectSummary[]>;
+  getProject(projectId: string): Promise<N1ProjectDetail>;
+  renameProject(projectId: string, name: string): Promise<N1ProjectDetail>;
+  archiveProject(projectId: string, archived: boolean): Promise<void>;
+  deleteProject(projectId: string): Promise<void>;
+  createProject(input: { name: string; goal?: string }): Promise<N1ProjectDetail>;
+  saveProjectGoal(projectId: string, content: string): Promise<{ version: number | null }>;
+  listProjectResources(projectId: string): Promise<N1ProjectResourceItem[]>;
+
+  getExecutorCatalog(): Promise<N1DeviceGroup[]>;
+  listBots(): Promise<N1BotOption[]>;
+  listProjectSessions(projectId: string): Promise<N1SessionBinding[]>;
+  listCandidateSessions(projectId: string): Promise<N1CandidateSession[]>;
+  bindProjectSessions(projectId: string, input: N1SessionBindInput): Promise<N1SessionBinding[]>;
+  updateProjectSession(projectId: string, sessionUid: string, patch: N1SessionBindingPatch): Promise<N1SessionBinding>;
+  unbindProjectSession(projectId: string, sessionUid: string): Promise<void>;
+  getProjectSettings(projectId: string): Promise<N1ProjectSettings>;
+  saveProjectSettings(projectId: string, settings: N1ProjectSettings): Promise<N1ProjectSettings>;
+
+  listOutcomes(projectId: string): Promise<N1OutcomeItem[]>;
+  createOutcome(projectId: string, input: N1OutcomeCreateInput): Promise<N1OutcomeItem>;
+  updateOutcomeRequirement(outcomeId: string, input: N1OutcomeCreateInput): Promise<N1OutcomeItem>;
+  pushOutcomeAsk(outcomeId: string, input: N1AskPushInput): Promise<{ outcome: N1OutcomeItem; receipt: N1PushReceipt }>;
+  acceptOutcomeVersion(outcomeId: string, versionId: string): Promise<N1OutcomeItem>;
+  intakeOutcomeVersion(
+    outcomeId: string,
+    input: { title: string; content: string; kind?: N1DeliverableKind; fromSessionUid?: string | null },
+  ): Promise<N1OutcomeItem>;
+  organizeOutcomeGroups(outcomeId: string, input: { mode: 'linear' | 'parallel'; reason?: string }): Promise<N1OutcomeItem>;
+}
+
+// ---------------------------------------------------------------------------
+// 三页根组件统一 Props 契约（壳通过依赖注入挂载三页，互不硬 import）
+// ---------------------------------------------------------------------------
+
+export interface StageN1ProjectPageProps {
+  client: StageN1ProjectApiClient;
+  initialProjectId?: string;
+}
+
+export interface StageN1KnowledgePageProps {
+  client: KnowledgeApiClient;
+  openSession: (hostSessionId: string) => void;
+}
+
+export interface StageN1BotPageProps {
+  client: BotPageApiClient;
+  openSession: (hostSessionId: string) => void;
+}
+
+export interface StageN1PagesBundle {
+  ProjectPage: ComponentType<StageN1ProjectPageProps>;
+  KnowledgePage: ComponentType<StageN1KnowledgePageProps>;
+  BotPage: ComponentType<StageN1BotPageProps>;
+}
+
+export interface StageN1ShellProps {
+  pages: StageN1PagesBundle;
+  projectClient: StageN1ProjectApiClient;
+  knowledgeClient: KnowledgeApiClient;
+  botClient: BotPageApiClient;
+  openSession: (hostSessionId: string) => void;
+  initialTab?: 'project' | 'knowledge' | 'bot';
+}
