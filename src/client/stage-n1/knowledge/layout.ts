@@ -28,10 +28,10 @@ export function indexGraph({ nodes, edges }: N1KnowledgeGraphPayload) {
 // Grid in the art's coordinate system, not in scaled font units. Each slot is a
 // distinct hit target. A cluster favours one tendril and layers descend along it.
 const slots = [
-  [141, 41], [214, 18], [295, 35], [377, 12], [430, 52],
-  [74, 105], [169, 113], [243, 86], [319, 123], [386, 97],
-  [112, 174], [190, 188], [267, 164], [365, 184], [433, 150],
-  [70, 250], [154, 264], [228, 235], [308, 270], [396, 251],
+  [176, 58], [218, 40], [262, 36], [304, 48], [336, 70],
+  [166, 96], [206, 80], [248, 70], [290, 82], [328, 102],
+  [180, 130], [222, 114], [264, 108], [304, 122], [334, 142],
+  [196, 164], [236, 152], [276, 158], [310, 172], [164, 150],
 ];
 
 function tendril(key: string) {

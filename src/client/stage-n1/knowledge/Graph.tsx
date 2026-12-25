@@ -8,6 +8,25 @@ const sides = ['knowledge', 'memory'] as const;
 const sideName = { knowledge: '我的知识库', memory: 'AI 记忆与职能' };
 const kindName = { doc: '文档', folder: '目录', memory: '记忆', skill: '职能' };
 
+function cleanSummary(raw: string): string {
+  let text = (raw || '').replace(/\r?\n/g, ' ').trim();
+  text = text
+    .replace(/^---\s*(?:tags\s*:[^\n]*?\]\s*)?---\s*/i, '')
+    .replace(/(?:^|\s+)#{1,6}\s+/g, ' ')
+    .replace(/\[\[([^\]|]+)\|([^\]]+)\]\]/g, '$2')
+    .replace(/\[\[([^\]]+)\]\]/g, '$1')
+    .replace(/\*\*/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return text;
+}
+
+function cleanMeta(subtitle: string | undefined, tags: readonly string[], fallback: string): string {
+  const parts = [subtitle || '', ...tags].flatMap(s => s.split(' · ')).map(s => s.trim()).filter(Boolean);
+  const dedup = Array.from(new Set(parts));
+  return dedup.join(' · ') || fallback;
+}
+
 type Props = {
   client: KnowledgeApiClient;
   graph: N1KnowledgeGraphPayload;
@@ -60,9 +79,9 @@ function Caption({ side, node, client, onRead, onReviewed, pending, onClearPendi
       <button type="button" className="n1k-action" disabled={!node.readerRef} aria-expanded={memory ? origin : undefined}
         onClick={memory ? () => setOrigin(!origin) : read}>{memory ? '看来历' : '读原文'} <Icon name="arrow" /></button>
     </div>
-    <p className="n1k-preview" title={node.preview}>{node.preview || '暂无摘要'}</p>
+    <p className="n1k-preview" title={cleanSummary(node.preview)}>{cleanSummary(node.preview) || '暂无摘要'}</p>
     <div className="n1k-line n1k-meta">
-      <span className="n1k-cut" title={[node.subtitle, ...node.tags].join(' · ')}>{[node.subtitle, ...node.tags].filter(Boolean).join(' · ') || kindName[node.kind]}</span>
+      <span className="n1k-cut" title={cleanMeta(node.subtitle, node.tags, kindName[node.kind])}>{cleanMeta(node.subtitle, node.tags, kindName[node.kind])}</span>
       {memory && node.pendingCheck && <>
         {failed && <span className="n1k-danger" role="alert">未提交，请重试</span>}
         <button type="button" disabled={saving} onClick={() => void review('reject')}>拒绝</button>

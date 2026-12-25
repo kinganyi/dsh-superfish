@@ -35,8 +35,10 @@ export function Overview({ workspace, bots, open, refresh }: {
   const [search, setSearch] = useState('');
   const [creating, setCreating] = useState(false);
   const term = search.trim().toLowerCase();
+  const rank: Record<N1OutcomeStatus, number> = { review: 0, blocked: 1, running: 2, pending: 3, done: 4 };
   const visible = outcomes.filter(o => (filter === 'all' || o.status === filter)
-    && [o.name, o.spec, o.blockReason, ...o.versions.map(v => v.title)].some(s => s?.toLowerCase().includes(term)));
+    && [o.name, o.spec, o.blockReason, ...o.versions.map(v => v.title)].some(s => s?.toLowerCase().includes(term)))
+    .sort((a, b) => (filter === 'all' ? rank[a.status] - rank[b.status] : 0));
   function clearFilters() { setFilter('all'); setSearch(''); }
   return <section className="pf-overview" aria-label="项目成果总览台">
     <div className="pf-toolbar">

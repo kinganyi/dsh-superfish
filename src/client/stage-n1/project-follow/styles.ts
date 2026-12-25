@@ -151,16 +151,19 @@ export const projectStyles = `
 .pf-caption {justify-content:space-between; color:var(--pf-muted); font-size:15px; padding:4px}
 .pf-caption a {flex:none; display:inline-flex; align-items:center; gap:4px}
 .pf-organize {justify-content:flex-end}
-.pf-rail {border-left:1px solid var(--pf-line); background:var(--pf-paper)}
-.pf-summary,.pf-ask {display:flex; flex-direction:column; gap:12px; padding:20px 24px; overflow:auto; min-width:0}
-.pf-summary {flex:1; min-height:128px}
+.pf-rail {border-left:1px solid var(--pf-line); background:var(--pf-paper); overflow-y:auto}
+.pf-summary,.pf-ask {display:flex; flex-direction:column; gap:10px; padding:16px 24px; overflow:visible; min-width:0}
+.pf-summary {flex:none; min-height:0}
 .pf-summary > *,.pf-ask > * {flex:none}
 .pf-summary summary {padding-block:8px; font-weight:600}
 .pf-copy {white-space:pre-wrap; line-height:1.7}
 .pf-delivery,.pf-progress,.pf-receipt {display:grid; gap:6px; background:var(--pf-base); padding:12px 16px; border-radius:8px; font-size:15px}
 .pf-receipt {background:var(--pf-selection)}
-.pf-ask {border-top:1px solid var(--pf-line); max-height:58%; padding-block:16px; gap:8px; flex:none}
-.pf-ask .pf-choices .pf-row {max-height:94px}
+.pf-ask {border-top:1px solid var(--pf-line); padding-block:12px; gap:6px; flex:none; max-height:none}
+.pf-ask textarea {height:60px; min-height:52px; resize:vertical}
+.pf-ask label {display:grid; gap:4px}
+.pf-ask .pf-choices legend {margin-bottom:2px}
+.pf-ask .pf-choices .pf-row {display:flex; flex-direction:row; flex-wrap:wrap; align-items:center; max-height:none; overflow:visible; gap:6px}
 .pf-root .pf-ask button.pf-quiet {padding:4px 6px; color:var(--pf-brand)}
 .pf-root button.pf-time {background:var(--pf-selection); border-radius:24px}
 @container pf (min-width: 1151px) {

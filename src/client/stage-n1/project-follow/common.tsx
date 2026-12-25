@@ -129,7 +129,7 @@ export function SessionChoices({ sessions, selected, change, label, empty, disab
       {sessions.map(s => <label key={s.sessionUid} className="pf-choice">
         <input type="checkbox" checked={selected.includes(s.sessionUid)} onChange={e => change(e.target.checked
           ? [...selected, s.sessionUid] : selected.filter(id => id !== s.sessionUid))} />
-        <span>{sessionLabel(s)}</span>
+        <span>{[s.botName, s.roleTitle || s.name].filter(Boolean).join(' · ') || sessionLabel(s)}</span>
       </label>)}
       <button type="button" className="pf-quiet" onClick={() => change(all ? [] : sessions.map(s => s.sessionUid))}>{all ? '清空' : '全选'}</button>
     </div> : empty}

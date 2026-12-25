@@ -11,6 +11,9 @@ type Props = StageN1KnowledgePageProps & {
 };
 
 // Treat Markdown as text, not HTML. Only resolved document references navigate.
+function stripFrontmatter(md: string): string {
+  return (md || '').replace(/^\uFEFF?---[ \t]*\n[\s\S]*?\n---[ \t]*(?:\n|$)/, '');
+}
 function Body({ item, onLink }: Pick<Props, 'item' | 'onLink'>) {
   const links = new Map(item.relatedTitles.map((name, i) => [name, item.relatedIds[i]]));
   const inline = (line: string) => line.split(/(\[\[[^\]\n]+\]\]|\*\*[^*\n]+\*\*|`[^`\n]+`)/g).map((part, i) => {
@@ -25,7 +28,7 @@ function Body({ item, onLink }: Pick<Props, 'item' | 'onLink'>) {
     return part;
   });
   const blocks: ReactNode[] = [];
-  const lines = item.bodyMarkdown.replace(/\r\n?/g, '\n').split('\n');
+  const lines = stripFrontmatter(item.bodyMarkdown).replace(/\r\n?/g, '\n').split('\n');
   const list = /^\s*(?:[-*+] |\d+[.)] )/;
   for (let i = 0; i < lines.length;) {
     const line = lines[i++], key = i;
@@ -85,7 +88,7 @@ export function Document({ client, item, openSession, onLocate, onLink, onChange
   };
   const start = (next?: Action) => {
     setError(''); setAction(next); onLock(!!next);
-    setText(next === 'edit' ? item.bodyMarkdown : next === 'excerpt' ? quote || item.bodyMarkdown.trim().split(/\n\s*\n/).find(p => !p.startsWith('#')) || item.bodyMarkdown : '');
+    setText(next === 'edit' ? item.bodyMarkdown : next === 'excerpt' ? quote || stripFrontmatter(item.bodyMarkdown).trim().split(/\n\s*\n/).find(p => !p.startsWith('#')) || stripFrontmatter(item.bodyMarkdown).trim() : '');
   };
   const submit = async () => {
     if (saving || !action) return;
