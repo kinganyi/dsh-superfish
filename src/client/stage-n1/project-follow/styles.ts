@@ -161,7 +161,6 @@ export const projectStyles = `
 .pf-receipt {background:var(--pf-selection)}
 .pf-ask {border-top:1px solid var(--pf-line); padding-block:12px; gap:6px; flex:none; max-height:none}
 .pf-ask textarea {height:60px; min-height:52px; resize:vertical}
-.pf-ask label {display:grid; gap:4px}
 .pf-ask .pf-choices legend {margin-bottom:2px}
 .pf-ask .pf-choices .pf-row {display:flex; flex-direction:row; flex-wrap:wrap; align-items:center; max-height:none; overflow:visible; gap:6px}
 .pf-root .pf-ask button.pf-quiet {padding:4px 6px; color:var(--pf-brand)}
