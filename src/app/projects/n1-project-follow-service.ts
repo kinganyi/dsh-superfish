@@ -270,7 +270,9 @@ export class N1ProjectFollowService {
     const executorModel = patch.executorModel === undefined
       ? (old?.executorKind === executorKind ? old.executorModel : '默认模型') : text(patch.executorModel, 256);
     const manager = this.store.settings(pid).managerSessionUid;
-    const roleKey = (roleTitle === '项目经理' && manager === uid) || (old?.roleKey === 'pm' && old.roleTitle === roleTitle) ? 'pm' : 'worker';
+    // Permission role follows the designated manager seat, decoupled from the free-text display title:
+    // renaming the manager to a custom title never demotes pm; naming a worker '项目经理' never self-elevates.
+    const roleKey = manager === uid ? 'pm' : 'worker';
     this.store.saveBinding(pid, { sessionUid: uid, botId, roleTitle, roleKey, locationGroup, deviceId, executorKind,
       executorModel, shareRule, membershipId: old?.membershipId ?? null });
     // Update the seat first, then use the domain operations to maintain presence and release the old writer.

@@ -296,4 +296,23 @@ describe('N1 project API through the panel envelope + real engine and control mi
     expect(new Set(rows.map(r => r.session_uid)).size).toBe(2);
   });
 
+  it('decouples pm permission role from free-text display title (no demotion or self-elevation)', async () => {
+    const { project, ok, session } = fixture();
+    const p = await project();
+    const a = session('rt-pm-s1');
+    const b = session('rt-pm-s2');
+    await ok('POST', `/projects/${p.id}/sessions`, { hostSessionIds: ['rt-pm-s1', 'rt-pm-s2'] });
+    const list = await ok<N1SessionBinding[]>('GET', `/projects/${p.id}/sessions`);
+    const aUid = list.find(x => x.hostSessionId === 'rt-pm-s1')!.sessionUid;
+    const bUid = list.find(x => x.hostSessionId === 'rt-pm-s2')!.sessionUid;
+    await ok('PUT', `/projects/${p.id}/settings`, { managerSessionUid: aUid, maxNudgeRounds: 2 });
+    // Manager with a custom non-'项目经理' title keeps roleKey 'pm'
+    const renamed = await ok<N1SessionBinding>('PATCH', `/projects/${p.id}/sessions/${encodeURIComponent(aUid)}`, { roleTitle: '总导演' });
+    expect(renamed.roleTitle).toBe('总导演');
+    expect(renamed.roleKey).toBe('pm');
+    // Non-manager named '项目经理' does not self-elevate to roleKey 'pm'
+    const workerNamedPm = await ok<N1SessionBinding>('PATCH', `/projects/${p.id}/sessions/${encodeURIComponent(bUid)}`, { roleTitle: '项目经理' });
+    expect(workerNamedPm.roleKey).toBe('worker');
+  });
+
 });

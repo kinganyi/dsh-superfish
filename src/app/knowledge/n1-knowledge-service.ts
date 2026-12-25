@@ -504,10 +504,13 @@ export class N1KnowledgeService implements KnowledgeApiClient {
       written_by: "写入记录", edited_in: "修改记录", related_to: "相关条目", references: "引用了",
     };
     const humanExcerpt = (raw: string, limit: number) => {
-      const s = String(raw ?? "")
-        .replace(/\{[^{}]{0,300}\}/g, " ")
+      let s = String(raw ?? "");
+      // Strip nested JSON objects inside-out so multi-level payloads never leak into reader-facing provenance.
+      for (let round = 0; round < 6; round++) s = s.replace(/\{[^{}]{0,1000}\}/g, " ");
+      s = s
         .replace(/sha256:[a-f0-9]+|[a-f0-9]{40,}/gi, " ")
         .replace(/\bscopeId\s*[:=]\s*\S+/g, " ")
+        .replace(/[{}"]/g, "")
         .replace(/\s+/g, " ")
         .trim();
       return safe(s, limit);
