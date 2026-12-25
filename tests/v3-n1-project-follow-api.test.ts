@@ -67,11 +67,12 @@ function fixture() {
 }
 
 describe('N1 project API through the panel envelope + real engine and control migrations', () => {
-  it('uses migration prefix 76, is idempotent, enforces checks and foreign keys', () => {
+  it('uses migration prefix 77, is idempotent, enforces checks and foreign keys', () => {
     const { db } = fixture();
-    expect(ensureMigrations(db, 'control')).toEqual({ applied: 0, version: 76 });
-    expect(db.prepare('PRAGMA user_version').get()?.user_version).toBe(76);
+    expect(ensureMigrations(db, 'control')).toEqual({ applied: 0, version: 77 });
+    expect(db.prepare('PRAGMA user_version').get()?.user_version).toBe(77);
     expect(db.prepare(`SELECT name FROM sf_migrations WHERE version=76`).get()?.name).toBe('0076_v91_n1_outcome_follow.sql');
+    expect(db.prepare(`SELECT name FROM sf_migrations WHERE version=77`).get()?.name).toBe('0077_v92_n1_session_slot_guard.sql');
     expect(() => db.prepare('INSERT INTO sf_n1_project_settings(project_id) VALUES (?)').run('missing')).toThrow(/FOREIGN KEY/);
     expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
   });
@@ -263,4 +264,36 @@ describe('N1 project API through the panel envelope + real engine and control mi
     await Promise.resolve();
     expect((await ok('GET', `${path}/outcomes`))[0]).toMatchObject({ status: 'review', deliveryCount: 1, versions: [{ uri: '/good.png', kind: 'image' }] });
   });
+  it('allows the same partner BOT to hold multiple sessions with distinct titles and executors', async () => {
+    const { project, ok, db, deps } = fixture();
+    const engine = deps.engine as SuperfishEngine;
+    const p = await project();
+    const bot = engine.createBot({ name: '多面手伙伴' }, 'owner');
+    if (!bot.ok) throw new Error(bot.message);
+    const botId = bot.data.botId;
+    for (const id of ['shared-bot-s1', 'shared-bot-s2']) {
+      const s = engine.upsertSession({ host: 'dsh', sessionId: id, title: `会话-${id}`, botId, status: 'idle', skipAutoMatch: true });
+      if (!s.ok) throw new Error(s.message);
+    }
+    const bound = await ok<N1SessionBinding[]>('POST', `/projects/${p.id}/sessions`, { hostSessionIds: ['shared-bot-s1', 'shared-bot-s2'] });
+    expect(bound).toHaveLength(2);
+    const [a, b] = bound;
+    const aUpd = await ok<N1SessionBinding>('PATCH', `/projects/${p.id}/sessions/${encodeURIComponent(a.sessionUid)}`, {
+      botId, roleTitle: '视觉指导', executorKind: 'dsh', executorModel: '默认模型', locationGroup: 'default',
+    });
+    const bUpd = await ok<N1SessionBinding>('PATCH', `/projects/${p.id}/sessions/${encodeURIComponent(b.sessionUid)}`, {
+      botId, roleTitle: '混音执行', executorKind: 'codex', executorModel: 'gpt-5.2-codex', locationGroup: 'local',
+    });
+    expect(aUpd.roleTitle).toBe('视觉指导');
+    expect(bUpd.roleTitle).toBe('混音执行');
+    expect(aUpd.botId).toBe(botId);
+    expect(bUpd.botId).toBe(botId);
+    // Reconfiguring the same session updates in place rather than inserting a second active row
+    await ok('PATCH', `/projects/${p.id}/sessions/${encodeURIComponent(a.sessionUid)}`, { roleTitle: '主视觉指导' });
+    const rows = db.prepare("SELECT session_uid, role, title, stream_id FROM sf_project_memberships WHERE project_id=? AND status='active' ORDER BY created_at").all(p.id) as any[];
+    expect(rows).toHaveLength(2);
+    expect(rows.every(r => r.stream_id === null && r.role === 'worker')).toBe(true);
+    expect(new Set(rows.map(r => r.session_uid)).size).toBe(2);
+  });
+
 });

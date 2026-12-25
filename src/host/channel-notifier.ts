@@ -477,13 +477,16 @@ export class ChannelNotifier {
    */
   private resolveEngineOutboundApprovalConsumer(): OutboundApprovalConsumer | null {
     const engine = this.engine as unknown as Record<string, unknown>;
-    if (typeof engine.consumeOutboundApprovalTx === "function") {
+    // Probe with `in` first: EngineForTools proxy `has` trap answers safely without throwing,
+    // whereas direct property access to non-whitelisted keys throws ENGINE_SCOPE_VIOLATION.
+    // When consumer stays null, outbound sending defaults to deny (never bypasses approval consumption).
+    if ("consumeOutboundApprovalTx" in engine && typeof engine.consumeOutboundApprovalTx === "function") {
       const fn = engine.consumeOutboundApprovalTx as (input: unknown) => unknown;
       return (input) => fn.call(engine, input);
     }
-    const storage = engine.storage as Record<string, unknown> | undefined;
-    const m5 = storage?.m5 as Record<string, unknown> | undefined;
-    if (m5 && typeof m5.consumeOutboundApprovalTx === "function") {
+    const storage = ("storage" in engine ? engine.storage : undefined) as Record<string, unknown> | undefined;
+    const m5 = (storage && "m5" in storage ? storage.m5 : undefined) as Record<string, unknown> | undefined;
+    if (m5 && "consumeOutboundApprovalTx" in m5 && typeof m5.consumeOutboundApprovalTx === "function") {
       const fn = m5.consumeOutboundApprovalTx as (input: unknown) => unknown;
       return (input) => fn.call(m5, input);
     }

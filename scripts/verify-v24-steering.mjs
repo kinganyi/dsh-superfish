@@ -2043,8 +2043,15 @@ await test("T11. All 11 Governance & Steering HTTP routes end-to-end closed loop
     const failedMsgId = r10.json.data.message.messageId;
     assert.equal(r10.json.data.message.deliveryStatus, "failed");
 
-    // 11. POST /steering/:messageId/retry (unarchive PM -> retry delivers!)
+    // 11. POST /steering/:messageId/retry (unarchive PM -> after anti-storm backoff window, retry delivers!)
     host.state.archivedSessionIds.length = 0;
+    const t11Claim = engine.storage.controlDb
+      .prepare("SELECT lease_expires_at FROM sf_delivery_claims WHERE room_message_id = ?")
+      .get(failedMsgId);
+    if (t11Claim?.lease_expires_at) {
+      const waitMs = new Date(String(t11Claim.lease_expires_at)).getTime() - Date.now() + 80;
+      if (waitMs > 0) await new Promise((resolve) => setTimeout(resolve, Math.min(waitMs, 15_000)));
+    }
     const r11 = await callApi(
       panelHandler,
       "POST",
@@ -3068,7 +3075,14 @@ await test("T20. Honest preflight: no-model / unavailable-model targets return u
     assert.equal(aMsg.deliveryDetail.targets[0].code, "NO_MODEL");
     assert.match(String(aMsg.deliveryDetail.targets[0].reason), /未选择模型|无法回复/);
     assert.match(String(aMsg.deliveryDetail.reason), /未选择模型/);
-    assert.equal(aMsg.deliveryDetail.targets[0].requestId, undefined, "preflight refusal must not mint an admitted request");
+    // P0-13 (727f176) records preflight-refused messages as `failed` (not admitted) with retry backoff, never accepted/delivered.
+    const aClaimRows = engine.storage.controlDb
+      .prepare("SELECT state, already_delivered_via_prompt FROM sf_delivery_claims WHERE room_message_id = ?")
+      .all(aMsg.messageId);
+    assert.ok(
+      aClaimRows.length > 0 && aClaimRows.every((row) => row.state === "failed" && row.already_delivered_via_prompt === 0),
+      `preflight refusal must only record failed (non-admitted) claims: ${JSON.stringify(aClaimRows)}`,
+    );
     assert.equal(host.promptCalls.length, 0, "no prompt may be queued into a no-model session");
     assert.equal(engine.getRoomMessage(aMsg.messageId).data.deliveryStatus, "unavailable", "DB must persist honest unavailable state");
 
@@ -3092,8 +3106,16 @@ await test("T20. Honest preflight: no-model / unavailable-model targets return u
     assert.equal(host.promptCalls.length, 0);
     host.state.modelCatalogError = null;
 
-    // D. Owner/server fixes the model selection -> retrying the SAME failed message succeeds and is confirmed.
+    // D. Owner/server fixes the model selection -> after the anti-storm backoff window elapses, retrying the SAME failed message succeeds.
+    // (Default deliveryRetryBackoffMs is 5000ms; previously passing only by machine slowness made T20 flaky/false-green.)
     host.state.sessionModels.set(fx.leaderASess.sessionId, { provider: "magpie", model: "group/deepseek-v4.1-flash" });
+    const bClaimRow = engine.storage.controlDb
+      .prepare("SELECT lease_expires_at FROM sf_delivery_claims WHERE room_message_id = ?")
+      .get(bMsg.messageId);
+    if (bClaimRow?.lease_expires_at) {
+      const waitMs = new Date(String(bClaimRow.lease_expires_at)).getTime() - Date.now() + 80;
+      if (waitMs > 0) await new Promise((resolve) => setTimeout(resolve, Math.min(waitMs, 15_000)));
+    }
     const d = await callApi(
       panelHandler,
       "POST",
@@ -3102,7 +3124,7 @@ await test("T20. Honest preflight: no-model / unavailable-model targets return u
       OWNER_PEER,
     );
     assert.equal(d.statusCode, 200);
-    assert.equal(d.json.data.message.deliveryStatus, "delivered");
+    assert.equal(d.json.data.message.deliveryStatus, "delivered", JSON.stringify(d.json.data.message.deliveryDetail?.targets));
     assert.equal(d.json.data.message.deliveryDetail.targets[0].status, "delivered");
     assert.ok(d.json.data.message.deliveryDetail.targets[0].confirmedAt, "confirmed delivery must carry confirmedAt");
     assert.equal(host.promptCalls.length, 1);

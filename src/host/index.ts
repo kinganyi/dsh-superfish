@@ -191,6 +191,7 @@ import {
   installPanelRoutes,
   type PanelRequestHandler,
 } from "./panel-routes.ts";
+import { createN1TurnObserver } from "./routes/n1-project-routes.ts";
 import { installSuperfishTools } from "./tool-registry.ts";
 import { readPluginBuildInfo } from "./build-info.ts";
 
@@ -3461,6 +3462,17 @@ function bootRuntime(
     dataDir,
   };
   const panelHandler = createPanelRequestHandler(routeDeps);
+  // Stage N1 outcome follow turn-end observer: owned by bootRuntime lifecycle (never a panel-factory side effect).
+  let disposeN1TurnObserver: (() => void) | null = null;
+  try {
+    const ctxOn = (ctx as unknown as { on?: (ev: string, fn: (...args: unknown[]) => unknown) => unknown }).on;
+    if (typeof ctxOn === "function") {
+      const offN1 = ctxOn.call(ctx, "session/event", createN1TurnObserver(routeDeps) as (...args: unknown[]) => unknown);
+      disposeN1TurnObserver = typeof offN1 === "function" ? (offN1 as () => void) : null;
+    }
+  } catch {
+    disposeN1TurnObserver = null;
+  }
 
   // Progressive optional service mounting (eliminates startup ordering races & headless blocks)
   const disposeRoutes = mountOptionalService(
@@ -3668,6 +3680,8 @@ function bootRuntime(
       delegationTickTimer = null;
     }
     try { disposeDelegationEventObserver?.(); } catch { /* ignore */ }
+    try { disposeN1TurnObserver?.(); } catch { /* ignore */ }
+    disposeN1TurnObserver = null;
     disposeDelegationEventObserver = null;
     try { delegationCoordinator.dispose(); } catch { /* ignore */ }
     home?.dispose();
