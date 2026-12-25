@@ -1,0 +1,163 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import type { N1BotDetail, N1BotMemoryItem, N1BotSummary, StageN1BotPageProps } from "../../../shared/stage-n1-contracts.ts";
+import { Avatar, Icon, Identity, MemoryPanel, Sessions, Skills, type ProfileDraft } from "./sections.tsx";
+import { partnerStyles } from "./styles.ts";
+
+// Keep the last successful read during revalidation, never across identities.
+function useResource<T>(read: () => Promise<T>) {
+  const sequence = useRef(0);
+  const [state, setState] = useState<{
+    read: typeof read; data?: T; status: "loading" | "ready" | "failed";
+  }>({ read, status: "loading" });
+
+  const refresh = useCallback(async (confirmed?: T) => {
+    const request = ++sequence.current;
+    setState(prev => ({ read, status: "loading", data: confirmed ?? (prev.read === read ? prev.data : undefined) }));
+    try {
+      const data = await read();
+      if (request === sequence.current) setState({ read, data, status: "ready" });
+    } catch {
+      if (request === sequence.current) setState(prev => ({ ...prev, status: "failed" }));
+    }
+  }, [read]);
+
+  useEffect(() => {
+    void refresh();
+    return () => { sequence.current++; };
+  }, [refresh]);
+  const current = state.read === read;
+  return { data: current ? state.data : undefined, status: current ? state.status : "loading", refresh };
+}
+
+function Retry({ message, retry }: { message: string; retry: () => void }) {
+  return <div className="n1b-feedback" role="alert">
+    {message}<button type="button" onClick={retry}>重试</button>
+  </div>;
+}
+
+function matches(bot: Pick<N1BotSummary, "name" | "tagline">, query: string) {
+  return bot.name.toLowerCase().includes(query) || bot.tagline.toLowerCase().includes(query);
+}
+
+export function PartnerBotPage(props: StageN1BotPageProps) {
+  const { client } = props;
+  const list = useResource(useCallback(() => client.listBotSummaries(), [client]));
+  const [selection, select] = useState<string>();
+  const [search, setSearch] = useState("");
+  const [writing, setWriting] = useState(false);
+  const [drafts, setDrafts] = useState(() => new Map<string, ProfileDraft>());
+  const query = search.trim().toLowerCase();
+  const visible = list.data?.filter(bot => matches(bot, query)) ?? [];
+  const active = visible.find(bot => bot.botId === selection) ?? visible[0];
+
+  function changeDraft(botId: string, draft?: ProfileDraft) {
+    setDrafts(prev => {
+      const next = new Map(prev);
+      if (draft) next.set(botId, draft);
+      else next.delete(botId);
+      return next;
+    });
+  }
+
+  function committed(bot: N1BotDetail) {
+    // A rename can remove the very result being edited from the search.
+    select(bot.botId);
+    if (!matches(bot, query)) setSearch("");
+    void list.refresh();
+  }
+
+  return <div className="n1b-page">
+    <style>{partnerStyles}</style>
+    <div className="n1b-layout">
+      <aside className="n1b-directory" aria-label="伙伴名录">
+        <h2>伙伴{list.data && <span className="n1b-count">{visible.length}</span>}</h2>
+        <label className="n1b-search">
+          <Icon name="search" />
+          <input type="search" aria-label="搜索伙伴" placeholder="搜索名字或定位" value={search}
+            disabled={writing} onChange={event => setSearch(event.currentTarget.value)} />
+        </label>
+        {list.status === "failed" && <Retry message={list.data ? "名录刷新失败" : "无法读取伙伴名录"} retry={() => void list.refresh()} />}
+        {list.status === "loading" && !list.data && <p className="n1b-empty" role="status">正在读取伙伴名录…</p>}
+        {list.data && visible.length === 0 && <div className="n1b-empty" role="status">
+          {list.data.length ? <>没有匹配的伙伴<button type="button" onClick={() => setSearch("")}>清空搜索</button></> : "还没有伙伴"}
+        </div>}
+        <div className="n1b-roster" aria-busy={list.status === "loading"}>
+          {visible.map(bot => <button key={bot.botId} type="button" className="n1b-person"
+            disabled={writing} aria-pressed={active?.botId === bot.botId} onClick={() => select(bot.botId)}>
+            <Avatar bot={bot} />
+            <span className="n1b-summary">
+              <strong title={bot.name}>{bot.name}</strong>
+              {bot.tagline && <span title={bot.tagline}>{bot.tagline}</span>}
+              <span>职能 {bot.skillCount} · 记忆 {bot.memoryCount}</span>
+            </span>
+          </button>)}
+        </div>
+      </aside>
+      {active ? <Partner key={active.botId} {...props} botId={active.botId}
+        draft={drafts.get(active.botId)} onDraft={draft => changeDraft(active.botId, draft)}
+        onWriting={setWriting} onCommit={committed} /> :
+        <div className="n1b-blank">
+          {list.data && <><Icon name="person" /><p>{list.data.length ? "换个名字或定位试试" : "在项目中添加伙伴后，就能在这里查看它的资料。"}</p></>}
+        </div>}
+    </div>
+  </div>;
+}
+
+type PartnerProps = StageN1BotPageProps & {
+  botId: string;
+  draft?: ProfileDraft;
+  onDraft: (draft?: ProfileDraft) => void;
+  onWriting: (writing: boolean) => void;
+  onCommit: (detail: N1BotDetail) => void;
+};
+
+function Partner({ client, openSession, botId, draft, onDraft, onWriting, onCommit }: PartnerProps) {
+  const detail = useResource(useCallback(() => client.getBotDetail(botId), [client, botId]));
+  const [pending, setPending] = useState<"profile" | "memory">();
+  const [notice, setNotice] = useState("");
+  const bot = detail.data;
+  if (!bot) return <div className="n1b-blank">
+    {detail.status === "failed" ? <Retry message="无法读取伙伴详情" retry={() => void detail.refresh()} /> :
+      <p role="status">正在读取伙伴详情…</p>}
+  </div>;
+
+  // Only retry a failed read after a successful write, never replay the write.
+  async function commit(kind: "profile" | "memory", write: () => Promise<N1BotDetail>) {
+    setPending(kind);
+    onWriting(true);
+    setNotice("");
+    try {
+      const confirmed = await write();
+      if (kind === "profile") onDraft();
+      setNotice(kind === "profile" ? "资料已保存" : "已遗忘这条记忆");
+      onCommit(confirmed);
+      void detail.refresh(confirmed);
+    } finally {
+      onWriting(false);
+      setPending(undefined);
+    }
+  }
+
+  const disabled = !!pending || detail.status !== "ready";
+  return <div className="n1b-detail">
+    <Identity bot={bot} draft={draft} disabled={disabled} saving={pending === "profile"}
+      change={value => { setNotice(""); onDraft(value); }}
+      save={input => commit("profile", () => client.updateBotProfile(botId, input))} />
+    <div className="n1b-notices">
+      {notice && <span role="status">{notice}</span>}
+      {detail.status === "failed" && <Retry message="详情刷新失败" retry={() => void detail.refresh()} />}
+    </div>
+    <div className="n1b-work">
+      <Skills skills={bot.skills} />
+      <MemoryPanel bot={bot} disabled={disabled} forgetting={pending === "memory"}
+        forget={memory => commit("memory", async () => {
+          await client.forgetBotMemory(botId, memory.id);
+          const keep = (item: N1BotMemoryItem) => item.id !== memory.id;
+          return { ...bot, longTermMemories: bot.longTermMemories.filter(keep), projectMemories: bot.projectMemories.filter(keep) };
+        })} />
+      <Sessions sessions={bot.activeSessions} openSession={openSession} />
+    </div>
+  </div>;
+}
+
+export default PartnerBotPage;
