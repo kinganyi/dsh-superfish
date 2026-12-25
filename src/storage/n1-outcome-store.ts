@@ -225,9 +225,9 @@ export class N1OutcomeStore {
   pendingTurns(hostId: string, seq: number, requestIds?: readonly string[]) {
     const rows = this.db.prepare(`SELECT r.outcome_id,r.project_id,s.session_uid,e.rowid AS start FROM sf_sessions s
       JOIN sf_projects p ON p.project_id=s.project_id AND p.status='active'
-      JOIN sf_outcome_requests r ON r.project_id=p.project_id AND r.status='running'
+      JOIN sf_outcome_requests r ON r.project_id=p.project_id AND r.status IN ('running','pending')
       JOIN sf_outcome_events e ON e.rowid=(SELECT MAX(x.rowid) FROM sf_outcome_events x WHERE x.outcome_id=r.outcome_id
-        AND x.kind IN ('requirement','ask') AND x.is_revision=1 AND x.dispatch_json IS NOT NULL)
+        AND x.kind IN ('requirement','ask') AND x.dispatch_json IS NOT NULL)
       WHERE ${active} AND s.session_id=? AND NOT EXISTS(SELECT 1 FROM sf_outcome_events seen
         WHERE seen.outcome_id=r.outcome_id AND seen.source_session_uid=s.session_uid AND seen.source_seq>=?)
       AND EXISTS(SELECT 1 FROM json_each(e.dispatch_json) j WHERE json_extract(j.value,'$.uid')=s.session_uid

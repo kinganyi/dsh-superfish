@@ -8,7 +8,11 @@
  */
 import { Component, type ReactNode } from "react";
 import { SuperfishBrandMark, SuperfishMainPanel } from "./App.tsx";
-import { SamplePreviewRoot } from "./sample-preview/SamplePreviewWorkbench.tsx";
+import { StageN1Shell } from "./stage-n1/shell/index.tsx";
+import { ProjectFollowPage } from "./stage-n1/project-follow/index.tsx";
+import { KnowledgePage } from "./stage-n1/knowledge/index.tsx";
+import { PartnerBotPage } from "./stage-n1/partner-bot/index.tsx";
+import { createStageN1Clients } from "./stage-n1/api-client.ts";
 import type { SessionOpenResult } from "./utils/sessionOpen.ts";
 import {
   SuperfishAssistantCaseTagger,
@@ -18,6 +22,9 @@ import {
   type ActionCardBodyProps,
 } from "./l1-slots.tsx";
 import { startSessionOpenBridge } from "./companion/session-open-bridge.ts";
+
+const n1Clients = createStageN1Clients({ baseUrl: "/superfish/api" });
+const n1Pages = { ProjectPage: ProjectFollowPage, KnowledgePage: KnowledgePage, BotPage: PartnerBotPage };
 
 export const name = "dsh-superfish";
 export const inject: readonly string[] = ["slots"];
@@ -139,13 +146,25 @@ export function apply(ctx: ClientContext): void {
     }
   };
 
-  // Gate-Sample: the main panel root defaults to the 3.0 preview workbench; `?classic=1`
-  // (or its 切回经典界面 button) renders the original SuperfishMainPanel unchanged.
-  const MainWithWorkspace = (): ReactNode => (
-    <SamplePreviewRoot openSession={openSession}>
-      <SuperfishMainPanel openSession={openSession} />
-    </SamplePreviewRoot>
-  );
+  // Stage N1 (owner-approved sample direction): default main panel mounts the three-page N1 shell.
+  // `?classic=1` remains as an explicit fallback to the classic workbench.
+  const MainWithWorkspace = (): ReactNode => {
+    if (typeof window !== "undefined" && new URLSearchParams(window.location.search).get("classic") === "1") {
+      return <SuperfishMainPanel openSession={openSession} />;
+    }
+    return (
+      <StageN1Shell
+        pages={n1Pages}
+        projectClient={n1Clients.projectClient}
+        knowledgeClient={n1Clients.knowledgeClient}
+        botClient={n1Clients.botClient}
+        openSession={(hostSessionId: string) => {
+          const res = openSession(hostSessionId);
+          if (!res.ok) throw new Error(res.message || "未能打开会话");
+        }}
+      />
+    );
+  };
 
   ctx.slots.inject("main", () =>
     ctx.slots.register(

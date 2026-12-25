@@ -144,4 +144,26 @@ describe('N1 automatic turn guard', () => {
     expect(current().versions).toMatchObject([{ kind: 'video', title: '剪辑成片' }]);
     expect(service.listOutcomes(pid).find(o => o.id === other.id)).toMatchObject({ status: 'running', deliveryCount: 0, nudgeCount: 0 });
   });
+  it('tracks progress-only (non-revision) asks: brings back progress note without new version and nudges silent replies', async () => {
+    const { pid, uid, service, db } = await setup(2);
+    const created = await service.createOutcome(pid, { name: '只问进展稿', spec: '先了解进度', teamSessionUids: [] });
+    expect(created.status).toBe('pending');
+    await service.pushOutcomeAsk(created.id, { text: '先只说说构思', targetSessionUids: [uid], isRevision: false });
+    const row = db.prepare('SELECT dispatch_json FROM sf_outcome_events WHERE outcome_id=? ORDER BY rowid DESC LIMIT 1').get(created.id) as { dispatch_json: string };
+    const reqId = JSON.parse(row.dispatch_json)[0].requestId as string;
+
+    await service.handleSessionTurnEnd('native', { seq: 50, requestIds: [reqId], text: `成果编号：${created.id}\n进展：已确定深海蓝主色，稍后出图` });
+    const afterProgress = service.listOutcomes(pid).find(o => o.id === created.id)!;
+    expect(afterProgress.progressNote).toContain('深海蓝主色');
+    expect(afterProgress.versions.length).toBe(0);
+    expect(afterProgress.events.at(-1)?.kind).toBe('progress');
+
+    await service.pushOutcomeAsk(created.id, { text: '再问一次进展', targetSessionUids: [uid], isRevision: false });
+    const row2 = db.prepare('SELECT dispatch_json FROM sf_outcome_events WHERE outcome_id=? ORDER BY rowid DESC LIMIT 1').get(created.id) as { dispatch_json: string };
+    const reqId2 = JSON.parse(row2.dispatch_json)[0].requestId as string;
+    const nudgeBefore = afterProgress.nudgeCount;
+    await service.handleSessionTurnEnd('native', { seq: 51, requestIds: [reqId2], text: '嗯' });
+    const afterSilent = service.listOutcomes(pid).find(o => o.id === created.id)!;
+    expect(afterSilent.nudgeCount).toBe(nudgeBefore + 1);
+  });
 });
