@@ -28,10 +28,8 @@ export function createStageN1Clients(options: { baseUrl?: string; fetchImpl?: ty
       throw new Error("请求缺少有效的记录编号");
     }
     const init: RequestInit = { method };
-    if (body !== undefined) {
-      init.headers = { "Content-Type": "application/json" };
-      init.body = JSON.stringify(body);
-    }
+    if (method !== "GET") init.headers = { "Content-Type": "application/json" };
+    if (body !== undefined) init.body = JSON.stringify(body);
     let response: Response;
     try {
       response = await fetchImpl(base + path, init);

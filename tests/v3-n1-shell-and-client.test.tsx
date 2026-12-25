@@ -148,7 +148,7 @@ describe("createStageN1Clients", () => {
     expect(url).toBe(`/superfish/api/n1${path}`);
     expect(init?.method).toBe(method);
     expect(init?.body).toBe(body && JSON.stringify(body));
-    if (body) expect(new Headers(init?.headers).get("Content-Type")).toBe("application/json");
+    if (method !== "GET") expect(new Headers(init?.headers).get("Content-Type")).toBe("application/json");
   });
 
   it("自定义根地址不重复斜杠，显式空查询不被丢弃", async () => {
