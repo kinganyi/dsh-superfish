@@ -50,6 +50,11 @@ export function PartnerBotPage(props: StageN1BotPageProps) {
   const visible = list.data?.filter(bot => matches(bot, query)) ?? [];
   const active = visible.find(bot => bot.botId === selection) ?? visible[0];
 
+  // A new client can represent another data source with overlapping ids.
+  useEffect(() => {
+    setDrafts(prev => prev.size ? new Map() : prev);
+  }, [client]);
+
   function changeDraft(botId: string, draft?: ProfileDraft) {
     setDrafts(prev => {
       const next = new Map(prev);
@@ -112,9 +117,19 @@ type PartnerProps = StageN1BotPageProps & {
 };
 
 function Partner({ client, openSession, botId, draft, onDraft, onWriting, onCommit }: PartnerProps) {
-  const detail = useResource(useCallback(() => client.getBotDetail(botId), [client, botId]));
+  const detail = useResource(useCallback(async () => {
+    const result = await client.getBotDetail(botId);
+    if (result.botId !== botId) throw new Error("伙伴资料不匹配");
+    return result;
+  }, [client, botId]));
   const [pending, setPending] = useState<"profile" | "memory">();
   const [notice, setNotice] = useState("");
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; onWriting(false); };
+  }, [onWriting]);
+
   const bot = detail.data;
   if (!bot) return <div className="n1b-blank">
     {detail.status === "failed" ? <Retry message="无法读取伙伴详情" retry={() => void detail.refresh()} /> :
@@ -128,13 +143,16 @@ function Partner({ client, openSession, botId, draft, onDraft, onWriting, onComm
     setNotice("");
     try {
       const confirmed = await write();
+      if (!mounted.current) return;
       if (kind === "profile") onDraft();
       setNotice(kind === "profile" ? "资料已保存" : "已遗忘这条记忆");
       onCommit(confirmed);
       void detail.refresh(confirmed);
     } finally {
-      onWriting(false);
-      setPending(undefined);
+      if (mounted.current) {
+        onWriting(false);
+        setPending(undefined);
+      }
     }
   }
 

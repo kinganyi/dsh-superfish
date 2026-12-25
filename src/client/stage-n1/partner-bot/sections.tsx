@@ -1,4 +1,4 @@
-import { useId, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { SESSION_STATUS_META } from "../../i18n-labels.ts";
 import type { N1BotDetail, N1BotMemoryItem, N1BotSkillItem, StageN1BotPageProps } from "../../../shared/stage-n1-contracts.ts";
 
@@ -34,8 +34,16 @@ export function Identity({ bot, draft, disabled, saving, change, save }: {
 }) {
   const [failed, setFailed] = useState(false);
   const editButton = useRef<HTMLButtonElement>(null);
+  const nameField = useRef<HTMLInputElement>(null);
+  const editing = !!draft;
+  const wasEditing = useRef(editing);
+  useEffect(() => {
+    if (editing && !wasEditing.current) nameField.current?.focus();
+    if (!editing && wasEditing.current && !disabled) editButton.current?.focus();
+    if (editing || !disabled) wasEditing.current = editing;
+  }, [editing, disabled]);
   const start = () => { setFailed(false); change({ name: bot.name, bio: bot.bio }); };
-  const cancel = () => { if (!saving) { change(); editButton.current?.focus(); } };
+  const cancel = () => { if (!saving) change(); };
   return <section className="n1b-identity" aria-label="它是谁">
     <div className="n1b-portrait"><Avatar bot={bot} /></div>
     {draft ? <form className="n1b-editor" aria-label="编辑资料" onKeyDown={event => {
@@ -44,12 +52,10 @@ export function Identity({ bot, draft, disabled, saving, change, save }: {
       event.preventDefault();
       if (disabled || !draft.name.trim()) return;
       setFailed(false);
-      try {
-        await save({ name: draft.name.trim(), bio: draft.bio });
-        editButton.current?.focus();
-      } catch { setFailed(true); }
+      try { await save({ name: draft.name.trim(), bio: draft.bio }); }
+      catch { setFailed(true); }
     }}>
-      <label>名字<input autoFocus required value={draft.name} disabled={saving} aria-invalid={!draft.name.trim()}
+      <label>名字<input ref={nameField} required value={draft.name} disabled={saving} aria-invalid={!draft.name.trim()}
         onChange={e => change({ ...draft, name: e.currentTarget.value })} /></label>
       <label>简介<textarea rows={2} value={draft.bio} disabled={saving}
         onChange={e => change({ ...draft, bio: e.currentTarget.value })} /></label>
@@ -106,10 +112,19 @@ export function MemoryPanel({ bot, disabled, forgetting, forget }: {
   const [confirm, setConfirm] = useState<string>();
   const [failed, setFailed] = useState(false);
   const tabs = useRef<HTMLDivElement>(null);
+  const pane = useRef<HTMLDivElement>(null);
+  const returnTo = useRef<HTMLElement | null>(null);
+  useEffect(() => {
+    if (confirm === undefined && returnTo.current) {
+      (returnTo.current.isConnected ? returnTo.current.querySelector("button") : pane.current)?.focus();
+      returnTo.current = null;
+    }
+  }, [confirm]);
   const entries = project ? bot.projectMemories : bot.longTermMemories;
   const tab = project ? 1 : 0;
   function choose(index: number) {
     if (forgetting) return;
+    returnTo.current = null;
     setProject(index === 1);
     setConfirm(undefined);
     tabs.current?.querySelectorAll("button")[index]?.focus();
@@ -126,7 +141,7 @@ export function MemoryPanel({ bot, disabled, forgetting, forget }: {
           aria-controls={`${prefix}-panel`} tabIndex={index === tab ? 0 : -1} disabled={forgetting}
           onClick={() => choose(index)}>{label}</button>)}
     </div>
-    <div key={tab} className="n1b-scroll" role="tabpanel" id={`${prefix}-panel`} aria-labelledby={`${prefix}-${tab}`} tabIndex={0}>
+    <div key={tab} ref={pane} className="n1b-scroll" role="tabpanel" id={`${prefix}-panel`} aria-labelledby={`${prefix}-${tab}`} tabIndex={0}>
       {!entries.length && <p className="n1b-empty">{project ? "目前没有项目共享记忆。" : "这位伙伴还没有长期记忆。"}</p>}
       {entries.map(item => <article className="n1b-entry" key={item.id}>
         <div className="n1b-meta">
@@ -137,7 +152,8 @@ export function MemoryPanel({ bot, disabled, forgetting, forget }: {
         <p>{item.body}</p>
         <div className="n1b-foot">
           <UpdatedAt value={item.updatedAt} />
-          {confirm !== item.id && <button type="button" disabled={disabled} onClick={() => {
+          {confirm !== item.id && <button type="button" disabled={disabled} onClick={event => {
+            returnTo.current = event.currentTarget.closest("article");
             setFailed(false); setConfirm(item.id);
           }}>遗忘</button>}
         </div>
