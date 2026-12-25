@@ -41,10 +41,15 @@ function stopAndRun(e: ReactMouseEvent<HTMLElement>, fn: () => void): void {
   fn();
 }
 
-function normalizeStatus(raw: unknown, runId: string, prev: IngestRunStatusData | null): IngestRunStatusData | null {
+interface CardStatus extends IngestRunStatusData {
+  readonly skippedStaleIds?: readonly string[];
+  readonly rejectedCount?: number;
+}
+
+function normalizeStatus(raw: unknown, runId: string, prev: CardStatus | null): CardStatus | null {
   if (!raw || typeof raw !== "object") return prev;
   const r = raw as Record<string, unknown>;
-  const p: IngestRunStatusData = prev ?? { runId, status: "running" };
+  const p: CardStatus = prev ?? { runId, status: "running" };
   return {
     runId: typeof r["runId"] === "string" ? r["runId"] : runId,
     status: typeof r["status"] === "string" ? r["status"] : p.status,
@@ -68,6 +73,8 @@ function normalizeStatus(raw: unknown, runId: string, prev: IngestRunStatusData 
     importBatchId: typeof r["importBatchId"] === "string" ? r["importBatchId"] : p.importBatchId,
     importedDocsCount: typeof r["importedDocsCount"] === "number" ? r["importedDocsCount"] : p.importedDocsCount,
     importedMemoryCount: typeof r["importedMemoryCount"] === "number" ? r["importedMemoryCount"] : p.importedMemoryCount,
+    skippedStaleIds: Array.isArray(r["skippedStaleIds"]) ? r["skippedStaleIds"].filter((id) => typeof id === "string") : undefined,
+    rejectedCount: Array.isArray(r["rejected"]) ? r["rejected"].length : 0,
     libraryUrl: typeof r["libraryUrl"] === "string" ? r["libraryUrl"] : p.libraryUrl,
     injectionSampleText: typeof r["injectionSampleText"] === "string" ? r["injectionSampleText"] : p.injectionSampleText,
   };
@@ -105,8 +112,8 @@ export function IngestProgressCard(props: IngestProgressCardProps): ReactElement
   const { runId, apiBase } = props;
   const navigator = useSuperfishNavigator();
 
-  const [data, setData] = useState<IngestRunStatusData | null>(null);
-  const dataRef = useRef<IngestRunStatusData | null>(null);
+  const [data, setData] = useState<CardStatus | null>(null);
+  const dataRef = useRef<CardStatus | null>(null);
   const [showDetails, setShowDetails] = useState(false);
   const [privacyOpen, setPrivacyOpen] = useState(false);
   const [previewOpen, setPreviewOpen] = useState(false);
@@ -118,7 +125,7 @@ export function IngestProgressCard(props: IngestProgressCardProps): ReactElement
   const [memoryOverrides, setMemoryOverrides] = useState<Record<string, boolean>>({});
   const [expandedNoteId, setExpandedNoteId] = useState<string | null>(null);
 
-  const commitData = useCallback((next: IngestRunStatusData | null): void => {
+  const commitData = useCallback((next: CardStatus | null): void => {
     dataRef.current = next;
     setData(next);
   }, []);
@@ -129,21 +136,18 @@ export function IngestProgressCard(props: IngestProgressCardProps): ReactElement
     let timer: ReturnType<typeof setTimeout> | null = null;
     const interval = Math.max(100, props.initialPollMs ?? 800);
 
+    const finished = (): boolean => stopped || dataRef.current?.status === "completed" || dataRef.current?.status === "rolled_back";
     const tick = async (): Promise<void> => {
-      if (stopped) return;
-      const curStatus = dataRef.current?.status;
-      if (curStatus === "completed" || curStatus === "rolled_back") return;
+      if (finished()) return;
       try {
         const raw = await apiGet<unknown>(apiBase, `/ingest/runs/status?runId=${encodeURIComponent(runId)}`);
-        if (stopped) return;
-        const merged = normalizeStatus(raw, runId, dataRef.current);
-        commitData(merged);
-        const st = merged?.status;
-        if (st === "completed" || st === "rolled_back") return;
+        // A poll started before confirmation must not overwrite its result or skipped IDs.
+        if (finished()) return;
+        commitData(normalizeStatus(raw, runId, dataRef.current));
       } catch {
         if (stopped) return;
       }
-      if (!stopped) {
+      if (!finished()) {
         timer = setTimeout(() => {
           void tick();
         }, interval);
@@ -250,6 +254,8 @@ export function IngestProgressCard(props: IngestProgressCardProps): ReactElement
   const maxTokens = num(data?.maxTokens, 100000);
   const filesList = data?.files ?? data?.fileDetails ?? [];
   const skipReasons = data?.skipReasons ?? [];
+  const staleCount = data?.skippedStaleIds?.length ?? 0;
+  const allStale = staleCount > 0 && data?.importedDocsCount === 0 && data.importedMemoryCount === 0 && !data.rejectedCount;
   const pr = data?.privacyReport;
   const reportReady = status === "ready_for_confirm";
   const canOpenPreview = reportReady || notesPreview.length > 0;
@@ -291,8 +297,10 @@ export function IngestProgressCard(props: IngestProgressCardProps): ReactElement
 
       <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
         <div style={{ display: "flex", justifyContent: "space-between", gap: 12, alignItems: "baseline" }}>
-          <span className="sf-muted" data-testid="ingest-stage-label" style={{ fontSize: 13, color: "var(--sf-ink-2, #3d4f5b)" }}>
-            {data?.stageLabel || (status === "paused" ? "已暂停，点继续从断点接着整理" : "本地读取与脱敏")}
+          <span className="sf-muted" data-testid="ingest-stage-label" style={{ fontSize: 16, color: "var(--sf-ink-2, #3d4f5b)" }}>
+            {status === "completed" && staleCount > 0
+              ? "本批确认已结束"
+              : data?.stageLabel || (status === "paused" ? "已暂停，点继续从断点接着整理" : "本地读取与脱敏")}
           </span>
           <span className="sf-muted">{Math.round(pct)}%</span>
         </div>
@@ -316,6 +324,13 @@ export function IngestProgressCard(props: IngestProgressCardProps): ReactElement
           <strong data-testid="ingest-completed-text">
             已完成 · {num(data?.importedDocsCount, 0)} 篇知识已入书房 · {num(data?.importedMemoryCount, 0)} 条记忆已生效
           </strong>
+          {staleCount > 0 ? (
+            <span data-testid="ingest-skipped-stale" style={{ fontSize: 16 }}>
+              {allStale
+                ? `所选 ${staleCount} 项均已失效，已全部跳过，本次未导入。`
+                : `另有 ${staleCount} 项已失效，已跳过未导入。`}
+            </span>
+          ) : null}
           <div className="sf-ingest-actions">
             <button
               type="button"
