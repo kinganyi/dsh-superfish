@@ -160,9 +160,11 @@ describe("QuickCreateBotModal", () => {
     expect(typeof postBodies[1].clientRequestId).toBe("string");
     expect((postBodies[1].clientRequestId as string).length).toBeGreaterThan(4);
 
-    await waitFor(() => expect(screen.getByTestId("quick-create-success")).toBeTruthy());
+    await waitFor(() => {
+      expect(screen.getByTestId("quick-create-success")).toBeTruthy();
+      expect(onCreated).toHaveBeenCalledTimes(1);
+    });
     expect(screen.getByTestId("quick-create-success").textContent).toContain("已绑定到项目受管席位");
-    expect(onCreated).toHaveBeenCalledTimes(1);
     expect(onCreated.mock.calls[0][0].name).toBe("海报设计师阿蓝");
     expect(statusCalls).toBeGreaterThan(0);
     await waitFor(() =>
