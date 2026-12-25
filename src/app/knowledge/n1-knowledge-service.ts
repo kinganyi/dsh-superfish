@@ -1,0 +1,477 @@
+import type {
+  KnowledgeApiClient,
+  N1GraphEdge,
+  N1GraphNode,
+  N1KnowledgeGraphPayload,
+  N1ReaderItem,
+} from "../../shared/stage-n1-contracts.ts";
+import type { EngineForPanel } from "../../domain/engine.ts";
+import { readCorpusTextSafe } from "../../domain/redact.ts";
+import type { DomainResult } from "../../domain/types.ts";
+import type { SqlDatabase } from "../../storage/sqlite-engine.ts";
+
+type ReaderSide = "knowledge" | "memory";
+type ServiceAttribution = {
+  readonly actorKind?: "human" | "principal" | "citizen" | "bot" | "worker" | "plugin" | "panel";
+  readonly attribution?: Record<string, unknown>;
+};
+
+export class N1KnowledgeError extends Error {
+  readonly code: string;
+  readonly status: number;
+
+  constructor(code: string, message: string, status = 400) {
+    super(message);
+    this.name = "N1KnowledgeError";
+    this.code = code;
+    this.status = status;
+  }
+}
+
+function unwrap<T>(result: DomainResult<T>): T {
+  if (result.ok) return result.data;
+  const status = result.code.endsWith("NOT_FOUND") || result.code === "MEMORY_NOT_FOUND" || result.code === "VAULT_DOC_NOT_FOUND" ? 404 : 400;
+  throw new N1KnowledgeError(result.code, result.message, status);
+}
+
+function clean(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function safe(value: unknown, max = 120): string {
+  const text = readCorpusTextSafe(String(value ?? "")).replace(/\s+/g, " ").trim();
+  return text.length <= max ? text : `${text.slice(0, max)}…`;
+}
+
+function decodeId(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    throw new N1KnowledgeError("INVALID_READER_ID", "条目标识无法解析", 400);
+  }
+}
+
+function splitReaderId(raw: string): { prefix: string; id: string } {
+  const decoded = decodeId(raw);
+  const idx = decoded.indexOf(":");
+  if (idx <= 0 || idx === decoded.length - 1) throw new N1KnowledgeError("INVALID_READER_ID", "条目标识格式不正确", 400);
+  return { prefix: decoded.slice(0, idx), id: decoded.slice(idx + 1) };
+}
+
+function directoryOf(relPath: string): string {
+  const normalized = relPath.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+  const idx = normalized.lastIndexOf("/");
+  return idx > 0 ? normalized.slice(0, idx) : "根目录";
+}
+
+function folderPathSet(relPaths: readonly string[]): string[] {
+  const paths = new Set<string>();
+  for (const relPath of relPaths) {
+    const parts = relPath.replace(/\\/g, "/").split("/").filter(Boolean);
+    for (let i = 1; i < parts.length; i += 1) paths.add(parts.slice(0, i).join("/"));
+  }
+  return [...paths].sort((a, b) => a.localeCompare(b));
+}
+
+function asStringArray(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((value): value is string => typeof value === "string").map((value) => value.trim()).filter(Boolean);
+}
+
+function parseSourceRef(raw: unknown): { kind: string; id: string } | null {
+  if (typeof raw === "string") {
+    const idx = raw.indexOf(":");
+    return idx > 0 ? { kind: raw.slice(0, idx), id: raw.slice(idx + 1) } : null;
+  }
+  if (raw && typeof raw === "object") {
+    const rec = raw as Record<string, unknown>;
+    const kind = clean(rec.kind ?? rec.type);
+    const id = clean(rec.id ?? rec.ref ?? rec.value);
+    return kind && id ? { kind, id } : null;
+  }
+  return null;
+}
+
+function kindLabel(kind: string): string {
+  const labels: Record<string, string> = {
+    fact: "事实",
+    rule: "规则",
+    lesson: "教训",
+    procedure: "流程",
+    episode: "经历",
+    identity: "身份",
+    artifact: "产物",
+    preference: "偏好",
+  };
+  return labels[kind] ?? (kind || "记忆");
+}
+
+export class N1KnowledgeService implements KnowledgeApiClient {
+  constructor(
+    private readonly engine: EngineForPanel,
+    private readonly controlDb?: SqlDatabase,
+  ) {}
+
+  private listDocs(query?: string) {
+    return unwrap(this.engine.listVaultDocs({ limit: 80, ...(query?.trim() ? { query: query.trim() } : {}) }));
+  }
+
+  private listMemories() {
+    return unwrap(this.engine.listMemories({ limit: 80 }));
+  }
+
+  private listFunctions() {
+    return unwrap(this.engine.listFunctions());
+  }
+
+  private graphRaw() {
+    return unwrap(this.engine.getDualBrainGraph({ humanDepth: "all", aiDepth: "all", maxNodesPerSide: 80 }));
+  }
+
+  private docNodeMap(raw: ReturnType<N1KnowledgeService["graphRaw"]>): Map<string, { hop: 1 | 2 | 3; groupKey: string; tags: string[] }> {
+    const out = new Map<string, { hop: 1 | 2 | 3; groupKey: string; tags: string[] }>();
+    for (const node of raw.human.nodes) {
+      out.set(node.id, {
+        hop: node.hop === 2 || node.hop === 3 ? node.hop : 1,
+        groupKey: node.groupKey || "未分类",
+        tags: asStringArray(node.meta.tags),
+      });
+    }
+    return out;
+  }
+
+  private aiNodeMap(raw: ReturnType<N1KnowledgeService["graphRaw"]>): Map<string, { hop: 1 | 2 | 3; groupKey: string; tags: string[]; pending: boolean }> {
+    const out = new Map<string, { hop: 1 | 2 | 3; groupKey: string; tags: string[]; pending: boolean }>();
+    for (const node of raw.ai.nodes) {
+      const status = clean(node.meta.status).toLowerCase();
+      out.set(node.id, {
+        hop: node.hop === 2 || node.hop === 3 ? node.hop : 1,
+        groupKey: node.groupKey || "记忆",
+        tags: asStringArray(node.meta.tags),
+        pending: ["pending", "pending_check", "pending_review", "proposed", "review"].includes(status),
+      });
+    }
+    return out;
+  }
+
+  private graphFolderNodes(docs: readonly { readonly relPath: string; readonly title: string; readonly docId: string }[]): N1GraphNode[] {
+    const paths = folderPathSet(docs.map((doc) => doc.relPath));
+    return paths.map((path) => {
+      const title = path.split("/").at(-1) ?? path;
+      const firstDoc = docs.find((doc) => directoryOf(doc.relPath) === path || doc.relPath.startsWith(`${path}/`));
+      return {
+        id: `folder:${path}`,
+        side: "knowledge",
+        kind: "folder",
+        title: safe(title, 120),
+        subtitle: safe(path, 120),
+        preview: safe(path),
+        layer: 1,
+        clusterKey: path.split("/")[0] ?? path,
+        pendingCheck: false,
+        tags: [],
+        readerRef: firstDoc ? `doc:${firstDoc.docId}` : `folder:${path}`,
+      } satisfies N1GraphNode;
+    });
+  }
+
+  async getKnowledgeGraph(): Promise<N1KnowledgeGraphPayload> {
+    const docs = this.listDocs();
+    const memories = this.listMemories();
+    const functions = this.listFunctions();
+    const raw = this.graphRaw();
+    const docMeta = this.docNodeMap(raw);
+    const aiMeta = this.aiNodeMap(raw);
+    const nodes: N1GraphNode[] = [];
+
+    for (const doc of docs) {
+      const meta = docMeta.get(doc.docId) ?? { hop: 1 as const, groupKey: doc.category || directoryOf(doc.relPath), tags: asStringArray(doc.tags) };
+      const detail = unwrap(this.engine.getVaultDocDetail(doc.docId));
+      nodes.push({
+        id: `doc:${doc.docId}`,
+        side: "knowledge",
+        kind: "doc",
+        title: safe(doc.title, 120),
+        subtitle: safe(doc.category || doc.relPath, 120),
+        preview: safe(detail.body || doc.analysisSummary || doc.title),
+        layer: meta.hop,
+        clusterKey: meta.groupKey || directoryOf(doc.relPath),
+        pendingCheck: false,
+        tags: [...new Set([...asStringArray(doc.tags), ...meta.tags])],
+        readerRef: `doc:${doc.docId}`,
+      });
+    }
+    nodes.push(...this.graphFolderNodes(docs));
+
+    for (const memory of memories) {
+      const meta = aiMeta.get(memory.entryId) ?? { hop: 1 as const, groupKey: `${memory.scopeKind}:${memory.scopeId}`, tags: [...memory.tags], pending: ["pending", "proposed", "review"].includes(memory.status) };
+      nodes.push({
+        id: `memory:${memory.entryId}`,
+        side: "memory",
+        kind: "memory",
+        title: safe(memory.title, 120),
+        subtitle: safe(`${kindLabel(memory.kind)} · ${memory.scopeDisplayName}`, 120),
+        preview: safe(memory.body),
+        layer: meta.hop,
+        clusterKey: meta.groupKey,
+        pendingCheck: meta.pending,
+        tags: [...new Set([...asStringArray(memory.tags), kindLabel(memory.kind)])],
+        readerRef: `mem:${memory.entryId}`,
+      });
+    }
+    for (const skill of functions) {
+      const meta = aiMeta.get(skill.functionId) ?? { hop: 1 as const, groupKey: skill.slug || "职能", tags: [], pending: false };
+      nodes.push({
+        id: `skill:${skill.functionId}`,
+        side: "memory",
+        kind: "skill",
+        title: safe(skill.name, 120),
+        subtitle: safe(`${skill.level} · ${skill.status}`, 120),
+        preview: safe(skill.summary),
+        layer: meta.hop,
+        clusterKey: meta.groupKey,
+        pendingCheck: false,
+        tags: [skill.level, skill.status],
+        readerRef: `skill:${skill.functionId}`,
+      });
+    }
+
+    const edges: N1GraphEdge[] = [];
+    for (const edge of raw.human.edges) {
+      edges.push({ id: `knowledge:${edge.id}`, side: "knowledge", from: `doc:${edge.from}`, to: `doc:${edge.to}` });
+    }
+    for (const edge of raw.ai.edges) {
+      const kindFor = (id: string): string => {
+        if (functions.some((fn) => fn.functionId === id)) return "skill";
+        return "memory";
+      };
+      edges.push({
+        id: `memory:${edge.id}`,
+        side: "memory",
+        from: `${kindFor(edge.from)}:${edge.from}`,
+        to: `${kindFor(edge.to)}:${edge.to}`,
+      });
+    }
+    for (const folder of nodes.filter((node) => node.kind === "folder")) {
+      const folderPath = folder.id.slice("folder:".length);
+      for (const doc of docs.filter((item) => item.relPath.startsWith(`${folderPath}/`))) {
+        edges.push({ id: `folder:${folderPath}:${doc.docId}`, side: "knowledge", from: folder.id, to: `doc:${doc.docId}` });
+      }
+    }
+
+    return {
+      knowledgeCount: { docs: raw.stats.humanTotalDocs || docs.length, links: raw.stats.humanTotalLinks || raw.human.edges.length },
+      memoryCount: { memories: raw.stats.aiTotalMemories || memories.length, skills: raw.stats.aiTotalFunctions || functions.length },
+      nodes,
+      edges,
+    };
+  }
+
+  private async folderItem(path: string): Promise<N1ReaderItem> {
+    const docs = this.listDocs();
+    const children = docs.filter((doc) => doc.relPath.startsWith(`${path}/`));
+    return {
+      id: `folder:${path}`,
+      side: "knowledge",
+      title: path.split("/").at(-1) ?? path,
+      category: "目录",
+      versionLabel: "目录",
+      directory: path,
+      bodyMarkdown: children.map((doc) => `- [${doc.title}](doc:${doc.docId})`).join("\n"),
+      relatedIds: children.map((doc) => `doc:${doc.docId}`),
+      relatedTitles: children.map((doc) => doc.title),
+      tags: [],
+      sourceFilePath: null,
+      sourceSessionId: null,
+      sourceSessionTitle: null,
+      provenanceText: "真实知识库目录",
+      updatedAt: children.map((doc) => doc.updatedAt).sort().at(-1) ?? new Date(0).toISOString(),
+      canEdit: false,
+    };
+  }
+
+  private async docItem(docId: string): Promise<N1ReaderItem> {
+    const detail = unwrap(this.engine.getVaultDocDetail(docId));
+    const relatedIds = [
+      ...detail.outgoingLinks.filter((link) => link.resolvedDocId).map((link) => `doc:${link.resolvedDocId}`),
+      ...detail.backlinks.map((link) => `doc:${link.fromDocId}`),
+    ];
+    const relatedTitles = [
+      ...detail.outgoingLinks.filter((link) => link.resolvedDocId).map((link) => link.targetRaw),
+      ...detail.backlinks.map((link) => link.fromTitle),
+    ];
+    const sourceSession = (detail.frontmatter.sourceSessionId ?? detail.frontmatter.source_session_id ?? null);
+    return {
+      id: `doc:${docId}`,
+      side: "knowledge",
+      title: safe(detail.title, 120),
+      category: safe(detail.category || "文档", 120),
+      versionLabel: `v${detail.currentVersion}`,
+      directory: directoryOf(detail.relPath),
+      bodyMarkdown: readCorpusTextSafe(detail.body),
+      relatedIds: [...new Set(relatedIds)],
+      relatedTitles: [...new Set(relatedTitles.map((value) => safe(value, 120)))],
+      tags: asStringArray(detail.tags),
+      sourceFilePath: detail.relPath,
+      sourceSessionId: typeof sourceSession === "string" ? sourceSession : null,
+      sourceSessionTitle: null,
+      provenanceText: `知识库文件：${detail.relPath}`,
+      updatedAt: detail.updatedAt,
+      canEdit: detail.presence !== "missing",
+    };
+  }
+
+  private memoryItem(memoryId: string): N1ReaderItem {
+    const memory = unwrap(this.engine.getMemoryDetail(memoryId));
+    const refs = memory.sourceRefs.map(parseSourceRef).filter((ref): ref is { kind: string; id: string } => ref !== null);
+    const relatedIds = refs.map((ref) => `${ref.kind === "vault_doc" || ref.kind === "doc" ? "doc" : ref.kind === "memory" || ref.kind === "mem" ? "mem" : ref.kind}:${ref.id}`);
+    return {
+      id: `mem:${memory.entryId}`,
+      side: "memory",
+      title: safe(memory.title, 120),
+      category: kindLabel(memory.kind),
+      versionLabel: memory.status === "active" ? "现行" : memory.status,
+      directory: memory.scopeDisplayName,
+      bodyMarkdown: readCorpusTextSafe(memory.body),
+      relatedIds: [...new Set(relatedIds)],
+      relatedTitles: [],
+      tags: [...new Set([...asStringArray(memory.tags), kindLabel(memory.kind)])],
+      sourceFilePath: refs.find((ref) => ref.kind === "vault_doc" || ref.kind === "doc")?.id ?? null,
+      sourceSessionId: refs.find((ref) => ref.kind === "session")?.id ?? null,
+      sourceSessionTitle: null,
+      provenanceText: memory.sourceRefs.length > 0 ? "记录包含真实来源引用" : "暂无来源记录",
+      updatedAt: memory.updatedAt,
+      canEdit: false,
+    };
+  }
+
+  private skillItem(functionId: string): N1ReaderItem {
+    const skill = unwrap(this.engine.getFunctionDetail(functionId));
+    return {
+      id: `skill:${skill.functionId}`,
+      side: "memory",
+      title: safe(skill.name, 120),
+      category: "职能",
+      versionLabel: `v${skill.revision}`,
+      directory: "职能",
+      bodyMarkdown: readCorpusTextSafe(skill.summary),
+      relatedIds: [],
+      relatedTitles: [],
+      tags: [skill.level, skill.status],
+      sourceFilePath: null,
+      sourceSessionId: null,
+      sourceSessionTitle: null,
+      provenanceText: `职能状态：${skill.status}`,
+      updatedAt: skill.updatedAt,
+      canEdit: false,
+    };
+  }
+
+  async listReaderItems(input: { side?: ReaderSide; query?: string; directory?: string } = {}): Promise<N1ReaderItem[]> {
+    const query = clean(input.query).toLowerCase();
+    const directory = clean(input.directory);
+    const items: N1ReaderItem[] = [];
+    if (!input.side || input.side === "knowledge") {
+      const docs = this.listDocs(input.query);
+      for (const doc of docs) items.push(await this.docItem(doc.docId));
+      for (const folder of folderPathSet(docs.map((doc) => doc.relPath))) items.push(await this.folderItem(folder));
+    }
+    if (!input.side || input.side === "memory") {
+      for (const memory of this.listMemories()) items.push(this.memoryItem(memory.entryId));
+      for (const skill of this.listFunctions()) items.push(this.skillItem(skill.functionId));
+    }
+    return items.filter((item) => {
+      if (directory && item.directory !== directory && !item.directory.startsWith(`${directory}/`)) return false;
+      if (!query) return true;
+      return [item.title, item.category, item.directory, item.bodyMarkdown, ...item.tags].join(" ").toLowerCase().includes(query);
+    });
+  }
+
+  async getReaderItem(id: string): Promise<N1ReaderItem> {
+    const { prefix, id: rawId } = splitReaderId(id);
+    if (prefix === "doc") return this.docItem(rawId);
+    if (prefix === "folder") return this.folderItem(rawId);
+    if (prefix === "mem" || prefix === "memory") return this.memoryItem(rawId);
+    if (prefix === "skill") return this.skillItem(rawId);
+    throw new N1KnowledgeError("READER_ITEM_NOT_FOUND", "找不到这条查阅记录", 404);
+  }
+
+  async getItemProvenance(id: string): Promise<{ title: string; body: string }> {
+    const { prefix, id: rawId } = splitReaderId(id);
+    if (prefix === "folder") return { title: "目录来源", body: `真实知识库目录：${rawId}` };
+    if (prefix === "skill") return { title: "职能来源", body: "该职能来自真实职能表与版本记录。" };
+    const kind = prefix === "doc" ? "vault_doc" : "memory";
+    const graph = unwrap(this.engine.resolveProvenance2Hop(kind, rawId));
+    const lines = [safe(graph.root.title, 160), safe(graph.root.excerpt, 600)];
+    for (const edge of [...graph.hop1, ...graph.hop2]) {
+      lines.push(`- ${safe(edge.rel, 80)} · ${safe(edge.node.title, 160)}：${safe(edge.node.excerpt, 400)}`);
+    }
+    return { title: `来源：${safe(graph.root.title, 120)}`, body: readCorpusTextSafe(lines.join("\n")) };
+  }
+
+  async excerptToMemory(input: { sourceId: string; text: string; title?: string }): Promise<{ memoryId: string }> {
+    const text = clean(input.text);
+    if (!text) throw new N1KnowledgeError("INVALID_EXCERPT", "摘录内容不能为空", 400);
+    const source = await this.getReaderItem(input.sourceId);
+    const { prefix, id } = splitReaderId(input.sourceId);
+    const sourceKind = prefix === "doc" ? "vault_doc" : prefix === "mem" ? "memory" : prefix;
+    const created = unwrap(this.engine.proposeEvolutionItem({
+      scopeId: "role:knowledge",
+      kind: "lesson",
+      title: clean(input.title) || `摘录：${source.title}`,
+      body: text,
+      proposedBy: "panel:knowledge",
+      proposerKind: "panel",
+      autoPreflight: false,
+      sourceRefs: [{ kind: sourceKind, id }],
+    }));
+    return { memoryId: created.proposalId };
+  }
+
+  async reviewMemoryItem(input: { memoryId: string; action: "approve" | "reject" }, actorId = "human:owner", attribution?: ServiceAttribution): Promise<void> {
+    const memoryId = clean(input.memoryId);
+    if (!memoryId) throw new N1KnowledgeError("INVALID_MEMORY_ID", "记忆标识不能为空", 400);
+    const result = input.action === "approve"
+      ? this.engine.adoptEvolutionProposal({
+          proposalId: memoryId,
+          actorId,
+          actorKind: attribution?.actorKind ?? "human",
+          humanApprovalVerified: true,
+          attribution: attribution?.attribution,
+        })
+      : this.engine.rejectEvolutionProposal({
+          proposalId: memoryId,
+          reason: "知识记忆页拒绝",
+          actorId,
+          actorKind: attribution?.actorKind ?? "human",
+          attribution: attribution?.attribution,
+        });
+    unwrap(result as DomainResult<unknown>);
+  }
+
+  async updateReaderDocument(id: string, bodyMarkdown: string, actorId = "human:owner", attribution?: ServiceAttribution): Promise<N1ReaderItem> {
+    const { prefix, id: rawId } = splitReaderId(id);
+    if (prefix !== "doc") throw new N1KnowledgeError("READER_ITEM_NOT_EDITABLE", "记忆与职能不能直接编辑", 400);
+    if (typeof bodyMarkdown !== "string") throw new N1KnowledgeError("INVALID_DOCUMENT_BODY", "正文必须是字符串", 400);
+    const current = unwrap(this.engine.getVaultDocDetail(rawId));
+    unwrap(this.engine.updateVaultDocContent(
+      rawId,
+      { baseSha256: current.contentSha256, content: bodyMarkdown, mode: "body" },
+      actorId,
+      { actorKind: attribution?.actorKind ?? "human", attribution: attribution?.attribution },
+    ));
+    return this.docItem(rawId);
+  }
+
+  async trashReaderItem(id: string, actorId = "human:owner", attribution?: ServiceAttribution): Promise<void> {
+    const { prefix, id: rawId } = splitReaderId(id);
+    if (prefix !== "doc") throw new N1KnowledgeError("READER_ITEM_NOT_TRASHABLE", "只有知识文档可以移入回收站", 400);
+    const current = unwrap(this.engine.getVaultDocDetail(rawId));
+    unwrap(this.engine.trashVaultDoc(
+      rawId,
+      { baseSha256: current.contentSha256, reason: "知识记忆页移入回收站" },
+      actorId,
+      { actorKind: attribution?.actorKind ?? "human", attribution: attribution?.attribution },
+    ));
+  }
+}
