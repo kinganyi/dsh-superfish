@@ -59,7 +59,7 @@ export function KnowledgePage(props: StageN1KnowledgePageProps) {
       <div className="n1k-line n1k-switch">
         <button type="button" disabled={locked} aria-pressed={!reading} onClick={() => showGraph(selected)}><Icon name="graph" />双图谱</button>
         <button type="button" disabled={locked} aria-pressed={!!reading} onClick={() => { if (!reading) read(); }}><Icon name="book" />查阅</button>
-        {pending && <button className="n1k-action" type="button" onClick={() => showGraph()}>只看待核对 <Icon name="close" /></button>}
+        {pending && <button className="n1k-action" disabled={locked} type="button" onClick={() => showGraph()}>只看待核对 <Icon name="close" /></button>}
         {message && <div className="n1k-line n1k-note" role="status">{message}
           <button type="button" aria-label="关闭提示" onClick={() => setMessage('')}><Icon name="close" /></button></div>}
         {reading && graph.failed && <button type="button" onClick={graph.retry}>重试加载图谱</button>}
@@ -68,7 +68,7 @@ export function KnowledgePage(props: StageN1KnowledgePageProps) {
     {reading ? <Reader {...props} key={query.trim()} initialSide={reading.side} initialId={reading.id} query={query.trim()}
       locked={locked} onLock={setLocked} onLocate={locate} onChange={changed} />
       : graph.data ? <Graph key={String(pending)} graph={graph.data} client={client} selected={selected} pending={pending}
-        onSelect={setSelected} onRead={read} onReviewed={changed} onClearPending={() => showGraph()} />
+        locked={locked} onLock={setLocked} onSelect={setSelected} onRead={read} onReviewed={changed} onClearPending={() => showGraph()} />
         : <ReadState label="图谱" {...graph} />}
   </section>;
 }

@@ -13,6 +13,8 @@ type Props = {
   graph: N1KnowledgeGraphPayload;
   selected?: string;
   pending: boolean;
+  locked: boolean;
+  onLock: (locked: boolean) => void;
   onSelect: (id?: string) => void;
   onRead: (side: Side, id?: string) => void;
   onReviewed: (message: string) => void;
@@ -29,7 +31,7 @@ function Provenance({ node, client, close }: { node: N1GraphNode; client: Knowle
   </aside>;
 }
 
-function Caption({ side, node, client, onRead, onReviewed, pending, onClearPending }: Props & { side: Side; node?: N1GraphNode }) {
+function Caption({ side, node, client, onRead, onReviewed, pending, onClearPending, onLock }: Props & { side: Side; node?: N1GraphNode }) {
   const [origin, setOrigin] = useState(false);
   const [saving, setSaving] = useState(false);
   const [failed, setFailed] = useState(false);
@@ -42,11 +44,12 @@ function Caption({ side, node, client, onRead, onReviewed, pending, onClearPendi
   </div>;
   const review = async (action: 'approve' | 'reject') => {
     if (saving) return;
-    setSaving(true); setFailed(false);
+    setSaving(true); setFailed(false); onLock(true);
     try {
       await client.reviewMemoryItem({ memoryId: node.id, action });
       onReviewed(action === 'approve' ? '已采纳这条记忆。' : '已拒绝这条记忆。');
     } catch { setFailed(true); setSaving(false); }
+    finally { onLock(false); }
   };
   const read = () => onRead(side, node.readerRef);
   return <div className="n1k-leaf" data-side={side}>
@@ -130,7 +133,7 @@ export function Graph(props: Props) {
     onSelect(node.id);
   };
   const { knowledgeCount: left, memoryCount: right } = graph;
-  return <div className="n1k-spread">
+  return <div className="n1k-spread" inert={props.locked} aria-busy={props.locked}>
     <section className="n1k-sea" aria-label="双图谱">
       <img src={pelagic} alt="深海里相映的两只水母，左侧暖金，右侧青蓝" draggable={false} />
       <div className="n1k-plane" ref={canvas}>
@@ -140,7 +143,8 @@ export function Graph(props: Props) {
           data-side={node.side} data-kind={node.kind} data-layer={node.layer} data-pending={node.pendingCheck}
           style={{ left: `${x / 10}%`, top: `${y / 3}%` }} onClick={() => choose(node)}>
           <span className="n1k-star" />
-          <span className="n1k-tooltip n1k-cut" data-show={labels && labelled} aria-hidden="true">{node.title}</span>
+          <span className="n1k-tooltip n1k-cut" data-show={labels && labelled} aria-hidden="true"
+            style={{ maxWidth: Math.min(170, size.w * .19, Math.min(x, 1000 - x) * size.w / 500 - 8) }}>{node.title}</span>
         </button>)}
       </div>
       {groups.map(({ side, points: shown, total }) => <div key={side} className="n1k-lobe" data-side={side}>

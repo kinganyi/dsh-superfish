@@ -64,7 +64,7 @@ function download(item: N1ReaderItem) {
     link.href = url;
     link.download = `${item.title.replace(/[\\/:*?"<>|]/g, '_').slice(0, 130) || '文档'}.md`;
     link.click();
-  } finally { window.setTimeout(() => URL.revokeObjectURL(url), 1000); }
+  } finally { window.setTimeout(URL.revokeObjectURL.bind(URL, url), 1000); }
 }
 
 type Action = 'edit' | 'excerpt' | 'trash';

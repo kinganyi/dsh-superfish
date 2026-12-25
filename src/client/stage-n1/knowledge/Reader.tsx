@@ -20,34 +20,32 @@ export function Reader({ client, openSession, query, initialSide, initialId, loc
   const [side, setSide] = useState(initialSide);
   const [directory, setDirectory] = useState('');
   const [target, setTarget] = useState(initialId);
-  const [updated, setUpdated] = useState<N1ReaderItem>();
   const [limit, setLimit] = useState(pageSize);
   const rows = useRef<HTMLDivElement>(null);
   const requestList = useCallback(() => client.listReaderItems(query ? { query } : {}), [client, query]);
   const list = useRead(requestList, query ? 180 : 0);
   const all = list.data ?? [];
-  const currentSide = side ?? all[0]?.side ?? 'knowledge';
+  const chosenSide = side ?? all[0]?.side ?? 'knowledge';
+  const id = target ?? all.find(row => row.side === chosenSide && (!directory || row.directory === directory))?.id;
+  const requestItem = useMemo(() => id ? () => client.getReaderItem(id) : null, [client, id]);
+  const detail = useRead(requestItem);
+  const item = detail.data;
+  // Apply a cross-library jump in the same render as the new text, even when
+  // the destination lies outside the current search result.
+  const currentSide = item?.side ?? all.find(row => row.id === target)?.side ?? chosenSide;
   const group = all.filter(row => row.side === currentSide);
   const directories = Array.from(new Set(group.map(row => row.directory).filter(Boolean)));
   const matches = directory ? group.filter(row => row.directory === directory) : group;
-  const id = target ?? matches[0]?.id;
-  const requestItem = useMemo(() => id ? () => client.getReaderItem(id) : null, [client, id]);
-  const detail = useRead(requestItem);
-  const item = updated?.id === id && updated ? updated : detail.data;
   const shown = Math.max(limit, matches.findIndex(row => row.id === id) + 1);
-  useEffect(() => {
-    if (item && item.id === target) setSide(item.side);
-  }, [item, target]);
   useEffect(() => {
     rows.current?.querySelector('[aria-pressed=true]')?.scrollIntoView?.({ block: 'nearest' });
   }, [id, currentSide, list.data]);
-  const select = (newId?: string) => { setTarget(newId); setUpdated(undefined); };
   const filter = (newSide: Side, dir = '') => {
-    select(); setSide(newSide); setDirectory(dir); setLimit(pageSize);
+    setTarget(undefined); setSide(newSide); setDirectory(dir); setLimit(pageSize);
     if (rows.current) rows.current.scrollTop = 0;
   };
   const changed = (message: string, saved?: N1ReaderItem, removed?: boolean) => {
-    if (saved) { setUpdated(saved); setTarget(saved.id); list.retry(); }
+    if (saved) { detail.replace(saved); setTarget(saved.id); list.retry(); }
     if (removed) { filter(currentSide); list.retry(); }
     onChange(message);
   };
@@ -67,7 +65,7 @@ export function Reader({ client, openSession, query, initialSide, initialId, loc
       </div>
       <div className="n1k-rows" ref={rows}>
         {!list.data ? <ReadState label="目录" {...list} /> : matches.length === 0 ? <div className="n1k-state">{query ? '没有匹配的条目' : '当前目录还没有条目'}</div> :
-          matches.slice(0, shown).map(row => <button type="button" className="n1k-entry" aria-pressed={row.id === id} key={row.id} onClick={() => select(row.id)}>
+          matches.slice(0, shown).map(row => <button type="button" className="n1k-entry" aria-pressed={row.id === id} key={row.id} onClick={() => setTarget(row.id)}>
             <Icon name={row.side === 'knowledge' ? 'document' : 'memory'} />
             <span className="n1k-grow"><strong className="n1k-cut" title={row.title}>{row.title}</strong>
               <span className="n1k-cut">{[row.category, row.versionLabel].filter(Boolean).join(' · ')}</span></span>
@@ -76,7 +74,7 @@ export function Reader({ client, openSession, query, initialSide, initialId, loc
       </div>
     </aside>
     {item ? <Document key={item.id} client={client} openSession={openSession} item={item} onLock={onLock}
-      onChange={changed} onLocate={() => onLocate(item.id)} onLink={related => { setDirectory(''); select(related); }} />
+      onChange={changed} onLocate={() => onLocate(item.id)} onLink={related => { setDirectory(''); setTarget(related); }} />
       : id ? <ReadState label="正文" {...detail} /> : <div className="n1k-state"><Icon name="book" />
         {list.data ? query ? '没有找到内容，换个关键词试试。' : '选择一条记录，查看全文与出处。' : list.failed ? '目录暂时不可用。' : '正在查找条目…'}</div>}
   </div>;

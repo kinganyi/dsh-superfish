@@ -22,7 +22,7 @@ export function indexGraph({ nodes, edges }: N1KnowledgeGraphPayload) {
       }
     }
   }
-  return { peers, byRef, links };
+  return { peers, links };
 }
 
 // Grid in the art's coordinate system, not in scaled font units. Each slot is a
@@ -42,8 +42,21 @@ function tendril(key: string) {
 
 export function positionNodes(nodes: N1GraphNode[], focus: N1GraphNode | undefined, width: number, height: number) {
   const budget = width < 560 ? 8 : width < 850 ? 13 : slots.length;
-  const displayed = nodes.slice(0, budget);
-  if (focus && !displayed.includes(focus) && nodes.includes(focus)) displayed[budget - 1] = focus;
+  // A long run of documents or memories must not push all folders or skills
+  // off the map. Keep a representative of each kind/layer, then fill the lens.
+  const ordered = [...nodes].sort((a, b) => a.id.localeCompare(b.id));
+  const representatives = new Map<string, N1GraphNode>();
+  for (const node of ordered) {
+    const key = `${node.kind}:${node.layer}`;
+    if (!representatives.has(key)) representatives.set(key, node);
+  }
+  const sample = new Set(representatives.values());
+  for (const node of ordered) {
+    if (sample.size === budget) break;
+    sample.add(node);
+  }
+  const displayed = [...sample];
+  if (focus && !sample.has(focus) && nodes.includes(focus)) displayed[budget - 1] = focus;
   const free = [...slots];
   const result: Point[] = [];
   const sorted = displayed.sort((a, b) => a.clusterKey.localeCompare(b.clusterKey) || a.layer - b.layer || a.id.localeCompare(b.id));

@@ -45,7 +45,11 @@ export function useRead<T>(request: (() => Promise<T>) | null, delay = 0) {
     return () => { active = false; window.clearTimeout(timer); };
   }, [request, revision, delay]);
   const current = result?.request === request && result.revision === revision ? result : undefined;
-  return { data: current?.data, failed: current?.failed, retry: () => setRevision(n => n + 1) };
+  return {
+    data: current?.data, failed: current?.failed,
+    retry: () => setRevision(n => n + 1),
+    replace: (data: T) => setResult({ request, revision, data }),
+  };
 }
 
 export function ReadState({ failed, retry, label }: { failed?: boolean; retry: () => void; label: string }) {
