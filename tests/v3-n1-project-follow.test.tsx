@@ -197,6 +197,20 @@ describe('作品与常驻追问', () => {
     await screen.findByText(receipt.honestSummary);
     expect(client.pushOutcomeAsk).toHaveBeenCalledWith('film', expect.objectContaining({ timecodeSec: 18.4 }));
   });
+  it('无法播放的本地视频保留可复制地址，不展示无效时间按钮', async () => {
+    await follow(outcome({ versions: [version('local', { kind: 'video', uri: 'C:\\art\\clip.mp4' })] }));
+    expect(button('复制地址')).toBeTruthy();
+    expect(screen.queryByText(/带上当前播放位置/)).toBeNull();
+  });
+  it('追问较早方案时，发送界面已明示的版本、方案与文件名', async () => {
+    const client = await follow(outcome({ versions: [version('a'), version('b', { groupId: 'a' }), version('c')] }));
+    click('第 1 版'); click('方案 B'); ask('保留这一版');
+    expect(screen.getByText('附上版本信息：【第 1 版 · 方案 B · 文件 b】')).toBeTruthy();
+    click('推送'); await screen.findByText(receipt.honestSummary);
+    expect(client.pushOutcomeAsk).toHaveBeenCalledWith('film', {
+      text: '【第 1 版 · 方案 B · 文件 b】\n保留这一版', targetSessionUids: ['author'], isRevision: true,
+    });
+  });
   it('按首次出现的组分版，方案并列，草稿按单份交付隔离并保留', async () => {
     const client = await follow(outcome({ versions: [version('a'), version('b'), version('c', { groupId: 'b', bySessionUid: 'pm' })] }));
     ask('只改结尾'); click('方案 A'); expect(field('问题或修改意见').value).toBe(''); expect(check(/导演/).checked).toBe(true);

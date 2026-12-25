@@ -163,6 +163,13 @@ export const projectStyles = `
 .pf-ask .pf-choices .pf-row {max-height:94px}
 .pf-root .pf-ask button.pf-quiet {padding:4px 6px; color:var(--pf-brand)}
 .pf-root button.pf-time {background:var(--pf-selection); border-radius:24px}
+@container pf (min-width: 1151px) {
+  .pf-grid[data-dense=true] {gap:16px}
+  .pf-grid[data-dense=true] .pf-thumb {height:clamp(100px,calc((100vh - 535px) / 3),160px)}
+  .pf-grid[data-dense=true] .pf-card-body {padding-block:10px; gap:6px}
+  .pf-grid[data-dense=true] .pf-excerpt {padding:10px 16px; line-height:1.6}
+  .pf-grid[data-dense=true] .pf-excerpt span {-webkit-line-clamp:3}
+}
 @container pf (max-width: 1150px) {
   .pf-grid {grid-template-columns:repeat(2,minmax(0,1fr))}
   .pf-actions {margin-left:0}

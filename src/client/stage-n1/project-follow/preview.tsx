@@ -1,4 +1,4 @@
-import { useRef, useState, type RefObject } from 'react';
+import { useRef, useState } from 'react';
 import type { N1OutcomeVersion } from '../../../shared/stage-n1-contracts.ts';
 import { Icon, mediaUrl, planName, webUrl } from './common.tsx';
 
@@ -51,7 +51,7 @@ function PathFallback({ uri }: { uri: string }) {
 }
 
 export interface Playback {
-  media: RefObject<HTMLMediaElement | null>;
+  setMedia: (player: HTMLMediaElement | null) => void;
   onTime: (position: number) => void;
 }
 
@@ -62,7 +62,7 @@ function Artwork({ version, playback }: { version: N1OutcomeVersion; playback?: 
   const fail = () => setFailed(true);
   const player = {
     controls: true, preload: 'metadata', src: url, 'aria-label': title, onError: fail,
-    ref: (node: HTMLMediaElement | null) => { if (playback) playback.media.current = node; },
+    ref: playback?.setMedia,
     onTimeUpdate: (e: { currentTarget: HTMLMediaElement }) => playback?.onTime(e.currentTarget.currentTime),
   };
   const file = kind === 'text' ? `${title}.txt` : title;
@@ -77,7 +77,7 @@ function Artwork({ version, playback }: { version: N1OutcomeVersion; playback?: 
     </div>
     <div className="pf-caption">
       <span className="pf-clip" title={title}>{title}</span>
-      {kind === 'text' ? <a download={file} href={`data:text/plain;charset=utf-8,${encodeURIComponent(uri)}`}>下载文稿</a>
+      {kind === 'text' ? <a download={file} href={`data:text/plain;charset=utf-8,${encodeURIComponent(uri.toWellFormed())}`}>下载文稿</a>
         : url && (webUrl(url) ? <a href={url} target="_blank" rel="noopener noreferrer">{kind === 'link' ? '打开链接' : '打开原件'}<Icon name="link" /></a>
           : <a download={file} href={url}>下载原件</a>)}
     </div>

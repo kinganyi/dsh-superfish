@@ -63,7 +63,7 @@ export function Overview({ workspace, bots, open, refresh }: {
         {outcomes.length ? <><strong>没有符合条件的成果</strong><button onClick={clearFilters}>清除筛选</button></>
           : <><strong>还没有成果需求</strong><span>点「提出成果需求」，写下想收到的作品。</span></>}
       </div>}
-      <div className="pf-grid">{visible.map(o => {
+      <div className="pf-grid" data-dense={visible.length > 6}>{visible.map(o => {
         const current = currentVersion(o);
         const groups = groupVersions(o.versions);
         const count = current ? groups.find(g => g.includes(current))!.length : 0;

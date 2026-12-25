@@ -1,10 +1,10 @@
-import { useRef, useState } from 'react';
+import { useState } from 'react';
 import type {
   N1AskPushInput, N1DeliverableKind, N1FollowEventKind, N1OutcomeItem, N1OutcomeVersion, N1PushReceipt,
 } from '../../../shared/stage-n1-contracts.ts';
 import { Badge, currentVersion, groupVersions, Icon, SessionChoices, sessionLabel, versionName, When, type Workspace } from './common.tsx';
 import { RequirementForm } from './overview.tsx';
-import { Preview, type Playback } from './preview.tsx';
+import { Preview } from './preview.tsx';
 
 const formats: Record<N1DeliverableKind, string> = {
   text: '文稿', image: '图片', video: '视频', audio: '音频', link: '链接', file: '文件',
@@ -47,8 +47,8 @@ export interface FollowMemory {
   receipts: Map<string, N1PushReceipt>;
 }
 
-function Ask({ workspace, item, version, playback, time, memory, apply, bind }: {
-  workspace: Workspace; item: N1OutcomeItem; version?: N1OutcomeVersion; playback: Playback; time: number;
+function Ask({ workspace, item, version, media, time, memory, apply, bind }: {
+  workspace: Workspace; item: N1OutcomeItem; version?: N1OutcomeVersion; media: HTMLMediaElement | null; time: number;
   memory: FollowMemory; apply: (result: N1OutcomeItem) => void; bind: () => void;
 }) {
   const { data: { sessions, settings }, busy, client, run } = workspace;
@@ -68,7 +68,10 @@ function Ask({ workspace, item, version, playback, time, memory, apply, bind }: 
   const draft = previous ?? { audience, text: '', targetSessionUids: defaults, isRevision: !!version && item.status === 'review' };
   const targets = changed ? [] : draft.targetSessionUids;
   const receipt = memory.receipts.get(key);
-  const isMedia = version?.kind === 'audio' || version?.kind === 'video';
+  // The ask contract has no version field. Show the exact context that will
+  // accompany the message when the same outcome has several deliveries.
+  const context = version && item.versions.length > 1
+    ? `【${versionName(groupVersions(item.versions), version)} · ${version.title}】` : '';
   function edit(patch: Partial<N1AskPushInput>) {
     memory.drafts.set(key, { ...draft, targetSessionUids: targets, audience, ...patch });
     redraw(n => n + 1);
@@ -76,7 +79,7 @@ function Ask({ workspace, item, version, playback, time, memory, apply, bind }: 
   function push() {
     const text = draft.text.trim();
     if (!text || !targets.length || busy) return;
-    const input: N1AskPushInput = { text, targetSessionUids: targets, isRevision: draft.isRevision };
+    const input: N1AskPushInput = { text: context ? `${context}\n${text}` : text, targetSessionUids: targets, isRevision: draft.isRevision };
     if (draft.timecodeSec != null) input.timecodeSec = draft.timecodeSec;
     run(async () => {
       setSending(true);
@@ -94,14 +97,15 @@ function Ask({ workspace, item, version, playback, time, memory, apply, bind }: 
     });
   }
   return <section className="pf-ask" aria-label="追问这份成果">
+    {context && <span className="pf-hint pf-clip" title={context}>附上版本信息：{context}</span>}
     <label>问题或修改意见<textarea disabled={busy} value={draft.text} rows={3} placeholder="想了解进展，还是想换一种做法？"
       onChange={e => edit({ text: e.target.value })} /></label>
     <div className="pf-row">
       <label className="pf-check"><input type="checkbox" disabled={busy} checked={draft.isRevision}
         onChange={e => edit({ isRevision: e.target.checked })} />要求交出新一版</label>
-      {isMedia && <button className="pf-quiet" disabled={busy} onClick={() => {
-        const position = playback.media.current?.currentTime;
-        if (position != null && Number.isFinite(position)) edit({ timecodeSec: Math.round(position * 10) / 10 });
+      {media && <button className="pf-quiet" disabled={busy} onClick={() => {
+        const position = media.currentTime;
+        if (Number.isFinite(position)) edit({ timecodeSec: Math.round(position * 10) / 10 });
       }}>带上当前播放位置（{time.toFixed(1)} 秒）</button>}
       {draft.timecodeSec != null && <button className="pf-time" disabled={busy} aria-label="移除时间标记" onClick={() => edit({ timecodeSec: null })}>
         {draft.timecodeSec.toFixed(1)} 秒<Icon name="close" /></button>}
@@ -123,8 +127,8 @@ export function Follow({ workspace, item, back, bind, refresh, memory }: {
   const [selected, setSelected] = useState<string>();
   const [editor, setEditor] = useState<'intake' | 'requirement'>();
   const [time, setTime] = useState(0);
-  const media = useRef<HTMLMediaElement | null>(null);
-  const playback = { media, onTime: setTime };
+  const [media, setMedia] = useState<HTMLMediaElement | null>(null);
+  const playback = { setMedia, onTime: setTime };
   const version = item.versions.find(v => v.id === selected) ?? currentVersion(item);
   const groups = groupVersions(item.versions);
   const author = sessions.find(s => s.sessionUid === version?.bySessionUid);
@@ -136,7 +140,7 @@ export function Follow({ workspace, item, back, bind, refresh, memory }: {
   const close = () => setEditor(undefined);
   return <section className="pf-follow" aria-label="单成果作品跟进台">
     <div className="pf-stage">
-      <div className="pf-row"><button disabled={busy} className="pf-quiet" onClick={back}><Icon name="back" />返回成果总览</button>
+      <div className="pf-row"><button autoFocus disabled={busy} className="pf-quiet" onClick={back}><Icon name="back" />返回成果总览</button>
         <button aria-label="刷新成果" title="刷新成果" className="pf-quiet" disabled={busy} onClick={refresh}><Icon name="refresh" /></button>
       </div>
       <Preview groups={groups} version={version} select={select} playback={playback} busy={busy}
@@ -182,7 +186,7 @@ export function Follow({ workspace, item, back, bind, refresh, memory }: {
           })}
         </details>
       </div>
-      <Ask workspace={workspace} item={item} version={version} playback={playback} time={time} memory={memory} apply={apply} bind={bind} />
+      <Ask workspace={workspace} item={item} version={version} media={media} time={time} memory={memory} apply={apply} bind={bind} />
     </aside>
   </section>;
 }
