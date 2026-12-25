@@ -59,6 +59,7 @@ import { tryHandleAvatarsRoutes } from "./routes/avatars-routes.ts";
 import { listToolsSafe, type DshToolsServiceLike } from "./tool-presence.ts";
 import { getOrCreateSampleV3Runtime, handleSampleV3Request } from "./routes/sample-v3-dispatch.ts";
 import { handleN1ProjectRoutes, createN1TurnObserver } from "./routes/n1-project-routes.ts";
+import { handleN1KnowledgeBotRoutes } from "./routes/n1-knowledge-bot-routes.ts";
 import { handleN1FileStream } from "./routes/n1-file-stream.ts";
 
 export {
@@ -84,6 +85,7 @@ type DomainRouteHandler = (rctx: RouteContext) => Promise<boolean>;
 const DOMAIN_ROUTES: readonly DomainRouteHandler[] = [
   handleN1FileStream,
   handleN1ProjectRoutes,
+  handleN1KnowledgeBotRoutes,
   tryHandleLibraryRoutes,
   tryHandleCompanionSelfSuggestionRoutes,
   tryHandleCompanionSelfRoutes,

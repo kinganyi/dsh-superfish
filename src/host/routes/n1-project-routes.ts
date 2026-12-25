@@ -114,6 +114,7 @@ export async function handleN1ProjectRoutes(rctx: RouteContext): Promise<boolean
     const result = await handler(followService(deps, actor), id, uid, body);
     rctx.sendJson(200, true, result, null);
   } catch (error) {
+    if (!(error instanceof N1RequestError)) console.error('[n1-project-route-error]', key, error);
     const failure = error instanceof N1RequestError ? error : error instanceof URIError ? new N1RequestError('路径参数格式不正确')
       : error instanceof Error && /UNIQUE constraint failed/.test(error.message)
         ? new N1RequestError('该伙伴已占用相同岗位，请换一个伙伴或先解绑', 'ROLE_SLOT_CONFLICT', 409)
