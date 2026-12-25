@@ -58,6 +58,7 @@ import { tryHandleStationsRoutes } from "./routes/stations-routes.ts";
 import { tryHandleAvatarsRoutes } from "./routes/avatars-routes.ts";
 import { listToolsSafe, type DshToolsServiceLike } from "./tool-presence.ts";
 import { getOrCreateSampleV3Runtime, handleSampleV3Request } from "./routes/sample-v3-dispatch.ts";
+import { handleN1ProjectRoutes, createN1TurnObserver } from "./routes/n1-project-routes.ts";
 
 export {
   DEFAULT_PANEL_API_PREFIX,
@@ -80,6 +81,7 @@ const READONLY_POST_PATHS: ReadonlySet<string> = new Set([
 type DomainRouteHandler = (rctx: RouteContext) => Promise<boolean>;
 
 const DOMAIN_ROUTES: readonly DomainRouteHandler[] = [
+  handleN1ProjectRoutes,
   tryHandleLibraryRoutes,
   tryHandleCompanionSelfSuggestionRoutes,
   tryHandleCompanionSelfRoutes,
@@ -116,7 +118,19 @@ const FAST_DOCTOR_CACHE_TTL_MS = 15_000;
  */
 const TOOLS_PROBE_CACHE_TTL_MS = 30_000;
 
+const n1TurnObserverBoundDeps = new WeakSet<object>();
+
 export function createPanelRequestHandler(deps: PanelRouteDeps): PanelRequestHandler {
+  // Stage N1: bind outcome follow turn-end observer once per route dependency container (auto-disposed with ctx).
+  if (deps !== null && typeof deps === "object" && !n1TurnObserverBoundDeps.has(deps)) {
+    n1TurnObserverBoundDeps.add(deps);
+    try {
+      const ctx = deps.ctx as unknown as { on?: (ev: string, fn: (...args: unknown[]) => unknown, opts?: { global?: boolean }) => unknown };
+      ctx.on?.("session/event", createN1TurnObserver(deps) as (...args: unknown[]) => unknown, { global: true });
+    } catch {
+      // Observer registration must never break panel HTTP server boot (e.g. minimal test doubles).
+    }
+  }
   const allowLocalOwner = deps.allowUnauthenticatedLocalOwner === true;
   type DoctorRunResult = ReturnType<EngineForPanel["runDoctor"]>;
   let inFlightVerifyChainDoctor: Promise<DoctorRunResult> | null = null;
