@@ -509,17 +509,21 @@ export class N1KnowledgeService implements KnowledgeApiClient {
       for (let round = 0; round < 6; round++) s = s.replace(/\{[^{}]{0,1000}\}/g, " ");
       s = s
         .replace(/sha256:[a-f0-9]+|[a-f0-9]{40,}/gi, " ")
+        .replace(/\bsha256\b\s*[:=]?\s*\S*/gi, " ")
+        .replace(/\b(projectKey|filePath|scopeId)\b\s*[:=]\s*\S+/g, " ")
         .replace(/\bscopeId\s*[:=]\s*\S+/g, " ")
+        .replace(/\bsha256\b/gi, "记录")
         .replace(/[{}"]/g, "")
         .replace(/\s+/g, " ")
         .trim();
       return safe(s, limit);
     };
-    const lines = [safe(graph.root.title, 160), humanExcerpt(graph.root.excerpt, 600)].filter(Boolean);
+    const lines = [humanExcerpt(graph.root.title, 160), humanExcerpt(graph.root.excerpt, 600)].filter(Boolean);
     for (const edge of [...graph.hop1, ...graph.hop2]) {
       const relName = relLabels[String(edge.rel)] ?? "相关记录";
       const excerpt = humanExcerpt(edge.node.excerpt, 240);
-      lines.push(`- ${relName} · ${safe(edge.node.title, 160)}${excerpt && excerpt !== edge.node.title ? `：${excerpt}` : ""}`);
+      const nodeTitle = humanExcerpt(String(edge.node.title ?? ""), 160);
+      lines.push(`- ${relName} · ${nodeTitle}${excerpt && excerpt !== nodeTitle ? `：${excerpt}` : ""}`);
     }
     return { title: `来源：${safe(graph.root.title, 120)}`, body: readCorpusTextSafe(lines.join("\n")) };
   }
