@@ -1,7 +1,14 @@
 // @vitest-environment jsdom
+import { execFileSync } from "node:child_process";
+import { once } from "node:events";
+import { mkdirSync, mkdtempDisposableSync, readdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { createServer, type Server } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { createPreviewServer } from "../scripts/stage-n1-preview-server.mjs";
 import { createStageN1Clients } from "../src/client/stage-n1/api-client.ts";
 import Shell, { StageN1Shell } from "../src/client/stage-n1/shell/index.tsx";
 import type { StageN1PagesBundle, StageN1ShellProps } from "../src/shared/stage-n1-contracts.ts";
@@ -191,5 +198,81 @@ describe("createStageN1Clients", () => {
     await expect(projectClient.deleteProject("..")).rejects.toThrow("编号");
     await expect(projectClient.unbindProjectSession("p", "")).rejects.toThrow("编号");
     expect(fetchImpl).not.toHaveBeenCalled();
+  });
+});
+
+describe("隔离预览", () => {
+  const servers: Server[] = [];
+  async function listen(server: Server) {
+    servers.push(server);
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("预览未绑定端口");
+    return `http://127.0.0.1:${address.port}`;
+  }
+  afterEach(async () => {
+    for (const server of servers.splice(0).reverse()) {
+      server.closeAllConnections();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  });
+
+  it("离线打包 React、内联样式并限制静态文件范围；未显式配置后端时返回 503", async () => {
+    const tmp = mkdtempDisposableSync(join(tmpdir(), "n1-preview-"));
+    try {
+      const input = join(tmp.path, "input");
+      mkdirSync(input);
+      const entry = join(input, "entry.tsx");
+      const root = join(tmp.path, "输出 目录");
+      writeFileSync(entry, [
+        'import "./main.css";',
+        'import { createRoot } from "react-dom/client";',
+        'createRoot(document.getElementById("root")!).render(<div>测试入口</div>);',
+      ].join("\n"));
+      writeFileSync(join(input, "main.css"), ".n1-test-style{color:navy}");
+      execFileSync(process.execPath, ["scripts/stage-n1-build-preview.mjs", "--entry", entry, "--outdir", root], { stdio: "inherit" });
+      expect(readdirSync(root).sort()).toEqual(["preview.html", "preview.js"]);
+      const base = await listen(createPreviewServer({ root }));
+      const page = await (await fetch(base)).text();
+      expect(page).toContain("SuperFish Stage N1 样板预览");
+      expect(page).toContain('./preview.js');
+      const script = await fetch(`${base}/preview.js`);
+      expect(script.headers.get("content-type")).toContain("javascript");
+      expect(await script.text()).toContain(".n1-test-style");
+      expect((await fetch(`${base}/missing.js`)).status).toBe(404);
+      expect((await fetch(`${base}/..%2Finput/entry.tsx`)).status).toBe(403);
+      symlinkSync(input, join(root, "outside"), "junction");
+      expect((await fetch(`${base}/outside/entry.tsx`)).status).toBe(403);
+      const offline = await fetch(`${base}/superfish/api/n1/projects`);
+      expect(offline.status).toBe(503);
+      expect(await offline.json()).toMatchObject({ ok: false, data: null, error: { code: "NO_BACKEND" } });
+    } finally {
+      tmp.remove();
+    }
+  });
+
+  it.each(["", "/superfish/api/"])("代理保留请求、查询与错误信封（基址后缀 %s）", async suffix => {
+    const tmp = mkdtempDisposableSync(join(tmpdir(), "n1-proxy-"));
+    try {
+      const seen: unknown[] = [];
+      const failure = { ok: false, data: null, error: { code: "INVALID", message: "参数错误" } };
+      const origin = await listen(createServer(async (req, res) => {
+        let text = "";
+        for await (const part of req.setEncoding("utf8")) text += part;
+        seen.push([req.method, req.url, req.headers["content-type"], text]);
+        res.writeHead(422, { "content-type": "application/json" });
+        res.end(JSON.stringify(failure));
+      }));
+      const base = await listen(createPreviewServer({ root: tmp.path, apiProxy: origin + suffix }));
+      const path = "/superfish/api/n1/bots/b%3F1?query=a+%26+b";
+      const body = JSON.stringify(profile);
+      const response = await fetch(base + path, { method: "PATCH", body, headers: { "Content-Type": "application/json" } });
+      expect(response.status).toBe(422);
+      expect(await response.json()).toEqual(failure);
+      expect(seen).toEqual([["PATCH", path, "application/json", body]]);
+    } finally {
+      tmp.remove();
+    }
   });
 });
