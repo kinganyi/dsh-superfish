@@ -139,6 +139,11 @@ export function Graph(props: Props) {
   const anchor = visible.find(n => n.id === selected) ?? (pending ? visible.find(n => n.side === 'memory') : visible.find(partner));
   const peer = anchor && partner(anchor);
   const pair = (side: Side) => anchor ? (anchor.side === side ? anchor : peer) : visible.find(n => n.side === side);
+  const ART_W = 2061, ART_H = 763;
+  const scale = Math.min(size.w / ART_W, size.h / ART_H) || 1;
+  const fw = Math.max(1, Math.round(ART_W * scale)), fh = Math.max(1, Math.round(ART_H * scale));
+  const fl = Math.round((size.w - fw) / 2), ft = Math.round((size.h - fh) / 2);
+  const highlightOn = Boolean(selected || anchor);
   const groups = sides.map(side => {
     const nodes = visible.filter(n => n.side === side);
     const node = pair(side);
@@ -154,11 +159,6 @@ export function Graph(props: Props) {
     onSelect(node.id);
   };
   const { knowledgeCount: left, memoryCount: right } = graph;
-  const ART_W = 2061, ART_H = 763;
-  const scale = Math.min(size.w / ART_W, size.h / ART_H) || 1;
-  const fw = Math.max(1, Math.round(ART_W * scale)), fh = Math.max(1, Math.round(ART_H * scale));
-  const fl = Math.round((size.w - fw) / 2), ft = Math.round((size.h - fh) / 2);
-  const highlightOn = Boolean(selected || anchor);
   return <div className="n1k-spread" inert={props.locked} aria-busy={props.locked}>
     <section className="n1k-sea" aria-label="双图谱" ref={seaRef}>
       <img className="n1k-ambient" src={pelagic} alt="" aria-hidden="true" draggable={false} />
