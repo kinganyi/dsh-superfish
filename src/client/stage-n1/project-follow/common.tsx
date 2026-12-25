@@ -145,7 +145,9 @@ export function webUrl(uri: string) {
   } catch { /* Represent a malformed address as text. */ }
 }
 export function mediaUrl(uri: string) {
-  return /^(blob:|data:(image|video|audio)\/[\w.+-]+;base64,)/i.test(uri) ? uri : webUrl(uri);
+  if (/^(blob:|data:(image|video|audio)\/[\w.+-]+;base64,)/i.test(uri)) return uri;
+  if (/^([A-Za-z]:[\\/]|\\\\)/.test(uri.trim())) return `/superfish/api/n1/file?path=${encodeURIComponent(uri.trim())}`;
+  return webUrl(uri);
 }
 
 export function groupVersions(versions: N1OutcomeVersion[]) {

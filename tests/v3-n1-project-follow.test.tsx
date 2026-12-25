@@ -197,8 +197,15 @@ describe('作品与常驻追问', () => {
     await screen.findByText(receipt.honestSummary);
     expect(client.pushOutcomeAsk).toHaveBeenCalledWith('film', expect.objectContaining({ timecodeSec: 18.4 }));
   });
-  it('无法播放的本地视频保留可复制地址，不展示无效时间按钮', async () => {
+  it('已接入预览流的本地媒体路径可正常加载播放并支持时间标记', async () => {
     await follow(outcome({ versions: [version('local', { kind: 'video', uri: 'C:\\art\\clip.mp4' })] }));
+    const player = screen.getByLabelText('文件 local') as HTMLMediaElement;
+    expect(player.getAttribute('src')).toContain('/superfish/api/n1/file?path=');
+    expect(player.controls).toBe(true);
+    expect(button(/带上当前播放位置/).hasAttribute('disabled')).toBe(false);
+  });
+  it('非标准地址不冒充可访问网址并保留复制回退', async () => {
+    await follow(outcome({ versions: [version('bad', { kind: 'video', uri: 'not-a-valid-path-or-url' })] }));
     expect(button('复制地址')).toBeTruthy();
     expect(screen.queryByText(/带上当前播放位置/)).toBeNull();
   });
