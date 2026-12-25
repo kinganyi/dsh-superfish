@@ -269,7 +269,7 @@ export class ProjectConversationService {
     const hostSessionId = typeof created?.hostSessionId === "string" ? created.hostSessionId.trim() : "";
     const sessionUid = typeof created?.sessionUid === "string" ? created.sessionUid.trim() : "";
     if (hostSessionId.length === 0 || sessionUid.length === 0) {
-      throw new Error("PROVISION_RESULT_INVALID: 拉起会话的端口必须返回原生 hostSessionId 与内部 sessionUid");
+      throw new Error("PROVISION_RESULT_INVALID: 拉起会话后缺少有效的原生会话标识或内部会话编号");
     }
     return { hostSessionId, sessionUid, reused: false };
   }
