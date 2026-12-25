@@ -302,6 +302,164 @@ describe("WP8 three-level forwarding", () => {
     expect(records.body.data.items.some((item: any) => item.requestId === "req-api-0001")).toBe(true);
     expect(records.body.data.items.filter((item: any) => item.requestId === "req-api-0001").length).toBe(1);
   });
+
+  it("to_peer without deliverPeer: honest draft fallback (delivery_count 0, not sent_to_peer, receipt never says 已发送/已发给)", () => {
+    const db = freshDb();
+    const service = new ForwardService({ db, now: () => "2026-12-25T10:00:00.000Z" });
+    const res = service.submit({
+      kind: "to_peer",
+      targetBotId: "bot_storyboard",
+      text: "未接入投递端口时这段话只保存为草稿。",
+      note: "先存草稿",
+      sourceLabel: "编剧工作台",
+      sourceSessionUid: "sess_writer",
+      requestId: "req-peer-noport-0001",
+    });
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.data.mode).toBe("placed_in_draft");
+    expect(res.data.mode).not.toBe("sent_to_peer");
+    expect(res.data.receiptMessage).toContain("尚未接入真实会话投递");
+    expect(res.data.receiptMessage).toContain("未发送给伙伴");
+    expect(res.data.receiptMessage).not.toMatch(/已发送|已发给/);
+    expect(res.data.draftText).toContain("未接入投递端口时这段话只保存为草稿。");
+    const rec = service.getRecord(res.data.forwardId);
+    expect(rec?.deliveryCount).toBe(0);
+    expect(rec?.mode).toBe("placed_in_draft");
+    expect(rec?.draftText).toContain("未接入投递端口时这段话只保存为草稿。");
+    const row = db
+      .prepare(`SELECT mode, delivery_count, receipt_message, draft_text FROM sf_forward_records WHERE forward_id = ?`)
+      .get(res.data.forwardId) as { mode: string; delivery_count: number; receipt_message: string; draft_text: string | null };
+    expect(Number(row.delivery_count)).toBe(0);
+    expect(row.mode).toBe("placed_in_draft");
+    expect(row.receipt_message).not.toMatch(/已发送|已发给/);
+    expect(row.draft_text).toContain("未接入投递端口时这段话只保存为草稿。");
+  });
+
+  it("to_session immediateSend without promptSession: honest draft fallback persisted to sf_forward_drafts, delivery_count 0", () => {
+    const db = freshDb();
+    const service = new ForwardService({ db, now: () => "2026-12-25T10:00:00.000Z" });
+    const res = service.submit({
+      kind: "to_session",
+      targetSessionUid: "sess_storyboard",
+      text: "立即发送这句但实际没有会话投递端口。",
+      sourceLabel: "编剧工作台",
+      sourceSessionUid: "sess_writer",
+      immediateSend: true,
+      requestId: "req-session-noport-0001",
+    });
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.data.mode).toBe("placed_in_draft");
+    expect(res.data.mode).not.toBe("sent_to_session");
+    expect(res.data.receiptMessage).toContain("尚未接入真实会话投递");
+    expect(res.data.receiptMessage).toContain("未发送给会话");
+    expect(res.data.receiptMessage).not.toMatch(/已发送|已发给/);
+    expect(res.data.draftText).toContain("立即发送这句但实际没有会话投递端口。");
+    const rec = service.getRecord(res.data.forwardId);
+    expect(rec?.deliveryCount).toBe(0);
+    expect(rec?.mode).toBe("placed_in_draft");
+    const draft = db
+      .prepare(`SELECT draft_text FROM sf_forward_drafts WHERE target_session_uid = ?`)
+      .get("sess_storyboard") as { draft_text: string } | undefined;
+    expect(draft?.draft_text).toBe(res.data.draftText);
+    const row = db
+      .prepare(`SELECT mode, delivery_count, receipt_message FROM sf_forward_records WHERE forward_id = ?`)
+      .get(res.data.forwardId) as { mode: string; delivery_count: number; receipt_message: string };
+    expect(Number(row.delivery_count)).toBe(0);
+    expect(row.mode).toBe("placed_in_draft");
+    expect(row.receipt_message).not.toMatch(/已发送|已发给/);
+  });
+
+  it("to_peer when deliverPeer throws: keeps draft, delivery_count 0, honest failure receipt", () => {
+    const db = freshDb();
+    const deliverPeer = vi.fn(() => {
+      throw new Error("peer transport down");
+    });
+    const service = new ForwardService({ db, now: () => "2026-12-25T10:00:00.000Z", deliverPeer });
+    const res = service.submit({
+      kind: "to_peer",
+      targetBotId: "bot_storyboard",
+      text: "端口抛错时也不能丢内容。",
+      sourceLabel: "编剧工作台",
+      requestId: "req-peer-throw-0001",
+    });
+    expect(deliverPeer).toHaveBeenCalledTimes(1);
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.data.mode).toBe("placed_in_draft");
+    expect(res.data.receiptMessage).toBe("投递未完成，已保留草稿");
+    expect(res.data.receiptMessage).not.toMatch(/已发送|已发给/);
+    expect(res.data.draftText).toContain("端口抛错时也不能丢内容。");
+    const rec = service.getRecord(res.data.forwardId);
+    expect(rec?.deliveryCount).toBe(0);
+    const row = db
+      .prepare(`SELECT mode, delivery_count, draft_text FROM sf_forward_records WHERE forward_id = ?`)
+      .get(res.data.forwardId) as { mode: string; delivery_count: number; draft_text: string | null };
+    expect(row.mode).toBe("placed_in_draft");
+    expect(Number(row.delivery_count)).toBe(0);
+    expect(row.draft_text).toContain("端口抛错时也不能丢内容。");
+  });
+
+  it("to_session immediateSend when promptSession throws: draft kept in record and draft box, delivery_count 0, honest failure receipt", () => {
+    const db = freshDb();
+    const promptSession = vi.fn(() => {
+      throw new Error("session inbox down");
+    });
+    const service = new ForwardService({ db, now: () => "2026-12-25T10:00:00.000Z", promptSession });
+    const res = service.submit({
+      kind: "to_session",
+      targetSessionUid: "sess_storyboard",
+      text: "立即发送抛错也要保留草稿。",
+      sourceLabel: "编剧工作台",
+      sourceSessionUid: "sess_writer",
+      immediateSend: true,
+      requestId: "req-session-throw-0001",
+    });
+    expect(promptSession).toHaveBeenCalledTimes(1);
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.data.mode).toBe("placed_in_draft");
+    expect(res.data.mode).not.toBe("sent_to_session");
+    expect(res.data.receiptMessage).toBe("投递未完成，已保留草稿");
+    expect(res.data.receiptMessage).not.toMatch(/已发送|已发给/);
+    expect(res.data.draftText).toContain("立即发送抛错也要保留草稿。");
+    const rec = service.getRecord(res.data.forwardId);
+    expect(rec?.deliveryCount).toBe(0);
+    const draft = db
+      .prepare(`SELECT draft_text FROM sf_forward_drafts WHERE target_session_uid = ?`)
+      .get("sess_storyboard") as { draft_text: string } | undefined;
+    expect(draft?.draft_text).toContain("立即发送抛错也要保留草稿。");
+    const row = db
+      .prepare(`SELECT mode, delivery_count FROM sf_forward_records WHERE forward_id = ?`)
+      .get(res.data.forwardId) as { mode: string; delivery_count: number };
+    expect(row.mode).toBe("placed_in_draft");
+    expect(Number(row.delivery_count)).toBe(0);
+  });
+
+  it("failed delivery stays idempotent: same requestId retry returns the honest draft record without calling the port again", () => {
+    const db = freshDb();
+    const deliverPeer = vi.fn(() => {
+      throw new Error("down");
+    });
+    const service = new ForwardService({ db, now: () => "2026-12-25T10:00:00.000Z", deliverPeer });
+    const request = {
+      kind: "to_peer" as const,
+      targetBotId: "bot_storyboard",
+      text: "幂等重试",
+      sourceLabel: "编剧工作台",
+      requestId: "req-peer-idem-0001",
+    };
+    const first = service.submit(request);
+    const second = service.submit(request);
+    expect(first.ok).toBe(true);
+    expect(second.ok).toBe(true);
+    if (!first.ok || !second.ok) return;
+    expect(second.data.deduplicated).toBe(true);
+    expect(second.data.mode).toBe("placed_in_draft");
+    expect(deliverPeer).toHaveBeenCalledTimes(1);
+    expect(service.getRecord(first.data.forwardId)?.deliveryCount).toBe(0);
+  });
 });
 
 describe("resolvePresentedRef safety", () => {
