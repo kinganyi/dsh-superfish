@@ -220,16 +220,19 @@ describe("T01–T11 — sf_companion_model_call_audit schema and store", () => {
     const first = store.record(validEntry());
     const again = store.record(validEntry());
     expect(first.ok).toBe(true);
-    expect(again.ok).toBe(false);
+    expect(again).toMatchObject({ ok: false, code: "COMPANION_MODEL_CALL_AUDIT_FAILED" });
     if (first.ok) expect(first.data.callId).toBe("mca_custom_1");
     expect(countOf(db)).toBe(1);
 
     for (const bad of ["", " ", "x".repeat(129), " mca_space"]) {
       const badStore = makeStore(db, { newId: () => bad });
-      expect(badStore.record(validEntry()).ok).toBe(false);
+      expect(badStore.record(validEntry())).toMatchObject({
+        ok: false, code: "COMPANION_MODEL_CALL_AUDIT_INVALID", message: "invalid callId",
+      });
     }
-    expect(() => insertRaw(db, { call_id: "mca_custom_1" })).toThrow();
-    expect(() => insertRaw(db, { call_id: "  " })).toThrow();
+    expect(() => insertRaw(db, { call_id: "mca_custom_1" })).toThrow(/UNIQUE constraint failed: sf_companion_model_call_audit\.call_id\b/);
+    expect(() => insertRaw(db, { call_id: "  " })).toThrow(/CHECK constraint failed:[\s\S]*\bcall_id = trim\(call_id\)/);
+    expect(countOf(db)).toBe(1);
 
     const auto = new CompanionModelCallAuditStore(db, { ownerId: "owner-a" });
     const r1 = auto.record(validEntry({ threadId: "ct_t7_a" }));

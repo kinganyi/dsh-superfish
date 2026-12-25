@@ -82,9 +82,16 @@ describe("P0-07 migration draft and outbound action digest", () => {
     const tables = (storage.controlDb.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as Array<Record<string, unknown>>).map((r) => String(r.name));
     expect(tables).toContain("sf_policy_revocation_commands");
     expect((storage.controlDb.prepare("PRAGMA table_info(sf_avatar_jobs)").all() as Array<Record<string, unknown>>).map((r) => String(r.name))).toContain("revocation_pending");
-    // The shipped CHECK is intact: 'consumed' is not a legal status value (we do not use it).
-    expect(() => storage.controlDb.prepare("UPDATE sf_approvals SET status = 'consumed' WHERE approval_id = 'x'").run()).not.toThrow();
-    expect(storage.controlDb.prepare("SELECT sql FROM sqlite_master WHERE name = 'sf_approvals'").get()).toBeTruthy();
+    // Exercise the shipped status CHECK on a real row, not an UPDATE matching zero rows.
+    const { approvalId } = m5store(storage).createOutboundApproval({
+      executorId: "channel:feishu", summary: "status check", requestedBy: "bot:test", boundActionDigest: "1".repeat(64),
+    });
+    const readApproval = storage.controlDb.prepare("SELECT status, consumed_at, consumed_by_action FROM sf_approvals WHERE approval_id = ?");
+    const before = readApproval.get(approvalId);
+    expect(before).toEqual({ status: "pending", consumed_at: null, consumed_by_action: null });
+    const update = storage.controlDb.prepare("UPDATE sf_approvals SET status = 'consumed' WHERE approval_id = ?");
+    expect(() => update.run(approvalId)).toThrow(/CHECK constraint failed:\s*status IN\s*\(/);
+    expect(readApproval.get(approvalId)).toEqual(before);
   });
 
   it("computeOutboundActionDigest equals sha256Hex(canonicalJson({channel,target,contentSha256,attachmentsDigest,scheduledWindow}))", () => {
