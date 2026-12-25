@@ -2,11 +2,23 @@
  * Sample 2 Backend — three-level forward service (WP8 / SAMPLE-2 API contract).
  *
  * `POST /forward` kind semantics (frozen contract):
- *  - `to_peer`      -> `sent_to_peer` (one delivery record; requestId is idempotency anchor);
+ *  - `to_peer`      -> `sent_to_peer` only when the `deliverPeer` port is injected and succeeds
+ *                      (one delivery record; requestId is idempotency anchor); without the port it is
+ *                      an honest `placed_in_draft` (see Delivery honesty below);
  *  - `to_session`   -> default `placed_in_draft`: format a readable quote block, persist it in
  *                      `sf_forward_drafts` for the target session, and NEVER call `promptSession`;
- *                      only explicit `immediateSend === true` becomes `sent_to_session` (one call);
+ *                      only explicit `immediateSend === true` becomes `sent_to_session` (one call),
+ *                      and only when the `promptSession` port is injected and succeeds;
  *  - `cross_tool`   -> `copy_card`: clean readable Markdown forwarding card (`copyMarkdown`).
+ *
+ * Delivery honesty (never fake a sent receipt):
+ *  - `sent_to_peer` / `sent_to_session` and `delivery_count = 1` are written ONLY when the injected
+ *    port (`deliverPeer` / `promptSession`) exists and returns without throwing.
+ *  - No port injected, or the port throws: the record is saved honestly as `placed_in_draft` with
+ *    `delivery_count = 0`, the draft text is persisted, and the receipt never says 已发送/已发给
+ *    (it says 尚未接入真实会话投递…未发送给伙伴/会话, or 投递未完成，已保留草稿).
+ *  - The final mode / draft / receipt / delivery_count are decided BEFORE the single INSERT, so the
+ *    stored row is correct on the first write (no post-INSERT success patch-up).
  *
  * Idempotency is enforced by `sf_forward_records.request_id UNIQUE`: the whole check-and-write
  * runs in one synchronous `inImmediateTx` (no await inside), so a repeated requestId returns the
@@ -328,16 +340,60 @@ export class ForwardService {
       let targetName = "";
 
       if (request.kind === "to_peer") {
-        mode = "sent_to_peer";
         const botRow = this.db.prepare(`SELECT name FROM sf_s2_bot_runtime WHERE bot_id = ?`).get(request.targetBotId) as { name?: string } | undefined;
         targetName = botRow?.name ? String(botRow.name) : String(request.targetBotId);
-        receiptMessage = `已发给伙伴「${targetName}」`;
+        if (!this.deliverPeer) {
+          // No peer delivery port injected: never claim sent — keep the content as a draft, count 0.
+          mode = "placed_in_draft";
+          draftText = buildForwardDraftText(request, facts);
+          receiptMessage = `尚未接入真实会话投递，已先保存为草稿，未发送给伙伴「${targetName}」`;
+        } else {
+          let delivered = false;
+          try {
+            this.deliverPeer({ botId: request.targetBotId!, text: request.text, requestId: request.requestId, forwardId });
+            delivered = true;
+          } catch {
+            delivered = false;
+          }
+          if (delivered) {
+            mode = "sent_to_peer";
+            receiptMessage = `已发给伙伴「${targetName}」`;
+            deliveryCount = 1;
+          } else {
+            // Delivery port threw: keep the draft, record an honest failure receipt, never claim sent.
+            mode = "placed_in_draft";
+            draftText = buildForwardDraftText(request, facts);
+            receiptMessage = "投递未完成，已保留草稿";
+          }
+        }
       } else if (request.kind === "to_session") {
         targetName = this.sessionDisplayName(request.targetSessionUid!);
         openSessionUrl = forwardSessionUrl(request.targetSessionUid!);
         if (request.immediateSend === true) {
-          mode = "sent_to_session";
-          receiptMessage = `已立即发送给「${targetName}」`;
+          if (!this.promptSession) {
+            // No session delivery port injected: honest draft fallback, count stays 0.
+            mode = "placed_in_draft";
+            draftText = buildForwardDraftText(request, facts);
+            receiptMessage = `尚未接入真实会话投递，已先保存为草稿，未发送给会话「${targetName}」`;
+          } else {
+            let delivered = false;
+            try {
+              this.promptSession({ sessionUid: request.targetSessionUid!, text: request.text, requestId: request.requestId });
+              delivered = true;
+            } catch {
+              delivered = false;
+            }
+            if (delivered) {
+              mode = "sent_to_session";
+              receiptMessage = `已立即发送给「${targetName}」`;
+              deliveryCount = 1;
+            } else {
+              // Delivery port threw: keep the draft for a later manual send, never claim sent.
+              mode = "placed_in_draft";
+              draftText = buildForwardDraftText(request, facts);
+              receiptMessage = "投递未完成，已保留草稿";
+            }
+          }
         } else {
           mode = "placed_in_draft";
           draftText = buildForwardDraftText(request, facts);
@@ -376,22 +432,12 @@ export class ForwardService {
           createdAt,
         );
 
-      if (mode === "sent_to_peer") {
-        if (this.deliverPeer) {
-          this.deliverPeer({ botId: request.targetBotId!, text: request.text, requestId: request.requestId, forwardId });
-        }
-        deliveryCount = 1;
-      } else if (mode === "sent_to_session") {
-        if (this.promptSession) {
-          this.promptSession({ sessionUid: request.targetSessionUid!, text: draftText ?? request.text, requestId: request.requestId });
-        }
-        deliveryCount = 1;
-      } else if (mode === "placed_in_draft") {
-        this.mergeDraft(request.targetSessionUid!, draftText ?? "", request.requestId, request.sourceLabel, createdAt);
-      }
-
-      if (deliveryCount > 0) {
-        this.db.prepare(`UPDATE sf_forward_records SET delivery_count = ? WHERE forward_id = ?`).run(deliveryCount, forwardId);
+      // The delivery attempt already happened above, before this single INSERT (mode / draft /
+      // receipt / delivery_count were decided there, so the stored row is honest on first write).
+      // Only a real session target gets a per-session draft-box entry; a to_peer fallback draft
+      // (no deliverPeer port / port threw) lives on the record's own draft_text column.
+      if (mode === "placed_in_draft" && request.kind === "to_session" && request.targetSessionUid) {
+        this.mergeDraft(request.targetSessionUid, draftText ?? "", request.requestId, request.sourceLabel, createdAt);
       }
 
       const row = this.db.prepare(`SELECT * FROM sf_forward_records WHERE forward_id = ?`).get(forwardId) as ForwardRecordRow;
