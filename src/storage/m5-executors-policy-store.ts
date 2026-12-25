@@ -137,9 +137,9 @@ export class M5ExecutorsPolicyStore {
   private ensureOutboundApprovalSchema(): void {
     if (this.outboundSchemaReady) return;
     const cols = this.tableColumns("sf_approvals");
-    if (!cols.has("consumed_at")) this.controlDb.exec("ALTER TABLE sf_approvals ADD COLUMN consumed_at TEXT");
-    if (!cols.has("consumed_by_action")) this.controlDb.exec("ALTER TABLE sf_approvals ADD COLUMN consumed_by_action TEXT");
-    if (!cols.has("bound_action_digest")) this.controlDb.exec("ALTER TABLE sf_approvals ADD COLUMN bound_action_digest TEXT");
+    if (!cols.has("consumed_at")) this.controlDb.exec("ALTER TABLE sf_approvals ADD COLUMN consumed_at TEXT CHECK (consumed_at IS NULL OR length(consumed_at) > 0)");
+    if (!cols.has("consumed_by_action")) this.controlDb.exec("ALTER TABLE sf_approvals ADD COLUMN consumed_by_action TEXT CHECK (consumed_by_action IS NULL OR length(consumed_by_action) > 0)");
+    if (!cols.has("bound_action_digest")) this.controlDb.exec("ALTER TABLE sf_approvals ADD COLUMN bound_action_digest TEXT CHECK (bound_action_digest IS NULL OR (length(bound_action_digest) = 64 AND bound_action_digest NOT GLOB '*[^0-9a-f]*'))");
     if (!cols.has("expires_at")) this.controlDb.exec("ALTER TABLE sf_approvals ADD COLUMN expires_at TEXT");
     this.controlDb.exec(
       "CREATE INDEX IF NOT EXISTS idx_sf_approvals_outbound_bound ON sf_approvals (bound_action_digest) WHERE bound_action_digest IS NOT NULL",

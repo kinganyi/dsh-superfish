@@ -138,6 +138,133 @@ function isIdempotentAddColumnNoop(db: SqlDatabase, sql: string): boolean {
   }
 }
 
+// One lexical pass: comments are trivia, quoted tokens (including doubled delimiters) are
+// indivisible. Keep offsets so we execute the original SQL, not a re-serialized token stream.
+function* sqlTokens(sql: string) {
+  const token = /--[^\n]*|\/\*[\s\S]*?(?:\*\/|$)|'(?:''|[^'])*'|"(?:""|[^"])*"|`(?:``|[^`])*`|\[[^\]]*\]|[\w$\u0080-\uffff]+|\S/g;
+  for (const match of sql.matchAll(token)) {
+    const text = match[0];
+    if (text.startsWith("--") || text.startsWith("/*")) continue;
+    yield { text, index: match.index };
+  }
+}
+
+/** @internal SQLite triggers end at the token sequence `; END ;`, never at `CASE ... END ;`. */
+export function splitSqlStatements(sql: string): string[] {
+  const result: string[] = [];
+  let start = -1;
+  let head = "";
+  let trigger = false;
+  let previous = "";
+  let last = "";
+  for (const { text, index } of sqlTokens(sql)) {
+    if (text === ";" && (!trigger || (previous === ";" && last === "END"))) {
+      if (start !== -1) result.push(sql.slice(start, index).trimEnd());
+      start = -1;
+      head = "";
+      trigger = false;
+      continue;
+    }
+    if (start === -1) start = index;
+    const word = text.toUpperCase();
+    if (head === "" || head === "CREATE" || head === "CREATE TEMP" || head === "CREATE TEMPORARY") {
+      head = head ? `${head} ${word}` : word;
+      trigger = /^CREATE (?:TEMP(?:ORARY)? )?TRIGGER$/.test(head);
+    }
+    previous = last;
+    last = word;
+  }
+  if (start !== -1) result.push(sql.slice(start).trimEnd());
+  return result;
+}
+
+function identifier(text: string): string {
+  if (text.startsWith("[")) return text.slice(1, -1);
+  if (text.startsWith('"') || text.startsWith("`")) return text.slice(1, -1).replace(/""|``/g, text[0]!);
+  return text;
+}
+
+interface AddColumn {
+  table: string;
+  column: string;
+  def: string[];
+}
+
+function parseAddColumn(stmt: string): AddColumn | undefined {
+  if (!/^ALTER\b/i.test(stmt)) return undefined;
+  const [alter, tableKeyword, table, add, columnKeyword, column, ...def] = Array.from(sqlTokens(stmt), (t) => t.text);
+  if (!table || !column || [alter, tableKeyword, add, columnKeyword].join(" ").toUpperCase() !== "ALTER TABLE ADD COLUMN") {
+    return undefined;
+  }
+  return { table: identifier(table), column: identifier(column), def };
+}
+
+function existingColumn(db: SqlDatabase, add: AddColumn) {
+  return db.prepare('SELECT type, "notnull", dflt_value FROM pragma_table_info(?) WHERE name = ? COLLATE NOCASE')
+    .get(add.table, add.column);
+}
+
+function migrationHasPreexistingAddColumn(db: SqlDatabase, statements: string[]): boolean {
+  return statements.some((stmt) => {
+    const add = parseAddColumn(stmt);
+    return add !== undefined && existingColumn(db, add) !== undefined;
+  });
+}
+
+// Compare the entire column declaration, not a substring of the table DDL: CHECK text inside
+// comments, literals or a different column cannot stand in for a missing constraint. This is
+// intentionally conservative: accept formatting differences, not arbitrary SQL rewrites.
+function isExistingColumnEquivalentToAddDef(db: SqlDatabase, add: AddColumn, info: Record<string, unknown>): boolean {
+  const { table, column, def } = add;
+  const canonical = (text: string) => {
+    if (text.startsWith("'")) return text;
+    if (identifier(text).toLowerCase() === column.toLowerCase()) return column.toUpperCase();
+    return text.toUpperCase();
+  };
+  const expected = def.map(canonical);
+  // Shipped prealters use a single-word type and, if present, NOT NULL and a literal DEFAULT.
+  const notNull = expected[1] === "NOT" && expected[2] === "NULL";
+  const defaultAt = expected.indexOf("DEFAULT");
+  const fallback = defaultAt === -1 ? null : expected[defaultAt + 1];
+  if (String(info.type).toUpperCase() !== expected[0] || Number(info.notnull) !== Number(notNull)
+      || (info.dflt_value === null ? null : canonical(String(info.dflt_value))) !== fallback) return false;
+
+  const ddl = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ? COLLATE NOCASE").get(table)?.sql;
+  if (typeof ddl !== "string") return false;
+  const tokens = Array.from(sqlTokens(ddl), (t) => t.text);
+  let start = tokens.indexOf("(") + 1;
+  let depth = 0;
+  for (let i = start; i < tokens.length; i++) {
+    const token = tokens[i];
+    if (depth === 0 && (token === "," || token === ")")) {
+      if (identifier(tokens[start]!).toLowerCase() === column.toLowerCase()) {
+        return i - start - 1 === expected.length && expected.every((word, j) => word === canonical(tokens[start + 1 + j]!));
+      }
+      start = i + 1;
+    } else if (token === "(") depth++;
+    else if (token === ")") depth--;
+  }
+  return false;
+}
+
+function execMigrationBody(db: SqlDatabase, mig: MigrationFile): void {
+  // Preserve the original single-ADD contract (0055) and the whole-file fast path.
+  if (isIdempotentAddColumnNoop(db, mig.sql)) return;
+  const statements = /\bALTER\b/i.test(mig.sql) ? splitSqlStatements(mig.sql) : [];
+  if (!migrationHasPreexistingAddColumn(db, statements)) {
+    db.exec(mig.sql);
+    return;
+  }
+  for (const stmt of statements) {
+    const add = parseAddColumn(stmt);
+    const info = add && existingColumn(db, add);
+    if (!add || !info) db.exec(stmt);
+    else if (!isExistingColumnEquivalentToAddDef(db, add, info)) {
+      throw new Error(`MIGRATION_PREALTER_MISMATCH: v${mig.version} ${add.table}.${add.column} 预补列定义与正式迁移不一致，缺少约束或类型不符`);
+    }
+  }
+}
+
 export function loadMigrations(kind: DbKind): MigrationFile[] {
   const cached = migrationFileCache.get(kind);
   if (cached) return cached;
@@ -285,7 +412,7 @@ export function ensureMigrations(db: SqlDatabase, kind: DbKind): {
       continue;
     }
     const applyInTx = (): void => {
-      if (!isIdempotentAddColumnNoop(db, mig.sql)) db.exec(mig.sql);
+      execMigrationBody(db, mig);
       if (hasDisableForeignKeysDirective(mig.sql)) {
         const violations = readForeignKeyViolations(db);
         if (violations.length > 0) {
