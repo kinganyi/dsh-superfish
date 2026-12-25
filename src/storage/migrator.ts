@@ -180,7 +180,8 @@ export function splitSqlStatements(sql: string): string[] {
 
 function identifier(text: string): string {
   if (text.startsWith("[")) return text.slice(1, -1);
-  if (text.startsWith('"') || text.startsWith("`")) return text.slice(1, -1).replace(/""|``/g, text[0]!);
+  if (text.startsWith('"')) return text.slice(1, -1).replaceAll('""', '"');
+  if (text.startsWith("`")) return text.slice(1, -1).replaceAll("``", "`");
   return text;
 }
 
@@ -258,9 +259,13 @@ function execMigrationBody(db: SqlDatabase, mig: MigrationFile): void {
   for (const stmt of statements) {
     const add = parseAddColumn(stmt);
     const info = add && existingColumn(db, add);
-    if (!add || !info) db.exec(stmt);
-    else if (!isExistingColumnEquivalentToAddDef(db, add, info)) {
-      throw new Error(`MIGRATION_PREALTER_MISMATCH: v${mig.version} ${add.table}.${add.column} 预补列定义与正式迁移不一致，缺少约束或类型不符`);
+    if (!add || !info) {
+      db.exec(stmt);
+    } else if (!isExistingColumnEquivalentToAddDef(db, add, info)) {
+      const code = "MIGRATION_PREALTER_MISMATCH";
+      const { table, column } = add;
+      const message = `${code}: v${mig.version} ${table}.${column} 预补列定义与正式迁移不一致，缺少约束或类型不符`;
+      throw Object.assign(new Error(message), { code, version: mig.version, table, column });
     }
   }
 }
