@@ -404,7 +404,7 @@ export class IngestService {
 
   confirm(runId: string, selectedNoteIds: readonly string[], selectedMemoryIds: readonly string[], attribution: OwnerAttribution4): {
     runId: string; status: string; importBatchId: string; importedDocsCount: number; importedMemoryCount: number;
-    rejected: Array<{ id: string; reason: string }>; goVaultUrl: string;
+    rejected: Array<{ id: string; reason: string }>; goVaultUrl: string; skippedStaleIds?: string[];
   } {
     const row = this.db.prepare("SELECT * FROM sf_ingest_runs WHERE run_id = ?").get(runId) as unknown as IngestRunRow | undefined;
     if (!row) throw new OnboardingError("INGEST_RUN_NOT_FOUND", "这次初建记录不存在。", 404);
@@ -415,6 +415,10 @@ export class IngestService {
     const memSet = new Set(selectedMemoryIds);
     const chosenNotes = notes.filter((n) => noteSet.has(n.id));
     const chosenMems = memories.filter((m) => memSet.has(m.id));
+    // Match within each preview first: a rejected item still existed, and is not stale.
+    for (const n of chosenNotes) noteSet.delete(n.id);
+    for (const m of chosenMems) memSet.delete(m.id);
+    const skippedStaleIds = [...new Set([...noteSet, ...memSet])].sort();
     const rejected: Array<{ id: string; reason: string }> = [];
     const importBatchId = `ib_${runId}`;
     const ts = this.clock();
@@ -437,12 +441,18 @@ export class IngestService {
         ).run(m.id, runId, importBatchId, m.text, m.scopeLabel, ts);
         mems += 1;
       }
+      let stageLabel = "已入书房";
+      if (skippedStaleIds.length > 0) {
+        stageLabel = chosenNotes.length === 0 && chosenMems.length === 0
+          ? `所选 ${skippedStaleIds.length} 项均已失效，已全部跳过，本次未导入。`
+          : `已导入 ${docs} 篇知识与 ${mems} 条记忆，另有 ${skippedStaleIds.length} 项已失效，已跳过。`;
+      }
       this.db.prepare("UPDATE sf_ingest_runs SET status = 'completed', import_batch_id = ?, imported_docs_count = ?, imported_memory_count = ?, stage_label = ?, updated_at = ? WHERE run_id = ?")
-        .run(importBatchId, docs, mems, "已入书房", ts, runId);
+        .run(importBatchId, docs, mems, stageLabel, ts, runId);
       this.db.prepare("INSERT INTO sf_ob3_audit_log (audit_id, ts, action, target_id, actor, on_behalf_of, recorded_by, delegation_ref, detail_json) VALUES (?, ?, 'ingest_confirm', ?, ?, ?, ?, ?, ?)")
         .run(`oba_${randomUUID()}`, ts, runId, attribution.actor, attribution.onBehalfOf, attribution.recordedBy, attribution.delegationRef, JSON.stringify({ importBatchId, docs, mems, rejected: rejected.length }));
     });
-    return { runId, status: "completed", importBatchId, importedDocsCount: docs, importedMemoryCount: mems, rejected, goVaultUrl: `/superfish/v3/vault?batch=${encodeURIComponent(importBatchId)}` };
+    return { runId, status: "completed", importBatchId, importedDocsCount: docs, importedMemoryCount: mems, rejected, skippedStaleIds, goVaultUrl: `/superfish/v3/vault?batch=${encodeURIComponent(importBatchId)}` };
   }
 
   rollback(runId: string, attribution: OwnerAttribution4): { rolledBack: true; revokedDocsCount: number; revokedMemoryCount: number; status: string } {

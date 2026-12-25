@@ -262,14 +262,15 @@ export class OnboardingDraftService {
 
   commit(input: { runId: string; selectedDraftIds: readonly string[]; attribution: OwnerAttribution4 }): {
     batchId: string; createdProjects: Array<{ projectKey: string; title: string; streamCount: number; sessionCount: number }>;
-    message: string; proposedByKind: string;
+    message: string; proposedByKind: string; skippedStaleIds?: string[];
   } {
     this.requireRun(input.runId);
     const ids = (input.selectedDraftIds ?? []).filter((x) => typeof x === "string");
     if (ids.length === 0) throw new OnboardingError("NO_DRAFT_SELECTED", "请先勾选要创建的项目草案。", 400);
-    const all = this.listDrafts(input.runId);
-    const chosen = ids.map((id) => all.find((d) => d.draftId === id)).filter((d): d is OnboardingDraft => Boolean(d));
+    const byId = new Map(this.listDrafts(input.runId).map((d) => [d.draftId, d]));
+    const chosen = ids.map((id) => byId.get(id)).filter((d): d is OnboardingDraft => Boolean(d));
     if (chosen.length === 0) throw new OnboardingError("DRAFT_NOT_FOUND", "勾选的草案不存在。", 404);
+    const skippedStaleIds = [...new Set(ids.filter((id) => !byId.has(id)))].sort();
     const batchId = `ob3b_${randomUUID()}`;
     const ts = this.clock();
     const created: Array<{ projectKey: string; title: string; streamCount: number; sessionCount: number }> = [];
@@ -313,7 +314,13 @@ export class OnboardingDraftService {
         "INSERT INTO sf_ob3_audit_log (audit_id, ts, action, target_id, actor, on_behalf_of, recorded_by, delegation_ref, detail_json) VALUES (?, ?, 'onboarding_commit', ?, ?, ?, ?, ?, ?)",
       ).run(`oba_${randomUUID()}`, ts, batchId, input.attribution.actor, input.attribution.onBehalfOf, input.attribution.recordedBy, input.attribution.delegationRef, JSON.stringify({ proposedByKind: "bot", createdCount: created.length }));
     });
-    return { batchId, createdProjects: created, message: "已经为你建好啦！", proposedByKind: "bot" };
+    return {
+      batchId, createdProjects: created, proposedByKind: "bot",
+      message: skippedStaleIds.length > 0
+        ? `已创建 ${created.length} 个项目，另有 ${skippedStaleIds.length} 项已失效，已跳过。`
+        : "已经为你建好啦！",
+      ...(skippedStaleIds.length > 0 ? { skippedStaleIds } : {}),
+    };
   }
 
   rollback(batchId: string, attribution: OwnerAttribution4): {

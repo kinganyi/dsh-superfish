@@ -243,7 +243,8 @@ export function OnboardingWizard(props: OnboardingWizardProps): ReactElement {
 
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [committing, setCommitting] = useState(false);
-  const [commitResult, setCommitResult] = useState<CommitResponseData | null>(null);
+  type CommitResult = CommitResponseData & { readonly skippedStaleIds?: readonly string[] };
+  const [commitResult, setCommitResult] = useState<CommitResult | null>(null);
   const [rollbackResult, setRollbackResult] = useState<RollbackResponseData | null>(null);
   const [rollingBack, setRollingBack] = useState(false);
   const [actionError, setActionError] = useState("");
@@ -383,13 +384,14 @@ export function OnboardingWizard(props: OnboardingWizardProps): ReactElement {
   const totalBots = selectedDrafts.reduce((sum, d) => sum + d.recommendedBots.filter((b) => b.selected && b.existing).length, 0);
   const totalSessions = selectedDrafts.reduce((sum, d) => sum + d.sessions.filter((s) => s.selected).length, 0);
 
+  const skippedDraftCount = commitResult?.skippedStaleIds?.length ?? 0;
   const doCommit = async (): Promise<void> => {
     if (committing) return;
     setCommitting(true);
     setActionError("");
     try {
       const ids = draftsRef.current.filter((d) => d.selected).map((d) => d.draftId);
-      const res = await apiPost<CommitResponseData>(apiBase, "/onboarding/commit", {
+      const res = await apiPost<CommitResult>(apiBase, "/onboarding/commit", {
         runId,
         selectedDraftIds: ids,
       });
@@ -404,6 +406,7 @@ export function OnboardingWizard(props: OnboardingWizardProps): ReactElement {
       setCommitResult({
         batchId,
         createdProjects: created,
+        skippedStaleIds: Array.isArray(res?.skippedStaleIds) ? res.skippedStaleIds.filter((id) => typeof id === "string") : undefined,
         message: typeof res?.message === "string" ? res.message : "已经为你建好啦！",
       });
       setConfirmOpen(false);
@@ -1019,13 +1022,19 @@ export function OnboardingWizard(props: OnboardingWizardProps): ReactElement {
       {step === 4 && commitResult ? (
         <section className="sf-ob-card" data-testid="onboarding-step-4" aria-labelledby="ob-s4-title">
           <h2 id="ob-s4-title" className="sf-ob-title" data-testid="commit-success-heading" style={{ color: "#145c45" }}>
-            已经为你建好啦！
+            {skippedDraftCount > 0 ? `已创建 ${commitResult.createdProjects.length} 个项目` : "已经为你建好啦！"}
           </h2>
-          {commitResult.message && commitResult.message !== "已经为你建好啦！" ? (
+          {skippedDraftCount > 0 ? (
+            <p role="status" data-testid="commit-skipped-stale" style={{ margin: 0, fontSize: 16 }}>
+              另有 {skippedDraftCount} 个项目草案已失效，已跳过未创建。
+            </p>
+          ) : commitResult.message && commitResult.message !== "已经为你建好啦！" ? (
             <p style={{ margin: 0 }}>{commitResult.message}</p>
           ) : null}
           <p className="sf-muted" style={{ margin: 0 }}>
-            这批项目、工作线和会话归属已按你的确认一次建好。点项目名可直接进入成果台查看。
+            {skippedDraftCount > 0
+              ? "点项目名可直接进入成果台查看。"
+              : "这批项目、工作线和会话归属已按你的确认一次建好。点项目名可直接进入成果台查看。"}
           </p>
 
           <div className="sf-ob-created-list" data-testid="created-projects-list">
