@@ -153,6 +153,26 @@ describe('IN-011 项目岗位三选一与成员绑定硬伤修复（真实 SQLit
     expect(activeSeat(f.db, a.uid)).toEqual(before);
   });
 
+  it('worker: 空字符串或纯空白 streamId 拒绝 400 且保留原工作线（只有显式 null 才清空）', async () => {
+    const f = fixture();
+    const p = await f.project();
+    const a = f.seedSession('s-empty-stream', '会话空串线');
+    await f.ok('POST', `/projects/${p.id}/sessions`, { hostSessionIds: ['s-empty-stream'] });
+    const s1 = f.seedStream(p.id, '保留线');
+    await f.ok('PATCH', `/projects/${p.id}/sessions/${encodeURIComponent(a.uid)}`, { role: 'leader', streamId: s1 });
+    await f.ok('PATCH', `/projects/${p.id}/sessions/${encodeURIComponent(a.uid)}`, { role: 'worker' });
+
+    const before = activeSeat(f.db, a.uid);
+    expect(before.stream_id).toBe(s1);
+    for (const bad of ['', '   ']) {
+      const r = await f.request('PATCH', `/projects/${p.id}/sessions/${encodeURIComponent(a.uid)}`, { role: 'worker', streamId: bad });
+      expect(r.status).toBe(400);
+      expect(activeSeat(f.db, a.uid)).toEqual(before);
+    }
+    const cleared = await f.ok<N1SessionBinding>('PATCH', `/projects/${p.id}/sessions/${encodeURIComponent(a.uid)}`, { role: 'worker', streamId: null });
+    expect(cleared.streamId).toBeNull();
+  });
+
   it('roleTitle 项目经理 与 role 项目经理 均不会提权（后者 400），经理兜底设置也不改岗位', async () => {
     const f = fixture();
     const p = await f.project();

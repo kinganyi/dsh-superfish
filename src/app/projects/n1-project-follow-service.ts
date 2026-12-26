@@ -311,8 +311,11 @@ export class N1ProjectFollowService {
       return { role: 'leader', streamId: stream.streamId };
     }
     if (rawRole === 'pm') return { role: 'pm', streamId: null };
-    // worker: undefined keeps the previous stream; explicit null (or '') clears it; non-empty needs a live stream.
+    // worker: undefined keeps the previous stream; only explicit null clears it; ''/whitespace is rejected; non-empty needs a live stream.
     if (rawStream === undefined) return { role: 'worker', streamId: old?.streamId ?? null };
+    if (rawStream !== null && rawStream.trim() === '') {
+      throw new N1RequestError('所选工作线格式不正确', 'INVALID_STREAM_ID', 400);
+    }
     const sid = rawStream === null ? '' : rawStream.trim();
     if (!sid) return { role: 'worker', streamId: null };
     const stream = this.store.activeStream(pid, sid);

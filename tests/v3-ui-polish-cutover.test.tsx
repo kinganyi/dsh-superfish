@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createMainWithWorkspace, readInitialClassicMode } from "../src/client/index.tsx";
+import { PanelErrorBoundary, createMainWithWorkspace, readInitialClassicMode } from "../src/client/index.tsx";
 import { listBoundRailSessions } from "../src/client/sidebar-rail/client.ts";
 import { Corpus } from "../src/client/stage-n1/knowledge/Corpus.tsx";
 
@@ -171,5 +171,19 @@ describe("知识语料中列：会话卡片不横向裁字、无横向滚动条"
     expect(meta.style.overflowWrap).toBe("anywhere");
     expect(meta.style.maxWidth).toBe("100%");
     expect(Number.parseFloat(meta.style.fontSize)).toBeGreaterThanOrEqual(15);
+  });
+
+  it("panel error boundary renders readable alert text at fontSize >= 15px", () => {
+    const spy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const Boom = (): never => { throw new Error("boom-test"); };
+      render(<PanelErrorBoundary label="测试面板"><Boom /></PanelErrorBoundary>);
+      const alert = screen.getByRole("alert") as HTMLElement;
+      expect(alert.style.fontSize).toBe("15px");
+      expect(alert.textContent).toContain("测试面板 渲染失败");
+      expect(alert.textContent).toContain("boom-test");
+    } finally {
+      spy.mockRestore();
+    }
   });
 });

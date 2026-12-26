@@ -68,7 +68,7 @@ interface BoundaryState {
   readonly errorMessage: string | null;
 }
 
-class PanelErrorBoundary extends Component<BoundaryProps, BoundaryState> {
+export class PanelErrorBoundary extends Component<BoundaryProps, BoundaryState> {
   override state: BoundaryState = { errorMessage: null };
 
   static getDerivedStateFromError(error: unknown): BoundaryState {
@@ -89,7 +89,7 @@ class PanelErrorBoundary extends Component<BoundaryProps, BoundaryState> {
             border: "1px solid rgba(220, 38, 38, 0.42)",
             background: "rgba(220, 38, 38, 0.12)",
             color: "inherit",
-            fontSize: 13,
+            fontSize: 15,
           }}
         >
           <strong>{this.props.label} 渲染失败</strong>
@@ -298,6 +298,7 @@ export function apply(ctx: ClientContext): void {
   );
 
   // L1 Slot #4: Optional client ActionCard body for `superfish.decision` (lazy when `actionCards` plugin loads)
+  const fallbackCardDisposers = new WeakMap<object, () => void>();
   const registerDecisionCardBody = (targetCtx: ClientContext): void => {
     try {
       const cards = typeof targetCtx.get === "function"
@@ -314,7 +315,10 @@ export function apply(ctx: ClientContext): void {
       if (typeof targetCtx.effect === "function") {
         targetCtx.effect(register, "dsh-superfish: action-card body");
       } else {
-        register();
+        // Fallback environments without ctx.effect: dispose any previous registration for this ctx first.
+        fallbackCardDisposers.get(targetCtx)?.();
+        const disposeCard = register();
+        if (typeof disposeCard === "function") fallbackCardDisposers.set(targetCtx, disposeCard);
       }
     } catch {
       // Never block SuperFish client activation if optional action-cards client service is unavailable
