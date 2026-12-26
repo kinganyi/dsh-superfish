@@ -83,7 +83,7 @@ function Caption({ side, node, client, onRead, onReviewed, pending, onClearPendi
     <p className="n1k-preview" title={cleanSummary(node.preview, node.title)}>{cleanSummary(node.preview, node.title) || '暂无摘要'}</p>
     <div className="n1k-line n1k-meta">
       <span className="n1k-cut" title={cleanMeta(node.subtitle, node.tags, kindName[node.kind])}>{cleanMeta(node.subtitle, node.tags, kindName[node.kind])}</span>
-      {memory && node.pendingCheck && <>
+      {memory && node.pendingCheck && node.id.startsWith('proposal:') && <>
         {failed && <span className="n1k-danger" role="alert">未提交，请重试</span>}
         <button type="button" disabled={saving} onClick={() => void review('reject')}>拒绝</button>
         <button type="button" className="n1k-primary" disabled={saving} onClick={() => void review('approve')}>{saving ? '提交中…' : '采纳'}</button>

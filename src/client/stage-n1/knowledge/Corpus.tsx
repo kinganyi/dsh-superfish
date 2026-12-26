@@ -68,7 +68,7 @@ export function Corpus({ client, openSession }: Props) {
       try {
         const page = q ? await client.searchCorpus({ ...query, q }) : await client.listCorpusSessions(query);
         if (!live || seq !== requestSeq.current) return;
-        setRows(page.items); setNextCursor(page.nextCursor); setWarnings(page.warnings ?? []);
+        setRows(page.items); setNextCursor(page.nextCursor ?? null); setWarnings(page.warnings ?? []);
       } catch (err) { if (live && seq === requestSeq.current) { setError(textOf(err)); setRows([]); setNextCursor(null); } }
       finally { if (live && seq === requestSeq.current) setLoading(false); }
     })();
@@ -85,7 +85,7 @@ export function Corpus({ client, openSession }: Props) {
       const page = q ? await client.searchCorpus({ ...query, q, cursor: nextCursor }) : await client.listCorpusSessions({ ...query, cursor: nextCursor });
       if (seq !== requestSeq.current) return;
       setRows(prev => { const seen = new Set(prev.map(r => keyOf(r))); return [...prev, ...page.items.filter(r => !seen.has(keyOf(r)))]; });
-      setNextCursor(page.nextCursor); setWarnings(page.warnings ?? []);
+      setNextCursor(page.nextCursor ?? null); setWarnings(page.warnings ?? []);
     } catch (err) { if (seq === requestSeq.current) setError(textOf(err)); }
     finally { if (seq === requestSeq.current) setLoadingMore(false); }
   };

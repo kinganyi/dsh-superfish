@@ -185,6 +185,7 @@ export const knowledgeCss = `
 /* 3.0 W2K 知识记忆三平级视图 */
 .n1k-reader { grid-template-columns:250px minmax(240px,300px) minmax(0,1fr); }
 .n1k-vault-col { display:flex; flex-direction:column; min-height:0; min-width:0; background:#f7fbfa; border-right:1px solid var(--line); overflow:hidden; }
+.n1k-locknote { color:#a32d24; background:#ffe8df; border:1px solid #e3b5ac; border-radius:8px; padding:4px 8px; font-size:15px; }
 .n1k-vault { display:flex; flex-direction:column; min-height:0; flex:1; overflow:hidden; }
 .n1k-vault-head { padding:10px 10px 4px; border-bottom:1px solid var(--line); }
 .n1k-vault-actions { display:flex; gap:4px; }

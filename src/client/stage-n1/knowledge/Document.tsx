@@ -1,4 +1,4 @@
-import { useRef, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type { N1ReaderItem, StageN1KnowledgePageProps } from '../../../shared/stage-n1-contracts.ts';
 import { Icon } from './ui.tsx';
 
@@ -84,6 +84,7 @@ export function Document({ client, item, openSession, onLocate, onLink, onChange
   const [auxNote, setAuxNote] = useState('');
   const content = useRef<HTMLDivElement>(null);
   const isDoc = item.side === 'knowledge';
+  useEffect(() => () => { onLock(false); }, [onLock]);
   const capture = () => {
     const selection = window.getSelection();
     setQuote(selection && content.current?.contains(selection.anchorNode) && content.current.contains(selection.focusNode)
@@ -182,7 +183,7 @@ export function Document({ client, item, openSession, onLocate, onLink, onChange
           <span className="n1k-grow n1k-cut">{quote ? `已选：${quote}` : ''}</span>
           <button type="button" onClick={() => start('trash')}><Icon name="trash" />移入回收站</button>
         </div>}
-        {!isDoc && <div className="n1k-line">
+        {item.id.startsWith('proposal:') && <div className="n1k-line">
           <button type="button" disabled={!!action || !!auxBusy} onClick={() => void review('approve')}>核对通过</button>
           <button type="button" disabled={!!action || !!auxBusy} onClick={() => void review('reject')}>驳回</button>
         </div>}

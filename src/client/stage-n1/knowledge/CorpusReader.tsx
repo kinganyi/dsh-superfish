@@ -49,16 +49,23 @@ export function CorpusReader({ client, openSession, selection }: Props) {
   const [receipts, setReceipts] = useState<Record<number, { memory?: string; resource?: string }>>({});
   const epoch = useRef(0);
   const scrollRef = useRef<HTMLDivElement>(null);
-  const keepScroll = useRef<{ h: number; top: number } | null>(null);
+  const scrollComp = useRef<{ token: number; h: number; top: number } | null>(null);
+  const scrollToken = useRef(0);
+  const scrollCommit = useRef(0);
+  const anchorDone = useRef('');
+  const submitSeq = useRef(0);
+  const activeContext = useRef('');
+  activeContext.current = `${selectionKey}#${form?.segId ?? ''}`;
 
   useEffect(() => {
     if (!selection) return;
     const my = ++epoch.current;
     let live = true;
+    submitSeq.current += 1; scrollComp.current = null; scrollCommit.current = 0; anchorDone.current = '';
     setTranscript(undefined); setSegments([]); setHasMoreBefore(false); setHasMoreAfter(false);
     setBeforeBusy(false); setAfterBusy(false);
     setExpanded(new Set()); setDetails({}); setDetailBusy({}); setDetailError({});
-    setForm(null); setReceipts({}); setError(''); setLoading(true);
+    setForm(null); setFormBusy(false); setReceipts({}); setError(''); setLoading(true);
     void (async () => {
       try {
         const t = await client.getCorpusTranscript({ host, sessionId, ...(selection.ref.volumeId ? { volumeId: selection.ref.volumeId } : {}),
@@ -75,23 +82,36 @@ export function CorpusReader({ client, openSession, selection }: Props) {
   useEffect(() => () => { epoch.current += 1; }, []);
 
   useLayoutEffect(() => {
-    if (!keepScroll.current || !scrollRef.current) return;
-    scrollRef.current.scrollTop = scrollRef.current.scrollHeight - keepScroll.current.h + keepScroll.current.top;
-    keepScroll.current = null;
+    const snap = scrollComp.current;
+    if (!snap || !scrollRef.current || snap.token !== scrollCommit.current) return;
+    scrollRef.current.scrollTop = scrollRef.current.scrollHeight - snap.h + snap.top;
+    scrollComp.current = null; scrollCommit.current = 0;
   }, [segments]);
+
+  useLayoutEffect(() => {
+    if (anchor === undefined || !transcript || anchorDone.current === selectionKey) return;
+    const candidates = scrollRef.current?.querySelectorAll<HTMLElement>('[data-segment-id]');
+    if (!candidates) return;
+    const target = Array.from(candidates).find(el => el.dataset.segmentId === String(anchor));
+    if (!target) return;
+    anchorDone.current = selectionKey;
+    target.scrollIntoView?.({ block: 'center' });
+  }, [segments, transcript, anchor, selectionKey]);
 
   const loadBefore = async () => {
     if (beforeBusy || !segments.length) return;
     const my = epoch.current; const first = segments[0].id;
     setBeforeBusy(true); setError('');
-    keepScroll.current = scrollRef.current ? { h: scrollRef.current.scrollHeight, top: scrollRef.current.scrollTop } : null;
+    const token = ++scrollToken.current;
+    scrollComp.current = scrollRef.current ? { token, h: scrollRef.current.scrollHeight, top: scrollRef.current.scrollTop } : null;
     try {
       const t = await client.getCorpusTranscript({ host, sessionId, volumeId: transcript?.session.volumeId ?? selection?.ref.volumeId,
         before: first, limit: 40 });
-      if (my !== epoch.current) return;
+      if (my !== epoch.current) { if (scrollComp.current?.token === token) scrollComp.current = null; return; }
+      scrollCommit.current = token;
       setSegments(prev => mergeSegments([...t.segments, ...prev]));
       setHasMoreBefore(t.hasMoreBefore);
-    } catch (err) { if (my === epoch.current) setError(textOf(err)); }
+    } catch (err) { if (my === epoch.current) { if (scrollComp.current?.token === token) scrollComp.current = null; setError(textOf(err)); } }
     finally { if (my === epoch.current) setBeforeBusy(false); }
   };
   const loadAfter = async () => {
@@ -124,11 +144,13 @@ export function CorpusReader({ client, openSession, selection }: Props) {
   };
   const sourceText = (seg: N1CorpusSegment) => details[seg.id]?.text ?? seg.text;
   const openExcerpt = (seg: N1CorpusSegment) => {
+    submitSeq.current += 1; setFormBusy(false);
     setForm({ kind: 'excerpt', segId: seg.id }); setFormError('');
     setFormTitle(`摘录：${transcript?.session.title ?? ''}`.slice(0, 40));
     setFormText(sourceText(seg));
   };
   const openResource = (seg: N1CorpusSegment) => {
+    submitSeq.current += 1; setFormBusy(false);
     setForm({ kind: 'resource', segId: seg.id }); setFormError('');
     setFormTitle(sourceText(seg).split('\n')[0].slice(0, 24)); setFormLocation('');
   };
@@ -151,24 +173,28 @@ export function CorpusReader({ client, openSession, selection }: Props) {
       }
       if (!text) { setFormError('请填写摘录内容'); return; }
       if (!sourceText(seg).includes(text)) { setFormError('请保持原话原文，不要改写摘录内容'); return; }
-      setFormBusy(true);
-      try {
-        await client.excerptCorpusToMemory({ segmentId: seg.id, volumeId: transcript?.session.volumeId, title: formTitle.trim(), text });
+    }
+    const seq = ++submitSeq.current;
+    const context = activeContext.current;
+    const current = () => submitSeq.current === seq && activeContext.current === context;
+    const title = formTitle.trim();
+    setFormBusy(true);
+    try {
+      if (form.kind === 'excerpt') {
+        await client.excerptCorpusToMemory({ segmentId: seg.id, volumeId: transcript?.session.volumeId, title, text: formText.trim() });
+        if (!current()) return;
         setReceipts(prev => ({ ...prev, [seg.id]: { ...prev[seg.id], memory: '已提交记忆准入，待核对后生效' } }));
         setForm(null);
-      } catch (err) { setFormError(textOf(err, '提交失败，请重试')); }
-      finally { setFormBusy(false); }
-    } else {
-      setFormBusy(true);
-      try {
+      } else {
         await client.proposeCorpusResource({ segmentId: seg.id, volumeId: transcript?.session.volumeId,
-          ...(formTitle.trim() ? { title: formTitle.trim() } : {}),
+          ...(title ? { title } : {}),
           ...(formLocation.trim() ? { location: formLocation.trim() } : {}) });
+        if (!current()) return;
         setReceipts(prev => ({ ...prev, [seg.id]: { ...prev[seg.id], resource: '已提交到项目资料待确认，请到项目资料中确认后生效' } }));
         setForm(null);
-      } catch (err) { setFormError(textOf(err, '提交失败，请重试')); }
-      finally { setFormBusy(false); }
-    }
+      }
+    } catch (err) { if (current()) setFormError(textOf(err, '提交失败，请重试')); }
+    finally { if (current()) setFormBusy(false); }
   };
 
   if (!selection) return <div className="n1k-corpus-empty">← 从中间列表选择一个会话，或搜索原话后点击命中片段查看上下文</div>;
@@ -201,14 +227,19 @@ export function CorpusReader({ client, openSession, selection }: Props) {
                 <span className="n1k-cut">{clip(seg.text, 80)}</span><span>{open ? '收起' : '展开'}</span>
               </button>
               {open && (detail ? <pre className="n1k-ctooltext">{detail.text}</pre>
-                : detailError[seg.id] ? <span role="alert" className="n1k-danger">{detailError[seg.id]}</span>
+                : detailError[seg.id] ? <span role="alert" className="n1k-danger">{detailError[seg.id]}
+                  <button type="button" onClick={() => void loadDetail(seg)}>重试</button></span>
                   : detailBusy[seg.id] ? <span className="n1k-cnote">正在加载工具详情…</span> : null)}
             </div> : <div>
               <div className="n1k-line"><span className="n1k-crole">{corpusRole(seg.role)}</span>
                 <time className="n1k-cnote" dateTime={seg.occurredAt}>{formatCorpusTime(seg.occurredAt)}</time></div>
               <p>{detail?.text ?? seg.text}</p>
-              {seg.truncated && !detail && <button type="button" disabled={!!detailBusy[seg.id]} onClick={() => void loadDetail(seg)}>
-                {detailBusy[seg.id] ? '正在加载…' : '展开完整段'}</button>}
+              {seg.truncated && !detail && <>
+                <button type="button" disabled={!!detailBusy[seg.id]} onClick={() => void loadDetail(seg)}>
+                  {detailBusy[seg.id] ? '正在加载…' : '展开完整段'}</button>
+                {detailError[seg.id] && <span role="alert" className="n1k-danger">{detailError[seg.id]}
+                  <button type="button" onClick={() => void loadDetail(seg)}>重试</button></span>}
+              </>}
             </div>}
             <div className="n1k-line n1k-cactions">
               <span className="n1k-grow" />

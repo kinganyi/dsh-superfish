@@ -39,6 +39,7 @@ export function Reader({ client, openSession, query, initialSide, initialId, loc
   const [vaultFilter, setVaultFilter] = useState<VaultFilter>(emptyVaultFilter);
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [createKind, setCreateKind] = useState<'doc' | 'memory' | null>(null);
+  const [lockNote, setLockNote] = useState('');
   const rows = useRef<HTMLDivElement>(null);
 
   const listInput = useMemo(() => ({
@@ -125,24 +126,32 @@ export function Reader({ client, openSession, query, initialSide, initialId, loc
     setCreateKind(null); detail.replace(saved); setTarget(saved.id); tree.retry(); list.retry(); onChange(message);
   };
   const refresh = () => { list.retry(); tree.retry(); detail.retry(); };
+  const guarded = (run: () => void) => {
+    if (locked) { setLockNote('当前有未保存的修改，请先保存或取消编辑'); return; }
+    setLockNote(''); run();
+  };
+  useEffect(() => { if (!locked) setLockNote(''); }, [locked]);
 
   return <div className="n1k-reader">
     <div className="n1k-vault-col">
+      {lockNote && <div className="n1k-locknote" role="status">{lockNote}</div>}
       {createKind && <VaultCreate client={client} kind={createKind} onCancel={() => setCreateKind(null)} onDone={created} />}
       <VaultTree tree={tree.data} failed={!!tree.failed} retry={tree.retry} filter={vaultFilter}
-        onFilter={changeVaultFilter} directory={directory} onDirectory={chooseDirectory}
+        onFilter={next => guarded(() => changeVaultFilter(next))} directory={directory}
+        onDirectory={path => guarded(() => chooseDirectory(path))}
         expanded={expanded} onToggle={toggleDirectory}
-        onCreateDoc={() => setCreateKind('doc')} onCreateMemory={() => setCreateKind('memory')} />
-      <VaultGovernance client={client} onChanged={() => { list.retry(); tree.retry(); }} onOpenItem={next => { setDirectory(''); setTarget(next); }} />
+        onCreateDoc={() => guarded(() => setCreateKind('doc'))} onCreateMemory={() => guarded(() => setCreateKind('memory'))} />
+      <VaultGovernance client={client} onChanged={() => { list.retry(); tree.retry(); }}
+        onOpenItem={next => guarded(() => { setDirectory(''); setTarget(next); })} />
     </div>
     <aside className="n1k-directory" aria-label="查阅目录" inert={locked}>
       <div className="n1k-line n1k-sections">
         {(['knowledge', 'memory'] as const).map(key => <button type="button" key={key} aria-pressed={currentSide === key}
-          onClick={() => filter(key)}>{key === 'knowledge' ? '知识与文档' : '记忆与职能'}
+          onClick={() => guarded(() => filter(key))}>{key === 'knowledge' ? '知识与文档' : '记忆与职能'}
           {query && list.data && ` ${all.filter(row => row.side === key).length}`}</button>)}
       </div>
       <div className="n1k-line n1k-filter">
-        <select className="n1k-grow" aria-label="目录筛选" value={directory} onChange={e => filter(currentSide, e.target.value)}>
+        <select className="n1k-grow" aria-label="目录筛选" value={directory} onChange={e => guarded(() => filter(currentSide, e.target.value))}>
           <option value="">全部目录</option>
           {directories.map(dir => <option key={dir} value={dir}>{dir}</option>)}
         </select>
@@ -150,7 +159,7 @@ export function Reader({ client, openSession, query, initialSide, initialId, loc
       </div>
       <div className="n1k-rows" ref={rows}>
         {!list.data ? <ReadState label="目录" {...list} /> : matches.length === 0 ? <div className="n1k-state">{query ? '没有匹配的条目' : '当前目录还没有条目'}</div> :
-          matches.slice(0, shown).map(row => <button type="button" className="n1k-entry" aria-pressed={row.id === id} key={row.id} onClick={() => setTarget(row.id)}>
+          matches.slice(0, shown).map(row => <button type="button" className="n1k-entry" aria-pressed={row.id === id} key={row.id} onClick={() => guarded(() => setTarget(row.id))}>
             <Icon name={row.side === 'knowledge' ? 'document' : 'memory'} />
             <span className="n1k-grow"><strong className="n1k-cut" title={row.title}>{row.title}</strong>
               <span className="n1k-cut">{[row.category, row.versionLabel, row.updatedAt?.slice(0, 10)].filter(Boolean).join(' · ')}</span></span>
@@ -159,7 +168,8 @@ export function Reader({ client, openSession, query, initialSide, initialId, loc
       </div>
     </aside>
     {item ? <Document key={item.id} client={client} openSession={openSession} item={item} onLock={onLock}
-      onRefresh={refresh} onChange={changed} onLocate={() => onLocate(item.id)} onLink={related => { setDirectory(''); setTarget(related); }} />
+      onRefresh={refresh} onChange={changed} onLocate={() => onLocate(item.id)}
+      onLink={related => guarded(() => { setDirectory(''); setTarget(related); })} />
       : id ? <ReadState label="正文" {...detail} /> : <div className="n1k-state"><Icon name="book" />
         {list.data ? query ? '没有找到内容，换个关键词试试。' : '选择一条记录，查看全文与出处。' : list.failed ? '目录暂时不可用。' : '正在查找条目…'}</div>}
   </div>;
