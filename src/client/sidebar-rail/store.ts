@@ -1,0 +1,268 @@
+/** Pure sidebar-rail state + command layer (no React DOM; driven by useSyncExternalStore). */
+import type { RailNoteScope, RailOutcomeFilter, RailQuestionAnswer } from "../../shared/sidebar-rail-contract.ts";
+import type { RailClient } from "./client.ts";
+import { createInitialRailState, type RailBasketItem, type RailSnapshotState, type SidebarRailState } from "./state.ts";
+import type { SidebarRailStore, SidebarRailStoreOptions } from "./store-types.ts";
+import { createNotesActions } from "./store-notes.ts";
+import { codeOf, EMPTY_SNAPSHOT, messageOf, statusOf } from "./store-utils.ts";
+
+export function createSidebarRailStore(client: RailClient, options: SidebarRailStoreOptions = {}): SidebarRailStore {
+  let state = createInitialRailState();
+  const listeners = new Set<() => void>();
+  const notify = (): void => { for (const listener of [...listeners]) { try { listener(); } catch { /* listener errors are isolated */ } } };
+  const set = (partial: Partial<SidebarRailState>): void => { state = { ...state, ...partial }; notify(); };
+  const uuid = (): string => (options.uuid ? options.uuid() : globalThis.crypto.randomUUID());
+  const notesActions = createNotesActions({ client, getState: () => state, set, uuid });
+
+  async function loadContext(): Promise<void> {
+    const uid = state.sessionUid;
+    if (!uid) return;
+    set({ contextLoading: true, contextError: null });
+    try {
+      const context = await client.getContext(uid);
+      set({ context, contextLoading: false, contextError: null, sessionUid: context.sessionUid });
+    } catch (error) {
+      if (statusOf(error) === 404 && options.resolveSessionUid && !state.context) {
+        let mapped: string | null = null;
+        try { mapped = await options.resolveSessionUid(uid); } catch { mapped = null; }
+        if (mapped && mapped !== uid) { set({ sessionUid: mapped }); return loadContext(); }
+      }
+      set({ contextLoading: false, contextError: messageOf(error) });
+    }
+  }
+
+  async function loadInbox(scope?: RailNoteScope): Promise<void> {
+    const uid = state.sessionUid;
+    if (!uid) return;
+    const nextScope = scope ?? state.inboxScope;
+    set({ inboxLoading: true, inboxError: null, inboxScope: nextScope });
+    try {
+      const inbox = await client.listInbox(uid, nextScope);
+      const context = state.context ? { ...state.context, pendingCount: inbox.pendingCount } : state.context;
+      set({ inbox, inboxLoading: false, inboxError: null, context });
+    } catch (error) { set({ inboxLoading: false, inboxError: messageOf(error) }); }
+  }
+
+  async function loadOutcomes(): Promise<void> {
+    const uid = state.sessionUid;
+    if (!uid) return;
+    set({ outcomes: { ...state.outcomes, loading: true, error: null } });
+    try {
+      const result = await client.listOutcomes(uid, state.outcomes.filter);
+      set({ outcomes: { ...state.outcomes, items: result.items, loading: false, error: null } });
+    } catch (error) { set({ outcomes: { ...state.outcomes, loading: false, error: messageOf(error) } }); }
+  }
+
+  async function loadFunctions(): Promise<void> {
+    set({ functionsLoading: true, functionsError: null });
+    try {
+      const result = await client.listFunctions();
+      set({ functions: result.items, functionsLoading: false, functionsError: null });
+    } catch (error) { set({ functionsLoading: false, functionsError: messageOf(error) }); }
+  }
+
+  async function refreshAll(): Promise<void> {
+    await loadContext();
+    if (!state.context) return;
+    await Promise.all([loadInbox(), loadOutcomes(), notesActions.loadNotes(), loadFunctions()]);
+  }
+
+  async function setSessionUid(next: string | null): Promise<void> {
+    const trimmed = typeof next === "string" ? next.trim() : "";
+    if (!trimmed) { state = createInitialRailState(); notify(); return; }
+    const keepTab = state.viewTab;
+    state = { ...createInitialRailState(), viewTab: keepTab, sessionUid: trimmed };
+    notify();
+    await refreshAll();
+  }
+
+  function setViewTab(tab: SidebarRailState["viewTab"]): void {
+    set({ viewTab: tab });
+    if (tab === "materials" && state.materials.items.length === 0 && !state.materials.loading) void searchMaterials();
+    if (tab === "outcomes" && state.outcomes.items.length === 0 && !state.outcomes.loading) void loadOutcomes();
+    if (tab === "notes" && state.notes.items.length === 0 && !state.notes.loading) void notesActions.loadNotes();
+    if (tab === "inbox" && state.inbox === null && !state.inboxLoading) void loadInbox();
+  }
+
+  async function loadContextReceipt(): Promise<void> {
+    const uid = state.sessionUid;
+    if (!uid) return;
+    set({ contextReceiptLoading: true, contextReceiptError: null });
+    try { set({ contextReceipt: await client.getContextReceipt(uid), contextReceiptLoading: false }); }
+    catch (error) { set({ contextReceiptLoading: false, contextReceiptError: messageOf(error) }); }
+  }
+
+  async function mountFunction(functionId: string): Promise<void> {
+    const uid = state.sessionUid;
+    if (!uid || state.busyActionId !== null) return;
+    set({ busyActionId: `mount:${functionId}`, actionMessage: null, functionsError: null });
+    try {
+      const result = await client.mountFunction(functionId, { sessionUid: uid });
+      set({ busyActionId: null, actionMessage: "已挂载职能，将在下一轮对话生效",
+        context: state.context ? { ...state.context, mountedFunctions: result.mountedFunctions } : state.context });
+    } catch (error) { set({ busyActionId: null, functionsError: messageOf(error) }); }
+  }
+
+  async function unmountFunction(functionId: string): Promise<void> {
+    const uid = state.sessionUid;
+    if (!uid || state.busyActionId !== null) return;
+    set({ busyActionId: `unmount:${functionId}`, actionMessage: null, functionsError: null });
+    try {
+      const result = await client.unmountFunction(functionId, { sessionUid: uid });
+      set({ busyActionId: null, actionMessage: "已卸载职能，将在下一轮对话生效",
+        context: state.context ? { ...state.context, mountedFunctions: result.mountedFunctions } : state.context });
+    } catch (error) { set({ busyActionId: null, functionsError: messageOf(error) }); }
+  }
+
+  async function answerQuestion(ticketId: string, answers: readonly RailQuestionAnswer[]): Promise<void> {
+    if (state.busyActionId !== null) return;
+    set({ busyActionId: `question:${ticketId}`, inboxError: null, actionMessage: null });
+    try {
+      await client.answerQuestion(ticketId, { answers, requestId: uuid() });
+      await loadInbox();
+      set({ busyActionId: null, actionMessage: "已回答并发送，待办已更新" });
+    } catch (error) { set({ busyActionId: null, inboxError: messageOf(error) }); }
+  }
+
+  async function decideApproval(approvalId: string, decision: "approved" | "rejected", scope?: "once" | "session"): Promise<void> {
+    if (state.busyActionId !== null) return;
+    set({ busyActionId: `approval:${approvalId}`, inboxError: null, actionMessage: null });
+    try {
+      await client.decideApproval(approvalId, { decision, ...(scope ? { scope } : {}) });
+      await loadInbox();
+      set({ busyActionId: null, actionMessage: decision === "approved"
+        ? (scope === "session" ? "已批准，本会话内有效" : "已批准，仅本次有效") : "已拒绝" });
+    } catch (error) { set({ busyActionId: null, inboxError: messageOf(error) }); }
+  }
+
+  async function searchMaterials(query?: string, kind?: SidebarRailState["materials"]["kind"]): Promise<void> {
+    const uid = state.sessionUid;
+    if (!uid) return;
+    const nextQuery = query ?? state.materials.query;
+    const nextKind = kind ?? state.materials.kind;
+    set({ materials: { ...state.materials, loading: true, error: null, query: nextQuery, kind: nextKind } });
+    try {
+      const result = await client.searchMaterials(uid, { query: nextQuery, kind: nextKind });
+      set({ materials: { ...state.materials, items: result.items, loading: false, error: null, query: nextQuery, kind: nextKind } });
+    } catch (error) { set({ materials: { ...state.materials, loading: false, error: messageOf(error) } }); }
+  }
+
+  async function loadMaterialDetail(materialId: string): Promise<void> {
+    const uid = state.sessionUid;
+    if (!uid) return;
+    set({ materials: { ...state.materials, detailLoading: true, detailError: null } });
+    try {
+      const detail = await client.getMaterialDetail(materialId, uid);
+      set({ materials: { ...state.materials, selectedDetail: detail, detailLoading: false, detailError: null } });
+    } catch (error) { set({ materials: { ...state.materials, detailLoading: false, detailError: messageOf(error) } }); }
+  }
+
+  async function authorizeMaterial(materialId: string): Promise<void> {
+    const uid = state.sessionUid;
+    if (!uid) return;
+    set({ materials: { ...state.materials, authorizeMessage: null } });
+    try {
+      const result = await client.authorizeMaterial(materialId, { sessionUid: uid, scope: "session" });
+      set({ materials: { ...state.materials, authorizeMessage: result.message } });
+    } catch (error) { set({ materials: { ...state.materials, authorizeMessage: `授权失败：${messageOf(error)}` } }); }
+  }
+
+  async function setOutcomeFilter(filter: RailOutcomeFilter): Promise<void> {
+    set({ outcomes: { ...state.outcomes, filter } });
+    await loadOutcomes();
+  }
+
+  function setSnapshot(deliveryId: string, next: RailSnapshotState): void {
+    set({ outcomes: { ...state.outcomes, snapshots: { ...state.outcomes.snapshots, [deliveryId]: next } } });
+  }
+
+  async function loadSnapshot(deliveryId: string): Promise<void> {
+    const prev = state.outcomes.snapshots[deliveryId] ?? EMPTY_SNAPSHOT;
+    setSnapshot(deliveryId, { ...prev, loading: true, error: null, notReady: false });
+    try {
+      const data = await client.getArtifactSnapshot(deliveryId);
+      setSnapshot(deliveryId, { loading: false, error: null, notReady: false, data });
+    } catch (error) {
+      const notReady = statusOf(error) === 404 || statusOf(error) === 503 || codeOf(error) === "ARTIFACT_LEDGER_NOT_READY";
+      setSnapshot(deliveryId, { loading: false, error: notReady ? null : messageOf(error), notReady, data: null });
+    }
+  }
+
+  async function captureSnapshot(deliveryId: string): Promise<void> {
+    try { await client.captureArtifactSnapshot(deliveryId); await loadSnapshot(deliveryId); }
+    catch (error) { setSnapshot(deliveryId, { ...(state.outcomes.snapshots[deliveryId] ?? EMPTY_SNAPSHOT), loading: false, error: messageOf(error) }); }
+  }
+
+  async function reviewAnnotation(annotationId: string, verdict: "confirmed" | "rejected" | "iterate" | "adopted", deliveryId: string): Promise<void> {
+    try { await client.reviewAnnotation(annotationId, { verdict }); await loadSnapshot(deliveryId); }
+    catch (error) {
+      setSnapshot(deliveryId, { ...(state.outcomes.snapshots[deliveryId] ?? EMPTY_SNAPSHOT), error: messageOf(error) });
+    }
+  }
+
+  function addToBasket(item: Omit<RailBasketItem, "key"> & { key?: string }): void {
+    const ref = item.refId ?? item.label;
+    const key = item.key ?? `${item.kind}:${ref}`;
+    const exists = state.basket.items.some(entry => entry.key === key
+      || (entry.kind === item.kind && (entry.refId ?? entry.label) === ref));
+    if (exists) { set({ basket: { ...state.basket, open: true, notice: "已在引用篮中" } }); return; }
+    set({ basket: { ...state.basket, items: [...state.basket.items, { ...item, key }], open: true, notice: null } });
+  }
+  function removeFromBasket(key: string): void {
+    set({ basket: { ...state.basket, items: state.basket.items.filter(item => item.key !== key) } });
+  }
+  function updateBasketItemNote(key: string, note: string): void {
+    set({ basket: { ...state.basket, items: state.basket.items.map(item => item.key === key ? { ...item, note } : item) } });
+  }
+  function clearBasket(): void {
+    set({ basket: { ...state.basket, items: [], lastResult: null, error: null, notice: null } });
+  }
+  function setBasketOpen(open: boolean): void { set({ basket: { ...state.basket, open } }); }
+
+  async function deliverBasket(input: { target: "current" | "seat"; targetSessionUid?: string; instruction?: string }): Promise<void> {
+    if (state.basket.sending) return;
+    if (state.basket.items.length === 0) { set({ basket: { ...state.basket, error: "引用篮是空的，请先添加要带的内容" } }); return; }
+    if (input.target === "seat" && !(input.targetSessionUid ?? "").trim()) {
+      set({ basket: { ...state.basket, error: "请填写目标席位的会话标识" } }); return;
+    }
+    const requestId = uuid();
+    set({ basket: { ...state.basket, sending: true, error: null, notice: null } });
+    try {
+      const result = await client.deliverBasket({
+        fromSessionUid: state.sessionUid ?? "",
+        items: state.basket.items.map(item => ({
+          kind: item.kind, ...(item.refId !== undefined ? { refId: item.refId } : {}), label: item.label,
+          ...(item.text !== undefined ? { text: item.text } : {}), ...(item.note !== undefined ? { note: item.note } : {}),
+        })),
+        target: input.target,
+        ...(input.target === "seat" && input.targetSessionUid ? { targetSessionUid: input.targetSessionUid } : {}),
+        ...(input.instruction?.trim() ? { instruction: input.instruction.trim() } : {}),
+        requestId,
+      });
+      if (result.state === "queued") {
+        set({ basket: { ...state.basket, items: [], sending: false, lastResult: result, error: null } });
+      } else {
+        set({ basket: { ...state.basket, sending: false, lastResult: result, error: result.message } });
+      }
+    } catch (error) { set({ basket: { ...state.basket, sending: false, error: messageOf(error) } }); }
+  }
+
+  async function loadSeatOptions(): Promise<void> {
+    const projectId = state.context?.projectId;
+    if (!projectId) return;
+    try {
+      const rows = await client.listProjectSessions(projectId);
+      set({ basket: { ...state.basket, seatOptions: rows.filter(row => row.sessionUid !== state.sessionUid) } });
+    } catch { /* the manual session id input remains available */ }
+  }
+
+  return {
+    getState: () => state,
+    subscribe: listener => { listeners.add(listener); return () => { listeners.delete(listener); }; },
+    setViewTab, setSessionUid, refreshAll, loadContext, loadContextReceipt, loadFunctions, mountFunction, unmountFunction,
+    loadInbox, setInboxScope: async scope => { await loadInbox(scope); }, answerQuestion, decideApproval,
+    searchMaterials, loadMaterialDetail, authorizeMaterial, loadOutcomes, setOutcomeFilter, loadSnapshot, captureSnapshot,
+    reviewAnnotation, ...notesActions, reloadNotes: notesActions.loadNotes, addToBasket, removeFromBasket, updateBasketItemNote, clearBasket,
+    setBasketOpen, deliverBasket, loadSeatOptions,
+  };
+}
