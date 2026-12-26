@@ -123,6 +123,7 @@ export function createSidebarRailStore(client: RailClient, options: SidebarRailS
     try {
       const result = await client.mountFunction(functionId, { sessionUid: uid });
       if (!epochs.alive("functionAction", t)) return;
+      epochs.begin("context"); // Invalidate any in-flight loadContext so a pre-mount snapshot cannot overwrite mountedFunctions.
       set({ busyActionId: null, actionMessage: "已挂载职能，将在下一轮对话生效",
         context: state.context ? { ...state.context, mountedFunctions: result.mountedFunctions } : state.context });
     } catch (error) { if (epochs.alive("functionAction", t)) set({ busyActionId: null, functionsError: messageOf(error) }); }
@@ -136,6 +137,7 @@ export function createSidebarRailStore(client: RailClient, options: SidebarRailS
     try {
       const result = await client.unmountFunction(functionId, { sessionUid: uid });
       if (!epochs.alive("functionAction", t)) return;
+      epochs.begin("context"); // Invalidate any in-flight loadContext so a pre-unmount snapshot cannot restore stale mountedFunctions.
       set({ busyActionId: null, actionMessage: "已卸载职能，将在下一轮对话生效",
         context: state.context ? { ...state.context, mountedFunctions: result.mountedFunctions } : state.context });
     } catch (error) { if (epochs.alive("functionAction", t)) set({ busyActionId: null, functionsError: messageOf(error) }); }
@@ -272,10 +274,12 @@ export function createSidebarRailStore(client: RailClient, options: SidebarRailS
     }
     const requestId = uuid();
     const t = epochs.begin("basket");
+    const fromUid = state.sessionUid ?? "";
+    const sentKeys = new Set(state.basket.items.map(item => item.key));
     set({ basket: { ...state.basket, sending: true, error: null, notice: null } });
     try {
       const result = await client.deliverBasket({
-        fromSessionUid: state.sessionUid ?? "",
+        fromSessionUid: fromUid,
         items: state.basket.items.map(item => ({
           kind: item.kind, ...(item.refId !== undefined ? { refId: item.refId } : {}), label: item.label,
           ...(item.text !== undefined ? { text: item.text } : {}), ...(item.note !== undefined ? { note: item.note } : {}),
@@ -287,7 +291,7 @@ export function createSidebarRailStore(client: RailClient, options: SidebarRailS
       });
       if (!epochs.alive("basket", t)) return;
       if (result.state === "queued") {
-        set({ basket: { ...state.basket, items: [], sending: false, lastResult: result, error: null } });
+        set({ basket: { ...state.basket, items: state.basket.items.filter(item => !sentKeys.has(item.key)), sending: false, lastResult: result, error: null } });
       } else {
         set({ basket: { ...state.basket, sending: false, lastResult: result, error: result.message } });
       }

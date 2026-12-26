@@ -9,6 +9,7 @@ import type {
 type BucketForget = {
   readonly confirmId: string | null;
   readonly forgetting: boolean;
+  readonly externalBusy: boolean;
   readonly error: string | null;
   readonly ask: (memoryId: string) => void;
   readonly cancel: () => void;
@@ -43,7 +44,7 @@ function BucketItems({ items, shared = false, scopeLabel = "", forget }: {
       <time dateTime={item.updatedAt}>{item.updatedAt}</time>
       {forget && forget.confirmId !== item.entryId && <button type="button" style={forgetButtonStyle}
         ref={node => { forget.setForgetButton(item.entryId, node); }}
-        disabled={forget.forgetting} onClick={() => forget.ask(item.entryId)}>遗忘</button>}
+        disabled={forget.forgetting || forget.externalBusy} onClick={() => forget.ask(item.entryId)}>遗忘</button>}
       {forget && forget.confirmId === item.entryId && <div role="group" aria-label="确认遗忘" className="n1e-confirm" style={{ fontSize: 15 }}
         onKeyDown={event => {
           if (event.key === "Escape" && !forget.forgetting) {
@@ -58,7 +59,7 @@ function BucketItems({ items, shared = false, scopeLabel = "", forget }: {
         {forget.error && <p role="alert">{forget.error}</p>}
         <div className="n1e-actions">
           <button type="button" ref={forget.setCancelButton} disabled={forget.forgetting} onClick={forget.cancel}>取消</button>
-          <button type="button" disabled={forget.forgetting} onClick={() => forget.confirm(item.entryId)}>{forget.forgetting ? "正在遗忘…" : "确认遗忘"}</button>
+          <button type="button" disabled={forget.forgetting || forget.externalBusy} onClick={() => forget.confirm(item.entryId)}>{forget.forgetting ? "正在遗忘…" : "确认遗忘"}</button>
         </div>
       </div>}
     </article>)}
@@ -85,11 +86,12 @@ function BucketGroups({ groups, emptyText, shared = false, forget }: {
 type State = { botId: string; status: "loading" | "ready" | "failed"; data?: N1BotMemoryBuckets };
 
 /** 伙伴详情内的三类记忆分区：① 自身长期记忆 ② 参与项目的共享记忆（按项目）③ 在该项目中的个人记忆。 */
-export function MemoryBucketsSection({ botId, client, onForgetMemory, onMemoryChanged }: {
+export function MemoryBucketsSection({ botId, client, onForgetMemory, onMemoryChanged, externalBusy = false }: {
   botId: string;
   client: BotEnhancementsClient;
-  onForgetMemory?: (memoryId: string) => Promise<void>;
+  onForgetMemory?: (memoryId: string) => Promise<boolean | void>;
   onMemoryChanged?: () => void;
+  externalBusy?: boolean;
 }) {
   const sequence = useRef(0);
   const [state, setState] = useState<State>({ botId, status: "loading" });
@@ -139,6 +141,7 @@ export function MemoryBucketsSection({ botId, client, onForgetMemory, onMemoryCh
   const data = current.status === "ready" ? current.data : undefined;
 
   function askForget(memoryId: string) {
+    if (externalBusy || forgetting) return;
     setForgetError(null);
     setConfirmId(memoryId);
   }
@@ -151,11 +154,12 @@ export function MemoryBucketsSection({ botId, client, onForgetMemory, onMemoryCh
   }
 
   async function confirmForget(memoryId: string) {
-    if (!onForgetMemory || forgetting) return;
+    if (!onForgetMemory || forgetting || externalBusy) return;
     setForgetting(true);
     setForgetError(null);
     try {
-      await onForgetMemory(memoryId);
+      const ok = await onForgetMemory(memoryId);
+      if (ok === false) return;
       setConfirmId(null);
       onMemoryChanged?.();
       await load();
@@ -168,7 +172,7 @@ export function MemoryBucketsSection({ botId, client, onForgetMemory, onMemoryCh
   }
 
   const forget: BucketForget | undefined = onForgetMemory
-    ? { confirmId, forgetting, error: forgetError, ask: askForget, cancel: cancelForget, confirm: memoryId => { void confirmForget(memoryId); }, setForgetButton, setCancelButton }
+    ? { confirmId, forgetting, externalBusy, error: forgetError, ask: askForget, cancel: cancelForget, confirm: memoryId => { void confirmForget(memoryId); }, setForgetButton, setCancelButton }
     : undefined;
   return <section className="n1e-section" aria-label="三类记忆" style={{ fontSize: 15 }}>
     <h3 className="n1e-title">三类记忆</h3>

@@ -31,6 +31,7 @@ export function FunctionImportPanel({
     try {
       const draft = await client.importFunctionDraft(text);
       setDrafts((prev) => [...prev.filter((item) => draftKey(item) !== draftKey(draft)), draft]);
+      setChecked((prev) => { const next = { ...prev }; delete next[draftKey(draft)]; return next; });
       setNotice("已导入为未发布草稿，请核对验收口径与等级后人工确认发布");
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "导入失败，请稍后重试");

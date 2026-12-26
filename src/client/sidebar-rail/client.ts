@@ -206,7 +206,10 @@ export function createRailClient(options: RailClientOptions = {}): RailClient {
 async function readApiData<T>(fetchImpl: typeof fetch, url: string): Promise<T> {
   const response = await fetchImpl(url, { headers: { "Content-Type": "application/json" } });
   const payload = await response.json() as Envelope<T>;
-  if (!response.ok || payload?.ok !== true) throw new RailRequestError("读取会话列表失败", response.status, payload?.error?.code);
+  if (!response.ok || payload?.ok !== true) {
+    const serverMsg = typeof payload?.error?.message === "string" ? payload.error.message.trim() : "";
+    throw new RailRequestError(serverMsg || "读取会话列表失败", response.status, payload?.error?.code);
+  }
   return payload.data;
 }
 
@@ -226,11 +229,15 @@ export async function findRailSessionUidByHostSession(
     for (const project of list) {
       const pid = project !== null && typeof project === "object" ? (project as { id?: unknown }).id : undefined;
       if (typeof pid !== "string" || !pid) continue;
-      const rows = await readApiData<unknown>(fetchImpl, `${apiBase}/n1/projects/${encodeURIComponent(pid)}/sessions`);
-      const sessions = Array.isArray(rows) ? rows : [];
-      for (const row of sessions) {
-        const hit = row !== null && typeof row === "object" ? (row as { hostSessionId?: unknown; sessionUid?: unknown }) : null;
-        if (hit && hit.hostSessionId === hostSessionId && typeof hit.sessionUid === "string") return hit.sessionUid;
+      try {
+        const rows = await readApiData<unknown>(fetchImpl, `${apiBase}/n1/projects/${encodeURIComponent(pid)}/sessions`);
+        const sessions = sessionRowsOf(rows);
+        for (const row of sessions) {
+          const hit = row !== null && typeof row === "object" ? (row as { hostSessionId?: unknown; sessionUid?: unknown }) : null;
+          if (hit && hit.hostSessionId === hostSessionId && typeof hit.sessionUid === "string") return hit.sessionUid;
+        }
+      } catch {
+        // Skip an unreadable project's session list and keep searching remaining projects.
       }
     }
   } catch {

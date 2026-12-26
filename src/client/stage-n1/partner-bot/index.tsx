@@ -132,6 +132,7 @@ function Partner({ client, openSession, botId, enhancementsClient, draft, onDraf
     return result;
   }, [client, botId]));
   const [pending, setPending] = useState<"profile" | "memory">();
+  const pendingRef = useRef<"profile" | "memory" | undefined>(undefined);
   const [notice, setNotice] = useState("");
   const mounted = useRef(true);
   useEffect(() => {
@@ -146,18 +147,22 @@ function Partner({ client, openSession, botId, enhancementsClient, draft, onDraf
   </div>;
 
   // Only retry a failed read after a successful write, never replay the write.
-  async function commit(kind: "profile" | "memory", write: () => Promise<N1BotDetail>) {
+  async function commit(kind: "profile" | "memory", write: () => Promise<N1BotDetail>): Promise<boolean> {
+    if (pendingRef.current) return false;
+    pendingRef.current = kind;
     setPending(kind);
     onWriting(true);
     setNotice("");
     try {
       const confirmed = await write();
-      if (!mounted.current) return;
+      if (!mounted.current) return false;
       if (kind === "profile") onDraft();
       setNotice(kind === "profile" ? "资料已保存" : "已遗忘这条记忆");
       onCommit(confirmed);
       void detail.refresh(confirmed);
+      return true;
     } finally {
+      pendingRef.current = undefined;
       if (mounted.current) {
         onWriting(false);
         setPending(undefined);
@@ -169,7 +174,7 @@ function Partner({ client, openSession, botId, enhancementsClient, draft, onDraf
   return <div className="n1b-detail">
     <Identity bot={bot} draft={draft} disabled={disabled} saving={pending === "profile"}
       change={value => { setNotice(""); onDraft(value); }}
-      save={input => commit("profile", () => client.updateBotProfile(botId, input))} />
+      save={input => commit("profile", () => client.updateBotProfile(botId, input)).then(() => undefined)} />
     <div className="n1b-notices">
       {notice && <span role="status">{notice}</span>}
       {detail.status === "failed" && <Retry message="详情刷新失败" retry={() => void detail.refresh()} />}
@@ -180,6 +185,7 @@ function Partner({ client, openSession, botId, enhancementsClient, draft, onDraf
     </div>
     <div className="n1b-enhance">
       <MemoryBucketsSection botId={botId} client={enhancementsClient}
+        externalBusy={!!pending}
         onForgetMemory={memoryId => commit("memory", async () => {
           await client.forgetBotMemory(botId, memoryId);
           const keep = (item: N1BotMemoryItem) => item.id !== memoryId;

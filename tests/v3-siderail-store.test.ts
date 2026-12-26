@@ -1,6 +1,6 @@
 /** Sidebar rail R2 store/client: pure Node state commands and fetch envelope tests. */
 import { describe, expect, it, vi } from "vitest";
-import { buildSnapshotStreamUrl, createRailClient, type RailClient } from "../src/client/sidebar-rail/client.ts";
+import { buildSnapshotStreamUrl, createRailClient, findRailSessionUidByHostSession, listBoundRailSessions, type RailClient } from "../src/client/sidebar-rail/client.ts";
 import { createSidebarRailStore } from "../src/client/sidebar-rail/store.ts";
 import type { RailContextDto, RailNoteDto } from "../src/shared/sidebar-rail-contract.ts";
 
@@ -293,5 +293,51 @@ describe("sidebar rail store — 乱序响应防覆盖（epoch 守卫）", () =>
     await pOld;
     expect(store.getState().context?.sessionTitle).toBe("会话二");
     expect(store.getState().sessionUid).toBe("s2");
+  });
+});
+
+describe("G5b Codex review race and resilience guards", () => {
+  it("findRailSessionUidByHostSession skips an unreadable project and finds binding in a later project", async () => {
+    const fakeFetch = vi.fn(async (url: any) => {
+      const u = String(url);
+      if (u.endsWith("/n1/projects")) return { ok: true, status: 200, json: async () => ({ ok: true, data: [{ id: "p-bad" }, { id: "p-good" }], error: null }) } as any;
+      if (u.includes("/n1/projects/p-bad/sessions")) return { ok: false, status: 500, json: async () => ({ ok: false, data: null, error: { code: "BOOM", message: "项目一读取失败" } }) } as any;
+      if (u.includes("/n1/projects/p-good/sessions")) return { ok: true, status: 200, json: async () => ({ ok: true, data: { items: [{ sessionUid: "su-found", hostSessionId: "h-target" }] }, error: null }) } as any;
+      throw new Error("unexpected url " + u);
+    });
+    const found = await findRailSessionUidByHostSession("h-target", { fetchImpl: fakeFetch as any });
+    expect(found).toBe("su-found");
+  });
+
+  it("readApiData preserves server error.message on non-ok envelope", async () => {
+    const fakeFetch = vi.fn(async () => ({ ok: false, status: 403, json: async () => ({ ok: false, data: null, error: { code: "FORBIDDEN", message: "项目列表无权限读取" } }) }) as any);
+    await expect(listBoundRailSessions({ fetchImpl: fakeFetch as any })).rejects.toThrow("项目列表无权限读取");
+  });
+
+  it("deliverBasket keeps basket items added while a delivery is in flight", async () => {
+    const { m, store } = await setup();
+    const hold = deferred<Awaited<ReturnType<RailClient["deliverBasket"]>>>();
+    m.deliverBasket.mockReturnValueOnce(hold.promise);
+    store.addToBasket({ kind: "note", refId: "n-first", label: "先加的便签" });
+    const sending = store.deliverBasket({ target: "current" });
+    expect(store.getState().basket.sending).toBe(true);
+    store.addToBasket({ kind: "material", refId: "m-second", label: "发送中途新加的资料" });
+    hold.resolve({ state: "queued", message: "已投递", targetSessionUid: "s1", itemCount: 1, requestId: "req-1", deduplicated: false });
+    await sending;
+    const left = store.getState().basket.items;
+    expect(left.map(i => i.refId)).toEqual(["m-second"]);
+  });
+
+  it("mountFunction invalidates an in-flight stale loadContext so mountedFunctions is not rolled back", async () => {
+    const { m, store } = await setup();
+    const hold = deferred<RailContextDto>();
+    m.getContext.mockReturnValueOnce(hold.promise);
+    const staleRefresh = store.refreshAll();
+    m.mountFunction.mockResolvedValueOnce({ mountedFunctions: [{ functionId: "f-new", title: "新挂载职能" }] } as any);
+    await store.mountFunction("f-new");
+    expect(store.getState().context?.mountedFunctions.map(f => f.functionId)).toEqual(["f-new"]);
+    hold.resolve({ ...context, mountedFunctions: [] });
+    await staleRefresh;
+    expect(store.getState().context?.mountedFunctions.map(f => f.functionId)).toEqual(["f-new"]);
   });
 });

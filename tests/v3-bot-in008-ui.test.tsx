@@ -233,3 +233,65 @@ describe("伙伴页 · 三类记忆区的遗忘确认", () => {
     expect(ench.getBotMemoryBuckets).toHaveBeenCalledTimes(2);
   });
 });
+
+describe("G7 Codex review mutual-exclusion and human-gate recheck guards", () => {
+  it("blocks confirming memory forget while profile save is still in flight and unlocks afterwards", async () => {
+    let releaseSave!: () => void;
+    const bc = botClient();
+    bc.updateBotProfile.mockImplementation(() => new Promise(resolve => { releaseSave = () => resolve(structuredClone(detail("ink", "云杉"))); }));
+    const ec = enhancements();
+    const view = render(<PartnerBotPage client={bc} openSession={vi.fn()} enhancementsClient={ec} />);
+    await screen.findByText("云杉长期记忆");
+    const identity = view.container.querySelector(".n1b-identity") as HTMLElement;
+    const editBtn = Array.from(identity.querySelectorAll("button")).find(b => /编辑|修改/.test(b.textContent || "")) as HTMLButtonElement;
+    expect(editBtn).toBeTruthy();
+    fireEvent.click(editBtn);
+    fireEvent.click(within(identity).getByRole("button", { name: "保存" }));
+    await within(identity).findByRole("button", { name: "保存中…" });
+
+    const ltArticle = screen.getByText("云杉长期记忆").closest("article") as HTMLElement;
+    const forgetBtn = within(ltArticle).getByRole("button", { name: "遗忘" }) as HTMLButtonElement;
+    expect(forgetBtn.disabled).toBe(true);
+
+    releaseSave();
+    await within(identity).findByRole("button", { name: "编辑资料" });
+    await waitFor(() => {
+      const freshArt = screen.getByText("云杉长期记忆").closest("article") as HTMLElement;
+      expect((within(freshArt).getByRole("button", { name: "遗忘" }) as HTMLButtonElement).disabled).toBe(false);
+    });
+    expect(bc.forgetBotMemory).not.toHaveBeenCalled();
+  });
+
+  it("also refuses forget when externalBusy is set directly on MemoryBucketsSection", async () => {
+    const ec = enhancements();
+    const onForget = vi.fn(async () => true);
+    render(<MemoryBucketsSection botId="ink" client={ec} externalBusy={true} onForgetMemory={onForget} />);
+    await screen.findByText("云杉长期记忆");
+    const ltArticle = screen.getByText("云杉长期记忆").closest("article") as HTMLElement;
+    const forgetBtn = within(ltArticle).getByRole("button", { name: "遗忘" }) as HTMLButtonElement;
+    expect(forgetBtn.disabled).toBe(true);
+    fireEvent.click(forgetBtn);
+    expect(screen.queryByRole("group", { name: "确认遗忘" })).toBeNull();
+    expect(onForget).not.toHaveBeenCalled();
+  });
+
+  it("clears previous publish checkbox confirmation when importing a replacement draft with the same key", async () => {
+    const client = enhancements();
+    render(<BotFunctionsSection botId="ink" client={client} />);
+    await screen.findByText("封面审校", { selector: "h4" });
+    fireEvent.click(screen.getByRole("button", { name: "导入职能" }));
+    const area = screen.getByLabelText("粘贴 SKILL.md 或 sffunction@1 JSON") as HTMLTextAreaElement;
+    fireEvent.change(area, { target: { value: "第一版草稿内容" } });
+    fireEvent.click(screen.getByRole("button", { name: "导入为草稿" }));
+    const checkbox = await screen.findByRole("checkbox", { name: /我已核对验收口径与等级，确认发布此版本/ }) as HTMLInputElement;
+    fireEvent.click(checkbox);
+    expect(checkbox.checked).toBe(true);
+    const confirm = screen.getByRole("button", { name: "确认发布" }) as HTMLButtonElement;
+    expect(confirm.disabled).toBe(false);
+
+    fireEvent.change(area, { target: { value: "同键替换的新草稿内容，未经重新核对不应保留勾选" } });
+    fireEvent.click(screen.getByRole("button", { name: "导入为草稿" }));
+    await waitFor(() => expect((screen.getByRole("checkbox", { name: /我已核对验收口径与等级，确认发布此版本/ }) as HTMLInputElement).checked).toBe(false));
+    expect((screen.getByRole("button", { name: "确认发布" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+});

@@ -213,12 +213,12 @@ describe("伙伴页 · 名录和资料", () => {
     expect(document.activeElement).toBe(screen.getByLabelText("名字"));
     fireEvent.keyDown(screen.getByLabelText("名字"), { key: "Escape" });
     expect(document.activeElement).toBe(button("编辑资料"));
-    const memoryArticle = screen.getByText("访谈稿用第一人称。").closest("article") as HTMLElement;
+    const memoryArticle = (await screen.findByText("访谈稿用第一人称。")).closest("article") as HTMLElement;
     fireEvent.click(within(memoryArticle).getByRole("button", { name: "遗忘" }));
     expect(document.activeElement).toBe(within(screen.getByRole("group", { name: "确认遗忘" })).getByRole("button", { name: "取消" }));
     fireEvent.keyDown(screen.getByRole("button", { name: "取消" }), { key: "Escape" });
     expect(screen.queryByRole("group", { name: "确认遗忘" })).toBeNull();
-    expect(document.activeElement).toBe(within(screen.getByText("访谈稿用第一人称。").closest("article") as HTMLElement).getByRole("button", { name: "遗忘" }));
+    expect(document.activeElement).toBe(within((await screen.findByText("访谈稿用第一人称。")).closest("article") as HTMLElement).getByRole("button", { name: "遗忘" }));
     expect(client.forgetBotMemory).not.toHaveBeenCalled();
     expect(client.updateBotProfile).not.toHaveBeenCalled();
   });
