@@ -95,7 +95,13 @@ export function Document({ client, item, openSession, onLocate, onLink, onChange
     setSaving(true); setError('');
     try {
       if (action === 'edit') {
-        const updated = await client.updateReaderDocument(item.id, text);
+        if (item.version === undefined && !item.sha256) {
+          setError('缺少原文版本信息，请重新打开文档后再编辑。'); setSaving(false); return;
+        }
+        const updated = await client.updateReaderDocument(item.id, text, {
+          ...(item.version !== undefined ? { version: item.version } : {}),
+          ...(item.sha256 ? { sha256: item.sha256 } : {}),
+        });
         onChange('原文已保存。', updated);
       } else if (action === 'excerpt') {
         const result = await client.excerptToMemory({ sourceId: item.id, text: text.trim() });
@@ -106,7 +112,10 @@ export function Document({ client, item, openSession, onLocate, onLink, onChange
         onChange('已移入回收站，可从回收站恢复。', undefined, true);
       }
       setQuote(''); start();
-    } catch { setError(`${verb[action]}失败，请重试。`); }
+    } catch (err) {
+      if (err instanceof Error && (err.message.includes('刷新') || err.message.includes('原始版本'))) setError(err.message);
+      else setError(`${verb[action]}失败，请重试。`);
+    }
     finally { setSaving(false); }
   };
   const source = item.sourceSessionId;

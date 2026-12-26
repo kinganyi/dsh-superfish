@@ -230,6 +230,7 @@ export interface N1GraphNode {
   title: string;
   subtitle: string;
   preview: string;
+  /** 与种子节点的跳数；前 N 层包含 layer ≤ N 的全部节点。 */
   layer: 1 | 2 | 3;
   /** 视觉聚类键（同组节点前端聚到同一簇/水母触手位置），由后端按真实归属给出。 */
   clusterKey: string;
@@ -270,16 +271,139 @@ export interface N1ReaderItem {
   provenanceText: string | null;
   updatedAt: string;
   canEdit: boolean;
+  version?: number;
+  sha256?: string;
+  mtimeMs?: number | null;
+  aiVisible?: boolean;
+  scopeKind?: string;
+  scopeId?: string;
+  status?: string;
+}
+
+export interface N1KnowledgeFilter {
+  category?: 'all' | 'vault' | 'feishu' | 'memory' | 'function';
+  scopeKind?: string;
+  status?: string;
+  tag?: string;
+  query?: string;
+}
+export interface N1KnowledgeEntry {
+  /** 可直接传给 getReaderItem；目录不包含正文。 */
+  id: string; title: string; directory: string; tags: string[];
+  category: Exclude<N1KnowledgeFilter['category'], undefined | 'all'>;
+  status: string; scopeKind?: string; scopeId?: string; aiVisible?: boolean; updatedAt: string;
+}
+export interface N1KnowledgeTreeNode {
+  path: string; name: string; children: N1KnowledgeTreeNode[]; docCount: number;
+  /** 直属条目，不重复收录子目录的条目。 */
+  itemIds: string[];
+}
+export interface N1KnowledgeTree {
+  nodes: N1KnowledgeTreeNode[]; items: N1KnowledgeEntry[];
+  stats: Record<NonNullable<N1KnowledgeFilter['category']>, number>;
+  tags: string[]; scopeKinds: string[]; statuses: string[];
+}
+export interface N1KnowledgeBatch {
+  batchId: string; sourceKind: string; sourceLabel: string; status: 'committed' | 'rolled_back';
+  docIds: readonly string[]; files: readonly string[]; createdAt: string; rolledBackAt: string | null;
+}
+export interface N1TrashDoc {
+  trashId: string; docId: string; title: string; originalRelPath: string; deletedAt: string; sizeBytes: number;
+}
+export interface N1BrokenLink {
+  docId: string; docTitle: string; docRelPath: string; lineNo: number; targetRaw: string;
+  resolution: 'missing' | 'ambiguous'; candidates: readonly string[];
+}
+export interface N1KnowledgeMemoryInput {
+  title: string; body: string; scopeKind?: string; scopeId?: string; tags?: string[];
+}
+export interface N1DocumentBase { version?: number; sha256?: string }
+
+export interface N1CorpusFacets {
+  projects: { id: string; name: string }[];
+  hosts: { host: string; count: number }[];
+  bots: { id: string; name: string }[];
+  volumes: { volumeId: string; label: string; status: string; sessionCount: number }[];
+  warnings: string[];
+}
+export interface N1CorpusQuery {
+  projectId?: string; host?: string; botId?: string;
+  /** 时间按本地日历划分；显式时间区间左闭右开。 */
+  timeBucket?: 'today' | '7d' | '30d' | `month:${string}`;
+  from?: string; to?: string;
+  /** 会话命中任意对应段即归入该类；未提炼指还没有提炼记录。 */
+  verdict?: 'all' | 'high_value' | 'distilled' | 'undistilled';
+  includeAnalyst?: boolean; includeSubagents?: boolean; includeCold?: boolean;
+  cursor?: string | null; limit?: number;
+}
+export interface N1CorpusPage<T> { items: T[]; nextCursor: string | null; warnings: string[] }
+export interface N1CorpusSessionRef { host: string; sessionId: string; volumeId?: string }
+export interface N1CorpusSession extends Required<N1CorpusSessionRef> {
+  sessionUid: string | null; title: string; workspace: string; projectId: string | null;
+  botId: string | null; botName: string | null; lastEventAt: string | null; segmentCount: number;
+}
+export interface N1CorpusHit {
+  segmentId: number; volumeId: string; loc: string; role: string; occurredAt: string;
+  /** 纯文本，按字面量高亮，禁止当作网页片段插入。 */
+  snippet: string;
+}
+/** 按每个会话最新命中段倒序翻页；hitCount 为全组命中数，hits 仅含最近三条预览。 */
+export interface N1CorpusGroup extends N1CorpusSession { hitCount: number; hits: N1CorpusHit[] }
+export interface N1CorpusWindow extends N1CorpusSessionRef {
+  /** 当前窗口首/末段编号或跳转段编号，三者互斥。 */
+  before?: number; after?: number; anchorSegmentId?: number; limit?: number;
+  /** 默认保留工具占位，设为 true 载入窗口内工具正文；单条展开建议使用 getCorpusSegment。 */
+  includeTools?: boolean;
+}
+export interface N1CorpusSegment {
+  id: number; loc: string; role: string; recordKind: 'dialogue' | 'tool_summary';
+  occurredAt: string; text: string; truncated: boolean;
+  /** 折叠时 text 为单行摘要，以所在卷 volumeId 和本段 id 获取详情。 */
+  toolName?: string; toolStatus?: string; collapsed?: boolean;
+  /** 正文窗口中可用，单条全文不计算相邻段。 */
+  hasMoreBefore?: boolean; hasMoreAfter?: boolean;
+}
+export interface N1CorpusTranscript {
+  session: N1CorpusSession; segments: N1CorpusSegment[]; hasMoreBefore: boolean; hasMoreAfter: boolean;
+}
+export interface N1CorpusSegmentRef { segmentId: number; volumeId?: string }
+export interface N1CorpusExcerpt extends N1CorpusSegmentRef { title?: string; text?: string }
+export interface N1CorpusResource extends N1CorpusSegmentRef {
+  /** 关联文档的固定路径或链接（必须出现在原话中）；不填时尝试使用归档来源路径。 */
+  location?: string; title?: string;
 }
 
 export interface KnowledgeApiClient {
   getKnowledgeGraph(): Promise<N1KnowledgeGraphPayload>;
-  listReaderItems(input?: { side?: 'knowledge' | 'memory'; query?: string; directory?: string }): Promise<N1ReaderItem[]>;
+  getKnowledgeTree(input?: N1KnowledgeFilter): Promise<N1KnowledgeTree>;
+  listKnowledgeTags(): Promise<string[]>;
+  listReaderItems(input?: N1KnowledgeFilter & { side?: 'knowledge' | 'memory'; directory?: string }): Promise<N1ReaderItem[]>;
+  createKnowledgeDoc(input: { title: string; relPath: string; bodyMarkdown: string }): Promise<N1ReaderItem>;
+  createKnowledgeMemory(input: N1KnowledgeMemoryInput): Promise<N1ReaderItem>;
+  setDocumentAiVisible(id: string, visible: boolean): Promise<void>;
+  listTrashDocs(): Promise<readonly N1TrashDoc[]>;
+  restoreTrashedDoc(trashId: string): Promise<N1ReaderItem>;
+  /** 界面应二次确认后再调用，传入的是回收记录编号。 */
+  purgeTrashedDoc(trashId: string): Promise<void>;
+  checkKnowledgeBrokenLinks(): Promise<readonly N1BrokenLink[]>;
+  listKnowledgeBatches(): Promise<readonly N1KnowledgeBatch[]>;
+  rollbackKnowledgeBatch(batchId: string): Promise<N1KnowledgeBatch>;
+  /** 重建知识图谱中的记忆关联（对应现行 /graph/build-links，刷新 mem_links 关系）；文档 [[双链]] 与断链由新建/编辑/导入/恢复等写事务自动刷新，无需手动调用。 */
+  rebuildGraphLinks(): Promise<{ entriesScanned: number; createdTotal: number }>;
+  backfillKnowledgeTags(): Promise<{ docsScanned: number; tagsInserted: number }>;
+  getCorpusFacets(input?: Pick<N1CorpusQuery, 'includeAnalyst' | 'includeSubagents' | 'includeCold'>): Promise<N1CorpusFacets>;
+  listCorpusSessions(input?: N1CorpusQuery): Promise<N1CorpusPage<N1CorpusSession>>;
+  searchCorpus(input: N1CorpusQuery & { q: string }): Promise<N1CorpusPage<N1CorpusGroup>>;
+  getCorpusTranscript(input: N1CorpusWindow): Promise<N1CorpusTranscript>;
+  getCorpusSegment(input: N1CorpusSegmentRef): Promise<N1CorpusSegment>;
+  excerptCorpusToMemory(input: N1CorpusExcerpt): Promise<{ memoryId: string; status: 'pending' }>;
+  proposeCorpusResource(input: N1CorpusResource): Promise<{ id: string; status: 'pending' }>;
   getReaderItem(id: string): Promise<N1ReaderItem>;
   getItemProvenance(id: string): Promise<{ title: string; body: string }>;
   excerptToMemory(input: { sourceId: string; text: string; title?: string }): Promise<{ memoryId: string }>;
   reviewMemoryItem(input: { memoryId: string; action: 'approve' | 'reject' }): Promise<void>;
-  updateReaderDocument(id: string, bodyMarkdown: string): Promise<N1ReaderItem>;
+  /** 原始版本基线（version 或 sha256 至少一项），服务端强制比对，缺失或不符返回 400/409 */
+  updateReaderDocument(id: string, bodyMarkdown: string, expectedBase: N1DocumentBase): Promise<N1ReaderItem>;
   trashReaderItem(id: string): Promise<void>;
 }
 

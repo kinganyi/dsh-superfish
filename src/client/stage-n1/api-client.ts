@@ -84,11 +84,38 @@ export function createStageN1Clients(options: { baseUrl?: string; fetchImpl?: ty
     organizeOutcomeGroups: (oid, input) => request("POST", `${outcome(oid)}/organize`, input),
   };
 
+  function knowledgeQuery(path: string, input?: object) {
+    const params = new URLSearchParams();
+    for (const [key, value] of Object.entries(input ?? {})) {
+      if (value !== undefined && value !== null) params.set(key, String(value));
+    }
+    return `/knowledge/${path}${params.size ? `?${params}` : ''}`;
+  }
   const knowledgeClient: KnowledgeApiClient = {
     getKnowledgeGraph: () => request("GET", "/knowledge/graph"),
+    getKnowledgeTree: input => request("GET", knowledgeQuery("tree", input)),
+    listKnowledgeTags: () => request("GET", "/knowledge/tags"),
+    createKnowledgeDoc: input => request("POST", "/knowledge/docs", input),
+    createKnowledgeMemory: input => request("POST", "/knowledge/memories", input),
+    setDocumentAiVisible: (id, visible) => command("POST", `${item(id)}/visibility`, { visible }),
+    listTrashDocs: () => request("GET", "/knowledge/trash"),
+    restoreTrashedDoc: id => request("POST", `/knowledge/trash/${encodeURIComponent(id)}/restore`, {}),
+    purgeTrashedDoc: id => command("POST", `/knowledge/trash/${encodeURIComponent(id)}/purge`, { confirm: true }),
+    checkKnowledgeBrokenLinks: () => request("GET", "/knowledge/broken-links"),
+    listKnowledgeBatches: () => request("GET", "/knowledge/batches"),
+    rollbackKnowledgeBatch: id => request("POST", `/knowledge/batches/${encodeURIComponent(id)}/rollback`, {}),
+    rebuildGraphLinks: () => request("POST", "/knowledge/rebuild-links", {}),
+    backfillKnowledgeTags: () => request("POST", "/knowledge/backfill-tags", {}),
+    getCorpusFacets: input => request("GET", knowledgeQuery("corpus/facets", input)),
+    listCorpusSessions: input => request("GET", knowledgeQuery("corpus/sessions", input)),
+    searchCorpus: input => request("GET", knowledgeQuery("corpus/search", input)),
+    getCorpusTranscript: input => request("GET", knowledgeQuery("corpus/transcript", input)),
+    getCorpusSegment: input => request("GET", knowledgeQuery("corpus/segment", input)),
+    excerptCorpusToMemory: input => request("POST", "/knowledge/corpus/excerpt", input),
+    proposeCorpusResource: input => request("POST", "/knowledge/corpus/resource", input),
     listReaderItems(input) {
       const filters = new URLSearchParams();
-      for (const key of ["side", "query", "directory"] as const) {
+      for (const key of ["side", "query", "directory", "category", "scopeKind", "status", "tag"] as const) {
         const value = input?.[key];
         if (value !== undefined) filters.set(key, value);
       }
@@ -98,7 +125,12 @@ export function createStageN1Clients(options: { baseUrl?: string; fetchImpl?: ty
     getItemProvenance: id => request("GET", `${item(id)}/provenance`),
     excerptToMemory: input => request("POST", "/knowledge/excerpt", input),
     reviewMemoryItem: input => command("POST", "/knowledge/review", input),
-    updateReaderDocument: (id, bodyMarkdown) => request("PUT", item(id), { bodyMarkdown }),
+    updateReaderDocument: async (id, bodyMarkdown, expectedBase) => {
+      if (!expectedBase || (expectedBase.version === undefined && !expectedBase.sha256)) {
+        throw new Error("缺少原始版本，请刷新后重新编辑");
+      }
+      return request("PUT", item(id), { bodyMarkdown, expectedBase });
+    },
     trashReaderItem: id => command("POST", `${item(id)}/trash`),
   };
 

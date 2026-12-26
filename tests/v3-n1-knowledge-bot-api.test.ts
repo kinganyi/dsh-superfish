@@ -429,7 +429,9 @@ describe("N1 knowledge and BOT services", () => {
 
   it("edits a document with its current optimistic-lock hash", async () => {
     const f = fixture();
-    const item = await new N1KnowledgeService(f.engine, f.controlDb).updateReaderDocument("doc:doc-1", "# Updated");
+    const service = new N1KnowledgeService(f.engine, f.controlDb);
+    const before = await service.getReaderItem("doc:doc-1");
+    const item = await service.updateReaderDocument("doc:doc-1", "# Updated", { version: before.version, sha256: before.sha256 });
     expect(item.bodyMarkdown).toContain("# Updated");
     expect(f.editCalls[0]).toMatchObject({ id: "doc-1", input: { baseSha256: "sha-1", content: "# Updated", mode: "body" } });
   });
@@ -504,7 +506,7 @@ describe("N1 knowledge and BOT route dispatch", () => {
 
   it("dispatches document edit and trash routes with the correct item path", async () => {
     const f = fixture();
-    const edit = await dispatch(f, "PUT", "/n1/knowledge/items/doc%3Adoc-1", { bodyMarkdown: "# Routed" });
+    const edit = await dispatch(f, "PUT", "/n1/knowledge/items/doc%3Adoc-1", { bodyMarkdown: "# Routed", expectedBase: { version: 1, sha256: "sha-1" } });
     const trash = await dispatch(f, "POST", "/n1/knowledge/items/doc%3Adoc-1/trash");
     expect(edit.responses[0]?.status).toBe(200);
     expect((edit.responses[0]?.data as { bodyMarkdown: string }).bodyMarkdown).toContain("# Routed");

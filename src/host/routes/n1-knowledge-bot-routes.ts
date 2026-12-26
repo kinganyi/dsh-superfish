@@ -1,6 +1,7 @@
 import { N1KnowledgeError, N1KnowledgeService } from "../../app/knowledge/n1-knowledge-service.ts";
 import { N1BotError, N1BotOverviewService } from "../../app/bots/n1-bot-overview-service.ts";
 import type { RouteContext } from "../route-helpers.ts";
+import type { N1CorpusQuery, N1DocumentBase, N1KnowledgeFilter, N1KnowledgeMemoryInput } from '../../shared/stage-n1-contracts.ts';
 
 function partsOf(subpath: string): string[] {
   return subpath
@@ -25,7 +26,6 @@ function respondFailure(rctx: RouteContext, error: unknown): true {
     rctx.sendJson(error.status, false, null, { code: error.code, message: error.message });
     return true;
   }
-  const message = error instanceof Error ? error.message : String(error);
   rctx.sendJson(500, false, null, { code: "N1_KB_BOT_FAILED", message: "知识与伙伴服务暂时不可用，请稍后重试" });
   return true;
 }
@@ -34,6 +34,85 @@ function ownerAttribution(rctx: RouteContext, body: Record<string, unknown> = {}
   const actor = rctx.actorFromBody(body, rctx.isOwner);
   const attr = rctx.panelAttribution(rctx.isOwner, actor);
   return { actor, attr };
+}
+
+function filters(sp: URLSearchParams): N1KnowledgeFilter {
+  return { query: sp.get('query') ?? undefined, category: (sp.get('category') ?? undefined) as N1KnowledgeFilter['category'],
+    scopeKind: sp.get('scopeKind') ?? undefined, tag: sp.get('tag') ?? undefined, status: sp.get('status') ?? undefined };
+}
+
+async function governance(ctx: RouteContext, seg: string[], service: N1KnowledgeService) {
+  const [, , resource, id, action] = seg;
+  const path = seg.length === 3 ? resource : seg.length === 5 ? `${resource}/${action}` : '';
+  const reads = new Map<string, () => Promise<unknown>>([
+    ['tree', () => service.getKnowledgeTree(filters(ctx.sp))], ['tags', () => service.listKnowledgeTags()],
+    ['trash', () => service.listTrashDocs()], ['broken-links', () => service.checkKnowledgeBrokenLinks()],
+    ['batches', () => service.listKnowledgeBatches()],
+  ]);
+  const read = reads.get(path);
+  if (ctx.method === 'GET' && read) {
+    if (ctx.requireOwner()) ctx.sendJson(200, true, await read(), null);
+    return true;
+  }
+  if (ctx.method !== 'POST' || !['docs','memories','items/visibility','trash/restore','trash/purge',
+    'batches/rollback','rebuild-links','backfill-tags'].includes(path)) return false;
+  if (!ctx.requireOwner()) return true;
+  const parsed = await ctx.readJsonBodyOrReply();
+  if (!parsed) return true;
+  const b = parsed.body, { actor, attr } = ownerAttribution(ctx, b);
+  let result: unknown;
+  switch (path) {
+    case 'docs': result = await service.createKnowledgeDoc({ title: b.title as string, relPath: b.relPath as string,
+      bodyMarkdown: b.bodyMarkdown as string }, actor, attr); break;
+    case 'memories': result = await service.createKnowledgeMemory(b as unknown as N1KnowledgeMemoryInput, actor,
+      ctx.panelAttribution(ctx.isOwner, actor, 'human_gate:memory.write')); break;
+    case 'items/visibility': await service.setDocumentAiVisible(id!, b.visible as boolean, actor, attr); break;
+    case 'trash/restore': result = await service.restoreTrashedDoc(id!, actor, attr); break;
+    case 'trash/purge':
+      if (b.confirm !== true) return badInput(ctx, 'PURGE_CONFIRM_REQUIRED', '请先确认永久删除');
+      await service.purgeTrashedDoc(id!, actor, attr); break;
+    case 'batches/rollback': result = await service.rollbackKnowledgeBatch(id!, actor, attr); break;
+    case 'rebuild-links': result = await service.rebuildGraphLinks(actor, attr); break;
+    case 'backfill-tags': result = await service.backfillKnowledgeTags(actor, attr); break;
+  }
+  ctx.sendJson(200, true, result ?? { done: true }, null);
+  return true;
+}
+
+async function corpusRoute(ctx: RouteContext, action: string, service: N1KnowledgeService) {
+  const { sp, method } = ctx;
+  // 语料可能包含个人原话；查询和写入都必须是通过认证的本人。
+  if (!ctx.requireOwner()) return true;
+  const str = (name: string) => sp.get(name) ?? undefined;
+  const num = (name: string) => sp.has(name) ? Number(sp.get(name)) : undefined;
+  const flag = (name: string) => ['true', '1'].includes(str(name) ?? '');
+  const volumeId = str('volumeId');
+  const input: N1CorpusQuery = { host: str('host'), projectId: str('projectId'), botId: str('botId'),
+    includeAnalyst: flag('includeAnalyst'), includeSubagents: flag('includeSubagents'), includeCold: flag('includeCold'),
+    from: str('from'), to: str('to'), timeBucket: str('timeBucket') as N1CorpusQuery['timeBucket'],
+    verdict: str('verdict') as N1CorpusQuery['verdict'], cursor: str('cursor'), limit: num('limit') };
+  let data: unknown;
+  if (method === 'GET') {
+    switch (action) {
+      case 'facets': data = await service.getCorpusFacets(input); break;
+      case 'sessions': data = await service.listCorpusSessions(input); break;
+      case 'search': data = await service.searchCorpus({ ...input, q: str('q') ?? '' }); break;
+      case 'segment': data = await service.getCorpusSegment({ volumeId, segmentId: num('segmentId') ?? 0 }); break;
+      case 'transcript': data = await service.getCorpusTranscript({ volumeId, sessionId: str('sessionId') ?? '',
+        host: str('host') ?? '', before: num('before'), after: num('after'), anchorSegmentId: num('anchorSegmentId'),
+        includeTools: flag('includeTools'), limit: input.limit }); break;
+      default: return false;
+    }
+  } else if (method === 'POST' && (action === 'excerpt' || action === 'resource')) {
+    const parsed = await ctx.readJsonBodyOrReply();
+    if (!parsed) return true;
+    const b = parsed.body;
+    const ref = { segmentId: b.segmentId as number, volumeId: b.volumeId as string | undefined, title: b.title as string | undefined };
+    data = action === 'excerpt' ? await service.excerptCorpusToMemory({ ...ref, text: b.text as string | undefined })
+      : await service.proposeCorpusResource({ ...ref, location: b.location as string | undefined });
+  } else return false;
+  ctx.sendJson(200, true, data, null);
+  return true;
 }
 
 /** Stage N1 knowledge-memory and partner-BOT routes. */
@@ -45,7 +124,13 @@ export async function handleN1KnowledgeBotRoutes(rctx: RouteContext): Promise<bo
   if (method === "GET" && subpath === "/n1/bots/options") return false;
 
   try {
-    const knowledge = new N1KnowledgeService(rctx.deps.engine, rctx.deps.controlDb);
+    const knowledge = new N1KnowledgeService(rctx.deps.engine, rctx.deps.controlDb, { library: rctx.deps.library });
+    if (seg[0] === 'n1' && seg[1] === 'knowledge') {
+      if (seg.length === 4 && seg[2] === 'corpus') return await corpusRoute(rctx, seg[3]!, knowledge);
+      if (seg[2] === 'items' && method === 'GET' && (['category', 'status', 'tag', 'scopeKind'].some(k => rctx.sp.has(k)))
+        && !rctx.requireOwner()) return true;
+      if (await governance(rctx, seg, knowledge)) return true;
+    }
     const bots = new N1BotOverviewService(rctx.deps.engine, rctx.deps.controlDb);
 
     if (method === "GET" && subpath === "/n1/knowledge/graph") {
@@ -55,13 +140,15 @@ export async function handleN1KnowledgeBotRoutes(rctx: RouteContext): Promise<bo
     if (method === "GET" && seg.length === 3 && seg[0] === "n1" && seg[1] === "knowledge" && seg[2] === "items") {
       rctx.sendJson(200, true, await knowledge.listReaderItems({
         side: rctx.sp.get("side") === "knowledge" || rctx.sp.get("side") === "memory" ? rctx.sp.get("side") as "knowledge" | "memory" : undefined,
-        query: rctx.sp.get("query") ?? undefined,
+        ...filters(rctx.sp),
         directory: rctx.sp.get("directory") ?? undefined,
       }), null);
       return true;
     }
     if (method === "GET" && seg.length === 4 && seg[0] === "n1" && seg[1] === "knowledge" && seg[2] === "items") {
-      rctx.sendJson(200, true, await knowledge.getReaderItem(seg[3]!), null);
+      const detail = await knowledge.getReaderItem(seg[3]!);
+      if (detail.status === 'rejected' && !rctx.requireOwner()) return true;
+      rctx.sendJson(200, true, detail, null);
       return true;
     }
     if (method === "GET" && seg.length === 5 && seg[0] === "n1" && seg[1] === "knowledge" && seg[2] === "items" && seg[4] === "provenance") {
@@ -75,7 +162,7 @@ export async function handleN1KnowledgeBotRoutes(rctx: RouteContext): Promise<bo
       const sourceId = typeof parsed.body.sourceId === "string" ? parsed.body.sourceId : "";
       const text = typeof parsed.body.text === "string" ? parsed.body.text : "";
       const title = typeof parsed.body.title === "string" ? parsed.body.title : undefined;
-      if (!sourceId || !text.trim()) return badInput(rctx, "INVALID_EXCERPT", "sourceId 与 text 均为必填");
+      if (!sourceId || !text.trim()) return badInput(rctx, "INVALID_EXCERPT", "请选择原文并填写摘录内容");
       rctx.sendJson(200, true, await knowledge.excerptToMemory({ sourceId, text, title }), null);
       return true;
     }
@@ -85,7 +172,7 @@ export async function handleN1KnowledgeBotRoutes(rctx: RouteContext): Promise<bo
       if (!parsed) return true;
       const memoryId = typeof parsed.body.memoryId === "string" ? parsed.body.memoryId : "";
       const action = parsed.body.action === "approve" || parsed.body.action === "reject" ? parsed.body.action : null;
-      if (!memoryId || !action) return badInput(rctx, "INVALID_REVIEW_INPUT", "memoryId 与 action（approve/reject）均为必填");
+      if (!memoryId || !action) return badInput(rctx, "INVALID_REVIEW_INPUT", "请选择要核对的记忆和处理方式");
       const { actor, attr } = ownerAttribution(rctx, parsed.body);
       await knowledge.reviewMemoryItem({ memoryId, action }, actor, attr);
       rctx.sendJson(200, true, { reviewed: true }, null);
@@ -95,9 +182,10 @@ export async function handleN1KnowledgeBotRoutes(rctx: RouteContext): Promise<bo
       if (!rctx.requireOwner()) return true;
       const parsed = await rctx.readJsonBodyOrReply();
       if (!parsed) return true;
-      if (typeof parsed.body.bodyMarkdown !== "string") return badInput(rctx, "INVALID_DOCUMENT_BODY", "bodyMarkdown 必须是字符串");
+      if (typeof parsed.body.bodyMarkdown !== "string") return badInput(rctx, "INVALID_DOCUMENT_BODY", "请填写正文");
       const { actor, attr } = ownerAttribution(rctx, parsed.body);
-      rctx.sendJson(200, true, await knowledge.updateReaderDocument(seg[3]!, parsed.body.bodyMarkdown, actor, attr), null);
+      rctx.sendJson(200, true, await knowledge.updateReaderDocument(seg[3]!, parsed.body.bodyMarkdown,
+        parsed.body.expectedBase as N1DocumentBase, actor, attr), null);
       return true;
     }
     if (method === "POST" && seg.length === 5 && seg[0] === "n1" && seg[1] === "knowledge" && seg[2] === "items" && seg[4] === "trash") {

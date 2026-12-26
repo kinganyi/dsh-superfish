@@ -1,38 +1,25 @@
 import type {
   KnowledgeApiClient,
+  N1DocumentBase,
+  N1KnowledgeFilter,
+  N1CorpusExcerpt, N1CorpusQuery, N1CorpusResource, N1CorpusSegmentRef, N1CorpusWindow,
   N1GraphEdge,
   N1GraphNode,
   N1KnowledgeGraphPayload,
   N1ReaderItem,
 } from "../../shared/stage-n1-contracts.ts";
-import type { EngineForPanel } from "../../domain/engine.ts";
+import { VaultFullService } from './vault-full-service.ts';
+import { CorpusExplorerService } from './corpus-explorer-service.ts';
+import { N1KnowledgeError, conflict, unwrap } from './knowledge-common.ts';
+export { N1KnowledgeError } from './knowledge-common.ts';
 import { readCorpusTextSafe } from "../../domain/redact.ts";
 import type { DomainResult } from "../../domain/types.ts";
-import type { SqlDatabase } from "../../storage/sqlite-engine.ts";
 
 type ReaderSide = "knowledge" | "memory";
 type ServiceAttribution = {
   readonly actorKind?: "human" | "principal" | "citizen" | "bot" | "worker" | "plugin" | "panel";
   readonly attribution?: Record<string, unknown>;
 };
-
-export class N1KnowledgeError extends Error {
-  readonly code: string;
-  readonly status: number;
-
-  constructor(code: string, message: string, status = 400) {
-    super(message);
-    this.name = "N1KnowledgeError";
-    this.code = code;
-    this.status = status;
-  }
-}
-
-function unwrap<T>(result: DomainResult<T>): T {
-  if (result.ok) return result.data;
-  const status = result.code.endsWith("NOT_FOUND") || result.code === "MEMORY_NOT_FOUND" || result.code === "VAULT_DOC_NOT_FOUND" ? 404 : 400;
-  throw new N1KnowledgeError(result.code, result.message, status);
-}
 
 function clean(value: unknown): string {
   return typeof value === "string" ? value.trim() : "";
@@ -123,11 +110,15 @@ function kindLabel(kind: string): string {
   return labels[kind] ?? (kind || "记忆");
 }
 
-export class N1KnowledgeService implements KnowledgeApiClient {
-  constructor(
-    private readonly engine: EngineForPanel,
-    private readonly controlDb?: SqlDatabase,
-  ) {}
+export class N1KnowledgeService extends VaultFullService implements KnowledgeApiClient {
+  private readonly corpus = new CorpusExplorerService(this.engine, this.controlDb, this.extras);
+  getCorpusFacets(input?: N1CorpusQuery) { return this.corpus.getCorpusFacets(input); }
+  listCorpusSessions(input?: N1CorpusQuery) { return this.corpus.listCorpusSessions(input); }
+  searchCorpus(input: N1CorpusQuery & { q: string }) { return this.corpus.searchCorpus(input); }
+  getCorpusTranscript(input: N1CorpusWindow) { return this.corpus.getCorpusTranscript(input); }
+  getCorpusSegment(input: N1CorpusSegmentRef) { return this.corpus.getCorpusSegment(input); }
+  excerptCorpusToMemory(input: N1CorpusExcerpt) { return this.corpus.excerptCorpusToMemory(input); }
+  proposeCorpusResource(input: N1CorpusResource) { return this.corpus.proposeCorpusResource(input); }
 
   private listDocs(query?: string) {
     return unwrap(this.engine.listVaultDocs({ limit: 80, ...(query?.trim() ? { query: query.trim() } : {}) }));
@@ -349,6 +340,8 @@ export class N1KnowledgeService implements KnowledgeApiClient {
       sourceSessionTitle: null,
       provenanceText: `知识库文件：${detail.relPath}`,
       updatedAt: detail.updatedAt,
+      version: detail.currentVersion, sha256: detail.contentSha256, mtimeMs: this.mtime(detail.relPath),
+      aiVisible: detail.aiVisible, status: detail.presence,
       canEdit: detail.presence !== "missing",
     };
   }
@@ -362,7 +355,8 @@ export class N1KnowledgeService implements KnowledgeApiClient {
       side: "memory",
       title: safe(memory.title, 120),
       category: kindLabel(memory.kind),
-      versionLabel: memory.status === "active" ? "现行" : memory.status,
+      versionLabel: new Map([['active', '现行'], ['superseded', '已被取代'], ['archived', '已归档'],
+        ['deprecated', '已停用'], ['rejected', '已拒绝']]).get(memory.status) ?? '待核对',
       directory: memory.scopeDisplayName,
       bodyMarkdown: readCorpusTextSafe(memory.body),
       relatedIds: [...new Set(relatedIds)],
@@ -373,6 +367,7 @@ export class N1KnowledgeService implements KnowledgeApiClient {
       sourceSessionTitle: null,
       provenanceText: memory.sourceRefs.length > 0 ? "记录包含真实来源引用" : "暂无来源记录",
       updatedAt: memory.updatedAt,
+      aiVisible: memory.aiVisible, status: memory.status, scopeId: memory.scopeId, scopeKind: memory.scopeKind,
       canEdit: false,
     };
   }
@@ -386,22 +381,31 @@ export class N1KnowledgeService implements KnowledgeApiClient {
       category: "职能",
       versionLabel: `v${skill.revision}`,
       directory: "职能",
-      bodyMarkdown: readCorpusTextSafe(skill.summary),
+      bodyMarkdown: readCorpusTextSafe(skill.body || skill.summary),
       relatedIds: [],
       relatedTitles: [],
       tags: [skill.level, skill.status],
       sourceFilePath: null,
       sourceSessionId: null,
       sourceSessionTitle: null,
-      provenanceText: `职能状态：${skill.status}`,
+      provenanceText: `职能状态：${({ draft: '草稿', review: '审核中', published: '已发布', blocked: '已暂停', deprecated: '已停用', retired: '已退役' })[skill.status]}`,
       updatedAt: skill.updatedAt,
+      status: skill.status,
+      ...(skill.ownerBotId ? { scopeKind: 'bot', scopeId: skill.ownerBotId }
+        : skill.originRoleKey ? { scopeKind: 'role', scopeId: skill.originRoleKey } : {}),
       canEdit: false,
     };
   }
 
-  async listReaderItems(input: { side?: ReaderSide; query?: string; directory?: string } = {}): Promise<N1ReaderItem[]> {
+  async listReaderItems(input: N1KnowledgeFilter & { side?: ReaderSide; directory?: string } = {}): Promise<N1ReaderItem[]> {
     const query = clean(input.query).toLowerCase();
     const directory = clean(input.directory);
+    if (input.category || input.scopeKind || input.status || input.tag) {
+      const { items } = await this.getKnowledgeTree(input);
+      const selected = items.filter(i => (!input.side || (i.id.startsWith('doc:') ? 'knowledge' : 'memory') === input.side)
+        && (!directory || i.directory === directory || i.directory.startsWith(`${directory}/`)));
+      return Promise.all(selected.map(i => this.getReaderItem(i.id)));
+    }
     const items: N1ReaderItem[] = [];
     if (!input.side || input.side === "knowledge") {
       const docs = this.listDocs(input.query);
@@ -445,7 +449,8 @@ export class N1KnowledgeService implements KnowledgeApiClient {
   }
 
   private proposalItem(proposalId: string): N1ReaderItem {
-    const found = this.listPendingAdmissionProposals().find(p => p.proposalId === proposalId);
+    const found = typeof this.engine.getEvolutionProposal === 'function' ? undefined
+      : this.listPendingAdmissionProposals().find(p => p.proposalId === proposalId);
     if (found) {
       return {
         id: `proposal:${found.proposalId}`,
@@ -457,7 +462,7 @@ export class N1KnowledgeService implements KnowledgeApiClient {
         bodyMarkdown: readCorpusTextSafe(found.body),
         relatedIds: [],
         relatedTitles: [],
-        tags: ["待核对"],
+        tags: ['待核对', ...asStringArray(found.tags)], status: 'proposed', scopeKind: 'role', scopeId: found.scopeId,
         sourceFilePath: null,
         sourceSessionId: null,
         sourceSessionTitle: null,
@@ -466,16 +471,17 @@ export class N1KnowledgeService implements KnowledgeApiClient {
         canEdit: false,
       };
     }
-    const getter = (this.engine as unknown as { getEvolutionProposal?: (id: string) => DomainResult<any> }).getEvolutionProposal;
-    if (typeof getter === "function") {
-      const r = getter.call(this.engine, proposalId);
-      if (r && r.ok && r.data && r.data.status === "proposed") {
+    if (typeof this.engine.getEvolutionProposal === 'function') {
+      const r = this.engine.getEvolutionProposal(proposalId);
+      if (r.ok && ['proposed', 'rejected'].includes(r.data.status)) {
         const p = r.data;
+        const label = p.status === 'rejected' ? '已拒绝' : '待核对';
         return {
-          id: `proposal:${p.proposalId}`, side: "memory", title: safe(p.title, 120), category: "待核对记忆", versionLabel: "待核对",
-          directory: "待核对", bodyMarkdown: readCorpusTextSafe(String(p.body ?? "")), relatedIds: [], relatedTitles: [], tags: ["待核对"],
+          id: `proposal:${p.proposalId}`, side: 'memory', title: safe(p.title, 120), category: `${label}记忆`, versionLabel: label,
+          status: p.status, scopeKind: 'role', scopeId: p.scopeId,
+          directory: label, bodyMarkdown: readCorpusTextSafe(p.body), relatedIds: [], relatedTitles: [], tags: [label, ...asStringArray(p.tags)],
           sourceFilePath: null, sourceSessionId: null, sourceSessionTitle: null,
-          provenanceText: "来自知识页摘录的记忆准入提案，采纳后才会成为正式记忆。",
+          provenanceText: p.status === 'rejected' ? '这条提案已拒绝，没有成为正式记忆。' : '记忆提案，采纳后才会成为正式记忆。',
           updatedAt: String(p.proposedAt ?? new Date().toISOString()), canEdit: false,
         };
       }
@@ -584,14 +590,21 @@ export class N1KnowledgeService implements KnowledgeApiClient {
     unwrap(result as DomainResult<unknown>);
   }
 
-  async updateReaderDocument(id: string, bodyMarkdown: string, actorId = "human:owner", attribution?: ServiceAttribution): Promise<N1ReaderItem> {
+  async updateReaderDocument(id: string, bodyMarkdown: string, expectedBase: N1DocumentBase, actorId = "human:owner", attribution?: ServiceAttribution): Promise<N1ReaderItem> {
     const { prefix, id: rawId } = splitReaderId(id);
     if (prefix !== "doc") throw new N1KnowledgeError("READER_ITEM_NOT_EDITABLE", "记忆与职能不能直接编辑", 400);
     if (typeof bodyMarkdown !== "string") throw new N1KnowledgeError("INVALID_DOCUMENT_BODY", "正文必须是字符串", 400);
+    const invalidBase = (): never => { throw new N1KnowledgeError('INVALID_BASE', '缺少原始版本，请刷新后重新编辑', 400); };
+    if (!expectedBase || typeof expectedBase !== 'object' || Array.isArray(expectedBase)) return invalidBase();
+    if (expectedBase.version === undefined && expectedBase.sha256 === undefined) return invalidBase();
+    if (expectedBase.version !== undefined && (typeof expectedBase.version !== 'number' || !Number.isInteger(expectedBase.version) || expectedBase.version < 1)) return invalidBase();
+    if (expectedBase.sha256 !== undefined && (typeof expectedBase.sha256 !== 'string' || expectedBase.sha256.trim().length === 0)) return invalidBase();
     const current = unwrap(this.engine.getVaultDocDetail(rawId));
+    if ((expectedBase.version !== undefined && expectedBase.version !== current.currentVersion)
+      || (expectedBase.sha256 !== undefined && expectedBase.sha256 !== current.contentSha256)) conflict();
     unwrap(this.engine.updateVaultDocContent(
       rawId,
-      { baseSha256: current.contentSha256, content: bodyMarkdown, mode: "body" },
+      { baseSha256: expectedBase.sha256 ?? current.contentSha256, content: bodyMarkdown, mode: "body" },
       actorId,
       { actorKind: attribution?.actorKind ?? "human", attribution: attribution?.attribution },
     ));
