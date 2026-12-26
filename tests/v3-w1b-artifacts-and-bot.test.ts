@@ -86,3 +86,60 @@ it("audits 105 fixture orphans deterministically, without returning bodies or wr
   expect(readdirSync(dir)).toHaveLength(2);
   expect([control, memory].map(p => readFileSync(p))).toEqual(before);
 });
+
+import { crc32, deflateRawSync } from "node:zlib";
+import { parseArtifact, MAX_PARSE_BYTES } from "../src/app/artifacts/parsers/index.ts";
+
+function archive(entries: Record<string, string>) {
+  const data: Buffer[] = [], directory: Buffer[] = [];
+  let offset = 0;
+  for (const [path, text] of Object.entries(entries)) {
+    const name = Buffer.from(path), src = Buffer.from(text), compressed = deflateRawSync(src);
+    const local = Buffer.alloc(30), central = Buffer.alloc(46);
+    local.writeUInt32LE(0x04034b50); local.writeUInt16LE(20, 4); local.writeUInt16LE(8, 8);
+    local.writeUInt32LE(crc32(src), 14); local.writeUInt32LE(compressed.length, 18);
+    local.writeUInt32LE(src.length, 22); local.writeUInt16LE(name.length, 26);
+    central.writeUInt32LE(0x02014b50); local.copy(central, 6, 4); central.writeUInt32LE(offset, 42);
+    data.push(local, name, compressed); directory.push(central, name);
+    offset += local.length + name.length + compressed.length;
+  }
+  const end = Buffer.alloc(22); end.writeUInt32LE(0x06054b50);
+  end.writeUInt16LE(directory.length / 2, 8); end.writeUInt16LE(directory.length / 2, 10);
+  end.writeUInt32LE(Buffer.concat(directory).length, 12); end.writeUInt32LE(offset, 16);
+  return Buffer.concat([...data, ...directory, end]);
+}
+
+describe("bounded artifact previews", () => {
+  const hex = (s: string) => Buffer.from(s, "hex");
+  const book = {
+    "xl/workbook.xml": '<workbook><sheets><sheet name="A &amp; B" sheetId="2" r:id="r1"/></sheets></workbook>',
+    "xl/_rels/workbook.xml.rels": '<Relationships><Relationship Id="r1" Target="worksheets/sheet4.xml"/></Relationships>',
+    "xl/sharedStrings.xml": '<sst><si><r><t>合</t></r><r><t>计</t></r></si></sst>',
+    "xl/worksheets/sheet4.xml": '<worksheet><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1"><v>9</v></c></row></sheetData></worksheet>',
+  };
+  const samples: [string, Buffer, string, object][] = [
+    ["ts", Buffer.from("let a=1;\n"), "text", { lines: 2 }],
+    ["md", Buffer.from("# 文章"), "markdown", { headings: [{ depth: 1, title: "文章" }] }],
+    ["gif", hex("47494638396102000300000000"), "image", { width: 2, height: 3 }],
+    ["png", hex("89504e470d0a1a0a0000000d4948445200000002000000030802000000368849d6"), "image", { width: 2, height: 3 }],
+    ["jpg", hex("ffd8ffc0000b080003000201011100ffd9"), "image", { width: 2, height: 3 }],
+    ["webp", hex("524946461600000057454250565038580a00000000000000010000020000"), "image", { width: 2, height: 3 }],
+    ["wav", hex("524946462600000057415645666d74201000000001000100401f0000803e00000200100064617461020000000000"), "media", { sampleRate: 8000 }],
+    ["mp4", hex("000000106674797069736f6d00000000000000246d6f6f760000001c6d766864000000000000000000000000000003e8000007d0"), "media", { durationSeconds: 2 }],
+    ["pdf", Buffer.from("%PDF-1.7\n1 0 obj << /Type /Page /Title (Hi) >> endobj\n%%EOF"), "pdf", { pageCount: 1, title: "Hi" }],
+    ["zip", archive({ "a/b.txt": "raw" }), "zip", { tree: [{ name: "a", children: [{ name: "b.txt", size: 3 }] }] }],
+    ["xlsx", archive(book), "xlsx", { sheets: [{ name: "A & B", cells: [{ ref: "A1", value: "合计" }, { ref: "B1", value: 9 }] }] }],
+  ];
+  it.each(samples)("reads %s bytes and degrades malformed data", (ext, bytes, kind, metadata) => {
+    expect(parseArtifact(`a.${ext}`, bytes)).toMatchObject({ kind, status: "ok", metadata });
+    expect(parseArtifact(`a.${ext}`, hex("ff00"))).toMatchObject({ kind, status: "degraded", reason: "invalid" });
+  });
+  it("rejects corrupt workbook XML and unsafe directories; handles links, unknowns and oversize without I/O", () => {
+    expect(parseArtifact("a.xlsx", archive({ ...book, "xl/workbook.xml": "<workbook>" })).status).toBe("degraded");
+    expect(parseArtifact("a.zip", archive({ "../a": "s" })).status).toBe("degraded");
+    expect(parseArtifact("https://example.org/a?q=b")).toMatchObject({ kind: "link", metadata: { host: "example.org" } });
+    expect(parseArtifact("file:///missing").status).toBe("degraded");
+    expect(parseArtifact("a.bin", hex("1234"))).toMatchObject({ kind: "unknown", reason: "unsupported" });
+    expect(parseArtifact("a.xlsx", Buffer.alloc(0), MAX_PARSE_BYTES + 1)).toMatchObject({ kind: "oversize", reason: "too_large" });
+  });
+});
