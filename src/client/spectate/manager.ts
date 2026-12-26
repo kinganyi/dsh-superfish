@@ -101,7 +101,8 @@ function firstDetail(...values: unknown[]): string {
 
 /**
  * 解释 sessions.prompt() 的返回值。只有内层 value.accepted === true 才算投递成功；
- * accepted === false 或结构未知一律不算成功（错误详情原文展示）。
+ * 其余所有分支都尝试原样提取 value.reason / value.error / value.message / 顶层 error，
+ * 有则并入失败回执，无则给出通用「发送未获确认回执」。
  */
 export function interpretSpectatePromptResult(result: unknown, mode: 'queue' | 'steer'): SpectateSendResult {
   const success = mode === 'queue' ? '已投递给伙伴（排队发送）' : '已投递给伙伴（插话提示）';
@@ -109,15 +110,19 @@ export function interpretSpectatePromptResult(result: unknown, mode: 'queue' | '
     const record = result as Record<string, unknown>;
     const value = asRecord(record.value);
     if (record.ok === true && value.accepted === true) return { ok: true, message: success };
-    if (value.accepted === false || record.ok === false || (record.error !== undefined && record.error !== null && record.error !== '')) {
-      const detail = firstDetail(value.reason, value.error, value.message, record.error, record.reason, record.message);
-      return {
-        ok: false,
-        message: detail.length > 0 ? `发送未受理：${detail}` : '发送未受理，请稍后再试',
-      };
-    }
+    const detail = firstDetail(
+      value.reason,
+      value.error,
+      value.message,
+      record.ok === false ? record.error : undefined,
+      record.reason,
+      record.message,
+    );
+    return detail.length > 0
+      ? { ok: false, message: `发送未获确认回执：${detail}` }
+      : { ok: false, message: '发送未获确认回执' };
   }
-  return { ok: false, message: '未确认投递：返回结果不明确，请稍后再试' };
+  return { ok: false, message: '发送未获确认回执' };
 }
 
 export class SpectateManager {

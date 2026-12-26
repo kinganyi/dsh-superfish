@@ -133,46 +133,32 @@ function ReasoningBlockView({ block }: { block: Extract<SpectateBlock, { kind: '
 }
 
 function ToolBlockView({ block }: { block: Extract<SpectateBlock, { kind: 'tool' }> }): ReactNode {
-  const [open, setOpen] = useState(false);
   const statusText = block.status === 'running' ? '执行中…' : block.status === 'ok' ? '已完成' : '失败';
+  const preStyle: CSSProperties = {
+    fontSize: 15,
+    whiteSpace: 'pre-wrap',
+    wordBreak: 'break-word',
+    margin: '4px 0',
+    fontFamily: 'inherit',
+  };
   return (
-    <div data-tool-status={block.status}>
-      <button
-        type="button"
-        aria-expanded={open}
-        onClick={() => setOpen(!open)}
-        style={{
-          display: 'block',
-          width: '100%',
-          textAlign: 'left',
-          border: '1px solid rgba(127,127,127,0.3)',
-          borderRadius: 8,
-          background: 'rgba(127,127,127,0.08)',
-          color: 'inherit',
-          cursor: 'pointer',
-          padding: '7px 9px',
-          fontSize: 15,
-          lineHeight: 1.5,
-        }}
-      >
+    <div
+      data-tool-status={block.status}
+      style={{ border: '1px solid rgba(127,127,127,0.3)', borderRadius: 8, background: 'rgba(127,127,127,0.08)', padding: '7px 9px' }}
+    >
+      <div style={{ fontSize: 15, lineHeight: 1.5 }}>
         <span aria-hidden="true">● </span>
         调用工具：{block.name} · {statusText}
-        <div style={{ fontSize: 15, opacity: 0.78, marginTop: 3 }}>参数：{block.argsSummary || '无'}</div>
-      </button>
-      {open ? (
-        <div
-          style={{
-            fontSize: 15,
-            whiteSpace: 'pre-wrap',
-            lineHeight: 1.5,
-            padding: '6px 9px',
-            borderLeft: '2px solid rgba(127,127,127,0.3)',
-            marginTop: 2,
-          }}
-        >
-          <div>参数摘要：{block.argsSummary || '无'}</div>
-          <div>结果摘要：{block.resultSummary !== undefined && block.resultSummary !== '' ? block.resultSummary : block.status === 'running' ? '等待返回…' : '暂无'}</div>
-        </div>
+      </div>
+      <details style={{ marginTop: 4 }}>
+        <summary style={{ fontSize: 15, cursor: 'pointer' }}>工具参数（点击展开全文）</summary>
+        <pre style={preStyle}>{block.argsSummary || '无'}</pre>
+      </details>
+      {block.status !== 'running' ? (
+        <details style={{ marginTop: 4 }}>
+          <summary style={{ fontSize: 15, cursor: 'pointer' }}>工具结果（点击展开全文）</summary>
+          <pre style={preStyle}>{block.resultSummary !== undefined && block.resultSummary !== '' ? block.resultSummary : '暂无'}</pre>
+        </details>
       ) : null}
     </div>
   );
@@ -182,7 +168,7 @@ function SpectateBlockView({ block }: { block: SpectateBlock }): ReactNode {
   if (block.kind === 'user') {
     if (block.isContextNote === true) {
       return (
-        <div style={{ fontSize: 15, opacity: 0.62, lineHeight: 1.5, padding: '2px 0' }}>
+        <div style={{ fontSize: 15, opacity: 0.62, lineHeight: 1.5, padding: '2px 0', whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
           [上下文注入/系统消息] {block.text}
         </div>
       );
@@ -222,7 +208,11 @@ function SpectateBlockView({ block }: { block: SpectateBlock }): ReactNode {
   }
   if (block.kind === 'reasoning') return <ReasoningBlockView block={block} />;
   if (block.kind === 'tool') return <ToolBlockView block={block} />;
-  return <div style={{ textAlign: 'center', fontSize: 15, opacity: 0.65, padding: '3px 0' }}>{block.text}</div>;
+  return (
+    <div style={{ textAlign: 'center', fontSize: 15, opacity: 0.65, padding: '3px 0', whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
+      {block.text}
+    </div>
+  );
 }
 
 function StatePanel({ message, retry }: { message: string; retry?: () => void }): ReactNode {

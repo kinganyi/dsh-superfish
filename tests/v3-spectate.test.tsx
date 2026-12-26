@@ -406,6 +406,34 @@ describe('旁观窗 UI 与交互', () => {
     expect(document.body.textContent).not.toContain('已自动脱敏');
   });
 
+  it('N1 视图：工具参数/结果用 details+pre 放完整原文，长错误详情默认全文可见', async () => {
+    const longArgs = '参'.repeat(2000) + ' password="abc"';
+    const longResult = '结'.repeat(2000) + ' Bearer abcdefghijk';
+    const longError = '错误详情\n' + '错'.repeat(500) + ' password="abc"';
+    const fake = createFakeSession(
+      's1',
+      [
+        ev('tool/call', { turn: 1, step: 1, callId: 'c-vn1', name: 'x', arguments: longArgs }),
+        ev('tool/result', { turn: 1, step: 1, message: { toolCallId: 'c-vn1', content: [{ type: 'text', text: longResult }] } }),
+        ev('turn/end', { turn: 1, reason: { kind: 'error', error: { message: longError } } }),
+      ],
+      true,
+    );
+    const manager = new SpectateManager({ sessions: sessionsFor(fake) });
+    render(<SpectateOverlayHost manager={manager} />);
+    await act(async () => {
+      manager.open('s1', '会话甲');
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(screen.getByText('工具参数（点击展开全文）')).toBeTruthy();
+    expect(screen.getByText('工具结果（点击展开全文）')).toBeTruthy();
+    const preTexts = [...document.querySelectorAll('pre')].map((pre) => pre.textContent);
+    expect(preTexts).toContain(longArgs);
+    expect(preTexts).toContain(longResult);
+    expect(document.body.textContent).toContain(`本轮出错：${longError}`);
+  });
+
   it('O6 发送期间禁用输入与发送按钮，且旧回执不清空期间新打的字', async () => {
     const fake = createFakeSession('s1', [delta('思考中')], true);
     const manager = new SpectateManager({ sessions: sessionsFor(fake) });
@@ -584,9 +612,18 @@ describe('O5 投递结果判定', () => {
       'queue',
     );
     expect(rejected.ok).toBe(false);
-    expect(rejected.message).toContain('发送未受理');
+    expect(rejected.message).toContain('发送未获确认回执');
     expect(rejected.message).toContain('原文原因 password="abc"');
-    expect(interpretSpectatePromptResult({ ok: true, value: {} }, 'queue').ok).toBe(false);
+    expect(interpretSpectatePromptResult({ ok: true, value: {} }, 'queue')).toEqual({
+      ok: false,
+      message: '发送未获确认回执',
+    });
+    const reasonOnly = interpretSpectatePromptResult({ ok: true, value: { reason: '队列已满' } }, 'queue');
+    expect(reasonOnly.ok).toBe(false);
+    expect(reasonOnly.message).toContain('队列已满');
+    expect(interpretSpectatePromptResult({ ok: true, value: { error: '值错误' } }, 'queue').message).toContain('值错误');
+    expect(interpretSpectatePromptResult({ ok: false, error: { message: '顶层错误' } }, 'queue').message).toContain('顶层错误');
+    expect(interpretSpectatePromptResult({ ok: true, value: { message: '消息原因' } }, 'queue').message).toContain('消息原因');
 
     const fake = createFakeSession('s1', [], true);
     const manager = new SpectateManager({ sessions: sessionsFor(fake) });

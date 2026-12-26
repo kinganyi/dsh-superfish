@@ -11,18 +11,9 @@ import type {
   SpectateStatus,
 } from './types.ts';
 
-export const MAX_SPECTATE_ENTRIES = 600;
 export const MAX_SPECTATE_BLOCKS = 200;
 export const SPECTATE_TRUNCATED_NOTICE_ID = 'spectate-truncated-notice';
 export const SPECTATE_TRUNCATED_NOTICE_TEXT = '仅显示最近片段，查看完整对话请点击右上角打开会话';
-
-/** 归一空白并截到 max 个字符（含末尾省略号）。 */
-export function truncateSpectateSummary(input: string, max: number): string {
-  const flat = input.replace(/\s+/g, ' ').trim();
-  if (flat.length <= max) return flat;
-  if (max <= 1) return flat.slice(0, Math.max(0, max));
-  return `${flat.slice(0, max - 1)}…`;
-}
 
 function record(value: unknown): Record<string, unknown> {
   return typeof value === 'object' && value !== null ? (value as Record<string, unknown>) : {};
@@ -40,7 +31,7 @@ function jsonText(value: unknown): string {
   if (typeof value === 'string') return value;
   if (value === null || value === undefined) return '';
   try {
-    const text = JSON.stringify(value);
+    const text = JSON.stringify(value, null, 2);
     return typeof text === 'string' ? text : '';
   } catch {
     return '';
@@ -49,7 +40,7 @@ function jsonText(value: unknown): string {
 
 /** 从 ContentBlock[] 提取可显示正文：text 块拼接，图片/文件以占位符示意。 */
 function contentText(content: unknown): string {
-  if (typeof content === 'string') return content.trim();
+  if (typeof content === 'string') return content;
   if (!Array.isArray(content)) return '';
   const parts: string[] = [];
   for (const item of content) {
@@ -62,7 +53,7 @@ function contentText(content: unknown): string {
     else if (block.type === 'image') parts.push('〔图片〕');
     else if (block.type === 'file') parts.push('〔文件〕');
   }
-  return parts.join('\n').trim();
+  return parts.join('\n');
 }
 
 /** 从 ContentBlock[] 提取 reasoning/thinking 文本。 */
@@ -73,7 +64,14 @@ function contentReasoning(content: unknown): string {
     const block = record(item);
     if (block.type === 'reasoning' && typeof block.text === 'string') parts.push(block.text);
   }
-  return parts.join('\n').trim();
+  return parts.join('\n');
+}
+
+/** 终态来到时把仍带 streaming 的草稿块收口为普通正文（文本原样保留，不丢）。 */
+function settleStreamingBlocks(blocks: SpectateBlock[]): void {
+  for (const block of blocks) {
+    if ((block.kind === 'assistant' || block.kind === 'reasoning') && block.streaming) block.streaming = false;
+  }
 }
 
 /** 工具调用一经正式出现（或回合/步骤收尾）就清掉「正在准备工具调用…」临时提示。 */
@@ -144,11 +142,11 @@ function digestStreamChunk(
 
 /**
  * 把 eventSource 的 entries 投影为渲染块与状态。
- * 先取最近 MAX_SPECTATE_ENTRIES 条；输出超过 MAX_SPECTATE_BLOCKS 时保留尾部并加一条提示块。
+ * 不预裁 entries：流式草稿要从第一条 chunk 起完整合并（无论多少个 chunk 不丢开头）；
+ * 仅在输出超过 MAX_SPECTATE_BLOCKS 块时保留尾部并加一条提示块。
  */
 export function projectEntries(entries: readonly SpectateEntryLike[]): SpectateProjection {
-  const from = entries.length > MAX_SPECTATE_ENTRIES ? entries.length - MAX_SPECTATE_ENTRIES : 0;
-  const slice = entries.slice(from);
+  const slice = entries;
   const blocks: SpectateBlock[] = [];
   const streams = new Map<string, StreamAcc>();
   const completedSteps = new Set<string>();
@@ -196,6 +194,7 @@ export function projectEntries(entries: readonly SpectateEntryLike[]): SpectateP
         openTurn = false;
         openStep = false;
         sawTurnEnd = true;
+        settleStreamingBlocks(blocks);
         clearToolPrepNotices(blocks);
         streams.clear();
         const reason = record(data.reason);
@@ -209,7 +208,7 @@ export function projectEntries(entries: readonly SpectateEntryLike[]): SpectateP
           blocks.push({
             kind: 'notice',
             id: noticeId,
-            text: detail ? `本轮出错：${truncateSpectateSummary(detail, 120)}` : '本轮出错',
+            text: detail ? `本轮出错：${detail}` : '本轮出错',
             tone: 'warn',
           });
         } else {
@@ -233,7 +232,7 @@ export function projectEntries(entries: readonly SpectateEntryLike[]): SpectateP
         blocks.push({
           kind: 'user',
           id: str(data.id) ? `user-${str(data.id)}` : `user-${String(ev.seq ?? index)}`,
-          text: isContextNote ? truncateSpectateSummary(text, 200) : text,
+          text,
           time: ev.time,
           ...(isContextNote ? { isContextNote: true } : {}),
         });
@@ -281,6 +280,7 @@ export function projectEntries(entries: readonly SpectateEntryLike[]): SpectateP
         break;
       }
       case 'assistant/attempt':
+        settleStreamingBlocks(blocks);
         blocks.push({
           kind: 'notice',
           id: `attempt-${String(ev.seq ?? index)}`,
@@ -297,7 +297,7 @@ export function projectEntries(entries: readonly SpectateEntryLike[]): SpectateP
           id: `tool-${callId}`,
           callId,
           name: str(data.name) || '未知工具',
-          argsSummary: truncateSpectateSummary(rawArgs, 160),
+          argsSummary: rawArgs,
           status: 'running',
           time: ev.time,
         });
@@ -307,7 +307,7 @@ export function projectEntries(entries: readonly SpectateEntryLike[]): SpectateP
         const message = record(data.message);
         const callId = str(message.toolCallId) || str(data.callId);
         const isError = message.isError === true || data.error !== undefined;
-        const summary = truncateSpectateSummary(contentText(message.content), 300);
+        const summary = contentText(message.content);
         let found = false;
         for (let k = blocks.length - 1; k >= 0; k -= 1) {
           const block = blocks[k];
@@ -332,6 +332,25 @@ export function projectEntries(entries: readonly SpectateEntryLike[]): SpectateP
         }
         break;
       }
+      case 'error':
+      case 'turn/error':
+      case 'aborted':
+      case 'abort':
+      case 'turn/aborted': {
+        settleStreamingBlocks(blocks);
+        openTurn = false;
+        openStep = false;
+        sawTurnEnd = true;
+        const terminalIsError = type === 'error' || type === 'turn/error';
+        lastTurnEndKind = terminalIsError ? 'error' : 'aborted';
+        blocks.push({
+          kind: 'notice',
+          id: `terminal-${String(ev.seq ?? index)}`,
+          text: terminalIsError ? '本轮出错' : '本轮已中止',
+          tone: terminalIsError ? 'warn' : 'info',
+        });
+        break;
+      }
       default:
         break;
     }
@@ -343,7 +362,7 @@ export function projectEntries(entries: readonly SpectateEntryLike[]): SpectateP
     out = out.slice(out.length - MAX_SPECTATE_BLOCKS);
     cut = true;
   }
-  if ((cut || entries.length > MAX_SPECTATE_ENTRIES) && out[0]?.id !== SPECTATE_TRUNCATED_NOTICE_ID) {
+  if (cut && out[0]?.id !== SPECTATE_TRUNCATED_NOTICE_ID) {
     out = [
       {
         kind: 'notice',

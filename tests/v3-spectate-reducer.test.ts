@@ -4,7 +4,6 @@ import {
   MAX_SPECTATE_BLOCKS,
   projectEntries,
   SPECTATE_TRUNCATED_NOTICE_TEXT,
-  truncateSpectateSummary,
 } from '../src/client/spectate/reducer.ts';
 import type { SpectateBlock, SpectateEntryLike } from '../src/client/spectate/types.ts';
 
@@ -236,51 +235,93 @@ describe('展示原文保真（owner IN-018）', () => {
     expect(userBlock.kind === 'user' ? userBlock.text : '').toBe(userText);
   });
 
-  it('超长 argsSummary ≤160 字、resultSummary ≤300 字，截断只切原文不替换字符', () => {
-    const visibleToken = 'verysecretvalue123';
-    const hugeArgs = JSON.stringify({ token: visibleToken, note: 'a'.repeat(500) });
-    const call = event('tool/call', { turn: 1, step: 1, callId: 'c2', name: 'x', arguments: hugeArgs });
-    const toolBlock = projectEntries([call]).blocks.find((block) => block.kind === 'tool');
-    if (!toolBlock || toolBlock.kind !== 'tool') throw new Error('missing tool block');
-    expect(toolBlock.argsSummary.length).toBeLessThanOrEqual(160);
-    expect(toolBlock.argsSummary).toContain(visibleToken);
-    expect(toolBlock.argsSummary).not.toContain('〔已脱敏〕');
-
-    const boundarySecret = 'boundarysecretvalue';
-    const boundaryArgs = 'a'.repeat(120) + ` password="${boundarySecret}"`;
-    const boundaryCall = event('tool/call', { turn: 1, step: 1, callId: 'cb', name: 'x', arguments: boundaryArgs });
-    const boundaryBlock = projectEntries([boundaryCall]).blocks.find((block) => block.kind === 'tool');
-    if (!boundaryBlock || boundaryBlock.kind !== 'tool') throw new Error('missing boundary tool block');
-    expect(boundaryBlock.argsSummary).toContain(boundarySecret);
-
-    const longResult = event('tool/result', {
+  it('N1/N3 数据层不截断不压缩：2000+ 字工具结果、500+ 字错误详情、多行正文均与输入全等', () => {
+    const longResult = '开头\n\n   缩进两格\t制表\n' + '甲乙丙'.repeat(800) + '\n末尾 password="abc"';
+    const call = event('tool/call', { turn: 1, step: 1, callId: 'c-long', name: 'x', arguments: '{}' });
+    const longResultEvent = event('tool/result', {
       turn: 1,
       step: 1,
-      message: { toolCallId: 'c2', content: [{ type: 'text', text: 'r'.repeat(600) }] },
+      message: { toolCallId: 'c-long', content: [{ type: 'text', text: longResult }] },
     });
-    const withResult = projectEntries([call, longResult]).blocks.find((block) => block.kind === 'tool');
-    if (!withResult || withResult.kind !== 'tool') throw new Error('missing tool block');
-    expect(withResult.resultSummary?.length ?? 0).toBeLessThanOrEqual(300);
+    const withLongResult = projectEntries([call, longResultEvent]).blocks.find((block) => block.kind === 'tool');
+    if (!withLongResult || withLongResult.kind !== 'tool') throw new Error('missing long result block');
+    expect(withLongResult.resultSummary).toBe(longResult);
+    expect(withLongResult.resultSummary?.length).toBe(longResult.length);
 
-    const resultSecret = 'resultsecretvalue';
-    const resultBoundary = event('tool/result', {
-      turn: 1,
-      step: 1,
-      message: { toolCallId: 'c2', content: [{ type: 'text', text: 'r'.repeat(250) + ` Bearer ${resultSecret}` }] },
-    });
-    const withBoundary = projectEntries([call, resultBoundary]).blocks.find((block) => block.kind === 'tool');
-    if (!withBoundary || withBoundary.kind !== 'tool') throw new Error('missing result block');
-    expect(withBoundary.resultSummary).toContain(resultSecret);
+    const longArgs = 'a'.repeat(2000) + ' password="abc"';
+    const longCall = event('tool/call', { turn: 1, step: 1, callId: 'c-longargs', name: 'x', arguments: longArgs });
+    const longArgsBlock = projectEntries([longCall]).blocks.find((block) => block.kind === 'tool');
+    if (!longArgsBlock || longArgsBlock.kind !== 'tool') throw new Error('missing long args block');
+    expect(longArgsBlock.argsSummary).toBe(longArgs);
+    expect(longArgsBlock.argsSummary.length).toBe(longArgs.length);
+
+    const objectArgs = { password: 'abc', nested: { note: '多行\n原文' } };
+    const objCall = event('tool/call', { turn: 1, step: 1, callId: 'c-obj', name: 'x', arguments: objectArgs });
+    const objBlock = projectEntries([objCall]).blocks.find((block) => block.kind === 'tool');
+    if (!objBlock || objBlock.kind !== 'tool') throw new Error('missing object args block');
+    expect(objBlock.argsSummary).toBe(JSON.stringify(objectArgs, null, 2));
+
+    const longError = '错误首行\n' + '错'.repeat(500) + '\npassword="abc"';
+    const errored = projectEntries([
+      event('turn/end', { turn: 1, reason: { kind: 'error', error: { message: longError } } }),
+    ]);
+    const errNotice = errored.blocks.find((block) => block.kind === 'notice');
+    if (!errNotice || errNotice.kind !== 'notice') throw new Error('missing error notice');
+    expect(errNotice.text).toBe(`本轮出错：${longError}`);
+
+    const messy = '\n\n  第一行\n\n\n    第二行  \n';
+    const asst = projectEntries([
+      event('assistant/message', { turn: 1, step: 1, message: { id: 'messy', content: [{ type: 'text', text: messy }] } }),
+    ]);
+    const asstBlock = asst.blocks.find((block) => block.kind === 'assistant');
+    if (!asstBlock || asstBlock.kind !== 'assistant') throw new Error('missing messy block');
+    expect(asstBlock.text).toBe(messy);
   });
 
-  it('truncateSpectateSummary 保留普通文本原样、超长加省略号', () => {
-    expect(truncateSpectateSummary('  a   b  ', 10)).toBe('a b');
-    expect(truncateSpectateSummary('abcdef', 4)).toBe('abc…');
+  it('N2 超 600 个流式 chunk 的单个长回复从第一字到最后一个字完整保留', () => {
+    const parts = Array.from({ length: 900 }, (_, i) => `片${i}|`);
+    const projection = projectEntries(parts.map((text) => transient({ type: 'text-delta', index: 0, text })));
+    const assistantBlocks = projection.blocks.filter((block) => block.kind === 'assistant');
+    expect(assistantBlocks).toHaveLength(1);
+    const only = assistantBlocks[0];
+    if (only.kind !== 'assistant') throw new Error('missing long stream block');
+    expect(only.text).toBe(parts.join(''));
+    expect(only.text.startsWith('片0|')).toBe(true);
+    expect(only.text.endsWith('片899|')).toBe(true);
+    expect(only.text.length).toBe(parts.join('').length);
+    expect(projection.status.phase).toBe('running');
+  });
+
+  it('N4 turn/end error / aborted / error 事件把 streaming 置 false，文本保留且状态离开正在生成', () => {
+    const deltas = [transient({ type: 'text-delta', index: 0, text: '一半正文' })];
+    const err = projectEntries([
+      ...deltas,
+      event('turn/end', { turn: 1, reason: { kind: 'error', error: { message: 'boom' } } }),
+    ]);
+    const errBlock = err.blocks.find((block) => block.kind === 'assistant');
+    if (!errBlock || errBlock.kind !== 'assistant') throw new Error('missing error stream block');
+    expect(errBlock.text).toBe('一半正文');
+    expect(errBlock.streaming).toBe(false);
+    expect(err.status.phase).toBe('error');
+
+    const abort = projectEntries([...deltas, event('turn/end', { turn: 1, reason: { kind: 'aborted' } })]);
+    const abortBlock = abort.blocks.find((block) => block.kind === 'assistant');
+    if (!abortBlock || abortBlock.kind !== 'assistant') throw new Error('missing abort block');
+    expect(abortBlock.text).toBe('一半正文');
+    expect(abortBlock.streaming).toBe(false);
+    expect(abort.status.phase).toBe('idle');
+    expect(abort.status.label).toBe('本轮已中止');
+
+    const generic = projectEntries([...deltas, event('error', { message: '直接错误' })]);
+    const genericBlock = generic.blocks.find((block) => block.kind === 'assistant');
+    if (!genericBlock || genericBlock.kind !== 'assistant') throw new Error('missing generic block');
+    expect(genericBlock.streaming).toBe(false);
+    expect(generic.status.phase).toBe('error');
   });
 });
 
 describe('projectEntries 截断上限', () => {
-  it('600 条以上 entries 只取尾部、blocks 不超过 201 且头部有提示 notice', () => {
+  it('700 条历史完成消息超 block 上限时保留尾部 200 块并加提示 notice', () => {
     const entries: SpectateEntryLike[] = [];
     for (let i = 0; i < 700; i += 1) {
       entries.push(
@@ -302,7 +343,7 @@ describe('projectEntries 截断上限', () => {
     expect(projection.blocks.some((block) => block.kind === 'user' && block.text === '第 0 条')).toBe(false);
   });
 
-  it('恰好 600 条不触发 entry 截断提示，block 数量不超上限', () => {
+  it('恰好 600 条小历史不触发提示，block 数量不超上限', () => {
     const entries = Array.from({ length: 150 }, (_, i) =>
       event('user/message', { id: `x${i}`, content: [{ type: 'text', text: `t${i}` }], source: { kind: 'user' } }),
     );
