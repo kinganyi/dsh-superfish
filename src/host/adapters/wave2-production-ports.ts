@@ -24,7 +24,7 @@ import type {
   N1ExecutionBridgePorts,
   TrustedExecutionEvent,
 } from "../../app/orchestration/n1-execution-bridge.ts";
-import { PersistentAcpClientPool, type AcpLaunch, type AcpPoolOptions } from "../acp-prototype/PersistentAcpClientPool.ts";
+import { PersistentAcpClientPool, type AcpLaunch, type AcpPoolOptions, type PersistentAcpClient } from "../acp-prototype/PersistentAcpClientPool.ts";
 import { ArtifactLedgerService } from "../../app/artifacts/artifact-ledger-service.ts";
 import type { SqlDatabase } from "../../storage/sqlite-engine.ts";
 import type { SuperfishEngine } from "../../domain/engine.ts";
@@ -82,16 +82,28 @@ export function createWave2OneSelfModelPort(options: Wave2OneSelfModelPortOption
       signal: input.signal,
       ...(options.maxTokens !== undefined ? { maxTokens: options.maxTokens } : {}),
     });
+    let finishKind: string | null = null;
+    let finishError: string | undefined;
     for await (const chunk of stream) {
       const text = textFromChunk(chunk);
       if (text.length > 0) yield { type: "text", text };
-      if (chunk.type === "error") throw new Error(chunk.error?.message ?? "llm_stream_error");
+      if (chunk.type === "error") {
+        finishKind = "error";
+        finishError = chunk.error?.message ?? "llm_stream_error";
+        break;
+      }
       if (chunk.type === "finish") {
-        const kind = chunk.reason?.kind;
-        if (kind === "error" || kind === "aborted") {
-          throw new Error(chunk.reason?.failure?.message ?? chunk.reason?.message ?? `llm_finish_${kind}`);
+        finishKind = chunk.reason?.kind ?? "stop";
+        if (finishKind === "error") {
+          finishError = chunk.reason?.failure?.message ?? chunk.reason?.message ?? chunk.error?.message ?? "llm_finish_error";
         }
       }
+    }
+    // Same success rule as streamLlmText (llm-runtime-helper.ts:700-725): only an explicit
+    // stop / tool-calls finish is complete. A silently truncated stream (no finish) throws.
+    if (finishKind === null) throw new Error("llm_finish_missing: stream ended without a finish chunk");
+    if (finishKind !== "stop" && finishKind !== "tool-calls") {
+      throw new Error(finishError ?? `llm_finish_${finishKind}`);
     }
   };
 }
@@ -102,17 +114,78 @@ export interface Wave2AcpExecutionOptions {
   readonly cwd?: string | ((input: N1BridgePortInput) => string | undefined);
   /** Receives host-trusted events only (the ACP client callback path), never an HTTP body. */
   readonly reportEvent?: (event: TrustedExecutionEvent) => unknown;
+  /** Bound for the executionId → ACP session cache (LRU). Default 64. */
+  readonly maxSessions?: number;
+  /** Idle TTL for a cached ACP session. Default 30 minutes. */
+  readonly sessionTtlMs?: number;
+  /** Clock injection for deterministic TTL tests. */
+  readonly now?: () => number;
+}
+
+export interface Wave2AcpExecutionPort {
+  (input: N1BridgePortInput): Promise<N1BridgePortResult>;
+  /** Observability for bound tests: current number of cached logical sessions. */
+  sessionCacheSize: () => number;
+  /** Host shutdown hook: drop every cached session mapping. */
+  clearSessionCache: () => void;
+}
+
+export const WAVE2_ACP_SESSION_MAX = 64;
+export const WAVE2_ACP_SESSION_TTL_MS = 30 * 60 * 1000;
+
+interface AcpSessionCacheEntry {
+  readonly sessionId: string;
+  readonly client: PersistentAcpClient;
+  readonly clientKey: string;
+  lastUsedAt: number;
+}
+
+/** Only a clearly invalid/expired ACP session is retried once; ambiguous transport errors are not. */
+function isMissingAcpSessionError(error: unknown): boolean {
+  const text = (error instanceof Error ? error.message : String(error ?? "")).toLowerCase();
+  const code = typeof error === "object" && error !== null && "code" in error
+    ? String((error as { readonly code?: unknown }).code ?? "")
+    : "";
+  return /ACP_SESSION_(?:NOT_FOUND|INVALID|EXPIRED)/i.test(code)
+    || /unknown acp session|acp session (?:not found|missing|invalid|expired)|session (?:not found|does not exist)/.test(text);
 }
 
 /**
  * N1 `acp` execution port built on a real PersistentAcpClientPool.
  * Only a real prompt return that the trusted event sink accepts becomes a success;
  * missing config / spawn / connect failure stays a typed failed result.
+ *
+ * Session reuse: the cache key is `input.executionId`. In n1-execution-bridge.ts the id is
+ * `n1-step-<sha(eventId, sessionUid)>` and is the same value for a commission and every
+ * later reminder of that same step (remind() reuses the original executionId/attempt),
+ * so a nudge continues the same ACP conversation instead of opening a fresh session.
+ * The pool exposes no per-session close API (only whole-connection close(key)), so LRU/TTL
+ * eviction removes the local mapping only — bounded memory and no unbounded session map.
  */
 export function createWave2AcpExecutionPort(
   options: Wave2AcpExecutionOptions,
-): (input: N1BridgePortInput) => Promise<N1BridgePortResult> {
-  return async function acpExecutionPort(input: N1BridgePortInput): Promise<N1BridgePortResult> {
+): Wave2AcpExecutionPort {
+  const maxSessions = Math.max(1, Math.floor(options.maxSessions ?? WAVE2_ACP_SESSION_MAX));
+  const ttlMs = Math.max(1, Math.floor(options.sessionTtlMs ?? WAVE2_ACP_SESSION_TTL_MS));
+  const now = options.now ?? (() => Date.now());
+  const sessions = new Map<string, AcpSessionCacheEntry>();
+  const remember = (key: string, entry: AcpSessionCacheEntry): void => {
+    sessions.delete(key);
+    sessions.set(key, entry);
+    while (sessions.size > maxSessions) {
+      const oldest = sessions.keys().next().value;
+      if (oldest === undefined) break;
+      sessions.delete(oldest);
+    }
+  };
+  const prune = (): void => {
+    const at = now();
+    for (const [key, entry] of sessions) {
+      if (at - entry.lastUsedAt >= ttlMs) sessions.delete(key);
+    }
+  };
+
+  const acpExecutionPort = (async (input: N1BridgePortInput): Promise<N1BridgePortResult> => {
     const raw = typeof options.launch === "function" ? options.launch() : options.launch;
     if (!raw || typeof raw.command !== "string" || !raw.command.trim()) {
       return { status: "failed", confirmed: false, message: "ACP 启动配置未配置，未投递" };
@@ -123,29 +196,65 @@ export function createWave2AcpExecutionPort(
     } catch (error) {
       return { status: "failed", confirmed: false, message: `ACP 连接未建立：${messageOf(error)}` };
     }
-    let sessionId: string;
     const cwd = typeof options.cwd === "function" ? options.cwd(input) : options.cwd;
-    try {
-      sessionId = await client.newSession(cwd || raw.cwd || process.cwd());
-    } catch (error) {
-      return { status: "failed", confirmed: false, message: `ACP 会话未创建：${messageOf(error)}` };
+    const workingDir = cwd || raw.cwd || process.cwd();
+    prune();
+    const cacheKey = typeof input.executionId === "string" ? input.executionId.trim() : "";
+    const hit = cacheKey ? sessions.get(cacheKey) : undefined;
+    let sessionId = "";
+    let reused = false;
+    if (hit && hit.client === client && hit.clientKey === client.key) {
+      sessionId = hit.sessionId;
+      reused = true;
+      hit.lastUsedAt = now();
+      sessions.delete(cacheKey);
+      sessions.set(cacheKey, hit);
+    } else if (hit) {
+      sessions.delete(cacheKey);
     }
-    if (input.plan.modelRef) {
+
+    const modelProblem = (sid: string): string | null => {
+      if (!input.plan.modelRef) return null;
       try {
-        const state = client.readModel(sessionId);
-        if (!state || !state.available.includes(input.plan.modelRef)) {
-          return { status: "failed", confirmed: false, message: "ACP 未提供该模型，未投递" };
-        }
+        const state = client.readModel(sid);
+        return !state || !state.available.includes(input.plan.modelRef) ? "ACP 未提供该模型，未投递" : null;
       } catch (error) {
-        return { status: "failed", confirmed: false, message: `ACP 模型不可读：${messageOf(error)}` };
+        return `ACP 模型不可读：${messageOf(error)}`;
+      }
+    };
+    if (!sessionId) {
+      try {
+        sessionId = await client.newSession(workingDir);
+        if (cacheKey) remember(cacheKey, { sessionId, client, clientKey: client.key, lastUsedAt: now() });
+      } catch (error) {
+        return { status: "failed", confirmed: false, message: `ACP 会话未创建：${messageOf(error)}` };
       }
     }
+    const initialModelProblem = modelProblem(sessionId);
+    if (initialModelProblem) return { status: "failed", confirmed: false, message: initialModelProblem };
+    const promptOptions = input.plan.modelRef ? { modelId: input.plan.modelRef } : {};
     let result: { text: string; stopReason: string };
     try {
-      result = await client.prompt(sessionId, input.text,
-        input.plan.modelRef ? { modelId: input.plan.modelRef } : {});
+      result = await client.prompt(sessionId, input.text, promptOptions);
     } catch (error) {
-      return { status: "queued_unconfirmed", confirmed: false, message: `ACP 提示词已发送，结果未确认：${messageOf(error)}` };
+      // A reused ACP session can be invalidated server-side. Rebuild exactly once, then stop.
+      if (!reused || !isMissingAcpSessionError(error)) {
+        return { status: "queued_unconfirmed", confirmed: false, message: `ACP 提示词已发送，结果未确认：${messageOf(error)}` };
+      }
+      sessions.delete(cacheKey);
+      try {
+        sessionId = await client.newSession(workingDir);
+        if (cacheKey) remember(cacheKey, { sessionId, client, clientKey: client.key, lastUsedAt: now() });
+      } catch (rebuildError) {
+        return { status: "failed", confirmed: false, message: `ACP 会话重建未成功：${messageOf(rebuildError)}` };
+      }
+      const retryModelProblem = modelProblem(sessionId);
+      if (retryModelProblem) return { status: "failed", confirmed: false, message: retryModelProblem };
+      try {
+        result = await client.prompt(sessionId, input.text, promptOptions);
+      } catch (retryError) {
+        return { status: "queued_unconfirmed", confirmed: false, message: `ACP 提示词已发送，结果未确认：${messageOf(retryError)}` };
+      }
     }
     const sourceEventId = `acp:${input.executionId}:${input.attempt}`;
     const accepted = (event: TrustedExecutionEvent): boolean => {
@@ -174,7 +283,10 @@ export function createWave2AcpExecutionPort(
       return { status: "running", confirmed: true, claimed: true, sourceEventId: blockedId };
     }
     return { status: "queued_unconfirmed", confirmed: false, message: blockedText };
-  };
+  }) as Wave2AcpExecutionPort;
+  acpExecutionPort.sessionCacheSize = () => sessions.size;
+  acpExecutionPort.clearSessionCache = () => sessions.clear();
+  return acpExecutionPort;
 }
 
 export interface Wave2ExecutionOptions {
@@ -183,6 +295,9 @@ export interface Wave2ExecutionOptions {
   readonly reportEvent?: (event: TrustedExecutionEvent) => unknown;
   readonly pool?: PersistentAcpClientPool;
   readonly poolOptions?: AcpPoolOptions;
+  readonly acpMaxSessions?: number;
+  readonly acpSessionTtlMs?: number;
+  readonly acpNow?: () => number;
   readonly logger?: { warn?(...args: unknown[]): void } | null;
 }
 
@@ -201,14 +316,19 @@ export function createWave2ExecutionPorts(options: Wave2ExecutionOptions = {}): 
         try { options.logger?.warn?.(`[dsh-superfish] ACP 连接需核对（${key}）：${messageOf(error)}`); } catch { /* ignore */ }
       }),
   });
+  const acp = createWave2AcpExecutionPort({
+    pool: acpPool, launch: options.acpLaunch, cwd: options.acpCwd, reportEvent: options.reportEvent,
+    ...(options.acpMaxSessions !== undefined ? { maxSessions: options.acpMaxSessions } : {}),
+    ...(options.acpSessionTtlMs !== undefined ? { sessionTtlMs: options.acpSessionTtlMs } : {}),
+    ...(options.acpNow !== undefined ? { now: options.acpNow } : {}),
+  });
   return {
     n1Execution: {
-      acp: createWave2AcpExecutionPort({
-        pool: acpPool, launch: options.acpLaunch, cwd: options.acpCwd, reportEvent: options.reportEvent,
-      }),
+      acp,
     },
     acpPool,
     async dispose(): Promise<void> {
+      acp.clearSessionCache();
       try { await acpPool.shutdown(); } catch { /* pool teardown is best effort */ }
     },
   };

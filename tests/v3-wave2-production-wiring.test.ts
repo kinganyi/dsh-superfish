@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -8,6 +8,7 @@ import { SuperfishEngine } from "../src/domain/engine.ts";
 import { EffectsOutbox } from "../src/app/effects-outbox.ts";
 import { N1ProjectFollowService, type N1FollowPorts } from "../src/app/projects/n1-project-follow-service.ts";
 import { N1ExecutionBridge, type N1BridgePortInput, type N1BridgePortResult } from "../src/app/orchestration/n1-execution-bridge.ts";
+import { OneSelfService } from "../src/app/one-self/service.ts";
 import { panelAttribution, type PanelRouteDeps } from "../src/host/route-helpers.ts";
 import { createN1ExecutionObserver } from "../src/host/routes/n1-project-routes.ts";
 import { getOrCreateSampleV3Runtime, disposeSampleV3Runtime } from "../src/host/routes/sample-v3-dispatch.ts";
@@ -65,12 +66,13 @@ function promptHost() {
 
 function panelCall(handler: (req: unknown, res: unknown, peer?: unknown) => Promise<void>, method: string, url: string, body?: unknown) {
   let parsed: { ok?: boolean; data?: any; error?: any } | null = null;
+  let httpStatus = 0;
   const res = {
-    writeHead() { return this; }, setHeader() { return this; }, end(text: unknown) {
+    writeHead(code: number) { httpStatus = code; return this; }, setHeader() { return this; }, end(text: unknown) {
       try { parsed = JSON.parse(String(text)); } catch { parsed = null; }
     },
   };
-  return handler({ method, url, body }, res).then(() => parsed);
+  return handler({ method, url, body }, res).then(() => ({ ...(parsed ?? {}), __httpStatus: httpStatus }));
 }
 
 describe("Wave 2 IN-014: shared session notes enter the bot context only when shared", () => {
@@ -130,6 +132,26 @@ describe("Wave 2 IN-014: shared session notes enter the bot context only when sh
     expect(block).toContain("【本会话共享便签】");
     expect(block).toMatch(/另有 \d+ 条未展开/);
     expect(renderSharedNotesSection([])).toBe("");
+  });
+
+  it("production default mode from cordis.patch.yml is bot-only and really injects shared notes", () => {
+    const yml = readFileSync(new URL("../cordis.patch.yml", import.meta.url), "utf8");
+    expect(yml).toMatch(/sharedMemoryInjection:\s*"?bot-only"?/);
+    const { db, engine } = openControl();
+    const s = aSession(engine, "wave2-default-mode");
+    const host = promptHost();
+    const dispose = installSharedMemoryContext({ ctx: host.ctx as never, engine, mode: "bot-only", controlDb: db });
+    try {
+      const entry = host.entries[0]!;
+      const bundle = engine.assembleInjectContext({ botId: s.botId, projectId: null, sessionUid: s.sessionUid, mode: "bot-only" });
+      if (!bundle.ok) throw new Error(bundle.message);
+      const expected = [bundle.data.staticPrefix, bundle.data.dynamicContext].map(x => x.trim()).filter(Boolean).join("\n\n");
+      expect(entry.text({ session: { id: "wave2-default-mode" } })).toBe(expected);
+      addNote(db, "note-default-mode", s.sessionUid, "默认模式共享便签", "默认 bot-only 模式也要能看到", { share: 1 });
+      const after = entry.text({ session: { id: "wave2-default-mode" } });
+      expect(after).toContain("默认模式共享便签");
+      expect(after.startsWith(expected + "\n\n")).toBe(true);
+    } finally { dispose(); }
   });
 });
 
@@ -216,6 +238,63 @@ describe("Wave 2 W1-D: One Self modelPort reads the real DSH LLM stream (never a
       expect(response?.data.messages.at(-1)).toMatchObject({ role: "assistant", text: "链上：走真链路" });
     } finally { disposeSampleV3Runtime(db); }
   });
+
+  it("O2: first request before llm readiness gets 503 MODEL_NOT_CONFIGURED; after llm appears the cached runtime refreshes and succeeds", async () => {
+    const { dir, db, engine } = openControl();
+    let ready = false;
+    const modelPort = vi.fn(async function* (input: { message: string }) {
+      yield { type: "text" as const, text: `晚到模型：${input.message}` };
+    });
+    const handler = createPanelRequestHandler({
+      prefix: "/superfish/api", engine: engine as never, ctx: {}, outbox: new EffectsOutbox(),
+      controlDb: db, dataDir: dir, allowUnauthenticatedLocalOwner: true,
+      sample3Ports: () => (ready ? { modelPort: modelPort as never } : {}),
+    } as never);
+    try {
+      const first = await panelCall(handler, "POST", "/superfish/api/v3/home/chat", { message: "早到了" });
+      expect(first.__httpStatus).toBe(503);
+      expect(first.ok).toBe(false);
+      expect(first.error?.code).toBe("MODEL_NOT_CONFIGURED");
+      ready = true;
+      const second = await panelCall(handler, "POST", "/superfish/api/v3/home/chat", { message: "现在呢" });
+      expect(second.__httpStatus).toBe(200);
+      expect(second.ok).toBe(true);
+      expect(modelPort).toHaveBeenCalledTimes(1);
+      expect(second.data.messages.at(-1)).toMatchObject({ role: "assistant", text: "晚到模型：现在呢", kind: "text" });
+    } finally { disposeSampleV3Runtime(db); }
+  });
+
+  it("Y1: a stream that ends without a finish chunk fails instead of counting as a complete reply", async () => {
+    const { db, engine } = openControl();
+    const llm = { stream: () => (async function* () { yield { type: "text-delta", delta: "半截" }; })() };
+    const port = createWave2OneSelfModelPort({ llm: llm as never,
+      agentDefaultModel: { currentSelection: () => ({ provider: "p", model: "m" }) } as never, engine });
+    await expect((async () => { for await (const _ of port!({ turnId: "t", message: "说完整", preferences: [], signal: new AbortController().signal,
+      surface: "main", history: [] })) { /* drain */ } })()).rejects.toThrow(/llm_finish_missing/);
+    const service = new OneSelfService({ db, modelPort: port! });
+    const view = await service.postChat({ message: "说完整" });
+    expect(view.state).toBe("failed");
+    expect(view.messages.at(-1)).toMatchObject({ role: "assistant", kind: "failed", text: "半截" });
+    service.dispose();
+  });
+
+  it("Y2: real modelPort + real OneSelfService persists the exact concatenated chunk text", async () => {
+    const { db, engine } = openControl();
+    const llm = { stream: vi.fn(() => (async function* () {
+      yield { type: "text-delta", delta: "第一段" };
+      yield { type: "delta", delta: "｜" };
+      yield { type: "text-delta", delta: "第二段" };
+      yield { type: "finish", reason: { kind: "stop" } };
+    })()) };
+    const port = createWave2OneSelfModelPort({ llm: llm as never,
+      agentDefaultModel: { currentSelection: () => ({ provider: "p", model: "m" }) } as never, engine });
+    const service = new OneSelfService({ db, modelPort: port! });
+    const view = await service.postChat({ message: "请看" });
+    expect(view.state).toBe("completed");
+    expect(view.messages.at(-1)).toMatchObject({ role: "assistant", kind: "text", text: "第一段｜第二段" });
+    expect(llm.stream).toHaveBeenCalledTimes(1);
+    service.dispose();
+  });
 });
 
 function acpSeatFixture(adapters: {
@@ -293,6 +372,100 @@ describe("Wave 2 W1-C: ACP execution port stays honest and the due ticker drives
     expect(events[0]).toMatchObject({ executionId: "exec-ok", attempt: 2, sessionUid: "su", route: "acp", kind: "delivery", text: "ACP 成品文本" });
     const rejected = createWave2AcpExecutionPort({ pool, launch, cwd: process.cwd(), reportEvent: () => false });
     expect(await rejected(input)).toMatchObject({ status: "queued_unconfirmed", confirmed: false });
+  });
+
+  it("O1: reuses one ACP session for a commission and its nudge, and isolates different executions", async () => {
+    let next = 0;
+    const client = {
+      key: "conn-1",
+      newSession: vi.fn(async () => `acp-session-${++next}`),
+      readModel: () => null,
+      prompt: vi.fn(async (sid: string, text: string) => ({ text: `${sid}:${text}`, stopReason: "end_turn" })),
+    };
+    const pool = { acquire: vi.fn(async () => client) } as unknown as PersistentAcpClientPool;
+    const port = createWave2AcpExecutionPort({
+      pool, launch: { command: "x", cwd: process.cwd(), permissionPolicy: "reject" },
+      cwd: process.cwd(), reportEvent: () => true,
+    });
+    const job = (executionId: string, kind: "commission" | "nudge", text: string) => ({
+      kind, text, requestId: "n1-x", executionId, attempt: 1,
+      plan: { sessionUid: "su", modelRef: null },
+    } as unknown as N1BridgePortInput);
+    await port(job("exec-1", "commission", "首次"));
+    await port(job("exec-1", "nudge", "催收"));
+    expect(client.newSession).toHaveBeenCalledTimes(1);
+    expect(client.prompt).toHaveBeenCalledTimes(2);
+    expect(client.prompt.mock.calls[0]![0]).toBe("acp-session-1");
+    expect(client.prompt.mock.calls[1]![0]).toBe("acp-session-1");
+    await port(job("exec-2", "commission", "另一任务"));
+    expect(client.newSession).toHaveBeenCalledTimes(2);
+    expect(client.prompt.mock.calls[2]![0]).toBe("acp-session-2");
+    expect(port.sessionCacheSize()).toBe(2);
+  });
+
+  it("O1: bounds the ACP session cache by LRU (maxSessions) and expires idle entries by TTL", async () => {
+    let next = 0;
+    let at = 10_000;
+    const client = {
+      key: "conn-1",
+      newSession: vi.fn(async () => `s-${++next}`),
+      readModel: () => null,
+      prompt: vi.fn(async () => ({ text: "ok", stopReason: "end_turn" })),
+    };
+    const pool = { acquire: vi.fn(async () => client) } as unknown as PersistentAcpClientPool;
+    const port = createWave2AcpExecutionPort({ pool, launch: { command: "x", cwd: process.cwd(), permissionPolicy: "reject" },
+      cwd: process.cwd(), reportEvent: () => true, maxSessions: 2, sessionTtlMs: 1_000, now: () => at });
+    const job = (executionId: string) => ({ kind: "commission", text: "x", requestId: "r", executionId, attempt: 1,
+      plan: { sessionUid: "su", modelRef: null } } as unknown as N1BridgePortInput);
+    for (const id of ["e1", "e2", "e3"]) await port(job(id));
+    expect(port.sessionCacheSize()).toBe(2);
+    expect(client.newSession).toHaveBeenCalledTimes(3);
+    await port(job("e1")); // e1 was LRU-evicted when e3 was inserted
+    expect(client.newSession).toHaveBeenCalledTimes(4);
+    at += 1_001;
+    await port(job("e1")); // all idle entries expired
+    expect(client.newSession).toHaveBeenCalledTimes(5);
+    expect(port.sessionCacheSize()).toBe(1);
+  });
+
+  it("O1: a reused-session invalid error rebuilds exactly once and never loops", async () => {
+    let next = 0;
+    const invalid = new Set<string>();
+    const client = {
+      key: "conn-1",
+      newSession: vi.fn(async () => `s-${++next}`),
+      readModel: () => null,
+      prompt: vi.fn(async (sid: string) => {
+        if (invalid.has(sid)) throw new Error("Unknown ACP session");
+        return { text: "ok", stopReason: "end_turn" };
+      }),
+    };
+    const pool = { acquire: vi.fn(async () => client) } as unknown as PersistentAcpClientPool;
+    const port = createWave2AcpExecutionPort({ pool, launch: { command: "x", cwd: process.cwd(), permissionPolicy: "reject" },
+      cwd: process.cwd(), reportEvent: () => true });
+    const job = { kind: "commission", text: "x", requestId: "r", executionId: "exec-retry", attempt: 1,
+      plan: { sessionUid: "su", modelRef: null } } as unknown as N1BridgePortInput;
+    expect((await port(job)).status).toBe("running");
+    expect(client.newSession).toHaveBeenCalledTimes(1);
+    invalid.add("s-1");
+    expect((await port(job)).status).toBe("running"); // reused s-1 -> rebuild s-2 -> succeeds
+    expect(client.newSession).toHaveBeenCalledTimes(2);
+    invalid.add("s-2"); invalid.add("s-3");
+    expect((await port(job)).status).toBe("queued_unconfirmed"); // second failure: no third newSession
+    expect(client.newSession).toHaveBeenCalledTimes(3);
+  });
+
+  it("O1: createWave2ExecutionPorts.dispose clears the ACP session cache", async () => {
+    const client = { key: "conn-1", newSession: vi.fn(async () => "s-1"), readModel: () => null,
+      prompt: vi.fn(async () => ({ text: "ok", stopReason: "end_turn" })) };
+    const pool = { acquire: vi.fn(async () => client), shutdown: vi.fn(async () => {}) } as unknown as PersistentAcpClientPool;
+    const execution = createWave2ExecutionPorts({ pool, acpLaunch: { command: "x", cwd: process.cwd(), permissionPolicy: "reject" }, acpCwd: process.cwd(), reportEvent: () => true });
+    const acp = execution.n1Execution.acp as unknown as { (i: unknown): Promise<N1BridgePortResult>; sessionCacheSize(): number };
+    await acp({ kind: "commission", text: "x", requestId: "r", executionId: "exec-dispose", attempt: 1, plan: { sessionUid: "su", modelRef: null } });
+    expect(acp.sessionCacheSize()).toBe(1);
+    await execution.dispose();
+    expect(acp.sessionCacheSize()).toBe(0);
+    expect(pool.shutdown).toHaveBeenCalledTimes(1);
   });
 
   it("drives observer.collectDue from the single-flight ticker on a real DB without unhandled errors", async () => {

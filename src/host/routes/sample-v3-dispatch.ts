@@ -87,14 +87,28 @@ export interface SampleV3Runtime {
 }
 
 const runtimeByDb = new WeakMap<SqlDatabase, SampleV3Runtime>();
+/** Whether the runtime was built with a model port (O2 cache-refresh evidence). */
+const runtimeHasModelPort = new WeakMap<SampleV3Runtime, boolean>();
 
 /**
  * One shared sample-v3 runtime per control DB instance: idempotent schema bootstrap +
  * the three sample runtimes/handlers. No seed data is ever written here.
  */
 export function getOrCreateSampleV3Runtime(options: SampleV3RuntimeOptions): SampleV3Runtime {
-  const cached = runtimeByDb.get(options.db);
-  if (cached) return cached;
+  let cached = runtimeByDb.get(options.db);
+  if (cached) {
+    // O2: the first /v3 request can arrive before the lazy `llm` service is mounted. A runtime
+    // built without a modelPort must not pin the home chat to MODEL_NOT_CONFIGURED forever;
+    // when a later request can supply one, dispose the old instance and rebuild synchronously
+    // (this factory is fully sync, so concurrent first creation cannot interleave).
+    if (options.modelPort !== undefined && runtimeHasModelPort.get(cached) !== true) {
+      try { cached.dispose(); } catch { /* ignore */ }
+      runtimeByDb.delete(options.db);
+      cached = undefined;
+    } else {
+      return cached;
+    }
+  }
 
   ensureArtifactSampleSchema(options.db);
   ensureSample2Schema(options.db);
@@ -147,10 +161,11 @@ export function getOrCreateSampleV3Runtime(options: SampleV3RuntimeOptions): Sam
       } catch {
         /* ignore close errors */
       }
-      runtimeByDb.delete(options.db);
+      if (runtimeByDb.get(options.db)?.sample3 === sample3) runtimeByDb.delete(options.db);
     },
   };
   runtimeByDb.set(options.db, runtime);
+  runtimeHasModelPort.set(runtime, options.modelPort !== undefined);
   return runtime;
 }
 
