@@ -233,6 +233,10 @@ function ledgerFixture(installLedger = true) {
   mkdirSync(root); writeFileSync(path, "abcdef");
   const db = openSqlite(":memory:"); cleanups.push(() => db.close());
   ensureMigrations(db, "control");
+  if (!installLedger) {
+    // 0079 正式迁移后新库默认已建快照表，本负向夹具显式移除两表以专测未迁移预览环境的 503 ARTIFACT_LEDGER_NOT_READY 分支。
+    db.exec("DROP TABLE IF EXISTS sf_artifact_annotations; DROP TABLE IF EXISTS sf_artifact_snapshots;");
+  }
   if (installLedger) { ensureArtifactLedgerSchema(db); ensureArtifactLedgerSchema(db); }
   db.prepare("INSERT INTO sf_projects(project_id,key,name,type,root_path,created_at,updated_at) VALUES ('p','k','n','code',?,'t','t')").run(root);
   db.exec("INSERT INTO sf_outcome_requests(outcome_id,project_id,name,spec,original_spec,created_at,updated_at) VALUES ('o','p','n','s','s','t','t')");

@@ -61,6 +61,7 @@ import { getOrCreateSampleV3Runtime, handleSampleV3Request } from "./routes/samp
 import { handleN1ProjectRoutes } from "./routes/n1-project-routes.ts";
 import { handleN1KnowledgeBotRoutes } from "./routes/n1-knowledge-bot-routes.ts";
 import { handleN1FileStream } from "./routes/n1-file-stream.ts";
+import { handleN1ArtifactLedgerRoutes } from "./routes/n1-artifact-ledger-routes.ts";
 
 export {
   DEFAULT_PANEL_API_PREFIX,
@@ -84,6 +85,7 @@ type DomainRouteHandler = (rctx: RouteContext) => Promise<boolean>;
 
 const DOMAIN_ROUTES: readonly DomainRouteHandler[] = [
   handleN1FileStream,
+  handleN1ArtifactLedgerRoutes,
   handleN1ProjectRoutes,
   handleN1KnowledgeBotRoutes,
   tryHandleLibraryRoutes,
