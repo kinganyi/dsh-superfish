@@ -2,7 +2,8 @@
  * 「旁观」窗窗口状态管理器：纯 TS、无 DOM 依赖，可直接在 Node 单测。
  *
  * - 窗口最多 4 个；重复 open 只提到最前，绝不重复 retain / 不重复开窗。
- * - sessions.retain(...) → reference.ready → binding.eventSource.subscribe(...)
+ * - 每次 open/retry 重新解析最新的 sessions 服务（可为 ctx.sessions 或 ctx.get('sessions')）。
+ * - 每次 retain 是一个独立的 attempt：迟到的 ready 只碰自己的 ref，绝不影响新 attempt。
  * - 未 ready 就 close：随后 then 到达也会立即（且恰好一次）release，绝不订阅。
  * - 任何窗口操作都产出新的不可变 snapshot，供 React useSyncExternalStore 消费。
  */
@@ -30,6 +31,8 @@ export interface SpectateViewport {
 
 export interface SpectateManagerOptions {
   readonly sessions?: SpectateSessionsLike;
+  /** 每次 open/retry 时调用，返回当时最新的会话服务（可应对延迟就绪或服务替换）。 */
+  readonly resolveSessions?: () => SpectateSessionsLike | undefined;
   readonly viewport?: () => SpectateViewport;
   readonly now?: () => number;
 }
@@ -39,14 +42,19 @@ export interface SpectateSendResult {
   readonly message: string;
 }
 
-interface WindowRecord {
-  state: SpectateWindowState;
-  ref?: SpectateReferenceLike;
+/** 一次 sessions.retain 的独立所有权记录：旧 attempt 的迟到回调碰不到新 attempt。 */
+interface RetentionAttempt {
+  readonly token: number;
+  readonly ref: SpectateReferenceLike;
+  released: boolean;
   binding?: SpectateBindingLike;
   unsubscribe?: () => void;
-  released: boolean;
+}
+
+interface WindowRecord {
+  state: SpectateWindowState;
+  attempt?: RetentionAttempt;
   closed: boolean;
-  token: number;
 }
 
 function defaultViewport(): SpectateViewport {
@@ -68,14 +76,48 @@ function errorText(error: unknown): string {
   return '未知错误';
 }
 
-function failedPromptMessage(result: unknown): string | null {
-  if (result === null || result === undefined || typeof result !== 'object') return null;
-  const record = result as { ok?: unknown; error?: unknown };
-  if (record.ok === false || (record.error !== undefined && record.error !== null && record.error !== '')) {
-    const detail = record.error === undefined ? '' : errorText(record.error);
-    return detail && detail !== '未知错误' ? `投递失败：${detail}` : '投递失败，请稍后再试';
+function asRecord(value: unknown): Record<string, unknown> {
+  return typeof value === 'object' && value !== null ? (value as Record<string, unknown>) : {};
+}
+
+function detailText(value: unknown): string {
+  if (typeof value === 'string') return value;
+  if (value && typeof value === 'object') {
+    const record = value as Record<string, unknown>;
+    for (const key of ['message', 'reason', 'code', 'detail']) {
+      if (typeof record[key] === 'string' && (record[key] as string).length > 0) return record[key] as string;
+    }
   }
-  return null;
+  return '';
+}
+
+function firstDetail(...values: unknown[]): string {
+  for (const value of values) {
+    const text = detailText(value);
+    if (text.length > 0) return text;
+  }
+  return '';
+}
+
+/**
+ * 解释 sessions.prompt() 的返回值。只有内层 value.accepted === true 才算投递成功；
+ * accepted === false 或结构未知一律不算成功（错误详情原文展示）。
+ */
+export function interpretSpectatePromptResult(result: unknown, mode: 'queue' | 'steer'): SpectateSendResult {
+  const success = mode === 'queue' ? '已投递给伙伴（排队发送）' : '已投递给伙伴（插话提示）';
+  if (result !== null && typeof result === 'object') {
+    const record = result as Record<string, unknown>;
+    const value = asRecord(record.value);
+    if (record.ok === true && value.accepted === true) return { ok: true, message: success };
+    if (value.accepted === false || record.ok === false || (record.error !== undefined && record.error !== null && record.error !== '')) {
+      const detail = firstDetail(value.reason, value.error, value.message, record.error, record.reason, record.message);
+      return {
+        ok: false,
+        message: detail.length > 0 ? `发送未受理：${detail}` : '发送未受理，请稍后再试',
+      };
+    }
+  }
+  return { ok: false, message: '未确认投递：返回结果不明确，请稍后再试' };
 }
 
 export class SpectateManager {
@@ -107,6 +149,18 @@ export class SpectateManager {
     return this.records.get(sessionId)?.state;
   }
 
+  /** 每次 open/retry 都重新解析：不缓存启动时的 undefined 或旧服务引用。 */
+  private currentSessions(): SpectateSessionsLike | undefined {
+    try {
+      const resolved = this.options.resolveSessions?.();
+      if (resolved && typeof (resolved as { retain?: unknown }).retain === 'function') return resolved;
+    } catch {
+      // fall through to the static option
+    }
+    const direct = this.options.sessions;
+    return direct && typeof (direct as { retain?: unknown }).retain === 'function' ? direct : undefined;
+  }
+
   private emit(): void {
     const windows = [...this.records.values()]
       .map((record) => record.state)
@@ -127,15 +181,33 @@ export class SpectateManager {
     this.emit();
   }
 
-  private releaseRecord(record: WindowRecord): void {
-    if (record.released) return;
-    record.released = true;
+  private releaseAttempt(attempt: RetentionAttempt): void {
+    if (attempt.released) return;
+    attempt.released = true;
+    attempt.binding = undefined;
     try {
-      record.ref?.release();
+      attempt.ref.release();
     } catch {
       // Release is best effort; the window is already gone from the user's view.
     }
-    record.ref = undefined;
+  }
+
+  private detachAttempt(attempt: RetentionAttempt | undefined): void {
+    if (!attempt) return;
+    if (attempt.unsubscribe) {
+      try {
+        attempt.unsubscribe();
+      } catch {
+        // ignore a host subscription already torn down
+      }
+      attempt.unsubscribe = undefined;
+    }
+    attempt.binding = undefined;
+    this.releaseAttempt(attempt);
+  }
+
+  private isCurrentAttempt(record: WindowRecord, attempt: RetentionAttempt): boolean {
+    return !record.closed && this.records.get(record.state.sessionId) === record && record.attempt === attempt;
   }
 
   private clampPosition(x: number, y: number, width: number, height: number): { x: number; y: number } {
@@ -164,7 +236,8 @@ export class SpectateManager {
     const slot = this.openSeq % 4;
     this.openSeq += 1;
     const position = this.clampPosition(120 + slot * 36, 100 + slot * 36, SPECTATE_WINDOW_WIDTH, SPECTATE_WINDOW_HEIGHT);
-    const initialStatus: SpectateStatus = this.options.sessions
+    const sessionsReady = this.currentSessions() !== undefined;
+    const initialStatus: SpectateStatus = sessionsReady
       ? { phase: 'unknown', label: '正在读取…' }
       : { phase: 'unknown', label: '会话观察服务尚未就绪' };
     const record: WindowRecord = {
@@ -179,8 +252,8 @@ export class SpectateManager {
         collapsed: false,
         pinned: false,
         follow: true,
-        loadState: this.options.sessions ? 'loading' : 'unavailable',
-        errorMessage: this.options.sessions ? null : '会话观察服务尚未就绪，请稍后重试',
+        loadState: sessionsReady ? 'loading' : 'unavailable',
+        errorMessage: sessionsReady ? null : '会话观察服务尚未就绪，请稍后重试',
         blocks: [],
         status: initialStatus,
         revision: 0,
@@ -188,9 +261,7 @@ export class SpectateManager {
         sendReceipt: null,
         sendReceiptOk: null,
       },
-      released: false,
       closed: false,
-      token: 0,
     };
     this.records.set(sessionId, record);
     this.emit();
@@ -199,7 +270,7 @@ export class SpectateManager {
   }
 
   private attach(record: WindowRecord): void {
-    const sessions = this.options.sessions;
+    const sessions = this.currentSessions();
     if (!sessions) {
       this.update(record, {
         loadState: 'unavailable',
@@ -208,8 +279,6 @@ export class SpectateManager {
       });
       return;
     }
-    const token = ++this.tokenSeq;
-    record.token = token;
     let ref: SpectateReferenceLike;
     try {
       ref = sessions.retain(record.state.sessionId, { source: 'superfishSpectate' });
@@ -221,28 +290,27 @@ export class SpectateManager {
       });
       return;
     }
-    record.ref = ref;
-    record.released = false;
+    const attempt: RetentionAttempt = { token: ++this.tokenSeq, ref, released: false };
+    record.attempt = attempt;
     try {
       void Promise.resolve(ref.ready).then(
-        (binding) => this.handleReady(record, token, binding),
-        (error) => this.handleReadyError(record, token, error),
+        (binding) => this.handleReady(record, attempt, binding),
+        (error) => this.handleReadyError(record, attempt, error),
       );
     } catch (error) {
-      record.released = false;
-      this.handleReadyError(record, token, error);
+      this.handleReadyError(record, attempt, error);
     }
   }
 
-  private handleReady(record: WindowRecord, token: number, binding: SpectateBindingLike): void {
-    if (record.closed || record.token !== token || this.records.get(record.state.sessionId) !== record) {
-      this.releaseRecord(record);
+  private handleReady(record: WindowRecord, attempt: RetentionAttempt, binding: SpectateBindingLike): void {
+    if (!this.isCurrentAttempt(record, attempt)) {
+      this.detachAttempt(attempt);
       return;
     }
     try {
-      record.binding = binding;
+      attempt.binding = binding;
       const source = binding.eventSource;
-      record.unsubscribe = source.subscribe(() => this.refresh(record, token));
+      attempt.unsubscribe = source.subscribe(() => this.refresh(record, attempt));
       const projection = projectEntries(source.getSnapshot().entries);
       record.state = {
         ...record.state,
@@ -254,16 +322,17 @@ export class SpectateManager {
       };
       this.emit();
     } catch (error) {
-      this.handleReadyError(record, token, error);
+      this.detachAttempt(attempt);
+      this.handleReadyError(record, attempt, error);
     }
   }
 
-  private handleReadyError(record: WindowRecord, token: number, error: unknown): void {
-    if (record.closed || record.token !== token || this.records.get(record.state.sessionId) !== record) {
-      this.releaseRecord(record);
+  private handleReadyError(record: WindowRecord, attempt: RetentionAttempt, error: unknown): void {
+    if (!this.isCurrentAttempt(record, attempt)) {
+      this.detachAttempt(attempt);
       return;
     }
-    this.releaseRecord(record);
+    this.detachAttempt(attempt);
     this.update(record, {
       loadState: 'error',
       errorMessage: `读取会话失败：${errorText(error)}`,
@@ -271,10 +340,10 @@ export class SpectateManager {
     });
   }
 
-  private refresh(record: WindowRecord, token: number): void {
-    if (record.closed || record.token !== token) return;
+  private refresh(record: WindowRecord, attempt: RetentionAttempt): void {
+    if (record.closed || record.attempt !== attempt || this.records.get(record.state.sessionId) !== record) return;
     try {
-      const snapshot = record.binding?.eventSource.getSnapshot();
+      const snapshot = attempt.binding?.eventSource.getSnapshot();
       if (!snapshot) return;
       const projection = projectEntries(snapshot.entries);
       record.state = {
@@ -289,26 +358,18 @@ export class SpectateManager {
     }
   }
 
-  /** 读取失败 / 服务未就绪后的重试。 */
+  /** 读取失败 / 服务未就绪后的重试：先彻底断开旧 attempt，再按最新服务重新 retain。 */
   retry(sessionId: string): void {
     const record = this.records.get(sessionId);
     if (!record) return;
-    if (record.unsubscribe) {
-      try {
-        record.unsubscribe();
-      } catch {
-        // ignore
-      }
-      record.unsubscribe = undefined;
-    }
-    this.releaseRecord(record);
-    record.binding = undefined;
-    record.released = false;
+    this.detachAttempt(record.attempt);
+    record.attempt = undefined;
+    const sessionsReady = this.currentSessions() !== undefined;
     record.state = {
       ...record.state,
-      loadState: this.options.sessions ? 'loading' : 'unavailable',
-      errorMessage: this.options.sessions ? null : '会话观察服务尚未就绪，请稍后重试',
-      status: { phase: 'unknown', label: this.options.sessions ? '正在读取…' : '会话观察服务尚未就绪' },
+      loadState: sessionsReady ? 'loading' : 'unavailable',
+      errorMessage: sessionsReady ? null : '会话观察服务尚未就绪，请稍后重试',
+      status: { phase: 'unknown', label: sessionsReady ? '正在读取…' : '会话观察服务尚未就绪' },
       revision: record.state.revision + 1,
     };
     this.emit();
@@ -320,15 +381,8 @@ export class SpectateManager {
     if (!record) return;
     this.records.delete(sessionId);
     record.closed = true;
-    if (record.unsubscribe) {
-      try {
-        record.unsubscribe();
-      } catch {
-        // ignore
-      }
-      record.unsubscribe = undefined;
-    }
-    this.releaseRecord(record);
+    this.detachAttempt(record.attempt);
+    record.attempt = undefined;
     this.emit();
   }
 
@@ -362,32 +416,34 @@ export class SpectateManager {
     this.update(record, { follow: follow === undefined ? !record.state.follow : follow });
   }
 
+  private failSend(record: WindowRecord, message: string): SpectateSendResult {
+    this.update(record, { sendReceipt: message, sendReceiptOk: false });
+    return { ok: false, message };
+  }
+
   /** 「递句话」：同一窗口同时只允许一个在途发送，防双击连发。 */
   async sendNote(sessionId: string, text: string, mode: 'queue' | 'steer' = 'queue'): Promise<SpectateSendResult> {
     const record = this.records.get(sessionId);
     if (!record) return { ok: false, message: '这个旁观窗口已经关闭了' };
     const trimmed = text.trim();
-    if (trimmed.length === 0) return { ok: false, message: '先写一句想递的话' };
-    if (trimmed.length > 2000) return { ok: false, message: '一次最多 2000 字，请精简后再发' };
-    if (record.state.sending) return { ok: false, message: '上一条还在投递中，请稍候' };
-    if (record.state.loadState !== 'ready' || !record.binding) {
-      return { ok: false, message: '会话还在连接，稍后再试' };
+    if (trimmed.length === 0) return this.failSend(record, '先写一句想递的话');
+    if (trimmed.length > 2000) return this.failSend(record, '一次最多 2000 字，请精简后再发');
+    if (record.state.sending) return this.failSend(record, '上一条还在投递中，请稍候');
+    if (record.state.loadState !== 'ready' || !record.attempt?.binding) {
+      return this.failSend(record, '会话还在连接，稍后再试');
     }
     this.update(record, { sending: true, sendReceipt: null, sendReceiptOk: null });
     let outcome: SpectateSendResult;
     try {
       const suffix = Math.random().toString(36).slice(2, 8);
       const requestId = `spectate-${this.options.now ? this.options.now() : Date.now()}-${suffix}`;
-      const result = await record.binding.session.prompt(
+      const result = await record.attempt.binding.session.prompt(
         [{ type: 'text', text: trimmed }],
         mode,
         undefined,
         requestId,
       );
-      const failure = failedPromptMessage(result);
-      outcome = failure
-        ? { ok: false, message: failure }
-        : { ok: true, message: mode === 'queue' ? '已投递给伙伴（排队发送）' : '已投递给伙伴（插话提示）' };
+      outcome = interpretSpectatePromptResult(result, mode);
     } catch (error) {
       outcome = { ok: false, message: `投递没有成功：${errorText(error)}` };
     }
@@ -407,15 +463,8 @@ export class SpectateManager {
     this.disposed = true;
     for (const record of this.records.values()) {
       record.closed = true;
-      if (record.unsubscribe) {
-        try {
-          record.unsubscribe();
-        } catch {
-          // ignore
-        }
-        record.unsubscribe = undefined;
-      }
-      this.releaseRecord(record);
+      this.detachAttempt(record.attempt);
+      record.attempt = undefined;
     }
     this.records.clear();
     this.emit();

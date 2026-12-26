@@ -169,6 +169,8 @@ export interface SpectateSlotsPort {
 
 export interface SpectateClientContext {
   slots: SpectateSlotsPort;
+  /** DSH 客户端在 ctx 上直接暴露的会话服务（与 ctx.get('sessions') 同一对象）。 */
+  sessions?: SpectateSessionsLike;
   get?(name: string): unknown;
   effect?(callback: () => (() => void) | void, label?: string): void;
 }

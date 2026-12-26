@@ -15,16 +15,16 @@ import { SpectateRowButton, type SpectateRowOwnerProps } from './RowAction.tsx';
 import { SpectateOverlayHost } from './SpectateWindows.tsx';
 import type { SpectateApplyOptions, SpectateClientContext, SpectateSessionsLike } from './types.ts';
 
-export interface SpectateApplyHandle {
-  readonly dispose: () => void;
-}
-
+/** 读最新会话服务：优先 ctx.sessions，兼容 ctx.get('sessions') 回退。不得缓存旧值。 */
 function resolveSessions(ctx: SpectateClientContext): SpectateSessionsLike | undefined {
   try {
-    if (typeof ctx.get !== 'function') return undefined;
-    const candidate = ctx.get('sessions');
-    if (candidate && typeof (candidate as { retain?: unknown }).retain === 'function') {
-      return candidate as SpectateSessionsLike;
+    const direct = ctx.sessions;
+    if (direct && typeof (direct as { retain?: unknown }).retain === 'function') return direct;
+    if (typeof ctx.get === 'function') {
+      const candidate = ctx.get('sessions');
+      if (candidate && typeof (candidate as { retain?: unknown }).retain === 'function') {
+        return candidate as SpectateSessionsLike;
+      }
     }
   } catch {
     // Optional service lookup must never block slot registration.
@@ -39,7 +39,8 @@ function resolveSessions(ctx: SpectateClientContext): SpectateSessionsLike | und
  * @returns cleanup：取消全部槽位注册并释放所有会话引用
  */
 export function applySpectate(ctx: SpectateClientContext, options: SpectateApplyOptions = {}): () => void {
-  const manager: SpectateManager = createSpectateManager({ sessions: resolveSessions(ctx) });
+  // Resolve lazily on every open/retry: the sessions service can arrive after applySpectate.
+  const manager: SpectateManager = createSpectateManager({ resolveSessions: () => resolveSessions(ctx) });
   const disposers: Array<() => void> = [];
   let disposed = false;
 
@@ -50,8 +51,9 @@ export function applySpectate(ctx: SpectateClientContext, options: SpectateApply
         registered = ctx.slots.register(registration, component);
         return registered;
       });
+      // 只保留 inject 的返回这一层清理：它已经覆盖 register 的注销。只有它缺席才用 register 的。
       if (typeof returned === 'function') disposers.push(returned);
-      if (typeof registered === 'function' && registered !== returned) disposers.push(registered);
+      else if (typeof registered === 'function') disposers.push(registered);
     } catch {
       // A missing optional slot must not break the rest of the SuperFish client.
     }
@@ -96,7 +98,7 @@ export function applySpectate(ctx: SpectateClientContext, options: SpectateApply
 }
 
 export { SpectateManager, createSpectateManager } from './manager.ts';
-export { projectEntries, redactSpectateText } from './reducer.ts';
+export { projectEntries } from './reducer.ts';
 export { SpectateRowButton } from './RowAction.tsx';
 export { SpectateOverlayHost, SpectateWindow } from './SpectateWindows.tsx';
 export type {

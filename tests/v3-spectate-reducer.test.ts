@@ -3,11 +3,13 @@ import { describe, expect, it } from 'vitest';
 import {
   MAX_SPECTATE_BLOCKS,
   projectEntries,
-  redactSpectateText,
   SPECTATE_TRUNCATED_NOTICE_TEXT,
   truncateSpectateSummary,
 } from '../src/client/spectate/reducer.ts';
-import type { SpectateEntryLike } from '../src/client/spectate/types.ts';
+import type { SpectateBlock, SpectateEntryLike } from '../src/client/spectate/types.ts';
+
+const isStreamingBlock = (block: SpectateBlock): boolean =>
+  (block.kind === 'assistant' || block.kind === 'reasoning') && block.streaming;
 
 let seq = 0;
 
@@ -53,7 +55,7 @@ describe('projectEntries 流式投影', () => {
     const assistants = settled.blocks.filter((block) => block.kind === 'assistant');
     expect(assistants).toHaveLength(1);
     expect(assistants[0]).toMatchObject({ kind: 'assistant', text: '你好吗！', streaming: false });
-    expect(settled.blocks.some((block) => block.streaming === true)).toBe(false);
+    expect(settled.blocks.some(isStreamingBlock)).toBe(false);
   });
 
   it('reasoning-delta 归入 reasoning 块；tool/call 与 tool/result 配对为 running → ok / error', () => {
@@ -133,37 +135,123 @@ describe('projectEntries 流式投影', () => {
     });
     const projection = projectEntries([human, injected]);
     expect(projection.blocks[0]).toMatchObject({ kind: 'user', text: '请继续' });
-    expect(projection.blocks[0].isContextNote).toBeUndefined();
+    expect(projection.blocks[0]).not.toHaveProperty('isContextNote');
     expect(projection.blocks[1]).toMatchObject({ kind: 'user', isContextNote: true });
+  });
+
+  it('O4 同 turn/step 的 assistant/message 之后迟到的 transient 分片被过滤，不重复正文', () => {
+    const message = event('assistant/message', {
+      turn: 1,
+      step: 1,
+      message: { id: 'm-late', content: [{ type: 'text', text: '正式正文' }] },
+    });
+    const projection = projectEntries([message, transient({ type: 'text-delta', index: 0, text: '迟到的分片' }, 'late-attempt')]);
+    const assistants = projection.blocks.filter((block) => block.kind === 'assistant');
+    expect(assistants).toHaveLength(1);
+    expect(assistants[0]).toMatchObject({ kind: 'assistant', text: '正式正文', streaming: false });
+    expect(JSON.stringify(projection.blocks)).not.toContain('迟到的分片');
+
+    const afterEnd = projectEntries([
+      event('turn/start', { turn: 1 }),
+      message,
+      event('turn/end', { turn: 1, reason: { kind: 'completed' } }),
+      transient({ type: 'text-delta', index: 0, text: '收尾后的迟到分片' }, 'late-attempt-2'),
+    ]);
+    expect(afterEnd.blocks.filter((block) => block.kind === 'assistant')).toHaveLength(1);
+    expect(JSON.stringify(afterEnd.blocks)).not.toContain('收尾后的迟到分片');
+  });
+
+  it('Y3 tool-call-delta 的「正在准备」提示在正式 tool/call 或回合结束时清除', () => {
+    const prep = transient(
+      { type: 'tool-call-delta', index: 0, id: 'call-y3', name: 'read_file', argumentsDelta: '{"path":"a"}' },
+      'prep-attempt',
+    );
+    const whilePrep = projectEntries([prep]);
+    expect(whilePrep.status.phase).toBe('tool');
+    expect(JSON.stringify(whilePrep.blocks)).toContain('正在准备工具调用');
+
+    const afterCall = projectEntries([
+      prep,
+      event('tool/call', { turn: 1, step: 1, callId: 'call-y3', name: 'read_file', arguments: '{"path":"a"}' }),
+    ]);
+    expect(JSON.stringify(afterCall.blocks)).not.toContain('正在准备工具调用');
+    expect(afterCall.blocks.some((block) => block.kind === 'tool' && block.status === 'running')).toBe(true);
+
+    const afterEnd = projectEntries([prep, event('turn/end', { turn: 1, reason: { kind: 'completed' } })]);
+    expect(JSON.stringify(afterEnd.blocks)).not.toContain('正在准备工具调用');
+    expect(afterEnd.status.phase).toBe('idle');
   });
 });
 
-describe('redactSpectateText 脱敏', () => {
-  it('遮蔽 Bearer、sk- 与 JSON 密码值，原文不出现在输出里', () => {
-    const bearer = redactSpectateText('Authorization: Bearer abcdefghijk');
-    expect(bearer).not.toContain('abcdefghijk');
-    expect(bearer).toContain('已脱敏');
+describe('展示原文保真（owner IN-018）', () => {
+  it('含 password / sk- / Bearer / JSON secret 的工具参数与结果逐字原样保留', () => {
+    const rawArgs = '{"password":"abc","token":"sk-1234567890abcdef","note":"Bearer abcdefghijk"}';
+    const call = event('tool/call', { turn: 1, step: 1, callId: 'c-fidelity', name: 'x', arguments: rawArgs });
+    const toolBlock = projectEntries([call]).blocks.find((block) => block.kind === 'tool');
+    if (!toolBlock || toolBlock.kind !== 'tool') throw new Error('missing tool block');
+    expect(toolBlock.argsSummary).toBe(rawArgs);
+    expect(toolBlock.argsSummary).toContain('"password":"abc"');
+    expect(toolBlock.argsSummary).toContain('sk-1234567890abcdef');
+    expect(toolBlock.argsSummary).toContain('Bearer abcdefghijk');
 
-    const sk = redactSpectateText('key sk-1234567890abcdef end');
-    expect(sk).not.toContain('1234567890abcdef');
-    expect(sk).toContain('已脱敏');
-
-    const json = redactSpectateText('{"password":"mypw","api_key":"api_value_123"}');
-    expect(json).toContain('"password":"〔已脱敏〕"');
-    expect(json.indexOf('mypw')).toBe(-1);
-    expect(json.indexOf('api_value_123')).toBe(-1);
-
-    const hex = redactSpectateText('id=0123456789abcdef0123456789abcdef');
-    expect(hex).not.toContain('0123456789abcdef0123456789abcdef');
+    const rawResult = '工具返回 password="abc" 且 sk-1234567890abcdef 与 Bearer abcdefghijk';
+    const result = event('tool/result', {
+      turn: 1,
+      step: 1,
+      message: { toolCallId: 'c-fidelity', content: [{ type: 'text', text: rawResult }] },
+    });
+    const withResult = projectEntries([call, result]).blocks.find((block) => block.kind === 'tool');
+    if (!withResult || withResult.kind !== 'tool') throw new Error('missing result block');
+    expect(withResult.resultSummary).toBe(rawResult);
   });
 
-  it('超长 argsSummary ≤160 字、resultSummary ≤300 字，且先脱敏再截断', () => {
-    const hugeArgs = JSON.stringify({ note: 'a'.repeat(500), token: 'verysecretvalue123' });
+  it('流式正文（含跨 chunk 拼接）、思考、正式消息、用户消息、错误详情逐字保真', () => {
+    const streamed = projectEntries([
+      transient({ type: 'text-delta', index: 0, text: '前缀 sk-12345' }),
+      transient({ type: 'text-delta', index: 0, text: '67890abcdef 后缀' }),
+    ]);
+    const assistant = streamed.blocks.find((block) => block.kind === 'assistant');
+    expect(assistant && assistant.kind === 'assistant' ? assistant.text : '').toBe('前缀 sk-1234567890abcdef 后缀');
+
+    const reasoned = projectEntries([transient({ type: 'reasoning-delta', index: 0, text: '思考 Bearer abcdefghijk 原文' })]);
+    const reasoningBlock = reasoned.blocks.find((block) => block.kind === 'reasoning');
+    expect(reasoningBlock && reasoningBlock.kind === 'reasoning' ? reasoningBlock.text : '').toBe('思考 Bearer abcdefghijk 原文');
+
+    const formalText = '正式回复 api_key="formal_secret_value" password="abc"';
+    const formal = projectEntries([
+      event('assistant/message', { turn: 1, step: 1, message: { id: 'mr', content: [{ type: 'text', text: formalText }] } }),
+    ]);
+    const formalBlock = formal.blocks.find((block) => block.kind === 'assistant');
+    expect(formalBlock && formalBlock.kind === 'assistant' ? formalBlock.text : '').toBe(formalText);
+
+    const errorDetail = "请求失败 token='supersecret' password=\"abc\"";
+    const errored = projectEntries([event('turn/end', { turn: 1, reason: { kind: 'error', error: { message: errorDetail } } })]);
+    const erroredNotice = errored.blocks.find((block) => block.kind === 'notice');
+    expect(erroredNotice && erroredNotice.kind === 'notice' ? erroredNotice.text : '').toContain(errorDetail);
+
+    const userText = 'password="userpass" sk-1234567890abcdef';
+    const userBlock = projectEntries([
+      event('user/message', { id: 'u9', content: [{ type: 'text', text: userText }], source: { kind: 'user' } }),
+    ]).blocks[0];
+    expect(userBlock.kind === 'user' ? userBlock.text : '').toBe(userText);
+  });
+
+  it('超长 argsSummary ≤160 字、resultSummary ≤300 字，截断只切原文不替换字符', () => {
+    const visibleToken = 'verysecretvalue123';
+    const hugeArgs = JSON.stringify({ token: visibleToken, note: 'a'.repeat(500) });
     const call = event('tool/call', { turn: 1, step: 1, callId: 'c2', name: 'x', arguments: hugeArgs });
     const toolBlock = projectEntries([call]).blocks.find((block) => block.kind === 'tool');
     if (!toolBlock || toolBlock.kind !== 'tool') throw new Error('missing tool block');
     expect(toolBlock.argsSummary.length).toBeLessThanOrEqual(160);
-    expect(toolBlock.argsSummary).not.toContain('verysecretvalue123');
+    expect(toolBlock.argsSummary).toContain(visibleToken);
+    expect(toolBlock.argsSummary).not.toContain('〔已脱敏〕');
+
+    const boundarySecret = 'boundarysecretvalue';
+    const boundaryArgs = 'a'.repeat(120) + ` password="${boundarySecret}"`;
+    const boundaryCall = event('tool/call', { turn: 1, step: 1, callId: 'cb', name: 'x', arguments: boundaryArgs });
+    const boundaryBlock = projectEntries([boundaryCall]).blocks.find((block) => block.kind === 'tool');
+    if (!boundaryBlock || boundaryBlock.kind !== 'tool') throw new Error('missing boundary tool block');
+    expect(boundaryBlock.argsSummary).toContain(boundarySecret);
 
     const longResult = event('tool/result', {
       turn: 1,
@@ -173,6 +261,16 @@ describe('redactSpectateText 脱敏', () => {
     const withResult = projectEntries([call, longResult]).blocks.find((block) => block.kind === 'tool');
     if (!withResult || withResult.kind !== 'tool') throw new Error('missing tool block');
     expect(withResult.resultSummary?.length ?? 0).toBeLessThanOrEqual(300);
+
+    const resultSecret = 'resultsecretvalue';
+    const resultBoundary = event('tool/result', {
+      turn: 1,
+      step: 1,
+      message: { toolCallId: 'c2', content: [{ type: 'text', text: 'r'.repeat(250) + ` Bearer ${resultSecret}` }] },
+    });
+    const withBoundary = projectEntries([call, resultBoundary]).blocks.find((block) => block.kind === 'tool');
+    if (!withBoundary || withBoundary.kind !== 'tool') throw new Error('missing result block');
+    expect(withBoundary.resultSummary).toContain(resultSecret);
   });
 
   it('truncateSpectateSummary 保留普通文本原样、超长加省略号', () => {

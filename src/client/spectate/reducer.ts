@@ -1,6 +1,6 @@
 /**
- * 「旁观」窗纯函数投影：entries → SpectateBlock[] + SpectateStatus，并负责敏感文本脱敏。
- * 零 React / DOM 依赖，Node 可直接单测。
+ * 「旁观」窗纯函数投影：entries → SpectateBlock[] + SpectateStatus。
+ * 展示原文保真：正文/工具参数/错误详情一律原样呈现，不做任何替换。零 React/DOM 依赖。
  */
 import type {
   SpectateBlock,
@@ -15,32 +15,6 @@ export const MAX_SPECTATE_ENTRIES = 600;
 export const MAX_SPECTATE_BLOCKS = 200;
 export const SPECTATE_TRUNCATED_NOTICE_ID = 'spectate-truncated-notice';
 export const SPECTATE_TRUNCATED_NOTICE_TEXT = '仅显示最近片段，查看完整对话请点击右上角打开会话';
-
-const SECRET_KEY = '(?:api[_-]?key|access[_-]?token|refresh[_-]?token|token|password|passwd|secret)';
-
-/**
- * 把常见的凭据样式遮蔽为「〔已脱敏〕」。纯字符串 → 纯字符串，可安全反复调用。
- * 覆盖：Bearer token、sk- 密钥、JSON 的 api_key/token/password/secret 键值、32 位以上 hex 串。
- */
-export function redactSpectateText(input: string): string {
-  if (typeof input !== 'string' || input.length === 0) return input;
-  let out = input.replace(/Bearer\s+[A-Za-z0-9._~+\/-]{8,}/gi, 'Bearer 〔已脱敏〕');
-  out = out.replace(/\bsk-[A-Za-z0-9_-]{10,}/g, '〔已脱敏〕');
-  out = out.replace(
-    new RegExp(`("${SECRET_KEY}"\\s*:\\s*)"(?:[^"\\\\]|\\\\.)*"`, 'gi'),
-    '$1"〔已脱敏〕"',
-  );
-  out = out.replace(
-    new RegExp(`('${SECRET_KEY}'\\s*:\\s*)'(?:[^'\\\\]|\\\\.)*'`, 'gi'),
-    "$1'〔已脱敏〕'",
-  );
-  out = out.replace(
-    new RegExp(`\\b(${SECRET_KEY})\\s*[:=]\\s*([^\\s,;&"']+)`, 'gi'),
-    '$1=〔已脱敏〕',
-  );
-  out = out.replace(/\b[0-9a-fA-F]{32,}\b/g, '〔已脱敏〕');
-  return out;
-}
 
 /** 归一空白并截到 max 个字符（含末尾省略号）。 */
 export function truncateSpectateSummary(input: string, max: number): string {
@@ -100,6 +74,14 @@ function contentReasoning(content: unknown): string {
     if (block.type === 'reasoning' && typeof block.text === 'string') parts.push(block.text);
   }
   return parts.join('\n').trim();
+}
+
+/** 工具调用一经正式出现（或回合/步骤收尾）就清掉「正在准备工具调用…」临时提示。 */
+function clearToolPrepNotices(blocks: SpectateBlock[]): void {
+  for (let i = blocks.length - 1; i >= 0; i -= 1) {
+    const block = blocks[i];
+    if (block.kind === 'notice' && block.id.startsWith('toolprep-')) blocks.splice(i, 1);
+  }
 }
 
 type StreamAcc = {
@@ -169,6 +151,7 @@ export function projectEntries(entries: readonly SpectateEntryLike[]): SpectateP
   const slice = entries.slice(from);
   const blocks: SpectateBlock[] = [];
   const streams = new Map<string, StreamAcc>();
+  const completedSteps = new Set<string>();
   let turn: number | undefined;
   let lastEventTime: number | undefined;
   let openTurn = false;
@@ -189,13 +172,16 @@ export function projectEntries(entries: readonly SpectateEntryLike[]): SpectateP
     const type = str(ev.type);
 
     if (entry.type === 'transient') {
+      const stepNo = num(data.step);
+      // 已完成（assistant/message 已落盘）的步骤之后迟到的分片一律丢弃，绝不重复正文。
+      if (dataTurn !== undefined && stepNo !== undefined && completedSteps.has(`${dataTurn}:${stepNo}`)) continue;
       const key = str(data.attemptId) || `seq-${String(ev.seq ?? index)}`;
       let acc = streams.get(key);
       if (!acc) {
         acc = {};
         streams.set(key, acc);
       }
-      digestStreamChunk(acc, record(data.chunk), ev, dataTurn, num(data.step), blocks);
+      digestStreamChunk(acc, record(data.chunk), ev, dataTurn, stepNo, blocks);
       continue;
     }
 
@@ -204,11 +190,14 @@ export function projectEntries(entries: readonly SpectateEntryLike[]): SpectateP
         openTurn = true;
         openStep = false;
         lastTurnEndKind = undefined;
+        clearToolPrepNotices(blocks);
         break;
       case 'turn/end': {
         openTurn = false;
         openStep = false;
         sawTurnEnd = true;
+        clearToolPrepNotices(blocks);
+        streams.clear();
         const reason = record(data.reason);
         lastTurnEndKind = str(reason.kind) || (typeof data.reason === 'string' ? data.reason : 'completed');
         const isError = lastTurnEndKind === 'error';
@@ -233,6 +222,7 @@ export function projectEntries(entries: readonly SpectateEntryLike[]): SpectateP
         break;
       case 'step/end':
         openStep = false;
+        clearToolPrepNotices(blocks);
         break;
       case 'user/message': {
         const text = contentText(data.content);
@@ -253,6 +243,10 @@ export function projectEntries(entries: readonly SpectateEntryLike[]): SpectateP
         const message = record(data.message);
         const text = contentText(message.content);
         const reasoning = contentReasoning(message.content);
+        clearToolPrepNotices(blocks);
+        if (dataTurn !== undefined && num(data.step) !== undefined) {
+          completedSteps.add(`${dataTurn}:${num(data.step)}`);
+        }
         // 若同 turn/step 的流式草稿还留在 entries（例如测试手工喂了重复序列），
         // 用正式消息替换它，绝不并列显示两条。
         for (let k = blocks.length - 1; k >= 0; k -= 1) {
@@ -295,6 +289,7 @@ export function projectEntries(entries: readonly SpectateEntryLike[]): SpectateP
         });
         break;
       case 'tool/call': {
+        clearToolPrepNotices(blocks);
         const callId = str(data.callId) || `call-${String(ev.seq ?? index)}`;
         const rawArgs = jsonText(data.arguments);
         blocks.push({
@@ -302,7 +297,7 @@ export function projectEntries(entries: readonly SpectateEntryLike[]): SpectateP
           id: `tool-${callId}`,
           callId,
           name: str(data.name) || '未知工具',
-          argsSummary: truncateSpectateSummary(redactSpectateText(rawArgs), 160),
+          argsSummary: truncateSpectateSummary(rawArgs, 160),
           status: 'running',
           time: ev.time,
         });
@@ -312,7 +307,7 @@ export function projectEntries(entries: readonly SpectateEntryLike[]): SpectateP
         const message = record(data.message);
         const callId = str(message.toolCallId) || str(data.callId);
         const isError = message.isError === true || data.error !== undefined;
-        const summary = truncateSpectateSummary(redactSpectateText(contentText(message.content)), 300);
+        const summary = truncateSpectateSummary(contentText(message.content), 300);
         let found = false;
         for (let k = blocks.length - 1; k >= 0; k -= 1) {
           const block = blocks[k];

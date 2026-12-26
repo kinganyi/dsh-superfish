@@ -267,7 +267,7 @@ export function SpectateWindow({ manager, windowState: w, openSession }: Spectat
       setHasNew(true);
     }
     lastRevisionRef.current = w.revision;
-  }, [w.revision, w.follow]);
+  }, [w.revision, w.follow, w.collapsed]);
 
   const handleScroll = (): void => {
     const element = scrollRef.current;
@@ -423,8 +423,10 @@ export function SpectateWindow({ manager, windowState: w, openSession }: Spectat
   }
 
   const submitNote = (): void => {
-    void manager.sendNote(w.sessionId, draft, mode).then((result) => {
-      if (result.ok) setDraft('');
+    const submitted = draft;
+    void manager.sendNote(w.sessionId, submitted, mode).then((result) => {
+      // 只清空「这次提交的那份草稿」：用户新打的字绝不能被旧回执误清。
+      if (result.ok) setDraft((current) => (current === submitted ? '' : current));
     });
   };
 
@@ -513,16 +515,17 @@ export function SpectateWindow({ manager, windowState: w, openSession }: Spectat
               placeholder="写一句想补充的话…"
               rows={2}
               value={draft}
+              disabled={w.sending}
               onChange={(event) => setDraft(event.target.value)}
               style={{ width: '100%', fontSize: 15, boxSizing: 'border-box', resize: 'vertical' }}
             />
             <div style={{ display: 'flex', gap: 12, fontSize: 15, flexWrap: 'wrap' }}>
               <label style={{ fontSize: 15 }}>
-                <input type="radio" name={`spectate-mode-${w.sessionId}`} checked={mode === 'queue'} onChange={() => setMode('queue')} />{' '}
+                <input type="radio" name={`spectate-mode-${w.sessionId}`} checked={mode === 'queue'} disabled={w.sending} onChange={() => setMode('queue')} />{' '}
                 排队发送（不打断当前回合）
               </label>
               <label style={{ fontSize: 15 }}>
-                <input type="radio" name={`spectate-mode-${w.sessionId}`} checked={mode === 'steer'} onChange={() => setMode('steer')} />{' '}
+                <input type="radio" name={`spectate-mode-${w.sessionId}`} checked={mode === 'steer'} disabled={w.sending} onChange={() => setMode('steer')} />{' '}
                 插话纠正（当前回合中提醒）
               </label>
             </div>
