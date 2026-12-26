@@ -3,9 +3,10 @@
  * 官方 HoverCard 悬停黑框抑制控制器（IN-2026-12-27-002）。
  *
  * 官方 HoverCard 的会话行卡（compact）只在根 <span> 的 onPointerEnter 里启动 800ms 计时器
- * （React 经根容器代理原生 pointerover 合成）；本控制器在 window 捕获阶段把左侧边栏范围
- * 内的 pointerover 截停（只 stopPropagation，绝不 preventDefault，也不拦 pointerout /
- * pointerdown / click / wheel），官方悬停黑框的计时器永远不会启动。
+ * （React 经根容器代理原生 pointerover 合成）；本控制器在 window 捕获阶段把官方会话行
+ * （Rows.tsx 的 data-row-key={`session:${node.id}`}）上的 pointerover 截停（只 stopPropagation，
+ * 绝不 preventDefault，也不拦 pointerout / pointerdown / click / wheel），官方悬停黑框的
+ * 计时器永远不会启动。
  * 另挂一条仅命中激活态属性、只对带 --dsh-hover-card- 内联样式的官方卡生效的兜底样式，
  * 遮住极端情况下残留的卡（display:none 同时把它移出无障碍树）。
  *
@@ -53,7 +54,6 @@ export interface OfficialHoverCardSuppressor {
 }
 
 const GUARD_STYLE_SELECTOR = 'style[data-superfish-spectate-hovercard-guard="1"]';
-const SIDEBAR_EDGE_PX = 320;
 
 /**
  * 官方 HoverCard 悬停黑框抑制控制器。
@@ -72,15 +72,11 @@ export function createOfficialHoverCardSuppressor(): OfficialHoverCardSuppressor
     if (!(target instanceof Element)) return;
     // 自己的黑框里不拦：滚轮、选字复制照常。
     if (target.closest('[data-spectate-window]') !== null) return;
-    // 输入框里不拦。
-    if (target.closest('input, textarea, [contenteditable="true"]') !== null) return;
-    // 左侧边栏范围：语义上的 aside，或几何上落在左侧 320px 以内（宽度为 0 的隐藏节点跳过）。
-    const inAside = target.closest('aside') !== null;
-    if (!inAside) {
-      const rect = target.getBoundingClientRect();
-      if (rect.width === 0) return;
-      if (rect.left >= SIDEBAR_EDGE_PX) return;
-    }
+    // 输入框 / 可编辑区不拦（contenteditable 含裸属性 ""，排除 contenteditable="false"）；select 也放行。
+    if (target.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"])') !== null) return;
+    // 只拦官方会话行（data-row-key={`session:${node.id}`}）：工作区文件夹行（workspace:...）、
+    // 新会话 / 搜索按钮、侧栏其他元素与账户通知区一律放行（官方 Tooltip 正常）。
+    if (target.closest('[data-row-key^="session:"]') === null) return;
     // 只截停冒泡（window 捕获阶段即到此为止，到不了 document / React 根容器的事件代理），
     // 绝不 preventDefault，也不拦 pointerout / pointerdown / click / wheel。
     event.stopPropagation();

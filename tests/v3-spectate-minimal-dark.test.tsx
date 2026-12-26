@@ -3,7 +3,7 @@
  * IN-2026-12-27-001 / IN-2026-12-27-002 专项判据：
  *  1) 「旁观」极简黑框 = 官方 HoverCard 暗底皮肤 + 零界面控件（无 button/input/textarea/select），
  *     正文 / 思考 / 工具参数与结果原文全量显示，所有阅读文字 >= 15px。
- *  2) 黑框在场时官方 HoverCard 黑框一律不弹（window 捕获阶段截停侧栏 pointerover）；
+ *  2) 黑框在场时官方 HoverCard 黑框一律不弹（window 捕获阶段截停官方会话行 pointerover）；
  *     关掉最后一个黑框立刻恢复。
  *  3) Esc 关最上层（isComposing 保护）、行按钮再点一次关闭、第三次重新打开。
  */
@@ -17,13 +17,15 @@ import {
   type OfficialHoverCardSuppressor,
 } from '../src/client/spectate/minimal-dark.ts';
 import { SpectateManager } from '../src/client/spectate/manager.ts';
-import { SpectateOverlayHost } from '../src/client/spectate/SpectateWindows.tsx';
+import { SpectateOverlayHost, SpectateWindow } from '../src/client/spectate/SpectateWindows.tsx';
 import type {
+  SpectateBlock,
   SpectateBindingLike,
   SpectateEntryLike,
   SpectateEventSourceLike,
   SpectateReferenceLike,
   SpectateSessionsLike,
+  SpectateWindowState,
 } from '../src/client/spectate/types.ts';
 
 const GUARD_STYLE_SELECTOR = 'style[data-superfish-spectate-hovercard-guard="1"]';
@@ -83,11 +85,11 @@ function makeSlots() {
   return { slots, records };
 }
 
-function renderApplied(records: SlotRecord[], sessionId = 's1', title = '会话一'): void {
+function renderApplied(records: SlotRecord[], sessionId = 's1', title = '会话一'): ReturnType<typeof render> {
   const Row = records.find((record) => record.options.name === 'sidebar.workspaces.session.row.action')!
     .component as ComponentType<{ sessionId: string; displayTitle?: string }>;
   const Overlay = records.find((record) => record.options.name === 'shell.overlay')!.component as ComponentType;
-  render(
+  return render(
     <>
       <Row sessionId={sessionId} displayTitle={title} />
       <Overlay />
@@ -270,6 +272,49 @@ describe('极简黑框：官方 HoverCard 皮肤 + 零界面控件 + 原文全�
   });
 });
 
+describe('截断提示文案指向现存入口', () => {
+  it('spectate-truncated-notice / 含「右上角打开会话」的块改显「请点击左侧该会话行查看」，不出现右上角', () => {
+    const blocks: SpectateBlock[] = [
+      {
+        kind: 'notice',
+        id: 'spectate-truncated-notice',
+        text: '仅显示最近片段，查看完整对话请点击右上角打开会话',
+        tone: 'info',
+      },
+      { kind: 'notice', id: 'other-old-notice', text: '提示：请点击右上角打开会话查看', tone: 'info' },
+    ];
+    const windowState: SpectateWindowState = {
+      sessionId: 's1',
+      title: '会话一',
+      x: 0,
+      y: 0,
+      width: 400,
+      height: 300,
+      z: 1,
+      collapsed: false,
+      pinned: false,
+      follow: true,
+      loadState: 'ready',
+      errorMessage: null,
+      blocks,
+      status: { phase: 'unknown', label: '暂无动态' },
+      revision: 1,
+      sending: false,
+      sendReceipt: null,
+      sendReceiptOk: null,
+    };
+    render(<SpectateWindow manager={new SpectateManager()} windowState={windowState} />);
+    const fixed = screen.getAllByText('仅显示最近片段，完整对话请点击左侧该会话行查看');
+    expect(fixed).toHaveLength(2);
+    expect(document.body.textContent).not.toContain('右上角打开会话');
+    for (const node of fixed) {
+      expect(node.style.fontSize).toBe('15px');
+      expect(node.style.color).toContain('hovercard-label-secondary');
+      expect(node.querySelectorAll('button')).toHaveLength(0);
+    }
+  });
+});
+
 describe('Esc 关闭最上层黑框 + 行按钮开关切换', () => {
   it('isComposing 的 Esc 不关；Esc 只关 z 最大的（release 恰 1 次），再按关另一个；卸载后不留监听', async () => {
     const f1 = createFakeSession('s1', [delta('一')]);
@@ -344,7 +389,7 @@ describe('Esc 关闭最上层黑框 + 行按钮开关切换', () => {
 describe('createOfficialHoverCardSuppressor 专项单测', () => {
   function setupSuppressorDom(): void {
     document.body.innerHTML =
-      '<aside><div id="row">会话行</div><input id="row-input" /></aside>' +
+      '<div data-row-key="session:s1"><div id="row">会话行</div><input id="row-input" /></div>' +
       '<div data-spectate-window="s1"><div id="in-box">框内</div></div>';
   }
 
@@ -403,25 +448,44 @@ describe('createOfficialHoverCardSuppressor 专项单测', () => {
     }
   });
 
-  it('不在 aside 但 left < 320 的可见元素也截停；left >= 320 与 width 0 的隐藏节点不截停', () => {
-    const near = document.createElement('div');
-    const far = document.createElement('div');
-    const hidden = document.createElement('div');
-    for (const el of [near, far, hidden]) document.body.appendChild(el);
-    near.getBoundingClientRect = () => ({ left: 100, width: 80, top: 0, height: 20, right: 180, bottom: 20, x: 100, y: 0, toJSON: () => ({}) }) as DOMRect;
-    far.getBoundingClientRect = () => ({ left: 400, width: 80, top: 0, height: 20, right: 480, bottom: 20, x: 400, y: 0, toJSON: () => ({}) }) as DOMRect;
-    hidden.getBoundingClientRect = () => ({ left: 100, width: 0, top: 0, height: 20, right: 100, bottom: 20, x: 100, y: 0, toJSON: () => ({}) }) as DOMRect;
+  it('>320 宽侧栏回归：data-row-key=session 的行尾子元素（left 380）仍被拦截，不靠坐标/宽度', () => {
+    document.body.innerHTML =
+      '<div><div data-row-key="session:s1"><div id="inner-right">行尾时间</div></div></div>';
+    const inner = document.getElementById('inner-right')!;
+    Object.defineProperty(inner, 'getBoundingClientRect', {
+      value: () => ({ left: 380, right: 400, width: 20, height: 24, top: 200, bottom: 224, x: 380, y: 200 }),
+    });
     const overSpy = vi.fn();
     document.body.addEventListener('pointerover', overSpy);
     const suppressor = createOfficialHoverCardSuppressor();
     try {
       suppressor.setActive(true);
-      near.dispatchEvent(new Event('pointerover', { bubbles: true }));
+      inner.dispatchEvent(new Event('pointerover', { bubbles: true }));
       expect(overSpy).not.toHaveBeenCalled();
-      far.dispatchEvent(new Event('pointerover', { bubbles: true }));
-      expect(overSpy).toHaveBeenCalledTimes(1);
-      hidden.dispatchEvent(new Event('pointerover', { bubbles: true }));
-      expect(overSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      suppressor.dispose();
+    }
+  });
+
+  it('精准放行：workspace 行 / 新会话按钮 / contenteditable 裸属性 / select / textarea 的 pointerover 都收到', () => {
+    document.body.innerHTML =
+      '<aside>' +
+      '<div data-row-key="workspace:w1">文件夹</div>' +
+      '<button id="new-session">新会话</button>' +
+      '<div id="ce" contenteditable=""></div>' +
+      '<select id="sel"></select>' +
+      '<textarea id="ta"></textarea>' +
+      '</aside>';
+    const overSpy = vi.fn();
+    document.body.addEventListener('pointerover', overSpy);
+    const suppressor = createOfficialHoverCardSuppressor();
+    try {
+      suppressor.setActive(true);
+      for (const id of ['new-session', 'ce', 'sel', 'ta']) {
+        document.getElementById(id)!.dispatchEvent(new Event('pointerover', { bubbles: true }));
+      }
+      document.querySelector('[data-row-key="workspace:w1"]')!.dispatchEvent(new Event('pointerover', { bubbles: true }));
+      expect(overSpy).toHaveBeenCalledTimes(5);
     } finally {
       suppressor.dispose();
     }
@@ -445,5 +509,35 @@ describe('createOfficialHoverCardSuppressor 专项单测', () => {
     expect(document.documentElement.getAttribute(SPECTATE_ACTIVE_ATTR)).toBeNull();
     expect(document.querySelectorAll(GUARD_STYLE_SELECTOR)).toHaveLength(0);
     dispose();
+  });
+
+  it('有窗时卸载组件：卸载 cleanup 撤掉属性/style/监听；cleanup 再调一次不抛错', async () => {
+    const { slots, records } = makeSlots();
+    const fake = createFakeSession('s1', [delta('x')], true);
+    const sessions = { retain: vi.fn(() => fake.ref) } as unknown as SpectateSessionsLike;
+    const dispose = applySpectate({ slots, get: (name: string) => (name === 'sessions' ? sessions : undefined) });
+    const view = renderApplied(records);
+
+    fireEvent.click(screen.getByRole('button', { name: '旁观此会话' }));
+    await flush();
+    expect(document.querySelector('[data-spectate-window="s1"]')).not.toBeNull();
+    expect(document.documentElement.hasAttribute(SPECTATE_ACTIVE_ATTR)).toBe(true);
+    expect(document.querySelectorAll(GUARD_STYLE_SELECTOR)).toHaveLength(1);
+
+    const sessionRow = document.createElement('div');
+    sessionRow.setAttribute('data-row-key', 'session:s9');
+    document.body.appendChild(sessionRow);
+    const overSpy = vi.fn();
+    document.body.addEventListener('pointerover', overSpy);
+    sessionRow.dispatchEvent(new Event('pointerover', { bubbles: true }));
+    expect(overSpy).not.toHaveBeenCalled();
+
+    view.unmount(); // 黑框仍处于打开状态时卸载整棵 React 树
+    expect(document.documentElement.hasAttribute(SPECTATE_ACTIVE_ATTR)).toBe(false);
+    expect(document.querySelectorAll(GUARD_STYLE_SELECTOR)).toHaveLength(0);
+    sessionRow.dispatchEvent(new Event('pointerover', { bubbles: true }));
+    expect(overSpy).toHaveBeenCalledTimes(1); // 监听器已清理，官方悬停恢复
+    expect(() => dispose()).not.toThrow();
+    expect(() => dispose()).not.toThrow();
   });
 });

@@ -30,6 +30,11 @@ const blockTextStyle: CSSProperties = {
   color: SPECTATE_DARK_PRIMARY,
 };
 
+// 旧截断提示（reducer.ts 的 SPECTATE_TRUNCATED_NOTICE_TEXT）还指向已删除的右上角按钮；
+// reducer 不在本线租约内，视图层在渲染时改写成不存在的入口说法。
+const SPECTATE_TRUNCATED_NOTICE_ID = 'spectate-truncated-notice';
+const SPECTATE_TRUNCATED_NOTICE_TEXT_FIXED = '仅显示最近片段，完整对话请点击左侧该会话行查看';
+
 /** 思考块：纯文字段落流，直接显示思考原文全文（不再折叠、无按钮、无胶囊）。 */
 function ReasoningBlockView({ block }: { block: Extract<SpectateBlock, { kind: 'reasoning' }> }): ReactNode {
   return (
@@ -69,6 +74,26 @@ function ToolBlockView({ block }: { block: Extract<SpectateBlock, { kind: 'tool'
 }
 
 function SpectateBlockView({ block }: { block: SpectateBlock }): ReactNode {
+  if (
+    block.kind === 'notice' &&
+    (block.id === SPECTATE_TRUNCATED_NOTICE_ID || block.text.includes('右上角打开会话'))
+  ) {
+    return (
+      <div
+        data-notice-tone="info"
+        style={{
+          fontSize: SPECTATE_FONT_SIZE,
+          lineHeight: 1.5,
+          color: SPECTATE_DARK_SECONDARY,
+          textAlign: 'center',
+          whiteSpace: 'pre-wrap',
+          overflowWrap: 'anywhere',
+        }}
+      >
+        {SPECTATE_TRUNCATED_NOTICE_TEXT_FIXED}
+      </div>
+    );
+  }
   if (block.kind === 'user') {
     if (block.isContextNote === true) {
       return (
