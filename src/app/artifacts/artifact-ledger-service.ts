@@ -164,10 +164,15 @@ export class ArtifactLedgerService {
   async checkDrift(deliveryId: string): Promise<ArtifactDrift> {
     const saved = this.getSnapshot(deliveryId);
     validate(saved);
+    const sourcePath = this.source(deliveryId).path;
     try {
       // Hash even if size and mtime look identical (e.g. a restored timestamp).
-      return await fileHash(this.source(deliveryId).path) === saved.originalSha256 ? "current" : "changed";
-    } catch { return "missing"; }
+      return await fileHash(sourcePath) === saved.originalSha256 ? "current" : "changed";
+    } catch (error) {
+      // Only genuine filesystem absence is "missing"; permission/IO/binding failures must not be misreported as data loss.
+      if ((error as NodeJS.ErrnoException | null)?.code === "ENOENT") return "missing";
+      throw error;
+    }
   }
 
   async openBlob(ref: { deliveryId?: string; sha256?: string }) {

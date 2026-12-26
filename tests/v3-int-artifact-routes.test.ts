@@ -111,12 +111,31 @@ describe("N1 artifact ledger routes through RouteContext", () => {
     writeFileSync(f.file, "changed");
     const changed = await callRoute(f.db, f.dir, "GET", "/n1/artifacts/snapshots/d");
     expect(changed.replies[0].data.drift).toBe("changed");
-
     const nope = await callRoute(f.db, f.dir, "POST", "/n1/artifacts/snapshots", { deliveryId: "missing" });
     expect(nope.replies[0]).toMatchObject({ status: 404, error: { code: "SNAPSHOT_SOURCE_UNAVAILABLE" } });
     f.add("gone", join(f.root, "gone.txt"), "t2");
     const gone = await callRoute(f.db, f.dir, "POST", "/n1/artifacts/snapshots", { deliveryId: "gone" });
     expect(gone.replies[0]).toMatchObject({ status: 404, error: { code: "SNAPSHOT_SOURCE_UNAVAILABLE" } });
+  });
+
+  it("never misreports non-ENOENT drift read failures as missing (returns service error; true ENOENT still missing)", async () => {
+    const f = ledgerFixture();
+    const captured = await callRoute(f.db, f.dir, "POST", "/n1/artifacts/snapshots", { deliveryId: "d" });
+    expect(captured.replies[0].status).toBe(200);
+
+    // Non-ENOENT failure: replace the original file with a directory at the same path (EISDIR/EPERM on read).
+    rmSync(f.file);
+    mkdirSync(f.file);
+    const unreadable = await callRoute(f.db, f.dir, "GET", "/n1/artifacts/snapshots/d");
+    expect(unreadable.replies[0].status).toBe(500);
+    expect(unreadable.replies[0].ok).toBe(false);
+    expect(unreadable.replies[0].data).toBeNull();
+
+    // True absence (ENOENT) still maps to honest drift="missing" with 200.
+    rmSync(f.file, { recursive: true, force: true });
+    const absent = await callRoute(f.db, f.dir, "GET", "/n1/artifacts/snapshots/d");
+    expect(absent.replies[0]).toMatchObject({ status: 200, ok: true });
+    expect(absent.replies[0].data.drift).toBe("missing");
   });
 
   it("validates annotation input as 400, audits confirmed review attribution, and serves only confirmed/adopted context", async () => {
