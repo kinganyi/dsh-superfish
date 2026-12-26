@@ -17,6 +17,12 @@ function attributionOf(rctx: RouteContext, suffix: string) {
 }
 
 function sendOk(rctx: RouteContext, data: unknown): true {
+  if (data && typeof data === "object" && "ok" in data && data.ok === false) {
+    const code = "code" in data ? String(data.code) : "INGEST_INCOMPLETE";
+    const missing = "missingPorts" in data && Array.isArray(data.missingPorts) && data.missingPorts.length;
+    rctx.sendJson(missing ? 503 : 409, false, data, { code, message: missing ? "初建服务未完整配置，请核对未写入的项目。" : "有项目未完成，请核对回执。" });
+    return true;
+  }
   rctx.sendJson(200, true, data, null);
   return true;
 }
@@ -62,10 +68,10 @@ export async function tryHandleKbIngestRoute(runtime: Sample3Runtime, rctx: Rout
       case "/ingest/runs/confirm": {
         const noteIds = selectionIds(body.selectedNoteIds);
         const memIds = selectionIds(body.selectedMemoryIds);
-        return sendOk(rctx, runtime.ingest.confirm(str(body.runId), noteIds, memIds, attributionOf(rctx, "ingest_confirm")));
+        return sendOk(rctx, await runtime.ingest.confirm(str(body.runId), noteIds, memIds, attributionOf(rctx, "ingest_confirm")));
       }
       case "/ingest/runs/rollback":
-        return sendOk(rctx, runtime.ingest.rollback(str(body.runId), attributionOf(rctx, "ingest_rollback")));
+        return sendOk(rctx, await runtime.ingest.rollback(str(body.runId), attributionOf(rctx, "ingest_rollback")));
       default:
         return false;
     }

@@ -10,6 +10,9 @@ import { SuperfishEngine } from "../src/domain/engine.ts";
 import { resolveOnboardingScannerPath } from "../src/app/onboarding/scan-service.ts";
 import { createOnboardingProjectPort } from "../src/app/onboarding/project-port.ts";
 import { OnboardingDraftService } from "../src/app/onboarding/drafts-service.ts";
+import { IngestService } from "../src/app/onboarding/ingest-runner.ts";
+import { createFormalIngestPorts } from "../src/app/ingest-batch/formal-ports.ts";
+import { sha256Hex } from "../src/domain/hashing.ts";
 
 const owner = { actor: "owner", onBehalfOf: "human:owner", recordedBy: "panel:http", delegationRef: "owner_panel:review" };
 function fixture() {
@@ -90,4 +93,75 @@ it("A: one rejected claim rolls back all formal rows and receipts", () => {
     .toThrowError(expect.objectContaining({ code: "SESSION_SCOPE_CHANGED" }));
   expect(db.prepare("SELECT count(*) n FROM sf_projects").get()?.n).toBe(0);
   expect(db.prepare("SELECT count(*) n FROM sf_ob3_commit_items").get()?.n).toBe(0);
+});
+
+function directory() {
+  const f = fixture(), root = join(f.dir, "鸟类调查");
+  mkdirSync(root);
+  writeFileSync(join(root, "observations.md"), "# 迁徙观察\n在湿地每周记录一次白鹭的出现时间和数量。\n复核比对相同潮位。");
+  writeFileSync(join(root, "empty.txt"), "");
+  const opts = { db: f.db, dataDir: f.dir, directoryHandles: new Map([["grant", root]]) };
+  const ports = createFormalIngestPorts(f.db, f.engine);
+  const ingest = new IngestService({ ...opts, ingestPorts: ports });
+  expect(() => ingest.previewDirectory({ directoryName: root })).toThrowError(expect.objectContaining({ status: 403 }));
+  const start = () => ingest.startRun({ clientRequestId: "same", directoryName: "grant" });
+  const run = String(start().runId);
+  expect(start().runId).toBe(run);
+  ingest.step(run, 5);
+  const state = ingest.getStatus(run) as any;
+  expect(state.notesPreview).toEqual([expect.objectContaining({ title: "迁徙观察", sourceFile: "observations.md" })]);
+  expect(state.memoryPreview[0]).toMatchObject({ sourceFile: "observations.md", text: expect.stringContaining("白鹭") });
+  const notes = [state.notesPreview[0].id], mems = [state.memoryPreview[0].id];
+  const refs = () => f.db.prepare("SELECT * FROM sf_ingest_commit_ledger WHERE run_id=? ORDER BY id").all(run);
+  return { ...f, ingest, opts, ports, run, notes, mems, refs };
+}
+
+it("B: failure details, retry only unwritten items, formal readback, replay and revoke across instances", async () => {
+  const { db, engine, ingest, opts, ports, run, notes, mems, refs } = directory();
+  const none = new IngestService(opts);
+  expect(await none.confirm(run, notes, mems, owner)).toMatchObject({ ok: false, importedDocsCount: 0,
+    missingPorts: ["commitMaterial", "vaultMeta", "commitMemory"], failedCandidateIds: [...notes, ...mems] });
+  const partial = new IngestService({ ...opts, ingestPorts: { ...ports, commitMemory: undefined } });
+  expect(await partial.confirm(run, notes, mems, owner)).toMatchObject({ ok: false, importedDocsCount: 1, failedCandidateIds: mems });
+  expect(await ingest.confirm(run, notes, mems, owner)).toMatchObject({ ok: true, importedDocsCount: 1, importedMemoryCount: 1 });
+  expect(await ingest.confirm(run, notes, mems, owner)).toMatchObject({ ok: true, importedDocsCount: 1 });
+  expect(refs()).toHaveLength(2);
+  const [docId, proposalId] = refs().map(r => String(r.committed_ref_id));
+  const d = engine.getVaultDocDetail(docId!);
+  if (!d.ok) throw new Error(d.code);
+  expect(d.data.body).toContain("复核比对相同潮位");
+  expect(db.prepare("SELECT * FROM sf_vault_doc_meta WHERE doc_id=?").get(docId!)).toMatchObject({
+    analyzed_batch_id: `k8:sha256:${sha256Hex(d.data.body)}`, summary: expect.stringContaining("白鹭") });
+  expect(ports.vaultMeta!.invalidateChanged()).toBe(0);
+  expect(engine.getEvolutionProposal(proposalId!)).toMatchObject({ data: { status: "proposed", publishedEntryId: null } });
+  expect(db.prepare("SELECT count(*) n FROM sf_ob3_ingested_docs").get()?.n).toBe(0);
+  expect(await ingest.rollback(run, owner)).toMatchObject({ ok: true, revokedDocsCount: 1, revokedMemoryCount: 1 });
+  expect(engine.getVaultDocDetail(docId!).ok).toBe(false);
+  expect(engine.getEvolutionProposal(proposalId!)).toMatchObject({ data: { status: "rejected" } });
+  expect(db.prepare("SELECT count(*) n FROM sf_vault_doc_meta").get()?.n).toBe(0);
+  expect(refs().every(r => !!r.revoked_at)).toBe(true);
+});
+
+it("B: changed body invalidates analysis, protects manual edits; explicit empty selection skips", async () => {
+  const { db, ingest, engine, run, notes, refs } = directory();
+  await ingest.confirm(run, notes, [], owner);
+  const r = refs()[0]!;
+  const id = String(r.committed_ref_id);
+  expect(engine.updateVaultDocContent(id, { baseSha256: String(r.content_sha256), mode: "source", content: "手改保留" }, "owner").ok).toBe(true);
+  expect(db.prepare("SELECT * FROM sf_vault_doc_meta WHERE doc_id=?").get(id)).toBeUndefined();
+  expect(await ingest.rollback(run, owner)).toMatchObject({ revokedDocsCount: 0, outcomes: [{ retainedByManualEdit: [id] }] });
+  expect(engine.getVaultDocDetail(id)).toMatchObject({ data: { body: expect.stringContaining("手改保留") } });
+  const other = String(ingest.startRun({ directoryName: "grant" }).runId);
+  ingest.step(other, 5);
+  expect(await ingest.confirm(other, [], [], owner)).toMatchObject({ ok: true, status: "completed", importedDocsCount: 0 });
+});
+
+it("B: metadata failure is visible; a retry indexes the same document without a second write", async () => {
+  const { db, opts, ports, run, notes, refs, ingest } = directory();
+  const partial = new IngestService({ ...opts, ingestPorts: { ...ports, vaultMeta: { ...ports.vaultMeta!, prefill: () => false } } });
+  expect(await partial.confirm(run, notes, [], owner)).toMatchObject({ ok: false, code: "VAULT_META_INCOMPLETE" });
+  const id = refs()[0]!.committed_ref_id;
+  expect(await ingest.confirm(run, notes, [], owner)).toMatchObject({ ok: true, importedDocsCount: 1 });
+  expect(refs()).toHaveLength(1);
+  expect(db.prepare("SELECT doc_id FROM sf_vault_doc_meta").get()?.doc_id).toBe(id);
 });

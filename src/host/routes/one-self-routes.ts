@@ -13,7 +13,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { SqlDatabase } from "../../storage/sqlite-engine.ts";
 import { ensureSelfAndOnboardingSchema } from "../../storage/onboarding-store.ts";
-import { createSample3Runtime, type Sample3Runtime } from "../../app/one-self/runtime.ts";
+import { createSample3Runtime, type Sample3Runtime, type Sample3RuntimeOptions } from "../../app/one-self/runtime.ts";
 import { seedOneSelfPreview } from "../../app/one-self/seed.ts";
 import { seedSyntheticOnboardingFiles } from "../../app/onboarding/seed-preview.ts";
 import { OneSelfError } from "../../app/one-self/service.ts";
@@ -33,12 +33,7 @@ export { ensureSelfAndOnboardingSchema } from "../../storage/onboarding-store.ts
 
 export const SAMPLE3_API_PREFIX = "/superfish/api/v3";
 
-export interface Sample3RouteOptions {
-  readonly db?: SqlDatabase;
-  readonly dataDir?: string;
-  readonly autoStart?: boolean;
-  readonly now?: () => string;
-  readonly realSessionsRoot?: string;
+export interface Sample3RouteOptions extends Partial<Sample3RuntimeOptions> {
   readonly allowLocalUnauthenticatedOwner?: boolean;
 }
 
@@ -170,10 +165,7 @@ let lastRuntime: Sample3Runtime | null = null;
 export interface CreateSample3RuntimeArgs extends Sample3RouteOptions { readonly db: SqlDatabase; readonly dataDir: string; }
 
 export function createSample3RuntimeForRoutes(options: CreateSample3RuntimeArgs): Sample3Runtime {
-  const runtime = createSample3Runtime({
-    db: options.db, dataDir: options.dataDir, now: options.now,
-    autoStart: options.autoStart === true, realSessionsRoot: options.realSessionsRoot,
-  });
+  const runtime = createSample3Runtime(options);
   lastRuntime = runtime;
   return runtime;
 }
@@ -203,8 +195,7 @@ export function registerSample3AllRoutes(ctx: unknown, options: Sample3RouteOpti
     throw new TypeError("registerSample3AllRoutes requires options.db and options.dataDir");
   }
   const runtime = createSample3RuntimeForRoutes({
-    db, dataDir, now: options.now, autoStart: options.autoStart !== false,
-    realSessionsRoot: options.realSessionsRoot,
+    ...options, db, dataDir, autoStart: options.autoStart !== false,
   });
   const webServer = resolveWebServer(ctx);
   if (!webServer || typeof webServer.register !== "function") {

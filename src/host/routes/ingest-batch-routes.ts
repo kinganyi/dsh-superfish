@@ -11,7 +11,7 @@ function failure(code: string, status = code === "INVALID_INPUT" || code === "EM
   return { status, body: { ok: false, code } };
 }
 function reply<T extends { ok: true } | { ok: false; code: string }>(body: T) {
-  return body.ok ? { status: 200, body } : failure(body.code);
+  return { status: body.ok ? 200 : failure(body.code).status, body };
 }
 function visible(params: URLSearchParams, key: string) {
   return params.has(key) ? params.getAll(key).filter((v) => v !== "") : undefined;
@@ -81,11 +81,21 @@ export function createIngestBatchRouter({ ledger, service }: { ledger: IngestBat
             if (!body.selectedMaterialIds.length && !body.selectedMemoryIds.length) return failure("EMPTY_SELECTION");
             expectedSelection = { selectedMaterialIds: body.selectedMaterialIds, selectedMemoryIds: body.selectedMemoryIds };
           }
-          return reply(await service.commitSelected(runId, { batchToken, expectedSelection }));
+          const result = await service.commitSelected(runId, { batchToken, expectedSelection });
+          if (!result.ok && "failures" in result) {
+            const missingPorts = service.missingPorts(result.failures.some(f => f.port === "commitMaterial"),
+              result.failures.some(f => f.port === "commitMemory"));
+            return { status: missingPorts.length ? 503 : 409, body: { ...result, missingPorts } };
+          }
+          return reply(result);
         }
-        case "revoke":
+        case "revoke": {
           validInput(isId(batchToken) && (body.reason === undefined || typeof body.reason === "string"));
-          return reply(await service.revokeBatch(runId, { batchToken, actor: run.actor, reason: body.reason }));
+          const outcome = await service.revokeBatch(runId, { batchToken, actor: run.actor, reason: body.reason });
+          // Legacy previews acknowledge a ledger operation over HTTP; the body still reports no downstream removal.
+          if (outcome.mode === "ledger_only" && outcome.ledgerOnlyRefIds.length) return { status: 200, body: outcome };
+          return reply(outcome);
+        }
         default: return failure("NOT_FOUND", 404);
       }
     } catch (error) {

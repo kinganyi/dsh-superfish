@@ -6,7 +6,7 @@ import { OneSelfService } from "./service.ts";
 import { OnboardingScanService } from "../onboarding/scan-service.ts";
 import { OnboardingDraftService } from "../onboarding/drafts-service.ts";
 import type { OnboardingProjectPort } from "../onboarding/project-port.ts";
-import { IngestService } from "../onboarding/ingest-runner.ts";
+import { IngestService, type IngestServiceOptions } from "../onboarding/ingest-runner.ts";
 
 export interface Sample3RuntimeOptions {
   readonly db: SqlDatabase;
@@ -15,6 +15,8 @@ export interface Sample3RuntimeOptions {
   readonly autoStart?: boolean;
   readonly realSessionsRoot?: string;
   readonly projectPort?: OnboardingProjectPort;
+  readonly directoryHandles?: IngestServiceOptions["directoryHandles"];
+  readonly ingestPorts?: IngestServiceOptions["ingestPorts"];
 }
 
 export interface Sample3Runtime {
@@ -33,7 +35,7 @@ export function createSample3Runtime(options: Sample3RuntimeOptions): Sample3Run
     db: options.db, dataDir: options.dataDir, now: options.now, realSessionsRoot: options.realSessionsRoot,
   });
   const drafts = new OnboardingDraftService({ db: options.db, now: options.now, projectPort: options.projectPort });
-  const ingest = new IngestService({ db: options.db, dataDir: options.dataDir, now: options.now, autoStart: options.autoStart === true });
+  const ingest = new IngestService(options);
   return {
     db: options.db,
     dataDir: options.dataDir,
