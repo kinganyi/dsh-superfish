@@ -144,7 +144,7 @@ describe("bounded artifact previews", () => {
   });
 });
 
-import { mkdirSync, writeFileSync, symlinkSync, unlinkSync } from "node:fs";
+import { mkdirSync, writeFileSync, symlinkSync, unlinkSync, statSync, utimesSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { ensureMigrations } from "../src/storage/migrator.ts";
 import { ArtifactLedgerService, ensureArtifactLedgerSchema } from "../src/app/artifacts/artifact-ledger-service.ts";
@@ -198,6 +198,24 @@ it("refuses unregistered, foreign, traversal and junction paths on both sides of
 import { Writable } from "node:stream";
 import { handleN1FileStream } from "../src/host/routes/n1-file-stream.ts";
 import { createArtifactHttpHandler } from "../src/host/routes/artifact-routes.ts";
+
+it("seeks a large file, rechecks replaced bytes, and captures an empty text version", async () => {
+  const { dir, path, root, ledger, add } = ledgerFixture();
+  const bytes = Buffer.alloc(MAX_PARSE_BYTES + 1); bytes[bytes.length - 1] = 112;
+  writeFileSync(path, bytes);
+  const saved = await ledger.captureDelivery("d");
+  expect(saved.summary).toMatchObject({ kind: "oversize", status: "degraded" });
+  const disk = join(dir, saved.blobPath);
+  const file = await ledger.openBlob({ deliveryId: "d" });
+  const last = Buffer.alloc(1);
+  try { await file.handle.read(last, 0, 1, file.size - 1); } finally { await file.handle.close(); }
+  expect(last[0]).toBe(112);
+  bytes[0] = 1;
+  const prior = statSync(disk); writeFileSync(disk, bytes); utimesSync(disk, prior.atime, prior.mtime);
+  await expect(ledger.openBlob({ deliveryId: "d" })).rejects.toThrow();
+  const text = join(root, "zero.txt"); writeFileSync(text, ""); add("zero", text);
+  expect(await ledger.captureDelivery("zero")).toMatchObject({ sizeBytes: 0, summary: { kind: "text", status: "ok" } });
+});
 
 it.each(["n1", "v3"])("%s reads registered immutable bytes with strict ranges and owner checks", async endpoint => {
   const { db, dir, path, ledger } = ledgerFixture();

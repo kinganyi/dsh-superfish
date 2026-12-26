@@ -98,10 +98,30 @@ export async function fileHash(raw: string) {
   finally { await handle.close(); }
 }
 
-export async function openBlobFile(root: string, sha: string, size: number) {
-  const { handle, stat } = await openChecked(join(checkedPath(root), blobPath(sha)));
+// A seek on a large video must not re-read the entire movie. Cache only the
+// identity of a verified blob (never its bytes or an open handle). Re-open and
+// re-check the path and descriptor every time, including on cache hits.
+const verifiedLargeFiles = new Map<string, string>();
+async function stamp(handle: FileHandle) {
+  const s = await handle.stat({ bigint: true });
+  if (!s.ino || !s.ctimeNs || !s.mtimeNs) return null;
+  return [s.dev, s.ino, s.size, s.ctimeNs, s.mtimeNs, s.birthtimeNs].join(":");
+}
+
+export async function openBlobFile(root: string, sha: string, size: number, forceVerify = false) {
+  const file = join(checkedPath(root), blobPath(sha));
+  const { handle, stat } = await openChecked(file);
   try {
-    requireSafe(stat.size === size && (await digest(handle, stat)).sha === sha);
+    requireSafe(stat.size === size);
+    const key = size > MAX_PARSE_BYTES ? await stamp(handle) : null;
+    if (forceVerify || !key || verifiedLargeFiles.get(file) !== key) {
+      requireSafe((await digest(handle, stat)).sha === sha);
+      if (key) {
+        requireSafe(await stamp(handle) === key);
+        if (verifiedLargeFiles.size >= 128) verifiedLargeFiles.delete(verifiedLargeFiles.keys().next().value!);
+        verifiedLargeFiles.set(file, key);
+      }
+    }
     return handle;
   } catch (error) {
     await handle.close();
@@ -127,7 +147,7 @@ export async function captureBlob(root: string, source: string) {
     catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
     await unlink(checkedPath(temp));
     pending = undefined;
-    const blob = await openBlobFile(root, sha, stat.size);
+    const blob = await openBlobFile(root, sha, stat.size, true);
     await blob.close();
     return { sha, preview, size: stat.size, mtimeMs: stat.mtimeMs };
   } finally {
