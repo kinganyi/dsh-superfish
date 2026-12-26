@@ -68,7 +68,7 @@ type Handlers = {
     sessionUpdate: string; content?: { type: string; text?: string }; configOptions?: ConfigOption[];
   } }): void;
 };
-interface Sdk {
+export interface AcpSdk {
   PROTOCOL_VERSION: number;
   ndJsonStream(output: ReturnType<typeof Writable.toWeb>, input: ReturnType<typeof Readable.toWeb>): unknown;
   ClientSideConnection: new (handlers: () => Handlers, stream: unknown) => {
@@ -81,7 +81,7 @@ interface Sdk {
   };
 }
 type Outcome = { exitCode: number | null; signal: string | null };
-type Child = {
+export type AcpChild = {
   stdin: Writable; stdout: Readable; stderr: Readable;
   done: Promise<Outcome>;
   terminate(): void;
@@ -92,14 +92,22 @@ interface Host {
   subprocess: { spawn(spec: {
     argv: string[]; cwd: string; env?: NodeJS.ProcessEnv; graceMs: number;
     stdio: { stdin: "pipe"; stdout: "pipe"; stderr: "pipe" };
-  }): Child };
+  }): AcpChild };
 }
 
-async function launch(spec: AcpLaunch, graceMs: number) {
+export interface AcpTransport {
+  child: AcpChild;
+  sdk: AcpSdk;
+  fiber: { dispose(): Promise<void> };
+}
+
+export type AcpLaunchFactory = (spec: AcpLaunch, graceMs: number) => Promise<AcpTransport>;
+
+async function launch(spec: AcpLaunch, graceMs: number): Promise<AcpTransport> {
   const source = process.env.DSH_SOURCE;
   if (!source || !isAbsolute(source)) throw new Error("Set DSH_SOURCE to the absolute DSH checkout path");
   const acp = createRequire(join(source, "packages/acp/acp/package.json"));
-  const sdk: Sdk = acp("@agentclientprotocol/sdk");
+  const sdk: AcpSdk = acp("@agentclientprotocol/sdk");
   const local = createRequire(join(source, "packages/subprocess/subprocess-local/package.json"));
   const ctx: Host = new (local("@deepseek-ai/cordis").Context)();
   const fiber = await ctx.plugin(local("@deepseek-ai/dsh-subprocess-local").LocalSubprocessRuntime);
@@ -117,10 +125,9 @@ async function launch(spec: AcpLaunch, graceMs: number) {
   }
 }
 
-type Transport = Awaited<ReturnType<typeof launch>>;
 export type AcpExit = Outcome & { forced: boolean; treeExited: true };
 
-async function shutdown({ child, fiber }: Transport, graceMs: number): Promise<boolean> {
+async function shutdown({ child, fiber }: AcpTransport, graceMs: number): Promise<boolean> {
   try {
     child.stdin.end();
     // A direct 'exit' is not an exit proof for descendants. DSH owns the Windows
@@ -138,7 +145,7 @@ async function shutdown({ child, fiber }: Transport, graceMs: number): Promise<b
 
 type Activity = <T>(fn: () => Promise<T>) => Promise<T>;
 async function connect(
-  { child, sdk }: Transport, key: string, policy: AcpLaunch["permissionPolicy"],
+  { child, sdk }: AcpTransport, key: string, policy: AcpLaunch["permissionPolicy"],
   signal: AbortSignal, disconnect: (error?: AcpReconciliationError) => void, timeoutMs: number, track: Activity,
 ): Promise<PersistentAcpClient> {
   signal.throwIfAborted();
@@ -280,7 +287,7 @@ async function connect(
 
 interface Entry {
   signature: string;
-  opening: Promise<Transport>;
+  opening: Promise<AcpTransport>;
   ready: Promise<PersistentAcpClient>;
   controller: AbortController;
   activity: Set<Promise<void>>;
@@ -293,6 +300,8 @@ export interface AcpPoolOptions {
   timeoutMs?: number;
   idleMs?: number;
   onReconciliationRequired?: (key: string, error: AcpReconciliationError) => void | Promise<void>;
+  /** Test/host adapter hook; production defaults to the DSH-owned launcher above. */
+  launch?: AcpLaunchFactory;
 }
 
 /** One handshake per key, including concurrent acquire calls. Always close in finally. */
@@ -302,9 +311,10 @@ export class PersistentAcpClientPool {
   readonly #timeoutMs: number;
   readonly #idleMs: number;
   readonly #reconcile?: AcpPoolOptions['onReconciliationRequired'];
+  readonly #launch?: AcpLaunchFactory;
   #draining = false;
 
-  constructor({ graceMs = 1500, timeoutMs = 120_000, idleMs = 300_000, onReconciliationRequired }: AcpPoolOptions = {}) {
+  constructor({ graceMs = 1500, timeoutMs = 120_000, idleMs = 300_000, onReconciliationRequired, launch }: AcpPoolOptions = {}) {
     if (![graceMs, timeoutMs, idleMs].every(ms => Number.isInteger(ms) && ms > 0 && ms <= 2_147_483_647)) {
       throw new RangeError("Invalid ACP timeout");
     }
@@ -312,6 +322,7 @@ export class PersistentAcpClientPool {
     this.#timeoutMs = timeoutMs;
     this.#idleMs = idleMs;
     this.#reconcile = onReconciliationRequired;
+    this.#launch = launch;
   }
 
   get size() { return this.#entries.size; }
@@ -343,7 +354,7 @@ export class PersistentAcpClientPool {
       return client;
     }
     const controller = new AbortController();
-    const opening = launch(spec, this.#graceMs);
+    const opening = (this.#launch ?? launch)(spec, this.#graceMs);
     const disconnect = (reason?: AcpReconciliationError) => {
       if (this.#entries.get(key) !== entry || entry.closing) return;
       // Failed teardown remains attached to this key and is surfaced by close().

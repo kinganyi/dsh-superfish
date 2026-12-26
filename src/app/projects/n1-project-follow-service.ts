@@ -409,7 +409,13 @@ export class N1ProjectFollowService {
       const id = this.store.insert(pid, value);
       this.store.audit('outcome.create', id);
       const event = { kind: 'requirement', text: `${value.name}：${value.spec}`, isRevision: true } as const;
-      if (targets.length) return { id, task: this.commission(id, targets, event) };
+       if (targets.length) {
+         // External execution is not a claim until the bridge reports a
+         // confirmed start. Keep the request pending while it is queued or
+         // awaiting reconciliation; legacy prompt mode retains its old state.
+         if (this.ports.executionBridge) this.store.state(id, 'pending', 0);
+         return { id, task: this.commission(id, targets, event) };
+       }
       this.store.addEvent(id, event);
       return { id, task: null };
     });
@@ -454,7 +460,14 @@ export class N1ProjectFollowService {
     const kind = input.kind === undefined ? 'text' : input.kind;
     const uri = text(input.content, 750_000);
     validateMedia(kind, uri);
-    const v: N1OutcomeVersion = { id: `od_${randomUUID()}`, groupId: `og_${randomUUID()}`,
+    // Deliveries admitted after the same requirement/revision belong to one
+    // parallel comparison round. A newer revision or acceptance starts a new
+    // group; progress-only asks do not split the current round.
+    const roundStart = item.events.findLastIndex(e => e.kind === 'accept' || (e.kind === 'ask' && e.isRevision));
+    const roundDeliveryIds = new Set(item.events.slice(roundStart + 1)
+      .filter(e => e.kind === 'delivery' && e.deliveryId).map(e => e.deliveryId!));
+    const roundGroup = item.versions.find(v => roundDeliveryIds.has(v.id))?.groupId ?? `og_${randomUUID()}`;
+    const v: N1OutcomeVersion = { id: `od_${randomUUID()}`, groupId: roundGroup,
       versionLabel: `第 ${new Set(item.versions.map(v => v.groupId)).size + 1} 版`, kind, title: text(input.title, 300),
       uri, summary, bySessionUid: author?.sessionUid ?? null, byHostSessionId: author?.hostSessionId ?? null,
       byBotName: author?.botName ?? null, createdAt: nowIso() };
@@ -510,7 +523,7 @@ export class N1ProjectFollowService {
       const eventId = event.kind === 'delivery'
         ? this.deliver(item, { content, kind: event.media ?? 'text', title: readCorpusTextSafe(event.title ?? '').slice(0, 300) || item.name },
           author, undefined, '', event.route)
-        : this.report(item, author, event.kind, content.slice(0, 1000));
+        : this.report(item, author, event.kind, content.slice(0, 1000), undefined, event.sessionUid);
       bridge.attachReceipt(event, eventId);
       if (event.kind === 'progress') bridge.advance(cursor, 'progress');
       else bridge.finish(cursor, event.kind, eventId);
@@ -518,9 +531,13 @@ export class N1ProjectFollowService {
     });
   }
 
-  private report(item: N1OutcomeItem, author: N1SessionBinding, kind: 'blocked' | 'progress', note: string, source?: N1TurnSource) {
+  private report(item: N1OutcomeItem, author: N1SessionBinding, kind: 'blocked' | 'progress', note: string,
+    source?: N1TurnSource, executionSessionUid?: string) {
     // A second seat's progress or blocker must not withdraw a version awaiting human review.
-    if (item.status !== 'review') {
+    const otherSeatOpen = kind === 'blocked' && this.ports.executionBridge
+      && executionSessionUid
+      && this.ports.executionBridge.hasOpenExecutionForOtherSeat(item.id, executionSessionUid);
+    if (item.status !== 'review' && !otherSeatOpen) {
       if (kind === 'blocked') this.store.state(item.id, 'blocked', item.nudgeCount, note, item.progressNote);
       else this.store.state(item.id, 'running', item.nudgeCount, null, note);
     }
@@ -531,12 +548,18 @@ export class N1ProjectFollowService {
     const count = cursor?.nudges ?? item.nudgeCount;
     if (cursor?.expired || count >= item.maxNudgeRounds) {
       const reason = cursor?.expired ? '执行租约已过期，请核对原任务状态' : '自动催收已达上限仍未收到交付或有效交代';
-      const id = this.report(item, author, 'blocked', reason, source);
+      const id = this.report(item, author, 'blocked', reason, source, author.sessionUid);
       if (cursor) this.ports.executionBridge!.finish(cursor, 'blocked', id);
       return null;
     }
     if (cursor) this.ports.executionBridge!.advance(cursor, 'nudge');
-    if (item.status !== 'review') this.store.state(item.id, 'running', Math.max(item.nudgeCount, count + 1), null, item.progressNote);
+    if (item.status !== 'review') {
+      // A reminder only records that a nudge was sent. With the W1-C bridge,
+      // status becomes running only after a trusted claim/confirmed start;
+      // legacy DSH prompt mode still treats the nudge as running immediately.
+      if (!this.ports.executionBridge) this.store.state(item.id, 'running', Math.max(item.nudgeCount, count + 1), null, item.progressNote);
+      else this.store.state(item.id, item.status, Math.max(item.nudgeCount, count + 1), null, item.progressNote);
+    }
     const task = this.commission(item.id, [author], { kind: 'nudge', text: '请提交交付物、具体进展或受阻原因。', source });
     return { item, task, cursor };
   }

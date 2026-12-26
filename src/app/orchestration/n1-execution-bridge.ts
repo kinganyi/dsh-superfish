@@ -251,6 +251,14 @@ export class N1ExecutionBridge {
     return cursor && cursor.due <= Date.parse(this.now()) ? cursor : null;
   }
 
+  /** True when another seat still has an admitted execution for this outcome. */
+  hasOpenExecutionForOtherSeat(outcomeId: string, sessionUid: string): boolean {
+    return !!this.db.prepare(`SELECT 1 FROM sf_n1_execution_links l
+      JOIN sf_outcome_events e ON e.event_id=l.event_id
+      WHERE e.outcome_id=? AND l.session_uid<>? AND l.closed_reason IS NULL LIMIT 1`)
+      .get(outcomeId, sessionUid);
+  }
+
   /** Only trusted adapter callbacks can enter here, never foreground session messages. */
   admit(event: TrustedExecutionEvent) {
     if (!event.sourceEventId?.trim() || event.sourceEventId.length > 512 || !["acp", "avatar"].includes(event.route)
