@@ -511,3 +511,24 @@ describe("K8 DirectoryCommit crash reservation recovery", () => {
     expect(liveDone.ok).toBe(true);
   });
 });
+
+it("hasActiveCommit keeps tracking surviving in-flight token when a concurrent losing token exits early", async () => {
+  ready();
+  select("material", "m1");
+  let release!: () => void;
+  const hold = new Promise<void>(resolve => { release = resolve; });
+  const svc = new IngestBatchService(ledger, { commitMaterial: async (items) => {
+    await hold;
+    return items.map(i => ({ candidateId: i.candidateId, committedRefId: "ref-" + i.candidateId }));
+  } });
+  const pA = svc.commitSelected("r", { batchToken: "tok-A" });
+  // tok-B starts while tok-A is in flight: reservation conflict returns quickly and runs its own finally cleanup
+  const rB = await svc.commitSelected("r", { batchToken: "tok-B" });
+  expect(rB.ok).toBe(false);
+  // tok-A is still running, so runId must remain active (regression guard for Set<runId> premature delete)
+  expect(svc.hasActiveCommit("r")).toBe(true);
+  release();
+  const doneA = await pA;
+  expect(doneA.ok).toBe(true);
+  expect(svc.hasActiveCommit("r")).toBe(false);
+});

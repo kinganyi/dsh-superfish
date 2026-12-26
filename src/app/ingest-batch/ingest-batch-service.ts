@@ -4,8 +4,8 @@ import {
   type Candidate, type CandidateKind, type CommitReceipt, type CommitSelection, type CommittedItem,
 } from "../../storage/ingest-batch-ledger.ts";
 
-/** Process-local registry of runIds with an active commit on a shared ledger handle (clears on process restart). */
-const activeCommitRunIdsByLedger = new WeakMap<IngestBatchLedger, Set<string>>();
+/** Process-local registry of active batchTokens per runId on a shared ledger handle (clears on process restart). */
+const activeCommitsByLedger = new WeakMap<IngestBatchLedger, Map<string, Set<string>>>();
 
 type Awaitable<T> = T | Promise<T>;
 type WriteResult = Omit<CommittedItem, "kind">;
@@ -151,21 +151,24 @@ export class IngestBatchService {
     const key = JSON.stringify([runId, token]);
     const pending = this.pending.get(key);
     if (pending) return pending;
-    let active = activeCommitRunIdsByLedger.get(this.ledger);
-    if (!active) { active = new Set<string>(); activeCommitRunIdsByLedger.set(this.ledger, active); }
-    active.add(runId);
+    let active = activeCommitsByLedger.get(this.ledger);
+    if (!active) { active = new Map<string, Set<string>>(); activeCommitsByLedger.set(this.ledger, active); }
+    let tokens = active.get(runId);
+    if (!tokens) { tokens = new Set<string>(); active.set(runId, tokens); }
+    tokens.add(token);
     const submission = this.submitBatch(runId, token, opts.expectedSelection);
     this.pending.set(key, submission);
     try { return await submission; } finally {
       this.pending.delete(key);
-      active.delete(runId);
-      if (active.size === 0) activeCommitRunIdsByLedger.delete(this.ledger);
+      tokens.delete(token);
+      if (tokens.size === 0) active.delete(runId);
+      if (active.size === 0) activeCommitsByLedger.delete(this.ledger);
     }
   }
 
   /** True only when an in-process commit promise for this run is still executing right now. */
   hasActiveCommit(runId: string): boolean {
-    return activeCommitRunIdsByLedger.get(this.ledger)?.has(runId) === true;
+    return (activeCommitsByLedger.get(this.ledger)?.get(runId)?.size ?? 0) > 0;
   }
 
   private async submitBatch(runId: string, batchToken: string, expected?: CommitSelection) {
