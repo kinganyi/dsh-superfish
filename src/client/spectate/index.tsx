@@ -1,0 +1,114 @@
+/**
+ * 「旁观」窗前端模块的总出口：applySpectate(ctx, options?)。
+ *
+ * PM 在 src/client/index.tsx 的 apply(ctx) 内任一处（在本地 openSession 闭包声明之后）加：
+ *   applySpectate(ctx, { openSession });
+ * 即可。它自己用 ctx.effect（若存在）挂清理；也 returns () => void 清理函数。
+ *
+ * 本模块只注册两个官方槽位：
+ *  - sidebar.workspaces.session.row.action / superfish-spectate / order 150
+ *  - shell.overlay / superfish-spectate-windows
+ * 绝不修改 src/client/index.tsx。
+ */
+import { createSpectateManager, SpectateManager } from './manager.ts';
+import { SpectateRowButton, type SpectateRowOwnerProps } from './RowAction.tsx';
+import { SpectateOverlayHost } from './SpectateWindows.tsx';
+import type { SpectateApplyOptions, SpectateClientContext, SpectateSessionsLike } from './types.ts';
+
+export interface SpectateApplyHandle {
+  readonly dispose: () => void;
+}
+
+function resolveSessions(ctx: SpectateClientContext): SpectateSessionsLike | undefined {
+  try {
+    if (typeof ctx.get !== 'function') return undefined;
+    const candidate = ctx.get('sessions');
+    if (candidate && typeof (candidate as { retain?: unknown }).retain === 'function') {
+      return candidate as SpectateSessionsLike;
+    }
+  } catch {
+    // Optional service lookup must never block slot registration.
+  }
+  return undefined;
+}
+
+/**
+ * 把「旁观」模块挂进宿主客户端：两个槽位注册 + 窗口管理器。
+ * @param ctx 最小 ClientContext（与 src/client/index.tsx 的 ClientContext 结构兼容）
+ * @param options.openSession 打开完整会话的既有回调；不传则小窗不显示「打开完整会话」按钮
+ * @returns cleanup：取消全部槽位注册并释放所有会话引用
+ */
+export function applySpectate(ctx: SpectateClientContext, options: SpectateApplyOptions = {}): () => void {
+  const manager: SpectateManager = createSpectateManager({ sessions: resolveSessions(ctx) });
+  const disposers: Array<() => void> = [];
+  let disposed = false;
+
+  const wire = (slot: string, registration: Record<string, unknown>, component: unknown): void => {
+    try {
+      let registered: (() => void) | undefined;
+      const returned = ctx.slots.inject(slot, () => {
+        registered = ctx.slots.register(registration, component);
+        return registered;
+      });
+      if (typeof returned === 'function') disposers.push(returned);
+      if (typeof registered === 'function' && registered !== returned) disposers.push(registered);
+    } catch {
+      // A missing optional slot must not break the rest of the SuperFish client.
+    }
+  };
+
+  const SpectateRowSlot = (props: SpectateRowOwnerProps) => (
+    <SpectateRowButton manager={manager} sessionId={props.sessionId} displayTitle={props.displayTitle} />
+  );
+
+  wire(
+    'sidebar.workspaces.session.row.action',
+    { name: 'sidebar.workspaces.session.row.action', id: 'superfish-spectate', order: 150, label: '旁观此会话' },
+    SpectateRowSlot,
+  );
+  wire(
+    'shell.overlay',
+    { name: 'shell.overlay', id: 'superfish-spectate-windows', label: '旁观窗口' },
+    () => <SpectateOverlayHost manager={manager} openSession={options.openSession} />,
+  );
+
+  const cleanup = (): void => {
+    if (disposed) return;
+    disposed = true;
+    for (const dispose of disposers.splice(0).reverse()) {
+      try {
+        dispose();
+      } catch {
+        // ignore a slot already torn down by its host
+      }
+    }
+    manager.disposeAll();
+  };
+
+  if (typeof ctx.effect === 'function') {
+    try {
+      ctx.effect(() => cleanup, 'dsh-superfish: spectate');
+    } catch {
+      // If the host cannot register an effect, the returned cleanup remains the caller's handle.
+    }
+  }
+  return cleanup;
+}
+
+export { SpectateManager, createSpectateManager } from './manager.ts';
+export { projectEntries, redactSpectateText } from './reducer.ts';
+export { SpectateRowButton } from './RowAction.tsx';
+export { SpectateOverlayHost, SpectateWindow } from './SpectateWindows.tsx';
+export type {
+  SpectateApplyOptions,
+  SpectateBlock,
+  SpectateBindingLike,
+  SpectateClientContext,
+  SpectateEntryLike,
+  SpectateEventSourceLike,
+  SpectateManagerSnapshot,
+  SpectateReferenceLike,
+  SpectateSessionsLike,
+  SpectateStatus,
+  SpectateWindowState,
+} from './types.ts';
