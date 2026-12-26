@@ -625,3 +625,25 @@ describe("G2 scanner and ingest-runner Codex hardening", () => {
     } finally { (f.runtime.oneSelf as any).readStream = orig; }
   });
 });
+
+it("scanner redacts quoted credentials containing spaces fully and stays idempotent", async () => {
+  const mod: any = await import("../src/host/assets/onboarding-scanner.mjs");
+  const input = '{"password":"my secret pass 123", "apiKey": \'bearer xyz 9\'} password=plainSecret9';
+  const r1 = mod.redactSnippet(input);
+  expect(r1.text).not.toContain("secret pass 123");
+  expect(r1.text).not.toContain("xyz 9");
+  expect(r1.text).not.toContain("plainSecret9");
+  expect(r1.count).toBe(3);
+  const r2 = mod.redactSnippet(r1.text);
+  expect(r2.count).toBe(0);
+  expect(r2.text).toBe(r1.text);
+  const scanDir = (await import("node:fs")).mkdtempSync((await import("node:path")).join((await import("node:os")).tmpdir(), "sf-space-red-"));
+  try {
+    (await import("node:fs")).writeFileSync((await import("node:path")).join(scanDir, "s.jsonl"),
+      JSON.stringify({ type: "session", id: "sp-1" }) + "\n" +
+      JSON.stringify({ type: "user/message", data: { message: { content: [{ type: "text", text: '口令 {"password":"空格 密码 abc"} 在这里' }] } } }), "utf8");
+    const res = await mod.scanOnboardingSessions(scanDir);
+    expect(JSON.stringify(res)).not.toContain("密码 abc");
+    expect(res.redactedCount).toBeGreaterThanOrEqual(1);
+  } finally { (await import("node:fs")).rmSync(scanDir, { recursive: true, force: true }); }
+});

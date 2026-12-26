@@ -2,7 +2,7 @@
  * Cold-start A scanning service: spawns the self-contained onboarding-scanner.mjs
  * worker_threads worker and persists each batch into sf_ob3_scan_runs.
  */
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { dirname, join, parse, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { randomUUID } from "node:crypto";
@@ -98,7 +98,18 @@ export class OnboardingScanService {
         if (parse(root).root === root || (winDir && root.toLowerCase() === winDir)) {
           throw new OnboardingError("REAL_SESSIONS_ROOT_TOO_BROAD", "会话目录不能是磁盘根目录或系统目录。", 400);
         }
-        if (existsSync(root)) return root;
+        if (existsSync(root)) {
+          const real = realpathSync(root);
+          let realWin = winDir;
+          if (winDir && process.env.SystemRoot) {
+            try { realWin = realpathSync(process.env.SystemRoot).toLowerCase(); } catch { /* keep resolved */ }
+          }
+          const rl = real.toLowerCase();
+          if (parse(real).root === real || (realWin && (rl === realWin || rl.startsWith(realWin + "\\") || rl.startsWith(realWin + "/")))) {
+            throw new OnboardingError("REAL_SESSIONS_ROOT_TOO_BROAD", "会话目录不能是磁盘根目录或系统目录。", 400);
+          }
+          return real;
+        }
         throw new OnboardingError("REAL_SESSIONS_UNAVAILABLE", "授权的会话目录暂时读不到。", 404);
       }
       const envHome = process.env.DSH_HOME ?? "";

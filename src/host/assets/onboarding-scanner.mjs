@@ -25,6 +25,7 @@ const MAX_PLAIN_BYTES = 32 * 1024 * 1024;
 const MAX_LINES_PER_FILE = 50000;
 const MAX_WALK_FILES = 20000;
 const KEYWORD_SAMPLE_LIMIT = 40;
+const CREDENTIAL_KEY_PATTERN = String.raw`(?:api[ _-]?key|access[ _-]?token|refresh[ _-]?token|token|password|passwd|secret)`;
 
 function isSessionFile(name) {
   const lower = String(name).toLowerCase();
@@ -80,13 +81,20 @@ function isSubagentRecord(obj) {
 export function redactSnippet(text) {
   let out = String(text ?? "");
   let count = 0;
-  // Supports unquoted and quoted keys/values (e.g. password=abc, "password":"abc", 'token': 'abc') and stays idempotent.
-  out = out.replace(/((?:["']?(?:api[ _-]?key|access[ _-]?token|refresh[ _-]?token|token|password|passwd|secret)["']?\s*[=:：]\s*["']?))([^"'\s，。;；}]+)(["']?)/gi,
-    (m, prefix, secret, closeQ) => {
-      if (String(secret).startsWith("〔已脱敏")) return m;
-      count += 1;
-      return `${prefix}〔已脱敏:credential〕${closeQ}`;
-    });
+  // 1) Quoted values (including spaces inside quotes): replace whole quoted body, idempotent on already-masked value.
+  out = out.replace(new RegExp(`((?:["']?${CREDENTIAL_KEY_PATTERN}["']?\\s*[=:：]\\s*))(?:"[^"]*"|'[^']*')`, "gi"), (m, prefix) => {
+    const inner = String(m).slice(String(prefix).length);
+    if (inner === '"〔已脱敏:credential〕"') return m;
+    count += 1;
+    return `${prefix}"〔已脱敏:credential〕"`;
+  });
+  // 2) Unquoted values: skip values already masked so repeated passes never double-count or wrap twice.
+  out = out.replace(new RegExp(`((?:["']?${CREDENTIAL_KEY_PATTERN}["']?\\s*[=:：]\\s*))(?!["'])([^\\s，。;；}]+)`, "gi"), (m, prefix) => {
+    const val = String(m).slice(String(prefix).length);
+    if (val.startsWith("〔已脱敏")) return m;
+    count += 1;
+    return `${prefix}〔已脱敏:credential〕`;
+  });
   out = out.replace(/(Authorization\s*:\s*Bearer\s+)([^\s，。;；]+)/gi, (_m, a, val) => {
     if (String(val).startsWith("〔已脱敏")) return _m;
     count += 1;
