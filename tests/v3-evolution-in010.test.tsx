@@ -536,6 +536,32 @@ describe("IN-010 auto-brewing controller", () => {
     expect(preflight).toHaveBeenCalledTimes(1);
   });
 
+  it("stop() 发生在 preflight await 期间：本次已产出的非空 effects 仍照常投递，但不再预检后续候选", async () => {
+    let release!: (value: unknown) => void;
+    const gate = new Promise((resolve) => { release = resolve; });
+    const effects = [{ kind: "notify_proposal_ready", proposalId: "p1", scopeId: "s", headline: "h", summary: "s" }];
+    const preflight = vi.fn<PreflightStub>(() => gate);
+    const flushEffects = vi.fn(async () => {});
+    const runner = createAutoBrewingRunner({
+      listBrewing: () => [{ proposalId: "p1" }, { proposalId: "p2" }],
+      preflight,
+      flushEffects,
+      now: () => 0,
+      batchSize: 2,
+    });
+
+    const running = runner.tick();
+    expect(preflight).toHaveBeenCalledTimes(1);
+    expect(preflight.mock.calls[0]![0]).toBe("p1");
+    runner.stop();
+    release({ ok: true as const, data: { readyState: "brewing" }, effects });
+    await running;
+
+    expect(flushEffects).toHaveBeenCalledTimes(1);
+    expect(flushEffects.mock.calls[0]![0]).toBe(effects);
+    expect(preflight).toHaveBeenCalledTimes(1);
+  });
+
   it("单提案抛错或返回 ok:false 只记该提案失败，同批次后续照常处理且不产生未处理拒绝", async () => {
     const seen: string[] = [];
     const preflight = vi.fn<PreflightStub>(async (id) => {

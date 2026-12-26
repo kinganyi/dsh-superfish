@@ -113,20 +113,23 @@ function SessionEditor({ session, catalog, bots, workspace, close }: {
   const needHandover = role === 'pm' && !!otherPm;
   const streamReady = role !== 'leader' || (!!streamId && streams.some(s => s.streamId === streamId));
   const canSave = !!selected && selected.group.online && models.includes(model) && streamReady;
-  const save = () => run(async () => {
-    const updated = await client.updateProjectSession(project.id, session.sessionUid, {
-      locationGroup: selected!.group.group, deviceId: selected!.group.deviceId,
-      executorKind: selected!.executor.kind, executorModel: model, shareRule: remote ? share : 'confirm_each',
-      ...(bot ? { botId: bot } : {}),
-      role, streamId: role === 'pm' ? null : (streamId || null),
-      ...(needHandover ? { confirmPmHandover: true } : {}),
+  const save = () => {
+    if (busy || !canSave || !selected) return;
+    return run(async () => {
+      const updated = await client.updateProjectSession(project.id, session.sessionUid, {
+        locationGroup: selected!.group.group, deviceId: selected!.group.deviceId,
+        executorKind: selected!.executor.kind, executorModel: model, shareRule: remote ? share : 'confirm_each',
+        ...(bot ? { botId: bot } : {}),
+        role, streamId: role === 'pm' ? null : (streamId || null),
+        ...(needHandover ? { confirmPmHandover: true } : {}),
+      });
+      patch({ sessions: sessions.map(s => s.sessionUid === session.sessionUid ? updated : s) }); close();
     });
-    patch({ sessions: sessions.map(s => s.sessionUid === session.sessionUid ? updated : s) }); close();
-  });
+  };
   return <form className="pf-stack pf-editor" onSubmit={e => {
     e.preventDefault();
-    if (!selected || !canSave) return;
-    if (needHandover && !handover) { setHandover(true); return; }
+    if (!selected || !canSave || busy) return;
+    if (needHandover) { setHandover(true); return; }
     save();
   }}>
     <label>位置与执行代理<select disabled={busy} value={route} onChange={e => {
@@ -184,11 +187,11 @@ function SessionEditor({ session, catalog, bots, workspace, close }: {
     {handover && needHandover && <div className="pf-confirm" role="alert" style={{ fontSize: 15 }}>
       <p style={{ fontSize: 15 }}>当前项目经理是「{otherPm!.name}」，确认交接给该成员？</p>
       <div className="pf-row">
-        <button type="button" className="pf-primary" disabled={busy} onClick={save}>确认交接并保存</button>
+        <button type="button" className="pf-primary" disabled={busy || !canSave} onClick={save}>确认交接并保存</button>
         <button type="button" disabled={busy} onClick={() => setHandover(false)}>取消</button>
       </div>
     </div>}
-    <div className="pf-row"><button className="pf-primary" disabled={busy || !canSave}>保存会话设置</button>
+    <div className="pf-row"><button className="pf-primary" disabled={busy || !canSave || (needHandover && handover)}>保存会话设置</button>
       {openSession && <button type="button" disabled={busy || !session.hostSessionId} onClick={() => { if (session.hostSessionId) openSession(session.hostSessionId); }}>打开对话 ↗</button>}
       <button type="button" className="pf-danger" disabled={busy} onClick={() => setConfirm(!confirm)}>解除绑定</button></div>
     {confirm && <div className="pf-stack"><p>解除绑定后，保留这个会话及已有交付和跟进记录。</p>

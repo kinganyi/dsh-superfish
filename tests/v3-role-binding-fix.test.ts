@@ -464,6 +464,48 @@ describe('IN-011 项目会话面板：固定三选一岗位、工作线下拉、
       expect.objectContaining({ role: 'pm', confirmPmHandover: true })));
   });
 
+  it('交接确认展开后不可被普通保存/表单提交绕过，且切到离线位置时确认按钮禁用不可误提交', async () => {
+    const pm = uiSession('pm1', '统筹间', 'pm', null);
+    const worker = uiSession('a', '剪辑间', 'worker', null);
+    const client = uiClient([pm, worker]);
+    const baseCatalog = await client.getExecutorCatalog();
+    vi.mocked(client.getExecutorCatalog).mockResolvedValue([
+      ...baseCatalog,
+      { group: 'device', deviceId: 'dev-off', label: '离线电脑', online: false,
+        executors: [{ kind: 'dsh', label: '原生', models: ['对话一号'], available: false }] },
+    ]);
+    await openEditor(client);
+    fireEvent.change(screen.getByLabelText('项目岗位'), { target: { value: 'pm' } });
+
+    const normalSave = screen.getByRole('button', { name: '保存会话设置' }) as HTMLButtonElement;
+    fireEvent.click(normalSave);
+    const confirmBtn = screen.getByRole('button', { name: '确认交接并保存' }) as HTMLButtonElement;
+    expect(confirmBtn.disabled).toBe(false);
+    expect(normalSave.disabled).toBe(true);
+    expect(client.updateProjectSession).not.toHaveBeenCalled();
+
+    // Direct form submit (e.g. Enter key) must not bypass the explicit handover confirm button.
+    fireEvent.submit(confirmBtn.closest('form')!);
+    fireEvent.click(normalSave);
+    expect(client.updateProjectSession).not.toHaveBeenCalled();
+
+    const routeSelect = screen.getByLabelText(/位置与执行代理/) as HTMLSelectElement;
+    const offlineValue = Array.from(routeSelect.options).find(o => o.textContent?.includes('离线电脑'))!.value;
+    const onlineValue = Array.from(routeSelect.options).find(o => !o.disabled && !o.textContent?.includes('离线'))!.value;
+
+    fireEvent.change(routeSelect, { target: { value: offlineValue } });
+    expect(confirmBtn.disabled).toBe(true);
+    fireEvent.click(confirmBtn);
+    expect(client.updateProjectSession).not.toHaveBeenCalled();
+
+    fireEvent.change(routeSelect, { target: { value: onlineValue } });
+    expect(confirmBtn.disabled).toBe(false);
+    fireEvent.click(confirmBtn);
+    await waitFor(() => expect(client.updateProjectSession).toHaveBeenCalledTimes(1));
+    expect(client.updateProjectSession).toHaveBeenCalledWith('p', 'a',
+      expect.objectContaining({ role: 'pm', confirmPmHandover: true }));
+  });
+
   it('催收设置：项目经理兜底会话下拉只列现任项目经理并提示仅可选现任项目经理', async () => {
     const client = uiClient([uiSession('pm1', '统筹间', 'pm', null), uiSession('a', '剪辑间', 'worker', null)]);
     render(createElement(ProjectFollowPage, { client }));

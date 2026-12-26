@@ -286,7 +286,6 @@ export function createAutoBrewingRunner(options: AutoBrewingRunnerOptions): Auto
           } catch {
             result = undefined;
           }
-          if (stopped) break;
 
           let flushFailed = false;
           if (result !== undefined && Array.isArray(result.effects) && result.effects.length > 0) {
