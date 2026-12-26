@@ -99,6 +99,14 @@ function isStreamingBlock(block: SpectateBlock): block is StreamingSpectateBlock
   return (block.kind === 'assistant' || block.kind === 'reasoning') && block.streaming === true;
 }
 
+/** 尾裁永不裁：仍 streaming 的草稿、已收口但来自流式草稿的正文块、告警错误提示块。 */
+function isTrimProtectedBlock(block: SpectateBlock): boolean {
+  if (block.kind === 'assistant' || block.kind === 'reasoning') {
+    return block.streaming === true || block.fromDraft === true;
+  }
+  return block.kind === 'notice' && block.tone === 'warn';
+}
+
 /** 终态来到时把仍带 streaming 的草稿块收口为普通正文（文本原样保留，不丢）。 */
 function settleStreamingBlocks(blocks: SpectateBlock[]): void {
   for (const block of blocks) {
@@ -137,6 +145,7 @@ function digestStreamChunk(
         id: `stream-${ev.seq ?? 'n'}-assistant`,
         text: '',
         streaming: true,
+        fromDraft: true,
         time: ev.time,
         turn,
         step,
@@ -153,6 +162,7 @@ function digestStreamChunk(
         id: `stream-${ev.seq ?? 'n'}-reasoning`,
         text: '',
         streaming: true,
+        fromDraft: true,
         turn,
         step,
       };
@@ -396,12 +406,12 @@ export function projectEntries(entries: readonly SpectateEntryLike[]): SpectateP
   let cut = false;
   if (out.length > MAX_SPECTATE_BLOCKS) {
     // 保护所有活动 streaming 草稿：只裁最旧的已完成块，绝不按位置把还在写的草稿切掉。
-    const protectedBlocks = out.filter(isStreamingBlock);
-    const completedBlocks = out.filter((block) => !isStreamingBlock(block));
+    const protectedBlocks = out.filter(isTrimProtectedBlock);
+    const completedBlocks = out.filter((block) => !isTrimProtectedBlock(block));
     const room = Math.max(0, MAX_SPECTATE_BLOCKS - protectedBlocks.length);
     const keptCompleted = room > 0 ? completedBlocks.slice(completedBlocks.length - room) : [];
     const kept = new Set(keptCompleted);
-    out = out.filter((block) => isStreamingBlock(block) || kept.has(block));
+    out = out.filter((block) => isTrimProtectedBlock(block) || kept.has(block));
     cut = true;
   }
   if (cut && out[0]?.id !== SPECTATE_TRUNCATED_NOTICE_ID) {

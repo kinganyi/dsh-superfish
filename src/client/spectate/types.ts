@@ -36,6 +36,8 @@ export interface SpectateAssistantBlock {
   id: string;
   text: string;
   streaming: boolean;
+  /** 由流式草稿聚合而来：即使 streaming 已收口为 false，尾裁也必须保护它。 */
+  fromDraft?: boolean;
   time?: number;
   turn?: number;
   step?: number;
@@ -46,6 +48,8 @@ export interface SpectateReasoningBlock {
   id: string;
   text: string;
   streaming: boolean;
+  /** 由流式草稿聚合而来：即使 streaming 已收口为 false，尾裁也必须保护它。 */
+  fromDraft?: boolean;
   turn?: number;
   step?: number;
 }

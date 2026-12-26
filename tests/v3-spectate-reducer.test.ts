@@ -345,6 +345,42 @@ describe('展示原文保真（owner IN-018）', () => {
     expect(draftAfter.streaming).toBe(true);
   });
 
+  it('第4轮边界：草稿后恰 199 块时 error 取消 streaming 并追加第 201 块仍不裁掉草稿', () => {
+    const draftText = '草稿D-全文\n第二行';
+    const chunks = [
+      transient({ type: 'text-delta', index: 0, text: '草稿D-' }),
+      transient({ type: 'text-delta', index: 0, text: '全文\n第二行' }),
+    ];
+    const others = Array.from({ length: 199 }, (_, i) =>
+      event('user/message', { id: `q${i}`, content: [{ type: 'text', text: `其他${i}` }], source: { kind: 'user' } }),
+    );
+    const before = projectEntries([...chunks, ...others]);
+    expect(before.blocks.length).toBe(200);
+
+    const errorText = '错误原文 E：' + '错'.repeat(300) + '\n第二行';
+    const afterError = projectEntries([...chunks, ...others, event('error', { error: { message: errorText } })]);
+    const draftBlock = afterError.blocks.find((block) => block.kind === 'assistant');
+    if (!draftBlock || draftBlock.kind !== 'assistant') throw new Error('草稿被尾裁误删');
+    expect(draftBlock.text).toBe(draftText);
+    expect(draftBlock.fromDraft).toBe(true);
+    expect(draftBlock.streaming).toBe(false);
+    expect(afterError.blocks.some((block) => block.kind === 'notice' && block.tone === 'warn' && block.text === `本轮出错：${errorText}`)).toBe(true);
+
+    const afterAbort = projectEntries([...chunks, ...others, event('aborted', {})]);
+    const abortDraft = afterAbort.blocks.find((block) => block.kind === 'assistant');
+    if (!abortDraft || abortDraft.kind !== 'assistant') throw new Error('abort 场景草稿被尾裁误删');
+    expect(abortDraft.text).toBe(draftText);
+
+    const afterTurnError = projectEntries([
+      ...chunks,
+      ...others,
+      event('turn/end', { turn: 1, reason: { kind: 'error', error: { message: 'E2' } } }),
+    ]);
+    const turnErrorDraft = afterTurnError.blocks.find((block) => block.kind === 'assistant');
+    if (!turnErrorDraft || turnErrorDraft.kind !== 'assistant') throw new Error('turn/end error 场景草稿被尾裁误删');
+    expect(turnErrorDraft.text).toBe(draftText);
+  });
+
   it('N1 独立 error / turn/error 事件带完整错误原文，草稿正文保留，长文本不截断不压缩', () => {
     const detail = '错误第一行\n    缩进行\twith tab\n' + '详'.repeat(500) + '\npassword="abc"';
     for (const type of ['error', 'turn/error']) {
