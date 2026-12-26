@@ -17,7 +17,7 @@ import type {
 } from '../src/shared/stage-n1-contracts.ts';
 
 const cleanupFns: (() => void)[] = [];
-afterEach(() => { cleanup(); while (cleanupFns.length) cleanupFns.pop()!(); });
+afterEach(() => { cleanup(); vi.restoreAllMocks(); while (cleanupFns.length) cleanupFns.pop()!(); });
 
 function fixture() {
   const dir = mkdtempSync(join(tmpdir(), 'sf-role-bind-'));
@@ -205,6 +205,47 @@ describe('IN-011 项目岗位三选一与成员绑定硬伤修复（真实 SQLit
     const sid = f.seedStream(p.id, '设计线');
     const detail = await f.ok<N1ProjectDetail>('GET', `/projects/${p.id}`);
     expect(detail.streams).toEqual([{ streamId: sid, name: '设计线', status: 'active' }]);
+  });
+
+  it('换伙伴 BOT：同事务同步席位与 session 的 bot_id，leader 的 role / stream_id / title 完全不变', async () => {
+    const f = fixture();
+    const p = await f.project();
+    const a = f.seedSession('s-f1', '会话A');
+    const stream = f.seedStream(p.id, '工作线甲');
+    await f.ok('POST', `/projects/${p.id}/sessions`, { hostSessionIds: ['s-f1'] });
+    await f.ok('PATCH', `/projects/${p.id}/sessions/${encodeURIComponent(a.uid)}`, { role: 'leader', streamId: stream });
+    const newBot = f.engine.createBot({ name: '新伙伴' }, 'owner');
+    if (!newBot.ok) throw new Error(newBot.message);
+    const updated = await f.ok<N1SessionBinding>('PATCH', `/projects/${p.id}/sessions/${encodeURIComponent(a.uid)}`,
+      { botId: newBot.data.botId });
+    expect(updated).toMatchObject({ botId: newBot.data.botId, roleKey: 'leader', streamId: stream, name: '会话A' });
+    expect(activeSeat(f.db, a.uid)).toMatchObject({ role: 'leader', stream_id: stream, title: '会话A' });
+    expect(f.db.prepare(`SELECT bot_id, status FROM sf_project_memberships WHERE session_uid=? AND status='active'`).get(a.uid))
+      .toEqual({ bot_id: newBot.data.botId, status: 'active' });
+    expect(f.db.prepare('SELECT bot_id FROM sf_sessions WHERE session_uid=?').get(a.uid)).toEqual({ bot_id: newBot.data.botId });
+  });
+
+  it('岗位变更中 engine 失败：deactivateSeat 随外层事务回滚，旧 leader 席位原封不动', async () => {
+    const f = fixture();
+    const p = await f.project();
+    const a = f.seedSession('s-f2', '会话A');
+    const stream1 = f.seedStream(p.id, '工作线甲');
+    const stream2 = f.seedStream(p.id, '工作线乙');
+    await f.ok('POST', `/projects/${p.id}/sessions`, { hostSessionIds: ['s-f2'] });
+    await f.ok('PATCH', `/projects/${p.id}/sessions/${encodeURIComponent(a.uid)}`, { role: 'leader', streamId: stream1 });
+    const before = f.db.prepare(`SELECT membership_id, role, stream_id, title, status, bot_id
+      FROM sf_project_memberships WHERE session_uid=? AND status='active'`).get(a.uid) as any;
+    const beforeStream = f.db.prepare('SELECT leader_bot_id, leader_session_uid FROM sf_streams WHERE stream_id=?').get(stream1);
+    vi.spyOn(f.engine, 'provisionProjectRole').mockReturnValueOnce({
+      ok: false, code: 'ROLE_ASSIGN_FAILED', message: '模拟岗位事务失败', effects: [],
+    } as any);
+    const failed = await f.request('PATCH', `/projects/${p.id}/sessions/${encodeURIComponent(a.uid)}`,
+      { role: 'leader', streamId: stream2 });
+    expect(failed.status).toBe(400);
+    expect(f.db.prepare(`SELECT membership_id, role, stream_id, title, status, bot_id
+      FROM sf_project_memberships WHERE session_uid=? AND status='active'`).get(a.uid)).toEqual(before);
+    expect(f.db.prepare('SELECT leader_bot_id, leader_session_uid FROM sf_streams WHERE stream_id=?').get(stream1)).toEqual(beforeStream);
+    expect(f.db.prepare('SELECT stream_id FROM sf_sessions WHERE session_uid=?').get(a.uid)).toEqual({ stream_id: stream1 });
   });
 });
 

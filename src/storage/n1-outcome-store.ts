@@ -289,6 +289,18 @@ export class N1OutcomeStore {
     }
   }
 
+  /**
+   * Keep the seat and the session on the same BOT before `engine.switchSessionBot` (same N1 write
+   * transaction). Touches only the identity column: role / stream_id / title / status stay intact.
+   * If the following engine call fails, the outer store transaction rolls this update back together.
+   */
+  syncSeatBot(pid: string, membershipId: string, botId: string): void {
+    const result = this.db.prepare(`UPDATE sf_project_memberships SET bot_id=?, updated_at=?,
+      binding_epoch=binding_epoch+1 WHERE membership_id=? AND project_id=? AND status='active'`)
+      .run(botId, nowIso(), membershipId, pid);
+    if (Number(result.changes) === 0) throw new Error('MEMBERSHIP_NOT_FOUND: 未找到可同步伙伴的岗位记录');
+  }
+
   unbind(pid: string, uid: string): void {
     this.db.prepare(`UPDATE sf_project_memberships SET status='inactive',updated_at=?,binding_epoch=binding_epoch+1
       WHERE project_id=? AND session_uid=? AND status='active'`).run(nowIso(), pid, uid);

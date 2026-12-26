@@ -274,9 +274,12 @@ describe('项目侧栏', () => {
     expect(within(field(/远端可用资料/)).getAllByRole('option')).toHaveLength(3);
     fill(/远端可用资料/, 'selected_only'); chooseRoute('本设备 · 原生'); expect(screen.queryByLabelText(/远端可用资料/)).toBeNull();
     chooseRoute('剪辑工作站 · 远端助手'); expect(field(/远端可用资料/).value).toBe('confirm_each');
-    fill(/^执行模型/, '剪辑二号'); fill(/远端可用资料/, 'none'); fill(/伙伴 BOT/, 'bot-pm'); fill('角色头衔', '后期'); click('保存会话设置');
+    expect(screen.queryByLabelText('角色头衔')).toBeNull();
+    expect(screen.getByLabelText('项目岗位')).toBeTruthy();
+    fill(/^执行模型/, '剪辑二号'); fill(/远端可用资料/, 'none'); fill(/伙伴 BOT/, 'bot-pm'); fill(/项目岗位/, 'worker'); click('保存会话设置');
     await waitFor(() => expect(client.updateProjectSession).toHaveBeenCalledWith('p', 'author', {
-      locationGroup: 'device', deviceId: 'studio', executorKind: 'custom', executorModel: '剪辑二号', shareRule: 'none', botId: 'bot-pm', roleTitle: '后期',
+      locationGroup: 'device', deviceId: 'studio', executorKind: 'custom', executorModel: '剪辑二号', shareRule: 'none', botId: 'bot-pm',
+      role: 'worker', streamId: null,
     }));
   });
   it('候选多选绑定，解绑需再次确认', async () => {

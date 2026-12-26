@@ -380,7 +380,13 @@ export class N1ProjectFollowService {
       const target = this.seatTarget(pid, old, patch);
       if (target) this.applySeatTarget(pid, uid, old, target, patch.confirmPmHandover === true, effects);
     }
-    if (bot !== botId) domain(this.ports.engine.switchSessionBot(uid, botId, 'owner', this.owner()), effects);
+    if (bot !== botId) {
+      // Keep the seat and the session on the same BOT in this same store transaction before the
+      // engine guard runs; an engine failure throws and rolls the membership bot sync back too.
+      const seat = this.store.bindings(pid).find(s => s.sessionUid === uid && s.membershipId);
+      if (seat?.membershipId && seat.botId !== botId) this.store.syncSeatBot(pid, seat.membershipId, botId);
+      domain(this.ports.engine.switchSessionBot(uid, botId, 'owner', this.owner()), effects);
+    }
   }
 
   async bindProjectSessions(pid: string, input: N1SessionBindInput) {
