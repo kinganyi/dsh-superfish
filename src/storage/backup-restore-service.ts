@@ -35,7 +35,7 @@ import {
   discoverBackupSources, isBackupAsset, snapshotAssets, type BackupIdentity,
 } from "../app/storage/backup-orchestrator.ts";
 import {
-  isBusinessBackup, logicalMismatches, RestoreVerification, summarizeSnapshot, verificationReport, type DatabaseSummary,
+  hasCompleteBusinessSchema, isBusinessBackup, logicalMismatches, RestoreVerification, summarizeSnapshot, verificationReport, type DatabaseSummary,
 } from "../app/storage/restore-verification.ts";
 
 export { BackupRestoreError };
@@ -290,7 +290,11 @@ function nearestExistingAncestor(candidate: string): string {
 /** Inventory actual files independently of the untrusted manifest. Never traverse a link. */
 function inventory(root: string, nested = "", result = new Set<string>()): Set<string> {
   if (lstatSync(path.join(root, nested)).isSymbolicLink()) throw new Error("UNSAFE_BACKUP_TREE");
-  for (const item of readdirSync(path.join(root, nested), { withFileTypes: true })) {
+  const children = readdirSync(path.join(root, nested), { withFileTypes: true });
+  // Track an empty directory as an unlisted entry so pruning skips it, but still
+  // finish comparing files: it may be empty precisely because an asset is missing.
+  if (nested && !children.length) result.add(`${nested}/`);
+  for (const item of children) {
     const name = nested ? `${nested}/${item.name}` : item.name;
     if (item.isDirectory()) inventory(root, name, result);
     else if (item.isFile()) result.add(name);
@@ -543,7 +547,9 @@ export class BackupRestoreService {
           delegation_ref: delegationRef,
         },
       };
-      if (!opts.sources && !isBusinessBackup(manifest)) throw new BackupRestoreError("INVALID_SOURCES", "未识别出业务数据库");
+      if ((!opts.sources || isBusinessBackup(manifest)) && !hasCompleteBusinessSchema(manifest)) {
+        throw new BackupRestoreError("INVALID_SOURCES", "业务库或迁移记录不完整");
+      }
       const manifestPath = path.join(buildingDir, "manifest.json");
       const manifestTmpPath = path.join(buildingDir, "manifest.json.tmp");
       writeFileSync(manifestTmpPath, JSON.stringify(manifest, null, 2), "utf8");
@@ -664,6 +670,7 @@ export class BackupRestoreService {
         continue;
       }
       if (!actual.delete(entry.relativeName)) {
+        actual.delete(`${path.posix.dirname(entry.relativeName)}/`);
         mismatches.push(`file_missing:${kind}`);
         continue;
       }

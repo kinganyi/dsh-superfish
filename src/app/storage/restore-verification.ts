@@ -37,6 +37,14 @@ export function isBusinessBackup(manifest: BackupManifest): boolean {
   });
 }
 
+/** Reject partial stores before replay can turn an accidentally empty file into a new valid DB. */
+export function hasCompleteBusinessSchema(manifest: BackupManifest): boolean {
+  return DB_KINDS.every(kind => {
+    const db = manifest.databases[kind];
+    return db.migrationsCount > 0 && db.userVersion > 0 && Object.hasOwn(db.rowCounts, businessTables[kind]);
+  });
+}
+
 /** No live storage initialization: opening SqliteStorage on an unmodified copy of the
  * locations config could follow an absolute corpusRoot back to the running store. */
 export function replayMigrations(file: string, kind: string): void {
@@ -102,6 +110,7 @@ function checkReferences(control: SqlDatabase, memory: SqlDatabase, corpus: SqlD
 export function logicalMismatches(root: string, manifest: BackupManifest): string[] {
   const errors: string[] = [];
   if (!isBusinessBackup(manifest)) return errors;
+  if (!hasCompleteBusinessSchema(manifest)) return ["incomplete_business_schema"];
   try {
     withReadOnly(root, "control", control => {
       checkChain(control, manifest.databases.control, errors);
@@ -131,11 +140,6 @@ function smoke(root: string, kind: BackupKind, business: boolean, manifest: Back
     }
     if (!verifyMigrations(db, kind, { readOnly: true }).ok) throw new Error("REOPEN_MIGRATIONS_FAILED");
     const rows = smokeSql[kind].map(sql => db.prepare(sql).all());
-    if (kind === "control") {
-      const failures: string[] = [];
-      checkChain(db, manifest.databases.control, failures);
-      if (failures.length) throw new Error("REOPEN_CHAIN_FAILED");
-    }
     return JSON.stringify(rows);
   });
 }
@@ -157,7 +161,8 @@ export class RestoreVerification {
     const business = isBusinessBackup(manifest);
     const physical = checks.filter(c => !c.integrityOk || c.fkViolations !== 0).map(c => `integrity:${c.kind}`);
     const logical = checks.filter(c => !c.rowCountsMatch).map(c => `table_counts_mismatch:${c.kind}`);
-    logical.push(...logicalMismatches(root, manifest));
+    // The service already walked the entire event chain on the sealed backup, then
+    // compared the staging bytes to that exact manifest. Recheck after *all* migrations.
     if (physical.length || logical.length) return { ...verificationReport(manifest.backupId, physical, logical), replayed: false };
     const replay = options.replayMigrations ?? (business ? replayMigrations : undefined);
     const errors: string[] = [];
@@ -175,18 +180,28 @@ export class RestoreVerification {
         errors.push(`migration_replay_failed:${kind}`);
         continue;
       }
+    }
+    for (const kind of DB_KINDS) {
+      const check = checks.find(c => c.kind === kind)!;
+      if (!check.integrityOk) continue;
       try {
         withReadOnly(root, kind, db => {
           const result = db.prepare("PRAGMA integrity_check").all();
           check.integrityOk = result.length === 1 && result[0]?.integrity_check === "ok";
           check.fkViolations = db.prepare("PRAGMA foreign_key_check").all().length;
           if (!check.integrityOk || check.fkViolations) physical.push(`post_replay_integrity:${kind}`);
+          const core = businessTables[kind];
+          if (business && db.prepare(`SELECT count(*) n FROM ${core}`).get()?.n !== manifest.databases[kind].rowCounts[core]) {
+            check.rowCountsMatch = false;
+            logical.push(`post_replay_count:${kind}`);
+          }
         });
         const first = smoke(root, kind, business || replay === replayMigrations, manifest);
         const second = smoke(root, kind, business || replay === replayMigrations, manifest);
         if (first !== second) errors.push(`reopen_mismatch:${kind}`);
       } catch { errors.push(`smoke_failed:${kind}`); }
     }
+    if (business) logical.push(...logicalMismatches(root, manifest));
     for (const file of manifest.files) {
       if (file.kind !== "asset") continue;
       try {

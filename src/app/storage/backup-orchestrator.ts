@@ -158,7 +158,7 @@ export class BackupOrchestrator {
     this.dataDir = resolve(dataDir);
   }
   runBackup(options: Omit<CreateBackupOptions, "sources">) {
-    return this.service.createBackup({ ...options, sources: discoverBackupSources(this.dataDir),
+    return this.service.createBackup({ ...options, sources: undefined,
       destDir: options.destDir ?? join(this.dataDir, "backups") });
   }
   listBackups(root = join(this.dataDir, "backups")): BackupManifest[] {
