@@ -1,5 +1,6 @@
 /** Sidebar rail R1 backend: DTO contract, services, route gate and migration-handoff fixture. */
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import * as nodeFs from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -9,6 +10,9 @@ import { LibraryStore } from "../src/storage/library-store.ts";
 import { SqliteStorage } from "../src/storage/sqlite-storage.ts";
 import { SidebarRailService } from "../src/app/sidebar-rail/sidebar-rail-service.ts";
 import { handleSidebarRailRoutes } from "../src/host/routes/sidebar-rail-routes.ts";
+import { precheckRailLibraryInput, readRailNoteFile } from "../src/app/sidebar-rail/rail-note-library.ts";
+import { syncRailNoteRow } from "../src/app/sidebar-rail/rail-note-library.ts";
+import { mapRailNoteRow } from "../src/app/sidebar-rail/rail-common.ts";
 import type { RouteContext } from "../src/host/route-helpers.ts";
 
 const TS = "2026-12-26T10:00:00.000Z";
@@ -712,7 +716,80 @@ describe("sidebar rail review R2 round fixes: failure consistency and replays", 
   });
 });
 
+describe("sidebar rail review R3 round fixes: rollback honesty, exact length, ownership", () => {
+  it("reports rollback failure alongside the original sync error when the .md rollback write throws", async () => {
+    const w = makeWorld();
+    addProjectRoot(w.db, join(w.dir, "root-ok"));
+    const n = await w.svc.notes.createNote({ sessionUid: "sess-1", title: "原标题", body: "长".repeat(2300) + "尾" });
+    const loc = w.library.snapshot("proj-1").items.find((i) => i.id === n.libraryItemId)!.location;
+    const mutateSpy = vi.spyOn(w.library, "mutate").mockImplementationOnce(async () => {
+      nodeFs.unlinkSync(loc); nodeFs.mkdirSync(loc); throw new Error("mutate boom");
+    });
+    const failed = await w.svc.notes.updateNote({ noteId: n.noteId, baseRevision: 1, patch: { title: "新标题", body: "改".repeat(2300) + "新尾" } });
+    mutateSpy.mockRestore();
+    expect(failed.librarySync).toBe("failed");
+    expect(failed.librarySyncError).toContain("mutate boom");
+    expect(failed.librarySyncError).toContain("回滚");
+    expect(failed.librarySyncError).toContain(loc);
+    expect(nodeFs.statSync(loc).isDirectory()).toBe(true);
+  });
 
+  it("does not mark a complete exactly-2000-char note as truncated in getMaterialDetail", async () => {
+    const w = makeWorld();
+    const body = "甲".repeat(2000);
+    const n = await w.svc.notes.createNote({ sessionUid: "sess-1", title: "刚好两千", body });
+    expect(n.librarySync).toBe("synced");
+    const detail = w.svc.materials.getMaterialDetail({ sessionUid: "sess-1", materialId: n.libraryItemId! });
+    expect(detail.preview?.text.length).toBe(2000);
+    expect(detail.preview?.truncated).toBe(false);
+  });
+
+  it("rejects a null-owner receipt replay with RAIL_REQUEST_ID_CONFLICT while same-owner replay still works", async () => {
+    const w = makeWorld();
+    const input = { fromSessionUid: "sess-1", target: "current" as const, requestId: "null-owner-replay-1", items: [{ kind: "text" as const, label: "一句话", text: "重放" }] };
+    const first = await w.svc.materials.deliverReferenceBasket(input);
+    expect(first.state).toBe("queued");
+    const replay = await w.svc.materials.deliverReferenceBasket(input);
+    expect(replay.deduplicated).toBe(true);
+    w.db.prepare("UPDATE sf_rail_delivery_receipts SET from_session_uid = NULL WHERE request_id = ?").run("null-owner-replay-1");
+    await expect(w.svc.materials.deliverReferenceBasket(input)).rejects.toMatchObject({ code: "RAIL_REQUEST_ID_CONFLICT", status: 409 });
+    expect(w.state.promptCalls).toHaveLength(1);
+  });
+
+  it("readRailNoteFile rejects out-of-directory and non-.md locations without leaking external content", () => {
+    const w = makeWorld();
+    addProjectRoot(w.db, join(w.dir, "root-ok"));
+    const outside = join(w.dir, "outside.md");
+    writeFileSync(outside, "OUTSIDE_SECRET_XYZ");
+    const a = readRailNoteFile(w.db, "proj-1", outside);
+    expect(a.ok).toBe(false);
+    expect(JSON.stringify(a)).not.toContain("OUTSIDE_SECRET_XYZ");
+    expect(readRailNoteFile(w.db, "proj-1", "../outside.md").ok).toBe(false);
+    const dir = join(w.dir, "root-ok", "会话便签");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "note.txt"), "TXT_SECRET_XYZ");
+    const c = readRailNoteFile(w.db, "proj-1", join(dir, "note.txt"));
+    expect(c.ok).toBe(false);
+    expect(JSON.stringify(c)).not.toContain("TXT_SECRET_XYZ");
+    writeFileSync(join(dir, "good.md"), "GOOD");
+    expect(readRailNoteFile(w.db, "proj-1", join(dir, "good.md"))).toEqual({ ok: true, text: "GOOD" });
+  });
+
+  it("rejects an unpaired surrogate title in precheck before touching the long-note .md", async () => {
+    const w = makeWorld();
+    addProjectRoot(w.db, join(w.dir, "root-ok"));
+    const n = await w.svc.notes.createNote({ sessionUid: "sess-1", title: "原标题", body: "长".repeat(2300) + "尾" });
+    const loc = w.library.snapshot("proj-1").items.find((i) => i.id === n.libraryItemId)!.location;
+    const before = readFileSync(loc, "utf8");
+    const bad = "坏\uD800标题";
+    expect(precheckRailLibraryInput({ kind: "note", title: bad, location: "x", note: "ok", environment: "" })).not.toBeNull();
+    const row = mapRailNoteRow(w.db.prepare("SELECT * FROM sf_rail_session_notes WHERE note_id = ?").get(n.noteId)!);
+    const result = await syncRailNoteRow({ db: w.db, library: w.library }, { ...row, title: bad });
+    expect(result.state).toBe("failed");
+    expect(result.error ?? "").toContain("标题");
+    expect(readFileSync(loc, "utf8")).toBe(before);
+  });
+});
 
 
 
