@@ -93,7 +93,8 @@ export class FederatedSearchStore {
                 mem_fts.tokens AS indexed_tokens, mem_fts.rank AS rank
          FROM mem_fts
          JOIN mem_entries e ON e.entry_id = mem_fts.entry_id
-         WHERE mem_fts MATCH ? AND ${whereSql}
+         WHERE mem_fts MATCH ? AND e.status = 'active' AND (${whereSql})
+           AND NOT EXISTS (SELECT 1 FROM mem_tombstones t WHERE t.entry_id = e.entry_id)
          ORDER BY mem_fts.rank LIMIT ?`,
       )
       .all(plan.matchExpr, ...whereParams, fetchLimit);
@@ -107,7 +108,8 @@ export class FederatedSearchStore {
                   bm25(mem_chunk_fts, 0.0, 0.0, 0.0, 2.0, 1.0) AS rank
            FROM mem_chunk_fts
            JOIN mem_entries e ON e.entry_id = mem_chunk_fts.entry_id
-           WHERE mem_chunk_fts MATCH ? AND ${whereSql}
+           WHERE mem_chunk_fts MATCH ? AND e.status = 'active' AND (${whereSql})
+             AND NOT EXISTS (SELECT 1 FROM mem_tombstones t WHERE t.entry_id = e.entry_id)
            ORDER BY rank LIMIT ?`,
         )
         .all(plan.matchExpr, ...whereParams, fetchLimit);
@@ -184,7 +186,7 @@ export class FederatedSearchStore {
     };
 
     // 1. MemoryDB search (`mem_fts` + `mem_chunk_fts` union for long-memory recall + TS Set coverage filter)
-    const memFilterConds = ["e.status = 'active'"];
+    const memFilterConds: string[] = [];
     const memFilterParams: unknown[] = [];
     if (aiOnly) memFilterConds.push("e.ai_visible = 1");
     if (params.sharedPreview) memFilterConds.push("e.visibility = 'shared'");
@@ -196,7 +198,7 @@ export class FederatedSearchStore {
       memFilterConds.push("e.scope_id = ?");
       memFilterParams.push(params.scopeId);
     }
-    const memFilterSql = memFilterConds.join(" AND ");
+    const memFilterSql = memFilterConds.join(" AND ") || "1";
 
     const memUnion = this.queryMemoryFtsUnion(plan, memFilterSql, memFilterParams, limit * 4, {
       warnings,

@@ -1,62 +1,73 @@
 /**
  * 三库真备份恢复服务（K3 / WP1）。
  *
- * - 在线一致性快照：对每个源库用 `node:sqlite` 的在线快照能力（实例 `.backup(path)` 优先，
- *   否则 `VACUUM INTO`）生成独立快照文件，绝不直接复制正在使用的 `.sqlite` 主文件（会漏 WAL）。
+ * - 在线快照：使用 sqlite-engine 的 backupSqlite 保留已提交 WAL 及 rowid，不拷贝活动主文件。
  * - 完整性账本：每份快照记录 sizeBytes、sha256、user_version、全部用户表行数与外键违规数。
  * - 校验：verifyBackup 对清单与快照逐项重算，任一不符显式列出 mismatch，绝不静默放过。
  * - 隔离恢复演练：只写全新的沙箱目录（已有非空目录直接拒绝），跑三判据
- *   （integrity_check 为 ok、foreign_key_check 0 行、每表行数与清单逐一相等）。
+ *   （物理完整、事件链与行数一致、迁移后业务回读与重开）。
  * - 过期清理：只认带合法 manifest 的直接子目录，删除前再次核对父目录边界。
  *
- * 本模块不依赖任何既有业务模块；数据库句柄由构造参数注入（可空，仅用于写 sf_backup_runs 账本）。
+ * 构造参数可注入控制库，以定位配置目录和记录 sf_backup_runs 账本。
  */
-import { createHash, randomBytes } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import {
+  constants,
   copyFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   renameSync,
+  rmdirSync,
   rmSync,
   statSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import * as path from "node:path";
-import type { SqlDatabase } from "./sqlite-engine.ts";
+import { backupSqlite, openSqlite, type SqlDatabase } from "./sqlite-engine.ts";
+import type { BackupManifestDto, RestoreVerificationReportDto } from "../domain/api-contract/contract-storage.ts";
+import {
+  BACKUP_ID, BackupRestoreError, DB_KINDS, backupIdentity, controlRoot, digestFile as sha256OfFile,
+  discoverBackupSources, isBackupAsset, snapshotAssets, type BackupIdentity,
+} from "../app/storage/backup-orchestrator.ts";
+import {
+  hasCompleteBusinessSchema, isBusinessBackup, logicalMismatches, RestoreVerification, summarizeSnapshot, verificationReport, type DatabaseSummary,
+} from "../app/storage/restore-verification.ts";
+
+export { BackupRestoreError };
 
 export const BACKUP_FORMAT_TAG = "sf-backup-v1";
 export const BACKUP_SCHEMA_VERSION = 1;
 
 export type BackupKind = "control" | "memory" | "corpus";
 
-const BACKUP_KINDS: readonly BackupKind[] = ["control", "memory", "corpus"];
-
-export class BackupRestoreError extends Error {
-  readonly code: string;
-
-  constructor(code: string, message: string) {
-    super(message);
-    this.name = "BackupRestoreError";
-    this.code = code;
-  }
-}
+const BACKUP_KINDS: readonly BackupKind[] = DB_KINDS;
 
 export interface BackupSource {
   readonly kind: BackupKind;
   readonly path: string;
 }
 
-export interface BackupFileEntry {
-  readonly kind: BackupKind;
+interface FileDigest {
   readonly relativeName: string;
+  readonly relPath: string;
   readonly sizeBytes: number;
+  readonly size: number;
   readonly sha256: string;
+}
+
+export interface DatabaseFileEntry extends FileDigest {
+  readonly kind: BackupKind;
   readonly userVersion: number;
   readonly tableCounts: Record<string, number>;
   readonly foreignKeyViolations: number;
 }
+
+export type BackupFileEntry = DatabaseFileEntry | (FileDigest & { readonly kind: "asset" });
 
 export interface BackupFourGrid {
   readonly actor: string;
@@ -65,7 +76,8 @@ export interface BackupFourGrid {
   readonly delegation_ref: string;
 }
 
-export interface BackupManifest {
+export interface BackupManifest extends BackupManifestDto {
+  readonly databases: Record<BackupKind, DatabaseSummary>;
   readonly formatTag: "sf-backup-v1";
   readonly schemaVersion: 1;
   readonly backupId: string;
@@ -76,8 +88,8 @@ export interface BackupManifest {
 }
 
 export interface CreateBackupOptions {
-  readonly sources: readonly BackupSource[];
-  readonly destDir: string;
+  readonly sources?: readonly BackupSource[];
+  readonly destDir?: string;
   readonly label?: string;
   readonly actor: string;
   readonly onBehalfOf: string;
@@ -87,6 +99,7 @@ export interface CreateBackupOptions {
 
 export interface CreateBackupResult {
   readonly ok: true;
+  readonly warnings?: readonly string[];
   readonly backupId: string;
   readonly backupDir: string;
   readonly manifest: BackupManifest;
@@ -95,6 +108,7 @@ export interface CreateBackupResult {
 
 export interface VerifyBackupResult {
   readonly ok: boolean;
+  readonly warnings?: readonly string[];
   readonly mismatches: string[];
   readonly manifest?: BackupManifest;
 }
@@ -107,8 +121,9 @@ export interface RestoreCheck {
   detail?: string;
 }
 
-export interface RestoreToSandboxResult {
+export interface RestoreToSandboxResult extends RestoreVerificationReportDto {
   readonly ok: boolean;
+  readonly warnings?: readonly string[];
   readonly code?: string;
   readonly checks: RestoreCheck[];
   readonly replayed: boolean;
@@ -137,53 +152,9 @@ export interface SnapshotInspection {
   readonly integrityDetail: string;
 }
 
-interface SqliteStatementLike {
-  get(...params: unknown[]): Record<string, unknown> | undefined;
-  all(...params: unknown[]): Array<Record<string, unknown>>;
-  run(...params: unknown[]): unknown;
-}
-
-interface SqliteHandleLike {
-  exec(sql: string): void;
-  prepare(sql: string): SqliteStatementLike;
-  close(): void;
-}
-
-type SqliteDatabaseCtor = new (path: string, options?: { readOnly?: boolean }) => SqliteHandleLike;
-
-let cachedSqliteCtor: SqliteDatabaseCtor | null = null;
-
-/**
- * 读取内置 sqlite 的构造器。不在本文件写静态 import：仓库边界门禁只允许 sqlite-engine.ts
- * 作为唯一静态入口，这里通过运行时内置模块探针拿到同一个 DatabaseSync。
- */
-function getSqliteCtor(): SqliteDatabaseCtor {
-  if (cachedSqliteCtor) return cachedSqliteCtor;
-  const proc = process as unknown as { getBuiltinModule?: (id: string) => unknown };
-  const mod = typeof proc.getBuiltinModule === "function"
-    ? (proc.getBuiltinModule("node:sqlite") as { DatabaseSync?: SqliteDatabaseCtor } | undefined)
-    : undefined;
-  if (!mod || typeof mod.DatabaseSync !== "function") {
-    throw new BackupRestoreError("SQLITE_RUNTIME_UNAVAILABLE", "当前运行时缺少内置 SQLite 能力");
-  }
-  cachedSqliteCtor = mod.DatabaseSync;
-  return cachedSqliteCtor;
-}
-
-function openReadonlyHandle(filePath: string): SqliteHandleLike {
-  const Ctor = getSqliteCtor();
-  const db = new Ctor(filePath, { readOnly: true });
-  try {
-    db.exec("PRAGMA busy_timeout = 5000;");
-  } catch (err) {
-    try {
-      db.close();
-    } catch {
-      // ignore close error
-    }
-    throw err;
-  }
-  return db;
+type SqliteHandleLike = SqlDatabase;
+function openReadonlyHandle(filePath: string): SqlDatabase {
+  return openSqlite(filePath, { readOnly: true });
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -196,10 +167,6 @@ function toErrorMessage(err: unknown): string {
 
 function quoteIdentifier(name: string): string {
   return `"${name.replace(/"/g, '""')}"`;
-}
-
-function sha256OfFile(filePath: string): string {
-  return createHash("sha256").update(readFileSync(filePath)).digest("hex");
 }
 
 export function computeFileSha256(filePath: string): string {
@@ -215,7 +182,7 @@ function listUserTables(db: SqliteHandleLike): string[] {
 }
 
 function collectTableCounts(db: SqliteHandleLike): Record<string, number> {
-  const counts: Record<string, number> = {};
+  const counts: Record<string, number> = Object.create(null);
   for (const table of listUserTables(db)) {
     const row = db.prepare(`SELECT COUNT(*) AS c FROM ${quoteIdentifier(table)}`).get();
     counts[table] = Number(row?.c ?? 0);
@@ -323,6 +290,32 @@ function nearestExistingAncestor(candidate: string): string {
   }
 }
 
+/** Inventory actual files independently of the untrusted manifest. Never traverse a link. */
+function inventory(root: string, nested = "", result = new Set<string>()): Set<string> {
+  if (lstatSync(path.join(root, nested)).isSymbolicLink()) throw new Error("UNSAFE_BACKUP_TREE");
+  const children = readdirSync(path.join(root, nested), { withFileTypes: true });
+  // Only directories can end in '/'. Keep them for pruning; v1 manifests list files only.
+  if (nested && !children.length) result.add(`${nested}/`);
+  for (const item of children) {
+    const name = nested ? `${nested}/${item.name}` : item.name;
+    if (item.isDirectory()) inventory(root, name, result);
+    else if (item.isFile()) result.add(name);
+    else throw new Error("UNSAFE_BACKUP_TREE");
+  }
+  return result;
+}
+
+function logicalFailure(item: string): boolean {
+  return /^(?:table_counts_mismatch|event_chain|logical_read_failed|document_ref|avatar_ref|blob_ref|segment_ref)/.test(item);
+}
+
+function failedRestore(code: string, backupId: string, mismatches: string[]): RestoreToSandboxResult {
+  const physical = mismatches.filter(item => !logicalFailure(item));
+  const logical = mismatches.filter(logicalFailure);
+  if (physical.length && !logical.length) logical.push("未通过前置校验");
+  return { ...verificationReport(backupId, physical, logical), code, checks: [], replayed: false, mismatches };
+}
+
 /**
  * 对恢复出来的快照文件做三判据检查（单文件）：
  *  1. PRAGMA integrity_check 为 ok
@@ -330,12 +323,10 @@ function nearestExistingAncestor(candidate: string): string {
  *  3. 实际逐表行数与 manifest.tableCounts 完全一致
  * 打开写连接后先切 WAL，保持与插件运行环境一致。
  */
-export function evaluateRestoreFile(sqlitePath: string, entry: BackupFileEntry): RestoreCheck {
+export function evaluateRestoreFile(sqlitePath: string, entry: DatabaseFileEntry): RestoreCheck {
   let db: SqliteHandleLike | undefined;
   try {
-    db = new (getSqliteCtor())(sqlitePath);
-    db.exec("PRAGMA journal_mode = WAL;");
-    db.exec("PRAGMA busy_timeout = 5000;");
+    db = openSqlite(sqlitePath);
   } catch (err) {
     try {
       db?.close();
@@ -371,67 +362,15 @@ export function evaluateRestoreFile(sqlitePath: string, entry: BackupFileEntry):
   }
 }
 
-function checkHealthAfterReplay(sqlitePath: string): { integrityOk: boolean; fkViolations: number; detail?: string } {
-  let db: SqliteHandleLike;
-  try {
-    db = new (getSqliteCtor())(sqlitePath);
-    db.exec("PRAGMA busy_timeout = 5000;");
-  } catch (err) {
-    return { integrityOk: false, fkViolations: -1, detail: `重放后无法打开数据库: ${toErrorMessage(err)}` };
-  }
-  try {
-    const integrity = readIntegrityStatus(db);
-    const fk = readForeignKeyViolations(db);
-    const detail = !integrity.ok ? `重放后 integrity_check: ${integrity.detail}` : undefined;
-    return { integrityOk: integrity.ok, fkViolations: fk.length, ...(detail ? { detail } : {}) };
-  } finally {
-    db.close();
-  }
-}
-
-function escapeSqlStringLiteral(value: string): string {
-  return `'${value.replace(/'/g, "''")}'`;
-}
-
-/**
- * 用 SQLite 自己的在线一致性快照写目标文件：
- *  - DatabaseSync 实例若暴露 .backup(path) 则优先调用（并等待其 Promise 完成）；
- *  - 否则对已打开的源连接执行 `VACUUM INTO '<绝对目标路径>'`。
- * 不允许 NUL 字节进入 SQL 文本（直接拒绝）。
- */
 async function snapshotDatabase(sourcePath: string, targetPath: string): Promise<void> {
   if (targetPath.includes("\0") || sourcePath.includes("\0")) {
     throw new BackupRestoreError("INVALID_SOURCE_PATH", "备份来源路径包含非法字符");
   }
-  // 打开只读源连接也可执行 VACUUM INTO：SQLite 会从已提交的 WAL 中读取一致视图。
-  const db = (() => {
-    const Ctor = getSqliteCtor();
-    const handle = new Ctor(sourcePath, { readOnly: true });
-    try {
-      handle.exec("PRAGMA busy_timeout = 5000;");
-    } catch (err) {
-      try {
-        handle.close();
-      } catch {
-        // ignore
-      }
-      throw err;
-    }
-    return handle;
-  })();
-  try {
-    const maybeBackup = (db as unknown as { backup?: (target: string) => unknown }).backup;
-    if (typeof maybeBackup === "function") {
-      const result = maybeBackup.call(db, targetPath);
-      if (typeof (result as Promise<unknown> | undefined)?.then === "function") {
-        await (result as Promise<unknown>);
-      }
-      return;
-    }
-    db.exec(`VACUUM INTO ${escapeSqlStringLiteral(targetPath)}`);
-  } finally {
-    db.close();
-  }
+  const db = openReadonlyHandle(sourcePath);
+  try { await backupSqlite(db, targetPath); } finally { db.close(); }
+  // No WAL/SHM files alongside a sealed snapshot, even on read-only inspection.
+  const copy = openSqlite(targetPath);
+  try { copy.exec("PRAGMA journal_mode=DELETE"); } finally { copy.close(); }
 }
 
 function newBackupId(now: Date): string {
@@ -477,16 +416,19 @@ function insertLedger(
   );
 }
 
-export interface BackupRestoreServiceOptions {
+export interface BackupRestoreServiceOptions extends BackupIdentity {
+  readonly dataDir?: string;
   readonly db?: SqlDatabase;
   readonly now?: () => Date;
 }
 
 export class BackupRestoreService {
+  private readonly options: BackupRestoreServiceOptions;
   private readonly db?: SqlDatabase;
   private readonly now: () => Date;
 
   constructor(options: BackupRestoreServiceOptions = {}) {
+    this.options = options;
     this.db = options.db;
     this.now = options.now ?? (() => new Date());
   }
@@ -503,12 +445,13 @@ export class BackupRestoreService {
       throw new BackupRestoreError("FOUR_GRID_REQUIRED", "四格授权信息不完整，拒绝创建备份");
     }
     const recordedBy = (typeof opts.recordedBy === "string" ? opts.recordedBy.trim() : "") || actor;
-    const destDirRaw = typeof opts?.destDir === "string" ? opts.destDir.trim() : "";
-    if (!destDirRaw) throw new BackupRestoreError("INVALID_DEST_DIR", "备份目标目录无效");
-
-    const sources = Array.isArray(opts?.sources) ? opts.sources : [];
-    if (sources.length === 0) throw new BackupRestoreError("INVALID_SOURCES", "备份来源清单无效");
+    const configured = this.options.dataDir ?? controlRoot(this.db);
+    const sources = opts.sources ?? (configured ? discoverBackupSources(configured) : []);
+    if ((opts.sources !== undefined && !Array.isArray(opts.sources)) || sources.length === 0) {
+      throw new BackupRestoreError("INVALID_SOURCES", "备份来源清单无效");
+    }
     const seenKinds = new Set<string>();
+    const seenPaths = new Set<string>();
     for (const source of sources) {
       if (!source || typeof source.kind !== "string" || !BACKUP_KINDS.includes(source.kind)) {
         throw new BackupRestoreError("INVALID_SOURCES", "备份来源清单无效");
@@ -518,10 +461,18 @@ export class BackupRestoreService {
       if (typeof source.path !== "string" || source.path.trim().length === 0) {
         throw new BackupRestoreError("INVALID_SOURCE_PATH", "备份来源路径无效");
       }
-      if (!existsSync(source.path) || !statSync(source.path).isFile()) {
+      if (!existsSync(source.path) || !lstatSync(source.path).isFile()) {
         throw new BackupRestoreError("SOURCE_MISSING", "备份来源不存在");
       }
+      const canonical = normalizeForCompare(realpathSync(source.path));
+      if (seenPaths.has(canonical)) throw new BackupRestoreError("INVALID_SOURCES", "不能重复使用同一数据库");
+      seenPaths.add(canonical);
     }
+
+    const control = sources.find(s => s.kind === "control");
+    const dataDir = opts.sources ? (control ? path.dirname(path.resolve(control.path)) : undefined) : configured;
+    const destDirRaw = opts.destDir?.trim() || (dataDir ? path.join(dataDir, "backups") : "");
+    if (!destDirRaw) throw new BackupRestoreError("INVALID_DEST_DIR", "备份目标目录无效");
 
     const createdAt = this.now();
     const createdAtIso = createdAt.toISOString();
@@ -534,10 +485,11 @@ export class BackupRestoreService {
     let finalAlive = false;
     try {
       mkdirSync(destDir, { recursive: true });
-      mkdirSync(buildingDir, { recursive: true });
+      mkdirSync(buildingDir, { mode: 0o700 });
       buildingAlive = true;
 
       const files: BackupFileEntry[] = [];
+      const databases = {} as Record<BackupKind, DatabaseSummary>;
       for (const source of sources) {
         const sourcePath = path.resolve(source.path);
         const relativeName = `${source.kind}.sqlite`;
@@ -554,12 +506,15 @@ export class BackupRestoreService {
         } catch (err) {
           throw new BackupRestoreError("SNAPSHOT_FAILED", `快照读取失败: ${toErrorMessage(err)}`);
         }
-        if (!inspected.integrityOk) {
+        if (!inspected.integrityOk || inspected.foreignKeyViolations !== 0) {
           throw new BackupRestoreError("INTEGRITY_CHECK_FAILED", "快照完整性检查未通过");
         }
+        databases[source.kind] = summarizeSnapshot(snapshotPath, source.kind, inspected.userVersion, inspected.tableCounts);
         files.push({
           kind: source.kind,
           relativeName,
+          relPath: relativeName,
+          size: inspected.sizeBytes,
           sizeBytes: inspected.sizeBytes,
           sha256: inspected.sha256,
           userVersion: inspected.userVersion,
@@ -568,7 +523,19 @@ export class BackupRestoreService {
         });
       }
 
+      if (seenKinds.size !== 3 || !dataDir) throw new BackupRestoreError("INVALID_SOURCES", "请提供全部三库");
+      files.push(...snapshotAssets(dataDir, destDir, buildingDir));
+      const locations = path.join(buildingDir, "storage-locations.json");
+      const vault = existsSync(locations) ? JSON.parse(readFileSync(locations, "utf8"))?.vaultRoot : "";
+      const memoryCounts = databases.memory.rowCounts;
       const manifest: BackupManifest = {
+        formatVersion: 1,
+        ...backupIdentity(this.options),
+        databases,
+        credentialProtection: { mechanism: "windows-dpapi-current-user", note: "跨机器或账户恢复时需重新录入受保护的凭据" },
+        // Count indexed documents and attachments, without mounting or crawling an external vault.
+        externalVaultInfo: { path: typeof vault === "string" ? vault : "", included: false,
+          fileCount: (memoryCounts.vault_doc ?? 0) + (memoryCounts.vault_asset ?? 0) },
         formatTag: "sf-backup-v1",
         schemaVersion: 1,
         backupId,
@@ -582,6 +549,9 @@ export class BackupRestoreService {
           delegation_ref: delegationRef,
         },
       };
+      if ((!opts.sources || isBusinessBackup(manifest)) && !hasCompleteBusinessSchema(manifest)) {
+        throw new BackupRestoreError("INVALID_SOURCES", "业务库或迁移记录不完整");
+      }
       const manifestPath = path.join(buildingDir, "manifest.json");
       const manifestTmpPath = path.join(buildingDir, "manifest.json.tmp");
       writeFileSync(manifestTmpPath, JSON.stringify(manifest, null, 2), "utf8");
@@ -618,7 +588,7 @@ export class BackupRestoreService {
         }
       }
 
-      return { ok: true, backupId, backupDir, manifest, manifestSha256 };
+      return { ok: true, backupId, backupDir, manifest, manifestSha256, warnings: selfCheck.warnings };
     } catch (err) {
       if (buildingAlive) {
         try {
@@ -642,11 +612,20 @@ export class BackupRestoreService {
    * 重读 manifest 并逐项重算校验。任一项不符都加进 mismatches 且 ok=false。
    */
   verifyBackup(backupDir: string): VerifyBackupResult {
+    return this.checkBackup(backupDir, false);
+  }
+
+  private checkBackup(backupDir: string, forPruning: boolean): VerifyBackupResult {
     const mismatches: string[] = [];
     const baseDir = path.resolve(backupDir);
     const manifestPath = path.join(baseDir, "manifest.json");
-    if (!existsSync(manifestPath)) {
-      return { ok: false, mismatches: ["manifest_missing"] };
+    let actual: Set<string>;
+    try { actual = inventory(baseDir); }
+    catch { return { ok: false, mismatches: ["unsafe_or_unreadable_backup"] }; }
+    if (!actual.delete("manifest.json")) return { ok: false, mismatches: ["manifest_missing"] };
+    // A sidecar could change what SQLite sees independently of the hashed database file.
+    if ([...actual].some(name => /\.sqlite-(?:wal|shm|journal)$/i.test(name))) {
+      return { ok: false, mismatches: ["unexpected_database_sidecar"] };
     }
     let parsed: unknown;
     try {
@@ -658,12 +637,23 @@ export class BackupRestoreService {
 
     const manifest = parsed as unknown as BackupManifest;
     if (manifest.formatTag !== "sf-backup-v1") mismatches.push("manifest_format_tag_mismatch");
-    if (manifest.schemaVersion !== 1) mismatches.push("manifest_schema_version_mismatch");
+    if (manifest.schemaVersion !== 1 || manifest.formatVersion !== 1) mismatches.push("manifest_schema_version_mismatch");
+    if (typeof manifest.backupId !== "string" || !BACKUP_ID.test(manifest.backupId) ||
+        typeof manifest.createdAt !== "string" || !Number.isFinite(Date.parse(manifest.createdAt)) ||
+        ![manifest.pluginVersion, manifest.gitCommit, manifest.hostDshVersion, manifest.fourGrid?.actor,
+          manifest.fourGrid?.on_behalf_of, manifest.fourGrid?.recorded_by, manifest.fourGrid?.delegation_ref]
+          .every(value => typeof value === "string" && value.trim())) mismatches.push("manifest_invalid_metadata");
+    if (!isRecord(manifest.databases) || Object.keys(manifest.databases).length !== 3 ||
+        DB_KINDS.some(k => !isRecord(manifest.databases[k]) || !isRecord(manifest.databases[k].rowCounts))) {
+      return { ok: false, mismatches: ["manifest_databases_invalid"] };
+    }
     if (!Array.isArray(manifest.files) || manifest.files.length === 0) {
       mismatches.push("manifest_files_missing");
       return { ok: false, mismatches, manifest };
     }
 
+    const visited = new Set<string>();
+    const databasesFound = new Set<string>();
     for (let i = 0; i < manifest.files.length; i += 1) {
       const entry = manifest.files[i] as unknown;
       if (!isRecord(entry)) {
@@ -671,16 +661,21 @@ export class BackupRestoreService {
         continue;
       }
       const kind = typeof entry.kind === "string" ? entry.kind : `#${i}`;
-      if (!isSafeRelativeName(entry.relativeName)) {
+      if (!isSafeRelativeName(entry.relativeName) || entry.relativeName !== entry.relPath ||
+          (kind === "asset" ? !isBackupAsset(entry.relativeName) :
+            (!BACKUP_KINDS.includes(kind as BackupKind) || entry.relativeName !== `${kind}.sqlite`))) {
         mismatches.push(`relative_name_unsafe:${kind}`);
         continue;
       }
+      const key = normalizeForCompare(entry.relativeName);
+      if (visited.has(key)) { mismatches.push(`duplicate_entry:${kind}`); continue; }
+      visited.add(key);
       const filePath = path.resolve(baseDir, entry.relativeName);
       if (!isPathWithin(baseDir, filePath)) {
         mismatches.push(`relative_name_escape:${kind}`);
         continue;
       }
-      if (!existsSync(filePath)) {
+      if (!actual.delete(entry.relativeName)) {
         mismatches.push(`file_missing:${kind}`);
         continue;
       }
@@ -691,7 +686,7 @@ export class BackupRestoreService {
         mismatches.push(`file_unreadable:${kind}`);
         continue;
       }
-      if (typeof entry.sizeBytes !== "number" || size !== entry.sizeBytes) {
+      if (size !== entry.sizeBytes || size !== entry.size) {
         mismatches.push(`size_mismatch:${kind}`);
       }
       let digest = "";
@@ -704,17 +699,31 @@ export class BackupRestoreService {
       if (typeof entry.sha256 !== "string" || digest !== entry.sha256.toLowerCase()) {
         mismatches.push(`sha256_mismatch:${kind}`);
       }
+      if (kind === "asset") continue;
+      databasesFound.add(kind);
       try {
         const db = openReadonlyHandle(filePath);
         try {
           const uv = readUserVersion(db);
-          if (typeof entry.userVersion !== "number" || uv !== entry.userVersion) {
+          const summary = manifest.databases[kind as BackupKind];
+          if (uv !== entry.userVersion || uv !== summary.userVersion) {
             mismatches.push(`user_version_mismatch:${kind}`);
           }
           const counts = collectTableCounts(db);
-          if (!sameTableCounts(counts, entry.tableCounts)) mismatches.push(`table_counts_mismatch:${kind}`);
+          if (!sameTableCounts(counts, entry.tableCounts) || !sameTableCounts(counts, summary.rowCounts)) {
+            mismatches.push(`table_counts_mismatch:${kind}`);
+          }
+          const calculated = summarizeSnapshot(filePath, kind as BackupKind, uv, counts);
+          if (JSON.stringify(calculated.tables) !== JSON.stringify(summary.tables)) mismatches.push(`tables_mismatch:${kind}`);
+          if (calculated.migrationsCount !== summary.migrationsCount) mismatches.push(`migrations_mismatch:${kind}`);
+          if (calculated.eventsMaxSeq !== summary.eventsMaxSeq || calculated.eventsTailHash !== summary.eventsTailHash) {
+            mismatches.push(`event_chain:tail_mismatch:${kind}`);
+          }
           const integrity = readIntegrityStatus(db);
           if (!integrity.ok) mismatches.push(`integrity_check_failed:${kind}`);
+          if (entry.foreignKeyViolations !== 0 || readForeignKeyViolations(db).length !== 0) {
+            mismatches.push(`foreign_key_check_failed:${kind}`);
+          }
         } finally {
           db.close();
         }
@@ -723,7 +732,13 @@ export class BackupRestoreService {
       }
     }
 
-    return { ok: mismatches.length === 0, mismatches, manifest };
+    // Directory placeholders cannot satisfy a manifest entry. During retention they
+    // also disqualify the candidate *before* applying keepLast to eligible backups.
+    if (actual.size && (forPruning || [...actual].some(name => !name.endsWith("/")))) mismatches.push("unexpected_backup_files");
+    const warnings: string[] = [];
+    if (databasesFound.size !== 3) mismatches.push("database_set_incomplete");
+    else mismatches.push(...logicalMismatches(baseDir, manifest, warnings));
+    return { ok: mismatches.length === 0, mismatches, manifest, warnings };
   }
 
   /**
@@ -735,83 +750,57 @@ export class BackupRestoreService {
     opts: RestoreToSandboxOptions = {},
   ): Promise<RestoreToSandboxResult> {
     const targetResolved = path.resolve(targetDir);
-    if (existsSync(targetResolved)) {
-      let isDir = false;
-      try {
-        isDir = statSync(targetResolved).isDirectory();
-      } catch {
-        isDir = false;
+    const baseDir = path.resolve(backupDir);
+    const id = path.basename(baseDir);
+    try {
+      if (!targetDir.trim() || isPathWithin(baseDir, targetResolved) ||
+          (existsSync(targetResolved) && lstatSync(targetResolved).isSymbolicLink())) {
+        return failedRestore("TARGET_DIR_FORBIDDEN", id, ["invalid_target"]);
       }
-      if (!isDir) return { ok: false, code: "TARGET_DIR_NOT_EMPTY", checks: [], replayed: false };
-      let entries: string[] = [];
-      try {
-        entries = readdirSync(targetResolved);
-      } catch {
-        return { ok: false, code: "TARGET_DIR_NOT_EMPTY", checks: [], replayed: false };
+      if (existsSync(targetResolved) && (!statSync(targetResolved).isDirectory() || readdirSync(targetResolved).length)) {
+        return failedRestore("TARGET_DIR_NOT_EMPTY", id, ["nonempty_target"]);
       }
-      if (entries.length > 0) return { ok: false, code: "TARGET_DIR_NOT_EMPTY", checks: [], replayed: false };
-    }
-
+      const ancestor = nearestExistingAncestor(targetResolved);
+      if (existsSync(baseDir) && isPathWithin(realpathSync(baseDir), realpathSync(ancestor))) {
+        return failedRestore("TARGET_DIR_FORBIDDEN", id, ["invalid_target"]);
+      }
+    } catch { return failedRestore("TARGET_DIR_FORBIDDEN", id, ["invalid_target"]); }
     const verification = this.verifyBackup(backupDir);
     if (!verification.ok || !verification.manifest) {
-      return {
-        ok: false,
-        code: "VERIFY_FAILED",
-        checks: [],
-        replayed: false,
-        mismatches: verification.mismatches,
-      };
+      return failedRestore("VERIFY_FAILED", verification.manifest?.backupId ?? id, verification.mismatches);
     }
     const manifest = verification.manifest;
-    const baseDir = path.resolve(backupDir);
-    const stagingDir = path.join(targetResolved, `.restoring-${randomBytes(4).toString("hex")}`);
-
+    const stagingDir = path.join(targetResolved, `.restoring-${randomBytes(12).toString("hex")}`);
+    let owned = false;
     try {
-      mkdirSync(targetResolved, { recursive: true });
-      mkdirSync(stagingDir, { recursive: true });
+      mkdirSync(targetResolved, { recursive: true, mode: 0o700 });
+      mkdirSync(stagingDir, { mode: 0o700 });
+      owned = true;
       for (const entry of manifest.files) {
-        copyFileSync(path.join(baseDir, entry.relativeName), path.join(stagingDir, entry.relativeName));
-      }
-      copyFileSync(path.join(baseDir, "manifest.json"), path.join(stagingDir, "manifest.json"));
-      for (const entry of manifest.files) {
-        renameSync(path.join(stagingDir, entry.relativeName), path.join(targetResolved, entry.relativeName));
-      }
-      renameSync(path.join(stagingDir, "manifest.json"), path.join(targetResolved, "manifest.json"));
-      rmSync(stagingDir, { recursive: true, force: true });
-    } catch (err) {
-      try {
-        rmSync(stagingDir, { recursive: true, force: true });
-      } catch {
-        // ignore
-      }
-      return { ok: false, code: "RESTORE_FAILED", checks: [], replayed: false, detail: toErrorMessage(err) };
-    }
-
-    const checks: RestoreCheck[] = manifest.files.map((entry) =>
-      evaluateRestoreFile(path.join(targetResolved, entry.relativeName), entry),
-    );
-    let replayed = false;
-    if (typeof opts.replayMigrations === "function") {
-      replayed = true;
-      for (let i = 0; i < manifest.files.length; i += 1) {
-        const check = checks[i]!;
-        const sqlitePath = path.join(targetResolved, manifest.files[i]!.relativeName);
-        try {
-          await opts.replayMigrations(sqlitePath, manifest.files[i]!.kind);
-        } catch (err) {
-          check.integrityOk = false;
-          check.detail = `${check.detail ? `${check.detail} | ` : ""}迁移重放失败: ${toErrorMessage(err)}`;
-          continue;
+        const copy = path.join(stagingDir, entry.relativeName);
+        mkdirSync(path.dirname(copy), { recursive: true, mode: 0o700 });
+        copyFileSync(path.join(baseDir, entry.relativeName), copy, constants.COPYFILE_EXCL);
+        if (statSync(copy).size !== entry.size || sha256OfFile(copy) !== entry.sha256) {
+          return failedRestore("VERIFY_FAILED", manifest.backupId, [`copy_mismatch:${entry.kind}`]);
         }
-        const post = checkHealthAfterReplay(sqlitePath);
-        if (!post.integrityOk) check.integrityOk = false;
-        check.fkViolations = post.fkViolations;
-        if (post.detail) check.detail = check.detail ? `${check.detail} | ${post.detail}` : post.detail;
       }
+      writeFileSync(path.join(stagingDir, "manifest.json"), JSON.stringify(manifest, null, 2), { flag: "wx" });
+      const checks = manifest.files.filter((entry): entry is DatabaseFileEntry => entry.kind !== "asset")
+        .map(entry => evaluateRestoreFile(path.join(stagingDir, entry.relativeName), entry));
+      const report = await new RestoreVerification().verifySandbox(stagingDir, manifest, checks, opts);
+      if (!report.ok) return { ...report, checks, code: "VERIFY_FAILED" };
+      if (readdirSync(targetResolved).some(name => name !== path.basename(stagingDir))) {
+        return failedRestore("TARGET_DIR_NOT_EMPTY", manifest.backupId, ["nonempty_target"]);
+      }
+      for (const name of readdirSync(stagingDir).filter(n => n !== "manifest.json").concat("manifest.json")) {
+        renameSync(path.join(stagingDir, name), path.join(targetResolved, name));
+      }
+      return { ...report, checks };
+    } catch {
+      return failedRestore("RESTORE_FAILED", manifest.backupId, ["sandbox_restore_failed"]);
+    } finally {
+      if (owned) rmSync(stagingDir, { recursive: true, force: true });
     }
-
-    const ok = checks.length > 0 && checks.every((check) => check.integrityOk && check.fkViolations === 0 && check.rowCountsMatch);
-    return { ok, checks, replayed };
   }
 
   /**
@@ -825,7 +814,8 @@ export class BackupRestoreService {
     const rootResolved = path.resolve(rootDir);
     if (!existsSync(rootResolved)) return { ok: true, kept: [], deleted: [], skipped: [] };
 
-    const candidates: Array<{ dir: string; createdAt: number }> = [];
+    if (lstatSync(rootResolved).isSymbolicLink()) throw new BackupRestoreError("INVALID_DEST_DIR", "轮转目录不能是链接");
+    const candidates: Array<{ dir: string; createdAt: number; manifest: BackupManifest }> = [];
     const skipped: string[] = [];
     let dirents;
     try {
@@ -837,31 +827,28 @@ export class BackupRestoreService {
       if (!dirent.isDirectory()) continue;
       const dirPath = path.join(rootResolved, dirent.name);
       const manifestPath = path.join(dirPath, "manifest.json");
-      if (!existsSync(manifestPath)) {
+      if (!BACKUP_ID.test(dirent.name) || !existsSync(manifestPath)) {
         skipped.push(dirPath);
         continue;
       }
       try {
-        const parsed = JSON.parse(readFileSync(manifestPath, "utf8")) as unknown;
-        if (!isRecord(parsed) || parsed.formatTag !== "sf-backup-v1") {
+        const verified = this.checkBackup(dirPath, true);
+        if (!verified.ok || verified.manifest?.backupId !== dirent.name) {
           skipped.push(dirPath);
           continue;
         }
-        const created = Date.parse(typeof parsed.createdAt === "string" ? parsed.createdAt : "");
-        candidates.push({ dir: dirPath, createdAt: Number.isFinite(created) ? created : 0 });
+        candidates.push({ dir: dirPath, createdAt: Date.parse(verified.manifest.createdAt), manifest: verified.manifest });
       } catch {
         skipped.push(dirPath);
       }
     }
 
     candidates.sort((a, b) => b.createdAt - a.createdAt || a.dir.localeCompare(b.dir));
-    const keptSet = new Set<string>();
     const kept: string[] = [];
     const deleted: string[] = [];
     for (let i = 0; i < candidates.length; i += 1) {
       if (i < keepLast) {
         kept.push(candidates[i]!.dir);
-        keptSet.add(candidates[i]!.dir);
         continue;
       }
       const resolvedTarget = path.resolve(candidates[i]!.dir);
@@ -871,7 +858,21 @@ export class BackupRestoreService {
         continue;
       }
       try {
-        rmSync(resolvedTarget, { recursive: true, force: true });
+        // Never recursively delete a public directory. An unlisted file, even if added during
+        // pruning, cannot be deleted by this list and prevents rmdir from removing its parent.
+        const manifest = candidates[i]!.manifest;
+        const actual = inventory(resolvedTarget);
+        if (actual.size !== manifest.files.length + 1 || !actual.has("manifest.json") ||
+            manifest.files.some(f => !actual.has(f.relativeName))) { skipped.push(resolvedTarget); continue; }
+        const dirs = new Set<string>();
+        for (const entry of manifest.files) {
+          const file = path.join(resolvedTarget, entry.relativeName);
+          unlinkSync(file);
+          for (let dir = path.dirname(file); dir !== resolvedTarget; dir = path.dirname(dir)) dirs.add(dir);
+        }
+        for (const dir of [...dirs].sort((a,b) => b.length - a.length)) rmdirSync(dir);
+        unlinkSync(path.join(resolvedTarget, "manifest.json"));
+        rmdirSync(resolvedTarget);
         deleted.push(resolvedTarget);
       } catch {
         skipped.push(resolvedTarget);

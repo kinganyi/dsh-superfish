@@ -102,6 +102,7 @@ import {
 } from "./m3-federated-search-store.ts";
 import { PushEngineStore } from "./m3-push-engine-store.ts";
 import { inImmediateTx, type SqlDatabase } from "./sqlite-engine.ts";
+import { DEPENDENCY_RELATIONS, downstreamClosure, memorySourceIds } from "../domain/truth/index.ts";
 import {
   escapeLikePattern,
   makeSnippet,
@@ -488,6 +489,15 @@ export class M3MemoryVaultStore {
         if (tomb) {
           return { status: "tombstoned", tombEntryId: String(tomb.entry_id) };
         }
+        const sourceIds = memorySourceIds(input.sourceRefs);
+        if (cleanSupersedesId) sourceIds.push(cleanSupersedesId);
+        if (sourceIds.length) {
+          const blocked = this.memoryDb.prepare(
+            `SELECT entry_id FROM mem_entries WHERE entry_id IN (SELECT value FROM json_each(?))
+             AND status IN ('forgotten','deprecated') LIMIT 1`,
+          ).get(JSON.stringify(sourceIds));
+          if (blocked) return { status: "tombstoned", tombEntryId: String(blocked.entry_id) };
+        }
 
         // Validate supersedes target (must exist AND belong to the exact same scopeKind + scopeId)
         let inheritedTagsJson: string | null = null;
@@ -693,7 +703,12 @@ export class M3MemoryVaultStore {
          WHERE e.entry_id = ?`,
       )
       .get(entryId);
-    return r ? this.mapMemoryRow(r) : null;
+    if (!r) return null;
+    // Preserve lifecycle metadata for the human gate and audit receipt, never the old content.
+    if (r.status === "forgotten" || r.status === "deprecated") {
+      return this.mapMemoryRow({ ...r, title: "", body: "", ai_visible: 0, tags_json: "[]", source_refs_json: "[]" });
+    }
+    return this.mapMemoryRow(r);
   }
 
   /**
@@ -721,6 +736,8 @@ export class M3MemoryVaultStore {
         readonly forgottenAt: string;
         readonly ftsRowsDeleted: number;
         readonly linksRemoved: number;
+        readonly deprecatedEntryIds: readonly string[];
+        readonly rejectedAdmissions: number;
         readonly contentHash: string;
       }
     | { readonly ok: false; readonly code: string; readonly message: string } {
@@ -732,77 +749,79 @@ export class M3MemoryVaultStore {
     if (!reason) {
       return { ok: false, code: "INVALID_FORGET_REASON", message: "永久遗忘必须写明原因（写入不可变审计）" };
     }
-    const row = this.memoryDb.prepare("SELECT * FROM mem_entries WHERE entry_id = ?").get(entryId);
-    if (!row) {
-      return { ok: false, code: "MEMORY_NOT_FOUND", message: `未找到记忆：${entryId}` };
-    }
-    const currentStatus = String(row.status);
-    if (currentStatus === "forgotten") {
-      return { ok: false, code: "MEMORY_ALREADY_FORGOTTEN", message: `记忆 ${entryId} 已被永久遗忘，无需重复操作` };
-    }
-    if (currentStatus !== "active") {
-      return {
-        ok: false,
-        code: "MEMORY_NOT_ACTIVE",
-        message: `只有 active 记忆可以永久遗忘（当前 status=${currentStatus}）`,
-      };
-    }
-
     const now = nowIso();
     const forgotten = inImmediateTx(this.memoryDb, () => {
-      this.memoryDb
-        .prepare("UPDATE mem_entries SET status = 'forgotten', ai_visible = 0, updated_at = ? WHERE entry_id = ? AND status = 'active'")
-        .run(now, entryId);
-      const ftsMain = this.memoryDb.prepare("DELETE FROM mem_fts WHERE entry_id = ?").run(entryId);
-      const ftsChunk = this.memoryDb.prepare("DELETE FROM mem_chunk_fts WHERE entry_id = ?").run(entryId);
-      const links = this.memoryDb
-        .prepare("DELETE FROM mem_links WHERE from_entry_id = ? OR to_entry_id = ?")
-        .run(entryId, entryId);
-      // Immutable tombstone: also blocks a byte-identical re-write from resurrecting the content.
-      this.memoryDb
-        .prepare(
-          `INSERT INTO mem_tombstones
-           (entry_id, content_hash, scope_kind, scope_id, forgotten_at, reason, approved_by)
-           VALUES (?, ?, ?, ?, ?, ?, ?)
-           ON CONFLICT(entry_id) DO UPDATE SET
-             content_hash = excluded.content_hash,
-             scope_kind = excluded.scope_kind,
-             scope_id = excluded.scope_id,
-             forgotten_at = excluded.forgotten_at,
-             reason = excluded.reason,
-             approved_by = excluded.approved_by`,
-        )
-        .run(
-          entryId,
-          String(row.content_hash),
-          String(row.scope_kind),
-          String(row.scope_id),
-          now,
-          reason,
-          params.actorId,
-        );
+      const db = this.memoryDb;
+      const row = db.prepare("SELECT status, content_hash FROM mem_entries WHERE entry_id = ?").get(entryId);
+      if (!row) return { ok: false, code: "MEMORY_NOT_FOUND", message: `未找到记忆：${entryId}` } as const;
+      if (row.status === "forgotten") {
+        return { ok: false, code: "MEMORY_ALREADY_FORGOTTEN", message: `记忆 ${entryId} 已被永久遗忘，无需重复操作` } as const;
+      }
+      if (row.status !== "active") {
+        return { ok: false, code: "MEMORY_NOT_ACTIVE", message: `只有 active 记忆可以永久遗忘（当前 status=${row.status}）` } as const;
+      }
+
+      // Same direction as getDirectEdges: B (source/from) -> A (dependent/to).
+      // Resolve before removing links; never follow incoming edges back to B.
+      const downstream = db.prepare(`SELECT to_entry_id AS dependent FROM mem_links WHERE from_entry_id = ? AND rel IN (?,?,?)`);
+      const affected = downstreamClosure(entryId, sourceId =>
+        downstream.all(sourceId, ...DEPENDENCY_RELATIONS).map(row => String(row.dependent)));
+      const ids = JSON.stringify([...affected]);
+      const changed = db.prepare(
+        `UPDATE mem_entries SET status = CASE WHEN entry_id = ? THEN 'forgotten' ELSE 'deprecated' END,
+         ai_visible = 0, updated_at = ? WHERE status = 'active' AND entry_id IN (SELECT value FROM json_each(?))
+         RETURNING entry_id`,
+      ).all(entryId, now, ids).map(r => String(r.entry_id));
+      if (!changed.includes(entryId)) throw new Error("FORGET_TARGET_NOT_UPDATED");
+      const ftsMain = db.prepare("DELETE FROM mem_fts WHERE entry_id IN (SELECT value FROM json_each(?))").run(ids);
+      const ftsChunk = db.prepare("DELETE FROM mem_chunk_fts WHERE entry_id IN (SELECT value FROM json_each(?))").run(ids);
+      const links = db.prepare(
+        `DELETE FROM mem_links WHERE from_entry_id IN (SELECT value FROM json_each(?))
+          OR to_entry_id IN (SELECT value FROM json_each(?))`,
+      ).run(ids, ids);
+
+      const reject = db.prepare(
+        `UPDATE mem_admissions SET status = 'rejected', ready_state = 'decided', admission_note = 'SOURCE_FORGOTTEN',
+         decided_by = ?, decided_at = ? WHERE proposal_id = ? AND status IN ('proposed','admitted')`,
+      );
+      let rejectedAdmissions = 0;
+      for (const p of db.prepare(
+        `SELECT proposal_id, source_refs_json, supersedes_entry_id, published_entry_id FROM mem_admissions
+         WHERE status IN ('proposed','admitted')`,
+      ).all()) {
+        const refs = memorySourceIds(JSON.parse(String(p.source_refs_json)));
+        if (refs.some(id => affected.has(id)) || affected.has(String(p.supersedes_entry_id ?? "")) ||
+            affected.has(String(p.published_entry_id ?? ""))) {
+          rejectedAdmissions += Number(reject.run(params.actorId, now, p.proposal_id).changes);
+        }
+      }
+      // Only the explicit target is permanently forgotten; descendants await review.
+      db.prepare(`INSERT INTO mem_tombstones (entry_id, content_hash, scope_kind, scope_id, forgotten_at, reason, approved_by)
+        SELECT entry_id, content_hash, scope_kind, scope_id, ?, ?, ? FROM mem_entries WHERE entry_id = ?`)
+        .run(now, reason, params.actorId, entryId);
       return {
+        ok: true as const,
+        contentHash: String(row.content_hash),
+        deprecatedEntryIds: changed.filter(id => id !== entryId), rejectedAdmissions,
         ftsRowsDeleted: Number(ftsMain.changes ?? 0) + Number(ftsChunk.changes ?? 0),
         linksRemoved: Number(links.changes ?? 0),
       };
     });
+    if (!forgotten.ok) return forgotten;
 
     try {
       this.controlDb
-        .prepare("UPDATE sf_memory_refs SET status = 'deleted' WHERE memory_id = ?")
-        .run(entryId);
+        .prepare("UPDATE sf_memory_refs SET status = 'deleted' WHERE memory_id IN (SELECT value FROM json_each(?))")
+        .run(JSON.stringify([entryId, ...forgotten.deprecatedEntryIds]));
     } catch {
       // Mirror only; never fail a completed forgetting when the control mirror is unavailable.
     }
 
     return {
-      ok: true,
+      ...forgotten,
       entry: this.getMemoryDetail(entryId)!,
       tombstoneEntryId: entryId,
       forgottenAt: now,
-      ftsRowsDeleted: forgotten.ftsRowsDeleted,
-      linksRemoved: forgotten.linksRemoved,
-      contentHash: String(row.content_hash),
     };
   }
 
@@ -861,7 +880,7 @@ export class M3MemoryVaultStore {
 
   setMemoryAiVisible(entryId: string, aiVisible: boolean): MemoryEntryView | null {
     const res = this.memoryDb
-      .prepare("UPDATE mem_entries SET ai_visible = ?, updated_at = ? WHERE entry_id = ?")
+      .prepare("UPDATE mem_entries SET ai_visible = ?, updated_at = ? WHERE entry_id = ? AND status = 'active'")
       .run(aiVisible ? 1 : 0, nowIso(), entryId);
     return Number(res.changes) > 0 ? this.getMemoryDetail(entryId) : null;
   }
@@ -917,7 +936,7 @@ export class M3MemoryVaultStore {
   private loadProvenanceNode(kind: ProvenanceNodeKind, id: string): ProvenanceRef | null {
     if (kind === "memory") {
       const m = this.getMemoryDetail(id);
-      if (!m) return null;
+      if (!m || m.status === "forgotten" || m.status === "deprecated") return null;
       return {
         kind: "memory",
         id: m.entryId,
@@ -1120,7 +1139,7 @@ export class M3MemoryVaultStore {
     }
     if (kind === "admission") {
       const r = this.memoryDb.prepare("SELECT * FROM mem_admissions WHERE proposal_id = ?").get(id);
-      if (!r) return null;
+      if (!r || r.admission_note === "SOURCE_FORGOTTEN") return null;
       return {
         kind: "admission",
         id: String(r.proposal_id),
@@ -3166,11 +3185,12 @@ export class M3MemoryVaultStore {
       return { ok: false, code: "INVALID_LINK_REL", message: `不支持的记忆连边关系类型：${String(input.rel)}` };
     }
 
-    const fromRow = this.memoryDb.prepare("SELECT entry_id FROM mem_entries WHERE entry_id = ? LIMIT 1").get(fromId);
+    const endpoint = this.memoryDb.prepare("SELECT entry_id FROM mem_entries WHERE entry_id = ? AND status NOT IN ('forgotten','deprecated')");
+    const fromRow = endpoint.get(fromId);
     if (!fromRow) {
       return { ok: false, code: "MEMORY_NOT_FOUND", message: `起点记忆不存在：${fromId}` };
     }
-    const toRow = this.memoryDb.prepare("SELECT entry_id FROM mem_entries WHERE entry_id = ? LIMIT 1").get(toId);
+    const toRow = endpoint.get(toId);
     if (!toRow) {
       return { ok: false, code: "MEMORY_NOT_FOUND", message: `终点记忆不存在：${toId}` };
     }
@@ -3241,7 +3261,7 @@ export class M3MemoryVaultStore {
 
     const allExistingIds = new Set<string>(
       this.memoryDb
-        .prepare("SELECT entry_id FROM mem_entries")
+        .prepare("SELECT entry_id FROM mem_entries WHERE status NOT IN ('forgotten','deprecated')")
         .all()
         .map((r) => String(r.entry_id)),
     );
@@ -3260,7 +3280,7 @@ export class M3MemoryVaultStore {
     for (const sr of supRows) {
       const fromId = String(sr.entry_id);
       const toId = String(sr.supersedes_entry_id).trim();
-      if (fromId && toId && fromId !== toId && allExistingIds.has(toId)) {
+      if (fromId && toId && fromId !== toId && allExistingIds.has(fromId) && allExistingIds.has(toId)) {
         plannedEdges.push({ fromEntryId: fromId, toEntryId: toId, rel: "supersedes", weight: 1.0 });
       }
     }
