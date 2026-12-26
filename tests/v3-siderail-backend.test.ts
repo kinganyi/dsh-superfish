@@ -1,5 +1,5 @@
 /** Sidebar rail R1 backend: DTO contract, services, route gate and migration-handoff fixture. */
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -131,7 +131,7 @@ describe("sidebar rail notes: CRUD, optimistic lock, soft delete, scope", () => 
     expect(project.items.map((x) => x.noteId).sort()).toEqual([a.noteId, b.noteId].sort());
     expect(project.items.find((x) => x.noteId === b.noteId)?.sourceSessionTitle).toBe("会话二");
 
-    await w.svc.notes.deleteNote(a.noteId);
+    await w.svc.notes.deleteNote(a.noteId, 1);
     expect(w.svc.notes.listNotes({ sessionUid: "sess-1" }).items).toHaveLength(0);
     expect(w.svc.notes.listNotes({ sessionUid: "sess-1", includeDeleted: true }).items.map((x) => x.noteId)).toEqual([a.noteId]);
     expect(w.svc.notes.listNotes({ sessionUid: "sess-1", onlyDeleted: true }).items.map((x) => x.noteId)).toEqual([a.noteId]);
@@ -397,7 +397,8 @@ describe("sidebar rail context, functions, outcomes, receipt", () => {
     expect(receipt.basis).toBe("current_configured_sources");
     expect(receipt.note).toContain("不是上一轮实际注入的快照");
     expect(receipt.items.some((i) => i.kind === "shared_note" && i.title === "共享便签")).toBe(true);
-    expect(receipt.memorySummary.count).toBeGreaterThanOrEqual(0);
+    expect(receipt.memorySummary.count).toBe(0);
+    expect(receipt.memorySummary.titles).toEqual([]);
   });
 });
 
@@ -442,6 +443,180 @@ describe("sidebar rail routes: owner gate, prefix, readiness and smoke", () => {
     const notReady = await dispatch(w, "GET", "/n1/rail/notes", {}, true, "sessionUid=sess-1");
     expect(notReady.responses[0]?.status).toBe(503);
     expect(errCode(notReady.responses[0]!)).toBe("RAIL_NOT_READY");
+  });
+});
+
+function seedApproval(db: ReturnType<typeof makeWorld>["db"], id = "apr-1", projectId = "proj-1") {
+  db.prepare(
+    `INSERT INTO sf_approvals (approval_id, subject_kind, subject_id, project_id, requested_by, requested_at, status, ready_state, story_card_json, note)
+     VALUES (?, 'publish', ?, ?, 'bot-1', ?, 'pending', 'ready', ?, '风险提示')`,
+  ).run(id, `subj-${id}`, projectId, TS, JSON.stringify({ headline: "待批高风险审批" }));
+}
+
+function addProjectRoot(db: ReturnType<typeof makeWorld>["db"], rootPath: string, id = "root-1") {
+  db.prepare("INSERT INTO sf_project_roots (root_id, project_id, path, added_by, created_at) VALUES (?, 'proj-1', ?, 'owner', ?)").run(id, rootPath, TS);
+}
+
+describe("sidebar rail review R1 round 1 fixes", () => {
+  it("rejects missing or illegal approval decision with 400 INVALID_DECISION and leaves the approval pending", async () => {
+    const w = makeWorld();
+    seedApproval(w.db, "apr-bad");
+    const bads: Array<Record<string, unknown>> = [{}, { decision: "yes" }, { decision: "" }, { decision: null }, { decision: 42 }];
+    for (const payload of bads) {
+      const r = await dispatch(w, "POST", "/n1/rail/inbox/approvals/apr-bad/decide", payload);
+      expect(r.responses[0]?.status).toBe(400);
+      expect(errCode(r.responses[0]!)).toBe("INVALID_DECISION");
+    }
+    expect(String(w.db.prepare("SELECT status FROM sf_approvals WHERE approval_id = 'apr-bad'").get()?.status)).toBe("pending");
+  });
+
+  it("never calls the library with a truncated long body when there is no root or the write fails", async () => {
+    const w = makeWorld();
+    const long = "长".repeat(2500);
+    const noRoot = await w.svc.notes.createNote({ sessionUid: "sess-1", body: long });
+    expect(noRoot.librarySync).toBe("failed");
+    expect(noRoot.librarySyncError).toContain("根目录");
+    expect(w.library.snapshot("proj-1").items.filter((i) => i.kind === "note")).toHaveLength(0);
+    const short = await w.svc.notes.createNote({ sessionUid: "sess-1", title: "旧完整", body: "短正文" });
+    expect(short.librarySync).toBe("synced");
+    const failedUpdate = await w.svc.notes.updateNote({ noteId: short.noteId, baseRevision: 1, patch: { body: long } });
+    expect(failedUpdate.librarySync).toBe("failed");
+    const kept = w.library.snapshot("proj-1").items.find((i) => i.id === short.libraryItemId)!;
+    expect(kept.note).toBe("短正文");
+    expect(kept.state).toBe("active");
+    writeFileSync(join(w.dir, "blocker"), "not a directory");
+    addProjectRoot(w.db, join(w.dir, "blocker"), "root-bad");
+    const err = await w.svc.notes.createNote({ sessionUid: "sess-1", body: long });
+    expect(err.librarySync).toBe("failed");
+    expect(err.librarySyncError).toBeTruthy();
+  });
+
+  it("writes a long note to a real .md under the project root and only then reports synced", async () => {
+    const w = makeWorld();
+    addProjectRoot(w.db, join(w.dir, "root-ok"));
+    const long = "长".repeat(2500);
+    const note = await w.svc.notes.createNote({ sessionUid: "sess-1", body: long });
+    expect(note.librarySync).toBe("synced");
+    const item = w.library.snapshot("proj-1").items.find((i) => i.id === note.libraryItemId)!;
+    expect(item.location).toContain("会话便签");
+    expect(readFileSync(item.location, "utf8")).toContain(long);
+    expect(item.note.length).toBe(2000);
+    expect(item.state).toBe("active");
+  });
+
+  it("refuses an unsafe noteId when writing a long-note .md file", async () => {
+    const w = makeWorld();
+    addProjectRoot(w.db, join(w.dir, "root-ok"));
+    w.db.prepare("INSERT INTO sf_rail_session_notes (note_id, session_uid, project_id, title, body, created_at, updated_at) VALUES (?, 'sess-1', 'proj-1', 'evil', ?, ?, ?)")
+      .run("../evil", "长".repeat(2500), TS, TS);
+    const summary = await w.svc.notes.syncSessionNotes("sess-1");
+    expect(summary.results.find((r) => r.noteId === "../evil")?.librarySync).toBe("failed");
+    expect(existsSync(join(w.dir, "root-ok", "evil.md"))).toBe(false);
+  });
+
+  it("claims requestId atomically: concurrent delivery calls promptSession once and yields one 409", async () => {
+    const w = makeWorld();
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const dispatcher = w.steeringDispatcher as unknown as { promptSession: (p: Record<string, unknown>) => Promise<unknown> };
+    dispatcher.promptSession = async (p: Record<string, unknown>) => {
+      w.state.promptCalls.push(p);
+      await gate;
+      return { ok: true, status: "queued", requestId: p.requestId, hostSessionId: p.hostSessionId };
+    };
+    const input = { fromSessionUid: "sess-1", target: "current" as const, requestId: "race-1", items: [{ kind: "text" as const, label: "一句话", text: "并发" }] };
+    const first = w.svc.materials.deliverReferenceBasket(input);
+    const second = w.svc.materials.deliverReferenceBasket(input);
+    release();
+    const settled = await Promise.allSettled([first, second]);
+    expect(w.state.promptCalls).toHaveLength(1);
+    const ok = settled.filter((s) => s.status === "fulfilled");
+    const bad = settled.filter((s) => s.status === "rejected");
+    expect(ok).toHaveLength(1);
+    expect((ok[0] as PromiseFulfilledResult<{ state: string }>).value.state).toBe("queued");
+    expect(bad).toHaveLength(1);
+    expect((bad[0] as PromiseRejectedResult).reason).toMatchObject({ code: "DELIVERY_IN_PROGRESS", status: 409 });
+    const replay = await w.svc.materials.deliverReferenceBasket(input);
+    expect(replay.deduplicated).toBe(true);
+    expect(w.state.promptCalls).toHaveLength(1);
+
+    w.db.prepare(
+      `INSERT INTO sf_rail_delivery_receipts (request_id, from_session_uid, target_session_uid, item_count, result_status, message, result_json, claim_token, created_at, updated_at)
+       VALUES ('race-stale', 'sess-1', 'sess-1', 1, 'delivering', '', '{}', 'tok', ?, '2000-01-01T00:00:00.000Z')`,
+    ).run(TS);
+    const stale = await w.svc.materials.deliverReferenceBasket({ fromSessionUid: "sess-1", target: "current", requestId: "race-stale", items: [{ kind: "text", label: "s", text: "t" }] });
+    expect(stale.state).toBe("failed");
+    expect(stale.message).toContain("状态未知");
+    expect(w.state.promptCalls).toHaveLength(1);
+  });
+
+  it("denies cross-project note/outcome ids and unbound-source cross reads in the reference basket", async () => {
+    const w = makeWorld();
+    const own = await w.svc.notes.createNote({ sessionUid: "sess-1", title: "甲", body: "甲便签" });
+    const other = await w.svc.notes.createNote({ sessionUid: "sess-3", title: "丙", body: "丙便签" });
+    await expect(w.svc.materials.deliverReferenceBasket({ fromSessionUid: "sess-1", target: "current", requestId: "cross-1",
+      items: [{ kind: "note", refId: other.noteId, label: "邻居便签" }] })).rejects.toMatchObject({ status: 403 });
+    await expect(w.svc.materials.deliverReferenceBasket({ fromSessionUid: "sess-unbound", target: "current", requestId: "cross-2",
+      items: [{ kind: "note", refId: own.noteId, label: "别人的便签" }] })).rejects.toMatchObject({ status: 403 });
+    await expect(w.svc.materials.deliverReferenceBasket({ fromSessionUid: "sess-unbound", target: "current", requestId: "cross-3",
+      items: [{ kind: "note", refId: (await w.svc.notes.createNote({ sessionUid: "sess-unbound", body: "未绑自己的便签" })).noteId, label: "自己的便签" }] }))
+      .resolves.toMatchObject({ state: "queued" });
+    w.db.prepare(`INSERT INTO sf_outcome_requests (outcome_id, project_id, name, spec, original_spec, status, team_session_uids_json, created_at, updated_at)
+      VALUES ('out-cross', 'proj-2', '别家成果', 's', 's', 'review', '[]', ?, ?)`).run(TS, TS);
+    await expect(w.svc.materials.deliverReferenceBasket({ fromSessionUid: "sess-1", target: "current", requestId: "cross-4",
+      items: [{ kind: "outcome", refId: "out-cross", label: "别家成果" }] })).rejects.toMatchObject({ status: 400 });
+  });
+
+  it("composes scope x includeDeleted predicates without n.1=1 and returns 200 for scope=project&includeDeleted=true", async () => {
+    const w = makeWorld();
+    const a = await w.svc.notes.createNote({ sessionUid: "sess-1", title: "A", body: "甲" });
+    const b = await w.svc.notes.createNote({ sessionUid: "sess-2", title: "B", body: "乙" });
+    await w.svc.notes.deleteNote(a.noteId, 1);
+    expect(w.svc.notes.listNotes({ sessionUid: "sess-1", scope: "session", includeDeleted: false }).items).toHaveLength(0);
+    expect(w.svc.notes.listNotes({ sessionUid: "sess-1", scope: "session", includeDeleted: true }).items.map((x) => x.noteId)).toEqual([a.noteId]);
+    expect(w.svc.notes.listNotes({ sessionUid: "sess-1", scope: "project", includeDeleted: false }).items.map((x) => x.noteId)).toEqual([b.noteId]);
+    expect(w.svc.notes.listNotes({ sessionUid: "sess-1", scope: "project", includeDeleted: true }).items.map((x) => x.noteId).sort()).toEqual([a.noteId, b.noteId].sort());
+    const r = await dispatch(w, "GET", "/n1/rail/notes", {}, true, "sessionUid=sess-1&scope=project&includeDeleted=true");
+    expect(r.responses[0]?.status).toBe(200);
+  });
+
+  it("archives the linked library note on soft delete and restores it to active (not pending) on restore", async () => {
+    const w = makeWorld();
+    const note = await w.svc.notes.createNote({ sessionUid: "sess-1", title: "归档便签", body: "正文" });
+    await w.svc.notes.deleteNote(note.noteId, 1);
+    let item = w.library.snapshot("proj-1").items.find((i) => i.id === note.libraryItemId)!;
+    expect(item.state).toBe("archived");
+    expect(w.svc.materials.searchMaterials({ sessionUid: "sess-1" }).items.some((i) => i.id === note.libraryItemId)).toBe(false);
+    expect(w.svc.notes.listNotes({ sessionUid: "sess-1", includeDeleted: true }).items.some((x) => x.noteId === note.noteId)).toBe(true);
+    const restored = await w.svc.notes.restoreNote(note.noteId);
+    expect(restored.deletedAt).toBeNull();
+    item = w.library.snapshot("proj-1").items.find((i) => i.id === note.libraryItemId)!;
+    expect(item.state).toBe("active");
+    expect(w.library.snapshot("proj-1").items.filter((i) => i.state === "pending")).toHaveLength(0);
+  });
+
+  it("excludes done=1 notes from listSharedNotesForBot and requires a positive baseRevision for DELETE", async () => {
+    const w = makeWorld();
+    const doneNote = await w.svc.notes.createNote({ sessionUid: "sess-1", title: "完成", body: "做完了", shareWithBot: true, done: true });
+    const openNote = await w.svc.notes.createNote({ sessionUid: "sess-1", title: "未完成", body: "还没做", shareWithBot: true });
+    expect(w.svc.notes.listSharedNotesForBot("sess-1").map((n) => n.noteId)).toEqual([openNote.noteId]);
+    expect(w.svc.notes.listSharedNotesForBot("sess-1").some((n) => n.noteId === doneNote.noteId)).toBe(false);
+
+    const n = await w.svc.notes.createNote({ sessionUid: "sess-1", title: "删", body: "待删" });
+    const noVer = await dispatch(w, "DELETE", `/n1/rail/notes/${n.noteId}`);
+    expect(noVer.responses[0]?.status).toBe(400);
+    expect(errCode(noVer.responses[0]!)).toBe("BASE_REVISION_REQUIRED");
+    expect(w.svc.notes.getNote(n.noteId).deletedAt).toBeNull();
+    const wrong = await dispatch(w, "DELETE", `/n1/rail/notes/${n.noteId}`, {}, true, "baseRevision=99");
+    expect(wrong.responses[0]?.status).toBe(409);
+    expect(errCode(wrong.responses[0]!)).toBe("RAIL_NOTE_CONFLICT");
+    const ok = await dispatch(w, "DELETE", `/n1/rail/notes/${n.noteId}`, {}, true, "baseRevision=1");
+    expect(ok.responses[0]?.status).toBe(200);
+    expect((ok.responses[0]?.data as { note?: { deletedAt?: string | null } })?.note?.deletedAt).toBeTruthy();
+
+    const n2 = await w.svc.notes.createNote({ sessionUid: "sess-1", title: "删二", body: "待删二" });
+    const bodyOk = await dispatch(w, "DELETE", `/n1/rail/notes/${n2.noteId}`, { baseRevision: 1 }, true);
+    expect(bodyOk.responses[0]?.status).toBe(200);
   });
 });
 
