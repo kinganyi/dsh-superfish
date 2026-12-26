@@ -3,9 +3,10 @@ import {
   IngestBatchLedger, isId, isIds, validInput,
   type Candidate, type CandidateKind, type CommitReceipt, type CommitSelection, type CommittedItem,
 } from "../../storage/ingest-batch-ledger.ts";
+import type { SqlDatabase } from "../../storage/sqlite-engine.ts";
 
-/** Process-local registry of active batchTokens per runId on a shared ledger handle (clears on process restart). */
-const activeCommitsByLedger = new WeakMap<IngestBatchLedger, Map<string, Set<string>>>();
+/** Process-local refcount of active commits per runId on the bottom-most SQLite handle (clears on process restart). */
+const activeCommitCountsByDb = new WeakMap<SqlDatabase, Map<string, number>>();
 
 type Awaitable<T> = T | Promise<T>;
 type WriteResult = Omit<CommittedItem, "kind">;
@@ -151,24 +152,23 @@ export class IngestBatchService {
     const key = JSON.stringify([runId, token]);
     const pending = this.pending.get(key);
     if (pending) return pending;
-    let active = activeCommitsByLedger.get(this.ledger);
-    if (!active) { active = new Map<string, Set<string>>(); activeCommitsByLedger.set(this.ledger, active); }
-    let tokens = active.get(runId);
-    if (!tokens) { tokens = new Set<string>(); active.set(runId, tokens); }
-    tokens.add(token);
+    const scope = this.ledger.activeCommitScope();
+    let counts = activeCommitCountsByDb.get(scope);
+    if (!counts) { counts = new Map<string, number>(); activeCommitCountsByDb.set(scope, counts); }
+    counts.set(runId, (counts.get(runId) ?? 0) + 1);
     const submission = this.submitBatch(runId, token, opts.expectedSelection);
     this.pending.set(key, submission);
     try { return await submission; } finally {
       this.pending.delete(key);
-      tokens.delete(token);
-      if (tokens.size === 0) active.delete(runId);
-      if (active.size === 0) activeCommitsByLedger.delete(this.ledger);
+      const remaining = (counts.get(runId) ?? 1) - 1;
+      if (remaining <= 0) counts.delete(runId); else counts.set(runId, remaining);
+      if (counts.size === 0) activeCommitCountsByDb.delete(scope);
     }
   }
 
   /** True only when an in-process commit promise for this run is still executing right now. */
   hasActiveCommit(runId: string): boolean {
-    return (activeCommitsByLedger.get(this.ledger)?.get(runId)?.size ?? 0) > 0;
+    return (activeCommitCountsByDb.get(this.ledger.activeCommitScope())?.get(runId) ?? 0) > 0;
   }
 
   private async submitBatch(runId: string, batchToken: string, expected?: CommitSelection) {
@@ -181,7 +181,7 @@ export class IngestBatchService {
       return this.result(runId, batchToken, this.ledger.finishCommit(runId, batchToken));
     } catch (error) {
       // Never leave a stale 'committing' reservation behind after an unexpected local failure.
-      this.ledger.releaseStaleCommit(runId, batchToken);
+      try { this.ledger.releaseStaleCommit(runId, batchToken); } catch { /* preserve the original error */ }
       throw error;
     }
   }

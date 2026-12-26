@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { inImmediateTx, type SqlDatabase } from "./sqlite-engine.ts";
+import { inImmediateTx, unwrapRawSqliteDb, type SqlDatabase } from "./sqlite-engine.ts";
 
 export type CandidateKind = "material" | "memory";
 export type IngestStatus = "scanning" | "preview_ready" | "running" | "pausing" | "paused"
@@ -448,6 +448,11 @@ export class IngestBatchLedger {
         revision=revision+1, updated_at=? WHERE run_id=? AND status='committing'`).run(now(), runId);
       return true;
     });
+  }
+
+  /** Canonical bottom-most SQLite handle shared by all ledgers on this database in this process (same key as txDepthMap). */
+  activeCommitScope(): SqlDatabase {
+    return unwrapRawSqliteDb(this.db);
   }
 
   settleRevoke(runId: string, token: string, claim: string, refId: string, revoked: boolean, note: string) {

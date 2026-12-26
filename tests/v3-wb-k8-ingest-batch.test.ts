@@ -532,3 +532,57 @@ it("hasActiveCommit keeps tracking surviving in-flight token when a concurrent l
   expect(doneA.ok).toBe(true);
   expect(svc.hasActiveCommit("r")).toBe(false);
 });
+
+describe("K8 cross-instance active commit refcount and canonical scope", () => {
+  it("same-token concurrent commit across separate service instances keeps live active flag until real owner finishes", async () => {
+    ready();
+    select("material", "m1");
+    let release!: () => void;
+    const hold = new Promise<void>(resolve => { release = resolve; });
+    const svc1 = new IngestBatchService(ledger, { commitMaterial: async (items) => {
+      await hold;
+      return items.map(i => ({ candidateId: i.candidateId, committedRefId: "ref-" + i.candidateId }));
+    } });
+    const svc2 = new IngestBatchService(ledger, { commitMaterial: async (items) => items.map(i => ({ candidateId: i.candidateId, committedRefId: "wrong-" + i.candidateId })) });
+    const pA = svc1.commitSelected("r", { batchToken: "shared-token" });
+    const rB = await svc2.commitSelected("r", { batchToken: "shared-token" });
+    expect(rB.ok).toBe(false);
+    expect(svc2.hasActiveCommit("r")).toBe(true);
+    release();
+    const doneA = await pA;
+    expect(doneA.ok).toBe(true);
+    expect(svc1.hasActiveCommit("r")).toBe(false);
+    expect(svc2.hasActiveCommit("r")).toBe(false);
+  });
+
+  it("two DirectoryCommit instances on same db never release each other live commit and never duplicate submit", async () => {
+    const { DirectoryCommit } = await import("../src/app/onboarding/directory-commit.ts");
+    const vaultMeta = { prefill: () => true, clear: () => {}, invalidateChanged: () => 0 };
+    const actor = { actor: "human:owner", onBehalfOf: "human:owner", recordedBy: "test", delegationRef: "test/x" };
+    const note = { id: "dc-cross-1", title: "交叉实例", content: "交叉正文", tags: ["笔记"], sourceFile: "x.md" };
+    const rowC = { run_id: "dc-cross-run", status: "ready_for_confirm", directory_name: "交叉夹", notes_json: JSON.stringify([note]), memory_json: "[]", import_batch_id: null } as never;
+
+    let releaseA!: () => void;
+    const hangA = new Promise<void>(resolve => { releaseA = resolve; });
+    const aCalls: string[][] = [];
+    const dcA = new DirectoryCommit(db, { vaultMeta, commitMaterial: async (items) => {
+      aCalls.push(items.map(i => i.candidateId));
+      await hangA;
+      return items.map(i => ({ candidateId: i.candidateId, committedRefId: "ref-" + i.candidateId, contentSha256: "hA" }));
+    } });
+    const bCalls: string[][] = [];
+    const dcB = new DirectoryCommit(db, { vaultMeta, commitMaterial: async (items) => {
+      bCalls.push(items.map(i => i.candidateId));
+      return items.map(i => ({ candidateId: i.candidateId, committedRefId: "ref-" + i.candidateId, contentSha256: "hB" }));
+    } });
+
+    const pA = dcA.confirm(rowC, ["dc-cross-1"], [], actor);
+    await new Promise(r => setTimeout(r, 40));
+    await expect(dcB.confirm(rowC, ["dc-cross-1"], [], actor)).rejects.toMatchObject({ code: "COMMIT_IN_PROGRESS", status: 409 });
+    expect(bCalls).toHaveLength(0);
+    releaseA();
+    const doneA = await pA;
+    expect(doneA.ok).toBe(true);
+    expect(aCalls).toEqual([["dc-cross-1"]]);
+  });
+});
