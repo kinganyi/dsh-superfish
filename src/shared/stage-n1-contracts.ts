@@ -230,6 +230,7 @@ export interface N1GraphNode {
   title: string;
   subtitle: string;
   preview: string;
+  /** 与种子节点的跳数；前 N 层包含 layer ≤ N 的全部节点。 */
   layer: 1 | 2 | 3;
   /** 视觉聚类键（同组节点前端聚到同一簇/水母触手位置），由后端按真实归属给出。 */
   clusterKey: string;
@@ -270,16 +271,76 @@ export interface N1ReaderItem {
   provenanceText: string | null;
   updatedAt: string;
   canEdit: boolean;
+  version?: number;
+  sha256?: string;
+  mtimeMs?: number | null;
+  aiVisible?: boolean;
+  scopeKind?: string;
+  scopeId?: string;
+  status?: string;
 }
+
+export interface N1KnowledgeFilter {
+  category?: 'all' | 'vault' | 'feishu' | 'memory' | 'function';
+  scopeKind?: string;
+  status?: string;
+  tag?: string;
+  query?: string;
+}
+export interface N1KnowledgeEntry {
+  /** 可直接传给 getReaderItem；目录不包含正文。 */
+  id: string; title: string; directory: string; tags: string[];
+  category: Exclude<N1KnowledgeFilter['category'], undefined | 'all'>;
+  status: string; scopeKind?: string; scopeId?: string; aiVisible?: boolean; updatedAt: string;
+}
+export interface N1KnowledgeTreeNode {
+  path: string; name: string; children: N1KnowledgeTreeNode[]; docCount: number;
+  /** 直属条目，不重复收录子目录的条目。 */
+  itemIds: string[];
+}
+export interface N1KnowledgeTree {
+  nodes: N1KnowledgeTreeNode[]; items: N1KnowledgeEntry[];
+  stats: Record<NonNullable<N1KnowledgeFilter['category']>, number>;
+  tags: string[]; scopeKinds: string[]; statuses: string[];
+}
+export interface N1KnowledgeBatch {
+  batchId: string; sourceKind: string; sourceLabel: string; status: 'committed' | 'rolled_back';
+  docIds: readonly string[]; files: readonly string[]; createdAt: string; rolledBackAt: string | null;
+}
+export interface N1TrashDoc {
+  trashId: string; docId: string; title: string; originalRelPath: string; deletedAt: string; sizeBytes: number;
+}
+export interface N1BrokenLink {
+  docId: string; docTitle: string; docRelPath: string; lineNo: number; targetRaw: string;
+  resolution: 'missing' | 'ambiguous'; candidates: readonly string[];
+}
+export interface N1KnowledgeMemoryInput {
+  title: string; body: string; scopeKind?: string; scopeId?: string; tags?: string[];
+}
+export interface N1DocumentBase { version?: number; sha256?: string }
 
 export interface KnowledgeApiClient {
   getKnowledgeGraph(): Promise<N1KnowledgeGraphPayload>;
-  listReaderItems(input?: { side?: 'knowledge' | 'memory'; query?: string; directory?: string }): Promise<N1ReaderItem[]>;
+  getKnowledgeTree(input?: N1KnowledgeFilter): Promise<N1KnowledgeTree>;
+  listKnowledgeTags(): Promise<string[]>;
+  listReaderItems(input?: N1KnowledgeFilter & { side?: 'knowledge' | 'memory'; directory?: string }): Promise<N1ReaderItem[]>;
+  createKnowledgeDoc(input: { title: string; relPath: string; bodyMarkdown: string }): Promise<N1ReaderItem>;
+  createKnowledgeMemory(input: N1KnowledgeMemoryInput): Promise<N1ReaderItem>;
+  setDocumentAiVisible(id: string, visible: boolean): Promise<void>;
+  listTrashDocs(): Promise<readonly N1TrashDoc[]>;
+  restoreTrashedDoc(trashId: string): Promise<N1ReaderItem>;
+  /** 界面应二次确认后再调用，传入的是回收记录编号。 */
+  purgeTrashedDoc(trashId: string): Promise<void>;
+  checkKnowledgeBrokenLinks(): Promise<readonly N1BrokenLink[]>;
+  listKnowledgeBatches(): Promise<readonly N1KnowledgeBatch[]>;
+  rollbackKnowledgeBatch(batchId: string): Promise<N1KnowledgeBatch>;
+  rebuildKnowledgeLinks(): Promise<{ entriesScanned: number; createdTotal: number }>;
+  backfillKnowledgeTags(): Promise<{ docsScanned: number; tagsInserted: number }>;
   getReaderItem(id: string): Promise<N1ReaderItem>;
   getItemProvenance(id: string): Promise<{ title: string; body: string }>;
   excerptToMemory(input: { sourceId: string; text: string; title?: string }): Promise<{ memoryId: string }>;
   reviewMemoryItem(input: { memoryId: string; action: 'approve' | 'reject' }): Promise<void>;
-  updateReaderDocument(id: string, bodyMarkdown: string): Promise<N1ReaderItem>;
+  updateReaderDocument(id: string, bodyMarkdown: string, expectedBase?: N1DocumentBase): Promise<N1ReaderItem>;
   trashReaderItem(id: string): Promise<void>;
 }
 

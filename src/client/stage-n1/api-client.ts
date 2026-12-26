@@ -84,11 +84,31 @@ export function createStageN1Clients(options: { baseUrl?: string; fetchImpl?: ty
     organizeOutcomeGroups: (oid, input) => request("POST", `${outcome(oid)}/organize`, input),
   };
 
+  function knowledgeQuery(path: string, input?: object) {
+    const params = new URLSearchParams();
+    for (const [key, value] of Object.entries(input ?? {})) {
+      if (value !== undefined && value !== null) params.set(key, String(value));
+    }
+    return `/knowledge/${path}${params.size ? `?${params}` : ''}`;
+  }
   const knowledgeClient: KnowledgeApiClient = {
     getKnowledgeGraph: () => request("GET", "/knowledge/graph"),
+    getKnowledgeTree: input => request("GET", knowledgeQuery("tree", input)),
+    listKnowledgeTags: () => request("GET", "/knowledge/tags"),
+    createKnowledgeDoc: input => request("POST", "/knowledge/docs", input),
+    createKnowledgeMemory: input => request("POST", "/knowledge/memories", input),
+    setDocumentAiVisible: (id, visible) => command("POST", `${item(id)}/visibility`, { visible }),
+    listTrashDocs: () => request("GET", "/knowledge/trash"),
+    restoreTrashedDoc: id => request("POST", `/knowledge/trash/${encodeURIComponent(id)}/restore`, {}),
+    purgeTrashedDoc: id => command("POST", `/knowledge/trash/${encodeURIComponent(id)}/purge`, { confirm: true }),
+    checkKnowledgeBrokenLinks: () => request("GET", "/knowledge/broken-links"),
+    listKnowledgeBatches: () => request("GET", "/knowledge/batches"),
+    rollbackKnowledgeBatch: id => request("POST", `/knowledge/batches/${encodeURIComponent(id)}/rollback`, {}),
+    rebuildKnowledgeLinks: () => request("POST", "/knowledge/rebuild-links", {}),
+    backfillKnowledgeTags: () => request("POST", "/knowledge/backfill-tags", {}),
     listReaderItems(input) {
       const filters = new URLSearchParams();
-      for (const key of ["side", "query", "directory"] as const) {
+      for (const key of ["side", "query", "directory", "category", "scopeKind", "status", "tag"] as const) {
         const value = input?.[key];
         if (value !== undefined) filters.set(key, value);
       }
@@ -98,7 +118,7 @@ export function createStageN1Clients(options: { baseUrl?: string; fetchImpl?: ty
     getItemProvenance: id => request("GET", `${item(id)}/provenance`),
     excerptToMemory: input => request("POST", "/knowledge/excerpt", input),
     reviewMemoryItem: input => command("POST", "/knowledge/review", input),
-    updateReaderDocument: (id, bodyMarkdown) => request("PUT", item(id), { bodyMarkdown }),
+    updateReaderDocument: (id, bodyMarkdown, expectedBase) => request("PUT", item(id), { bodyMarkdown, expectedBase }),
     trashReaderItem: id => command("POST", `${item(id)}/trash`),
   };
 
