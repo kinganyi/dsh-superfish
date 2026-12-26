@@ -1,7 +1,7 @@
 import { N1KnowledgeError, N1KnowledgeService } from "../../app/knowledge/n1-knowledge-service.ts";
 import { N1BotError, N1BotOverviewService } from "../../app/bots/n1-bot-overview-service.ts";
 import type { RouteContext } from "../route-helpers.ts";
-import type { N1DocumentBase, N1KnowledgeFilter, N1KnowledgeMemoryInput } from '../../shared/stage-n1-contracts.ts';
+import type { N1CorpusQuery, N1DocumentBase, N1KnowledgeFilter, N1KnowledgeMemoryInput } from '../../shared/stage-n1-contracts.ts';
 
 function partsOf(subpath: string): string[] {
   return subpath
@@ -79,6 +79,42 @@ async function governance(ctx: RouteContext, seg: string[], service: N1Knowledge
   return true;
 }
 
+async function corpusRoute(ctx: RouteContext, action: string, service: N1KnowledgeService) {
+  const { sp, method } = ctx;
+  // 语料可能包含个人原话；查询和写入都必须是通过认证的本人。
+  if (!ctx.requireOwner()) return true;
+  const str = (name: string) => sp.get(name) ?? undefined;
+  const num = (name: string) => sp.has(name) ? Number(sp.get(name)) : undefined;
+  const flag = (name: string) => ['true', '1'].includes(str(name) ?? '');
+  const volumeId = str('volumeId');
+  const input: N1CorpusQuery = { host: str('host'), projectId: str('projectId'), botId: str('botId'),
+    includeAnalyst: flag('includeAnalyst'), includeSubagents: flag('includeSubagents'), includeCold: flag('includeCold'),
+    from: str('from'), to: str('to'), timeBucket: str('timeBucket') as N1CorpusQuery['timeBucket'],
+    verdict: str('verdict') as N1CorpusQuery['verdict'], cursor: str('cursor'), limit: num('limit') };
+  let data: unknown;
+  if (method === 'GET') {
+    switch (action) {
+      case 'facets': data = await service.getCorpusFacets(input); break;
+      case 'sessions': data = await service.listCorpusSessions(input); break;
+      case 'search': data = await service.searchCorpus({ ...input, q: str('q') ?? '' }); break;
+      case 'segment': data = await service.getCorpusSegment({ volumeId, segmentId: num('segmentId') ?? 0 }); break;
+      case 'transcript': data = await service.getCorpusTranscript({ volumeId, sessionId: str('sessionId') ?? '',
+        host: str('host') ?? '', before: num('before'), after: num('after'), anchorSegmentId: num('anchorSegmentId'),
+        includeTools: flag('includeTools'), limit: input.limit }); break;
+      default: return false;
+    }
+  } else if (method === 'POST' && (action === 'excerpt' || action === 'resource')) {
+    const parsed = await ctx.readJsonBodyOrReply();
+    if (!parsed) return true;
+    const b = parsed.body;
+    const ref = { segmentId: b.segmentId as number, volumeId: b.volumeId as string | undefined, title: b.title as string | undefined };
+    data = action === 'excerpt' ? await service.excerptCorpusToMemory({ ...ref, text: b.text as string | undefined })
+      : await service.proposeCorpusResource({ ...ref, location: b.location as string | undefined });
+  } else return false;
+  ctx.sendJson(200, true, data, null);
+  return true;
+}
+
 /** Stage N1 knowledge-memory and partner-BOT routes. */
 export async function handleN1KnowledgeBotRoutes(rctx: RouteContext): Promise<boolean> {
   const { method, subpath } = rctx;
@@ -89,7 +125,12 @@ export async function handleN1KnowledgeBotRoutes(rctx: RouteContext): Promise<bo
 
   try {
     const knowledge = new N1KnowledgeService(rctx.deps.engine, rctx.deps.controlDb, { library: rctx.deps.library });
-    if (seg[0] === 'n1' && seg[1] === 'knowledge' && await governance(rctx, seg, knowledge)) return true;
+    if (seg[0] === 'n1' && seg[1] === 'knowledge') {
+      if (seg.length === 4 && seg[2] === 'corpus') return await corpusRoute(rctx, seg[3]!, knowledge);
+      if (seg[2] === 'items' && method === 'GET' && (['category', 'status', 'tag', 'scopeKind'].some(k => rctx.sp.has(k)))
+        && !rctx.requireOwner()) return true;
+      if (await governance(rctx, seg, knowledge)) return true;
+    }
     const bots = new N1BotOverviewService(rctx.deps.engine, rctx.deps.controlDb);
 
     if (method === "GET" && subpath === "/n1/knowledge/graph") {
@@ -105,7 +146,9 @@ export async function handleN1KnowledgeBotRoutes(rctx: RouteContext): Promise<bo
       return true;
     }
     if (method === "GET" && seg.length === 4 && seg[0] === "n1" && seg[1] === "knowledge" && seg[2] === "items") {
-      rctx.sendJson(200, true, await knowledge.getReaderItem(seg[3]!), null);
+      const detail = await knowledge.getReaderItem(seg[3]!);
+      if (detail.status === 'rejected' && !rctx.requireOwner()) return true;
+      rctx.sendJson(200, true, detail, null);
       return true;
     }
     if (method === "GET" && seg.length === 5 && seg[0] === "n1" && seg[1] === "knowledge" && seg[2] === "items" && seg[4] === "provenance") {

@@ -2663,3 +2663,137 @@ export class CorpusV3Store {
     }));
   }
 }
+
+/** 面板读模型：主线程只读句柄；会话走时间索引，搜索沿倒排表行号向前走。
+ * 每卷只取一页与一条哨兵，不改变旧的跨卷相关度检索、写入线程或上下文读取行为。
+ * control 为只读关联的控制库；冷卷另以 hot 只读关联热卷以尊重删除记录。 */
+export interface CorpusExploreFilter {
+  host?: string; projectId?: string; botId?: string; from?: string; to?: string;
+  includeAnalyst?: boolean; includeSubagents?: boolean;
+  verdict?: 'all' | 'high_value' | 'distilled' | 'undistilled';
+}
+export type CorpusSessionKey = [time: string | null, host: string, id: string, volume: string];
+export type CorpusHitKey = [id: number, volume: string];
+
+const exploreColumns = `ses.host,ses.session_id,ses.session_uid,ses.title,ses.workspace,ses.project_id,
+  ses.bot_id,ses.last_event_at,ses.segments,
+  (SELECT name FROM control.sf_bots WHERE bot_id=ses.bot_id) AS bot_name`;
+
+function notDeleted(volume: string) {
+  return `NOT EXISTS (SELECT 1 FROM ${volume === 'hot' ? 'main' : 'hot'}.corpus_tombstones t
+    WHERE t.host=ses.host AND t.session_id=ses.session_id)`;
+}
+
+function exploreConditions(volume: string, f: CorpusExploreFilter, hit = false) {
+  const conditions = [notDeleted(volume)], values: unknown[] = [];
+  // 同一分析、子代理排除策略。搜索还会把宿主限定推到分段索引。
+  appendSearchFilters(conditions, values, { query: '', excludeAnalyst: !f.includeAnalyst,
+    includeSubagents: f.includeSubagents, host: hit ? f.host : undefined, botId: f.botId });
+  for (const [key, value] of [['host', f.host], ['project_id', f.projectId]] as const) {
+    if (value) { conditions.push(`ses.${key}=?`); values.push(value); }
+  }
+  if (f.from) { conditions.push('ses.last_event_at>=?'); values.push(f.from); }
+  if (f.to) { conditions.push('ses.last_event_at<?'); values.push(f.to); }
+  if (f.verdict && f.verdict !== 'all') {
+    const condition = f.verdict === 'high_value' ? "tr.verdict='high_value'" : 'tr.distilled_at IS NOT NULL';
+    conditions.push(`${f.verdict === 'undistilled' ? 'NOT ' : ''}EXISTS (
+      SELECT 1 FROM corpus_segment cs CROSS JOIN control.sf_corpus_triage tr ON tr.segment_id=cs.id
+      WHERE cs.host=ses.host AND cs.session_id=ses.session_id AND cs.shadowed=0 AND ${condition})`);
+  }
+  return { conditions, values };
+}
+
+export function corpusHostCounts(db: SqlDatabase, volume: string, filter: CorpusExploreFilter) {
+  const { conditions, values } = exploreConditions(volume, filter);
+  return db.prepare(`SELECT ses.host,count(1) AS n FROM corpus_session ses
+    WHERE ${conditions.join(' AND ')} GROUP BY ses.host`).all(...values);
+}
+
+export function corpusSessionById(db: SqlDatabase, volume: string, host: string, sessionId: string) {
+  return db.prepare(`SELECT ${exploreColumns} FROM corpus_session ses
+    WHERE ses.host=? AND ses.session_id=? AND ${notDeleted(volume)}`).get(host, sessionId);
+}
+
+export function corpusSessionPage(db: SqlDatabase, volume: string, filter: CorpusExploreFilter,
+  key: CorpusSessionKey | null, limit: number) {
+  const { conditions, values } = exploreConditions(volume, filter);
+  const rows: Record<string, unknown>[] = [];
+  // 空时间另走索引等值查找，不用函数包裹排序列。时间相同时补齐跨宿主、跨卷平局。
+  for (const missing of [false, true]) {
+    if (rows.length >= limit || (!missing && key?.[0] === null) || (missing && (filter.from || filter.to))) continue;
+    const where = [...conditions, `ses.last_event_at IS ${missing ? '' : 'NOT '}NULL`], args = [...values];
+    if (key && missing === (key[0] === null)) {
+      const tie = '(ses.host,ses.session_id,?) > (?,?,?)';
+      if (missing) where.push(tie);
+      else {
+        where.push(`ses.last_event_at<=? AND (ses.last_event_at<? OR (ses.last_event_at=? AND ${tie}))`);
+        args.push(key[0], key[0], key[0]);
+      }
+      args.push(volume, key[1], key[2], key[3]);
+    }
+    rows.push(...db.prepare(`SELECT ${exploreColumns} FROM corpus_session ses WHERE ${where.join(' AND ')}
+      ORDER BY ses.last_event_at DESC,ses.host,ses.session_id LIMIT ?`).all(...args, limit - rows.length));
+  }
+  return rows;
+}
+
+/** 一组的排序键是最新合格命中的 (id DESC, volume ASC)，不是本页最后一个预览段。
+ * 只流式枚举倒排命中的键，不对所有正文做排序/分组；窗口外的会话不取正文。 */
+export async function searchCascadePage(db: SqlDatabase, volume: string, filter: CorpusExploreFilter,
+  query: string, key: CorpusHitKey | null, limit: number) {
+  const plan = buildMatchPlan(query);
+  if (!plan.ok || plan.empty || !plan.matchExpr) return [];
+  const { conditions, values } = exploreConditions(volume, filter, true);
+  conditions.push("s.record_kind='dialogue'", 's.shadowed=0', 'corpus_segment_fts MATCH ?');
+  values.push(plan.matchExpr);
+  const inclusive = key && Buffer.compare(Buffer.from(volume), Buffer.from(key[1])) > 0;
+  if (key) { conditions.push(`corpus_segment_fts.rowid ${inclusive ? '<=' : '<'} ?`); values.push(key[0]); }
+  const terms = plan.isShort ? 'NULL' : 's.fts_tokens';
+  const qualifies = (row: Record<string, unknown>) => plan.isShort
+    || passesCoverageFilter(String(row.terms), plan.coverageTerms, plan.minMatches);
+  // 同一会话的段可能交错写入。仅对本页首次遇到的会话探测游标前的命中，
+  // 利用 (host,session_id,rowid) 范围，不能把非命中或覆盖率不足的段当成历史命中。
+  const prior = key && db.prepare(`SELECT ${terms} AS terms FROM corpus_segment s
+    CROSS JOIN corpus_segment_fts ON corpus_segment_fts.rowid=s.id
+    WHERE s.host=? AND s.session_id=? AND s.record_kind='dialogue' AND s.shadowed=0
+      AND s.id ${inclusive ? '>' : '>='} ? AND corpus_segment_fts MATCH ?`);
+  const oldest = db.prepare(`SELECT id FROM corpus_segment WHERE host=? AND session_id=?
+    AND record_kind='dialogue' AND shadowed=0 ORDER BY id LIMIT 1`);
+  const preview = db.prepare('SELECT id,loc,role,occurred_at,text FROM corpus_segment WHERE id=?');
+  const matches = db.prepare(`SELECT s.id,s.host,s.session_id,${terms} AS terms
+    FROM corpus_segment_fts CROSS JOIN corpus_segment s ON s.id=corpus_segment_fts.rowid
+    CROSS JOIN corpus_session ses ON ses.host=s.host AND ses.session_id=s.session_id
+    WHERE ${conditions.join(' AND ')} ORDER BY corpus_segment_fts.rowid DESC`).iterate(...values);
+  type Row = Record<string, unknown>;
+  const groups = new Map<string, { meta: Row; hitCount: number; hits: Row[] }>();
+  const excluded = new Set<string>();
+  let seen = 0, floor = Infinity;
+  for (const row of matches) {
+    if (groups.size >= limit && Number(row.id) < floor) break;
+    if (++seen % 128 === 0) await new Promise<void>(done => setImmediate(done));
+    const id = JSON.stringify([row.host, row.session_id]);
+    let group = groups.get(id);
+    if ((!group && groups.size >= limit) || excluded.has(id) || !qualifies(row)) continue;
+    if (!group) {
+      if (prior && key) {
+        for (const newer of prior.iterate(row.host, row.session_id, key[0], plan.matchExpr)) {
+          if (++seen % 128 === 0) await new Promise<void>(done => setImmediate(done));
+          if (qualifies(newer)) { excluded.add(id); break; }
+        }
+        if (excluded.has(id)) continue;
+      }
+      const meta = corpusSessionById(db, volume, String(row.host), String(row.session_id));
+      if (!meta) continue;
+      group = { meta, hitCount: 0, hits: [] };
+      groups.set(id, group);
+      floor = Math.min(floor, Number(oldest.get(row.host, row.session_id)?.id ?? 0));
+    }
+    group.hitCount++;
+    if (group.hits.length >= 3) continue;
+    const { text: raw, ...hit } = preview.get(row.id)!;
+    // 历史原文先完整脱敏再截断，避免恰好切掉凭证前缀。
+    const text = readCorpusTextSafe(String(raw)), pos = Math.max(0, text.toLowerCase().indexOf(query.toLowerCase()) - 80);
+    group.hits.push({ ...hit, snippet: text.slice(pos, pos + 240).replaceAll('<', '＜').replaceAll('>', '＞') });
+  }
+  return [...groups.values()];
+}

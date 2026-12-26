@@ -106,6 +106,13 @@ export function createStageN1Clients(options: { baseUrl?: string; fetchImpl?: ty
     rollbackKnowledgeBatch: id => request("POST", `/knowledge/batches/${encodeURIComponent(id)}/rollback`, {}),
     rebuildKnowledgeLinks: () => request("POST", "/knowledge/rebuild-links", {}),
     backfillKnowledgeTags: () => request("POST", "/knowledge/backfill-tags", {}),
+    getCorpusFacets: input => request("GET", knowledgeQuery("corpus/facets", input)),
+    listCorpusSessions: input => request("GET", knowledgeQuery("corpus/sessions", input)),
+    searchCorpus: input => request("GET", knowledgeQuery("corpus/search", input)),
+    getCorpusTranscript: input => request("GET", knowledgeQuery("corpus/transcript", input)),
+    getCorpusSegment: input => request("GET", knowledgeQuery("corpus/segment", input)),
+    excerptCorpusToMemory: input => request("POST", "/knowledge/corpus/excerpt", input),
+    proposeCorpusResource: input => request("POST", "/knowledge/corpus/resource", input),
     listReaderItems(input) {
       const filters = new URLSearchParams();
       for (const key of ["side", "query", "directory", "category", "scopeKind", "status", "tag"] as const) {

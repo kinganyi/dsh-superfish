@@ -2,12 +2,14 @@ import type {
   KnowledgeApiClient,
   N1DocumentBase,
   N1KnowledgeFilter,
+  N1CorpusExcerpt, N1CorpusQuery, N1CorpusResource, N1CorpusSegmentRef, N1CorpusWindow,
   N1GraphEdge,
   N1GraphNode,
   N1KnowledgeGraphPayload,
   N1ReaderItem,
 } from "../../shared/stage-n1-contracts.ts";
 import { VaultFullService } from './vault-full-service.ts';
+import { CorpusExplorerService } from './corpus-explorer-service.ts';
 import { N1KnowledgeError, conflict, unwrap } from './knowledge-common.ts';
 export { N1KnowledgeError } from './knowledge-common.ts';
 import { readCorpusTextSafe } from "../../domain/redact.ts";
@@ -109,6 +111,14 @@ function kindLabel(kind: string): string {
 }
 
 export class N1KnowledgeService extends VaultFullService implements KnowledgeApiClient {
+  private readonly corpus = new CorpusExplorerService(this.engine, this.controlDb, this.extras);
+  getCorpusFacets(input?: N1CorpusQuery) { return this.corpus.getCorpusFacets(input); }
+  listCorpusSessions(input?: N1CorpusQuery) { return this.corpus.listCorpusSessions(input); }
+  searchCorpus(input: N1CorpusQuery & { q: string }) { return this.corpus.searchCorpus(input); }
+  getCorpusTranscript(input: N1CorpusWindow) { return this.corpus.getCorpusTranscript(input); }
+  getCorpusSegment(input: N1CorpusSegmentRef) { return this.corpus.getCorpusSegment(input); }
+  excerptCorpusToMemory(input: N1CorpusExcerpt) { return this.corpus.excerptCorpusToMemory(input); }
+  proposeCorpusResource(input: N1CorpusResource) { return this.corpus.proposeCorpusResource(input); }
 
   private listDocs(query?: string) {
     return unwrap(this.engine.listVaultDocs({ limit: 80, ...(query?.trim() ? { query: query.trim() } : {}) }));
@@ -345,7 +355,8 @@ export class N1KnowledgeService extends VaultFullService implements KnowledgeApi
       side: "memory",
       title: safe(memory.title, 120),
       category: kindLabel(memory.kind),
-      versionLabel: memory.status === "active" ? "现行" : memory.status,
+      versionLabel: new Map([['active', '现行'], ['superseded', '已被取代'], ['archived', '已归档'],
+        ['deprecated', '已停用'], ['rejected', '已拒绝']]).get(memory.status) ?? '待核对',
       directory: memory.scopeDisplayName,
       bodyMarkdown: readCorpusTextSafe(memory.body),
       relatedIds: [...new Set(relatedIds)],
@@ -370,16 +381,18 @@ export class N1KnowledgeService extends VaultFullService implements KnowledgeApi
       category: "职能",
       versionLabel: `v${skill.revision}`,
       directory: "职能",
-      bodyMarkdown: readCorpusTextSafe(skill.summary),
+      bodyMarkdown: readCorpusTextSafe(skill.body || skill.summary),
       relatedIds: [],
       relatedTitles: [],
       tags: [skill.level, skill.status],
       sourceFilePath: null,
       sourceSessionId: null,
       sourceSessionTitle: null,
-      provenanceText: `职能状态：${skill.status}`,
+      provenanceText: `职能状态：${({ draft: '草稿', review: '审核中', published: '已发布', blocked: '已暂停', deprecated: '已停用', retired: '已退役' })[skill.status]}`,
       updatedAt: skill.updatedAt,
       status: skill.status,
+      ...(skill.ownerBotId ? { scopeKind: 'bot', scopeId: skill.ownerBotId }
+        : skill.originRoleKey ? { scopeKind: 'role', scopeId: skill.originRoleKey } : {}),
       canEdit: false,
     };
   }
@@ -436,7 +449,8 @@ export class N1KnowledgeService extends VaultFullService implements KnowledgeApi
   }
 
   private proposalItem(proposalId: string): N1ReaderItem {
-    const found = this.listPendingAdmissionProposals().find(p => p.proposalId === proposalId);
+    const found = typeof this.engine.getEvolutionProposal === 'function' ? undefined
+      : this.listPendingAdmissionProposals().find(p => p.proposalId === proposalId);
     if (found) {
       return {
         id: `proposal:${found.proposalId}`,
@@ -448,7 +462,7 @@ export class N1KnowledgeService extends VaultFullService implements KnowledgeApi
         bodyMarkdown: readCorpusTextSafe(found.body),
         relatedIds: [],
         relatedTitles: [],
-        tags: ["待核对"],
+        tags: ['待核对', ...asStringArray(found.tags)], status: 'proposed', scopeKind: 'role', scopeId: found.scopeId,
         sourceFilePath: null,
         sourceSessionId: null,
         sourceSessionTitle: null,
@@ -457,17 +471,17 @@ export class N1KnowledgeService extends VaultFullService implements KnowledgeApi
         canEdit: false,
       };
     }
-    const getter = (this.engine as unknown as { getEvolutionProposal?: (id: string) => DomainResult<any> }).getEvolutionProposal;
-    if (typeof getter === "function") {
-      const r = getter.call(this.engine, proposalId);
-        if (r && r.ok && r.data && ['proposed', 'rejected'].includes(r.data.status)) {
+    if (typeof this.engine.getEvolutionProposal === 'function') {
+      const r = this.engine.getEvolutionProposal(proposalId);
+      if (r.ok && ['proposed', 'rejected'].includes(r.data.status)) {
         const p = r.data;
+        const label = p.status === 'rejected' ? '已拒绝' : '待核对';
         return {
-          id: `proposal:${p.proposalId}`, side: "memory", title: safe(p.title, 120), category: p.status === 'rejected' ? '已拒绝记忆' : '待核对记忆', versionLabel: p.status === 'rejected' ? '已拒绝' : '待核对',
+          id: `proposal:${p.proposalId}`, side: 'memory', title: safe(p.title, 120), category: `${label}记忆`, versionLabel: label,
           status: p.status, scopeKind: 'role', scopeId: p.scopeId,
-          directory: p.status === 'rejected' ? '已拒绝' : '待核对', bodyMarkdown: readCorpusTextSafe(String(p.body ?? "")), relatedIds: [], relatedTitles: [], tags: asStringArray(p.tags),
+          directory: label, bodyMarkdown: readCorpusTextSafe(p.body), relatedIds: [], relatedTitles: [], tags: [label, ...asStringArray(p.tags)],
           sourceFilePath: null, sourceSessionId: null, sourceSessionTitle: null,
-          provenanceText: "来自知识页摘录的记忆准入提案，采纳后才会成为正式记忆。",
+          provenanceText: p.status === 'rejected' ? '这条提案已拒绝，没有成为正式记忆。' : '记忆提案，采纳后才会成为正式记忆。',
           updatedAt: String(p.proposedAt ?? new Date().toISOString()), canEdit: false,
         };
       }
