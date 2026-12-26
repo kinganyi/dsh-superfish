@@ -13,6 +13,7 @@ import { N1OutcomeStore, type N1DispatchTarget, type N1EventInput, type N1TurnSo
 import type { SqlDatabase } from '../../storage/sqlite-engine.ts';
 import type { PromptAndConfirmRunningResult } from './project-conversation-service.ts';
 import { ProjectOutcomesService } from './project-outcomes-service.ts';
+import type { ExecutionCursor, N1ExecutionBridge, TrustedExecutionEvent } from '../orchestration/n1-execution-bridge.ts';
 
 type Intake = Parameters<StageN1ProjectApiClient['intakeOutcomeVersion']>[1];
 type ProjectEngine = Pick<EngineForPanel, 'createProject' | 'updateProject' | 'deleteProject' | 'saveProjectGoal' | 'readDocContent'
@@ -34,6 +35,8 @@ export interface N1FollowPorts {
   models?: () => Promise<string[]>;
   dshAvailable?: boolean;
   archived?: ReadonlySet<string>;
+  /** Optional W1-C bridge. When absent, legacy DSH prompt behavior is retained. */
+  executionBridge?: N1ExecutionBridge;
 }
 export class N1RequestError extends Error {
   readonly code: string;
@@ -231,8 +234,8 @@ export class N1ProjectFollowService {
       const ready = (kind: N1ExecutorKind) => local && probes.some(r => r.kind === `cli_${kind}` && r.last_probe_status === 'ready');
       const options: N1ExecutorOption[] = [
         { kind: 'dsh', label: 'DSH 原生', models: models.length ? models : ['默认模型'],
-          available: online && (local ? !!this.ports.dshAvailable : false),
-          note: !local ? '仅保存设备配置，尚未接入远端执行' : models.length ? '宿主模型目录' : '暂未取得模型目录，使用会话默认模型' },
+          available: online && (local ? !!this.ports.dshAvailable : !!this.ports.executionBridge?.supports('avatar')),
+          note: !local ? '远端执行须由设备确认接手' : models.length ? '宿主模型目录' : '暂未取得模型目录，使用会话默认模型' },
         { kind: 'codex', label: 'Codex', models: ['gpt-5-codex', 'gpt-5.2-codex'], available: ready('codex'), note: '预置可选目录' },
         { kind: 'claude', label: 'Claude', models: ['claude-sonnet-4-5', 'claude-opus-4-5'], available: ready('claude'), note: '预置可选目录' },
       ];
@@ -348,10 +351,11 @@ export class N1ProjectFollowService {
   /** Write request IDs before calling the host. A very fast turn can end before prompt() resolves. */
   private commission(id: string, targets: N1SessionBinding[], event: N1EventInput) {
     const dispatch = targets.map<N1DispatchTarget>(t => ({ uid: t.sessionUid, requestId: `n1-${randomUUID()}`, status: null }));
+    if (this.ports.executionBridge && event.isRevision) this.store.state(id, 'pending', 0);
     const eventId = this.store.addEvent(id, { ...event, targets, dispatch });
     return { eventId, dispatch, targets, event };
   }
-  private async send(item: N1OutcomeItem, task: ReturnType<N1ProjectFollowService['commission']>) {
+  private async send(item: N1OutcomeItem, task: ReturnType<N1ProjectFollowService['commission']>, cursor?: ExecutionCursor) {
     const { event, dispatch, targets, eventId } = task;
     const heading = `【成果委托 · 项目：${this.projectName(item.projectId)} · 成果：${item.name} · 成果编号：${item.id}】`;
     const prompt = [heading, `成果要求：${item.spec}`, event.kind === 'requirement' ? '请按要求完成并交付。' : event.text,
@@ -364,8 +368,26 @@ export class N1ProjectFollowService {
       if (!b.hostSessionId || !['idle','active','opening'].includes(b.status) || this.ports.archived?.has(b.hostSessionId)) {
         return failed('会话已归档或不可用，未投递');
       }
-      if (b.locationGroup === 'device' || b.executorKind !== 'dsh') return failed('当前仅支持本机原生会话执行，未投递');
       try {
+        const bridge = this.ports.executionBridge;
+        const context = this.store.executionContext(item.projectId, b.sessionUid);
+        if (bridge) {
+          const result = cursor ? await bridge.remind(cursor, pending.requestId, `${heading}\n${event.text}`) : await bridge.dispatch({
+            projectId: item.projectId,
+            outcomeId: item.id,
+            eventId,
+            requestId: pending.requestId,
+            target: b,
+            ...context,
+            text: readCorpusTextSafe(prompt),
+          });
+          const status = result.status === 'running' && result.confirmed ? 'running'
+            : result.status === 'queued_unconfirmed' || result.status === 'running' ? 'queued_unconfirmed' : 'failed';
+          return { sessionUid: b.sessionUid, status, message: result.message ?? (status === 'running' ? '已确认开跑'
+            : status === 'queued_unconfirmed' ? '已入队，暂未确认开跑' : '投递失败，执行端口未就绪') };
+        }
+        if (b.executorKind !== 'dsh' || b.locationGroup === 'device' || (b.locationGroup === 'default' && context.defaults.deviceId))
+          return failed('执行桥未就绪，未改投本机会话');
         const result = await this.ports.prompt({ hostSessionId: b.hostSessionId, text: readCorpusTextSafe(prompt), requestId: pending.requestId });
         const status = result.status === 'running' && result.confirmed ? 'running'
           : result.status === 'queued_unconfirmed' || result.status === 'running' ? 'queued_unconfirmed' : 'failed';
@@ -427,7 +449,8 @@ export class N1ProjectFollowService {
     return this.outcome(id);
   }
 
-  private deliver(item: N1OutcomeItem, input: Intake, author?: N1SessionBinding, source?: N1TurnSource, summary = '') {
+  private deliver(item: N1OutcomeItem, input: Intake, author?: N1SessionBinding, source?: N1TurnSource, summary = '',
+    external?: TrustedExecutionEvent['route']) {
     const kind = input.kind === undefined ? 'text' : input.kind;
     const uri = text(input.content, 750_000);
     validateMedia(kind, uri);
@@ -435,9 +458,9 @@ export class N1ProjectFollowService {
       versionLabel: `第 ${new Set(item.versions.map(v => v.groupId)).size + 1} 版`, kind, title: text(input.title, 300),
       uri, summary, bySessionUid: author?.sessionUid ?? null, byHostSessionId: author?.hostSessionId ?? null,
       byBotName: author?.botName ?? null, createdAt: nowIso() };
-    this.store.addVersion(item.id, v, source ? 'turn' : 'manual', source?.seq);
+    this.store.addVersion(item.id, v, external ?? (source ? 'turn' : 'manual'), source?.seq);
     this.store.state(item.id, 'review', 0);
-    this.store.addEvent(item.id, { kind: 'delivery', text: `收到${v.versionLabel}：${v.title}`, deliveryId: v.id,
+    return this.store.addEvent(item.id, { kind: 'delivery', text: `收到${v.versionLabel}：${v.title}`, deliveryId: v.id,
       targets: author ? [author] : [], source });
   }
   intakeOutcomeVersion(id: string, input: Intake) {
@@ -469,6 +492,73 @@ export class N1ProjectFollowService {
     return this.outcome(id);
   }
 
+  /** No HTTP route: this input is supplied only by the bound host worker adapter. */
+  handleExecutionEvent(event: TrustedExecutionEvent): boolean {
+    const bridge = this.ports.executionBridge;
+    if (!bridge) return false;
+    return this.store.tx(() => {
+      const cursor = bridge.admit(event);
+      if (!cursor) return false;
+      const item = this.outcome(cursor.outcomeId);
+      const author = this.binding(cursor.plan.projectId, cursor.plan.sessionUid);
+      this.store.audit('outcome.execution.' + event.kind, item.id, true);
+      if (event.kind === 'claimed') {
+        bridge.advance(cursor, 'claimed');
+        return true;
+      }
+      const content = text(readCorpusTextSafe(event.text ?? ''), 750_000);
+      const eventId = event.kind === 'delivery'
+        ? this.deliver(item, { content, kind: event.media ?? 'text', title: readCorpusTextSafe(event.title ?? '').slice(0, 300) || item.name },
+          author, undefined, '', event.route)
+        : this.report(item, author, event.kind, content.slice(0, 1000));
+      bridge.attachReceipt(event, eventId);
+      if (event.kind === 'progress') bridge.advance(cursor, 'progress');
+      else bridge.finish(cursor, event.kind, eventId);
+      return true;
+    });
+  }
+
+  private report(item: N1OutcomeItem, author: N1SessionBinding, kind: 'blocked' | 'progress', note: string, source?: N1TurnSource) {
+    // A second seat's progress or blocker must not withdraw a version awaiting human review.
+    if (item.status !== 'review') {
+      if (kind === 'blocked') this.store.state(item.id, 'blocked', item.nudgeCount, note, item.progressNote);
+      else this.store.state(item.id, 'running', item.nudgeCount, null, note);
+    }
+    return this.store.addEvent(item.id, { kind, text: note, targets: [author], source });
+  }
+
+  private silent(item: N1OutcomeItem, author: N1SessionBinding, cursor?: ExecutionCursor, source?: N1TurnSource) {
+    const count = cursor?.nudges ?? item.nudgeCount;
+    if (cursor?.expired || count >= item.maxNudgeRounds) {
+      const reason = cursor?.expired ? '执行租约已过期，请核对原任务状态' : '自动催收已达上限仍未收到交付或有效交代';
+      const id = this.report(item, author, 'blocked', reason, source);
+      if (cursor) this.ports.executionBridge!.finish(cursor, 'blocked', id);
+      return null;
+    }
+    if (cursor) this.ports.executionBridge!.advance(cursor, 'nudge');
+    if (item.status !== 'review') this.store.state(item.id, 'running', Math.max(item.nudgeCount, count + 1), null, item.progressNote);
+    const task = this.commission(item.id, [author], { kind: 'nudge', text: '请提交交付物、具体进展或受阻原因。', source });
+    return { item, task, cursor };
+  }
+
+  /** Host scheduler entry. Reserve each reminder before I/O; concurrent ticks cannot send it twice. */
+  async collectDueExecutions(limit = 50): Promise<number> {
+    const bridge = this.ports.executionBridge;
+    if (!bridge) return 0;
+    let handled = 0;
+    const sends = bridge.dueIds(limit).map(id => this.store.tx(() => {
+      const cursor = bridge.dueCursor(id);
+      if (!cursor) return null;
+      const item = this.outcome(cursor.outcomeId);
+      const author = this.binding(cursor.plan.projectId, cursor.plan.sessionUid);
+      this.store.audit('outcome.execution.due', item.id, true);
+      handled++;
+      return this.silent(item, author, cursor);
+    }));
+    await Promise.all(sends.map(job => job && this.send(job.item, job.task, job.cursor)));
+    return handled;
+  }
+
   async handleSessionTurnEnd(hostSessionId: string, supplied?: N1TurnEnd): Promise<void> {
     const turn = supplied ?? await this.ports.readTurn?.(hostSessionId);
     if (!turn || !Number.isSafeInteger(turn.seq) || turn.seq < 0) return;
@@ -476,7 +566,10 @@ export class N1ProjectFollowService {
     const sends = this.store.tx(() => {
       const pending = this.store.pendingTurns(hostSessionId, turn.seq, turn.requestIds);
       const tasks = [];
-      for (const { id, uid, pid } of pending) {
+      for (const { id, uid, pid, eventId } of pending) {
+        const bridge = this.ports.executionBridge;
+        const cursor = bridge?.nativeCursor(eventId, uid);
+        if (bridge && !cursor) continue; // External workers must use their own trusted channel.
         const correlated = !!turn.requestIds?.length && pending.length === 1;
         if (pending.length > 1 && !turn.text?.includes(id)) continue;
         const evidence = classify(turn, id, correlated);
@@ -484,27 +577,22 @@ export class N1ProjectFollowService {
         const item = this.outcome(id);
         const author = this.binding(pid, uid);
         const source = { uid, seq: turn.seq };
-        const targets = [author];
         this.store.audit('outcome.turn', id, true);
         if (evidence.kind === 'delivery') {
-          this.deliver(item, { kind: evidence.media, content: evidence.uri, title: evidence.title.slice(0, 300) || item.name },
+          const delivery = this.deliver(item, { kind: evidence.media, content: evidence.uri, title: evidence.title.slice(0, 300) || item.name },
             author, source, redactMetaString(evidence.note, 500));
-        } else if (evidence.kind === 'progress') {
-          const note = evidence.note.slice(0, 1000);
-          this.store.state(id, 'running', item.nudgeCount, null, note);
-          this.store.addEvent(id, { kind: 'progress', text: note, targets, source });
-        } else if (evidence.kind === 'blocked' || item.nudgeCount >= item.maxNudgeRounds) {
-          const reason = evidence.kind === 'blocked' ? evidence.note.slice(0, 1000) : '自动催收已达上限仍未收到交付或有效交代';
-          this.store.state(id, 'blocked', item.nudgeCount, reason, item.progressNote);
-          this.store.addEvent(id, { kind: 'blocked', text: reason, targets, source });
+          if (cursor) bridge!.finish(cursor, 'delivery', delivery);
+        } else if (evidence.kind === 'progress' || evidence.kind === 'blocked') {
+          const recorded = this.report(item, author, evidence.kind, evidence.note.slice(0, 1000), source);
+          if (cursor && evidence.kind === 'progress') bridge!.advance(cursor, 'progress');
+          if (cursor && evidence.kind === 'blocked') bridge!.finish(cursor, 'blocked', recorded);
         } else {
-          this.store.state(id, 'running', item.nudgeCount + 1, null, item.progressNote);
-          const task = this.commission(id, targets, { kind: 'nudge', text: '请提交交付物、具体进展或受阻原因。', source });
-          tasks.push({ item, task });
+          const job = this.silent(item, author, cursor ?? undefined, source);
+          if (job) tasks.push(job);
         }
       }
       return tasks;
     });
-    await Promise.all(sends.map(({ item, task }) => this.send(item, task)));
+    await Promise.all(sends.map(({ item, task, cursor }) => this.send(item, task, cursor)));
   }
 }
