@@ -22,6 +22,7 @@ import {
   type ActionCardBodyProps,
 } from "./l1-slots.tsx";
 import { startSessionOpenBridge } from "./companion/session-open-bridge.ts";
+import { applySpectate } from "./spectate/index.tsx";
 
 const n1Clients = createStageN1Clients({ baseUrl: "/superfish/api" });
 const n1Pages = { ProjectPage: ProjectFollowPage, KnowledgePage: KnowledgePage, BotPage: PartnerBotPage };
@@ -145,6 +146,14 @@ export function apply(ctx: ClientContext): void {
       return { ok: false, message: detail && /[\u4e00-\u9fff]/.test(detail) ? detail : "该会话不存在或已归档" };
     }
   };
+
+  // Spectate floating windows: session row hover action (order 150) + non-modal live stream overlay.
+  // Optional capability: failures here must never block the main SuperFish panel.
+  try {
+    applySpectate(ctx, { openSession: (sessionId) => { openSession(sessionId); } });
+  } catch {
+    // Ignore optional spectate activation failure.
+  }
 
   // Stage N1 (owner-approved sample direction): default main panel mounts the three-page N1 shell.
   // `?classic=1` remains as an explicit fallback to the classic workbench.
