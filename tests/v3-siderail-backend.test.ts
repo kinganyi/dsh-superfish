@@ -620,6 +620,98 @@ describe("sidebar rail review R1 round 1 fixes", () => {
   });
 });
 
+describe("sidebar rail review R2 round fixes: failure consistency and replays", () => {
+  it("prevalidates title before writing and rolls the .md back byte-exact if library.mutate throws", async () => {
+    const w = makeWorld();
+    addProjectRoot(w.db, join(w.dir, "root-ok"));
+    const tail = "尾段特征甲乙丙";
+    const body = "长".repeat(2300) + tail;
+    const n = await w.svc.notes.createNote({ sessionUid: "sess-1", title: "原标题", body });
+    expect(n.librarySync).toBe("synced");
+    const loc = w.library.snapshot("proj-1").items.find((i) => i.id === n.libraryItemId)!.location;
+    const before = readFileSync(loc, "utf8");
+    expect(before).toContain(tail);
+
+    const badTitle = await w.svc.notes.updateNote({ noteId: n.noteId, baseRevision: 1, patch: { title: "坏\n标题" } });
+    expect(badTitle.librarySync).toBe("failed");
+    expect(badTitle.librarySyncError ?? "").toContain("标题");
+    expect(readFileSync(loc, "utf8")).toBe(before);
+
+    const spy = vi.spyOn(w.library, "mutate").mockRejectedValueOnce(new Error("mutate boom"));
+    const nextBody = "改".repeat(2300) + "新尾";
+    const failed = await w.svc.notes.updateNote({ noteId: n.noteId, baseRevision: 2, patch: { title: "新标题", body: nextBody } });
+    expect(failed.librarySync).toBe("failed");
+    expect(failed.librarySyncError).toContain("mutate boom");
+    expect(readFileSync(loc, "utf8")).toBe(before);
+    spy.mockRestore();
+
+    const retry = await w.svc.notes.updateNote({ noteId: n.noteId, baseRevision: 3, patch: { title: "新标题", body: nextBody } });
+    expect(retry.librarySync).toBe("synced");
+    expect(readFileSync(loc, "utf8")).toContain("新尾");
+  });
+
+  it("retries a failed restore on the next restoreNote call and only reports synced when the item is really active", async () => {
+    const w = makeWorld();
+    const n = await w.svc.notes.createNote({ sessionUid: "sess-1", title: "恢复", body: "恢复正文" });
+    await w.svc.notes.deleteNote(n.noteId, 1);
+    expect(w.library.snapshot("proj-1").items.find((i) => i.id === n.libraryItemId)!.state).toBe("archived");
+    const spy = vi.spyOn(w.library, "mutate").mockRejectedValueOnce(new Error("restore boom"));
+    const first = await w.svc.notes.restoreNote(n.noteId);
+    expect(first.librarySync).toBe("failed");
+    expect(first.librarySyncError).toContain("restore boom");
+    expect(w.library.snapshot("proj-1").items.find((i) => i.id === n.libraryItemId)!.state).toBe("archived");
+    expect(w.svc.notes.getNote(n.noteId).librarySync).toBe("failed");
+    const second = await w.svc.notes.restoreNote(n.noteId);
+    expect(second.librarySync).toBe("synced");
+    expect(second.deletedAt).toBeNull();
+    expect(w.library.snapshot("proj-1").items.find((i) => i.id === n.libraryItemId)!.state).toBe("active");
+  });
+
+  it("reports archive failure on delete and compensates on a repeat delete call", async () => {
+    const w = makeWorld();
+    const n = await w.svc.notes.createNote({ sessionUid: "sess-1", title: "删失败", body: "正文" });
+    const spy = vi.spyOn(w.library, "mutate").mockRejectedValueOnce(new Error("archive boom"));
+    const first = await w.svc.notes.deleteNote(n.noteId, 1);
+    expect(first.librarySync).toBe("failed");
+    expect(first.librarySyncError).toContain("archive boom");
+    expect(first.deletedAt).toBeTruthy();
+    expect(w.library.snapshot("proj-1").items.find((i) => i.id === n.libraryItemId)!.state).toBe("active");
+    const second = await w.svc.notes.deleteNote(n.noteId);
+    expect(second.librarySync).toBe("synced");
+    expect(w.library.snapshot("proj-1").items.find((i) => i.id === n.libraryItemId)!.state).toBe("archived");
+  });
+
+  it("reads the full long-note .md for detail and honestly marks a truncated basket item", async () => {
+    const w = makeWorld();
+    addProjectRoot(w.db, join(w.dir, "root-ok"));
+    const tail = "尾段唯特征句XYZ";
+    const n = await w.svc.notes.createNote({ sessionUid: "sess-1", body: "甲".repeat(2400) + tail });
+    expect(n.librarySync).toBe("synced");
+    const detail = w.svc.materials.getMaterialDetail({ sessionUid: "sess-1", materialId: n.libraryItemId! });
+    expect(detail.preview?.text).toContain(tail);
+    expect(detail.preview?.truncated).toBe(false);
+    const out = await w.svc.materials.deliverReferenceBasket({ fromSessionUid: "sess-1", target: "current", requestId: "long-note-basket-1",
+      items: [{ kind: "note", refId: n.noteId, label: "长便签" }] });
+    expect(out.state).toBe("queued");
+    expect(out.truncated).toBe(true);
+  });
+
+  it("replays the original success receipt for a requestId even after its note was soft deleted", async () => {
+    const w = makeWorld();
+    const n = await w.svc.notes.createNote({ sessionUid: "sess-1", title: "会删", body: "会删正文" });
+    const input = { fromSessionUid: "sess-1", target: "current" as const, requestId: "replay-after-delete-1", items: [{ kind: "note" as const, refId: n.noteId, label: "会删便签" }] };
+    const first = await w.svc.materials.deliverReferenceBasket(input);
+    expect(first.state).toBe("queued");
+    expect(w.state.promptCalls).toHaveLength(1);
+    await w.svc.notes.deleteNote(n.noteId, 1);
+    const replay = await w.svc.materials.deliverReferenceBasket(input);
+    expect(replay.state).toBe("queued");
+    expect(replay.deduplicated).toBe(true);
+    expect(replay.message).toBe(first.message);
+    expect(w.state.promptCalls).toHaveLength(1);
+  });
+});
+
 
 
 
