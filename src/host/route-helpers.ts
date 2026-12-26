@@ -203,6 +203,12 @@ export interface PanelRouteDeps {
   /** Gate-Sample unified `/superfish/api/v3` dispatcher: control DB handle and preview data dir. */
   readonly controlDb?: SqlDatabase;
   readonly dataDir?: string;
+  /** Wave 2 W1-C: host-wired N1 execution bridge ports (ACP adapter). Never sourced from an HTTP body. */
+  readonly n1Execution?: import("../app/orchestration/n1-execution-bridge.ts").N1ExecutionBridgePorts;
+  /** Wave 2 W1-D: host-wired sample-3 production ports (evaluated per /v3 request; never an HTTP body). */
+  readonly sample3Ports?:
+    | import("./adapters/wave2-production-ports.ts").Wave2Sample3Ports
+    | (() => import("./adapters/wave2-production-ports.ts").Wave2Sample3Ports);
 }
 
 export interface RouteContext {

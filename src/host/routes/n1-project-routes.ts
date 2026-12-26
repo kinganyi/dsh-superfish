@@ -1,5 +1,6 @@
 import type { RouteContext } from '../route-helpers.ts';
 import type { PanelRouteDeps } from '../route-helpers.ts';
+import { createWave2DeliverySnapshotHandler } from '../adapters/wave2-production-ports.ts';
 import { extractHostSessionId, readArchivedSessionSet } from '../../app/host-session-identity.ts';
 import { listNormalizedLlmCatalog } from '../../app/llm-runtime-helper.ts';
 import { ProjectConversationService } from '../../app/projects/project-conversation-service.ts';
@@ -48,6 +49,11 @@ export type N1RouteDeps = PanelRouteDeps & { readonly n1Execution?: N1ExecutionB
 function followService(deps: N1RouteDeps, actor?: N1FollowPorts['actor']) {
   if (!deps.controlDb) throw new N1RequestError('项目数据暂未就绪，请稍后重试', 'CONTROL_UNAVAILABLE', 503);
   const prompt = hostPrompt(deps);
+  // Wave 2 W1-B: after an acceptance commits, capture the delivery's immutable snapshot.
+  // The handler catches and logs its own errors; it is never awaited inside a SQLite transaction.
+  const onDeliveryAccepted = deps.dataDir
+    ? createWave2DeliverySnapshotHandler({ controlDb: deps.controlDb, dataDir: deps.dataDir, logger: deps.ctx?.logger })
+    : undefined;
   // The W1-C link tables are applied by the integrator. Until then, preserve the
   // v2 N1 path; once present, every new commission is frozen into a K1 step.
   const bridge = new N1ExecutionBridge(deps.controlDb, {
@@ -62,6 +68,7 @@ function followService(deps: N1RouteDeps, actor?: N1FollowPorts['actor']) {
   return new N1ProjectFollowService({ controlDb: deps.controlDb, actor, engine: deps.engine,
     flush: effects => deps.outbox.flush(effects), prompt, executionBridge, dshAvailable: !!deps.steeringDispatcher,
     archived: readArchivedSessionSet(deps.getWorkspaceRegistry?.()),
+    ...(onDeliveryAccepted ? { onDeliveryAccepted } : {}),
     async models() {
       const { providers, defaultSelection } = await listNormalizedLlmCatalog({ llm: deps.llm ?? null, agentDefaultModel: deps.agentDefaultModel ?? null });
       const refs = providers.flatMap(p => p.models.map(m => m.ref));

@@ -12,6 +12,8 @@
 import { extractHostSessionId } from "../app/host-session-identity.ts";
 import type { EngineForRuntime } from "../domain/engine.ts";
 import { mountOptionalService, safeService, type HostContextLike } from "./host-ctx.ts";
+import { SessionNotesService } from "../app/sidebar-rail/session-notes-service.ts";
+import type { SqlDatabase } from "../storage/sqlite-engine.ts";
 
 export const SHARED_MEMORY_CONTEXT_NAME = "superfish:bot-shared";
 export const SHARED_MEMORY_CONTEXT_ORDER = 520;
@@ -47,11 +49,70 @@ export interface InstallSharedMemoryContextOptions {
   readonly mode?: SharedMemoryInjectionMode;
   readonly maxMemories?: number;
   readonly logger?: SharedMemoryLoggerLike | null;
+  /** Wave 2 IN-014: control DB for this session's shared rail notes. Optional (absent = no notes). */
+  readonly controlDb?: SqlDatabase;
+  /** Optional caps for the shared-notes section (default 20 notes / 4000 chars). */
+  readonly sharedNotesMaxCount?: number;
+  readonly sharedNotesMaxChars?: number;
 }
 
 function normalizeMode(raw?: string): SharedMemoryInjectionMode {
   if (raw === "bot-only" || raw === "full") return raw;
   return "off";
+}
+
+export const SHARED_NOTES_HEADER = "【本会话共享便签】";
+export const SHARED_NOTES_MAX_COUNT = 20;
+export const SHARED_NOTES_MAX_CHARS = 4000;
+
+export interface SharedNoteLike {
+  readonly noteId: string;
+  readonly title: string;
+  readonly body: string;
+}
+
+/** Read only this session's `share_with_bot=1 AND deleted_at IS NULL AND done=0` notes. */
+export function readSharedNotesForContext(
+  controlDb: SqlDatabase | undefined,
+  sessionUid: string,
+): readonly SharedNoteLike[] {
+  if (!controlDb || !sessionUid) return [];
+  try {
+    const exists = controlDb.prepare(
+      "SELECT 1 AS found FROM sqlite_master WHERE type='table' AND name='sf_rail_session_notes'",
+    ).get();
+    if (!exists) return [];
+    return new SessionNotesService({ db: controlDb }).listSharedNotesForBot(sessionUid);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Deterministic prompt block for shared notes: max 20 most recent notes and <= 4000 chars.
+ * Returns "" when there is nothing to say — callers then keep the legacy output byte-identical.
+ */
+export function renderSharedNotesSection(
+  notes: readonly SharedNoteLike[],
+  maxCount = SHARED_NOTES_MAX_COUNT,
+  maxChars = SHARED_NOTES_MAX_CHARS,
+): string {
+  if (notes.length === 0) return "";
+  const clean = (value: string): string => value.replace(/\s+/g, " ").trim();
+  const lines = [SHARED_NOTES_HEADER];
+  let used = SHARED_NOTES_HEADER.length;
+  const budget = Math.max(0, maxChars - 40);
+  let included = 0;
+  for (const note of notes.slice(0, Math.max(0, maxCount))) {
+    const line = `- 《${clean(note.title)}》：${clean(note.body)}`;
+    if (used + 1 + line.length > budget) break;
+    lines.push(line);
+    used += 1 + line.length;
+    included += 1;
+  }
+  const omitted = notes.length - included;
+  if (omitted > 0) lines.push(`（另有 ${omitted} 条未展开）`);
+  return lines.join("\n");
 }
 
 export function installSharedMemoryContext(
@@ -108,9 +169,16 @@ export function installSharedMemoryContext(
           }
 
           const sess = sessRes.data;
+          const sharedNotes = renderSharedNotesSection(
+            readSharedNotesForContext(options.controlDb, sess.sessionUid),
+            options.sharedNotesMaxCount,
+            options.sharedNotesMaxChars,
+          );
+          const withNotes = (base: string): string =>
+            base.length > 0 ? (sharedNotes ? `${base}\n\n${sharedNotes}` : base) : sharedNotes;
           const botId = typeof sess.botId === "string" ? sess.botId.trim() : "";
           if (botId.length === 0) {
-            return "";
+            return withNotes("");
           }
 
           const injectRes = options.engine.assembleInjectContext({
@@ -126,13 +194,13 @@ export function installSharedMemoryContext(
                 injectRes && typeof injectRes === "object" && !injectRes.ok ? injectRes.message : "empty bundle"
               }`,
             );
-            return "";
+            return withNotes("");
           }
 
           const parts = [injectRes.data.staticPrefix, injectRes.data.dynamicContext]
             .map((part) => (typeof part === "string" ? part.trim() : ""))
             .filter((part) => part.length > 0);
-          return parts.length > 0 ? parts.join("\n\n") : "";
+          return withNotes(parts.length > 0 ? parts.join("\n\n") : "");
         } catch (err) {
           warn(
             `shared-memory injection threw unexpected error: ${err instanceof Error ? err.message : String(err)}`,

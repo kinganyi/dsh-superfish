@@ -32,6 +32,9 @@ import { createSample2Backend, type Sample2BackendHandle } from "./forward-route
 import { handleWaveBKernelsRequest } from "./waveb-kernel-dispatch.ts";
 import { createSample3RuntimeForRoutes, routeSample3Request } from "./one-self-routes.ts";
 import type { Sample3Runtime } from "../../app/one-self/runtime.ts";
+import type { EvolutionPort, GrowthSourcePorts, ModelPort, ToolExecutePort } from "../../app/one-self/service.ts";
+import type { OnboardingProjectPort } from "../../app/onboarding/project-port.ts";
+import type { IngestServiceOptions } from "../../app/onboarding/ingest-runner.ts";
 import type { RouteContext, WebServerPeerLike } from "../route-helpers.ts";
 
 export const SAMPLE_V3_PREFIX = "/superfish/api/v3" as const;
@@ -63,6 +66,14 @@ export interface SampleV3RuntimeOptions {
   readonly allowLocalUnauthenticatedOwner?: boolean;
   readonly now?: () => string;
   readonly realSessionsRoot?: string;
+  /** Wave 2 W1-D production ports (host-wired only; never sourced from an HTTP request body). */
+  readonly modelPort?: ModelPort;
+  readonly toolExecutePort?: ToolExecutePort;
+  readonly evolutionPort?: EvolutionPort;
+  readonly growthSources?: GrowthSourcePorts;
+  readonly projectPort?: OnboardingProjectPort;
+  readonly directoryHandles?: IngestServiceOptions["directoryHandles"];
+  readonly ingestPorts?: IngestServiceOptions["ingestPorts"];
 }
 
 export interface SampleV3Runtime {
@@ -76,14 +87,28 @@ export interface SampleV3Runtime {
 }
 
 const runtimeByDb = new WeakMap<SqlDatabase, SampleV3Runtime>();
+/** Whether the runtime was built with a model port (O2 cache-refresh evidence). */
+const runtimeHasModelPort = new WeakMap<SampleV3Runtime, boolean>();
 
 /**
  * One shared sample-v3 runtime per control DB instance: idempotent schema bootstrap +
  * the three sample runtimes/handlers. No seed data is ever written here.
  */
 export function getOrCreateSampleV3Runtime(options: SampleV3RuntimeOptions): SampleV3Runtime {
-  const cached = runtimeByDb.get(options.db);
-  if (cached) return cached;
+  let cached = runtimeByDb.get(options.db);
+  if (cached) {
+    // O2: the first /v3 request can arrive before the lazy `llm` service is mounted. A runtime
+    // built without a modelPort must not pin the home chat to MODEL_NOT_CONFIGURED forever;
+    // when a later request can supply one, dispose the old instance and rebuild synchronously
+    // (this factory is fully sync, so concurrent first creation cannot interleave).
+    if (options.modelPort !== undefined && runtimeHasModelPort.get(cached) !== true) {
+      try { cached.dispose(); } catch { /* ignore */ }
+      runtimeByDb.delete(options.db);
+      cached = undefined;
+    } else {
+      return cached;
+    }
+  }
 
   ensureArtifactSampleSchema(options.db);
   ensureSample2Schema(options.db);
@@ -109,6 +134,13 @@ export function getOrCreateSampleV3Runtime(options: SampleV3RuntimeOptions): Sam
     autoStart: true,
     ...(now !== undefined ? { now } : {}),
     ...(options.realSessionsRoot !== undefined ? { realSessionsRoot: options.realSessionsRoot } : {}),
+    ...(options.modelPort !== undefined ? { modelPort: options.modelPort } : {}),
+    ...(options.toolExecutePort !== undefined ? { toolExecutePort: options.toolExecutePort } : {}),
+    ...(options.evolutionPort !== undefined ? { evolutionPort: options.evolutionPort } : {}),
+    ...(options.growthSources !== undefined ? { growthSources: options.growthSources } : {}),
+    ...(options.projectPort !== undefined ? { projectPort: options.projectPort } : {}),
+    ...(options.directoryHandles !== undefined ? { directoryHandles: options.directoryHandles } : {}),
+    ...(options.ingestPorts !== undefined ? { ingestPorts: options.ingestPorts } : {}),
   });
 
   const runtime: SampleV3Runtime = {
@@ -129,10 +161,11 @@ export function getOrCreateSampleV3Runtime(options: SampleV3RuntimeOptions): Sam
       } catch {
         /* ignore close errors */
       }
-      runtimeByDb.delete(options.db);
+      if (runtimeByDb.get(options.db)?.sample3 === sample3) runtimeByDb.delete(options.db);
     },
   };
   runtimeByDb.set(options.db, runtime);
+  runtimeHasModelPort.set(runtime, options.modelPort !== undefined);
   return runtime;
 }
 

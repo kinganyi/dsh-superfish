@@ -251,10 +251,12 @@ export function createPanelRequestHandler(deps: PanelRouteDeps): PanelRequestHan
           rctx.sendJson(503, false, null, { code: "V3_UNAVAILABLE", message: "3.0 样板路由暂不可用" });
           return;
         }
+        const sample3Ports = typeof deps.sample3Ports === "function" ? deps.sample3Ports() : deps.sample3Ports;
         const v3runtime = getOrCreateSampleV3Runtime({
           db: v3db,
           dataDir: v3dataDir,
           allowLocalUnauthenticatedOwner: allowLocalOwner,
+          ...(sample3Ports ?? {}),
         });
         await handleSampleV3Request(v3runtime, rctx);
         return;
