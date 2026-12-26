@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { CallAttributionOptions, EngineForPanel } from '../../domain/engine.ts';
 import { validateAttributionEnvelope } from '../../domain/governance-kernel.ts';
 import { nowIso } from '../../domain/ids.ts';
+import { normalizeSessionTitle } from '../../domain/role-provisioning.ts';
 import { readCorpusTextSafe, redactMetaString } from '../../domain/redact.ts';
 import type { DomainResult, Effect } from '../../domain/types.ts';
 import type {
@@ -17,7 +18,8 @@ import type { ExecutionCursor, N1ExecutionBridge, TrustedExecutionEvent } from '
 
 type Intake = Parameters<StageN1ProjectApiClient['intakeOutcomeVersion']>[1];
 type ProjectEngine = Pick<EngineForPanel, 'createProject' | 'updateProject' | 'deleteProject' | 'saveProjectGoal' | 'readDocContent'
-  | 'claimSessionToProject' | 'unclaimSessionFromProject' | 'switchSessionBot'>;
+  | 'claimSessionToProject' | 'unclaimSessionFromProject' | 'switchSessionBot' | 'getProjectDetail'
+  | 'listProjectMemberships' | 'provisionProjectRole'>;
 export interface N1TurnEnd {
   seq: number;
   /** IDs consumed in this turn only. The host adapter supplies these even for silent turns. */
@@ -168,7 +170,9 @@ export class N1ProjectFollowService {
     if (!summary) throw new N1RequestError('没有找到项目', 'PROJECT_NOT_FOUND', 404);
     const { rootPaths, goalId, goalVersion } = this.store.projectInfo(pid);
     const goalContent = goalId ? domain(this.ports.engine.readDocContent(goalId)).content : null;
-    return { ...summary, rootPaths, goalVersion, goalContent };
+    const detail = this.ports.engine.getProjectDetail?.(pid);
+    const streams = detail?.ok ? detail.data.streams.map(s => ({ streamId: s.streamId, name: s.name, status: s.status })) : [];
+    return { ...summary, rootPaths, goalVersion, goalContent, streams };
   }
 
   async createProject(input: { name: string; goal?: string }) {
@@ -259,10 +263,97 @@ export class N1ProjectFollowService {
     return row;
   }
 
+  private actorId(): string {
+    const id = this.ports.actor?.attribution?.actorId;
+    return typeof id === 'string' && id.trim() ? id.trim() : 'owner';
+  }
+
+  /** The explicit session title snapshot is required by the formal role transaction; never a role label. */
+  private sessionTitle(uid: string, name: string): string {
+    const checked = normalizeSessionTitle(name);
+    if (checked.ok) return checked.title;
+    return `会话 ${uid.slice(0, 8)}`;
+  }
+
+  /**
+   * Resolve a role patch to the exact (role, stream) target. Only the three canonical role keys are
+   * accepted; any other value (e.g. the Chinese display label placed in `role`) is a 400.
+   * Leader always requires a live workline of THIS project. Worker without streamId keeps its
+   * existing workline (only an explicit null clears it). `roleTitle` is not read anywhere.
+   */
+  private seatTarget(pid: string, old: N1SessionBinding | undefined, patch: N1SessionBindingPatch):
+    { role: 'pm' | 'leader' | 'worker'; streamId: string | null } | null {
+    if (patch.role === undefined && patch.streamId === undefined) return null;
+    const rawRole: unknown = patch.role === undefined ? (old?.roleKey ?? 'worker') : patch.role;
+    if (rawRole !== 'pm' && rawRole !== 'leader' && rawRole !== 'worker') {
+      throw new N1RequestError('不支持的项目岗位，请选择项目经理、工作线负责人或执行成员', 'INVALID_ROLE', 400);
+    }
+    const rawStream: unknown = patch.streamId;
+    if (rawStream !== undefined && rawStream !== null && typeof rawStream !== 'string') {
+      throw new N1RequestError('所选工作线格式不正确', 'INVALID_STREAM_ID', 400);
+    }
+    if (rawRole === 'leader') {
+      const sid = typeof rawStream === 'string' ? rawStream.trim() : '';
+      if (!sid) throw new N1RequestError('工作线负责人必须选择所属工作线', 'STREAM_REQUIRED', 400);
+      const stream = this.store.activeStream(pid, sid);
+      if (!stream) throw new N1RequestError('所选工作线不存在、不属于该项目或已归档', 'STREAM_NOT_FOUND', 400);
+      return { role: 'leader', streamId: stream.streamId };
+    }
+    if (rawRole === 'pm') return { role: 'pm', streamId: null };
+    // worker: undefined keeps the previous stream; explicit null (or '') clears it; non-empty needs a live stream.
+    if (rawStream === undefined) return { role: 'worker', streamId: old?.streamId ?? null };
+    const sid = rawStream === null ? '' : rawStream.trim();
+    if (!sid) return { role: 'worker', streamId: null };
+    const stream = this.store.activeStream(pid, sid);
+    if (!stream) throw new N1RequestError('所选工作线不存在、不属于该项目或已归档', 'STREAM_NOT_FOUND', 400);
+    return { role: 'worker', streamId: stream.streamId };
+  }
+
+  /**
+   * Apply an explicit role change. The seat's role is the only authority: display text, manager
+   * pointer or anything `roleTitle` shaped never decides permission.
+   * - worker: constrained in-place seat update (keeps the same membership row, `title` untouched).
+   * - leader / pm: engine.provisionProjectRole is the formal role transaction (validation, membership
+   *   consistency, event + four-slot audit). Its slot semantics replace a seat only after explicit intent.
+   */
+  private applySeatTarget(pid: string, uid: string, old: N1SessionBinding,
+    target: { role: 'pm' | 'leader' | 'worker'; streamId: string | null }, confirmPm: boolean, effects: Effect[]): void {
+    if (target.role === old.roleKey && target.streamId === (old.streamId ?? null)) return;
+    if (!old.membershipId) throw new N1RequestError('该会话还没有岗位席位，请重新绑定后再设置', 'MEMBERSHIP_NOT_FOUND', 404);
+    if (target.role === 'pm') {
+      const pm = this.store.activePmSeat(pid);
+      if (pm && pm.membershipId !== old.membershipId && pm.sessionUid !== uid && !confirmPm) {
+        throw new N1RequestError('该项目已有现任项目经理，确认交接后才能把该会话设为项目经理', 'PM_HANDOVER_CONFIRM_REQUIRED', 409);
+      }
+    }
+    if (target.role === 'worker') {
+      this.store.changeSeatRole(pid, old.membershipId, 'worker', target.streamId);
+      return;
+    }
+    // Free the same session's previous seat first (same transaction) so the formal provisioning
+    // transaction can assign the new role without violating the per-session active-seat unique index.
+    this.store.deactivateSeat(pid, old.membershipId);
+    const result = this.ports.engine.provisionProjectRole({
+      projectKey: pid, botId: old.botId ?? '', role: target.role,
+      streamId: target.role === 'leader' ? target.streamId : null,
+      sessionUid: uid, sessionTitle: this.sessionTitle(uid, old.name), assignedBy: this.actorId(),
+      title: this.sessionTitle(uid, old.name),
+      ...(this.ports.actor ?? {}),
+    });
+    if (!result.ok) {
+      const status = result.code === 'SESSION_ALREADY_BOUND' || result.code === 'ROLE_SLOT_CONFLICT' ? 409 : 400;
+      throw new N1RequestError(result.message || '岗位变更未完成', result.code || 'ROLE_ASSIGN_FAILED', status);
+    }
+    effects.push(...result.effects);
+    if (target.role === 'pm') {
+      const current = this.store.settings(pid);
+      this.store.saveSettings(pid, { ...current, managerSessionUid: uid });
+    }
+  }
+
   private configure(pid: string, uid: string, bot: string | null, patch: N1SessionBindingPatch, effects: Effect[], old?: N1SessionBinding) {
     const botId = patch.botId === undefined ? bot : text(patch.botId, 512);
     check(botId && this.store.botOptions().some(b => b.botId === botId), '请选择可用的伙伴');
-    const roleTitle = patch.roleTitle === undefined ? old?.roleTitle ?? '执行成员' : text(patch.roleTitle, 80);
     const locationGroup = patch.locationGroup === undefined ? old?.locationGroup ?? 'default' : patch.locationGroup;
     const executorKind = patch.executorKind === undefined ? old?.executorKind ?? 'dsh' : patch.executorKind;
     const shareRule = patch.shareRule === undefined ? old?.shareRule ?? 'confirm_each' : patch.shareRule;
@@ -272,14 +363,23 @@ export class N1ProjectFollowService {
     if (locationGroup === 'device') check(this.store.devices().some(d => d.deviceId === deviceId), '请选择有效的远端设备');
     const executorModel = patch.executorModel === undefined
       ? (old?.executorKind === executorKind ? old.executorModel : '默认模型') : text(patch.executorModel, 256);
-    const manager = this.store.settings(pid).managerSessionUid;
-    // Permission role follows the designated manager seat, decoupled from the free-text display title:
-    // renaming the manager to a custom title never demotes pm; naming a worker '项目经理' never self-elevates.
-    const roleKey = manager === uid ? 'pm' : 'worker';
-    this.store.saveBinding(pid, { sessionUid: uid, botId, roleTitle, roleKey, locationGroup, deviceId, executorKind,
-      executorModel, shareRule, membershipId: old?.membershipId ?? null });
-    // Update the seat first, then use the domain operations to maintain presence and release the old writer.
-    if (!old || !old.membershipId) domain(this.ports.engine.claimSessionToProject(uid, pid, null, 'owner', this.owner()), effects);
+    // Execution config only. Never writes sf_project_memberships.role / stream_id / title.
+    this.store.saveExecConfig(pid, { sessionUid: uid, locationGroup, deviceId, executorKind, executorModel, shareRule });
+    if (!old) {
+      const target = this.seatTarget(pid, undefined, patch) ?? { role: 'worker' as const, streamId: null };
+      if (target.role === 'pm') {
+        const pm = this.store.activePmSeat(pid);
+        if (pm && pm.sessionUid !== uid && patch.confirmPmHandover !== true) {
+          throw new N1RequestError('该项目已有现任项目经理，确认交接后才能把该会话设为项目经理', 'PM_HANDOVER_CONFIRM_REQUIRED', 409);
+        }
+        if (pm && pm.sessionUid !== uid) this.store.deactivateSeat(pid, pm.membershipId);
+      }
+      this.store.createSeat(pid, uid, botId, target.role, target.streamId);
+      domain(this.ports.engine.claimSessionToProject(uid, pid, target.role === 'pm' ? null : target.streamId, 'owner', this.owner()), effects);
+    } else if (patch.role !== undefined || patch.streamId !== undefined) {
+      const target = this.seatTarget(pid, old, patch);
+      if (target) this.applySeatTarget(pid, uid, old, target, patch.confirmPmHandover === true, effects);
+    }
     if (bot !== botId) domain(this.ports.engine.switchSessionBot(uid, botId, 'owner', this.owner()), effects);
   }
 
@@ -320,14 +420,10 @@ export class N1ProjectFollowService {
     this.projectName(pid);
     const { managerSessionUid: manager, maxNudgeRounds: max } = settings;
     check(Number.isInteger(max) && max >= 0 && max <= 10, '自动催收轮数必须是 0 到 10 的整数');
-    const chosen = manager === null ? null : this.binding(pid, text(manager, 512));
+    if (manager !== null) this.binding(pid, text(manager, 512));
     this.write('settings.save', pid, () => {
-      const previous = this.store.settings(pid).managerSessionUid;
-      if (previous !== manager) {
-        const former = this.store.bindings(pid).find(s => s.roleKey === 'pm' && (s.sessionUid === previous || chosen?.roleTitle === '项目经理'));
-        if (former && former.sessionUid !== manager) this.store.saveBinding(pid, { ...former, roleKey: 'worker' });
-        if (chosen?.roleTitle === '项目经理') this.store.saveBinding(pid, { ...chosen, roleKey: 'pm' });
-      }
+      // This is only the N1 nudge fallback pointer. It never changes a role seat: the formal
+      // role is role='pm' in sf_project_memberships and is changed only by the explicit role path.
       this.store.saveSettings(pid, { managerSessionUid: manager, maxNudgeRounds: max });
     });
     return this.store.settings(pid);

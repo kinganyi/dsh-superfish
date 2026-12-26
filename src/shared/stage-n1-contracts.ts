@@ -15,7 +15,12 @@ import type { ComponentType } from 'react';
 export type N1LocationGroup = 'default' | 'local' | 'device';
 export type N1ExecutorKind = 'dsh' | 'codex' | 'claude' | 'custom';
 export type N1ShareRule = 'confirm_each' | 'selected_only' | 'none';
-export type N1RoleKey = 'pm' | 'worker';
+export type N1RoleKey = 'pm' | 'leader' | 'worker';
+export const N1_ROLE_LABELS: Record<N1RoleKey, string> = {
+  pm: '项目经理',
+  leader: '工作线负责人',
+  worker: '执行成员',
+};
 export type N1OutcomeStatus = 'pending' | 'running' | 'review' | 'blocked' | 'done';
 
 export const N1_OUTCOME_STATUS_LABELS: Record<N1OutcomeStatus, string> = {
@@ -40,6 +45,14 @@ export interface N1ProjectDetail extends N1ProjectSummary {
   rootPaths: string[];
   goalContent: string | null;
   goalVersion: number | null;
+  /** 该项目的工作线（前端岗位选择器只列 status === 'active' 的选项）。 */
+  streams?: N1ProjectStreamOption[];
+}
+
+export interface N1ProjectStreamOption {
+  streamId: string;
+  name: string;
+  status: string;
 }
 
 export interface N1ProjectResourceItem {
@@ -84,8 +97,15 @@ export interface N1SessionBinding {
   status: string;
   botId: string | null;
   botName: string | null;
+  /** 正式项目岗位：pm 项目经理 / leader 工作线负责人 / worker 执行成员。 */
   roleKey: N1RoleKey;
+  /** 岗位中文名（只读，由 roleKey 派生）。 */
+  roleLabel: string;
+  /** 兼容旧字段：等同于 roleLabel，只读派生，绝不作为岗位判定或输入依据。 */
   roleTitle: string;
+  /** 所属工作线（leader 必有；worker 可空；pm 为空）。 */
+  streamId: string | null;
+  streamName: string | null;
   locationGroup: N1LocationGroup;
   deviceId: string | null;
   executorKind: N1ExecutorKind;
@@ -104,7 +124,10 @@ export interface N1CandidateSession {
 export interface N1SessionBindInput {
   hostSessionIds: string[];
   botId?: string;
-  roleTitle?: string;
+  /** 绑定后的项目岗位，缺省 worker 执行成员。 */
+  role?: N1RoleKey;
+  streamId?: string | null;
+  confirmPmHandover?: boolean;
   locationGroup?: N1LocationGroup;
   deviceId?: string | null;
   executorKind?: N1ExecutorKind;
@@ -114,7 +137,12 @@ export interface N1SessionBindInput {
 
 export interface N1SessionBindingPatch {
   botId?: string;
-  roleTitle?: string;
+  /** 项目岗位（三选一）：pm 项目经理 / leader 工作线负责人 / worker 执行成员。 */
+  role?: N1RoleKey;
+  /** 所属工作线：leader 必填；worker 可选项。不传保持原值，显式 null 清空。 */
+  streamId?: string | null;
+  /** 把另一位现任项目经理的席位交接给本会话时，必须显式确认。 */
+  confirmPmHandover?: boolean;
   locationGroup?: N1LocationGroup;
   deviceId?: string | null;
   executorKind?: N1ExecutorKind;
