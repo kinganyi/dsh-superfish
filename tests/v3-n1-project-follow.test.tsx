@@ -290,7 +290,12 @@ describe('项目侧栏', () => {
     await waitFor(() => expect(screen.queryByText('混音间')).toBeNull()); expect(client.unbindProjectSession).toHaveBeenCalledWith('p', 'added');
   });
   it('催收可关闭，兜底会话和轮数一起保存', async () => {
-    const client = await mount(); click('催收与设置'); fill(/项目经理兜底会话/, 'author'); fill(/自动催收轮数/, '0'); click('保存设置');
+    const client = fake();
+    vi.mocked(client.listProjectSessions).mockResolvedValue(sessions.map(s => s.sessionUid === 'author'
+      ? { ...s, roleKey: 'pm', roleLabel: '项目经理', roleTitle: '项目经理' } : s));
+    await mount(client); click('催收与设置');
+    expect(screen.getByText(/仅可选现任项目经理/)).toBeTruthy();
+    fill(/项目经理兜底会话/, 'author'); fill(/自动催收轮数/, '0'); click('保存设置');
     await screen.findByText('催收设置已保存。'); expect(client.saveProjectSettings).toHaveBeenCalledWith('p', { managerSessionUid: 'author', maxNudgeRounds: 0 });
   });
 });

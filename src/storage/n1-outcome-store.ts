@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { nextId, nowIso } from "../domain/ids.ts";
+import { canonicalJson, computeEventHash, EVENT_SCHEMA, GENESIS_HASH, redactSecrets } from "../domain/events-hashchain.ts";
 import { readCorpusTextSafe } from "../domain/redact.ts";
 import type {
   N1BotOption, N1CandidateSession, N1FollowEvent, N1OutcomeCreateInput, N1OutcomeItem,
@@ -295,10 +296,92 @@ export class N1OutcomeStore {
    * If the following engine call fails, the outer store transaction rolls this update back together.
    */
   syncSeatBot(pid: string, membershipId: string, botId: string): void {
+    const now = nowIso();
+    const row = this.db.prepare(`SELECT membership_id, role, stream_id, session_uid FROM sf_project_memberships
+      WHERE membership_id=? AND project_id=? AND status='active'`).get(membershipId, pid);
+    if (!row) throw new Error('MEMBERSHIP_NOT_FOUND: 未找到可同步伙伴的岗位记录');
     const result = this.db.prepare(`UPDATE sf_project_memberships SET bot_id=?, updated_at=?,
       binding_epoch=binding_epoch+1 WHERE membership_id=? AND project_id=? AND status='active'`)
-      .run(botId, nowIso(), membershipId, pid);
+      .run(botId, now, membershipId, pid);
     if (Number(result.changes) === 0) throw new Error('MEMBERSHIP_NOT_FOUND: 未找到可同步伙伴的岗位记录');
+    if (String(row.role) === 'leader' && row.stream_id != null) {
+      this.db.prepare(`UPDATE sf_streams SET leader_bot_id=?, leader_session_uid=? WHERE stream_id=? AND project_id=?`)
+        .run(botId, strOrNull(row.session_uid), String(row.stream_id), pid);
+    }
+    if (String(row.role) === 'pm') {
+      this.db.prepare(`UPDATE sf_projects SET default_bot_id=?, updated_at=? WHERE project_id=?`).run(botId, now, pid);
+    }
+  }
+
+  /** Exact pre-change `sf_sessions.title` used to restore a real (even byte-over-80) title after provisioning. */
+  rawSessionTitle(sessionUid: string): string | null {
+    const r = this.db.prepare('SELECT title FROM sf_sessions WHERE session_uid=?').get(sessionUid);
+    return r ? strOrNull(r.title) : null;
+  }
+
+  /** Put the user's original title back on both tables after provisionProjectRole's normalized temp title. */
+  restoreSeatTitle(sessionUid: string, membershipId: string, title: string): void {
+    this.db.prepare('UPDATE sf_sessions SET title=? WHERE session_uid=?').run(title, sessionUid);
+    this.db.prepare('UPDATE sf_project_memberships SET title=? WHERE membership_id=?').run(title, membershipId);
+  }
+
+  /** Same hash-chain encoding as SqliteStorage.appendEvent (domain helpers only, no private access). */
+  private appendEventRow(params: {
+    type: string; actor: { kind: string; id: string }; subject: { kind: string; id: string };
+    payload: Record<string, unknown>; refs: Array<{ kind: string; id: string }>; traceId: string;
+  }): { eventId: string } {
+    const last = this.db.prepare('SELECT hash FROM sf_events ORDER BY seq DESC LIMIT 1').get();
+    const prevHash = last ? String(last.hash) : GENESIS_HASH;
+    const eventId = nextId('event');
+    const ts = nowIso();
+    const payloadJson = canonicalJson(redactSecrets(params.payload));
+    const traceJson = canonicalJson(redactSecrets({ trace_id: params.traceId }));
+    const refsJson = canonicalJson(redactSecrets(params.refs));
+    const actorJson = canonicalJson(params.actor);
+    const subjectJson = canonicalJson(params.subject);
+    const hash = computeEventHash({
+      event_id: eventId, ts, type: params.type, actor: JSON.parse(actorJson), subject: JSON.parse(subjectJson),
+      payload: JSON.parse(payloadJson), cause_event_id: null, refs: JSON.parse(refsJson), schema: EVENT_SCHEMA,
+      trace: JSON.parse(traceJson), prev_hash: prevHash,
+    });
+    const res = this.db.prepare(`INSERT INTO sf_events
+      (event_id, ts, type, payload, cause_event_id, refs, schema, trace, prev_hash, hash, actor, subject)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(eventId, ts, params.type, payloadJson, null, refsJson, EVENT_SCHEMA, traceJson, prevHash, hash, actorJson, subjectJson);
+    const seq = Number(res.lastInsertRowid);
+    const refStmt = this.db.prepare('INSERT OR IGNORE INTO sf_event_refs (event_seq, ref_kind, ref_id) VALUES (?, ?, ?)');
+    for (const ref of params.refs) refStmt.run(seq, ref.kind, ref.id);
+    return { eventId };
+  }
+
+  /** Worker in-place role change audit trail: project.role_assigned event + four-slot sf_audit row. */
+  recordRoleAssignedEvent(input: {
+    projectId: string; sessionUid: string; membershipId: string; botId: string;
+    role: N1RoleKey; streamId: string | null; previousRole: string; previousStreamId: string | null;
+    actorKind: string; actorId: string; onBehalfOf: string | null; recordedBy: string; delegationRef: string | null;
+  }): void {
+    const traceId = nextId('trace');
+    const event = this.appendEventRow({
+      type: 'project.role_assigned',
+      actor: { kind: input.actorKind, id: input.actorId },
+      subject: { kind: 'project_membership', id: input.membershipId },
+      payload: {
+        projectId: input.projectId, sessionUid: input.sessionUid, botId: input.botId, role: input.role,
+        streamId: input.streamId, previousRole: input.previousRole, previousStreamId: input.previousStreamId,
+      },
+      refs: [
+        { kind: 'project', id: input.projectId }, { kind: 'bot', id: input.botId },
+        ...(input.streamId ? [{ kind: 'stream', id: input.streamId }] : []),
+        { kind: 'session', id: input.sessionUid },
+      ],
+      traceId,
+    });
+    this.db.prepare(`INSERT INTO sf_audit
+      (audit_id, ts, actor_kind, actor_id, action, target_kind, target_id, decision, reason, trace_id, event_id,
+       on_behalf_of, recorded_by, delegation_ref) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(nextId('audit'), nowIso(), input.actorKind, input.actorId, 'project.role.assign', 'project_membership',
+        input.membershipId, 'allow', `role=${input.role},previousRole=${input.previousRole},streamId=${input.streamId ?? ''}`,
+        traceId, event.eventId, input.onBehalfOf, input.recordedBy, input.delegationRef);
   }
 
   unbind(pid: string, uid: string): void {

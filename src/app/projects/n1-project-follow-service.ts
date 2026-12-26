@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { CallAttributionOptions, EngineForPanel } from '../../domain/engine.ts';
 import { validateAttributionEnvelope } from '../../domain/governance-kernel.ts';
 import { nowIso } from '../../domain/ids.ts';
-import { normalizeSessionTitle } from '../../domain/role-provisioning.ts';
+import { normalizeSessionTitle, truncateUtf8ToBytes } from '../../domain/role-provisioning.ts';
 import { readCorpusTextSafe, redactMetaString } from '../../domain/redact.ts';
 import type { DomainResult, Effect } from '../../domain/types.ts';
 import type {
@@ -268,11 +268,17 @@ export class N1ProjectFollowService {
     return typeof id === 'string' && id.trim() ? id.trim() : 'owner';
   }
 
-  /** The explicit session title snapshot is required by the formal role transaction; never a role label. */
-  private sessionTitle(uid: string, name: string): string {
-    const checked = normalizeSessionTitle(name);
+  /**
+   * The formal transaction requires a normalized session title (<= 80 UTF-8 bytes). A real user
+   * title can be much longer: pass only a byte-safe truncated *temporary* title here and restore
+   * the untouched original title right after the transaction (see applySeatTarget).
+   */
+  private provisionSessionTitle(raw: string | null, uid: string): string {
+    const value = (raw ?? '').replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ').trim();
+    if (!value) return `会话 ${uid.slice(0, 8)}`;
+    const checked = normalizeSessionTitle(value);
     if (checked.ok) return checked.title;
-    return `会话 ${uid.slice(0, 8)}`;
+    return truncateUtf8ToBytes(value, 80).trim() || `会话 ${uid.slice(0, 8)}`;
   }
 
   /**
@@ -327,17 +333,35 @@ export class N1ProjectFollowService {
       }
     }
     if (target.role === 'worker') {
-      this.store.changeSeatRole(pid, old.membershipId, 'worker', target.streamId);
+      try {
+        this.store.changeSeatRole(pid, old.membershipId, 'worker', target.streamId);
+      } catch (error) {
+        if (error instanceof Error && error.message.includes('MEMBERSHIP_NOT_FOUND')) {
+          throw new N1RequestError('岗位席位不存在或已失效', 'MEMBERSHIP_NOT_FOUND', 404);
+        }
+        throw error;
+      }
+      const attr = this.ports.actor?.attribution;
+      this.store.recordRoleAssignedEvent({
+        projectId: pid, sessionUid: uid, membershipId: old.membershipId, botId: old.botId ?? '',
+        role: 'worker', streamId: target.streamId,
+        previousRole: old.roleKey, previousStreamId: old.streamId ?? null,
+        actorKind: attr?.actorKind ?? this.ports.actor?.actorKind ?? 'human',
+        actorId: attr?.actorId ?? this.actorId(), onBehalfOf: attr?.onBehalfOf ?? null,
+        recordedBy: attr?.recordedBy ?? 'panel:http', delegationRef: attr?.delegationRef ?? null,
+      });
       return;
     }
     // Free the same session's previous seat first (same transaction) so the formal provisioning
     // transaction can assign the new role without violating the per-session active-seat unique index.
+    const originalTitle = this.store.rawSessionTitle(uid);
+    const provisionalTitle = this.provisionSessionTitle(originalTitle ?? old.name, uid);
     this.store.deactivateSeat(pid, old.membershipId);
     const result = this.ports.engine.provisionProjectRole({
       projectKey: pid, botId: old.botId ?? '', role: target.role,
       streamId: target.role === 'leader' ? target.streamId : null,
-      sessionUid: uid, sessionTitle: this.sessionTitle(uid, old.name), assignedBy: this.actorId(),
-      title: this.sessionTitle(uid, old.name),
+      sessionUid: uid, sessionTitle: provisionalTitle, assignedBy: this.actorId(),
+      title: provisionalTitle,
       ...(this.ports.actor ?? {}),
     });
     if (!result.ok) {
@@ -345,6 +369,7 @@ export class N1ProjectFollowService {
       throw new N1RequestError(result.message || '岗位变更未完成', result.code || 'ROLE_ASSIGN_FAILED', status);
     }
     effects.push(...result.effects);
+    if (originalTitle !== null) this.store.restoreSeatTitle(uid, result.data.membershipId, originalTitle);
     if (target.role === 'pm') {
       const current = this.store.settings(pid);
       this.store.saveSettings(pid, { ...current, managerSessionUid: uid });
@@ -366,16 +391,12 @@ export class N1ProjectFollowService {
     // Execution config only. Never writes sf_project_memberships.role / stream_id / title.
     this.store.saveExecConfig(pid, { sessionUid: uid, locationGroup, deviceId, executorKind, executorModel, shareRule });
     if (!old) {
-      const target = this.seatTarget(pid, undefined, patch) ?? { role: 'worker' as const, streamId: null };
-      if (target.role === 'pm') {
-        const pm = this.store.activePmSeat(pid);
-        if (pm && pm.sessionUid !== uid && patch.confirmPmHandover !== true) {
-          throw new N1RequestError('该项目已有现任项目经理，确认交接后才能把该会话设为项目经理', 'PM_HANDOVER_CONFIRM_REQUIRED', 409);
-        }
-        if (pm && pm.sessionUid !== uid) this.store.deactivateSeat(pid, pm.membershipId);
-      }
-      this.store.createSeat(pid, uid, botId, target.role, target.streamId);
-      domain(this.ports.engine.claimSessionToProject(uid, pid, target.role === 'pm' ? null : target.streamId, 'owner', this.owner()), effects);
+      // First bind: create the baseline worker seat then go through the exact same seatTarget /
+      // applySeatTarget entry as every later change (one formal path for first bind and updates).
+      this.store.createSeat(pid, uid, botId, 'worker', null);
+      domain(this.ports.engine.claimSessionToProject(uid, pid, null, 'owner', this.owner()), effects);
+      const target = this.seatTarget(pid, undefined, patch);
+      if (target) this.applySeatTarget(pid, uid, this.binding(pid, uid), target, patch.confirmPmHandover === true, effects);
     } else if (patch.role !== undefined || patch.streamId !== undefined) {
       const target = this.seatTarget(pid, old, patch);
       if (target) this.applySeatTarget(pid, uid, old, target, patch.confirmPmHandover === true, effects);
@@ -426,7 +447,15 @@ export class N1ProjectFollowService {
     this.projectName(pid);
     const { managerSessionUid: manager, maxNudgeRounds: max } = settings;
     check(Number.isInteger(max) && max >= 0 && max <= 10, '自动催收轮数必须是 0 到 10 的整数');
-    if (manager !== null) this.binding(pid, text(manager, 512));
+    if (manager !== null) {
+      this.binding(pid, text(manager, 512));
+      const pm = this.store.activePmSeat(pid);
+      // With a seated PM the nudge fallback must be that PM seat (or empty). Only projects with
+      // no PM seat at all keep the legacy pointer tolerance — it never grants a role.
+      if (pm && pm.sessionUid !== manager) {
+        throw new N1RequestError('项目经理兜底会话只能选择现任项目经理（或留空）', 'MANAGER_NOT_CURRENT_PM', 400);
+      }
+    }
     this.write('settings.save', pid, () => {
       // This is only the N1 nudge fallback pointer. It never changes a role seat: the formal
       // role is role='pm' in sf_project_memberships and is changed only by the explicit role path.

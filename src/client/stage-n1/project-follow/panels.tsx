@@ -36,7 +36,8 @@ function Settings({ client, data: { project, sessions, settings, outcomes }, pat
   const [rounds, setRounds] = useState(settings.maxNudgeRounds);
   const [saved, setSaved] = useState(false);
   const choices = Array.from(new Set([0, 1, 2, 3, 5, 10, settings.maxNudgeRounds])).sort((a, b) => a - b);
-  const stale = !!manager && !sessions.some(s => s.sessionUid === manager);
+  const pmSessions = sessions.filter(s => s.roleKey === 'pm');
+  const stale = !!manager && !pmSessions.some(s => s.sessionUid === manager);
   return <form className="pf-stack" onChange={() => setSaved(false)} onSubmit={e => {
     e.preventDefault();
     run(async () => {
@@ -47,10 +48,10 @@ function Settings({ client, data: { project, sessions, settings, outcomes }, pat
   }}>
     <label>项目经理兜底会话<select value={manager} disabled={busy} onChange={e => setManager(e.target.value)}>
       <option value="">暂不指定</option>
-      {stale && <option value={manager} disabled>原会话已解绑，请重新选择</option>}
-      {sessions.map(s => <option key={s.sessionUid} value={s.sessionUid}>{sessionLabel(s)}</option>)}
+      {stale && <option value={manager} disabled>原会话已不是现任项目经理，请重新选择</option>}
+      {pmSessions.map(s => <option key={s.sessionUid} value={s.sessionUid}>{sessionLabel(s)}</option>)}
     </select></label>
-    <p className="pf-hint">交付会话不可用时，追问默认发给项目经理。</p>
+    <p className="pf-hint">仅可选现任项目经理；交付会话不可用时，追问默认发给项目经理。</p>
     <label>自动催收轮数<select value={rounds} disabled={busy} onChange={e => setRounds(Number(e.target.value))}>
       {choices.map(n => <option key={n} value={n}>{n ? `${n} 次` : '0 · 不自动催'}</option>)}
     </select></label>

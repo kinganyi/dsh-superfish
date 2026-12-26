@@ -156,10 +156,12 @@ describe('N1 project API through the panel envelope + real engine and control mi
     expect((await ok('GET', path)).sessionCount).toBe(2);
     const ap = `${path}/sessions/${a.sessionUid}`;
     expect(await ok('PATCH', ap, { roleTitle: '项目经理' })).toMatchObject({ roleKey: 'worker' });
-    // roleTitle is a read-only derived label. Neither it nor the nudge fallback pointer can change a seat.
+    // Only the explicit formal role path grants 项目经理; a read-only roleTitle label cannot.
+    const promoted = await ok<N1SessionBinding>('PATCH', ap, { role: 'pm', confirmPmHandover: true });
+    expect(promoted.roleKey).toBe('pm');
     const settings = { managerSessionUid: a.sessionUid, maxNudgeRounds: 10 };
     expect(await ok('PUT', `${path}/settings`, settings)).toEqual(settings);
-    expect((await ok<N1SessionBinding[]>('GET', `${path}/sessions`)).find(v => v.sessionUid === a.sessionUid)?.roleKey).toBe('worker');
+    expect((await ok<N1SessionBinding[]>('GET', `${path}/sessions`)).find(v => v.sessionUid === a.sessionUid)?.roleKey).toBe('pm');
     for (const max of [-1, 11, 3.5, '3', null]) {
       expect((await request('PUT', `${path}/settings`, { ...settings, maxNudgeRounds: max })).status).toBe(400);
     }
@@ -171,10 +173,10 @@ describe('N1 project API through the panel envelope + real engine and control mi
     const listedB = (await ok<N1SessionBinding[]>('GET', `${path}/sessions`)).find(v => v.sessionUid === b.sessionUid);
     expect(listedB).toMatchObject(patch);
     expect(listedB).toMatchObject({ roleKey: 'worker', roleTitle: '执行成员', roleLabel: '执行成员' });
-    // IN-011: without an explicit `role`, neither a roleTitle string nor the manager pointer grants a seat;
-    // both seats stay 执行成员(worker) and the membership title is the real session-title snapshot.
-    expect(db.prepare('SELECT role,stream_id,title FROM sf_project_memberships ORDER BY title').all())
-      .toEqual([{ role: 'worker', stream_id: null, title: '会话-native1' }, { role: 'worker', stream_id: null, title: '会话-native2' }]);
+    // IN-011: only the explicit role='pm' patch granted a's PM seat; b stays worker and every
+    // membership title is the real session-title snapshot (never a free-text role word).
+    expect(db.prepare("SELECT role,stream_id,title FROM sf_project_memberships WHERE status='active' ORDER BY title").all())
+      .toEqual([{ role: 'pm', stream_id: null, title: '会话-native1' }, { role: 'worker', stream_id: null, title: '会话-native2' }]);
     expect(db.prepare('SELECT bot_id FROM sf_sessions WHERE session_uid=?').get(b.sessionUid)?.bot_id).toBe(c.botId);
     expect(db.prepare('SELECT runtime_node_id FROM sf_bots WHERE bot_id=?').get(c.botId)?.runtime_node_id).toBeNull();
     expect(await ok('DELETE', ap)).toEqual({ unbound: true });
@@ -322,10 +324,10 @@ describe('N1 project API through the panel envelope + real engine and control mi
     const list = await ok<N1SessionBinding[]>('GET', `/projects/${p.id}/sessions`);
     const aUid = list.find(x => x.hostSessionId === 'rt-pm-s1')!.sessionUid;
     const bUid = list.find(x => x.hostSessionId === 'rt-pm-s2')!.sessionUid;
-    await ok('PUT', `/projects/${p.id}/settings`, { managerSessionUid: aUid, maxNudgeRounds: 2 });
-    // Only the explicit formal role path grants 项目经理; managerSessionUid is only the nudge fallback pointer.
+    // Only the explicit formal role path grants 项目经理; managerSessionUid must point at that PM seat.
     const promoted = await ok<N1SessionBinding>('PATCH', `/projects/${p.id}/sessions/${encodeURIComponent(aUid)}`, { role: 'pm', confirmPmHandover: true });
     expect(promoted.roleKey).toBe('pm');
+    await ok('PUT', `/projects/${p.id}/settings`, { managerSessionUid: aUid, maxNudgeRounds: 2 });
     // A legacy roleTitle-only patch is a read-only label, not a role change: the PM seat stays pm.
     const renamed = await ok<N1SessionBinding>('PATCH', `/projects/${p.id}/sessions/${encodeURIComponent(aUid)}`, { roleTitle: '总导演' });
     expect(renamed.roleKey).toBe('pm');
