@@ -29,7 +29,8 @@ export function SpectateRowButton({ sessionId, displayTitle, manager }: Spectate
       onClick={(event) => {
         event.stopPropagation();
         event.preventDefault();
-        manager.open(sessionId, displayTitle ?? '未命名会话');
+        if (isOpen) manager.close(sessionId);
+        else manager.open(sessionId, displayTitle ?? '未命名会话');
       }}
       onMouseEnter={() => setHovered(true)}
       onMouseLeave={() => setHovered(false)}
