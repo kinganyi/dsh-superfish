@@ -1,63 +1,68 @@
 #!/usr/bin/env node
-/**
- * Vitest gate for `tests/*.test.ts` (`scripts/verify-vitest.mjs`).
- *
- * The plugin repo intentionally carries no devDependencies, so every `tests/*.test.ts` file
- * (alert/presence, R-01/R-08 regressions, ADR-2 delegations, Wave-3 ADR-4 RSI sampling/isolation)
- * is executed with the Vitest CLI bundled inside the DSH checkout (located through
- * `toolchain.mjs`). The directory is discovered dynamically; this keeps the suites inside
- * `verify-all` without adding packages to the plugin or installing anything into a DSH profile.
- *
- * Run standalone: `node scripts/verify-vitest.mjs`
- * Exit: 0 only when every `tests/*.test.ts` file passes.
- */
+/** Check the filesystem inventory against Vitest's actual results, not its CLI arguments. */
 import { spawnSync } from "node:child_process";
-import { existsSync, readdirSync } from "node:fs";
-import { join } from "node:path";
+import { lstatSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
 import { PLUGIN_DIR, resolveVitest } from "./toolchain.mjs";
 
-const testsDir = join(PLUGIN_DIR, "tests");
-if (!existsSync(testsDir)) {
-  console.error("verify-vitest FAILED: tests/ directory not found");
-  process.exit(1);
-}
-const testFiles = readdirSync(testsDir)
-  .filter((name) => name.endsWith(".test.ts"))
-  .sort()
-  .map((name) => `tests/${name}`);
-if (testFiles.length === 0) {
-  console.error("verify-vitest FAILED: no tests/*.test.ts files found");
-  process.exit(1);
-}
-
-let vitest;
-try {
-  vitest = resolveVitest();
-} catch (err) {
-  console.error(`verify-vitest FAILED: ${err instanceof Error ? err.message : String(err)}`);
-  process.exit(1);
-}
-if (!vitest) {
-  console.error(
-    "verify-vitest FAILED: vitest not found in any DSH source tree. "
-    + "Set DSH_SOURCE to a DSH checkout with node_modules installed, or DSH_VITEST to vitest.mjs.",
-  );
-  process.exit(1);
+export function inventory(root) {
+  const files = [];
+  function visit(dir) {
+    for (const entry of readdirSync(join(root, dir), { withFileTypes: true })) {
+      const name = `${dir}/${entry.name}`;
+      // Never follow a junction out of the test tree or run dependency suites.
+      if (entry.name === "node_modules" || entry.name === ".git") continue;
+      if (entry.isSymbolicLink()) throw new Error(`linked test path not allowed: ${name}`);
+      if (entry.isDirectory()) visit(name);
+      else if (entry.isFile() && /\.test\.tsx?$/.test(entry.name)) files.push(name);
+    }
+  }
+  if (!lstatSync(join(root, "tests")).isDirectory()) throw new Error("expected a real tests/ directory");
+  visit("tests");
+  if (!files.length) throw new Error("no .test.ts or .test.tsx files under tests/");
+  return files.sort();
 }
 
-console.log(
-  `[verify-vitest] vitest ${vitest.version} (${vitest.how}); node ${process.version}; ${testFiles.length} test file(s)`,
-);
-const res = spawnSync(
-  process.execPath,
-  [vitest.entry, "run", "--root", PLUGIN_DIR, ...testFiles],
-  { cwd: PLUGIN_DIR, stdio: "inherit", env: process.env },
-);
-if (res.error) {
-  console.error("verify-vitest FAILED to launch vitest:", res.error);
-  process.exit(1);
+export function compareInventory(root, files, results) {
+  const expected = new Set(files);
+  const actual = new Set();
+  for (const { name } of results) {
+    const path = relative(root, isAbsolute(name) ? name : resolve(root, name)).split(sep).join("/");
+    if (actual.has(path)) throw new Error(`duplicate result: ${path}`);
+    actual.add(path);
+  }
+  return {
+    missing: files.filter(path => !actual.has(path)),
+    unexpected: [...actual].filter(path => !expected.has(path)).sort(),
+  };
 }
-if (res.status !== 0) {
-  console.error(`verify-vitest FAILED (exit ${String(res.status)})`);
+
+export function runVitestGate(root = PLUGIN_DIR) {
+  const files = inventory(root);
+  const vitest = resolveVitest();
+  if (!vitest) throw new Error("Vitest not found; set DSH_SOURCE or DSH_VITEST");
+  console.log(`[verify-vitest] vitest ${vitest.version} (${vitest.how}); node ${process.version}; expected=${files.length}`);
+  const work = mkdtempSync(join(tmpdir(), "sf-vitest-results-"));
+  try {
+    const report = join(work, "results.json");
+    // A directory filter avoids Windows' argv length limit. JSON is independent of discovery above.
+    const res = spawnSync(process.execPath, [vitest.entry, "run", "--root", root, "--maxWorkers=2",
+      "--reporter=default", "--reporter=json", `--outputFile.json=${report}`, "tests/"],
+    { cwd: root, stdio: "inherit" });
+    if (res.error) throw res.error;
+    const { testResults } = JSON.parse(readFileSync(report, "utf8"));
+    const diff = compareInventory(root, files, testResults);
+    console.log(`[verify-vitest] actual=${testResults.length} ${JSON.stringify(diff)}`);
+    if (res.status !== 0) return res.status ?? 1;
+    return diff.missing.length || diff.unexpected.length ? 1 : 0;
+  } finally {
+    rmSync(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
 }
-process.exit(res.status ?? 1);
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  try { process.exitCode = runVitestGate(); }
+  catch (error) { console.error("verify-vitest FAILED:", error.message); process.exitCode = 1; }
+}

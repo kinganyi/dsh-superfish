@@ -31,6 +31,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { PLUGIN_DIR } from "./toolchain.mjs";
+import { versions } from "./lib/migration-manifest-check.mjs";
 
 const hostBundle = await import(pathToFileURL(join(PLUGIN_DIR, "lib", "index.js")).href);
 const {
@@ -249,14 +250,14 @@ await test("T1. 3 index-heavy migrations (control v19 / memory v9 / corpus v5) +
     // moving control 17 -> 19. ADR-2 added `0020_v36_delegations.sql` (thin delegation ledger +
     // wakeup/transition/cursor/budget tables), moving control 19 -> 20. v3.7 added
     // `0021_v37_tool_carrier_bot.sql` (sf_bots.kind + carrier/flagship triggers), moving 20 -> 21.
-  assert.equal(health.control.version, 45, `control must be at current migration ceiling 45 (through 0045 v60 companion autonomy), got ${health.control.version}`);
+    assert.equal(health.control.version, versions.control, "control migration ceiling");
     // v3.1 vault editor added `memory/0008_v31_vault_trash.sql` (vault_trash / vault_trash_versions),
     // moving memory 7 -> 8. Corpus is unchanged by that line.
     // Wave2 added `memory/0009_v35_mem_access_retention.sql` (idx_mem_access_ts + rollup tables),
     // moving memory 8 -> 9; `corpus/0005_v35_tool_stats_json_guard.sql` adds JSON write guards,
     // moving corpus 4 -> 5.
-    assert.equal(health.memory.version, 9, `memory must be exactly v9 (0008 vault trash + 0009 mem_access retention), got ${health.memory.version}`);
-    assert.equal(health.corpus.version, 5, `corpus must be exactly v5 (0004 perf indexes + 0005 JSON guard), got ${health.corpus.version}`);
+    assert.equal(health.memory.version, versions.memory, "memory migration ceiling");
+    assert.equal(health.corpus.version, versions.corpus, "corpus migration ceiling");
 
     const handleSets = [
       ["control", st.controlDb, V26_CONTROL_INDEXES, -32768],

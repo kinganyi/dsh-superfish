@@ -20,6 +20,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 import { PLUGIN_DIR } from "./toolchain.mjs";
+import { checkMigrationFiles, expectedCounts, sqlTotal, versionTuple } from "./lib/migration-manifest-check.mjs";
 
 const lib = await import(pathToFileURL(join(PLUGIN_DIR, "lib", "index.js")).href);
 const { SqliteStorage, openSqlite, CorpusIngestClient } = lib;
@@ -61,24 +62,25 @@ function expectThrow(fn, regex, msg) {
 }
 
 // ── T1: fresh migrations + adopted schemas + guards ───────────────────────────
-await test("W2-1 fresh migrations: control v31 / memory v9 / corpus v5, 44 SQL files, adopted store schemas, index manifest", () => {
+await test(`W2-1 fresh migrations: ${versionTuple.join("/")}, ${sqlTotal} SQL files, adopted store schemas, index manifest`, () => {
+  checkMigrationFiles(MIG_ROOT);
   const counts = {};
   for (const kind of ["control", "memory", "corpus"]) {
     counts[kind] = readdirSync(join(MIG_ROOT, kind)).filter((f) => /^\d+_.+\.sql$/.test(f)).length;
   }
-  assert.deepEqual(counts, { control: 45, memory: 9, corpus: 4 });
-  assert.equal(counts.control + counts.memory + counts.corpus, 58, "58 migration files total");
+  assert.deepEqual(counts, expectedCounts);
+  assert.equal(counts.control + counts.memory + counts.corpus, sqlTotal, "migration files total");
 
   const dir = makeTempDir("fresh");
   let st = null;
   try {
     st = SqliteStorage.open({ dataDir: dir, memoryAccessRetention: false });
     const h = st.getMigrationHealth();
-    assert.deepEqual([h.control.version, h.memory.version, h.corpus.version], [45, 9, 5]);
+    assert.deepEqual([h.control.version, h.memory.version, h.corpus.version], versionTuple);
     assert.ok(h.control.ok && h.memory.ok && h.corpus.ok);
-    assert.equal(st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations").get().n, 45);
-    assert.equal(st.memoryDb.prepare("SELECT count(*) AS n FROM mem_migrations").get().n, 9);
-    assert.equal(st.corpusDb.prepare("SELECT count(*) AS n FROM corpus_migrations").get().n, 4);
+    assert.equal(st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations").get().n, expectedCounts.control);
+    assert.equal(st.memoryDb.prepare("SELECT count(*) AS n FROM mem_migrations").get().n, expectedCounts.memory);
+    assert.equal(st.corpusDb.prepare("SELECT count(*) AS n FROM corpus_migrations").get().n, expectedCounts.corpus);
 
     const cdb = st.controlDb;
     const has = (name) => Boolean(cdb.prepare("SELECT 1 FROM sqlite_master WHERE name=?").get(name));
@@ -308,7 +310,7 @@ await test("W2-4 legacy v18 upgrade adopts library/companion data, adds project 
     buildLegacyV18(dir);
     st = SqliteStorage.open({ dataDir: dir, memoryAccessRetention: false });
     const h = st.getMigrationHealth();
-    assert.deepEqual([h.control.version, h.memory.version, h.corpus.version], [45, 9, 5]);
+    assert.deepEqual([h.control.version, h.memory.version, h.corpus.version], versionTuple);
     const db = st.controlDb;
     assert.equal(Number(scalar(db, "SELECT count(*) AS n FROM sf_library_items")), 2);
     assert.equal(Number(scalar(db, "SELECT count(*) AS n FROM sf_library_projects")), 1, "orphan project/item links removed, valid link kept");

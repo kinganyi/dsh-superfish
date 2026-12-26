@@ -243,6 +243,31 @@ const collect = () => {
       const list = cli(["--only", "typecheck", "--list"]);
       check(list.status === 0 && list.stdout.trim().split(/\r?\n/).length === 1 && list.stdout.includes("typecheck"), "CLI --list prints only the selected gate");
     }
+    // 3f. Run a real, isolated gate twice. A missing JSX transform or broken launch must
+    // not count as evidence that Vitest executed the intentionally failing TSX assertion.
+    {
+      const { copyFileSync, mkdirSync, writeFileSync } = await import("node:fs");
+      const fixture = join(work, "collector");
+      mkdirSync(join(fixture, "tests", "nested"), { recursive: true });
+      mkdirSync(join(fixture, "scripts"));
+      for (const script of ["verify-vitest.mjs", "toolchain.mjs"]) {
+        copyFileSync(join(PLUGIN_DIR, "scripts", script), join(fixture, "scripts", script));
+      }
+      const runFixture = () => spawnSync(process.execPath, [join(fixture, "scripts", "verify-vitest.mjs")], {
+        cwd: fixture, encoding: "utf8", timeout: 60_000,
+      });
+      const sample = 'import { test, expect } from "vitest"; test("fixture", () => expect(1).toBe(1));';
+      writeFileSync(join(fixture, "tests", "pass.test.ts"), sample);
+      const tsx = join(fixture, "tests", "nested", "probe.test.tsx");
+      writeFileSync(tsx, sample);
+      const green = runFixture();
+      check(green.status === 0 && green.stdout.includes('actual=2 {"missing":[],"unexpected":[]}'),
+        `TS/TSX fixture failed: ${green.error ?? green.stderr.slice(-800)} ${green.stdout.slice(-400)}`);
+      writeFileSync(tsx, 'import { test } from "vitest"; test("probe", () => { throw new Error("SF_TSX_MUTATION"); });');
+      const red = runFixture();
+      check(red.status === 1 && red.stdout.includes('actual=2 {"missing":[],"unexpected":[]}')
+        && (red.stdout + red.stderr).includes("SF_TSX_MUTATION"), "a failing nested TSX must fail the real gate");
+    }
   } finally {
     rmSync(work, { recursive: true, force: true, maxRetries: 8, retryDelay: 80 });
   }
