@@ -1,13 +1,8 @@
-/**
- * Cold-start A draft generation (local rules), draft editing/merging and the two-stage
- * owner commit with fingerprint-protected rollback.
- *
- * The created preview projects live in the self-managed `sf_ob3_created_*` tables — the
- * formal `sf_projects` business table is never touched by this sample line.
- */
+/** Real runs use the project port; synthetic runs are confined to the preview tables. */
 import { randomUUID } from "node:crypto";
 import { sha256Hex } from "../../domain/hashing.ts";
-import { buildOnboardingBubbles, classifyOnboardingSession } from "../../domain/onboarding/cluster.ts";
+import { createPreviewDrafts } from "./preview-drafts.ts";
+export { buildDraftsFromSessions } from "./preview-drafts.ts";
 import type { OnboardingDraft, OnboardingSessionSummary } from "../../domain/onboarding/types.ts";
 import type { SqlDatabase } from "../../storage/sqlite-engine.ts";
 import { inImmediateTx } from "../../storage/sqlite-engine.ts";
@@ -23,80 +18,6 @@ export interface OwnerAttribution4 {
   readonly onBehalfOf: string;
   readonly recordedBy: string;
   readonly delegationRef: string;
-}
-
-interface TemplateDef {
-  readonly suffix: string;
-  readonly label: string;
-  readonly goalText: string;
-  readonly worklines: readonly string[];
-  readonly bots: readonly { name: string; existing: boolean; botId?: string }[];
-  readonly overlapHint?: string;
-}
-
-const TEMPLATES: readonly TemplateDef[] = [
-  {
-    suffix: "yanwen",
-    label: "漫剧《言纹》",
-    goalText: "做出一部让观众追下去的东方奇幻短剧，完成第 3 集全流程交付",
-    worklines: ["剧本与台词", "画面与镜头", "声音与混音"],
-    bots: [
-      { name: "编剧阿纸", existing: true, botId: "bot-bianju-azhi" },
-      { name: "海报设计师阿蓝", existing: true, botId: "bot-haibao-alan" },
-      { name: "混音师小满", existing: false },
-    ],
-  },
-  {
-    suffix: "superfish",
-    label: "SuperFish 插件研发",
-    goalText: "把 SuperFish 3.0 插件做成每天都能用的桌面副驾",
-    worklines: ["核心引擎", "路由与接口", "前端体验"],
-    bots: [
-      { name: "引擎工程师阿深", existing: true, botId: "bot-engine-ashen" },
-      { name: "体验设计师阿晴", existing: false },
-    ],
-    overlapHint: "与现有项目『SuperFish自进化』重合度 78%，建议并入现有项目而非新建",
-  },
-  {
-    suffix: "renovation",
-    label: "家庭装修",
-    goalText: "把新家的装修预算、设计与施工安排清楚",
-    worklines: ["预算与采购", "设计方案", "施工跟进"],
-    bots: [{ name: "装修管家阿筑", existing: false }],
-  },
-  {
-    suffix: "codex",
-    label: "Codex 外部协作",
-    goalText: "把 Codex 外部协作的调研与实验结论沉淀下来",
-    worklines: ["调研", "实验", "接口对接"],
-    bots: [{ name: "调研助手阿查", existing: true, botId: "bot-diaoyan-acha" }],
-  },
-];
-
-function templateFor(label: string): TemplateDef | undefined {
-  return TEMPLATES.find((t) => t.label === label);
-}
-
-export function buildDraftsFromSessions(sessions: readonly OnboardingSessionSummary[], runId = "run"): OnboardingDraft[] {
-  const bubbles = buildOnboardingBubbles(sessions);
-  const drafts: OnboardingDraft[] = [];
-  for (const bubble of bubbles) {
-    const tpl = templateFor(bubble.label);
-    if (!tpl) continue;
-    const members = sessions.filter((s) => classifyOnboardingSession(s).label === bubble.label);
-    const draftId = `draft_${runId}_${tpl.suffix}`;
-    drafts.push({
-      draftId,
-      name: tpl.label,
-      goalText: tpl.goalText,
-      selected: true,
-      worklines: tpl.worklines.map((name, i) => ({ id: `${draftId}_wl_${i + 1}`, name })),
-      recommendedBots: tpl.bots.map((b) => ({ ...(b.botId ? { botId: b.botId } : {}), name: b.name, existing: b.existing, selected: true })),
-      sessions: members.slice(0, 12).map((s) => ({ sessionId: s.sessionId, title: s.title, selected: true })),
-      ...(tpl.overlapHint ? { overlapHint: tpl.overlapHint } : {}),
-    });
-  }
-  return drafts;
 }
 
 interface DraftRow {
@@ -119,7 +40,10 @@ function rowToDraft(row: DraftRow): OnboardingDraft {
   };
 }
 
+import { createRealDrafts, commitRealDrafts, rollbackRealDrafts, type OnboardingProjectPort } from "./project-port.ts";
+
 export interface OnboardingDraftServiceOptions {
+  readonly projectPort?: OnboardingProjectPort;
   readonly db: SqlDatabase;
   readonly now?: () => string;
 }
@@ -127,8 +51,10 @@ export interface OnboardingDraftServiceOptions {
 export class OnboardingDraftService {
   private readonly db: SqlDatabase;
   private readonly clock: () => string;
+  private readonly projectPort?: OnboardingProjectPort;
 
   constructor(options: OnboardingDraftServiceOptions) {
+    this.projectPort = options.projectPort;
     this.db = options.db;
     this.clock = options.now ?? (() => new Date().toISOString());
   }
@@ -166,28 +92,16 @@ export class OnboardingDraftService {
     if (useModel && input.approvedBudget !== true) {
       throw new OnboardingError("MODEL_BUDGET_CONFIRM_REQUIRED", "要请 AI 帮忙起名归纳，请先确认这次预计的用量与费用。", 400);
     }
-    this.requireRun(input.runId);
-    const sessionsRow = this.db.prepare("SELECT sessions_json FROM sf_ob3_scan_runs WHERE run_id = ?").get(input.runId);
+    const run = this.requireRun(input.runId);
     let sessions: OnboardingSessionSummary[] = [];
-    try { sessions = JSON.parse(String(sessionsRow?.sessions_json ?? "[]")) as OnboardingSessionSummary[]; } catch { sessions = []; }
-    const drafts = buildDraftsFromSessions(sessions, input.runId.replace(/[^A-Za-z0-9]/g, "").slice(-10));
-    if (drafts.length < 4) {
-      // Fall back to the four canonical cards when the scan has no session set yet.
-      const labels = ["漫剧《言纹》", "SuperFish 插件研发", "家庭装修", "Codex 外部协作"];
-      const have = new Set(drafts.map((d) => d.name));
-      for (const label of labels) {
-        if (have.has(label)) continue;
-        const tpl = templateFor(label)!;
-        const draftId = `draft_${input.runId.replace(/[^A-Za-z0-9]/g, "").slice(-10)}_${tpl.suffix}`;
-        drafts.push({
-          draftId, name: tpl.label, goalText: tpl.goalText, selected: true,
-          worklines: tpl.worklines.map((name, i) => ({ id: `${draftId}_wl_${i + 1}`, name })),
-          recommendedBots: tpl.bots.map((b) => ({ ...(b.botId ? { botId: b.botId } : {}), name: b.name, existing: b.existing, selected: true })),
-          sessions: [],
-          ...(tpl.overlapHint ? { overlapHint: tpl.overlapHint } : {}),
-        });
-      }
+    try { sessions = JSON.parse(String(run.sessions_json ?? "[]")) as OnboardingSessionSummary[]; } catch { sessions = []; }
+    if (run.mode !== "synthetic") {
+      if (run.state !== "done") throw new OnboardingError("SCAN_NOT_READY", "请等待本次扫描完成。", 409);
+      const drafts = createRealDrafts(sessions, input.runId);
+      inImmediateTx(this.db, () => this.saveDrafts(input.runId, drafts));
+      return { runId: input.runId, drafts, modelNote: "按真实会话目录归纳，未调用模型" };
     }
+    const drafts = createPreviewDrafts(sessions, input);
     this.saveDrafts(input.runId, drafts);
     const modelNote = useModel
       ? "样板环境本地规则模拟模型归纳结果（未调用外部模型）"
@@ -264,13 +178,16 @@ export class OnboardingDraftService {
     batchId: string; createdProjects: Array<{ projectKey: string; title: string; streamCount: number; sessionCount: number }>;
     message: string; proposedByKind: string; skippedStaleIds?: string[];
   } {
-    this.requireRun(input.runId);
-    const ids = (input.selectedDraftIds ?? []).filter((x) => typeof x === "string");
+    const run = this.requireRun(input.runId);
+    const ids = [...new Set((input.selectedDraftIds ?? []).filter((x) => typeof x === "string"))];
     if (ids.length === 0) throw new OnboardingError("NO_DRAFT_SELECTED", "请先勾选要创建的项目草案。", 400);
     const byId = new Map(this.listDrafts(input.runId).map((d) => [d.draftId, d]));
     const chosen = ids.map((id) => byId.get(id)).filter((d): d is OnboardingDraft => Boolean(d));
     if (chosen.length === 0) throw new OnboardingError("DRAFT_NOT_FOUND", "勾选的草案不存在。", 404);
     const skippedStaleIds = [...new Set(ids.filter((id) => !byId.has(id)))].sort();
+    if (run.mode !== "synthetic") {
+      return commitRealDrafts(this.db, this.projectPort, input.runId, chosen, skippedStaleIds, input.attribution, this.clock());
+    }
     const batchId = `ob3b_${randomUUID()}`;
     const ts = this.clock();
     const created: Array<{ projectKey: string; title: string; streamCount: number; sessionCount: number }> = [];
@@ -323,13 +240,16 @@ export class OnboardingDraftService {
     };
   }
 
-  rollback(batchId: string, attribution: OwnerAttribution4): {
+  rollback(batchId: string, attribution: OwnerAttribution4, verifiedConfirmation = false): {
     rolledBack: true; removedCount: number; skippedEditedItems: Array<{ label: string; reason: string }>;
     removedWorklineCount: number; removedSessionCount: number;
   } {
     const batch = this.db.prepare("SELECT * FROM sf_ob3_commit_batches WHERE batch_id = ?").get(batchId);
     if (!batch) throw new OnboardingError("ONBOARDING_BATCH_NOT_FOUND", "找不到这批创建记录。", 404);
     if (String(batch.status) !== "active") throw new OnboardingError("ONBOARDING_BATCH_NOT_ACTIVE", "这批创建已经撤回过了。", 409);
+    if (batchId.startsWith("real_")) {
+      return rollbackRealDrafts(this.db, this.projectPort, batchId, attribution, verifiedConfirmation, this.clock());
+    }
     const items = this.db.prepare("SELECT * FROM sf_ob3_commit_items WHERE batch_id = ? AND status = 'active' ORDER BY item_id").all(batchId);
     const skippedEditedItems: Array<{ label: string; reason: string }> = [];
     let removedCount = 0;

@@ -1,10 +1,8 @@
 /**
  * CompanionPlanner contract for the P5-A-0 shadow-proposal slice.
  *
- * The planner is the ONLY optional model judgment in the full design. In this MVP there is no
- * provider: the host wires a deterministic no-op planner (always `no_action`) and tests inject
- * a deterministic fake through `CompanionAutonomyPulseSchedulerOptions.planner`. This file only
- * holds the strict `p5a.plan.v1` schema validator and the host-side disposition check. A model
+ * A verified local source can produce a taste proposal for owner review, never execution.
+ * Without such evidence the planner stays idle. A model
  * string is always untrusted data; unknown fields are rejected; the host never trusts the
  * planner's own `classification`.
  */
@@ -186,17 +184,30 @@ export function decideCompanionAutonomyProposalState(
   return "pending_owner";
 }
 
-/** Deterministic no-op planner: no model, no network, always a valid `no_action` plan. */
-export function createCompanionAutonomyNoopPlanner(): CompanionAutonomyPlannerPort {
+export interface TasteReviewPort {
+  periodicReview(messageId: string): { proposalId: string; status: string; evidenceQuote: string } | null;
+}
+/** Only source ids from the host are accepted. The review service resolves the owner's
+ * persisted utterance and submits through the same admission gate as turn reflection. */
+export function createCompanionTastePlanner(review?: TasteReviewPort): CompanionAutonomyPlannerPort {
   return {
     plan(input: CompanionAutonomyPlanInput): CompanionAutonomyPlan {
+      if (review) for (const ref of input.sourceRefs) {
+        if (!isEvidenceRef(ref) || ref.kind !== "home_message" || ref.revision !== 1) continue;
+        const p = review.periodicReview(ref.id);
+        if (p?.status !== "proposed" || !p.evidenceQuote.trim()) continue;
+        const quote = p.evidenceQuote.replace(/[\u0000-\u001f\u007f]/g, " ").slice(0, 120).toWellFormed();
+        return { schema: COMPANION_AUTONOMY_SCHEMA, candidateId: input.candidateId, contractId: input.contractId,
+          contractVersion: input.contractVersion, classification: "needs_owner", summary: `待确认的反馈：「${quote}」`,
+          evidenceRefs: [ref], nextAction: null, expectedEvidence: { kind: "event", ref: p.proposalId }, estimatedCost: null };
+      }
       return {
         schema: COMPANION_AUTONOMY_SCHEMA,
         candidateId: input.candidateId,
         contractId: input.contractId,
         contractVersion: input.contractVersion,
         classification: "no_action",
-        summary: `${companionAutonomyClassificationLabel("no_action")}（影子提案没有接入模型）`,
+        summary: `${companionAutonomyClassificationLabel("no_action")}（没有可核对的偏好原话）`,
         evidenceRefs: [],
         nextAction: null,
         expectedEvidence: null,
@@ -206,4 +217,6 @@ export function createCompanionAutonomyNoopPlanner(): CompanionAutonomyPlannerPo
   };
 }
 
+// Retain the original import name for existing host wiring. Inject the home service at composition time.
+export const createCompanionAutonomyNoopPlanner = createCompanionTastePlanner;
 export { companionAutonomyClassificationLabel };

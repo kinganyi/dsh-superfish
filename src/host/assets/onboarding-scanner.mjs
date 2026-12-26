@@ -9,7 +9,7 @@
  * Usage as a function: const r = await scanOnboardingSessions(rootDir, { onBatch }).
  */
 import { createReadStream, readFileSync, readdirSync } from "node:fs";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { parentPort, workerData } from "node:worker_threads";
 import { zstdDecompressSync } from "node:zlib";
@@ -17,7 +17,18 @@ import { zstdDecompressSync } from "node:zlib";
 const LOOP_MARKER = "sf-companion-tool-loop";
 
 function isSessionFile(name) {
-  return name.endsWith(".jsonl") || name.endsWith(".jsonl.zst") || name.endsWith(".zst");
+  const lower = String(name).toLowerCase();
+  return lower.endsWith(".jsonl") || lower.endsWith(".jsonl.zst") || lower.endsWith(".zst") ||
+    lower.endsWith(".jsonl.zstd") || lower.endsWith(".zstd");
+}
+
+function isCompressedSessionFile(file) {
+  const lower = String(file).toLowerCase();
+  return lower.endsWith(".zst") || lower.endsWith(".zstd");
+}
+
+function stripSessionFileSuffix(file) {
+  return basename(file).replace(/(?:\.jsonl)?\.(?:zstd|zst)$/i, "").replace(/\.jsonl$/i, "");
 }
 
 function listSessionFiles(rootDir) {
@@ -63,6 +74,33 @@ export function redactSnippet(text) {
   return { text: out, count };
 }
 
+// Read only visible text parts, never tool arguments, reasoning or file attachments.
+function visibleText(value, depth = 0) {
+  if (depth > 6 || !value) return "";
+  if (typeof value === "string") return value;
+  if (Array.isArray(value)) return value.map(v => visibleText(v, depth + 1)).filter(Boolean).join(" ");
+  if (typeof value !== "object" || (value.type && !["text", "input_text", "output_text", "message"].includes(value.type))) return "";
+  return visibleText(value.content ?? value.text ?? value.message ?? value.parts, depth + 1);
+}
+
+function unpack(record) {
+  const event = record.event ?? record.data?.event ?? record;
+  const data = event.data ?? event;
+  const meta = data.session ?? data;
+  const kind = event.type ?? event.kind;
+  const message = ["user/message", "assistant/message", "message"].includes(kind)
+    ? visibleText(data.message ?? data.content ?? data.text ?? data.parts) : "";
+  const human = kind === "user/message" || data.role === "user" || data.message?.role === "user";
+  const str = (...values) => values.find(x => typeof x === "string" && x.trim()) ?? "";
+  return {
+    title: str(record.title, event.title, meta.title),
+    folder: str(record.folder, meta.folder, meta.cwd, record.cwd),
+    id: str(record.id, record.sessionId, event.sessionId, meta.sessionId, meta.session_id, record.session_id),
+    sub: [record, event, meta].some(x => isSubagentRecord(x) || !!x.parentSessionId || !!x.parentSession),
+    message, human,
+  };
+}
+
 function keywordTokens(text) {
   const candidates = ["言纹", "漫剧", "分镜", "剧本", "海报", "配音", "剪辑", "插件", "路由", "引擎", "冷启动", "看板", "装修", "水电", "客厅", "主材", "预算", "报价", "Codex", "调研", "实验", "周报"];
   const lower = String(text).toLowerCase();
@@ -98,7 +136,7 @@ function buildBubbles(sessions) {
 }
 
 async function readLines(file) {
-  if (file.toLowerCase().endsWith(".zst")) {
+  if (isCompressedSessionFile(file)) {
     try {
       const buf = zstdDecompressSync(readFileSync(file));
       return String(buf).split(/\r?\n/);
@@ -122,8 +160,9 @@ async function quickTotalMain(files) {
     for (const line of lines.slice(0, 30)) {
       const o = safeJson(line);
       if (!o) continue;
-      if (typeof o.title === "string" && !title) title = o.title;
-      if (isSubagentRecord(o)) { sub = true; break; }
+      const item = unpack(o);
+      title ||= item.title;
+      if (item.sub) { sub = true; break; }
     }
     if (!sub && title.includes(LOOP_MARKER)) continue;
     if (!sub) total += 1;
@@ -157,15 +196,20 @@ export async function scanOnboardingSessions(rootDir, options = {}) {
     let metaFolder = "";
     let sub = false;
     const texts = [];
+    let firstUser = "";
     for (const line of lines) {
       if (!line || !line.trim()) continue;
       const o = safeJson(line);
       if (!o) continue;
-      if (typeof o.title === "string" && !title) title = o.title;
-      if (typeof o.sessionId === "string" && !metaSessionId) metaSessionId = o.sessionId;
-      if (typeof o.folder === "string" && !metaFolder) metaFolder = o.folder;
-      if (isSubagentRecord(o)) sub = true;
-      if (o.type === "message" && typeof o.text === "string") texts.push(String(o.text));
+      const item = unpack(o);
+      title ||= item.title;
+      metaSessionId ||= item.id;
+      metaFolder ||= item.folder;
+      if (item.sub) sub = true;
+      if (item.message) {
+        texts.push(item.message);
+        if (item.human) firstUser ||= item.message;
+      }
     }
     const p = file.replace(/\\/g, "/");
     const parts = p.split("/");
@@ -173,18 +217,21 @@ export async function scanOnboardingSessions(rootDir, options = {}) {
     const loopFile = basename(file).includes(LOOP_MARKER);
     if (sub) { skippedSubagentCount += 1; filteredRecordCount += lines.length; continue; }
     if (loopFile || title.includes(LOOP_MARKER)) { skippedLoopCount += 1; filteredRecordCount += lines.length; continue; }
+    if (!texts.length && !title && !metaSessionId) continue;
     scannedMainCount += 1;
-    let excerpt = "";
-    for (const t of texts) { if (t.includes("user") || t.length > 0) { excerpt = t; break; } }
+    const excerpt = firstUser || texts[0] || "";
     for (const t of texts) redactedCount += redactSnippet(t).count;
-    const red = redactSnippet(excerpt.slice(0, 240));
-    const keywords = keywordTokens(`${title} ${texts.join(" ")}`);
+    const red = redactSnippet(excerpt);
+    const safeTitle = redactSnippet(title || stripSessionFileSuffix(file));
+    const safeFolder = redactSnippet(folder);
+    redactedCount += safeTitle.count + safeFolder.count;
+    const keywords = keywordTokens(`${safeTitle.text} ${texts.join(" ")}`);
     sessions.push({
-      sessionId: metaSessionId || basename(file),
-      title: title || basename(file),
-      folder,
+      sessionId: metaSessionId || basename(dirname(file)),
+      title: safeTitle.text,
+      folder: safeFolder.text,
       keywords,
-      excerpt: red.text,
+      excerpt: red.text.slice(0, 240),
     });
     if (scannedMainCount % batchSize === 0 || scannedMainCount === totalMainCount) {
       const snapshot = {

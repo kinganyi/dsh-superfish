@@ -58,7 +58,8 @@ export async function tryHandleOnboardingRoute(runtime: Sample3Runtime, rctx: Ro
         return sendOk(rctx, runtime.drafts.commit({ runId: str(body.runId), selectedDraftIds: ids, attribution: attributionOf(rctx, "onboarding_commit") }));
       }
       case "/onboarding/rollback":
-        return sendOk(rctx, runtime.drafts.rollback(str(body.batchId), attributionOf(rctx, "onboarding_rollback")));
+        return sendOk(rctx, runtime.drafts.rollback(str(body.batchId), attributionOf(rctx, "onboarding_rollback"),
+          body.confirmed === true && !!readVerifiedOwnerContext(rctx)));
       default:
         return false;
     }

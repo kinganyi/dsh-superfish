@@ -11,6 +11,13 @@ interface RevokeGuard { runId: string; batchToken: string; actor: string; expect
 /** Downstream adapters must compare the supplied version and ownership in their own write transaction. */
 type RevokePort = (refId: string, guard: RevokeGuard) => Awaitable<void | boolean | { ok: boolean }>;
 export interface IngestBatchPorts {
+  /** Synchronous, version-checked indexing. Never invent a document id from a candidate id. */
+  vaultMeta?: {
+    prefill(item: CommittedItem, source: Candidate): boolean;
+    clear(docId: string): void;
+    invalidateChanged(): number;
+  };
+  requireVaultMeta?: boolean;
   commitMaterial?: (items: Array<{
     candidateId: string; title: string; bodyText: string; tags: string[]; sourceRef: string;
   }>) => Awaitable<WriteResult[]>;
@@ -37,14 +44,42 @@ function summarize(rows: Candidate[], visibleIds?: string[]) {
     indeterminate: visibleSelected > 0 && visibleSelected < visibleCount };
 }
 
-function result(batchToken: string, { committedRefs, failedCandidateIds }: CommitReceipt) {
-  return { ok: true, batchToken, committedRefs, failedCandidateIds,
-    materialCommittedCount: committedRefs.filter((r) => r.kind === "material").length,
-    memoryCommittedCount: committedRefs.filter((r) => r.kind === "memory").length } as const;
-}
-
 export class IngestBatchService {
   constructor(private readonly ledger: IngestBatchLedger, private readonly ports: IngestBatchPorts = {}) {}
+
+  missingPorts(material: boolean, memory: boolean) {
+    const names: string[] = [];
+    if (material && !this.ports.commitMaterial) names.push("commitMaterial");
+    if (material && this.ports.requireVaultMeta && !this.ports.vaultMeta) names.push("vaultMeta");
+    if (memory && !this.ports.commitMemory) names.push("commitMemory");
+    return names;
+  }
+
+  private result(runId: string, batchToken: string, { committedRefs, failedCandidateIds }: CommitReceipt) {
+    const { material, memory } = this.ledger.getReview(runId);
+    const byId = new Map([...material, ...memory].map(c => [c.candidateId, c]));
+    const metaFailedRefIds: string[] = [];
+    for (const item of committedRefs) {
+      if (item.kind !== "material") continue;
+      if (!this.ports.vaultMeta) {
+        if (this.ports.requireVaultMeta || item.contentSha256) metaFailedRefIds.push(item.committedRefId);
+        continue;
+      }
+      try {
+        if (this.ports.vaultMeta.prefill(item, byId.get(item.candidateId)!) === true) continue;
+      } catch { /* document is durable; never resubmit it on a metadata failure */ }
+      metaFailedRefIds.push(item.committedRefId);
+    }
+    const failures = failedCandidateIds.map(candidateId => ({ candidateId,
+      port: byId.get(candidateId)?.kind === "memory" ? "commitMemory" : "commitMaterial",
+      reason: "MISSING_PORT_OR_RECEIPT" }));
+    const counts = { batchToken, committedRefs, failedCandidateIds, failures, metaFailedRefIds,
+      materialCommittedCount: committedRefs.filter(r => r.kind === "material").length,
+      memoryCommittedCount: committedRefs.filter(r => r.kind === "memory").length };
+    return failures.length || metaFailedRefIds.length || !committedRefs.length
+      ? { ...counts, ok: false, code: failures.length ? "COMMIT_INCOMPLETE" : "VAULT_META_INCOMPLETE" } as const
+      : { ...counts, ok: true } as const;
+  }
 
   requestPause(runId: string) {
     const run = this.ledger.getRun(runId);
@@ -80,6 +115,7 @@ export class IngestBatchService {
 
   private async submitKind(runId: string, token: string, kind: CandidateKind, rows: Candidate[]) {
     if (!rows.length) return;
+    if (kind === "material" && this.ports.requireVaultMeta && !this.ports.vaultMeta) return;
     let written: WriteResult[] | undefined;
     try {
       written = kind === "material"
@@ -120,10 +156,10 @@ export class IngestBatchService {
   private async submitBatch(runId: string, batchToken: string, expected?: CommitSelection) {
     const start = this.ledger.beginCommit(runId, batchToken, expected);
     if (!start.ok) return start;
-    if (start.replay) return result(batchToken, start.receipt);
+    if (start.replay) return this.result(runId, batchToken, start.receipt);
     await this.submitKind(runId, batchToken, "material", start.material);
     await this.submitKind(runId, batchToken, "memory", start.memory);
-    return result(batchToken, this.ledger.finishCommit(runId, batchToken));
+    return this.result(runId, batchToken, this.ledger.finishCommit(runId, batchToken));
   }
 
   async revokeBatch(runId: string, opts: { batchToken: string; actor: string; reason?: string }) {
@@ -157,11 +193,16 @@ export class IngestBatchService {
       } else if (item.contentSha256 && meta && meta.contentSha256 !== item.contentSha256) {
         retainedByContentChange.push(id);
         disposition = "content_changed";
+      } else if (!port && (item.contentSha256 || this.ports.getCommittedCurrentMeta || !this.ports.commitMaterial && !this.ports.commitMemory)) {
+        failedRefIds.push(id);
+        disposition = "failed";
       } else if (!port) {
+        // Legacy hashless demo references only. Never indicate successful downstream removal.
         ledgerOnlyRefIds.push(id);
         disposition = "ledger_only";
       } else {
         try {
+          if (item.kind === "material") this.ports.vaultMeta?.clear(id);
           const out = await port(id, { runId, batchToken, actor, expected: meta! });
           disposition = out === undefined || out === true || (typeof out === "object" && out?.ok === true) ? "revoked" : "failed";
         } catch {
@@ -179,7 +220,9 @@ export class IngestBatchService {
     }
     const mode = !this.ports.revokeMaterialRef && !this.ports.revokeMemoryRef ? "ledger_only"
       : !ledgerOnlyRefIds.length ? "port" : ledgerOnlyRefIds.length === revokedRefIds.length ? "ledger_only" : "mixed";
-    return { ok: true, mode, revokedMaterialCount, revokedMemoryCount, revokedRefIds, retainedByManualEdit,
-      retainedByContentChange, unverifiedRefIds, failedRefIds, ledgerOnlyRefIds } as const;
+    const detail = { mode, revokedMaterialCount, revokedMemoryCount, revokedRefIds, retainedByManualEdit,
+      retainedByContentChange, unverifiedRefIds, failedRefIds, ledgerOnlyRefIds };
+    return failedRefIds.length || unverifiedRefIds.length || ledgerOnlyRefIds.length
+      ? { ...detail, ok: false, code: "REVOKE_INCOMPLETE" } as const : { ...detail, ok: true } as const;
   }
 }
