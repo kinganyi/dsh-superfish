@@ -24,6 +24,8 @@
  */
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { createReadStream } from "node:fs";
+import { basename, dirname } from "node:path";
+import { parseRangeHeader, streamArtifactSnapshot } from "./n1-file-stream.ts";
 import type { SqlDatabase } from "../../storage/sqlite-engine.ts";
 import { ArtifactApiError, ArtifactSampleService } from "../../app/artifacts/artifact-service.ts";
 import {
@@ -292,29 +294,8 @@ export interface ArtifactHttpHandlerOptions extends ArtifactRouterOptions {
   /** Sandbox seam: replace the real peer-owner check (default: verified host owner peer only). */
   readonly authorizeWrite?: (req: IncomingMessage, peer?: WebServerPeerLike) => boolean;
   readonly allowLocalUnauthenticatedOwner?: boolean;
-}
-
-function parseRangeHeader(value: string | undefined, size: number): ArtifactFileRange | null | "invalid" {
-  if (!value) return null;
-  const m = /^bytes=(\d*)-(\d*)$/.exec(value.trim());
-  if (!m) return "invalid";
-  const startRaw = m[1] ?? "";
-  const endRaw = m[2] ?? "";
-  if (startRaw === "" && endRaw === "") return "invalid";
-  let start: number;
-  let end: number;
-  if (startRaw === "") {
-    const suffix = Number(endRaw);
-    if (!Number.isFinite(suffix) || suffix <= 0) return "invalid";
-    start = Math.max(0, size - suffix);
-    end = size - 1;
-  } else {
-    start = Number(startRaw);
-    end = endRaw === "" ? size - 1 : Number(endRaw);
-  }
-  if (!Number.isFinite(start) || !Number.isFinite(end)) return "invalid";
-  if (start < 0 || start >= size || end < start) return "invalid";
-  return { start, end: Math.min(end, size - 1) };
+  /** Trusted data directory. The existing unified dispatcher supplies <dataRoot>/seed-media. */
+  readonly dataRoot?: string;
 }
 
 export function createArtifactHttpHandler(
@@ -346,6 +327,19 @@ export function createArtifactHttpHandler(
       const isOwner = options.authorizeWrite
         ? options.authorizeWrite(req, peer)
         : isVerifiedHumanOwner(peer, options.allowLocalUnauthenticatedOwner === true);
+      const { pathname, query } = splitPath(url);
+      if (pathname === `${SAMPLE1_API_PREFIX}/artifacts/blob`) {
+        if (!isOwner || method !== "GET") {
+          res.writeHead(isOwner ? 405 : 403, jsonHeaders);
+          res.end(JSON.stringify(makeEnvelope(false, null, isOwner
+            ? { code: "METHOD_NOT_ALLOWED", message: "该接口只支持读取" }
+            : { code: "OWNER_REQUIRED", message: OWNER_REQUIRED_MESSAGE }, startedAt)));
+          return;
+        }
+        const root = options.dataRoot ?? (options.mediaDir && basename(options.mediaDir) === "seed-media"
+          ? dirname(options.mediaDir) : undefined);
+        return await streamArtifactSnapshot(req, res, query, options.db, root);
+      }
       result = router({ method, path: url, body, isOwner });
     } catch (err) {
       result = artifactFailure(err, splitPath(url).pathname === `${SAMPLE1_API_PREFIX}/kr-versions/simulate`, startedAt);
@@ -383,6 +377,7 @@ export function createArtifactHttpHandler(
 }
 
 export interface RegisterArtifactRoutesOptions extends Partial<ArtifactRouterOptions> {
+  readonly dataRoot?: string;
   readonly authorizeWrite?: (req: IncomingMessage, peer?: WebServerPeerLike) => boolean;
   readonly allowLocalUnauthenticatedOwner?: boolean;
 }
@@ -402,6 +397,7 @@ export function registerArtifactRoutes(
   const handler = createArtifactHttpHandler({
     db,
     ...(options.mediaDir !== undefined ? { mediaDir: options.mediaDir } : {}),
+    ...(options.dataRoot !== undefined ? { dataRoot: options.dataRoot } : {}),
     ...(options.now !== undefined ? { now: options.now } : {}),
     ...(options.authorizeWrite !== undefined ? { authorizeWrite: options.authorizeWrite } : {}),
     ...(options.allowLocalUnauthenticatedOwner !== undefined

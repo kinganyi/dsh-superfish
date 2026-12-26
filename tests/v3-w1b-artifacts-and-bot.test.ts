@@ -185,7 +185,7 @@ it("pins verified N1 bytes across replay, source changes, deletion and a new ver
 });
 
 it("refuses unregistered, foreign, traversal and junction paths on both sides of the ledger", async () => {
-  const { dir, root, ledger, add } = ledgerFixture();
+  const { root, ledger, add } = ledgerFixture();
   const other = tempDir(); writeFileSync(join(other, "two.png"), "outside");
   symlinkSync(other, join(root, "linked"), "junction");
   add("link", join(root, "linked", "two.png")); add("other", join(other, "two.png")); add("dots", `${root}/../project/one.png`);
@@ -193,5 +193,43 @@ it("refuses unregistered, foreign, traversal and junction paths on both sides of
   const f = ledgerFixture(); symlinkSync(other, join(f.dir, "artifacts"), "junction");
   await expect(f.ledger.captureDelivery("d")).rejects.toThrow();
   expect(readdirSync(other)).toEqual(["two.png"]);
-  expect(dir).not.toBe(other);
+});
+
+import { Writable } from "node:stream";
+import { handleN1FileStream } from "../src/host/routes/n1-file-stream.ts";
+import { createArtifactHttpHandler } from "../src/host/routes/artifact-routes.ts";
+
+it.each(["n1", "v3"])("%s reads registered immutable bytes with strict ranges and owner checks", async endpoint => {
+  const { db, dir, path, ledger } = ledgerFixture();
+  const { snapshotSha256: sha } = await ledger.captureDelivery("d");
+  unlinkSync(path);
+  async function get(query: string, range?: string, owner = true) {
+    const chunks: Buffer[] = [], headers: Record<string, string> = {};
+    let status = 0;
+    const res = Object.assign(new Writable({ write(chunk, _, done) { chunks.push(Buffer.from(chunk)); done(); } }), {
+      writeHead(code: number, h: Record<string, string> = {}) {
+        status = code;
+        for (const [k, v] of Object.entries(h)) headers[k.toLowerCase()] = String(v);
+      },
+    });
+    const req = { method: "GET", headers: { range }, url: `/superfish/api/v3/artifacts/blob?${query}` };
+    if (endpoint === "v3") {
+      const handler = createArtifactHttpHandler({ db, mediaDir: join(dir, "seed-media"), authorizeWrite: () => owner });
+      await handler(req as never, res as never);
+    } else await handleN1FileStream({ method: "GET", subpath: "/n1/file", sp: new URLSearchParams(query), req, res,
+      deps: { controlDb: db, dataDir: dir }, requireOwner() { if (!owner) { status = 403; res.end(); } return owner; } } as never);
+    return { status, headers, body: Buffer.concat(chunks).toString() };
+  }
+  expect(await get("deliveryId=d")).toMatchObject({ status: 200, body: "abcdef" });
+  expect(await get(`blob=${sha}`, "bytes=2-4")).toMatchObject({ status: 206, body: "cde", headers: {
+    "content-range": "bytes 2-4/6", "content-length": "3", "content-type": "image/png", "accept-ranges": "bytes" } });
+  for (const range of ["bytes=-2", "bytes=4-", "bytes=4-99"]) expect((await get("deliveryId=d", range)).body).toBe("ef");
+  for (const range of ["bytes=-", "bytes=-0", "bytes=6-", "bytes=4-3", "bytes=0-1,4-5", "other", "bytes=2-X"]) {
+    expect(await get("deliveryId=d", range)).toMatchObject({ status: 416, headers: { "content-range": "bytes */6" } });
+  }
+  expect((await get("deliveryId=d", undefined, false)).status).toBe(403);
+  expect((await get(`blob=${"a".repeat(64)}`)).status).toBe(404);
+  expect((await get("blob=../file")).status).toBe(400);
+  expect((await get("deliveryId=d&path=other")).status).toBe(400);
+  expect((await get("deliveryId=missing")).status).toBe(404);
 });
