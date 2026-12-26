@@ -92,6 +92,7 @@ export function EvolutionPage(props: {
   const [ticking, setTicking] = useState(false);
   const [autoRuns, setAutoRuns] = useState<readonly AnalysisAutoRunStateDto[]>([]);
   const [autoPending, setAutoPending] = useState<AnalysisAutoRunGroupKindDto | null>(null);
+  const [resumingSnoozed, setResumingSnoozed] = useState(false);
   const autoSeqRef = useRef(0);
   const mountedRef = useRef(true);
   const hasActiveAutoRun = autoRuns.some(
@@ -196,6 +197,10 @@ export function EvolutionPage(props: {
   const highRisk = useMemo(() => inbox?.highRiskApprovals ?? [], [inbox]);
   const readyList = useMemo(() => inbox?.ready ?? [], [inbox]);
   const brewingList = useMemo(() => inbox?.brewing ?? [], [inbox]);
+  const snoozedList = useMemo(
+    () => brewingList.filter((p) => p.preflight?.snoozed === true),
+    [brewingList],
+  );
   const metrics = inbox?.metrics;
   const analysisSnapshot = inbox?.analysisOverview ?? null;
   const batches = analysisSnapshot?.recentBatches ?? [];
@@ -445,6 +450,48 @@ export function EvolutionPage(props: {
       });
     } finally {
       setBusyId(null);
+    }
+  };
+
+  /** Resume every manually snoozed proposal via its original re-preflight route. */
+  const resumeSnoozedProposals = async (): Promise<void> => {
+    if (resumingSnoozed || busyId !== null || snoozedList.length === 0) return;
+    setResumingSnoozed(true);
+    setError(null);
+    setNotice(null);
+    setResultId(null);
+    let resumed = 0;
+    try {
+      for (const p of snoozedList) {
+        try {
+          const res = await fetchSuperfish<DecisionProposalDto>(
+            `/evolution/proposals/${encodeURIComponent(p.proposalId)}/preflight`,
+            jsonRequestInit({}),
+          );
+          if (!res.ok) {
+            setError({ code: res.code, message: res.message });
+            break;
+          }
+          resumed += 1;
+        } catch (err) {
+          setError({
+            code: "resume_snoozed_failed",
+            message: err instanceof Error ? err.message : "恢复暂缓提案失败，无法连接服务",
+          });
+          break;
+        }
+      }
+      if (resumed > 0) {
+        setNotice(
+          resumed === snoozedList.length
+            ? `已恢复 ${resumed} 条暂缓提案进行预检。`
+            : `已恢复 ${resumed} 条暂缓提案进行预检，其余尚未恢复。`,
+        );
+      }
+      await reloadAfterMutation();
+      props.onOverviewChanged?.();
+    } finally {
+      setResumingSnoozed(false);
     }
   };
 
@@ -934,6 +981,16 @@ export function EvolutionPage(props: {
             <Glyph name="signals" size={22} /> 正在整理提案与审批…
             <button type="button" className="sf-btn sf-btn-sm" onClick={() => void refreshInbox()}>重新读取</button>
           </div>
+        )}
+        {inbox && view === "triage" && snoozedList.length > 0 && (
+          <section className="ev-panel ev-snoozed-hint" aria-label="已暂缓提案">
+            <p style={{ fontSize: 15 }}>你有 {snoozedList.length} 条已暂缓的提案尚未恢复。</p>
+            <button type="button" className="sf-btn sf-btn-sm" style={{ fontSize: 15 }}
+              disabled={busyId !== null || resumingSnoozed}
+              onClick={() => void resumeSnoozedProposals()}>
+              <BusyLabel busy={resumingSnoozed} pending="恢复中…">恢复暂缓提案进行预检</BusyLabel>
+            </button>
+          </section>
         )}
         {inbox && view === "triage" && (
           triageCount === 0 ? (

@@ -3803,8 +3803,8 @@ await test("T25. Static UX guards (+ mutation self-proof): kind selector/Ctrl+K 
     && clientIndexSource.includes("ws.openSession(sessionId)"),
     "openSession wrapper must return a result instead of swallowing failures");
   assert.ok(clientBundle.includes("前往对话") && clientBundle.includes("sessionLinks"), "built client must include the new link UI");
-  assert.ok(clientBundle.includes("signalsTotalDistilled") && clientBundle.includes("hasMore"),
-    "built client must include the signals-all pagination wiring");
+  assert.ok(!clientBundle.includes("累计沉淀 20 条"),
+    "built client must not advertise the recent-20 window as the cumulative total");
 
   // C. Ctrl/Cmd+K is no longer claimed by SuperFish (button click stays).
   const ctrlKGuard = (text) => {
@@ -3851,10 +3851,16 @@ await test("T25. Static UX guards (+ mutation self-proof): kind selector/Ctrl+K 
   assert.ok(appSource.includes('"ArrowLeft","ArrowRight","Home","End"') && appSource.includes("isImeComposing(e)"),
     "main-nav arrow shortcuts and IME guard remain");
 
-  // D. Signals count + paged all-list wiring.
-  const signalsCountGuard = (pageText, activityText) => {
-    assert.ok(pageText.includes("distilledSignalsTotal") && pageText.includes("count: signalsTotal"),
-      "evolution tab must use the cumulative distilled total");
+  // D. IN-010: the signals/brewing tabs are hidden from EvolutionPage, while the
+  // backend signal ledger and Activity.tsx's paged signals implementation stay intact.
+  const storeText = src("storage/m4-decision-evolution-store.ts");
+  const signalsCountGuard = (pageText, activityText, storeText) => {
+    assert.ok(!pageText.includes('id: "signals"') && !pageText.includes('id: "brewing"'),
+      "IN-010: the signals/brewing tabs must stay hidden from EvolutionPage");
+    assert.ok(!pageText.includes("count: signalsTotal") && !pageText.includes("distilledSignalsTotal"),
+      "IN-010: hidden tab counters must not remain in EvolutionPage");
+    assert.ok(pageText.includes('id: "triage"') && pageText.includes('id: "engine"'),
+      "IN-010: triage and engine tabs must remain");
     assert.ok(!pageText.includes("count: signals.length"), "tab count must not be the recent-20 length");
     assert.ok(activityText.includes("signalsTotalDistilled") && activityText.includes("metrics?.signalsDistilled"),
       "client must prefer signalsTotalDistilled and fall back to metrics.signalsDistilled");
@@ -3864,13 +3870,23 @@ await test("T25. Static UX guards (+ mutation self-proof): kind selector/Ctrl+K 
       && activityText.includes("signalId"), "paged signals API, hasMore and signalId dedupe must be wired");
     assert.ok(activityText.includes("refreshSeq") && activityText.includes("seqRef.current"),
       "refresh propagation and stale-response sequence guard must stay present");
+    assert.ok(storeText.includes("signalsTotalDistilled"),
+      "IN-010: the backend signals ledger field stays intact");
   };
-  signalsCountGuard(evolutionSource, activitySource);
+  signalsCountGuard(evolutionSource, activitySource, storeText);
   assert.throws(
-    () => signalsCountGuard(evolutionSource.replace("count: signalsTotal", "count: inbox?.recentSignals?.length ?? 0"), activitySource),
-    "mutation: using recent-20 length as the tab count must turn the guard red",
+    () => signalsCountGuard(
+      evolutionSource + '\nconst badTab = { id: "signals", title: "反馈记录", count: signalsTotal };',
+      activitySource,
+      storeText,
+    ),
+    "mutation: re-adding a hidden tab must turn the guard red",
   );
-  assert.ok(clientBundle.includes("signalsTotalDistilled") && !clientBundle.includes("累计沉淀 20 条"),
+  assert.throws(
+    () => signalsCountGuard(evolutionSource, activitySource.replace("/evolution/signals?limit=", ""), storeText),
+    "mutation: dropping the signals paging keep-alive assertion must turn the guard red",
+  );
+  assert.ok(!clientBundle.includes("累计沉淀 20 条"),
     "built client must not advertise the recent-20 window as the cumulative total");
 });
 
