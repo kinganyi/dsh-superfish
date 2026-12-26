@@ -120,12 +120,14 @@ export class N1KnowledgeService extends VaultFullService implements KnowledgeApi
   excerptCorpusToMemory(input: N1CorpusExcerpt) { return this.corpus.excerptCorpusToMemory(input); }
   proposeCorpusResource(input: N1CorpusResource) { return this.corpus.proposeCorpusResource(input); }
 
-  private listDocs(query?: string) {
-    return unwrap(this.engine.listVaultDocs({ limit: 80, ...(query?.trim() ? { query: query.trim() } : {}) }));
+  private listDocs(query?: string, limit = 500) {
+    const safeLimit = Number.isFinite(limit) ? Math.max(1, Math.min(2000, Math.floor(limit))) : 500;
+    return unwrap(this.engine.listVaultDocs({ limit: safeLimit, ...(query?.trim() ? { query: query.trim() } : {}) }));
   }
 
   private listMemories() {
-    return unwrap(this.engine.listMemories({ limit: 80 }));
+    // Storage caps a single listMemories query at 200; request that maximum explicitly.
+    return unwrap(this.engine.listMemories({ limit: 200 }));
   }
 
   private listFunctions() {
@@ -166,7 +168,7 @@ export class N1KnowledgeService extends VaultFullService implements KnowledgeApi
     const paths = folderPathSet(docs.map((doc) => doc.relPath));
     return paths.map((path) => {
       const title = path.split("/").at(-1) ?? path;
-      const firstDoc = docs.find((doc) => directoryOf(doc.relPath) === path || doc.relPath.startsWith(`${path}/`));
+      const firstDoc = docs.find((doc) => directoryOf(doc.relPath) === path || doc.relPath.replace(/\\/g, "/").startsWith(`${path}/`));
       return {
         id: `folder:${path}`,
         side: "knowledge",
@@ -277,22 +279,24 @@ export class N1KnowledgeService extends VaultFullService implements KnowledgeApi
     }
     for (const folder of nodes.filter((node) => node.kind === "folder")) {
       const folderPath = folder.id.slice("folder:".length);
-      for (const doc of docs.filter((item) => item.relPath.startsWith(`${folderPath}/`))) {
+      for (const doc of docs.filter((item) => item.relPath.replace(/\\/g, "/").startsWith(`${folderPath}/`))) {
         edges.push({ id: `folder:${folderPath}:${doc.docId}`, side: "knowledge", from: folder.id, to: `doc:${doc.docId}` });
       }
     }
 
+    const nodeIds = new Set(nodes.map((node) => node.id));
+    const connectedEdges = edges.filter((edge) => nodeIds.has(edge.from) && nodeIds.has(edge.to));
     return {
       knowledgeCount: { docs: raw.stats.humanTotalDocs || docs.length, links: raw.stats.humanTotalLinks || raw.human.edges.length },
       memoryCount: { memories: raw.stats.aiTotalMemories || memories.length, skills: raw.stats.aiTotalFunctions || functions.length },
       nodes,
-      edges,
+      edges: connectedEdges,
     };
   }
 
   private async folderItem(path: string): Promise<N1ReaderItem> {
-    const docs = this.listDocs();
-    const children = docs.filter((doc) => doc.relPath.startsWith(`${path}/`));
+    const docs = this.listDocs(undefined, 2000);
+    const children = docs.filter((doc) => doc.relPath.replace(/\\/g, "/").startsWith(`${path}/`));
     return {
       id: `folder:${path}`,
       side: "knowledge",
@@ -501,8 +505,20 @@ export class N1KnowledgeService extends VaultFullService implements KnowledgeApi
 
   async getItemProvenance(id: string): Promise<{ title: string; body: string }> {
     const { prefix, id: rawId } = splitReaderId(id);
-    if (prefix === "folder") return { title: "目录来源", body: `真实知识库目录：${rawId}` };
-    if (prefix === "skill") return { title: "职能来源", body: "该职能来自真实职能表与版本记录。" };
+    if (prefix === "folder") {
+      const folders = folderPathSet(this.listDocs(undefined, 2000).map((doc) => doc.relPath));
+      if (!folders.includes(rawId)) throw new N1KnowledgeError("READER_ITEM_NOT_FOUND", "找不到该知识库目录", 404);
+      return { title: "目录来源", body: `真实知识库目录：${rawId}` };
+    }
+    if (prefix === "skill") {
+      try {
+        const item = this.skillItem(rawId);
+        if (item.id !== `skill:${rawId}`) throw new Error("function id mismatch");
+      } catch {
+        throw new N1KnowledgeError("READER_ITEM_NOT_FOUND", "找不到该职能来源", 404);
+      }
+      return { title: "职能来源", body: "该职能来自真实职能表与版本记录。" };
+    }
     const kind = prefix === "doc" ? "vault_doc" : "memory";
     const graph = unwrap(this.engine.resolveProvenance2Hop(kind, rawId));
     const relLabels: Record<string, string> = {
@@ -560,6 +576,7 @@ export class N1KnowledgeService extends VaultFullService implements KnowledgeApi
   async reviewMemoryItem(input: { memoryId: string; action: "approve" | "reject" }, actorId = "human:owner", attribution?: ServiceAttribution): Promise<void> {
     const memoryId = clean(input.memoryId).replace(/^(?:proposal|memory):/, "");
     if (!memoryId) throw new N1KnowledgeError("INVALID_MEMORY_ID", "记忆标识不能为空", 400);
+    if (input.action !== "approve" && input.action !== "reject") throw new N1KnowledgeError("INVALID_REVIEW_INPUT", "请选择要核对记忆的处理方式", 400);
     if (input.action === "approve") {
       const pf = (this.engine as unknown as { preflightEvolutionProposal?: (id: string) => DomainResult<unknown> }).preflightEvolutionProposal;
       const propGetter = (this.engine as unknown as { getEvolutionProposal?: (id: string) => DomainResult<{ readyState?: string; status?: string }> }).getEvolutionProposal;

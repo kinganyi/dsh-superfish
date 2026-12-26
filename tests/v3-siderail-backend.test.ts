@@ -823,3 +823,62 @@ describe("sidebar rail notes: send requestId non-empty guard and strict PATCH ba
     expect(w.svc.notes.getNote(note.noteId).body).toBe("合法更新");
   });
 });
+
+describe("sidebar rail library PM-H2 guards: surrogate boundaries and backfill compensation", () => {
+  it("syncs emoji straddling UTF-16 boundary 2000 without splitting", async () => {
+    const w = makeWorld();
+    addProjectRoot(w.db, join(w.dir, "root-ok"));
+    const longEmojiBody = "字".repeat(1999) + "😀" + "尾段字";
+    const n1 = await w.svc.notes.createNote({ sessionUid: "sess-1", body: longEmojiBody });
+    expect(n1.librarySync).toBe("synced");
+    const item = w.library.snapshot("proj-1").items.find((i) => i.id === n1.libraryItemId)!;
+    expect(item.note.isWellFormed()).toBe(true);
+    expect(item.note.length).toBe(1999);
+    expect(readFileSync(item.location, "utf8")).toContain("😀尾段字");
+  });
+
+  it("rejects lone surrogate in tail after char 2000 on direct row sync and leaves no .md file", async () => {
+    const w = makeWorld();
+    addProjectRoot(w.db, join(w.dir, "root-ok"));
+    const noteId = "note-tailsur-pmh3";
+    w.db.prepare("INSERT INTO sf_rail_session_notes (note_id, session_uid, project_id, title, body, created_at, updated_at) VALUES (?, 'sess-1', 'proj-1', '尾部代理测试', '初始正文', ?, ?)")
+      .run(noteId, TS, TS);
+    const rawRow = w.db.prepare("SELECT * FROM sf_rail_session_notes WHERE note_id = ?").get(noteId)!;
+    const badTail = "字".repeat(2010) + String.fromCharCode(0xd800);
+    const rowWithBadTail = { ...mapRailNoteRow(rawRow), body: badTail };
+    const res = await syncRailNoteRow({ db: w.db, library: w.library }, rowWithBadTail);
+    expect(res.state).toBe("failed");
+    expect(res.error).toBeTruthy();
+    expect(existsSync(join(w.dir, "root-ok", "会话便签", `${noteId}.md`))).toBe(false);
+  });
+
+  it("archives newly created library item and rolls back honestly when link backfill UPDATE fails", async () => {
+    const w = makeWorld();
+    addProjectRoot(w.db, join(w.dir, "root-ok"));
+    const noteId = "note-backfill-pmh2";
+    const freshBody = "长".repeat(2100);
+    w.db.prepare("INSERT INTO sf_rail_session_notes (note_id, session_uid, project_id, title, body, created_at, updated_at) VALUES (?, 'sess-1', 'proj-1', '回填补偿便签', ?, ?, ?)")
+      .run(noteId, freshBody, TS, TS);
+    const rawRow = w.db.prepare("SELECT * FROM sf_rail_session_notes WHERE note_id = ?").get(noteId)!;
+    const rowUnlinked = mapRailNoteRow(rawRow);
+    const mdPath = join(w.dir, "root-ok", "会话便签", `${noteId}.md`);
+    const beforeIds = new Set(w.library.snapshot("proj-1").items.map((i) => i.id));
+    const origPrepare = w.db.prepare.bind(w.db);
+    const fakeDb = {
+      prepare: (sql: string) => {
+        if (typeof sql === "string" && sql.includes("SET library_item_id")) {
+          return { run: () => { throw new Error("simulated backfill failure"); } };
+        }
+        return origPrepare(sql);
+      },
+    } as unknown as typeof w.db;
+
+    const res = await syncRailNoteRow({ db: fakeDb, library: w.library }, rowUnlinked);
+    expect(res.state).toBe("failed");
+    expect(res.error).toContain("归档");
+    expect(existsSync(mdPath)).toBe(false);
+    const created = w.library.snapshot("proj-1").items.filter((i) => !beforeIds.has(i.id));
+    expect(created).toHaveLength(1);
+    expect(created[0].state).toBe("archived");
+  });
+});

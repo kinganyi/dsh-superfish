@@ -677,3 +677,46 @@ describe("Wave 2 W1-B: delivery acceptance auto-captures an immutable snapshot w
     }
   });
 });
+
+describe("wave2 PM-H3 guards: cache clear epoch and shared-notes budget packing", () => {
+  it("clearSessionCache invalidates an in-flight newSession so it neither re-populates cache nor prompts after clear", async () => {
+    const gate = Promise.withResolvers<string>();
+    const released: string[] = [];
+    const client = {
+      key: "conn-1",
+      newSession: vi.fn(() => gate.promise),
+      readModel: () => null,
+      releaseSession: vi.fn((sid: string) => { released.push(sid); return true; }),
+      prompt: vi.fn(async () => ({ text: "ok", stopReason: "end_turn" })),
+    };
+    const pool = { acquire: vi.fn(async () => client) } as unknown as PersistentAcpClientPool;
+    const port = createWave2AcpExecutionPort({ pool, launch: { command: "x", cwd: process.cwd(), permissionPolicy: "reject" },
+      cwd: process.cwd(), reportEvent: () => true });
+    const job = { kind: "commission", text: "x", requestId: "r-clear", executionId: "exec-clear-inflight", attempt: 1,
+      plan: { sessionUid: "su", modelRef: null } } as unknown as N1BridgePortInput;
+
+    const pending = port(job);
+    await new Promise(r => setTimeout(r, 20));
+    expect(client.newSession).toHaveBeenCalledTimes(1);
+    port.clearSessionCache();
+    gate.resolve("s-late-after-clear");
+    const res = await pending;
+
+    expect(res.status).toBe("failed");
+    expect(res.confirmed).toBe(false);
+    expect(port.sessionCacheSize()).toBe(0);
+    expect(client.prompt).not.toHaveBeenCalled();
+    expect(released).toContain("s-late-after-clear");
+  });
+
+  it("skips an oversized first note without starving later shorter notes within budget", () => {
+    const notes = [
+      { title: "超长便签", body: "x".repeat(200) },
+      { title: "短便签", body: "保留这条短便签内容" },
+    ];
+    const block = renderSharedNotesSection(notes, 20, 200);
+    expect(block).toContain("短便签");
+    expect(block).toContain("保留这条短便签内容");
+    expect(block).not.toContain("x".repeat(50));
+  });
+});

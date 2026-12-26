@@ -558,3 +558,66 @@ describe("N1 knowledge and BOT route dispatch", () => {
     expect(unrelated.responses).toHaveLength(0);
   });
 });
+
+describe("n1 knowledge PM-H2 guards: provenance existence and review action whitelist", () => {
+  it("returns 404 provenance for nonexistent folder or skill and 200 for real doc provenance", async () => {
+    const f = fixture();
+    const badFolder = await dispatch(f, "GET", "/n1/knowledge/items/folder%3Ano-such-folder-pmh2/provenance");
+    const badSkill = await dispatch(f, "GET", "/n1/knowledge/items/skill%3Ano-such-skill-pmh2/provenance");
+    expect(badFolder.responses[0]?.status).toBe(404);
+    expect(badFolder.responses[0]?.ok).toBe(false);
+    expect(badSkill.responses[0]?.status).toBe(404);
+    expect(badSkill.responses[0]?.ok).toBe(false);
+    const okDoc = await dispatch(f, "GET", "/n1/knowledge/items/doc%3Adoc-1/provenance");
+    expect(okDoc.responses[0]?.status).toBe(200);
+    const okSkill = await dispatch(f, "GET", "/n1/knowledge/items/skill%3Askill-1/provenance");
+    expect(okSkill.responses[0]?.status).toBe(200);
+  });
+
+  it("rejects unknown review action with 400 instead of falling through to reject proposal", async () => {
+    const f = fixture();
+    const svc = new N1KnowledgeService(f.engine, f.controlDb);
+    await expect(svc.reviewMemoryItem({ memoryId: "proposal-1", action: "bogus" as never }))
+      .rejects.toMatchObject({ status: 400, code: "INVALID_REVIEW_INPUT" });
+    const stillOk = await dispatch(f, "POST", "/n1/knowledge/review", { memoryId: "proposal-1", action: "reject" });
+    expect(stillOk.responses[0]?.status).toBe(200);
+  });
+
+  it("drops graph edges whose endpoints are not in returned nodes and requests full doc limit", async () => {
+    const f = fixture();
+    const engineRef = f.engine as unknown as {
+      listVaultDocs: (filter?: { limit?: number }) => unknown;
+      getDualBrainGraph: () => unknown;
+    };
+    const origListVaultDocs = engineRef.listVaultDocs;
+    let seenLimit: number | undefined;
+    engineRef.listVaultDocs = (filter?: { limit?: number }) => {
+      seenLimit = filter?.limit;
+      return origListVaultDocs(filter);
+    };
+    const origGraph = engineRef.getDualBrainGraph;
+    engineRef.getDualBrainGraph = () => {
+      const base = origGraph() as { ok: true; data: Record<string, unknown> };
+      const human = base.data.human as { nodes: unknown[]; edges: unknown[] };
+      return {
+        ok: true,
+        data: {
+          ...base.data,
+          human: {
+            ...human,
+            edges: [...human.edges, { id: "dangling-edge-1", from: "doc-1", to: "missing-doc-outside-nodes" }],
+          },
+        },
+      };
+    };
+
+    const graph = await new N1KnowledgeService(f.engine, f.controlDb).getKnowledgeGraph();
+    const nodeIds = new Set(graph.nodes.map((n) => n.id));
+    expect(seenLimit).toBe(500);
+    for (const edge of graph.edges) {
+      expect(nodeIds.has(edge.from)).toBe(true);
+      expect(nodeIds.has(edge.to)).toBe(true);
+    }
+    expect(graph.edges.some((e) => e.to === "doc:missing-doc-outside-nodes")).toBe(false);
+  });
+});

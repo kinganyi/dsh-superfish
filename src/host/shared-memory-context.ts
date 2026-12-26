@@ -105,7 +105,7 @@ export function renderSharedNotesSection(
   let included = 0;
   for (const note of notes.slice(0, Math.max(0, maxCount))) {
     const line = `- 《${clean(note.title)}》：${clean(note.body)}`;
-    if (used + 1 + line.length > budget) break;
+    if (used + 1 + line.length > budget) continue;
     lines.push(line);
     used += 1 + line.length;
     included += 1;

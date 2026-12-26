@@ -173,6 +173,7 @@ export function createWave2AcpExecutionPort(
   const now = options.now ?? (() => Date.now());
   const sessions = new Map<string, AcpSessionCacheEntry>();
   const creating = new Map<string, { client: PersistentAcpClient; promise: Promise<string> }>();
+  let cacheEpoch = 0;
   /** Best-effort local release: drop the client's per-session model state, never the shared connection. */
   const releaseLocal = (entry: AcpSessionCacheEntry): void => {
     try { entry.client.releaseSession?.(entry.sessionId); } catch { /* best effort */ }
@@ -243,15 +244,22 @@ export function createWave2AcpExecutionPort(
     const obtainNewSession = async (): Promise<
       { ok: true; sessionId: string } | { ok: false; result: N1BridgePortResult }
     > => {
+      const epoch = cacheEpoch;
+      const staleAfterClear = (sid: string) => {
+        try { client.releaseSession?.(sid); } catch { /* best effort */ }
+        return { ok: false as const, result: { status: "failed" as const, confirmed: false as const, message: "ACP 会话缓存已清理，本次未投递" } };
+      };
       try {
         const inflight = cacheKey ? creating.get(cacheKey) : undefined;
         if (inflight && inflight.client === client) {
-          return { ok: true, sessionId: await inflight.promise };
+          const sid = await inflight.promise;
+          return cacheEpoch !== epoch ? staleAfterClear(sid) : { ok: true, sessionId: sid };
         }
         const promise = client.newSession(workingDir);
         if (cacheKey) creating.set(cacheKey, { client, promise });
         try {
           const sid = await promise;
+          if (cacheEpoch !== epoch) return staleAfterClear(sid);
           if (cacheKey) remember(cacheKey, { sessionId: sid, client, clientKey: client.key, lastUsedAt: now() });
           return { ok: true, sessionId: sid };
         } finally {
@@ -340,6 +348,7 @@ export function createWave2AcpExecutionPort(
   }) as Wave2AcpExecutionPort;
   acpExecutionPort.sessionCacheSize = () => sessions.size;
   acpExecutionPort.clearSessionCache = () => {
+    cacheEpoch += 1;
     for (const entry of sessions.values()) releaseLocal(entry);
     sessions.clear();
     creating.clear();

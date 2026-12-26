@@ -114,7 +114,13 @@ function buildLibraryInput(db: SqlDatabase, row: RailNoteRow): { input: LibraryI
     if (reason) throw new Error(reason);
     return { input, change: null };
   }
-  const draft: LibraryInput = { kind: "note", title: row.title, location: "会话便签", note: row.body.slice(0, 2000), environment: "会话便签" };
+  if (!isWell(row.body) || MCTRL.test(row.body)) throw new Error("便签正文含不能写入项目资料或长便签文件的字符。");
+  let preview = row.body.slice(0, 2000);
+  if (preview.length > 0) {
+    const lastUnit = preview.charCodeAt(preview.length - 1);
+    if (lastUnit >= 0xD800 && lastUnit <= 0xDBFF) preview = preview.slice(0, -1);
+  }
+  const draft: LibraryInput = { kind: "note", title: row.title, location: "会话便签", note: preview, environment: "会话便签" };
   const reason = precheckRailLibraryInput(draft);
   if (reason) throw new Error(reason);
   const written = writeRailNoteFile(db, row);
@@ -145,7 +151,22 @@ export async function syncRailNoteRow(ctx: RailNoteLinkCtx, row: RailNoteRow): P
     const out = await ctx.library.mutate({ action: "save", projectId: row.project_id, input: prepared.input });
     const id = (out as { id?: unknown } | undefined)?.id;
     if (typeof id === "string" && id) {
-      ctx.db.prepare("UPDATE sf_rail_session_notes SET library_item_id = ? WHERE note_id = ?").run(id, row.note_id);
+      try {
+        ctx.db.prepare("UPDATE sf_rail_session_notes SET library_item_id = ? WHERE note_id = ?").run(id, row.note_id);
+      } catch (backfillErr) {
+        let compensation = "";
+        try {
+          const createdItem = ctx.library!.snapshot(row.project_id!).items.find((i) => i.id === id);
+          if (createdItem && createdItem.state === "active") {
+            await ctx.library!.mutate({ action: "archive", projectId: row.project_id!, id: createdItem.id, version: createdItem.version });
+          }
+          compensation = "（刚新建但未关联上的资料已归档清理）";
+        } catch (compErr) {
+          compensation = `（刚新建未关联资料的归档清理也失败，请人工核对资料库：${compErr instanceof Error ? compErr.message : String(compErr)}）`;
+        }
+        const reasonText = backfillErr instanceof Error ? backfillErr.message : String(backfillErr);
+        return rollbackFailure(`${reasonText}${compensation}`, change);
+      }
       row.library_item_id = id;
       return { state: "synced", error: null };
     }
