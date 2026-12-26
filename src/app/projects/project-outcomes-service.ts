@@ -604,7 +604,9 @@ export class ProjectOutcomesService {
       return { status: "unavailable", items: [] };
     }
 
-    const items = rows.map((r): KrDeliveryOutcome => {
+    const items = rows.filter(r => (r.kind === "path" || r.kind === "link")
+      && ![r.target_text, r.target_url, r.abs_path, r.rel_path, r.note].some(v => /sfcred:\/\//i.test(String(v))))
+      .map((r): KrDeliveryOutcome => {
       const deliveryId = String(r.delivery_id);
       const krTitle = strOrNull(r.kr_title);
       const targetText = sanitizeText(r.target_text);
@@ -677,7 +679,8 @@ export class ProjectOutcomesService {
       return { status: "unavailable", items: [] };
     }
 
-    const items = rows.map((r): WorkMemoryOutcome => {
+    const items = rows.filter(r => ![r.title, r.body, r.tags_json].some(v => /sfcred:\/\//i.test(String(v))))
+      .map((r): WorkMemoryOutcome => {
       const scopeId = String(r.scope_id);
       // scope_id 混用项目内部 ID 与短键两种写法；只认精确相等，孤儿旧 ID 不匹配任何现存项目。
       const projectMatchBy: OutcomeProjectMatchBy = scopeId === project.projectId ? "project_id" : scopeId === project.key ? "project_key" : "foreign_key";
@@ -757,7 +760,12 @@ export class ProjectOutcomesService {
     for (const r of rows) {
       const meta = parseJsonObject(r.metadata);
       if (!meta) continue; // 单条元数据损坏不拖垮整页
-      if (meta.kind !== undefined && meta.kind !== "artifact") continue;
+      if (r.library_kind !== "artifact" || meta.kind !== undefined && meta.kind !== "artifact") continue;
+      // An old or inconsistent metadata row must not reclassify a credential or a
+      // workspace/vault reference as a delivered file. Never select sealed values.
+      if (meta.account || meta.secret || meta.sealed || meta.credentialId || meta.source === "credential"
+        || (meta.ref != null && (typeof meta.ref !== "object" || (meta.ref as { kind?: string }).kind !== "artifact"))
+        || /sfcred:\/\//i.test(String(r.metadata))) continue;
       const itemId = String(r.item_id);
       const rawTitle = typeof meta.title === "string" && meta.title.trim().length > 0 ? meta.title : itemId;
       const rawLocation = typeof meta.location === "string" && meta.location.trim().length > 0 ? meta.location.trim() : null;

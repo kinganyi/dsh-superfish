@@ -93,7 +93,13 @@ export class LibraryService {
     return project;
   }
   private sources(p: Project): Source[] {
-    const sources: Source[] = this.store.knowledge(p.projectId, p.key);
+    // knowledge() also returns personal vault rows without a project scope. Only an
+    // existing project document link can authorize resolving such a reference.
+    const linked = new Set(this.store.list(p.projectId).flatMap(({ item }) =>
+      item.kind === "document" && item.state !== "ignored" && item.ref?.kind === "vault"
+        && item.links.some(link => link?.projectId === p.projectId) ? [item.ref.id] : []));
+    const sources: Source[] = this.store.knowledge(p.projectId, p.key)
+      .filter(s => s.kind !== "vault" || linked.has(s.id));
     const roots = this.storage.listProjectRoots(p.projectId);
     for (const root of roots) {
       sources.push({ kind: root.purpose === "artifacts" ? "artifact" : "workspace", id: root.rootId,
@@ -112,6 +118,7 @@ export class LibraryService {
         location: d.absPath || d.targetUrl || d.targetText, revision: JSON.stringify([d.sha256, d.lifecycle, d.evidenceChanged]), visible: true });
     }
     return sources.filter(s => {
+      if (/sfcred:\/\//i.test(`${s.title} ${s.location}`)) return false;
       try { return !!clean(s.title, 120) && !!clean(s.location, 1500); } catch { return false; }
     });
   }
