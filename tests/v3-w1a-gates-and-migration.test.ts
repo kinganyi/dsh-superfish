@@ -78,30 +78,30 @@ describe("W1-A | Vitest inventory and executed set", () => {
 
 describe("W1-A | reviewed migration manifest", () => {
   it("checks all source filenames and distinguishes corpus row count from ceiling", () => {
-    expect(expectedCounts).toEqual({ control: 77, memory: 9, corpus: 4 });
-    expect(versions).toEqual({ control: 77, memory: 9, corpus: 5 });
-    expect(sqlTotal).toBe(90);
+    expect(expectedCounts).toEqual({ control: 78, memory: 9, corpus: 4 });
+    expect(versions).toEqual({ control: 78, memory: 9, corpus: 5 });
+    expect(sqlTotal).toBe(91);
     expect(names.corpus.map((s: string) => Number.parseInt(s, 10))).toEqual([1, 3, 4, 5]);
     checkMigrationFiles(join(root, "src", "storage", "migrations"));
     const text = readFileSync(join(root, "scripts", "build-artifact-check.mjs"), "utf8");
     expect(() => parseManifest(text.replace("control/0077_", "control/0076_"))).toThrow(/duplicate, gap or unordered/);
     expect(() => parseManifest(text.replace("corpus/0003_", "corpus/0002_"))).toThrow(/duplicate, gap or unordered/);
-    expect(() => parseManifest(text.replace("requiredMigrations.length === 90", "requiredMigrations.length === 91")))
+    expect(() => parseManifest(text.replace("requiredMigrations.length === 91", "requiredMigrations.length === 90")))
       .toThrow(/manifest length/);
   });
 });
 
 describe("W1-A | control migration rehearsal", () => {
-  it("applies exactly 0046..0077 through the CLI and reports all objects, health and zero replays", () => {
+  it("applies exactly 0046..0078 through the CLI and reports all objects, health and zero replays", () => {
     const control = cli(migration);
     expect(control.status, control.stderr).toBe(0);
     const summaries = control.stdout.split(/\r?\n/).filter(line => /^\d{4}_/.test(line));
     expect(summaries.map(line => line.split(" ")[0])).toEqual(names.control.slice(45));
-    expect(summaries).toHaveLength(32);
+    expect(summaries).toHaveLength(33);
     expect(summaries[5]).toContain("data:sf_audit");
-    expect(summaries.at(-1)).toContain("+index:uq_sf_member_active_session");
-    expect(summaries.at(-1)).toContain("-index:uq_sf_member_active_slot");
-    expect(control.stdout).toContain("PASS v45->v77 applied=32 second.applied=0 verifyMigrations=ok integrity_check=ok foreign_key_check=0 migrations=32");
+    expect(summaries.find((line: string) => line.startsWith("0077_"))).toContain("+index:uq_sf_member_active_session");
+    expect(summaries.find((line: string) => line.startsWith("0077_"))).toContain("-index:uq_sf_member_active_slot");
+    expect(control.stdout).toContain("PASS v45->v78 applied=33 second.applied=0 verifyMigrations=ok integrity_check=ok foreign_key_check=0 migrations=33");
   }, 100_000);
 
   it("rejects each targeted mutation for its own reason, proving rollback of the complete 0048 file", () => {
@@ -150,7 +150,7 @@ describe("W1-A | control migration rehearsal", () => {
       expect(wal.length).toBeGreaterThan(0);
       const valid = cli(migration, ["--copy", path]);
       expect(valid.status, valid.stderr).toBe(0);
-      expect(valid.stdout).toContain("PASS v45->v77");
+      expect(valid.stdout).toContain("PASS v45->v78");
       expect(readPragmaInt(db, "user_version")).toBe(45);
       expect(readFileSync(path).equals(before)).toBe(true);
       expect(readFileSync(`${path}-wal`).equals(wal)).toBe(true);
