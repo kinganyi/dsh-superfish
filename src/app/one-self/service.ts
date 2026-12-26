@@ -236,21 +236,28 @@ export class OneSelfService {
     const ts = this.now();
     const { reply, sourceLink } = this.preview ? this.previewBubbleReply(cleaned) : { reply: await this.turns.bubble(cleaned), sourceLink: undefined };
     let message: PortableMessageView | null = null;
-    if (settings.recordToMemory) {
-      const userMessageId = `pmsg_${randomUUID()}`;
-      const assistantMessageId = `pmsg_${randomUUID()}`;
-      this.db.prepare("INSERT INTO sf_os_portable_messages (message_id, role, text, created_at, source_json, merged_to_main, merged_at) VALUES (?, 'user', ?, ?, NULL, 0, NULL)")
-        .run(userMessageId, cleaned, ts);
-      this.db.prepare("INSERT INTO sf_os_portable_messages (message_id, role, text, created_at, source_json, merged_to_main, merged_at) VALUES (?, 'assistant', ?, ?, ?, 0, NULL)")
-        .run(assistantMessageId, reply, ts, sourceLink ? JSON.stringify(sourceLink) : null);
-      message = { messageId: assistantMessageId, role: "assistant", text: reply, createdAt: ts, mergedToMain: false, ...(sourceLink ? { sourceLink } : {}) };
-    }
     let autoMergedToMain = false;
-    if (settings.recordToMemory && !settings.keepMainChatClean) {
-      this.db.prepare("INSERT INTO sf_os_main_messages (message_id, turn_id, role, text, kind, card_id, created_at, meta_json) VALUES (?, NULL, 'assistant', ?, 'portable_auto_merge', NULL, ?, NULL)")
-        .run(`msg_${randomUUID()}`, `随身摘要：${cleaned} — ${reply}`, ts);
-      autoMergedToMain = true;
-    }
+    inImmediateTx(this.db, () => {
+      if (settings.recordToMemory) {
+        const userMessageId = `pmsg_${randomUUID()}`;
+        const assistantMessageId = `pmsg_${randomUUID()}`;
+        this.db.prepare("INSERT INTO sf_os_portable_messages (message_id, role, text, created_at, source_json, merged_to_main, merged_at) VALUES (?, 'user', ?, ?, NULL, 0, NULL)")
+          .run(userMessageId, cleaned, ts);
+        this.db.prepare("INSERT INTO sf_os_portable_messages (message_id, role, text, created_at, source_json, merged_to_main, merged_at) VALUES (?, 'assistant', ?, ?, ?, 0, NULL)")
+          .run(assistantMessageId, reply, ts, sourceLink ? JSON.stringify(sourceLink) : null);
+        if (!settings.keepMainChatClean) {
+          this.db.prepare("INSERT INTO sf_os_main_messages (message_id, turn_id, role, text, kind, card_id, created_at, meta_json) VALUES (?, NULL, 'assistant', ?, 'portable_auto_merge', NULL, ?, NULL)")
+            .run(`msg_${randomUUID()}`, `随身摘要：${cleaned} — ${reply}`, ts);
+          // Source rows were just auto-merged: mark them merged so manual merge cannot duplicate them.
+          this.db.prepare("UPDATE sf_os_portable_messages SET merged_to_main = 1, merged_at = ? WHERE message_id IN (?, ?)")
+            .run(ts, userMessageId, assistantMessageId);
+          autoMergedToMain = true;
+          message = { messageId: assistantMessageId, role: "assistant", text: reply, createdAt: ts, mergedToMain: true, ...(sourceLink ? { sourceLink } : {}) };
+        } else {
+          message = { messageId: assistantMessageId, role: "assistant", text: reply, createdAt: ts, mergedToMain: false, ...(sourceLink ? { sourceLink } : {}) };
+        }
+      }
+    });
     return { reply, message, ...(sourceLink ? { sourceLink } : {}), recorded: settings.recordToMemory, ephemeral: !settings.recordToMemory, settings, autoMergedToMain };
   }
 
@@ -266,7 +273,8 @@ export class OneSelfService {
   mergePortableToMain(input?: { messageIds?: string[] }): { merged: true; mainMessageId: string; summary: string; mergedCount: number } {
     const ids = Array.isArray(input?.messageIds) ? input!.messageIds!.filter((id): id is string => typeof id === "string") : null;
     let rows = this.db.prepare("SELECT * FROM sf_os_portable_messages WHERE merged_to_main = 0 ORDER BY seq ASC").all();
-    if (ids && ids.length > 0) rows = rows.filter((row) => ids.includes(String(row.message_id)));
+    // Explicit selection (including []) only merges the requested ids; only omitted messageIds merges all unmerged.
+    if (ids !== null) rows = rows.filter((row) => ids.includes(String(row.message_id)));
     if (rows.length === 0) throw new OneSelfError("PORTABLE_MERGE_EMPTY", "没有可并入主页的随身记录。");
     const pieces = rows.map((row) => `${String(row.role) === "user" ? "你" : "她"}：${String(row.text)}`);
     const summary = `随身摘要：${pieces.join("；")}`.slice(0, 1000);

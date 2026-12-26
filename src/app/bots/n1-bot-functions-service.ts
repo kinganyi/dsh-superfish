@@ -166,7 +166,7 @@ export class N1BotFunctionsService {
       const detail = this.engine.getFunctionDetail(brief.functionId);
       if (!detail.ok || detail.data.status !== "published") continue;
       const current = detail.data.revisions?.find((r) => r.revisionId === detail.data.currentRevisionId);
-      if (current && current.status !== "published") continue;
+      if (!current || current.status !== "published") continue;
       out.push({
         functionId: brief.functionId,
         slug: brief.slug,
@@ -268,8 +268,9 @@ export class N1BotFunctionsService {
       throw new N1BotError("PUBLISH_CONFIRM_REQUIRED", "发布职能属于人工确认门：请核对验收口径与等级并勾选确认后再发布", 400);
     }
     const functionId = this.requireId(input.functionId, "INVALID_FUNCTION_ID", "职能标识不能为空");
-    const detail = unwrap(this.engine.getFunctionDetail(functionId));
     const raw = String(input.revision ?? "").trim();
+    if (!raw) throw new N1BotError("INVALID_REVISION", "请提供要发布的修订号", 400);
+    const detail = unwrap(this.engine.getFunctionDetail(functionId));
     const rev = detail.revisions?.find((r) => r.revisionId === raw)
       ?? detail.revisions?.find((r) => String(r.revision) === raw);
     if (!rev) throw new N1BotError("REVISION_NOT_FOUND", `未找到该职能的修订：${raw || "（空）"}`, 404);

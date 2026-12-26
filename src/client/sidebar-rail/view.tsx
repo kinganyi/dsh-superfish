@@ -30,10 +30,12 @@ function SessionGate({
   store,
   state,
   listSessionOptions,
+  compact = false,
 }: {
   store: SidebarRailStore;
   state: SidebarRailState;
   listSessionOptions?: () => Promise<RailSessionOption[]>;
+  compact?: boolean;
 }) {
   const [value, setValue] = useState("");
   const [selectedUid, setSelectedUid] = useState("");
@@ -61,6 +63,25 @@ function SessionGate({
     );
     return () => { active = false; };
   }, [listSessionOptions, reloadToken]);
+
+  if (compact) {
+    return (
+      <div className="sfr-row sfr-session-gate sfr-session-switch">
+        <select aria-label="选择要查看的会话" value={selectedUid}
+          onChange={event => setSelectedUid(event.target.value)}>
+          <option value="">切换要查看的会话…</option>
+          {options.map(option => (
+            <option key={option.sessionUid} value={option.sessionUid}>{sessionOptionLabel(option)}</option>
+          ))}
+        </select>
+        <button type="button" disabled={!selectedUid || selectedUid === state.sessionUid}
+          onClick={() => { const next = selectedUid; setSelectedUid(""); void store.setSessionUid(next); }}>打开这个会话</button>
+        <button type="button" disabled={state.contextLoading} onClick={() => void store.refreshAll()}>刷新上下文</button>
+        {optionsLoading && <span className="sfr-muted">正在读取可选会话…</span>}
+        {optionsError && <button type="button" onClick={() => setReloadToken(token => token + 1)}>重新读取会话列表</button>}
+      </div>
+    );
+  }
 
   return (
     <div className="sfr-card sfr-session-gate">
@@ -187,7 +208,8 @@ export function SidebarRailView({ store, sessionCandidate, insertDraft, listSess
         <h2 className="sfr-title">SuperFish 项目助手</h2>
         {state.context && <span className="sfr-muted">{state.context.sessionTitle} · {state.context.projectName ?? "未归属项目"}</span>}
       </div>
-      {!ready && <SessionGate store={store} state={state} listSessionOptions={listSessionOptions} />}
+      <SessionGate store={store} state={state} listSessionOptions={listSessionOptions} compact={ready} />
+      {ready && state.contextError && <p className="sfr-error">{state.contextError}</p>}
       {ready && (
         <>
           <PartnerCard store={store} state={state} />

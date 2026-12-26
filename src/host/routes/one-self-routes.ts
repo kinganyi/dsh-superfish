@@ -109,7 +109,10 @@ export async function tryHandleOneSelfRoute(runtime: Sample3Runtime, rctx: Route
         case "/home/overview": return sendOk(rctx, runtime.oneSelf.getOverview());
         case "/home/inbox": return sendOk(rctx, runtime.oneSelf.getInbox(sp.get("kind")));
         case "/home/chat": return sendOk(rctx, runtime.oneSelf.getChat(sp.get("turnId")));
-        case "/home/chat/stream": return sendOk(rctx, runtime.oneSelf.readStream(str(sp.get("turnId")), Number(sp.get("after") ?? 0)));
+        case "/home/chat/stream": {
+          const afterN = Number(sp.get("after") ?? 0);
+          return sendOk(rctx, runtime.oneSelf.readStream(str(sp.get("turnId")), Number.isFinite(afterN) && afterN >= 0 ? Math.floor(afterN) : 0));
+        }
         case "/home/companion-bubble": return sendOk(rctx, runtime.oneSelf.getCompanionBubbleView());
         case "/home/portable-history": return sendOk(rctx, runtime.oneSelf.getPortableHistory(sp.get("q")));
         case "/home/portrait-manifest": return sendOk(rctx, runtime.oneSelf.getPortraitManifest());
@@ -162,8 +165,12 @@ export async function tryHandleOneSelfRoute(runtime: Sample3Runtime, rctx: Route
       case "/home/companion-bubble/settings":
         return sendOk(rctx, runtime.oneSelf.setBubbleSettings({ keepMainChatClean: body.keepMainChatClean, recordToMemory: body.recordToMemory }));
       case "/home/portable-history/merge-to-main": {
-        const messageIds = Array.isArray(body.messageIds) ? (body.messageIds as string[]) : undefined;
-        return sendOk(rctx, runtime.oneSelf.mergePortableToMain(messageIds ? { messageIds } : undefined));
+        if (body.messageIds !== undefined && !Array.isArray(body.messageIds)) {
+          throw new OneSelfError("PORTABLE_MERGE_IDS_INVALID", "messageIds 必须是数组。", 400);
+        }
+        const messageIds = Array.isArray(body.messageIds)
+          ? body.messageIds.filter((id): id is string => typeof id === "string") : undefined;
+        return sendOk(rctx, runtime.oneSelf.mergePortableToMain(messageIds !== undefined ? { messageIds } : undefined));
       }
       case "/home/producers/reflect":
         return sendOk(rctx, runtime.oneSelf.reflect({ quote: body.quote, message: body.message, messageId: body.messageId }));
@@ -208,7 +215,7 @@ let lastRuntime: Sample3Runtime | null = null;
 export interface CreateSample3RuntimeArgs extends Sample3RouteOptions { readonly db: SqlDatabase; readonly dataDir: string; }
 
 export function createSample3RuntimeForRoutes(options: CreateSample3RuntimeArgs): Sample3Runtime {
-  const preview = options.preview !== false && seededPreview.get(options.db) === options.dataDir;
+  const preview = (options.preview === undefined || options.preview === true) && seededPreview.get(options.db) === options.dataDir;
   const runtime = createSample3Runtime({ ...options, preview, verifyOwner: owner => issuedOwners.has(owner) });
   lastRuntime = runtime;
   return runtime;

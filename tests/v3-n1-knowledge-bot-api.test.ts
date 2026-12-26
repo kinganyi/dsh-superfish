@@ -621,3 +621,31 @@ describe("n1 knowledge PM-H2 guards: provenance existence and review action whit
     expect(graph.edges.some((e) => e.to === "doc:missing-doc-outside-nodes")).toBe(false);
   });
 });
+
+
+describe("G7 Codex BE forget scope and truncation guards", () => {
+  it("forgetBotMemory only erases active bot-owned memories regardless of list window, blocks cross-bot/project and blank ids", async () => {
+    const f = fixture();
+    f.memories.set("mem-bot2", memory("mem-bot2", "bot", "bot-2", "另一伙伴"));
+    f.memories.set("mem-own-deep", memory("mem-own-deep", "bot", "bot-1", "本BOT"));
+    const svc = new N1BotOverviewService(f.engine, f.controlDb);
+    await expect(svc.forgetBotMemory("", "mem-own")).rejects.toMatchObject({ status: 400, code: "INVALID_BOT_ID" });
+    await expect(svc.forgetBotMemory("bot-1", "")).rejects.toMatchObject({ status: 400, code: "INVALID_MEMORY_ID" });
+    await expect(svc.forgetBotMemory("bot-1", "mem-bot2")).rejects.toMatchObject({ status: 404, code: "BOT_MEMORY_NOT_FOUND" });
+    await expect(svc.forgetBotMemory("bot-1", "mem-project")).rejects.toMatchObject({ status: 404, code: "BOT_MEMORY_NOT_FOUND" });
+    // Fixture listBotSharedMemories only returns mem-own, proving O(1) getMemoryDetail lookup instead of 200-cap list scan.
+    await svc.forgetBotMemory("bot-1", "mem-own-deep");
+    expect(f.forgetCalls).toContainEqual(expect.objectContaining({ id: "mem-own-deep" }));
+  });
+
+  it("getBotMemoryBuckets reports longTermTruncated when own memory list reaches 200", async () => {
+    const f0 = fixture();
+    const b0 = await new N1BotOverviewService(f0.engine, f0.controlDb).getBotMemoryBuckets("bot-1");
+    expect(b0.longTermTruncated).toBe(false);
+    const f = fixture();
+    (f.engine as Record<string, unknown>).listBotSharedMemories = () => ({ ok: true, data: Array.from({ length: 200 }, (_, i) => memory(`m-${i}`, "bot", "bot-1", "B")) });
+    const b = await new N1BotOverviewService(f.engine, f.controlDb).getBotMemoryBuckets("bot-1");
+    expect(b.longTerm).toHaveLength(200);
+    expect(b.longTermTruncated).toBe(true);
+  });
+});

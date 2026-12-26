@@ -526,3 +526,43 @@ describe("resolveSessions 后备分支", () => {
     expect(resolveSessions(neither)).toBeUndefined();
   });
 });
+
+
+describe("SidebarRailView bound session switcher and NewNoteForm double-click guard", () => {
+  it("bound state still renders session switcher dropdown to switch session and refresh context", async () => {
+    const m = makeRailMocks();
+    m.getContext.mockImplementation(async (uid: string) => ({ ...railContext, sessionUid: uid, sessionTitle: uid === "ses_2" ? "方案评审" : "周报整理" }));
+    const store = createSidebarRailStore(m as unknown as RailClient);
+    render(<SidebarRailView store={store} listSessionOptions={vi.fn(async () => [OPTION_1, OPTION_2])} />);
+    await act(async () => { await store.setSessionUid("ses_1"); });
+    const refreshBtn = await screen.findByRole("button", { name: "刷新上下文" }) as HTMLButtonElement;
+    expect(refreshBtn).toBeTruthy();
+    const select = screen.getByLabelText("选择要查看的会话") as HTMLSelectElement;
+    await waitFor(() => expect(select.options.length).toBe(3));
+    fireEvent.change(select, { target: { value: "ses_2" } });
+    fireEvent.click(screen.getByRole("button", { name: "打开这个会话" }));
+    await waitFor(() => expect(store.getState().sessionUid).toBe("ses_2"));
+    await waitFor(() => expect(store.getState().context?.sessionTitle).toBe("方案评审"));
+    fireEvent.click(screen.getByRole("button", { name: "刷新上下文" }));
+    await waitFor(() => expect((m.getContext as any).mock.calls.filter((c: unknown[]) => c[0] === "ses_2").length).toBeGreaterThanOrEqual(2));
+  });
+
+  it("NewNoteForm double-click only submits one create request and disables save button while busy", async () => {
+    const m = makeRailMocks();
+    m.getContext.mockImplementation(async (uid: string) => ({ ...railContext, sessionUid: uid }));
+    let releaseCreate!: (v: unknown) => void;
+    (m as any).createNote = vi.fn(() => new Promise(resolve => { releaseCreate = resolve; }));
+    const store = createSidebarRailStore(m as unknown as RailClient);
+    render(<SidebarRailView store={store} />);
+    await act(async () => { await store.setSessionUid("ses_1"); });
+    fireEvent.click(await screen.findByRole("button", { name: /^便签/ }));
+    fireEvent.click(screen.getByRole("button", { name: "+ 新建便签" }));
+    fireEvent.change(screen.getByLabelText("新便签正文"), { target: { value: "连点只建一条" } });
+    const saveBtn = screen.getByRole("button", { name: "保存新便签" }) as HTMLButtonElement;
+    fireEvent.click(saveBtn);
+    fireEvent.click(screen.getByRole("button", { name: "保存中…" }));
+    expect((m as any).createNote).toHaveBeenCalledTimes(1);
+    await act(async () => { releaseCreate({ noteId: "n-1", sessionUid: "ses_1", projectId: null, title: "", body: "连点只建一条", color: "yellow", pinned: false, done: false, shareWithBot: false, libraryItemId: null, librarySync: null, baseRevision: 1, deletedAt: null, lastSentAt: null, lastSentStatus: null, createdAt: "2026-12-27T00:00:00Z", updatedAt: "2026-12-27T00:00:00Z", sourceSessionTitle: null }); });
+    await waitFor(() => expect(screen.queryByLabelText("新便签正文")).toBeNull());
+  });
+});

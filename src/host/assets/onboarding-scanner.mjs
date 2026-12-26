@@ -8,13 +8,23 @@
  * Usage as a worker_threads worker: workerData = { rootDir, batchSize? }.
  * Usage as a function: const r = await scanOnboardingSessions(rootDir, { onBatch }).
  */
-import { createReadStream, readFileSync, readdirSync } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { createReadStream, readFileSync, readdirSync, statSync } from "node:fs";
+import { basename, join, relative } from "node:path";
 import { createInterface } from "node:readline";
 import { parentPort, workerData } from "node:worker_threads";
 import { zstdDecompressSync } from "node:zlib";
 
 const LOOP_MARKER = "sf-companion-tool-loop";
+const SKIP_DIR_NAMES = new Set([".git", ".ssh", ".aws", ".gnupg", "node_modules", "__pycache__"]);
+const SENSITIVE_FILE_RE = /(?:^\.|secret|credential|password|passwd|token)/i;
+
+// Hard memory ceilings: this scanner can be called directly inside the host main process.
+const MAX_COMPRESSED_BYTES = 64 * 1024 * 1024;
+const MAX_DECOMPRESSED_BYTES = 64 * 1024 * 1024;
+const MAX_PLAIN_BYTES = 32 * 1024 * 1024;
+const MAX_LINES_PER_FILE = 50000;
+const MAX_WALK_FILES = 20000;
+const KEYWORD_SAMPLE_LIMIT = 40;
 
 function isSessionFile(name) {
   const lower = String(name).toLowerCase();
@@ -34,12 +44,19 @@ function stripSessionFileSuffix(file) {
 function listSessionFiles(rootDir) {
   const out = [];
   const walk = (dir) => {
+    if (out.length >= MAX_WALK_FILES) return;
     let entries;
     try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
     for (const entry of entries) {
-      const full = join(dir, entry.name);
-      if (entry.isDirectory()) { walk(full); continue; }
-      if (entry.isFile() && isSessionFile(entry.name)) out.push(full);
+      if (out.length >= MAX_WALK_FILES) break;
+      if (entry.isSymbolicLink()) continue;
+      if (entry.isDirectory()) {
+        if (entry.name.startsWith(".") || SKIP_DIR_NAMES.has(entry.name.toLowerCase())) continue;
+        walk(join(dir, entry.name));
+        continue;
+      }
+      if (!entry.isFile() || !isSessionFile(entry.name) || SENSITIVE_FILE_RE.test(entry.name)) continue;
+      out.push(join(dir, entry.name));
     }
   };
   walk(rootDir);
@@ -63,11 +80,15 @@ function isSubagentRecord(obj) {
 export function redactSnippet(text) {
   let out = String(text ?? "");
   let count = 0;
-  out = out.replace(/((?:api[ _-]?key|token|password|passwd|secret)\s*[=:：]\s*)([^\s，。;；]+)/gi, (_m, a) => {
-    count += 1;
-    return `${a}〔已脱敏:credential〕`;
-  });
-  out = out.replace(/(Authorization\s*:\s*Bearer\s+)([^\s，。;；]+)/gi, (_m, a) => {
+  // Supports unquoted and quoted keys/values (e.g. password=abc, "password":"abc", 'token': 'abc') and stays idempotent.
+  out = out.replace(/((?:["']?(?:api[ _-]?key|access[ _-]?token|refresh[ _-]?token|token|password|passwd|secret)["']?\s*[=:：]\s*["']?))([^"'\s，。;；}]+)(["']?)/gi,
+    (m, prefix, secret, closeQ) => {
+      if (String(secret).startsWith("〔已脱敏")) return m;
+      count += 1;
+      return `${prefix}〔已脱敏:credential〕${closeQ}`;
+    });
+  out = out.replace(/(Authorization\s*:\s*Bearer\s+)([^\s，。;；]+)/gi, (_m, a, val) => {
+    if (String(val).startsWith("〔已脱敏")) return _m;
     count += 1;
     return `${a}〔已脱敏:bearer〕`;
   });
@@ -135,104 +156,130 @@ function buildBubbles(sessions) {
   return bubbles;
 }
 
-async function readLines(file) {
+async function readBoundedLines(file) {
+  let st;
+  try { st = statSync(file); } catch { return { status: "unreadable", lines: [] }; }
   if (isCompressedSessionFile(file)) {
+    if (st.size > MAX_COMPRESSED_BYTES) return { status: "too_large", lines: [] };
     try {
-      const buf = zstdDecompressSync(readFileSync(file));
-      return String(buf).split(/\r?\n/);
-    } catch { return []; }
+      const buf = zstdDecompressSync(readFileSync(file), { maxOutputLength: MAX_DECOMPRESSED_BYTES });
+      const all = String(buf).split(/\r?\n/);
+      return { status: "ok", lines: all.slice(0, MAX_LINES_PER_FILE) };
+    } catch { return { status: "unreadable", lines: [] }; }
   }
   const input = createReadStream(file, { encoding: "utf8", highWaterMark: 64 * 1024 });
-  const rl = createInterface({ input, crlfDelay: Infinity });
   const lines = [];
-  for await (const line of rl) lines.push(line);
-  return lines;
+  try {
+    const rl = createInterface({ input, crlfDelay: Infinity });
+    let bytes = 0;
+    for await (const line of rl) {
+      bytes += line.length + 1;
+      lines.push(line);
+      if (bytes >= MAX_PLAIN_BYTES || lines.length >= MAX_LINES_PER_FILE) {
+        rl.close();
+        break;
+      }
+    }
+    return { status: "ok", lines };
+  } catch {
+    return { status: "unreadable", lines: [] };
+  } finally {
+    input.destroy();
+  }
 }
 
-async function quickTotalMain(files) {
-  let total = 0;
-  for (const file of files) {
-    if (basename(file).includes(LOOP_MARKER)) continue;
-    let lines;
-    try { lines = await readLines(file); } catch { continue; }
-    let sub = false;
-    let title = "";
-    for (const line of lines.slice(0, 30)) {
-      const o = safeJson(line);
-      if (!o) continue;
-      const item = unpack(o);
-      title ||= item.title;
-      if (item.sub) { sub = true; break; }
-    }
-    if (!sub && title.includes(LOOP_MARKER)) continue;
-    if (!sub) total += 1;
+function fallbackSessionId(file, rootDir) {
+  const rel = relative(rootDir, file).replace(/\\/g, "/");
+  const clean = rel.replace(/(?:\.jsonl)?\.(?:zstd|zst)$/i, "").replace(/\.jsonl$/i, "")
+    .replace(/[^a-zA-Z0-9一-龥_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 80);
+  return clean || stripSessionFileSuffix(file);
+}
+
+async function summarizeFile(file, rootDir) {
+  const r = await readBoundedLines(file);
+  const lineLength = r.lines.length;
+  if (r.status !== "ok") {
+    return { kind: r.status, file, lineLength: 0, redactedCount: 0, session: null };
   }
-  return total;
+  let title = "";
+  let metaSessionId = "";
+  let metaFolder = "";
+  let sub = false;
+  let firstUser = "";
+  let firstAnyText = "";
+  const sampleTexts = [];
+  let textRedacted = 0;
+  for (const line of r.lines) {
+    if (!line || !line.trim()) continue;
+    const o = safeJson(line);
+    if (!o) continue;
+    const item = unpack(o);
+    title ||= item.title;
+    metaSessionId ||= item.id;
+    metaFolder ||= item.folder;
+    if (item.sub) sub = true;
+    if (item.message) {
+      if (!firstAnyText) firstAnyText = item.message;
+      if (item.human && !firstUser) firstUser = item.message;
+      if (sampleTexts.length < KEYWORD_SAMPLE_LIMIT) sampleTexts.push(item.message.slice(0, 1500));
+      textRedacted += redactSnippet(item.message).count;
+    }
+  }
+  const p = file.replace(/\\/g, "/");
+  const parts = p.split("/");
+  const folder = metaFolder || (parts.length >= 2 ? parts[parts.length - 2] : "");
+  const loopFile = basename(file).includes(LOOP_MARKER);
+  if (sub) return { kind: "subagent", file, lineLength, redactedCount: 0, session: null };
+  if (loopFile || title.includes(LOOP_MARKER)) return { kind: "loop", file, lineLength, redactedCount: 0, session: null };
+  if (!firstAnyText && !title && !metaSessionId) return { kind: "empty", file, lineLength, redactedCount: 0, session: null };
+  const excerpt = firstUser || firstAnyText || "";
+  const safeExcerpt = redactSnippet(excerpt);
+  const safeTitle = redactSnippet(title || stripSessionFileSuffix(file));
+  const safeFolder = redactSnippet(folder);
+  const redactedCount = textRedacted + safeTitle.count + safeFolder.count;
+  const keywords = keywordTokens(`${safeTitle.text} ${sampleTexts.join(" ")}`);
+  return {
+    kind: "main", file, lineLength, redactedCount,
+    session: {
+      sessionId: metaSessionId || fallbackSessionId(file, rootDir),
+      title: safeTitle.text,
+      folder: safeFolder.text,
+      keywords,
+      excerpt: safeExcerpt.text.slice(0, 240),
+    },
+  };
 }
 
 /**
- * Stream all .jsonl session files under rootDir and return the scan snapshot.
+ * Stream all session files under rootDir with bounded per-file memory and return the scan snapshot.
  * @param {string} rootDir
  * @param {{ batchSize?: number, batchDelayMs?: number, onBatch?: (snapshot: object) => void }} [options]
  */
 export async function scanOnboardingSessions(rootDir, options = {}) {
   const files = listSessionFiles(rootDir);
-  const totalMainCount = await quickTotalMain(files);
   const batchSize = Number(options.batchSize) > 0 ? Number(options.batchSize) : 4;
+  const summaries = [];
+  for (const file of files) summaries.push(await summarizeFile(file, rootDir));
+
+  const totalMainCount = summaries.filter((s) => s.kind === "main").length;
+  const skippedSubagentCount = summaries.filter((s) => s.kind === "subagent").length;
+  const skippedLoopCount = summaries.filter((s) => s.kind === "loop").length;
+  const skippedUnreadableCount = summaries.filter((s) => s.kind === "unreadable").length;
+  const skippedTooLargeCount = summaries.filter((s) => s.kind === "too_large").length;
+
   const sessions = [];
   let scannedMainCount = 0;
-  let skippedSubagentCount = 0;
-  let skippedLoopCount = 0;
   let redactedCount = 0;
   let totalRecordCount = 0;
   let filteredRecordCount = 0;
 
-  for (const file of files) {
-    let lines;
-    try { lines = await readLines(file); } catch { continue; }
-    totalRecordCount += lines.length;
-    let title = "";
-    let metaSessionId = "";
-    let metaFolder = "";
-    let sub = false;
-    const texts = [];
-    let firstUser = "";
-    for (const line of lines) {
-      if (!line || !line.trim()) continue;
-      const o = safeJson(line);
-      if (!o) continue;
-      const item = unpack(o);
-      title ||= item.title;
-      metaSessionId ||= item.id;
-      metaFolder ||= item.folder;
-      if (item.sub) sub = true;
-      if (item.message) {
-        texts.push(item.message);
-        if (item.human) firstUser ||= item.message;
-      }
-    }
-    const p = file.replace(/\\/g, "/");
-    const parts = p.split("/");
-    const folder = metaFolder || (parts.length >= 2 ? parts[parts.length - 2] : "");
-    const loopFile = basename(file).includes(LOOP_MARKER);
-    if (sub) { skippedSubagentCount += 1; filteredRecordCount += lines.length; continue; }
-    if (loopFile || title.includes(LOOP_MARKER)) { skippedLoopCount += 1; filteredRecordCount += lines.length; continue; }
-    if (!texts.length && !title && !metaSessionId) continue;
+  for (const s of summaries) {
+    if (s.kind !== "subagent" && s.kind !== "loop" && s.kind !== "main") continue;
+    totalRecordCount += s.lineLength;
+    if (s.kind === "subagent" || s.kind === "loop") { filteredRecordCount += s.lineLength; continue; }
     scannedMainCount += 1;
-    const excerpt = firstUser || texts[0] || "";
-    for (const t of texts) redactedCount += redactSnippet(t).count;
-    const red = redactSnippet(excerpt);
-    const safeTitle = redactSnippet(title || stripSessionFileSuffix(file));
-    const safeFolder = redactSnippet(folder);
-    redactedCount += safeTitle.count + safeFolder.count;
-    const keywords = keywordTokens(`${safeTitle.text} ${texts.join(" ")}`);
-    sessions.push({
-      sessionId: metaSessionId || basename(dirname(file)),
-      title: safeTitle.text,
-      folder: safeFolder.text,
-      keywords,
-      excerpt: red.text.slice(0, 240),
-    });
+    redactedCount += s.redactedCount;
+    sessions.push(s.session);
     if (scannedMainCount % batchSize === 0 || scannedMainCount === totalMainCount) {
       const snapshot = {
         scannedMainCount,
@@ -250,7 +297,7 @@ export async function scanOnboardingSessions(rootDir, options = {}) {
   }
 
   const ratio = totalRecordCount > 0 ? Math.round((filteredRecordCount / totalRecordCount) * 100) : 0;
-  const result = {
+  return {
     totalFiles: files.length,
     totalMainCount,
     scannedMainCount,
@@ -263,8 +310,9 @@ export async function scanOnboardingSessions(rootDir, options = {}) {
     filteredRecordCount,
     filteredPercentText: `${ratio}%`,
     filterBasis: "records",
+    skippedUnreadableCount,
+    skippedTooLargeCount,
   };
-  return result;
 }
 
 if (parentPort && workerData && typeof workerData.rootDir === "string") {

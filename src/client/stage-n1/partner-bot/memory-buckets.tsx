@@ -185,10 +185,11 @@ export function MemoryBucketsSection({ botId, client, onForgetMemory, onMemoryCh
       <div className="n1e-block">
         <h4 className="n1e-subtitle">自身长期记忆 <span className="n1e-count">{data.longTerm.length} 条</span></h4>
         {data.longTerm.length > 0 ? <BucketItems items={data.longTerm} forget={forget} /> : <p className="n1e-empty">还没有自身长期记忆。</p>}
+        {data.longTermTruncated && <p className="n1e-note">自身长期记忆已达到单次读取上限（200 条），可能还有未显示的条目。</p>}
       </div>
       <div className="n1e-block">
         <h4 className="n1e-subtitle">参与项目的共享记忆</h4>
-        <BucketGroups groups={data.projectShared} emptyText="还没有参与任何项目，暂无共享记忆。" shared forget={forget} />
+        <BucketGroups groups={data.projectShared} emptyText="还没有参与任何项目，暂无共享记忆。" />
         {data.truncated && <p className="n1e-note">项目共享记忆超出单次读取上限，当前只展示已读到的部分。</p>}
       </div>
       <div className="n1e-block">

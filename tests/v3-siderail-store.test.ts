@@ -341,3 +341,97 @@ describe("G5b Codex review race and resilience guards", () => {
     expect(store.getState().context?.mountedFunctions.map(f => f.functionId)).toEqual(["f-new"]);
   });
 });
+
+
+describe("G5b-notes Codex review store-notes safety guards", () => {
+  it("saveNote keeps keystrokes typed during save flight and refreshes baseRevision for next save", async () => {
+    const { m, store } = await setup();
+    const hold = deferred<RailNoteDto>();
+    m.updateNote.mockReturnValueOnce(hold.promise);
+    store.editNoteLocal("n1", { body: "第一版输入" });
+    const saving = store.saveNote("n1");
+    store.editNoteLocal("n1", { body: "保存途中新打的字" });
+    hold.resolve(note({ body: "第一版输入", baseRevision: 2 }));
+    await saving;
+    let s = store.getState().notes;
+    expect(s.drafts.n1?.body).toBe("保存途中新打的字");
+    expect(s.dirtyIds).toContain("n1");
+    expect(s.items[0].baseRevision).toBe(2);
+    expect(s.savingIds).not.toContain("n1");
+
+    m.updateNote.mockResolvedValueOnce(note({ body: "保存途中新打的字", baseRevision: 3 }));
+    await store.saveNote("n1");
+    expect(m.updateNote).toHaveBeenLastCalledWith("n1", { baseRevision: 2, patch: expect.objectContaining({ body: "保存途中新打的字" }) });
+    s = store.getState().notes;
+    expect(s.drafts.n1).toBeUndefined();
+    expect(s.dirtyIds).not.toContain("n1");
+  });
+
+  it("scope loadNotes preserves unsaved drafts while explicit reloadNotes discards them", async () => {
+    const { m, store } = await setup();
+    store.editNoteLocal("n1", { body: "切换范围也不能丢的草稿" });
+    m.listNotes.mockResolvedValue({ items: [note()], total: 1 });
+    await store.setNotesScope("project");
+    expect(store.getState().notes.drafts.n1?.body).toBe("切换范围也不能丢的草稿");
+    expect(store.getState().notes.dirtyIds).toContain("n1");
+    await store.reloadNotes();
+    expect(store.getState().notes.drafts).toEqual({});
+    expect(store.getState().notes.dirtyIds).toEqual([]);
+  });
+
+  it("saveNote refuses to save over an unresolved conflict and validates baseRevision", async () => {
+    const { m, store } = await setup();
+    m.updateNote.mockRejectedValueOnce(Object.assign(new Error("版本冲突"), { status: 409 }));
+    store.editNoteLocal("n1", { body: "本地冲突稿" });
+    await store.saveNote("n1");
+    expect(store.getState().notes.conflictIds).toContain("n1");
+    m.updateNote.mockClear();
+    await store.saveNote("n1");
+    expect(m.updateNote).not.toHaveBeenCalled();
+    expect(store.getState().notes.drafts.n1?.body).toBe("本地冲突稿");
+  });
+
+  it("sendNote concurrent with saveNote never invalidates save result or hijacks baseRevision", async () => {
+    const { m, store } = await setup();
+    const saveHold = deferred<RailNoteDto>();
+    const sendHold = deferred<{ note: RailNoteDto; receipt: { state: "queued"; message: string; targetSessionUid: string } }>();
+    m.updateNote.mockReturnValueOnce(saveHold.promise);
+    m.sendNote.mockReturnValueOnce(sendHold.promise);
+    store.editNoteLocal("n1", { body: "并发保存正文" });
+    const sp = store.saveNote("n1");
+    const ep = store.sendNote("n1");
+    sendHold.resolve({ note: note({ baseRevision: 99, lastSentAt: TS, lastSentStatus: "queued" }), receipt: { state: "queued", message: "已投递到会话队列", targetSessionUid: "s1" } });
+    await ep;
+    expect(store.getState().notes.items[0].baseRevision).toBe(1);
+    saveHold.resolve(note({ body: "并发保存正文", baseRevision: 2 }));
+    await sp;
+    const s = store.getState().notes;
+    expect(s.items[0].baseRevision).toBe(2);
+    expect(s.drafts.n1).toBeUndefined();
+    expect(s.savingIds).not.toContain("n1");
+  });
+
+  it("createNote and saveNote block concurrent re-entry to prevent duplicate rows and double-save 409", async () => {
+    const { m, store } = await setup();
+    const cHold = deferred<RailNoteDto>();
+    m.createNote.mockReturnValueOnce(cHold.promise);
+    const p1 = store.createNote({ body: "只建一张" });
+    const p2 = store.createNote({ body: "只建一张" });
+    expect(m.createNote).toHaveBeenCalledTimes(1);
+    cHold.resolve(note({ noteId: "n-only", body: "只建一张" }));
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(r1?.noteId).toBe("n-only");
+    expect(r2).toBeNull();
+    expect(store.getState().notes.items.filter(i => i.noteId === "n-only")).toHaveLength(1);
+
+    const sHold = deferred<RailNoteDto>();
+    m.updateNote.mockReturnValueOnce(sHold.promise);
+    store.editNoteLocal("n1", { body: "只存一次" });
+    const sp1 = store.saveNote("n1");
+    const sp2 = store.saveNote("n1");
+    expect(m.updateNote).toHaveBeenCalledTimes(1);
+    sHold.resolve(note({ body: "只存一次", baseRevision: 2 }));
+    await Promise.all([sp1, sp2]);
+    expect(store.getState().notes.savingIds).toEqual([]);
+  });
+});

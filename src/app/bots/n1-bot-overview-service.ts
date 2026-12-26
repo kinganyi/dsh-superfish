@@ -221,14 +221,16 @@ export class N1BotOverviewService implements BotPageApiClient {
     const ids = this.botProjectIds(id);
     const scan = this.projectMemoryScan();
     const projectShared = scan.memories.filter((memory) => ids.has(memory.scopeId));
+    const longTermRows = unwrap(this.engine.listBotSharedMemories(id, 200));
     return {
       botId: id,
-      longTerm: unwrap(this.engine.listBotSharedMemories(id, 200)).map((memory) => this.bucketItem(memory)),
+      longTerm: longTermRows.map((memory) => this.bucketItem(memory)),
       projectShared: this.bucketGroups(ids, projectShared),
       projectPersonal: this.bucketGroups(ids, []),
       personalMemoryModelSupported: false,
       personalMemoryModelNote: "当前记忆库尚未区分项目内个人记忆与全员共享记忆，项目内记忆统一归入上方共享记忆展示",
       truncated: scan.truncated,
+      longTermTruncated: longTermRows.length >= 200,
       countNote: "统计口径：listMemories(scopeKind='project') 按 8 个 kind 各 200 条 + 全量 200 条按 entryId 去重，再只保留该 BOT 活跃参与项目的 scopeId 记录（引擎不支持 scopeId 过滤）；truncated=true 表示有查询达到 200 条上限，可能未覆盖全部。",
     };
   }
@@ -342,8 +344,13 @@ export class N1BotOverviewService implements BotPageApiClient {
   ): Promise<void> {
     const id = clean(botId);
     const entryId = clean(memoryId);
-    const ownMemories = unwrap(this.engine.listBotSharedMemories(id, 200));
-    if (!ownMemories.some((memory) => memory.entryId === entryId)) {
+    if (!id) throw new N1BotError("INVALID_BOT_ID", "BOT 标识不能为空", 400);
+    if (!entryId) throw new N1BotError("INVALID_MEMORY_ID", "记忆标识不能为空", 400);
+    // Permanent forget is restricted to the selected BOT's own active memories (scope_kind='bot', scope_id=botId),
+    // matching bucket ① without a 200-row lookup cap. Project shared memories are never globally erased from a BOT page.
+    const detail = this.engine.getMemoryDetail(entryId);
+    const memory = detail.ok && detail.data ? detail.data : undefined;
+    if (!memory || memory.scopeKind !== "bot" || memory.scopeId !== id || memory.status !== "active") {
       throw new N1BotError("BOT_MEMORY_NOT_FOUND", "该记忆不属于当前 BOT", 404);
     }
     unwrap(this.engine.forgetMemory(entryId, "伙伴 BOT 页发起遗忘", actorId, {

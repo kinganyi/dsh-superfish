@@ -202,11 +202,14 @@ export class IngestBatchService {
         disposition = "ledger_only";
       } else {
         try {
-          if (item.kind === "material") this.ports.vaultMeta?.clear(id);
           const out = await port(id, { runId, batchToken, actor, expected: meta! });
           disposition = out === undefined || out === true || (typeof out === "object" && out?.ok === true) ? "revoked" : "failed";
         } catch {
           disposition = "failed";
+        }
+        if (disposition === "revoked" && item.kind === "material") {
+          // Only clear index metadata AFTER the downstream document is confirmed revoked; failed port calls leave it intact.
+          try { this.ports.vaultMeta?.clear(id); } catch { /* downstream is already revoked; never re-revoke on metadata cleanup */ }
         }
         if (disposition === "failed") failedRefIds.push(id);
       }

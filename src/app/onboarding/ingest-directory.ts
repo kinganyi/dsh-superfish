@@ -83,12 +83,22 @@ export function resolveIngestDirectory(dataDir: string, directoryName?: string |
   return candidate;
 }
 
-function walkFiles(rootDir: string): string[] {
+function walkFiles(rootDir: string): { files: string[]; unreadableDirs: string[]; truncatedByCount: boolean } {
   const out: string[] = [];
+  const unreadableDirs: string[] = [];
+  const MAX_WALK_ENTRIES = 5000;
+  let truncatedByCount = false;
   const walk = (dir: string): void => {
+    if (out.length >= MAX_WALK_ENTRIES) { truncatedByCount = true; return; }
     let entries;
-    try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    try { entries = readdirSync(dir, { withFileTypes: true }); }
+    catch {
+      if (dir === rootDir) throw new OnboardingError("DIRECTORY_UNREADABLE", "授权资料夹暂时无法读取目录内容。", 400);
+      unreadableDirs.push(dir);
+      return;
+    }
     for (const e of entries) {
+      if (out.length >= MAX_WALK_ENTRIES) { truncatedByCount = true; break; }
       const full = join(dir, e.name);
       if (e.isSymbolicLink()) continue;
       // Count a filtered subtree once, without traversing or reading its files.
@@ -99,24 +109,32 @@ function walkFiles(rootDir: string): string[] {
   };
   walk(rootDir);
   out.sort((a, b) => a.localeCompare(b));
-  return out;
+  return { files: out, unreadableDirs, truncatedByCount };
 }
 
 export function analyzeIngestDirectory(dataDir: string, directoryName?: string | null, handles?: DirectoryHandles,
   syntheticPreview = false): IngestAnalysis {
   const rootDir = resolveIngestDirectory(dataDir, directoryName, handles);
-  const all = walkFiles(rootDir);
+  const walkResult = walkFiles(rootDir);
+  const all = walkResult.files;
   const files: AnalyzedFile[] = [];
   let redactedCount = 0;
   let secretFilesRedacted = 0;
   let blacklistSkippedCount = 0;
   let injectionAttemptBlocked = false;
   const skipTally: Record<string, number> = {};
+  if (walkResult.truncatedByCount) skipTally["超出单次文件数上限已截断"] = 1;
 
   for (const full of all) {
     const relName = relative(rootDir, full).replace(/\\/g, "/");
     const parts = relName.split("/");
-    let st; try { st = statSync(full); } catch { continue; }
+    let st;
+    try { st = statSync(full); }
+    catch {
+      files.push({ relName, fullPath: full, size: 0, status: "skipped_unsupported", reason: "文件不可读已跳过", redactedCount: 0 });
+      skipTally["文件不可读已跳过"] = (skipTally["文件不可读已跳过"] ?? 0) + 1;
+      continue;
+    }
     if (parts.some(p => BLACKLIST_SEGMENTS.has(p.toLowerCase()) || /^(?:\.env(?:\.|$)|.*(?:credential|secret|token|password|凭证|密钥|密码))/i.test(p)) || containsUnredactedCredential(relName)) {
       blacklistSkippedCount += 1;
       files.push({ relName: `已过滤文件 ${blacklistSkippedCount}`, fullPath: full, size: st.size, status: "skipped_blacklist", reason: "隐私文件已跳过", redactedCount: 0 });
@@ -154,6 +172,11 @@ export function analyzeIngestDirectory(dataDir: string, directoryName?: string |
     });
   }
 
+  for (const dirPath of walkResult.unreadableDirs) {
+    const relDir = relative(rootDir, dirPath).replace(/\\/g, "/");
+    files.push({ relName: relDir, fullPath: dirPath, size: 0, status: "skipped_unsupported", reason: "子目录不可读已跳过", redactedCount: 0 });
+    skipTally["子目录不可读已跳过"] = (skipTally["子目录不可读已跳过"] ?? 0) + 1;
+  }
   const nonBlacklisted = files.filter((f) => f.status !== "skipped_blacklist");
   const skipped = nonBlacklisted.filter((f) => f.status === "skipped_large_media" || f.status === "skipped_unsupported");
   const pending = nonBlacklisted.filter((f) => f.status === "pending" || f.status === "redacted");

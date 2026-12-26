@@ -423,3 +423,41 @@ describe("K8 owner router", () => {
     expect(JSON.stringify(response)).not.toMatch(/SELECT|sensitive|db:42|stack/);
   });
 });
+
+
+describe("K8 revoke vaultMeta cleanup ordering", () => {
+  it("clears vaultMeta only after port confirms revocation, never on failed or throwing port", async () => {
+    ready();
+    select("material", "m1", "m2");
+    const clear = vi.fn();
+    const vaultMeta = { prefill: vi.fn(() => true), clear, invalidateChanged: vi.fn(() => 0) };
+    let allowM2 = false;
+    const revokeMaterialRef = vi.fn((id: string) => {
+      if (id === "ref-m1") throw new Error("downstream port error");
+      if (!allowM2) return false;
+      return true;
+    });
+    const { svc } = setup({
+      vaultMeta,
+      revokeMaterialRef,
+      commitMaterial: (items) => write(items).map(r => ({ ...r, contentSha256: "h1" })),
+      getCommittedCurrentMeta: () => ({
+        "ref-m1": { lastModifiedBy: "worker", contentSha256: "h1" },
+        "ref-m2": { lastModifiedBy: "worker", contentSha256: "h1" },
+      }),
+    });
+    await svc.commitSelected("r", { batchToken: "b1" });
+    const first = await svc.revokeBatch("r", { batchToken: "b1", actor: "human:owner" });
+    expect(first.ok).toBe(false);
+    expect(first.failedRefIds.sort()).toEqual(["ref-m1", "ref-m2"]);
+    expect(clear).not.toHaveBeenCalled();
+
+    allowM2 = true;
+    revokeMaterialRef.mockImplementation((id: string) => id === "ref-m2");
+    const second = await svc.revokeBatch("r", { batchToken: "b1", actor: "human:owner" });
+    expect(second.revokedRefIds).toEqual(["ref-m2"]);
+    expect(second.failedRefIds).toEqual(["ref-m1"]);
+    expect(clear).toHaveBeenCalledTimes(1);
+    expect(clear).toHaveBeenCalledWith("ref-m2");
+  });
+});

@@ -106,7 +106,9 @@ export async function handleN1BotFunctionsRoutes(rctx: RouteContext): Promise<bo
         return true;
       }
       const revision = b.revision;
-      if (typeof revision !== "number" && typeof revision !== "string") {
+      if ((typeof revision !== "number" && typeof revision !== "string") ||
+          (typeof revision === "string" && !revision.trim()) ||
+          (typeof revision === "number" && !Number.isFinite(revision))) {
         return bad(rctx, "INVALID_REVISION", "请提供要发布的修订号");
       }
       const approvalId = typeof b.approvalId === "string" && b.approvalId.trim() ? b.approvalId.trim() : null;

@@ -35,6 +35,8 @@ export interface N1BotMemoryBuckets {
   readonly personalMemoryModelNote: string;
   /** 项目共享查询可能被 listMemories 单次上限截断时为 true（引擎不支持按 scopeId 过滤） */
   readonly truncated: boolean;
+  /** 自身长期记忆达到单次读取上限（200 条）可能还有未显示条目时为 true */
+  readonly longTermTruncated?: boolean;
   /** 当前计数的口径说明 */
   readonly countNote: string;
 }

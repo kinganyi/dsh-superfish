@@ -26,7 +26,7 @@ export interface GrowthSourcePorts {
   readonly corpusReflection?: () => readonly GrowthSourceInput[];
   readonly knowledgeDistillation?: () => readonly GrowthSourceInput[];
   readonly projectReview?: () => readonly GrowthSourceInput[];
-  /** Turn/periodic review consumes only host-injected, source-bound evidence. */
+  /** Turn auto-hook consumes host-injected evidenceProvider quotes; periodic review consumes host planner sourceRef message ids (see createCompanionTastePlanner). */
   readonly evidenceProvider?: (mode: "turn" | "periodic") => readonly GrowthSourceInput[];
 }
 /** The host owns selection, scope and access logging, not the planner or HTTP body. */
@@ -57,23 +57,17 @@ function rejectSourceInput(db: SqlDatabase | undefined, field: string, value: un
 export function createGrowthSourcePorts(engine: GrowthSourceEngine, selection: GrowthSelection,
   auditDb?: SqlDatabase): GrowthSourcePorts {
   const audit = auditDb ?? selection.auditDb;
-  const knownVolumes = new Set<string>(["hot"]);
-  try {
-    const listed = engine.listCorpusVolumes?.();
-    if (listed?.ok) for (const volume of listed.data) {
-      if (typeof volume.volumeId === "string" && volume.volumeId.trim()) knownVolumes.add(volume.volumeId.trim());
-    }
-  } catch { /* a missing/failed volume listing leaves the always-valid hot volume available */ }
   const corpusSelection = () => {
     const rows = selection.corpus();
     if (!Array.isArray(rows)) rejectSourceInput(audit, "corpus", rows);
-    const allowedVolumes = new Set(knownVolumes);
     for (const row of rows) {
-      if (typeof row?.volumeId === "string" && row.volumeId.trim()) allowedVolumes.add(row.volumeId.trim());
-    }
-    for (const row of rows) {
-      const volumeId = typeof row?.volumeId === "string" ? row.volumeId.trim() : "";
-      if (volumeId && !allowedVolumes.has(volumeId)) rejectSourceInput(audit, "volumeId", volumeId);
+      if (!row || typeof row !== "object" || !Number.isInteger(row.segmentId) || row.segmentId <= 0) {
+        rejectSourceInput(audit, "segmentId", row?.segmentId);
+      }
+      if (row.volumeId !== undefined && row.volumeId !== null &&
+          (typeof row.volumeId !== "string" || !row.volumeId.trim())) {
+        rejectSourceInput(audit, "volumeId", row.volumeId);
+      }
     }
     return rows;
   };
@@ -90,7 +84,7 @@ export function createGrowthSourcePorts(engine: GrowthSourceEngine, selection: G
   return {
     corpusReflection() {
       return corpusSelection().slice(0, 20).flatMap(({ volumeId: rawVolumeId, segmentId }) => {
-        const volumeId = rawVolumeId.trim() || "hot";
+        const volumeId = (typeof rawVolumeId === "string" ? rawVolumeId.trim() : "") || "hot";
         const r = engine.readCorpusSegmentWithContext(segmentId, volumeId, 0);
         if (!r.ok || r.data.privacyTier !== "project_shared") return [];
         const s = r.data.segment;
@@ -326,22 +320,39 @@ export class HomeGrowth {
     if (!this.port) throw unavailable();
     const proposal = this.get(id);
     if (!proposal) throw new OneSelfError("PROPOSAL_NOT_FOUND", "找不到提案。", 404);
-    if (proposal.status !== "proposed") throw new OneSelfError("PROPOSAL_ALREADY_DECIDED", "提案状态已改变。", 409);
     const text = action === "edit_adopt" && typeof edit === "string" ? edit.trim() : undefined;
     if (action === "edit_adopt" && (!text || containsUnredactedCredential(text))) throw new OneSelfError("INVALID_EDIT", "请检查修改后的内容。");
+    const status = action === "reject" ? "rejected" : "adopted";
+    if (proposal.status !== "proposed") {
+      // Recovery only for a partial failure where the formal decision succeeded but the local mirror/audit tx rolled back.
+      // inImmediateTx keeps a rolled-back local row at status='proposed', so this never matches a completed prior decision.
+      const local = this.db.prepare("SELECT status FROM sf_os_proposals WHERE proposal_id=?").get(id) as { status?: string } | undefined;
+      if (local?.status === "proposed" && proposal.status === status) {
+        this.writeLocalDecision(id, action, status, action === "edit_adopt" ? (proposal.habitText || text || null) : null, actor);
+        return this.get(id)!;
+      }
+      throw new OneSelfError("PROPOSAL_ALREADY_DECIDED", "提案状态已改变。", 409);
+    }
     approvedOwners.add(actor);
     try {
       if (!this.port.decide(id, action, actor, text)) throw new OneSelfError("DECISION_FAILED", "正式提案未能完成处理。", 409);
     } finally { approvedOwners.delete(actor); }
-    const status = action === "reject" ? "rejected" : "adopted";
     if (this.get(id)?.status !== status) throw new OneSelfError("DECISION_UNVERIFIED", "未能核实决定。", 409);
+    this.writeLocalDecision(id, action, status, text ?? null, actor);
+    return this.get(id)!;
+  }
+
+  private writeLocalDecision(id: string, action: string, status: "rejected" | "adopted", editedText: string | null, actor: OwnerAttribution) {
     const ts = this.now();
     inImmediateTx(this.db, () => {
       this.db.prepare("UPDATE sf_os_proposals SET status=?,decided_at=?,edited_text=?,decision_action=? WHERE proposal_id=?")
-        .run(status, ts, text ?? null, action, id);
-      this.db.prepare(`INSERT INTO sf_os_audit_log(audit_id,ts,category,action,target_id,actor,on_behalf_of,recorded_by,delegation_ref)
-        VALUES(?,?,'home_producer_decide',?,?,?,?,?,?)`).run(randomUUID(), ts, action, id, actor.actor, actor.onBehalfOf, actor.recordedBy, actor.delegationRef);
+        .run(status, ts, editedText, action, id);
+      const auditId = `decide_${id}`;
+      const existing = this.db.prepare("SELECT audit_id FROM sf_os_audit_log WHERE audit_id=?").get(auditId);
+      if (!existing) {
+        this.db.prepare(`INSERT INTO sf_os_audit_log(audit_id,ts,category,action,target_id,actor,on_behalf_of,recorded_by,delegation_ref)
+          VALUES(?,?,'home_producer_decide',?,?,?,?,?,?)`).run(auditId, ts, action, id, actor.actor, actor.onBehalfOf, actor.recordedBy, actor.delegationRef);
+      }
     });
-    return this.get(id)!;
   }
 }

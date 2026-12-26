@@ -14,28 +14,40 @@ export interface NotesActionDeps {
 }
 
 export type SidebarRailNotesActions = Pick<SidebarRailStore,
-  "loadNotes" | "setNotesScope" | "setNotesShowDeleted" | "createNote" | "editNoteLocal" |
+  "loadNotes" | "reloadNotes" | "setNotesScope" | "setNotesShowDeleted" | "createNote" | "editNoteLocal" |
   "saveNote" | "deleteNote" | "restoreNote" | "sendNote">;
 
 export function createNotesActions(deps: NotesActionDeps): SidebarRailNotesActions {
   const { client, getState, set, uuid, epochs } = deps;
   const state = (): SidebarRailState => getState();
+  // Synchronous re-entry guards so rapid double-clicks never create duplicate rows or duplicate sends.
+  let createInFlight = false;
+  const sendInFlight = new Set<string>();
 
+  /** Background/filter loads never wipe local unsaved drafts, dirty flags or conflict state. */
   async function loadNotes(): Promise<void> {
     const uid = state().sessionUid;
     if (!uid) return;
-    const notes = state().notes;
-    const t = epochs.begin("notes");
-    set({ notes: { ...notes, loading: true, error: null } });
+    const query = state().notes.showDeleted
+      ? { scope: state().notes.scope, onlyDeleted: true }
+      : { scope: state().notes.scope };
+    const t = epochs.begin("notesLoad");
+    set({ notes: { ...state().notes, loading: true, error: null } });
     try {
-      const query = notes.showDeleted ? { scope: notes.scope, onlyDeleted: true } : { scope: notes.scope };
       const result = await client.listNotes(uid, query);
-      if (!epochs.alive("notes", t)) return;
-      set({ notes: {
-        ...state().notes, items: result.items, loading: false, error: null,
-        dirtyIds: [], conflictIds: [], drafts: {}, savedIds: [], savingIds: [],
-      } });
-    } catch (error) { if (epochs.alive("notes", t)) set({ notes: { ...state().notes, loading: false, error: messageOf(error) } }); }
+      if (!epochs.alive("notesLoad", t) || state().sessionUid !== uid) return;
+      set({ notes: { ...state().notes, items: result.items, loading: false, error: null } });
+    } catch (error) {
+      if (epochs.alive("notesLoad", t) && state().sessionUid === uid) {
+        set({ notes: { ...state().notes, loading: false, error: messageOf(error) } });
+      }
+    }
+  }
+
+  /** Explicit user reload ("加载最新版本") discards local drafts/conflicts and re-reads from server. */
+  async function reloadNotes(): Promise<void> {
+    set({ notes: { ...state().notes, drafts: {}, dirtyIds: [], conflictIds: [], savedIds: [] } });
+    await loadNotes();
   }
 
   async function setNotesScope(scope: RailNoteScope): Promise<void> {
@@ -49,14 +61,19 @@ export function createNotesActions(deps: NotesActionDeps): SidebarRailNotesActio
 
   async function createNote(input: { title?: string; body: string; color?: RailNoteColor | null }): Promise<RailNoteDto | null> {
     const uid = state().sessionUid;
-    if (!uid) return null;
-    const t = epochs.begin("notesMutation:create");
+    if (!uid || createInFlight) return null;
+    createInFlight = true;
     try {
       const note = await client.createNote({ sessionUid: uid, ...input });
-      if (!epochs.alive("notesMutation:create", t)) return null;
-      set({ notes: { ...state().notes, items: [note, ...state().notes.items], error: null }, actionMessage: "已新建便签" });
+      if (state().sessionUid !== uid) return null;
+      set({ notes: { ...state().notes, items: [note, ...state().notes.items.filter(item => item.noteId !== note.noteId)], error: null }, actionMessage: "已新建便签" });
       return note;
-    } catch (error) { if (epochs.alive("notesMutation:create", t)) set({ notes: { ...state().notes, error: messageOf(error) } }); return null; }
+    } catch (error) {
+      if (state().sessionUid === uid) set({ notes: { ...state().notes, error: messageOf(error) } });
+      return null;
+    } finally {
+      createInFlight = false;
+    }
   }
 
   function editNoteLocal(noteId: string, patch: RailNotePatch): void {
@@ -67,24 +84,50 @@ export function createNotesActions(deps: NotesActionDeps): SidebarRailNotesActio
   }
 
   async function saveNote(noteId: string): Promise<void> {
-    const note = state().notes.items.find(item => item.noteId === noteId);
-    const patch = state().notes.drafts[noteId];
-    if (!note || !patch || Object.keys(patch).length === 0) return;
-    const key = `notesMutation:${noteId}`;
+    const uid = state().sessionUid;
+    const notes0 = state().notes;
+    const note = notes0.items.find(item => item.noteId === noteId);
+    const patch = notes0.drafts[noteId];
+    if (!uid || !note || !patch || Object.keys(patch).length === 0) return;
+    // Never double-save with the same baseRevision, never save over an unresolved conflict.
+    if (notes0.savingIds.includes(noteId)) return;
+    if (notes0.conflictIds.includes(noteId)) {
+      set({ notes: { ...state().notes, error: "这张便签存在版本冲突，请先点击「加载最新版本」，或先复制保存本地内容" } });
+      return;
+    }
+    if (!Number.isInteger(note.baseRevision) || note.baseRevision <= 0) {
+      set({ notes: { ...state().notes, error: "便签版本号无效，请刷新后重试" } });
+      return;
+    }
+    const sentPatch = patch;
+    const baseRevision = note.baseRevision;
+    const key = `notesSave:${noteId}`;
     const t = epochs.begin(key);
     set({ notes: { ...state().notes, savingIds: [...new Set([...state().notes.savingIds, noteId])] } });
     try {
-      const saved = await client.updateNote(noteId, { baseRevision: note.baseRevision, patch });
-      if (!epochs.alive(key, t)) return;
+      const saved = await client.updateNote(noteId, { baseRevision, patch: sentPatch });
+      if (!epochs.alive(key, t) || state().sessionUid !== uid) return;
       const notes = state().notes;
+      // Keep new keystrokes typed after this request started; only refresh baseRevision for the next save.
+      const draftUnchanged = notes.drafts[noteId] === sentPatch;
+      const currentItem = notes.items.find(item => item.noteId === noteId);
+      const mergedItem = draftUnchanged ? saved : {
+        ...saved,
+        lastSentAt: currentItem?.lastSentAt ?? saved.lastSentAt,
+        lastSentStatus: currentItem?.lastSentStatus ?? saved.lastSentStatus,
+      };
       set({ notes: {
-        ...notes, items: notes.items.map(item => item.noteId === noteId ? saved : item),
-        drafts: without(notes.drafts, noteId), dirtyIds: notes.dirtyIds.filter(id => id !== noteId),
-        conflictIds: notes.conflictIds.filter(id => id !== noteId), savingIds: notes.savingIds.filter(id => id !== noteId),
-        savedIds: [...new Set([...notes.savedIds, noteId])], error: null,
+        ...notes,
+        items: notes.items.map(item => item.noteId === noteId ? mergedItem : item),
+        drafts: draftUnchanged ? without(notes.drafts, noteId) : notes.drafts,
+        dirtyIds: draftUnchanged ? notes.dirtyIds.filter(id => id !== noteId) : notes.dirtyIds,
+        conflictIds: notes.conflictIds.filter(id => id !== noteId),
+        savingIds: notes.savingIds.filter(id => id !== noteId),
+        savedIds: draftUnchanged ? [...new Set([...notes.savedIds, noteId])] : notes.savedIds.filter(id => id !== noteId),
+        error: null,
       } });
     } catch (error) {
-      if (!epochs.alive(key, t)) return;
+      if (!epochs.alive(key, t) || state().sessionUid !== uid) return;
       const conflict = statusOf(error) === 409;
       const notes = state().notes;
       set({ notes: {
@@ -96,16 +139,24 @@ export function createNotesActions(deps: NotesActionDeps): SidebarRailNotesActio
   }
 
   async function deleteNote(noteId: string): Promise<void> {
+    const uid = state().sessionUid;
     const note = state().notes.items.find(item => item.noteId === noteId);
-    if (!note) return;
-    const key = `notesMutation:${noteId}`;
+    if (!uid || !note) return;
+    const key = `notesDelete:${noteId}`;
     const t = epochs.begin(key);
     try {
       await client.deleteNote(noteId, note.baseRevision);
-      if (!epochs.alive(key, t)) return;
-      set({ notes: { ...state().notes, items: state().notes.items.filter(item => item.noteId !== noteId) }, actionMessage: "已删除便签" });
+      if (!epochs.alive(key, t) || state().sessionUid !== uid) return;
+      const notes = state().notes;
+      set({ notes: {
+        ...notes,
+        items: notes.items.filter(item => item.noteId !== noteId),
+        drafts: without(notes.drafts, noteId),
+        dirtyIds: notes.dirtyIds.filter(id => id !== noteId),
+        conflictIds: notes.conflictIds.filter(id => id !== noteId),
+      }, actionMessage: "已删除便签" });
     } catch (error) {
-      if (!epochs.alive(key, t)) return;
+      if (!epochs.alive(key, t) || state().sessionUid !== uid) return;
       const notes = state().notes;
       if (statusOf(error) === 409) {
         set({ notes: { ...notes, conflictIds: [...new Set([...notes.conflictIds, noteId])], error: "便签已被更新，请刷新后重试" } });
@@ -114,30 +165,43 @@ export function createNotesActions(deps: NotesActionDeps): SidebarRailNotesActio
   }
 
   async function restoreNote(noteId: string): Promise<void> {
-    const key = `notesMutation:${noteId}`;
+    const uid = state().sessionUid;
+    if (!uid) return;
+    const key = `notesRestore:${noteId}`;
     const t = epochs.begin(key);
     try {
       await client.restoreNote(noteId);
-      if (!epochs.alive(key, t)) return;
+      if (!epochs.alive(key, t) || state().sessionUid !== uid) return;
       await loadNotes();
-      if (!epochs.alive(key, t)) return;
-      set({ actionMessage: "已恢复便签" });
-    } catch (error) { if (epochs.alive(key, t)) set({ notes: { ...state().notes, error: messageOf(error) } }); }
+      if (state().sessionUid === uid) set({ actionMessage: "已恢复便签" });
+    } catch (error) {
+      if (epochs.alive(key, t) && state().sessionUid === uid) set({ notes: { ...state().notes, error: messageOf(error) } });
+    }
   }
 
   async function sendNote(noteId: string): Promise<void> {
-    const key = `notesMutation:${noteId}`;
+    const uid = state().sessionUid;
+    if (!uid || sendInFlight.has(noteId)) return;
+    sendInFlight.add(noteId);
+    const key = `notesSend:${noteId}`;
     const t = epochs.begin(key);
     try {
       const result = await client.sendNote(noteId, { requestId: uuid() });
-      if (!epochs.alive(key, t)) return;
+      if (!epochs.alive(key, t) || state().sessionUid !== uid) return;
       const notes = state().notes;
+      // Only update send receipt fields; never replace baseRevision/body of a dirty or conflicted local note.
       set({ notes: {
-        ...notes, items: notes.items.map(item => item.noteId === noteId ? result.note : item),
+        ...notes,
+        items: notes.items.map(item => item.noteId === noteId
+          ? { ...item, lastSentAt: result.note.lastSentAt, lastSentStatus: result.note.lastSentStatus } : item),
         sendReceipts: { ...notes.sendReceipts, [noteId]: result.receipt }, error: null,
       }, actionMessage: result.receipt.message });
-    } catch (error) { if (epochs.alive(key, t)) set({ notes: { ...state().notes, error: messageOf(error) } }); }
+    } catch (error) {
+      if (state().sessionUid === uid) set({ notes: { ...state().notes, error: messageOf(error) } });
+    } finally {
+      sendInFlight.delete(noteId);
+    }
   }
 
-  return { loadNotes, setNotesScope, setNotesShowDeleted, createNote, editNoteLocal, saveNote, deleteNote, restoreNote, sendNote };
+  return { loadNotes, reloadNotes, setNotesScope, setNotesShowDeleted, createNote, editNoteLocal, saveNote, deleteNote, restoreNote, sendNote };
 }

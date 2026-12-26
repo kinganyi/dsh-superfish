@@ -3,7 +3,7 @@
  * worker_threads worker and persists each batch into sf_ob3_scan_runs.
  */
 import { existsSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, parse, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { randomUUID } from "node:crypto";
 import { Worker } from "node:worker_threads";
@@ -93,7 +93,12 @@ export class OnboardingScanService {
   private rootForMode(mode: string): string {
     if (mode === "real_local_free") {
       if (this.realSessionsRoot !== undefined) {
-        if (existsSync(this.realSessionsRoot)) return this.realSessionsRoot;
+        const root = resolve(this.realSessionsRoot);
+        const winDir = process.env.SystemRoot ? resolve(process.env.SystemRoot).toLowerCase() : "";
+        if (parse(root).root === root || (winDir && root.toLowerCase() === winDir)) {
+          throw new OnboardingError("REAL_SESSIONS_ROOT_TOO_BROAD", "会话目录不能是磁盘根目录或系统目录。", 400);
+        }
+        if (existsSync(root)) return root;
         throw new OnboardingError("REAL_SESSIONS_UNAVAILABLE", "授权的会话目录暂时读不到。", 404);
       }
       const envHome = process.env.DSH_HOME ?? "";
@@ -188,7 +193,13 @@ export class OnboardingScanService {
           .run(String(err.message), this.clock(), runId);
       } catch { /* ignore */ }
     });
-    worker.on("exit", () => { this.workers.delete(runId); });
+    worker.on("exit", (code) => {
+      this.workers.delete(runId);
+      try {
+        this.db.prepare("UPDATE sf_ob3_scan_runs SET state = 'cancelled', error_text = ?, updated_at = ?, finished_at = ? WHERE run_id = ? AND state = 'running'")
+          .run(code === 0 ? "扫描工作进程提前结束，未返回完成结果" : `扫描工作进程异常退出（退出码 ${code}）`, this.clock(), this.clock(), runId);
+      } catch { /* best effort on worker exit */ }
+    });
   }
 
   getProgress(runId: string): ScanProgressView {
@@ -216,6 +227,14 @@ export class OnboardingScanService {
   }
 
   dispose(): void {
+    const activeIds = [...this.workers.keys()];
+    if (activeIds.length > 0) {
+      try {
+        const ts = this.clock();
+        const stmt = this.db.prepare("UPDATE sf_ob3_scan_runs SET state = 'cancelled', error_text = ?, updated_at = ?, finished_at = ? WHERE run_id = ? AND state = 'running'");
+        for (const id of activeIds) stmt.run("扫描服务已停止，本次扫描已中止", ts, ts, id);
+      } catch { /* best effort */ }
+    }
     for (const worker of this.workers.values()) {
       try { void worker.terminate(); } catch { /* ignore */ }
     }

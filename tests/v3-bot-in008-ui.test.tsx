@@ -196,40 +196,33 @@ describe("伙伴页 · 职能全生命周期 UI", () => {
 });
 
 describe("伙伴页 · 三类记忆区的遗忘确认", () => {
-  it("点遗忘 → 确认说明与共享影响提示 → 取消不写库 → 再点遗忘并确认 → 调用 forgetBotMemory 一次且列表刷新", async () => {
+  it("自身记忆点遗忘 → 确认说明 → 取消不写库 → 再确认调用 forgetBotMemory 一次；项目共享记忆不渲染遗忘按钮", async () => {
     const client = botClient();
     let current = buckets("ink");
     const ench = enhancements();
     ench.getBotMemoryBuckets.mockImplementation(async () => current);
     client.forgetBotMemory.mockImplementation(async (_botId: string, memoryId: string) => {
-      current = {
-        ...current,
-        longTerm: current.longTerm.filter(item => item.entryId !== memoryId),
-        projectShared: current.projectShared.map(group => ({
-          ...group,
-          items: group.items.filter(item => item.entryId !== memoryId),
-        })),
-      };
+      current = { ...current, longTerm: current.longTerm.filter(item => item.entryId !== memoryId) };
     });
     render(<PartnerBotPage client={client} openSession={vi.fn()} enhancementsClient={ench} />);
     await screen.findByText("云杉共享记忆");
     const sharedArticle = () => screen.getByText("云杉共享记忆").closest("article") as HTMLElement;
-    fireEvent.click(within(sharedArticle()).getByRole("button", { name: "遗忘" }));
+    const ownArticle = () => screen.getByText("云杉长期记忆").closest("article") as HTMLElement;
+    expect(within(sharedArticle()).queryByRole("button", { name: "遗忘" })).toBeNull();
+    fireEvent.click(within(ownArticle()).getByRole("button", { name: "遗忘" }));
     expect(screen.getByRole("group", { name: "确认遗忘" })).toBeTruthy();
-    expect(screen.getByText(/夏日特刊.*其他伙伴.*无法再使用它/)).toBeTruthy();
-    expect(screen.getByRole("button", { name: "取消" })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "确认遗忘" })).toBeTruthy();
+    expect(screen.getByText(/这位伙伴将不再使用这条记忆/)).toBeTruthy();
+    expect(screen.queryByText(/其他伙伴也无法再使用它/)).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "取消" }));
     expect(screen.queryByRole("group", { name: "确认遗忘" })).toBeNull();
     expect(client.forgetBotMemory).not.toHaveBeenCalled();
 
-    fireEvent.click(within(sharedArticle()).getByRole("button", { name: "遗忘" }));
+    fireEvent.click(within(ownArticle()).getByRole("button", { name: "遗忘" }));
     fireEvent.click(screen.getByRole("button", { name: "确认遗忘" }));
     await waitFor(() => expect(client.forgetBotMemory).toHaveBeenCalledTimes(1));
-    expect(client.forgetBotMemory).toHaveBeenCalledWith("ink", "ink-shared");
-    await waitFor(() => expect(screen.queryByText("云杉共享记忆")).toBeNull());
-    expect([...document.querySelectorAll(".n1e-group-title")].map(node => node.textContent))
-      .toEqual(["夏日特刊 0 条"]);
+    expect(client.forgetBotMemory).toHaveBeenCalledWith("ink", "ink-lt");
+    await waitFor(() => expect(screen.queryByText("云杉长期记忆")).toBeNull());
+    expect(screen.getByText("云杉共享记忆")).toBeTruthy();
     expect(ench.getBotMemoryBuckets).toHaveBeenCalledTimes(2);
   });
 });
@@ -293,5 +286,20 @@ describe("G7 Codex review mutual-exclusion and human-gate recheck guards", () =>
     fireEvent.click(screen.getByRole("button", { name: "导入为草稿" }));
     await waitFor(() => expect((screen.getByRole("checkbox", { name: /我已核对验收口径与等级，确认发布此版本/ }) as HTMLInputElement).checked).toBe(false));
     expect((screen.getByRole("button", { name: "确认发布" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+});
+
+
+describe("G7 BE truncation note UI", () => {
+  it("shows longTermTruncated note only when own long-term bucket reports truncation", async () => {
+    const ench = enhancements();
+    ench.getBotMemoryBuckets.mockResolvedValue({ ...buckets("ink"), longTermTruncated: true });
+    const { unmount } = render(<MemoryBucketsSection botId="ink" client={ench} />);
+    expect(await screen.findByText(/自身长期记忆已达到单次读取上限/)).toBeTruthy();
+    unmount();
+    ench.getBotMemoryBuckets.mockResolvedValue({ ...buckets("ink"), longTermTruncated: false });
+    render(<MemoryBucketsSection botId="ink" client={ench} />);
+    await screen.findByText("云杉长期记忆");
+    expect(screen.queryByText(/自身长期记忆已达到单次读取上限/)).toBeNull();
   });
 });

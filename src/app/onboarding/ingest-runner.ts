@@ -47,6 +47,7 @@ function stageLabelFor(processed: number, total: number, status: string): string
   if (status === "ready_for_confirm") return "预览并确认入库";
   if (status === "completed") return "已入书房";
   if (status === "budget_stopped") return "预算已到上限，已停止";
+  if (status === "failed") return "处理异常已停止，请重试";
   if (processed <= 0) return "本地读取与脱敏";
   if (processed < total) return "本地读取与脱敏 → 提取原文";
   return "待确认";
@@ -69,6 +70,7 @@ export function stepIngestRun(db: SqlDatabase, runId: string, maxSlices = 1): {
   for (let i = 0; i < Math.max(1, maxSlices); i++) {
     const next = slices.find((s) => s.state === "pending");
     if (!next) { status = "ready_for_confirm"; break; }
+    if (usedTokens >= Number(row.max_tokens)) { status = "budget_stopped"; break; }
     next.state = "done";
     next.attempts = (next.attempts ?? 0) + 1;
     claimed += 1;
@@ -160,7 +162,14 @@ export class IngestService {
         const st = this.getStatus(runId);
         if (st.status !== "running") { clearInterval(timer); this.timers.delete(runId); return; }
         this.step(runId, 1);
-      } catch { clearInterval(timer); this.timers.delete(runId); }
+      } catch {
+        clearInterval(timer);
+        this.timers.delete(runId);
+        try {
+          this.db.prepare("UPDATE sf_ingest_runs SET status = 'failed', stage_label = ?, updated_at = ? WHERE run_id = ? AND status = 'running'")
+            .run("处理异常已停止，请重试", new Date().toISOString(), runId);
+        } catch { /* interval callback must never throw */ }
+      }
     }, 15);
     timer.unref?.();
     this.timers.set(runId, timer);

@@ -436,3 +436,192 @@ describe("WP10 schema handoff draft (promoted to formal 0054)", () => {
     expect(names).toContain("sf_ingest_runs");
   });
 });
+
+describe("G2 scanner and ingest-runner Codex hardening", () => {
+  it("scanner redacts quoted JSON password/token values without leaking plaintext into excerpt", async () => {
+    const { mkdtempSync, writeFileSync, rmSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const dir = mkdtempSync(join(tmpdir(), "sf-scan-redact-"));
+    try {
+      writeFileSync(join(dir, "s1.jsonl"), [
+        JSON.stringify({ type: "session", id: "sess-q1", title: "配置核对" }),
+        JSON.stringify({ type: "user/message", data: { message: { content: [{ type: "text", text: '配置是 {"password":"SuperSecretPwd999","apiKey":"sk-LIVEKEY123456789"} 请保密' }] } } }),
+      ].join("\n"), "utf8");
+      const mod: any = await import("../src/host/assets/onboarding-scanner.mjs");
+      const res = await mod.scanOnboardingSessions(dir);
+      expect(JSON.stringify(res)).not.toContain("SuperSecretPwd999");
+      expect(JSON.stringify(res)).not.toContain("sk-LIVEKEY123456789");
+      expect(res.redactedCount).toBeGreaterThanOrEqual(2);
+      expect(res.sessions[0].excerpt).toContain("已脱敏");
+      expect(res.totalMainCount).toBe(1);
+      expect(res.scannedMainCount).toBe(1);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it("scanner excludes hidden/.ssh dirs and generates distinct per-file fallback sessionIds", async () => {
+    const { mkdtempSync, writeFileSync, mkdirSync, rmSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const dir = mkdtempSync(join(tmpdir(), "sf-scan-ids-"));
+    try {
+      mkdirSync(join(dir, ".ssh"), { recursive: true });
+      writeFileSync(join(dir, ".ssh", "secret.jsonl"), JSON.stringify({ type: "session", id: "ssh-leak", title: "ssh" }) + "\n" +
+        JSON.stringify({ type: "user/message", data: { message: { content: [{ type: "text", text: "不该被扫到的私钥目录会话" }] } } }), "utf8");
+      mkdirSync(join(dir, "subA"), { recursive: true });
+      mkdirSync(join(dir, "subB"), { recursive: true });
+      writeFileSync(join(dir, "subA", "a.jsonl"), JSON.stringify({ type: "user/message", data: { message: { content: [{ type: "text", text: "子目录甲无编号会话" }] } } }), "utf8");
+      writeFileSync(join(dir, "subA", "a2.jsonl"), JSON.stringify({ type: "user/message", data: { message: { content: [{ type: "text", text: "同子目录第二个无编号会话" }] } } }), "utf8");
+      writeFileSync(join(dir, "subB", "b.jsonl"), JSON.stringify({ type: "user/message", data: { message: { content: [{ type: "text", text: "子目录乙无编号会话" }] } } }), "utf8");
+      const mod: any = await import("../src/host/assets/onboarding-scanner.mjs");
+      const res = await mod.scanOnboardingSessions(dir);
+      expect(JSON.stringify(res)).not.toContain("ssh-leak");
+      expect(res.sessions).toHaveLength(3);
+      expect(res.totalMainCount).toBe(3);
+      expect(res.scannedMainCount).toBe(3);
+      expect(new Set(res.sessions.map((s: any) => s.sessionId)).size).toBe(3);
+      for (const s of res.sessions) expect(String(s.sessionId).length).toBeGreaterThan(2);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it("scanner counts corrupt zstd in skippedUnreadableCount instead of polluting totalMainCount", async () => {
+    const { mkdtempSync, writeFileSync, rmSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const dir = mkdtempSync(join(tmpdir(), "sf-scan-corrupt-"));
+    try {
+      writeFileSync(join(dir, "good.jsonl"), [
+        JSON.stringify({ type: "session", id: "good-1", title: "正常会话" }),
+        JSON.stringify({ type: "user/message", data: { message: { content: [{ type: "text", text: "正常的用户发言内容" }] } } }),
+      ].join("\n"), "utf8");
+      writeFileSync(join(dir, "broken.jsonl.zstd"), Buffer.from("this is definitely not a valid zstd frame at all"));
+      const mod: any = await import("../src/host/assets/onboarding-scanner.mjs");
+      const res = await mod.scanOnboardingSessions(dir);
+      expect(res.skippedUnreadableCount).toBe(1);
+      expect(res.totalMainCount).toBe(1);
+      expect(res.scannedMainCount).toBe(1);
+      expect(res.sessions.map((s: any) => s.sessionId)).toEqual(["good-1"]);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it("stepIngestRun never claims another slice after budget is already exhausted", async () => {
+    const { stepIngestRun } = await import("../src/app/onboarding/ingest-runner.ts");
+    const f = makeFixture();
+    const mkRow = (runId: string, maxTokens: number, n: number) => {
+      f.db.prepare("INSERT INTO sf_ingest_runs (run_id, client_request_id, directory_name, directory_path, status, created_at, updated_at, total_files, skipped_count, pending_files, slices_json, used_tokens, max_tokens, notes_json, memory_json, privacy_json, import_batch_id, imported_docs_count, imported_memory_count, stage_label, processed_count, progress_percent) VALUES (?, NULL, 'd', 'p', 'running', '2026-12-27T00:00:00Z', '2026-12-27T00:00:00Z', ?, 0, ?, ?, 0, ?, '[]', '[]', '{}', NULL, 0, 0, '本地读取与脱敏', 0, 0)")
+        .run(runId, n, n, JSON.stringify(Array.from({ length: n }, (_, i) => ({ sliceId: `s${i}`, fileName: `f${i}.md`, state: "pending", attempts: 0, tokenCost: 1800 }))), maxTokens);
+    };
+    mkRow("budget-1800", 1800, 2);
+    const a = stepIngestRun(f.db, "budget-1800", 10);
+    expect(a.status).toBe("budget_stopped");
+    expect(a.processedCount).toBe(1);
+    expect(a.usedTokens).toBe(1800);
+    expect(a.processedSliceIds).toEqual(["s0"]);
+    expect(a.claimed).toBe(1);
+
+    // Existing 5000 ceiling contract: slice 3 crosses ceiling to 5400 and stops before slice 4 (processedCount stays 3)
+    mkRow("budget-5000", 5000, 4);
+    const b = stepIngestRun(f.db, "budget-5000", 10);
+    expect(b.status).toBe("budget_stopped");
+    expect(b.processedCount).toBe(3);
+  });
+
+  it("IngestService auto interval exception marks run failed with honest stage label instead of stuck running", async () => {
+    const { IngestService } = await import("../src/app/onboarding/ingest-runner.ts");
+    const f = makeFixture();
+    const svc = new IngestService({ db: f.db, dataDir: f.dir, syntheticPreview: true, autoStart: true });
+    try {
+      (svc as any).step = () => { throw new Error("simulated slice failure"); };
+      const started = svc.startRun({});
+      const runId = String((started as any).runId);
+      let status = "";
+      let stageLabel = "";
+      for (let i = 0; i < 60; i++) {
+        await new Promise(r => setTimeout(r, 50));
+        const st = svc.getStatus(runId);
+        status = String(st.status); stageLabel = String(st.stageLabel);
+        if (status === "failed") break;
+      }
+      expect(status).toBe("failed");
+      expect(stageLabel).toContain("处理异常已停止");
+      await new Promise(r => setTimeout(r, 80));
+      expect(String(svc.getStatus(runId).status)).toBe("failed");
+    } finally { svc.dispose(); }
+  });
+
+  it("preview runtime withholds formal projectPort/ingestPorts and route runtime rejects non-boolean preview flag", async () => {
+    const { createSample3Runtime } = await import("../src/app/one-self/runtime.ts");
+    const { createSample3RuntimeForRoutes } = await import("../src/host/routes/one-self-routes.ts");
+    const f = makeFixture();
+    const createCalls: unknown[] = [];
+    const fakeProjectPort = { create: (...a: unknown[]) => { createCalls.push(a); return { projectKey: "should-not-run" }; }, fingerprint: () => "x", remove: () => {} };
+    const commitMatCalls: unknown[] = [];
+    const fakeIngestPorts = { commitMaterial: (...a: unknown[]) => { commitMatCalls.push(a); return []; } };
+    const rt = createSample3Runtime({ db: f.db, dataDir: f.dir, preview: true, autoStart: false, projectPort: fakeProjectPort as never, ingestPorts: fakeIngestPorts as never });
+    try {
+      expect(rt.preview).toBe(true);
+      rt.db.prepare("INSERT INTO sf_ob3_scan_runs (run_id, mode, state, sessions_json, created_at, updated_at) VALUES ('real-in-preview', 'real_local_free', 'done', ?, '2026-12-27T00:00:00Z', '2026-12-27T00:00:00Z')")
+        .run(JSON.stringify([{ sessionId: "s-real-1", folder: "甲", title: "甲", keywords: [], excerpt: "x" }]));
+      const generated = rt.drafts.generateDrafts({ runId: "real-in-preview" });
+      expect(generated.drafts.length).toBeGreaterThan(0);
+      expect(() => rt.drafts.commit({
+        runId: "real-in-preview", selectedDraftIds: [generated.drafts[0]!.draftId],
+        attribution: { actor: "owner", onBehalfOf: "human:owner", recordedBy: "test", delegationRef: "test" },
+      })).toThrowError(expect.objectContaining({ code: "PROJECT_PORT_MISSING", status: 503 }));
+      expect(createCalls).toHaveLength(0);
+      const st = rt.ingest.startRun({});
+      expect(String((st as any).runId).startsWith("preview_ing_")).toBe(true);
+      expect(commitMatCalls).toHaveLength(0);
+    } finally { rt.dispose(); }
+
+    const rStr = createSample3RuntimeForRoutes({ db: f.db, dataDir: f.dir, autoStart: false, preview: "true" as unknown as boolean });
+    expect(rStr.preview).toBe(false);
+    rStr.dispose();
+    const rDef = createSample3RuntimeForRoutes({ db: f.db, dataDir: f.dir, autoStart: false });
+    expect(rDef.preview).toBe(true);
+    rDef.dispose();
+  });
+
+  it("scan-service rejects filesystem root realSessionsRoot and marks running scan cancelled on dispose/exit", async () => {
+    const { OnboardingScanService } = await import("../src/app/onboarding/scan-service.ts");
+    const { parse } = await import("node:path");
+    const f = makeFixture();
+    const rootDirSvc = new OnboardingScanService({ db: f.db, dataDir: f.dir, realSessionsRoot: parse(f.dir).root });
+    (rootDirSvc as any).loadScanner = async () => ({ scanOnboardingSessions: async () => { throw new Error("STOP_BEFORE_DRIVE_SCAN"); } });
+    await expect(rootDirSvc.startScan({ mode: "real_local_free" })).rejects.toMatchObject({ code: "REAL_SESSIONS_ROOT_TOO_BROAD", status: 400 });
+
+    const svc = new OnboardingScanService({ db: f.db, dataDir: f.dir });
+    const started = await svc.startScan({ mode: "synthetic" });
+    const runId = started.runId;
+    svc.dispose();
+    let state = "";
+    for (let i = 0; i < 60; i++) {
+      await new Promise(r => setTimeout(r, 50));
+      state = String(f.db.prepare("SELECT state FROM sf_ob3_scan_runs WHERE run_id = ?").get(runId)?.state);
+      if (state === "cancelled") break;
+    }
+    expect(state).toBe("cancelled");
+    await new Promise(r => setTimeout(r, 150));
+    expect(String(f.db.prepare("SELECT state FROM sf_ob3_scan_runs WHERE run_id = ?").get(runId)?.state)).toBe("cancelled");
+  });
+
+  it("route merge-to-main rejects non-array messageIds with 400 and stream clamps non-finite after to 0", async () => {
+    const f = makeFixture();
+    f.runtime.oneSelf.setBubbleSettings({ keepMainChatClean: true, recordToMemory: true });
+    await f.runtime.oneSelf.sendCompanionBubble("预置一条未并入的随身记录");
+    const bad = await callRoute(f.runtime, "POST", "/home/portable-history/merge-to-main", { messageIds: "not-an-array" });
+    expect(bad.status).toBe(400);
+    expect(bad.body?.error?.code).toBe("PORTABLE_MERGE_IDS_INVALID");
+
+    const calls: unknown[][] = [];
+    const orig = (f.runtime.oneSelf as any).readStream;
+    (f.runtime.oneSelf as any).readStream = (...args: unknown[]) => { calls.push(args); return { delta: [], turnId: "t1" }; };
+    try {
+      const res = await callRoute(f.runtime, "GET", "/home/chat/stream?turnId=t1&after=abc");
+      expect(res.status).toBe(200);
+      expect(calls.length).toBeGreaterThan(0);
+      expect(Number.isFinite(Number(calls[0]![1]))).toBe(true);
+      expect(calls[0]![1]).toBe(0);
+    } finally { (f.runtime.oneSelf as any).readStream = orig; }
+  });
+});

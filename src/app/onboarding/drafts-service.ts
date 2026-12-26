@@ -102,7 +102,7 @@ export class OnboardingDraftService {
       return { runId: input.runId, drafts, modelNote: "按真实会话目录归纳，未调用模型" };
     }
     const drafts = createPreviewDrafts(sessions, input);
-    this.saveDrafts(input.runId, drafts);
+    inImmediateTx(this.db, () => this.saveDrafts(input.runId, drafts));
     const modelNote = useModel
       ? "样板环境本地规则模拟模型归纳结果（未调用外部模型）"
       : "本地规则命名（未调用模型）";
@@ -131,11 +131,14 @@ export class OnboardingDraftService {
         ...(Array.isArray(raw.mergedFrom) ? { mergedFrom: raw.mergedFrom as string[] } : {}),
       });
     }
-    this.saveDrafts(runId, cleaned);
+    inImmediateTx(this.db, () => this.saveDrafts(runId, cleaned));
     return { runId, drafts: this.listDrafts(runId) };
   }
 
   mergeDrafts(firstId: string, secondId: string): { merged: true; draft: OnboardingDraft; removedDraftId: string } {
+    if (!firstId || !secondId || firstId === secondId) {
+      throw new OnboardingError("DRAFT_MERGE_SAME_ID", "请选择两个不同的草案进行合并。", 400);
+    }
     const rows = this.db.prepare("SELECT * FROM sf_ob3_drafts WHERE draft_id IN (?, ?)").all(firstId, secondId) as unknown as DraftRow[];
     const first = rows.find((r) => r.draft_id === firstId);
     const second = rows.find((r) => r.draft_id === secondId);
@@ -155,7 +158,7 @@ export class OnboardingDraftService {
       mergedFrom: [firstId, secondId],
     };
     const next = this.listDrafts(String(first.run_id)).filter((d) => d.draftId !== secondId).map((d) => d.draftId === firstId ? merged : d);
-    this.saveDrafts(String(first.run_id), next);
+    inImmediateTx(this.db, () => this.saveDrafts(String(first.run_id), next));
     return { merged: true, draft: merged, removedDraftId: secondId };
   }
 
@@ -188,10 +191,26 @@ export class OnboardingDraftService {
     if (run.mode !== "synthetic") {
       return commitRealDrafts(this.db, this.projectPort, input.runId, chosen, skippedStaleIds, input.attribution, this.clock());
     }
-    const batchId = `ob3b_${randomUUID()}`;
+    const digest = sha256Hex(JSON.stringify(chosen.slice().sort((a, b) => a.draftId.localeCompare(b.draftId))));
+    const batchId = `ob3b_${sha256Hex(JSON.stringify([input.runId, digest])).slice(0, 32)}`;
     const ts = this.clock();
     const created: Array<{ projectKey: string; title: string; streamCount: number; sessionCount: number }> = [];
     inImmediateTx(this.db, () => {
+      const existing = this.db.prepare("SELECT batch_id, status FROM sf_ob3_commit_batches WHERE run_id = ? LIMIT 1").get(input.runId) as { batch_id?: string; status?: string } | undefined;
+      if (existing) {
+        if (String(existing.batch_id) !== batchId || String(existing.status) !== "active") {
+          throw new OnboardingError("BATCH_ALREADY_CONFIRMED", "本批已处理，请重新扫描后再确认。", 409);
+        }
+        // Idempotent replay of the same selection: return original synthetic batch without inserting duplicates.
+        const projRows = this.db.prepare("SELECT project_key, title FROM sf_ob3_created_projects WHERE batch_id = ? ORDER BY rowid").all(batchId) as Array<Record<string, unknown>>;
+        for (const pr of projRows) {
+          const pk = String(pr.project_key);
+          const w = this.db.prepare("SELECT COUNT(*) AS n FROM sf_ob3_created_worklines WHERE project_key = ?").get(pk) as { n?: number } | undefined;
+          const s = this.db.prepare("SELECT COUNT(*) AS n FROM sf_ob3_created_session_assignments WHERE project_key = ?").get(pk) as { n?: number } | undefined;
+          created.push({ projectKey: pk, title: String(pr.title), streamCount: Number(w?.n ?? 0), sessionCount: Number(s?.n ?? 0) });
+        }
+        return;
+      }
       this.db.prepare(
         "INSERT INTO sf_ob3_commit_batches (batch_id, run_id, status, created_at, actor, on_behalf_of, recorded_by, delegation_ref, proposed_by_kind) VALUES (?, ?, 'active', ?, ?, ?, ?, ?, 'bot')",
       ).run(batchId, input.runId, ts, input.attribution.actor, input.attribution.onBehalfOf, input.attribution.recordedBy, input.attribution.delegationRef);

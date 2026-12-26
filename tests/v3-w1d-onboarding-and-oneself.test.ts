@@ -6,7 +6,7 @@ import { Worker } from "node:worker_threads";
 import { createServer } from "node:http";
 import { once } from "node:events";
 import { zstdCompressSync } from "node:zlib";
-import { it, expect, onTestFinished } from "vitest";
+import { it, expect, vi, onTestFinished } from "vitest";
 import { SqliteStorage } from "../src/storage/sqlite-storage.ts";
 import { SuperfishEngine } from "../src/domain/engine.ts";
 import { resolveOnboardingScannerPath } from "../src/app/onboarding/scan-service.ts";
@@ -20,6 +20,7 @@ import { OneSelfService, createEvolutionPort, createGrowthSourcePorts, type Home
 import { registerSample3AllRoutes } from "../src/host/routes/one-self-routes.ts";
 import type { WebServerLike } from "../src/host/route-helpers.ts";
 import { createCompanionTastePlanner, validateCompanionAutonomyPlanOutput } from "../src/app/companion-autonomy-planner.ts";
+import { HomeGrowth } from "../src/app/one-self/growth.ts";
 
 const owner = { actor: "owner", onBehalfOf: "human:owner", recordedBy: "panel:http", delegationRef: "owner_panel:review" };
 function fixture() {
@@ -465,4 +466,140 @@ it("C: turn evidenceProvider only proposes with a source-bound verbatim quote", 
   const none = new OneSelfService({ db: f.db, modelPort: async function* () { yield "好的"; }, evolutionPort });
   expect((await none.postChat({ message: "普通闲聊一句" })).proposalId).toBeUndefined();
   svc.dispose(); wrong.dispose(); none.dispose();
+});
+
+
+it("W1D corpusSelection defaults missing volumeId to hot and rejects malformed rows with 400 not TypeError", () => {
+  const f = fixture();
+  const seenVols: string[] = [];
+  const makeEngine = () => ({
+    readCorpusSegmentWithContext: (id: number, volumeId: string) => ({ ok: true as const, data: {
+      privacyTier: "project_shared", segment: { volumeId, segmentId: id, pointer: `c:${id}`, text: "以后先看小图对照。", recordKind: "dialogue", role: "user", redactedCount: 0, shadowed: false },
+    } } as never),
+    getVaultDocDetail: (id: string) => f.engine.getVaultDocDetail(id),
+    getProjectDetail: (id: string) => f.engine.getProjectDetail(id),
+  });
+  seenVols.length = 0;
+  const okPorts = createGrowthSourcePorts({
+    ...makeEngine(),
+    readCorpusSegmentWithContext: (id: number, volumeId: string) => { seenVols.push(volumeId); return makeEngine().readCorpusSegmentWithContext(id, volumeId); },
+  } as never, { corpus: () => [{ volumeId: undefined as unknown as string, segmentId: 7 }], knowledge: () => [], projects: () => [] });
+  const out = okPorts.corpusReflection();
+  expect(out).toHaveLength(1);
+  expect(seenVols).toEqual(["hot"]);
+
+  for (const bad of [{ volumeId: "   ", segmentId: 1 }, { volumeId: "hot", segmentId: 0 }, { volumeId: "hot", segmentId: 1.5 }]) {
+    const badPorts = createGrowthSourcePorts(makeEngine() as never, { corpus: () => [bad] as never, knowledge: () => [], projects: () => [] });
+    expect(() => badPorts.corpusReflection()).toThrowError(expect.objectContaining({ code: "GROWTH_SOURCE_INVALID", status: 400 }));
+  }
+});
+
+it("W1D HomeGrowth.decide recovers a rolled-back local mirror write idempotently without re-deciding formal port", async () => {
+  const f = fixture();
+  const evolutionPort = createEvolutionPort(f.engine);
+  const svc = new OneSelfService({ db: f.db, modelPort: async function* () { yield "好的"; }, evolutionPort });
+  const p1 = await svc.postChat({ message: "以后请先给我两张封面的对比图。" });
+  const p2 = await svc.postChat({ message: "以后请先给我列大纲。" });
+  expect(p1.proposalId && p2.proposalId).toBeTruthy();
+
+  let failNextLocal = false;
+  const realDb = f.db;
+  const dbProxy = new Proxy(realDb, {
+    get(target, prop) {
+      if (prop === "prepare") {
+        return (sql: string) => {
+          const stmt = target.prepare(sql);
+          if (failNextLocal && sql.includes("UPDATE sf_os_proposals SET status=")) {
+            return new Proxy(stmt as object, {
+              get(st, k) {
+                if (k === "run") return (...args: unknown[]) => { failNextLocal = false; throw new Error("simulated local write failure"); };
+                const v = Reflect.get(st, k); return typeof v === "function" ? v.bind(st) : v;
+              },
+            });
+          }
+          return stmt;
+        };
+      }
+      const v = Reflect.get(target, prop); return typeof v === "function" ? v.bind(target) : v;
+    },
+  });
+  const realDecide = evolutionPort.decide.bind(evolutionPort);
+  const portSpy = { ...evolutionPort, decide: vi.fn(realDecide) };
+  const hg = new HomeGrowth(dbProxy as never, () => new Date().toISOString(), portSpy, {}, a => a?.actor === "owner");
+
+  // Case 1: adopt formal succeeded, local mirror tx failed -> retry completes locally without second port.decide
+  failNextLocal = true;
+  expect(() => hg.decide(p1.proposalId!, "adopt", undefined, owner)).toThrow("simulated local write failure");
+  expect(hg.get(p1.proposalId!)?.status).toBe("adopted");
+  expect(realDb.prepare("SELECT status FROM sf_os_proposals WHERE proposal_id=?").get(p1.proposalId!)?.status).toBe("proposed");
+  expect(portSpy.decide).toHaveBeenCalledTimes(1);
+
+  const repaired = hg.decide(p1.proposalId!, "adopt", undefined, owner);
+  expect(repaired.status).toBe("adopted");
+  expect(repaired.decidedAt).toBeTruthy();
+  expect(portSpy.decide).toHaveBeenCalledTimes(1);
+  expect(realDb.prepare("SELECT count(*) n FROM sf_os_audit_log WHERE category='home_producer_decide' AND target_id=?").get(p1.proposalId!)?.n).toBe(1);
+  expect(() => hg.decide(p1.proposalId!, "adopt", undefined, owner)).toThrowError(expect.objectContaining({ code: "PROPOSAL_ALREADY_DECIDED", status: 409 }));
+
+  // Case 2: reject partial failure -> wrong action retry refused, matching reject retry succeeds
+  failNextLocal = true;
+  expect(() => hg.decide(p2.proposalId!, "reject", undefined, owner)).toThrow("simulated local write failure");
+  expect(() => hg.decide(p2.proposalId!, "adopt", undefined, owner)).toThrowError(expect.objectContaining({ code: "PROPOSAL_ALREADY_DECIDED" }));
+  const repairedReject = hg.decide(p2.proposalId!, "reject", undefined, owner);
+  expect(repairedReject.status).toBe("rejected");
+  expect(portSpy.decide).toHaveBeenCalledTimes(2);
+  expect(realDb.prepare("SELECT count(*) n FROM sf_os_audit_log WHERE category='home_producer_decide' AND target_id=?").get(p2.proposalId!)?.n).toBe(1);
+  svc.dispose();
+});
+
+it("W1D drafts saveDrafts transactional safety, self-merge guard and synthetic commit idempotent replay", () => {
+  const { db, drafts } = fixture();
+  db.prepare("INSERT INTO sf_ob3_scan_runs (run_id, mode, state, sessions_json, created_at, updated_at) VALUES ('syn-t', 'synthetic', 'done', '[]', '2026-12-27T00:00:00Z', '2026-12-27T00:00:00Z')").run();
+  const mk = (draftId: string, name: string) => ({ draftId, name, goalText: "目标", selected: true, worklines: [{ id: draftId + "_w", name: "线" }], recommendedBots: [], sessions: [{ sessionId: "s-" + draftId, title: "会话", selected: true }] });
+  drafts.updateDrafts({ runId: "syn-t", drafts: [mk("d1", "项目一"), mk("d2", "项目二")] });
+
+  // Duplicate draftId causes INSERT failure -> transaction must roll back DELETE and keep original drafts intact
+  expect(() => drafts.updateDrafts({ runId: "syn-t", drafts: [mk("dup", "坏1"), mk("dup", "坏2")] })).toThrow();
+  expect(drafts.listDrafts("syn-t").map(d => d.draftId)).toEqual(["d1", "d2"]);
+
+  // Self-merge refused and does not delete draft
+  expect(() => drafts.mergeDrafts("d1", "d1")).toThrowError(expect.objectContaining({ code: "DRAFT_MERGE_SAME_ID", status: 400 }));
+  expect(drafts.listDrafts("syn-t")).toHaveLength(2);
+
+  // Synthetic commit deterministic idempotency across fresh service instances; conflicting selection refused
+  const r1 = drafts.commit({ runId: "syn-t", selectedDraftIds: ["d1"], attribution: owner });
+  const r2 = new OnboardingDraftService({ db }).commit({ runId: "syn-t", selectedDraftIds: ["d1"], attribution: owner });
+  expect(r2).toEqual(r1);
+  expect(Number(db.prepare("SELECT count(*) n FROM sf_ob3_created_projects WHERE batch_id=?").get(r1.batchId)?.n)).toBe(1);
+  expect(() => drafts.commit({ runId: "syn-t", selectedDraftIds: ["d2"], attribution: owner })).toThrowError(expect.objectContaining({ code: "BATCH_ALREADY_CONFIRMED", status: 409 }));
+
+  const rb = drafts.rollback(r1.batchId, owner, true);
+  expect(rb.rolledBack).toBe(true);
+  expect(Number(db.prepare("SELECT count(*) n FROM sf_ob3_created_projects WHERE batch_id=?").get(r1.batchId)?.n)).toBe(0);
+});
+
+it("W1D companion bubble auto-merge marks source rows merged and explicit empty messageIds never merges all", async () => {
+  const f = fixture();
+  const svc = new OneSelfService({ db: f.db, modelPort: async function* () { yield "收到"; }, preview: true });
+  svc.setBubbleSettings({ keepMainChatClean: false, recordToMemory: true });
+  const first = await svc.sendCompanionBubble("随手记一句灵感");
+  expect(first.autoMergedToMain).toBe(true);
+  expect(first.message?.mergedToMain).toBe(true);
+  expect(svc.getPortableHistory().items.every(m => m.mergedToMain)).toBe(true);
+  // All rows already merged -> manual merge has nothing left (no duplicate merge into main)
+  expect(() => svc.mergePortableToMain()).toThrowError(expect.objectContaining({ code: "PORTABLE_MERGE_EMPTY" }));
+
+  // Now non-clean-keeping disabled: new bubble stays unmerged; explicit messageIds: [] must NOT merge all
+  svc.setBubbleSettings({ keepMainChatClean: true, recordToMemory: true });
+  await svc.sendCompanionBubble("第二条不自动并入");
+  const beforeCount = Number(f.db.prepare("SELECT count(*) n FROM sf_os_main_messages WHERE kind='portable_summary' OR kind='portable_auto_merge'").get()?.n);
+  expect(() => svc.mergePortableToMain({ messageIds: [] })).toThrowError(expect.objectContaining({ code: "PORTABLE_MERGE_EMPTY" }));
+  expect(() => svc.mergePortableToMain({ messageIds: ["does-not-exist"] })).toThrowError(expect.objectContaining({ code: "PORTABLE_MERGE_EMPTY" }));
+  const afterCount = Number(f.db.prepare("SELECT count(*) n FROM sf_os_main_messages WHERE kind='portable_summary' OR kind='portable_auto_merge'").get()?.n);
+  expect(afterCount).toBe(beforeCount);
+  // Omitted messageIds still merges all unmerged explicitly
+  const merged = svc.mergePortableToMain();
+  expect(merged.merged).toBe(true);
+  expect(merged.mergedCount).toBeGreaterThanOrEqual(2);
+  svc.dispose();
 });

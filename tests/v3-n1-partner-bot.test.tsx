@@ -322,23 +322,23 @@ describe("伙伴页 · 职能、记忆与会话", () => {
     expect(within(region).getByText("访谈稿用第一人称。")).toBeTruthy();
   });
 
-  it("遗忘先确认影响范围，取消不写，确认后同步刷新分桶与计数", async () => {
+  it("遗忘先确认影响范围，取消不写，确认后同步刷新分桶与计数（仅自身记忆可遗忘，项目共享不渲染遗忘按钮）", async () => {
     const { client } = await mount();
     const region = screen.getByRole("region", { name: "三类记忆" });
     await within(region).findByText("访谈稿用第一人称。");
     const sharedArticle = () => within(region).getByText("照片由受访者挑选。").closest("article") as HTMLElement;
-    fireEvent.click(within(sharedArticle()).getByRole("button", { name: "遗忘" }));
-    expect(screen.getByText(/夏日特刊.*其他伙伴/)).toBeTruthy();
+    const ownArticle = () => within(region).getByText("访谈稿用第一人称。").closest("article") as HTMLElement;
+    expect(within(sharedArticle()).queryByRole("button", { name: "遗忘" })).toBeNull();
+    fireEvent.click(within(ownArticle()).getByRole("button", { name: "遗忘" }));
+    expect(screen.getByText(/这位伙伴将不再使用这条记忆/)).toBeTruthy();
     fireEvent.click(within(screen.getByRole("group", { name: "确认遗忘" })).getByRole("button", { name: "取消" }));
     expect(client.forgetBotMemory).not.toHaveBeenCalled();
-    fireEvent.click(within(sharedArticle()).getByRole("button", { name: "遗忘" }));
+    fireEvent.click(within(ownArticle()).getByRole("button", { name: "遗忘" }));
     fireEvent.click(screen.getByRole("button", { name: "确认遗忘" }));
-    await waitFor(() => expect(within(region).queryByText("照片由受访者挑选。")).toBeNull());
-    expect(client.forgetBotMemory.mock.calls).toEqual([["ink", "public"]]);
-    expect(client.getBotDetail.mock.calls).toEqual([["ink"], ["ink"]]);
-    expect(within(region).getByText("还没有参与任何项目，暂无共享记忆。")).toBeTruthy();
+    await waitFor(() => expect(within(region).queryByText("访谈稿用第一人称。")).toBeNull());
+    expect(client.forgetBotMemory.mock.calls).toEqual([["ink", "personal"]]);
+    expect(within(region).getByText("照片由受访者挑选。")).toBeTruthy();
     expect(await directory().findByText(/记忆\s*1/)).toBeTruthy();
-    expect(within(region).getByText("访谈稿用第一人称。")).toBeTruthy();
   });
 
   it("切换条目清除旧确认，写入失败不谎报遗忘，重试目标正确", async () => {
@@ -349,9 +349,7 @@ describe("伙伴页 · 职能、记忆与会话", () => {
     const sharedArticle = () => within(region).getByText("照片由受访者挑选。").closest("article") as HTMLElement;
     fireEvent.click(within(ownArticle()).getByRole("button", { name: "遗忘" }));
     expect(within(region).getByText(/这位伙伴将不再使用这条记忆/)).toBeTruthy();
-    fireEvent.click(within(sharedArticle()).getByRole("button", { name: "遗忘" }));
-    expect(within(region).queryByText(/这位伙伴将不再使用这条记忆/)).toBeNull();
-    expect(within(region).getByText(/其他伙伴也无法再使用它/)).toBeTruthy();
+    expect(within(sharedArticle()).queryByRole("button", { name: "遗忘" })).toBeNull();
     fireEvent.click(within(screen.getByRole("group", { name: "确认遗忘" })).getByRole("button", { name: "取消" }));
     expect(screen.queryByRole("group", { name: "确认遗忘" })).toBeNull();
     expect(client.forgetBotMemory).not.toHaveBeenCalled();

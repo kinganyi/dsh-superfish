@@ -27,10 +27,16 @@ function NewNoteForm({ store, onClose }: { store: SidebarRailStore; onClose: () 
   const [title, setTitle] = useState("");
   const [body, setBody] = useState("");
   const [color, setColor] = useState<RailNoteColor>("yellow");
+  const [busy, setBusy] = useState(false);
   const save = async (): Promise<void> => {
-    if (!body.trim()) return;
-    const note = await store.createNote({ title: title.trim(), body, color });
-    if (note) onClose();
+    if (busy || !body.trim()) return;
+    setBusy(true);
+    try {
+      const note = await store.createNote({ title: title.trim(), body, color });
+      if (note) onClose();
+    } finally {
+      setBusy(false);
+    }
   };
   return (
     <div className="sfr-card" aria-label="新建便签表单">
@@ -40,8 +46,8 @@ function NewNoteForm({ store, onClose }: { store: SidebarRailStore; onClose: () 
         {(Object.keys(NOTE_COLOR_LABEL) as RailNoteColor[]).map(value => <option key={value} value={value}>{NOTE_COLOR_LABEL[value]}</option>)}
       </select>
       <div className="sfr-actions">
-        <button type="button" disabled={!body.trim()} onClick={() => void save()}>保存新便签</button>
-        <button type="button" onClick={onClose}>取消</button>
+        <button type="button" disabled={!body.trim() || busy} onClick={() => void save()}>{busy ? "保存中…" : "保存新便签"}</button>
+        <button type="button" disabled={busy} onClick={onClose}>取消</button>
       </div>
     </div>
   );
@@ -57,8 +63,9 @@ function NoteCard({ note, store, state, insertDraft }: { note: RailNoteDto } & P
   const share = draft.shareWithBot ?? note.shareWithBot;
   const dirty = state.notes.dirtyIds.includes(note.noteId);
   const conflict = state.notes.conflictIds.includes(note.noteId);
+  const saving = state.notes.savingIds.includes(note.noteId);
   const receipt = state.notes.sendReceipts[note.noteId];
-  const toggle = (patch: Partial<typeof draft>): void => { store.editNoteLocal(note.noteId, patch); void store.saveNote(note.noteId); };
+  const toggle = (patch: Partial<typeof draft>): void => { if (conflict) return; store.editNoteLocal(note.noteId, patch); void store.saveNote(note.noteId); };
   const colorLabel = LIBRARY_SYNC_LABEL[note.librarySync ?? ""];
   return (
     <article className="sfr-note" aria-label={`便签-${note.noteId}`} data-done={done} style={{ borderLeftColor: NOTE_COLOR_HEX[color] }}>
@@ -99,7 +106,7 @@ function NoteCard({ note, store, state, insertDraft }: { note: RailNoteDto } & P
       {receipt && <p className="sfr-notice">{receipt.message}</p>}
       {(colorLabel || note.librarySync) && <p className="sfr-muted">{colorLabel}</p>}
       <div className="sfr-actions">
-        <button type="button" disabled={!dirty} onClick={() => void store.saveNote(note.noteId)}>保存</button>
+        <button type="button" disabled={!dirty || conflict || saving} onClick={() => void store.saveNote(note.noteId)}>{saving ? "保存中…" : "保存"}</button>
       </div>
     </article>
   );

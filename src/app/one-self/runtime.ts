@@ -80,10 +80,24 @@ export function createSample3Runtime(options: Sample3RuntimeOptions): Sample3Run
   const preview = options.preview === true && !options.modelPort && !options.toolExecutePort && !options.evolutionPort && !options.growthSources;
   const oneSelf = new OneSelfService({ ...options, preview, ...(preview ? previewPorts(options.dataDir) : {}) });
   const scans = new OnboardingScanService({
-    db: options.db, dataDir: options.dataDir, now: options.now, realSessionsRoot: options.realSessionsRoot,
+    db: options.db, dataDir: options.dataDir,
+    ...(options.now !== undefined ? { now: options.now } : {}),
+    ...(!preview && options.realSessionsRoot !== undefined ? { realSessionsRoot: options.realSessionsRoot } : {}),
   });
-  const drafts = new OnboardingDraftService({ db: options.db, now: options.now, projectPort: options.projectPort });
-  const ingest = new IngestService({ ...options, syntheticPreview: preview && !options.directoryHandles && !options.ingestPorts });
+  // Preview runtimes never receive formal write ports; real-run commit without projectPort fails closed (503).
+  const drafts = new OnboardingDraftService({
+    db: options.db,
+    ...(options.now !== undefined ? { now: options.now } : {}),
+    ...(!preview && options.projectPort !== undefined ? { projectPort: options.projectPort } : {}),
+  });
+  const ingest = new IngestService({
+    db: options.db, dataDir: options.dataDir,
+    ...(options.now !== undefined ? { now: options.now } : {}),
+    ...(options.autoStart !== undefined ? { autoStart: options.autoStart } : {}),
+    syntheticPreview: preview,
+    ...(!preview && options.directoryHandles !== undefined ? { directoryHandles: options.directoryHandles } : {}),
+    ...(!preview && options.ingestPorts !== undefined ? { ingestPorts: options.ingestPorts } : {}),
+  });
   return {
     db: options.db,
     dataDir: options.dataDir,

@@ -374,3 +374,33 @@ describe("N1 伙伴 BOT 页 · 职能全生命周期路由（真实 RouteContext
     expect(card.caseCounts).toEqual({ golden: 1, negative: 1, calibration: 1, regression: 1 });
   });
 });
+
+
+describe("G7 Codex BE available functions and revision input guards", () => {
+  it("listAvailableFunctions excludes functions with missing or unpublished current revision", async () => {
+    const fn = (functionId: string) => ({ functionId, slug: functionId, name: functionId, summary: "s", status: "published", level: "L1" });
+    const stub = {
+      listFunctions: () => ({ ok: true, data: [fn("ok-fn"), fn("no-cur"), fn("draft-cur")] }),
+      getFunctionDetail: (id: string) => {
+        if (id === "ok-fn") return { ok: true, data: { ...fn(id), currentRevisionId: "r-ok", revisions: [{ revisionId: "r-ok", status: "published" }] } };
+        if (id === "no-cur") return { ok: true, data: { ...fn(id), currentRevisionId: "r-missing", revisions: [{ revisionId: "r-other", status: "published" }] } };
+        return { ok: true, data: { ...fn(id), currentRevisionId: "r-d", revisions: [{ revisionId: "r-d", status: "draft" }] } };
+      },
+    };
+    const svc = new N1BotFunctionsService(stub as unknown as EngineForPanel);
+    const list = await svc.listAvailableFunctions();
+    expect(list.map(x => x.functionId)).toEqual(["ok-fn"]);
+  });
+
+  it("rejects blank or non-finite revision with 400 INVALID_REVISION at both route and service", async () => {
+    const { engine } = rig();
+    for (const rev of ["", "   ", NaN, Infinity]) {
+      const r = await dispatch(engine, "POST", "/n1/bot-functions/fn-x/publish", { revision: rev, confirmed: true });
+      expect(r.responses[0]?.status).toBe(400);
+      expect(r.responses[0]?.error?.code).toBe("INVALID_REVISION");
+    }
+    const svc = new N1BotFunctionsService(engine);
+    await expect(svc.publishFunctionHumanConfirmed({ functionId: "fn-x", revision: "  ", confirmed: true }, "human:owner"))
+      .rejects.toMatchObject({ status: 400, code: "INVALID_REVISION" });
+  });
+});

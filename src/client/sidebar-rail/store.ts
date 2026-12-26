@@ -315,7 +315,7 @@ export function createSidebarRailStore(client: RailClient, options: SidebarRailS
     setViewTab, setSessionUid, refreshAll, loadContext, loadContextReceipt, loadFunctions, mountFunction, unmountFunction,
     loadInbox, setInboxScope: async scope => { await loadInbox(scope); }, answerQuestion, decideApproval,
     searchMaterials, loadMaterialDetail, authorizeMaterial, loadOutcomes, setOutcomeFilter, loadSnapshot, captureSnapshot,
-    reviewAnnotation, ...notesActions, reloadNotes: notesActions.loadNotes, addToBasket, removeFromBasket, updateBasketItemNote, clearBasket,
+    reviewAnnotation, ...notesActions, reloadNotes: notesActions.reloadNotes, addToBasket, removeFromBasket, updateBasketItemNote, clearBasket,
     setBasketOpen, deliverBasket, loadSeatOptions,
   };
 }
