@@ -5,6 +5,7 @@ import type { SqlDatabase } from "../../storage/sqlite-engine.ts";
 import { OneSelfService } from "./service.ts";
 import { OnboardingScanService } from "../onboarding/scan-service.ts";
 import { OnboardingDraftService } from "../onboarding/drafts-service.ts";
+import type { OnboardingProjectPort } from "../onboarding/project-port.ts";
 import { IngestService } from "../onboarding/ingest-runner.ts";
 
 export interface Sample3RuntimeOptions {
@@ -13,6 +14,7 @@ export interface Sample3RuntimeOptions {
   readonly now?: () => string;
   readonly autoStart?: boolean;
   readonly realSessionsRoot?: string;
+  readonly projectPort?: OnboardingProjectPort;
 }
 
 export interface Sample3Runtime {
@@ -30,7 +32,7 @@ export function createSample3Runtime(options: Sample3RuntimeOptions): Sample3Run
   const scans = new OnboardingScanService({
     db: options.db, dataDir: options.dataDir, now: options.now, realSessionsRoot: options.realSessionsRoot,
   });
-  const drafts = new OnboardingDraftService({ db: options.db, now: options.now });
+  const drafts = new OnboardingDraftService({ db: options.db, now: options.now, projectPort: options.projectPort });
   const ingest = new IngestService({ db: options.db, dataDir: options.dataDir, now: options.now, autoStart: options.autoStart === true });
   return {
     db: options.db,

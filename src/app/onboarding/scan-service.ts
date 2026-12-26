@@ -24,15 +24,12 @@ export class OnboardingError extends Error {
 }
 
 /** Resolve the scanner source .mjs in both vitest (source tree) and built layouts. */
-export function resolveOnboardingScannerPath(): string | null {
-  const here = dirname(fileURLToPath(import.meta.url));
+export function resolveOnboardingScannerPath(moduleUrl = import.meta.url): string | null {
+  const here = dirname(fileURLToPath(moduleUrl));
+  // lib/index.js (installed) or src/app/onboarding (development). Never load worker code from the caller's cwd.
   const candidates = [
-    join(here, "..", "..", "host", "assets", "onboarding-scanner.mjs"),
-    join(here, "..", "assets", "onboarding-scanner.mjs"),
-    join(process.cwd(), "src", "host", "assets", "onboarding-scanner.mjs"),
-    join(process.cwd(), "lib", "host", "assets", "onboarding-scanner.mjs"),
-    join(process.cwd(), "lib", "assets", "onboarding-scanner.mjs"),
-    join(process.cwd(), "lib", "onboarding-scanner.mjs"),
+    join(here, "host", "assets", "onboarding-scanner.mjs"),
+    ...(here.endsWith("onboarding") ? [join(here, "..", "..", "host", "assets", "onboarding-scanner.mjs")] : []),
   ];
   for (const candidate of candidates) {
     if (existsSync(candidate)) return candidate;
@@ -95,7 +92,10 @@ export class OnboardingScanService {
 
   private rootForMode(mode: string): string {
     if (mode === "real_local_free") {
-      if (this.realSessionsRoot && existsSync(this.realSessionsRoot)) return this.realSessionsRoot;
+      if (this.realSessionsRoot !== undefined) {
+        if (existsSync(this.realSessionsRoot)) return this.realSessionsRoot;
+        throw new OnboardingError("REAL_SESSIONS_UNAVAILABLE", "授权的会话目录暂时读不到。", 404);
+      }
       const envHome = process.env.DSH_HOME ?? "";
       if (envHome.length > 0) {
         const candidate = join(envHome, "sessions");
