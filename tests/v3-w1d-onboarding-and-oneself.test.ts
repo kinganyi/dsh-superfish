@@ -384,6 +384,12 @@ it("C: planner proposes only with persisted evidence, never turns temporary corr
   expect(t.proposalId).toBeUndefined();
   expect(svc.periodicReview(t.messages[0]!.messageId)).toBeNull();
   const later = await svc.postChat({ message: "封面小字太多，缩略图不够清楚" });
+  expect(later.proposalId).toBeUndefined();
+  expect(svc.listProposals().items).toEqual([]);
+  const chat = await svc.postChat({ message: "我刚才想到以后可能会换风格" });
+  expect(chat.proposalId).toBeUndefined();
+  const transientChat = await svc.postChat({ message: "我们以后再看吧，先不用记" });
+  expect(transientChat.proposalId).toBeUndefined();
   const id = later.messages.at(-2)!.messageId;
   expect(() => svc.reflect({ messageId: id, quote: "这不是原话" })).toThrowError(expect.objectContaining({ code: "EVIDENCE_QUOTE_MISMATCH" }));
   const input = { candidateId: "a", contractId: "b", contractVersion: 1, sourceSeqFrom: 1, sourceSeqTo: 2, now: new Date().toISOString(),
@@ -395,9 +401,10 @@ it("C: planner proposes only with persisted evidence, never turns temporary corr
   expect(svc.listProposals().items).toEqual([expect.objectContaining({ kind: "periodic", status: "proposed" })]);
   const taught = await svc.postChat({ message: "以后先给出两张封面在手机上的实拍对比。" });
   expect(taught.proposal?.status).toBe("proposed");
+  expect(svc.listProposals().items.find(p => p.proposalId === taught.proposalId)).toMatchObject({ kind: "teaching", status: "proposed" });
   expect(f.engine.getEvolutionProposal(taught.proposalId!)).toMatchObject({ data: { publishedEntryId: null } });
   const missing = new OneSelfService({ db: f.db, modelPort: askTool });
-  expect(await missing.postChat({ message: "我喜欢更安静的画面" })).toMatchObject({ growthError: "EVOLUTION_UNAVAILABLE" });
+  expect(await missing.postChat({ message: "以后画面请更安静一些。" })).toMatchObject({ growthError: "EVOLUTION_UNAVAILABLE" });
   const invalid = new OneSelfService({ db: f.db, evolutionPort: { ...evolutionPort, propose: () => ({ status: "proposed", proposalId: "absent" }) },
     growthSources: { projectReview: () => [{ messageId: "d", quote: "应包含尺寸对照", habit: "留意尺寸" }] } });
   expect(() => invalid.generateFromProjectReview()).toThrowError(expect.objectContaining({ code: "EVOLUTION_UNAVAILABLE" }));

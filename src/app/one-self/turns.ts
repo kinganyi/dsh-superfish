@@ -167,7 +167,8 @@ export class HomeTurns {
         if (tool) this.tools.create(turnId, tool);
         this.db.prepare("UPDATE sf_os_main_messages SET kind=? WHERE message_id=? AND kind='streaming'").run(tool ? "inline_grant" : "text", reply);
       });
-      try { this.growth.fromMessage(user, "turn"); }
+      // 明确教导句式走显式教导钩子；其余回合交给 turn 分支（不按聊天关键词自动落提案）。
+      try { this.growth.fromMessage(user, isPreferenceMessage(request.message) ? "explicit" : "turn"); }
       catch (error) {
         const growthError = error instanceof OneSelfError ? error.code : "PROPOSAL_FAILED";
         this.db.prepare("UPDATE sf_os_main_messages SET meta_json=? WHERE message_id=?").run(JSON.stringify({ growthError }), user);

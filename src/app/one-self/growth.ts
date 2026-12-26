@@ -10,30 +10,87 @@ export type GrowthSource = "reflection" | "periodic" | "teaching" |
   "corpus_reflection" | "knowledge_distillation" | "project_review";
 export interface GrowthEvidence {
   source: GrowthSource; messageId: string; quote: string; habit: string; scopeId: string; intentKey: string;
+  readonly sourceRef?: string;
 }
 export interface GrowthSourceInput {
   readonly messageId: string;
   readonly quote: string;
   readonly habit: string;
   readonly scopeId?: string;
+  /** Optional host-selected evidence fields for turn/periodic review. */
+  readonly evidenceQuote?: string;
+  readonly sourceRef?: string;
 }
 export interface GrowthSourcePorts {
   /** Host adapters must resolve only authorised evidence. No request-supplied text is trusted. */
   readonly corpusReflection?: () => readonly GrowthSourceInput[];
   readonly knowledgeDistillation?: () => readonly GrowthSourceInput[];
   readonly projectReview?: () => readonly GrowthSourceInput[];
+  /** Turn/periodic review consumes only host-injected, source-bound evidence. */
+  readonly evidenceProvider?: (mode: "turn" | "periodic") => readonly GrowthSourceInput[];
 }
 /** The host owns selection, scope and access logging, not the planner or HTTP body. */
 export interface GrowthSelection {
   corpus(): readonly { volumeId: string; segmentId: number }[];
   knowledge(): readonly string[];
   projects(): readonly string[];
+  /** Optional control DB used to record rejected source-selection inputs. */
+  readonly auditDb?: SqlDatabase;
 }
-export function createGrowthSourcePorts(engine: Pick<SuperfishEngine,
-  "readCorpusSegmentWithContext" | "getVaultDocDetail" | "getProjectDetail">, selection: GrowthSelection): GrowthSourcePorts {
+type GrowthSourceEngine = Pick<SuperfishEngine,
+  "readCorpusSegmentWithContext" | "getVaultDocDetail" | "getProjectDetail"> &
+  Partial<Pick<SuperfishEngine, "listCorpusVolumes">>;
+const PROJECT_ID = /^[a-z0-9][a-z0-9_-]{1,63}$/;
+function rejectSourceInput(db: SqlDatabase | undefined, field: string, value: unknown): never {
+  const text = typeof value === "string" ? value : JSON.stringify(value ?? null);
+  try {
+    db?.prepare(`INSERT INTO sf_os_audit_log
+      (audit_id,ts,category,action,target_id,actor,on_behalf_of,recorded_by,delegation_ref,detail_json)
+      VALUES(?,?,?,'reject',NULL,?,?,?,?,?)`).run(
+      randomUUID(), new Date().toISOString(), "home_growth_source_validation", "worker:one-self",
+      "system:one-self", "one_self:growth-source", "input-validation",
+      JSON.stringify({ field, valueSha256: sha256Hex(text), valueLength: text.length }),
+    );
+  } catch { /* rejection must remain deterministic even if the audit sink is unavailable */ }
+  throw new OneSelfError("GROWTH_SOURCE_INVALID", "成长来源参数不合法。", 400);
+}
+export function createGrowthSourcePorts(engine: GrowthSourceEngine, selection: GrowthSelection,
+  auditDb?: SqlDatabase): GrowthSourcePorts {
+  const audit = auditDb ?? selection.auditDb;
+  const knownVolumes = new Set<string>(["hot"]);
+  let volumesKnown = false;
+  try {
+    const listed = engine.listCorpusVolumes?.();
+    if (listed?.ok) {
+      volumesKnown = true;
+      for (const volume of listed.data) {
+        if (typeof volume.volumeId === "string" && volume.volumeId.trim()) knownVolumes.add(volume.volumeId.trim());
+      }
+    }
+  } catch { /* a missing/failed volume listing leaves the always-valid hot volume available */ }
+  const corpusSelection = () => {
+    const rows = selection.corpus();
+    if (!Array.isArray(rows)) rejectSourceInput(audit, "corpus", rows);
+    for (const row of rows) {
+      const volumeId = typeof row?.volumeId === "string" ? row.volumeId.trim() : "";
+      if (volumesKnown && volumeId && !knownVolumes.has(volumeId)) rejectSourceInput(audit, "volumeId", volumeId);
+    }
+    return rows;
+  };
+  const projectSelection = () => {
+    const rows = selection.projects();
+    if (!Array.isArray(rows)) rejectSourceInput(audit, "projects", rows);
+    for (const projectId of rows) {
+      if (typeof projectId !== "string" || !PROJECT_ID.test(projectId.trim())) {
+        rejectSourceInput(audit, "projectId", projectId);
+      }
+    }
+    return rows;
+  };
   return {
     corpusReflection() {
-      return selection.corpus().slice(0, 20).flatMap(({ volumeId, segmentId }) => {
+      return corpusSelection().slice(0, 20).flatMap(({ volumeId: rawVolumeId, segmentId }) => {
+        const volumeId = rawVolumeId.trim() || "hot";
         const r = engine.readCorpusSegmentWithContext(segmentId, volumeId, 0);
         if (!r.ok || r.data.privacyTier !== "project_shared") return [];
         const s = r.data.segment;
@@ -51,7 +108,7 @@ export function createGrowthSourcePorts(engine: Pick<SuperfishEngine,
       });
     },
     projectReview() {
-      return selection.projects().slice(0, 20).flatMap(key => {
+      return projectSelection().slice(0, 20).flatMap(key => {
         const r = engine.getProjectDetail(key);
         if (!r.ok) return [];
         return (r.data.krDeliveries ?? []).filter(d => !d.evidenceChanged && !!d.decidedAt && !!d.decidedBy &&
@@ -86,7 +143,8 @@ export function createEvolutionPort(engine: Engine, scopeId = "bot:superfish"): 
       const r = engine.proposeEvolutionItem({ scopeId, kind: lesson ? "lesson" : "preference",
         title: `${lesson ? "经验" : "对话偏好"}：${e.habit}`.slice(0, 80).toWellFormed(),
         body: e.habit, sourceRefs: [{ kind: "one_self", messageId: e.messageId, source: e.source,
-          quote: e.quote, intentKey: e.intentKey }], tags: ["one-self", e.source], proposedBy: proposer, proposerKind: "worker" });
+          ...(e.sourceRef ? { sourceRef: e.sourceRef } : {}), quote: e.quote, intentKey: e.intentKey }],
+        tags: ["one-self", e.source], proposedBy: proposer, proposerKind: "worker" });
       if (!r.ok || r.data.status !== "proposed") throw new OneSelfError("PROPOSAL_FAILED", "未取得正式提案回执。", 409);
       return { status: "proposed", proposalId: r.data.proposalId };
     },
@@ -109,10 +167,8 @@ export function createEvolutionPort(engine: Engine, scopeId = "bot:superfish"): 
 
 const approvedOwners = new WeakSet<OwnerAttribution>();
 const transient = /仅(?:限)?这?次|仅本次|只(?:有|限)?这(?:一)?次|这回|本次|此次|这次|先不要记|不要记住|不必记住|别记|不要长期|不用记|临时/;
-const teaching = /以后|今后|从现在起|请记住|记住|每次都|下次|一直都|默认|始终/;
-const reflection = /我(?:更)?(?:喜欢|偏好|习惯|希望|不喜欢|倾向)|对我来说|我比较在意/;
-const periodic = /更好|太长|太短|太多|太少|太复杂|太亮|太暗|不够|清楚些|简洁些|更简洁|别再|改成|请先/;
-export const isPreferenceMessage = (s: string) => transient.test(s) || teaching.test(s) || reflection.test(s) || periodic.test(s);
+const explicitTeaching = /^(?:以后|今后|从现在起|请记住|记住|每次都|下次|一直都|默认|始终|务必|必须|禁止|请不要|不要再|别再|请统一|请始终)/u;
+export const isPreferenceMessage = (s: string) => transient.test(s) || explicitTeaching.test(s);
 const unavailable = () => new OneSelfError("EVOLUTION_UNAVAILABLE", "正式提案服务尚未连接，未修改长期偏好。", 503);
 export class HomeGrowth {
   constructor(private readonly db: SqlDatabase, private readonly now: () => string, private readonly port?: EvolutionPort,
@@ -132,9 +188,13 @@ export class HomeGrowth {
       throw new OneSelfError("EVIDENCE_QUOTE_MISMATCH", "引用的原话不在用户输入里，未生成提案。");
     }
     if (transient.test(text) || text.includes("〔已脱敏") || containsUnredactedCredential(text)) return null;
-    const source: GrowthSource | null = teaching.test(text) ? "teaching" : reflection.test(text) ? "reflection"
-      : mode === "periodic" && periodic.test(text) ? "periodic" : mode === "explicit" ? "reflection" : null;
-    if (!source || mode === "periodic" && source !== "periodic") return null;
+    // 回合后自动钩子不再按聊天关键词自动落提案：改由证据端口/planner 显式选择的证据消息走 periodicReview，
+    // 或由明确教导句式走显式教导钩子；宁缺毋滥。
+    if (mode === "turn") return null;
+    const source: GrowthSource | null = mode === "periodic" ? "periodic"
+      : requestedQuote !== undefined ? (explicitTeaching.test(text) ? "teaching" : "reflection")
+      : explicitTeaching.test(text) ? "teaching" : null;
+    if (!source) return null;
     if (!this.port) throw unavailable();
     if (proposalId) return this.get(proposalId);
     const quote = (requestedQuote || text).trim().slice(0, 480);
@@ -159,6 +219,7 @@ export class HomeGrowth {
     const quote = typeof input.quote === "string" ? input.quote.trim() : "";
     const habit = typeof input.habit === "string" ? input.habit.trim() : "";
     const messageId = typeof input.messageId === "string" ? input.messageId.trim() : "";
+    const sourceRef = typeof input.sourceRef === "string" ? input.sourceRef.trim() : "";
     if (quote.length < 4 || quote.length > 480 || !habit || habit.length > 1000 || !messageId || messageId.length > 512 ||
         [quote, habit, messageId].some(s => containsUnredactedCredential(s) || s.includes("〔已脱敏")) ||
         (source === "corpus_reflection" && transient.test(quote))) return null;
@@ -173,7 +234,8 @@ export class HomeGrowth {
       if (!existing || existing.status === "unavailable") throw unavailable();
       return existing;
     }
-    const result = this.port.propose({ source, quote, habit, messageId, scopeId, intentKey });
+    const result = this.port.propose({ source, quote, habit, messageId, scopeId, intentKey,
+      ...(sourceRef ? { sourceRef } : {}) });
     const read = result?.proposalId ? this.port.read(result.proposalId) : null;
     if (result?.status !== "proposed" || !result.proposalId?.trim() || read?.status !== "proposed" || read.effective || read.body !== habit) {
       throw unavailable();

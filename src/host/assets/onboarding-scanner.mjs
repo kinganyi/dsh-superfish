@@ -9,7 +9,7 @@
  * Usage as a function: const r = await scanOnboardingSessions(rootDir, { onBatch }).
  */
 import { createReadStream, readFileSync, readdirSync } from "node:fs";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { parentPort, workerData } from "node:worker_threads";
 import { zstdDecompressSync } from "node:zlib";
@@ -17,7 +17,18 @@ import { zstdDecompressSync } from "node:zlib";
 const LOOP_MARKER = "sf-companion-tool-loop";
 
 function isSessionFile(name) {
-  return name.endsWith(".jsonl") || name.endsWith(".jsonl.zst") || name.endsWith(".zst");
+  const lower = String(name).toLowerCase();
+  return lower.endsWith(".jsonl") || lower.endsWith(".jsonl.zst") || lower.endsWith(".zst") ||
+    lower.endsWith(".jsonl.zstd") || lower.endsWith(".zstd");
+}
+
+function isCompressedSessionFile(file) {
+  const lower = String(file).toLowerCase();
+  return lower.endsWith(".zst") || lower.endsWith(".zstd");
+}
+
+function stripSessionFileSuffix(file) {
+  return basename(file).replace(/(?:\.jsonl)?\.(?:zstd|zst)$/i, "").replace(/\.jsonl$/i, "");
 }
 
 function listSessionFiles(rootDir) {
@@ -84,7 +95,7 @@ function unpack(record) {
   return {
     title: str(record.title, event.title, meta.title),
     folder: str(record.folder, meta.folder, meta.cwd, record.cwd),
-    id: str(record.sessionId, event.sessionId, meta.sessionId, meta.session_id, record.session_id),
+    id: str(record.id, record.sessionId, event.sessionId, meta.sessionId, meta.session_id, record.session_id),
     sub: [record, event, meta].some(x => isSubagentRecord(x) || !!x.parentSessionId || !!x.parentSession),
     message, human,
   };
@@ -125,7 +136,7 @@ function buildBubbles(sessions) {
 }
 
 async function readLines(file) {
-  if (file.toLowerCase().endsWith(".zst")) {
+  if (isCompressedSessionFile(file)) {
     try {
       const buf = zstdDecompressSync(readFileSync(file));
       return String(buf).split(/\r?\n/);
@@ -211,12 +222,12 @@ export async function scanOnboardingSessions(rootDir, options = {}) {
     const excerpt = firstUser || texts[0] || "";
     for (const t of texts) redactedCount += redactSnippet(t).count;
     const red = redactSnippet(excerpt);
-    const safeTitle = redactSnippet(title || basename(file));
+    const safeTitle = redactSnippet(title || stripSessionFileSuffix(file));
     const safeFolder = redactSnippet(folder);
     redactedCount += safeTitle.count + safeFolder.count;
     const keywords = keywordTokens(`${safeTitle.text} ${texts.join(" ")}`);
     sessions.push({
-      sessionId: metaSessionId || basename(file).replace(/(?:\.jsonl)?(?:\.zst)?$/i, ""),
+      sessionId: metaSessionId || basename(dirname(file)),
       title: safeTitle.text,
       folder: safeFolder.text,
       keywords,
