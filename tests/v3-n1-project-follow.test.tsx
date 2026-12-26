@@ -274,9 +274,12 @@ describe('项目侧栏', () => {
     expect(within(field(/远端可用资料/)).getAllByRole('option')).toHaveLength(3);
     fill(/远端可用资料/, 'selected_only'); chooseRoute('本设备 · 原生'); expect(screen.queryByLabelText(/远端可用资料/)).toBeNull();
     chooseRoute('剪辑工作站 · 远端助手'); expect(field(/远端可用资料/).value).toBe('confirm_each');
-    fill(/^执行模型/, '剪辑二号'); fill(/远端可用资料/, 'none'); fill(/伙伴 BOT/, 'bot-pm'); fill('角色头衔', '后期'); click('保存会话设置');
+    expect(screen.queryByLabelText('角色头衔')).toBeNull();
+    expect(screen.getByLabelText('项目岗位')).toBeTruthy();
+    fill(/^执行模型/, '剪辑二号'); fill(/远端可用资料/, 'none'); fill(/伙伴 BOT/, 'bot-pm'); fill(/项目岗位/, 'worker'); click('保存会话设置');
     await waitFor(() => expect(client.updateProjectSession).toHaveBeenCalledWith('p', 'author', {
-      locationGroup: 'device', deviceId: 'studio', executorKind: 'custom', executorModel: '剪辑二号', shareRule: 'none', botId: 'bot-pm', roleTitle: '后期',
+      locationGroup: 'device', deviceId: 'studio', executorKind: 'custom', executorModel: '剪辑二号', shareRule: 'none', botId: 'bot-pm',
+      role: 'worker', streamId: null,
     }));
   });
   it('候选多选绑定，解绑需再次确认', async () => {
@@ -287,7 +290,12 @@ describe('项目侧栏', () => {
     await waitFor(() => expect(screen.queryByText('混音间')).toBeNull()); expect(client.unbindProjectSession).toHaveBeenCalledWith('p', 'added');
   });
   it('催收可关闭，兜底会话和轮数一起保存', async () => {
-    const client = await mount(); click('催收与设置'); fill(/项目经理兜底会话/, 'author'); fill(/自动催收轮数/, '0'); click('保存设置');
+    const client = fake();
+    vi.mocked(client.listProjectSessions).mockResolvedValue(sessions.map(s => s.sessionUid === 'author'
+      ? { ...s, roleKey: 'pm', roleLabel: '项目经理', roleTitle: '项目经理' } : s));
+    await mount(client); click('催收与设置');
+    expect(screen.getByText(/仅可选现任项目经理/)).toBeTruthy();
+    fill(/项目经理兜底会话/, 'author'); fill(/自动催收轮数/, '0'); click('保存设置');
     await screen.findByText('催收设置已保存。'); expect(client.saveProjectSettings).toHaveBeenCalledWith('p', { managerSessionUid: 'author', maxNudgeRounds: 0 });
   });
 });

@@ -138,7 +138,7 @@ describe('N1 project API through the panel envelope + real engine and control mi
     expect(db.prepare('SELECT * FROM sf_project_memberships').all()).toHaveLength(0);
   });
 
-  it('persists the quartet per session, explicitly promotes the manager and never changes global bot placement', async () => {
+  it('persists the quartet per session, keeps role independent of display title and never changes global bot placement', async () => {
     const { project, ok, request, db, session } = fixture();
     const path = `/projects/${(await project()).id}`;
     const a = session('native1'), b = session('native2'), c = session('native3');
@@ -156,17 +156,27 @@ describe('N1 project API through the panel envelope + real engine and control mi
     expect((await ok('GET', path)).sessionCount).toBe(2);
     const ap = `${path}/sessions/${a.sessionUid}`;
     expect(await ok('PATCH', ap, { roleTitle: '项目经理' })).toMatchObject({ roleKey: 'worker' });
+    // Only the explicit formal role path grants 项目经理; a read-only roleTitle label cannot.
+    const promoted = await ok<N1SessionBinding>('PATCH', ap, { role: 'pm', confirmPmHandover: true });
+    expect(promoted.roleKey).toBe('pm');
     const settings = { managerSessionUid: a.sessionUid, maxNudgeRounds: 10 };
     expect(await ok('PUT', `${path}/settings`, settings)).toEqual(settings);
+    expect((await ok<N1SessionBinding[]>('GET', `${path}/sessions`)).find(v => v.sessionUid === a.sessionUid)?.roleKey).toBe('pm');
     for (const max of [-1, 11, 3.5, '3', null]) {
       expect((await request('PUT', `${path}/settings`, { ...settings, maxNudgeRounds: max })).status).toBe(400);
     }
-    const patch = { botId: c.botId, roleTitle: '视觉设计', locationGroup: 'device', deviceId: 'dev', executorKind: 'claude', executorModel: 'model-a', shareRule: 'selected_only' };
+    const patch = { botId: c.botId, locationGroup: 'device', deviceId: 'dev', executorKind: 'claude', executorModel: 'model-a', shareRule: 'selected_only' };
     const bp = `${path}/sessions/${b.sessionUid}`;
-    expect(await ok('PATCH', bp, patch)).toMatchObject(patch);
-    expect((await ok<N1SessionBinding[]>('GET', `${path}/sessions`)).find(v => v.sessionUid === b.sessionUid)).toMatchObject(patch);
-    expect(db.prepare('SELECT role,stream_id,title FROM sf_project_memberships ORDER BY role').all())
-      .toEqual([{ role: 'pm', stream_id: null, title: '项目经理' }, { role: 'worker', stream_id: null, title: '视觉设计' }]);
+    const patchedB = await ok<N1SessionBinding>('PATCH', bp, patch);
+    expect(patchedB).toMatchObject(patch);
+    expect(patchedB).toMatchObject({ roleKey: 'worker', roleTitle: '执行成员', roleLabel: '执行成员' });
+    const listedB = (await ok<N1SessionBinding[]>('GET', `${path}/sessions`)).find(v => v.sessionUid === b.sessionUid);
+    expect(listedB).toMatchObject(patch);
+    expect(listedB).toMatchObject({ roleKey: 'worker', roleTitle: '执行成员', roleLabel: '执行成员' });
+    // IN-011: only the explicit role='pm' patch granted a's PM seat; b stays worker and every
+    // membership title is the real session-title snapshot (never a free-text role word).
+    expect(db.prepare("SELECT role,stream_id,title FROM sf_project_memberships WHERE status='active' ORDER BY title").all())
+      .toEqual([{ role: 'pm', stream_id: null, title: '会话-native1' }, { role: 'worker', stream_id: null, title: '会话-native2' }]);
     expect(db.prepare('SELECT bot_id FROM sf_sessions WHERE session_uid=?').get(b.sessionUid)?.bot_id).toBe(c.botId);
     expect(db.prepare('SELECT runtime_node_id FROM sf_bots WHERE bot_id=?').get(c.botId)?.runtime_node_id).toBeNull();
     expect(await ok('DELETE', ap)).toEqual({ unbound: true });
@@ -281,25 +291,32 @@ describe('N1 project API through the panel envelope + real engine and control mi
     expect(bound).toHaveLength(2);
     const [a, b] = bound;
     const aUpd = await ok<N1SessionBinding>('PATCH', `/projects/${p.id}/sessions/${encodeURIComponent(a.sessionUid)}`, {
-      botId, roleTitle: '视觉指导', executorKind: 'dsh', executorModel: '默认模型', locationGroup: 'default',
+      botId, executorKind: 'dsh', executorModel: 'model-visual', locationGroup: 'default',
     });
     const bUpd = await ok<N1SessionBinding>('PATCH', `/projects/${p.id}/sessions/${encodeURIComponent(b.sessionUid)}`, {
-      botId, roleTitle: '混音执行', executorKind: 'codex', executorModel: 'gpt-5.2-codex', locationGroup: 'local',
+      botId, executorKind: 'codex', executorModel: 'gpt-5.2-codex', locationGroup: 'local',
     });
-    expect(aUpd.roleTitle).toBe('视觉指导');
-    expect(bUpd.roleTitle).toBe('混音执行');
+    expect(aUpd.executorModel).toBe('model-visual');
+    expect(bUpd.executorModel).toBe('gpt-5.2-codex');
+    expect(aUpd.roleKey).toBe('worker');
+    expect(aUpd.roleTitle).toBe('执行成员');
+    expect(aUpd.name).toBe('会话-shared-bot-s1');
+    expect(bUpd.name).toBe('会话-shared-bot-s2');
     expect(aUpd.botId).toBe(botId);
     expect(bUpd.botId).toBe(botId);
     // Reconfiguring the same session updates in place rather than inserting a second active row
-    await ok('PATCH', `/projects/${p.id}/sessions/${encodeURIComponent(a.sessionUid)}`, { roleTitle: '主视觉指导' });
+    const aV2 = await ok<N1SessionBinding>('PATCH', `/projects/${p.id}/sessions/${encodeURIComponent(a.sessionUid)}`, { executorModel: 'model-visual-v2' });
+    expect(aV2.executorModel).toBe('model-visual-v2');
+    expect(aV2.roleKey).toBe('worker');
     const rows = db.prepare("SELECT session_uid, role, title, stream_id FROM sf_project_memberships WHERE project_id=? AND status='active' ORDER BY created_at").all(p.id) as any[];
     expect(rows).toHaveLength(2);
     expect(rows.every(r => r.stream_id === null && r.role === 'worker')).toBe(true);
     expect(new Set(rows.map(r => r.session_uid)).size).toBe(2);
+    expect(rows.map(r => r.title).sort()).toEqual(['会话-shared-bot-s1', '会话-shared-bot-s2']);
   });
 
   it('decouples pm permission role from free-text display title (no demotion or self-elevation)', async () => {
-    const { project, ok, session } = fixture();
+    const { project, ok, request, session } = fixture();
     const p = await project();
     const a = session('rt-pm-s1');
     const b = session('rt-pm-s2');
@@ -307,14 +324,20 @@ describe('N1 project API through the panel envelope + real engine and control mi
     const list = await ok<N1SessionBinding[]>('GET', `/projects/${p.id}/sessions`);
     const aUid = list.find(x => x.hostSessionId === 'rt-pm-s1')!.sessionUid;
     const bUid = list.find(x => x.hostSessionId === 'rt-pm-s2')!.sessionUid;
+    // Only the explicit formal role path grants 项目经理; managerSessionUid must point at that PM seat.
+    const promoted = await ok<N1SessionBinding>('PATCH', `/projects/${p.id}/sessions/${encodeURIComponent(aUid)}`, { role: 'pm', confirmPmHandover: true });
+    expect(promoted.roleKey).toBe('pm');
     await ok('PUT', `/projects/${p.id}/settings`, { managerSessionUid: aUid, maxNudgeRounds: 2 });
-    // Manager with a custom non-'项目经理' title keeps roleKey 'pm'
+    // A legacy roleTitle-only patch is a read-only label, not a role change: the PM seat stays pm.
     const renamed = await ok<N1SessionBinding>('PATCH', `/projects/${p.id}/sessions/${encodeURIComponent(aUid)}`, { roleTitle: '总导演' });
-    expect(renamed.roleTitle).toBe('总导演');
     expect(renamed.roleKey).toBe('pm');
+    expect(renamed.roleTitle).toBe('项目经理');
+    expect(renamed.name).toBe('会话-rt-pm-s1');
     // Non-manager named '项目经理' does not self-elevate to roleKey 'pm'
     const workerNamedPm = await ok<N1SessionBinding>('PATCH', `/projects/${p.id}/sessions/${encodeURIComponent(bUid)}`, { roleTitle: '项目经理' });
     expect(workerNamedPm.roleKey).toBe('worker');
+    expect(workerNamedPm.roleTitle).toBe('执行成员');
+    expect((await request('PATCH', `/projects/${p.id}/sessions/${encodeURIComponent(bUid)}`, { role: '项目经理' })).status).toBe(400);
   });
 
 });

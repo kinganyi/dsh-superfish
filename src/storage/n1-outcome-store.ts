@@ -1,11 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { nextId, nowIso } from "../domain/ids.ts";
+import { canonicalJson, computeEventHash, EVENT_SCHEMA, GENESIS_HASH, redactSecrets } from "../domain/events-hashchain.ts";
 import { readCorpusTextSafe } from "../domain/redact.ts";
 import type {
   N1BotOption, N1CandidateSession, N1FollowEvent, N1OutcomeCreateInput, N1OutcomeItem,
   N1OutcomeVersion, N1ProjectResourceItem, N1ProjectSettings, N1ProjectSummary,
-  N1PushPerSession, N1SessionBinding,
+  N1PushPerSession, N1RoleKey, N1SessionBinding,
 } from "../shared/stage-n1-contracts.ts";
+import { N1_ROLE_LABELS } from "../shared/stage-n1-contracts.ts";
 import { inImmediateTx, type SqlDatabase } from "./sqlite-engine.ts";
 import { strOrNull } from "./store-helpers.ts";
 
@@ -129,18 +131,22 @@ export class N1OutcomeStore {
   bindings(pid: string): N1SessionBinding[] {
     return this.db.prepare(`SELECT s.session_id,s.session_uid,s.title AS name,s.status,s.host_archived,
         coalesce(m.bot_id,s.bot_id) AS bot_id,b.name AS bot_name,m.role,m.title,m.membership_id,
-        c.role_title,c.location_group,c.device_id,c.executor_kind,c.executor_model,c.share_rule
+        m.stream_id,st.name AS stream_name,c.location_group,c.device_id,c.executor_kind,c.executor_model,c.share_rule
       FROM sf_sessions s ${membership} LEFT JOIN sf_bots b ON b.bot_id=coalesce(m.bot_id,s.bot_id)
+      LEFT JOIN sf_streams st ON st.stream_id=m.stream_id
       LEFT JOIN sf_n1_session_exec_config c ON c.project_id=? AND c.session_uid=s.session_uid
-      WHERE s.host='dsh' AND ${bound} ORDER BY s.opened_at,s.session_uid`).all(pid, pid, pid).map(r => ({
-        sessionUid: String(r.session_uid), hostSessionId: strOrNull(r.session_id), name: String(r.name || r.session_id),
-        status: r.host_archived === 1 ? 'archived' : String(r.status), botId: strOrNull(r.bot_id), botName: strOrNull(r.bot_name),
-        membershipId: strOrNull(r.membership_id), roleKey: r.role === 'pm' ? 'pm' : 'worker',
-        roleTitle: String(r.role_title || r.title || (r.role === 'pm' ? '项目经理' : '执行成员')),
-        locationGroup: (r.location_group ?? 'default') as N1SessionBinding['locationGroup'], deviceId: strOrNull(r.device_id),
-        executorKind: (r.executor_kind ?? 'dsh') as N1SessionBinding['executorKind'], executorModel: String(r.executor_model || '默认模型'),
-        shareRule: (r.share_rule ?? 'confirm_each') as N1SessionBinding['shareRule'],
-      }));
+      WHERE s.host='dsh' AND ${bound} ORDER BY s.opened_at,s.session_uid`).all(pid, pid, pid).map(r => {
+        const role: N1RoleKey = r.role === 'pm' || r.role === 'leader' ? r.role : 'worker';
+        return {
+          sessionUid: String(r.session_uid), hostSessionId: strOrNull(r.session_id), name: String(r.name || r.session_id),
+          status: r.host_archived === 1 ? 'archived' : String(r.status), botId: strOrNull(r.bot_id), botName: strOrNull(r.bot_name),
+          membershipId: strOrNull(r.membership_id), roleKey: role, roleLabel: N1_ROLE_LABELS[role], roleTitle: N1_ROLE_LABELS[role],
+          streamId: strOrNull(r.stream_id), streamName: strOrNull(r.stream_name),
+          locationGroup: (r.location_group ?? 'default') as N1SessionBinding['locationGroup'], deviceId: strOrNull(r.device_id),
+          executorKind: (r.executor_kind ?? 'dsh') as N1SessionBinding['executorKind'], executorModel: String(r.executor_model || '默认模型'),
+          shareRule: (r.share_rule ?? 'confirm_each') as N1SessionBinding['shareRule'],
+        };
+      });
   }
 
   /** Binding epoch is deliberately read at dispatch time and frozen into the execution plan. */
@@ -155,24 +161,227 @@ export class N1OutcomeStore {
       hasConfig: row.configured != null, defaults: { deviceId: strOrNull(row.device) } };
   }
 
-  saveBinding(pid: string, binding: Pick<N1SessionBinding, 'sessionUid' | 'botId' | 'roleTitle' | 'roleKey' | 'locationGroup' |
-    'deviceId' | 'executorKind' | 'executorModel' | 'shareRule' | 'membershipId'>): void {
-    const b = binding;
-    const now = nowIso();
-    if (b.membershipId) {
-      this.db.prepare(`UPDATE sf_project_memberships SET role=?,stream_id=NULL,title=?,bot_id=?,updated_at=?,
-        binding_epoch=binding_epoch+1 WHERE project_id=? AND membership_id=? AND session_uid=? AND status='active'`)
-        .run(b.roleKey, b.roleTitle, b.botId, now, pid, b.membershipId, b.sessionUid);
-    } else {
-      this.db.prepare(`INSERT INTO sf_project_memberships (membership_id,project_id,stream_id,bot_id,role,session_uid,title,created_at,updated_at)
-        VALUES (?,?,NULL,?,?,?,?,?,?)`).run(`n1m_${randomUUID()}`, pid, b.botId, b.roleKey, b.sessionUid, b.roleTitle, now, now);
-    }
+  /**
+   * 执行配置（位置/代理/模型/资料授权）只写 sf_n1_session_exec_config。
+   * 岗位（sf_project_memberships.role / stream_id / title）绝不在这里写：
+   * 岗位变更走 N1ProjectFollowService 的正式岗位入口（engine.provisionProjectRole / 受约束的座位事务）。
+   */
+  saveExecConfig(pid: string, config: Pick<N1SessionBinding, 'sessionUid' | 'locationGroup' | 'deviceId' |
+    'executorKind' | 'executorModel' | 'shareRule'>): void {
+    const c = config;
+    // role_title is a legacy NOT NULL column and is no longer read for authority: write an empty string on
+    // insert and never update it, so no role-word can leak into any label via this config table.
     this.db.prepare(`INSERT INTO sf_n1_session_exec_config
       (project_id,session_uid,role_title,location_group,device_id,executor_kind,executor_model,share_rule)
-      VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(project_id,session_uid) DO UPDATE SET role_title=excluded.role_title,
+      VALUES (?,?,'',?,?,?,?,?) ON CONFLICT(project_id,session_uid) DO UPDATE SET
       location_group=excluded.location_group,device_id=excluded.device_id,executor_kind=excluded.executor_kind,
       executor_model=excluded.executor_model,share_rule=excluded.share_rule`)
-      .run(pid, b.sessionUid, b.roleTitle, b.locationGroup, b.deviceId, b.executorKind, b.executorModel, b.shareRule);
+      .run(pid, c.sessionUid, c.locationGroup, c.deviceId, c.executorKind, c.executorModel, c.shareRule);
+    // Same invalidation semantic as before: an execution configuration change bumps the seat's
+    // binding epoch so already-frozen execution plans for the old config cannot be admitted.
+    this.db.prepare(`UPDATE sf_project_memberships SET binding_epoch=COALESCE(binding_epoch,0)+1
+      WHERE project_id=? AND session_uid=? AND status='active'`).run(pid, c.sessionUid);
+  }
+
+  /** Active workline of this project (leader candidates only accept active ones). */
+  activeStream(pid: string, streamId: string): { streamId: string; name: string } | null {
+    const r = this.db.prepare(`SELECT stream_id, name FROM sf_streams WHERE stream_id=? AND project_id=? AND status='active'`).get(streamId, pid);
+    return r ? { streamId: String(r.stream_id), name: String(r.name) } : null;
+  }
+
+  activePmSeat(pid: string): { membershipId: string; sessionUid: string | null; botId: string } | null {
+    const r = this.db.prepare(`SELECT membership_id, session_uid, bot_id FROM sf_project_memberships
+      WHERE project_id=? AND role='pm' AND status='active' LIMIT 1`).get(pid);
+    return r ? { membershipId: String(r.membership_id), sessionUid: strOrNull(r.session_uid), botId: String(r.bot_id) } : null;
+  }
+
+  /** Create the role seat of a newly bound N1 session. The session title snapshot goes to `title` — never a role word. */
+  createSeat(pid: string, sessionUid: string, botId: string, role: N1RoleKey, streamId: string | null): string {
+    const now = nowIso();
+    const s = this.db.prepare(`SELECT title, session_id FROM sf_sessions WHERE session_uid=?`).get(sessionUid);
+    const title = String(s?.title ?? '').trim() || String(s?.session_id ?? sessionUid);
+    const id = `n1m_${randomUUID()}`;
+    this.db.prepare(`INSERT INTO sf_project_memberships
+      (membership_id,project_id,stream_id,bot_id,role,session_uid,preset_id,title,status,assigned_by,created_at,updated_at)
+      VALUES (?,?,?,?,?,?,?,?,'active','owner',?,?)`)
+      .run(id, pid, streamId, botId, role, sessionUid, role === 'worker' ? 'standard' : 'super-agent-pm', title, now, now);
+    if (role === 'leader' && streamId) {
+      this.db.prepare(`UPDATE sf_streams SET leader_bot_id=?, leader_session_uid=? WHERE stream_id=? AND project_id=?`)
+        .run(botId, sessionUid, streamId, pid);
+    }
+    if (role === 'pm') {
+      this.db.prepare(`UPDATE sf_projects SET default_bot_id=?, updated_at=? WHERE project_id=?`).run(botId, now, pid);
+      this.db.prepare(`INSERT INTO sf_n1_project_settings (project_id,manager_session_uid,max_nudge_rounds)
+        VALUES (?,?,2) ON CONFLICT(project_id) DO UPDATE SET manager_session_uid=excluded.manager_session_uid`).run(pid, sessionUid);
+      this.db.prepare(`UPDATE sf_sessions SET project_id=?, stream_id=NULL, last_seen_at=? WHERE session_uid=?`).run(pid, now, sessionUid);
+    } else if (streamId) {
+      this.db.prepare(`UPDATE sf_sessions SET stream_id=?, last_seen_at=? WHERE session_uid=?`).run(streamId, now, sessionUid);
+    }
+    return id;
+  }
+
+  /** Deactivate one active seat (used only when a formal engine re-provision replaces it inside one N1 write tx). */
+  deactivateSeat(pid: string, membershipId: string): void {
+    const now = nowIso();
+    const row = this.db.prepare(`SELECT membership_id, project_id, stream_id, bot_id, role, session_uid, status
+      FROM sf_project_memberships WHERE membership_id=? AND project_id=?`).get(membershipId, pid);
+    if (!row || String(row.status) !== 'active') return;
+    const uid = strOrNull(row.session_uid);
+    this.db.prepare(`UPDATE sf_project_memberships SET status='inactive', runtime_node_id=NULL, updated_at=?,
+      binding_epoch=binding_epoch+1 WHERE membership_id=?`).run(now, membershipId);
+    if (String(row.role) === 'leader' && row.stream_id != null) {
+      this.db.prepare(`UPDATE sf_streams SET leader_bot_id=NULL, leader_session_uid=NULL
+        WHERE stream_id=? AND project_id=? AND leader_bot_id=?`).run(String(row.stream_id), pid, String(row.bot_id));
+    }
+    if (String(row.role) === 'pm') {
+      this.db.prepare(`UPDATE sf_projects SET default_bot_id=NULL, updated_at=? WHERE project_id=? AND default_bot_id=?`)
+        .run(now, pid, String(row.bot_id));
+      this.db.prepare(`UPDATE sf_n1_project_settings SET manager_session_uid=NULL WHERE project_id=? AND manager_session_uid=?`)
+        .run(pid, uid);
+    }
+    if (uid) this.db.prepare(`UPDATE sf_sessions SET stream_id=NULL WHERE session_uid=?`).run(uid);
+  }
+
+  /**
+   * Constrained in-place seat-role change (used for worker targets; PM/leader assignment goes through
+   * engine.provisionProjectRole where a new seat is materially created). Keeps the same membership row
+   * and all its identity columns; never writes `title`; maintains the formal mirror columns.
+   */
+  changeSeatRole(pid: string, membershipId: string, role: N1RoleKey, streamId: string | null): void {
+    const now = nowIso();
+    const row = this.db.prepare(`SELECT membership_id, session_uid, bot_id, role, stream_id, status
+      FROM sf_project_memberships WHERE membership_id=? AND project_id=?`).get(membershipId, pid);
+    if (!row || String(row.status) !== 'active') throw new Error('MEMBERSHIP_NOT_FOUND: 未找到可变更的岗位记录');
+    const uid = strOrNull(row.session_uid);
+    const oldRole = String(row.role);
+    const oldStream = strOrNull(row.stream_id);
+    const botId = String(row.bot_id);
+    if (role === 'pm') {
+      const pm = this.activePmSeat(pid);
+      if (pm && pm.membershipId !== membershipId) {
+        this.db.prepare(`UPDATE sf_project_memberships SET status='inactive', runtime_node_id=NULL, updated_at=?, binding_epoch=binding_epoch+1 WHERE membership_id=?`).run(now, pm.membershipId);
+      }
+    }
+    if (role === 'leader' && streamId) {
+      const other = this.db.prepare(`SELECT membership_id FROM sf_project_memberships WHERE project_id=? AND stream_id=? AND role='leader' AND status='active' AND membership_id<>? LIMIT 1`).get(pid, streamId, membershipId);
+      if (other) this.db.prepare(`UPDATE sf_project_memberships SET status='inactive', runtime_node_id=NULL, updated_at=?, binding_epoch=binding_epoch+1 WHERE membership_id=?`).run(now, String(other.membership_id));
+    }
+    this.db.prepare(`UPDATE sf_project_memberships SET role=?, stream_id=?, preset_id=?, updated_at=?,
+      binding_epoch=binding_epoch+1 WHERE membership_id=?`)
+      .run(role, role === 'pm' ? null : streamId, role === 'worker' ? 'standard' : 'super-agent-pm', now, membershipId);
+    if (oldRole === 'leader' && oldStream && !(role === 'leader' && streamId === oldStream)) {
+      this.db.prepare(`UPDATE sf_streams SET leader_bot_id=NULL, leader_session_uid=NULL
+        WHERE stream_id=? AND project_id=? AND leader_bot_id=?`).run(oldStream, pid, botId);
+    }
+    if (oldRole === 'pm' && role !== 'pm') {
+      this.db.prepare(`UPDATE sf_projects SET default_bot_id=NULL, updated_at=? WHERE project_id=? AND default_bot_id=?`).run(now, pid, botId);
+      this.db.prepare(`UPDATE sf_n1_project_settings SET manager_session_uid=NULL WHERE project_id=? AND manager_session_uid=?`).run(pid, uid);
+    }
+    if (role === 'leader' && streamId) {
+      this.db.prepare(`UPDATE sf_streams SET leader_bot_id=?, leader_session_uid=? WHERE stream_id=? AND project_id=?`)
+        .run(botId, uid, streamId, pid);
+      this.db.prepare(`UPDATE sf_sessions SET project_id=?, stream_id=? WHERE session_uid=?`).run(pid, streamId, uid);
+    } else if (role === 'pm') {
+      this.db.prepare(`UPDATE sf_projects SET default_bot_id=?, updated_at=? WHERE project_id=?`).run(botId, now, pid);
+      this.db.prepare(`UPDATE sf_n1_project_settings SET manager_session_uid=? WHERE project_id=?`).run(uid, pid);
+      this.db.prepare(`UPDATE sf_sessions SET project_id=?, stream_id=NULL WHERE session_uid=?`).run(pid, uid);
+    } else {
+      this.db.prepare(`UPDATE sf_sessions SET project_id=?, stream_id=? WHERE session_uid=?`).run(pid, streamId, uid);
+    }
+  }
+
+  /**
+   * Keep the seat and the session on the same BOT before `engine.switchSessionBot` (same N1 write
+   * transaction). Touches only the identity column: role / stream_id / title / status stay intact.
+   * If the following engine call fails, the outer store transaction rolls this update back together.
+   */
+  syncSeatBot(pid: string, membershipId: string, botId: string): void {
+    const now = nowIso();
+    const row = this.db.prepare(`SELECT membership_id, role, stream_id, session_uid FROM sf_project_memberships
+      WHERE membership_id=? AND project_id=? AND status='active'`).get(membershipId, pid);
+    if (!row) throw new Error('MEMBERSHIP_NOT_FOUND: 未找到可同步伙伴的岗位记录');
+    const result = this.db.prepare(`UPDATE sf_project_memberships SET bot_id=?, updated_at=?,
+      binding_epoch=binding_epoch+1 WHERE membership_id=? AND project_id=? AND status='active'`)
+      .run(botId, now, membershipId, pid);
+    if (Number(result.changes) === 0) throw new Error('MEMBERSHIP_NOT_FOUND: 未找到可同步伙伴的岗位记录');
+    if (String(row.role) === 'leader' && row.stream_id != null) {
+      this.db.prepare(`UPDATE sf_streams SET leader_bot_id=?, leader_session_uid=? WHERE stream_id=? AND project_id=?`)
+        .run(botId, strOrNull(row.session_uid), String(row.stream_id), pid);
+    }
+    if (String(row.role) === 'pm') {
+      this.db.prepare(`UPDATE sf_projects SET default_bot_id=?, updated_at=? WHERE project_id=?`).run(botId, now, pid);
+    }
+  }
+
+  /** Exact pre-change `sf_sessions.title` used to restore a real (even byte-over-80) title after provisioning. */
+  rawSessionTitle(sessionUid: string): string | null {
+    const r = this.db.prepare('SELECT title FROM sf_sessions WHERE session_uid=?').get(sessionUid);
+    return r ? strOrNull(r.title) : null;
+  }
+
+  /** Put the user's original title back on both tables after provisionProjectRole's normalized temp title. */
+  restoreSeatTitle(sessionUid: string, membershipId: string, title: string): void {
+    this.db.prepare('UPDATE sf_sessions SET title=? WHERE session_uid=?').run(title, sessionUid);
+    this.db.prepare('UPDATE sf_project_memberships SET title=? WHERE membership_id=?').run(title, membershipId);
+  }
+
+  /** Same hash-chain encoding as SqliteStorage.appendEvent (domain helpers only, no private access). */
+  private appendEventRow(params: {
+    type: string; actor: { kind: string; id: string }; subject: { kind: string; id: string };
+    payload: Record<string, unknown>; refs: Array<{ kind: string; id: string }>; traceId: string;
+  }): { eventId: string } {
+    const last = this.db.prepare('SELECT hash FROM sf_events ORDER BY seq DESC LIMIT 1').get();
+    const prevHash = last ? String(last.hash) : GENESIS_HASH;
+    const eventId = nextId('event');
+    const ts = nowIso();
+    const payloadJson = canonicalJson(redactSecrets(params.payload));
+    const traceJson = canonicalJson(redactSecrets({ trace_id: params.traceId }));
+    const refsJson = canonicalJson(redactSecrets(params.refs));
+    const actorJson = canonicalJson(params.actor);
+    const subjectJson = canonicalJson(params.subject);
+    const hash = computeEventHash({
+      event_id: eventId, ts, type: params.type, actor: JSON.parse(actorJson), subject: JSON.parse(subjectJson),
+      payload: JSON.parse(payloadJson), cause_event_id: null, refs: JSON.parse(refsJson), schema: EVENT_SCHEMA,
+      trace: JSON.parse(traceJson), prev_hash: prevHash,
+    });
+    const res = this.db.prepare(`INSERT INTO sf_events
+      (event_id, ts, type, payload, cause_event_id, refs, schema, trace, prev_hash, hash, actor, subject)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(eventId, ts, params.type, payloadJson, null, refsJson, EVENT_SCHEMA, traceJson, prevHash, hash, actorJson, subjectJson);
+    const seq = Number(res.lastInsertRowid);
+    const refStmt = this.db.prepare('INSERT OR IGNORE INTO sf_event_refs (event_seq, ref_kind, ref_id) VALUES (?, ?, ?)');
+    for (const ref of params.refs) refStmt.run(seq, ref.kind, ref.id);
+    return { eventId };
+  }
+
+  /** Worker in-place role change audit trail: project.role_assigned event + four-slot sf_audit row. */
+  recordRoleAssignedEvent(input: {
+    projectId: string; sessionUid: string; membershipId: string; botId: string;
+    role: N1RoleKey; streamId: string | null; previousRole: string; previousStreamId: string | null;
+    actorKind: string; actorId: string; onBehalfOf: string | null; recordedBy: string; delegationRef: string | null;
+  }): void {
+    const traceId = nextId('trace');
+    const event = this.appendEventRow({
+      type: 'project.role_assigned',
+      actor: { kind: input.actorKind, id: input.actorId },
+      subject: { kind: 'project_membership', id: input.membershipId },
+      payload: {
+        projectId: input.projectId, sessionUid: input.sessionUid, botId: input.botId, role: input.role,
+        streamId: input.streamId, previousRole: input.previousRole, previousStreamId: input.previousStreamId,
+      },
+      refs: [
+        { kind: 'project', id: input.projectId }, { kind: 'bot', id: input.botId },
+        ...(input.streamId ? [{ kind: 'stream', id: input.streamId }] : []),
+        { kind: 'session', id: input.sessionUid },
+      ],
+      traceId,
+    });
+    this.db.prepare(`INSERT INTO sf_audit
+      (audit_id, ts, actor_kind, actor_id, action, target_kind, target_id, decision, reason, trace_id, event_id,
+       on_behalf_of, recorded_by, delegation_ref) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(nextId('audit'), nowIso(), input.actorKind, input.actorId, 'project.role.assign', 'project_membership',
+        input.membershipId, 'allow', `role=${input.role},previousRole=${input.previousRole},streamId=${input.streamId ?? ''}`,
+        traceId, event.eventId, input.onBehalfOf, input.recordedBy, input.delegationRef);
   }
 
   unbind(pid: string, uid: string): void {

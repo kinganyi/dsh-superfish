@@ -1,7 +1,8 @@
 import { useState } from 'react';
 import type {
-  N1BotOption, N1DeviceGroup, N1ExecutorKind, N1LocationGroup, N1SessionBinding, N1ShareRule,
+  N1BotOption, N1DeviceGroup, N1ExecutorKind, N1LocationGroup, N1RoleKey, N1SessionBinding, N1ShareRule,
 } from '../../../shared/stage-n1-contracts.ts';
+import { N1_ROLE_LABELS } from '../../../shared/stage-n1-contracts.ts';
 import { Avatars, Icon, sessionLabel, useLoad, webUrl, type Workspace } from './common.tsx';
 
 function ProjectGoal({ client, data: { project }, busy, patch, run }: Workspace) {
@@ -35,7 +36,8 @@ function Settings({ client, data: { project, sessions, settings, outcomes }, pat
   const [rounds, setRounds] = useState(settings.maxNudgeRounds);
   const [saved, setSaved] = useState(false);
   const choices = Array.from(new Set([0, 1, 2, 3, 5, 10, settings.maxNudgeRounds])).sort((a, b) => a - b);
-  const stale = !!manager && !sessions.some(s => s.sessionUid === manager);
+  const pmSessions = sessions.filter(s => s.roleKey === 'pm');
+  const stale = !!manager && !pmSessions.some(s => s.sessionUid === manager);
   return <form className="pf-stack" onChange={() => setSaved(false)} onSubmit={e => {
     e.preventDefault();
     run(async () => {
@@ -46,10 +48,10 @@ function Settings({ client, data: { project, sessions, settings, outcomes }, pat
   }}>
     <label>项目经理兜底会话<select value={manager} disabled={busy} onChange={e => setManager(e.target.value)}>
       <option value="">暂不指定</option>
-      {stale && <option value={manager} disabled>原会话已解绑，请重新选择</option>}
-      {sessions.map(s => <option key={s.sessionUid} value={s.sessionUid}>{sessionLabel(s)}</option>)}
+      {stale && <option value={manager} disabled>原会话已不是现任项目经理，请重新选择</option>}
+      {pmSessions.map(s => <option key={s.sessionUid} value={s.sessionUid}>{sessionLabel(s)}</option>)}
     </select></label>
-    <p className="pf-hint">交付会话不可用时，追问默认发给项目经理。</p>
+    <p className="pf-hint">仅可选现任项目经理；交付会话不可用时，追问默认发给项目经理。</p>
     <label>自动催收轮数<select value={rounds} disabled={busy} onChange={e => setRounds(Number(e.target.value))}>
       {choices.map(n => <option key={n} value={n}>{n ? `${n} 次` : '0 · 不自动催'}</option>)}
     </select></label>
@@ -82,6 +84,12 @@ function routeKey(group: N1LocationGroup, device: string | null, kind: N1Executo
   return JSON.stringify([group, device, kind]);
 }
 
+const ROLE_HELP: Record<N1RoleKey, string> = {
+  pm: '项目经理：统筹项目目标、岗位任命与关键裁决，全项目唯一现任。',
+  leader: '工作线负责人：负责指定工作线的派工、协调与交付推进。',
+  worker: '执行成员：按派工执行具体任务并提交交付证据。',
+};
+
 function SessionEditor({ session, catalog, bots, workspace, close }: {
   session: N1SessionBinding; catalog: N1DeviceGroup[]; bots: N1BotOption[]; workspace: Workspace; close: () => void;
 }) {
@@ -92,24 +100,34 @@ function SessionEditor({ session, catalog, bots, workspace, close }: {
   const [route, setRoute] = useState(routeKey(session.locationGroup, session.deviceId, session.executorKind));
   const [model, setModel] = useState(session.executorModel);
   const [bot, setBot] = useState(session.botId ?? '');
-  const [role, setRole] = useState(session.roleTitle);
+  const [role, setRole] = useState<N1RoleKey>(session.roleKey);
+  const [streamId, setStreamId] = useState(session.streamId ?? '');
+  const [handover, setHandover] = useState(false);
   const [share, setShare] = useState(session.shareRule);
   const [confirm, setConfirm] = useState(false);
   const selected = routes.find(r => r.key === route);
   const models = selected?.executor.models ?? [];
   const remote = selected?.group.group === 'device';
-  const canSave = !!selected && selected.group.online && models.includes(model) && role.trim().length > 0;
+  const streams = (project.streams ?? []).filter(s => s.status === 'active');
+  const otherPm = sessions.find(s => s.roleKey === 'pm' && s.sessionUid !== session.sessionUid);
+  const needHandover = role === 'pm' && !!otherPm;
+  const streamReady = role !== 'leader' || (!!streamId && streams.some(s => s.streamId === streamId));
+  const canSave = !!selected && selected.group.online && models.includes(model) && streamReady;
+  const save = () => run(async () => {
+    const updated = await client.updateProjectSession(project.id, session.sessionUid, {
+      locationGroup: selected!.group.group, deviceId: selected!.group.deviceId,
+      executorKind: selected!.executor.kind, executorModel: model, shareRule: remote ? share : 'confirm_each',
+      ...(bot ? { botId: bot } : {}),
+      role, streamId: role === 'pm' ? null : (streamId || null),
+      ...(needHandover ? { confirmPmHandover: true } : {}),
+    });
+    patch({ sessions: sessions.map(s => s.sessionUid === session.sessionUid ? updated : s) }); close();
+  });
   return <form className="pf-stack pf-editor" onSubmit={e => {
     e.preventDefault();
     if (!selected || !canSave) return;
-    run(async () => {
-      const updated = await client.updateProjectSession(project.id, session.sessionUid, {
-        locationGroup: selected.group.group, deviceId: selected.group.deviceId,
-        executorKind: selected.executor.kind, executorModel: model, shareRule: remote ? share : 'confirm_each',
-        ...(bot ? { botId: bot } : {}), roleTitle: role.trim(),
-      });
-      patch({ sessions: sessions.map(s => s.sessionUid === session.sessionUid ? updated : s) }); close();
-    });
+    if (needHandover && !handover) { setHandover(true); return; }
+    save();
   }}>
     <label>位置与执行代理<select disabled={busy} value={route} onChange={e => {
       const next = routes.find(r => r.key === e.target.value);
@@ -138,7 +156,38 @@ function SessionEditor({ session, catalog, bots, workspace, close }: {
       {session.botId && !bots.some(b => b.botId === session.botId) && <option value={session.botId} disabled>{session.botName ?? '原伙伴不可用'}</option>}
       {bots.map(b => <option key={b.botId} value={b.botId}>{b.name}</option>)}
     </select></label>
-    <label>角色头衔<input disabled={busy} placeholder="例如：项目经理、视觉设计" value={role} onChange={e => setRole(e.target.value)} /></label>
+    <div className="pf-readonly" style={{ fontSize: 15 }}>
+      <span className="pf-hint" style={{ fontSize: 15 }}>会话标题（跟随宿主会话，不在此处修改）</span>
+      <strong style={{ fontSize: 15 }}>{session.name}</strong>
+    </div>
+    <label>项目岗位<select disabled={busy} value={role} onChange={e => {
+      setRole(e.target.value as N1RoleKey); setHandover(false);
+    }}>
+      <option value="pm">项目经理</option>
+      <option value="leader">工作线负责人</option>
+      <option value="worker">执行成员</option>
+    </select></label>
+    {role === 'leader' && <label>所属工作线<select disabled={busy} value={streamId} onChange={e => setStreamId(e.target.value)}>
+      <option value="">请选择所属工作线（必选）</option>
+      {streams.map(s => <option key={s.streamId} value={s.streamId}>{s.name}</option>)}
+    </select></label>}
+    {role === 'leader' && !streams.length && <p className="pf-hint" role="status" style={{ fontSize: 15 }}>该项目还没有活跃工作线，请先创建工作线后再选择工作线负责人。</p>}
+    {role === 'leader' && !!streams.length && !streamId && <p className="pf-hint" role="status" style={{ fontSize: 15 }}>工作线负责人必须选择所属工作线。</p>}
+    {role === 'worker' && <label>所属工作线（可选）<select disabled={busy} value={streamId} onChange={e => setStreamId(e.target.value)}>
+      <option value="">不指定工作线</option>
+      {streams.map(s => <option key={s.streamId} value={s.streamId}>{s.name}</option>)}
+    </select></label>}
+    <section className="pf-role-help" role="note" aria-label="岗位权限说明" style={{ fontSize: 15 }}>
+      <strong style={{ fontSize: 15 }}>岗位权限说明</strong>
+      <p style={{ fontSize: 15 }}>{ROLE_HELP[role]}</p>
+    </section>
+    {handover && needHandover && <div className="pf-confirm" role="alert" style={{ fontSize: 15 }}>
+      <p style={{ fontSize: 15 }}>当前项目经理是「{otherPm!.name}」，确认交接给该成员？</p>
+      <div className="pf-row">
+        <button type="button" className="pf-primary" disabled={busy} onClick={save}>确认交接并保存</button>
+        <button type="button" disabled={busy} onClick={() => setHandover(false)}>取消</button>
+      </div>
+    </div>}
     <div className="pf-row"><button className="pf-primary" disabled={busy || !canSave}>保存会话设置</button>
       {openSession && <button type="button" disabled={busy || !session.hostSessionId} onClick={() => { if (session.hostSessionId) openSession(session.hostSessionId); }}>打开对话 ↗</button>}
       <button type="button" className="pf-danger" disabled={busy} onClick={() => setConfirm(!confirm)}>解除绑定</button></div>
@@ -152,7 +201,7 @@ function SessionEditor({ session, catalog, bots, workspace, close }: {
 }
 
 function Sessions(workspace: Workspace & { bots: ReturnType<typeof useLoad<N1BotOption[]>> }) {
-  const { client, data: { sessions, settings }, bots, busy } = workspace;
+  const { client, data: { sessions }, bots, busy } = workspace;
   const catalog = useLoad(() => client.getExecutorCatalog(), '执行配置');
   const [open, setOpen] = useState<string>();
   const [binding, setBinding] = useState(false);
@@ -168,8 +217,8 @@ function Sessions(workspace: Workspace & { bots: ReturnType<typeof useLoad<N1Bot
           setOpen(open === s.sessionUid ? undefined : s.sessionUid); setBinding(false);
         }}>
           <Avatars team={[s]} bots={bots.value} />
-          <span className="pf-grow"><strong>{s.name}{settings.managerSessionUid === s.sessionUid && ' · 项目经理'}</strong>
-            <span>{s.botName || '未指定伙伴'} · {s.roleTitle || '未设头衔'}</span>
+          <span className="pf-grow"><strong>{s.name}</strong>
+            <span>{s.botName || '未指定伙伴'} · {N1_ROLE_LABELS[s.roleKey] ?? s.roleLabel}{s.streamName ? ` · ${s.streamName}` : ''}</span>
             <span className="pf-hint">{group?.label ?? '待确认位置'} · {executor?.label ?? s.executorKind} · {s.executorModel}</span>
           </span><Icon name="down" />
         </button>
