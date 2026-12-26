@@ -58,22 +58,22 @@ export function createGrowthSourcePorts(engine: GrowthSourceEngine, selection: G
   auditDb?: SqlDatabase): GrowthSourcePorts {
   const audit = auditDb ?? selection.auditDb;
   const knownVolumes = new Set<string>(["hot"]);
-  let volumesKnown = false;
   try {
     const listed = engine.listCorpusVolumes?.();
-    if (listed?.ok) {
-      volumesKnown = true;
-      for (const volume of listed.data) {
-        if (typeof volume.volumeId === "string" && volume.volumeId.trim()) knownVolumes.add(volume.volumeId.trim());
-      }
+    if (listed?.ok) for (const volume of listed.data) {
+      if (typeof volume.volumeId === "string" && volume.volumeId.trim()) knownVolumes.add(volume.volumeId.trim());
     }
   } catch { /* a missing/failed volume listing leaves the always-valid hot volume available */ }
   const corpusSelection = () => {
     const rows = selection.corpus();
     if (!Array.isArray(rows)) rejectSourceInput(audit, "corpus", rows);
+    const allowedVolumes = new Set(knownVolumes);
+    for (const row of rows) {
+      if (typeof row?.volumeId === "string" && row.volumeId.trim()) allowedVolumes.add(row.volumeId.trim());
+    }
     for (const row of rows) {
       const volumeId = typeof row?.volumeId === "string" ? row.volumeId.trim() : "";
-      if (volumesKnown && volumeId && !knownVolumes.has(volumeId)) rejectSourceInput(audit, "volumeId", volumeId);
+      if (volumeId && !allowedVolumes.has(volumeId)) rejectSourceInput(audit, "volumeId", volumeId);
     }
     return rows;
   };
@@ -168,7 +168,14 @@ export function createEvolutionPort(engine: Engine, scopeId = "bot:superfish"): 
 const approvedOwners = new WeakSet<OwnerAttribution>();
 const transient = /仅(?:限)?这?次|仅本次|只(?:有|限)?这(?:一)?次|这回|本次|此次|这次|先不要记|不要记住|不必记住|别记|不要长期|不用记|临时/;
 const explicitTeaching = /^(?:以后|今后|从现在起|请记住|记住|每次都|下次|一直都|默认|始终|务必|必须|禁止|请不要|不要再|别再|请统一|请始终)/u;
-export const isPreferenceMessage = (s: string) => transient.test(s) || explicitTeaching.test(s);
+/** Questions and common colloquial idioms are not explicit teaching instructions. */
+export function isExplicitTeachingInstruction(s: string): boolean {
+  if (/[?？]/.test(s) || /(?:吗|呢)[\s。.!！]*$/u.test(s)) return false;
+  if (/^(?:以后|下次)(?:再说|再看|再聊|的事|注意|一定|有空)/u.test(s)) return false;
+  if (/^(?:禁止|严禁)(?:停车|吸烟|入内|通行|拍照|喧哗)/u.test(s)) return false;
+  return explicitTeaching.test(s);
+}
+export const isPreferenceMessage = (s: string) => transient.test(s) || isExplicitTeachingInstruction(s);
 const unavailable = () => new OneSelfError("EVOLUTION_UNAVAILABLE", "正式提案服务尚未连接，未修改长期偏好。", 503);
 export class HomeGrowth {
   constructor(private readonly db: SqlDatabase, private readonly now: () => string, private readonly port?: EvolutionPort,
@@ -188,16 +195,22 @@ export class HomeGrowth {
       throw new OneSelfError("EVIDENCE_QUOTE_MISMATCH", "引用的原话不在用户输入里，未生成提案。");
     }
     if (transient.test(text) || text.includes("〔已脱敏") || containsUnredactedCredential(text)) return null;
-    // 回合后自动钩子不再按聊天关键词自动落提案：改由证据端口/planner 显式选择的证据消息走 periodicReview，
-    // 或由明确教导句式走显式教导钩子；宁缺毋滥。
-    if (mode === "turn") return null;
-    const source: GrowthSource | null = mode === "periodic" ? "periodic"
-      : requestedQuote !== undefined ? (explicitTeaching.test(text) ? "teaching" : "reflection")
-      : explicitTeaching.test(text) ? "teaching" : null;
+    let source: GrowthSource | null = null;
+    let quoteSource = requestedQuote;
+    if (mode === "turn") {
+      // 回合后自动钩子只接受 host 注入、与当前消息绑定的 evidenceProvider 证据；无匹配证据不落提案。
+      const evidence = this.sources.evidenceProvider?.("turn")?.find(
+        item => item.messageId === messageId && typeof item.quote === "string" && item.quote.length > 0 && text.includes(item.quote));
+      if (!evidence) return null;
+      source = "reflection";
+      quoteSource = evidence.quote;
+    } else if (mode === "periodic") source = "periodic";
+    else if (requestedQuote !== undefined) source = isExplicitTeachingInstruction(text) ? "teaching" : "reflection";
+    else source = isExplicitTeachingInstruction(text) ? "teaching" : null;
     if (!source) return null;
     if (!this.port) throw unavailable();
     if (proposalId) return this.get(proposalId);
-    const quote = (requestedQuote || text).trim().slice(0, 480);
+    const quote = (quoteSource || text).trim().slice(0, 480);
     if (quote.length < 4 || text.length > 2000) return null;
     const scopeId = this.port.scopeId;
     const intentKey = sha256Hex(JSON.stringify([scopeId, messageId, text.normalize("NFKC").replace(/\s+/g, "")]));

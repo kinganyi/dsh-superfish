@@ -71,6 +71,29 @@ it("installed scanner resolves outside package cwd; nested DSH text and metadata
   } finally { await worker.terminate(); }
 });
 
+it("C: zstd scanner reads session.v4.jsonl.zstd record.id as session identity without sessionId", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "sf-w1d-zstd-"));
+  onTestFinished(() => rmSync(dir, { recursive: true, force: true, maxRetries: 4 }));
+  const write = (sub: string, id: string) => {
+    const subdir = join(dir, sub); mkdirSync(subdir, { recursive: true });
+    const lines = [
+      JSON.stringify({ type: "session", id, createdAt: "2026-12-25T00:00:00.000Z" }),
+      JSON.stringify({ type: "user/message", data: { message: { content: [{ type: "text", text: "帮我核对封面小图" }] } } }),
+      JSON.stringify({ type: "assistant/message", data: { message: { content: [{ type: "text", text: "好的，我来看。" }] } } }),
+    ];
+    writeFileSync(join(subdir, "session.v4.jsonl.zstd"), zstdCompressSync(Buffer.from(lines.join("\n"), "utf8")));
+  };
+  write("aaa", "session-aaa-1"); write("bbb", "session-bbb-2");
+  const mod: any = await import("../src/host/assets/onboarding-scanner.mjs");
+  const res = await mod.scanOnboardingSessions(dir, { batchSize: 4 });
+  expect(res.totalFiles).toBe(2);
+  expect(res.scannedMainCount).toBe(2);
+  expect(res.sessions).toHaveLength(2);
+  expect(res.sessions.map((s: any) => s.sessionId).sort()).toEqual(["session-aaa-1", "session-bbb-2"]);
+  expect(res.sessions.map((s: any) => s.sessionId)).not.toContain("session.v4");
+  for (const s of res.sessions) expect(s.excerpt).toContain("帮我核对封面小图");
+});
+
 it("A: zero real sessions, stale selection, durable replay and owner-confirmed selective rollback", () => {
   const { engine, scan, drafts, db, projectPort } = fixture();
   expect(scan("empty", [])).toEqual([]);
@@ -410,4 +433,36 @@ it("C: planner proposes only with persisted evidence, never turns temporary corr
   expect(() => invalid.generateFromProjectReview()).toThrowError(expect.objectContaining({ code: "EVOLUTION_UNAVAILABLE" }));
   expect(svc.listProposals().items).toHaveLength(2);
   svc.dispose(); missing.dispose(); invalid.dispose();
+});
+
+it("C: explicit teaching gate ignores questions and colloquial phrases, accepts clear instructions", async () => {
+  const f = fixture(), evolutionPort = createEvolutionPort(f.engine);
+  const svc = new OneSelfService({ db: f.db, modelPort: async function* () { yield "好的"; }, evolutionPort });
+  for (const message of ["以后再说吧", "下次再说", "下次注意", "禁止停车", "必须这样吗？", "必须这样吗"]) {
+    expect((await svc.postChat({ message })).proposalId).toBeUndefined();
+  }
+  expect(svc.listProposals().items).toEqual([]);
+  for (const message of ["以后请先给我看小图对照。", "请记住我喜欢简洁。", "务必先核对数据。", "以后每次都先给结论。"]) {
+    expect((await svc.postChat({ message })).proposal?.status).toBe("proposed");
+  }
+  expect(svc.listProposals().items).toHaveLength(4);
+  svc.dispose();
+});
+
+it("C: turn evidenceProvider only proposes with a source-bound verbatim quote", async () => {
+  const f = fixture(), evolutionPort = createEvolutionPort(f.engine);
+  const latest = () => f.db.prepare("SELECT message_id FROM sf_os_main_messages WHERE role='user' ORDER BY seq DESC LIMIT 1").get() as { message_id: string };
+  const svc = new OneSelfService({ db: f.db, modelPort: async function* () { yield "好的"; }, evolutionPort,
+    growthSources: { evidenceProvider: (mode) => mode !== "turn" ? [] :
+      [{ messageId: String(latest().message_id), quote: "封面小图", habit: "留意封面小图" }] } });
+  const ok = await svc.postChat({ message: "这一版把封面小图放大一点看看" });
+  expect(ok.proposal?.status).toBe("proposed");
+  expect(ok.proposal?.kind).toBe("reflection");
+  expect(ok.proposal?.evidenceQuote).toBe("封面小图");
+  const wrong = new OneSelfService({ db: f.db, modelPort: async function* () { yield "好的"; }, evolutionPort,
+    growthSources: { evidenceProvider: () => [{ messageId: String(latest().message_id), quote: "从未说过的原话", habit: "x" }] } });
+  expect((await wrong.postChat({ message: "普通闲聊一句" })).proposalId).toBeUndefined();
+  const none = new OneSelfService({ db: f.db, modelPort: async function* () { yield "好的"; }, evolutionPort });
+  expect((await none.postChat({ message: "普通闲聊一句" })).proposalId).toBeUndefined();
+  svc.dispose(); wrong.dispose(); none.dispose();
 });
