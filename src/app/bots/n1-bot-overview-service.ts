@@ -150,11 +150,14 @@ export class N1BotOverviewService implements BotPageApiClient {
     return row?.value === null || row?.value === undefined ? "" : String(row.value);
   }
 
-  private updateDescription(botId: string, bio: string): boolean {
-    const column = this.descriptionColumn();
-    if (!column || !this.controlDb) return false;
-    const result = this.controlDb.prepare(`UPDATE sf_bots SET "${column}" = ? WHERE bot_id = ?`).run(bio, botId);
-    return Number(result.changes ?? 0) > 0;
+  // Keep the editable profile separate from the original instructions and persona.
+  // This versioned line is rendered in the stable injection prefix by the engine.
+  private profileParts(bot: BotDetailView) {
+    const text = bot.currentVersion?.expectedText ?? "";
+    const marker = "\n- 伙伴简介：";
+    const at = text.lastIndexOf(marker);
+    return { prefix: (at < 0 ? text : text.slice(0, at)) + marker,
+      bio: at < 0 ? undefined : text.slice(at + marker.length) };
   }
 
   private summary(bot: BotDetailView, projectMemories: readonly MemoryEntryView[]): N1BotSummary {
@@ -180,7 +183,7 @@ export class N1BotOverviewService implements BotPageApiClient {
     const bot = unwrap(this.engine.getBotDetail(id));
     const ownMemories = [...unwrap(this.engine.listBotSharedMemories(id, 200))];
     const projectMemories = this.projectMemories();
-    const description = this.storedDescription(id);
+    const description = this.profileParts(bot).bio ?? this.storedDescription(id);
     return {
       botId: bot.botId,
       name: safe(bot.name, 160),
@@ -211,17 +214,11 @@ export class N1BotOverviewService implements BotPageApiClient {
       }));
     }
     if (input.bio !== undefined) {
-      const bio = String(input.bio);
-      if (this.descriptionColumn()) {
-        if (!this.updateDescription(id, bio)) throw new N1BotError("BOT_NOT_FOUND", "BOT 不存在", 404);
-      } else {
-        // Baseline schema has no `description` column. Keep the profile text in the existing
-        // version document through the canonical engine service instead of inventing a column.
-        unwrap(this.engine.updateBotVersion(id, { expectedText: bio }, actorId, {
-          actorKind: attribution?.actorKind ?? "human",
-          attribution: attribution?.attribution,
-        }));
-      }
+      const { prefix } = this.profileParts(unwrap(this.engine.getBotDetail(id)));
+      unwrap(this.engine.updateBotVersion(id, { expectedText: prefix + safe(input.bio, 2000) }, actorId, {
+        actorKind: attribution?.actorKind ?? "human",
+        attribution: attribution?.attribution,
+      }));
     }
     return this.getBotDetail(id);
   }
