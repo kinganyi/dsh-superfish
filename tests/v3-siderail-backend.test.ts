@@ -791,5 +791,35 @@ describe("sidebar rail review R3 round fixes: rollback honesty, exact length, ow
   });
 });
 
+describe("sidebar rail notes: send requestId non-empty guard and strict PATCH baseRevision", () => {
+  it("never passes an empty or whitespace requestId to promptSession and rejects non-integer PATCH baseRevision with 400", async () => {
+    const w = makeWorld();
+    const note = await w.svc.notes.createNote({ sessionUid: "sess-1", body: "防空串幂等键便签" });
 
+    const s1 = await dispatch(w, "POST", `/n1/rail/notes/${note.noteId}/send`, { requestId: "" });
+    expect(s1.responses[0]).toMatchObject({ status: 200, ok: true });
+    const s2 = await dispatch(w, "POST", `/n1/rail/notes/${note.noteId}/send`, { requestId: "   " });
+    expect(s2.responses[0]).toMatchObject({ status: 200, ok: true });
+    const s3 = await w.svc.notes.sendNoteToSession({ noteId: note.noteId, requestId: "" });
+    expect(s3.receipt.state).toBe("queued");
 
+    expect(w.state.promptCalls).toHaveLength(3);
+    const ids = w.state.promptCalls.map((c) => String(c.requestId ?? ""));
+    for (const id of ids) expect(id.trim().length).toBeGreaterThan(0);
+    expect(new Set(ids).size).toBe(3);
+
+    const explicit = await dispatch(w, "POST", `/n1/rail/notes/${note.noteId}/send`, { requestId: "  custom-req-9  " });
+    expect(explicit.responses[0]).toMatchObject({ status: 200, ok: true });
+    expect(String(w.state.promptCalls[3].requestId)).toBe("custom-req-9");
+
+    for (const bad of [true, false, null, undefined, [1], {}, "", "abc", 0, -1, 1.5]) {
+      const r = await dispatch(w, "PATCH", `/n1/rail/notes/${note.noteId}`, { baseRevision: bad, patch: { body: "不应写入" } });
+      expect(r.responses[0].status).toBe(400);
+    }
+    expect(w.svc.notes.getNote(note.noteId).body).toBe("防空串幂等键便签");
+
+    const okUpd = await dispatch(w, "PATCH", `/n1/rail/notes/${note.noteId}`, { baseRevision: 1, patch: { body: "合法更新" } });
+    expect(okUpd.responses[0]).toMatchObject({ status: 200, ok: true });
+    expect(w.svc.notes.getNote(note.noteId).body).toBe("合法更新");
+  });
+});

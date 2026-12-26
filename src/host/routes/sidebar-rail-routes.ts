@@ -102,7 +102,10 @@ export async function handleSidebarRailRoutes(rctx: RouteContext): Promise<boole
     if (method === "PATCH" && seg.length === 4 && seg[2] === "notes") {
       const b = await body(); if (!b) return true;
       const patch = b.patch !== undefined ? pickPatch(obj(b.patch)) : pickPatch(b);
-      const note = await svc.notes.updateNote({ noteId: seg[3]!, baseRevision: Number(b.baseRevision), patch });
+      const revRaw: unknown = b.baseRevision;
+      const baseRevision = typeof revRaw === "number" ? revRaw : typeof revRaw === "string" && revRaw.trim() !== "" ? Number(revRaw) : NaN;
+      if (!Number.isInteger(baseRevision) || baseRevision < 1) throw new RailServiceError("BASE_REVISION_REQUIRED", "便签更新必须提供正整数 baseRevision。", 400);
+      const note = await svc.notes.updateNote({ noteId: seg[3]!, baseRevision, patch });
       rctx.sendJson(200, true, { note }, null); return true;
     }
     if (method === "DELETE" && seg.length === 4 && seg[2] === "notes") {
@@ -119,7 +122,7 @@ export async function handleSidebarRailRoutes(rctx: RouteContext): Promise<boole
     }
     if (method === "POST" && seg.length === 5 && seg[2] === "notes" && seg[4] === "send") {
       const b = await body(); if (!b) return true;
-      rctx.sendJson(200, true, await svc.notes.sendNoteToSession({ noteId: seg[3]!, extraText: typeof b.extraText === "string" ? b.extraText : undefined, requestId: typeof b.requestId === "string" ? b.requestId : undefined }), null); return true;
+      rctx.sendJson(200, true, await svc.notes.sendNoteToSession({ noteId: seg[3]!, extraText: typeof b.extraText === "string" ? b.extraText : undefined, requestId: typeof b.requestId === "string" && b.requestId.trim() !== "" ? b.requestId.trim() : undefined }), null); return true;
     }
 
     if (method === "GET" && seg.length === 3 && seg[2] === "materials") {

@@ -208,7 +208,7 @@ export class SessionNotesService {
     if (this.steeringDispatcher) {
       try {
         const result = await this.steeringDispatcher.promptSession({
-          hostSessionId: session.hostSessionId, text, requestId: input.requestId ?? `rail-note-${randomUUID()}`, mode: "queue",
+          hostSessionId: session.hostSessionId, text, requestId: typeof input.requestId === "string" && input.requestId.trim() !== "" ? input.requestId.trim().slice(0, 200) : `rail-note-${randomUUID()}`, mode: "queue",
         });
         if (result.ok) { state = "queued"; message = "已投递到会话队列"; }
         else { message = result.reason || "会话未能接收消息"; }
