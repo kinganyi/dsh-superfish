@@ -1,0 +1,230 @@
+/**
+ * Sidebar Rail HTTP client — standalone fetch wrapper for `/superfish/api/n1/rail/*`.
+ * Envelope shape: { ok, data, error }. Non-ok responses become RailRequestError with
+ * `status` / `code` attached so the store can tell a 409 optimistic-lock conflict apart.
+ */
+import type {
+  RailAnswerQuestionInput, RailAnswerQuestionResult, RailContextDto, RailContextReceipt,
+  RailDecideApprovalInput, RailDecideApprovalResult, RailFunctionListResult, RailInboxResult,
+  RailMaterialAuthorizeInput, RailMaterialAuthorizeResult, RailMaterialDetail, RailMaterialKindFilter,
+  RailMaterialSearchResult, RailMountedFunctionsResult, RailNoteCreateInput, RailNoteDto, RailNoteListResult,
+  RailNotePatch, RailNoteScope, RailNoteSendResult, RailNoteSyncSummary, RailOutcomeFilter,
+  RailOutcomeListResult, RailReferenceBasketInput, RailReferenceBasketResult,
+} from "../../shared/sidebar-rail-contract.ts";
+
+export class RailRequestError extends Error {
+  readonly status: number | undefined;
+  readonly code: string | undefined;
+  constructor(message: string, status?: number, code?: string) {
+    super(message);
+    this.name = "RailRequestError";
+    this.status = status;
+    this.code = code;
+  }
+}
+
+export interface RailClientOptions {
+  /** Full base for rail routes; defaults to `${apiBaseUrl}/n1/rail`. */
+  baseUrl?: string;
+  /** Base for neighboring n1 routes (projects/sessions/artifacts); defaults to `/superfish/api`. */
+  apiBaseUrl?: string;
+  fetchImpl?: typeof fetch;
+  timeoutMs?: number;
+}
+
+/** Annotation row as returned by GET /artifacts/snapshots/:deliveryId (0079). */
+export interface RailArtifactAnnotation {
+  readonly annotationId: string;
+  readonly deliveryId?: string;
+  readonly anchor?: unknown;
+  readonly body: string;
+  readonly verdict?: string;
+  readonly verdictNote?: string | null;
+  readonly createdAt?: string;
+  [key: string]: unknown;
+}
+
+export interface RailArtifactSnapshotView {
+  readonly snapshot: unknown;
+  readonly drift: string;
+  readonly annotations: readonly RailArtifactAnnotation[];
+}
+
+export interface RailSeatOption {
+  readonly sessionUid: string;
+  readonly name?: string;
+  readonly hostSessionId?: string | null;
+}
+
+export interface RailClient {
+  getContext(sessionUid: string): Promise<RailContextDto>;
+  getContextReceipt(sessionUid: string): Promise<RailContextReceipt>;
+  listFunctions(): Promise<RailFunctionListResult>;
+  mountFunction(functionId: string, input: { sessionUid: string; note?: string }): Promise<RailMountedFunctionsResult>;
+  unmountFunction(functionId: string, input: { sessionUid: string }): Promise<RailMountedFunctionsResult>;
+  listOutcomes(sessionUid: string, filter: RailOutcomeFilter): Promise<RailOutcomeListResult>;
+  listNotes(sessionUid: string, query?: { scope?: RailNoteScope; includeDeleted?: boolean; onlyDeleted?: boolean }): Promise<RailNoteListResult>;
+  createNote(input: RailNoteCreateInput): Promise<RailNoteDto>;
+  updateNote(noteId: string, input: { baseRevision: number; patch: RailNotePatch }): Promise<RailNoteDto>;
+  deleteNote(noteId: string, baseRevision: number): Promise<RailNoteDto>;
+  restoreNote(noteId: string): Promise<RailNoteDto>;
+  sendNote(noteId: string, input: { extraText?: string; requestId?: string }): Promise<RailNoteSendResult>;
+  syncNotes(sessionUid: string): Promise<RailNoteSyncSummary>;
+  searchMaterials(sessionUid: string, query: { query?: string; kind?: RailMaterialKindFilter; limit?: number }): Promise<RailMaterialSearchResult>;
+  getMaterialDetail(materialId: string, sessionUid: string): Promise<RailMaterialDetail>;
+  authorizeMaterial(materialId: string, input: Omit<RailMaterialAuthorizeInput, "materialId">): Promise<RailMaterialAuthorizeResult>;
+  deliverBasket(input: RailReferenceBasketInput): Promise<RailReferenceBasketResult>;
+  listInbox(sessionUid: string, scope?: RailNoteScope): Promise<RailInboxResult>;
+  answerQuestion(ticketId: string, input: Omit<RailAnswerQuestionInput, "ticketId">): Promise<RailAnswerQuestionResult>;
+  decideApproval(approvalId: string, input: Omit<RailDecideApprovalInput, "approvalId">): Promise<RailDecideApprovalResult>;
+  getArtifactSnapshot(deliveryId: string): Promise<RailArtifactSnapshotView>;
+  captureArtifactSnapshot(deliveryId: string): Promise<unknown>;
+  reviewAnnotation(annotationId: string, input: { verdict: "confirmed" | "rejected" | "iterate" | "adopted"; note?: string }): Promise<unknown>;
+  listProjectSessions(projectId: string): Promise<readonly RailSeatOption[]>;
+}
+
+type Envelope<T> = { ok: boolean; data: T; error: { code: string; message: string } | null };
+
+/** Build a query string from a plain record; skips empty values. Uses URLSearchParams identifiers as data. */
+function withQuery(path: string, query: Record<string, string | number | boolean | undefined | null>): string {
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries(query)) {
+    if (value === undefined || value === null || value === "") continue;
+    params.set(key, String(value));
+  }
+  const qs = params.toString();
+  return qs ? `${path}?${qs}` : path;
+}
+
+/**
+ * The snapshot blob stream URL for <img>/<audio>/<video>. Verified against n1-file-stream:
+ * the route is /n1/file?deliveryId=<id>&blob=<sha256> (blob optional), owner-gated.
+ */
+export function buildSnapshotStreamUrl(deliveryId: string, sha256?: string): string {
+  const params = new URLSearchParams();
+  params.set("deliveryId", deliveryId);
+  if (sha256) params.set("blob", sha256);
+  return `/superfish/api/n1/file?${params.toString()}`;
+}
+
+export function createRailClient(options: RailClientOptions = {}): RailClient {
+  const apiBase = (options.apiBaseUrl ?? "/superfish/api").replace(/\/+$/, "");
+  const base = (options.baseUrl ?? `${apiBase}/n1/rail`).replace(/\/+$/, "");
+  const fetchImpl: typeof fetch = options.fetchImpl ?? fetch;
+  const timeoutMs = options.timeoutMs ?? 15_000;
+
+  async function send<T>(url: string, method: string, body?: unknown): Promise<T> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      let response: Response;
+      try {
+        response = await fetchImpl(url, {
+          method,
+          headers: { "Content-Type": "application/json" },
+          body: body === undefined ? undefined : JSON.stringify(body),
+          signal: controller.signal,
+        });
+      } catch {
+        throw new RailRequestError(controller.signal.aborted ? "请求超时，请稍后重试" : "无法连接服务，请检查网络后重试");
+      }
+      let payload: Envelope<T> | null = null;
+      try {
+        payload = await response.json() as Envelope<T>;
+      } catch {
+        throw new RailRequestError(`服务返回的内容无法解析（HTTP ${response.status}）`, response.status);
+      }
+      if (!response.ok || payload?.ok !== true) {
+        const message = typeof payload?.error?.message === "string" && payload.error.message.trim()
+          ? payload.error.message.trim()
+          : `请求失败（HTTP ${response.status}），请稍后重试`;
+        throw new RailRequestError(message, response.status, payload?.error?.code);
+      }
+      if (!payload || !("data" in payload)) throw new RailRequestError("服务响应缺少数据，请重试", response.status);
+      return payload.data;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  const request = <T>(method: string, path: string, body?: unknown): Promise<T> => send<T>(base + path, method, body);
+  const apiRequest = <T>(method: string, path: string, body?: unknown): Promise<T> => send<T>(apiBase + path, method, body);
+  const id = (value: string): string => encodeURIComponent(value);
+
+  return {
+    getContext: sessionUid => request("GET", withQuery("/context", { sessionUid })),
+    getContextReceipt: sessionUid => request("GET", withQuery("/context/receipt", { sessionUid })),
+    listFunctions: () => request("GET", "/functions"),
+    mountFunction: (functionId, input) => request("POST", `/functions/${id(functionId)}/mount`, input),
+    unmountFunction: (functionId, input) => request("POST", `/functions/${id(functionId)}/unmount`, input),
+    listOutcomes: (sessionUid, filter) => request("GET", withQuery("/outcomes", { sessionUid, filter })),
+    listNotes: (sessionUid, query = {}) => request("GET", withQuery("/notes", {
+      sessionUid, scope: query.scope, includeDeleted: query.includeDeleted ? 1 : undefined,
+      onlyDeleted: query.onlyDeleted ? 1 : undefined,
+    })),
+    createNote: async input => (await request<{ note: RailNoteDto }>("POST", "/notes", input)).note,
+    updateNote: async (noteId, input) => (await request<{ note: RailNoteDto }>("PATCH", `/notes/${id(noteId)}`, input)).note,
+    deleteNote: async (noteId, baseRevision) => (await request<{ note: RailNoteDto }>(
+      "DELETE", withQuery(`/notes/${id(noteId)}`, { baseRevision }),
+    )).note,
+    restoreNote: async noteId => (await request<{ note: RailNoteDto }>("POST", `/notes/${id(noteId)}/restore`, {})).note,
+    sendNote: (noteId, input) => request("POST", `/notes/${id(noteId)}/send`, input),
+    syncNotes: sessionUid => request("POST", "/notes/sync", { sessionUid }),
+    searchMaterials: (sessionUid, query) => request("GET", withQuery("/materials", {
+      sessionUid, query: query.query, kind: query.kind, limit: query.limit,
+    })),
+    getMaterialDetail: (materialId, sessionUid) => request("GET", withQuery(`/materials/${id(materialId)}`, { sessionUid })),
+    authorizeMaterial: (materialId, input) => request("POST", `/materials/${id(materialId)}/authorize`, input),
+    deliverBasket: input => request("POST", "/reference-basket/deliver", input),
+    listInbox: (sessionUid, scope = "session") => request("GET", withQuery("/inbox", { sessionUid, scope })),
+    answerQuestion: (ticketId, input) => request("POST", `/inbox/questions/${id(ticketId)}/answer`, input),
+    decideApproval: (approvalId, input) => request("POST", `/inbox/approvals/${id(approvalId)}/decide`, input),
+    getArtifactSnapshot: deliveryId => apiRequest("GET", `/n1/artifacts/snapshots/${id(deliveryId)}`),
+    captureArtifactSnapshot: async deliveryId => {
+      const data = await apiRequest<{ snapshot: unknown }>("POST", "/n1/artifacts/snapshots", { deliveryId });
+      return data.snapshot;
+    },
+    reviewAnnotation: (annotationId, input) => apiRequest("POST", `/n1/artifacts/annotations/${id(annotationId)}/review`, input),
+    listProjectSessions: async projectId => {
+      const data = await apiRequest<unknown>("GET", `/n1/projects/${id(projectId)}/sessions`);
+      const rows = Array.isArray(data) ? data : Array.isArray((data as { items?: unknown })?.items) ? (data as { items: unknown[] }).items : [];
+      return rows.filter((row): row is RailSeatOption => row !== null && typeof row === "object" && typeof (row as RailSeatOption).sessionUid === "string");
+    },
+  };
+}
+
+async function readApiData<T>(fetchImpl: typeof fetch, url: string): Promise<T> {
+  const response = await fetchImpl(url, { headers: { "Content-Type": "application/json" } });
+  const payload = await response.json() as Envelope<T>;
+  if (!response.ok || payload?.ok !== true) throw new RailRequestError("读取会话列表失败", response.status, payload?.error?.code);
+  return payload.data;
+}
+
+/**
+ * Map a host session id (what DSH's sidebar seat receives as `sessionId`) to the rail
+ * sessionUid. Rail APIs only accept session_uid, so walk the n1 project session bindings.
+ */
+export async function findRailSessionUidByHostSession(
+  hostSessionId: string,
+  options: { apiBaseUrl?: string; fetchImpl?: typeof fetch } = {},
+): Promise<string | null> {
+  const apiBase = (options.apiBaseUrl ?? "/superfish/api").replace(/\/+$/, "");
+  const fetchImpl: typeof fetch = options.fetchImpl ?? fetch;
+  try {
+    const projects = await readApiData<unknown>(fetchImpl, `${apiBase}/n1/projects`);
+    const list = Array.isArray(projects) ? projects : [];
+    for (const project of list) {
+      const pid = project !== null && typeof project === "object" ? (project as { id?: unknown }).id : undefined;
+      if (typeof pid !== "string" || !pid) continue;
+      const rows = await readApiData<unknown>(fetchImpl, `${apiBase}/n1/projects/${encodeURIComponent(pid)}/sessions`);
+      const sessions = Array.isArray(rows) ? rows : [];
+      for (const row of sessions) {
+        const hit = row !== null && typeof row === "object" ? (row as { hostSessionId?: unknown; sessionUid?: unknown }) : null;
+        if (hit && hit.hostSessionId === hostSessionId && typeof hit.sessionUid === "string") return hit.sessionUid;
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
