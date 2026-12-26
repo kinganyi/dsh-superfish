@@ -97,6 +97,7 @@ import { CorpusTieringScheduler } from "../app/corpus-tiering-scheduler.ts";
 import { DEFAULT_CORPUS_TIERING_CONFIG } from "../domain/corpus-v3.ts";
 import { CorpusIngestClient } from "../app/corpus-ingest-client.ts";
 import { EffectsOutbox } from "../app/effects-outbox.ts";
+import { createEngineAutoBrewingRunner } from "../app/evolution/auto-brewing.ts";
 import { reconcilePendingRoomMessages } from "../app/outbox-reconcile.ts";
 import { DelegationCoordinator } from "../app/delegation-coordinator.ts";
 import { M1DelegationsStore } from "../storage/m1-delegations-store.ts";
@@ -1993,6 +1994,11 @@ function bootRuntime(
     }
   }
   const outbox = new EffectsOutbox();
+  // IN-010: background auto-preflight for brewing proposals so mature proposals flow into triage automatically.
+  const autoBrewingRunner = createEngineAutoBrewingRunner(engine, { flushEffects: (effects) => outbox.flush(effects) });
+  if (typeof ctx.effect === "function") {
+    ctx.effect(() => { autoBrewingRunner.start(); return () => autoBrewingRunner.stop(); }, "dsh-superfish:evolution-auto-brewing");
+  }
   const panelEngine: EngineForPanel = engine;
   const runtimeEngine: EngineForRuntime = engine;
   const workerEngine: EngineForWorker = engine;
