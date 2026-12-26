@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 
 const marks = {
   graph: 'M8 6a3 3 0 1 1-6 0 3 3 0 1 1 6 0Zm14 4a3 3 0 1 1-6 0 3 3 0 1 1 6 0ZM12 19a3 3 0 1 1-6 0 3 3 0 1 1 6 0ZM8 7l8 2M6 9l2 7m4 1 5-5',
+  layers: 'M12 3 3 8l9 5 9-5zM3 13l9 5 9-5M3 18l9 5 9-5',
   book: 'M12 6Q8 3 2 5v14q6-2 10 1 4-3 10-1V5q-6-2-10 1v14',
   search: 'M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0Zm-2 5 6 6',
   document: 'M5 3h9l5 5v13H5zM14 3v6h5M9 13h6m-6 4h5',
