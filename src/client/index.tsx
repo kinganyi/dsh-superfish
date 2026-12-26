@@ -23,6 +23,7 @@ import {
 } from "./l1-slots.tsx";
 import { startSessionOpenBridge } from "./companion/session-open-bridge.ts";
 import { applySpectate } from "./spectate/index.tsx";
+import { applySidebarRail } from "./sidebar-rail/index.tsx";
 
 const n1Clients = createStageN1Clients({ baseUrl: "/superfish/api" });
 const n1Pages = { ProjectPage: ProjectFollowPage, KnowledgePage: KnowledgePage, BotPage: PartnerBotPage };
@@ -153,6 +154,23 @@ export function apply(ctx: ClientContext): void {
     applySpectate(ctx, { openSession: (sessionId) => { openSession(sessionId); } });
   } catch {
     // Ignore optional spectate activation failure.
+  }
+
+  // Right-sidebar "SuperFish 项目助手" (IN-013/IN-014): wait for official sidebarRightTabs service via Cordis inject.
+  try {
+    if (typeof ctx.inject === "function") {
+      ctx.inject(["sidebarRightTabs"], (railCtx) => {
+        try {
+          applySidebarRail(railCtx);
+        } catch {
+          // Right rail optional failure must stay isolated.
+        }
+      });
+    } else {
+      applySidebarRail(ctx);
+    }
+  } catch {
+    // Never block main client activation.
   }
 
   // Stage N1 (owner-approved sample direction): default main panel mounts the three-page N1 shell.

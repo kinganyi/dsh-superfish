@@ -43,7 +43,7 @@ function ledgerFixture() {
   writeFileSync(file, "abcdef");
   const db = openSqlite(":memory:");
   cleanups.push(() => db.close());
-  expect(ensureMigrations(db, "control").version).toBe(79);
+  expect(ensureMigrations(db, "control").version).toBe(80);
   db.prepare("INSERT INTO sf_projects(project_id,key,name,type,root_path,created_at,updated_at) VALUES ('p','k','n','code',?,'t','t')").run(root);
   db.exec("INSERT INTO sf_outcome_requests(outcome_id,project_id,name,spec,original_spec,created_at,updated_at) VALUES ('o','p','n','s','s','t','t')");
   const add = (id: string, uri: string, createdAt = "t") => db.prepare(`INSERT INTO sf_outcome_deliveries
@@ -59,9 +59,9 @@ describe("control 0079 artifact ledger migration is self-sufficient", () => {
     const db = openSqlite(":memory:");
     cleanups.push(() => db.close());
     const first = ensureMigrations(db, "control");
-    expect(first.version).toBe(79);
-    expect(first.applied).toBe(79);
-    expect(db.prepare("PRAGMA user_version").get()?.user_version).toBe(79);
+    expect(first.version).toBe(80);
+    expect(first.applied).toBe(80);
+    expect(db.prepare("PRAGMA user_version").get()?.user_version).toBe(80);
 
     const tables = db.prepare(`SELECT name FROM sqlite_schema WHERE type='table'
       AND name IN ('sf_artifact_snapshots','sf_artifact_annotations') ORDER BY name`).all().map((row) => String(row.name));
@@ -80,8 +80,8 @@ describe("control 0079 artifact ledger migration is self-sufficient", () => {
     expect(db.prepare("SELECT name FROM sqlite_schema WHERE type='index' AND name='idx_sf_artifact_notes'").get()?.name)
       .toBe("idx_sf_artifact_notes");
 
-    expect(ensureMigrations(db, "control")).toEqual({ applied: 0, version: 79 });
-    expect(db.prepare("PRAGMA user_version").get()?.user_version).toBe(79);
+    expect(ensureMigrations(db, "control")).toEqual({ applied: 0, version: 80 });
+    expect(db.prepare("PRAGMA user_version").get()?.user_version).toBe(80);
     expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
   });
 });
