@@ -77,6 +77,9 @@ export function Corpus({ client, openSession }: Props) {
 
   useEffect(() => () => { requestSeq.current += 1; }, []);
 
+  // Changing filter or submitted search invalidates the previously picked session selection.
+  useEffect(() => { setSelected(null); }, [query, q]);
+
   const loadMore = async () => {
     if (loadingMore || !nextCursor) return;
     const seq = requestSeq.current;

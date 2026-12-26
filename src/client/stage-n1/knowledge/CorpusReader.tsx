@@ -171,6 +171,9 @@ export function CorpusReader({ client, openSession, selection }: Props) {
       if ((seg.recordKind === 'tool_summary' || seg.collapsed) && !expanded.has(seg.id)) {
         setFormError('请先展开该工具段，再摘录完整原文'); return;
       }
+      if ((seg.recordKind === 'tool_summary' || seg.collapsed) && !details[seg.id]) {
+        setFormError(detailBusy[seg.id] ? '工具段完整原文正在加载，请稍候再提交摘录' : '工具段完整原文尚未加载成功，请重新展开或重试后再摘录'); return;
+      }
       if (!text) { setFormError('请填写摘录内容'); return; }
       if (!sourceText(seg).includes(text)) { setFormError('请保持原话原文，不要改写摘录内容'); return; }
     }

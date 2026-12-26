@@ -81,10 +81,18 @@ function BatchPanel({ client, onChanged }: { client: KnowledgeApiClient; onChang
     finally { setBusy(''); }
   };
   const rollback = async (b: N1KnowledgeBatch) => {
-    if (busy) return; setBusy('rollback:' + b.batchId); setError('');
-    try { await client.rollbackKnowledgeBatch(b.batchId); setConfirm(undefined); setNote('已回滚该批次');
-      setList(await client.listKnowledgeBatches()); onChanged(); }
-    catch (err) { setError(textOf(err, '回滚失败，请重试')); }
+    if (busy) return; setBusy('rollback:' + b.batchId); setError(''); setNote('');
+    try {
+      await client.rollbackKnowledgeBatch(b.batchId);
+    } catch (err) {
+      setError(textOf(err, '回滚失败，请重试'));
+      setBusy('');
+      return;
+    }
+    setConfirm(undefined); setNote('已回滚该批次');
+    onChanged();
+    try { setList(await client.listKnowledgeBatches()); }
+    catch (err) { setError('批次已回滚成功，但列表刷新失败，请重新点击「导入批次」加载'); }
     finally { setBusy(''); }
   };
   return <div className="n1k-gov-panel" aria-label="导入批次">

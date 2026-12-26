@@ -4,6 +4,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import KnowledgePage from '../src/client/stage-n1/knowledge/index.tsx';
 import { Corpus } from '../src/client/stage-n1/knowledge/Corpus.tsx';
 import { CorpusReader } from '../src/client/stage-n1/knowledge/CorpusReader.tsx';
+import { VaultGovernance } from '../src/client/stage-n1/knowledge/VaultGovernance.tsx';
+import { Reader } from '../src/client/stage-n1/knowledge/Reader.tsx';
 
 vi.mock('../src/client/stage-n1/knowledge/assets/pelagic.ts', () => ({ pelagic: 'pelagic.webp' }));
 afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
@@ -584,5 +586,77 @@ describe('语料阅读器复审：请求归属·滚动快照·锚点定位', () 
       await waitFor(() => expect(client.getCorpusTranscript).toHaveBeenCalledTimes(2));
       expect(scrollIntoView).toHaveBeenCalledTimes(1);
     } finally { (Element.prototype as any).scrollIntoView = original; }
+  });
+});
+
+describe("G4 frontend Codex polish guards", () => {
+  it("blocks tool-segment excerpt submission until full detail has loaded", async () => {
+    const session = corpusSessionOf('s-tool-guard', '工具段原文保护');
+    const segTool = { id: 77, loc: 'l77', role: 'assistant', recordKind: 'tool_summary', occurredAt: '', text: '工具摘要片段', truncated: false, toolName: '终端', toolStatus: '成功', collapsed: true };
+    const client = baseClient({
+      getCorpusTranscript: vi.fn(async () => ({ session, segments: [segTool], hasMoreBefore: false, hasMoreAfter: false })),
+      getCorpusSegment: vi.fn(() => new Promise(() => {})),
+    });
+    const view = render(<CorpusReader client={client as never} openSession={vi.fn()} selection={{ ref: { host: 'dsh', sessionId: 's-tool-guard', volumeId: 'v1' } }} />);
+    await screen.findByText('终端');
+    fireEvent.click(document.querySelector('.n1k-ctoolrow') as HTMLElement);
+    const segBox = view.container.querySelector('[data-segment-id="77"]') as HTMLElement;
+    fireEvent.click(within(segBox).getByRole('button', { name: '摘录为记忆' }));
+    fireEvent.click(within(segBox).getByRole('button', { name: '提交摘录' }));
+    const alertText = within(segBox).getByRole('alert').textContent || '';
+    expect(alertText).toContain('完整原文');
+    expect(client.excerptCorpusToMemory).not.toHaveBeenCalled();
+  });
+
+  it("rollback batch still notifies parent onChanged when post-rollback list refresh fails", async () => {
+    const batch = { batchId: 'b-rollback', sourceKind: 'import', sourceLabel: '待回滚批次甲', status: 'committed', docIds: ['a'], files: [], createdAt: '2026-12-20', rolledBackAt: null };
+    let listCalls = 0;
+    const client = baseClient({
+      listKnowledgeBatches: vi.fn(async () => { listCalls += 1; if (listCalls === 1) return [batch]; throw new Error('刷新网络抖动'); }),
+      rollbackKnowledgeBatch: vi.fn(async () => ({ ok: true })),
+    });
+    const onChanged = vi.fn();
+    render(<VaultGovernance client={client as never} onChanged={onChanged} onOpenItem={vi.fn()} />);
+    fireEvent.click(screen.getByRole('button', { name: /书房治理/ }));
+    fireEvent.click(screen.getByRole('button', { name: '批次与回滚' }));
+    fireEvent.click(screen.getByRole('button', { name: '导入批次' }));
+    await screen.findByText('待回滚批次甲');
+    fireEvent.click(screen.getByRole('button', { name: '回滚此批次' }));
+    fireEvent.click(screen.getByRole('button', { name: '确认回滚' }));
+    await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1));
+    expect(screen.getByRole('status').textContent).toContain('已回滚该批次');
+    const alertText = screen.getByRole('alert').textContent || '';
+    expect(alertText).toContain('刷新失败');
+    expect(client.rollbackKnowledgeBatch).toHaveBeenCalledTimes(1);
+  });
+
+  it("clears previously selected corpus session when filter changes so right pane stops showing stale session", async () => {
+    const sOld = corpusSessionOf('s-filter-old', '旧筛会话甲');
+    const client = baseClient({
+      listCorpusSessions: vi.fn(async () => ({ items: [sOld], nextCursor: null, warnings: [] })),
+      getCorpusTranscript: vi.fn(async () => ({
+        session: sOld,
+        segments: [{ id: 1, loc: 'l1', role: 'user', recordKind: 'dialogue', occurredAt: '', text: '只属于旧筛选的正文标记ABC', truncated: false }],
+        hasMoreBefore: false, hasMoreAfter: false,
+      })),
+    });
+    render(<Corpus client={client as never} openSession={vi.fn()} />);
+    await screen.findByText('旧筛会话甲');
+    fireEvent.click(screen.getByRole('button', { name: /旧筛会话甲/ }));
+    await screen.findByText('只属于旧筛选的正文标记ABC');
+    fireEvent.click(screen.getByLabelText('包含冷归档卷（按需加载较慢）'));
+    expect(await screen.findByText(/从中间列表选择一个会话/)).toBeTruthy();
+    expect(screen.queryByText('只属于旧筛选的正文标记ABC')).toBeNull();
+  });
+
+  it("closes open create-document form when document edit lock engages", async () => {
+    const client = baseClient();
+    const props = { client: client as never, openSession: vi.fn(), query: '', initialSide: 'knowledge' as const, onLock: vi.fn(), onLocate: vi.fn(), onChange: vi.fn() };
+    const view = render(<Reader {...props} locked={false} />);
+    await waitFor(() => expect(client.listReaderItems).toHaveBeenCalled());
+    fireEvent.click(screen.getByRole('button', { name: '新建文档' }));
+    expect(screen.queryByLabelText('新建标题')).toBeTruthy();
+    view.rerender(<Reader {...props} locked={true} />);
+    expect(screen.queryByLabelText('新建标题')).toBeNull();
   });
 });

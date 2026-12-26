@@ -131,6 +131,7 @@ export function Reader({ client, openSession, query, initialSide, initialId, loc
     setLockNote(''); run();
   };
   useEffect(() => { if (!locked) setLockNote(''); }, [locked]);
+  useEffect(() => { if (locked) setCreateKind(null); }, [locked]);
 
   return <div className="n1k-reader">
     <div className="n1k-vault-col">
