@@ -6,7 +6,9 @@
  */
 import { N1BotFunctionsService } from "../../app/bots/n1-bot-functions-service.ts";
 import { N1BotError, N1BotOverviewService } from "../../app/bots/n1-bot-overview-service.ts";
-import type { RouteContext } from "../route-helpers.ts";
+import { readVerifiedOwnerContext, type RouteContext } from "../route-helpers.ts";
+
+const SAFE_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 
 function partsOf(subpath: string): string[] {
   return subpath
@@ -35,6 +37,13 @@ function fail(rctx: RouteContext, error: unknown): true {
   return true;
 }
 
+/** actorId 只取可信的已验证 owner 上下文（真实 HTTP requireOwner 才写入），没有就固定 owner；绝不采信 body.actor。 */
+function verifiedOwnerActorId(rctx: RouteContext): string {
+  const verified = readVerifiedOwnerContext(rctx);
+  const id = verified?.principalId?.trim();
+  return id && id.length > 0 ? id : "owner";
+}
+
 /** 伙伴 BOT 页的职能全生命周期 + 三类记忆分桶路由；签名与 DOMAIN_ROUTES 元素完全一致。 */
 export async function handleN1BotFunctionsRoutes(rctx: RouteContext): Promise<boolean> {
   const method = rctx.method;
@@ -42,14 +51,14 @@ export async function handleN1BotFunctionsRoutes(rctx: RouteContext): Promise<bo
   if (seg[0] !== "n1") return false;
 
   const isMemoryBuckets =
-    method === "GET" && seg.length === 4 && seg[1] === "bots" && seg[3] === "memory-buckets" && !!seg[2];
+    method === "GET" && seg.length === 4 && seg[1] === "bots" && seg[3] === "memory-buckets" && !!seg[2] && SAFE_ID_RE.test(seg[2]);
   const isAvailable = method === "GET" && seg.length === 2 && seg[1] === "bot-functions";
-  const isBotFunctions = method === "GET" && seg.length === 4 && seg[1] === "bot-functions" && seg[2] === "bot" && !!seg[3];
-  const isMount = method === "POST" && seg.length === 5 && seg[1] === "bot-functions" && seg[2] === "bot" && !!seg[3] && seg[4] === "mount";
-  const isUnmount = method === "POST" && seg.length === 5 && seg[1] === "bot-functions" && seg[2] === "bot" && !!seg[3] && seg[4] === "unmount";
-  const isExport = method === "GET" && seg.length === 4 && seg[1] === "bot-functions" && seg[2] !== "bot" && !!seg[2] && seg[3] === "export";
+  const isBotFunctions = method === "GET" && seg.length === 4 && seg[1] === "bot-functions" && seg[2] === "bot" && !!seg[3] && SAFE_ID_RE.test(seg[3]);
+  const isMount = method === "POST" && seg.length === 5 && seg[1] === "bot-functions" && seg[2] === "bot" && !!seg[3] && SAFE_ID_RE.test(seg[3]) && seg[4] === "mount";
+  const isUnmount = method === "POST" && seg.length === 5 && seg[1] === "bot-functions" && seg[2] === "bot" && !!seg[3] && SAFE_ID_RE.test(seg[3]) && seg[4] === "unmount";
+  const isExport = method === "GET" && seg.length === 4 && seg[1] === "bot-functions" && seg[2] !== "bot" && !!seg[2] && SAFE_ID_RE.test(seg[2]) && seg[3] === "export";
   const isImport = method === "POST" && seg.length === 3 && seg[1] === "bot-functions" && seg[2] === "import";
-  const isPublish = method === "POST" && seg.length === 4 && seg[1] === "bot-functions" && seg[2] !== "bot" && !!seg[2] && seg[3] === "publish";
+  const isPublish = method === "POST" && seg.length === 4 && seg[1] === "bot-functions" && seg[2] !== "bot" && !!seg[2] && SAFE_ID_RE.test(seg[2]) && seg[3] === "publish";
   if (!isMemoryBuckets && !isAvailable && !isBotFunctions && !isMount && !isUnmount && !isExport && !isImport && !isPublish) {
     return false;
   }
@@ -78,7 +87,7 @@ export async function handleN1BotFunctionsRoutes(rctx: RouteContext): Promise<bo
       const parsed = await rctx.readJsonBodyOrReply();
       if (!parsed) return true;
       const b = parsed.body;
-      const actor = rctx.actorFromBody(b, rctx.isOwner);
+      const actor = verifiedOwnerActorId(rctx);
       if (isMount || isUnmount) {
         const functionId = typeof b.functionId === "string" ? b.functionId.trim() : "";
         if (!functionId) return bad(rctx, "INVALID_FUNCTION_ID", "请选择要挂载的职能");

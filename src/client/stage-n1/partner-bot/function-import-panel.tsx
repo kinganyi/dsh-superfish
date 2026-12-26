@@ -80,7 +80,8 @@ export function FunctionImportPanel({
         const isChecked = checked[key] === true;
         return <article className="n1e-draft" key={key}>
           <h4 className="n1e-draft-title">{draft.name} <span className="n1e-level">{draft.level}</span>
-            <span className="n1e-status">{functionStatusLabel(draft.status)} · {revisionStatusLabel(draft.revisionStatus)}</span></h4>
+            <span className="n1e-status">{functionStatusLabel(draft.status)}</span></h4>
+          <p className="n1e-draft-line">当前生效：{draft.liveRevision !== null ? `v${draft.liveRevision}` : "无"} · 本次新草稿：v{draft.revision}（未发布）</p>
           <p className="n1e-draft-line">状态：{functionStatusLabel(draft.status)}（版本：{revisionStatusLabel(draft.revisionStatus)}）</p>
           <p className="n1e-draft-line">验收口径：</p>
           <ul className="n1e-acceptance">

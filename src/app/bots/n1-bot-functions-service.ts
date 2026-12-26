@@ -8,7 +8,13 @@
  *  - 导入：importFunctionPackage（强制 publishImmediately=false，只建未发布草稿）
  *  - 人门发布：publishFunctionRevision（调用方必须带 confirmed === true）
  */
-import { buildAvoidFromDoesNotCover, renderFunctionAsSkillMarkdown } from "../../domain/bots-functions.ts";
+import {
+  buildAvoidFromDoesNotCover,
+  parseFunctionPackage,
+  renderFunctionAsSkillMarkdown,
+  type FunctionDetailView,
+  type FunctionPackage,
+} from "../../domain/bots-functions.ts";
 import type { CallAttributionOptions, EngineForPanel } from "../../domain/engine.ts";
 import type { DomainResult } from "../../domain/types.ts";
 import type {
@@ -208,34 +214,44 @@ export class N1BotFunctionsService {
   async importFunctionDraft(rawText: string, actorId: string, options?: CallAttributionOptions): Promise<N1BotFunctionDraft> {
     const text = typeof rawText === "string" ? rawText.trim() : "";
     if (!text) throw new N1BotError("INVALID_FUNCTION_PACKAGE", "导入内容不能为空", 400);
-    const detail = unwrap(this.engine.importFunctionPackage(text, actorId, false, options));
-    return this.draftFromDetail(detail);
+    const parsed = parseFunctionPackage(text);
+    const pkg = parsed.ok ? parsed.pkg : undefined;
+    let before: FunctionDetailView | undefined;
+    if (pkg) {
+      const prior = this.engine.getFunctionDetail(pkg.slug);
+      if (prior.ok) before = prior.data;
+    }
+    const imported = unwrap(this.engine.importFunctionPackage(text, actorId, false, options));
+    const fresh = this.engine.getFunctionDetail(imported.functionId);
+    return this.draftFromDetail(fresh.ok ? fresh.data : imported, before, pkg);
   }
 
-  private draftFromDetail(detail: {
-    functionId: string;
-    name: string;
-    slug: string;
-    summary: string;
-    level: string;
-    status: string;
-    revision: number;
-    currentRevisionId: string | null;
-    steps: readonly { acceptance: string }[];
-    revisions?: readonly { revisionId: string; status: string }[];
-  }): N1BotFunctionDraft {
-    const rev = detail.revisions?.find((r) => r.revisionId === detail.currentRevisionId);
+  private draftFromDetail(detail: FunctionDetailView, before?: FunctionDetailView, pkg?: FunctionPackage): N1BotFunctionDraft {
+    const revisions = detail.revisions ?? [];
+    const priorIds = new Set((before?.revisions ?? []).map((rev) => rev.revisionId));
+    const priorMax = Math.max(before?.revision ?? 0, ...(before?.revisions ?? []).map((rev) => rev.revision));
+    const added = revisions.filter((rev) => !priorIds.has(rev.revisionId));
+    const newDraft =
+      added.find((rev) => rev.status === "draft")
+      ?? added[0]
+      ?? [...revisions].filter((rev) => rev.revision > priorMax).sort((a, b) => b.revision - a.revision)[0];
+    if (!newDraft) {
+      throw new N1BotError("IMPORTED_REVISION_NOT_FOUND", "导入已返回，但未找到本次新增的草稿修订，请刷新后核对", 409);
+    }
     return {
       functionId: detail.functionId,
-      revisionId: detail.currentRevisionId ?? "",
-      name: detail.name,
+      revisionId: newDraft.revisionId,
+      name: pkg?.name ?? detail.name,
       slug: detail.slug,
-      summary: detail.summary,
-      level: detail.level,
-      status: detail.status,
-      revision: detail.revision,
-      revisionStatus: rev?.status ?? null,
-      acceptance: detail.steps.map((s) => s.acceptance),
+      summary: pkg?.summary ?? detail.summary,
+      level: pkg?.level ?? detail.level,
+      status: newDraft.status,
+      revision: newDraft.revision,
+      revisionStatus: newDraft.status,
+      acceptance: newDraft.steps.map((s) => s.acceptance),
+      liveRevision: before?.status === "published" ? before.revision : null,
+      liveRevisionId: before?.status === "published" ? before.currentRevisionId : null,
+      functionStatus: detail.status,
     };
   }
 
@@ -255,12 +271,18 @@ export class N1BotFunctionsService {
     const detail = unwrap(this.engine.getFunctionDetail(functionId));
     const raw = String(input.revision ?? "").trim();
     const rev = detail.revisions?.find((r) => r.revisionId === raw)
-      ?? detail.revisions?.find((r) => String(r.revision) === raw)
-      ?? (detail.currentRevisionId && detail.revision === Number(raw) ? { revisionId: detail.currentRevisionId } : undefined);
+      ?? detail.revisions?.find((r) => String(r.revision) === raw);
     if (!rev) throw new N1BotError("REVISION_NOT_FOUND", `未找到该职能的修订：${raw || "（空）"}`, 404);
+    if (rev.status === "published" || (detail.status === "published" && detail.currentRevisionId === rev.revisionId)) {
+      throw new N1BotError("ALREADY_PUBLISHED", "该版本已是当前生效版本，未找到待发布的新草稿", 409);
+    }
     const published = unwrap(this.engine.publishFunctionRevision(rev.revisionId, actorId, input.approvalId ?? null, options));
-    const after = published.detail;
-    const afterRev = published.revision;
+    const fresh = this.engine.getFunctionDetail(functionId);
+    const after = fresh.ok ? fresh.data : published.detail;
+    const afterRev = after.revisions?.find((r) => r.revisionId === rev.revisionId);
+    if (after.currentRevisionId !== rev.revisionId || after.status !== "published" || afterRev?.status !== "published") {
+      throw new N1BotError("PUBLISH_NOT_VERIFIED", "发布调用返回成功，但当前生效版本尚未切换到目标修订，请刷新后重核", 409);
+    }
     return {
       functionId: after.functionId,
       name: after.name,
@@ -270,6 +292,7 @@ export class N1BotFunctionsService {
       revisionId: afterRev.revisionId,
       revisionStatus: afterRev.status,
       acceptance: after.steps.map((s) => s.acceptance),
+      verified: true,
     };
   }
 }

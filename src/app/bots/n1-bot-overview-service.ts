@@ -130,16 +130,27 @@ export class N1BotOverviewService implements BotPageApiClient {
       });
   }
 
-  private projectMemoryCandidates(): MemoryEntryView[] {
+  private projectMemoryScan(): { memories: MemoryEntryView[]; truncated: boolean } {
     const kinds = ["fact", "rule", "lesson", "procedure", "episode", "identity", "artifact", "preference"] as const;
     const byId = new Map<string, MemoryEntryView>();
+    let truncated = false;
     for (const kind of kinds) {
       const res = this.engine.listMemories({ scopeKind: "project", kind, limit: 200 });
-      if (res.ok) for (const memory of res.data) byId.set(memory.entryId, memory);
+      if (res.ok) {
+        if (res.data.length >= 200) truncated = true;
+        for (const memory of res.data) byId.set(memory.entryId, memory);
+      }
     }
     const all = this.engine.listMemories({ scopeKind: "project", limit: 200 });
-    if (all.ok) for (const memory of all.data) byId.set(memory.entryId, memory);
-    return [...byId.values()];
+    if (all.ok) {
+      if (all.data.length >= 200) truncated = true;
+      for (const memory of all.data) byId.set(memory.entryId, memory);
+    }
+    return { memories: [...byId.values()], truncated };
+  }
+
+  private projectMemoryCandidates(): MemoryEntryView[] {
+    return this.projectMemoryScan().memories;
   }
 
   /** 该 BOT 实际参与（有活跃岗位席位）的项目 ID 集：同时看 listProjects 与它自己的会话，再按活跃 membership 核验。 */
@@ -173,11 +184,6 @@ export class N1BotOverviewService implements BotPageApiClient {
     return active;
   }
 
-  /** 现有数据模型里「项目内个人记忆」的真实归属判据：项目内、且由该 BOT 写出（created_by_kind='bot' + created_by_id=botId）。 */
-  private isPersonalProjectMemory(memory: MemoryEntryView, botId: string): boolean {
-    return memory.scopeKind === "project" && memory.createdByKind === "bot" && memory.createdById === botId;
-  }
-
   private bucketItem(memory: MemoryEntryView): N1BotMemoryBucketItem {
     return {
       entryId: memory.entryId,
@@ -202,22 +208,28 @@ export class N1BotOverviewService implements BotPageApiClient {
     return [...groups.values()];
   }
 
-  /** 三类记忆分桶：① 自身长期记忆 ② 参与项目的共享记忆 ③ 在该项目中的个人记忆。 */
+  /**
+   * 三类记忆分桶：① 自身长期记忆 ② 参与项目的共享记忆 ③ 在该项目中的个人记忆。
+   * 当前存储没有可分辨「项目内个人记忆 vs 全员共享」的字段（visibility 恒为 'scope' 且无 setter，
+   * created_by 只是作者不是归属）→ projectPersonal 各桶 items 恒为 []、personalMemoryModelSupported=false，
+   * projectShared 收回该 BOT 活跃项目里的全部 scope_kind='project' 记忆（人类写与 BOT 写都算）。
+   */
   async getBotMemoryBuckets(botId: string): Promise<N1BotMemoryBuckets> {
     const id = clean(botId);
     if (!id) throw new N1BotError("INVALID_BOT_ID", "BOT 标识不能为空", 400);
     unwrap(this.engine.getBotDetail(id));
     const ids = this.botProjectIds(id);
-    const scoped = this.projectMemoryCandidates().filter((memory) => ids.has(memory.scopeId));
-    const personal = scoped.filter((memory) => this.isPersonalProjectMemory(memory, id));
-    const shared = scoped.filter((memory) => !this.isPersonalProjectMemory(memory, id));
+    const scan = this.projectMemoryScan();
+    const projectShared = scan.memories.filter((memory) => ids.has(memory.scopeId));
     return {
       botId: id,
       longTerm: unwrap(this.engine.listBotSharedMemories(id, 200)).map((memory) => this.bucketItem(memory)),
-      projectShared: this.bucketGroups(ids, shared),
-      projectPersonal: this.bucketGroups(ids, personal),
-      personalMemoryModelSupported: true,
-      personalMemoryModelNote: "个人项目记忆按真实归属字段识别：项目内、created_by_kind='bot' 且 created_by_id 为该 BOT 的记忆。",
+      projectShared: this.bucketGroups(ids, projectShared),
+      projectPersonal: this.bucketGroups(ids, []),
+      personalMemoryModelSupported: false,
+      personalMemoryModelNote: "当前记忆库尚未区分项目内个人记忆与全员共享记忆，项目内记忆统一归入上方共享记忆展示",
+      truncated: scan.truncated,
+      countNote: "统计口径：listMemories(scopeKind='project') 按 8 个 kind 各 200 条 + 全量 200 条按 entryId 去重，再只保留该 BOT 活跃参与项目的 scopeId 记录（引擎不支持 scopeId 过滤）；truncated=true 表示有查询达到 200 条上限，可能未覆盖全部。",
     };
   }
 
@@ -277,8 +289,7 @@ export class N1BotOverviewService implements BotPageApiClient {
     const bot = unwrap(this.engine.getBotDetail(id));
     const ownMemories = [...unwrap(this.engine.listBotSharedMemories(id, 200))];
     const ids = this.botProjectIds(id);
-    const projectMemories = this.projectMemoryCandidates()
-      .filter((memory) => ids.has(memory.scopeId) && !this.isPersonalProjectMemory(memory, id));
+    const projectMemories = this.projectMemoryScan().memories.filter((memory) => ids.has(memory.scopeId));
     const version = bot.currentVersion;
     // Older ports can acknowledge the update without projecting spec fields in their detail view.
     const description = version && "profileBio" in version && typeof version.profileBio === "string"

@@ -68,13 +68,14 @@ export function MemoryBucketsSection({ botId, client }: { botId: string; client:
       <div className="n1e-block">
         <h4 className="n1e-subtitle">参与项目的共享记忆</h4>
         <BucketGroups groups={data.projectShared} emptyText="还没有参与任何项目，暂无共享记忆。" />
+        {data.truncated && <p className="n1e-note">项目共享记忆超出单次读取上限，当前只展示已读到的部分。</p>}
       </div>
       <div className="n1e-block">
         <h4 className="n1e-subtitle">在该项目中的个人记忆</h4>
         {data.personalMemoryModelSupported
           ? <><BucketGroups groups={data.projectPersonal} emptyText="还没有参与任何项目，暂无个人项目记忆。" />
             {data.personalMemoryModelNote && <p className="n1e-note">{data.personalMemoryModelNote}</p>}</>
-          : <p className="n1e-note">{data.personalMemoryModelNote || "当前版本记忆库尚未区分项目内的个人记忆与全员共享记忆，个人项目记忆暂未单列"}</p>}
+          : <p className="n1e-note">{data.personalMemoryModelNote || "当前记忆库尚未区分项目内个人记忆与全员共享记忆，项目内记忆统一归入上方共享记忆展示"}</p>}
       </div>
     </>}
   </section>;

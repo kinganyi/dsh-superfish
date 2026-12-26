@@ -37,12 +37,11 @@ function buckets(botId: string, label = "云杉"): N1BotMemoryBuckets {
       projectId: "p1", projectName: "夏日特刊",
       items: [{ entryId: `${botId}-shared`, title: `${label}共享记忆`, excerpt: "共享正文", kind: "lesson", kindLabel: "教训", updatedAt: "2026-12-02T00:00:00.000Z", pinned: false }],
     }],
-    projectPersonal: [{
-      projectId: "p1", projectName: "夏日特刊",
-      items: [{ entryId: `${botId}-personal`, title: `${label}个人项目记忆`, excerpt: "个人正文", kind: "lesson", kindLabel: "教训", updatedAt: "2026-12-03T00:00:00.000Z", pinned: false }],
-    }],
-    personalMemoryModelSupported: true,
-    personalMemoryModelNote: "个人项目记忆按真实归属字段识别。",
+    projectPersonal: [{ projectId: "p1", projectName: "夏日特刊", items: [] }],
+    personalMemoryModelSupported: false,
+    personalMemoryModelNote: "当前记忆库尚未区分项目内个人记忆与全员共享记忆，项目内记忆统一归入上方共享记忆展示",
+    truncated: false,
+    countNote: "统计口径：listMemories(scopeKind='project') 去重后按活跃项目过滤。",
   };
 }
 
@@ -62,7 +61,8 @@ function functionCard(overrides: Partial<N1BotFunctionCard> = {}): N1BotFunction
 
 const draft: N1BotFunctionDraft = {
   functionId: "fn-draft", revisionId: "rev-1", name: "封面检查", slug: "cover-check", summary: "检查封面", level: "L2",
-  status: "review", revision: 1, revisionStatus: "draft", acceptance: ["给出对比度检查结论"],
+  status: "draft", revision: 3, revisionStatus: "draft", acceptance: ["给出对比度检查结论"],
+  liveRevision: 2, liveRevisionId: "rev-2", functionStatus: "published",
 };
 
 function enhancements() {
@@ -74,13 +74,13 @@ function enhancements() {
     unmountBotFunction: vi.fn(async (botId: string, functionId: string) => ({ botId, functionId })),
     exportFunctionMarkdown: vi.fn(async (functionId: string) => ({ functionId, name: "封面审校", markdown: "# 封面审校 (cover-review)\n\n## 执行后回报（反馈闭环）\nsuperfish_record_function_outcome" })),
     importFunctionDraft: vi.fn(async () => draft),
-    publishFunctionRevision: vi.fn(async () => ({ functionId: "fn-draft", name: "封面检查", level: "L2", status: "published", revision: 1, revisionId: "rev-1", revisionStatus: "published", acceptance: draft.acceptance })),
+    publishFunctionRevision: vi.fn(async () => ({ functionId: "fn-draft", name: "封面检查", level: "L2", status: "published", revision: 3, revisionId: "rev-1", revisionStatus: "published", acceptance: draft.acceptance, verified: true })),
   };
   return client;
 }
 
 describe("伙伴页 · 三类记忆分桶 UI", () => {
-  it("renders three buckets by project and keeps the new text at least 15px", async () => {
+  it("renders three buckets by project, the honest personal-model note, and keeps the new text at least 15px", async () => {
     const client = enhancements();
     render(<PartnerBotPage client={botClient()} openSession={vi.fn()} enhancementsClient={client} />);
     await screen.findByText("云杉长期记忆");
@@ -89,7 +89,8 @@ describe("伙伴页 · 三类记忆分桶 UI", () => {
     expect(screen.getByRole("heading", { name: /在该项目中的个人记忆/ })).toBeTruthy();
     expect(screen.getAllByText("夏日特刊").length).toBeGreaterThan(0);
     expect(screen.getByText("云杉共享记忆")).toBeTruthy();
-    expect(screen.getByText("云杉个人项目记忆")).toBeTruthy();
+    expect(screen.getByText("当前记忆库尚未区分项目内个人记忆与全员共享记忆，项目内记忆统一归入上方共享记忆展示")).toBeTruthy();
+    expect(screen.queryByText("云杉个人项目记忆")).toBeNull();
     const section = screen.getByRole("region", { name: "三类记忆" }) as HTMLElement;
     expect(section.style.fontSize).toBe("15px");
     expect(client.getBotMemoryBuckets).toHaveBeenCalledWith("ink");
@@ -113,9 +114,9 @@ describe("伙伴页 · 三类记忆分桶 UI", () => {
 
   it("shows an honest note when personal project memory is not modelled", async () => {
     const client = enhancements();
-    client.getBotMemoryBuckets.mockResolvedValueOnce({ ...buckets("ink"), projectPersonal: [], personalMemoryModelSupported: false, personalMemoryModelNote: "当前版本记忆库尚未区分项目内的个人记忆与全员共享记忆，个人项目记忆暂未单列" });
+    client.getBotMemoryBuckets.mockResolvedValueOnce({ ...buckets("ink"), projectPersonal: [], personalMemoryModelSupported: false, personalMemoryModelNote: "当前记忆库尚未区分项目内个人记忆与全员共享记忆，项目内记忆统一归入上方共享记忆展示" });
     render(<MemoryBucketsSection botId="ink" client={client} />);
-    await screen.findByText("当前版本记忆库尚未区分项目内的个人记忆与全员共享记忆，个人项目记忆暂未单列");
+    await screen.findByText("当前记忆库尚未区分项目内个人记忆与全员共享记忆，项目内记忆统一归入上方共享记忆展示");
     expect(screen.queryByText("云杉个人项目记忆")).toBeNull();
   });
 
@@ -161,6 +162,7 @@ describe("伙伴页 · 职能全生命周期 UI", () => {
     await screen.findByText("已导入为未发布草稿，请核对验收口径与等级后人工确认发布");
     expect(screen.getByText("封面检查")).toBeTruthy();
     expect(screen.getAllByText("给出对比度检查结论").length).toBeGreaterThan(0);
+    expect(screen.getByText("当前生效：v2 · 本次新草稿：v3（未发布）")).toBeTruthy();
     const checkbox = screen.getByRole("checkbox", { name: /我已核对验收口径与等级，确认发布此版本/ });
     const confirm = screen.getByRole("button", { name: "确认发布" }) as HTMLButtonElement;
     expect(confirm.disabled).toBe(true);
@@ -169,7 +171,7 @@ describe("伙伴页 · 职能全生命周期 UI", () => {
     client.publishFunctionRevision.mockRejectedValueOnce(new Error("未通过发布检查：缺少用例回放结果"));
     fireEvent.click(confirm);
     await screen.findByText("未通过发布检查：缺少用例回放结果");
-    expect(client.publishFunctionRevision).toHaveBeenCalledWith({ functionId: "fn-draft", revision: 1, confirmed: true });
+    expect(client.publishFunctionRevision).toHaveBeenCalledWith({ functionId: "fn-draft", revision: 3, confirmed: true });
     fireEvent.click(confirm);
     await waitFor(() => expect(client.publishFunctionRevision).toHaveBeenCalledTimes(2));
     await screen.findByText("已发布：封面检查");

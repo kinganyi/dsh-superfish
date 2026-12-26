@@ -27,12 +27,16 @@ export interface N1BotMemoryBuckets {
   readonly longTerm: readonly N1BotMemoryBucketItem[];
   /** ② 该 BOT 有活跃岗位席位的项目的 project 共享记忆（按项目分桶） */
   readonly projectShared: readonly N1BotMemoryBucketGroup[];
-  /** ③ 该 BOT 在项目内的个人项目记忆（按项目分桶，与 projectShared 不重叠） */
+  /** ③ 该 BOT 在项目内的个人项目记忆；当前数据模型无法区分，各桶 items 恒为空数组 */
   readonly projectPersonal: readonly N1BotMemoryBucketGroup[];
-  /** 现有数据模型是否能区分「项目内个人记忆」：true 时按 created_by_kind='bot' + created_by_id=botId 归属 */
+  /** 当前记忆库是否已能区分「项目内个人记忆」与「项目全员共享记忆」：当前为 false（恒诚实空） */
   readonly personalMemoryModelSupported: boolean;
-  /** 给界面看的诚实说明（判据或未支持说明） */
+  /** 给界面看的诚实说明 */
   readonly personalMemoryModelNote: string;
+  /** 项目共享查询可能被 listMemories 单次上限截断时为 true（引擎不支持按 scopeId 过滤） */
+  readonly truncated: boolean;
+  /** 当前计数的口径说明 */
+  readonly countNote: string;
 }
 
 export interface N1BotFunctionStepView {
@@ -108,6 +112,11 @@ export interface N1BotFunctionDraft {
   readonly revision: number;
   readonly revisionStatus: string | null;
   readonly acceptance: readonly string[];
+  /** 导入前当前生效的版本号（新 slug 无生效版本时为 null） */
+  readonly liveRevision: number | null;
+  readonly liveRevisionId: string | null;
+  /** 导入后 sf_functions.status（如 review/published），不等于草稿修订状态 */
+  readonly functionStatus: string;
 }
 
 export interface N1BotFunctionPublishResult {
@@ -119,6 +128,7 @@ export interface N1BotFunctionPublishResult {
   readonly revisionId: string;
   readonly revisionStatus: string | null;
   readonly acceptance: readonly string[];
+  readonly verified: boolean;
 }
 
 export interface N1BotFunctionMountResult {
