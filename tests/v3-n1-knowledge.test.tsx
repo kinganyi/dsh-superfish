@@ -10,13 +10,16 @@ vi.mock('../src/client/stage-n1/knowledge/assets/pelagic.ts', () => ({ pelagic: 
 
 afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
+const BASE_SHA = 'a'.repeat(64);
+const NEXT_SHA = 'b'.repeat(64);
+
 function row(id: string, title: string, overrides: Partial<N1ReaderItem> = {}): N1ReaderItem {
   const doc = id.startsWith('doc:');
   return {
     id, title, side: doc ? 'knowledge' : 'memory', category: doc ? '笔记' : '约定', versionLabel: 'v2',
     directory: doc ? '资料' : '语句', bodyMarkdown: `正文：${title}`, relatedIds: [], relatedTitles: [], tags: [],
     sourceFilePath: null, sourceSessionId: null, sourceSessionTitle: null, provenanceText: null,
-    updatedAt: '2026-12-14', canEdit: doc, ...overrides,
+    updatedAt: '2026-12-14', canEdit: doc, version: 2, sha256: BASE_SHA, ...overrides,
   };
 }
 
@@ -57,7 +60,7 @@ function fixture() {
     }),
     excerptToMemory: vi.fn<KnowledgeApiClient['excerptToMemory']>(async () => ({ memoryId: 'under-review' })),
     updateReaderDocument: vi.fn(async (id: string, bodyMarkdown: string) => {
-      const updated = { ...items.find(item => item.id === id)!, bodyMarkdown, versionLabel: 'v3' };
+      const updated = { ...items.find(item => item.id === id)!, bodyMarkdown, versionLabel: 'v3', version: (items.find(item => item.id === id)?.version ?? 2) + 1, sha256: NEXT_SHA };
       items = items.map(item => item.id === id ? updated : item);
       return updated;
     }),
@@ -208,7 +211,7 @@ describe('查阅与出处', () => {
     fireEvent.keyDown(text, { key: '/' }); expect(document.activeElement).toBe(text);
     fireEvent.change(text, { target: { value: '## 重排\n\n先拍空镜。' } }); click('保存');
     expect(await screen.findByText('先拍空镜。')).toBeTruthy();
-    expect(f.client.updateReaderDocument).toHaveBeenCalledExactlyOnceWith('doc:a', '## 重排\n\n先拍空镜。');
+    expect(f.client.updateReaderDocument).toHaveBeenCalledExactlyOnceWith('doc:a', '## 重排\n\n先拍空镜。', { version: 2, sha256: BASE_SHA });
     expect(within(await article('镜头清单')).getByText('笔记 · v3')).toBeTruthy();
     click(/镜头清单.*v3/);
     expect(within(await article('镜头清单')).getByText('先拍空镜。')).toBeTruthy();
