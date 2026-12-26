@@ -11,7 +11,7 @@ import { backupSqlite, inImmediateTx, openSqlite, readPragmaInt } from "../src/s
 import { names } from "./lib/migration-manifest-check.mjs";
 
 const BASE = 45;
-const TARGET = 78;
+const TARGET = 79;
 const migrations = loadMigrations("control");
 const baseline = migrations.filter(m => m.version <= BASE);
 const pending = migrations.filter(m => m.version > BASE);
