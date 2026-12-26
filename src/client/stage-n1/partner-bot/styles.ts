@@ -124,6 +124,46 @@ export const partnerStyles = `
 .n1b-open button { background:var(--n1b-action); color:var(--n1b-on-action); gap:4px }
 .n1b-open button:enabled:hover { background:var(--n1b-action); color:var(--n1b-on-action); filter:brightness(1.1) }
 .n1b-open button:disabled { background:var(--n1b-rail); color:var(--n1b-muted); border:1px solid var(--n1b-line) }
+.n1b-enhance { display:flex; flex-direction:column; gap:20px; padding:24px 28px; border-top:1px solid var(--n1b-line) }
+.n1e-section { display:flex; flex-direction:column; gap:12px; font-size:15px; line-height:1.6 }
+.n1e-title { font-size:20px; font-weight:600 }
+.n1e-subtitle { font-size:18px; font-weight:600 }
+.n1e-count { font-weight:500; font-size:15px; color:var(--n1b-muted) }
+.n1e-block { display:flex; flex-direction:column; gap:8px }
+.n1e-group { display:flex; flex-direction:column; gap:6px; padding:10px 12px; border:1px solid var(--n1b-line); border-radius:var(--n1b-r) }
+.n1e-group-title { font-size:16px; font-weight:600; margin:0 }
+.n1e-items { display:flex; flex-direction:column; gap:6px }
+.n1e-item { padding:8px 10px; border-radius:8px; background:var(--n1b-rail); font-size:15px }
+.n1e-item-head { display:flex; gap:8px; align-items:center; flex-wrap:wrap }
+.n1e-item p { margin:4px 0; font-size:15px; white-space:pre-wrap }
+.n1e-item time { font-size:15px; color:var(--n1b-muted) }
+.n1e-kind, .n1e-pin { font-size:15px; color:var(--n1b-accent) }
+.n1e-empty, .n1e-note { font-size:15px; color:var(--n1b-muted) }
+.n1e-error { font-size:15px; color:var(--n1b-danger) }
+.n1e-notice { font-size:15px; color:var(--n1b-accent) }
+.n1e-cards { display:flex; flex-direction:column; gap:12px }
+.n1e-card { display:flex; flex-direction:column; gap:6px; padding:16px; border:1px solid var(--n1b-line); border-radius:var(--n1b-r); background:var(--n1b-rail); font-size:15px }
+.n1e-card-head { display:flex; gap:8px; align-items:center; flex-wrap:wrap }
+.n1e-card-head h4 { font-size:18px; font-weight:600 }
+.n1e-level, .n1e-status, .n1e-version, .n1e-revstatus { font-size:15px }
+.n1e-level { padding:1px 8px; border-radius:20px; background:var(--n1b-tint); color:var(--n1b-accent); font-weight:600 }
+.n1e-line, .n1e-summary, .n1e-case-count, .n1e-streak { font-size:15px; margin:0 }
+.n1e-circuit { font-size:15px; font-weight:600; color:var(--n1b-danger); margin:0 }
+.n1e-acceptance { margin:4px 0 0; padding-left:20px; font-size:15px }
+.n1e-actions { display:flex; gap:8px; flex-wrap:wrap; align-items:center }
+.n1e-btn, .n1e-primary { font-size:15px }
+.n1e-primary { background:var(--n1b-action); color:var(--n1b-on-action) }
+.n1e-export { display:flex; flex-direction:column; gap:8px }
+.n1e-pre { max-height:320px; overflow:auto; padding:12px; border-radius:8px; background:var(--n1b-canvas); border:1px solid var(--n1b-line); font-size:15px; white-space:pre-wrap }
+.n1e-mount { display:flex; gap:8px; align-items:center; flex-wrap:wrap }
+.n1e-label { display:flex; flex-direction:column; gap:4px; font-size:15px }
+.n1e-select, .n1e-textarea { font-size:15px; border:1px solid var(--n1b-line); border-radius:8px; padding:6px 8px; background:var(--n1b-canvas); color:var(--n1b-ink) }
+.n1e-textarea { width:100%; font-family:monospace }
+.n1e-import-panel { display:flex; flex-direction:column; gap:8px; padding:12px; border:1px solid var(--n1b-line); border-radius:var(--n1b-r) }
+.n1e-draft { display:flex; flex-direction:column; gap:6px; padding:12px; border:1px solid var(--n1b-line); border-radius:var(--n1b-r); font-size:15px }
+.n1e-draft-title { font-size:18px; font-weight:600 }
+.n1e-draft-line { font-size:15px; margin:0 }
+.n1e-check { display:flex; gap:8px; align-items:center; font-size:15px }
 @container n1b (max-width:1150px) {
   .n1b-layout { grid-template-columns:248px minmax(0,1fr) }
   .n1b-detail { padding:16px }
@@ -133,6 +173,7 @@ export const partnerStyles = `
   .n1b-work section { flex:none; max-height:420px }
   .n1b-memories { border:0; padding:0 }
   .n1b-work .n1b-scroll { flex:1 1 auto }
+  .n1b-enhance { padding:16px }
 }
 @container n1b (max-width:780px) {
   .n1b-layout { height:auto; max-height:none; min-height:0; display:block }
