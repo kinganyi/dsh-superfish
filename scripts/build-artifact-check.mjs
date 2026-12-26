@@ -414,7 +414,7 @@ if (!existsSync(STAMP_PATH)) {
   );
   const unexpectedArtifacts = stampedKeys.filter((name) => !expectedSet.has(name)).sort();
   check(
-  "build-stamp artifact manifest equals the full 83-file build-artifact set",
+    `build-stamp artifact manifest equals the full ${requiredArtifacts.length}-file build-artifact set`,
     missingArtifacts.length === 0 && unexpectedArtifacts.length === 0 && stampedKeys.length === requiredArtifacts.length,
     `missing=[${missingArtifacts.join(", ")}] unexpected=[${unexpectedArtifacts.join(", ")}] stamped=${String(stampedKeys.length)}`,
   );

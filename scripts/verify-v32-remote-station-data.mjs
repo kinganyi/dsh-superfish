@@ -43,6 +43,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 import { PLUGIN_DIR } from "./toolchain.mjs";
+import { checkMigrationFiles, expectedCounts, sqlTotal, versions } from "./lib/migration-manifest-check.mjs";
 
 const hostMod = await import(pathToFileURL(join(PLUGIN_DIR, "lib", "index.js")).href);
 const {
@@ -288,8 +289,9 @@ async function main() {
   // ═══════════════════════════════════════════════════════════════════════════════════════════
   // T1 — fresh migration / schema / constraints / idempotent reopen
   // ═══════════════════════════════════════════════════════════════════════════════════════════
-  await test("T1. fresh control v31 + v3.2-unified + 44 SQL manifest, membership runtime schema, CHECK/FK failability, idempotent reopen", async () => {
-    eq(migFiles.length, 45, "control migration files = 45 (0001..0045)");
+  await test(`T1. fresh control v${versions.control} + v3.2-unified + ${sqlTotal} SQL manifest, membership runtime schema, CHECK/FK failability, idempotent reopen`, async () => {
+    checkMigrationFiles(join(PLUGIN_DIR, "lib", "migrations"));
+    eq(migFiles.length, expectedCounts.control, "control migration file count");
     ok(migFiles.includes("0015_v32_remote_station.sql"), "0015_v32_remote_station.sql present in lib/migrations/control");
     ok(migFiles.includes("0016_v33_membership_runtime.sql"), "0016_v33_membership_runtime.sql present in lib/migrations/control");
     ok(migFiles.includes("0017_v34_root_unbind_integrity.sql"), "0017_v34_root_unbind_integrity.sql present in lib/migrations/control");
@@ -309,7 +311,7 @@ async function main() {
     ok(migFiles.includes("0031_v46_companion_record_validity.sql"), "0031_v46_companion_record_validity.sql present in lib/migrations/control");
     const memFiles = readdirSync(join(PLUGIN_DIR, "lib", "migrations", "memory")).filter((f) => f.endsWith(".sql"));
     const corpusFiles = readdirSync(join(PLUGIN_DIR, "lib", "migrations", "corpus")).filter((f) => f.endsWith(".sql"));
-    eq(migFiles.length + memFiles.length + corpusFiles.length, 58, "58 SQL migrations total (45 control + 9 memory + 4 corpus)");
+    eq(migFiles.length + memFiles.length + corpusFiles.length, sqlTotal, "SQL migrations total");
     ok(!/--\s*@disable-foreign-keys/.test(mig0015Sql.split("\n").slice(0, 10).join("\n")), "0015 has no top-of-file --disable-foreign-keys directive (additive)");
     ok(/UPDATE sf_meta[\s\S]*v3\.2-unified/.test(mig0015Sql), "0015 SQL updates sf_meta.schema_edition to v3.2-unified");
     ok(!/--\s*@disable-foreign-keys/.test(mig0016Sql.split("\n").slice(0, 10).join("\n")), "0016 has no top-of-file --disable-foreign-keys directive (additive)");
@@ -323,11 +325,11 @@ async function main() {
       st = SqliteStorage.open({ dataDir: dir });
       const health = st.getMigrationHealth();
       ok(health.control.ok === true, `control migration health ok: ${JSON.stringify(health.control)}`);
-      eq(health.control.version, 45, "control version = 31");
-      eq(Number(st.controlDb.prepare("PRAGMA user_version").get()?.user_version ?? 0), 45, "PRAGMA user_version = 31");
+      eq(health.control.version, versions.control, "control version at reviewed ceiling");
+      eq(Number(st.controlDb.prepare("PRAGMA user_version").get()?.user_version ?? 0), versions.control, "PRAGMA user_version");
       eq(Number(st.controlDb.prepare("PRAGMA foreign_keys").get()?.foreign_keys ?? 0), 1, "control DB opened with foreign_keys=ON");
-      eq(health.memory.version, 9, "memory version reaches 9 (0009 mem_access retention)");
-      eq(health.corpus.version, 5, "corpus version reaches 5 (0005 JSON write guard)");
+      eq(health.memory.version, versions.memory, "memory version at reviewed ceiling");
+      eq(health.corpus.version, versions.corpus, "corpus version at reviewed ceiling");
 
       const db = st.controlDb;
       const ledger15 = db.prepare("SELECT * FROM sf_migrations WHERE version = 15").all();
@@ -345,7 +347,7 @@ async function main() {
       eq(String(ledger17[0]?.name), "0017_v34_root_unbind_integrity.sql", "0017 migration name recorded");
       eq(String(ledger17[0]?.checksum), mig0017Checksum, "0017 checksum equals sha256(LF-normalized SQL)");
       ok(STRICT_ISO_RE.test(String(ledger17[0]?.applied_at)), "0017 applied_at is strict UTC ISO");
-      eq(Number(db.prepare("SELECT count(*) AS n FROM sf_migrations").get()?.n ?? 0), 45, "total control ledger rows = 31");
+      eq(Number(db.prepare("SELECT count(*) AS n FROM sf_migrations").get()?.n ?? 0), expectedCounts.control, "total control ledger rows");
 
       const tables = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('sf_runtime_nodes','sf_station_tasks') ORDER BY name").all().map((r) => String(r.name));
       deep(tables, ["sf_runtime_nodes", "sf_station_tasks"], "new tables created");
@@ -481,7 +483,7 @@ async function main() {
       st = null;
 
       st = SqliteStorage.open({ dataDir: dir });
-    eq(st.getMigrationHealth().control.version, 45, "reopen stays at control 31");
+    eq(st.getMigrationHealth().control.version, versions.control, "reopen stays at reviewed ceiling");
       eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations WHERE version = 15").get()?.n ?? 0), 1, "0015 ledger row still exactly once after reopen");
       eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations WHERE version = 16").get()?.n ?? 0), 1, "0016 ledger row still exactly once after reopen");
       eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations WHERE version = 17").get()?.n ?? 0), 1, "0017 ledger row still exactly once after reopen");
@@ -489,7 +491,7 @@ async function main() {
       eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations WHERE version = 19").get()?.n ?? 0), 1, "0019 ledger row still exactly once after reopen");
       eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations WHERE version = 20").get()?.n ?? 0), 1, "0020 ledger row still exactly once after reopen");
       eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations WHERE version = 21").get()?.n ?? 0), 1, "0021 ledger row still exactly once after reopen");
-    eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations").get()?.n ?? 0), 45, "no migration re-applied on reopen");
+    eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations").get()?.n ?? 0), expectedCounts.control, "no migration re-applied on reopen");
       eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_runtime_nodes").get()?.n ?? 0), nodeCountBefore, "node rows unchanged on reopen");
       eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_station_tasks").get()?.n ?? 0), taskCountBefore, "task rows unchanged on reopen");
       eq(String(st.controlDb.prepare("SELECT value FROM sf_meta WHERE key = 'schema_edition'").get()?.value ?? ""), "v3.2-unified", "edition still v3.2-unified after reopen");
@@ -532,7 +534,7 @@ async function main() {
       st = SqliteStorage.open({ dataDir: dir });
       const health = st.getMigrationHealth();
       ok(health.control.ok === true, "upgraded control health ok");
-    eq(health.control.version, 45, "v14 fixture upgrades to control v31");
+    eq(health.control.version, versions.control, "v14 fixture upgrades to reviewed ceiling");
       eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations WHERE version = 14").get()?.n ?? 0), 1, "0014 ledger row preserved");
       eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations WHERE version = 15").get()?.n ?? 0), 1, "0015 applied exactly once during v14 → v17");
       eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations WHERE version = 16").get()?.n ?? 0), 1, "0016 applied exactly once during v14 → v17");
@@ -609,7 +611,7 @@ async function main() {
         raw.close();
       }
       st15 = SqliteStorage.open({ dataDir: dir15 });
-    eq(st15.getMigrationHealth().control.version, 45, "v15 fixture upgrades to control v31");
+    eq(st15.getMigrationHealth().control.version, versions.control, "v15 fixture upgrades to reviewed ceiling");
       const activeBind = st15.controlDb.prepare("SELECT runtime_node_id FROM sf_project_memberships WHERE membership_id='pmb_v15_active'").get();
       const inactiveBind = st15.controlDb.prepare("SELECT runtime_node_id FROM sf_project_memberships WHERE membership_id='pmb_v15_inactive'").get();
       const legacyBotBind = st15.controlDb.prepare("SELECT runtime_node_id FROM sf_bots WHERE bot_id='bot_v15'").get();
@@ -973,15 +975,30 @@ async function main() {
       eq(botAfter.runtimeNodeId, null, "BOT detail does not expose membership runtime binding");
       eq(botAfter.runtimeNodeName, null, "BOT detail runtimeNodeName stays null");
 
-      const evtBeforeNoop = eventCount(dir, "membership.runtime_node_changed");
-      const audBeforeNoop = auditCount(dir, "membership.runtime_node_changed");
-      const noopRes = engine.setMembershipRuntimeNode(base.membershipId, nodeA.nodeId, "owner");
-      const noop = expectOk(noopRes, "same-value bind is no-op");
-      eq(noop.changed, false, "same-value bind changed=false");
-      eq(noop.previousNodeId, nodeA.nodeId, "same-value bind previousNodeId nodeA");
-      deep(noopRes.effects, [], "same-value bind returns no effects");
-      eq(eventCount(dir, "membership.runtime_node_changed"), evtBeforeNoop, "same-value bind writes no event");
-      eq(auditCount(dir, "membership.runtime_node_changed"), audBeforeNoop, "same-value bind writes no extra audit");
+      // Keep a single observer connection: data_version also catches commits outside the target rows.
+      withRawDb(dir, (db) => {
+        const snapshot = () => ({
+          membership: db.prepare("SELECT * FROM sf_project_memberships WHERE membership_id = ?").get(base.membershipId),
+          events: db.prepare("SELECT * FROM sf_events ORDER BY seq").all(),
+          audits: db.prepare("SELECT * FROM sf_audit ORDER BY audit_id").all(),
+          dataVersion: db.prepare("PRAGMA data_version").get().data_version,
+        });
+        const before = snapshot();
+        eq(before.membership.runtime_node_id, nodeA.nodeId, "persisted node before no-op");
+        eq(before.membership.binding_epoch, set.bindingEpoch, "persisted epoch after initial bind");
+        const noopRes = engine.setMembershipRuntimeNode(base.membershipId, nodeA.nodeId, "owner");
+        const noop = expectOk(noopRes, "same-value bind is no-op");
+        eq(noop.changed, false, "same-value bind changed=false");
+        eq(noop.previousNodeId, nodeA.nodeId, "same-value bind previousNodeId nodeA");
+        eq(noop.membership.runtimeNodeId, nodeA.nodeId, "same-value bind returns unchanged node");
+        eq(noop.bindingEpoch, before.membership.binding_epoch, "same-value bind returns unchanged epoch");
+        deep(noopRes.effects, [
+          { kind: "refresh_panel", scope: "projects" },
+          { kind: "refresh_panel", scope: "stations" },
+          { kind: "refresh_panel", scope: "bots" },
+        ], "same-value bind returns only the three panel refresh hints");
+        deep(snapshot(), before, "same-value bind changes no persisted data, epoch, event or audit");
+      });
 
       expectErr(engine.setMembershipRuntimeNode(base.membershipId, "stn_missing", "owner"), "RUNTIME_NODE_NOT_FOUND", "bind missing node");
       expectThrow("raw UPDATE membership runtime to missing node rejected by FK", () => withRawDb(dir, (db) => db.prepare("UPDATE sf_project_memberships SET runtime_node_id = 'stn_missing' WHERE membership_id = ?").run(base.membershipId)));
