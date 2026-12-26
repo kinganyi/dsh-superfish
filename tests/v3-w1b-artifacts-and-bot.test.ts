@@ -143,3 +143,55 @@ describe("bounded artifact previews", () => {
     expect(parseArtifact("a.xlsx", Buffer.alloc(0), MAX_PARSE_BYTES + 1)).toMatchObject({ kind: "oversize", reason: "too_large" });
   });
 });
+
+import { mkdirSync, writeFileSync, symlinkSync, unlinkSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { ensureMigrations } from "../src/storage/migrator.ts";
+import { ArtifactLedgerService, ensureArtifactLedgerSchema } from "../src/app/artifacts/artifact-ledger-service.ts";
+
+function ledgerFixture() {
+  const dir = tempDir(), root = join(dir, "project"), path = join(root, "one.png");
+  mkdirSync(root); writeFileSync(path, "abcdef");
+  const db = openSqlite(":memory:"); cleanups.push(() => db.close());
+  ensureMigrations(db, "control"); ensureArtifactLedgerSchema(db); ensureArtifactLedgerSchema(db);
+  db.prepare("INSERT INTO sf_projects(project_id,key,name,type,root_path,created_at,updated_at) VALUES ('p','k','n','code',?,'t','t')").run(root);
+  db.exec("INSERT INTO sf_outcome_requests(outcome_id,project_id,name,spec,original_spec,created_at,updated_at) VALUES ('o','p','n','s','s','t','t')");
+  const add = (id: string, file: string) => db.prepare(`INSERT INTO sf_outcome_deliveries
+    (delivery_id,outcome_id,group_id,version_label,kind,title,uri,source_kind,created_at) VALUES (?,'o','g','v','file','n',?,'present','t')`).run(id, file);
+  add("d", path);
+  return { dir, root, path, db, add, ledger: new ArtifactLedgerService({ controlDb: db, dataRoot: dir }) };
+}
+
+it("pins verified N1 bytes across replay, source changes, deletion and a new version", async () => {
+  const { db, dir, path, ledger, add } = ledgerFixture();
+  const sha = createHash("sha256").update("abcdef").digest("hex");
+  const s = await ledger.captureDelivery("d");
+  expect(s).toMatchObject({ originalSha256: sha, snapshotSha256: sha, blobPath: `artifacts/blobs/${sha.slice(0,2)}/${sha}`, sizeBytes: 6 });
+  expect(await ledger.checkDrift("d")).toBe("current");
+  add("copy", path); expect((await ledger.captureDelivery("copy")).blobPath).toBe(s.blobPath);
+  writeFileSync(path, "ghijkl"); expect(await ledger.checkDrift("d")).toBe("changed");
+  expect(await ledger.captureDelivery("d")).toEqual(s);
+  add("new", path); expect((await ledger.captureDelivery("new")).snapshotSha256).not.toBe(sha);
+  unlinkSync(path); expect(await ledger.checkDrift("d")).toBe("missing");
+  expect(readFileSync(join(dir, s.blobPath), "utf8")).toBe("abcdef");
+  expect(JSON.stringify(db.prepare("SELECT * FROM sf_artifact_snapshots").all())).not.toContain("one.png");
+  expect(() => db.exec("UPDATE sf_artifact_snapshots SET size_bytes=7")).toThrow(/Immutable/);
+  const note = { deliveryId: "d", snapshotSha256: sha, actor: "human:owner", body: "看这里", anchor: { kind: "point" as const, x: 0.2, y: 0.7 } };
+  const id = ledger.addAnnotation(note);
+  expect(() => ledger.addAnnotation({ ...note, deliveryId: "new" })).toThrow();
+  expect(db.prepare("SELECT delivery_id FROM sf_artifact_annotations WHERE annotation_id=?").get(id)?.delivery_id).toBe("d");
+  writeFileSync(join(dir, s.blobPath), "tamper");
+  await expect(ledger.openBlob({ sha256: sha })).rejects.toThrow();
+});
+
+it("refuses unregistered, foreign, traversal and junction paths on both sides of the ledger", async () => {
+  const { dir, root, ledger, add } = ledgerFixture();
+  const other = tempDir(); writeFileSync(join(other, "two.png"), "outside");
+  symlinkSync(other, join(root, "linked"), "junction");
+  add("link", join(root, "linked", "two.png")); add("other", join(other, "two.png")); add("dots", `${root}/../project/one.png`);
+  for (const id of ["unknown", "link", "other", "dots"]) await expect(ledger.captureDelivery(id)).rejects.toThrow();
+  const f = ledgerFixture(); symlinkSync(other, join(f.dir, "artifacts"), "junction");
+  await expect(f.ledger.captureDelivery("d")).rejects.toThrow();
+  expect(readdirSync(other)).toEqual(["two.png"]);
+  expect(dir).not.toBe(other);
+});
