@@ -8,10 +8,10 @@ import { SuperfishEngine } from "../src/domain/engine.ts";
 import { EffectsOutbox } from "../src/app/effects-outbox.ts";
 import { N1ProjectFollowService, type N1FollowPorts } from "../src/app/projects/n1-project-follow-service.ts";
 import { N1ExecutionBridge, type N1BridgePortInput, type N1BridgePortResult } from "../src/app/orchestration/n1-execution-bridge.ts";
-import { OneSelfService } from "../src/app/one-self/service.ts";
+import { OneSelfService, ONE_SELF_DEMO_MODE_LABEL } from "../src/app/one-self/service.ts";
 import { panelAttribution, type PanelRouteDeps } from "../src/host/route-helpers.ts";
 import { createN1ExecutionObserver } from "../src/host/routes/n1-project-routes.ts";
-import { getOrCreateSampleV3Runtime, disposeSampleV3Runtime } from "../src/host/routes/sample-v3-dispatch.ts";
+import { getOrCreateSampleV3Runtime, getCachedSampleV3Runtime, disposeSampleV3Runtime } from "../src/host/routes/sample-v3-dispatch.ts";
 import { createPanelRequestHandler } from "../src/host/panel-routes.ts";
 import { installSharedMemoryContext, renderSharedNotesSection, SHARED_NOTES_MAX_CHARS } from "../src/host/shared-memory-context.ts";
 import {
@@ -261,6 +261,11 @@ describe("Wave 2 W1-D: One Self modelPort reads the real DSH LLM stream (never a
       expect(second.ok).toBe(true);
       expect(modelPort).toHaveBeenCalledTimes(1);
       expect(second.data.messages.at(-1)).toMatchObject({ role: "assistant", text: "晚到模型：现在呢", kind: "text" });
+      // Response JSON cannot carry the runtime object; its preview-related field is demoModeLabel
+      // (preview true => ONE_SELF_DEMO_MODE_LABEL). The cached runtime itself is also preview=false.
+      expect(second.data.demoModeLabel).toBe("主页对话");
+      expect(second.data.demoModeLabel).not.toBe(ONE_SELF_DEMO_MODE_LABEL);
+      expect(getCachedSampleV3Runtime(db)?.sample3.preview).toBe(false);
     } finally { disposeSampleV3Runtime(db); }
   });
 
@@ -466,6 +471,99 @@ describe("Wave 2 W1-C: ACP execution port stays honest and the due ticker drives
     await execution.dispose();
     expect(acp.sessionCacheSize()).toBe(0);
     expect(pool.shutdown).toHaveBeenCalledTimes(1);
+  });
+
+  it("O1: a reused session whose readModel says Unknown ACP session rebuilds once and succeeds", async () => {
+    let next = 0;
+    let throwOnS1 = false;
+    const client = {
+      key: "conn-1",
+      newSession: vi.fn(async () => `s-${++next}`),
+      readModel: vi.fn((sid: string) => {
+        if (sid === "s-1" && throwOnS1) throw new Error("Unknown ACP session");
+        return { configId: "m", current: "m", available: ["m"] };
+      }),
+      prompt: vi.fn(async () => ({ text: "ok", stopReason: "end_turn" })),
+    };
+    const pool = { acquire: vi.fn(async () => client) } as unknown as PersistentAcpClientPool;
+    const port = createWave2AcpExecutionPort({ pool, launch: { command: "x", cwd: process.cwd(), permissionPolicy: "reject" },
+      cwd: process.cwd(), reportEvent: () => true });
+    const job = { kind: "commission", text: "x", requestId: "r", executionId: "exec-readmodel-retry", attempt: 1,
+      plan: { sessionUid: "su", modelRef: "m" } } as unknown as N1BridgePortInput;
+    expect((await port(job)).status).toBe("running");
+    throwOnS1 = true;
+    expect((await port(job)).status).toBe("running");
+    expect(client.newSession).toHaveBeenCalledTimes(2);
+  });
+
+  it("O1: concurrent same-executionId misses share one newSession promise", async () => {
+    const gate = Promise.withResolvers<string>();
+    const client = {
+      key: "conn-1",
+      newSession: vi.fn(() => gate.promise),
+      readModel: () => null,
+      prompt: vi.fn(async () => ({ text: "ok", stopReason: "end_turn" })),
+    };
+    const pool = { acquire: vi.fn(async () => client) } as unknown as PersistentAcpClientPool;
+    const port = createWave2AcpExecutionPort({ pool, launch: { command: "x", cwd: process.cwd(), permissionPolicy: "reject" },
+      cwd: process.cwd(), reportEvent: () => true });
+    const job = { kind: "commission", text: "x", requestId: "r", executionId: "exec-concurrent", attempt: 1,
+      plan: { sessionUid: "su", modelRef: null } } as unknown as N1BridgePortInput;
+    const a = port(job);
+    const b = port(job);
+    await new Promise(r => setTimeout(r, 20));
+    expect(client.newSession).toHaveBeenCalledTimes(1);
+    gate.resolve("s-1");
+    const [ra, rb] = await Promise.all([a, b]);
+    expect(ra.status).toBe("running");
+    expect(rb.status).toBe("running");
+    expect(client.newSession).toHaveBeenCalledTimes(1);
+    expect(client.prompt).toHaveBeenCalledTimes(2);
+  });
+
+  it("O1 residual: real PersistentAcpClientPool releaseSession bounds its sessions map and refuses busy sessions", async () => {
+    const peer = String.raw`
+const { createInterface } = require('node:readline');
+const rl = createInterface({ input: process.stdin });
+let n = 0, held = null;
+const send = m => process.stdout.write(JSON.stringify(Object.assign({ jsonrpc: '2.0' }, m)) + '\n');
+const reply = (id, result) => send({ id, result });
+const chunk = (sessionId, text) => send({ method: 'session/update', params: { sessionId,
+  update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } } });
+rl.on('line', line => {
+  const m = JSON.parse(line); const id = m.id, method = m.method, params = m.params || {};
+  if (method === 'initialize') return reply(id, { protocolVersion: 1, agentCapabilities: {} });
+  if (method === 'session/new') return reply(id, { sessionId: 's-' + (++n) });
+  if (method === 'session/cancel') { if (held !== null) { reply(held, { stopReason: 'cancelled' }); held = null; } return; }
+  if (method === 'session/prompt') {
+    const text = params.prompt[0].text;
+    if (text === 'hold') { held = id; return; }
+    chunk(params.sessionId, 'ok:' + text);
+    return reply(id, { stopReason: 'end_turn' });
+  }
+});
+`;
+    const pool = new PersistentAcpClientPool({ graceMs: 400, timeoutMs: 10_000 });
+    cleanup.push(() => pool.shutdown(0));
+    const spec = { key: "wave2-r3-release", command: process.execPath, args: ["--input-type=commonjs", "-e", peer],
+      cwd: tmpdir(), permissionPolicy: "reject" as const };
+    const port = createWave2AcpExecutionPort({ pool, launch: spec, cwd: spec.cwd, reportEvent: () => true, maxSessions: 2 });
+    const job = (id: string) => ({ kind: "commission", text: "x", requestId: "r", executionId: id, attempt: 1,
+      plan: { sessionUid: "su", modelRef: null } } as unknown as N1BridgePortInput);
+    for (const id of ["r3-e1", "r3-e2", "r3-e3", "r3-e4"]) await port(job(id));
+    expect(pool.size).toBe(1);
+    const client = await pool.acquire(spec);
+    expect(() => client.readModel("s-1")).toThrow(/Unknown ACP session/);
+    expect(() => client.readModel("s-2")).toThrow(/Unknown ACP session/);
+    expect(() => client.readModel("s-3")).not.toThrow();
+    expect(() => client.readModel("s-4")).not.toThrow();
+    const busySid = await client.newSession(spec.cwd);
+    const held = client.prompt(busySid, "hold");
+    await new Promise(r => setTimeout(r, 50));
+    expect(client.releaseSession!(busySid)).toBe(false);
+    await client.cancel(busySid);
+    await expect(held).resolves.toMatchObject({ stopReason: "cancelled" });
+    expect(client.releaseSession!(busySid)).toBe(true);
   });
 
   it("drives observer.collectDue from the single-flight ticker on a real DB without unhandled errors", async () => {

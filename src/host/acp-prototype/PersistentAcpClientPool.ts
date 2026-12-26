@@ -56,6 +56,8 @@ export interface PersistentAcpClient {
   cancel(sessionId: string): Promise<boolean>;
   readModel(sessionId: string): AcpModelState | null;
   setModel(sessionId: string, modelId: string): Promise<AcpModelState>;
+  /** Release local cached model state for an idle session without touching the shared connection. Returns false when unknown or busy. */
+  releaseSession?(sessionId: string): boolean;
 }
 
 // Narrow runtime ports: the SDK and process service are already installed by DSH,
@@ -280,6 +282,11 @@ async function connect(
       return sessionId;
     }),
     prompt, cancel, readModel,
+    releaseSession: (sessionId: string): boolean => {
+      if (signal.aborted || !sessions.has(sessionId) || turns.has(sessionId) || tails.has(sessionId)) return false;
+      sessions.delete(sessionId);
+      return true;
+    },
     enqueuePrompt: (id, text, options) => prompt(id, text, options, true),
     setModel: (id, value) => schedule(id, true, () => negotiate(id, value)),
   };

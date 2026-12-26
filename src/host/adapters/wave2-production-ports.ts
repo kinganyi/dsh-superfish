@@ -159,8 +159,11 @@ function isMissingAcpSessionError(error: unknown): boolean {
  * `n1-step-<sha(eventId, sessionUid)>` and is the same value for a commission and every
  * later reminder of that same step (remind() reuses the original executionId/attempt),
  * so a nudge continues the same ACP conversation instead of opening a fresh session.
- * The pool exposes no per-session close API (only whole-connection close(key)), so LRU/TTL
- * eviction removes the local mapping only — bounded memory and no unbounded session map.
+ * Every cache removal path (LRU/TTL/connection mismatch/clear) also calls
+ * `client.releaseSession?.(sessionId)` to drop the client's local model-state entry without
+ * closing the shared connection or touching active turns (there is no per-session close RPC,
+ * and whole-connection close would kill other live sessions on the same connection). Thus the
+ * client `sessions` map stays bounded just like this adapter cache.
  */
 export function createWave2AcpExecutionPort(
   options: Wave2AcpExecutionOptions,
@@ -169,19 +172,29 @@ export function createWave2AcpExecutionPort(
   const ttlMs = Math.max(1, Math.floor(options.sessionTtlMs ?? WAVE2_ACP_SESSION_TTL_MS));
   const now = options.now ?? (() => Date.now());
   const sessions = new Map<string, AcpSessionCacheEntry>();
+  const creating = new Map<string, { client: PersistentAcpClient; promise: Promise<string> }>();
+  /** Best-effort local release: drop the client's per-session model state, never the shared connection. */
+  const releaseLocal = (entry: AcpSessionCacheEntry): void => {
+    try { entry.client.releaseSession?.(entry.sessionId); } catch { /* best effort */ }
+  };
   const remember = (key: string, entry: AcpSessionCacheEntry): void => {
     sessions.delete(key);
     sessions.set(key, entry);
     while (sessions.size > maxSessions) {
       const oldest = sessions.keys().next().value;
       if (oldest === undefined) break;
+      const evicted = sessions.get(oldest);
       sessions.delete(oldest);
+      if (evicted) releaseLocal(evicted);
     }
   };
   const prune = (): void => {
     const at = now();
     for (const [key, entry] of sessions) {
-      if (at - entry.lastUsedAt >= ttlMs) sessions.delete(key);
+      if (at - entry.lastUsedAt >= ttlMs) {
+        sessions.delete(key);
+        releaseLocal(entry);
+      }
     }
   };
 
@@ -211,45 +224,86 @@ export function createWave2AcpExecutionPort(
       sessions.set(cacheKey, hit);
     } else if (hit) {
       sessions.delete(cacheKey);
+      releaseLocal(hit);
     }
 
-    const modelProblem = (sid: string): string | null => {
-      if (!input.plan.modelRef) return null;
+    const modelProblem = (sid: string): { message: string | null; missing: boolean } => {
+      if (!input.plan.modelRef) return { message: null, missing: false };
       try {
         const state = client.readModel(sid);
-        return !state || !state.available.includes(input.plan.modelRef) ? "ACP 未提供该模型，未投递" : null;
+        return !state || !state.available.includes(input.plan.modelRef)
+          ? { message: "ACP 未提供该模型，未投递", missing: false }
+          : { message: null, missing: false };
       } catch (error) {
-        return `ACP 模型不可读：${messageOf(error)}`;
+        if (isMissingAcpSessionError(error)) return { message: null, missing: true };
+        return { message: `ACP 模型不可读：${messageOf(error)}`, missing: false };
       }
     };
-    if (!sessionId) {
+
+    const obtainNewSession = async (): Promise<
+      { ok: true; sessionId: string } | { ok: false; result: N1BridgePortResult }
+    > => {
       try {
-        sessionId = await client.newSession(workingDir);
-        if (cacheKey) remember(cacheKey, { sessionId, client, clientKey: client.key, lastUsedAt: now() });
+        const inflight = cacheKey ? creating.get(cacheKey) : undefined;
+        if (inflight && inflight.client === client) {
+          return { ok: true, sessionId: await inflight.promise };
+        }
+        const promise = client.newSession(workingDir);
+        if (cacheKey) creating.set(cacheKey, { client, promise });
+        try {
+          const sid = await promise;
+          if (cacheKey) remember(cacheKey, { sessionId: sid, client, clientKey: client.key, lastUsedAt: now() });
+          return { ok: true, sessionId: sid };
+        } finally {
+          if (cacheKey && creating.get(cacheKey)?.promise === promise) creating.delete(cacheKey);
+        }
       } catch (error) {
-        return { status: "failed", confirmed: false, message: `ACP 会话未创建：${messageOf(error)}` };
+        return { ok: false, result: { status: "failed", confirmed: false, message: `ACP 会话未创建：${messageOf(error)}` } };
       }
+    };
+
+    let rebuilt = false;
+    const rebuildSession = async (previous: AcpSessionCacheEntry | undefined): Promise<{ ok: boolean; message?: string }> => {
+      if (rebuilt) return { ok: false, message: "ACP 会话已重建，未重复尝试" };
+      rebuilt = true;
+      if (cacheKey) sessions.delete(cacheKey);
+      if (previous) releaseLocal(previous);
+      const got = await obtainNewSession();
+      if (!got.ok) return { ok: false, message: got.result.message };
+      sessionId = got.sessionId;
+      return { ok: true };
+    };
+
+    if (!sessionId) {
+      const got = await obtainNewSession();
+      if (!got.ok) return got.result;
+      sessionId = got.sessionId;
     }
     const initialModelProblem = modelProblem(sessionId);
-    if (initialModelProblem) return { status: "failed", confirmed: false, message: initialModelProblem };
+    if (initialModelProblem.missing) {
+      if (!reused) return { status: "failed", confirmed: false, message: "ACP 会话模型状态缺失，未投递" };
+      const rb = await rebuildSession(hit);
+      if (!rb.ok) return { status: "failed", confirmed: false, message: rb.message ?? "ACP 会话重建未成功" };
+      const retryProblem = modelProblem(sessionId);
+      if (retryProblem.missing) return { status: "failed", confirmed: false, message: "ACP 会话模型状态缺失，未投递" };
+      if (retryProblem.message) return { status: "failed", confirmed: false, message: retryProblem.message };
+    } else if (initialModelProblem.message) {
+      return { status: "failed", confirmed: false, message: initialModelProblem.message };
+    }
     const promptOptions = input.plan.modelRef ? { modelId: input.plan.modelRef } : {};
     let result: { text: string; stopReason: string };
     try {
       result = await client.prompt(sessionId, input.text, promptOptions);
     } catch (error) {
       // A reused ACP session can be invalidated server-side. Rebuild exactly once, then stop.
-      if (!reused || !isMissingAcpSessionError(error)) {
+      if (!reused || rebuilt || !isMissingAcpSessionError(error)) {
         return { status: "queued_unconfirmed", confirmed: false, message: `ACP 提示词已发送，结果未确认：${messageOf(error)}` };
       }
-      sessions.delete(cacheKey);
-      try {
-        sessionId = await client.newSession(workingDir);
-        if (cacheKey) remember(cacheKey, { sessionId, client, clientKey: client.key, lastUsedAt: now() });
-      } catch (rebuildError) {
-        return { status: "failed", confirmed: false, message: `ACP 会话重建未成功：${messageOf(rebuildError)}` };
-      }
-      const retryModelProblem = modelProblem(sessionId);
-      if (retryModelProblem) return { status: "failed", confirmed: false, message: retryModelProblem };
+      const rb = await rebuildSession(hit);
+      if (!rb.ok) return { status: "failed", confirmed: false, message: rb.message ?? "ACP 会话重建未成功" };
+      const retryProblem = modelProblem(sessionId);
+      if (retryProblem.missing) return { status: "failed", confirmed: false, message: "ACP 会话模型状态缺失，未投递" };
+      if (retryProblem.message) return { status: "failed", confirmed: false, message: retryProblem.message };
       try {
         result = await client.prompt(sessionId, input.text, promptOptions);
       } catch (retryError) {
@@ -285,7 +339,11 @@ export function createWave2AcpExecutionPort(
     return { status: "queued_unconfirmed", confirmed: false, message: blockedText };
   }) as Wave2AcpExecutionPort;
   acpExecutionPort.sessionCacheSize = () => sessions.size;
-  acpExecutionPort.clearSessionCache = () => sessions.clear();
+  acpExecutionPort.clearSessionCache = () => {
+    for (const entry of sessions.values()) releaseLocal(entry);
+    sessions.clear();
+    creating.clear();
+  };
   return acpExecutionPort;
 }
 
