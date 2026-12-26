@@ -50,6 +50,32 @@ function fixture() {
   });
   const client = {
     getKnowledgeGraph: vi.fn(async () => graph()),
+    getKnowledgeTree: vi.fn(async (input?: { category?: string; query?: string }) => {
+      const source = items.filter(item => {
+        const category = item.category === '职能' ? 'function' : item.side === 'knowledge' ? 'vault' : 'memory';
+        if (input?.category && input.category !== 'all' && input.category !== category) return false;
+        if (input?.query && !`${item.title} ${item.bodyMarkdown}`.includes(input.query)) return false;
+        return true;
+      });
+      const directories = Array.from(new Set(source.map(item => item.directory).filter(Boolean)));
+      const entries = source.map(item => ({
+        id: item.id, title: item.title, directory: item.directory, tags: item.tags,
+        category: item.category === '职能' ? 'function' : item.side === 'knowledge' ? 'vault' : 'memory',
+        status: 'active', updatedAt: item.updatedAt,
+      }));
+      const count = (predicate: (item: N1ReaderItem) => boolean) => source.filter(predicate).length;
+      return {
+        nodes: directories.map(dir => ({
+          path: dir, name: dir, children: [], docCount: source.filter(item => item.directory === dir).length,
+          itemIds: source.filter(item => item.directory === dir).map(item => item.id),
+        })),
+        items: entries,
+        stats: { all: source.length, vault: count(item => item.side === 'knowledge' && item.category !== '职能'),
+          feishu: 0, memory: count(item => item.side === 'memory' && item.category !== '职能'),
+          function: count(item => item.category === '职能') },
+        tags: Array.from(new Set(source.flatMap(item => item.tags))), scopeKinds: ['bot', 'project'], statuses: ['active', 'archived'],
+      };
+    }),
     listReaderItems: vi.fn<KnowledgeApiClient['listReaderItems']>(async input => items.filter(item =>
       (!input?.side || input.side === item.side) && (!input?.directory || input.directory === item.directory) &&
       (!input?.query || `${item.title} ${item.bodyMarkdown}`.includes(input.query)))),
@@ -95,7 +121,7 @@ describe('双图谱与核对', () => {
   it('两侧独立选择图层；全景恢复原坐标', async () => {
     const f = fixture(); f.mount(); const point = await ready(); const { left, top } = point.style;
     const lens = (name: string, level: string) => fireEvent.click(within(screen.getByRole('group', { name })).getByRole('button', { name: level }));
-    lens('知识图谱层数', '3层'); expect(screen.queryByRole('button', { name: '文档 · 镜头清单' })).toBeNull();
+    lens('知识图谱层数', '3层'); expect(button('文档 · 镜头清单')).toBeTruthy(); expect(button('文档 · 剪辑稿')).toBeTruthy();
     expect(button('记忆 · 从近景开始')).toBeTruthy();
     lens('记忆图谱层数', '2层'); expect(screen.queryByRole('button', { name: '职能 · 混音' })).toBeNull();
     expect(button('记忆 · 核对片尾')).toBeTruthy();
