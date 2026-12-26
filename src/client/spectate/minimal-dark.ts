@@ -42,8 +42,14 @@ export function spectateWindowPlacement(
   viewportWidth: number,
   viewportHeight: number,
 ): { left: number; top: number } {
-  const left = Math.min(290 + index * 24, Math.max(280, viewportWidth - 420));
-  const top = Math.min(88 + index * 30, Math.max(16, viewportHeight - 360));
+  // First two windows sit side-by-side with a clean 24px gap (zero text-sliver overlap); extra windows cascade lightly.
+  const baseLeft = Math.min(290, Math.max(16, viewportWidth - 420));
+  const stepX = Math.min(424, Math.max(0, viewportWidth - 420 - baseLeft - 16));
+  const col = index % 2;
+  const row = Math.floor(index / 2);
+  const left = baseLeft + col * stepX + row * 24;
+  const baseTop = Math.min(88, Math.max(16, viewportHeight - 220));
+  const top = Math.min(baseTop + row * 44, Math.max(16, viewportHeight - 220));
   return { left, top };
 }
 
