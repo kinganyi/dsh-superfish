@@ -83,12 +83,15 @@ export class RailMaterialsService {
     if (item.ref) {
       try { const src = this.library!.sourceText(item.id); text = src.text; alreadyTruncated = src.truncated; } catch { /* fall back to note */ }
     } else if (item.kind === "note") {
+      const noteRow = this.db.prepare("SELECT body FROM sf_rail_session_notes WHERE library_item_id = ? LIMIT 1").get(item.id);
+      const originalLength = noteRow && typeof noteRow.body === "string" ? noteRow.body.length : null;
       const file = readRailNoteFile(this.db, session.projectId, item.location);
       if (file.ok) text = file.text;
-      else if (text.length >= 2000) alreadyTruncated = true;
+      if (originalLength !== null && text.length < originalLength) alreadyTruncated = true;
     }
     const max = RAIL_LIMITS.materialPreviewMax;
-    return { ...base, note: item.note ?? "", preview: { text: text.slice(0, max), truncated: alreadyTruncated || text.length > max } };
+    const shown = text.slice(0, max);
+    return { ...base, note: item.note ?? "", preview: { text: shown, truncated: alreadyTruncated || shown.length < text.length } };
   }
 
   async authorizeMaterial(input: RailMaterialAuthorizeInput): Promise<RailMaterialAuthorizeResult> {
@@ -178,7 +181,7 @@ export class RailMaterialsService {
 
   private replayReceipt(prior: Record<string, unknown>, fromSessionUid: string, requestId: string): RailReferenceBasketResult {
     const priorFrom = prior.from_session_uid === null || prior.from_session_uid === undefined ? "" : String(prior.from_session_uid);
-    if (priorFrom && priorFrom !== fromSessionUid) throw new RailServiceError("RAIL_REQUEST_ID_CONFLICT", "该 requestId 属于其他会话，不能重放。", 409);
+    if (!priorFrom || priorFrom !== fromSessionUid) throw new RailServiceError("RAIL_REQUEST_ID_CONFLICT", "该 requestId 属于其他会话，不能重放。", 409);
     const status = String(prior.result_status ?? "");
     if (status === "delivering") {
       const age = Date.now() - Date.parse(String(prior.updated_at ?? ""));

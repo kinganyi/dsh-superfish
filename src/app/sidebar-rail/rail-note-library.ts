@@ -17,15 +17,17 @@ const CTRL = /[\x00-\x1f\x7f]/;
 const MCTRL = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/;
 const URL_CREDS = /[\w+.-]+:\/\/[^/\s]*@|[?&](?:token|key|secret|signature|password|auth|sig|api_key)=/i;
 const MAX_NOTE_FILE_BYTES = 2 * 1024 * 1024;
+const isWell = (s: string): boolean => (typeof s.isWellFormed === "function" ? s.isWellFormed() : true);
 
 /** Mirrors library-service.ts clean()/fields() preconditions BEFORE touching any .md file. */
 export function precheckRailLibraryInput(input: LibraryInput): string | null {
   const title = input.title ?? "";
-  if (typeof title !== "string" || title.length === 0 || title.length > 120 || CTRL.test(title)) return "便签标题含换行或不可用字符，无法同步资料库。";
+  if (typeof title !== "string" || title.length === 0 || title.length > 120 || CTRL.test(title) || !isWell(title)) return "便签标题含换行或不可用字符，无法同步资料库。";
   if (redactMetaString(title, 0) !== title || URL_CREDS.test(title)) return "便签标题包含不能写入项目资料的内容。";
   const note = input.note ?? "";
-  if (typeof note !== "string" || note.length > 2000 || MCTRL.test(note)) return "便签正文含不能写入项目资料的字符。";
+  if (typeof note !== "string" || note.length > 2000 || MCTRL.test(note) || !isWell(note)) return "便签正文含不能写入项目资料的字符。";
   if (redactMetaString(note, 0) !== note || URL_CREDS.test(note)) return "便签正文包含不能写入项目资料的内容。";
+  if ((input.location !== undefined && !isWell(input.location)) || (input.environment !== undefined && !isWell(input.environment))) return "便签资料字段包含无效字符。";
   return null;
 }
 
@@ -56,14 +58,27 @@ export function writeRailNoteFile(db: SqlDatabase, row: RailNoteRow): RailNoteFi
   } catch (err) { return { ok: false, reason: `长便签文件写入失败：${err instanceof Error ? err.message : String(err)}` }; }
 }
 
-export function rollbackRailNoteFile(change: RailNoteFileChange): void {
+export type RailNoteRollbackResult = { readonly ok: true } | { readonly ok: false; readonly error: string };
+
+export function rollbackRailNoteFile(change: RailNoteFileChange): RailNoteRollbackResult {
   try {
     if (change.previous !== null) {
       const tmp = `${change.path}.rollback-${randomUUID().slice(0, 8)}`;
       writeFileSync(tmp, change.previous);
       renameSync(tmp, change.path);
     } else unlinkSync(change.path);
-  } catch { /* 尽力回滚，失败不掩盖原错误 */ }
+    return { ok: true };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    return { ok: false, error: `回滚失败：${message}（残留文件：${change.path}）` };
+  }
+}
+
+function rollbackFailure(base: string, change: RailNoteFileChange | null): RailNoteLinkOutcome {
+  if (!change) return { state: "failed", error: base };
+  const rollback = rollbackRailNoteFile(change);
+  if (rollback.ok) return { state: "failed", error: base };
+  return { state: "failed", error: `${base}；且旧文件回滚未完成（${rollback.error}）。请核对文件：${change.path}` };
 }
 
 export function readRailNoteFile(db: SqlDatabase, projectId: string, location: string): { ok: true; text: string } | { ok: false; reason: string } {
@@ -125,7 +140,7 @@ export async function syncRailNoteRow(ctx: RailNoteLinkCtx, row: RailNoteRow): P
         await ctx.library.mutate({ action: "save", projectId: row.project_id!, id: item.id, version: item.version, input: prepared.input });
         return { state: "synced", error: null };
       }
-      if (item) { rollbackRailNoteFile(change!); return { state: "failed", error: `关联资料当前状态为 ${item.state}，未写入。` }; }
+      if (item) return rollbackFailure(`关联资料当前状态为 ${item.state}，未写入。`, change);
     }
     const out = await ctx.library.mutate({ action: "save", projectId: row.project_id, input: prepared.input });
     const id = (out as { id?: unknown } | undefined)?.id;
@@ -134,11 +149,9 @@ export async function syncRailNoteRow(ctx: RailNoteLinkCtx, row: RailNoteRow): P
       row.library_item_id = id;
       return { state: "synced", error: null };
     }
-    if (change) rollbackRailNoteFile(change);
-    return { state: "failed", error: "资料库未返回资料条目。" };
+    return rollbackFailure("资料库未返回资料条目。", change);
   } catch (err) {
-    if (change) rollbackRailNoteFile(change);
-    return { state: "failed", error: err instanceof Error ? err.message : String(err) };
+    return rollbackFailure(err instanceof Error ? err.message : String(err), change);
   }
 }
 
