@@ -6,7 +6,7 @@
  *  - `sidebar.panellist` list slot (`id: "superfish"`, `order: 30`, `label: "SuperFish"`)
  * Wrapped in an isolated React ErrorBoundary so rendering errors never crash DSH shell.
  */
-import { Component, type ReactNode } from "react";
+import { Component, useState, type ReactNode } from "react";
 import { SuperfishBrandMark, SuperfishMainPanel } from "./App.tsx";
 import { StageN1Shell } from "./stage-n1/shell/index.tsx";
 import { ProjectFollowPage } from "./stage-n1/project-follow/index.tsx";
@@ -129,6 +129,79 @@ function wrap<P extends object>(
   };
 }
 
+export const CLASSIC_MODE_STORAGE_KEY = "sf.ui.classicMode";
+
+/** Initial view choice: `?classic=1` wins, then the stored preference, otherwise the N1 three-page shell. */
+export function readInitialClassicMode(search: string, getStored: () => string | null): boolean {
+  try {
+    if (new URLSearchParams(search).get("classic") === "1") return true;
+    return getStored() === "1";
+  } catch {
+    return false;
+  }
+}
+
+/** Build the main workspace component: a persistent one-click switch between the N1 three-page shell and the full classic workbench. */
+export function createMainWithWorkspace(
+  openSession: (sessionId: string) => SessionOpenResult,
+): () => ReactNode {
+  return function MainWithWorkspace(): ReactNode {
+    const [classic, setClassic] = useState<boolean>(() => {
+      if (typeof window === "undefined") return false;
+      return readInitialClassicMode(window.location.search, () => {
+        try { return window.localStorage.getItem(CLASSIC_MODE_STORAGE_KEY); } catch { return null; }
+      });
+    });
+
+    function setClassicMode(next: boolean): void {
+      setClassic(next);
+      try { window.localStorage.setItem(CLASSIC_MODE_STORAGE_KEY, next ? "1" : "0"); } catch { /* storage is optional */ }
+      try {
+        const u = new URL(window.location.href);
+        if (next) u.searchParams.set("classic", "1");
+        else u.searchParams.delete("classic");
+        window.history.replaceState(null, "", u.toString());
+      } catch { /* URL sync is optional */ }
+    }
+
+    return (
+      <div style={{ display: "flex", flexDirection: "column", width: "100%", height: "100%", minHeight: 0 }}>
+        <div
+          role="group"
+          aria-label="界面视图切换"
+          style={{
+            flex: "0 0 auto",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "flex-end",
+            gap: 8,
+            padding: "4px 16px",
+            fontSize: 15,
+            background: "var(--dsw-alias-background-base, transparent)",
+          }}
+        >
+          <button type="button" style={{ fontSize: 15 }} onClick={() => setClassicMode(false)} aria-pressed={!classic}>三页总览</button>
+          <button type="button" style={{ fontSize: 15 }} onClick={() => setClassicMode(true)} aria-pressed={classic}>完整经典界面</button>
+        </div>
+        <div style={{ flex: "1 1 auto", minHeight: 0, minWidth: 0, position: "relative" }}>
+          {classic
+            ? <SuperfishMainPanel openSession={openSession} />
+            : <StageN1Shell
+                pages={n1Pages}
+                projectClient={n1Clients.projectClient}
+                knowledgeClient={n1Clients.knowledgeClient}
+                botClient={n1Clients.botClient}
+                openSession={(hostSessionId: string) => {
+                  const res = openSession(hostSessionId);
+                  if (!res.ok) throw new Error(res.message || "未能打开会话");
+                }}
+              />}
+        </div>
+      </div>
+    );
+  };
+}
+
 export function apply(ctx: ClientContext): void {
   // Strictly lazy lookup of optional `uiWorkspace` — never blocks panel activation if absent!
   const openSession = (sessionId: string): SessionOpenResult => {
@@ -173,25 +246,9 @@ export function apply(ctx: ClientContext): void {
     // Never block main client activation.
   }
 
-  // Stage N1 (owner-approved sample direction): default main panel mounts the three-page N1 shell.
-  // `?classic=1` remains as an explicit fallback to the classic workbench.
-  const MainWithWorkspace = (): ReactNode => {
-    if (typeof window !== "undefined" && new URLSearchParams(window.location.search).get("classic") === "1") {
-      return <SuperfishMainPanel openSession={openSession} />;
-    }
-    return (
-      <StageN1Shell
-        pages={n1Pages}
-        projectClient={n1Clients.projectClient}
-        knowledgeClient={n1Clients.knowledgeClient}
-        botClient={n1Clients.botClient}
-        openSession={(hostSessionId: string) => {
-          const res = openSession(hostSessionId);
-          if (!res.ok) throw new Error(res.message || "未能打开会话");
-        }}
-      />
-    );
-  };
+  // Stage N1 (owner-approved sample direction) is the default main panel; the top view switcher
+  // toggles at any time between the N1 three-page shell and the full classic workbench (persisted).
+  const MainWithWorkspace = createMainWithWorkspace(openSession);
 
   ctx.slots.inject("main", () =>
     ctx.slots.register(

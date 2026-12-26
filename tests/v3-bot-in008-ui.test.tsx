@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { PartnerBotPage } from "../src/client/stage-n1/partner-bot/index.tsx";
 import { MemoryBucketsSection } from "../src/client/stage-n1/partner-bot/memory-buckets.tsx";
@@ -94,6 +94,11 @@ describe("伙伴页 · 三类记忆分桶 UI", () => {
     const section = screen.getByRole("region", { name: "三类记忆" }) as HTMLElement;
     expect(section.style.fontSize).toBe("15px");
     expect(client.getBotMemoryBuckets).toHaveBeenCalledWith("ink");
+    expect(screen.getAllByRole("region", { name: "三类记忆" })).toHaveLength(1);
+    expect(screen.queryByRole("tablist", { name: "记忆范围" })).toBeNull();
+    expect(screen.queryByText("它记得什么")).toBeNull();
+    const longTermArticle = screen.getByText("云杉长期记忆").closest("article") as HTMLElement;
+    expect(within(longTermArticle).getByRole("button", { name: "遗忘" })).toBeTruthy();
   });
 
   it("switching bot refetches and a late old response never overwrites the new bot", async () => {
@@ -187,5 +192,44 @@ describe("伙伴页 · 职能全生命周期 UI", () => {
     await waitFor(() => expect(client.mountBotFunction).toHaveBeenCalledWith("ink", "fn-cover"));
     fireEvent.click(screen.getByRole("button", { name: "卸载职能 - 封面审校" }));
     await waitFor(() => expect(client.unmountBotFunction).toHaveBeenCalledWith("ink", "fn-cover"));
+  });
+});
+
+describe("伙伴页 · 三类记忆区的遗忘确认", () => {
+  it("点遗忘 → 确认说明与共享影响提示 → 取消不写库 → 再点遗忘并确认 → 调用 forgetBotMemory 一次且列表刷新", async () => {
+    const client = botClient();
+    let current = buckets("ink");
+    const ench = enhancements();
+    ench.getBotMemoryBuckets.mockImplementation(async () => current);
+    client.forgetBotMemory.mockImplementation(async (_botId: string, memoryId: string) => {
+      current = {
+        ...current,
+        longTerm: current.longTerm.filter(item => item.entryId !== memoryId),
+        projectShared: current.projectShared.map(group => ({
+          ...group,
+          items: group.items.filter(item => item.entryId !== memoryId),
+        })),
+      };
+    });
+    render(<PartnerBotPage client={client} openSession={vi.fn()} enhancementsClient={ench} />);
+    await screen.findByText("云杉共享记忆");
+    const sharedArticle = () => screen.getByText("云杉共享记忆").closest("article") as HTMLElement;
+    fireEvent.click(within(sharedArticle()).getByRole("button", { name: "遗忘" }));
+    expect(screen.getByRole("group", { name: "确认遗忘" })).toBeTruthy();
+    expect(screen.getByText(/夏日特刊.*其他伙伴.*无法再使用它/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "取消" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "确认遗忘" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "取消" }));
+    expect(screen.queryByRole("group", { name: "确认遗忘" })).toBeNull();
+    expect(client.forgetBotMemory).not.toHaveBeenCalled();
+
+    fireEvent.click(within(sharedArticle()).getByRole("button", { name: "遗忘" }));
+    fireEvent.click(screen.getByRole("button", { name: "确认遗忘" }));
+    await waitFor(() => expect(client.forgetBotMemory).toHaveBeenCalledTimes(1));
+    expect(client.forgetBotMemory).toHaveBeenCalledWith("ink", "ink-shared");
+    await waitFor(() => expect(screen.queryByText("云杉共享记忆")).toBeNull());
+    expect([...document.querySelectorAll(".n1e-group-title")].map(node => node.textContent))
+      .toEqual(["夏日特刊 0 条"]);
+    expect(ench.getBotMemoryBuckets).toHaveBeenCalledTimes(2);
   });
 });
