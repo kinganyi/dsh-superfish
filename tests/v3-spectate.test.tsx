@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import type { ComponentType, ReactNode } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { applySpectate } from '../src/client/spectate/index.tsx';
@@ -197,7 +197,7 @@ describe('applySpectate 挂载注册', () => {
 });
 
 describe('行按钮与窗口生命周期', () => {
-  it('点击行按钮只开旁观窗、不调 openSession；再点只提最前，retain 只 1 次', async () => {
+  it('点击行按钮只开旁观窗、不调 openSession；再点同一行按钮关闭（release 恰 1 次），第三次点重新打开', async () => {
     const { slots, records } = makeSlots();
     const fake = createFakeSession('s1');
     const sessions = { retain: vi.fn(() => fake.ref) };
@@ -223,10 +223,18 @@ describe('行按钮与窗口生命周期', () => {
     expect(document.querySelectorAll('[data-spectate-window="s1"]')).toHaveLength(1);
     expect(sessions.retain).toHaveBeenCalledTimes(1);
     expect(sessions.retain).toHaveBeenCalledWith('s1', { source: 'superfishSpectate' });
+    expect(button.getAttribute('aria-pressed')).toBe('true');
+
+    fireEvent.click(button);
+    expect(document.querySelectorAll('[data-spectate-window="s1"]')).toHaveLength(0);
+    expect(fake.release).toHaveBeenCalledTimes(1);
+    expect(button.getAttribute('aria-pressed')).toBe('false');
 
     fireEvent.click(button);
     expect(document.querySelectorAll('[data-spectate-window="s1"]')).toHaveLength(1);
-    expect(sessions.retain).toHaveBeenCalledTimes(1);
+    expect(sessions.retain).toHaveBeenCalledTimes(2);
+    expect(fake.release).toHaveBeenCalledTimes(1);
+    expect(button.getAttribute('aria-pressed')).toBe('true');
     dispose();
   });
 
@@ -238,7 +246,9 @@ describe('行按钮与窗口生命周期', () => {
       manager.open('s1', '会话一');
     });
     expect(screen.getByRole('dialog', { name: '旁观：会话一' })).toBeTruthy();
-    fireEvent.click(screen.getByRole('button', { name: '关闭旁观窗口' }));
+    act(() => {
+      manager.close('s1');
+    });
     expect(screen.queryByRole('dialog')).toBeNull();
     expect(fake.release).toHaveBeenCalledTimes(1);
 
@@ -260,7 +270,9 @@ describe('行按钮与窗口生命周期', () => {
       await Promise.resolve();
     });
     expect(fake.subscribe).toHaveBeenCalledTimes(1);
-    fireEvent.click(screen.getByRole('button', { name: '关闭旁观窗口' }));
+    act(() => {
+      manager.close('s1');
+    });
     expect(fake.unsubscribe).toHaveBeenCalledTimes(1);
     expect(fake.release).toHaveBeenCalledTimes(1);
   });
@@ -302,7 +314,7 @@ describe('行按钮与窗口生命周期', () => {
 });
 
 describe('旁观窗 UI 与交互', () => {
-  it('流式 text-delta 拼成文字并显示正在生成；向上滚动后新内容出现「有新内容」按钮', async () => {
+  it('流式 text-delta 拼成文字；向上滚动暂停跟随，滚回底部自动恢复跟随', async () => {
     const fake = createFakeSession('s1', [delta('你好'), delta('世界')], true);
     const manager = new SpectateManager({ sessions: sessionsFor(fake) });
     render(<SpectateOverlayHost manager={manager} />);
@@ -312,7 +324,6 @@ describe('旁观窗 UI 与交互', () => {
       await Promise.resolve();
     });
     expect(screen.getByText('你好世界')).toBeTruthy();
-    expect(screen.getByText('正在生成')).toBeTruthy();
 
     const log = screen.getByRole('log', { name: '旁观实时内容' });
     Object.defineProperty(log, 'scrollHeight', { value: 800, configurable: true });
@@ -321,39 +332,44 @@ describe('旁观窗 UI 与交互', () => {
     fireEvent.scroll(log);
     expect(manager.getSnapshot().windows[0].follow).toBe(false);
 
-    act(() => {
+    await act(async () => {
       fake.push([delta('一段新内容')]);
+      await Promise.resolve();
     });
-    await waitFor(() => expect(screen.getByText(/有新内容/)).toBeTruthy());
-    fireEvent.click(screen.getByText(/有新内容/));
+    expect(screen.getByText(/一段新内容/)).toBeTruthy();
+    expect(screen.queryByText(/有新内容/)).toBeNull();
+
+    log.scrollTop = 600;
+    fireEvent.scroll(log);
     expect(manager.getSnapshot().windows[0].follow).toBe(true);
   });
 
-  it('递句话：展开输入框、发送 queue 文本、出现真实回执，可改 steer', async () => {
+  it('递句话：manager.sendNote(queue) 投递原文并写回执，第二次可改 steer', async () => {
     const fake = createFakeSession('s1', [delta('思考中')], true);
     const manager = new SpectateManager({ sessions: sessionsFor(fake) });
-    render(<SpectateOverlayHost manager={manager} />);
     await act(async () => {
       manager.open('s1', '会话甲');
       await Promise.resolve();
       await Promise.resolve();
     });
-    fireEvent.click(screen.getByRole('button', { name: '递句话' }));
-    const textarea = screen.getByLabelText('递给伙伴的话');
-    fireEvent.change(textarea, { target: { value: '请补充一句' } });
-    fireEvent.click(screen.getByRole('button', { name: '发送' }));
-    await waitFor(() => expect(screen.getByRole('status').textContent).toContain('已投递给伙伴（排队发送）'));
 
+    let queued: { ok: boolean; message: string } | undefined;
+    await act(async () => {
+      queued = await manager.sendNote('s1', '请补充一句', 'queue');
+    });
+    expect(queued?.ok).toBe(true);
     expect(fake.prompt).toHaveBeenCalledTimes(1);
     const [content, mode, , requestId] = fake.prompt.mock.calls[0] as [unknown, string, unknown, string];
     expect(content).toEqual([{ type: 'text', text: '请补充一句' }]);
     expect(mode).toBe('queue');
     expect(requestId).toMatch(/^spectate-/);
+    expect(manager.getSnapshot().windows[0].sendReceipt).toContain('已投递给伙伴（排队发送）');
+    expect(manager.getSnapshot().windows[0].sendReceiptOk).toBe(true);
 
-    fireEvent.click(screen.getByLabelText(/插话纠正/));
-    fireEvent.change(textarea, { target: { value: '改一下方向' } });
-    fireEvent.click(screen.getByRole('button', { name: '发送' }));
-    await waitFor(() => expect(fake.prompt).toHaveBeenCalledTimes(2));
+    await act(async () => {
+      await manager.sendNote('s1', '改一下方向', 'steer');
+    });
+    expect(fake.prompt).toHaveBeenCalledTimes(2);
     expect((fake.prompt.mock.calls[1] as [unknown, string])[1]).toBe('steer');
   });
 
@@ -406,7 +422,7 @@ describe('旁观窗 UI 与交互', () => {
     expect(document.body.textContent).not.toContain('已自动脱敏');
   });
 
-  it('N1 视图：工具参数/结果用 details+pre 放完整原文，长错误详情默认全文可见', async () => {
+  it('N1 视图：工具参数/结果与长错误详情以纯文字默认完整显示（无 details 折叠）', async () => {
     const longArgs = '参'.repeat(2000) + ' password="abc"';
     const longResult = '结'.repeat(2000) + ' Bearer abcdefghijk';
     const longError = '错误详情\n' + '错'.repeat(500) + ' password="abc"';
@@ -426,12 +442,13 @@ describe('旁观窗 UI 与交互', () => {
       await Promise.resolve();
       await Promise.resolve();
     });
-    expect(screen.getByText('工具参数（点击展开全文）')).toBeTruthy();
-    expect(screen.getByText('工具结果（点击展开全文）')).toBeTruthy();
-    const preTexts = [...document.querySelectorAll('pre')].map((pre) => pre.textContent);
-    expect(preTexts).toContain(longArgs);
-    expect(preTexts).toContain(longResult);
-    expect(document.body.textContent).toContain(`本轮出错：${longError}`);
+    const windowText = document.querySelector('[data-spectate-window="s1"]')?.textContent ?? '';
+    expect(windowText).toContain(longArgs);
+    expect(windowText).toContain(longResult);
+    expect(windowText).toContain(`本轮出错：${longError}`);
+    expect(document.querySelector('details')).toBeNull();
+    expect(screen.queryByText('工具参数（点击展开全文）')).toBeNull();
+    expect(screen.queryByText('工具结果（点击展开全文）')).toBeNull();
   });
 
   it('N1 独立 error 事件：界面保留流式草稿正文，并以 role=alert 完整显示长错误原文', async () => {
@@ -450,34 +467,42 @@ describe('旁观窗 UI 与交互', () => {
     expect(alert.textContent?.length).toBeGreaterThan(500);
   });
 
-  it('O6 发送期间禁用输入与发送按钮，且旧回执不清空期间新打的字', async () => {
+  it('O6 sendNote 在途期间拒绝第二条并置 sending，完成后回执落盘且 sending 复位', async () => {
     const fake = createFakeSession('s1', [delta('思考中')], true);
     const manager = new SpectateManager({ sessions: sessionsFor(fake) });
     let resolvePrompt: ((value: unknown) => void) | undefined;
     fake.prompt.mockImplementationOnce(() => new Promise((resolve) => { resolvePrompt = resolve; }));
-    render(<SpectateOverlayHost manager={manager} />);
     await act(async () => {
       manager.open('s1', '会话甲');
       await Promise.resolve();
       await Promise.resolve();
     });
-    fireEvent.click(screen.getByRole('button', { name: '递句话' }));
-    const textarea = screen.getByLabelText('递给伙伴的话') as HTMLTextAreaElement;
-    fireEvent.change(textarea, { target: { value: '第一句' } });
-    fireEvent.click(screen.getByRole('button', { name: '发送' }));
-    expect(textarea.disabled).toBe(true);
-    expect((screen.getByRole('button', { name: '投递中…' }) as HTMLButtonElement).disabled).toBe(true);
-    fireEvent.change(textarea, { target: { value: '期间新打的字' } });
+
+    let first: Promise<{ ok: boolean; message: string }> | undefined;
+    await act(async () => {
+      first = manager.sendNote('s1', '第一句', 'queue');
+      await Promise.resolve();
+    });
+    expect(manager.getSnapshot().windows[0].sending).toBe(true);
+    let second: { ok: boolean; message: string } | undefined;
+    await act(async () => {
+      second = await manager.sendNote('s1', '第二句', 'queue');
+    });
+    expect(second?.ok).toBe(false);
+    expect(second?.message).toContain('上一条还在投递中');
+    expect(fake.prompt).toHaveBeenCalledTimes(1);
+
     await act(async () => {
       resolvePrompt!({ ok: true, value: { accepted: true } });
       await Promise.resolve();
     });
-    await waitFor(() => expect(screen.getByRole('status').textContent).toContain('已投递给伙伴'));
-    expect(textarea.value).toBe('期间新打的字');
-    expect(textarea.disabled).toBe(false);
+    const firstResult = await first!;
+    expect(firstResult.ok).toBe(true);
+    expect(manager.getSnapshot().windows[0].sending).toBe(false);
+    expect(manager.getSnapshot().windows[0].sendReceipt).toContain('已投递给伙伴');
   });
 
-  it('Y2 收起再展开后滚动容器重建，仍自动回到底部', async () => {
+  it('Y2 跟随最新时新内容到达后滚动容器自动回到底部', async () => {
     const fake = createFakeSession('s1', [delta('第一段')], true);
     const manager = new SpectateManager({ sessions: sessionsFor(fake) });
     const descriptor = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'scrollHeight');
@@ -489,32 +514,42 @@ describe('旁观窗 UI 与交互', () => {
         await Promise.resolve();
         await Promise.resolve();
       });
-      expect(screen.getByRole('log', { name: '旁观实时内容' }).scrollTop).toBe(800);
-      fireEvent.click(screen.getByRole('button', { name: '收起旁观窗口' }));
-      expect(screen.queryByRole('log')).toBeNull();
-      fireEvent.click(screen.getByRole('button', { name: '展开旁观窗口' }));
-      expect(screen.getByRole('log', { name: '旁观实时内容' }).scrollTop).toBe(800);
+      const log = screen.getByRole('log', { name: '旁观实时内容' });
+      expect(log.scrollTop).toBe(800);
+      log.scrollTop = 0;
+      await act(async () => {
+        fake.push([delta('第二段')]);
+        await Promise.resolve();
+      });
+      expect(log.scrollTop).toBe(800);
     } finally {
       if (descriptor) Object.defineProperty(HTMLElement.prototype, 'scrollHeight', descriptor);
       else delete (HTMLElement.prototype as unknown as Record<string, unknown>).scrollHeight;
     }
   });
 
-  it('Y1 空文本/超长/未连接失败都写 sendReceipt 并可显示', async () => {
+  it('Y1 空文本/超长/未连接失败都写 sendReceipt', async () => {
     const fake = createFakeSession('s1', [], true);
     const manager = new SpectateManager({ sessions: sessionsFor(fake) });
-    render(<SpectateOverlayHost manager={manager} />);
     await act(async () => {
       manager.open('s1', '会话甲');
       await Promise.resolve();
       await Promise.resolve();
     });
-    fireEvent.click(screen.getByRole('button', { name: '递句话' }));
-    fireEvent.click(screen.getByRole('button', { name: '发送' }));
-    await waitFor(() => expect(screen.getByRole('status').textContent).toContain('先写一句想递的话'));
-    fireEvent.change(screen.getByLabelText('递给伙伴的话'), { target: { value: 'x'.repeat(2001) } });
-    fireEvent.click(screen.getByRole('button', { name: '发送' }));
-    await waitFor(() => expect(screen.getByRole('status').textContent).toContain('一次最多 2000 字'));
+
+    let empty: { ok: boolean; message: string } | undefined;
+    await act(async () => {
+      empty = await manager.sendNote('s1', '', 'queue');
+    });
+    expect(empty?.ok).toBe(false);
+    expect(manager.getSnapshot().windows[0].sendReceipt).toContain('先写一句想递的话');
+
+    let tooLong: { ok: boolean; message: string } | undefined;
+    await act(async () => {
+      tooLong = await manager.sendNote('s1', 'x'.repeat(2001), 'queue');
+    });
+    expect(tooLong?.ok).toBe(false);
+    expect(manager.getSnapshot().windows[0].sendReceipt).toContain('一次最多 2000 字');
     expect(fake.prompt).not.toHaveBeenCalled();
 
     const lonely = new SpectateManager();
@@ -540,20 +575,24 @@ describe('O1 服务解析与 O2/O3 生命周期加固', () => {
   });
 
   it('O1 服务晚到后 retry 重新解析最新 sessions（不缓存启动时 undefined）', async () => {
-    const { slots, records } = makeSlots();
     let current: SpectateSessionsLike | undefined;
-    const ctx = { slots, get: (name: string) => (name === 'sessions' ? current : undefined) };
-    const dispose = applySpectate(ctx);
-    renderApplied(records);
-    fireEvent.click(screen.getByRole('button', { name: '旁观此会话' }));
+    const manager = new SpectateManager({ resolveSessions: () => current });
+    render(<SpectateOverlayHost manager={manager} />);
+    await act(async () => {
+      manager.open('s1', '会话一');
+      await Promise.resolve();
+    });
     expect(screen.getByText('会话观察服务尚未就绪，请稍后重试')).toBeTruthy();
     const fake = createFakeSession('s1', [delta('晚到的服务')], true);
     current = sessionsFor(fake);
-    fireEvent.click(screen.getByRole('button', { name: '重试' }));
-    await flush();
+    await act(async () => {
+      manager.retry('s1');
+      await Promise.resolve();
+      await Promise.resolve();
+    });
     expect(screen.queryByText('会话观察服务尚未就绪，请稍后重试')).toBeNull();
     expect(screen.getByText('晚到的服务')).toBeTruthy();
-    dispose();
+    manager.disposeAll();
   });
 
   it('O2 订阅成功后首次 getSnapshot 抛错：先 unsubscribe、清 binding，再 release 一次', async () => {
