@@ -271,7 +271,8 @@ export async function listBoundRailSessions(
       const rows = await readApiData<unknown>(fetchImpl, `${apiBase}/n1/projects/${encodeURIComponent(projectId)}/sessions`);
       for (const row of sessionRowsOf(rows)) {
         if (row === null || typeof row !== "object") continue;
-        const binding = row as { sessionUid?: unknown; hostSessionId?: unknown; name?: unknown; botName?: unknown };
+        const binding = row as { sessionUid?: unknown; hostSessionId?: unknown; name?: unknown; botName?: unknown; status?: unknown; archived?: unknown };
+        if (binding.status === "archived" || binding.archived === true) continue;
         if (typeof binding.sessionUid !== "string" || !binding.sessionUid) continue;
         if (seen.has(binding.sessionUid)) continue;
         seen.add(binding.sessionUid);

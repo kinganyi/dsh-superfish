@@ -129,15 +129,16 @@ export function Corpus({ client, openSession }: Props) {
         <button type="button" aria-label="关闭提示" onClick={() => setWarnDismissed(true)}>关闭</button></div>}
       <div className="n1k-cnote n1k-cmidhead">{q ? `搜索「${q}」` : '全部会话'}{loading ? ' · 正在加载…' : ` · ${rows.length} 条`}</div>
       {error && <div role="alert" className="n1k-danger">{error} <button type="button" onClick={() => setListTry(n => n + 1)}>重试</button></div>}
-      <div className="n1k-clist">
+      <div className="n1k-clist" style={{ width: '100%', boxSizing: 'border-box', overflowX: 'hidden', minWidth: 0, gridTemplateColumns: 'minmax(0, 1fr)' }}>
         {!loading && !error && rows.length === 0 && <div className="n1k-state">没有匹配的语料。</div>}
         {rows.map(row => {
           const group = 'hitCount' in row ? row : null;
-          return <div className="n1k-ccard" key={keyOf(row)}>
-            <button type="button" className="n1k-ctitle" aria-pressed={isSelected(row)} onClick={() => pickSession(row)}>
-              <strong className="n1k-cut">{row.title || row.sessionId.slice(0, 8)}</strong>
-              {group && <span className="n1k-cbadge">命中 {group.hitCount} 处</span>}
-              <span className="n1k-cmeta">{row.botName || '伙伴'} · {row.host} · {formatCorpusTime(row.lastEventAt)} · {row.segmentCount} 段</span>
+          return <div className="n1k-ccard" key={keyOf(row)} style={{ display: 'flex', flexDirection: 'column', gap: 6, width: '100%', boxSizing: 'border-box', minWidth: 0, overflow: 'hidden' }}>
+            <button type="button" className="n1k-ctitle" aria-pressed={isSelected(row)} onClick={() => pickSession(row)}
+              style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: 6, width: '100%', minWidth: 0, whiteSpace: 'normal', textAlign: 'left' }}>
+              <strong className="n1k-cut" style={{ maxWidth: '100%', overflowWrap: 'anywhere', whiteSpace: 'normal', fontSize: 15 }}>{row.title || row.sessionId.slice(0, 8)}</strong>
+              {group && <span className="n1k-cbadge" style={{ maxWidth: '100%', overflowWrap: 'anywhere', whiteSpace: 'normal', fontSize: 15 }}>命中 {group.hitCount} 处</span>}
+              <span className="n1k-cmeta" style={{ maxWidth: '100%', overflowWrap: 'anywhere', whiteSpace: 'normal', fontSize: 15 }}>{row.botName || '伙伴'} · {row.host} · {formatCorpusTime(row.lastEventAt)} · {row.segmentCount} 段</span>
             </button>
             {group && group.hits.slice(0, 3).map(hit => <button type="button" className="n1k-chit" key={hit.segmentId}
               onClick={() => pickHit(group, hit)}>

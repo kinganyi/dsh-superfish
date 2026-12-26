@@ -510,3 +510,19 @@ describe("SidebarRailView：首页未绑定自动候选静默 + 真实项目会�
     }
   });
 });
+
+describe("resolveSessions 后备分支", () => {
+  it("ctx 无 get 时用 ctx.sessions；ctx.get('sessions') 返回 undefined 时回退 ctx.sessions；两者都没有返回 undefined", () => {
+    const sessions = { retain: vi.fn() } as unknown as SpectateSessionsLike;
+    const noGet = { slots: makeSlots().slots, sessions, get: undefined } as unknown as SpectateClientContext;
+    expect(resolveSessions(noGet)).toBe(sessions);
+
+    const get = vi.fn(() => undefined);
+    const getMisses = { slots: makeSlots().slots, sessions, get } as unknown as SpectateClientContext;
+    expect(resolveSessions(getMisses)).toBe(sessions);
+    expect(get).toHaveBeenCalledWith("sessions");
+
+    const neither = { slots: makeSlots().slots } as unknown as SpectateClientContext;
+    expect(resolveSessions(neither)).toBeUndefined();
+  });
+});

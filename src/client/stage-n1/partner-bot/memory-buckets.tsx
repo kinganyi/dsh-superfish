@@ -6,7 +6,32 @@ import type {
   N1BotMemoryBuckets,
 } from "../../../shared/n1-bot-overview-contract.ts";
 
-function BucketItems({ items }: { items: readonly N1BotMemoryBucketItem[] }) {
+type BucketForget = {
+  readonly confirmId: string | null;
+  readonly forgetting: boolean;
+  readonly error: string | null;
+  readonly ask: (memoryId: string) => void;
+  readonly cancel: () => void;
+  readonly confirm: (memoryId: string) => void;
+  readonly setForgetButton: (memoryId: string, node: HTMLButtonElement | null) => void;
+  readonly setCancelButton: (node: HTMLButtonElement | null) => void;
+};
+
+const forgetButtonStyle = {
+  fontSize: 15,
+  background: "none",
+  border: 0,
+  padding: 0,
+  cursor: "pointer",
+  textDecoration: "underline",
+} as const;
+
+function BucketItems({ items, shared = false, scopeLabel = "", forget }: {
+  items: readonly N1BotMemoryBucketItem[];
+  shared?: boolean;
+  scopeLabel?: string;
+  forget?: BucketForget;
+}) {
   return <div className="n1e-items">
     {items.map((item) => <article className="n1e-item" key={item.entryId}>
       <div className="n1e-item-head">
@@ -16,16 +41,43 @@ function BucketItems({ items }: { items: readonly N1BotMemoryBucketItem[] }) {
       </div>
       <p>{item.excerpt}</p>
       <time dateTime={item.updatedAt}>{item.updatedAt}</time>
+      {forget && forget.confirmId !== item.entryId && <button type="button" style={forgetButtonStyle}
+        ref={node => { forget.setForgetButton(item.entryId, node); }}
+        disabled={forget.forgetting} onClick={() => forget.ask(item.entryId)}>遗忘</button>}
+      {forget && forget.confirmId === item.entryId && <div role="group" aria-label="确认遗忘" className="n1e-confirm" style={{ fontSize: 15 }}
+        onKeyDown={event => {
+          if (event.key === "Escape" && !forget.forgetting) {
+            event.stopPropagation();
+            event.preventDefault();
+            forget.cancel();
+          }
+        }}>
+        <p>{shared
+          ? `这是${scopeLabel ? `「${scopeLabel}」的` : ""}共享记忆。遗忘后，项目里的其他伙伴也无法再使用它。`
+          : "遗忘后，这位伙伴将不再使用这条记忆。"}</p>
+        {forget.error && <p role="alert">{forget.error}</p>}
+        <div className="n1e-actions">
+          <button type="button" ref={forget.setCancelButton} disabled={forget.forgetting} onClick={forget.cancel}>取消</button>
+          <button type="button" disabled={forget.forgetting} onClick={() => forget.confirm(item.entryId)}>{forget.forgetting ? "正在遗忘…" : "确认遗忘"}</button>
+        </div>
+      </div>}
     </article>)}
   </div>;
 }
 
-function BucketGroups({ groups, emptyText }: { groups: readonly N1BotMemoryBucketGroup[]; emptyText: string }) {
+function BucketGroups({ groups, emptyText, shared = false, forget }: {
+  groups: readonly N1BotMemoryBucketGroup[];
+  emptyText: string;
+  shared?: boolean;
+  forget?: BucketForget;
+}) {
   if (groups.length === 0) return <p className="n1e-empty">{emptyText}</p>;
   return <div className="n1e-groups">
     {groups.map((group) => <div className="n1e-group" key={group.projectId}>
       <h5 className="n1e-group-title">{group.projectName} <span className="n1e-count">{group.items.length} 条</span></h5>
-      {group.items.length > 0 ? <BucketItems items={group.items} /> : <p className="n1e-empty">这个项目暂无这一类的记忆。</p>}
+      {group.items.length > 0
+        ? <BucketItems items={group.items} shared={shared} scopeLabel={group.projectName} forget={forget} />
+        : <p className="n1e-empty">这个项目暂无这一类的记忆。</p>}
     </div>)}
   </div>;
 }
@@ -33,9 +85,26 @@ function BucketGroups({ groups, emptyText }: { groups: readonly N1BotMemoryBucke
 type State = { botId: string; status: "loading" | "ready" | "failed"; data?: N1BotMemoryBuckets };
 
 /** 伙伴详情内的三类记忆分区：① 自身长期记忆 ② 参与项目的共享记忆（按项目）③ 在该项目中的个人记忆。 */
-export function MemoryBucketsSection({ botId, client }: { botId: string; client: BotEnhancementsClient }) {
+export function MemoryBucketsSection({ botId, client, onForgetMemory, onMemoryChanged }: {
+  botId: string;
+  client: BotEnhancementsClient;
+  onForgetMemory?: (memoryId: string) => Promise<void>;
+  onMemoryChanged?: () => void;
+}) {
   const sequence = useRef(0);
   const [state, setState] = useState<State>({ botId, status: "loading" });
+  const [confirmId, setConfirmId] = useState<string | null>(null);
+  const [forgetting, setForgetting] = useState(false);
+  const [forgetError, setForgetError] = useState<string | null>(null);
+  const forgetBtnRefs = useRef(new Map<string, HTMLButtonElement>());
+  const cancelBtnRef = useRef<HTMLButtonElement | null>(null);
+  const restoreFocusId = useRef<string | null>(null);
+  const wasConfirming = useRef<string | null>(null);
+  const setForgetButton = useCallback((memoryId: string, node: HTMLButtonElement | null) => {
+    if (node) forgetBtnRefs.current.set(memoryId, node);
+    else forgetBtnRefs.current.delete(memoryId);
+  }, []);
+  const setCancelButton = useCallback((node: HTMLButtonElement | null) => { cancelBtnRef.current = node; }, []);
   const load = useCallback(async () => {
     const request = ++sequence.current;
     setState({ botId, status: "loading" });
@@ -50,9 +119,57 @@ export function MemoryBucketsSection({ botId, client }: { botId: string; client:
     void load();
     return () => { sequence.current++; };
   }, [load]);
+  useEffect(() => {
+    setConfirmId(null);
+    setForgetError(null);
+    setForgetting(false);
+  }, [botId]);
+  useEffect(() => {
+    if (confirmId !== null) {
+      cancelBtnRef.current?.focus();
+    } else if (wasConfirming.current !== null && restoreFocusId.current !== null) {
+      const button = forgetBtnRefs.current.get(restoreFocusId.current);
+      restoreFocusId.current = null;
+      if (button && button.isConnected) button.focus();
+    }
+    wasConfirming.current = confirmId;
+  }, [confirmId]);
 
   const current: State = state.botId === botId ? state : { botId, status: "loading" };
   const data = current.status === "ready" ? current.data : undefined;
+
+  function askForget(memoryId: string) {
+    setForgetError(null);
+    setConfirmId(memoryId);
+  }
+
+  function cancelForget() {
+    if (forgetting) return;
+    restoreFocusId.current = confirmId;
+    setConfirmId(null);
+    setForgetError(null);
+  }
+
+  async function confirmForget(memoryId: string) {
+    if (!onForgetMemory || forgetting) return;
+    setForgetting(true);
+    setForgetError(null);
+    try {
+      await onForgetMemory(memoryId);
+      setConfirmId(null);
+      onMemoryChanged?.();
+      await load();
+    } catch (error) {
+      const detail = error instanceof Error && error.message.trim() ? error.message.trim() : "";
+      setForgetError(detail ? `未能遗忘：${detail}` : "未能遗忘，请重试");
+    } finally {
+      setForgetting(false);
+    }
+  }
+
+  const forget: BucketForget | undefined = onForgetMemory
+    ? { confirmId, forgetting, error: forgetError, ask: askForget, cancel: cancelForget, confirm: memoryId => { void confirmForget(memoryId); }, setForgetButton, setCancelButton }
+    : undefined;
   return <section className="n1e-section" aria-label="三类记忆" style={{ fontSize: 15 }}>
     <h3 className="n1e-title">三类记忆</h3>
     {current.status === "loading" && <p role="status" className="n1e-empty">正在读取三类记忆…</p>}
@@ -63,17 +180,17 @@ export function MemoryBucketsSection({ botId, client }: { botId: string; client:
     {data && <>
       <div className="n1e-block">
         <h4 className="n1e-subtitle">自身长期记忆 <span className="n1e-count">{data.longTerm.length} 条</span></h4>
-        {data.longTerm.length > 0 ? <BucketItems items={data.longTerm} /> : <p className="n1e-empty">还没有自身长期记忆。</p>}
+        {data.longTerm.length > 0 ? <BucketItems items={data.longTerm} forget={forget} /> : <p className="n1e-empty">还没有自身长期记忆。</p>}
       </div>
       <div className="n1e-block">
         <h4 className="n1e-subtitle">参与项目的共享记忆</h4>
-        <BucketGroups groups={data.projectShared} emptyText="还没有参与任何项目，暂无共享记忆。" />
+        <BucketGroups groups={data.projectShared} emptyText="还没有参与任何项目，暂无共享记忆。" shared forget={forget} />
         {data.truncated && <p className="n1e-note">项目共享记忆超出单次读取上限，当前只展示已读到的部分。</p>}
       </div>
       <div className="n1e-block">
         <h4 className="n1e-subtitle">在该项目中的个人记忆</h4>
         {data.personalMemoryModelSupported
-          ? <><BucketGroups groups={data.projectPersonal} emptyText="还没有参与任何项目，暂无个人项目记忆。" />
+          ? <><BucketGroups groups={data.projectPersonal} emptyText="还没有参与任何项目，暂无个人项目记忆。" forget={forget} />
             {data.personalMemoryModelNote && <p className="n1e-note">{data.personalMemoryModelNote}</p>}</>
           : <p className="n1e-note">{data.personalMemoryModelNote || "当前记忆库尚未区分项目内个人记忆与全员共享记忆，项目内记忆统一归入上方共享记忆展示"}</p>}
       </div>

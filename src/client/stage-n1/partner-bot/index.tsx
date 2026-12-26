@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { N1BotDetail, N1BotMemoryItem, N1BotSummary, StageN1BotPageProps } from "../../../shared/stage-n1-contracts.ts";
 import type { BotEnhancementsClient } from "../../../shared/n1-bot-overview-contract.ts";
-import { Avatar, Icon, Identity, MemoryPanel, Sessions, Skills, type ProfileDraft } from "./sections.tsx";
+import { Avatar, Icon, Identity, Sessions, Skills, type ProfileDraft } from "./sections.tsx";
 import { partnerStyles } from "./styles.ts";
 import { createBotEnhancementsClient } from "./bot-enhancements-client.ts";
 import { BotFunctionsSection } from "./function-lifecycle.tsx";
@@ -176,16 +176,16 @@ function Partner({ client, openSession, botId, enhancementsClient, draft, onDraf
     </div>
     <div className="n1b-work">
       <Skills skills={bot.skills} />
-      <MemoryPanel bot={bot} disabled={disabled} forgetting={pending === "memory"}
-        forget={memory => commit("memory", async () => {
-          await client.forgetBotMemory(botId, memory.id);
-          const keep = (item: N1BotMemoryItem) => item.id !== memory.id;
-          return { ...bot, longTermMemories: bot.longTermMemories.filter(keep), projectMemories: bot.projectMemories.filter(keep) };
-        })} />
       <Sessions sessions={bot.activeSessions} openSession={openSession} />
     </div>
     <div className="n1b-enhance">
-      <MemoryBucketsSection botId={botId} client={enhancementsClient} />
+      <MemoryBucketsSection botId={botId} client={enhancementsClient}
+        onForgetMemory={memoryId => commit("memory", async () => {
+          await client.forgetBotMemory(botId, memoryId);
+          const keep = (item: N1BotMemoryItem) => item.id !== memoryId;
+          return { ...bot, longTermMemories: bot.longTermMemories.filter(keep), projectMemories: bot.projectMemories.filter(keep) };
+        })}
+        onMemoryChanged={() => setNotice("已遗忘这条记忆")} />
       <BotFunctionsSection botId={botId} client={enhancementsClient} />
     </div>
   </div>;
