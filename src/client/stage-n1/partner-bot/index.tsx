@@ -1,7 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { N1BotDetail, N1BotMemoryItem, N1BotSummary, StageN1BotPageProps } from "../../../shared/stage-n1-contracts.ts";
+import type { BotEnhancementsClient } from "../../../shared/n1-bot-overview-contract.ts";
 import { Avatar, Icon, Identity, MemoryPanel, Sessions, Skills, type ProfileDraft } from "./sections.tsx";
 import { partnerStyles } from "./styles.ts";
+import { createBotEnhancementsClient } from "./bot-enhancements-client.ts";
+import { BotFunctionsSection } from "./function-lifecycle.tsx";
+import { MemoryBucketsSection } from "./memory-buckets.tsx";
 
 // Keep the last successful read during revalidation, never across identities.
 function useResource<T>(read: () => Promise<T>) {
@@ -39,8 +43,12 @@ function matches(bot: Pick<N1BotSummary, "name" | "tagline">, query: string) {
   return bot.name.toLowerCase().includes(query) || bot.tagline.toLowerCase().includes(query);
 }
 
-export function PartnerBotPage(props: StageN1BotPageProps) {
+export type PartnerBotPageProps = StageN1BotPageProps & { enhancementsClient?: BotEnhancementsClient };
+
+export function PartnerBotPage(props: PartnerBotPageProps) {
   const { client } = props;
+  const [fallbackEnhancements] = useState(() => createBotEnhancementsClient());
+  const enhancementsClient = props.enhancementsClient ?? fallbackEnhancements;
   const list = useResource(useCallback(() => client.listBotSummaries(), [client]));
   const [selection, select] = useState<string>();
   const [search, setSearch] = useState("");
@@ -98,7 +106,7 @@ export function PartnerBotPage(props: StageN1BotPageProps) {
           </button>)}
         </div>
       </aside>
-      {active ? <Partner key={active.botId} {...props} botId={active.botId}
+      {active ? <Partner key={active.botId} {...props} enhancementsClient={enhancementsClient} botId={active.botId}
         draft={drafts.get(active.botId)} onDraft={draft => changeDraft(active.botId, draft)}
         onWriting={setWriting} onCommit={committed} /> :
         <div className="n1b-blank">
@@ -110,13 +118,14 @@ export function PartnerBotPage(props: StageN1BotPageProps) {
 
 type PartnerProps = StageN1BotPageProps & {
   botId: string;
+  enhancementsClient: BotEnhancementsClient;
   draft?: ProfileDraft;
   onDraft: (draft?: ProfileDraft) => void;
   onWriting: (writing: boolean) => void;
   onCommit: (detail: N1BotDetail) => void;
 };
 
-function Partner({ client, openSession, botId, draft, onDraft, onWriting, onCommit }: PartnerProps) {
+function Partner({ client, openSession, botId, enhancementsClient, draft, onDraft, onWriting, onCommit }: PartnerProps) {
   const detail = useResource(useCallback(async () => {
     const result = await client.getBotDetail(botId);
     if (result.botId !== botId) throw new Error("伙伴资料不匹配");
@@ -174,6 +183,10 @@ function Partner({ client, openSession, botId, draft, onDraft, onWriting, onComm
           return { ...bot, longTermMemories: bot.longTermMemories.filter(keep), projectMemories: bot.projectMemories.filter(keep) };
         })} />
       <Sessions sessions={bot.activeSessions} openSession={openSession} />
+    </div>
+    <div className="n1b-enhance">
+      <MemoryBucketsSection botId={botId} client={enhancementsClient} />
+      <BotFunctionsSection botId={botId} client={enhancementsClient} />
     </div>
   </div>;
 }

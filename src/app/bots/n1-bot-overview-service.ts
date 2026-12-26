@@ -12,6 +12,11 @@ import type { ProjectMembershipView } from "../../domain/project-governance.ts";
 import type { MemoryEntryView } from "../../domain/vault-push.ts";
 import type { DomainResult } from "../../domain/types.ts";
 import type { SqlDatabase } from "../../storage/sqlite-engine.ts";
+import type {
+  N1BotMemoryBucketGroup,
+  N1BotMemoryBucketItem,
+  N1BotMemoryBuckets,
+} from "../../shared/n1-bot-overview-contract.ts";
 
 export class N1BotError extends Error {
   readonly code: string;
@@ -58,6 +63,12 @@ function kindLabel(kind: string): string {
   };
   return labels[kind] ?? (kind || "记忆");
 }
+
+const ROLE_TITLES: Record<string, string> = {
+  pm: "项目经理",
+  leader: "工作线负责人",
+  worker: "执行成员",
+};
 
 function taglineFor(bot: BotDetailView): string {
   return safe(bot.currentVersion?.whenText || bot.currentVersion?.expectedText || bot.currentVersion?.promptText || bot.name, 160);
@@ -113,14 +124,113 @@ export class N1BotOverviewService implements BotPageApiClient {
           sessionUid: session.sessionUid,
           hostSessionId: session.sessionId || null,
           sessionTitle: safe(session.title || session.sessionUid, 160),
-          roleTitle: safe(member?.title || (member?.role === "pm" ? "项目负责人" : member?.role === "worker" ? "执行成员" : ""), 120),
+          roleTitle: ROLE_TITLES[member?.role ?? ""] ?? "",
           status: session.status,
         } satisfies N1BotActiveSession;
       });
   }
 
-  private projectMemories(): MemoryEntryView[] {
-    return [...unwrap(this.engine.listMemories({ scopeKind: "project", limit: 200 }))];
+  private projectMemoryScan(): { memories: MemoryEntryView[]; truncated: boolean } {
+    const kinds = ["fact", "rule", "lesson", "procedure", "episode", "identity", "artifact", "preference"] as const;
+    const byId = new Map<string, MemoryEntryView>();
+    let truncated = false;
+    for (const kind of kinds) {
+      const res = this.engine.listMemories({ scopeKind: "project", kind, limit: 200 });
+      if (res.ok) {
+        if (res.data.length >= 200) truncated = true;
+        for (const memory of res.data) byId.set(memory.entryId, memory);
+      }
+    }
+    const all = this.engine.listMemories({ scopeKind: "project", limit: 200 });
+    if (all.ok) {
+      if (all.data.length >= 200) truncated = true;
+      for (const memory of all.data) byId.set(memory.entryId, memory);
+    }
+    return { memories: [...byId.values()], truncated };
+  }
+
+  private projectMemoryCandidates(): MemoryEntryView[] {
+    return this.projectMemoryScan().memories;
+  }
+
+  /** 该 BOT 实际参与（有活跃岗位席位）的项目 ID 集：同时看 listProjects 与它自己的会话，再按活跃 membership 核验。 */
+  private botProjectIds(botId: string): Set<string> {
+    const candidates = new Set<string>();
+    try {
+      if (typeof this.engine.listProjects === "function") {
+        const listed = this.engine.listProjects();
+        if (listed.ok) for (const project of listed.data) candidates.add(project.projectId);
+      }
+    } catch {
+      /* older ports without listProjects: fall through to session-derived projects */
+    }
+    try {
+      const sessions = this.engine.listSessionsByBot(botId);
+      if (sessions.ok) for (const session of sessions.data) if (session.projectId) candidates.add(session.projectId);
+    } catch {
+      /* best effort */
+    }
+    const active = new Set<string>();
+    for (const projectId of candidates) {
+      try {
+        const memberships = this.engine.listProjectMemberships(projectId, { includeInactive: false });
+        if (memberships.ok && memberships.data.some((item) => item.botId === botId && item.status === "active")) {
+          active.add(projectId);
+        }
+      } catch {
+        /* skip unreadable project */
+      }
+    }
+    return active;
+  }
+
+  private bucketItem(memory: MemoryEntryView): N1BotMemoryBucketItem {
+    return {
+      entryId: memory.entryId,
+      title: safe(memory.title, 200),
+      excerpt: safe(memory.body, 240),
+      kind: memory.kind,
+      kindLabel: kindLabel(memory.kind),
+      updatedAt: memory.updatedAt,
+      pinned: memory.tags.some((tag) => tag.toLowerCase() === "pinned" || tag === "置顶"),
+    };
+  }
+
+  private bucketGroups(ids: ReadonlySet<string>, memories: readonly MemoryEntryView[]): N1BotMemoryBucketGroup[] {
+    const groups = new Map<string, { projectId: string; projectName: string; items: N1BotMemoryBucketItem[] }>();
+    for (const projectId of ids) {
+      groups.set(projectId, { projectId, projectName: this.projectName(projectId) ?? projectId, items: [] });
+    }
+    for (const memory of memories) {
+      const group = groups.get(memory.scopeId);
+      if (group) group.items.push(this.bucketItem(memory));
+    }
+    return [...groups.values()];
+  }
+
+  /**
+   * 三类记忆分桶：① 自身长期记忆 ② 参与项目的共享记忆 ③ 在该项目中的个人记忆。
+   * 当前存储没有可分辨「项目内个人记忆 vs 全员共享」的字段（visibility 恒为 'scope' 且无 setter，
+   * created_by 只是作者不是归属）→ projectPersonal 各桶 items 恒为 []、personalMemoryModelSupported=false，
+   * projectShared 收回该 BOT 活跃项目里的全部 scope_kind='project' 记忆（人类写与 BOT 写都算）。
+   */
+  async getBotMemoryBuckets(botId: string): Promise<N1BotMemoryBuckets> {
+    const id = clean(botId);
+    if (!id) throw new N1BotError("INVALID_BOT_ID", "BOT 标识不能为空", 400);
+    unwrap(this.engine.getBotDetail(id));
+    const ids = this.botProjectIds(id);
+    const scan = this.projectMemoryScan();
+    const projectShared = scan.memories.filter((memory) => ids.has(memory.scopeId));
+    return {
+      botId: id,
+      longTerm: unwrap(this.engine.listBotSharedMemories(id, 200)).map((memory) => this.bucketItem(memory)),
+      projectShared: this.bucketGroups(ids, projectShared),
+      projectPersonal: this.bucketGroups(ids, []),
+      personalMemoryModelSupported: false,
+      personalMemoryModelNote: "当前记忆库尚未区分项目内个人记忆与全员共享记忆，项目内记忆统一归入上方共享记忆展示",
+      truncated: scan.truncated,
+      countNote: "统计口径：listMemories(scopeKind='project') 按 8 个 kind 各 200 条 + 全量 200 条按 entryId 去重，再只保留该 BOT 活跃参与项目的 scopeId 记录（引擎不支持 scopeId 过滤）；truncated=true 表示有查询达到 200 条上限，可能未覆盖全部。",
+    };
   }
 
   private skills(bot: BotDetailView): N1BotSkillItem[] {
@@ -152,18 +262,20 @@ export class N1BotOverviewService implements BotPageApiClient {
 
   private summary(bot: BotDetailView, projectMemories: readonly MemoryEntryView[]): N1BotSummary {
     const ownMemories = unwrap(this.engine.listBotSharedMemories(bot.botId, 200));
+    const ids = this.botProjectIds(bot.botId);
+    const scoped = projectMemories.filter((memory) => ids.has(memory.scopeId));
     return {
       botId: bot.botId,
       name: safe(bot.name, 160),
       tagline: taglineFor(bot),
       avatarUrl: bot.personaRef && /^(?:https?:|data:image\/)/i.test(bot.personaRef) ? bot.personaRef : null,
       skillCount: bot.mountedFunctions.length,
-      memoryCount: ownMemories.length + projectMemories.length,
+      memoryCount: ownMemories.length + scoped.length,
     };
   }
 
   async listBotSummaries(): Promise<N1BotSummary[]> {
-    const projectMemories = this.projectMemories();
+    const projectMemories = this.projectMemoryCandidates();
     return this.bots().map((bot) => this.summary(bot, projectMemories));
   }
 
@@ -176,7 +288,8 @@ export class N1BotOverviewService implements BotPageApiClient {
   private readDetail(id: string, acceptedBio?: string): N1BotDetail {
     const bot = unwrap(this.engine.getBotDetail(id));
     const ownMemories = [...unwrap(this.engine.listBotSharedMemories(id, 200))];
-    const projectMemories = this.projectMemories();
+    const ids = this.botProjectIds(id);
+    const projectMemories = this.projectMemoryScan().memories.filter((memory) => ids.has(memory.scopeId));
     const version = bot.currentVersion;
     // Older ports can acknowledge the update without projecting spec fields in their detail view.
     const description = version && "profileBio" in version && typeof version.profileBio === "string"
