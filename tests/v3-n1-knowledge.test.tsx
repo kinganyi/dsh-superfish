@@ -35,7 +35,7 @@ function fixture() {
     row('skill:j', '混音', { category: '职能' }),
   ];
   let nodes: N1GraphNode[] = items.map((item, i) => ({
-    id: `node-${i}`, readerRef: item.id, title: item.title, subtitle: item.category, side: item.side,
+    id: i === 3 ? 'proposal:p1' : `node-${i}`, readerRef: item.id, title: item.title, subtitle: item.category, side: item.side,
     kind: item.side === 'knowledge' ? 'doc' : i === 4 ? 'skill' : 'memory', tags: i === 3 ? ['录音师'] : [],
     preview: `摘自${item.title}`, layer: ([1, 3, 1, 2, 3] as const)[i], pendingCheck: i === 3,
     clusterKey: item.directory,
@@ -45,7 +45,7 @@ function fixture() {
     edges: [
       { id: 'a', side: 'knowledge', from: 'node-0', to: 'node-1' },
       { id: 'b', side: 'memory', from: 'node-2', to: 'node-0' },
-      { id: 'c', side: 'knowledge', from: 'node-1', to: 'node-3' },
+      { id: 'c', side: 'knowledge', from: 'node-1', to: 'proposal:p1' },
     ],
   });
   const client = {
@@ -152,7 +152,7 @@ describe('双图谱与核对', () => {
     expect(screen.getByText('摘自剪辑稿')).toBeTruthy();
     await act(async () => { click(label); });
     expect(button('待核对 0')).toBeTruthy();
-    expect(f.client.reviewMemoryItem).toHaveBeenCalledWith({ memoryId: 'node-3', action });
+    expect(f.client.reviewMemoryItem).toHaveBeenCalledWith({ memoryId: 'proposal:p1', action });
     expect(f.client.getKnowledgeGraph).toHaveBeenCalledTimes(2);
     expect(screen.queryByRole('button', { name: '采纳' })).toBeNull();
   });
@@ -241,6 +241,38 @@ describe('查阅与出处', () => {
     expect(within(await article('镜头清单')).getByText('笔记 · v3')).toBeTruthy();
     click(/镜头清单.*v3/);
     expect(within(await article('镜头清单')).getByText('先拍空镜。')).toBeTruthy();
+  });
+
+  it('第一次保存后的新版本基线用于第二次编辑，不回退旧版本', async () => {
+    const f = await readFirst(); click('编辑'); let text = screen.getByRole('textbox', { name: '编辑正文' });
+    fireEvent.change(text, { target: { value: '第一版改动' } }); click('保存'); await screen.findByText('第一版改动');
+    expect(f.client.updateReaderDocument).toHaveBeenNthCalledWith(1, 'doc:a', '第一版改动', { version: 2, sha256: BASE_SHA });
+    click('编辑'); text = screen.getByRole('textbox', { name: '编辑正文' });
+    fireEvent.change(text, { target: { value: '第二版改动' } }); click('保存'); await screen.findByText('第二版改动');
+    expect(f.client.updateReaderDocument).toHaveBeenNthCalledWith(2, 'doc:a', '第二版改动', { version: 3, sha256: NEXT_SHA });
+  });
+
+  it('保存遇 409 冲突保留编辑草稿并显示冲突提示', async () => {
+    const f = await readFirst();
+    f.client.updateReaderDocument.mockRejectedValueOnce(new Error('文档已被其他地方修改，请刷新后重新编辑'));
+    click('编辑'); const text = screen.getByRole('textbox', { name: '编辑正文' });
+    fireEvent.change(text, { target: { value: '冲突里的草稿' } }); click('保存');
+    expect(await screen.findByText('文档已被其他地方修改，请刷新后重新编辑')).toBeTruthy();
+    expect((screen.getByRole('textbox', { name: '编辑正文' }) as HTMLTextAreaElement).value).toBe('冲突里的草稿');
+    expect(f.client.updateReaderDocument).toHaveBeenCalledTimes(1);
+  });
+
+  it('编辑未保存期间左栏目录与条目的切换被锁住并提示', async () => {
+    const f = await readFirst(); click('编辑'); const text = screen.getByRole('textbox', { name: '编辑正文' });
+    fireEvent.change(text, { target: { value: '未保存草稿' } });
+    const calls = f.client.getReaderItem.mock.calls.length;
+    const rows = document.querySelector('.n1k-rows') as HTMLElement;
+    fireEvent.click(within(rows).getByRole('button', { name: /剪辑稿/ }));
+    expect(screen.getByText('当前有未保存的修改，请先保存或取消编辑')).toBeTruthy();
+    expect(f.client.getReaderItem.mock.calls.length).toBe(calls);
+    expect((screen.getByRole('textbox', { name: '编辑正文' }) as HTMLTextAreaElement).value).toBe('未保存草稿');
+    fireEvent.change(screen.getByLabelText('目录筛选'), { target: { value: '交接' } });
+    expect(screen.getByRole('textbox', { name: '编辑正文' })).toBeTruthy();
   });
 
   it('移入回收站需二次确认，完成后重新展示剩余文档', async () => {

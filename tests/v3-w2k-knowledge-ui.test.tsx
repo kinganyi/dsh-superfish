@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import KnowledgePage from '../src/client/stage-n1/knowledge/index.tsx';
+import { Corpus } from '../src/client/stage-n1/knowledge/Corpus.tsx';
 import { CorpusReader } from '../src/client/stage-n1/knowledge/CorpusReader.tsx';
 
 vi.mock('../src/client/stage-n1/knowledge/assets/pelagic.ts', () => ({ pelagic: 'pelagic.webp' }));
@@ -13,6 +14,10 @@ const EMPTY_TREE = {
   tags: [], scopeKinds: [], statuses: [],
 };
 const EMPTY_FACETS = { projects: [], hosts: [], bots: [], volumes: [], warnings: [] };
+const corpusSessionOf = (id: string, title: string) => ({
+  host: 'dsh', sessionId: id, volumeId: 'v1', sessionUid: null, title, workspace: '', projectId: 'p1',
+  botId: null, botName: null, lastEventAt: null, segmentCount: 1,
+});
 
 function baseClient(overrides: Record<string, unknown> = {}) {
   const client: Record<string, any> = {
@@ -155,9 +160,9 @@ describe('查阅：全量目录树与治理', () => {
     await waitFor(() => expect(document.querySelector('[data-tree-path="资料/子目录"]')).toBeTruthy());
     expect(document.querySelector('[data-tree-path="资料/子目录/深层"]')).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: '收起 资料' }));
-    expect(document.querySelector('[data-tree-path="资料/子目录"]')).toBeNull();
+    await waitFor(() => expect(document.querySelector('[data-tree-path="资料/子目录"]')).toBeNull());
     fireEvent.click(screen.getByRole('button', { name: '展开 资料' }));
-    expect(document.querySelector('[data-tree-path="资料/子目录"]')).toBeTruthy();
+    await waitFor(() => expect(document.querySelector('[data-tree-path="资料/子目录"]')).toBeTruthy());
     fireEvent.click(document.querySelector('[data-tree-path="资料/子目录"]') as HTMLElement);
     await waitFor(() => expect(client.listReaderItems).toHaveBeenLastCalledWith(expect.objectContaining({ directory: '资料/子目录' })));
     await screen.findByRole('button', { name: /子目录文档/ });
@@ -363,5 +368,221 @@ describe('语料联动回执', () => {
     fireEvent.change(screen.getByLabelText('文档固定路径或链接'), { target: { value: 'https://nope.example' } });
     fireEvent.click(screen.getByRole('button', { name: '提交资料' }));
     expect(await screen.findByText('位置必须来自原话')).toBeTruthy();
+  });
+});
+
+describe('语料列表：游标分页与竞态（复审）', () => {
+  it('游标翻页按会话键去重，nextCursor 归空后不再加载更多', async () => {
+    const a = corpusSessionOf('s1', '会话一'), b = corpusSessionOf('s2', '会话二'), c = corpusSessionOf('s3', '会话三');
+    const client = baseClient({
+      listCorpusSessions: vi.fn(async (input: any) => input?.cursor === 'cur1'
+        ? { items: [b, c], nextCursor: undefined, warnings: [] }
+        : { items: [a, b], nextCursor: 'cur1', warnings: [] }),
+    });
+    render(<Corpus client={client as never} openSession={vi.fn()} />);
+    await screen.findByText('会话一');
+    expect(document.querySelectorAll('.n1k-ccard').length).toBe(2);
+    fireEvent.click(screen.getByRole('button', { name: '加载更多' }));
+    await screen.findByText('会话三');
+    expect(document.querySelectorAll('.n1k-ccard').length).toBe(3);
+    expect(client.listCorpusSessions.mock.calls[1][0].cursor).toBe('cur1');
+    expect(screen.queryByRole('button', { name: '加载更多' })).toBeNull();
+    expect(screen.getByText('已加载全部匹配结果')).toBeTruthy();
+    expect(client.listCorpusSessions).toHaveBeenCalledTimes(2);
+  });
+  it('修改左侧筛选后从第一页重拉且不带旧游标，旧列表被替换', async () => {
+    const a = corpusSessionOf('s1', '筛选前会话'), b = corpusSessionOf('s2', '翻页会话'), c = corpusSessionOf('s3', '筛选后的会话');
+    const client = baseClient({
+      getCorpusFacets: vi.fn(async () => ({ ...EMPTY_FACETS, projects: [{ id: 'p1', name: '甲项目' }] })),
+      listCorpusSessions: vi.fn(async (input: any) => {
+        if (input?.projectId === 'p1') return { items: [c], nextCursor: null, warnings: [] };
+        if (input?.cursor === 'cur1') return { items: [b], nextCursor: null, warnings: [] };
+        return { items: [a], nextCursor: 'cur1', warnings: [] };
+      }),
+    });
+    render(<Corpus client={client as never} openSession={vi.fn()} />);
+    await screen.findByText('筛选前会话');
+    fireEvent.click(screen.getByRole('button', { name: '加载更多' }));
+    await screen.findByText('翻页会话');
+    await screen.findByRole('option', { name: '甲项目' });
+    fireEvent.change(screen.getByLabelText('项目筛选'), { target: { value: 'p1' } });
+    await screen.findByText('筛选后的会话');
+    const last = client.listCorpusSessions.mock.calls.at(-1)![0];
+    expect(last.projectId).toBe('p1');
+    expect(last.cursor).toBeUndefined();
+    expect(screen.queryByText('筛选前会话')).toBeNull();
+    expect(screen.queryByText('翻页会话')).toBeNull();
+  });
+  it('慢的旧搜索响应晚到不覆盖新搜索结果', async () => {
+    const base = corpusSessionOf('s1', '旧搜索会话');
+    const fresh = corpusSessionOf('s2', '新搜索会话');
+    let oldResolve!: (v: any) => void;
+    const oldPage = new Promise<any>(resolve => { oldResolve = resolve; });
+    const client = baseClient({
+      searchCorpus: vi.fn((input: any) => input.q === '旧词' ? oldPage
+        : Promise.resolve({ items: [{ ...fresh, hitCount: 1, hits: [] }], nextCursor: null, warnings: [] })),
+    });
+    render(<Corpus client={client as never} openSession={vi.fn()} />);
+    await waitFor(() => expect(client.listCorpusSessions).toHaveBeenCalled());
+    const input = screen.getByRole('searchbox', { name: '搜索语料原话' });
+    fireEvent.change(input, { target: { value: '旧词' } }); fireEvent.keyDown(input, { key: 'Enter' });
+    await waitFor(() => expect(client.searchCorpus).toHaveBeenCalledTimes(1));
+    fireEvent.change(input, { target: { value: '新词' } }); fireEvent.keyDown(input, { key: 'Enter' });
+    await waitFor(() => expect(client.searchCorpus).toHaveBeenCalledTimes(2));
+    await screen.findByText('新搜索会话');
+    await act(async () => { oldResolve({ items: [{ ...base, hitCount: 1, hits: [] }], nextCursor: null, warnings: [] }); await oldPage; });
+    expect(screen.queryByText('旧搜索会话')).toBeNull();
+    expect(screen.getByText('新搜索会话')).toBeTruthy();
+  });
+  it('慢的旧会话正文晚到不覆盖新选中会话的正文', async () => {
+    const old = corpusSessionOf('s-old', '旧会话卡片'), fresh = corpusSessionOf('s-new', '新会话卡片');
+    let oldResolve!: (v: any) => void;
+    const oldPage = new Promise<any>(resolve => { oldResolve = resolve; });
+    const client = baseClient({
+      listCorpusSessions: vi.fn(async () => ({ items: [old, fresh], nextCursor: null, warnings: [] })),
+      getCorpusTranscript: vi.fn((input: any) => input.sessionId === 's-old' ? oldPage : Promise.resolve({
+        session: fresh, segments: [{ id: 1, loc: 'l1', role: 'user', recordKind: 'dialogue', occurredAt: '', text: '新会话的正文', truncated: false }],
+        hasMoreBefore: false, hasMoreAfter: false,
+      })),
+    });
+    render(<Corpus client={client as never} openSession={vi.fn()} />);
+    await screen.findByText('旧会话卡片');
+    fireEvent.click(screen.getByRole('button', { name: /旧会话卡片/ }));
+    await waitFor(() => expect(client.getCorpusTranscript).toHaveBeenCalledTimes(1));
+    fireEvent.click(screen.getByRole('button', { name: /新会话卡片/ }));
+    await screen.findByText('新会话的正文');
+    await act(async () => { oldResolve({ session: old, segments: [{ id: 2, loc: 'l2', role: 'user', recordKind: 'dialogue', occurredAt: '', text: '旧会话的正文', truncated: false }], hasMoreBefore: false, hasMoreAfter: false }); await oldPage; });
+    expect(screen.queryByText('旧会话的正文')).toBeNull();
+    expect(screen.getByText('新会话的正文')).toBeTruthy();
+  });
+});
+
+describe('语料详情失败可重试（复审）', () => {
+  it('工具段与普通截断段展开失败均显示错误并可重试', async () => {
+    const session = corpusSessionOf('s1', '详情重试');
+    const seg50 = { id: 50, loc: 'l50', role: 'user', recordKind: 'dialogue', occurredAt: '', text: '截断的原文', truncated: true };
+    const seg51 = { id: 51, loc: 'l51', role: 'assistant', recordKind: 'tool_summary', occurredAt: '', text: '工具摘要原文', truncated: false, toolName: '终端', toolStatus: '失败', collapsed: true };
+    let n50 = 0, n51 = 0;
+    const client = baseClient({
+      getCorpusTranscript: vi.fn(async () => ({ session, segments: [seg50, seg51], hasMoreBefore: false, hasMoreAfter: false })),
+      getCorpusSegment: vi.fn(async (input: any) => {
+        if (input.segmentId === 50) { n50++; if (n50 === 1) throw new Error('普通段详情失败'); return { ...seg50, text: '普通段完整正文' }; }
+        if (input.segmentId === 51) { n51++; if (n51 === 1) throw new Error('工具详情失败'); return { ...seg51, text: '工具段完整正文' }; }
+        throw new Error('未知段');
+      }),
+    });
+    render(<CorpusReader client={client as never} openSession={vi.fn()} selection={{ ref: { host: 'dsh', sessionId: 's1', volumeId: 'v1' } }} />);
+    await screen.findByText('截断的原文');
+    fireEvent.click(screen.getByRole('button', { name: '展开完整段' }));
+    await screen.findByText('普通段详情失败');
+    const alert50 = screen.getByRole('alert');
+    fireEvent.click(within(alert50).getByRole('button', { name: '重试' }));
+    await screen.findByText('普通段完整正文');
+    fireEvent.click(document.querySelector('.n1k-ctoolrow') as HTMLElement);
+    await screen.findByText('工具详情失败');
+    const alert51 = screen.getByRole('alert');
+    fireEvent.click(within(alert51).getByRole('button', { name: '重试' }));
+    await screen.findByText('工具段完整正文');
+  });
+});
+
+describe('待核对提案核对入口（复审 P1）', () => {
+  it('普通 mem 正式记忆没有核对按钮；proposal 待核对条目才有并可提交', async () => {
+    const mem = { ...DOC_BASE, id: 'mem:m1', title: '正式记忆', directory: '记忆', side: 'memory' as const, category: '约定', canEdit: false, version: undefined, sha256: undefined };
+    const proposal = { ...mem, id: 'proposal:p1', title: '待核对提案', category: '待核对记忆', status: 'proposed' };
+    const entries = [
+      { id: mem.id, title: mem.title, directory: '记忆', tags: [], category: 'memory', status: 'active', updatedAt: '2026-12-20' },
+      { id: proposal.id, title: proposal.title, directory: '记忆', tags: [], category: 'memory', status: 'proposed', updatedAt: '2026-12-20' },
+    ];
+    const client = baseClient({
+      getKnowledgeTree: vi.fn(async () => ({ nodes: [{ path: '记忆', name: '记忆', docCount: 2, itemIds: [mem.id, proposal.id], children: [] }],
+        items: entries, stats: { all: 2, vault: 0, feishu: 0, memory: 2, function: 0 }, tags: [], scopeKinds: [], statuses: [] })),
+      listReaderItems: vi.fn(async () => [mem, proposal]),
+      getReaderItem: vi.fn(async (id: string) => id === 'proposal:p1' ? proposal : mem),
+    });
+    render(<KnowledgePage client={client as never} openSession={vi.fn()} />);
+    await screen.findByText('还没有知识文档');
+    fireEvent.click(screen.getByRole('button', { name: '查阅' }));
+    await screen.findByRole('article', { name: '正式记忆' });
+    expect(screen.queryByRole('button', { name: '核对通过' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '驳回' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: /待核对提案/ }));
+    await screen.findByRole('article', { name: '待核对提案' });
+    fireEvent.click(screen.getByRole('button', { name: '核对通过' }));
+    await waitFor(() => expect(client.reviewMemoryItem).toHaveBeenCalledWith({ memoryId: 'proposal:p1', action: 'approve' }));
+    await waitFor(() => expect((screen.getByRole('button', { name: '驳回' }) as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(screen.getByRole('button', { name: '驳回' }));
+    await waitFor(() => expect(client.reviewMemoryItem).toHaveBeenLastCalledWith({ memoryId: 'proposal:p1', action: 'reject' }));
+  });
+});
+
+describe('语料阅读器复审：请求归属·滚动快照·锚点定位', () => {
+  const seg = (id: number, text: string) => ({ id, loc: `l${id}`, role: 'user', recordKind: 'dialogue', occurredAt: '', text, truncated: false });
+  it('旧摘录提交迟到时不关闭新会话表单、不写新回执', async () => {
+    const one = corpusSessionOf('s-one', '会话一'), two = corpusSessionOf('s-two', '会话二');
+    let resolveOld!: (v: any) => void;
+    const oldCall = new Promise<any>(resolve => { resolveOld = resolve; });
+    const client = baseClient({
+      getCorpusTranscript: vi.fn(async (input: any) => ({ session: input.sessionId === 's-one' ? one : two,
+        segments: [seg(7, input.sessionId === 's-one' ? '原话一' : '新原话')], hasMoreBefore: false, hasMoreAfter: false })),
+      excerptCorpusToMemory: vi.fn(() => oldCall),
+    });
+    const view = render(<CorpusReader client={client as never} openSession={vi.fn()} selection={{ ref: { host: 'dsh', sessionId: 's-one', volumeId: 'v1' } }} />);
+    await screen.findByText('原话一');
+    fireEvent.click(screen.getByRole('button', { name: '摘录为记忆' }));
+    fireEvent.click(screen.getByRole('button', { name: '提交摘录' }));
+    await waitFor(() => expect(client.excerptCorpusToMemory).toHaveBeenCalled());
+    view.rerender(<CorpusReader client={client as never} openSession={vi.fn()} selection={{ ref: { host: 'dsh', sessionId: 's-two', volumeId: 'v1' } }} />);
+    await screen.findByText('新原话');
+    fireEvent.click(screen.getByRole('button', { name: '摘录为记忆' }));
+    expect(screen.getByLabelText('摘录内容')).toBeTruthy();
+    await act(async () => { resolveOld({ memoryId: 'm-old', status: 'pending' }); await oldCall; });
+    expect(screen.queryByText('已提交记忆准入，待核对后生效')).toBeNull();
+    expect(screen.getByLabelText('摘录内容')).toBeTruthy();
+  });
+  it('向上前插的滚动快照不被先完成的向后追加消费', async () => {
+    const session = corpusSessionOf('s-scroll', '滚动会话');
+    let beforeResolve!: (v: any) => void; let afterResolve!: (v: any) => void;
+    const client = baseClient({
+      getCorpusTranscript: vi.fn((input: any) => {
+        if (input.before === 100) return new Promise(resolve => { beforeResolve = resolve; });
+        if (input.after === 102) return new Promise(resolve => { afterResolve = resolve; });
+        return Promise.resolve({ session, segments: [seg(100, '段100'), seg(101, '段101'), seg(102, '段102')], hasMoreBefore: true, hasMoreAfter: true });
+      }),
+    });
+    render(<CorpusReader client={client as never} openSession={vi.fn()} selection={{ ref: { host: 'dsh', sessionId: 's-scroll', volumeId: 'v1' } }} />);
+    await screen.findByText('段100');
+    const scroller = document.querySelector('.n1k-cscroll') as HTMLElement;
+    let h = 1000; let top = 100;
+    Object.defineProperty(scroller, 'scrollHeight', { configurable: true, get: () => h });
+    Object.defineProperty(scroller, 'scrollTop', { configurable: true, get: () => top, set: (v: number) => { top = v; } });
+    fireEvent.click(screen.getByRole('button', { name: /加载更早的对话/ }));
+    await waitFor(() => expect(beforeResolve).toBeTruthy());
+    fireEvent.click(screen.getByRole('button', { name: /加载更新内容/ }));
+    await waitFor(() => expect(afterResolve).toBeTruthy());
+    h = 1200;
+    await act(async () => { afterResolve({ session, segments: [seg(102, '段102'), seg(103, '段103')], hasMoreBefore: false, hasMoreAfter: false }); });
+    expect(top).toBe(100);
+    h = 1400;
+    await act(async () => { beforeResolve({ session, segments: [seg(99, '段99'), seg(100, '段100')], hasMoreBefore: false, hasMoreAfter: false }); });
+    expect(top).toBe(500);
+  });
+  it('带 anchorSegmentId 打开时把锚点段滚动到视野中央且只滚一次', async () => {
+    const session = corpusSessionOf('s-anchor', '锚点会话');
+    const scrollIntoView = vi.fn();
+    const original = (Element.prototype as any).scrollIntoView;
+    (Element.prototype as any).scrollIntoView = scrollIntoView;
+    try {
+      const client = baseClient({
+        getCorpusTranscript: vi.fn(async () => ({ session, segments: [seg(100, '段100'), seg(101, '段101'), seg(102, '段102')], hasMoreBefore: true, hasMoreAfter: false })),
+      });
+      render(<CorpusReader client={client as never} openSession={vi.fn()} selection={{ ref: { host: 'dsh', sessionId: 's-anchor', volumeId: 'v1' }, anchorSegmentId: 102 }} />);
+      await screen.findByText('段102');
+      await waitFor(() => expect(scrollIntoView).toHaveBeenCalledWith({ block: 'center' }));
+      expect(scrollIntoView.mock.instances[0]?.dataset?.segmentId).toBe('102');
+      fireEvent.click(screen.getByRole('button', { name: /加载更早的对话/ }));
+      await waitFor(() => expect(client.getCorpusTranscript).toHaveBeenCalledTimes(2));
+      expect(scrollIntoView).toHaveBeenCalledTimes(1);
+    } finally { (Element.prototype as any).scrollIntoView = original; }
   });
 });
