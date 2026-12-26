@@ -65,6 +65,7 @@ export interface HomeOverview {
 }
 
 export interface InlineGrantCardView {
+  readonly receiptId?: string | null;
   readonly cardId: string;
   readonly turnId: string;
   readonly status: string;
@@ -91,6 +92,7 @@ export interface ChatMessageView {
 }
 
 export interface ChatTurnView {
+  readonly state?: string;
   readonly turnId: string;
   readonly userText: string;
   readonly createdAt: string;
@@ -100,6 +102,9 @@ export interface ChatTurnView {
 }
 
 export interface HomeChatView {
+  readonly state?: string;
+  readonly growthError?: string;
+  readonly proposal?: ProposalView;
   readonly turnId: string | null;
   readonly messages: ChatMessageView[];
   readonly turns: ChatTurnView[];
@@ -144,3 +149,6 @@ export interface OwnerAttribution {
   readonly recordedBy: string;
   readonly delegationRef: string;
 }
+
+/** Injected by the host. An attribution from the request body is not evidence. */
+export type HomeOwnerGuard = (owner: OwnerAttribution) => boolean;

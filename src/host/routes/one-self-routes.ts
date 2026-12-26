@@ -32,6 +32,8 @@ import { tryHandleKbIngestRoute } from "./kb-ingest-routes.ts";
 export { ensureSelfAndOnboardingSchema } from "../../storage/onboarding-store.ts";
 
 export const SAMPLE3_API_PREFIX = "/superfish/api/v3";
+const seededPreview = new WeakMap<SqlDatabase, string>();
+const issuedOwners = new WeakSet<Sample3Attribution>();
 
 export interface Sample3RouteOptions extends Partial<Sample3RuntimeOptions> {
   readonly allowLocalUnauthenticatedOwner?: boolean;
@@ -53,6 +55,7 @@ export function seedSample3Preview(db: SqlDatabase, dataDir: string): Sample3See
   ensureSelfAndOnboardingSchema(db);
   const one = seedOneSelfPreview(db);
   const files = seedSyntheticOnboardingFiles(dataDir);
+  seededPreview.set(db, dataDir);
   return { ...one, ...files };
 }
 
@@ -81,6 +84,13 @@ function parseBool(value: unknown): boolean | undefined {
 
 function str(value: unknown): string { return typeof value === "string" ? value : ""; }
 
+function homeOwner(runtime: Sample3Runtime, rctx: RouteContext, purpose: string) {
+  if (!runtime.preview && !readVerifiedOwnerContext(rctx)) throw new OneSelfError("OWNER_REQUIRED", "请本人确认。", 403);
+  const owner = Object.freeze(sample3Attribution(rctx, purpose));
+  issuedOwners.add(owner);
+  return owner;
+}
+
 async function readBody(rctx: RouteContext): Promise<Record<string, unknown> | null> {
   const parsed = await rctx.readJsonBodyOrReply();
   return parsed ? parsed.body : null;
@@ -99,6 +109,7 @@ export async function tryHandleOneSelfRoute(runtime: Sample3Runtime, rctx: Route
         case "/home/overview": return sendOk(rctx, runtime.oneSelf.getOverview());
         case "/home/inbox": return sendOk(rctx, runtime.oneSelf.getInbox(sp.get("kind")));
         case "/home/chat": return sendOk(rctx, runtime.oneSelf.getChat(sp.get("turnId")));
+        case "/home/chat/stream": return sendOk(rctx, runtime.oneSelf.readStream(str(sp.get("turnId")), Number(sp.get("after") ?? 0)));
         case "/home/companion-bubble": return sendOk(rctx, runtime.oneSelf.getCompanionBubbleView());
         case "/home/portable-history": return sendOk(rctx, runtime.oneSelf.getPortableHistory(sp.get("q")));
         case "/home/portrait-manifest": return sendOk(rctx, runtime.oneSelf.getPortraitManifest());
@@ -111,21 +122,43 @@ export async function tryHandleOneSelfRoute(runtime: Sample3Runtime, rctx: Route
     if (!body) return true;
     switch (path) {
       case "/home/inbox/decide": {
-        const attribution = sample3Attribution(rctx, "home_inbox");
+        const attribution = homeOwner(runtime, rctx, "home_inbox");
         return sendOk(rctx, runtime.oneSelf.decideInbox(str(body.itemId), str(body.action), attribution));
       }
       case "/home/chat": {
-        return sendOk(rctx, runtime.oneSelf.postChat({
+        const view = await runtime.oneSelf.postChat({
           message: str(body.message), attachments: body.attachments,
-          simulateToolGrant: body.simulateToolGrant === true,
-        }));
+          stream: body.stream === true,
+        });
+        if (view.state === "failed" || view.state === "interrupted") {
+          rctx.sendJson(502, false, view, { code: "MODEL_TURN_INCOMPLETE", message: "回复已中断，已保留收到的文字。" });
+          return true;
+        }
+        return sendOk(rctx, view);
       }
       case "/home/chat/inline-decide": {
-        const attribution = sample3Attribution(rctx, "home_inline");
-        return sendOk(rctx, runtime.oneSelf.decideInlineCard(str(body.cardId ?? body.id), str(body.action), attribution));
+        const attribution = homeOwner(runtime, rctx, "home_inline");
+        const result = await runtime.oneSelf.decideInlineCard(str(body.cardId ?? body.id), str(body.action), attribution);
+        // Preview keeps the historical one-click sample behavior. Formal mode only records
+        // approval; the separate execute endpoint must be called after a real host executor is bound.
+        if (runtime.preview && result.status === "approved") {
+          const executed = await runtime.oneSelf.executeInlineCard(result.cardId, attribution);
+          if (!executed.ok) throw new OneSelfError("TOOL_EXECUTION_FAILED", executed.statusLabel, 502);
+          return sendOk(rctx, { ...executed, status: "allowed_executed", messages: runtime.oneSelf.getChat(result.turnId).messages });
+        }
+        return sendOk(rctx, result);
+      }
+      case "/home/chat/inline-execute": {
+        const attribution = homeOwner(runtime, rctx, "home_inline_execute");
+        const result = await runtime.oneSelf.executeInlineCard(str(body.cardId ?? body.id), attribution);
+        if (!result.ok) {
+          rctx.sendJson(502, false, result, { code: "TOOL_EXECUTION_FAILED", message: result.statusLabel });
+          return true;
+        }
+        return sendOk(rctx, result);
       }
       case "/home/companion-bubble/send":
-        return sendOk(rctx, runtime.oneSelf.sendCompanionBubble(str(body.text)));
+        return sendOk(rctx, await runtime.oneSelf.sendCompanionBubble(str(body.text)));
       case "/home/companion-bubble/settings":
         return sendOk(rctx, runtime.oneSelf.setBubbleSettings({ keepMainChatClean: body.keepMainChatClean, recordToMemory: body.recordToMemory }));
       case "/home/portable-history/merge-to-main": {
@@ -133,10 +166,20 @@ export async function tryHandleOneSelfRoute(runtime: Sample3Runtime, rctx: Route
         return sendOk(rctx, runtime.oneSelf.mergePortableToMain(messageIds ? { messageIds } : undefined));
       }
       case "/home/producers/reflect":
-        return sendOk(rctx, runtime.oneSelf.reflect({ quote: body.quote, message: body.message }));
+        return sendOk(rctx, runtime.oneSelf.reflect({ quote: body.quote, message: body.message, messageId: body.messageId }));
       case "/home/producers/decide": {
-        const attribution = sample3Attribution(rctx, "home_producer");
+        const attribution = homeOwner(runtime, rctx, "home_producer");
         return sendOk(rctx, runtime.oneSelf.decideProposal(str(body.proposalId), str(body.action), body.editedText, attribution));
+      }
+      case "/home/producers/generate": {
+        homeOwner(runtime, rctx, "home_growth");
+        const source = str(body.source);
+        const growth = runtime.oneSelf;
+        if (source === "corpus_reflection") return sendOk(rctx, growth.generateFromCorpusReflection());
+        if (source === "knowledge_distillation") return sendOk(rctx, growth.generateFromKnowledgeDistillation());
+        if (source === "project_review") return sendOk(rctx, growth.generateFromProjectReview());
+        if (source === "all") return sendOk(rctx, growth.generateAllSources());
+        throw new OneSelfError("GROWTH_SOURCE_INVALID", "成长来源无效。");
       }
       default: return false;
     }
@@ -165,7 +208,8 @@ let lastRuntime: Sample3Runtime | null = null;
 export interface CreateSample3RuntimeArgs extends Sample3RouteOptions { readonly db: SqlDatabase; readonly dataDir: string; }
 
 export function createSample3RuntimeForRoutes(options: CreateSample3RuntimeArgs): Sample3Runtime {
-  const runtime = createSample3Runtime(options);
+  const preview = options.preview !== false && seededPreview.get(options.db) === options.dataDir;
+  const runtime = createSample3Runtime({ ...options, preview, verifyOwner: owner => issuedOwners.has(owner) });
   lastRuntime = runtime;
   return runtime;
 }

@@ -90,7 +90,9 @@ function walkFiles(rootDir: string): string[] {
     try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
     for (const e of entries) {
       const full = join(dir, e.name);
-      if (e.isSymbolicLink() || BLACKLIST_SEGMENTS.has(e.name.toLowerCase())) continue;
+      if (e.isSymbolicLink()) continue;
+      // Count a filtered subtree once, without traversing or reading its files.
+      if (BLACKLIST_SEGMENTS.has(e.name.toLowerCase())) { out.push(full); continue; }
       if (e.isDirectory()) walk(full);
       else if (e.isFile()) out.push(full);
     }
@@ -100,7 +102,8 @@ function walkFiles(rootDir: string): string[] {
   return out;
 }
 
-export function analyzeIngestDirectory(dataDir: string, directoryName?: string | null, handles?: DirectoryHandles): IngestAnalysis {
+export function analyzeIngestDirectory(dataDir: string, directoryName?: string | null, handles?: DirectoryHandles,
+  syntheticPreview = false): IngestAnalysis {
   const rootDir = resolveIngestDirectory(dataDir, directoryName, handles);
   const all = walkFiles(rootDir);
   const files: AnalyzedFile[] = [];
@@ -125,7 +128,8 @@ export function analyzeIngestDirectory(dataDir: string, directoryName?: string |
       skipTally["大文件已跳过"] = (skipTally["大文件已跳过"] ?? 0) + 1;
       continue;
     }
-    if (!TEXT_EXTS.has(ext)) {
+    // Only the isolated seed uses CSV text in place of a spreadsheet. Never decode real workbooks as plain text.
+    if (!TEXT_EXTS.has(ext) && !(syntheticPreview && !handles && ext === ".xlsx")) {
       files.push({ relName, fullPath: full, size: st.size, status: "skipped_unsupported", reason: "不支持的文件类型", redactedCount: 0 });
       skipTally["不支持的文件类型"] = (skipTally["不支持的文件类型"] ?? 0) + 1;
       continue;
@@ -180,7 +184,8 @@ export function analyzeIngestDirectory(dataDir: string, directoryName?: string |
     const lines = content.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
     const title = (lines[0]?.match(/^#+\s+(.+)/)?.[1] || basename(f.relName, extOf(f.relName))).slice(0, 96);
     const sourceFile = f.relName;
-    notes.push({ id: `doc_${notes.length}`, title, sourceFile, sourceExcerpt: lines.slice(0, 2).join(" ").slice(0, 180),
+    const document = !syntheticPreview || (!f.redactedCount && !/^(?:AGENTS|CLAUDE)\.md$/i.test(basename(sourceFile)) && extOf(sourceFile) !== ".xlsx");
+    if (document) notes.push({ id: `doc_${notes.length}`, title, sourceFile, sourceExcerpt: lines.slice(0, 2).join(" ").slice(0, 180),
       tags: [folder === "." ? extOf(sourceFile).slice(1).toUpperCase() : basename(folder)], folder, selected: true, content });
     const excerpt = lines.find(l => !/^#/.test(l) && l.length > 2 && !containsUnredactedCredential(l));
     if (excerpt && !f.redactedCount && !/^(?:AGENTS|CLAUDE)\.md$/i.test(basename(sourceFile))) {

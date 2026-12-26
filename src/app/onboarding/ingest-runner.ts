@@ -87,6 +87,7 @@ export function stepIngestRun(db: SqlDatabase, runId: string, maxSlices = 1): {
 }
 
 export interface IngestServiceOptions {
+  readonly syntheticPreview?: boolean;
   readonly directoryHandles?: DirectoryHandles;
   readonly ingestPorts?: IngestBatchPorts;
   readonly db: SqlDatabase;
@@ -96,6 +97,7 @@ export interface IngestServiceOptions {
 }
 
 export class IngestService {
+  private readonly syntheticPreview: boolean;
   private readonly handles?: DirectoryHandles;
   private readonly commit: DirectoryCommit;
   private readonly db: SqlDatabase;
@@ -107,6 +109,7 @@ export class IngestService {
 
   constructor(options: IngestServiceOptions) {
     this.handles = options.directoryHandles;
+    this.syntheticPreview = options.syntheticPreview === true && !this.handles && !options.ingestPorts;
     this.commit = new DirectoryCommit(options.db, options.ingestPorts);
     this.db = options.db;
     this.dataDir = options.dataDir;
@@ -122,7 +125,7 @@ export class IngestService {
 
   previewDirectory(input: { source?: string; directoryName?: string }): PreviewDirectoryView {
     if (input.source && input.source !== "synthetic" && !this.handles) throw new OnboardingError("DIRECTORY_NOT_AUTHORIZED", "请先授权资料夹。", 403);
-    const analysis = analyzeIngestDirectory(this.dataDir, input.directoryName, this.handles);
+    const analysis = analyzeIngestDirectory(this.dataDir, input.directoryName, this.handles, this.syntheticPreview);
     return analysis.preview;
   }
 
@@ -133,12 +136,13 @@ export class IngestService {
       : undefined;
     if (existing && existing.directory_name !== directoryName) throw new OnboardingError("DIRECTORY_REQUEST_CONFLICT", "请求对应了不同的资料夹。", 409);
     if (existing) return this.getStatus(String(existing.run_id));
-    const analysis = analyzeIngestDirectory(this.dataDir, directoryName, this.handles);
-    const runId = `ing_${randomUUID()}`;
+    const analysis = analyzeIngestDirectory(this.dataDir, directoryName, this.handles, this.syntheticPreview);
+    const runId = `${this.syntheticPreview ? "preview_" : ""}ing_${randomUUID()}`;
     const ts = this.clock();
     const slices: IngestSlice[] = analysis.files
       .filter((f) => f.status === "pending" || f.status === "redacted")
-      .map((f, i) => ({ sliceId: `sl_${i + 1}`, fileName: f.relName, state: "pending", attempts: 0, tokenCost: 0 }));
+      .map((f, i) => ({ sliceId: `sl_${i + 1}`, fileName: f.relName, state: "pending", attempts: 0,
+        tokenCost: this.syntheticPreview ? 1800 : 0 })); // simulated budget for seeded runs only
     const notes = analysis.notes.map((n) => ({ ...n, id: `${runId}_${n.id}` }));
     const memories = analysis.memories.map((m) => ({ ...m, id: `${runId}_${m.id}` }));
     const maxTokens = Number.isFinite(Number(input.maxTokens)) && Number(input.maxTokens) > 0 ? Number(input.maxTokens) : 100000;
@@ -221,18 +225,19 @@ export class IngestService {
   private row(runId: string) {
     const row = this.db.prepare("SELECT * FROM sf_ingest_runs WHERE run_id=?").get(runId) as unknown as IngestRunRow;
     if (!row) throw new OnboardingError("INGEST_RUN_NOT_FOUND", "找不到初建记录。", 404);
+    if (runId.startsWith("preview_ing_") !== this.syntheticPreview) throw new OnboardingError("INGEST_MODE_MISMATCH", "请回到原来的资料环境。", 409);
     return row;
   }
 
   confirm(runId: string, notes: readonly string[], memories: readonly string[], actor: OwnerAttribution4) {
     const row = this.row(runId);
-    if (!row.directory_path && !this.dataDir) return new LegacyPreview(this.db, this.clock).confirm(runId, notes, memories, actor);
+    if (this.syntheticPreview || (!row.directory_path && !this.dataDir)) return new LegacyPreview(this.db, this.clock).confirm(runId, notes, memories, actor);
     return this.commit.confirm(row, notes, memories, actor);
   }
 
   rollback(runId: string, actor: OwnerAttribution4) {
     const row = this.row(runId);
-    if (!row.directory_path && !this.dataDir) return new LegacyPreview(this.db, this.clock).rollback(runId, actor);
+    if (this.syntheticPreview || (!row.directory_path && !this.dataDir)) return new LegacyPreview(this.db, this.clock).rollback(runId, actor);
     return this.commit.rollback(runId, actor);
   }
 

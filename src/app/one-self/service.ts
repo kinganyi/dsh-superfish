@@ -11,40 +11,36 @@
  * is never incremented; tests assert it stays 0 after three inline chat rounds.
  */
 import { randomUUID } from "node:crypto";
+import { redactCorpusText } from "../../domain/redact.ts";
 import type { SqlDatabase } from "../../storage/sqlite-engine.ts";
 import { inImmediateTx } from "../../storage/sqlite-engine.ts";
 import type {
   BubbleSettings,
-  ChatMessageView,
-  ChatTurnView,
   HomeBody,
-  HomeChatView,
   HomeOverview,
   InboxCounts,
   InboxGrantDetail,
   InboxItem,
   InboxKind,
   InboxView,
-  InlineGrantCardView,
   OwnerAttribution,
   PortableMessageView,
   PortableSourceLink,
   PinnedProject,
-  ProposalView,
 } from "./types.ts";
 
+import { HomeTurns, type HomePorts } from "./turns.ts";
+import { OneSelfError } from "./errors.ts";
+export { OneSelfError } from "./errors.ts";
+export type { HomePorts, ModelPort, ModelInput, ModelChunk } from "./turns.ts";
+export type { ToolExecutePort, ToolRequest } from "./inline-tools.ts";
+export { createEvolutionPort, createGrowthSourcePorts, type EvolutionPort, type GrowthSourcePorts, type GrowthSelection } from "./growth.ts";
 export const ONE_SELF_GREETING = "我是超级肥鱼。今天想先看成果，还是跟我聊聊？";
-export const ONE_SELF_DEMO_MODE_LABEL = "样板本地演示流（非外部模型调用）";
+export { ONE_SELF_DEMO_MODE_LABEL } from "./turns.ts";
 export const ONE_SELF_PERSONA_VERSION = "v3";
 export const ONE_SELF_ONLINE_LABEL = "在线";
 
 const INBOX_KINDS: readonly InboxKind[] = ["artifact", "grant", "memory", "question"];
-const GRANT_OPTIONS = [
-  { action: "allow_once", label: "允许这一次" },
-  { action: "allow_session", label: "本会话内同类都允许" },
-  { action: "deny", label: "拒绝" },
-] as const;
-
 const HOME_BODIES: readonly HomeBody[] = [
   { key: "main", label: "主页长驻会话", statusText: "在线", online: true },
   { key: "bubble", label: "随身球 / 浮窗", statusText: "待命", online: true },
@@ -52,23 +48,11 @@ const HOME_BODIES: readonly HomeBody[] = [
   { key: "desktop-pet", label: "外部桌宠桥", statusText: "未开启", online: false },
 ];
 
-export class OneSelfError extends Error {
-  readonly code: string;
-  readonly status: number;
-  constructor(code: string, message: string, status = 400) {
-    super(message);
-    this.name = "OneSelfError";
-    this.code = code;
-    this.status = status;
-  }
-}
-
-export interface OneSelfServiceOptions {
+export interface OneSelfServiceOptions extends HomePorts {
   readonly db: SqlDatabase;
   readonly now?: () => string;
+  readonly preview?: boolean;
 }
-
-function asRecord(value: unknown): Record<string, unknown> { return value as Record<string, unknown>; }
 
 function toCount(value: unknown): number { return Number(value ?? 0); }
 
@@ -76,9 +60,13 @@ export class OneSelfService {
   private readonly db: SqlDatabase;
   private readonly clock: () => string;
 
+  private readonly turns: HomeTurns;
+  private readonly preview: boolean;
   constructor(options: OneSelfServiceOptions) {
     this.db = options.db;
     this.clock = options.now ?? (() => new Date().toISOString());
+    this.preview = options.preview === true;
+    this.turns = new HomeTurns(this.db, this.clock, options, this.preview);
   }
 
   private now(): string { return this.clock(); }
@@ -95,9 +83,10 @@ export class OneSelfService {
     }));
     return {
       personaVersion: ONE_SELF_PERSONA_VERSION,
-      onlineLabel: ONE_SELF_ONLINE_LABEL,
-      capabilitySummary: { mounted: 13, needConfirm: 2 },
-      bodies: HOME_BODIES,
+      onlineLabel: this.turns.connected ? ONE_SELF_ONLINE_LABEL : "模型未连接",
+      capabilitySummary: this.preview ? { mounted: 13, needConfirm: 2 } : { mounted: Number(this.turns.connected), needConfirm: 0 },
+      bodies: this.preview ? HOME_BODIES : HOME_BODIES.map(b => ({ ...b, online: (b.key === "main" || b.key === "bubble") && this.turns.connected,
+        statusText: b.key === "main" || b.key === "bubble" ? this.turns.connected ? "在线" : "模型未连接" : "未核实" })),
       greeting: ONE_SELF_GREETING,
       inboxCounts: this.getInboxCounts(),
       pinnedProjects: pinned,
@@ -153,7 +142,7 @@ export class OneSelfService {
     if (!row) throw new OneSelfError("INBOX_ITEM_NOT_FOUND", "这条收件箱消息不存在。", 404);
     if (String(row.status) !== "pending") throw new OneSelfError("INBOX_ITEM_ALREADY_DECIDED", "这条收件箱消息已经处理过了。", 409);
     const allowed = action === "allow_once" || action === "allow_session";
-    const feedbackText = allowed ? "已允许，她正在继续" : "已拒绝，她不会再提这件事";
+    const feedbackText = allowed ? (this.preview ? "已允许，她正在继续" : "已批准，尚未执行") : "已拒绝";
     const ts = this.now();
     const auditId = `osaud_${randomUUID()}`;
     const kind = String(row.kind);
@@ -167,172 +156,24 @@ export class OneSelfService {
   }
 
   // ── Inline main chat (no temporary host session) ───────────────────────
-  private cardFromRow(row: Record<string, unknown>): InlineGrantCardView {
-    const status = String(row.status);
-    const statusLabel = status === "allowed_executed"
-      ? "已允许 · 已执行"
-      : status === "denied"
-        ? "已拒绝"
-        : status === "allowed_session"
-          ? "本会话内同类都允许 · 已执行"
-          : "待你确认";
-    return {
-      cardId: String(row.card_id),
-      turnId: String(row.turn_id),
-      status,
-      statusLabel,
-      title: String(row.title),
-      actionHumanText: String(row.action_human_text),
-      reasonText: String(row.reason_text),
-      impactText: String(row.impact_text),
-      targetName: String(row.target_name),
-      targetDesc: String(row.target_desc),
-      options: JSON.parse(String(row.options_json)) as InboxGrantDetail["options"],
-      createdAt: String(row.created_at),
-      decidedAt: row.decided_at === null || row.decided_at === undefined ? null : String(row.decided_at),
-    };
+  getChat(turnId?: string | null) { return this.turns.get(turnId); }
+  readStream(turnId: string, after = 0) { return this.turns.delta(turnId, after); }
+  postChat(input: Parameters<HomeTurns["post"]>[0]) { return this.turns.post(input); }
+  getInlineCard(id: string) { return this.turns.tools.card(id); }
+  decideInlineCard(id: string, action: string, actor: OwnerAttribution) { return this.turns.decide(id, action, actor); }
+  executeInlineCard(id: string, actor: OwnerAttribution) { return this.turns.tools.run(id, actor); }
+  getProposal(id: string) { return this.turns.growth.get(id); }
+  listProposals() { return this.turns.growth.list(); }
+  reflect(input: Parameters<HomeTurns["growth"]["reflect"]>[0]) { return this.turns.growth.reflect(input); }
+  decideProposal(id: string, action: string, edit?: unknown, actor?: OwnerAttribution) {
+    return this.turns.growth.decide(id, action, edit, actor);
   }
-
-  getInlineCard(cardId: string): InlineGrantCardView | null {
-    const row = this.db.prepare("SELECT * FROM sf_os_inline_cards WHERE card_id = ?").get(cardId);
-    return row ? this.cardFromRow(row) : null;
-  }
-
-  private messageFromRow(row: Record<string, unknown>, cards: Map<string, InlineGrantCardView>): ChatMessageView {
-    const cardId = row.card_id === null || row.card_id === undefined ? null : String(row.card_id);
-    const card = cardId ? cards.get(cardId) : undefined;
-    return {
-      messageId: String(row.message_id),
-      turnId: row.turn_id === null || row.turn_id === undefined ? null : String(row.turn_id),
-      role: String(row.role),
-      text: String(row.text),
-      kind: String(row.kind),
-      createdAt: String(row.created_at),
-      ...(card ? { inlineGrantCard: card } : {}),
-    };
-  }
-
-  getChat(turnId?: string | null): HomeChatView {
-    const cardRows = this.db.prepare("SELECT * FROM sf_os_inline_cards").all();
-    const cards = new Map<string, InlineGrantCardView>();
-    for (const row of cardRows) cards.set(String(row.card_id), this.cardFromRow(row));
-    const messageRows = this.db.prepare("SELECT * FROM sf_os_main_messages ORDER BY seq ASC").all();
-    const messages = messageRows.map((row) => this.messageFromRow(row, cards));
-    const turnRows = this.db.prepare("SELECT * FROM sf_os_chat_turns ORDER BY created_at ASC, turn_id ASC").all();
-    const turns: ChatTurnView[] = turnRows.map((row) => ({
-      turnId: String(row.turn_id),
-      userText: String(row.user_text),
-      createdAt: String(row.created_at),
-      cardId: row.card_id === null || row.card_id === undefined ? null : String(row.card_id),
-      proposalId: row.proposal_id === null || row.proposal_id === undefined ? null : String(row.proposal_id),
-      demoModeLabel: String(row.demo_mode_label),
-    }));
-    if (turnId !== undefined && turnId !== null && turnId !== "") {
-      const turn = turns.find((t) => t.turnId === turnId);
-      if (!turn) throw new OneSelfError("CHAT_TURN_NOT_FOUND", "这轮对话不存在。", 404);
-      const card = turn.cardId ? cards.get(turn.cardId) : undefined;
-      return { turnId, messages, turns, ...(card ? { inlineGrantCard: card } : {}), demoModeLabel: ONE_SELF_DEMO_MODE_LABEL, ...(turn.proposalId ? { proposalId: turn.proposalId } : {}) };
-    }
-    return { turnId: null, messages, turns, demoModeLabel: ONE_SELF_DEMO_MODE_LABEL };
-  }
-
-  private makeInlineCard(turnId: string): InlineGrantCardView {
-    const cardId = `card_${randomUUID()}`;
-    const ts = this.now();
-    this.db.prepare(
-      "INSERT INTO sf_os_inline_cards (card_id, turn_id, status, title, action_human_text, reason_text, impact_text, target_name, target_desc, options_json, created_at, decided_at) VALUES (?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
-    ).run(
-      cardId,
-      turnId,
-      "授权请求：新建 海报文案.md",
-      "她想在项目『言纹』目录里新建文件 海报文案.md，大小约 2KB",
-      "给第 3 集写宣传文案",
-      "只新建这一个文件，不会改动其他内容",
-      "海报文案.md",
-      "言纹 · 第 3 集 / 剧本与台词",
-      JSON.stringify(GRANT_OPTIONS),
-      ts,
-    );
-    return this.getInlineCard(cardId)!;
-  }
-
-  private isGrantIntent(text: string): boolean {
-    return /新建文件|写宣传文案|新建.{0,4}文件|生成.{0,4}海报/u.test(text);
-  }
-
-  private localReply(text: string): string {
-    if (/海报/.test(text) && /(谁|谁在做|在做)/u.test(text)) {
-      return "第 3 集那张海报由海报设计师阿蓝在做，她在「宣传海报」工作线负责。";
-    }
-    if (/成果|验收/u.test(text)) return "今天最值得看的是《言纹》第 3 集 V3 初剪，等你验收。";
-    if (/你好|在吗/u.test(text)) return "我在。今天想先看成果，还是跟我聊聊？";
-    return "我在。这是样板本地演示流里按已有项目事实整理的回答。";
-  }
-
-  postChat(input: { message: string; attachments?: unknown; simulateToolGrant?: boolean }): HomeChatView {
-    const message = typeof input.message === "string" ? input.message.trim() : "";
-    if (message.length === 0) throw new OneSelfError("CHAT_MESSAGE_EMPTY", "消息不能为空。");
-    const turnId = `turn_${randomUUID()}`;
-    const ts = this.now();
-    const userMessageId = `msg_${randomUUID()}`;
-    this.db.prepare(
-      "INSERT INTO sf_os_main_messages (message_id, turn_id, role, text, kind, card_id, created_at, meta_json) VALUES (?, ?, 'user', ?, 'text', NULL, ?, NULL)",
-    ).run(userMessageId, turnId, message, ts);
-
-    let proposalId: string | null = null;
-    if (message.includes("3 行摘要")) {
-      try {
-        const proposal = this.createProposal(message, message);
-        proposalId = proposal.proposalId;
-      } catch (err) {
-        if (!(err instanceof OneSelfError)) throw err;
-      }
-    }
-
-    let card: InlineGrantCardView | undefined;
-    if (input.simulateToolGrant === true || this.isGrantIntent(message)) card = this.makeInlineCard(turnId);
-    const reply = card
-      ? "我可以帮你办这件事。这一步需要你点头，授权卡就在这条对话里。"
-      : proposalId
-        ? "我看到你在教我做事的方式，已经生成一条等你拍板的习惯提案。"
-        : this.localReply(message);
-    const assistantMessageId = `msg_${randomUUID()}`;
-    this.db.prepare(
-      "INSERT INTO sf_os_main_messages (message_id, turn_id, role, text, kind, card_id, created_at, meta_json) VALUES (?, ?, 'assistant', ?, ?, ?, ?, NULL)",
-    ).run(assistantMessageId, turnId, reply, card ? "inline_grant" : "text", card ? card.cardId : null, ts);
-    this.db.prepare(
-      "INSERT INTO sf_os_chat_turns (turn_id, user_text, created_at, card_id, proposal_id, demo_mode_label) VALUES (?, ?, ?, ?, ?, ?)",
-    ).run(turnId, message, ts, card ? card.cardId : null, proposalId, ONE_SELF_DEMO_MODE_LABEL);
-    const view = this.getChat(turnId);
-    return { ...view, ...(proposalId ? { proposalId } : {}) };
-  }
-
-  decideInlineCard(cardId: string, action: string, attribution: OwnerAttribution): {
-    cardId: string; status: string; statusLabel: string; messages: ChatMessageView[];
-  } {
-    if (action !== "allow" && action !== "allow_once" && action !== "allow_session" && action !== "deny") {
-      throw new OneSelfError("INLINE_CARD_INVALID_ACTION", "内联授权动作无效。");
-    }
-    const row = this.db.prepare("SELECT * FROM sf_os_inline_cards WHERE card_id = ?").get(cardId);
-    if (!row) throw new OneSelfError("INLINE_CARD_NOT_FOUND", "这张授权卡不存在。", 404);
-    if (String(row.status) !== "pending") throw new OneSelfError("INLINE_CARD_ALREADY_DECIDED", "这张授权卡已经处理过了。", 409);
-    const isDeny = action === "deny";
-    const newStatus = isDeny ? "denied" : action === "allow_session" ? "allowed_session" : "allowed_executed";
-    const statusLabel = isDeny ? "已拒绝" : action === "allow_session" ? "本会话内同类都允许 · 已执行" : "已允许 · 已执行";
-    const ts = this.now();
-    const auditId = `osaud_${randomUUID()}`;
-    inImmediateTx(this.db, () => {
-      this.db.prepare("UPDATE sf_os_inline_cards SET status = ?, decided_at = ? WHERE card_id = ?").run(newStatus, ts, cardId);
-      this.db.prepare(
-        "INSERT INTO sf_os_main_messages (message_id, turn_id, role, text, kind, card_id, created_at, meta_json) VALUES (?, ?, 'assistant', ?, 'inline_decision', ?, ?, NULL)",
-      ).run(`msg_${randomUUID()}`, String(row.turn_id), statusLabel, cardId, ts);
-      this.db.prepare(
-        "INSERT INTO sf_os_audit_log (audit_id, ts, category, action, target_id, actor, on_behalf_of, recorded_by, delegation_ref, detail_json) VALUES (?, ?, 'home_inline_decide', ?, ?, ?, ?, ?, ?, NULL)",
-      ).run(auditId, ts, action, cardId, attribution.actor, attribution.onBehalfOf, attribution.recordedBy, attribution.delegationRef);
-    });
-    const view = this.getChat(String(row.turn_id));
-    return { cardId, status: newStatus, statusLabel, messages: view.messages };
-  }
+  periodicReview(messageId: string) { return this.turns.growth.fromMessage(messageId, "periodic"); }
+  generateFromCorpusReflection() { return this.turns.growth.generateFromCorpusReflection(); }
+  generateFromKnowledgeDistillation() { return this.turns.growth.generateFromKnowledgeDistillation(); }
+  generateFromProjectReview() { return this.turns.growth.generateFromProjectReview(); }
+  generateAllSources() { return this.turns.growth.generateAllSources(); }
+  dispose() { this.turns.dispose(); }
 
   // ── Bubble settings + portable short chat ────────────────────────────────
   getBubbleSettings(): BubbleSettings {
@@ -347,7 +188,9 @@ export class OneSelfService {
     const current = this.getBubbleSettings();
     const keep = typeof input.keepMainChatClean === "boolean" ? input.keepMainChatClean : current.keepMainChatClean;
     const record = typeof input.recordToMemory === "boolean" ? input.recordToMemory : current.recordToMemory;
-    this.db.prepare("UPDATE sf_os_self_settings SET keep_main_chat_clean = ?, record_to_memory = ?, updated_at = ? WHERE id = 1")
+    this.db.prepare(`INSERT INTO sf_os_self_settings(id,keep_main_chat_clean,record_to_memory,updated_at) VALUES(1,?,?,?)
+      ON CONFLICT(id) DO UPDATE SET keep_main_chat_clean=excluded.keep_main_chat_clean,
+      record_to_memory=excluded.record_to_memory, updated_at=excluded.updated_at`)
       .run(keep ? 1 : 0, record ? 1 : 0, this.now());
     return this.getBubbleSettings();
   }
@@ -372,7 +215,7 @@ export class OneSelfService {
     return { settings: this.getBubbleSettings(), messages: rows.map((row) => this.portableFromRow(row)) };
   }
 
-  private bubbleReply(text: string): { reply: string; sourceLink?: PortableSourceLink } {
+  private previewBubbleReply(text: string): { reply: string; sourceLink?: PortableSourceLink } {
     if (/海报/u.test(text) && /(谁|谁在做|在做)/u.test(text)) {
       return {
         reply: "第 3 集那张海报由海报设计师阿蓝在做，她在「宣传海报」工作线负责。",
@@ -382,15 +225,16 @@ export class OneSelfService {
     return { reply: "我在。这条回答来自样板本地演示流，没有调用外部模型。" };
   }
 
-  sendCompanionBubble(text: string): {
+  async sendCompanionBubble(text: string): Promise<{
     reply: string; message: PortableMessageView | null; sourceLink?: PortableSourceLink;
     recorded: boolean; ephemeral: boolean; settings: BubbleSettings; autoMergedToMain: boolean;
-  } {
-    const cleaned = typeof text === "string" ? text.trim() : "";
+  }> {
+    const cleaned = typeof text === "string" ? redactCorpusText(text.trim(), 0).storedText : "";
     if (cleaned.length === 0) throw new OneSelfError("BUBBLE_TEXT_EMPTY", "消息不能为空。");
+    if (cleaned.length > 32000) throw new OneSelfError("CHAT_MESSAGE_TOO_LONG", "请缩短消息再发送。");
     const settings = this.getBubbleSettings();
     const ts = this.now();
-    const { reply, sourceLink } = this.bubbleReply(cleaned);
+    const { reply, sourceLink } = this.preview ? this.previewBubbleReply(cleaned) : { reply: await this.turns.bubble(cleaned), sourceLink: undefined };
     let message: PortableMessageView | null = null;
     if (settings.recordToMemory) {
       const userMessageId = `pmsg_${randomUUID()}`;
@@ -402,7 +246,7 @@ export class OneSelfService {
       message = { messageId: assistantMessageId, role: "assistant", text: reply, createdAt: ts, mergedToMain: false, ...(sourceLink ? { sourceLink } : {}) };
     }
     let autoMergedToMain = false;
-    if (!settings.keepMainChatClean) {
+    if (settings.recordToMemory && !settings.keepMainChatClean) {
       this.db.prepare("INSERT INTO sf_os_main_messages (message_id, turn_id, role, text, kind, card_id, created_at, meta_json) VALUES (?, NULL, 'assistant', ?, 'portable_auto_merge', NULL, ?, NULL)")
         .run(`msg_${randomUUID()}`, `随身摘要：${cleaned} — ${reply}`, ts);
       autoMergedToMain = true;
@@ -438,77 +282,6 @@ export class OneSelfService {
         .run(`pmerge_${randomUUID()}`, summary, JSON.stringify(rows.map((r) => String(r.message_id))), mainMessageId, ts);
     });
     return { merged: true, mainMessageId, summary, mergedCount: rows.length };
-  }
-
-  // ── Producers: proposed, never auto-adopted ──────────────────────────────
-  private proposalFromRow(row: Record<string, unknown>): ProposalView {
-    return {
-      proposalId: String(row.proposal_id),
-      kind: String(row.kind),
-      habitText: String(row.habit_text),
-      evidenceQuote: String(row.evidence_quote),
-      status: String(row.status),
-      createdAt: String(row.created_at),
-      decidedAt: row.decided_at === null || row.decided_at === undefined ? null : String(row.decided_at),
-      editedText: row.edited_text === null || row.edited_text === undefined ? null : String(row.edited_text),
-    };
-  }
-
-  private createProposal(quote: string, messageText: string, habitText = "派活前先给 3 行摘要"): ProposalView {
-    if (typeof quote !== "string" || quote.trim().length === 0) {
-      throw new OneSelfError("EVIDENCE_QUOTE_EMPTY", "请给出你原话里的引用。");
-    }
-    if (!messageText.includes(quote)) {
-      throw new OneSelfError("EVIDENCE_QUOTE_MISMATCH", "引用的原话不在用户输入里，未生成提案。");
-    }
-    const proposalId = `prop_${randomUUID()}`;
-    const ts = this.now();
-    this.db.prepare("INSERT INTO sf_os_proposals (proposal_id, kind, habit_text, evidence_quote, status, created_at, decided_at, edited_text, decision_action) VALUES (?, 'proposed', ?, ?, 'proposed', ?, NULL, NULL, NULL)")
-      .run(proposalId, habitText, quote, ts);
-    return this.getProposal(proposalId)!;
-  }
-
-  getProposal(proposalId: string): ProposalView | null {
-    const row = this.db.prepare("SELECT * FROM sf_os_proposals WHERE proposal_id = ?").get(proposalId);
-    return row ? this.proposalFromRow(row) : null;
-  }
-
-  listProposals(): { items: ProposalView[] } {
-    return { items: this.db.prepare("SELECT * FROM sf_os_proposals ORDER BY created_at ASC, proposal_id ASC").all().map((row) => this.proposalFromRow(row)) };
-  }
-
-  reflect(input: { quote?: unknown; message?: unknown }): ProposalView {
-    const quote = typeof input.quote === "string" ? input.quote : "";
-    let messageText = typeof input.message === "string" ? input.message : "";
-    if (messageText.length === 0) {
-      const last = this.db.prepare("SELECT text FROM sf_os_main_messages WHERE role = 'user' ORDER BY seq DESC LIMIT 1").get();
-      messageText = last ? String(last.text) : "";
-    }
-    if (typeof input.quote !== "string" || input.quote.trim().length === 0) {
-      throw new OneSelfError("EVIDENCE_QUOTE_EMPTY", "请给出你原话里的引用。");
-    }
-    return this.createProposal(quote, messageText);
-  }
-
-  decideProposal(proposalId: string, action: string, editedText?: unknown, attribution?: OwnerAttribution): ProposalView {
-    if (action !== "adopt" && action !== "edit_adopt" && action !== "reject") {
-      throw new OneSelfError("PROPOSAL_INVALID_ACTION", "提案决定动作无效。");
-    }
-    const row = this.db.prepare("SELECT * FROM sf_os_proposals WHERE proposal_id = ?").get(proposalId);
-    if (!row) throw new OneSelfError("PROPOSAL_NOT_FOUND", "这条提案不存在。", 404);
-    if (String(row.status) !== "proposed") throw new OneSelfError("PROPOSAL_ALREADY_DECIDED", "这条提案已经拍过板了。", 409);
-    const ts = this.now();
-    const newStatus = action === "reject" ? "rejected" : "adopted";
-    const text = typeof editedText === "string" && editedText.trim().length > 0 ? editedText.trim() : null;
-    inImmediateTx(this.db, () => {
-      this.db.prepare("UPDATE sf_os_proposals SET status = ?, decided_at = ?, edited_text = ?, decision_action = ?, habit_text = COALESCE(?, habit_text) WHERE proposal_id = ?")
-        .run(newStatus, ts, text, action, action === "edit_adopt" && text ? text : null, proposalId);
-      if (attribution) {
-        this.db.prepare("INSERT INTO sf_os_audit_log (audit_id, ts, category, action, target_id, actor, on_behalf_of, recorded_by, delegation_ref, detail_json) VALUES (?, ?, 'home_producer_decide', ?, ?, ?, ?, ?, ?, NULL)")
-          .run(`osaud_${randomUUID()}`, ts, action, proposalId, attribution.actor, attribution.onBehalfOf, attribution.recordedBy, attribution.delegationRef);
-      }
-    });
-    return this.getProposal(proposalId)!;
   }
 
   // ── Portrait manifest (owner-created art is optional; placeholder otherwise) ──

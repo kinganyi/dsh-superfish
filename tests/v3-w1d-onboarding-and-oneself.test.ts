@@ -3,6 +3,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { Worker } from "node:worker_threads";
+import { createServer } from "node:http";
+import { once } from "node:events";
 import { zstdCompressSync } from "node:zlib";
 import { it, expect, onTestFinished } from "vitest";
 import { SqliteStorage } from "../src/storage/sqlite-storage.ts";
@@ -13,6 +15,11 @@ import { OnboardingDraftService } from "../src/app/onboarding/drafts-service.ts"
 import { IngestService } from "../src/app/onboarding/ingest-runner.ts";
 import { createFormalIngestPorts } from "../src/app/ingest-batch/formal-ports.ts";
 import { sha256Hex } from "../src/domain/hashing.ts";
+import { OneSelfService, createEvolutionPort, createGrowthSourcePorts, type HomePorts, type ModelInput,
+  type ModelPort, type ToolRequest } from "../src/app/one-self/service.ts";
+import { registerSample3AllRoutes } from "../src/host/routes/one-self-routes.ts";
+import type { WebServerLike } from "../src/host/route-helpers.ts";
+import { createCompanionTastePlanner, validateCompanionAutonomyPlanOutput } from "../src/app/companion-autonomy-planner.ts";
 
 const owner = { actor: "owner", onBehalfOf: "human:owner", recordedBy: "panel:http", delegationRef: "owner_panel:review" };
 function fixture() {
@@ -164,4 +171,236 @@ it("B: metadata failure is visible; a retry indexes the same document without a 
   expect(await ingest.confirm(run, notes, [], owner)).toMatchObject({ ok: true, importedDocsCount: 1 });
   expect(refs()).toHaveLength(1);
   expect(db.prepare("SELECT doc_id FROM sf_vault_doc_meta").get()?.doc_id).toBe(id);
+});
+
+// Use actual incoming HTTP exchanges: a plain object claiming to be an owner cannot mint the route brand.
+async function homeHttp(f: ReturnType<typeof fixture>, ports: HomePorts) {
+  let handler!: Parameters<WebServerLike["register"]>[0]["handler"];
+  const webServer: WebServerLike = { register(r) { handler = r.handler; return () => {}; } };
+  const off = registerSample3AllRoutes({ webServer }, { db: f.db, dataDir: f.dir, autoStart: false, ...ports });
+  const server = createServer((req, res) => {
+    void handler(req, res, { principal: req.headers["x-test-peer"] === "guest" ? { kind: "pet" } : { kind: "owner" } });
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("missing local http address");
+  onTestFinished(() => { server.close(); server.closeAllConnections(); off(); });
+  return async (path: string, body?: object, guest = false) => {
+    const res = await fetch(`http://127.0.0.1:${address.port}/superfish/api/v3/home/${path}`, {
+      method: body ? "POST" : "GET", body: body ? JSON.stringify(body) : undefined,
+      headers: { "content-type": "application/json", "x-test-peer": guest ? "guest" : "owner" },
+    });
+    return { status: res.status, ...await res.json() as { ok: boolean; data: any; error: { code: string } | null } };
+  };
+}
+const tool: ToolRequest = { tool: "notes.save", target: "候鸟记录", reason: "记录白鹭的数量", args: { count: 17 } };
+const askTool: ModelPort = async function* () { yield { type: "tool", request: tool }; };
+
+it("C: formal unconfigured runtime is not preview; real HTTP failure envelopes have no invented reply", async () => {
+  const f = fixture();
+  const noModel = await homeHttp(f, {});
+  for (const [path, body] of [["chat", { message: "新建文件 海报文案.md" }], ["companion-bubble/send", { text: "海报谁在做" }]] as const) {
+    expect(await noModel(path, body)).toMatchObject({ status: 503, ok: false, error: { code: "MODEL_NOT_CONFIGURED" } });
+  }
+  expect(await noModel("producers/generate", { source: "all" })).toMatchObject({ status: 503, ok: false });
+  expect((await noModel("chat")).data.messages).toEqual([]);
+  const api = await homeHttp(f, { modelPort: async function* ({ message }) {
+    if (message === "empty") return;
+    if (message === "tool") { yield { type: "tool", request: tool }; yield { type: "tool", request: tool }; return; }
+    yield "途中收到的原文"; throw new Error("internal provider details");
+  } });
+  for (const message of ["partial", "empty", "tool"]) {
+    const r = await api("chat", { message });
+    expect(r).toMatchObject({ status: 502, ok: false, data: { state: "failed" }, error: { code: "MODEL_TURN_INCOMPLETE" } });
+    expect(JSON.stringify(r)).not.toContain("internal provider details");
+    const d = await api(`chat/stream?turnId=${r.data.turnId}`);
+    expect(d.data).toMatchObject({ delta: message === "partial" ? "途中收到的原文" : "", state: "failed", cardId: null });
+  }
+  expect(f.db.prepare("SELECT count(*) n FROM sf_os_inline_cards").get()?.n).toBe(0);
+});
+
+it("C: real async chunks, cursor replay, history, restart interruption and no temporary DSH session", async () => {
+  const f = fixture(), seen: ModelInput[] = [];
+  const first = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  const ports: HomePorts = { modelPort: async function* (input) {
+    seen.push(input); yield `首段:${input.message}`;
+    if (input.message === "观察") { first.resolve(); await release.promise; }
+    yield { type: "text", text: "，白鹭🪶" };
+  } };
+  const api = await homeHttp(f, ports);
+  const a = await api("chat", { message: "观察", stream: true });
+  expect(a.data.state).toBe("streaming");
+  await first.promise;
+  const cursor = `chat/stream?turnId=${a.data.turnId}`;
+  const chunk = (await api(cursor)).data;
+  expect(chunk).toMatchObject({ state: "streaming", delta: "首段:观察" });
+  const other = new OneSelfService({ db: f.db, ...ports });
+  expect(other.getChat(a.data.turnId).state).toBe("streaming");
+  release.resolve();
+  const end = (await api(`${cursor}&after=${chunk.cursor}`)).data;
+  expect(end).toMatchObject({ state: "completed", delta: "，白鹭🪶" });
+  expect((await api(`${cursor}&after=${end.cursor}`)).data.delta).toBe("");
+  expect(await api(`${cursor}&after=999`)).toMatchObject({ status: 400, error: { code: "BAD_CURSOR" } });
+  const b = await api("chat", { message: "继续" });
+  expect(b.data.turns).toHaveLength(2);
+  expect(seen[1]?.history).toEqual([{ role: "user", text: "观察" }, { role: "assistant", text: "首段:观察，白鹭🪶" }]);
+  await api("companion-bubble/settings", { recordToMemory: false, keepMainChatClean: false });
+  expect((await api("companion-bubble/send", { text: "随身问题" })).data).toMatchObject({ reply: "首段:随身问题，白鹭🪶", ephemeral: true, autoMergedToMain: false });
+  expect(seen[2]?.surface).toBe("bubble");
+  expect((await api("portable-history")).data.total).toBe(0);
+  expect(f.db.prepare("SELECT count(*) n FROM sf_sessions").get()?.n).toBe(0);
+  const interrupted = new OneSelfService({ db: f.db, modelPort: async function* ({ signal }) {
+    await once(signal, "abort"); yield "不应到达";
+  } });
+  const c = await interrupted.postChat({ message: "停止", stream: true });
+  interrupted.dispose();
+  expect(other.readStream(c.turnId!)).toMatchObject({ state: "interrupted", delta: "" });
+  other.dispose();
+});
+
+it("C: approving never runs a tool; restart, single execution, exact arguments, committed side effect and readback", async () => {
+  const f = fixture();
+  let invocations = 0;
+  const api = await homeHttp(f, { modelPort: askTool });
+  const next = async () => (await api("chat", { message: "记录观察" })).data.inlineGrantCard.cardId as string;
+  const cardId = await next();
+  const decide = "chat/inline-decide", run = "chat/inline-execute";
+  expect(await api(run, { cardId })).toMatchObject({ status: 409, ok: false });
+  expect(await api(decide, { cardId, action: "allow_once", actor: "owner" }, true)).toMatchObject({ status: 403 });
+  expect(await api(decide, { cardId, action: "allow_session" })).toMatchObject({ status: 400 });
+  const ok = await api(decide, { cardId, action: "allow_once" });
+  expect(ok).toMatchObject({ status: 200, data: { status: "approved", receiptId: null } });
+  expect(JSON.stringify(ok)).not.toContain("已执行");
+  expect(await api(run, { cardId })).toMatchObject({ status: 503, ok: false, error: { code: "TOOL_NOT_CONFIGURED" } });
+  const started = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>();
+  const executed = await homeHttp(f, { modelPort: askTool, toolExecutePort: async input => {
+    invocations++; started.resolve(); await finish.promise;
+    if (JSON.stringify(input.request) !== JSON.stringify(tool) || input.owner.actor !== "owner") return { ok: false };
+    const r = f.engine.createVaultDoc({ relPath: "记录/候鸟.md", content: `白鹭：${input.request.args.count}`, actorId: input.owner.actor, aiVisible: false });
+    return r.ok ? { ok: true, receiptId: r.data.docId } : { ok: false };
+  } });
+  expect(await executed(run, { cardId }, true)).toMatchObject({ status: 403 });
+  expect(invocations).toBe(0);
+  const pending = executed(run, { cardId, args: { count: 99 } });
+  await started.promise;
+  expect((await api(`chat?turnId=${ok.data.turnId}`)).data.inlineGrantCard.status).toBe("executing");
+  expect(await executed(run, { cardId })).toMatchObject({ status: 409 });
+  finish.resolve();
+  const result = await pending;
+  expect(result).toMatchObject({ ok: true, data: { status: "executed", receiptId: expect.any(String) } });
+  expect(f.engine.getVaultDocDetail(result.data.receiptId)).toMatchObject({ ok: true, data: { body: "白鹭：17" } });
+  expect((await api(`chat?turnId=${ok.data.turnId}`)).data.inlineGrantCard.receiptId).toBe(result.data.receiptId);
+  expect(f.db.prepare("SELECT action,actor,on_behalf_of,recorded_by,delegation_ref FROM sf_os_audit_log WHERE target_id=? ORDER BY rowid").all(cardId))
+    .toMatchObject(["allow_once", "executed"].map(action => ({ action, actor: "owner", on_behalf_of: "human:owner", recorded_by: "panel:http", delegation_ref: expect.any(String) })));
+  expect(await executed(run, { cardId })).toMatchObject({ status: 409 });
+  const rejected = await next();
+  expect((await executed(decide, { cardId: rejected, action: "deny" })).data.status).toBe("denied");
+  expect(await executed(run, { cardId: rejected })).toMatchObject({ status: 409 });
+  const changed = await next();
+  await executed(decide, { cardId: changed, action: "allow_once" });
+  f.db.prepare("UPDATE sf_os_inline_cards SET target_name='其他' WHERE card_id=?").run(changed);
+  expect(await executed(run, { cardId: changed })).toMatchObject({ status: 409, error: { code: "TOOL_REQUEST_CHANGED" } });
+  expect(invocations).toBe(1);
+});
+
+it("C: exceptions, negative and missing receipts are not successful and cannot be replayed", async () => {
+  const f = fixture(); let count = 0;
+  const api = await homeHttp(f, { modelPort: askTool, toolExecutePort: () => {
+    if (++count === 1) throw new Error("private adapter diagnostic");
+    return count === 2 ? { ok: true } : { ok: false, receiptId: "not-completed" };
+  } });
+  for (let i = 1; i <= 3; i++) {
+    const cardId = (await api("chat", { message: `第${i}轮` })).data.inlineGrantCard.cardId;
+    expect((await api("chat/inline-decide", { cardId, action: "allow_once" })).data.status).toBe("approved");
+    expect(count).toBe(i - 1);
+    const result = await api("chat/inline-execute", { cardId });
+    expect(result).toMatchObject({ status: 502, ok: false, data: { status: "failed", receiptId: null } });
+    expect(JSON.stringify(result)).not.toMatch(/已执行|private adapter diagnostic/);
+    expect((await api("chat/inline-execute", { cardId })).status).toBe(409);
+  }
+  expect(count).toBe(3);
+});
+
+it("C: three distinct authorised sources write proposed-only formal admissions, gated edits and replay across mounts", async () => {
+  const f = fixture(), seen: ModelInput[] = [];
+  const evolutionPort = createEvolutionPort(f.engine);
+  const doc = f.engine.createVaultDoc({ relPath: "观测.md", content: "# 观测\n同一地点的观测需记录潮位并对齐时间。", actorId: "owner", aiVisible: true });
+  if (!doc.ok) throw new Error(doc.code);
+  const hidden = f.engine.createVaultDoc({ relPath: "内部.md", content: "不可作为证据的隐藏正文。", actorId: "owner", aiVisible: false });
+  if (!hidden.ok) throw new Error(hidden.code);
+  const corpus = "以后对比照片时请同时给我看小图与原图。";
+  const project = "退回的封面需要重新核对缩略图下的文字对比度。";
+  const growthSources = createGrowthSourcePorts({
+    readCorpusSegmentWithContext: (id, volumeId) => ({ ok: true, data: {
+      privacyTier: id === 2 ? "owner_private" : "project_shared", segment: { volumeId, segmentId: id,
+        pointer: `corpus:${id}`, text: corpus, recordKind: "dialogue", role: id === 3 ? "assistant" : "user", redactedCount: 0, shadowed: false },
+    } } as never),
+    getVaultDocDetail: id => f.engine.getVaultDocDetail(id),
+    getProjectDetail: () => ({ ok: true, data: { project: { name: "封面" }, krDeliveries: ["submitted", "rejected"].map(lifecycle => ({
+      deliveryId: lifecycle, lifecycle, projectId: "p1", decidedAt: "2026-12-25", decidedBy: "owner", decisionNote: project, evidenceChanged: false,
+    })) } } as never),
+  }, { corpus: () => [1, 2, 3].map(segmentId => ({ volumeId: "v", segmentId })), knowledge: () => [doc.data.docId, hidden.data.docId], projects: () => ["p1"] });
+  const api = await homeHttp(f, { growthSources, evolutionPort, modelPort: async function* (i) { seen.push(i); yield "已看到"; } });
+  const request = { source: "all", quote: "不可代替原文" };
+  expect((await api("producers/generate", request, true)).status).toBe(403);
+  expect((await api("producers")).data.items).toEqual([]);
+  const generated = await api("producers/generate", request);
+  expect(generated.ok).toBe(true);
+  const { corpusReflection, knowledgeDistillation, projectReview } = generated.data;
+  const proposals = [...corpusReflection, ...knowledgeDistillation, ...projectReview];
+  expect(proposals.map(p => [p.kind, p.evidenceQuote])).toEqual([["corpus_reflection", corpus],
+    ["knowledge_distillation", "同一地点的观测需记录潮位并对齐时间。"], ["project_review", project]]);
+  for (const p of proposals) {
+    expect(f.engine.getEvolutionProposal(p.proposalId)).toMatchObject({ ok: true, data: { proposedBy: "worker:one-self",
+      status: "proposed", publishedEntryId: null, body: p.habitText, tags: expect.arrayContaining([p.kind]) } });
+  }
+  const second = new OneSelfService({ db: f.db, growthSources, evolutionPort });
+  expect(second.generateAllSources()).toEqual(generated.data);
+  expect(second.listProposals().items).toHaveLength(3);
+  expect(second.getChat().messages).toEqual([]);
+  const proposalId = proposals[0].proposalId;
+  expect(() => second.decideProposal(proposalId, "adopt", undefined, owner)).toThrowError(expect.objectContaining({ status: 403 }));
+  expect(evolutionPort.decide(proposalId, "adopt", owner)).toBe(false);
+  const edit = { proposalId, action: "edit_adopt", editedText: "对照时请把原图和缩略图并排展示。" };
+  expect((await api("producers/decide", edit, true)).status).toBe(403);
+  await api("chat", { message: "对照前" });
+  expect(seen[0]?.preferences).toEqual([]);
+  expect(await api("producers/decide", edit)).toMatchObject({ ok: true, data: { status: "adopted", habitText: edit.editedText } });
+  expect(await api("producers/decide", edit)).toMatchObject({ status: 409 });
+  expect(await api("producers/decide", { proposalId: proposals[1].proposalId, action: "reject" })).toMatchObject({ data: { status: "rejected" } });
+  await api("chat", { message: "对照后" });
+  expect(seen[1]?.preferences).toEqual([edit.editedText]);
+  const adopted = f.engine.getEvolutionProposal(proposalId);
+  if (!adopted.ok) throw new Error(adopted.code);
+  expect(f.engine.getMemoryDetail(adopted.data.publishedEntryId!)).toMatchObject({ data: { body: edit.editedText, status: "active" } });
+  second.dispose();
+});
+
+it("C: planner proposes only with persisted evidence, never turns temporary corrections into permanent memory", async () => {
+  const f = fixture(), evolutionPort = createEvolutionPort(f.engine);
+  const svc = new OneSelfService({ db: f.db, modelPort: async function* () { yield "好的"; }, evolutionPort });
+  const t = await svc.postChat({ message: "这次先改成大图，以后不用记" });
+  expect(t.proposalId).toBeUndefined();
+  expect(svc.periodicReview(t.messages[0]!.messageId)).toBeNull();
+  const later = await svc.postChat({ message: "封面小字太多，缩略图不够清楚" });
+  const id = later.messages.at(-2)!.messageId;
+  expect(() => svc.reflect({ messageId: id, quote: "这不是原话" })).toThrowError(expect.objectContaining({ code: "EVIDENCE_QUOTE_MISMATCH" }));
+  const input = { candidateId: "a", contractId: "b", contractVersion: 1, sourceSeqFrom: 1, sourceSeqTo: 2, now: new Date().toISOString(),
+    sourceRefs: [{ kind: "home_message", id, revision: 1 }], allowedActions: [], allowedTargets: [], allowedCapabilityIds: [],
+    allowInScopeExtra: false, allowOriginalContinue: false };
+  const plan = await createCompanionTastePlanner(svc).plan(input);
+  expect(validateCompanionAutonomyPlanOutput(plan, input).ok).toBe(true);
+  expect(plan).toMatchObject({ classification: "needs_owner", nextAction: null });
+  expect(svc.listProposals().items).toEqual([expect.objectContaining({ kind: "periodic", status: "proposed" })]);
+  const taught = await svc.postChat({ message: "以后先给出两张封面在手机上的实拍对比。" });
+  expect(taught.proposal?.status).toBe("proposed");
+  expect(f.engine.getEvolutionProposal(taught.proposalId!)).toMatchObject({ data: { publishedEntryId: null } });
+  const missing = new OneSelfService({ db: f.db, modelPort: askTool });
+  expect(await missing.postChat({ message: "我喜欢更安静的画面" })).toMatchObject({ growthError: "EVOLUTION_UNAVAILABLE" });
+  const invalid = new OneSelfService({ db: f.db, evolutionPort: { ...evolutionPort, propose: () => ({ status: "proposed", proposalId: "absent" }) },
+    growthSources: { projectReview: () => [{ messageId: "d", quote: "应包含尺寸对照", habit: "留意尺寸" }] } });
+  expect(() => invalid.generateFromProjectReview()).toThrowError(expect.objectContaining({ code: "EVOLUTION_UNAVAILABLE" }));
+  expect(svc.listProposals().items).toHaveLength(2);
+  svc.dispose(); missing.dispose(); invalid.dispose();
 });
