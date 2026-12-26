@@ -27,16 +27,20 @@ CREATE INDEX IF NOT EXISTS idx_sf_rail_notes_session
 CREATE INDEX IF NOT EXISTS idx_sf_rail_notes_project
   ON sf_rail_session_notes (project_id, deleted_at);
 
--- 引用篮投递回执：request_id 主键 = 服务端幂等去重（重启不重复发）。
+-- 引用篮投递回执：request_id 主键 = 服务端原子占位/幂等去重（重启不重复发）。
+-- result_status: delivering=已占位投递中 | queued=已投递到队列 | failed=投递失败 |
+-- delivery_unknown=占位超时（进程中断），绝不自动重投，仅提示人工确认后换新 requestId。
 CREATE TABLE IF NOT EXISTS sf_rail_delivery_receipts (
   request_id         TEXT PRIMARY KEY,
   from_session_uid   TEXT,
   target_session_uid TEXT NOT NULL,
   item_count         INTEGER NOT NULL DEFAULT 0,
-  result_status      TEXT NOT NULL,
+  result_status      TEXT NOT NULL CHECK (result_status IN ('delivering', 'queued', 'failed', 'delivery_unknown')),
   message            TEXT NOT NULL DEFAULT '',
   result_json        TEXT NOT NULL DEFAULT '{}',
-  created_at         TEXT NOT NULL
+  claim_token        TEXT,
+  created_at         TEXT NOT NULL,
+  updated_at         TEXT NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_sf_rail_delivery_target

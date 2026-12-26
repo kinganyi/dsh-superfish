@@ -1,7 +1,7 @@
 /** 项目便签：跟随会话的便签 CRUD + 项目资料 note 类型的一对一同步 + 显式「发到本会话」。 */
 import { randomUUID } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { resolve, sep } from "node:path";
 import type { LibraryInput } from "../../domain/library.ts";
 import type { SqlDatabase } from "../../storage/sqlite-engine.ts";
 import type { RailLibrarySyncState, RailNoteColor, RailNoteCreateInput, RailNoteDto, RailNoteListQuery, RailNoteListResult, RailNotePatch, RailNoteSendResult, RailNoteSyncItemResult, RailNoteSyncSummary, RailNoteUpdateInput, RailSharedNote } from "../../shared/sidebar-rail-contract.ts";
@@ -72,21 +72,23 @@ export class SessionNotesService {
   listNotes(q: RailNoteListQuery): RailNoteListResult {
     const session = requireRailSession(this.db, q.sessionUid);
     const scope = q.scope ?? "session";
-    const where = q.onlyDeleted ? "deleted_at IS NOT NULL" : q.includeDeleted ? "1=1" : "deleted_at IS NULL";
+    const deletedPred = q.onlyDeleted ? "n.deleted_at IS NOT NULL" : q.includeDeleted ? "1=1" : "n.deleted_at IS NULL";
     if (scope === "project") {
       if (!session.projectId) return { items: [], total: 0 };
+      const conds = ["n.project_id = ?", deletedPred];
       const rows = this.db.prepare(
         `SELECT n.*, s.title AS source_session_title FROM sf_rail_session_notes n
            LEFT JOIN sf_sessions s ON s.session_uid = n.session_uid
-          WHERE n.project_id = ? AND n.${where}
+          WHERE ${conds.join(" AND ")}
           ORDER BY n.pinned DESC, n.updated_at DESC, n.note_id ASC`,
       ).all(session.projectId);
       const items = rows.map((r) => railNoteToDto(mapRailNoteRow(r), null, r.source_session_title === null ? null : String(r.source_session_title)));
       return { items, total: items.length };
     }
+    const conds = ["n.session_uid = ?", deletedPred];
     const rows = this.db.prepare(
-      `SELECT * FROM sf_rail_session_notes WHERE session_uid = ? AND ${where}
-        ORDER BY pinned DESC, updated_at DESC, note_id ASC`,
+      `SELECT n.* FROM sf_rail_session_notes n WHERE ${conds.join(" AND ")}
+        ORDER BY n.pinned DESC, n.updated_at DESC, n.note_id ASC`,
     ).all(session.sessionUid);
     const items = rows.map((r) => railNoteToDto(mapRailNoteRow(r), null, null));
     return { items, total: items.length };
@@ -115,8 +117,8 @@ export class SessionNotesService {
     ).run(noteId, session.sessionUid, session.projectId, this.titleFor(input.title, body), body, color,
       pinned ? 1 : 0, done ? 1 : 0, share ? 1 : 0, ts, ts);
     const row = this.requireRow(noteId);
-    const state = await this.syncRow(row);
-    return railNoteToDto(row, state);
+    const sync = await this.syncRow(row);
+    return railNoteToDto(row, sync.state, null, sync.error);
   }
 
   async updateNote(input: RailNoteUpdateInput): Promise<RailNoteDto> {
@@ -145,14 +147,17 @@ export class SessionNotesService {
     ).run(...args, input.noteId, input.baseRevision);
     if (Number(res.changes) === 0) throw new RailServiceError("RAIL_NOTE_CONFLICT", "便签已被其他窗口修改，请刷新后重试。", 409);
     const updated = this.requireRow(input.noteId);
-    const state = await this.syncRow(updated);
-    return railNoteToDto(updated, state);
+    const sync = await this.syncRow(updated);
+    return railNoteToDto(updated, sync.state, null, sync.error);
   }
 
   async deleteNote(noteId: string, baseRevision?: number): Promise<RailNoteDto> {
     const row = this.requireRow(noteId);
     if (row.deleted_at) return railNoteToDto(row);
-    if (baseRevision !== undefined && baseRevision !== row.base_revision) {
+    if (baseRevision === undefined || !Number.isInteger(baseRevision) || baseRevision < 1) {
+      throw new RailServiceError("BASE_REVISION_REQUIRED", "删除便签必须提供正整数 baseRevision。", 400);
+    }
+    if (baseRevision !== row.base_revision) {
       throw new RailServiceError("RAIL_NOTE_CONFLICT", "便签已被其他窗口修改，请刷新后重试。", 409);
     }
     const ts = nowIso();
@@ -160,6 +165,7 @@ export class SessionNotesService {
       `UPDATE sf_rail_session_notes SET deleted_at = ?, updated_at = ?, base_revision = base_revision + 1
         WHERE note_id = ? AND deleted_at IS NULL`,
     ).run(ts, ts, noteId);
+    await this.archiveLinkedItem(row);
     return railNoteToDto(this.requireRow(noteId));
   }
 
@@ -171,15 +177,16 @@ export class SessionNotesService {
       `UPDATE sf_rail_session_notes SET deleted_at = NULL, updated_at = ?, base_revision = base_revision + 1 WHERE note_id = ?`,
     ).run(ts, noteId);
     const restored = this.requireRow(noteId);
-    const state = await this.syncRow(restored);
-    return railNoteToDto(restored, state);
+    await this.restoreLinkedItem(restored);
+    const sync = await this.syncRow(restored);
+    return railNoteToDto(restored, sync.state, null, sync.error);
   }
 
   /** 只读共享来源集；逐轮自动拼进系统提示词的钩子不在 R1 范围，由 PM 集成窗口（InjectAssembler）接线。 */
   listSharedNotesForBot(sessionUid: string): RailSharedNote[] {
     const rows = this.db.prepare(
       `SELECT note_id, title, body FROM sf_rail_session_notes
-        WHERE session_uid = ? AND share_with_bot = 1 AND deleted_at IS NULL ORDER BY updated_at DESC`,
+        WHERE session_uid = ? AND share_with_bot = 1 AND deleted_at IS NULL AND done = 0 ORDER BY updated_at DESC`,
     ).all(sessionUid);
     return rows.map((r) => ({ noteId: String(r.note_id), title: String(r.title), body: String(r.body) }));
   }
@@ -222,56 +229,73 @@ export class SessionNotesService {
     }
     for (const row of rows) {
       if (session.projectId && row.project_id === null) row.project_id = session.projectId;
-      const state = await this.syncRow(row);
-      results.push({ noteId: row.note_id, libraryItemId: row.library_item_id, librarySync: state });
+      const sync = await this.syncRow(row);
+      results.push({ noteId: row.note_id, libraryItemId: row.library_item_id, librarySync: sync.state, ...(sync.error ? { librarySyncError: sync.error } : {}) });
     }
     return { sessionUid, total: rows.length, synced: results.filter((r) => r.librarySync === "synced").length, results };
   }
 
+  private async archiveLinkedItem(row: RailNoteRow): Promise<void> {
+    if (!row.library_item_id || !row.project_id || !this.library) return;
+    try {
+      const item = this.library.snapshot(row.project_id).items.find((i) => i.id === row.library_item_id);
+      if (item && item.state === "active") await this.library.mutate({ action: "archive", id: item.id, version: item.version, projectId: row.project_id });
+    } catch { /* 便签主状态不受资料库失败影响 */ }
+  }
+
+  private async restoreLinkedItem(row: RailNoteRow): Promise<void> {
+    if (!row.library_item_id || !row.project_id || !this.library) return;
+    try {
+      const item = this.library.snapshot(row.project_id).items.find((i) => i.id === row.library_item_id);
+      if (item && item.state === "archived") await this.library.mutate({ action: "restore", id: item.id, version: item.version, projectId: row.project_id });
+    } catch { /* best effort */ }
+  }
+
+  /** 超长正文先落真实 .md 才可 synced；写不成不写资料库（保旧完整版）并 failed。 */
   private libraryInput(row: RailNoteRow): LibraryInput {
-    const body = row.body;
-    let location = `会话便签/${row.note_id}`;
-    let note = body;
-    if (body.length > 2000) {
-      const path = this.writeLongNoteFile(row);
-      if (path) { location = path; note = body.slice(0, 2000); } else { note = body.slice(0, 2000); }
-    }
-    return { kind: "note", title: row.title, location, note, environment: "会话便签" };
+    if (row.body.length <= 2000) return { kind: "note", title: row.title, location: `会话便签/${row.note_id}`, note: row.body, environment: "会话便签" };
+    const file = this.writeLongNoteFile(row);
+    if (!file.ok) throw new Error(file.reason);
+    return { kind: "note", title: row.title, location: file.path, note: row.body.slice(0, 2000), environment: "会话便签" };
   }
 
-  private writeLongNoteFile(row: RailNoteRow): string | null {
+  private writeLongNoteFile(row: RailNoteRow): { ok: true; path: string } | { ok: false; reason: string } {
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(row.note_id)) return { ok: false, reason: "便签标识不合法，长便签未同步。" };
+    const root = this.db.prepare("SELECT path FROM sf_project_roots WHERE project_id = ? ORDER BY created_at ASC LIMIT 1").get(row.project_id);
+    const rootPath = root && typeof root.path === "string" ? root.path.trim() : "";
+    if (!rootPath) return { ok: false, reason: "项目没有可用根目录，长便签未同步。" };
     try {
-      const root = this.db.prepare("SELECT path FROM sf_project_roots WHERE project_id = ? ORDER BY created_at ASC LIMIT 1").get(row.project_id);
-      if (!root || typeof root.path !== "string") return null;
-      const dir = join(root.path, "会话便签");
+      const dir = resolve(rootPath, "会话便签");
+      const file = resolve(dir, `${row.note_id}.md`);
+      if (!file.startsWith(dir + sep)) return { ok: false, reason: "长便签文件路径越界，未同步。" };
       mkdirSync(dir, { recursive: true });
-      const file = join(dir, `${row.note_id}.md`);
       writeFileSync(file, `# ${row.title}\n\n${row.body}`, "utf8");
-      return file;
-    } catch { return null; }
+      return { ok: true, path: file };
+    } catch (err) { return { ok: false, reason: `长便签文件写入失败：${err instanceof Error ? err.message : String(err)}` }; }
   }
 
-  private async syncRow(row: RailNoteRow): Promise<RailLibrarySyncState> {
-    if (!row.project_id) return "unbound";
-    if (!this.library) return "unavailable";
-    if (!isActiveRailMember(this.db, row.session_uid, row.project_id)) return "unbound";
+  private async syncRow(row: RailNoteRow): Promise<{ state: RailLibrarySyncState; error: string | null }> {
+    if (!row.project_id) return { state: "unbound", error: null };
+    if (!this.library) return { state: "unavailable", error: null };
+    if (!isActiveRailMember(this.db, row.session_uid, row.project_id)) return { state: "unbound", error: null };
     try {
+      const input = this.libraryInput(row);
       if (row.library_item_id) {
-        const snapshot = this.library.snapshot(row.project_id);
-        const item = snapshot.items.find((i) => i.id === row.library_item_id);
-        if (item) {
-          await this.library.mutate({ action: "save", projectId: row.project_id, id: item.id, version: item.version, input: this.libraryInput(row) });
-          return "synced";
+        const item = this.library.snapshot(row.project_id).items.find((i) => i.id === row.library_item_id);
+        if (item && item.state === "active") {
+          await this.library.mutate({ action: "save", projectId: row.project_id, id: item.id, version: item.version, input });
+          return { state: "synced", error: null };
         }
+        if (item && item.state === "archived") return { state: "failed", error: "关联资料已归档，未写入。" };
       }
-      const out = await this.library.mutate({ action: "save", projectId: row.project_id, input: this.libraryInput(row) });
+      const out = await this.library.mutate({ action: "save", projectId: row.project_id, input });
       const id = (out as { id?: unknown } | undefined)?.id;
       if (typeof id === "string" && id) {
         this.db.prepare("UPDATE sf_rail_session_notes SET library_item_id = ? WHERE note_id = ?").run(id, row.note_id);
         row.library_item_id = id;
-        return "synced";
+        return { state: "synced", error: null };
       }
-      return "failed";
-    } catch { return "failed"; }
+      return { state: "failed", error: "资料库未返回资料条目。" };
+    } catch (err) { return { state: "failed", error: err instanceof Error ? err.message : String(err) }; }
   }
 }

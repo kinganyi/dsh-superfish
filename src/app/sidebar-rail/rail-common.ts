@@ -149,7 +149,7 @@ export function mapRailNoteRow(r: Record<string, unknown>): RailNoteRow {
   };
 }
 
-export function railNoteToDto(row: RailNoteRow, librarySync: RailLibrarySyncState | null = null, sourceSessionTitle: string | null = null): RailNoteDto {
+export function railNoteToDto(row: RailNoteRow, librarySync: RailLibrarySyncState | null = null, sourceSessionTitle: string | null = null, librarySyncError: string | null = null): RailNoteDto {
   const status = row.last_sent_status === "queued" || row.last_sent_status === "failed" ? row.last_sent_status : null;
   const color = row.color && (RAIL_NOTE_COLORS as readonly string[]).includes(row.color) ? (row.color as RailNoteColor) : null;
   return {
@@ -157,7 +157,7 @@ export function railNoteToDto(row: RailNoteRow, librarySync: RailLibrarySyncStat
     color, pinned: row.pinned === 1, done: row.done === 1, shareWithBot: row.share_with_bot === 1,
     libraryItemId: row.library_item_id, librarySync, baseRevision: row.base_revision, deletedAt: row.deleted_at,
     lastSentAt: row.last_sent_at, lastSentStatus: status, createdAt: row.created_at, updatedAt: row.updated_at,
-    sourceSessionTitle,
+    librarySyncError, sourceSessionTitle,
   };
 }
 

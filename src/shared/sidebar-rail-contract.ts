@@ -53,8 +53,12 @@ export interface RailNoteDto {
   readonly done: boolean;
   readonly shareWithBot: boolean;
   readonly libraryItemId: string | null;
-  /** Live sync outcome from the write that produced this DTO; null means "not measured here". */
+  /** Live sync outcome from the write that produced this DTO; null means "not measured here".
+   * synced = the complete body is in the library; failed = nothing (or no incomplete copy) was written,
+   * see librarySyncError; a long body only counts as synced when its real .md file was written. */
   readonly librarySync: RailLibrarySyncState | null;
+  /** Optional human-readable reason when librarySync === "failed". */
+  readonly librarySyncError?: string | null;
   readonly baseRevision: number;
   readonly deletedAt: string | null;
   readonly lastSentAt: string | null;
@@ -123,6 +127,7 @@ export interface RailNoteSyncItemResult {
   readonly noteId: string;
   readonly libraryItemId: string | null;
   readonly librarySync: RailLibrarySyncState;
+  readonly librarySyncError?: string | null;
 }
 
 export interface RailNoteSyncSummary {

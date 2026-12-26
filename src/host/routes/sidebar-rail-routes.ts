@@ -106,8 +106,12 @@ export async function handleSidebarRailRoutes(rctx: RouteContext): Promise<boole
       rctx.sendJson(200, true, { note }, null); return true;
     }
     if (method === "DELETE" && seg.length === 4 && seg[2] === "notes") {
-      const raw = rctx.sp.get("baseRevision");
-      const note = await svc.notes.deleteNote(seg[3]!, raw === null ? undefined : Number(raw));
+      const qRaw: unknown = rctx.sp.get("baseRevision");
+      let rawValue: unknown = qRaw;
+      if (qRaw === null) { const b = await body(); if (!b) return true; rawValue = b.baseRevision; }
+      const baseRevision = typeof rawValue === "number" ? rawValue : typeof rawValue === "string" && rawValue.trim() !== "" ? Number(rawValue) : NaN;
+      if (!Number.isInteger(baseRevision) || baseRevision < 1) throw new RailServiceError("BASE_REVISION_REQUIRED", "删除便签必须提供正整数 baseRevision。", 400);
+      const note = await svc.notes.deleteNote(seg[3]!, baseRevision);
       rctx.sendJson(200, true, { note }, null); return true;
     }
     if (method === "POST" && seg.length === 5 && seg[2] === "notes" && seg[4] === "restore") {
@@ -152,7 +156,8 @@ export async function handleSidebarRailRoutes(rctx: RouteContext): Promise<boole
     }
     if (method === "POST" && seg.length === 6 && seg[2] === "inbox" && seg[3] === "approvals" && seg[5] === "decide") {
       const b = await body(); if (!b) return true;
-      rctx.sendJson(200, true, await svc.inbox.decideApproval({ approvalId: seg[4]!, decision: b.decision === "approved" ? "approved" : "rejected", note: typeof b.note === "string" ? b.note : undefined, scope: b.scope === "session" ? "session" : "once" }), null); return true;
+      if (b.decision !== "approved" && b.decision !== "rejected") throw new RailServiceError("INVALID_DECISION", "审批结论必须为 approved 或 rejected。", 400);
+      rctx.sendJson(200, true, await svc.inbox.decideApproval({ approvalId: seg[4]!, decision: b.decision, note: typeof b.note === "string" ? b.note : undefined, scope: b.scope === "session" ? "session" : "once" }), null); return true;
     }
     return false;
   } catch (error) {
