@@ -134,10 +134,12 @@ export async function handleN1KnowledgeBotRoutes(rctx: RouteContext): Promise<bo
     const bots = new N1BotOverviewService(rctx.deps.engine, rctx.deps.controlDb);
 
     if (method === "GET" && subpath === "/n1/knowledge/graph") {
+      if (!rctx.requireOwner()) return true;
       rctx.sendJson(200, true, await knowledge.getKnowledgeGraph(), null);
       return true;
     }
     if (method === "GET" && seg.length === 3 && seg[0] === "n1" && seg[1] === "knowledge" && seg[2] === "items") {
+      if (!rctx.requireOwner()) return true;
       rctx.sendJson(200, true, await knowledge.listReaderItems({
         side: rctx.sp.get("side") === "knowledge" || rctx.sp.get("side") === "memory" ? rctx.sp.get("side") as "knowledge" | "memory" : undefined,
         ...filters(rctx.sp),
@@ -146,12 +148,13 @@ export async function handleN1KnowledgeBotRoutes(rctx: RouteContext): Promise<bo
       return true;
     }
     if (method === "GET" && seg.length === 4 && seg[0] === "n1" && seg[1] === "knowledge" && seg[2] === "items") {
+      if (!rctx.requireOwner()) return true;
       const detail = await knowledge.getReaderItem(seg[3]!);
-      if (detail.status === 'rejected' && !rctx.requireOwner()) return true;
       rctx.sendJson(200, true, detail, null);
       return true;
     }
     if (method === "GET" && seg.length === 5 && seg[0] === "n1" && seg[1] === "knowledge" && seg[2] === "items" && seg[4] === "provenance") {
+      if (!rctx.requireOwner()) return true;
       rctx.sendJson(200, true, await knowledge.getItemProvenance(seg[3]!), null);
       return true;
     }

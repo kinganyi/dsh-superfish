@@ -492,6 +492,29 @@ describe("N1 knowledge and BOT route dispatch", () => {
     expect((detail.responses[0]?.data as { id: string }).id).toBe("doc:doc-1");
   });
 
+  it("owner-gates knowledge graph, items list, detail and provenance reads for non-owner callers", async () => {
+    const f = fixture();
+    const paths: string[] = [
+      "/n1/knowledge/graph",
+      "/n1/knowledge/items",
+      "/n1/knowledge/items?side=memory",
+      "/n1/knowledge/items/doc%3Adoc-1",
+      "/n1/knowledge/items/proposal%3Aproposal-1",
+      "/n1/knowledge/items/doc%3Adoc-1/provenance",
+    ];
+    for (const full of paths) {
+      const [pathname, query = ""] = full.split("?");
+      const denied = await dispatch(f, "GET", pathname, {}, false, query);
+      expect(denied.handled).toBe(true);
+      expect(denied.responses[0]?.status).toBe(403);
+      expect(denied.responses[0]?.ok).toBe(false);
+    }
+    const ownerGraph = await dispatch(f, "GET", "/n1/knowledge/graph");
+    const ownerList = await dispatch(f, "GET", "/n1/knowledge/items", {}, true, "side=memory");
+    expect(ownerGraph.responses[0]?.status).toBe(200);
+    expect(ownerList.responses[0]?.status).toBe(200);
+  });
+
   it("dispatches excerpt and review only after the owner gate", async () => {
     const f = fixture();
     const denied = await dispatch(f, "POST", "/n1/knowledge/excerpt", { sourceId: "doc:doc-1", text: "x" }, false);
