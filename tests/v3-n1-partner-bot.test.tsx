@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { PartnerBotPage } from "../src/client/stage-n1/partner-bot/index.tsx";
 import type { BotPageApiClient, N1BotDetail } from "../src/shared/stage-n1-contracts.ts";
+import type { BotEnhancementsClient, N1BotMemoryBuckets } from "../src/shared/n1-bot-overview-contract.ts";
 
 function sample(): N1BotDetail[] {
   return [{
@@ -31,7 +32,64 @@ function sample(): N1BotDetail[] {
   }];
 }
 
-function fake(bots = sample()) {
+type TestBotClient = BotPageApiClient & { bots: N1BotDetail[] };
+
+function bucketItem(memory: N1BotDetail["longTermMemories"][number]): N1BotMemoryBuckets["longTerm"][number] {
+  return {
+    entryId: memory.id,
+    title: memory.scopeLabel || memory.kindLabel,
+    excerpt: memory.body,
+    kind: "fact",
+    kindLabel: memory.kindLabel,
+    updatedAt: memory.updatedAt,
+    pinned: memory.pinned,
+  };
+}
+
+function makeEnhancements(bots: N1BotDetail[]): BotEnhancementsClient {
+  return {
+    getBotMemoryBuckets: vi.fn(async (botId: string) => {
+      const bot = bots.find(item => item.botId === botId);
+      if (!bot) throw new Error("missing partner");
+      const snapshot = structuredClone(bot);
+      const groups = new Map<string, { projectId: string; projectName: string; items: ReturnType<typeof bucketItem>[] }>();
+      for (const memory of snapshot.projectMemories) {
+        const projectId = memory.projectId ?? "unknown";
+        let group = groups.get(projectId);
+        if (!group) {
+          group = { projectId, projectName: memory.scopeLabel || projectId, items: [] };
+          groups.set(projectId, group);
+        }
+        group.items.push(bucketItem(memory));
+      }
+      return {
+        botId,
+        longTerm: snapshot.longTermMemories.map(bucketItem),
+        projectShared: [...groups.values()],
+        projectPersonal: [],
+        personalMemoryModelSupported: false,
+        personalMemoryModelNote: "当前记忆库尚未区分项目内个人记忆与全员共享记忆，项目内记忆统一归入上方共享记忆展示",
+        truncated: false,
+        countNote: "统计口径：测试夹具按活跃项目汇总。",
+      };
+    }),
+    listBotFunctions: vi.fn(async (botId: string) => ({ botId, avoidText: "", functions: [] })),
+    listAvailableFunctions: vi.fn(async () => []),
+    mountBotFunction: vi.fn(async (botId: string, functionId: string) => ({ botId, functionId })),
+    unmountBotFunction: vi.fn(async (botId: string, functionId: string) => ({ botId, functionId })),
+    exportFunctionMarkdown: vi.fn(async (functionId: string) => ({ functionId, name: "", markdown: "" })),
+    importFunctionDraft: vi.fn(async () => ({
+      functionId: "", revisionId: "", name: "", slug: "", summary: "", level: "", status: "draft",
+      revision: 1, revisionStatus: null, acceptance: [], liveRevision: null, liveRevisionId: null, functionStatus: "draft",
+    })),
+    publishFunctionRevision: vi.fn(async (input: { functionId: string; revision: number; confirmed: boolean }) => ({
+      functionId: input.functionId, name: "", level: "", status: "published", revision: input.revision,
+      revisionId: "", revisionStatus: "published", acceptance: [], verified: true,
+    })),
+  };
+}
+
+function fake(bots = sample()): TestBotClient {
   function find(id: string) {
     const bot = bots.find(bot => bot.botId === id);
     if (!bot) throw new Error("missing partner");
@@ -52,7 +110,8 @@ function fake(bots = sample()) {
       bot.longTermMemories = bot.longTermMemories.filter(entry => entry.id !== memoryId);
       bot.projectMemories = bot.projectMemories.filter(entry => entry.id !== memoryId);
     }),
-  } satisfies BotPageApiClient;
+    bots,
+  } satisfies TestBotClient;
 }
 
 const directory = () => within(screen.getByRole("complementary", { name: "伙伴名录" }));
@@ -61,13 +120,13 @@ const button = (name: string) => screen.getByRole("button", { name });
 const click = (name: string) => fireEvent.click(button(name));
 const search = (value: string) => fireEvent.change(screen.getByRole("searchbox"), { target: { value } });
 const pick = (name: RegExp) => fireEvent.click(directory().getByRole("button", { name }));
-const shared = () => fireEvent.click(screen.getByRole("tab", { name: /项目共享记忆/ }));
 
 async function mount(client = fake()) {
   const openSession = vi.fn();
-  const view = render(<PartnerBotPage client={client} openSession={openSession} />);
+  const enh = makeEnhancements(client.bots);
+  const view = render(<PartnerBotPage client={client} openSession={openSession} enhancementsClient={enh} />);
   await screen.findByText("整理访谈，核对引文。");
-  return { client, openSession, ...view };
+  return { client, enh, openSession, ...view };
 }
 
 afterEach(cleanup);
@@ -97,10 +156,13 @@ describe("伙伴页 · 名录和资料", () => {
     expect(client.getBotDetail.mock.calls).toEqual([["ink"], ["lens"]]);
     expect(screen.queryByText("采访整理")).toBeNull();
     expect(screen.getByText(/还没有为这位伙伴添加职能/)).toBeTruthy();
-    expect(screen.getByText(/还没有长期记忆/)).toBeTruthy();
     expect(screen.getByText(/还没有参与会话/)).toBeTruthy();
-    shared();
-    expect(screen.getByText(/目前没有项目共享记忆/)).toBeTruthy();
+    const region = screen.getByRole("region", { name: "三类记忆" });
+    await waitFor(() => expect(within(region).getByText("还没有自身长期记忆。")).toBeTruthy());
+    expect(within(region).queryByText("访谈稿用第一人称。")).toBeNull();
+    expect(within(region).queryByText("照片由受访者挑选。")).toBeNull();
+    expect(within(region).getByText("还没有参与任何项目，暂无共享记忆。")).toBeTruthy();
+    expect(within(region).getByText("当前记忆库尚未区分项目内个人记忆与全员共享记忆，项目内记忆统一归入上方共享记忆展示")).toBeTruthy();
     expect(profile().queryByRole("img")).toBeNull();
   });
 
@@ -108,7 +170,7 @@ describe("伙伴页 · 名录和资料", () => {
     const slow = Promise.withResolvers<N1BotDetail>();
     const client = fake();
     client.getBotDetail.mockReturnValueOnce(slow.promise);
-    render(<PartnerBotPage client={client} openSession={vi.fn()} />);
+    render(<PartnerBotPage client={client} openSession={vi.fn()} enhancementsClient={makeEnhancements(client.bots)} />);
     await screen.findByText("正在读取伙伴详情…");
     pick(/小岚/);
     await screen.findByText("记录用户对原型的反馈。");
@@ -126,7 +188,8 @@ describe("伙伴页 · 名录和资料", () => {
     click("保存");
     const replacement = sample();
     replacement[0].name = "松林";
-    rerender(<PartnerBotPage client={fake(replacement)} openSession={openSession} />);
+    const nextClient = fake(replacement);
+    rerender(<PartnerBotPage client={nextClient} openSession={openSession} enhancementsClient={makeEnhancements(replacement)} />);
     await screen.findByText("整理访谈，核对引文。");
     await act(async () => { pending.resolve(sample()[0]); });
     expect(profile().getByText("松林")).toBeTruthy();
@@ -137,7 +200,7 @@ describe("伙伴页 · 名录和资料", () => {
   it("详情编号不匹配不展示其他伙伴数据，重新读取能恢复", async () => {
     const client = fake();
     client.getBotDetail.mockResolvedValueOnce(sample()[1]);
-    render(<PartnerBotPage client={client} openSession={vi.fn()} />);
+    render(<PartnerBotPage client={client} openSession={vi.fn()} enhancementsClient={makeEnhancements(client.bots)} />);
     await screen.findByText("无法读取伙伴详情");
     expect(screen.queryByText("记录用户对原型的反馈。")).toBeNull();
     click("重试");
@@ -150,10 +213,12 @@ describe("伙伴页 · 名录和资料", () => {
     expect(document.activeElement).toBe(screen.getByLabelText("名字"));
     fireEvent.keyDown(screen.getByLabelText("名字"), { key: "Escape" });
     expect(document.activeElement).toBe(button("编辑资料"));
-    click("遗忘");
-    expect(document.activeElement).toBe(button("取消"));
-    fireEvent.keyDown(button("取消"), { key: "Escape" });
-    expect(document.activeElement).toBe(button("遗忘"));
+    const memoryArticle = screen.getByText("访谈稿用第一人称。").closest("article") as HTMLElement;
+    fireEvent.click(within(memoryArticle).getByRole("button", { name: "遗忘" }));
+    expect(document.activeElement).toBe(within(screen.getByRole("group", { name: "确认遗忘" })).getByRole("button", { name: "取消" }));
+    fireEvent.keyDown(screen.getByRole("button", { name: "取消" }), { key: "Escape" });
+    expect(screen.queryByRole("group", { name: "确认遗忘" })).toBeNull();
+    expect(document.activeElement).toBe(within(screen.getByText("访谈稿用第一人称。").closest("article") as HTMLElement).getByRole("button", { name: "遗忘" }));
     expect(client.forgetBotMemory).not.toHaveBeenCalled();
     expect(client.updateBotProfile).not.toHaveBeenCalled();
   });
@@ -194,7 +259,7 @@ describe("伙伴页 · 名录和资料", () => {
 
   it("真实空名录不发详情请求", async () => {
     const client = fake([]);
-    render(<PartnerBotPage client={client} openSession={vi.fn()} />);
+    render(<PartnerBotPage client={client} openSession={vi.fn()} enhancementsClient={makeEnhancements(client.bots)} />);
     await screen.findByText("还没有伙伴");
     expect(client.getBotDetail).not.toHaveBeenCalled();
     expect(screen.queryByText("编辑资料")).toBeNull();
@@ -204,7 +269,7 @@ describe("伙伴页 · 名录和资料", () => {
     const client = fake();
     client.listBotSummaries.mockRejectedValueOnce(new Error("network error"));
     client.getBotDetail.mockRejectedValueOnce(new Error("bad response"));
-    render(<PartnerBotPage client={client} openSession={vi.fn()} />);
+    render(<PartnerBotPage client={client} openSession={vi.fn()} enhancementsClient={makeEnhancements(client.bots)} />);
     await screen.findByText("无法读取伙伴名录");
     expect(screen.queryByText(/network error/)).toBeNull();
     click("重试");
@@ -237,66 +302,84 @@ describe("伙伴页 · 职能、记忆与会话", () => {
     expect(skills.queryByRole("button")).toBeNull();
   });
 
-  it("两类记忆隔离显示，类型、项目、更新时间正确，键盘可切换", async () => {
+  it("两类记忆分区独立展示，类型、项目、更新时间正确", async () => {
     await mount();
-    const own = screen.getByRole("tab", { selected: true });
-    expect(own.textContent).toBe("自身长期记忆（1）");
-    expect(screen.getByText("已置顶")).toBeTruthy();
-    expect(screen.getByText("偏好")).toBeTruthy();
-    expect(screen.queryByText("照片由受访者挑选。")).toBeNull();
-    fireEvent.keyDown(own, { key: "ArrowRight" });
-    const pane = within(screen.getByRole("tabpanel"));
-    expect(screen.getByRole("tab", { selected: true }).textContent).toBe("项目共享记忆（1）");
-    expect(pane.getByText("约定")).toBeTruthy();
-    expect(pane.getByText("夏日特刊")).toBeTruthy();
-    expect(pane.getByText("照片由受访者挑选。")).toBeTruthy();
-    expect(pane.getByText(/更新于/).getAttribute("datetime")).toBe("2026-11-01T18:20:00.000Z");
-    expect(screen.queryByText("访谈稿用第一人称。")).toBeNull();
+    const region = screen.getByRole("region", { name: "三类记忆" });
+    await within(region).findByText("访谈稿用第一人称。");
+    expect(within(region).getByRole("heading", { name: /自身长期记忆/ })).toBeTruthy();
+    expect(within(region).getByRole("heading", { name: /参与项目的共享记忆/ })).toBeTruthy();
+    const own = within(region).getByText("访谈稿用第一人称。").closest("article") as HTMLElement;
+    expect(within(own).getByText("偏好")).toBeTruthy();
+    expect(within(own).getByText("已置顶")).toBeTruthy();
+    expect(within(own).queryByText("照片由受访者挑选。")).toBeNull();
+    expect(own.querySelector("time")?.getAttribute("datetime")).toBe("2026-10-04T10:20:00.000Z");
+    const sharedArticle = within(region).getByText("照片由受访者挑选。").closest("article") as HTMLElement;
+    expect(within(sharedArticle).getByText("约定")).toBeTruthy();
+    expect(within(sharedArticle).getByText("夏日特刊")).toBeTruthy();
+    expect(sharedArticle.querySelector("time")?.getAttribute("datetime")).toBe("2026-11-01T18:20:00.000Z");
+    expect(within(region).getByText("当前记忆库尚未区分项目内个人记忆与全员共享记忆，项目内记忆统一归入上方共享记忆展示")).toBeTruthy();
+    expect(within(region).queryByText("云杉个人项目记忆")).toBeNull();
+    expect(within(region).getByText("访谈稿用第一人称。")).toBeTruthy();
   });
 
-  it("遗忘先确认影响范围，取消不写，确认后保留当前页签并同步计数", async () => {
+  it("遗忘先确认影响范围，取消不写，确认后同步刷新分桶与计数", async () => {
     const { client } = await mount();
-    shared();
-    click("遗忘");
+    const region = screen.getByRole("region", { name: "三类记忆" });
+    await within(region).findByText("访谈稿用第一人称。");
+    const sharedArticle = () => within(region).getByText("照片由受访者挑选。").closest("article") as HTMLElement;
+    fireEvent.click(within(sharedArticle()).getByRole("button", { name: "遗忘" }));
     expect(screen.getByText(/夏日特刊.*其他伙伴/)).toBeTruthy();
-    click("取消");
+    fireEvent.click(within(screen.getByRole("group", { name: "确认遗忘" })).getByRole("button", { name: "取消" }));
     expect(client.forgetBotMemory).not.toHaveBeenCalled();
-    click("遗忘");
-    click("确认遗忘");
-    await screen.findByText(/目前没有项目共享记忆/);
+    fireEvent.click(within(sharedArticle()).getByRole("button", { name: "遗忘" }));
+    fireEvent.click(screen.getByRole("button", { name: "确认遗忘" }));
+    await waitFor(() => expect(within(region).queryByText("照片由受访者挑选。")).toBeNull());
     expect(client.forgetBotMemory.mock.calls).toEqual([["ink", "public"]]);
     expect(client.getBotDetail.mock.calls).toEqual([["ink"], ["ink"]]);
-    expect(screen.getByRole("tab", { selected: true }).textContent).toBe("项目共享记忆（0）");
-    expect(await directory().findByText("职能 2 · 记忆 1")).toBeTruthy();
-    fireEvent.click(screen.getByRole("tab", { name: /自身长期/ }));
-    expect(screen.getByText("访谈稿用第一人称。")).toBeTruthy();
+    expect(within(region).getByText("还没有参与任何项目，暂无共享记忆。")).toBeTruthy();
+    expect(await directory().findByText(/记忆\s*1/)).toBeTruthy();
+    expect(within(region).getByText("访谈稿用第一人称。")).toBeTruthy();
   });
 
-  it("切换页签清除旧确认，写入失败不谎报遗忘，重试目标正确", async () => {
+  it("切换条目清除旧确认，写入失败不谎报遗忘，重试目标正确", async () => {
     const { client } = await mount();
+    const region = screen.getByRole("region", { name: "三类记忆" });
+    await within(region).findByText("访谈稿用第一人称。");
+    const ownArticle = () => within(region).getByText("访谈稿用第一人称。").closest("article") as HTMLElement;
+    const sharedArticle = () => within(region).getByText("照片由受访者挑选。").closest("article") as HTMLElement;
+    fireEvent.click(within(ownArticle()).getByRole("button", { name: "遗忘" }));
+    expect(within(region).getByText(/这位伙伴将不再使用这条记忆/)).toBeTruthy();
+    fireEvent.click(within(sharedArticle()).getByRole("button", { name: "遗忘" }));
+    expect(within(region).queryByText(/这位伙伴将不再使用这条记忆/)).toBeNull();
+    expect(within(region).getByText(/其他伙伴也无法再使用它/)).toBeTruthy();
+    fireEvent.click(within(screen.getByRole("group", { name: "确认遗忘" })).getByRole("button", { name: "取消" }));
+    expect(screen.queryByRole("group", { name: "确认遗忘" })).toBeNull();
+    expect(client.forgetBotMemory).not.toHaveBeenCalled();
+
     client.forgetBotMemory.mockRejectedValueOnce(new Error("failed"));
-    click("遗忘");
-    shared();
-    expect(screen.queryByText("确认遗忘")).toBeNull();
-    fireEvent.click(screen.getByRole("tab", { name: /自身长期/ }));
-    click("遗忘");
-    click("确认遗忘");
-    await screen.findByText(/未能遗忘/);
-    expect(screen.getByText("访谈稿用第一人称。")).toBeTruthy();
+    fireEvent.click(within(ownArticle()).getByRole("button", { name: "遗忘" }));
+    fireEvent.click(screen.getByRole("button", { name: "确认遗忘" }));
+    await waitFor(() => expect(within(region).getByRole("alert")).toBeTruthy());
+    expect(within(region).getByRole("alert").textContent).toContain("未能遗忘");
+    expect(within(region).getByText("访谈稿用第一人称。")).toBeTruthy();
+    expect(client.getBotDetail).toHaveBeenCalledTimes(1);
     expect(screen.queryByText("已遗忘这条记忆")).toBeNull();
-    click("确认遗忘");
-    await screen.findByText(/还没有长期记忆/);
+    fireEvent.click(screen.getByRole("button", { name: "确认遗忘" }));
+    await waitFor(() => expect(within(region).queryByText("访谈稿用第一人称。")).toBeNull());
     expect(client.forgetBotMemory.mock.calls).toEqual([["ink", "personal"], ["ink", "personal"]]);
   });
 
   it("写入等待时防止重复点击，刷新失败只重读不重复写入", async () => {
     const { client } = await mount();
+    const region = screen.getByRole("region", { name: "三类记忆" });
+    await within(region).findByText("访谈稿用第一人称。");
     const pending = Promise.withResolvers<void>();
     const original = client.forgetBotMemory.getMockImplementation()!;
     client.forgetBotMemory.mockImplementationOnce(async (id, memoryId) => { await pending.promise; await original(id, memoryId); });
     client.getBotDetail.mockRejectedValueOnce(new Error("refresh failed"));
-    click("遗忘");
-    click("确认遗忘");
+    const ownArticle = within(region).getByText("访谈稿用第一人称。").closest("article") as HTMLElement;
+    fireEvent.click(within(ownArticle).getByRole("button", { name: "遗忘" }));
+    fireEvent.click(screen.getByRole("button", { name: "确认遗忘" }));
     expect(button("正在遗忘…").hasAttribute("disabled")).toBe(true);
     expect(directory().getByRole("button", { name: /小岚/ }).hasAttribute("disabled")).toBe(true);
     await act(async () => { pending.resolve(); });
@@ -342,8 +425,10 @@ describe("伙伴页 · 职能、记忆与会话", () => {
     const excluded = /工作线|执行模型|推进组|设备|位置选择|岗位任命|sessionUid|Owner|您|local-001|native-983/;
     expect(container.textContent).not.toMatch(excluded);
     click("编辑资料");
-    shared();
-    click("遗忘");
+    await within(screen.getByRole("region", { name: "三类记忆" })).findByText("访谈稿用第一人称。");
+    const memoryArticle = screen.getByText("访谈稿用第一人称。").closest("article") as HTMLElement;
+    fireEvent.click(within(memoryArticle).getByRole("button", { name: "遗忘" }));
+    expect(screen.getByRole("group", { name: "确认遗忘" })).toBeTruthy();
     expect(container.textContent).not.toMatch(excluded);
   });
 });

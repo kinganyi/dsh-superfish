@@ -13,6 +13,8 @@ type BucketForget = {
   readonly ask: (memoryId: string) => void;
   readonly cancel: () => void;
   readonly confirm: (memoryId: string) => void;
+  readonly setForgetButton: (memoryId: string, node: HTMLButtonElement | null) => void;
+  readonly setCancelButton: (node: HTMLButtonElement | null) => void;
 };
 
 const forgetButtonStyle = {
@@ -40,14 +42,22 @@ function BucketItems({ items, shared = false, scopeLabel = "", forget }: {
       <p>{item.excerpt}</p>
       <time dateTime={item.updatedAt}>{item.updatedAt}</time>
       {forget && forget.confirmId !== item.entryId && <button type="button" style={forgetButtonStyle}
+        ref={node => { forget.setForgetButton(item.entryId, node); }}
         disabled={forget.forgetting} onClick={() => forget.ask(item.entryId)}>遗忘</button>}
-      {forget && forget.confirmId === item.entryId && <div role="group" aria-label="确认遗忘" className="n1e-confirm" style={{ fontSize: 15 }}>
+      {forget && forget.confirmId === item.entryId && <div role="group" aria-label="确认遗忘" className="n1e-confirm" style={{ fontSize: 15 }}
+        onKeyDown={event => {
+          if (event.key === "Escape" && !forget.forgetting) {
+            event.stopPropagation();
+            event.preventDefault();
+            forget.cancel();
+          }
+        }}>
         <p>{shared
           ? `这是${scopeLabel ? `「${scopeLabel}」的` : ""}共享记忆。遗忘后，项目里的其他伙伴也无法再使用它。`
           : "遗忘后，这位伙伴将不再使用这条记忆。"}</p>
         {forget.error && <p role="alert">{forget.error}</p>}
         <div className="n1e-actions">
-          <button type="button" disabled={forget.forgetting} onClick={forget.cancel}>取消</button>
+          <button type="button" ref={forget.setCancelButton} disabled={forget.forgetting} onClick={forget.cancel}>取消</button>
           <button type="button" disabled={forget.forgetting} onClick={() => forget.confirm(item.entryId)}>{forget.forgetting ? "正在遗忘…" : "确认遗忘"}</button>
         </div>
       </div>}
@@ -86,6 +96,15 @@ export function MemoryBucketsSection({ botId, client, onForgetMemory, onMemoryCh
   const [confirmId, setConfirmId] = useState<string | null>(null);
   const [forgetting, setForgetting] = useState(false);
   const [forgetError, setForgetError] = useState<string | null>(null);
+  const forgetBtnRefs = useRef(new Map<string, HTMLButtonElement>());
+  const cancelBtnRef = useRef<HTMLButtonElement | null>(null);
+  const restoreFocusId = useRef<string | null>(null);
+  const wasConfirming = useRef<string | null>(null);
+  const setForgetButton = useCallback((memoryId: string, node: HTMLButtonElement | null) => {
+    if (node) forgetBtnRefs.current.set(memoryId, node);
+    else forgetBtnRefs.current.delete(memoryId);
+  }, []);
+  const setCancelButton = useCallback((node: HTMLButtonElement | null) => { cancelBtnRef.current = node; }, []);
   const load = useCallback(async () => {
     const request = ++sequence.current;
     setState({ botId, status: "loading" });
@@ -105,6 +124,16 @@ export function MemoryBucketsSection({ botId, client, onForgetMemory, onMemoryCh
     setForgetError(null);
     setForgetting(false);
   }, [botId]);
+  useEffect(() => {
+    if (confirmId !== null) {
+      cancelBtnRef.current?.focus();
+    } else if (wasConfirming.current !== null && restoreFocusId.current !== null) {
+      const button = forgetBtnRefs.current.get(restoreFocusId.current);
+      restoreFocusId.current = null;
+      if (button && button.isConnected) button.focus();
+    }
+    wasConfirming.current = confirmId;
+  }, [confirmId]);
 
   const current: State = state.botId === botId ? state : { botId, status: "loading" };
   const data = current.status === "ready" ? current.data : undefined;
@@ -116,6 +145,7 @@ export function MemoryBucketsSection({ botId, client, onForgetMemory, onMemoryCh
 
   function cancelForget() {
     if (forgetting) return;
+    restoreFocusId.current = confirmId;
     setConfirmId(null);
     setForgetError(null);
   }
@@ -138,7 +168,7 @@ export function MemoryBucketsSection({ botId, client, onForgetMemory, onMemoryCh
   }
 
   const forget: BucketForget | undefined = onForgetMemory
-    ? { confirmId, forgetting, error: forgetError, ask: askForget, cancel: cancelForget, confirm: memoryId => { void confirmForget(memoryId); } }
+    ? { confirmId, forgetting, error: forgetError, ask: askForget, cancel: cancelForget, confirm: memoryId => { void confirmForget(memoryId); }, setForgetButton, setCancelButton }
     : undefined;
   return <section className="n1e-section" aria-label="三类记忆" style={{ fontSize: 15 }}>
     <h3 className="n1e-title">三类记忆</h3>
