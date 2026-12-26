@@ -184,6 +184,35 @@ describe("bounded artifact previews", () => {
     expect(parseArtifact(`a.${ext}`, bytes)).toMatchObject({ kind, status: "ok", metadata });
     expect(parseArtifact(`a.${ext}`, hex("ff00"))).toMatchObject({ kind, status: "degraded", reason: "invalid" });
   });
+  it("bounds anchors against immutable size, duration and sheet names without persisting title or cell excerpts", async () => {
+    const { root, db, ledger, add } = ledgerFixture();
+    for (const [ext, bytes] of samples.filter(([ext]) => ["md", "pdf", "mp4", "xlsx"].includes(ext))) {
+      const file = join(root, `review.${ext}`);
+      writeFileSync(file, bytes); add(ext, file);
+      await ledger.captureDelivery(ext);
+      unlinkSync(file);
+    }
+    const summary = (id: string) => String(db.prepare("SELECT summary_json FROM sf_artifact_snapshots WHERE delivery_id=?").get(id)?.summary_json);
+    expect(JSON.parse(summary("md")).metadata).toMatchObject({ headingCount: 1, lines: 1 });
+    expect(summary("md")).not.toMatch(/文章|headings|title|preview/);
+    expect(JSON.parse(summary("pdf")).metadata).toEqual({ pageCount: 1 });
+    expect(summary("xlsx")).not.toMatch(/合计|A & B|\"cells\"/);
+    const annotate = (deliveryId: string, anchor: Parameters<typeof ledger.addAnnotation>[0]["anchor"]) =>
+      ledger.addAnnotation({ deliveryId, anchor, body: "意见", actor: "owner", snapshotSha256: ledger.getSnapshot(deliveryId)!.snapshotSha256 });
+    const size = ledger.getSnapshot("md")!.sizeBytes;
+    expect(annotate("md", { kind: "range", start: 0, end: size })).toBeTruthy();
+    for (const [start, end] of [[0, size + 1], [size + 1, size + 1], [2, 1], [-1, 0], [0, 0.5]]) {
+      expect(() => annotate("md", { kind: "range", start, end })).toThrow();
+    }
+    expect(() => annotate("md", { kind: "text", start: 0, end: size + 1 })).toThrow();
+    expect(annotate("mp4", { kind: "time", seconds: 2 })).toBeTruthy();
+    expect(() => annotate("mp4", { kind: "time", seconds: 2.01 })).toThrow();
+    expect(() => annotate("md", { kind: "time", seconds: 0 })).toThrow();
+    expect(annotate("xlsx", { kind: "table_cell", sheet: "A & B", cell: "B1" })).toBeTruthy();
+    expect(() => annotate("xlsx", { kind: "table_cell", sheet: "A & C", cell: "B1" })).toThrow();
+    expect(() => annotate("pdf", { kind: "table_cell", sheet: "A & B", cell: "B1" })).toThrow();
+    expect(db.prepare("SELECT COUNT(*) AS n FROM sf_artifact_annotations").get()?.n).toBe(3);
+  });
   it("rejects corrupt workbook XML and unsafe directories; handles links, unknowns and oversize without I/O", () => {
     expect(parseArtifact("a.xlsx", archive({ ...book, "xl/workbook.xml": "<workbook>" })).status).toBe("degraded");
     expect(parseArtifact("a.zip", archive({ "../a": "s" })).status).toBe("degraded");
@@ -199,11 +228,12 @@ import { createHash } from "node:crypto";
 import { ensureMigrations } from "../src/storage/migrator.ts";
 import { ArtifactLedgerService, ensureArtifactLedgerSchema } from "../src/app/artifacts/artifact-ledger-service.ts";
 
-function ledgerFixture() {
+function ledgerFixture(installLedger = true) {
   const dir = tempDir(), root = join(dir, "project"), path = join(root, "one.png");
   mkdirSync(root); writeFileSync(path, "abcdef");
   const db = openSqlite(":memory:"); cleanups.push(() => db.close());
-  ensureMigrations(db, "control"); ensureArtifactLedgerSchema(db); ensureArtifactLedgerSchema(db);
+  ensureMigrations(db, "control");
+  if (installLedger) { ensureArtifactLedgerSchema(db); ensureArtifactLedgerSchema(db); }
   db.prepare("INSERT INTO sf_projects(project_id,key,name,type,root_path,created_at,updated_at) VALUES ('p','k','n','code',?,'t','t')").run(root);
   db.exec("INSERT INTO sf_outcome_requests(outcome_id,project_id,name,spec,original_spec,created_at,updated_at) VALUES ('o','p','n','s','s','t','t')");
   const add = (id: string, file: string) => db.prepare(`INSERT INTO sf_outcome_deliveries
@@ -211,6 +241,60 @@ function ledgerFixture() {
   add("d", path);
   return { dir, root, path, db, add, ledger: new ArtifactLedgerService({ controlDb: db, dataRoot: dir }) };
 }
+
+it("upgrades the legacy annotation table in place and retains previous notes and reviews", async () => {
+  const { db, ledger } = ledgerFixture();
+  const { snapshotSha256 } = await ledger.captureDelivery("d");
+  db.exec(`DROP TABLE sf_artifact_annotations;
+    CREATE TABLE sf_artifact_annotations(annotation_id TEXT PRIMARY KEY,delivery_id TEXT,snapshot_sha256 TEXT,
+      anchor_json TEXT,body TEXT,actor TEXT,created_at TEXT)`);
+  db.prepare("INSERT INTO sf_artifact_annotations VALUES('old','d',?,?,'旧意见','author','t')")
+    .run(snapshotSha256, JSON.stringify({ kind: "range", start: 0, end: 2 }));
+  ensureArtifactLedgerSchema(db);
+  expect(ledger.listAnnotations("d")).toMatchObject([{ annotationId: "old", body: "旧意见", verdict: "pending", attribution: null }]);
+  ledger.reviewAnnotation({ annotationId: "old", actor: "owner", isOwner: true, verdict: "iterate" });
+  ensureArtifactLedgerSchema(db);
+  expect(ledger.listAnnotations("d")[0]).toMatchObject({ verdict: "iterate", reviewedBy: "owner",
+    attribution: { actorKind: "human", onBehalfOf: "human:owner", recordedBy: expect.any(String), delegationRef: expect.any(String) } });
+  expect(() => db.exec("UPDATE sf_artifact_annotations SET verdict='invalid'")).toThrow();
+});
+
+it("allows only owner verdicts and tracks adoption in a newer version of the same outcome", async () => {
+  const { db, path, add, ledger } = ledgerFixture();
+  const { snapshotSha256 } = await ledger.captureDelivery("d");
+  const anchor = { kind: "range" as const, start: 1, end: 6 };
+  const note = (body: string) => ledger.addAnnotation({ deliveryId: "d", snapshotSha256, actor: "author", body, anchor });
+  const [id, second, rejected, iterate] = [note("换色"), note("留白"), note("删除"), note("推敲")];
+  note("未裁决");
+  const owner = { actor: "owner", onBehalfOf: "human:owner", isOwner: true, delegationRef: "approval:123" };
+  const confirm = { ...owner, annotationId: id, verdict: "confirmed" as const, note: "请采用" };
+  for (const bad of [{ isOwner: false }, { isOwner: 1 as unknown as boolean }, { actor: "bot_fake" }, { delegationRef: "" }]) {
+    expect(() => ledger.reviewAnnotation({ ...confirm, ...bad })).toThrow(expect.objectContaining({ status: 403 }));
+  }
+  expect(ledger.listAnnotations("d").every(a => a.verdict === "pending")).toBe(true);
+  expect(ledger.buildAdoptionContext("d")).toEqual([]);
+  const confirmed = ledger.reviewAnnotation(confirm);
+  expect(confirmed).toMatchObject({ annotationId: id, actor: "author", reviewedBy: "owner", reviewedAt: expect.any(String),
+    verdict: "confirmed", verdictNote: "请采用", attribution: { actorKind: "human", actorId: "owner", recordedBy: expect.any(String),
+      onBehalfOf: owner.onBehalfOf, delegationRef: owner.delegationRef } });
+  add("next", path); add("other", path);
+  db.exec(`INSERT INTO sf_outcome_requests(outcome_id,project_id,name,spec,original_spec,created_at,updated_at) VALUES ('o2','p','n','s','s','t','t');
+    UPDATE sf_outcome_deliveries SET outcome_id='o2' WHERE delivery_id='other';
+    UPDATE sf_outcome_deliveries SET group_id='g2' WHERE delivery_id='next'`);
+  const adopt = { ...owner, annotationId: second, verdict: "adopted" as const };
+  for (const adoptedInDeliveryId of [undefined, "missing", "d", "other"]) {
+    expect(() => ledger.reviewAnnotation({ ...adopt, adoptedInDeliveryId })).toThrow();
+  }
+  expect(ledger.reviewAnnotation({ ...adopt, adoptedInDeliveryId: "next" }).adoptedInDeliveryId).toBe("next");
+  ledger.reviewAnnotation({ ...owner, annotationId: rejected, verdict: "rejected" });
+  ledger.reviewAnnotation({ ...owner, annotationId: iterate, verdict: "iterate" });
+  expect(ledger.buildAdoptionContext("d")).toEqual([{ anchor, body: "换色", verdict: "confirmed" }, { anchor, body: "留白", verdict: "adopted" }]);
+  expect(ledger.listAnnotations("next")).toEqual([]);
+  expect(ledger.reviewAnnotation({ ...adopt, verdict: "iterate" }).adoptedInDeliveryId).toBeNull();
+  expect(ledger.buildAdoptionContext("d")).toHaveLength(1);
+  expect(db.prepare("SELECT decision FROM sf_audit WHERE target_id=? ORDER BY rowid").all(id).map(row => row.decision))
+    .toEqual(["deny", "deny", "deny", "deny", "allow"]);
+});
 
 it("pins verified N1 bytes across replay, source changes, deletion and a new version", async () => {
   const { db, dir, path, ledger, add } = ledgerFixture();
@@ -268,9 +352,7 @@ it("seeks a large file, rechecks replaced bytes, and captures an empty text vers
 });
 
 it.each(["n1", "v3"])("%s reads registered immutable bytes with strict ranges and owner checks", async endpoint => {
-  const { db, dir, path, ledger } = ledgerFixture();
-  const { snapshotSha256: sha } = await ledger.captureDelivery("d");
-  unlinkSync(path);
+  const { db, dir, path, ledger } = ledgerFixture(false);
   async function get(query: string, range?: string, owner = true) {
     const chunks: Buffer[] = [], headers: Record<string, string> = {};
     let status = 0;
@@ -288,7 +370,18 @@ it.each(["n1", "v3"])("%s reads registered immutable bytes with strict ranges an
       deps: { controlDb: db, dataDir: dir }, requireOwner() { if (!owner) { status = 403; res.end(); } return owner; } } as never);
     return { status, headers, body: Buffer.concat(chunks).toString() };
   }
+  const notReady = await get("deliveryId=d");
+  expect(notReady.status).toBe(503);
+  expect(JSON.parse(notReady.body).error.code).toBe("ARTIFACT_LEDGER_NOT_READY");
+  if (endpoint === "n1") {
+    expect(await get(`path=${encodeURIComponent(path)}`)).toMatchObject({ status: 200, body: "abcdef" });
+  }
+  expect(db.prepare("SELECT 1 FROM sqlite_schema WHERE name='sf_artifact_snapshots'").get()).toBeUndefined();
+  ensureArtifactLedgerSchema(db);
+  const { snapshotSha256: sha } = await ledger.captureDelivery("d");
+  writeFileSync(path, "changed");
   expect(await get("deliveryId=d")).toMatchObject({ status: 200, body: "abcdef" });
+  unlinkSync(path);
   expect(await get(`blob=${sha}`, "bytes=2-4")).toMatchObject({ status: 206, body: "cde", headers: {
     "content-range": "bytes 2-4/6", "content-length": "3", "content-type": "image/png", "accept-ranges": "bytes" } });
   for (const range of ["bytes=-2", "bytes=4-", "bytes=4-99"]) expect((await get("deliveryId=d", range)).body).toBe("ef");

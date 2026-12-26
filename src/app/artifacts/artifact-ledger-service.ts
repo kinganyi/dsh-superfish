@@ -1,6 +1,9 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { extname } from "node:path";
-import type { SqlDatabase } from "../../storage/sqlite-engine.ts";
+import { assertHumanGate, type AttributionEnvelope } from "../../domain/governance-kernel.ts";
+import { nextId, nowIso } from "../../domain/ids.ts";
+import { appendAnnotationAudit } from "../../storage/artifact-store.ts";
+import { inImmediateTx, type SqlDatabase } from "../../storage/sqlite-engine.ts";
 import { blobPath, captureBlob, fileHash, openBlobFile, safeAbsolute, within } from "./blob-files.ts";
 import { parseArtifact, type ArtifactSummary } from "./parsers/index.ts";
 
@@ -22,25 +25,65 @@ export type ArtifactAnchor =
   | { kind: "range" | "text"; start: number; end: number }
   | { kind: "table_cell"; sheet: string; cell: string };
 
+const reviewVerdicts = ["confirmed", "rejected", "iterate", "adopted"] as const;
+export interface ReviewAnnotationInput {
+  annotationId: string;
+  verdict: typeof reviewVerdicts[number];
+  note?: string;
+  adoptedInDeliveryId?: string;
+  actor: string;
+  onBehalfOf?: string;
+  /** Supplied by the trusted owner gate, never taken from a request body. */
+  isOwner: boolean;
+  delegationRef?: string;
+}
+
+function annotationFromRow(row: Record<string, unknown>) {
+  return {
+    annotationId: String(row.annotation_id), deliveryId: String(row.delivery_id),
+    snapshotSha256: String(row.snapshot_sha256), anchor: JSON.parse(String(row.anchor_json)) as ArtifactAnchor,
+    body: String(row.body), actor: String(row.actor), createdAt: String(row.created_at),
+    verdict: row.verdict as "pending" | ReviewAnnotationInput["verdict"],
+    verdictNote: row.verdict_note === null ? null : String(row.verdict_note),
+    reviewedBy: row.reviewed_by === null ? null : String(row.reviewed_by),
+    reviewedAt: row.reviewed_at === null ? null : String(row.reviewed_at),
+    adoptedInDeliveryId: row.adopted_in_delivery_id === null ? null : String(row.adopted_in_delivery_id),
+    attribution: row.attribution_json === null ? null : JSON.parse(String(row.attribution_json)) as AttributionEnvelope,
+  };
+}
+
 function validate(ok: unknown): asserts ok {
   if (!ok) throw Error("Invalid artifact binding");
 }
 
-function anchorFor(a: ArtifactAnchor): ArtifactAnchor {
+function sheetHash(name: string) {
+  return createHash("sha256").update(name).digest("hex");
+}
+
+function anchorFor(a: ArtifactAnchor, saved: ArtifactSnapshot): ArtifactAnchor {
+  const metadata = saved.summary.status === "ok" ? saved.summary.metadata : {};
   switch (a.kind) {
     case "point":
       validate([a.x, a.y].every(v => Number.isFinite(v) && v >= 0 && v <= 1));
       return { kind: a.kind, x: a.x, y: a.y };
-    case "time":
-      validate(Number.isFinite(a.seconds) && a.seconds >= 0);
+    case "time": {
+      const duration = metadata.durationSeconds ?? metadata.duration;
+      validate(typeof duration === "number" && Number.isFinite(duration)
+        && Number.isFinite(a.seconds) && a.seconds >= 0 && a.seconds <= duration);
       return { kind: a.kind, seconds: a.seconds };
+    }
     case "range": case "text":
-      validate(Number.isFinite(a.start) && Number.isFinite(a.end) && a.start >= 0 && a.end >= a.start);
-      if (a.kind === "text") validate(Number.isSafeInteger(a.start) && Number.isSafeInteger(a.end));
+      validate(Number.isSafeInteger(a.start) && Number.isSafeInteger(a.end)
+        && a.start >= 0 && a.end >= a.start && a.end <= saved.sizeBytes);
       return { kind: a.kind, start: a.start, end: a.end };
-    case "table_cell":
-      validate(typeof a.sheet === "string" && a.sheet.trim() && a.sheet.length <= 128 && /^[A-Z]{1,3}[1-9]\d{0,6}$/.test(a.cell));
+    case "table_cell": {
+      validate(typeof a.sheet === "string" && a.sheet.trim() && a.sheet.length <= 128
+        && typeof a.cell === "string" && /^[A-Z]{1,3}[1-9]\d{0,6}$/.test(a.cell));
+      const hash = sheetHash(a.sheet);
+      // Previously captured versions registered the literal name. Snapshots are immutable.
+      validate(Array.isArray(metadata.sheets) && metadata.sheets.some(s => s?.nameHash === hash || s?.name === a.sheet));
       return { kind: a.kind, sheet: a.sheet, cell: a.cell };
+    }
     default: throw Error("Invalid anchor");
   }
 }
@@ -50,10 +93,14 @@ function anchorFor(a: ArtifactAnchor): ArtifactAnchor {
 function summaryFor(name: string, bytes: Buffer, size: number): ArtifactSummary {
   const result = parseArtifact(name, bytes, size);
   if (result.status !== "ok") return result;
-  const metadata = { ...result.metadata };
-  delete metadata.preview;
-  delete metadata.tree;
-  if (Array.isArray(metadata.sheets)) metadata.sheets = metadata.sheets.map(s => ({ name: s.name, cellCount: s.cells.length }));
+  const metadata: Record<string, unknown> = {};
+  for (const [key, v] of Object.entries(result.metadata)) {
+    if (typeof v === "number" || typeof v === "boolean") metadata[key] = v;
+  }
+  if (Array.isArray(result.metadata.headings)) metadata.headingCount = result.metadata.headings.length;
+  if (Array.isArray(result.metadata.sheets)) {
+    metadata.sheets = result.metadata.sheets.map(s => ({ nameHash: sheetHash(s.name), cellCount: s.cells.length }));
+  }
   return { ...result, metadata };
 }
 
@@ -140,11 +187,61 @@ export class ArtifactLedgerService {
     const saved = this.getSnapshot(input.deliveryId);
     validate(saved && saved.snapshotSha256 === input.snapshotSha256 && input.body?.trim() && input.body.length <= 4000
       && input.actor?.trim() && input.actor.length <= 256);
-    const anchor = anchorFor(input.anchor);
+    const anchor = anchorFor(input.anchor, saved);
     const annotationId = randomUUID();
     this.db.prepare(`INSERT INTO sf_artifact_annotations
       (annotation_id,delivery_id,snapshot_sha256,anchor_json,body,actor,created_at) VALUES (?,?,?,?,?,?,?)`)
       .run(annotationId, saved.deliveryId, saved.snapshotSha256, JSON.stringify(anchor), input.body, input.actor, new Date().toISOString());
     return annotationId;
+  }
+
+  /** Owner-facing read; transports must apply the same owner gate as for snapshot bytes. */
+  listAnnotations(deliveryId: string) {
+    return this.db.prepare(`SELECT * FROM sf_artifact_annotations WHERE delivery_id=? ORDER BY created_at,rowid`)
+      .all(deliveryId).map(annotationFromRow);
+  }
+
+  reviewAnnotation(input: ReviewAnnotationInput) {
+    const action = "artifact.annotation.review", targetKind = "artifact_annotation", targetId = input.annotationId;
+    const gate = assertHumanGate({ appendAudit: entry => appendAnnotationAudit(this.db, entry) }, {
+      actorKind: input.isOwner === true ? "human" : "panel", actorId: input.actor,
+      humanApprovalVerified: input.isOwner === true,
+      attribution: { onBehalfOf: input.onBehalfOf, delegationRef: input.delegationRef },
+    }, {
+      action, targetKind, targetId, recordedBy: "panel:artifact_annotations", forbidLegacyKindOnly: true,
+      denyCode: "OWNER_REQUIRED", denyMessage: "只有你可以裁决成果批注",
+    });
+    if (!gate.ok) {
+      throw Object.assign(new Error("只有你可以裁决成果批注"), { status: 403, code: "OWNER_REQUIRED" });
+    }
+    const { verdict, note, adoptedInDeliveryId } = input;
+    validate(reviewVerdicts.includes(verdict) && gate.attr.actorId.length <= 256
+      && (note === undefined || (typeof note === "string" && note.length <= 4000)));
+    validate(verdict === "adopted"
+      ? typeof adoptedInDeliveryId === "string" && adoptedInDeliveryId.trim() && adoptedInDeliveryId.length <= 256
+      : adoptedInDeliveryId === undefined);
+    return inImmediateTx(this.db, () => {
+      if (adoptedInDeliveryId) {
+        // Group IDs identify parallel drafts, not an outcome's version chain. A revision
+        // must be a later delivery of the same outcome, even if both landed in one ms.
+        validate(this.db.prepare(`SELECT 1 FROM sf_artifact_annotations a
+          JOIN sf_outcome_deliveries src ON src.delivery_id=a.delivery_id
+          JOIN sf_outcome_deliveries dst ON dst.outcome_id=src.outcome_id
+          WHERE a.annotation_id=? AND dst.delivery_id=? AND (dst.created_at>src.created_at
+            OR (dst.created_at=src.created_at AND dst.rowid>src.rowid))`).get(targetId, adoptedInDeliveryId));
+      }
+      const row = this.db.prepare(`UPDATE sf_artifact_annotations SET verdict=?,verdict_note=?,reviewed_by=?,
+        reviewed_at=?,adopted_in_delivery_id=?,attribution_json=? WHERE annotation_id=? RETURNING *`)
+        .get(verdict, note ?? null, gate.attr.actorId, nowIso(), adoptedInDeliveryId ?? null, JSON.stringify(gate.attr), targetId);
+      validate(row);
+      appendAnnotationAudit(this.db, { ...gate.attr, action, targetKind, targetId, decision: "allow",
+        reason: adoptedInDeliveryId ? `${verdict}:${adoptedInDeliveryId}` : verdict, traceId: nextId("trace") });
+      return annotationFromRow(row);
+    });
+  }
+
+  buildAdoptionContext(deliveryId: string) {
+    return this.listAnnotations(deliveryId).flatMap(({ anchor, body, verdict }) =>
+      verdict === "confirmed" || verdict === "adopted" ? [{ anchor, body, verdict }] : []);
   }
 }

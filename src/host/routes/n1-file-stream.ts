@@ -66,6 +66,11 @@ export async function streamArtifactSnapshot(req: IncomingMessage, res: ServerRe
     || (sha256 !== undefined && !/^[a-f0-9]{64}$/.test(sha256))) return fail(res, 400);
   if (!db || !dataRoot) return fail(res, 503);
   try {
+    if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='sf_artifact_snapshots'").get()) {
+      res.writeHead(503, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "private, no-store" });
+      res.end(JSON.stringify({ ok: false, error: { code: "ARTIFACT_LEDGER_NOT_READY", message: "快照账本尚未初始化" } }));
+      return;
+    }
     const ledger = new ArtifactLedgerService({ controlDb: db, dataRoot });
     const file = await ledger.openBlob({ deliveryId, sha256 });
     await stream(req, res, file.handle, file.size, file.ext);
