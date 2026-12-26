@@ -122,7 +122,7 @@ it('记忆按范围、状态、标签筛选，保护可见性并允许重建关�
   expect((await api.getKnowledgeTree({ ...filter, scopeKind: 'bot' })).items).toHaveLength(0);
   expect((await api.getKnowledgeTree({ ...filter, status: 'archived' })).items).toHaveLength(0);
   await api.setDocumentAiVisible(mem.id, false); expect((await api.getReaderItem(mem.id)).aiVisible).toBe(false);
-  expect((await api.rebuildKnowledgeLinks()).entriesScanned).toBeGreaterThanOrEqual(0);
+  expect((await api.rebuildGraphLinks()).entriesScanned).toBeGreaterThanOrEqual(0);
 });
 
 it('目录不受旧版八十条截断影响，伙伴职能按真实级别和草稿状态筛选', async () => {
@@ -268,4 +268,71 @@ it('拒绝非本人读取与更改；空查询、错误游标及无效锚点不�
   }
   for (const path of ['search?q=%20','sessions?cursor=wrong','sessions?limit=-1','sessions?timeBucket=month:2024-13',
     'transcript?host=dsh&sessionId=main&before=3&after=4']) expect((await fetch(`${url}/corpus/${path}`)).status, path).toBe(400);
+});
+
+it('缺基线、基线类型不对均 400，正确基线成功，旧基线 409', async () => {
+  const doc = await api.createKnowledgeDoc({ title: '基线校验', relPath: '稿件/基线.md', bodyMarkdown: '原稿正文' });
+  const original = (await api.getReaderItem(doc.id)).bodyMarkdown;
+  await expect(service.updateReaderDocument(doc.id, '无基线正文', undefined as unknown as Parameters<typeof service.updateReaderDocument>[2]))
+    .rejects.toMatchObject({ status: 400, code: 'INVALID_BASE' });
+  expect((await api.getReaderItem(doc.id)).bodyMarkdown).toBe(original);
+  const put = (body: Record<string, unknown>) => fetch(`${url}/items/${encodeURIComponent(doc.id)}`, {
+    method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  const missing = await put({ bodyMarkdown: '无基线正文' });
+  expect(missing.status).toBe(400); expect((await missing.json()).error.code).toBe('INVALID_BASE');
+  const wrongType = await put({ bodyMarkdown: '字符串版本', expectedBase: { version: '1' } });
+  expect(wrongType.status).toBe(400); expect((await wrongType.json()).error.code).toBe('INVALID_BASE');
+  await expect(service.updateReaderDocument(doc.id, '字符串版本', { version: '1' } as unknown as Parameters<typeof service.updateReaderDocument>[2]))
+    .rejects.toMatchObject({ status: 400, code: 'INVALID_BASE' });
+  await expect(service.updateReaderDocument(doc.id, '数组基线', [] as unknown as Parameters<typeof service.updateReaderDocument>[2]))
+    .rejects.toMatchObject({ status: 400, code: 'INVALID_BASE' });
+  expect((await api.getReaderItem(doc.id)).bodyMarkdown).toBe(original);
+  const ok = await api.updateReaderDocument(doc.id, '新版正文', { version: doc.version, sha256: doc.sha256 });
+  expect(ok.bodyMarkdown).toBe('新版正文'); expect(ok.version).toBe((doc.version ?? 0) + 1);
+  await expect(service.updateReaderDocument(doc.id, '旧基线重试', { version: doc.version, sha256: doc.sha256 }))
+    .rejects.toMatchObject({ status: 409, code: 'VAULT_CONFLICT' });
+  expect((await api.getReaderItem(doc.id)).bodyMarkdown).toBe('新版正文');
+});
+
+it('rebuildGraphLinks 真实重建记忆关联；文档双链由写事务自动刷新', async () => {
+  expect(typeof service.rebuildGraphLinks).toBe('function');
+  expect('rebuildKnowledgeLinks' in service).toBe(false);
+  const spy = vi.spyOn(engine, 'buildMemoryLinksBatch');
+  const result = await api.rebuildGraphLinks();
+  expect(typeof result.entriesScanned).toBe('number'); expect(typeof result.createdTotal).toBe('number');
+  expect(spy).toHaveBeenCalledTimes(1); spy.mockRestore();
+  const source = await api.createKnowledgeDoc({ title: '双链源文', relPath: '双链/源文.md', bodyMarkdown: '参见 [[未建目标]] 的说明。' });
+  const sourceId = source.id.replace(/^doc:/, '');
+  expect((await api.checkKnowledgeBrokenLinks()).filter(link => link.docId === sourceId && link.targetRaw === '未建目标'))
+    .toMatchObject([{ resolution: 'missing' }]);
+  const target = await api.createKnowledgeDoc({ title: '未建目标', relPath: '双链/未建目标.md', bodyMarkdown: '目标正文' });
+  expect(target.id).toBeTruthy();
+  expect((await api.checkKnowledgeBrokenLinks()).filter(link => link.docId === sourceId && link.targetRaw === '未建目标')).toHaveLength(0);
+});
+
+it('projectId 筛选兼容旧版 ses.project（project_id 为空）', async () => {
+  const alias = '旧项目别名';
+  const corpus = new CorpusV3Store({ db: writer, corpusRoot: storage.corpusV3.corpusRoot });
+  const result = corpus.ingestBatch({ session: { host: 'dsh', sessionId: 'legacy-project', title: '旧项目会话', project: alias },
+    segments: [{ host: 'dsh', sessionId: 'legacy-project', loc: 'line:0', occurredAt: clock, role: 'user', recordKind: 'dialogue', text: '鲸尾旧项目遗留段落' }] });
+  expect(result.errors).toEqual([]);
+  const row = writer.prepare("SELECT project,project_id FROM corpus_session WHERE host='dsh' AND session_id='legacy-project'").get();
+  expect(row).toMatchObject({ project: alias, project_id: null });
+  expect((await service.listCorpusSessions({ projectId: alias })).items.map(s => s.sessionId)).toEqual(['legacy-project']);
+  const found = await service.searchCorpus({ projectId: alias, q: '鲸尾' });
+  expect(found.items.map(g => g.sessionId)).toEqual(['legacy-project']);
+  expect(found.items[0]?.hitCount).toBe(1);
+});
+
+it('语料筛选项缓存最多 1 秒', async () => {
+  const real = Date.now();
+  const spy = vi.spyOn(Date, 'now').mockReturnValue(real + 60_000);
+  try {
+    const first = await service.getCorpusFacets();
+    expect(await service.getCorpusFacets()).toBe(first);
+    spy.mockReturnValue(real + 60_999);
+    expect(await service.getCorpusFacets()).toBe(first);
+    spy.mockReturnValue(real + 61_001);
+    expect(await service.getCorpusFacets()).not.toBe(first);
+  } finally { spy.mockRestore(); }
 });

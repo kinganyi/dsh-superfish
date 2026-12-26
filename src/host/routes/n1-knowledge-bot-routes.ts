@@ -72,7 +72,7 @@ async function governance(ctx: RouteContext, seg: string[], service: N1Knowledge
       if (b.confirm !== true) return badInput(ctx, 'PURGE_CONFIRM_REQUIRED', '请先确认永久删除');
       await service.purgeTrashedDoc(id!, actor, attr); break;
     case 'batches/rollback': result = await service.rollbackKnowledgeBatch(id!, actor, attr); break;
-    case 'rebuild-links': result = await service.rebuildKnowledgeLinks(actor, attr); break;
+    case 'rebuild-links': result = await service.rebuildGraphLinks(actor, attr); break;
     case 'backfill-tags': result = await service.backfillKnowledgeTags(actor, attr); break;
   }
   ctx.sendJson(200, true, result ?? { done: true }, null);
@@ -185,7 +185,7 @@ export async function handleN1KnowledgeBotRoutes(rctx: RouteContext): Promise<bo
       if (typeof parsed.body.bodyMarkdown !== "string") return badInput(rctx, "INVALID_DOCUMENT_BODY", "请填写正文");
       const { actor, attr } = ownerAttribution(rctx, parsed.body);
       rctx.sendJson(200, true, await knowledge.updateReaderDocument(seg[3]!, parsed.body.bodyMarkdown,
-        parsed.body.expectedBase as N1DocumentBase | undefined, actor, attr), null);
+        parsed.body.expectedBase as N1DocumentBase, actor, attr), null);
       return true;
     }
     if (method === "POST" && seg.length === 5 && seg[0] === "n1" && seg[1] === "knowledge" && seg[2] === "items" && seg[4] === "trash") {

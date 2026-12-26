@@ -104,7 +104,7 @@ export function createStageN1Clients(options: { baseUrl?: string; fetchImpl?: ty
     checkKnowledgeBrokenLinks: () => request("GET", "/knowledge/broken-links"),
     listKnowledgeBatches: () => request("GET", "/knowledge/batches"),
     rollbackKnowledgeBatch: id => request("POST", `/knowledge/batches/${encodeURIComponent(id)}/rollback`, {}),
-    rebuildKnowledgeLinks: () => request("POST", "/knowledge/rebuild-links", {}),
+    rebuildGraphLinks: () => request("POST", "/knowledge/rebuild-links", {}),
     backfillKnowledgeTags: () => request("POST", "/knowledge/backfill-tags", {}),
     getCorpusFacets: input => request("GET", knowledgeQuery("corpus/facets", input)),
     listCorpusSessions: input => request("GET", knowledgeQuery("corpus/sessions", input)),
@@ -125,7 +125,12 @@ export function createStageN1Clients(options: { baseUrl?: string; fetchImpl?: ty
     getItemProvenance: id => request("GET", `${item(id)}/provenance`),
     excerptToMemory: input => request("POST", "/knowledge/excerpt", input),
     reviewMemoryItem: input => command("POST", "/knowledge/review", input),
-    updateReaderDocument: (id, bodyMarkdown, expectedBase) => request("PUT", item(id), { bodyMarkdown, expectedBase }),
+    updateReaderDocument: async (id, bodyMarkdown, expectedBase) => {
+      if (!expectedBase || (expectedBase.version === undefined && !expectedBase.sha256)) {
+        throw new Error("缺少原始版本，请刷新后重新编辑");
+      }
+      return request("PUT", item(id), { bodyMarkdown, expectedBase });
+    },
     trashReaderItem: id => command("POST", `${item(id)}/trash`),
   };
 

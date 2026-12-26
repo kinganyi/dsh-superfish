@@ -388,7 +388,8 @@ export interface KnowledgeApiClient {
   checkKnowledgeBrokenLinks(): Promise<readonly N1BrokenLink[]>;
   listKnowledgeBatches(): Promise<readonly N1KnowledgeBatch[]>;
   rollbackKnowledgeBatch(batchId: string): Promise<N1KnowledgeBatch>;
-  rebuildKnowledgeLinks(): Promise<{ entriesScanned: number; createdTotal: number }>;
+  /** 重建知识图谱中的记忆关联（对应现行 /graph/build-links，刷新 mem_links 关系）；文档 [[双链]] 与断链由新建/编辑/导入/恢复等写事务自动刷新，无需手动调用。 */
+  rebuildGraphLinks(): Promise<{ entriesScanned: number; createdTotal: number }>;
   backfillKnowledgeTags(): Promise<{ docsScanned: number; tagsInserted: number }>;
   getCorpusFacets(input?: Pick<N1CorpusQuery, 'includeAnalyst' | 'includeSubagents' | 'includeCold'>): Promise<N1CorpusFacets>;
   listCorpusSessions(input?: N1CorpusQuery): Promise<N1CorpusPage<N1CorpusSession>>;
@@ -401,7 +402,8 @@ export interface KnowledgeApiClient {
   getItemProvenance(id: string): Promise<{ title: string; body: string }>;
   excerptToMemory(input: { sourceId: string; text: string; title?: string }): Promise<{ memoryId: string }>;
   reviewMemoryItem(input: { memoryId: string; action: 'approve' | 'reject' }): Promise<void>;
-  updateReaderDocument(id: string, bodyMarkdown: string, expectedBase?: N1DocumentBase): Promise<N1ReaderItem>;
+  /** 原始版本基线（version 或 sha256 至少一项），服务端强制比对，缺失或不符返回 400/409 */
+  updateReaderDocument(id: string, bodyMarkdown: string, expectedBase: N1DocumentBase): Promise<N1ReaderItem>;
   trashReaderItem(id: string): Promise<void>;
 }
 

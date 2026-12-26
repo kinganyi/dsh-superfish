@@ -74,7 +74,11 @@ export abstract class VaultFullService {
   async rollbackKnowledgeBatch(id: string, actor = 'human:owner', attr?: CallAttributionOptions) {
     return unwrap(this.engine.rollbackImportBatch(id, '知识页整批回滚', actor, attr));
   }
-  async rebuildKnowledgeLinks(actor = 'human:owner', attr?: CallAttributionOptions) {
+  /**
+   * 重建知识图谱中的记忆关联（对应现行 /graph/build-links，刷新 mem_links 关系）。
+   * 文档 [[双链]] 与断链由新建/编辑/导入/恢复等写事务自动刷新（rebuildVaultLinksInTx），无需手动调用。
+   */
+  async rebuildGraphLinks(actor = 'human:owner', attr?: CallAttributionOptions) {
     return unwrap(this.engine.buildMemoryLinksBatch({}, actor, attr));
   }
   async backfillKnowledgeTags(actor = 'human:owner', attr?: CallAttributionOptions) {

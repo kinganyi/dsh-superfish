@@ -2689,9 +2689,8 @@ function exploreConditions(volume: string, f: CorpusExploreFilter, hit = false) 
   // 同一分析、子代理排除策略。搜索还会把宿主限定推到分段索引。
   appendSearchFilters(conditions, values, { query: '', excludeAnalyst: !f.includeAnalyst,
     includeSubagents: f.includeSubagents, host: hit ? f.host : undefined, botId: f.botId });
-  for (const [key, value] of [['host', f.host], ['project_id', f.projectId]] as const) {
-    if (value) { conditions.push(`ses.${key}=?`); values.push(value); }
-  }
+  if (f.host) { conditions.push("ses.host=?"); values.push(f.host); }
+  if (f.projectId) { conditions.push("(ses.project_id=? OR ses.project=?)"); values.push(f.projectId, f.projectId); }
   if (f.from) { conditions.push('ses.last_event_at>=?'); values.push(f.from); }
   if (f.to) { conditions.push('ses.last_event_at<?'); values.push(f.to); }
   if (f.verdict && f.verdict !== 'all') {

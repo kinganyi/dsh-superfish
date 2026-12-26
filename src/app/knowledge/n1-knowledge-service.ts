@@ -590,20 +590,21 @@ export class N1KnowledgeService extends VaultFullService implements KnowledgeApi
     unwrap(result as DomainResult<unknown>);
   }
 
-  async updateReaderDocument(id: string, bodyMarkdown: string, expectedBase?: N1DocumentBase, actorId = "human:owner", attribution?: ServiceAttribution): Promise<N1ReaderItem> {
+  async updateReaderDocument(id: string, bodyMarkdown: string, expectedBase: N1DocumentBase, actorId = "human:owner", attribution?: ServiceAttribution): Promise<N1ReaderItem> {
     const { prefix, id: rawId } = splitReaderId(id);
     if (prefix !== "doc") throw new N1KnowledgeError("READER_ITEM_NOT_EDITABLE", "记忆与职能不能直接编辑", 400);
     if (typeof bodyMarkdown !== "string") throw new N1KnowledgeError("INVALID_DOCUMENT_BODY", "正文必须是字符串", 400);
-    if (expectedBase !== undefined && (!expectedBase || typeof expectedBase !== 'object' || Array.isArray(expectedBase)
-      || (expectedBase.version === undefined && expectedBase.sha256 === undefined))) {
-      throw new N1KnowledgeError('INVALID_BASE', '缺少原始版本，请刷新后重新编辑');
-    }
+    const invalidBase = (): never => { throw new N1KnowledgeError('INVALID_BASE', '缺少原始版本，请刷新后重新编辑', 400); };
+    if (!expectedBase || typeof expectedBase !== 'object' || Array.isArray(expectedBase)) return invalidBase();
+    if (expectedBase.version === undefined && expectedBase.sha256 === undefined) return invalidBase();
+    if (expectedBase.version !== undefined && (typeof expectedBase.version !== 'number' || !Number.isInteger(expectedBase.version) || expectedBase.version < 1)) return invalidBase();
+    if (expectedBase.sha256 !== undefined && (typeof expectedBase.sha256 !== 'string' || expectedBase.sha256.trim().length === 0)) return invalidBase();
     const current = unwrap(this.engine.getVaultDocDetail(rawId));
-    if ((expectedBase?.version !== undefined && expectedBase.version !== current.currentVersion)
-      || (expectedBase?.sha256 !== undefined && expectedBase.sha256 !== current.contentSha256)) conflict();
+    if ((expectedBase.version !== undefined && expectedBase.version !== current.currentVersion)
+      || (expectedBase.sha256 !== undefined && expectedBase.sha256 !== current.contentSha256)) conflict();
     unwrap(this.engine.updateVaultDocContent(
       rawId,
-      { baseSha256: current.contentSha256, content: bodyMarkdown, mode: "body" },
+      { baseSha256: expectedBase.sha256 ?? current.contentSha256, content: bodyMarkdown, mode: "body" },
       actorId,
       { actorKind: attribution?.actorKind ?? "human", attribution: attribution?.attribution },
     ));

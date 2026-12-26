@@ -9,7 +9,7 @@ import { N1KnowledgeError, type KnowledgeExtras, required, unwrap } from './know
 import { bad, compare, CorpusReads, cursor, encode, normalizeFilters, pageSize, session } from './corpus-reads.ts';
 import { segmentDetail, transcript } from './corpus-transcript.ts';
 
-// 仅显式打开筛选项时聚合；弱引用隔离不同实例，每库最多八种筛选组合。
+// 仅显式打开筛选项时聚合；弱引用隔离不同实例，每库最多八种筛选组合。缓存最多 1 秒，保证筛选面板打开时项目/卷信息新鲜。
 const cache = new WeakMap<SqlDatabase, Map<string, { at: number; data: N1CorpusFacets }>>();
 function checkVerdict(db: SqlDatabase, verdict: N1CorpusQuery['verdict']) {
   if (!verdict || verdict === 'all') return;
@@ -33,7 +33,7 @@ export class CorpusExplorerService {
     const key = JSON.stringify([reads.hotPath, filter]);
     const byFilter = cache.get(this.control!) ?? new Map<string, { at: number; data: N1CorpusFacets }>();
     const prev = byFilter.get(key);
-    if (prev && Date.now() - prev.at < 5000) return prev.data;
+    if (prev && Date.now() - prev.at < 1000) return prev.data;
     const data: N1CorpusFacets = { projects: [], bots: [], hosts: [], volumes: [], warnings: [] };
     const hosts = new Map<string, number>();
     await reads.each(filter.includeCold, data.warnings, (db, id) => {

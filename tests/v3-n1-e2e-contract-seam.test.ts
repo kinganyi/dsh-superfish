@@ -134,7 +134,8 @@ describe("N1 real FE client <-> real BE routes over HTTP (36 methods full covera
     if (docId) {
       expect((await knowledgeClient.getReaderItem(docId)).id).toBe(docId);
       expect(typeof (await knowledgeClient.getItemProvenance(docId)).title).toBe("string");
-      const updatedDoc = await knowledgeClient.updateReaderDocument(docId, "# 夜航修改版\n新正文内容");
+      const before = await knowledgeClient.getReaderItem(docId);
+      const updatedDoc = await knowledgeClient.updateReaderDocument(docId, "# 夜航修改版\n新正文内容", { version: before.version!, sha256: before.sha256! });
       expect(updatedDoc.bodyMarkdown).toContain("新正文内容");
       // Excerpt requires valid sourceId
       try {
