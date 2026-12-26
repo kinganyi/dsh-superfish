@@ -1,0 +1,166 @@
+/** Shared helpers for the sidebar-rail service module (errors, session lookups, prompt port). */
+import type { SqlDatabase } from "../../storage/sqlite-engine.ts";
+import type { RailLibrarySyncState, RailNoteColor, RailNoteDto, RailRole } from "../../shared/sidebar-rail-contract.ts";
+import { RAIL_NOTE_COLORS } from "../../shared/sidebar-rail-contract.ts";
+
+export class RailServiceError extends Error {
+  readonly code: string;
+  readonly status: number;
+  constructor(code: string, message: string, status = 400) {
+    super(message);
+    this.name = "RailServiceError";
+    this.code = code;
+    this.status = status;
+  }
+}
+
+export function nowIso(): string {
+  return new Date().toISOString();
+}
+
+export function text(value: unknown): string {
+  return typeof value === "string" ? value : "";
+}
+
+export function trimmed(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+export interface RailSessionRecord {
+  readonly sessionUid: string;
+  readonly hostSessionId: string;
+  readonly projectId: string | null;
+  readonly botId: string | null;
+  readonly streamId: string | null;
+  readonly sessionTitle: string;
+  readonly status: string;
+  readonly botName: string | null;
+  readonly projectName: string | null;
+}
+
+export function loadRailSession(db: SqlDatabase, sessionUid: string): RailSessionRecord | null {
+  const row = db.prepare(
+    `SELECT s.session_uid AS sessionUid, s.session_id AS hostSessionId, s.project_id AS projectId,
+            s.bot_id AS botId, s.stream_id AS streamId, COALESCE(s.title, '') AS sessionTitle, s.status AS status,
+            b.name AS botName, p.name AS projectName
+       FROM sf_sessions s
+       LEFT JOIN sf_bots b ON b.bot_id = s.bot_id
+       LEFT JOIN sf_projects p ON p.project_id = s.project_id
+      WHERE s.session_uid = ? LIMIT 1`,
+  ).get(sessionUid);
+  if (!row) return null;
+  return {
+    sessionUid: String(row.sessionUid),
+    hostSessionId: String(row.hostSessionId),
+    projectId: row.projectId === null || row.projectId === undefined ? null : String(row.projectId),
+    botId: row.botId === null || row.botId === undefined ? null : String(row.botId),
+    streamId: row.streamId === null || row.streamId === undefined ? null : String(row.streamId),
+    sessionTitle: String(row.sessionTitle ?? ""),
+    status: String(row.status ?? ""),
+    botName: row.botName === null || row.botName === undefined ? null : String(row.botName),
+    projectName: row.projectName === null || row.projectName === undefined ? null : String(row.projectName),
+  };
+}
+
+export function requireRailSession(db: SqlDatabase, sessionUid: string): RailSessionRecord {
+  const uid = trimmed(sessionUid);
+  if (!uid) throw new RailServiceError("RAIL_SESSION_UID_REQUIRED", "请提供会话标识。", 400);
+  const session = loadRailSession(db, uid);
+  if (!session) throw new RailServiceError("RAIL_SESSION_NOT_FOUND", "找不到该会话，请刷新后重试。", 404);
+  return session;
+}
+
+export interface RailMembershipRecord {
+  readonly membershipId: string;
+  readonly role: RailRole;
+  readonly streamId: string | null;
+  readonly botId: string;
+  readonly runtimeNodeName: string | null;
+}
+
+export function loadRailMembership(db: SqlDatabase, sessionUid: string, projectId?: string | null): RailMembershipRecord | null {
+  const row = db.prepare(
+    `SELECT m.membership_id AS membershipId, m.role AS role, m.stream_id AS streamId, m.bot_id AS botId,
+            rn.name AS runtimeNodeName
+       FROM sf_project_memberships m LEFT JOIN sf_runtime_nodes rn ON rn.node_id = m.runtime_node_id
+      WHERE m.session_uid = ? AND m.status = 'active'
+        AND (? IS NULL OR m.project_id = ?)
+      ORDER BY CASE m.role WHEN 'pm' THEN 0 WHEN 'leader' THEN 1 ELSE 2 END LIMIT 1`,
+  ).get(sessionUid, projectId ?? null, projectId ?? null);
+  if (!row) return null;
+  return {
+    membershipId: String(row.membershipId),
+    role: String(row.role) as RailRole,
+    streamId: row.streamId === null || row.streamId === undefined ? null : String(row.streamId),
+    botId: String(row.botId),
+    runtimeNodeName: row.runtimeNodeName === null || row.runtimeNodeName === undefined ? null : String(row.runtimeNodeName),
+  };
+}
+
+export function isActiveRailMember(db: SqlDatabase, sessionUid: string, projectId: string): boolean {
+  const row = db.prepare(
+    `SELECT 1 AS ok FROM sf_project_memberships WHERE session_uid = ? AND project_id = ? AND status = 'active' LIMIT 1`,
+  ).get(sessionUid, projectId);
+  return Boolean(row);
+}
+
+export type RailPromptResult =
+  | {
+      readonly ok: true;
+      readonly status: "queued" | "delivered";
+      readonly requestId: string;
+      readonly hostSessionId: string;
+      readonly sessionSeq?: number | null;
+    }
+  | {
+      readonly ok: false;
+      readonly status: "unavailable" | "failed" | "skipped";
+      readonly code: string;
+      readonly reason: string;
+      readonly requestId?: string;
+      readonly hostSessionId: string;
+    };
+
+export interface RailPromptPort {
+  promptSession(params: {
+    readonly hostSessionId: string;
+    readonly text: string;
+    readonly requestId?: string;
+    readonly mode?: "queue" | "steer";
+  }): Promise<RailPromptResult>;
+}
+
+/** One `sf_rail_session_notes` row (snake_case, as stored). */
+export interface RailNoteRow {
+  note_id: string; session_uid: string; project_id: string | null; title: string; body: string; color: string | null;
+  pinned: number; done: number; share_with_bot: number; library_item_id: string | null; base_revision: number;
+  deleted_at: string | null; last_sent_at: string | null; last_sent_status: string | null; created_at: string; updated_at: string;
+}
+
+export function mapRailNoteRow(r: Record<string, unknown>): RailNoteRow {
+  const str = (v: unknown): string | null => (v === null || v === undefined ? null : String(v));
+  return {
+    note_id: String(r.note_id), session_uid: String(r.session_uid), project_id: str(r.project_id),
+    title: String(r.title), body: String(r.body), color: str(r.color),
+    pinned: Number(r.pinned) === 1 ? 1 : 0, done: Number(r.done) === 1 ? 1 : 0,
+    share_with_bot: Number(r.share_with_bot) === 1 ? 1 : 0, library_item_id: str(r.library_item_id),
+    base_revision: Number(r.base_revision), deleted_at: str(r.deleted_at), last_sent_at: str(r.last_sent_at),
+    last_sent_status: str(r.last_sent_status), created_at: String(r.created_at), updated_at: String(r.updated_at),
+  };
+}
+
+export function railNoteToDto(row: RailNoteRow, librarySync: RailLibrarySyncState | null = null, sourceSessionTitle: string | null = null): RailNoteDto {
+  const status = row.last_sent_status === "queued" || row.last_sent_status === "failed" ? row.last_sent_status : null;
+  const color = row.color && (RAIL_NOTE_COLORS as readonly string[]).includes(row.color) ? (row.color as RailNoteColor) : null;
+  return {
+    noteId: row.note_id, sessionUid: row.session_uid, projectId: row.project_id, title: row.title, body: row.body,
+    color, pinned: row.pinned === 1, done: row.done === 1, shareWithBot: row.share_with_bot === 1,
+    libraryItemId: row.library_item_id, librarySync, baseRevision: row.base_revision, deletedAt: row.deleted_at,
+    lastSentAt: row.last_sent_at, lastSentStatus: status, createdAt: row.created_at, updatedAt: row.updated_at,
+    sourceSessionTitle,
+  };
+}
+
+export function hasOwn(o: object, k: string): boolean {
+  return Object.prototype.hasOwnProperty.call(o, k);
+}
