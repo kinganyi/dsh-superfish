@@ -32,6 +32,9 @@ import { createSample2Backend, type Sample2BackendHandle } from "./forward-route
 import { handleWaveBKernelsRequest } from "./waveb-kernel-dispatch.ts";
 import { createSample3RuntimeForRoutes, routeSample3Request } from "./one-self-routes.ts";
 import type { Sample3Runtime } from "../../app/one-self/runtime.ts";
+import type { EvolutionPort, GrowthSourcePorts, ModelPort, ToolExecutePort } from "../../app/one-self/service.ts";
+import type { OnboardingProjectPort } from "../../app/onboarding/project-port.ts";
+import type { IngestServiceOptions } from "../../app/onboarding/ingest-runner.ts";
 import type { RouteContext, WebServerPeerLike } from "../route-helpers.ts";
 
 export const SAMPLE_V3_PREFIX = "/superfish/api/v3" as const;
@@ -63,6 +66,14 @@ export interface SampleV3RuntimeOptions {
   readonly allowLocalUnauthenticatedOwner?: boolean;
   readonly now?: () => string;
   readonly realSessionsRoot?: string;
+  /** Wave 2 W1-D production ports (host-wired only; never sourced from an HTTP request body). */
+  readonly modelPort?: ModelPort;
+  readonly toolExecutePort?: ToolExecutePort;
+  readonly evolutionPort?: EvolutionPort;
+  readonly growthSources?: GrowthSourcePorts;
+  readonly projectPort?: OnboardingProjectPort;
+  readonly directoryHandles?: IngestServiceOptions["directoryHandles"];
+  readonly ingestPorts?: IngestServiceOptions["ingestPorts"];
 }
 
 export interface SampleV3Runtime {
@@ -109,6 +120,13 @@ export function getOrCreateSampleV3Runtime(options: SampleV3RuntimeOptions): Sam
     autoStart: true,
     ...(now !== undefined ? { now } : {}),
     ...(options.realSessionsRoot !== undefined ? { realSessionsRoot: options.realSessionsRoot } : {}),
+    ...(options.modelPort !== undefined ? { modelPort: options.modelPort } : {}),
+    ...(options.toolExecutePort !== undefined ? { toolExecutePort: options.toolExecutePort } : {}),
+    ...(options.evolutionPort !== undefined ? { evolutionPort: options.evolutionPort } : {}),
+    ...(options.growthSources !== undefined ? { growthSources: options.growthSources } : {}),
+    ...(options.projectPort !== undefined ? { projectPort: options.projectPort } : {}),
+    ...(options.directoryHandles !== undefined ? { directoryHandles: options.directoryHandles } : {}),
+    ...(options.ingestPorts !== undefined ? { ingestPorts: options.ingestPorts } : {}),
   });
 
   const runtime: SampleV3Runtime = {

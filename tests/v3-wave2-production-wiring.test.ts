@@ -1,0 +1,408 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { SqliteStorage } from "../src/storage/sqlite-storage.ts";
+import { ensureMigrations } from "../src/storage/migrator.ts";
+import { SuperfishEngine } from "../src/domain/engine.ts";
+import { EffectsOutbox } from "../src/app/effects-outbox.ts";
+import { N1ProjectFollowService, type N1FollowPorts } from "../src/app/projects/n1-project-follow-service.ts";
+import { N1ExecutionBridge, type N1BridgePortInput, type N1BridgePortResult } from "../src/app/orchestration/n1-execution-bridge.ts";
+import { panelAttribution, type PanelRouteDeps } from "../src/host/route-helpers.ts";
+import { createN1ExecutionObserver } from "../src/host/routes/n1-project-routes.ts";
+import { getOrCreateSampleV3Runtime, disposeSampleV3Runtime } from "../src/host/routes/sample-v3-dispatch.ts";
+import { createPanelRequestHandler } from "../src/host/panel-routes.ts";
+import { installSharedMemoryContext, renderSharedNotesSection, SHARED_NOTES_MAX_CHARS } from "../src/host/shared-memory-context.ts";
+import {
+  createN1ExecutionDueTicker,
+  createWave2AcpExecutionPort,
+  createWave2DeliverySnapshotHandler,
+  createWave2ExecutionPorts,
+  createWave2OneSelfModelPort,
+  createWave2Sample3Ports,
+} from "../src/host/adapters/wave2-production-ports.ts";
+import { PersistentAcpClientPool } from "../src/host/acp-prototype/PersistentAcpClientPool.ts";
+
+const cleanup: Array<() => void | Promise<void>> = [];
+afterEach(async () => { while (cleanup.length) await cleanup.pop()!(); });
+
+function openControl() {
+  const dir = mkdtempSync(join(tmpdir(), "sf-wave2-"));
+  cleanup.push(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5 }));
+  const storage = SqliteStorage.open({ dataDir: dir, memoryAccessRetention: false });
+  cleanup.push(() => storage.close());
+  const db = storage.controlDb;
+  ensureMigrations(db, "control");
+  const engine = new SuperfishEngine(storage);
+  return { dir, storage, db, engine };
+}
+
+function aSession(engine: SuperfishEngine, hostId: string) {
+  const bot = engine.createBot({ name: `伙伴-${hostId}` }, "owner");
+  if (!bot.ok) throw new Error(bot.message);
+  const s = engine.upsertSession({ host: "dsh", sessionId: hostId, title: hostId, botId: bot.data.botId, status: "idle", skipAutoMatch: true });
+  if (!s.ok) throw new Error(s.message);
+  return { ...s.data, botId: bot.data.botId };
+}
+
+function addNote(db: SqliteStorage["controlDb"], id: string, sessionUid: string, title: string, body: string,
+  extra: { share?: number; done?: number; deletedAt?: string | null } = {}) {
+  db.prepare(`INSERT INTO sf_rail_session_notes
+    (note_id, session_uid, title, body, share_with_bot, done, deleted_at, created_at, updated_at)
+    VALUES (?,?,?,?,?,?,?,?,?)`).run(id, sessionUid, title, body, extra.share ?? 0, extra.done ?? 0,
+    extra.deletedAt ?? null, "2026-12-27T00:00:00.000Z", "2026-12-27T00:00:00.000Z");
+}
+
+function promptHost() {
+  const entries: Array<{ text: (ctx?: unknown) => string }> = [];
+  const ctx = {
+    logger: { warn: (...args: unknown[]) => warnings.push(args) },
+    systemPrompt: { context: (entry: { text: (ctx?: unknown) => string }) => { entries.push(entry); return () => {}; } },
+  };
+  const warnings: unknown[] = [];
+  return { ctx, entries, warnings };
+}
+
+function panelCall(handler: (req: unknown, res: unknown, peer?: unknown) => Promise<void>, method: string, url: string, body?: unknown) {
+  let parsed: { ok?: boolean; data?: any; error?: any } | null = null;
+  const res = {
+    writeHead() { return this; }, setHeader() { return this; }, end(text: unknown) {
+      try { parsed = JSON.parse(String(text)); } catch { parsed = null; }
+    },
+  };
+  return handler({ method, url, body }, res).then(() => parsed);
+}
+
+describe("Wave 2 IN-014: shared session notes enter the bot context only when shared", () => {
+  it("injects only this session's share_with_bot=1, not-deleted, not-done notes, and only after the switch is on", () => {
+    const { db, engine } = openControl();
+    const s1 = aSession(engine, "wave2-notes-1");
+    const s2 = aSession(engine, "wave2-notes-2");
+    addNote(db, "note-a", s1.sessionUid, "私有便签甲", "这是只给主人看的私有正文", { share: 0 });
+    addNote(db, "note-b", s1.sessionUid, "共享便签乙", "这是共享给伙伴的正文", { share: 1 });
+    addNote(db, "note-c1", s1.sessionUid, "已删共享便签", "删除后的正文不应出现", { share: 1, deletedAt: "2026-12-26T00:00:00.000Z" });
+    addNote(db, "note-c2", s1.sessionUid, "已完成共享便签", "完成后的正文不应出现", { share: 1, done: 1 });
+
+    const host = promptHost();
+    const dispose = installSharedMemoryContext({ ctx: host.ctx as never, engine, mode: "bot-only", controlDb: db });
+    try {
+      const entry = host.entries[0]!;
+      const out = entry.text({ session: { id: "wave2-notes-1" } });
+      expect(out).toContain("共享便签乙");
+      expect(out).toContain("这是共享给伙伴的正文");
+      expect(out).not.toContain("私有便签甲");
+      expect(out).not.toContain("只给主人看的私有正文");
+      expect(out).not.toContain("已删共享便签");
+      expect(out).not.toContain("已完成共享便签");
+      // Another session cannot see session 1's shared note.
+      expect(entry.text({ session: { id: "wave2-notes-2" } })).not.toContain("共享便签乙");
+
+      // share_with_bot 0 -> 1: the note only appears on the next assembly.
+      db.prepare("UPDATE sf_rail_session_notes SET share_with_bot=1 WHERE note_id='note-a'").run();
+      const after = entry.text({ session: { id: "wave2-notes-1" } });
+      expect(after).toContain("私有便签甲");
+      expect(after).toContain("这是只给主人看的私有正文");
+    } finally { dispose(); }
+  });
+
+  it("keeps the no-notes output byte-identical and tolerates a missing notes table", () => {
+    const { db, engine } = openControl();
+    const s1 = aSession(engine, "wave2-notes-baseline");
+    const host = promptHost();
+    const dispose = installSharedMemoryContext({ ctx: host.ctx as never, engine, mode: "bot-only", controlDb: db });
+    try {
+      const entry = host.entries[0]!;
+      const bundle = engine.assembleInjectContext({ botId: s1.botId, projectId: null, sessionUid: s1.sessionUid, mode: "bot-only" });
+      if (!bundle.ok) throw new Error(bundle.message);
+      const expected = [bundle.data.staticPrefix, bundle.data.dynamicContext].map(s => s.trim()).filter(Boolean).join("\n\n");
+      expect(entry.text({ session: { id: "wave2-notes-baseline" } })).toBe(expected);
+
+      db.exec("DROP TABLE sf_rail_session_notes");
+      expect(() => entry.text({ session: { id: "wave2-notes-baseline" } })).not.toThrow();
+      expect(entry.text({ session: { id: "wave2-notes-baseline" } })).toBe(expected);
+    } finally { dispose(); }
+  });
+
+  it("caps the shared-notes block at 20 notes / 4000 chars and states how many were omitted", () => {
+    const notes = Array.from({ length: 25 }, (_, i) => ({ noteId: `n-${i}`, title: `标题 ${i}`, body: "很长的一段共享正文".repeat(12) }));
+    const block = renderSharedNotesSection(notes);
+    expect(block.length).toBeLessThanOrEqual(SHARED_NOTES_MAX_CHARS);
+    expect(block).toContain("【本会话共享便签】");
+    expect(block).toMatch(/另有 \d+ 条未展开/);
+    expect(renderSharedNotesSection([])).toBe("");
+  });
+});
+
+describe("Wave 2 W1-D: One Self modelPort reads the real DSH LLM stream (never a canned reply)", () => {
+  it("maps DSH text chunks to ModelChunk text with no duplicate appends", async () => {
+    const calls: unknown[] = [];
+    const llm = {
+      stream: vi.fn((request: unknown) => {
+        calls.push(request);
+        return (async function* () {
+          yield { type: "text-delta", delta: "你" };
+          yield { type: "text-delta", delta: "好" };
+          yield { type: "text", text: "，世界" };
+          yield { type: "finish", reason: { kind: "stop" } };
+        })();
+      }),
+    };
+    const port = createWave2OneSelfModelPort({
+      llm: llm as never,
+      agentDefaultModel: { currentSelection: () => ({ provider: "test-provider", model: "test-model" }) } as never,
+      engine: { listDeciders: () => ({ ok: false }), recordDeciderCall: () => undefined } as never,
+    });
+    expect(port).not.toBeNull();
+    const controller = new AbortController();
+    const chunks: unknown[] = [];
+    for await (const chunk of port!({ turnId: "t1", message: "你好", preferences: ["偏好"], signal: controller.signal,
+      surface: "main", history: [{ role: "user", text: "前文" }, { role: "assistant", text: "回应" }] })) chunks.push(chunk);
+    expect(chunks).toEqual([{ type: "text", text: "你" }, { type: "text", text: "好" }, { type: "text", text: "，世界" }]);
+    expect(chunks.map((c) => (c as { text: string }).text).join("")).toBe("你好，世界");
+    expect(calls).toHaveLength(1);
+    const request = calls[0] as { provider: string; model: string; messages: Array<{ role: string; content: Array<{ text: string }> }>; system: string };
+    expect(request.provider).toBe("test-provider");
+    expect(request.model).toBe("test-model");
+    expect(request.messages.map(m => m.role)).toEqual(["user", "assistant", "user"]);
+    expect(request.messages.at(-1)!.content[0]!.text).toBe("你好");
+    expect(request.system).toContain("偏好");
+  });
+
+  it("does not fabricate a model when llm or llm.stream is missing: real One Self runtime is honest 503", async () => {
+    const { dir, db, engine } = openControl();
+    const runtime = getOrCreateSampleV3Runtime({ db, dataDir: dir });
+    try {
+      expect(runtime.sample3.preview).toBe(false);
+      await expect(runtime.sample3.oneSelf.postChat({ message: "在吗" })).rejects
+        .toMatchObject({ status: 503, code: "MODEL_NOT_CONFIGURED" });
+      expect(createWave2OneSelfModelPort({ llm: null })).toBeNull();
+      expect(createWave2OneSelfModelPort({ llm: {} as never })).toBeNull();
+      const ports = createWave2Sample3Ports({ engine, controlDb: db, llm: null });
+      expect(ports.modelPort).toBeUndefined();
+      expect(ports.projectPort).toBeTruthy();
+      expect(ports.evolutionPort).toBeTruthy();
+      expect(ports.ingestPorts).toBeTruthy();
+    } finally { runtime.dispose(); }
+  });
+
+  it("runs a real modelPort spy through getOrCreateSampleV3Runtime with preview=false", async () => {
+    const { dir, db } = openControl();
+    const modelPort = vi.fn(async function* (input: { message: string }) {
+      yield { type: "text" as const, text: `真回复：${input.message}` };
+    });
+    const runtime = getOrCreateSampleV3Runtime({ db, dataDir: dir, modelPort: modelPort as never });
+    try {
+      expect(runtime.sample3.preview).toBe(false);
+      const view = await runtime.sample3.oneSelf.postChat({ message: "测试一下" });
+      expect(modelPort).toHaveBeenCalledTimes(1);
+      expect(view.messages.at(-1)).toMatchObject({ role: "assistant", text: "真回复：测试一下", kind: "text" });
+    } finally { runtime.dispose(); }
+  });
+
+  it("reaches the sample3 modelPort through createPanelRequestHandler's real /v3 dependency chain", async () => {
+    const { dir, db, engine } = openControl();
+    const modelPort = vi.fn(async function* (input: { message: string }) {
+      yield { type: "text" as const, text: `链上：${input.message}` };
+    });
+    const handler = createPanelRequestHandler({
+      prefix: "/superfish/api", engine: engine as never, ctx: {}, outbox: new EffectsOutbox(),
+      controlDb: db, dataDir: dir, allowUnauthenticatedLocalOwner: true,
+      sample3Ports: () => ({ modelPort: modelPort as never }),
+    } as never);
+    try {
+      const response = await panelCall(handler, "POST", "/superfish/api/v3/home/chat", { message: "走真链路" });
+      expect(response?.ok).toBe(true);
+      expect(modelPort).toHaveBeenCalledTimes(1);
+      expect(response?.data.messages.at(-1)).toMatchObject({ role: "assistant", text: "链上：走真链路" });
+    } finally { disposeSampleV3Runtime(db); }
+  });
+});
+
+function acpSeatFixture(adapters: {
+  now: () => string; checkIntervalMs: number; leaseMs: number; acp: (input: N1BridgePortInput) => Promise<N1BridgePortResult>;
+}) {
+  const f = openControl();
+  const calls: N1BridgePortInput[] = [];
+  const acp = vi.fn(async (input: N1BridgePortInput) => { calls.push(input); return adapters.acp(input); });
+  const bridge = new N1ExecutionBridge(f.db, { ...adapters, acp });
+  const service = new N1ProjectFollowService({
+    controlDb: f.db, engine: f.engine, actor: panelAttribution(true, "owner"), prompt: vi.fn(async () => { throw new Error("legacy must not run"); }) as never,
+    executionBridge: bridge,
+  });
+  return { ...f, calls, acp, bridge, service };
+}
+
+describe("Wave 2 W1-C: ACP execution port stays honest and the due ticker drives collectDue", () => {
+  it("returns a typed failed result without throwing when ACP launch config is missing or the connection fails", async () => {
+    const pool = new PersistentAcpClientPool({ graceMs: 200, timeoutMs: 1_000, launch: async () => { throw new Error("ENOENT wave2-no-such-command"); } });
+    cleanup.push(() => pool.shutdown(0));
+    const input = { kind: "commission", text: "请交付", requestId: "n1-x", executionId: "exec-1", attempt: 1,
+      plan: { sessionUid: "su", modelRef: null } } as unknown as N1BridgePortInput;
+    const noConfig = createWave2AcpExecutionPort({ pool });
+    const r1 = await noConfig(input);
+    expect(r1).toMatchObject({ status: "failed", confirmed: false });
+    expect(r1.message).toContain("未配置");
+
+    const badLaunch = createWave2AcpExecutionPort({ pool, launch: { command: "x", cwd: process.cwd(), permissionPolicy: "reject" } });
+    const r2 = await badLaunch(input);
+    expect(r2.status).toBe("failed");
+    expect(r2.confirmed).toBe(false);
+    expect(r2).not.toMatchObject({ confirmed: true });
+  });
+
+  it("keeps a missing-launch ACP bridge dispatch as an honest delivery failure (never confirmed)", async () => {
+    const f = openControl();
+    const execution = createWave2ExecutionPorts({});
+    cleanup.push(() => execution.dispose());
+    const acp = execution.n1Execution.acp!;
+    const direct = await acp({ kind: "commission", text: "x", requestId: "n1-x", executionId: "e", attempt: 1,
+      plan: { sessionUid: "su", modelRef: null } } as unknown as N1BridgePortInput);
+    expect(direct).toMatchObject({ status: "failed", confirmed: false });
+
+    const service = new N1ProjectFollowService({
+      controlDb: f.db, engine: f.engine, actor: panelAttribution(true, "owner"),
+      prompt: vi.fn(async () => { throw new Error("no legacy"); }) as never,
+      executionBridge: new N1ExecutionBridge(f.db, { acp }),
+    });
+    const p = await service.createProject({ name: "W2 ACP 诚实失败" });
+    const bot = f.engine.createBot({ name: "伙伴-acp" }, "owner");
+    if (!bot.ok) throw new Error(bot.message);
+    const seat = f.engine.upsertSession({ host: "dsh", sessionId: "wave2-acp-seat", title: "acp", botId: bot.data.botId, status: "idle", skipAutoMatch: true });
+    if (!seat.ok) throw new Error(seat.message);
+    await service.bindProjectSessions(p.id, { hostSessionIds: ["wave2-acp-seat"] });
+    await service.updateProjectSession(p.id, seat.data.sessionUid, { locationGroup: "local", executorKind: "codex", executorModel: "m1", shareRule: "none" });
+    const item = await service.createOutcome(p.id, { name: "封面", spec: "图", teamSessionUids: [seat.data.sessionUid] });
+    expect(item.events[0]!.text).toContain("投递失败");
+    expect(item.status).not.toBe("running");
+  });
+
+  it("maps a real ACP prompt return to a trusted delivery event only when the sink admits it", async () => {
+    const fakeClient = {
+      newSession: vi.fn(async () => "acp-session-1"),
+      readModel: () => null,
+      prompt: vi.fn(async () => ({ text: "ACP 成品文本", stopReason: "end_turn" })),
+    };
+    const pool = { acquire: vi.fn(async () => fakeClient) } as unknown as PersistentAcpClientPool;
+    const launch = { command: "x", cwd: process.cwd(), permissionPolicy: "reject" as const };
+    const events: unknown[] = [];
+    const port = createWave2AcpExecutionPort({ pool, launch, cwd: process.cwd(), reportEvent: (e) => { events.push(e); return true; } });
+    const input = { kind: "commission", text: "请交付", requestId: "n1-x", executionId: "exec-ok", attempt: 2,
+      plan: { sessionUid: "su", modelRef: null } } as unknown as N1BridgePortInput;
+    const ok = await port(input);
+    expect(ok).toMatchObject({ status: "running", confirmed: true, claimed: true });
+    expect(events[0]).toMatchObject({ executionId: "exec-ok", attempt: 2, sessionUid: "su", route: "acp", kind: "delivery", text: "ACP 成品文本" });
+    const rejected = createWave2AcpExecutionPort({ pool, launch, cwd: process.cwd(), reportEvent: () => false });
+    expect(await rejected(input)).toMatchObject({ status: "queued_unconfirmed", confirmed: false });
+  });
+
+  it("drives observer.collectDue from the single-flight ticker on a real DB without unhandled errors", async () => {
+    let at = Date.parse("2026-12-27T00:00:00.000Z");
+    const f = openControl();
+    const acpImpl = vi.fn(async (): Promise<N1BridgePortResult> => ({ status: "running", confirmed: true, claimed: true }));
+    const adapters = { now: () => new Date(at).toISOString(), checkIntervalMs: 100, leaseMs: 1_000, acp: acpImpl };
+    const bridge = new N1ExecutionBridge(f.db, adapters);
+    const service = new N1ProjectFollowService({ controlDb: f.db, engine: f.engine, actor: panelAttribution(true, "owner"),
+      prompt: vi.fn(async () => { throw new Error("no legacy"); }) as never, executionBridge: bridge });
+    const p = await service.createProject({ name: "W2 到期催收" });
+    const bot = f.engine.createBot({ name: "伙伴-到期" }, "owner");
+    if (!bot.ok) throw new Error(bot.message);
+    const seat = f.engine.upsertSession({ host: "dsh", sessionId: "wave2-due-seat", title: "due", botId: bot.data.botId, status: "idle", skipAutoMatch: true });
+    if (!seat.ok) throw new Error(seat.message);
+    await service.bindProjectSessions(p.id, { hostSessionIds: ["wave2-due-seat"] });
+    await service.updateProjectSession(p.id, seat.data.sessionUid, { locationGroup: "local", executorKind: "codex", executorModel: "m1", shareRule: "none" });
+    const item = await service.createOutcome(p.id, { name: "封面", spec: "图", teamSessionUids: [seat.data.sessionUid] });
+    expect(item.status).toBe("running");
+
+    const deps: PanelRouteDeps = { prefix: "/superfish/api", engine: f.engine, ctx: {}, outbox: new EffectsOutbox(), controlDb: f.db, dataDir: f.dir, n1Execution: adapters };
+    const observer = createN1ExecutionObserver(deps);
+    expect(await observer.collectDue()).toBe(0);
+    at += 100;
+    const ticker = createN1ExecutionDueTicker({ collectDue: () => observer.collectDue(), intervalMs: 0 });
+    expect(await ticker.runOnce()).toBe(1);
+    expect(acpImpl.mock.calls.length).toBeGreaterThanOrEqual(2);
+
+    const boom = vi.fn();
+    const failing = createN1ExecutionDueTicker({ collectDue: async () => { throw new Error("boom"); }, logger: { warn: boom } });
+    await expect(failing.runOnce()).resolves.toBe(0);
+    expect(boom).toHaveBeenCalled();
+
+    const gate = Promise.withResolvers<number>();
+    const busy = createN1ExecutionDueTicker({ collectDue: () => gate.promise });
+    const first = busy.runOnce();
+    expect(await busy.runOnce()).toBe(0);
+    gate.resolve(7);
+    expect(await first).toBe(7);
+  });
+
+  it("delivers n1Execution through createPanelRequestHandler into the real N1 route chain", async () => {
+    const f = openControl();
+    const acp = vi.fn(async (): Promise<N1BridgePortResult> => ({ status: "running", confirmed: true, claimed: true }));
+    const handler = createPanelRequestHandler({
+      prefix: "/superfish/api", engine: f.engine as never, ctx: {}, outbox: new EffectsOutbox(),
+      controlDb: f.db, dataDir: f.dir, allowUnauthenticatedLocalOwner: true,
+      n1Execution: { acp, now: () => "2026-12-27T00:00:00.000Z", checkIntervalMs: 300_000, leaseMs: 600_000 },
+    } as never);
+    const created = await panelCall(handler, "POST", "/superfish/api/n1/projects", { name: "W2 HTTP 端口" });
+    expect(created?.ok).toBe(true);
+    const pid = created!.data.id as string;
+    const bot = f.engine.createBot({ name: "伙伴-http" }, "owner");
+    if (!bot.ok) throw new Error(bot.message);
+    const seat = f.engine.upsertSession({ host: "dsh", sessionId: "wave2-http-seat", title: "http", botId: bot.data.botId, status: "idle", skipAutoMatch: true });
+    if (!seat.ok) throw new Error(seat.message);
+    const bound = await panelCall(handler, "POST", `/superfish/api/n1/projects/${pid}/sessions`, { hostSessionIds: ["wave2-http-seat"] });
+    expect(bound?.ok).toBe(true);
+    const uid = bound!.data[0].sessionUid as string;
+    const updated = await panelCall(handler, "PATCH", `/superfish/api/n1/projects/${pid}/sessions/${encodeURIComponent(uid)}`,
+      { locationGroup: "local", executorKind: "codex", executorModel: "m1", shareRule: "none" });
+    expect(updated?.ok).toBe(true);
+    const out = await panelCall(handler, "POST", `/superfish/api/n1/projects/${pid}/outcomes`,
+      { name: "封面", spec: "图", teamSessionUids: [uid] });
+    expect(out?.ok).toBe(true);
+    expect(acp).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("Wave 2 W1-B: delivery acceptance auto-captures an immutable snapshot without blocking", () => {
+  function acceptFixture(onAccepted?: N1FollowPorts["onDeliveryAccepted"]) {
+    const f = openControl();
+    const service = new N1ProjectFollowService({ controlDb: f.db, engine: f.engine, actor: panelAttribution(true, "owner"),
+      prompt: vi.fn(async () => ({ status: "failed" as never })) as never, onDeliveryAccepted: onAccepted });
+    return { ...f, service };
+  }
+
+  it("calls the real ArtifactLedgerService.captureDelivery with the accepted deliveryId and writes sf_artifact_snapshots", async () => {
+    const f = acceptFixture();
+    const p = await f.service.createProject({ name: "W2 快照" });
+    f.db.prepare("UPDATE sf_projects SET root_path=? WHERE project_id=?").run(f.dir, p.id);
+    const file = join(f.dir, "wave2-delivery.txt");
+    writeFileSync(file, "wave2 snapshot body");
+    const item = await f.service.createOutcome(p.id, { name: "文稿", spec: "写一段", teamSessionUids: [] });
+    const afterIntake = await f.service.intakeOutcomeVersion(item.id, { title: "第一版", kind: "file", content: file });
+    const version = afterIntake.versions[0]!;
+    const seen: unknown[] = [];
+    const handler = createWave2DeliverySnapshotHandler({ controlDb: f.db, dataDir: f.dir });
+    const service2 = new N1ProjectFollowService({ controlDb: f.db, engine: f.engine, actor: panelAttribution(true, "owner"),
+      prompt: vi.fn(async () => ({ status: "failed" as never })) as never,
+      onDeliveryAccepted: (input) => { seen.push(input); return handler(input); } });
+    const accepted = service2.acceptOutcomeVersion(item.id, version.id);
+    expect(accepted.status).toBe("done");
+    expect(seen).toEqual([{ projectId: p.id, outcomeId: item.id, deliveryId: version.id, versionId: version.id }]);
+    await vi.waitFor(() => {
+      expect(f.db.prepare("SELECT COUNT(*) AS n FROM sf_artifact_snapshots WHERE delivery_id=?").get(version.id)).toEqual({ n: 1 });
+    });
+  });
+
+  it("accepts normally even when the snapshot callback throws synchronously or rejects", async () => {
+    for (const bad of [(() => { throw new Error("snapshot boom"); }) as N1FollowPorts["onDeliveryAccepted"],
+      (async () => { throw new Error("snapshot boom async"); }) as N1FollowPorts["onDeliveryAccepted"]]) {
+      const f = acceptFixture(bad);
+      const p = await f.service.createProject({ name: "W2 快照失败不阻塞" });
+      const item = await f.service.createOutcome(p.id, { name: "文稿", spec: "写", teamSessionUids: [] });
+      const after = await f.service.intakeOutcomeVersion(item.id, { title: "第一版", content: "正文内容" });
+      const accepted = f.service.acceptOutcomeVersion(item.id, after.versions[0]!.id);
+      expect(accepted.status).toBe("done");
+      expect(f.db.prepare("SELECT accepted_version_id FROM sf_outcome_requests WHERE outcome_id=?").get(item.id)).toEqual({ accepted_version_id: after.versions[0]!.id });
+      await Promise.resolve();
+    }
+  });
+});

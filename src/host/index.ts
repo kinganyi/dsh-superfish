@@ -192,7 +192,13 @@ import {
   installPanelRoutes,
   type PanelRequestHandler,
 } from "./panel-routes.ts";
-import { createN1TurnObserver } from "./routes/n1-project-routes.ts";
+import { createN1ExecutionObserver, createN1TurnObserver } from "./routes/n1-project-routes.ts";
+import {
+  createN1ExecutionDueTicker,
+  createWave2ExecutionPorts,
+  createWave2Sample3Ports,
+} from "./adapters/wave2-production-ports.ts";
+import type { TrustedExecutionEvent } from "../app/orchestration/n1-execution-bridge.ts";
 import { installSuperfishTools } from "./tool-registry.ts";
 import { readPluginBuildInfo } from "./build-info.ts";
 
@@ -1291,6 +1297,12 @@ export interface SuperfishPluginConfig {
   readonly delegationCoordinatorOnBoot?: boolean;
   /** ADR-2: safety-net pump interval in ms (default 2000; 0 disables the timer only). */
   readonly delegationTickIntervalMs?: number;
+  /** Wave 2 W1-C: host-owned ACP launch config. Absent = the acp port honestly fails, never a fake success. */
+  readonly acpLaunch?: import("./acp-prototype/PersistentAcpClientPool.ts").AcpLaunch;
+  /** Wave 2 W1-C: start the N1 execution due-collection timer on boot (default true; false in applyForTest). */
+  readonly n1ExecutionOnBoot?: boolean;
+  /** Wave 2 W1-C: N1 execution due-collection interval in ms (default 5000; 0 disables). */
+  readonly n1ExecutionTickIntervalMs?: number;
 }
 
 export interface SuperfishRuntimeHandle {
@@ -2716,6 +2728,7 @@ function bootRuntime(
     mode: config.sharedMemoryInjection ?? "off",
     maxMemories: config.sharedMemoryMaxItems,
     logger: ctx.logger,
+    controlDb: storage.controlDb,
   });
   const disposeProjectRoleContext = installProjectRoleContext({
     ctx,
@@ -3407,6 +3420,22 @@ function bootRuntime(
   } catch {
     ctx.logger?.warn?.("[dsh-superfish] 工具载体开通入口初始化失败，已保持不可用。");
   }
+  // ── Wave 2 production wiring: real host ports for N1 execution + One Self / onboarding ──
+  // ACP pool is host-owned; an absent launch config or a spawn/connect failure stays an honest
+  // failed result. Trusted execution events only enter via this host-owned callback path.
+  let n1TrustedEventHandler: ((event: TrustedExecutionEvent) => unknown) | undefined;
+  const wave2Execution = createWave2ExecutionPorts({
+    acpLaunch: () => config.acpLaunch,
+    acpCwd: dataDir,
+    reportEvent: (event) => n1TrustedEventHandler?.(event),
+    logger: ctx.logger,
+  });
+  const wave2Sample3Ports = () => createWave2Sample3Ports({
+    engine,
+    controlDb: storage.controlDb,
+    llm: dynamicLlm,
+    agentDefaultModel: dynamicDefaultModel,
+  });
   const routeDeps = {
     library,
     home,
@@ -3466,6 +3495,8 @@ function bootRuntime(
     allowUnauthenticatedLocalOwner,
     controlDb: storage.controlDb,
     dataDir,
+    n1Execution: wave2Execution.n1Execution,
+    sample3Ports: wave2Sample3Ports,
   };
   const panelHandler = createPanelRequestHandler(routeDeps);
   // Stage N1 outcome follow turn-end observer: owned by bootRuntime lifecycle (never a panel-factory side effect).
@@ -3478,6 +3509,22 @@ function bootRuntime(
     }
   } catch {
     disposeN1TurnObserver = null;
+  }
+  // Wave 2 W1-C: due K1 steps (nudges/timeouts) need a driving tick. Single-flight, try/catch,
+  // unref'ed; production starts it, applyForTest leaves it to explicit tests.
+  const n1ExecutionObserver = createN1ExecutionObserver(routeDeps);
+  n1TrustedEventHandler = (event) => n1ExecutionObserver.onExecutionEvent(event);
+  const n1ExecutionTicker = createN1ExecutionDueTicker({
+    collectDue: () => n1ExecutionObserver.collectDue(),
+    ...(typeof config.n1ExecutionTickIntervalMs === "number" ? { intervalMs: config.n1ExecutionTickIntervalMs } : {}),
+    logger: ctx.logger,
+  });
+  if (config.n1ExecutionOnBoot !== false) n1ExecutionTicker.start();
+  if (typeof ctx.effect === "function") {
+    ctx.effect(() => () => {
+      try { n1ExecutionTicker.stop(); } catch { /* ignore */ }
+      try { void wave2Execution.dispose().catch(() => {}); } catch { /* ignore */ }
+    }, "dsh-superfish:n1-execution-wave2");
   }
 
   // Progressive optional service mounting (eliminates startup ordering races & headless blocks)
@@ -3685,6 +3732,8 @@ function bootRuntime(
       clearInterval(delegationTickTimer);
       delegationTickTimer = null;
     }
+    try { n1ExecutionTicker.stop(); } catch { /* ignore */ }
+    try { void wave2Execution.dispose().catch(() => {}); } catch { /* ignore */ }
     try { disposeDelegationEventObserver?.(); } catch { /* ignore */ }
     try { disposeN1TurnObserver?.(); } catch { /* ignore */ }
     disposeN1TurnObserver = null;
@@ -3869,6 +3918,7 @@ export function applyForTest(
       stationRelayOnBoot: false,
       avatarRunnerOnBoot: false,
       delegationCoordinatorOnBoot: false,
+      n1ExecutionOnBoot: false,
       ...config,
     },
     true,

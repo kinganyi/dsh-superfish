@@ -39,6 +39,11 @@ export interface N1FollowPorts {
   archived?: ReadonlySet<string>;
   /** Optional W1-C bridge. When absent, legacy DSH prompt behavior is retained. */
   executionBridge?: N1ExecutionBridge;
+  /**
+   * Wave 2 W1-B: optional post-commit hook fired after `acceptOutcomeVersion` commits.
+   * Fire-and-forget: sync throws and rejected promises are swallowed and never fail the accept.
+   */
+  onDeliveryAccepted?: (input: { projectId: string; outcomeId: string; deliveryId: string; versionId?: string }) => void | Promise<unknown>;
 }
 export class N1RequestError extends Error {
   readonly code: string;
@@ -579,10 +584,18 @@ export class N1ProjectFollowService {
   acceptOutcomeVersion(id: string, versionId: string) {
     const chosen = this.outcome(id).versions.find(v => v.id === versionId);
     check(chosen, '请选择该成果已有的版本');
+    const projectId = this.outcome(id).projectId;
     this.write('outcome.accept', id, () => {
       this.store.state(id, 'done', 0, null, null, chosen.id);
       this.store.addEvent(id, { kind: 'accept', text: `已定稿：${chosen.versionLabel} · ${chosen.title}`, deliveryId: chosen.id });
     });
+    // 事务已提交：异步快照采集绝不能阻塞或影响接受动作本身。
+    try {
+      const pending = this.ports.onDeliveryAccepted?.({ projectId, outcomeId: id, deliveryId: chosen.id, versionId: chosen.id });
+      if (pending && typeof (pending as PromiseLike<unknown>).then === 'function') {
+        void Promise.resolve(pending).catch(() => {});
+      }
+    } catch { /* post-commit side effect only; the accepted state is final */ }
     return this.outcome(id);
   }
 
