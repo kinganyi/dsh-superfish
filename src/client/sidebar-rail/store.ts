@@ -4,7 +4,7 @@ import type { RailClient } from "./client.ts";
 import { createInitialRailState, type RailBasketItem, type RailSnapshotState, type SidebarRailState } from "./state.ts";
 import type { SidebarRailStore, SidebarRailStoreOptions } from "./store-types.ts";
 import { createNotesActions } from "./store-notes.ts";
-import { codeOf, EMPTY_SNAPSHOT, messageOf, statusOf } from "./store-utils.ts";
+import { codeOf, createEpochKeeper, EMPTY_SNAPSHOT, messageOf, statusOf } from "./store-utils.ts";
 
 export function createSidebarRailStore(client: RailClient, options: SidebarRailStoreOptions = {}): SidebarRailStore {
   let state = createInitialRailState();
@@ -12,21 +12,27 @@ export function createSidebarRailStore(client: RailClient, options: SidebarRailS
   const notify = (): void => { for (const listener of [...listeners]) { try { listener(); } catch { /* listener errors are isolated */ } } };
   const set = (partial: Partial<SidebarRailState>): void => { state = { ...state, ...partial }; notify(); };
   const uuid = (): string => (options.uuid ? options.uuid() : globalThis.crypto.randomUUID());
-  const notesActions = createNotesActions({ client, getState: () => state, set, uuid });
+  const epochs = createEpochKeeper(() => state.sessionUid);
+  const notesActions = createNotesActions({ client, getState: () => state, set, uuid, epochs });
 
   async function loadContext(): Promise<void> {
     const uid = state.sessionUid;
     if (!uid) return;
+    const t = epochs.begin("context");
     set({ contextLoading: true, contextError: null });
     try {
       const context = await client.getContext(uid);
+      if (!epochs.alive("context", t)) return;
       set({ context, contextLoading: false, contextError: null, sessionUid: context.sessionUid });
     } catch (error) {
+      if (!epochs.alive("context", t)) return;
       if (statusOf(error) === 404 && options.resolveSessionUid && !state.context) {
         let mapped: string | null = null;
         try { mapped = await options.resolveSessionUid(uid); } catch { mapped = null; }
+        if (!epochs.alive("context", t)) return;
         if (mapped && mapped !== uid) { set({ sessionUid: mapped }); return loadContext(); }
       }
+      if (!epochs.alive("context", t)) return;
       set({ contextLoading: false, contextError: messageOf(error) });
     }
   }
@@ -35,40 +41,48 @@ export function createSidebarRailStore(client: RailClient, options: SidebarRailS
     const uid = state.sessionUid;
     if (!uid) return;
     const nextScope = scope ?? state.inboxScope;
+    const t = epochs.begin("inbox");
     set({ inboxLoading: true, inboxError: null, inboxScope: nextScope });
     try {
       const inbox = await client.listInbox(uid, nextScope);
+      if (!epochs.alive("inbox", t)) return;
       const context = state.context ? { ...state.context, pendingCount: inbox.pendingCount } : state.context;
       set({ inbox, inboxLoading: false, inboxError: null, context });
-    } catch (error) { set({ inboxLoading: false, inboxError: messageOf(error) }); }
+    } catch (error) { if (epochs.alive("inbox", t)) set({ inboxLoading: false, inboxError: messageOf(error) }); }
   }
 
   async function loadOutcomes(): Promise<void> {
     const uid = state.sessionUid;
     if (!uid) return;
+    const t = epochs.begin("outcomes");
     set({ outcomes: { ...state.outcomes, loading: true, error: null } });
     try {
       const result = await client.listOutcomes(uid, state.outcomes.filter);
+      if (!epochs.alive("outcomes", t)) return;
       set({ outcomes: { ...state.outcomes, items: result.items, loading: false, error: null } });
-    } catch (error) { set({ outcomes: { ...state.outcomes, loading: false, error: messageOf(error) } }); }
+    } catch (error) { if (epochs.alive("outcomes", t)) set({ outcomes: { ...state.outcomes, loading: false, error: messageOf(error) } }); }
   }
 
   async function loadFunctions(): Promise<void> {
+    const t = epochs.begin("functions");
     set({ functionsLoading: true, functionsError: null });
     try {
       const result = await client.listFunctions();
+      if (!epochs.alive("functions", t)) return;
       set({ functions: result.items, functionsLoading: false, functionsError: null });
-    } catch (error) { set({ functionsLoading: false, functionsError: messageOf(error) }); }
+    } catch (error) { if (epochs.alive("functions", t)) set({ functionsLoading: false, functionsError: messageOf(error) }); }
   }
 
   async function refreshAll(): Promise<void> {
+    const t = epochs.begin("refresh");
     await loadContext();
-    if (!state.context) return;
+    if (!epochs.aliveSession(t) || !state.context) return;
     await Promise.all([loadInbox(), loadOutcomes(), notesActions.loadNotes(), loadFunctions()]);
   }
 
   async function setSessionUid(next: string | null): Promise<void> {
     const trimmed = typeof next === "string" ? next.trim() : "";
+    epochs.bumpSession();
     if (!trimmed) { state = createInitialRailState(); notify(); return; }
     const keepTab = state.viewTab;
     state = { ...createInitialRailState(), viewTab: keepTab, sessionUid: trimmed };
@@ -87,52 +101,66 @@ export function createSidebarRailStore(client: RailClient, options: SidebarRailS
   async function loadContextReceipt(): Promise<void> {
     const uid = state.sessionUid;
     if (!uid) return;
+    const t = epochs.begin("receipt");
     set({ contextReceiptLoading: true, contextReceiptError: null });
-    try { set({ contextReceipt: await client.getContextReceipt(uid), contextReceiptLoading: false }); }
-    catch (error) { set({ contextReceiptLoading: false, contextReceiptError: messageOf(error) }); }
+    try {
+      const receipt = await client.getContextReceipt(uid);
+      if (!epochs.alive("receipt", t)) return;
+      set({ contextReceipt: receipt, contextReceiptLoading: false });
+    } catch (error) { if (epochs.alive("receipt", t)) set({ contextReceiptLoading: false, contextReceiptError: messageOf(error) }); }
   }
 
   async function mountFunction(functionId: string): Promise<void> {
     const uid = state.sessionUid;
     if (!uid || state.busyActionId !== null) return;
+    const t = epochs.begin("functionAction");
     set({ busyActionId: `mount:${functionId}`, actionMessage: null, functionsError: null });
     try {
       const result = await client.mountFunction(functionId, { sessionUid: uid });
+      if (!epochs.alive("functionAction", t)) return;
       set({ busyActionId: null, actionMessage: "已挂载职能，将在下一轮对话生效",
         context: state.context ? { ...state.context, mountedFunctions: result.mountedFunctions } : state.context });
-    } catch (error) { set({ busyActionId: null, functionsError: messageOf(error) }); }
+    } catch (error) { if (epochs.alive("functionAction", t)) set({ busyActionId: null, functionsError: messageOf(error) }); }
   }
 
   async function unmountFunction(functionId: string): Promise<void> {
     const uid = state.sessionUid;
     if (!uid || state.busyActionId !== null) return;
+    const t = epochs.begin("functionAction");
     set({ busyActionId: `unmount:${functionId}`, actionMessage: null, functionsError: null });
     try {
       const result = await client.unmountFunction(functionId, { sessionUid: uid });
+      if (!epochs.alive("functionAction", t)) return;
       set({ busyActionId: null, actionMessage: "已卸载职能，将在下一轮对话生效",
         context: state.context ? { ...state.context, mountedFunctions: result.mountedFunctions } : state.context });
-    } catch (error) { set({ busyActionId: null, functionsError: messageOf(error) }); }
+    } catch (error) { if (epochs.alive("functionAction", t)) set({ busyActionId: null, functionsError: messageOf(error) }); }
   }
 
   async function answerQuestion(ticketId: string, answers: readonly RailQuestionAnswer[]): Promise<void> {
     if (state.busyActionId !== null) return;
+    const t = epochs.begin("inboxAction");
     set({ busyActionId: `question:${ticketId}`, inboxError: null, actionMessage: null });
     try {
       await client.answerQuestion(ticketId, { answers, requestId: uuid() });
+      if (!epochs.alive("inboxAction", t)) return;
       await loadInbox();
+      if (!epochs.alive("inboxAction", t)) return;
       set({ busyActionId: null, actionMessage: "已回答并发送，待办已更新" });
-    } catch (error) { set({ busyActionId: null, inboxError: messageOf(error) }); }
+    } catch (error) { if (epochs.alive("inboxAction", t)) set({ busyActionId: null, inboxError: messageOf(error) }); }
   }
 
   async function decideApproval(approvalId: string, decision: "approved" | "rejected", scope?: "once" | "session"): Promise<void> {
     if (state.busyActionId !== null) return;
+    const t = epochs.begin("inboxAction");
     set({ busyActionId: `approval:${approvalId}`, inboxError: null, actionMessage: null });
     try {
       await client.decideApproval(approvalId, { decision, ...(scope ? { scope } : {}) });
+      if (!epochs.alive("inboxAction", t)) return;
       await loadInbox();
+      if (!epochs.alive("inboxAction", t)) return;
       set({ busyActionId: null, actionMessage: decision === "approved"
         ? (scope === "session" ? "已批准，本会话内有效" : "已批准，仅本次有效") : "已拒绝" });
-    } catch (error) { set({ busyActionId: null, inboxError: messageOf(error) }); }
+    } catch (error) { if (epochs.alive("inboxAction", t)) set({ busyActionId: null, inboxError: messageOf(error) }); }
   }
 
   async function searchMaterials(query?: string, kind?: SidebarRailState["materials"]["kind"]): Promise<void> {
@@ -140,31 +168,37 @@ export function createSidebarRailStore(client: RailClient, options: SidebarRailS
     if (!uid) return;
     const nextQuery = query ?? state.materials.query;
     const nextKind = kind ?? state.materials.kind;
+    const t = epochs.begin("materials");
     set({ materials: { ...state.materials, loading: true, error: null, query: nextQuery, kind: nextKind } });
     try {
       const result = await client.searchMaterials(uid, { query: nextQuery, kind: nextKind });
+      if (!epochs.alive("materials", t)) return;
       set({ materials: { ...state.materials, items: result.items, loading: false, error: null, query: nextQuery, kind: nextKind } });
-    } catch (error) { set({ materials: { ...state.materials, loading: false, error: messageOf(error) } }); }
+    } catch (error) { if (epochs.alive("materials", t)) set({ materials: { ...state.materials, loading: false, error: messageOf(error) } }); }
   }
 
   async function loadMaterialDetail(materialId: string): Promise<void> {
     const uid = state.sessionUid;
     if (!uid) return;
+    const t = epochs.begin("detail");
     set({ materials: { ...state.materials, detailLoading: true, detailError: null } });
     try {
       const detail = await client.getMaterialDetail(materialId, uid);
+      if (!epochs.alive("detail", t)) return;
       set({ materials: { ...state.materials, selectedDetail: detail, detailLoading: false, detailError: null } });
-    } catch (error) { set({ materials: { ...state.materials, detailLoading: false, detailError: messageOf(error) } }); }
+    } catch (error) { if (epochs.alive("detail", t)) set({ materials: { ...state.materials, detailLoading: false, detailError: messageOf(error) } }); }
   }
 
   async function authorizeMaterial(materialId: string): Promise<void> {
     const uid = state.sessionUid;
     if (!uid) return;
+    const t = epochs.begin("authorize");
     set({ materials: { ...state.materials, authorizeMessage: null } });
     try {
       const result = await client.authorizeMaterial(materialId, { sessionUid: uid, scope: "session" });
+      if (!epochs.alive("authorize", t)) return;
       set({ materials: { ...state.materials, authorizeMessage: result.message } });
-    } catch (error) { set({ materials: { ...state.materials, authorizeMessage: `授权失败：${messageOf(error)}` } }); }
+    } catch (error) { if (epochs.alive("authorize", t)) set({ materials: { ...state.materials, authorizeMessage: `授权失败：${messageOf(error)}` } }); }
   }
 
   async function setOutcomeFilter(filter: RailOutcomeFilter): Promise<void> {
@@ -177,27 +211,33 @@ export function createSidebarRailStore(client: RailClient, options: SidebarRailS
   }
 
   async function loadSnapshot(deliveryId: string): Promise<void> {
+    const key = `snap:${deliveryId}`;
+    const t = epochs.begin(key);
     const prev = state.outcomes.snapshots[deliveryId] ?? EMPTY_SNAPSHOT;
     setSnapshot(deliveryId, { ...prev, loading: true, error: null, notReady: false });
     try {
       const data = await client.getArtifactSnapshot(deliveryId);
+      if (!epochs.alive(key, t)) return;
       setSnapshot(deliveryId, { loading: false, error: null, notReady: false, data });
     } catch (error) {
+      if (!epochs.alive(key, t)) return;
       const notReady = statusOf(error) === 404 || statusOf(error) === 503 || codeOf(error) === "ARTIFACT_LEDGER_NOT_READY";
       setSnapshot(deliveryId, { loading: false, error: notReady ? null : messageOf(error), notReady, data: null });
     }
   }
 
   async function captureSnapshot(deliveryId: string): Promise<void> {
-    try { await client.captureArtifactSnapshot(deliveryId); await loadSnapshot(deliveryId); }
-    catch (error) { setSnapshot(deliveryId, { ...(state.outcomes.snapshots[deliveryId] ?? EMPTY_SNAPSHOT), loading: false, error: messageOf(error) }); }
+    const key = `snap:${deliveryId}`;
+    const t = epochs.begin(key);
+    try { await client.captureArtifactSnapshot(deliveryId); if (!epochs.alive(key, t)) return; await loadSnapshot(deliveryId); }
+    catch (error) { if (epochs.alive(key, t)) setSnapshot(deliveryId, { ...(state.outcomes.snapshots[deliveryId] ?? EMPTY_SNAPSHOT), loading: false, error: messageOf(error) }); }
   }
 
   async function reviewAnnotation(annotationId: string, verdict: "confirmed" | "rejected" | "iterate" | "adopted", deliveryId: string): Promise<void> {
-    try { await client.reviewAnnotation(annotationId, { verdict }); await loadSnapshot(deliveryId); }
-    catch (error) {
-      setSnapshot(deliveryId, { ...(state.outcomes.snapshots[deliveryId] ?? EMPTY_SNAPSHOT), error: messageOf(error) });
-    }
+    const key = `snap:${deliveryId}`;
+    const t = epochs.begin(key);
+    try { await client.reviewAnnotation(annotationId, { verdict }); if (!epochs.alive(key, t)) return; await loadSnapshot(deliveryId); }
+    catch (error) { if (epochs.alive(key, t)) setSnapshot(deliveryId, { ...(state.outcomes.snapshots[deliveryId] ?? EMPTY_SNAPSHOT), error: messageOf(error) }); }
   }
 
   function addToBasket(item: Omit<RailBasketItem, "key"> & { key?: string }): void {
@@ -206,7 +246,7 @@ export function createSidebarRailStore(client: RailClient, options: SidebarRailS
     const exists = state.basket.items.some(entry => entry.key === key
       || (entry.kind === item.kind && (entry.refId ?? entry.label) === ref));
     if (exists) { set({ basket: { ...state.basket, open: true, notice: "已在引用篮中" } }); return; }
-    set({ basket: { ...state.basket, items: [...state.basket.items, { ...item, key }], open: true, notice: null } });
+    set({ basket: { ...state.basket, items: [...state.basket.items, { ...item, key }], open: true, notice: "已加入引用篮" } });
   }
   function removeFromBasket(key: string): void {
     set({ basket: { ...state.basket, items: state.basket.items.filter(item => item.key !== key) } });
@@ -226,6 +266,7 @@ export function createSidebarRailStore(client: RailClient, options: SidebarRailS
       set({ basket: { ...state.basket, error: "请填写目标席位的会话标识" } }); return;
     }
     const requestId = uuid();
+    const t = epochs.begin("basket");
     set({ basket: { ...state.basket, sending: true, error: null, notice: null } });
     try {
       const result = await client.deliverBasket({
@@ -239,19 +280,22 @@ export function createSidebarRailStore(client: RailClient, options: SidebarRailS
         ...(input.instruction?.trim() ? { instruction: input.instruction.trim() } : {}),
         requestId,
       });
+      if (!epochs.alive("basket", t)) return;
       if (result.state === "queued") {
         set({ basket: { ...state.basket, items: [], sending: false, lastResult: result, error: null } });
       } else {
         set({ basket: { ...state.basket, sending: false, lastResult: result, error: result.message } });
       }
-    } catch (error) { set({ basket: { ...state.basket, sending: false, error: messageOf(error) } }); }
+    } catch (error) { if (epochs.alive("basket", t)) set({ basket: { ...state.basket, sending: false, error: messageOf(error) } }); }
   }
 
   async function loadSeatOptions(): Promise<void> {
     const projectId = state.context?.projectId;
     if (!projectId) return;
+    const t = epochs.begin("seat");
     try {
       const rows = await client.listProjectSessions(projectId);
+      if (!epochs.alive("seat", t)) return;
       set({ basket: { ...state.basket, seatOptions: rows.filter(row => row.sessionUid !== state.sessionUid) } });
     } catch { /* the manual session id input remains available */ }
   }

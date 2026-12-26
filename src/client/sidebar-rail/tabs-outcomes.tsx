@@ -53,6 +53,7 @@ function OutcomeVersion({ version, store, state }: { version: RailOutcomeVersion
         <span className="sfr-muted">原件：{version.uri || "未提供"}</span>
       )}
       <div className="sfr-actions">
+        <button type="button" onClick={() => store.addToBasket({ kind: "outcome", refId: version.deliveryId, label: version.title || version.versionLabel, text: version.summary })}>加入引用篮</button>
         <button type="button" onClick={() => void store.loadSnapshot(version.deliveryId)}>展开快照与批注</button>
       </div>
       {snapshot?.loading && <p className="sfr-state">正在读取快照与批注…</p>}

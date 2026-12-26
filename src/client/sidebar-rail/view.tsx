@@ -105,13 +105,12 @@ export function PartnerCard({ store, state }: { store: SidebarRailStore; state: 
 
 export function SidebarRailView({ store, sessionCandidate, insertDraft }: SidebarRailViewProps) {
   const state = useSyncExternalStore(store.subscribe, store.getState, store.getState);
-  const tried = useRef<string | null>(null);
+  const appliedCandidate = useRef<string | null>(null);
   useEffect(() => {
     const candidate = sessionCandidate ?? null;
-    if (!state.sessionUid && candidate && tried.current !== candidate) {
-      tried.current = candidate;
-      void store.setSessionUid(candidate);
-    }
+    if (!candidate || appliedCandidate.current === candidate) return;
+    appliedCandidate.current = candidate;
+    if (candidate !== state.sessionUid) void store.setSessionUid(candidate);
   }, [store, sessionCandidate, state.sessionUid]);
 
   const pending = state.inbox?.pendingCount ?? state.context?.pendingCount ?? 0;

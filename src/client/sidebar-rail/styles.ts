@@ -60,14 +60,29 @@ export const sidebarRailCss = `
 .sfr-root code { font-size:15px; word-break:break-all; }
 `;
 
-/** Insert the scoped style tag once (idempotent) and return its remover. No-op outside a DOM. */
+let styleRefCount = 0;
+let sharedStyleEl: HTMLStyleElement | null = null;
+
+/** Insert the scoped style tag once (reference-counted across mounts) and return its releaser. No-op outside a DOM. */
 export function ensureSidebarRailStyle(): () => void {
   if (typeof document === "undefined") return () => {};
-  const selector = `style[${SIDEBAR_RAIL_STYLE_ATTR}]`;
-  if (document.querySelector(selector) !== null) return () => {};
-  const el = document.createElement("style");
-  el.setAttribute(SIDEBAR_RAIL_STYLE_ATTR, "");
-  el.textContent = sidebarRailCss;
-  document.head.appendChild(el);
-  return () => { el.remove(); };
+  if (sharedStyleEl === null || !sharedStyleEl.isConnected) {
+    sharedStyleEl = document.querySelector<HTMLStyleElement>(`style[${SIDEBAR_RAIL_STYLE_ATTR}]`)
+      ?? document.createElement("style");
+    sharedStyleEl.setAttribute(SIDEBAR_RAIL_STYLE_ATTR, "");
+    sharedStyleEl.textContent = sidebarRailCss;
+    if (!sharedStyleEl.isConnected) document.head.appendChild(sharedStyleEl);
+  }
+  styleRefCount += 1;
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    styleRefCount -= 1;
+    if (styleRefCount <= 0) {
+      styleRefCount = 0;
+      sharedStyleEl?.remove();
+      sharedStyleEl = null;
+    }
+  };
 }

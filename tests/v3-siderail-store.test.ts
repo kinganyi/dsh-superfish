@@ -237,3 +237,61 @@ describe("sidebar rail client — 请求层", () => {
     expect(buildSnapshotStreamUrl("d1", "ab".repeat(32))).toContain("deliveryId=d1&blob=");
   });
 });
+
+describe("sidebar rail store — 乱序响应防覆盖（epoch 守卫）", () => {
+  it("两次 loadContext 后发先回：保留第二次结果，先发慢回被丢弃", async () => {
+    const { m, store } = await setup();
+    const slow = deferred<RailContextDto>();
+    const fast = deferred<RailContextDto>();
+    m.getContext.mockReturnValueOnce(slow.promise).mockReturnValueOnce(fast.promise);
+    const pSlow = store.loadContext();
+    const pFast = store.loadContext();
+    fast.resolve({ ...context, sessionTitle: "新标题" });
+    await pFast;
+    expect(store.getState().context?.sessionTitle).toBe("新标题");
+    slow.resolve({ ...context, sessionTitle: "旧标题" });
+    await pSlow;
+    expect(store.getState().context?.sessionTitle).toBe("新标题");
+  });
+
+  it("两次 loadOutcomes / loadNotes 后发先回：第二次的结果不被第一次覆盖", async () => {
+    const { m, store } = await setup();
+    const slowOutcome = deferred<Awaited<ReturnType<RailClient["listOutcomes"]>>>();
+    const fastOutcome = deferred<Awaited<ReturnType<RailClient["listOutcomes"]>>>();
+    m.listOutcomes.mockReturnValueOnce(slowOutcome.promise).mockReturnValueOnce(fastOutcome.promise);
+    const p1 = store.loadOutcomes();
+    const p2 = store.loadOutcomes();
+    fastOutcome.resolve({ items: [{ outcomeId: "new", name: "新成果", status: "review", updatedAt: TS, versions: [] }], total: 1, filter: "review" });
+    await p2;
+    slowOutcome.resolve({ items: [{ outcomeId: "old", name: "旧成果", status: "review", updatedAt: TS, versions: [] }], total: 1, filter: "review" });
+    await p1;
+    expect(store.getState().outcomes.items[0]?.outcomeId).toBe("new");
+
+    const slowNotes = deferred<Awaited<ReturnType<RailClient["listNotes"]>>>();
+    const fastNotes = deferred<Awaited<ReturnType<RailClient["listNotes"]>>>();
+    m.listNotes.mockReturnValueOnce(slowNotes.promise).mockReturnValueOnce(fastNotes.promise);
+    const p3 = store.loadNotes();
+    const p4 = store.loadNotes();
+    fastNotes.resolve({ items: [note({ noteId: "new-note" })], total: 1 });
+    await p4;
+    slowNotes.resolve({ items: [note({ noteId: "old-note" })], total: 1 });
+    await p3;
+    expect(store.getState().notes.items[0]?.noteId).toBe("new-note");
+  });
+
+  it("切会话后旧会话迟到响应不覆盖新会话（含 sessionUid）", async () => {
+    const { m, store } = await setup();
+    const stale = deferred<RailContextDto>();
+    m.getContext.mockImplementation((uid: string) => uid === "s1"
+      ? stale.promise
+      : Promise.resolve({ ...context, sessionUid: "s2", hostSessionId: "h2", sessionTitle: "会话二" }));
+    const pOld = store.loadContext();
+    const pSwitch = store.setSessionUid("s2");
+    await pSwitch;
+    expect(store.getState().context?.sessionTitle).toBe("会话二");
+    stale.resolve({ ...context, sessionTitle: "旧会话标题" });
+    await pOld;
+    expect(store.getState().context?.sessionTitle).toBe("会话二");
+    expect(store.getState().sessionUid).toBe("s2");
+  });
+});

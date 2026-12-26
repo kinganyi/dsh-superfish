@@ -26,6 +26,20 @@ export interface SidebarRailContext {
   inject?(deps: readonly string[], callback: (inner: SidebarRailContext) => void): void;
 }
 
+interface ActiveRailMount { count: number; dispose: () => void }
+const activeRailMounts = new Map<SidebarRailContext, ActiveRailMount>();
+function releaseRailMount(ctx: SidebarRailContext): () => void {
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    const entry = activeRailMounts.get(ctx);
+    if (!entry) return;
+    entry.count -= 1;
+    if (entry.count <= 0) { activeRailMounts.delete(ctx); entry.dispose(); }
+  };
+}
+
 export interface SidebarRailOptions {
   /** Override the fetch client (tests / custom transport). */
   client?: RailClient;
@@ -79,6 +93,8 @@ export function defaultGetSessionUid(ctx: SidebarRailContext): () => string | nu
 }
 
 export function applySidebarRail(ctx: SidebarRailContext, options: SidebarRailOptions = {}): () => void {
+  const existing = activeRailMounts.get(ctx);
+  if (existing) { existing.count += 1; return releaseRailMount(ctx); }
   const apiBase = options.apiBaseUrl ?? "/superfish/api";
   const client = options.client ?? createRailClient({ apiBaseUrl: apiBase, fetchImpl: options.fetchImpl, timeoutMs: options.timeoutMs });
   const store = options.store ?? createSidebarRailStore(client, {
@@ -131,12 +147,19 @@ export function applySidebarRail(ctx: SidebarRailContext, options: SidebarRailOp
     const pending = state.inbox?.pendingCount ?? state.context?.pendingCount ?? 0;
     return <span>SuperFish{pending > 0 ? ` ${pending}` : ""}</span>;
   }
-  function RailGuideEntry(props: { useTabInfo?: () => { tab?: { actions?: { close?: () => void } } } }): ReactNode {
+  type GuideTabActions = { openTab?: (kind: string, options?: { replaceTab?: boolean }) => void; close?: () => void };
+  function RailGuideEntry(props: { useTabInfo?: () => { tab?: { actions?: GuideTabActions } } }): ReactNode {
     const state = useSyncExternalStore(store.subscribe, store.getState, store.getState);
+    const tabInfo = typeof props.useTabInfo === "function" ? props.useTabInfo() : undefined;
     const pending = state.inbox?.pendingCount ?? state.context?.pendingCount ?? 0;
     const pick = (): void => {
+      const actions = tabInfo?.tab?.actions;
+      if (typeof actions?.openTab === "function") {
+        actions.openTab(SIDEBAR_RAIL_TAB_KIND, { replaceTab: true });
+        return;
+      }
       openRailTab();
-      try { props.useTabInfo?.()?.tab?.actions?.close?.(); } catch { /* optional owner prop */ }
+      try { actions?.close?.(); } catch { /* optional owner prop */ }
     };
     return (
       <button type="button" onClick={pick} style={{ display: "flex", alignItems: "center", gap: 8, width: "100%", fontSize: 15 }}>
@@ -148,22 +171,26 @@ export function applySidebarRail(ctx: SidebarRailContext, options: SidebarRailOp
   }
 
   const registerSlot = (name: string, slotOptions: Record<string, unknown>, component: unknown): void => {
-    let inner: (() => void) | undefined;
-    const outer = ctx.slots.inject(name, () => {
-      const disposer = ctx.slots.register(slotOptions, component);
-      if (typeof disposer === "function") inner = disposer;
-      return disposer;
-    });
-    if (typeof outer === "function") remember(outer);
-    else if (inner) remember(inner);
+    try {
+      let inner: (() => void) | undefined;
+      const outer = ctx.slots.inject(name, () => {
+        const disposer = ctx.slots.register(slotOptions, component);
+        if (typeof disposer === "function") inner = disposer;
+        return disposer;
+      });
+      if (typeof outer === "function") remember(outer);
+      else if (inner) remember(inner);
+    } catch { /* a repeated mount must never throw into the host */ }
   };
 
   registerSlot("sidebar.right.tab.guide.entry", { name: "sidebar.right.tab.guide.entry", key: SIDEBAR_RAIL_TAB_KEY, locale: LOCALE_NS }, RailGuideEntry);
   registerSlot("sidebar.right.pane.tab", { name: "sidebar.right.pane.tab", key: SIDEBAR_RAIL_TAB_KEY, locale: LOCALE_NS }, RailTabBody);
   registerSlot("sidebar.right.pane.tab.title", { name: "sidebar.right.pane.tab.title", key: SIDEBAR_RAIL_TAB_KEY, locale: LOCALE_NS }, RailTabTitle);
 
-  if (typeof ctx.effect === "function") { try { ctx.effect(() => cleanup, "SuperFish 侧栏: 槽位与样式"); } catch { /* optional */ } }
-  return cleanup;
+  const release = releaseRailMount(ctx);
+  activeRailMounts.set(ctx, { count: 1, dispose: cleanup });
+  if (typeof ctx.effect === "function") { try { ctx.effect(() => release, "SuperFish 侧栏: 槽位与样式"); } catch { /* optional */ } }
+  return release;
 }
 
 export { createRailClient, buildSnapshotStreamUrl, findRailSessionUidByHostSession, RailRequestError } from "./client.ts";

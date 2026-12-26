@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import type { ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { applySidebarRail, SidebarRailView } from "../src/client/sidebar-rail/index.tsx";
 import { createSidebarRailStore } from "../src/client/sidebar-rail/store.ts";
@@ -174,6 +175,105 @@ describe("待办分段", () => {
     fireEvent.click(screen.getByRole("button", { name: "仅本次批准" }));
     await waitFor(() => expect(m.decideApproval).toHaveBeenCalledWith("ap1", { decision: "approved", scope: "once" }));
     await waitFor(() => expect(store.getState().context?.pendingCount).toBe(0));
+  });
+});
+
+describe("会话重绑（O2）", () => {
+  it("sessionCandidate 从 A 变 B 时调用 setSessionUid(B) 并加载 B 的会话数据", async () => {
+    const m = mocks();
+    const ctxA = { ...context, sessionUid: "uA", hostSessionId: "host-A", sessionTitle: "会话A" };
+    const ctxB = { ...context, sessionUid: "uB", hostSessionId: "host-B", sessionTitle: "会话B" };
+    m.getContext.mockImplementation(async (uid: string) => uid === "host-A" ? ctxA : uid === "host-B" ? ctxB : context);
+    const store = createSidebarRailStore(m as unknown as RailClient, { uuid: () => "req-1" });
+    const spy = vi.spyOn(store, "setSessionUid");
+    const view = render(<SidebarRailView store={store} sessionCandidate="host-A" />);
+    await waitFor(() => expect(store.getState().context?.sessionTitle).toBe("会话A"));
+    expect(spy).toHaveBeenCalledWith("host-A");
+    spy.mockClear();
+    view.rerender(<SidebarRailView store={store} sessionCandidate="host-B" />);
+    await waitFor(() => expect(store.getState().context?.sessionTitle).toBe("会话B"));
+    expect(spy).toHaveBeenCalledWith("host-B");
+    expect(m.listInbox).toHaveBeenCalledWith("uB", "session");
+    expect(store.getState().sessionUid).toBe("uB");
+  });
+});
+
+describe("指南卡与重复挂载（O3/Y1）", () => {
+  it("RailGuideEntry 在渲染期读 useTabInfo，点击走 tab.actions.openTab(kind,{replaceTab:true}) 且不再调 hook", () => {
+    const registered: Array<{ options: Record<string, unknown>; component: unknown }> = [];
+    const register = vi.fn((options: Record<string, unknown>, component: unknown) => { registered.push({ options, component }); return vi.fn(); });
+    const inject = vi.fn((_name: string, cb: () => () => void) => { const d = cb(); return () => { if (typeof d === "function") d(); }; });
+    const ctx = { slots: { inject, register }, effect: vi.fn(), get: vi.fn(() => undefined) };
+    const dispose = applySidebarRail(ctx as never, { client: mocks() as unknown as RailClient });
+    const entry = registered.find(item => item.options.name === "sidebar.right.tab.guide.entry");
+    expect(entry).toBeTruthy();
+    const Guide = entry!.component as (props: { useTabInfo?: () => unknown }) => ReactNode;
+    const openTab = vi.fn();
+    const close = vi.fn();
+    const useTabInfo = vi.fn(() => ({ tab: { actions: { openTab, close } } }));
+    render(<Guide useTabInfo={useTabInfo} />);
+    expect(useTabInfo).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: /SuperFish 项目助手/ }));
+    expect(openTab).toHaveBeenCalledWith("superfish-rail", { replaceTab: true });
+    expect(close).not.toHaveBeenCalled();
+    expect(useTabInfo).toHaveBeenCalledTimes(1);
+    dispose();
+  });
+
+  it("连续两次 applySidebarRail 同 ctx 不重复注册不抛错，先释放一个不拆样式与槽位", () => {
+    const unreg = vi.fn();
+    const seen = new Set<string>();
+    const register = vi.fn((options: Record<string, unknown>) => {
+      const key = `${String(options.name)}:${String(options.key)}`;
+      if (seen.has(key)) throw new Error("slot occupied");
+      seen.add(key);
+      return unreg;
+    });
+    const inject = vi.fn((_name: string, cb: () => () => void) => { const d = cb(); return () => { if (typeof d === "function") d(); }; });
+    const ctx = { slots: { inject, register }, effect: vi.fn(), get: vi.fn(() => undefined) };
+    const first = applySidebarRail(ctx as never, { client: mocks() as unknown as RailClient });
+    const second = applySidebarRail(ctx as never, { client: mocks() as unknown as RailClient });
+    expect(inject).toHaveBeenCalledTimes(3);
+    expect(register).toHaveBeenCalledTimes(3);
+    expect(document.querySelector("style[data-superfish-siderail]")).not.toBeNull();
+    first();
+    expect(unreg).not.toHaveBeenCalled();
+    expect(document.querySelector("style[data-superfish-siderail]")).not.toBeNull();
+    second();
+    expect(unreg).toHaveBeenCalledTimes(3);
+    expect(document.querySelector("style[data-superfish-siderail]")).toBeNull();
+    expect(() => { first(); second(); }).not.toThrow();
+  });
+});
+
+describe("发送状态与跨段引用篮（Y2/Y3）", () => {
+  it("lastSentStatus failed 显示 发送失败（可重试），queued 显示 已提交排队中", async () => {
+    const failed = note({ noteId: "n1", lastSentStatus: "failed", lastSentAt: TS });
+    const queued = note({ noteId: "n2", lastSentStatus: "queued", lastSentAt: TS });
+    const { store } = await setup({ listNotes: vi.fn(async () => ({ items: [failed, queued], total: 2 })) });
+    render(<SidebarRailView store={store} />);
+    fireEvent.click(tab("便签"));
+    expect(await screen.findByText(/发送失败（可重试）/)).toBeTruthy();
+    expect(screen.getByText(/已提交排队中/)).toBeTruthy();
+  });
+
+  it("便签卡片与成果版本各有真实可用的加入引用篮按钮", async () => {
+    const version = { deliveryId: "d1", versionLabel: "v1", title: "方案稿", kind: "document", uri: "", summary: "摘要", createdAt: TS, previewKind: "text" };
+    const outcome = { outcomeId: "o1", name: "成果甲", status: "review", updatedAt: TS, versions: [version] };
+    const { store } = await setup({ listOutcomes: vi.fn(async () => ({ items: [outcome], total: 1, filter: "review" })) });
+    render(<SidebarRailView store={store} />);
+    fireEvent.click(tab("便签"));
+    fireEvent.click(within(screen.getByLabelText("便签-n1")).getByRole("button", { name: "加入引用篮" }));
+    expect(store.getState().basket.items).toEqual(expect.arrayContaining([
+      expect.objectContaining({ kind: "note", refId: "n1" }),
+    ]));
+    expect(screen.getAllByText("已加入引用篮").length).toBeGreaterThan(0);
+    fireEvent.click(tab("成果"));
+    const card = await screen.findByLabelText("成果-o1");
+    fireEvent.click(within(card).getByRole("button", { name: "加入引用篮" }));
+    expect(store.getState().basket.items).toEqual(expect.arrayContaining([
+      expect.objectContaining({ kind: "outcome", refId: "d1", label: "方案稿" }),
+    ]));
   });
 });
 

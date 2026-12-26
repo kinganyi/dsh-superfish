@@ -18,3 +18,31 @@ export function without<T>(record: Readonly<Record<string, T>>, key: string): Re
   return next;
 }
 export const EMPTY_SNAPSHOT: RailSnapshotState = { loading: false, error: null, notReady: false, data: null };
+
+/** A captured request ticket: its per-key epoch plus the session epoch and session at capture time. */
+export interface EpochTicket { readonly epoch: number; readonly sessionEpoch: number; readonly sessionUid: string | null }
+export interface EpochKeeper {
+  begin(key: string): EpochTicket;
+  alive(key: string, ticket: EpochTicket): boolean;
+  /** Session-epoch-only check for continuations after loadContext may canonicalize the sessionUid. */
+  aliveSession(ticket: EpochTicket): boolean;
+  bumpSession(): void;
+}
+
+/** Monotonic per-resource epochs + one session epoch; stale responses check `alive` before setting state. */
+export function createEpochKeeper(getSessionUid: () => string | null): EpochKeeper {
+  const counters = new Map<string, number>();
+  let sessionEpoch = 0;
+  return {
+    begin(key) {
+      const epoch = (counters.get(key) ?? 0) + 1;
+      counters.set(key, epoch);
+      return { epoch, sessionEpoch, sessionUid: getSessionUid() };
+    },
+    alive(key, ticket) {
+      return ticket.epoch === counters.get(key) && ticket.sessionEpoch === sessionEpoch && ticket.sessionUid === getSessionUid();
+    },
+    aliveSession(ticket) { return ticket.sessionEpoch === sessionEpoch; },
+    bumpSession() { sessionEpoch += 1; },
+  };
+}

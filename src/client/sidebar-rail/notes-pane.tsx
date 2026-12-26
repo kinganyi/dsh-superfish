@@ -89,10 +89,13 @@ function NoteCard({ note, store, state, insertDraft }: { note: RailNoteDto } & P
           {(Object.keys(NOTE_COLOR_LABEL) as RailNoteColor[]).map(value => <option key={value} value={value}>{NOTE_COLOR_LABEL[value]}</option>)}
         </select>
         <button type="button" onClick={() => void store.sendNote(note.noteId)}>发到本会话</button>
+        <button type="button" onClick={() => store.addToBasket({ kind: "note", refId: note.noteId, label: title || body.slice(0, 20) || "便签", text: body.slice(0, 4000) })}>加入引用篮</button>
         {insertDraft && <button type="button" onClick={() => insertDraft(body)}>放进输入框</button>}
         <button type="button" onClick={() => void store.deleteNote(note.noteId)}>删除</button>
       </div>
-      {note.lastSentAt && <p className="sfr-muted">上次发送：{formatTime(note.lastSentAt)}</p>}
+      {note.lastSentStatus === "failed" && <p className="sfr-warn">发送失败（可重试）{note.lastSentAt ? ` · ${formatTime(note.lastSentAt)}` : ""}</p>}
+      {note.lastSentStatus === "queued" && <p className="sfr-muted">已提交排队中{note.lastSentAt ? ` · ${formatTime(note.lastSentAt)}` : ""}</p>}
+      {note.lastSentStatus === null && note.lastSentAt && <p className="sfr-muted">已发送 · {formatTime(note.lastSentAt)}</p>}
       {receipt && <p className="sfr-notice">{receipt.message}</p>}
       {(colorLabel || note.librarySync) && <p className="sfr-muted">{colorLabel}</p>}
       <div className="sfr-actions">
