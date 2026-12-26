@@ -1,4 +1,4 @@
-import { useRef, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type { N1ReaderItem, StageN1KnowledgePageProps } from '../../../shared/stage-n1-contracts.ts';
 import { Icon } from './ui.tsx';
 
@@ -8,6 +8,7 @@ type Props = StageN1KnowledgePageProps & {
   onLink: (id: string) => void;
   onChange: (message: string, updated?: N1ReaderItem, removed?: boolean) => void;
   onLock: (lock: boolean) => void;
+  onRefresh?: () => void;
 };
 
 // Treat Markdown as text, not HTML. Only resolved document references navigate.
@@ -73,14 +74,17 @@ function download(item: N1ReaderItem) {
 type Action = 'edit' | 'excerpt' | 'trash';
 const verb = { edit: '保存', excerpt: '提交摘录', trash: '确认移入回收站' };
 
-export function Document({ client, item, openSession, onLocate, onLink, onChange, onLock }: Props) {
+export function Document({ client, item, openSession, onLocate, onLink, onChange, onLock, onRefresh }: Props) {
   const [action, setAction] = useState<Action>();
   const [text, setText] = useState('');
   const [quote, setQuote] = useState('');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
+  const [auxBusy, setAuxBusy] = useState('');
+  const [auxNote, setAuxNote] = useState('');
   const content = useRef<HTMLDivElement>(null);
   const isDoc = item.side === 'knowledge';
+  useEffect(() => () => { onLock(false); }, [onLock]);
   const capture = () => {
     const selection = window.getSelection();
     setQuote(selection && content.current?.contains(selection.anchorNode) && content.current.contains(selection.focusNode)
@@ -118,6 +122,21 @@ export function Document({ client, item, openSession, onLocate, onLink, onChange
     }
     finally { setSaving(false); }
   };
+  const toggleAi = async () => {
+    if (auxBusy || item.aiVisible === undefined) return;
+    setAuxBusy('ai'); setAuxNote(''); setError('');
+    try { await client.setDocumentAiVisible(item.id, !item.aiVisible); onRefresh?.(); setAuxNote('已更新对伙伴开放状态。'); }
+    catch (err) { setError(err instanceof Error && err.message ? err.message : '更新对伙伴开放状态失败，请重试。'); }
+    finally { setAuxBusy(''); }
+  };
+  const review = async (action: 'approve' | 'reject') => {
+    if (auxBusy) return;
+    setAuxBusy('review'); setAuxNote(''); setError('');
+    try { await client.reviewMemoryItem({ memoryId: item.id, action }); onRefresh?.();
+      setAuxNote(action === 'approve' ? '已核对通过。' : '已驳回。'); }
+    catch (err) { setError(err instanceof Error && err.message ? err.message : '提交核对失败，请重试。'); }
+    finally { setAuxBusy(''); }
+  };
   const source = item.sourceSessionId;
   return <article className="n1k-document" aria-label={item.title}>
     <div className="n1k-line n1k-tools">
@@ -126,6 +145,8 @@ export function Document({ client, item, openSession, onLocate, onLink, onChange
       <button type="button" disabled={!!action} onClick={() => {
         try { setError(''); download(item); } catch { setError('导出失败，请重试。'); }
       }}><Icon name="download" />导出</button>
+      {item.aiVisible !== undefined && <button type="button" aria-pressed={item.aiVisible}
+        disabled={!!action || !!auxBusy} onClick={() => void toggleAi()}>对伙伴开放</button>}
       {item.canEdit && <button type="button" className="n1k-primary" disabled={!!action} onClick={() => start('edit')}><Icon name="edit" />编辑</button>}
     </div>
     {action === 'edit' ? <textarea className="n1k-editor" aria-label="编辑正文" autoFocus disabled={saving} value={text} onChange={e => setText(e.target.value)} /> :
@@ -146,6 +167,7 @@ export function Document({ client, item, openSession, onLocate, onLink, onChange
       </div>}
     <footer className="n1k-foot">
       {error && <span role="alert" className="n1k-danger">{error}</span>}
+      {auxNote && <span role="status">{auxNote}</span>}
       {action ? <form onSubmit={e => { e.preventDefault(); void submit(); }}>
         {action === 'excerpt' && <label>摘录内容<textarea autoFocus value={text} disabled={saving} onChange={e => setText(e.target.value)} /></label>}
         {action === 'trash' && <p>将《{item.title}》移入回收站？之后可以恢复。</p>}
@@ -160,6 +182,10 @@ export function Document({ client, item, openSession, onLocate, onLink, onChange
           <button type="button" className="n1k-action" onClick={() => start('excerpt')}><Icon name="memory" />摘录为记忆</button>
           <span className="n1k-grow n1k-cut">{quote ? `已选：${quote}` : ''}</span>
           <button type="button" onClick={() => start('trash')}><Icon name="trash" />移入回收站</button>
+        </div>}
+        {item.id.startsWith('proposal:') && <div className="n1k-line">
+          <button type="button" disabled={!!action || !!auxBusy} onClick={() => void review('approve')}>核对通过</button>
+          <button type="button" disabled={!!action || !!auxBusy} onClick={() => void review('reject')}>驳回</button>
         </div>}
         {(item.sourceFilePath || source) && <div className="n1k-line n1k-source">
           <span className="n1k-grow n1k-cut" title={item.sourceFilePath ?? undefined}>{item.sourceFilePath || item.sourceSessionTitle}</span>

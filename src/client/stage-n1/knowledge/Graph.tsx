@@ -83,7 +83,7 @@ function Caption({ side, node, client, onRead, onReviewed, pending, onClearPendi
     <p className="n1k-preview" title={cleanSummary(node.preview, node.title)}>{cleanSummary(node.preview, node.title) || '暂无摘要'}</p>
     <div className="n1k-line n1k-meta">
       <span className="n1k-cut" title={cleanMeta(node.subtitle, node.tags, kindName[node.kind])}>{cleanMeta(node.subtitle, node.tags, kindName[node.kind])}</span>
-      {memory && node.pendingCheck && <>
+      {memory && node.pendingCheck && node.id.startsWith('proposal:') && <>
         {failed && <span className="n1k-danger" role="alert">未提交，请重试</span>}
         <button type="button" disabled={saving} onClick={() => void review('reject')}>拒绝</button>
         <button type="button" className="n1k-primary" disabled={saving} onClick={() => void review('approve')}>{saving ? '提交中…' : '采纳'}</button>
@@ -132,7 +132,7 @@ export function Graph(props: Props) {
   }, []);
   const visible = useMemo(() => {
     const allowed = (n: N1GraphNode) => !pending || (n.side === 'memory' ? n.pendingCheck : peers.get(n.id)?.some(p => p.pendingCheck));
-    return graph.nodes.filter(n => allowed(n) && (!depth[n.side] || depth[n.side] === n.layer));
+    return graph.nodes.filter(n => allowed(n) && (!depth[n.side] || n.layer <= depth[n.side]));
   }, [graph, depth, pending, peers]);
   const ids = new Set(visible.map(n => n.id));
   const partner = (n: N1GraphNode) => peers.get(n.id)?.find(other => ids.has(other.id));
@@ -185,6 +185,7 @@ export function Graph(props: Props) {
         {!total && <span className="n1k-noPoints">{depth[side] ? '这一层没有条目' : pending ? side === 'knowledge' ? '暂无关联原文' : '暂时没有待核对项' : side === 'knowledge' ? '还没有知识文档' : '还没有记忆或职能'}</span>}
         <div className="n1k-lens" role="group" aria-label={side === 'knowledge' ? '知识图谱层数' : '记忆图谱层数'}>
           {([0, 1, 2, 3] as const).map(d => <button key={d} type="button" aria-pressed={depth[side] === d}
+            title={d ? `显示前 ${d} 层（含第 1 层至第 ${d} 层）` : '显示全部层级'}
             onClick={() => setDepth({ ...depth, [side]: d })}>{d ? `${d}层` : '全景'}</button>)}
         </div>
       </div>)}
