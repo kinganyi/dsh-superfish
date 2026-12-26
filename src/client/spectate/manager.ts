@@ -84,9 +84,15 @@ function detailText(value: unknown): string {
   if (typeof value === 'string') return value;
   if (value && typeof value === 'object') {
     const record = value as Record<string, unknown>;
-    for (const key of ['message', 'reason', 'code', 'detail']) {
-      if (typeof record[key] === 'string' && (record[key] as string).length > 0) return record[key] as string;
+    if (typeof record.message === 'string' && record.message.length > 0) return record.message;
+    try {
+      const text = JSON.stringify(value, null, 2);
+      if (typeof text === 'string' && text.length > 0 && text !== '{}') return text;
+    } catch {
+      // fall through to scalar fields
     }
+    if (typeof record.reason === 'string' && record.reason.length > 0) return record.reason;
+    if (typeof record.code === 'string' && record.code.length > 0) return record.code;
   }
   return '';
 }
@@ -114,8 +120,8 @@ export function interpretSpectatePromptResult(result: unknown, mode: 'queue' | '
       value.reason,
       value.error,
       value.message,
-      record.ok === false ? record.error : undefined,
       record.reason,
+      record.error,
       record.message,
     );
     return detail.length > 0

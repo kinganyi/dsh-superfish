@@ -208,6 +208,27 @@ function SpectateBlockView({ block }: { block: SpectateBlock }): ReactNode {
   }
   if (block.kind === 'reasoning') return <ReasoningBlockView block={block} />;
   if (block.kind === 'tool') return <ToolBlockView block={block} />;
+  if (block.kind === 'notice' && block.tone === 'warn') {
+    return (
+      <div
+        role="alert"
+        data-notice-tone="warn"
+        style={{
+          fontSize: 15,
+          fontWeight: 600,
+          padding: '6px 9px',
+          border: '1px solid #dc2626',
+          borderLeft: '3px solid #dc2626',
+          borderRadius: 6,
+          background: 'rgba(220,38,38,0.1)',
+          whiteSpace: 'pre-wrap',
+          wordBreak: 'break-word',
+        }}
+      >
+        {block.text}
+      </div>
+    );
+  }
   return (
     <div style={{ textAlign: 'center', fontSize: 15, opacity: 0.65, padding: '3px 0', whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
       {block.text}

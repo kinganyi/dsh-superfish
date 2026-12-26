@@ -317,6 +317,59 @@ describe('展示原文保真（owner IN-018）', () => {
     if (!genericBlock || genericBlock.kind !== 'assistant') throw new Error('missing generic block');
     expect(genericBlock.streaming).toBe(false);
     expect(generic.status.phase).toBe('error');
+
+    const prep = transient({ type: 'tool-call-delta', index: 0, name: 'read_file', argumentsDelta: '{}' }, 'prep-n4');
+    const afterPrepError = projectEntries([prep, event('error', { message: '直接错误' })]);
+    expect(JSON.stringify(afterPrepError.blocks)).not.toContain('正在准备工具调用');
+    expect(afterPrepError.status.phase).toBe('error');
+    const afterPrepAbort = projectEntries([prep, event('aborted', {})]);
+    expect(JSON.stringify(afterPrepAbort.blocks)).not.toContain('正在准备工具调用');
+  });
+
+  it('N2 尾裁 200 块保护活动草稿：250 个其他已完成块后草稿仍在且后续 chunk 可追加', () => {
+    const first = transient({ type: 'text-delta', index: 0, text: '草稿开头一段' });
+    const others = Array.from({ length: 250 }, (_, i) =>
+      event('user/message', { id: `k${i}`, content: [{ type: 'text', text: `完成${i}` }], source: { kind: 'user' } }),
+    );
+    const before = projectEntries([first, ...others]);
+    const draft = before.blocks.find((block) => block.kind === 'assistant');
+    if (!draft || draft.kind !== 'assistant') throw new Error('streaming draft was trimmed away');
+    expect(draft.text).toBe('草稿开头一段');
+    expect(draft.streaming).toBe(true);
+    expect(before.blocks.length).toBeLessThanOrEqual(MAX_SPECTATE_BLOCKS + 1);
+
+    const after = projectEntries([first, ...others, transient({ type: 'text-delta', index: 0, text: '，继续追加' })]);
+    const draftAfter = after.blocks.find((block) => block.kind === 'assistant');
+    if (!draftAfter || draftAfter.kind !== 'assistant') throw new Error('streaming draft lost after more chunks');
+    expect(draftAfter.text).toBe('草稿开头一段，继续追加');
+    expect(draftAfter.streaming).toBe(true);
+  });
+
+  it('N1 独立 error / turn/error 事件带完整错误原文，草稿正文保留，长文本不截断不压缩', () => {
+    const detail = '错误第一行\n    缩进行\twith tab\n' + '详'.repeat(500) + '\npassword="abc"';
+    for (const type of ['error', 'turn/error']) {
+      const projection = projectEntries([
+        transient({ type: 'text-delta', index: 0, text: '草稿正文保留' }),
+        event(type, { error: { message: detail } }),
+      ]);
+      const draft = projection.blocks.find((block) => block.kind === 'assistant');
+      if (!draft || draft.kind !== 'assistant') throw new Error('draft lost on error event');
+      expect(draft.text).toBe('草稿正文保留');
+      expect(draft.streaming).toBe(false);
+      const alert = projection.blocks.find((block) => block.kind === 'notice' && block.tone === 'warn');
+      if (!alert || alert.kind !== 'notice') throw new Error('missing error notice');
+      expect(alert.text).toBe(`本轮出错：${detail}`);
+      expect(alert.text.length).toBe('本轮出错：'.length + detail.length);
+      expect(projection.status.phase).toBe('error');
+    }
+
+    const errorObject = { code: 'E_BOOM', name: 'BoomError', detail: '对象错误详情' };
+    const fromObject = projectEntries([event('error', { error: errorObject })]);
+    const fromObjectNotice = fromObject.blocks.find((block) => block.kind === 'notice');
+    if (!fromObjectNotice || fromObjectNotice.kind !== 'notice') throw new Error('missing object error notice');
+    expect(fromObjectNotice.text).toContain(JSON.stringify(errorObject, null, 2));
+    expect(JSON.stringify(projectEntries([event('error', { error: '纯文本错误' })]).blocks)).toContain('纯文本错误');
+    expect(JSON.stringify(projectEntries([event('error', { message: 'message 原文' })]).blocks)).toContain('message 原文');
   });
 });
 

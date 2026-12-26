@@ -27,6 +27,32 @@ function num(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
 }
 
+/** 独立 error 事件：取 error.message ?? error ?? message ?? reason 的完整原文（对象无 message 时 JSON 美化，不截断）。 */
+function errorEventDetail(payload: unknown): string {
+  if (typeof payload === 'string') return payload;
+  const data = record(payload);
+  const errorValue = data.error;
+  if (typeof errorValue === 'string' && errorValue.length > 0) return errorValue;
+  if (errorValue && typeof errorValue === 'object') {
+    const errorObject = record(errorValue);
+    if (typeof errorObject.message === 'string' && errorObject.message.length > 0) return errorObject.message;
+    try {
+      const text = JSON.stringify(errorValue, null, 2);
+      if (typeof text === 'string' && text.length > 0 && text !== '{}') return text;
+    } catch {
+      // fall through to message / reason
+    }
+  }
+  for (const candidate of [data.message, data.reason]) {
+    if (typeof candidate === 'string' && candidate.length > 0) return candidate;
+    if (candidate && typeof candidate === 'object') {
+      const object = record(candidate);
+      if (typeof object.message === 'string' && object.message.length > 0) return object.message;
+    }
+  }
+  return '';
+}
+
 function jsonText(value: unknown): string {
   if (typeof value === 'string') return value;
   if (value === null || value === undefined) return '';
@@ -67,10 +93,16 @@ function contentReasoning(content: unknown): string {
   return parts.join('\n');
 }
 
+type StreamingSpectateBlock = Extract<SpectateBlock, { kind: 'assistant' }> | Extract<SpectateBlock, { kind: 'reasoning' }>;
+
+function isStreamingBlock(block: SpectateBlock): block is StreamingSpectateBlock {
+  return (block.kind === 'assistant' || block.kind === 'reasoning') && block.streaming === true;
+}
+
 /** 终态来到时把仍带 streaming 的草稿块收口为普通正文（文本原样保留，不丢）。 */
 function settleStreamingBlocks(blocks: SpectateBlock[]): void {
   for (const block of blocks) {
-    if ((block.kind === 'assistant' || block.kind === 'reasoning') && block.streaming) block.streaming = false;
+    if (isStreamingBlock(block)) block.streaming = false;
   }
 }
 
@@ -338,15 +370,19 @@ export function projectEntries(entries: readonly SpectateEntryLike[]): SpectateP
       case 'abort':
       case 'turn/aborted': {
         settleStreamingBlocks(blocks);
+        clearToolPrepNotices(blocks);
         openTurn = false;
         openStep = false;
         sawTurnEnd = true;
         const terminalIsError = type === 'error' || type === 'turn/error';
         lastTurnEndKind = terminalIsError ? 'error' : 'aborted';
+        const terminalDetail = terminalIsError ? errorEventDetail(ev.data) : '';
         blocks.push({
           kind: 'notice',
           id: `terminal-${String(ev.seq ?? index)}`,
-          text: terminalIsError ? '本轮出错' : '本轮已中止',
+          text: terminalIsError
+            ? (terminalDetail.length > 0 ? `本轮出错：${terminalDetail}` : '本轮出错')
+            : '本轮已中止',
           tone: terminalIsError ? 'warn' : 'info',
         });
         break;
@@ -359,7 +395,13 @@ export function projectEntries(entries: readonly SpectateEntryLike[]): SpectateP
   let out = blocks;
   let cut = false;
   if (out.length > MAX_SPECTATE_BLOCKS) {
-    out = out.slice(out.length - MAX_SPECTATE_BLOCKS);
+    // 保护所有活动 streaming 草稿：只裁最旧的已完成块，绝不按位置把还在写的草稿切掉。
+    const protectedBlocks = out.filter(isStreamingBlock);
+    const completedBlocks = out.filter((block) => !isStreamingBlock(block));
+    const room = Math.max(0, MAX_SPECTATE_BLOCKS - protectedBlocks.length);
+    const keptCompleted = room > 0 ? completedBlocks.slice(completedBlocks.length - room) : [];
+    const kept = new Set(keptCompleted);
+    out = out.filter((block) => isStreamingBlock(block) || kept.has(block));
     cut = true;
   }
   if (cut && out[0]?.id !== SPECTATE_TRUNCATED_NOTICE_ID) {
@@ -372,7 +414,6 @@ export function projectEntries(entries: readonly SpectateEntryLike[]): SpectateP
       },
       ...out,
     ];
-    if (out.length > MAX_SPECTATE_BLOCKS + 1) out = out.slice(out.length - (MAX_SPECTATE_BLOCKS + 1));
   }
 
   let phase: SpectatePhase = 'unknown';
@@ -385,9 +426,7 @@ export function projectEntries(entries: readonly SpectateEntryLike[]): SpectateP
     const prep = [...out].reverse().find(
       (block): block is Extract<SpectateBlock, { kind: 'notice' }> => block.kind === 'notice' && block.id.startsWith('toolprep-'),
     );
-    const streaming = out.some(
-      (block) => (block.kind === 'assistant' || block.kind === 'reasoning') && block.streaming === true,
-    );
+    const streaming = out.some((block) => isStreamingBlock(block));
     if (runningTool) {
       phase = 'tool';
       activeToolName = runningTool.name;

@@ -434,6 +434,22 @@ describe('旁观窗 UI 与交互', () => {
     expect(document.body.textContent).toContain(`本轮出错：${longError}`);
   });
 
+  it('N1 独立 error 事件：界面保留流式草稿正文，并以 role=alert 完整显示长错误原文', async () => {
+    const detail = '独立错误首行\n    缩进行\n' + '详'.repeat(500) + '\npassword="abc"';
+    const fake = createFakeSession('s1', [delta('部分草稿正文'), ev('error', { error: { message: detail } })], true);
+    const manager = new SpectateManager({ sessions: sessionsFor(fake) });
+    render(<SpectateOverlayHost manager={manager} />);
+    await act(async () => {
+      manager.open('s1', '会话甲');
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(screen.getByText('部分草稿正文')).toBeTruthy();
+    const alert = screen.getByRole('alert');
+    expect(alert.textContent).toContain(`本轮出错：${detail}`);
+    expect(alert.textContent?.length).toBeGreaterThan(500);
+  });
+
   it('O6 发送期间禁用输入与发送按钮，且旧回执不清空期间新打的字', async () => {
     const fake = createFakeSession('s1', [delta('思考中')], true);
     const manager = new SpectateManager({ sessions: sessionsFor(fake) });
@@ -624,6 +640,15 @@ describe('O5 投递结果判定', () => {
     expect(interpretSpectatePromptResult({ ok: true, value: { error: '值错误' } }, 'queue').message).toContain('值错误');
     expect(interpretSpectatePromptResult({ ok: false, error: { message: '顶层错误' } }, 'queue').message).toContain('顶层错误');
     expect(interpretSpectatePromptResult({ ok: true, value: { message: '消息原因' } }, 'queue').message).toContain('消息原因');
+    expect(interpretSpectatePromptResult({ error: '队列已满' }, 'queue')).toEqual({
+      ok: false,
+      message: '发送未获确认回执：队列已满',
+    });
+    expect(interpretSpectatePromptResult({ ok: true, error: '队列已满' }, 'queue')).toEqual({
+      ok: false,
+      message: '发送未获确认回执：队列已满',
+    });
+    expect(interpretSpectatePromptResult({ message: '顶层消息原因' }, 'queue').message).toContain('顶层消息原因');
 
     const fake = createFakeSession('s1', [], true);
     const manager = new SpectateManager({ sessions: sessionsFor(fake) });
