@@ -221,6 +221,8 @@ export interface RailReferenceBasketResult {
   readonly itemCount: number;
   readonly requestId: string;
   readonly deduplicated: boolean;
+  /** True only when a rendered item preview was actually cut at the basket preview limit. */
+  readonly truncated?: boolean;
 }
 
 /* ── 等我处理：提问与审批收件箱 ────────────────────────────────────────── */

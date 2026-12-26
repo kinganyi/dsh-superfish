@@ -6,6 +6,7 @@ import type { RailMaterialAuthorizeInput, RailMaterialAuthorizeResult, RailMater
 import { RAIL_LIMITS, RAIL_MATERIAL_KINDS } from "../../shared/sidebar-rail-contract.ts";
 import type { LibraryService } from "../library-service.ts";
 import { RailServiceError, nowIso, requireRailSession, trimmed, type RailPromptPort } from "./rail-common.ts";
+import { readRailNoteFile } from "./rail-note-library.ts";
 
 export interface RailMaterialsServiceDeps {
   readonly db: SqlDatabase;
@@ -27,8 +28,8 @@ function toItem(item: LibraryItem, projectId: string): RailMaterialItem {
   };
 }
 
-function cut(value: string, max: number): string {
-  return value.length > max ? `${value.slice(0, max)}…` : value;
+function cutWithFlag(value: string, max: number): { text: string; truncated: boolean } {
+  return value.length > max ? { text: `${value.slice(0, max)}…`, truncated: true } : { text: value, truncated: false };
 }
 
 /** 占位 delivering 超过此时长视为进程中断：只转 delivery_unknown，绝不自动重投。 */
@@ -81,6 +82,10 @@ export class RailMaterialsService {
     let alreadyTruncated = false;
     if (item.ref) {
       try { const src = this.library!.sourceText(item.id); text = src.text; alreadyTruncated = src.truncated; } catch { /* fall back to note */ }
+    } else if (item.kind === "note") {
+      const file = readRailNoteFile(this.db, session.projectId, item.location);
+      if (file.ok) text = file.text;
+      else if (text.length >= 2000) alreadyTruncated = true;
     }
     const max = RAIL_LIMITS.materialPreviewMax;
     return { ...base, note: item.note ?? "", preview: { text: text.slice(0, max), truncated: alreadyTruncated || text.length > max } };
@@ -114,28 +119,32 @@ export class RailMaterialsService {
   async deliverReferenceBasket(input: RailReferenceBasketInput): Promise<RailReferenceBasketResult> {
     const requestId = trimmed(input.requestId);
     if (!requestId) throw new RailServiceError("RAIL_REQUEST_ID_REQUIRED", "requestId 不能为空。", 400);
-    const items = input.items;
-    if (!Array.isArray(items) || items.length < 1 || items.length > RAIL_LIMITS.basketItemsMax) {
-      throw new RailServiceError("RAIL_BASKET_ITEMS_INVALID", "引用篮需要 1~20 项。", 400);
-    }
     const from = requireRailSession(this.db, input.fromSessionUid);
     let targetSessionUid = from.sessionUid;
     if (input.target === "seat") {
       targetSessionUid = trimmed(input.targetSessionUid);
       if (!targetSessionUid) throw new RailServiceError("RAIL_TARGET_REQUIRED", "请选择要转给的项目席位。", 400);
-      const target = requireRailSession(this.db, targetSessionUid);
-      if (!from.projectId || target.projectId !== from.projectId) {
-        throw new RailServiceError("RAIL_CROSS_PROJECT_DENIED", "只能转给同一项目内的席位。", 403);
-      }
-      if (!this.isMember(targetSessionUid, from.projectId)) {
-        throw new RailServiceError("RAIL_TARGET_NOT_MEMBER", "目标会话不是该项目的有效成员。", 403);
-      }
+      const seat = requireRailSession(this.db, targetSessionUid);
+      if (!from.projectId || seat.projectId !== from.projectId) throw new RailServiceError("RAIL_CROSS_PROJECT_DENIED", "只能转给同一项目内的席位。", 403);
+      if (!this.isMember(targetSessionUid, from.projectId)) throw new RailServiceError("RAIL_TARGET_NOT_MEMBER", "目标会话不是该项目的有效成员。", 403);
     } else if (input.target !== "current") {
       throw new RailServiceError("RAIL_TARGET_INVALID", "投递目标无效。", 400);
     }
     const target = requireRailSession(this.db, targetSessionUid);
+    // 先看既有回执：终态直接重放，绝不重新解析引用条目（条目后来被删不影响历史事实）。
+    const prior = this.db.prepare("SELECT * FROM sf_rail_delivery_receipts WHERE request_id = ?").get(requestId);
+    if (prior) return this.replayReceipt(prior, from.sessionUid, requestId);
+    const items = input.items;
+    if (!Array.isArray(items) || items.length < 1 || items.length > RAIL_LIMITS.basketItemsMax) {
+      throw new RailServiceError("RAIL_BASKET_ITEMS_INVALID", "引用篮需要 1~20 项。", 400);
+    }
     const blocks: string[] = [];
-    for (let i = 0; i < items.length; i += 1) blocks.push(this.renderBasketItem(items[i]!, i + 1, from));
+    let truncated = false;
+    for (let i = 0; i < items.length; i += 1) {
+      const rendered = this.renderBasketItem(items[i]!, i + 1, from);
+      blocks.push(rendered.text);
+      if (rendered.truncated) truncated = true;
+    }
     const head = ["【参考材料包】", `来自会话：${from.sessionTitle || from.sessionUid}`, `共 ${items.length} 项`];
     if (trimmed(input.instruction)) head.push(`总体交代：${trimmed(input.instruction)}`);
     const text = [...head, "", ...blocks].join("\n");
@@ -147,22 +156,9 @@ export class RailMaterialsService {
        VALUES (?, ?, ?, ?, 'delivering', '', '{}', ?, ?, ?)`,
     ).run(requestId, from.sessionUid, targetSessionUid, items.length, claimToken, now, now);
     if (Number(claim.changes) !== 1) {
-      const prior = this.db.prepare("SELECT * FROM sf_rail_delivery_receipts WHERE request_id = ?").get(requestId);
-      if (!prior) throw new RailServiceError("DELIVERY_IN_PROGRESS", "该请求正在投递中，请稍后重试。", 409);
-      const priorStatus = String(prior.result_status);
-      if (priorStatus === "delivering") {
-        const age = Date.now() - Date.parse(String(prior.updated_at ?? ""));
-        if (!Number.isFinite(age) || age > DELIVERY_STALE_MS) {
-          const message = "上次投递状态未知（处理中断未留回执），未自动重投；请确认后换新 requestId 重试。";
-          const unknown: RailReferenceBasketResult = { state: "failed", message, targetSessionUid: String(prior.target_session_uid ?? targetSessionUid), itemCount: Number(prior.item_count ?? items.length), requestId, deduplicated: true };
-          this.db.prepare("UPDATE sf_rail_delivery_receipts SET result_status = 'delivery_unknown', message = ?, result_json = ?, updated_at = ? WHERE request_id = ? AND result_status = 'delivering'")
-            .run(message, JSON.stringify(unknown), nowIso(), requestId);
-          return unknown;
-        }
-        throw new RailServiceError("DELIVERY_IN_PROGRESS", "该请求正在投递中，请稍后重试。", 409);
-      }
-      const stored = JSON.parse(String(prior.result_json)) as RailReferenceBasketResult;
-      return { ...stored, requestId, deduplicated: true };
+      const raced = this.db.prepare("SELECT * FROM sf_rail_delivery_receipts WHERE request_id = ?").get(requestId);
+      if (!raced) throw new RailServiceError("DELIVERY_IN_PROGRESS", "该请求正在投递中，请稍后重试。", 409);
+      return this.replayReceipt(raced, from.sessionUid, requestId);
     }
     let state: "queued" | "failed" = "failed";
     let message = "会话投递通道暂不可用，请稍后重试。";
@@ -172,7 +168,7 @@ export class RailMaterialsService {
         if (out.ok) { state = "queued"; message = "已投递到会话队列"; } else message = out.reason || "会话未能接收消息";
       } catch { message = "会话投递失败，请稍后重试。"; }
     }
-    const result: RailReferenceBasketResult = { state, message, targetSessionUid, itemCount: items.length, requestId, deduplicated: false };
+    const result: RailReferenceBasketResult = { state, message, targetSessionUid, itemCount: items.length, requestId, deduplicated: false, truncated };
     this.db.prepare(
       `UPDATE sf_rail_delivery_receipts SET result_status = ?, message = ?, result_json = ?, updated_at = ?
         WHERE request_id = ? AND claim_token = ?`,
@@ -180,16 +176,33 @@ export class RailMaterialsService {
     return result;
   }
 
+  private replayReceipt(prior: Record<string, unknown>, fromSessionUid: string, requestId: string): RailReferenceBasketResult {
+    const priorFrom = prior.from_session_uid === null || prior.from_session_uid === undefined ? "" : String(prior.from_session_uid);
+    if (priorFrom && priorFrom !== fromSessionUid) throw new RailServiceError("RAIL_REQUEST_ID_CONFLICT", "该 requestId 属于其他会话，不能重放。", 409);
+    const status = String(prior.result_status ?? "");
+    if (status === "delivering") {
+      const age = Date.now() - Date.parse(String(prior.updated_at ?? ""));
+      if (Number.isFinite(age) && age <= DELIVERY_STALE_MS) throw new RailServiceError("DELIVERY_IN_PROGRESS", "该请求正在投递中，请稍后重试。", 409);
+      const message = "上次投递状态未知（处理中断未留回执），未自动重投；请确认后换新 requestId 重试。";
+      const unknown: RailReferenceBasketResult = { state: "failed", message, targetSessionUid: String(prior.target_session_uid ?? ""), itemCount: Number(prior.item_count ?? 0), requestId, deduplicated: true };
+      this.db.prepare("UPDATE sf_rail_delivery_receipts SET result_status = 'delivery_unknown', message = ?, result_json = ?, updated_at = ? WHERE request_id = ? AND result_status = 'delivering'")
+        .run(message, JSON.stringify(unknown), nowIso(), requestId);
+      return unknown;
+    }
+    const stored = JSON.parse(String(prior.result_json)) as RailReferenceBasketResult;
+    return { ...stored, requestId, deduplicated: true };
+  }
   private isMember(sessionUid: string, projectId: string): boolean {
     return Boolean(this.db.prepare(
       "SELECT 1 AS ok FROM sf_project_memberships WHERE session_uid = ? AND project_id = ? AND status = 'active' LIMIT 1",
     ).get(sessionUid, projectId));
   }
 
-  private renderBasketItem(item: RailReferenceBasketItem, index: number, from: { sessionUid: string; projectId: string | null }): string {
+  private renderBasketItem(item: RailReferenceBasketItem, index: number, from: { sessionUid: string; projectId: string | null }): { text: string; truncated: boolean } {
     const label = trimmed(item.label);
     if (!label) throw new RailServiceError("RAIL_BASKET_ITEM_LABEL_REQUIRED", `第 ${index} 项缺少名称。`, 400);
     let content = "";
+    let truncated = false;
     if (item.kind === "text") {
       const body = typeof item.text === "string" ? item.text.trim() : "";
       if (!body) throw new RailServiceError("RAIL_BASKET_TEXT_EMPTY", `第 ${index} 项文字为空。`, 400);
@@ -203,15 +216,24 @@ export class RailMaterialsService {
       else {
         let body = found.note ?? "";
         if (found.ref) { try { body = this.library!.sourceText(found.id).text; } catch { /* note fallback */ } }
-        content = `出处：项目资料《${found.title}》（${found.id}）\n${cut(body, RAIL_LIMITS.basketMaterialPreviewMax)}`;
+        const shown = cutWithFlag(body, RAIL_LIMITS.basketMaterialPreviewMax);
+        content = `出处：项目资料《${found.title}》（${found.id}）\n${shown.text}`;
+        truncated = shown.truncated;
       }
     } else if (item.kind === "note") {
-      const row = this.db.prepare("SELECT title, body, project_id, deleted_at, session_uid FROM sf_rail_session_notes WHERE note_id = ?").get(String(item.refId ?? ""));
+      const row = this.db.prepare("SELECT title, body, project_id, deleted_at, session_uid, library_item_id FROM sf_rail_session_notes WHERE note_id = ?").get(String(item.refId ?? ""));
       if (!row || row.deleted_at) throw new RailServiceError("RAIL_BASKET_NOTE_MISSING", `第 ${index} 项便签不存在。`, 400);
       if (from.projectId ? row.project_id !== from.projectId : (String(row.session_uid) !== from.sessionUid || row.project_id !== null)) {
         throw new RailServiceError("RAIL_BASKET_ITEM_FORBIDDEN", `第 ${index} 项便签不属于当前项目。`, 403);
       }
-      content = `便签《${String(row.title)}》：\n${cut(String(row.body), RAIL_LIMITS.basketMaterialPreviewMax)}`;
+      let full = String(row.body);
+      if (from.projectId && row.library_item_id) {
+        const itemRow = this.library?.snapshot(from.projectId).items.find((i) => i.id === String(row.library_item_id));
+        if (itemRow && itemRow.kind === "note") { const file = readRailNoteFile(this.db, from.projectId, itemRow.location); if (file.ok) full = file.text; }
+      }
+      const shown = cutWithFlag(full, RAIL_LIMITS.basketMaterialPreviewMax);
+      content = `便签《${String(row.title)}》：\n${shown.text}`;
+      truncated = shown.truncated;
     } else if (item.kind === "outcome") {
       if (!from.projectId) throw new RailServiceError("RAIL_BASKET_ITEM_FORBIDDEN", `第 ${index} 项成果无法证明属于当前项目。`, 403);
       const row = this.db.prepare("SELECT outcome_id, name, status, project_id FROM sf_outcome_requests WHERE outcome_id = ?").get(String(item.refId ?? ""));
@@ -220,6 +242,6 @@ export class RailMaterialsService {
       content = `成果《${String(row.name)}》（状态：${String(row.status)}）${v ? `｜最新交付：${String(v.title)}｜${String(v.uri)}` : ""}`;
     } else throw new RailServiceError("RAIL_BASKET_KIND_INVALID", `第 ${index} 项类型无效。`, 400);
     const note = typeof item.note === "string" && item.note.trim() ? `\n备注：${item.note.trim()}` : "";
-    return `${index}. [${item.kind}] ${label}\n${content}${note}`;
+    return { text: `${index}. [${item.kind}] ${label}\n${content}${note}`, truncated };
   }
 }
