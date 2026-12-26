@@ -3843,7 +3843,9 @@ await test("T25. Static UX guards (+ mutation self-proof): kind selector/Ctrl+K 
   // release tree must not reintroduce it just to satisfy a documentation-text assertion.
   assert.ok(!existsSync(join(PLUGIN_DIR, "docs", "frontend-design.md")),
     "internal frontend design doc must stay deleted in the open-source release tree");
-  assert.ok(!clientBundle.includes("aria-keyshortcuts") && !clientBundle.includes("Control+k Meta+k")
+  // NOTE: aria-keyshortcuts is a generic ARIA attribute; the N1 knowledge search input
+  // legitimately uses aria-keyshortcuts="/". Only the removed Ctrl+K claims are forbidden.
+  assert.ok(!clientBundle.includes("Control+k Meta+k")
     && !clientBundle.includes("<kbd>Ctrl K</kbd>") && !clientBundle.includes("Ctrl K  全局搜索")
     && !clientBundle.includes("Ctrl / ⌘ + K"), "built client must not include the removed Ctrl+K claims");
   assert.ok(evolutionSource.includes('key === "j" || key === "k"') && evolutionSource.includes('(e.metaKey || e.ctrlKey) && e.key === "Enter"'),
