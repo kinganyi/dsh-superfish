@@ -46,6 +46,56 @@ it.each(["bio", "description", null])("versions profile changes and refreshes in
   expect(prompt()).not.toContain("修改后");
 });
 
+it("migrates the old profile suffix on the next edit, preserving unrelated spec fields and an explicit clear", async () => {
+  const storage = SqliteStorage.open({ dataDir: tempDir(), memoryAccessRetention: false });
+  cleanups.push(() => storage.close());
+  const engine = new SuperfishEngine(storage);
+  const bot = engine.createBot({ name: "旧伙伴", expectedText: "原任务\n- 伙伴简介：旧介绍" }, "owner");
+  if (!bot.ok) throw Error(bot.message);
+  const { botId } = bot.data;
+  storage.controlDb.prepare("UPDATE sf_bot_versions SET spec_json = ? WHERE bot_id = ?")
+    .run(JSON.stringify({ custom: 42 }), botId);
+  const api = new N1BotOverviewService(engine);
+  expect((await api.getBotDetail(botId)).bio).toBe("旧介绍");
+  expect(engine.updateBotVersion(botId, { promptContent: "新人设" }, "owner").ok).toBe(true);
+  const row = storage.controlDb.prepare("SELECT expected_text, spec_json FROM sf_bot_versions WHERE bot_id = ? AND version = 2").get(botId);
+  expect(row?.expected_text).toBe("原任务");
+  expect(JSON.parse(String(row?.spec_json))).toEqual({ custom: 42, profileBio: "旧介绍" });
+  expect((await api.updateBotProfile(botId, { bio: "" })).bio).toBe("");
+  expect(engine.updateBotVersion(botId, { whenText: "适用" }, "owner").ok).toBe(true);
+  expect((await api.getBotDetail(botId)).bio).toBe("");
+});
+
+it("preserves the custom flagship profile through an actual preset version rewrite and injection", async () => {
+  const storage = SqliteStorage.open({ dataDir: tempDir(), memoryAccessRetention: false });
+  cleanups.push(() => storage.close());
+  const engine = new SuperfishEngine(storage);
+  const first = engine.applyFlagshipPreset("owner");
+  if (!first.ok) throw Error(first.message);
+  const { botId } = first.data;
+  const api = new N1BotOverviewService(engine, storage.controlDb);
+  const bio = "自定义深海外卖测试简介";
+  // Make the preset change the version, rather than merely exercising its no-op path.
+  const changed = engine.updateBotVersion(botId, { expectedText: "临时任务" }, "owner");
+  if (!changed.ok) throw Error(changed.message);
+  expect((await api.updateBotProfile(botId, { bio })).bio).toBe(bio);
+  const before = storage.getBotDetail(botId)!;
+  const replay = engine.applyFlagshipPreset("owner");
+  if (!replay.ok) throw Error(replay.message);
+  const after = storage.getBotDetail(botId)!;
+  expect(after.activeVersion).toBe(before.activeVersion + 1);
+  expect(after.currentVersion?.expectedText).not.toBe("临时任务");
+  expect((await api.getBotDetail(botId)).bio).toBe(bio);
+  expect(before.currentVersion?.expectedText).toBe("临时任务");
+  const row = storage.controlDb.prepare("SELECT spec_json FROM sf_bot_versions WHERE version_id = ?")
+    .get(after.currentVersion!.versionId);
+  expect(JSON.parse(String(row?.spec_json))).toMatchObject({ profileBio: bio });
+  const prompt = engine.assembleInjectContext({ botId, mode: "bot-only", recordAccess: false });
+  if (!prompt.ok) throw Error(prompt.message);
+  expect(prompt.data.staticPrefix).toContain(`伙伴简介：${bio}`);
+  expect(prompt.data.staticPrefix).not.toContain("临时任务");
+});
+
 it("keeps only explicitly linked vault sources; credential rows and references never become outcomes", () => {
   const db = openSqlite(":memory:"); cleanups.push(() => db.close());
   db.exec(`CREATE TABLE sf_projects(project_id,key,name,status,owner_principal_id,root_path);

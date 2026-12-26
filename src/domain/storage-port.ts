@@ -822,6 +822,8 @@ export interface StoragePort {
   updateBotVersion(
     botId: string,
     input: {
+      /** Omitted inherits the current profile; an empty string explicitly clears it. */
+      readonly profileBio?: string;
       readonly whenText?: string;
       readonly expectedText?: string;
       readonly avoidText?: string;

@@ -150,16 +150,6 @@ export class N1BotOverviewService implements BotPageApiClient {
     return row?.value === null || row?.value === undefined ? "" : String(row.value);
   }
 
-  // Keep the editable profile separate from the original instructions and persona.
-  // This versioned line is rendered in the stable injection prefix by the engine.
-  private profileParts(bot: BotDetailView) {
-    const text = bot.currentVersion?.expectedText ?? "";
-    const marker = "\n- 伙伴简介：";
-    const at = text.lastIndexOf(marker);
-    return { prefix: (at < 0 ? text : text.slice(0, at)) + marker,
-      bio: at < 0 ? undefined : text.slice(at + marker.length) };
-  }
-
   private summary(bot: BotDetailView, projectMemories: readonly MemoryEntryView[]): N1BotSummary {
     const ownMemories = unwrap(this.engine.listBotSharedMemories(bot.botId, 200));
     return {
@@ -180,10 +170,17 @@ export class N1BotOverviewService implements BotPageApiClient {
   async getBotDetail(botId: string): Promise<N1BotDetail> {
     const id = clean(botId);
     if (!id) throw new N1BotError("INVALID_BOT_ID", "BOT 标识不能为空", 400);
+    return this.readDetail(id);
+  }
+
+  private readDetail(id: string, acceptedBio?: string): N1BotDetail {
     const bot = unwrap(this.engine.getBotDetail(id));
     const ownMemories = [...unwrap(this.engine.listBotSharedMemories(id, 200))];
     const projectMemories = this.projectMemories();
-    const description = this.profileParts(bot).bio ?? this.storedDescription(id);
+    const version = bot.currentVersion;
+    // Older ports can acknowledge the update without projecting spec fields in their detail view.
+    const description = version && "profileBio" in version && typeof version.profileBio === "string"
+      ? version.profileBio : acceptedBio ?? this.storedDescription(id);
     return {
       botId: bot.botId,
       name: safe(bot.name, 160),
@@ -214,11 +211,12 @@ export class N1BotOverviewService implements BotPageApiClient {
       }));
     }
     if (input.bio !== undefined) {
-      const { prefix } = this.profileParts(unwrap(this.engine.getBotDetail(id)));
-      unwrap(this.engine.updateBotVersion(id, { expectedText: prefix + safe(input.bio, 2000) }, actorId, {
+      const profileBio = safe(input.bio, 2000).slice(0, 2000);
+      unwrap(this.engine.updateBotVersion(id, { profileBio }, actorId, {
         actorKind: attribution?.actorKind ?? "human",
         attribution: attribution?.attribution,
       }));
+      return this.readDetail(id, profileBio);
     }
     return this.getBotDetail(id);
   }

@@ -19,7 +19,7 @@ import {
   type InjectContextBundle,
 } from "../domain/vault-push.ts";
 import { inImmediateTx, type SqlDatabase } from "./sqlite-engine.ts";
-import { escapeLikePattern, strOrNull } from "./store-helpers.ts";
+import { escapeLikePattern, parseJsonSafe, strOrNull } from "./store-helpers.ts";
 import type { VersionedFileStore } from "./versioned-file-store.ts";
 
 export interface MemoryFtsUnionResult {
@@ -443,7 +443,7 @@ export class ContextInjectionStore {
       });
     }
 
-    return buildKvCacheSafePrompt({
+    const bundle = buildKvCacheSafePrompt({
       botName: String(bot.name),
       personaExcerpt: this.readBotPersonaText(bot, ver),
       whenText: ver ? String(ver.when_text ?? "") : "",
@@ -456,6 +456,9 @@ export class ContextInjectionStore {
       memories: selectedMemories,
       excludedPrivateCount,
     });
+    const bio = parseJsonSafe<{ profileBio?: unknown }>(ver?.spec_json, {})?.profileBio;
+    if (typeof bio !== "string" || !bio.trim()) return bundle;
+    return { ...bundle, staticPrefix: `${bundle.staticPrefix}\n- 伙伴简介：${bio.trim().slice(0, 2000)}` };
   }
 }
 

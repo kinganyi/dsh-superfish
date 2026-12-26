@@ -199,6 +199,7 @@ export interface CreateBotInput {
 }
 
 export interface UpdateBotVersionInput {
+  readonly profileBio?: string;
   readonly whenText?: string;
   readonly expectedText?: string;
   readonly avoidText?: string;
@@ -668,7 +669,7 @@ export class M2BotsFunctionsStore {
     };
   }
 
-  private mapBotVersion(r: Record<string, unknown>, docPathById?: Map<string, string>): BotVersionView {
+  private mapBotVersion(r: Record<string, unknown>, docPathById?: Map<string, string>): BotVersionView & { profileBio?: string } {
     const promptDocId = strOrNull(r.prompt_doc_id);
     let promptText = "";
     if (promptDocId) {
@@ -680,14 +681,26 @@ export class M2BotsFunctionsStore {
           })();
       if (path) promptText = this.files.readText(path) ?? "";
     }
+    const spec = parseJsonSafe<{ profileBio?: unknown }>(r.spec_json, {});
+    let expectedText = String(r.expected_text ?? "");
+    let profileBio = typeof spec?.profileBio === "string" ? spec.profileBio : undefined;
+    // Old N1 versions appended this line to the task. Split it only for legacy rows;
+    // the next version will carry the bio separately, even on a preset rewrite.
+    const marker = "\n- 伙伴简介：";
+    const at = expectedText.lastIndexOf(marker);
+    if (profileBio === undefined && at >= 0) {
+      profileBio = expectedText.slice(at + marker.length);
+      expectedText = expectedText.slice(0, at);
+    }
     return {
       versionId: String(r.version_id),
       botId: String(r.bot_id),
       version: Number(r.version),
       promptDocId,
       promptText,
+      ...(profileBio !== undefined ? { profileBio } : {}),
       whenText: String(r.when_text ?? ""),
-      expectedText: String(r.expected_text ?? ""),
+      expectedText,
       avoidText: String(r.avoid_text ?? ""),
       avoidFrozen: Number(r.avoid_frozen) === 1,
       createdBy: String(r.created_by ?? "system"),
@@ -979,6 +992,11 @@ export class M2BotsFunctionsStore {
     // SQLite trigger `trg_sf_bot_versions_inherit_frozen_avoid` will ALSO hard-abort!
     let promptDocId = cur?.promptDocId ?? null;
     inImmediateTx(this.db, () => {
+      const row = cur ? this.db.prepare("SELECT spec_json FROM sf_bot_versions WHERE version_id = ?").get(cur.versionId) : null;
+      const spec = parseJsonSafe<Record<string, unknown>>(row?.spec_json, {});
+      const inherited = cur && "profileBio" in cur ? cur.profileBio : undefined;
+      const bio = input.profileBio ?? inherited;
+      const specJson = typeof bio === "string" ? JSON.stringify({ ...spec, profileBio: bio }) : String(row?.spec_json ?? "{}");
       if (input.promptContent !== undefined) {
         const relPath = `docs/bots/${botId}/prompt.v${nextVersion}.md`;
         const written = this.files.write(relPath, input.promptContent);
@@ -995,13 +1013,14 @@ export class M2BotsFunctionsStore {
         .prepare(
           `INSERT INTO sf_bot_versions
            (version_id, bot_id, version, prompt_doc_id, spec_json, when_text, expected_text, avoid_text, avoid_frozen, created_by, created_at)
-           VALUES (?, ?, ?, ?, '{}', ?, ?, ?, ?, ?, ?)`,
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           nextId("botVersion"),
           botId,
           nextVersion,
           promptDocId,
+          specJson,
           nextWhen,
           nextExpected,
           nextAvoid,
