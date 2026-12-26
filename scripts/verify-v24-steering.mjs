@@ -3885,7 +3885,7 @@ await test("T25. Static UX guards (+ mutation self-proof): kind selector/Ctrl+K 
     "mutation: re-adding a hidden tab must turn the guard red",
   );
   assert.throws(
-    () => signalsCountGuard(evolutionSource, activitySource.replace("/evolution/signals?limit=", ""), storeText),
+    () => signalsCountGuard(evolutionSource, activitySource.replaceAll("/evolution/signals?limit=", ""), storeText),
     "mutation: dropping the signals paging keep-alive assertion must turn the guard red",
   );
   assert.ok(!clientBundle.includes("累计沉淀 20 条"),
