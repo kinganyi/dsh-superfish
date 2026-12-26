@@ -4,6 +4,7 @@ import { extractHostSessionId, readArchivedSessionSet } from '../../app/host-ses
 import { listNormalizedLlmCatalog } from '../../app/llm-runtime-helper.ts';
 import { ProjectConversationService } from '../../app/projects/project-conversation-service.ts';
 import { N1ProjectFollowService, N1RequestError, type N1FollowPorts, type N1TurnEnd } from '../../app/projects/n1-project-follow-service.ts';
+import { N1ExecutionBridge, type N1ExecutionBridgePorts, type TrustedExecutionEvent } from '../../app/orchestration/n1-execution-bridge.ts';
 import { N1OutcomeStore } from '../../storage/n1-outcome-store.ts';
 import type { N1AskPushInput, N1OutcomeCreateInput, N1ProjectSettings, N1SessionBindInput } from '../../shared/stage-n1-contracts.ts';
 
@@ -42,10 +43,24 @@ function hostPrompt(deps: PanelRouteDeps): N1FollowPorts['prompt'] {
   };
 }
 
-function followService(deps: PanelRouteDeps, actor?: N1FollowPorts['actor']) {
+/** Host wiring only. HTTP request bodies can neither override an adapter nor submit execution evidence. */
+export type N1RouteDeps = PanelRouteDeps & { readonly n1Execution?: N1ExecutionBridgePorts };
+function followService(deps: N1RouteDeps, actor?: N1FollowPorts['actor']) {
   if (!deps.controlDb) throw new N1RequestError('项目数据暂未就绪，请稍后重试', 'CONTROL_UNAVAILABLE', 503);
+  const prompt = hostPrompt(deps);
+  // The W1-C link tables are applied by the integrator. Until then, preserve the
+  // v2 N1 path; once present, every new commission is frozen into a K1 step.
+  const bridge = new N1ExecutionBridge(deps.controlDb, {
+    async dsh(input) {
+      if (!input.plan.hostSessionId) return { status: 'failed' as const, confirmed: false, message: '原生会话不存在，未投递' };
+      const result = await prompt({ hostSessionId: input.plan.hostSessionId, text: input.text, requestId: input.requestId });
+      return { status: result.status, confirmed: result.confirmed, message: result.message };
+    },
+    ...deps.n1Execution,
+  });
+  const executionBridge = bridge.ready ? bridge : undefined;
   return new N1ProjectFollowService({ controlDb: deps.controlDb, actor, engine: deps.engine,
-    flush: effects => deps.outbox.flush(effects), prompt: hostPrompt(deps), dshAvailable: !!deps.steeringDispatcher,
+    flush: effects => deps.outbox.flush(effects), prompt, executionBridge, dshAvailable: !!deps.steeringDispatcher,
     archived: readArchivedSessionSet(deps.getWorkspaceRegistry?.()),
     async models() {
       const { providers, defaultSelection } = await listNormalizedLlmCatalog({ llm: deps.llm ?? null, agentDefaultModel: deps.agentDefaultModel ?? null });
@@ -54,6 +69,14 @@ function followService(deps: PanelRouteDeps, actor?: N1FollowPorts['actor']) {
       return [...new Set(refs)];
     },
   });
+}
+
+/** Integrator supplies the existing runtime tick and trusted ACP/Avatar callback channels. */
+export function createN1ExecutionObserver(deps: N1RouteDeps) {
+  return {
+    onExecutionEvent: (event: TrustedExecutionEvent) => followService(deps).handleExecutionEvent(event),
+    collectDue: (limit?: number) => followService(deps).collectDueExecutions(limit),
+  };
 }
 
 type Route = (service: N1ProjectFollowService, id: string, uid: string, body: Obj) => unknown;

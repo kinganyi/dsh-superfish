@@ -143,6 +143,18 @@ export class N1OutcomeStore {
       }));
   }
 
+  /** Binding epoch is deliberately read at dispatch time and frozen into the execution plan. */
+  executionContext(pid: string, uid: string) {
+    const row = this.db.prepare(`SELECT m.binding_epoch,coalesce(m.runtime_node_id,b.runtime_node_id) AS device,
+        c.session_uid AS configured FROM sf_sessions s ${membership}
+      LEFT JOIN sf_bots b ON b.bot_id=coalesce(m.bot_id,s.bot_id)
+      LEFT JOIN sf_n1_session_exec_config c ON c.project_id=? AND c.session_uid=s.session_uid
+      WHERE s.session_uid=? AND ${bound}`).get(pid, pid, uid, pid);
+    if (!row) throw new Error('Session no longer bound');
+    return { bindingEpoch: row.binding_epoch == null ? null : Number(row.binding_epoch),
+      hasConfig: row.configured != null, defaults: { deviceId: strOrNull(row.device) } };
+  }
+
   saveBinding(pid: string, binding: Pick<N1SessionBinding, 'sessionUid' | 'botId' | 'roleTitle' | 'roleKey' | 'locationGroup' |
     'deviceId' | 'executorKind' | 'executorModel' | 'shareRule' | 'membershipId'>): void {
     const b = binding;
@@ -221,15 +233,20 @@ export class N1OutcomeStore {
       .run(JSON.stringify(targets), summary, eventId);
   }
 
-  /** Only current commissions count. Late completions of an earlier revision cannot consume the new one. */
+  /**
+   * Only the latest commission round counts. A review state does not close the
+   * round: another invited seat may still deliver a parallel option. Once the
+   * outcome is done, or a newer requirement/ask exists, the old round is closed.
+   */
   pendingTurns(hostId: string, seq: number, requestIds?: readonly string[]) {
-    const rows = this.db.prepare(`SELECT r.outcome_id,r.project_id,s.session_uid,e.rowid AS start FROM sf_sessions s
+    const rows = this.db.prepare(`SELECT r.outcome_id,r.project_id,s.session_uid,e.event_id,e.rowid AS start FROM sf_sessions s
       JOIN sf_projects p ON p.project_id=s.project_id AND p.status='active'
-      JOIN sf_outcome_requests r ON r.project_id=p.project_id AND r.status IN ('running','pending')
+      JOIN sf_outcome_requests r ON r.project_id=p.project_id AND r.status IN ('running','pending','review')
       JOIN sf_outcome_events e ON e.rowid=(SELECT MAX(x.rowid) FROM sf_outcome_events x WHERE x.outcome_id=r.outcome_id
-        AND x.kind IN ('requirement','ask') AND x.dispatch_json IS NOT NULL)
+        AND x.kind IN ('requirement','ask'))
       WHERE ${active} AND s.session_id=? AND NOT EXISTS(SELECT 1 FROM sf_outcome_events seen
-        WHERE seen.outcome_id=r.outcome_id AND seen.source_session_uid=s.session_uid AND seen.source_seq>=?)
+        WHERE seen.outcome_id=r.outcome_id AND seen.source_session_uid=s.session_uid
+          AND (seen.source_seq>=? OR (seen.rowid>e.rowid AND seen.kind='delivery')))
       AND EXISTS(SELECT 1 FROM json_each(e.dispatch_json) j WHERE json_extract(j.value,'$.uid')=s.session_uid
         AND json_extract(j.value,'$.status') IS NOT 'failed')`).all(hostId, seq);
     return rows.filter(r => {
@@ -238,7 +255,7 @@ export class N1OutcomeStore {
         AND a.rowid>=? AND (a.rowid=? OR a.kind='nudge') AND json_extract(j.value,'$.uid')=?
         AND json_extract(j.value,'$.status') IS NOT 'failed' AND json_extract(j.value,'$.requestId') IN (SELECT value FROM json_each(?))`)
         .get(r.outcome_id, r.start, r.start, r.session_uid, JSON.stringify(requestIds));
-    }).map(r => ({ id: String(r.outcome_id), pid: String(r.project_id), uid: String(r.session_uid) }));
+    }).map(r => ({ id: String(r.outcome_id), pid: String(r.project_id), uid: String(r.session_uid), eventId: String(r.event_id) }));
   }
 
   addVersion(id: string, v: N1OutcomeVersion, sourceKind: string, sourceSeq?: number): void {

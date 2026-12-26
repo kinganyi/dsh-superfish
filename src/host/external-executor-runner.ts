@@ -644,14 +644,27 @@ export class ExternalExecutorRunner {
   }
 
   async probe(executorId: string): Promise<ExecutorProbeResult> {
+    return this.inspectExecutor(executorId, true);
+  }
+
+  /** K9 discovery must not change the executor ledger or return command lines/paths. */
+  async probeReadOnly(executorId: string): Promise<Pick<ExecutorProbeResult, 'executorId' | 'status'>> {
+    const { status } = await this.inspectExecutor(executorId, false);
+    return { executorId, status };
+  }
+
+  private async inspectExecutor(executorId: string, persist: boolean): Promise<ExecutorProbeResult> {
     const res = this.engine.getExecutor(executorId);
     if (!res.ok) {
       return { executorId, status: "unavailable", detail: res.message, resolvedPath: null };
     }
     const exec: ExecutorView = res.data;
+    if (!persist && (!exec.enabled || exec.kind === 'channel_webhook' || exec.capabilityTier !== 'local')) {
+      return { executorId, status: 'unknown', detail: '', resolvedPath: null };
+    }
     const valid = validateExecutorCommand(exec.kind, exec.command);
     if (!valid.ok) {
-      this.engine.recordExecutorProbe(executorId, "unavailable", valid.reason ?? "invalid_command");
+      if (persist) this.engine.recordExecutorProbe(executorId, "unavailable", valid.reason ?? "invalid_command");
       return { executorId, status: "unavailable", detail: valid.reason ?? "invalid_command", resolvedPath: null };
     }
 
@@ -669,7 +682,7 @@ export class ExternalExecutorRunner {
     // CLI executor probe
     const located = resolveExecutableInPath(exec.command);
     if (!located.found) {
-      this.engine.recordExecutorProbe(executorId, "unavailable", located.detail);
+      if (persist) this.engine.recordExecutorProbe(executorId, "unavailable", located.detail);
       return { executorId, status: "unavailable", detail: located.detail, resolvedPath: null };
     }
 
@@ -686,7 +699,7 @@ export class ExternalExecutorRunner {
       // Binary exists even if `--version` returns non-zero
     }
     const detail = versionText ? `${located.detail} (${versionText})` : located.detail;
-    this.engine.recordExecutorProbe(executorId, "ready", detail);
+    if (persist) this.engine.recordExecutorProbe(executorId, "ready", detail);
     return { executorId, status: "ready", detail, resolvedPath: located.path };
   }
 

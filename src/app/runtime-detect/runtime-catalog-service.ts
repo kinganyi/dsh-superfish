@@ -9,6 +9,8 @@
  * 详见 migration-handoff/wb-k9/README.md 的撞名说明。
  */
 import { randomUUID } from "node:crypto";
+import type { ExecutorProbeStatus } from "../../domain/executors-policy.ts";
+import type { RuntimeNodeProbeStatus } from "../../domain/runtime-stations.ts";
 import { inImmediateTx, type SqlDatabase } from "../../storage/sqlite-engine.ts";
 
 export const RUNTIME_NODE_KINDS = ["local", "lan_dsh", "remote_ssh", "cloud"] as const;
@@ -40,6 +42,7 @@ export const RUNTIME_ERROR_MESSAGES: Readonly<Record<string, string>> = Object.f
   RATE_LIMITED: "这个模型现在太忙了，稍后再试或换个模型",
   PROBE_FAILED: "这次检查没有成功，稍后再试",
   PROBE_PORT_MISSING: "这台设备暂时没法检查，请稍后再试",
+  INSTALLATION_ONLY: "已看到本机安装，尚未确认能否执行",
   APPLY_FAILED: "这次没有配好，可以稍后再试",
   INVALID_INPUT: "填写的内容不对，请检查后再试",
   NO_AVAILABLE_MODEL: "现在没有可用的模型，可以先检查设备或换个条件再试",
@@ -103,6 +106,8 @@ export class RuntimeCatalogError extends Error {
 
 /** 只读探测端口（全部 Promise 异步）。实现不得写库，也不得发起任何外部消息。 */
 export interface ProbePort {
+  /** Unlike legacy catalog enumeration, this reports installation separately from readiness. */
+  probeLocalNode?(nodeId: string): Promise<NodeProbeResult>;
   /** 列出本机当前可见的模型快照。 */
   listLocalModels(): Promise<readonly ProbeModelDescriptor[]>;
   /** 探测一台已连接节点。失败可以抛错（带 code/errorCode），也可以用结果的 errorCode 说明。 */
@@ -122,6 +127,7 @@ export interface ProbeModelDescriptor {
 
 export interface NodeProbeResult {
   status: RuntimeNodeStatus;
+  evidence?: 'unprobed' | 'installed' | 'available' | 'offline';
   capabilities?: readonly string[];
   latencyMs?: number;
   models?: readonly ProbeModelDescriptor[];
@@ -132,6 +138,84 @@ export interface ModelProbeResult {
   available: boolean;
   errorCode?: string;
   latencyMs?: number;
+}
+
+export interface RuntimeProbeSources {
+  db: SqlDatabase;
+  /** Bind to runner.probeReadOnly, not probe() which persists to the executor ledger. */
+  probeExecutor?: (executorId: string) => Promise<{ executorId: string; status: ExecutorProbeStatus }>;
+  /** Catalog visibility is not an authenticated model check. */
+  localModels?: () => Promise<readonly ProbeModelDescriptor[]>;
+  localReady?: () => Promise<boolean>;
+  remoteNode?: (nodeId: string) => Promise<{
+    nodeId: string; enabled: boolean; lastProbeStatus: RuntimeNodeProbeStatus; lastProbeAt: string | null;
+    models?: readonly ProbeModelDescriptor[];
+  } | null>;
+  checkModel?: (nodeId: string, modelKey: string) => Promise<ModelProbeResult>;
+  nowMs?: () => number;
+  maxAgeMs?: number;
+}
+
+/** Read-only K9 adapter. Only consumes registered local CLIs and the station status projection;
+ * never opens an SSH connection, invokes a model or infers model access from a binary. */
+export function createRuntimeProbeAdapter(sources: RuntimeProbeSources): ProbePort {
+  const { db, probeExecutor, maxAgeMs = 5 * 60_000 } = sources;
+  if (!Number.isSafeInteger(maxAgeMs) || maxAgeMs <= 0) throw new RuntimeCatalogError('INVALID_INPUT');
+  const recent = (at: unknown) => {
+    const age = (sources.nowMs?.() ?? Date.now()) - Date.parse(String(at));
+    return age >= 0 && age <= maxAgeMs;
+  };
+  const local = (id: string) => (db.prepare('SELECT kind FROM sf_runtime_node_catalog WHERE node_id=?').get(id)?.kind
+    ?? (id === 'local' ? 'local' : null)) === 'local';
+  const listLocalModels = async () => sources.localModels?.() ?? [];
+  const probeLocalNode = async (): Promise<NodeProbeResult> => {
+    const capabilities = new Set<string>();
+    const rows = db.prepare(`SELECT executor_id,kind,last_probe_status,last_probe_at FROM sf_executors
+      WHERE enabled=1 AND capability_tier='local' AND kind IN ('cli_codex','cli_claude','cli_kimi','cli_custom')
+      ORDER BY executor_id`).all();
+    for (const row of rows) {
+      const id = String(row.executor_id);
+      try {
+        const result = probeExecutor ? await probeExecutor(id) : null;
+        const installed = result ? result.executorId === id && result.status === 'ready'
+          : recent(row.last_probe_at) && row.last_probe_status === 'ready';
+        if (installed) capabilities.add(`${row.kind}:installed`);
+      } catch { /* a failed executable probe gives no positive evidence */ }
+    }
+    const models = await listLocalModels();
+    if (await sources.localReady?.() === true) {
+      return { status: 'online', evidence: 'available', capabilities: [...capabilities], models };
+    }
+    if (capabilities.size) return { status: 'degraded', evidence: 'installed', capabilities: [...capabilities],
+      errorCode: 'INSTALLATION_ONLY', models };
+    return { status: 'unknown', evidence: 'unprobed', capabilities: [], models };
+  };
+  async function remote(nodeId: string): Promise<NodeProbeResult> {
+    const snapshot = sources.remoteNode ? await sources.remoteNode(nodeId) : undefined;
+    const row = sources.remoteNode ? null : db.prepare(`SELECT enabled,last_probe_status,last_probe_at
+      FROM sf_runtime_nodes WHERE node_id=?`).get(nodeId);
+    const unknown = { status: 'unknown', evidence: 'unprobed', capabilities: [] } as const;
+    if (!row && (!snapshot || snapshot.nodeId !== nodeId)) return unknown;
+    const enabled = snapshot ? snapshot.enabled : row?.enabled === 1;
+    const status = snapshot?.lastProbeStatus ?? row?.last_probe_status;
+    if (!enabled || status === 'offline') return { status: 'offline', evidence: 'offline', errorCode: 'NODE_OFFLINE', capabilities: [] };
+    if (!recent(snapshot?.lastProbeAt ?? row?.last_probe_at) || status === 'unknown') return unknown;
+    if (status === 'ready') return { status: 'online', evidence: 'available', capabilities: ['station'], models: snapshot?.models };
+    return { status: 'degraded', errorCode: 'NODE_DEGRADED', capabilities: [] };
+  }
+  return {
+    probeLocalNode, listLocalModels,
+    probeNode: id => local(id) ? probeLocalNode() : remote(id),
+    async probeModel(nodeId, modelKey) {
+      if (!local(nodeId)) {
+        const state = await remote(nodeId);
+        if (state.status !== 'online') return { available: false, errorCode: state.errorCode ?? 'PROBE_PORT_MISSING' };
+      }
+      if (!sources.checkModel) return { available: false, errorCode: 'PROBE_PORT_MISSING' };
+      const result = await sources.checkModel(nodeId, modelKey);
+      return { available: result.available === true, errorCode: result.errorCode, latencyMs: result.latencyMs };
+    },
+  };
 }
 
 export interface RuntimeNodeRecord {
@@ -416,7 +500,7 @@ export class RuntimeCatalogService {
     if (!node) throw new RuntimeCatalogError("NODE_NOT_FOUND");
     const checkedAt = this.now();
     const outcome = await this.probeOneNode(node, checkedAt);
-    const status: RuntimeProbeStatus = outcome.summary.status === "online" ? "completed"
+    const status: RuntimeProbeStatus = outcome.summary.status === "online" ? (outcome.checkedModels > outcome.availableModels ? 'partial' : 'completed')
       : outcome.summary.status === "degraded" ? "partial" : "failed";
     const summary = this.buildSummary("single_node", nodeId, status, [outcome.summary]);
     summary.checkedModels = outcome.checkedModels;
@@ -472,7 +556,7 @@ export class RuntimeCatalogService {
       };
     }
     try {
-      if (node.kind === "local") {
+      if (node.kind === "local" && !this.probe.probeLocalNode) {
         const models = await this.probe.listLocalModels();
         if (!Array.isArray(models)) throw new RuntimeCatalogError("PROBE_FAILED");
         for (const descriptor of models) this.mergeDiscoveredModel(node.nodeId, descriptor);
@@ -484,7 +568,8 @@ export class RuntimeCatalogService {
           availableModels: counts.available,
         };
       }
-      const result = await this.probe.probeNode(node.nodeId);
+      const result = node.kind === 'local' && this.probe.probeLocalNode
+        ? await this.probe.probeLocalNode(node.nodeId) : await this.probe.probeNode(node.nodeId);
       const nextStatus = normalizeNodeStatus(result?.status);
       if (nextStatus === "online") {
         this.markNode(node, "online", checkedAt, result?.capabilities, result?.latencyMs);
@@ -567,7 +652,7 @@ export class RuntimeCatalogService {
   private classifyAll(outcomes: readonly NodeOutcome[]): RuntimeProbeStatus {
     if (outcomes.length === 0) return "completed";
     const online = outcomes.filter((outcome) => outcome.summary.status === "online").length;
-    if (online === outcomes.length) return "completed";
+    if (online === outcomes.length) return outcomes.some(o => o.availableModels < o.checkedModels) ? 'partial' : 'completed';
     if (online === 0) return "failed";
     return "partial";
   }
