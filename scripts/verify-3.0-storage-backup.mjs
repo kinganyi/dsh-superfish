@@ -107,6 +107,60 @@ function damageEvents(copy) {
   entry.sha256 = digest(bytes);
   writeFileSync(fileName,JSON.stringify(manifest,null,2));
 }
+
+async function checkPostReplay(service, backupDir) {
+  // Modify an earlier database during the last callback. Each case keeps the
+  // event chain, core rows and raw SQL smoke intact; only one criterion must fail.
+  const failures = {};
+  for (const [name, sql, criterion, error] of [
+    ['non-core', "DELETE FROM mem_meta WHERE key='schema_edition'", 2, 'post_replay_count:memory:mem_meta'],
+    ['business', 'ALTER TABLE mem_utility RENAME COLUMN uses TO legacy_uses', 3, 'smoke_failed:business'],
+  ]) {
+    const target = fixturePath(sandbox, name);
+    const result = await service.restoreToSandbox(backupDir, target, { replayMigrations(file, kind) {
+      if (kind !== 'corpus') return;
+      const db = openSqlite(fixturePath(dirname(file), 'memory.sqlite'));
+      try { db.exec(sql); } finally { db.close(); }
+    } });
+    assert.equal(result.ok, false);
+    assert.equal(result.code, 'VERIFY_FAILED');
+    assert.equal(result.replayed, true);
+    assert.deepEqual(result.criteria.map(c => c.ok), [true, criterion !== 2, criterion !== 3]);
+    assert.equal(result.criteria[criterion-1].detailZh, error);
+    assert.equal(result.checks.find(c => c.kind === 'memory').rowCountsMatch, criterion !== 2);
+    assert.deepEqual(readdirSync(target), []);
+    failures[name] = error;
+  }
+  return failures;
+}
+
+async function checkSoftRefs(storage, adapter) {
+  const destDir = fixturePath(root, 'ref-backups');
+  const write = (title, sourceRefs) => {
+    const result = storage.writeMemory({ scopeKind:'project', scopeId:'project-1', kind:'fact', title,
+      body:`reference ${title}`, createdByKind:'human', createdById:'owner', sourceRefs });
+    assert.ok(result.ok, result.message);
+    return result.entry.entryId;
+  };
+  const upstream = write('upstream', []);
+  write('consumer', [{ kind:'memory', id:upstream }, { kind:'doc', id:'mem_missing' }, 'corpus_segment:7']);
+  const good = await adapter.runBackup({ ...grid, destDir });
+  assert.deepEqual(good.warnings, []);
+  // Historical source pointers are not strong dependency edges. The backup must
+  // stay usable while making a distinct missing and forgotten source observable.
+  assert.ok(storage.forgetMemory({ entryId:upstream, actorId:'owner', reason:'fixture' }).ok);
+  write('missing', ['memory://mem_missing']);
+  const before = await adapter.runBackup({ ...grid, destDir });
+  const warnings = ['memory_ref_missing:1', 'memory_ref_forgotten:1'];
+  assert.deepEqual(before.warnings, warnings);
+  const check = adapter.service.verifyBackup(before.backupDir);
+  assert.equal(check.ok, true);
+  assert.deepEqual(check.warnings, warnings);
+  const restored = await adapter.service.restoreToSandbox(before.backupDir, fixturePath(sandbox, 'soft-refs'));
+  assert.equal(restored.ok, true);
+  assert.deepEqual(restored.warnings, warnings);
+  return warnings;
+}
 let storage;
 try {
   storage = SqliteStorage.open({dataDir:source,memoryAccessRetention:false});
@@ -129,6 +183,7 @@ try {
   assert.equal(report.replayed,true);
   assert.deepEqual(report.criteria.map(c=>[c.criterion,c.ok]),[[1,true],[2,true],[3,true]]);
   for (const [file,bytes] of expected) assert.deepEqual(readFileSync(join(targetDir,file)),Buffer.from(bytes));
+  const postReplay = await checkPostReplay(adapter.service, backupDir);
   const mutations = {};
   for (const name of ['corpus-byte','deleted-event','missing-attachment']) {
     const copy = fixturePath(root,name);
@@ -173,9 +228,10 @@ try {
   assert.equal(readFileSync(extra,'utf8'),'keep');
   assert.equal(readdirSync(destination).some(x=>x.startsWith('.building-')),false);
   assert.equal(storage.controlDb.prepare('SELECT count(*) n FROM sf_events').get().n,3);
+  const warnings = await checkSoftRefs(storage, adapter);
   console.log(JSON.stringify({asOf:new Date().toISOString(), node:process.version,commit:created.manifest.gitCommit,
     files:created.manifest.files.length,ledgerAfterCreate:1,criteria:report.criteria.map(c=>c.ok),replayed:report.replayed,
-    mutations,pruned:pruned.deleted.length,protected:pruned.skipped.length,ok:true}));
+    mutations,postReplay,warnings,pruned:pruned.deleted.length,protected:pruned.skipped.length,ok:true}));
 } finally {
   storage?.close();
   if (dirname(root)===resolve(tmpdir()) && basename(root).startsWith('sf-d5-')) rmSync(root,{recursive:true,force:true});

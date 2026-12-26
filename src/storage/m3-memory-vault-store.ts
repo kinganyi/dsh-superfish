@@ -761,10 +761,11 @@ export class M3MemoryVaultStore {
         return { ok: false, code: "MEMORY_NOT_ACTIVE", message: `只有 active 记忆可以永久遗忘（当前 status=${row.status}）` } as const;
       }
 
-      // Resolve all dependents BEFORE dropping any edges. Never propagate through same_scope
-      // or the automatically generated similarity/shared-source graph.
-      const children = db.prepare(`SELECT to_entry_id FROM mem_links WHERE from_entry_id = ? AND rel IN (?,?,?)`);
-      const affected = downstreamClosure(entryId, (id) => children.all(id, ...DEPENDENCY_RELATIONS).map(r => String(r.to_entry_id)));
+      // Same direction as getDirectEdges: B (source/from) -> A (dependent/to).
+      // Resolve before removing links; never follow incoming edges back to B.
+      const downstream = db.prepare(`SELECT to_entry_id AS dependent FROM mem_links WHERE from_entry_id = ? AND rel IN (?,?,?)`);
+      const affected = downstreamClosure(entryId, sourceId =>
+        downstream.all(sourceId, ...DEPENDENCY_RELATIONS).map(row => String(row.dependent)));
       const ids = JSON.stringify([...affected]);
       const changed = db.prepare(
         `UPDATE mem_entries SET status = CASE WHEN entry_id = ? THEN 'forgotten' ELSE 'deprecated' END,

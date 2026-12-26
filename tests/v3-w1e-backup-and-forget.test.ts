@@ -29,10 +29,8 @@ function fixture() {
 const grid = { actor: "test", onBehalfOf: "human:owner", recordedBy: "vitest", delegationRef: "fixture:w1e" };
 const sha = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
 const asset = "attachments/图纸/样本.bin";
-const files = new Map<string, Buffer>([
-  ["docs/project/goal.md", Buffer.from("回读文档\r\n")], [asset, Buffer.from([0, 255, 13, 10])],
-  ["settings.json", Buffer.from('{"language":"zh"}')],
-]);
+const files = new Map([["docs/project/goal.md", Buffer.from("回读文档\r\n")],
+  [asset, Buffer.from([0, 255, 13, 10])], ["settings.json", Buffer.from('{"language":"zh"}')]]);
 
 function backupFixture() {
   const { store, root, dataDir } = fixture();
@@ -56,8 +54,7 @@ function backupFixture() {
 
 // Only call on a disposable copy. Re-sealing the physical metadata leaves the chain walk as the deciding check.
 function breakChain(dir: string, phase: "sealed" | "staging" = "sealed") {
-  const file = join(dir, "control.sqlite");
-  const db = openSqlite(file);
+  const file = join(dir, "control.sqlite"), db = openSqlite(file);
   try {
     const trigger = db.prepare("SELECT sql FROM sqlite_master WHERE name='trg_sf_events_no_delete'").get()!.sql;
     db.exec(`DROP TRIGGER trg_sf_events_no_delete; DELETE FROM sf_event_refs WHERE event_seq=2;
@@ -75,9 +72,11 @@ function breakChain(dir: string, phase: "sealed" | "staging" = "sealed") {
 }
 
 describe("W1-E D5 · 真实备份与隔离恢复", () => {
-  it("无 sources 自动发现三库、文档、附件和配置，清单与账本逐字节一致", async () => {
-    const { adapter, store, tail } = backupFixture();
+  it("来源含空子目录仍自动备份三库、文档、附件和配置，清单与账本逐字节一致", async () => {
+    const { adapter, store, tail, dataDir } = backupFixture();
+    mkdirSync(join(dataDir, "docs/empty-sub"));
     const { backupDir, backupId, manifest } = await adapter.runBackup(grid);
+    expect(adapter.service.verifyBackup(backupDir).ok).toBe(true);
     const raw = readFileSync(join(backupDir, "manifest.json"));
     expect(JSON.parse(raw.toString())).toEqual(manifest);
     expect(adapter.listBackups()).toEqual([manifest]);
@@ -108,6 +107,8 @@ describe("W1-E D5 · 真实备份与隔离恢复", () => {
     const a = await adapter.runBackup(grid), b = await adapter.runBackup(grid), c = await adapter.runBackup(grid);
     const manual = join(root, "manual"), extra = join(a.backupDir, "笔记.txt"), empty = join(b.backupDir, "留空");
     mkdirSync(manual); mkdirSync(empty); writeFileSync(extra, "keep");
+    expect(adapter.service.verifyBackup(a.backupDir)).toMatchObject({ ok: false, mismatches: ["unexpected_backup_files"] });
+    expect(adapter.service.verifyBackup(b.backupDir)).toMatchObject({ ok: true, mismatches: [] });
     writeFileSync(join(manual, "manifest.json"), JSON.stringify(a.manifest));
     const result = adapter.pruneBackups(root, 0);
     expect(result.deleted).toEqual([c.backupDir]);
@@ -205,8 +206,7 @@ function unwrap<T>(result: { ok: true; data: T } | { ok: false; message: string 
 }
 
 function memoryFixture() {
-  const rig = fixture();
-  const { store } = rig;
+  const rig = fixture(), { store } = rig;
   const now = new Date().toISOString();
   store.controlDb.prepare(`INSERT INTO sf_bots(bot_id,name,scope_kind,scope_id,created_at)
     VALUES ('bot','probe','project','p',?)`).run(now);

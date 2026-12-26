@@ -1,9 +1,13 @@
 import { join } from "node:path";
 import { verifyEventChain, type StoredEventRow } from "../../domain/events-hashchain.ts";
+import { memorySourceIds } from "../../domain/truth/index.ts";
 import type { RestoreVerificationReportDto } from "../../domain/api-contract/contract-storage.ts";
 import type { BackupKind, BackupManifest, RestoreCheck, RestoreToSandboxOptions } from "../../storage/backup-restore-service.ts";
 import { ensureMigrations, verifyMigrations } from "../../storage/migrator.ts";
 import { openSqlite, type SqlDatabase } from "../../storage/sqlite-engine.ts";
+import { M1ProjectsStore } from "../../storage/m1-projects-store.ts";
+import { M3MemoryVaultStore } from "../../storage/m3-memory-vault-store.ts";
+import { VersionedFileStore } from "../../storage/versioned-file-store.ts";
 import { DB_KINDS, digestFile } from "./backup-orchestrator.ts";
 
 const ledgers = { control: "sf_migrations", memory: "mem_migrations", corpus: "corpus_migrations" } as const;
@@ -75,7 +79,7 @@ function checkChain(db: SqlDatabase, expected: DatabaseSummary, failures: string
 
 /** Only inspect identifiers and hashes from the snapshot; never follow paths from database rows. */
 function checkReferences(control: SqlDatabase, memory: SqlDatabase, corpus: SqlDatabase,
-  manifest: BackupManifest, failures: string[]): void {
+  manifest: BackupManifest, failures: string[], warnings: string[]): void {
   const counts = manifest.databases.control.rowCounts;
   const files = new Map(manifest.files.map(f => [f.relPath, f.sha256]));
   if (counts.sf_docs) {
@@ -95,6 +99,21 @@ function checkReferences(control: SqlDatabase, memory: SqlDatabase, corpus: SqlD
       if (!blobs.has(String(r.baseline_sha256))) { failures.push("blob_ref_mismatch"); break; }
     }
   }
+  // Provenance can legitimately outlive its source. Warn without leaking ids, bodies
+  // or paths, and never reject a usable backup merely because a source was forgotten.
+  const lookup = memory.prepare("SELECT status FROM mem_entries WHERE entry_id=?");
+  const refs = memory.prepare("SELECT source_refs_json FROM mem_entries WHERE status='active' AND source_refs_json<>'[]'");
+  let missing = 0, forgotten = 0;
+  for (const row of refs.iterate()) {
+    const ids = memorySourceIds(JSON.parse(String(row.source_refs_json)), { explicitOnly: true });
+    for (const id of new Set(ids)) {
+      const source = lookup.get(id);
+      if (!source) missing++;
+      else if (source.status === "forgotten") forgotten++;
+    }
+  }
+  if (missing) warnings.push(`memory_ref_missing:${missing}`);
+  if (forgotten) warnings.push(`memory_ref_forgotten:${forgotten}`);
   // A cold segment may legitimately be absent from the hot database.
   if (!manifest.databases.corpus.rowCounts.corpus_volumes) {
     const segment = corpus.prepare("SELECT 1 FROM corpus_segment WHERE id=?");
@@ -107,7 +126,7 @@ function checkReferences(control: SqlDatabase, memory: SqlDatabase, corpus: SqlD
   }
 }
 
-export function logicalMismatches(root: string, manifest: BackupManifest): string[] {
+export function logicalMismatches(root: string, manifest: BackupManifest, warnings: string[] = []): string[] {
   const errors: string[] = [];
   if (!isBusinessBackup(manifest)) return errors;
   if (!hasCompleteBusinessSchema(manifest)) return ["incomplete_business_schema"];
@@ -115,7 +134,7 @@ export function logicalMismatches(root: string, manifest: BackupManifest): strin
     withReadOnly(root, "control", control => {
       checkChain(control, manifest.databases.control, errors);
       withReadOnly(root, "memory", memory => withReadOnly(root, "corpus", corpus =>
-        checkReferences(control, memory, corpus, manifest, errors)));
+        checkReferences(control, memory, corpus, manifest, errors, warnings)));
     });
   } catch { errors.push("logical_read_failed"); }
   return errors;
@@ -142,6 +161,49 @@ function smoke(root: string, kind: BackupKind, business: boolean, manifest: Back
     const rows = smokeSql[kind].map(sql => db.prepare(sql).all());
     return JSON.stringify(rows);
   });
+}
+
+/** Never open the live locations config here: it may name an absolute external corpus
+ * or vault. Bind real business readers exclusively to query-only staging handles. */
+function businessSmoke(root: string): string {
+  const files = new VersionedFileStore(root);
+  return withReadOnly(root, "control", controlDb => withReadOnly(root, "memory", memoryDb =>
+    withReadOnly(root, "corpus", corpusDb => {
+      const projects = new M1ProjectsStore(controlDb, files).listProjects();
+      const memories = new M3MemoryVaultStore({ controlDb, memoryDb, corpusDb, files, vaultFiles: files })
+        .listMemories({ limit: 8 });
+      return JSON.stringify([projects.map(p => p.projectId), memories.map(m => m.entryId)]);
+    })));
+}
+
+/** Count ordinary and virtual tables, not SQLite's own catalogs or FTS shadow
+ * pages. Compare all pre-existing tables even during upgrades. New tables and
+ * ledger growth require a verified migration advance (generic callbacks may add
+ * their own tables). Missing original tables always fail closed. */
+function changedTableCounts(db: SqlDatabase, kind: BackupKind, expected: DatabaseSummary, business: boolean): string[] {
+  const tables = new Map(db.prepare("PRAGMA main.table_list").all()
+    .filter(t => t.type !== "view" && !String(t.name).startsWith("sqlite_"))
+    .map(t => [String(t.name), t.type]));
+  const version = Number(db.prepare("PRAGMA user_version").get()?.user_version);
+  const health = business && version > expected.userVersion ? verifyMigrations(db, kind, { readOnly: true }) : undefined;
+  const upgraded = health?.ok && health.migrationsApplied > expected.migrationsCount;
+  const changed: string[] = [];
+  for (const name of new Set([...expected.tables, ...tables.keys()])) {
+    if (tables.get(name) === "shadow") continue;
+    if (!tables.has(name)) { changed.push(name); continue; }
+    if (!Object.hasOwn(expected.rowCounts, name)) {
+      if (business && !upgraded) changed.push(name);
+      continue;
+    }
+    const before = expected.rowCounts[name];
+    const after = Number(db.prepare(`SELECT count(*) n FROM main."${name.replaceAll('"', '""')}"`).get()?.n);
+    if (before === after || (upgraded && name === ledgers[kind] && after === health.migrationsApplied)) continue;
+    // control/0050 seeds exactly one policy_epoch row when absent.
+    if (upgraded && kind === "control" && name === "sf_meta" && expected.userVersion < 50 && version >= 50 &&
+        after === before + 1 && db.prepare("SELECT 1 FROM sf_meta WHERE key='policy_epoch'").get()) continue;
+    changed.push(name);
+  }
+  return changed;
 }
 
 export function verificationReport(backupId: string, physical: string[], logical: string[],
@@ -190,10 +252,10 @@ export class RestoreVerification {
           check.integrityOk = result.length === 1 && result[0]?.integrity_check === "ok";
           check.fkViolations = db.prepare("PRAGMA foreign_key_check").all().length;
           if (!check.integrityOk || check.fkViolations) physical.push(`post_replay_integrity:${kind}`);
-          const core = businessTables[kind];
-          if (business && db.prepare(`SELECT count(*) n FROM ${core}`).get()?.n !== manifest.databases[kind].rowCounts[core]) {
+          const changed = changedTableCounts(db, kind, manifest.databases[kind], business);
+          if (changed.length) {
             check.rowCountsMatch = false;
-            logical.push(`post_replay_count:${kind}`);
+            logical.push(`post_replay_count:${kind}:${changed.join(",")}`);
           }
         });
         const first = smoke(root, kind, business || replay === replayMigrations, manifest);
@@ -201,13 +263,19 @@ export class RestoreVerification {
         if (first !== second) errors.push(`reopen_mismatch:${kind}`);
       } catch { errors.push(`smoke_failed:${kind}`); }
     }
-    if (business) logical.push(...logicalMismatches(root, manifest));
+    const warnings: string[] = [];
+    if (business) {
+      logical.push(...logicalMismatches(root, manifest, warnings));
+      try {
+        if (businessSmoke(root) !== businessSmoke(root)) errors.push("reopen_mismatch:business");
+      } catch { errors.push("smoke_failed:business"); }
+    }
     for (const file of manifest.files) {
       if (file.kind !== "asset") continue;
       try {
         if (digestFile(join(root, file.relPath)) !== file.sha256) errors.push("asset_reopen_mismatch");
       } catch { errors.push("asset_reopen_failed"); }
     }
-    return { ...verificationReport(manifest.backupId, physical, logical, errors), replayed };
+    return { ...verificationReport(manifest.backupId, physical, logical, errors), replayed, warnings };
   }
 }

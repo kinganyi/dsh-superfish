@@ -99,6 +99,7 @@ export interface CreateBackupOptions {
 
 export interface CreateBackupResult {
   readonly ok: true;
+  readonly warnings?: readonly string[];
   readonly backupId: string;
   readonly backupDir: string;
   readonly manifest: BackupManifest;
@@ -107,6 +108,7 @@ export interface CreateBackupResult {
 
 export interface VerifyBackupResult {
   readonly ok: boolean;
+  readonly warnings?: readonly string[];
   readonly mismatches: string[];
   readonly manifest?: BackupManifest;
 }
@@ -121,6 +123,7 @@ export interface RestoreCheck {
 
 export interface RestoreToSandboxResult extends RestoreVerificationReportDto {
   readonly ok: boolean;
+  readonly warnings?: readonly string[];
   readonly code?: string;
   readonly checks: RestoreCheck[];
   readonly replayed: boolean;
@@ -291,8 +294,7 @@ function nearestExistingAncestor(candidate: string): string {
 function inventory(root: string, nested = "", result = new Set<string>()): Set<string> {
   if (lstatSync(path.join(root, nested)).isSymbolicLink()) throw new Error("UNSAFE_BACKUP_TREE");
   const children = readdirSync(path.join(root, nested), { withFileTypes: true });
-  // Track an empty directory as an unlisted entry so pruning skips it, but still
-  // finish comparing files: it may be empty precisely because an asset is missing.
+  // Only directories can end in '/'. Keep them for pruning; v1 manifests list files only.
   if (nested && !children.length) result.add(`${nested}/`);
   for (const item of children) {
     const name = nested ? `${nested}/${item.name}` : item.name;
@@ -586,7 +588,7 @@ export class BackupRestoreService {
         }
       }
 
-      return { ok: true, backupId, backupDir, manifest, manifestSha256 };
+      return { ok: true, backupId, backupDir, manifest, manifestSha256, warnings: selfCheck.warnings };
     } catch (err) {
       if (buildingAlive) {
         try {
@@ -610,6 +612,10 @@ export class BackupRestoreService {
    * 重读 manifest 并逐项重算校验。任一项不符都加进 mismatches 且 ok=false。
    */
   verifyBackup(backupDir: string): VerifyBackupResult {
+    return this.checkBackup(backupDir, false);
+  }
+
+  private checkBackup(backupDir: string, forPruning: boolean): VerifyBackupResult {
     const mismatches: string[] = [];
     const baseDir = path.resolve(backupDir);
     const manifestPath = path.join(baseDir, "manifest.json");
@@ -670,7 +676,6 @@ export class BackupRestoreService {
         continue;
       }
       if (!actual.delete(entry.relativeName)) {
-        actual.delete(`${path.posix.dirname(entry.relativeName)}/`);
         mismatches.push(`file_missing:${kind}`);
         continue;
       }
@@ -727,10 +732,13 @@ export class BackupRestoreService {
       }
     }
 
-    if (actual.size) mismatches.push("unexpected_backup_files");
+    // Directory placeholders cannot satisfy a manifest entry. During retention they
+    // also disqualify the candidate *before* applying keepLast to eligible backups.
+    if (actual.size && (forPruning || [...actual].some(name => !name.endsWith("/")))) mismatches.push("unexpected_backup_files");
+    const warnings: string[] = [];
     if (databasesFound.size !== 3) mismatches.push("database_set_incomplete");
-    else mismatches.push(...logicalMismatches(baseDir, manifest));
-    return { ok: mismatches.length === 0, mismatches, manifest };
+    else mismatches.push(...logicalMismatches(baseDir, manifest, warnings));
+    return { ok: mismatches.length === 0, mismatches, manifest, warnings };
   }
 
   /**
@@ -824,7 +832,7 @@ export class BackupRestoreService {
         continue;
       }
       try {
-        const verified = this.verifyBackup(dirPath);
+        const verified = this.checkBackup(dirPath, true);
         if (!verified.ok || verified.manifest?.backupId !== dirent.name) {
           skipped.push(dirPath);
           continue;

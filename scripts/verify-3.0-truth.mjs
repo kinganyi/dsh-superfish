@@ -84,6 +84,45 @@ function checkFaces(ids, gone) {
   }
   return counts;
 }
+
+// Direction is established by the public provenance read, not inferred from the
+// English relation spelling. Fresh pairs keep the two forget operations independent.
+function checkDirection() {
+  const engine = new SuperfishEngine(storage);
+  const cases = [];
+  for (const rel of ['derived_from', 'caused_by', 'part_of']) {
+    for (const target of ['B', 'A']) {
+      const scopeId = `direction-${rel}-${target}`;
+      const write = (name, kind) => {
+        const result = storage.writeMemory({ ...input(name, `${scopeId}-${name}`), scopeId, kind });
+        assert.ok(result.ok, result.message);
+        return result.entry.entryId;
+      };
+      // Distinct kinds avoid an automatic same_scope edge hiding the explicit one.
+      const b = write('B', 'fact'), a = write('A', 'lesson');
+      const linked = storage.linkMemories({ fromEntryId:b, toEntryId:a, rel, createdBy:'owner' });
+      assert.ok(linked.ok && linked.created);
+      const direction = (from, to) => unwrap(engine.resolveProvenance2Hop('memory', from)).hop1
+        .find(edge => edge.rel === rel && edge.node.id === to)?.direction;
+      assert.equal(direction(b,a), 'downstream');
+      assert.equal(direction(a,b), 'upstream');
+      const visible = () => storage.listMemories().filter(m => m.scopeId === scopeId).map(m => m.entryId).sort();
+      assert.deepEqual(visible(), [a,b].sort());
+      const source = storage.getMemoryDetail(b);
+      unwrap(engine.forgetMemory(target === 'B' ? b : a, 'direction fixture', 'owner', owner));
+      if (target === 'B') {
+        assert.deepEqual(visible(), []);
+        assert.equal(storage.getMemoryDetail(a).status, 'deprecated');
+        assert.equal(storage.getMemoryDetail(a).body, '');
+      } else {
+        assert.deepEqual(visible(), [b]);
+        assert.deepEqual(storage.getMemoryDetail(b), source);
+      }
+      cases.push(`${rel}:forget-${target}`);
+    }
+  }
+  return cases;
+}
 try {
   storage = open();
   const ids = seed();
@@ -103,7 +142,8 @@ try {
   storage.close();
   storage = open();
   const reopened = checkFaces(ids,true);
-  console.log(JSON.stringify({asOf:new Date().toISOString(),node:process.version, before,after,reopened,rollback:true, tombstone:'MEM_TOMBSTONED', ok:true}));
+  const direction = checkDirection();
+  console.log(JSON.stringify({asOf:new Date().toISOString(),node:process.version, before,after,reopened,rollback:true, direction, tombstone:'MEM_TOMBSTONED', ok:true}));
 } finally {
   storage?.close();
   if (dirname(root) === resolve(tmpdir()) && basename(root).startsWith('sf-q13-')) rmSync(root,{recursive:true,force:true});
