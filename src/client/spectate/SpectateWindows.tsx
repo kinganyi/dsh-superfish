@@ -280,6 +280,7 @@ export function SpectateWindow({ manager, windowState: w, openSession }: Spectat
     if (event.button !== 0) return;
     const target = event.target as HTMLElement | null;
     if (target && typeof target.closest === 'function' && target.closest('button')) return;
+    manager.bringToFront(w.sessionId);
     dragRef.current = { startX: event.clientX, startY: event.clientY, origX: w.x, origY: w.y };
     try {
       event.currentTarget.setPointerCapture?.(event.pointerId);

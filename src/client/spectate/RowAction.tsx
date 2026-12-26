@@ -16,8 +16,9 @@ export interface SpectateRowButtonProps extends SpectateRowOwnerProps {
 
 export function SpectateRowButton({ sessionId, displayTitle, manager }: SpectateRowButtonProps): ReactNode {
   const [hovered, setHovered] = useState(false);
-  const snapshot = useSyncExternalStore(manager.subscribe, manager.getSnapshot);
-  const isOpen = snapshot.windows.some((windowState) => windowState.sessionId === sessionId);
+  const isOpen = useSyncExternalStore(manager.subscribe, () =>
+    manager.getSnapshot().windows.some((windowState) => windowState.sessionId === sessionId),
+  );
 
   return (
     <button
