@@ -438,6 +438,18 @@ export class IngestBatchLedger {
     });
   }
 
+  /** Reset an orphaned committing reservation left by a crashed process or failed write, preserving committed ledger rows. */
+  releaseStaleCommit(runId: string, expectedToken?: string): boolean {
+    return inImmediateTx(this.db, () => {
+      const run = this.readRun(runId);
+      if (run.status !== "committing") return false;
+      if (expectedToken !== undefined && run.commitBatchToken !== expectedToken) return false;
+      this.db.prepare(`UPDATE sf_ingest_batch_runs SET status='partially_committed', commit_batch_token=NULL,
+        revision=revision+1, updated_at=? WHERE run_id=? AND status='committing'`).run(now(), runId);
+      return true;
+    });
+  }
+
   settleRevoke(runId: string, token: string, claim: string, refId: string, revoked: boolean, note: string) {
     inImmediateTx(this.db, () => {
       const result = this.db.prepare(`UPDATE sf_ingest_commit_ledger SET revoked_at=?, revoke_note=?, revoke_claim=NULL

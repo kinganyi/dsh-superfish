@@ -27,6 +27,10 @@ export class DirectoryCommit {
     const run = this.ledger.createPreviewRun({ ...actor, runId, idempotencyKey: `directory:${runId}`,
       rootDirs: [row.directory_name], previewFiles: notes.map(n => ({ sourceRef: n.sourceFile, status: "readable" })) });
     if (run.runId !== runId) throw new OnboardingError("INGEST_RUN_CONFLICT", "这次初建的目录范围已变化。", 409);
+    if (run.status === "committing" && !this.service.hasActiveCommit(runId)) {
+      // Orphaned reservation from a previous crashed process/failed attempt; preserve committed items and retry the rest.
+      this.ledger.releaseStaleCommit(runId, run.commitBatchToken ?? undefined);
+    }
     if (run.status === "preview_ready") {
       if (!this.ledger.confirmScope(runId).ok) throw new OnboardingError("INGEST_RUN_CONFLICT", "请刷新后重试。", 409);
       this.ledger.upsertCandidates(runId, candidates);
@@ -112,6 +116,10 @@ export class DirectoryCommit {
     return this.db.prepare("SELECT * FROM sf_ingest_commit_ledger WHERE run_id=? AND revoked_at IS NULL ORDER BY id").all(runId);
   }
   async rollback(runId: string, actor: OwnerAttribution4) {
+    const runState = this.ledger.getReview(runId).run;
+    if (runState.status === "committing" && !this.service.hasActiveCommit(runId)) {
+      this.ledger.releaseStaleCommit(runId, runState.commitBatchToken ?? undefined);
+    }
     const tokens = new Set(this.references(runId).map(r => String(r.batch_token)));
     if (!tokens.size) throw new OnboardingError("INGEST_RUN_NOT_ROLLBACKABLE", "没有可撤回的实际入库记录。", 409);
     const outcomes = [];

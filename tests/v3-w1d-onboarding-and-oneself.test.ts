@@ -603,3 +603,41 @@ it("W1D companion bubble auto-merge marks source rows merged and explicit empty 
   expect(merged.mergedCount).toBeGreaterThanOrEqual(2);
   svc.dispose();
 });
+
+it("W1D mid-create failure rolls back already-created engine projects when second draft hits assigned session inside create", () => {
+  const f = fixture();
+  const projectPort = createOnboardingProjectPort(f.engine);
+  const drafts = new OnboardingDraftService({ db: f.db, projectPort });
+
+  const foreign = f.engine.createProject({ key: "foreign-proj", name: "已有正式项目", type: "mixed" }, "owner");
+  if (!foreign.ok) throw new Error(foreign.code);
+  const up = f.engine.upsertSession({ host: "dsh", sessionId: "taken-sess", status: "idle", title: "已占用会话", skipAutoMatch: true });
+  if (!up.ok) throw new Error("upsertSession failed " + (up as { code?: string }).code);
+  const takenUid = (up.data as { sessionUid: string }).sessionUid;
+  const claim = f.engine.claimSessionToProject(takenUid, (foreign.data as { projectId: string }).projectId, null, "owner");
+  if (!claim.ok) throw new Error("claim failed " + claim.code);
+
+  f.db.prepare("INSERT INTO sf_ob3_scan_runs (run_id, mode, state, sessions_json, created_at, updated_at) VALUES ('midfail', 'real_local_free', 'done', ?, '2026-12-27T00:00:00Z', '2026-12-27T00:00:00Z')")
+    .run(JSON.stringify([session("free-sess"), session("taken-sess")]));
+  drafts.updateDrafts({
+    runId: "midfail",
+    drafts: [
+      { draftId: "dA", name: "第一个新项目", goalText: "", selected: true, worklines: [{ id: "wA", name: "主线" }], recommendedBots: [], sessions: [{ sessionId: "free-sess", title: "自由会话", selected: true }] },
+      { draftId: "dB", name: "第二个中途失败项目", goalText: "", selected: true, worklines: [{ id: "wB", name: "主线" }], recommendedBots: [], sessions: [{ sessionId: "taken-sess", title: "已占用会话", selected: true }] },
+    ],
+  });
+
+  const beforeProjects = Number(f.db.prepare("SELECT count(*) n FROM sf_projects").get()?.n);
+  expect(beforeProjects).toBe(1);
+  expect(() => drafts.commit({ runId: "midfail", selectedDraftIds: ["dA", "dB"], attribution: owner }))
+    .toThrowError(expect.objectContaining({ code: "SESSION_ALREADY_ASSIGNED", status: 409 }));
+
+  // Both project A (fully created & session claimed) and partial project B must be rolled back via savepoints
+  expect(Number(f.db.prepare("SELECT count(*) n FROM sf_projects").get()?.n)).toBe(1);
+  expect(Number(f.db.prepare("SELECT count(*) n FROM sf_ob3_commit_items").get()?.n)).toBe(0);
+  expect(Number(f.db.prepare("SELECT count(*) n FROM sf_ob3_commit_batches").get()?.n)).toBe(0);
+  const freeSess = f.engine.getSessionByHostId("dsh", "free-sess");
+  expect(!freeSess.ok || !freeSess.data || !freeSess.data.projectId).toBe(true);
+  const takenAfter = f.engine.getSessionByHostId("dsh", "taken-sess");
+  expect(Boolean(takenAfter.ok && takenAfter.data && takenAfter.data.projectId === (foreign.data as { projectId: string }).projectId)).toBe(true);
+});

@@ -4,6 +4,9 @@ import {
   type Candidate, type CandidateKind, type CommitReceipt, type CommitSelection, type CommittedItem,
 } from "../../storage/ingest-batch-ledger.ts";
 
+/** Process-local registry of runIds with an active commit on a shared ledger handle (clears on process restart). */
+const activeCommitRunIdsByLedger = new WeakMap<IngestBatchLedger, Set<string>>();
+
 type Awaitable<T> = T | Promise<T>;
 type WriteResult = Omit<CommittedItem, "kind">;
 interface CurrentMeta { lastModifiedBy: string; contentSha256?: string }
@@ -148,18 +151,36 @@ export class IngestBatchService {
     const key = JSON.stringify([runId, token]);
     const pending = this.pending.get(key);
     if (pending) return pending;
+    let active = activeCommitRunIdsByLedger.get(this.ledger);
+    if (!active) { active = new Set<string>(); activeCommitRunIdsByLedger.set(this.ledger, active); }
+    active.add(runId);
     const submission = this.submitBatch(runId, token, opts.expectedSelection);
     this.pending.set(key, submission);
-    try { return await submission; } finally { this.pending.delete(key); }
+    try { return await submission; } finally {
+      this.pending.delete(key);
+      active.delete(runId);
+      if (active.size === 0) activeCommitRunIdsByLedger.delete(this.ledger);
+    }
+  }
+
+  /** True only when an in-process commit promise for this run is still executing right now. */
+  hasActiveCommit(runId: string): boolean {
+    return activeCommitRunIdsByLedger.get(this.ledger)?.has(runId) === true;
   }
 
   private async submitBatch(runId: string, batchToken: string, expected?: CommitSelection) {
     const start = this.ledger.beginCommit(runId, batchToken, expected);
     if (!start.ok) return start;
     if (start.replay) return this.result(runId, batchToken, start.receipt);
-    await this.submitKind(runId, batchToken, "material", start.material);
-    await this.submitKind(runId, batchToken, "memory", start.memory);
-    return this.result(runId, batchToken, this.ledger.finishCommit(runId, batchToken));
+    try {
+      await this.submitKind(runId, batchToken, "material", start.material);
+      await this.submitKind(runId, batchToken, "memory", start.memory);
+      return this.result(runId, batchToken, this.ledger.finishCommit(runId, batchToken));
+    } catch (error) {
+      // Never leave a stale 'committing' reservation behind after an unexpected local failure.
+      this.ledger.releaseStaleCommit(runId, batchToken);
+      throw error;
+    }
   }
 
   async revokeBatch(runId: string, opts: { batchToken: string; actor: string; reason?: string }) {

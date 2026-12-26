@@ -461,3 +461,53 @@ describe("K8 revoke vaultMeta cleanup ordering", () => {
     expect(clear).toHaveBeenCalledWith("ref-m2");
   });
 });
+
+describe("K8 DirectoryCommit crash reservation recovery", () => {
+  it("DirectoryCommit orphaned committing recovery allows retry of only uncommitted items and still blocks live concurrent commit", async () => {
+    const { DirectoryCommit } = await import("../src/app/onboarding/directory-commit.ts");
+    const notes = [
+      { id: "dn1", title: "笔记一", content: "正文一", tags: ["笔记"], sourceFile: "a.md" },
+      { id: "dn2", title: "笔记二", content: "正文二", tags: ["笔记"], sourceFile: "b.md" },
+    ];
+    const row = { run_id: "dc-rec-1", status: "ready_for_confirm", directory_name: "初建夹", notes_json: JSON.stringify(notes), memory_json: "[]", import_batch_id: null } as never;
+    const vaultMeta = { prefill: () => true, clear: () => {}, invalidateChanged: () => 0 };
+    const actor = { actor: "human:owner", onBehalfOf: "human:owner", recordedBy: "test", delegationRef: "test/commit" };
+
+    // First attempt only produces receipt for dn1 -> dn1 durably committed, dn2 not committed
+    const firstCalls: string[][] = [];
+    const dc1 = new DirectoryCommit(db, { vaultMeta, commitMaterial: async (items) => {
+      firstCalls.push(items.map(i => i.candidateId));
+      return items.slice(0, 1).map(i => ({ candidateId: i.candidateId, committedRefId: "ref-" + i.candidateId, contentSha256: "sha-" + i.candidateId }));
+    } });
+    const r1 = await dc1.confirm(row, ["dn1", "dn2"], [], actor);
+    expect(r1.importedDocsCount).toBe(1);
+
+    // Simulate abrupt process crash leaving 'committing' stuck in DB (new instance = restarted process)
+    db.prepare("UPDATE sf_ingest_batch_runs SET status='committing', commit_batch_token='dead-process-token' WHERE run_id=?").run("dc-rec-1");
+    const secondCalls: string[][] = [];
+    const dc2 = new DirectoryCommit(db, { vaultMeta, commitMaterial: async (items) => {
+      secondCalls.push(items.map(i => i.candidateId));
+      return items.map(i => ({ candidateId: i.candidateId, committedRefId: "ref-" + i.candidateId, contentSha256: "sha-" + i.candidateId }));
+    } });
+    const r2 = await dc2.confirm(row, ["dn1", "dn2"], [], actor);
+    expect(r2.ok).toBe(true);
+    expect(r2.importedDocsCount).toBe(2);
+    expect(secondCalls).toEqual([["dn2"]]); // already-committed dn1 never re-submitted!
+
+    // Genuine concurrent in-flight commit must still be rejected with 409 COMMIT_IN_PROGRESS
+    let releaseHang!: () => void;
+    const hang = new Promise<void>(resolve => { releaseHang = resolve; });
+    const notesB = [{ id: "dnB", title: "在途", content: "在途正文", tags: ["笔记"], sourceFile: "c.md" }];
+    const rowB = { run_id: "dc-live-2", status: "ready_for_confirm", directory_name: "初建夹2", notes_json: JSON.stringify(notesB), memory_json: "[]", import_batch_id: null } as never;
+    const dc3 = new DirectoryCommit(db, { vaultMeta, commitMaterial: async (items) => {
+      await hang;
+      return items.map(i => ({ candidateId: i.candidateId, committedRefId: "ref-" + i.candidateId, contentSha256: "s" }));
+    } });
+    const pFirst = dc3.confirm(rowB, ["dnB"], [], actor);
+    await new Promise(r => setTimeout(r, 50));
+    await expect(dc3.confirm(rowB, ["dnB"], [], actor)).rejects.toMatchObject({ code: "COMMIT_IN_PROGRESS", status: 409 });
+    releaseHang();
+    const liveDone = await pFirst;
+    expect(liveDone.ok).toBe(true);
+  });
+});
