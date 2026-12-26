@@ -220,7 +220,7 @@ describe("指南卡与重复挂载（O3/Y1）", () => {
     dispose();
   });
 
-  it("连续两次 applySidebarRail 同 ctx 不重复注册不抛错，先释放一个不拆样式与槽位", () => {
+  it("连续两次 applySidebarRail 同 ctx 不重复注册不抛错，先释放一个不拆样式与槽位，第三次重新正常挂载", () => {
     const unreg = vi.fn();
     const seen = new Set<string>();
     const register = vi.fn((options: Record<string, unknown>) => {
@@ -243,6 +243,14 @@ describe("指南卡与重复挂载（O3/Y1）", () => {
     expect(unreg).toHaveBeenCalledTimes(3);
     expect(document.querySelector("style[data-superfish-siderail]")).toBeNull();
     expect(() => { first(); second(); }).not.toThrow();
+    seen.clear();
+    const third = applySidebarRail(ctx as never, { client: mocks() as unknown as RailClient });
+    expect(inject).toHaveBeenCalledTimes(6);
+    expect(register).toHaveBeenCalledTimes(6);
+    expect(document.querySelector("style[data-superfish-siderail]")).not.toBeNull();
+    third();
+    expect(document.querySelector("style[data-superfish-siderail]")).toBeNull();
+    expect(unreg).toHaveBeenCalledTimes(6);
   });
 });
 
@@ -257,23 +265,33 @@ describe("发送状态与跨段引用篮（Y2/Y3）", () => {
     expect(screen.getByText(/已提交排队中/)).toBeTruthy();
   });
 
-  it("便签卡片与成果版本各有真实可用的加入引用篮按钮", async () => {
-    const version = { deliveryId: "d1", versionLabel: "v1", title: "方案稿", kind: "document", uri: "", summary: "摘要", createdAt: TS, previewKind: "text" };
-    const outcome = { outcomeId: "o1", name: "成果甲", status: "review", updatedAt: TS, versions: [version] };
-    const { store } = await setup({ listOutcomes: vi.fn(async () => ({ items: [outcome], total: 1, filter: "review" })) });
+  it("便签「加入引用篮」走完整投递：deliverBasket items 的 refId === note.noteId", async () => {
+    const n = note({ noteId: "note_test_1", title: "测试便签", body: "便签正文" });
+    const { m, store } = await setup({ listNotes: vi.fn(async () => ({ items: [n], total: 1 })) });
     render(<SidebarRailView store={store} />);
     fireEvent.click(tab("便签"));
-    fireEvent.click(within(screen.getByLabelText("便签-n1")).getByRole("button", { name: "加入引用篮" }));
-    expect(store.getState().basket.items).toEqual(expect.arrayContaining([
-      expect.objectContaining({ kind: "note", refId: "n1" }),
-    ]));
-    expect(screen.getAllByText("已加入引用篮").length).toBeGreaterThan(0);
+    fireEvent.click(within(screen.getByLabelText("便签-note_test_1")).getByRole("button", { name: "加入引用篮" }));
+    expect(store.getState().basket.items[0]).toMatchObject({ kind: "note", refId: "note_test_1" });
+    fireEvent.click(screen.getByRole("button", { name: "确认投递" }));
+    await waitFor(() => expect(m.deliverBasket).toHaveBeenCalledTimes(1));
+    const sent = m.deliverBasket.mock.calls[0]?.[0] as { items: Array<{ kind: string; refId?: string }> };
+    expect(sent.items).toEqual(expect.arrayContaining([expect.objectContaining({ kind: "note", refId: "note_test_1" })]));
+  });
+
+  it("成果「加入引用篮」走完整投递：deliverBasket items 的 refId === outcomeId（out_...）", async () => {
+    const version = { deliveryId: "od_test_1", versionLabel: "v1", title: "方案稿", kind: "document", uri: "", summary: "摘要", createdAt: TS, previewKind: "text" };
+    const outcome = { outcomeId: "out_test_1", name: "成果甲", status: "review", updatedAt: TS, versions: [version] };
+    const { m, store } = await setup({ listOutcomes: vi.fn(async () => ({ items: [outcome], total: 1, filter: "review" })) });
+    render(<SidebarRailView store={store} />);
     fireEvent.click(tab("成果"));
-    const card = await screen.findByLabelText("成果-o1");
+    const card = await screen.findByLabelText("成果-out_test_1");
     fireEvent.click(within(card).getByRole("button", { name: "加入引用篮" }));
-    expect(store.getState().basket.items).toEqual(expect.arrayContaining([
-      expect.objectContaining({ kind: "outcome", refId: "d1", label: "方案稿" }),
-    ]));
+    expect(store.getState().basket.items[0]).toMatchObject({ kind: "outcome", refId: "out_test_1" });
+    fireEvent.click(screen.getByRole("button", { name: "确认投递" }));
+    await waitFor(() => expect(m.deliverBasket).toHaveBeenCalledTimes(1));
+    const sent = m.deliverBasket.mock.calls[0]?.[0] as { items: Array<{ kind: string; refId?: string }> };
+    expect(sent.items).toEqual(expect.arrayContaining([expect.objectContaining({ kind: "outcome", refId: "out_test_1" })]));
+    expect(sent.items[0]?.refId).not.toBe("od_test_1");
   });
 });
 

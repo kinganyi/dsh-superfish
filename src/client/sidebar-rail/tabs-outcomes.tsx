@@ -22,7 +22,7 @@ export function anchorText(anchor: unknown): string {
   return "已标注位置";
 }
 
-function OutcomeVersion({ version, store, state }: { version: RailOutcomeVersionItem } & PaneProps) {
+function OutcomeVersion({ version, outcomeId, store, state }: { version: RailOutcomeVersionItem; outcomeId: string } & PaneProps) {
   const [imageFailed, setImageFailed] = useState(false);
   const snapshot = state.outcomes.snapshots[version.deliveryId];
   const streamUrl = buildSnapshotStreamUrl(version.deliveryId);
@@ -53,7 +53,7 @@ function OutcomeVersion({ version, store, state }: { version: RailOutcomeVersion
         <span className="sfr-muted">原件：{version.uri || "未提供"}</span>
       )}
       <div className="sfr-actions">
-        <button type="button" onClick={() => store.addToBasket({ kind: "outcome", refId: version.deliveryId, label: version.title || version.versionLabel, text: version.summary })}>加入引用篮</button>
+        <button type="button" onClick={() => store.addToBasket({ kind: "outcome", refId: outcomeId, label: version.title || version.versionLabel, text: version.summary })}>加入引用篮</button>
         <button type="button" onClick={() => void store.loadSnapshot(version.deliveryId)}>展开快照与批注</button>
       </div>
       {snapshot?.loading && <p className="sfr-state">正在读取快照与批注…</p>}
@@ -104,7 +104,7 @@ function OutcomeCard({ item, store, state }: { item: RailOutcomeItem } & PanePro
           {item.versions.map(v => <option key={v.deliveryId} value={v.deliveryId}>{v.versionLabel} · {v.title}</option>)}
         </select>
       )}
-      {version ? <OutcomeVersion key={version.deliveryId} version={version} store={store} state={state} /> : <p className="sfr-state">还没有版本。</p>}
+      {version ? <OutcomeVersion key={version.deliveryId} version={version} outcomeId={item.outcomeId} store={store} state={state} /> : <p className="sfr-state">还没有版本。</p>}
     </article>
   );
 }

@@ -148,12 +148,20 @@ export function applySidebarRail(ctx: SidebarRailContext, options: SidebarRailOp
     return <span>SuperFish{pending > 0 ? ` ${pending}` : ""}</span>;
   }
   type GuideTabActions = { openTab?: (kind: string, options?: { replaceTab?: boolean }) => void; close?: () => void };
-  function RailGuideEntry(props: { useTabInfo?: () => { tab?: { actions?: GuideTabActions } } }): ReactNode {
-    const state = useSyncExternalStore(store.subscribe, store.getState, store.getState);
-    const tabInfo = typeof props.useTabInfo === "function" ? props.useTabInfo() : undefined;
-    const pending = state.inbox?.pendingCount ?? state.context?.pendingCount ?? 0;
+  type GuideEntryProps = { useTabInfo?: () => { tab?: { actions?: GuideTabActions } } };
+  function GuideCardButton({ pending, onClick }: { pending: number; onClick: () => void }): ReactNode {
+    return (
+      <button type="button" onClick={onClick} style={{ display: "flex", alignItems: "center", gap: 8, width: "100%", fontSize: 15 }}>
+        <svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12a8 8 0 1 1 16 0 8 8 0 0 1-16 0Zm4-1h8M8 15h5" fill="none" stroke="currentColor" strokeWidth="2" /></svg>
+        <span>SuperFish 项目助手</span>
+        {pending > 0 && <span className="sfr-badge">{pending}</span>}
+      </button>
+    );
+  }
+  function RailGuideEntryBody(props: GuideEntryProps & { useTabInfo: () => { tab?: { actions?: GuideTabActions } }; pending: number }): ReactNode {
+    const tabInfo = props.useTabInfo();
+    const actions = tabInfo?.tab?.actions;
     const pick = (): void => {
-      const actions = tabInfo?.tab?.actions;
       if (typeof actions?.openTab === "function") {
         actions.openTab(SIDEBAR_RAIL_TAB_KIND, { replaceTab: true });
         return;
@@ -161,13 +169,17 @@ export function applySidebarRail(ctx: SidebarRailContext, options: SidebarRailOp
       openRailTab();
       try { actions?.close?.(); } catch { /* optional owner prop */ }
     };
-    return (
-      <button type="button" onClick={pick} style={{ display: "flex", alignItems: "center", gap: 8, width: "100%", fontSize: 15 }}>
-        <svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12a8 8 0 1 1 16 0 8 8 0 0 1-16 0Zm4-1h8M8 15h5" fill="none" stroke="currentColor" strokeWidth="2" /></svg>
-        <span>SuperFish 项目助手</span>
-        {pending > 0 && <span className="sfr-badge">{pending}</span>}
-      </button>
-    );
+    return <GuideCardButton pending={props.pending} onClick={pick} />;
+  }
+  function RailGuideEntryFallback({ pending }: { pending: number }): ReactNode {
+    return <GuideCardButton pending={pending} onClick={openRailTab} />;
+  }
+  function RailGuideEntry(props: GuideEntryProps): ReactNode {
+    const state = useSyncExternalStore(store.subscribe, store.getState, store.getState);
+    const pending = state.inbox?.pendingCount ?? state.context?.pendingCount ?? 0;
+    return typeof props.useTabInfo === "function"
+      ? <RailGuideEntryBody useTabInfo={props.useTabInfo} pending={pending} />
+      : <RailGuideEntryFallback pending={pending} />;
   }
 
   const registerSlot = (name: string, slotOptions: Record<string, unknown>, component: unknown): void => {
