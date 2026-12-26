@@ -3,7 +3,7 @@
  * DSH right-sidebar slots (guide entry, pane tab, pane tab title) for this plugin.
  */
 import { useSyncExternalStore, type ReactNode } from "react";
-import { createRailClient, findRailSessionUidByHostSession, type RailClient } from "./client.ts";
+import { createRailClient, findRailSessionUidByHostSession, listBoundRailSessions, type RailClient, type RailSessionOption } from "./client.ts";
 import { createSidebarRailStore } from "./store.ts";
 import type { SidebarRailStore } from "./store-types.ts";
 import { ensureSidebarRailStyle } from "./styles.ts";
@@ -49,6 +49,8 @@ export interface SidebarRailOptions {
   getSessionUid?: () => string | null;
   /** Map a host session id to a rail sessionUid when GET /context returns 404. */
   resolveSessionUid?: (candidate: string) => Promise<string | null>;
+  /** 可选：已绑定项目会话的可选列表读取器（缺省走真实 listBoundRailSessions）。 */
+  listSessionOptions?: () => Promise<RailSessionOption[]>;
   /** Optional callback for the note card's "放进输入框" button (not shown when omitted). */
   insertDraft?: (text: string) => void;
   apiBaseUrl?: string;
@@ -103,6 +105,8 @@ export function applySidebarRail(ctx: SidebarRailContext, options: SidebarRailOp
       findRailSessionUidByHostSession(candidate, { apiBaseUrl: apiBase, fetchImpl: options.fetchImpl })),
   });
   const getSessionUid = options.getSessionUid ?? defaultGetSessionUid(ctx);
+  const listSessionOptions = options.listSessionOptions
+    ?? (() => listBoundRailSessions({ apiBaseUrl: apiBase, fetchImpl: options.fetchImpl }));
 
   const disposers: Array<() => void> = [];
   const remember = (disposer: unknown): void => {
@@ -140,7 +144,8 @@ export function applySidebarRail(ctx: SidebarRailContext, options: SidebarRailOp
   };
 
   function RailTabBody(props: { sessionId?: unknown }): ReactNode {
-    return <SidebarRailView store={store} sessionCandidate={candidateFor(props.sessionId)} insertDraft={options.insertDraft} />;
+    return <SidebarRailView store={store} sessionCandidate={candidateFor(props.sessionId)} insertDraft={options.insertDraft}
+      listSessionOptions={listSessionOptions} />;
   }
   function RailTabTitle(): ReactNode {
     const state = useSyncExternalStore(store.subscribe, store.getState, store.getState);
@@ -205,8 +210,8 @@ export function applySidebarRail(ctx: SidebarRailContext, options: SidebarRailOp
   return release;
 }
 
-export { createRailClient, buildSnapshotStreamUrl, findRailSessionUidByHostSession, RailRequestError } from "./client.ts";
-export type { RailClient, RailClientOptions, RailArtifactAnnotation, RailArtifactSnapshotView, RailSeatOption } from "./client.ts";
+export { createRailClient, buildSnapshotStreamUrl, findRailSessionUidByHostSession, listBoundRailSessions, RailRequestError } from "./client.ts";
+export type { RailClient, RailClientOptions, RailArtifactAnnotation, RailArtifactSnapshotView, RailSeatOption, RailSessionOption } from "./client.ts";
 export { createSidebarRailStore } from "./store.ts";
 export type { SidebarRailStore, SidebarRailStoreOptions } from "./store-types.ts";
 export { createInitialRailState } from "./state.ts";

@@ -2,6 +2,7 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { SidebarRailStore } from "./store-types.ts";
 import type { SidebarRailState } from "./state.ts";
+import type { RailSessionOption } from "./client.ts";
 import { InboxPane, MaterialsPane } from "./tabs-inbox-materials.tsx";
 import { OutcomesPane } from "./tabs-outcomes.tsx";
 import { NotesPane } from "./notes-pane.tsx";
@@ -12,6 +13,8 @@ export interface SidebarRailViewProps {
   /** Host session id (DSH slot sessionId) used once to resolve into a rail sessionUid. */
   sessionCandidate?: string | null;
   insertDraft?: (text: string) => void;
+  /** 已绑定项目会话的可选列表读取器（applySidebarRail 缺省注入真实接口；单测可直接注入）。 */
+  listSessionOptions?: () => Promise<RailSessionOption[]>;
 }
 
 const TABS: Array<{ key: SidebarRailState["viewTab"]; label: string }> = [
@@ -19,19 +22,81 @@ const TABS: Array<{ key: SidebarRailState["viewTab"]; label: string }> = [
   { key: "outcomes", label: "成果" }, { key: "notes", label: "便签" },
 ];
 
-function SessionGate({ store, state }: { store: SidebarRailStore; state: SidebarRailState }) {
+function sessionOptionLabel(option: RailSessionOption): string {
+  return `${option.projectName} · ${option.title || "未命名会话"}${option.botName ? `（${option.botName}）` : ""}`;
+}
+
+function SessionGate({
+  store,
+  state,
+  listSessionOptions,
+}: {
+  store: SidebarRailStore;
+  state: SidebarRailState;
+  listSessionOptions?: () => Promise<RailSessionOption[]>;
+}) {
   const [value, setValue] = useState("");
+  const [selectedUid, setSelectedUid] = useState("");
+  const [options, setOptions] = useState<RailSessionOption[]>([]);
+  const [optionsLoading, setOptionsLoading] = useState(false);
+  const [optionsError, setOptionsError] = useState<string | null>(null);
+  const [reloadToken, setReloadToken] = useState(0);
+
+  useEffect(() => {
+    if (!listSessionOptions) return;
+    let active = true;
+    setOptionsLoading(true);
+    setOptionsError(null);
+    void listSessionOptions().then(
+      rows => {
+        if (!active) return;
+        setOptions(Array.isArray(rows) ? rows : []);
+        setOptionsLoading(false);
+      },
+      (error: unknown) => {
+        if (!active) return;
+        setOptionsLoading(false);
+        setOptionsError(error instanceof Error && error.message ? error.message : "读取可选会话失败，请稍后重试");
+      },
+    );
+    return () => { active = false; };
+  }, [listSessionOptions, reloadToken]);
+
   return (
     <div className="sfr-card sfr-session-gate">
-      <p>请先进入一个已绑定的会话，或在上方选择要查看的会话</p>
+      <p>选择一个已加入项目的会话，查看它的伙伴、待办、资料、成果和便签</p>
       <div className="sfr-row">
-        <input aria-label="会话 UID" placeholder="输入会话的 UID" value={value}
-          onChange={event => setValue(event.target.value)}
-          onKeyDown={event => { if (event.key === "Enter" && value.trim()) void store.setSessionUid(value); }} />
-        <button type="button" onClick={() => void store.setSessionUid(value)}>查看这个会话</button>
+        <select aria-label="选择要查看的会话" value={selectedUid}
+          onChange={event => setSelectedUid(event.target.value)}>
+          <option value="">请选择要查看的会话</option>
+          {options.map(option => (
+            <option key={option.sessionUid} value={option.sessionUid}>{sessionOptionLabel(option)}</option>
+          ))}
+        </select>
+        <button type="button" disabled={!selectedUid}
+          onClick={() => void store.setSessionUid(selectedUid)}>打开这个会话</button>
       </div>
+      {optionsLoading && <p className="sfr-state">正在读取可选会话…</p>}
+      {optionsError && (
+        <div className="sfr-row">
+          <p className="sfr-error">读取可选会话失败：{optionsError}</p>
+          <button type="button" onClick={() => setReloadToken(token => token + 1)}>重新读取</button>
+        </div>
+      )}
+      {!optionsLoading && !optionsError && options.length === 0 && (
+        <p className="sfr-state">暂无已绑定项目的会话可选</p>
+      )}
       {state.contextLoading && <p className="sfr-state">正在读取会话上下文…</p>}
       {state.contextError && <p className="sfr-error">{state.contextError}</p>}
+      <details className="sfr-uid-fallback">
+        <summary>按会话编号查找</summary>
+        <div className="sfr-row">
+          <input aria-label="会话 UID" placeholder="输入会话的 UID" value={value}
+            onChange={event => setValue(event.target.value)}
+            onKeyDown={event => { if (event.key === "Enter" && value.trim()) void store.setSessionUid(value); }} />
+          <button type="button" onClick={() => void store.setSessionUid(value)}>查看这个会话</button>
+        </div>
+      </details>
     </div>
   );
 }
@@ -103,14 +168,14 @@ export function PartnerCard({ store, state }: { store: SidebarRailStore; state: 
   );
 }
 
-export function SidebarRailView({ store, sessionCandidate, insertDraft }: SidebarRailViewProps) {
+export function SidebarRailView({ store, sessionCandidate, insertDraft, listSessionOptions }: SidebarRailViewProps) {
   const state = useSyncExternalStore(store.subscribe, store.getState, store.getState);
   const appliedCandidate = useRef<string | null>(null);
   useEffect(() => {
     const candidate = sessionCandidate ?? null;
     if (!candidate || appliedCandidate.current === candidate) return;
     appliedCandidate.current = candidate;
-    if (candidate !== state.sessionUid) void store.setSessionUid(candidate);
+    if (candidate !== state.sessionUid) void store.setSessionUid(candidate, { autoCandidate: true });
   }, [store, sessionCandidate, state.sessionUid]);
 
   const pending = state.inbox?.pendingCount ?? state.context?.pendingCount ?? 0;
@@ -122,7 +187,7 @@ export function SidebarRailView({ store, sessionCandidate, insertDraft }: Sideba
         <h2 className="sfr-title">SuperFish 项目助手</h2>
         {state.context && <span className="sfr-muted">{state.context.sessionTitle} · {state.context.projectName ?? "未归属项目"}</span>}
       </div>
-      {!ready && <SessionGate store={store} state={state} />}
+      {!ready && <SessionGate store={store} state={state} listSessionOptions={listSessionOptions} />}
       {ready && (
         <>
           <PartnerCard store={store} state={state} />

@@ -15,17 +15,27 @@ import { SpectateRowButton, type SpectateRowOwnerProps } from './RowAction.tsx';
 import { SpectateOverlayHost } from './SpectateWindows.tsx';
 import type { SpectateApplyOptions, SpectateClientContext, SpectateSessionsLike } from './types.ts';
 
-/** 读最新会话服务：优先 ctx.sessions，兼容 ctx.get('sessions') 回退。不得缓存旧值。 */
-function resolveSessions(ctx: SpectateClientContext): SpectateSessionsLike | undefined {
-  try {
-    const direct = ctx.sessions;
-    if (direct && typeof (direct as { retain?: unknown }).retain === 'function') return direct;
-    if (typeof ctx.get === 'function') {
+/**
+ * 读最新会话服务：优先 ctx.get('sessions')（Cordis 的 ReflectService.get 不需要 inject 声明），
+ * 兼容 ctx.sessions 直接属性作为后备。两条路径各自独立的 try/catch：
+ * Cordis 的 Context Proxy 对未声明 inject 的 ctx.sessions 属性访问会同步抛
+ * `cannot get property "sessions" without inject`，绝不能让它挡住 ctx.get('sessions')。
+ * 不得缓存旧值。
+ */
+export function resolveSessions(ctx: SpectateClientContext): SpectateSessionsLike | undefined {
+  if (typeof ctx.get === 'function') {
+    try {
       const candidate = ctx.get('sessions');
       if (candidate && typeof (candidate as { retain?: unknown }).retain === 'function') {
         return candidate as SpectateSessionsLike;
       }
+    } catch {
+      // ctx.get may throw when the host has no such service; fall through to the direct property.
     }
+  }
+  try {
+    const direct = ctx.sessions;
+    if (direct && typeof (direct as { retain?: unknown }).retain === 'function') return direct;
   } catch {
     // Optional service lookup must never block slot registration.
   }
