@@ -28,6 +28,11 @@ export const sidebarRailCss = `
 .sfr-card { border:1px solid #cbd5df; border-radius:8px; padding:10px; background:Canvas; display:flex; flex-direction:column; gap:8px; }
 .sfr-row { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
 .sfr-grow { flex:1 1 auto; min-width:0; }
+.sfr-session-gate { gap:8px; }
+.sfr-session-gate p, .sfr-session-gate select, .sfr-session-gate input, .sfr-session-gate button, .sfr-session-gate summary { font-size:15px; }
+.sfr-session-gate summary { cursor:pointer; }
+.sfr-uid-fallback { display:flex; flex-direction:column; gap:8px; }
+.sfr-uid-fallback summary { font-size:15px; cursor:pointer; }
 .sfr-state { padding:10px; border:1px dashed #9aa8b5; border-radius:6px; color:#45515d; }
 .sfr-error { padding:8px 10px; border:1px solid #d08a8a; border-radius:6px; background:#fdf0f0; color:#8a1f1f; }
 .sfr-notice { padding:6px 10px; border:1px solid #9db7d8; border-radius:6px; background:#eef4fb; }

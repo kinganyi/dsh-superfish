@@ -56,6 +56,16 @@ export interface RailSeatOption {
   readonly hostSessionId?: string | null;
 }
 
+/** One selectable bound session for the sidebar rail session picker. */
+export interface RailSessionOption {
+  readonly sessionUid: string;
+  readonly hostSessionId: string;
+  readonly title: string;
+  readonly botName: string | null;
+  readonly projectId: string;
+  readonly projectName: string;
+}
+
 export interface RailClient {
   getContext(sessionUid: string): Promise<RailContextDto>;
   getContextReceipt(sessionUid: string): Promise<RailContextReceipt>;
@@ -227,4 +237,57 @@ export async function findRailSessionUidByHostSession(
     return null;
   }
   return null;
+}
+
+function sessionRowsOf(value: unknown): unknown[] {
+  if (Array.isArray(value)) return value;
+  const items = value !== null && typeof value === "object" ? (value as { items?: unknown }).items : undefined;
+  return Array.isArray(items) ? items : [];
+}
+
+/**
+ * List every bound session of every non-archived project for the sidebar rail picker.
+ * Uses the real n1 project endpoints: GET /n1/projects then GET /n1/projects/:id/sessions.
+ * A single project read failure is skipped so it cannot blank the whole list.
+ * Duplicate sessionUid rows are kept once (first occurrence wins).
+ */
+export async function listBoundRailSessions(
+  options: { apiBaseUrl?: string; fetchImpl?: typeof fetch } = {},
+): Promise<RailSessionOption[]> {
+  const apiBase = (options.apiBaseUrl ?? "/superfish/api").replace(/\/+$/, "");
+  const fetchImpl: typeof fetch = options.fetchImpl ?? fetch;
+  const projects = await readApiData<unknown>(fetchImpl, `${apiBase}/n1/projects`);
+  const list = sessionRowsOf(projects);
+  const result: RailSessionOption[] = [];
+  const seen = new Set<string>();
+  for (const project of list) {
+    if (project === null || typeof project !== "object") continue;
+    const summary = project as { id?: unknown; name?: unknown; archived?: unknown };
+    if (summary.archived === true) continue;
+    const projectId = typeof summary.id === "string" ? summary.id : "";
+    if (!projectId) continue;
+    const projectName = typeof summary.name === "string" ? summary.name : "";
+    try {
+      const rows = await readApiData<unknown>(fetchImpl, `${apiBase}/n1/projects/${encodeURIComponent(projectId)}/sessions`);
+      for (const row of sessionRowsOf(rows)) {
+        if (row === null || typeof row !== "object") continue;
+        const binding = row as { sessionUid?: unknown; hostSessionId?: unknown; name?: unknown; botName?: unknown };
+        if (typeof binding.sessionUid !== "string" || !binding.sessionUid) continue;
+        if (seen.has(binding.sessionUid)) continue;
+        seen.add(binding.sessionUid);
+        result.push({
+          sessionUid: binding.sessionUid,
+          hostSessionId: typeof binding.hostSessionId === "string" ? binding.hostSessionId : "",
+          // GET /n1/projects/:id/sessions returns N1SessionBinding rows whose title field is `name`.
+          title: typeof binding.name === "string" ? binding.name : "",
+          botName: typeof binding.botName === "string" ? binding.botName : null,
+          projectId,
+          projectName,
+        });
+      }
+    } catch {
+      // Skip this project's unreadable session list; other projects stay selectable.
+    }
+  }
+  return result;
 }

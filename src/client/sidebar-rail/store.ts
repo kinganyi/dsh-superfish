@@ -15,7 +15,7 @@ export function createSidebarRailStore(client: RailClient, options: SidebarRailS
   const epochs = createEpochKeeper(() => state.sessionUid);
   const notesActions = createNotesActions({ client, getState: () => state, set, uuid, epochs });
 
-  async function loadContext(): Promise<void> {
+  async function loadContext(autoCandidate = false): Promise<void> {
     const uid = state.sessionUid;
     if (!uid) return;
     const t = epochs.begin("context");
@@ -30,9 +30,14 @@ export function createSidebarRailStore(client: RailClient, options: SidebarRailS
         let mapped: string | null = null;
         try { mapped = await options.resolveSessionUid(uid); } catch { mapped = null; }
         if (!epochs.alive("context", t)) return;
-        if (mapped && mapped !== uid) { set({ sessionUid: mapped }); return loadContext(); }
+        if (mapped && mapped !== uid) { set({ sessionUid: mapped }); return loadContext(autoCandidate); }
       }
       if (!epochs.alive("context", t)) return;
+      if (autoCandidate && statusOf(error) === 404) {
+        // 首页自动探测拿到的宿主会话号不属于任何项目：回到未选会话的中性空态，不亮红错。
+        set({ sessionUid: null, context: null, contextLoading: false, contextError: null });
+        return;
+      }
       set({ contextLoading: false, contextError: messageOf(error) });
     }
   }
@@ -73,21 +78,21 @@ export function createSidebarRailStore(client: RailClient, options: SidebarRailS
     } catch (error) { if (epochs.alive("functions", t)) set({ functionsLoading: false, functionsError: messageOf(error) }); }
   }
 
-  async function refreshAll(): Promise<void> {
+  async function refreshAll(autoCandidate = false): Promise<void> {
     const t = epochs.begin("refresh");
-    await loadContext();
+    await loadContext(autoCandidate);
     if (!epochs.aliveSession(t) || !state.context) return;
     await Promise.all([loadInbox(), loadOutcomes(), notesActions.loadNotes(), loadFunctions()]);
   }
 
-  async function setSessionUid(next: string | null): Promise<void> {
+  async function setSessionUid(next: string | null, setOptions?: { autoCandidate?: boolean }): Promise<void> {
     const trimmed = typeof next === "string" ? next.trim() : "";
     epochs.bumpSession();
     if (!trimmed) { state = createInitialRailState(); notify(); return; }
     const keepTab = state.viewTab;
     state = { ...createInitialRailState(), viewTab: keepTab, sessionUid: trimmed };
     notify();
-    await refreshAll();
+    await refreshAll(setOptions?.autoCandidate === true);
   }
 
   function setViewTab(tab: SidebarRailState["viewTab"]): void {

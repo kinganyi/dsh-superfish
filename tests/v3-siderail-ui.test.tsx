@@ -188,11 +188,11 @@ describe("会话重绑（O2）", () => {
     const spy = vi.spyOn(store, "setSessionUid");
     const view = render(<SidebarRailView store={store} sessionCandidate="host-A" />);
     await waitFor(() => expect(store.getState().context?.sessionTitle).toBe("会话A"));
-    expect(spy).toHaveBeenCalledWith("host-A");
+    expect(spy).toHaveBeenCalledWith("host-A", { autoCandidate: true });
     spy.mockClear();
     view.rerender(<SidebarRailView store={store} sessionCandidate="host-B" />);
     await waitFor(() => expect(store.getState().context?.sessionTitle).toBe("会话B"));
-    expect(spy).toHaveBeenCalledWith("host-B");
+    expect(spy).toHaveBeenCalledWith("host-B", { autoCandidate: true });
     expect(m.listInbox).toHaveBeenCalledWith("uB", "session");
     expect(store.getState().sessionUid).toBe("uB");
   });

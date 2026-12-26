@@ -15,9 +15,9 @@ export interface SidebarRailStore {
   getState(): SidebarRailState;
   subscribe(listener: () => void): () => void;
   setViewTab(tab: SidebarRailState["viewTab"]): void;
-  setSessionUid(sessionUid: string | null): Promise<void>;
-  refreshAll(): Promise<void>;
-  loadContext(): Promise<void>;
+  setSessionUid(sessionUid: string | null, options?: { autoCandidate?: boolean }): Promise<void>;
+  refreshAll(autoCandidate?: boolean): Promise<void>;
+  loadContext(autoCandidate?: boolean): Promise<void>;
   loadContextReceipt(): Promise<void>;
   loadFunctions(): Promise<void>;
   mountFunction(functionId: string): Promise<void>;
