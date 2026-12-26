@@ -15,6 +15,8 @@
  * 已知错误码映射 400/403/409 的固定中文文案，未知异常一律 500 固定文案且不回显 err.message。
  */
 import * as path from "node:path";
+import { existsSync, realpathSync } from "node:fs";
+import { replayMigrations } from "../../app/storage/restore-verification.ts";
 import { BackupRestoreError, type BackupRestoreService, type BackupSource } from "../../storage/backup-restore-service.ts";
 import { PathGovernanceError, type PathGovernanceService, isPathWithinRoot } from "../../storage/path-governance-service.ts";
 
@@ -77,6 +79,7 @@ export const BACKUP_RESTORE_ERROR_SPECS: Readonly<Record<string, ErrorSpec>> = {
   INVALID_DEST_DIR: { status: 400, message: "备份目标目录无效" },
   INVALID_SOURCES: { status: 400, message: "备份来源清单无效" },
   INVALID_SOURCE_PATH: { status: 400, message: "备份来源路径无效" },
+  UNSAFE_ASSET: { status: 409, message: "备份中含敏感文件或不支持的文件名，请先检查" },
   SOURCE_MISSING: { status: 400, message: "备份来源不存在" },
   SNAPSHOT_FAILED: { status: 500, message: "生成数据库快照失败" },
   INTEGRITY_CHECK_FAILED: { status: 409, message: "快照完整性检查未通过" },
@@ -165,7 +168,10 @@ function targetDirAllowedByRegistry(
 function targetDirAllowedByAllowRoots(allowRoots: readonly string[], targetDir: string): boolean {
   const target = path.resolve(targetDir);
   for (const root of allowRoots) {
-    if (isPathWithinRoot(root, target)) return true;
+    if (!isPathWithinRoot(root, target) || !existsSync(root)) continue;
+    let parent = target;
+    while (!existsSync(parent) && parent !== path.dirname(parent)) parent = path.dirname(parent);
+    if (isPathWithinRoot(realpathSync(root), realpathSync(parent))) return true;
   }
   return false;
 }
@@ -234,11 +240,11 @@ export function createBackupRestoreRouter(deps: BackupRestoreRouterDeps): Backup
 
       if (suffix === "/backups" || suffix === "/backups/create") {
         const rawSources = body.sources;
-        if (!Array.isArray(rawSources) || rawSources.length === 0) {
+        if (rawSources !== undefined && (!Array.isArray(rawSources) || rawSources.length === 0)) {
           return errorEnvelope(400, "BAD_REQUEST", "请求参数不完整");
         }
         const sources: BackupSource[] = [];
-        for (const item of rawSources) {
+        for (const item of rawSources ?? []) {
           const source = asRecord(item);
           if (typeof source.kind !== "string" || typeof source.path !== "string") {
             return errorEnvelope(400, "BAD_REQUEST", "请求参数不完整");
@@ -246,8 +252,8 @@ export function createBackupRestoreRouter(deps: BackupRestoreRouterDeps): Backup
           sources.push({ kind: source.kind as BackupSource["kind"], path: source.path });
         }
         const result = await deps.backups.createBackup({
-          sources,
-          destDir: readString(body, "destDir", "dest_dir"),
+          sources: rawSources === undefined ? undefined : sources,
+          destDir: readString(body, "destDir", "dest_dir") || undefined,
           label: typeof body.label === "string" ? body.label : undefined,
           actor: readString(body, "actor"),
           onBehalfOf: readString(body, "onBehalfOf", "on_behalf_of"),
@@ -271,7 +277,7 @@ export function createBackupRestoreRouter(deps: BackupRestoreRouterDeps): Backup
         const allowed = targetDirAllowedByAllowRoots(allowRoots, targetDir)
           || targetDirAllowedByRegistry(deps.paths, targetDir);
         if (!allowed) return errorEnvelope(403, "TARGET_DIR_FORBIDDEN", "目标目录不在允许的备份根目录内");
-        const result = await deps.backups.restoreToSandbox(backupDir, targetDir);
+        const result = await deps.backups.restoreToSandbox(backupDir, targetDir, { replayMigrations });
         if (result.ok) return okEnvelope(result);
         return failFromCode(result.code ?? "RESTORE_FAILED", result);
       }
