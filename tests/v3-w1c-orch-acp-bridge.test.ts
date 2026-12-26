@@ -154,6 +154,38 @@ describe('N1 → K1 commissioned seats with real control migrations', () => {
     expect(new Set(current(id).versions.map(v => v.groupId)).size).toBe(1);
   });
 
+  it('collects the second native seat’s delivery in the same round after the first seat blocks', async () => {
+    const { create, service, sent, current, seats, advance } = await fixture();
+    const { id } = await create('dsh', 'dsh2');
+    advance(250); // Both reminders are overdue, but both leases are still live.
+    await service.handleSessionTurnEnd('dsh', { seq: 10, requestIds: [sent[0]!.requestId], text: '受阻：缺少资料' });
+    expect(current(id)).toMatchObject({ status: 'running', blockReason: null, deliveryCount: 0 });
+    await service.handleSessionTurnEnd('dsh2', { seq: 20, requestIds: [sent[1]!.requestId], text: '交付：乙稿' });
+    const item = current(id);
+    expect(item).toMatchObject({ status: 'review', deliveryCount: 1, versions: [{ bySessionUid: seats.dsh2, uri: '乙稿' }] });
+    expect(item.events.map(e => e.kind)).toEqual(['requirement', 'blocked', 'delivery']);
+  });
+
+  it('ignores an unclosed link from the previous requirement when the new ask blocks', async () => {
+    const { create, service, sent, current, seats, db } = await fixture();
+    const { id } = await create('dsh');
+    await service.pushOutcomeAsk(id, { targetSessionUids: [seats.acp], isRevision: true, text: '换一稿' });
+    expect(db.prepare('SELECT closed_reason FROM sf_n1_execution_links WHERE execution_id=?').get(sent[0]!.executionId))
+      .toMatchObject({ closed_reason: null });
+    expect(service.handleExecutionEvent(evidence(sent[1]!, 'blocked', '缺少原图'))).toBe(true);
+    expect(current(id)).toMatchObject({ status: 'blocked', blockReason: '缺少原图' });
+  });
+
+  it('ignores an unclosed peer at lease expiry while the reporting seat has renewed', async () => {
+    const { create, service, sent, current, advance } = await fixture();
+    const { id } = await create('acp', 'avatar');
+    advance(500);
+    expect(service.handleExecutionEvent(evidence(sent[0]!, 'progress', '正在核对素材'))).toBe(true);
+    advance(500);
+    expect(service.handleExecutionEvent(evidence(sent[0]!, 'blocked', '缺少底图'))).toBe(true);
+    expect(current(id)).toMatchObject({ status: 'blocked', blockReason: '缺少底图' });
+  });
+
   it('accepts two external seats in either callback order and fences old requests and rebinding', async () => {
     const { create, service, pid, seats, sent, current } = await fixture();
     const { id } = await create('acp', 'avatar');

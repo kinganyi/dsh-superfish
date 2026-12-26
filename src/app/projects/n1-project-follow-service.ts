@@ -606,7 +606,7 @@ export class N1ProjectFollowService {
             author, source, redactMetaString(evidence.note, 500));
           if (cursor) bridge!.finish(cursor, 'delivery', delivery);
         } else if (evidence.kind === 'progress' || evidence.kind === 'blocked') {
-          const recorded = this.report(item, author, evidence.kind, evidence.note.slice(0, 1000), source);
+          const recorded = this.report(item, author, evidence.kind, evidence.note.slice(0, 1000), source, author.sessionUid);
           if (cursor && evidence.kind === 'progress') bridge!.advance(cursor, 'progress');
           if (cursor && evidence.kind === 'blocked') bridge!.finish(cursor, 'blocked', recorded);
         } else {

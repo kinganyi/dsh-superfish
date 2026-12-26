@@ -251,12 +251,18 @@ export class N1ExecutionBridge {
     return cursor && cursor.due <= Date.parse(this.now()) ? cursor : null;
   }
 
-  /** True when another seat still has an admitted execution for this outcome. */
+  /** Only a live lease on the latest commission can keep the round open. */
   hasOpenExecutionForOtherSeat(outcomeId: string, sessionUid: string): boolean {
+    // next_check_ms schedules reminders; an overdue reminder does not expire a lease.
     return !!this.db.prepare(`SELECT 1 FROM sf_n1_execution_links l
-      JOIN sf_outcome_events e ON e.event_id=l.event_id
-      WHERE e.outcome_id=? AND l.session_uid<>? AND l.closed_reason IS NULL LIMIT 1`)
-      .get(outcomeId, sessionUid);
+      JOIN sf_orch_steps s ON s.step_id=l.execution_id AND s.attempt=l.attempt
+      JOIN sf_orch_runs k ON k.run_id=s.run_id
+      WHERE l.event_id=(SELECT event_id FROM sf_outcome_events WHERE outcome_id=?
+        AND kind IN ('requirement','ask') ORDER BY rowid DESC LIMIT 1)
+      AND l.session_uid<>? AND l.closed_reason IS NULL
+      AND k.status='running' AND s.status IN ('leased','running')
+      AND s.lease_owner=('n1-bridge:' || json_extract(k.policy_json,'$.route'))
+      AND s.lease_expires_at>? LIMIT 1`).get(outcomeId, sessionUid, this.now());
   }
 
   /** Only trusted adapter callbacks can enter here, never foreground session messages. */
