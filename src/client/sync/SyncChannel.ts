@@ -37,10 +37,10 @@ export interface SyncTopicCacheRule {
 
 /** Topic → existing cache invalidation surface (tag cache + path prefix cache). */
 export const SYNC_TOPIC_CACHE_RULES: Readonly<Record<string, SyncTopicCacheRule>> = Object.freeze({
-  "project.changed": { tags: ["projects"], prefixes: ["/projects", "/overview"] },
+  "project.changed": { tags: ["projects"], prefixes: ["/projects", "/overview", "/sessions", "/key-results"] },
   "delivery.changed": {
     tags: ["outcomes"],
-    prefixes: ["/artifacts", "/artifact-versions", "/annotations", "/materials", "/delivery", "/projects"],
+    prefixes: ["/artifacts", "/artifact-versions", "/annotations", "/materials", "/delivery", "/deliveries", "/outcomes", "/key-results", "/projects"],
   },
   "inbox.changed": { tags: [], prefixes: ["/inbox", "/attention", "/overview"] },
   "ticket.changed": { tags: [], prefixes: ["/tickets", "/questions", "/overview"] },
@@ -68,6 +68,15 @@ export const SYNC_TOPIC_CACHE_RULES: Readonly<Record<string, SyncTopicCacheRule>
   "settings.changed": { tags: ["executor-catalog"], prefixes: ["/settings", "/executors", "/storage", "/backups"] },
   "evolution.changed": { tags: [], prefixes: ["/evolution", "/analysis"] },
   "orchestration.changed": { tags: [], prefixes: ["/orchestration", "/placements"] },
+  // Sidebar-rail writes: the rail store is local (no N3 path cache), but a cross-tab sync
+  // topic must still invalidate any path caches and tag caches that read the same domain.
+  "rail.changed": { tags: ["rail"], prefixes: ["/rail", "/notes", "/inbox", "/tickets", "/attention", "/functions", "/materials"] },
+  "rail.notes.changed": { tags: ["rail"], prefixes: ["/rail", "/notes"] },
+  "rail.note.changed": { tags: ["rail"], prefixes: ["/rail", "/notes"] },
+  "note.changed": { tags: ["rail"], prefixes: ["/rail", "/notes"] },
+  "rail.inbox.changed": { tags: ["rail"], prefixes: ["/rail", "/inbox", "/tickets", "/attention"] },
+  "rail.functions.changed": { tags: ["rail"], prefixes: ["/rail", "/functions", "/bots"] },
+  "rail.materials.changed": { tags: ["rail"], prefixes: ["/rail", "/materials", "/library"] },
 });
 
 export function cacheInvalidationForTopic(topic: string): SyncTopicCacheRule | null {
@@ -419,10 +428,15 @@ export class SyncChannel {
     if (wildcard) for (const listener of [...wildcard]) this.#callListener(listener, event);
   }
 
-  #invalidateTopic(topic: string): void {
+  #invalidateTopic(topic: string, resourceKeys: readonly string[] = []): void {
     const rule = cacheInvalidationForTopic(topic);
     if (!rule) return;
-    if (rule.tags.length > 0) this.#deps.cacheBridge.invalidateTags(rule.tags);
+    const extraTags = new Set<string>();
+    for (const resourceKey of resourceKeys) {
+      for (const tag of this.#resourceTagCandidates(resourceKey)) extraTags.add(tag);
+    }
+    const tags = [...new Set([...rule.tags, ...extraTags])];
+    if (tags.length > 0) this.#deps.cacheBridge.invalidateTags(tags);
     if (rule.prefixes.length > 0) this.#deps.cacheBridge.invalidateByPrefix(rule.prefixes);
   }
 
@@ -437,14 +451,50 @@ export class SyncChannel {
 
   #accept(payload: SyncEventsResponse): void {
     if (payload.reset === true) this.#deps.cacheBridge.invalidateAll();
-    const topics = new Set<string>();
+    const topics = new Map<string, Set<string>>();
     for (const event of payload.events) {
       this.#dispatch(event);
-      topics.add(event.topic);
+      const bucket = topics.get(event.topic) ?? new Set<string>();
+      if (event.resourceKey) bucket.add(event.resourceKey);
+      topics.set(event.topic, bucket);
     }
-    for (const topic of topics) this.#invalidateTopic(topic);
+    for (const [topic, resources] of topics) this.#invalidateTopic(topic, [...resources]);
     if (topics.has("inbox.changed")) this.#notifyInboxChanged();
     if (Number.isFinite(payload.cursor)) this.#cursor = Math.max(this.#cursor, Math.trunc(payload.cursor));
+  }
+
+  /**
+   * First-contact baseline: adopt the server cursor only. The events that come back with
+   * `cursor=0&waitMs=0` are the server's whole retained ring buffer (up to 2000 historical
+   * events); replaying them as "just happened" would fan out waves of cache invalidation and
+   * in-flight re-fetches on every page open. The first screen reads fresh data on its own.
+   */
+  #adoptBaseline(payload: SyncEventsResponse): void {
+    if (Number.isFinite(payload.cursor)) this.#cursor = Math.max(this.#cursor, Math.trunc(payload.cursor));
+  }
+
+  /** Resource-scoped tag candidates derived from a write path (never a global wildcard). */
+  #resourceTagCandidates(resourceKey: string): string[] {
+    const parts = String(resourceKey ?? "")
+      .split(/[?#]/)[0]!
+      .split("/")
+      .filter(Boolean)
+      .map((part) => {
+        try {
+          return decodeURIComponent(part);
+        } catch {
+          return part;
+        }
+      });
+    const out = new Set<string>();
+    for (let i = 0; i < parts.length - 1; i += 1) {
+      const seg = parts[i]!.toLowerCase();
+      const id = parts[i + 1]!;
+      if (seg === "projects") out.add(`project:${id}`);
+      if (seg === "outcomes") out.add(`outcome:${id}`);
+    }
+    if (out.size === 0 && /^[^\s/]+$/.test(resourceKey)) out.add(`project:${resourceKey}`);
+    return [...out];
   }
 
   async #loop(generation: number): Promise<void> {
@@ -468,6 +518,12 @@ export class SyncChannel {
         const payload = await this.#request(controller.signal, this.#cursor, waitMs);
         this.#deps.clearTimeoutFn(timeoutHandle);
         if (!this.#running || generation !== this.#generation) return;
+        if (!this.#baselineDone) {
+          this.#baselineDone = true;
+          failures = 0;
+          this.#adoptBaseline(payload);
+          continue;
+        }
         this.#baselineDone = true;
         failures = 0;
         this.#accept(payload);
