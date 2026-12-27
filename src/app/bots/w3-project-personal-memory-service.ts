@@ -9,7 +9,9 @@
  *   ③ 项目个人记忆 = 本表 (bot_id, project_id) 关联的 mem_entries active 记录
  */
 import type { CallAttributionOptions, EngineForPanel } from "../../domain/engine.ts";
+import { contentHash } from "../../domain/hashing.ts";
 import { nowIso } from "../../domain/ids.ts";
+import { redactMemoryFieldsForPersistence } from "../../domain/redact.ts";
 import { inImmediateTx, type SqlDatabase } from "../../storage/sqlite-engine.ts";
 import { randomUUID } from "node:crypto";
 
@@ -293,6 +295,28 @@ export class W3ProjectPersonalMemoryService {
       : [];
 
     return inImmediateTx(this.memoryDb, () => {
+      // 【O01+O02】写前预检：与 storage.writeMemory 完全同口径的脱敏 + contentHash 去重。
+      // 命中既有 active 记忆时：同桶 -> 幂等直接返回（不调 writeMemory，零新事件/审计）；
+      // 未归桶的自身长期记忆 / 其它项目桶 -> 写前 409，绝不把旧记忆偷偷改归本项目。
+      const redacted = redactMemoryFieldsForPersistence({ title, body, tags });
+      const contentHashValue = contentHash(redacted.title, redacted.body);
+      const sameContent = this.memoryDb
+        .prepare("SELECT entry_id FROM mem_entries WHERE scope_kind = 'bot' AND scope_id = ? AND content_hash = ? AND status = 'active' LIMIT 1")
+        .get(botId, contentHashValue) as Record<string, unknown> | undefined;
+      if (sameContent) {
+        const sameId = String(sameContent.entry_id);
+        const sameBucket = this.memoryDb
+          .prepare("SELECT bot_id, project_id FROM sf_bot_project_personal_memory WHERE memory_id = ?")
+          .get(sameId) as Record<string, unknown> | undefined;
+        if (sameBucket && String(sameBucket.bot_id) === botId && String(sameBucket.project_id) === projectId) {
+          return itemFromRow(this.memoryDb.prepare("SELECT * FROM mem_entries WHERE entry_id = ?").get(sameId) as Record<string, unknown>);
+        }
+        throw new W3PartnerError(
+          "W3_PERSONAL_MEMORY_DEDUP_CONFLICT",
+          "已有相同内容的记忆存在于自身长期记忆或其它项目桶中，为避免改变原记忆归属，请补充本项目特有细节后再保存",
+          409,
+        );
+      }
       const written = this.engine.writeMemory({
         scopeKind: "bot",
         scopeId: botId,
@@ -309,6 +333,20 @@ export class W3ProjectPersonalMemoryService {
       const entry = written.data.entry;
       if (entry.scopeKind !== "bot" || entry.scopeId !== botId) {
         throw new W3PartnerError("W3_PERSONAL_MEMORY_SCOPE", "记忆写入的作用域不符合预期", 500);
+      }
+      if (written.data.deduplicated) {
+        // 预检后被并发写入抢先的去重命中：去重命中不发 memory.written 事件，可在事务内安全抛错。
+        const racedBucket = this.memoryDb
+          .prepare("SELECT bot_id, project_id FROM sf_bot_project_personal_memory WHERE memory_id = ?")
+          .get(entry.entryId) as Record<string, unknown> | undefined;
+        if (racedBucket && String(racedBucket.bot_id) === botId && String(racedBucket.project_id) === projectId) {
+          return itemFromRow(this.memoryDb.prepare("SELECT * FROM mem_entries WHERE entry_id = ?").get(entry.entryId) as Record<string, unknown>);
+        }
+        throw new W3PartnerError(
+          "W3_PERSONAL_MEMORY_DEDUP_CONFLICT",
+          "已有相同内容的记忆存在于自身长期记忆或其它项目桶中，为避免改变原记忆归属，请补充本项目特有细节后再保存",
+          409,
+        );
       }
       const existing = this.memoryDb
         .prepare("SELECT id, bot_id, project_id FROM sf_bot_project_personal_memory WHERE memory_id = ?")
