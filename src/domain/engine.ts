@@ -9169,6 +9169,18 @@ export class SuperfishEngine {
     try {
       const doc = this.storage.getVaultDocDetail(docId);
       if (!doc) return errResult("VAULT_DOC_NOT_FOUND", `Vault doc not found: ${docId}`);
+      if (doc.newlyCapturedVersion !== undefined) {
+        try {
+          this.storage.appendEvent({
+            type: "vault.doc_version_captured",
+            actor: { kind: "human", id: "system:vault-read-sync" },
+            subject: { kind: "vault_doc", id: docId },
+            payload: { relPath: doc.relPath, version: doc.currentVersion, aiVisible: doc.aiVisible, origin: "external_disk" },
+            refs: [{ kind: "vault_doc", id: docId }],
+            traceId: nextId("trace"),
+          });
+        } catch { /* event logging best effort must never break reads */ }
+      }
       return okResult(doc);
     } catch (err) {
       return errResult("VAULT_GET_FAILED", err instanceof Error ? err.message : String(err));
@@ -9194,7 +9206,7 @@ export class SuperfishEngine {
         type: "vault.doc_visibility_changed",
         actor: { kind: attr.actorKind, id: attr.actorId },
         subject: { kind: "vault_doc", id: docId },
-        payload: { aiVisible, relPath: updated.relPath },
+        payload: { aiVisible, relPath: updated.relPath, version: updated.currentVersion },
         refs: [{ kind: "vault_doc", id: docId }],
         traceId: nextId("trace"),
       });
@@ -9226,7 +9238,7 @@ export class SuperfishEngine {
     }
     const attr = resolveAttributionEnvelope({
       actorKind: params.actorKind ?? (params.sourceKind === "ai_ingest" ? "worker" : "panel"),
-      actorId: params.actorId,
+      actorId: params.actorId || "owner",
       recordedBy: "domain:vault_ingest",
       override: params.attribution,
     });
@@ -9240,9 +9252,27 @@ export class SuperfishEngine {
         refs: [{ kind: "vault_batch", id: batch.batchId }],
         traceId: nextId("trace"),
       });
+      // Emit per-document version capture events on the hash chain so version visibility replay has exact anchors.
+      for (const docId of batch.docIds ?? []) {
+        try {
+          const detail = this.storage.getVaultDocDetail(docId);
+          if (detail) {
+            this.storage.appendEvent({
+              type: "vault.doc_version_captured",
+              actor: { kind: attr.actorKind, id: attr.actorId },
+              subject: { kind: "vault_doc", id: docId },
+              payload: { relPath: detail.relPath, version: detail.currentVersion, aiVisible: detail.aiVisible, origin: "ingest" },
+              refs: [{ kind: "vault_doc", id: docId }],
+              traceId: nextId("trace"),
+            });
+          }
+        } catch { /* best effort event log */ }
+      }
       return okResult(batch, [{ kind: "refresh_panel", scope: "memory" }]);
     } catch (err) {
-      return errResult("VAULT_INGEST_FAILED", err instanceof Error ? err.message : String(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      const m = /^(VAULT_[A-Z0-9_]+|INVALID_VAULT_[A-Z0-9_]+)\b/.exec(msg);
+      return errResult(m ? m[1]! : "VAULT_INGEST_FAILED", msg);
     }
   }
 
@@ -9425,6 +9455,7 @@ export class SuperfishEngine {
             relPath: res.doc.relPath,
             version: res.version,
             mode: res.mode,
+            aiVisible: res.doc.aiVisible,
             contentSha256: res.doc.contentSha256,
             previousSha256: res.previousSha256,
           },

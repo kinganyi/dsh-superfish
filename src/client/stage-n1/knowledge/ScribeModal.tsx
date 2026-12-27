@@ -113,6 +113,7 @@ export function ScribeModal(props: ScribeModalProps): ReactElement | null {
   const [pendingAiDraft, setPendingAiDraft] = useState<string | null>(null);
   const [sendPrivateConfirmOpen, setSendPrivateConfirmOpen] = useState(false);
   const allowPrivateSendRef = useRef(false);
+  const abortRef = useRef<AbortController | null>(null);
   const contentRef = useRef('');
   const reqSeqRef = useRef(0);
   useEffect(() => {
@@ -120,6 +121,8 @@ export function ScribeModal(props: ScribeModalProps): ReactElement | null {
   }, [content]);
 
   useEffect(() => {
+    abortRef.current?.abort();
+    abortRef.current = null;
     reqSeqRef.current += 1;
     allowPrivateSendRef.current = false;
     setSendPrivateConfirmOpen(false);
@@ -136,19 +139,22 @@ export function ScribeModal(props: ScribeModalProps): ReactElement | null {
     setInstruction('');
     setError('');
     setNotice('');
+    return () => { abortRef.current?.abort(); abortRef.current = null; };
   }, [props.open, props.initialDir, props.initialTitle]);
 
   if (!props.open) return null;
 
   const handleDraft = async (): Promise<void> => {
-    if (drafting) return;
+    // Y1 防御加固：先取走并立即清零一次性授权票据，再做所有 return 判断（绝不残留 true 票据）
+    const confirmedSend = allowPrivateSendRef.current;
+    allowPrivateSendRef.current = false;
+    if (drafting || saving) return;
     // O10：保存后 AI 可见性不等于本次模型传送授权。关闭 AI 可见且正文非空时，必须先确认本次发送内容。
-    if (!aiVisible && contentRef.current.trim().length > 0 && !allowPrivateSendRef.current) {
+    if (!aiVisible && contentRef.current.trim().length > 0 && !confirmedSend) {
       setSendPrivateConfirmOpen(true);
       setNotice('当前文档设为保存后「不允许 AI 读取」，请先确认本次是否将该正文发送给模型进行润色。');
       return;
     }
-    allowPrivateSendRef.current = false;
     setSendPrivateConfirmOpen(false);
     const mySeq = ++reqSeqRef.current;
     const baseContentSnapshot = contentRef.current;
@@ -159,9 +165,13 @@ export function ScribeModal(props: ScribeModalProps): ReactElement | null {
     try {
       const instructionText = instruction.trim() || DEFAULT_SCRIBE_INSTRUCTION;
       const mode = baseContentSnapshot.trim() ? 'polish' : 'draft';
+      abortRef.current?.abort();
+      const controller = new AbortController();
+      abortRef.current = controller;
       const response = await fetch(`${apiBase}/n1/knowledge/w3/study/scribe-draft`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify({ instruction: instructionText, currentText: baseContentSnapshot, mode }),
       });
       const body = await readJson(response);
@@ -182,6 +192,7 @@ export function ScribeModal(props: ScribeModalProps): ReactElement | null {
         setNotice('AI 草稿已填入编辑器，请核对后再点保存');
       }
     } catch (err) {
+      if (err && (err as { name?: unknown }).name === 'AbortError') return;
       if (mySeq === reqSeqRef.current) setError(err instanceof Error && err.message ? err.message : 'AI 起草请求失败，请稍后重试');
     } finally {
       if (mySeq === reqSeqRef.current) setDrafting(false);
@@ -353,12 +364,12 @@ export function ScribeModal(props: ScribeModalProps): ReactElement | null {
           </div>
         </div>
 
-        {sendPrivateConfirmOpen && (
+        {sendPrivateConfirmOpen && !drafting && (
           <section role="alertdialog" aria-label="确认发送正文给模型" style={{ display: 'grid', gap: 8, padding: '10px 12px', border: '1px solid #D8A24A', borderRadius: 8, background: '#FFF9EE' }}>
-            <strong style={{ fontSize: 15 }}>本次润色将把以下正文发送给模型（保存后仍保持 AI 不可见）</strong>
+            <strong style={{ fontSize: 15 }}>{content.length > 400 ? `以下仅预览前 400 字，确认后实际发送完整正文（共 ${content.length} 字）给模型` : '以下正文将完整发送给模型'}（保存后仍保持 AI 不可见）</strong>
             <pre style={{ margin: 0, maxHeight: 120, overflow: 'auto', whiteSpace: 'pre-wrap', fontSize: 15 }}>{content.slice(0, 400)}</pre>
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-              <button type="button" style={{ fontSize: 15 }} onClick={() => { allowPrivateSendRef.current = true; setSendPrivateConfirmOpen(false); void handleDraft(); }}>确认发送此正文并润色</button>
+              <button type="button" style={{ fontSize: 15 }} disabled={drafting || saving} onClick={() => { allowPrivateSendRef.current = true; setSendPrivateConfirmOpen(false); void handleDraft(); }}>确认发送此正文并润色</button>
               <button type="button" style={{ fontSize: 15 }} onClick={() => { setSendPrivateConfirmOpen(false); setNotice('已取消发送正文，未向模型传送内容'); }}>取消，不发送正文</button>
             </div>
           </section>

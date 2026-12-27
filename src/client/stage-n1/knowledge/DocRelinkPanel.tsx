@@ -9,6 +9,7 @@ import { invalidateTags } from '../../cache.ts';
 
 export interface DocRelinkPanelProps {
   docId?: string;
+  sourceRelPath?: string;
   bodyMarkdown?: string;
   currentSha256?: string;
   apiBase?: string;
@@ -129,8 +130,13 @@ export function DocRelinkPanel(props: DocRelinkPanelProps): ReactElement {
     if (!open) return;
     setError('');
     setSuccess('');
+    if (!baseRelPath && props.sourceRelPath) {
+      const norm = props.sourceRelPath.replace(/\\/g, '/');
+      const cut = norm.lastIndexOf('/');
+      if (cut > 0) setBaseRelPath(norm.slice(0, cut));
+    }
     if (docId) void loadBrokenLinks();
-  }, [open, docId, loadBrokenLinks]);
+  }, [open, docId, loadBrokenLinks, props.sourceRelPath, baseRelPath]);
 
   const reloadLatestBase = async (): Promise<void> => {
     if (!docId) return;
@@ -221,12 +227,14 @@ export function DocRelinkPanel(props: DocRelinkPanelProps): ReactElement {
       });
       const body = await readResponseBody(response);
       if (!response.ok || body?.ok !== true) throw new Error(errorText(body, response.status));
-      const data = (body?.data ?? {}) as { relPath?: string; sourceRelinkedCount?: number };
-      invalidateTags(['knowledge:vault', 'knowledge:broken-links', 'knowledge:tree', 'knowledge:graph']);
+      const data = (body?.data ?? {}) as { relPath?: string; created?: boolean; reusedExisting?: boolean; sourceRelinkedCount?: number };
+      invalidateTags(['knowledge:vault', 'knowledge:item:' + String(docId ?? ''), 'knowledge:item:doc:' + String(docId ?? ''), 'knowledge:broken-links', 'knowledge:tree', 'knowledge:graph']);
       setSuccess(
-        data.sourceRelinkedCount && data.sourceRelinkedCount > 0
-          ? `已创建同名文档：${data.relPath}（已同步更新当前文档 ${data.sourceRelinkedCount} 处链接）`
-          : `已创建同名文档：${data.relPath}`,
+        data.reusedExisting
+          ? `已复用已有目标文档：${data.relPath}${data.sourceRelinkedCount ? `，已同步更新当前文档 ${data.sourceRelinkedCount} 处链接` : ''}`
+          : (data.sourceRelinkedCount && data.sourceRelinkedCount > 0
+            ? `已创建同名文档：${data.relPath}（已同步更新当前文档 ${data.sourceRelinkedCount} 处链接）`
+            : `已创建同名文档：${data.relPath}${oldTarget.trim() !== newTarget.trim() && oldTarget.trim() ? '（源链接未变更）' : ''}`),
       );
       props.onRepaired?.();
       void loadBrokenLinks();

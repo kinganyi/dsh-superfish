@@ -43,6 +43,9 @@ function fail(rctx: RouteContext, error: unknown): boolean {
 
 async function replyStudy<T>(rctx: RouteContext, result: VaultStudyResult<T>): Promise<void> {
   if (!result.ok) {
+    if (result.effects && result.effects.length > 0) {
+      try { await rctx.outbox.flush(result.effects); } catch { /* best effort */ }
+    }
     rctx.sendJson(result.status, false, null, { code: result.code, message: result.message });
     return;
   }

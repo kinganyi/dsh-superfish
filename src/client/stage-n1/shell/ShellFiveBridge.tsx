@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState, type ReactNode } from 'react';
+import { useCallback, useContext, useEffect, useState, type ReactNode } from 'react';
+import { ShellActiveTabContext } from './index.tsx';
 import { EvolutionPage } from '../../pages/EvolutionPage.tsx';
 import { SettingsPage, type SettingsGroupId } from '../../pages/SettingsPage.tsx';
 import { ProvenanceDrawer } from '../../components/ProvenanceDrawer.tsx';
@@ -7,11 +8,13 @@ import { fetchSuperfish, type DoctorDto, type HealthDto } from '../../api.ts';
 type ThemeMode = 'auto' | 'light' | 'dark';
 
 export function FiveShellEvolutionPage(props: { isActive: boolean }): ReactNode {
+  const ctxTab = useContext(ShellActiveTabContext);
+  const realActive = ctxTab === null ? props.isActive : ctxTab === 'evolution';
   const [provTarget, setProvTarget] = useState<{ kind: string; id: string } | null>(null);
   return (
     <div style={{ position: 'relative', minHeight: '100%', fontSize: 15 }}>
       <EvolutionPage
-        isActive={props.isActive}
+        isActive={realActive}
         onInspectProvenance={(kind, id) => setProvTarget({ kind, id })}
       />
       <ProvenanceDrawer
@@ -29,11 +32,17 @@ export function FiveShellSettingsPage(props: {
   isActive: boolean;
   onOpenSelfHome?: () => void;
   onOpenClassic?: () => void;
+  themeMode?: ThemeMode;
+  onThemeModeChange?: (mode: ThemeMode) => void;
 }): ReactNode {
+  const ctxTab = useContext(ShellActiveTabContext);
+  const realIsActive = ctxTab === null ? props.isActive : ctxTab === 'settings';
   const [health, setHealth] = useState<HealthDto | null>(null);
   const [doctor, setDoctor] = useState<DoctorDto | null>(null);
   const [doctorError, setDoctorError] = useState<string | null>(null);
-  const [themeMode, setThemeMode] = useState<ThemeMode>('auto');
+  const [localThemeMode, setLocalThemeMode] = useState<ThemeMode>('auto');
+  const themeMode = props.themeMode ?? localThemeMode;
+  const onThemeModeChange = props.onThemeModeChange ?? setLocalThemeMode;
   const [verifyingChain, setVerifyingChain] = useState(false);
   const [requestedGroup, setRequestedGroup] = useState<SettingsGroupId | null>(null);
 
@@ -50,8 +59,8 @@ export function FiveShellSettingsPage(props: {
   }, []);
 
   useEffect(() => {
-    if (props.isActive) void loadCore();
-  }, [props.isActive, loadCore]);
+    if (realIsActive) void loadCore();
+  }, [realIsActive, loadCore]);
 
   const runVerify = async () => {
     if (verifyingChain) return;
@@ -127,14 +136,14 @@ export function FiveShellSettingsPage(props: {
         {authError && <p role="alert" style={{ fontSize: 15, marginTop: 10, color: '#b42318' }}>{authError}</p>}
       </section>
       <SettingsPage
-        isActive={props.isActive}
+        isActive={realIsActive}
         requestedGroup={requestedGroup}
         onRequestedGroupHandled={() => setRequestedGroup(null)}
         health={health}
         doctor={doctor}
         doctorError={doctorError}
         themeMode={themeMode}
-        onThemeModeChange={setThemeMode}
+        onThemeModeChange={onThemeModeChange}
         verifyingChain={verifyingChain}
         onVerifyChain={() => void runVerify()}
       />

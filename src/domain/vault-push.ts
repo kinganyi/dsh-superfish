@@ -64,6 +64,8 @@ export interface VaultDocDetailView extends VaultDocSummaryView {
   readonly diskChanged?: boolean;
   /** Raw decoded Markdown from disk (BOM stripped, original EOL) for the source editor. */
   readonly sourceContent?: string;
+  /** Non-persisted transient hint: set when this read triggered an out-of-band external sync to a new version. */
+  readonly newlyCapturedVersion?: number;
   readonly hasBom?: boolean;
   readonly eol?: "lf" | "crlf";
   readonly outgoingLinks: ReadonlyArray<{

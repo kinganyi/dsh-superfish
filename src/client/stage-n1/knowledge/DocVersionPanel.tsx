@@ -268,6 +268,10 @@ export function DocVersionPanel(props: DocVersionPanelProps): ReactElement {
           setM12Confirm(false);
           return;
         }
+        // ORANGE-7：非 409 失败可能已发生先行的可见性收紧（部分副作用），立即失效缓存并重新读取真实 aiVisible，绝不显示陈旧状态
+        invalidateTags(['knowledge:vault', 'knowledge:item:' + docId, 'knowledge:item:doc:' + docId]);
+        props.onRestored?.();
+        void loadVersions();
         throw new Error(errorText(body, response.status));
       }
       const data = (body?.data ?? {}) as { newVersion?: number; versionCreated?: boolean; aiVisible?: boolean };
@@ -283,6 +287,7 @@ export function DocVersionPanel(props: DocVersionPanelProps): ReactElement {
       props.onRestored?.();
       await loadVersions();
     } catch (error) {
+      invalidateTags(['knowledge:vault', 'knowledge:item:' + docId, 'knowledge:item:doc:' + docId]);
       setM12Error(error instanceof Error && error.message ? error.message : '恢复失败，请重试');
     } finally {
       setM12Busy(false);
