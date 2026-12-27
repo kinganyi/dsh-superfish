@@ -4,7 +4,7 @@ import { formatCorpusPointer } from '../../domain/corpus-v3.ts';
 import { readCorpusTextSafe, redactMetaString } from '../../domain/redact.ts';
 import type { N1CorpusExcerpt, N1CorpusFacets, N1CorpusGroup, N1CorpusPage, N1CorpusQuery,
   N1CorpusResource, N1CorpusSegmentRef, N1CorpusSession, N1CorpusWindow } from '../../shared/stage-n1-contracts.ts';
-import { corpusHostCounts, corpusSessionPage, searchCascadePage } from '../../storage/corpus-v3-store.ts';
+import { CORPUS_SEARCH_SCAN_MAX, CorpusSearchScanLimitError, corpusHostCounts, corpusSessionPage, searchCascadePage } from '../../storage/corpus-v3-store.ts';
 import type { SqlDatabase } from '../../storage/sqlite-engine.ts';
 import { N1KnowledgeError, type KnowledgeExtras, required, unwrap } from './knowledge-common.ts';
 import { bad, compare, CorpusReads, cursor, encode, normalizeFilters, pageSize, session } from './corpus-reads.ts';
@@ -103,6 +103,8 @@ export class CorpusExplorerService {
 
   async searchCorpus(input: N1CorpusQuery & { q: string }): Promise<N1CorpusPage<N1CorpusGroup>> {
     const q = required(input.q, '搜索词'), filter = normalizeFilters(input), limit = pageSize(input.limit);
+    const asked = Number((input as N1CorpusQuery & { searchScanLimit?: unknown }).searchScanLimit);
+    const scanLimit = Number.isSafeInteger(asked) && asked > 0 ? Math.min(asked, CORPUS_SEARCH_SCAN_MAX) : CORPUS_SEARCH_SCAN_MAX;
     const plan = buildMatchPlan(q);
     if (!plan.ok) throw new N1KnowledgeError(plan.code, plan.message);
     if (plan.empty) bad('请填写有效的搜索词');
@@ -110,7 +112,16 @@ export class CorpusExplorerService {
     const groups: N1CorpusGroup[] = [];
     await this.reads().each(filter.includeCold, warnings, async (db, id) => {
       if (id === 'hot') checkVerdict(db, filter.verdict);
-      for (const { meta, hitCount, hits } of await searchCascadePage(db, id, filter, q, key, limit + 1)) {
+      let page: Awaited<ReturnType<typeof searchCascadePage>>;
+      try {
+        page = await searchCascadePage(db, id, filter, q, key, limit + 1, { maxScan: scanLimit });
+      } catch (error) {
+        if (error instanceof CorpusSearchScanLimitError) {
+          throw new N1KnowledgeError('CORPUS_SEARCH_SCAN_LIMIT', '搜索范围过大，已停止扫描；请缩小搜索词或增加筛选条件后重试', 422);
+        }
+        throw error;
+      }
+      for (const { meta, hitCount, hits } of page) {
         const resolved = (await this.resolveSessionProject(session(meta, id), id)).session;
         groups.push({ ...resolved, hitCount, hits: hits.map(r => ({ segmentId: Number(r.id), volumeId: id,
           loc: readCorpusTextSafe(String(r.loc)), role: String(r.role), occurredAt: String(r.occurred_at), snippet: String(r.snippet) })) });
