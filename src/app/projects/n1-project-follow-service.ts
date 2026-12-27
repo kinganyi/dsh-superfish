@@ -227,13 +227,17 @@ export class N1ProjectFollowService {
     await this.ports.flush?.(effects);
     return { version };
   }
-  listProjectResources(pid: string) {
+  listProjectResources(pid: string, options: { includeArchived?: boolean; state?: string } = {}) {
     this.projectName(pid);
+    const wanted = typeof options.state === 'string' && options.state.trim() ? options.state.trim() : null;
+    const keep = (state: string) => wanted !== null ? state === wanted
+      : options.includeArchived === true || state === 'active';
     const result = new ProjectOutcomesService({ controlDb: this.ports.controlDb }).listProjectOutcomes(pid);
-    const artifacts = result.items.filter(r => r.sourceKind === 'project_resource').map(r => ({
-      id: r.id, kind: r.libraryKind, location: r.location ?? '', title: r.title, note: r.note,
+    const artifactItems = result.items.filter(r => r.sourceKind === 'project_resource');
+    const artifacts = artifactItems.filter(r => keep(r.status)).map(r => ({
+      id: r.id, kind: r.libraryKind, location: r.location ?? '', title: r.title, note: r.note, state: r.status,
     }));
-    return [...artifacts, ...this.store.resources(pid)];
+    return [...artifacts, ...this.store.resources(pid, options)];
   }
 
   async getExecutorCatalog(): Promise<N1DeviceGroup[]> {

@@ -167,6 +167,7 @@ export function Follow({ workspace, item, back, bind, refresh, memory }: {
         {version && <div className="pf-delivery">
           <div className="pf-row"><strong className="pf-grow">{author ? sessionLabel(author) : version.byBotName || '未标注来源会话'}</strong><When date={version.createdAt} /></div>
           {version.summary && <p className="pf-copy">{version.summary}</p>}
+          <div className="pf-row"><button disabled={busy} onClick={() => workspace.openArtifactReview?.(version.id)}>成果审阅：8+2 预览与版内批注</button></div>
         </div>}
         {(item.status === 'running' || item.status === 'blocked') && <div className="pf-progress">
           <p className={item.status === 'blocked' ? 'pf-reason' : ''}>{item.status === 'blocked' ? item.blockReason || '暂未说明受阻原因' : item.progressNote || '等待交付'}</p>
