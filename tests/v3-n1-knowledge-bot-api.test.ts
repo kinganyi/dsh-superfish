@@ -362,7 +362,8 @@ describe("N1 knowledge and BOT services", () => {
     expect(payload.nodes.filter((node) => node.side === "knowledge").every((node) => node.readerRef?.startsWith("doc:") || node.readerRef?.startsWith("folder:"))).toBe(true);
     expect(payload.nodes.filter((node) => node.side === "memory").every((node) => node.readerRef?.startsWith("mem:") || node.readerRef?.startsWith("skill:"))).toBe(true);
     expect(payload.nodes.find((node) => node.id === "doc:doc-1")?.layer).toBe(1);
-    expect(payload.nodes.find((node) => node.id === "memory:mem-own")?.layer).toBe(2);
+    // v3 多源 BFS：无关系边的孤立节点自成种子 → distance 0 → layer 1（旧 hop 直读口径已废弃）。
+    expect(payload.nodes.find((node) => node.id === "memory:mem-own")?.layer).toBe(1);
   });
 
   it("reads a graph document readerRef back as a detail item", async () => {
