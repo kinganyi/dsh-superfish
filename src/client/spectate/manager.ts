@@ -382,6 +382,7 @@ export class SpectateManager {
     if (!attempt.binding) return false;
     if (record.state.loadState !== 'ready' || record.state.errorMessage !== null) return false;
     if (record.state.previewActive) return false;
+    if (record.state.loadingOlder) return false;
     try {
       const count = attempt.binding.eventSource.getSnapshot().entries.length;
       if (count > (this.options.keepAliveMaxEntries ?? SPECTATE_KEEPALIVE_MAX_ENTRIES)) return false;

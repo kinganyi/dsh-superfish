@@ -551,6 +551,7 @@ export function groupSemanticUnits(entries: readonly SpectateEntryLike[]): Spect
           unit = { kind: 'assistant', startIndex: index, endIndex: index + 1 };
           units.push(unit);
         } else grow(unit, index);
+        if (key) byTurnStep.delete(key);
         break;
       }
       case 'tool/call':

@@ -285,11 +285,7 @@ export function SpectateWindow({ manager, windowState: w, index = 0 }: SpectateW
     if (distance > 48 && w.follow) manager.toggleFollow(w.sessionId, false);
     else if (distance <= 48 && !w.follow) manager.toggleFollow(w.sessionId, true);
 
-    if (
-      !programmaticRef.current &&
-      element.scrollTop <= 48 &&
-      element.scrollTop < lastScrollTopRef.current
-    ) {
+    if (!programmaticRef.current && element.scrollTop <= 48) {
       requestOlderWithAnchor();
     }
     lastScrollTopRef.current = element.scrollTop;

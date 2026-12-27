@@ -222,4 +222,6 @@ export interface SpectateClientContext {
 export interface SpectateApplyOptions {
   /** 由 PM 挂载时传入：沿用 src/client/index.tsx 现有的本地 openSession 闭包。 */
   openSession?: (sessionId: string) => void;
+  /** 短时保活池开关（默认开；单测可关）。 */
+  keepAlive?: boolean;
 }

@@ -102,6 +102,7 @@ export function applySpectate(ctx: SpectateClientContext, options: SpectateApply
     resolveSessions: () => resolveSessions(ctx),
     resolvePassiveEvents: () => resolvePassiveEvents(ctx),
     resolvePassiveAddress: (sessionId: string) => resolvePassiveAddress(ctx, sessionId),
+    ...(options.keepAlive === undefined ? {} : { keepAlive: options.keepAlive }),
   });
   const disposers: Array<() => void> = [];
   let disposed = false;
@@ -160,7 +161,7 @@ export function applySpectate(ctx: SpectateClientContext, options: SpectateApply
 }
 
 export { SpectateManager, createSpectateManager } from './manager.ts';
-export { projectEntries } from './reducer.ts';
+export { groupSemanticUnits, initialSpectateRevealStart, projectEntries, projectSpectateWindow } from './reducer.ts';
 export { SpectateRowButton } from './RowAction.tsx';
 export { SpectateOverlayHost, SpectateWindow } from './SpectateWindows.tsx';
 export type {
