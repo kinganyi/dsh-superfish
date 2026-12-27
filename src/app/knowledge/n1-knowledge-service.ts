@@ -615,8 +615,8 @@ export class N1KnowledgeService extends VaultFullService implements KnowledgeApi
     };
   }
 
-  async getKnowledgeGraph(): Promise<N1KnowledgeGraphPayload> {
-    return this.getKnowledgeGraphV3();
+  async getKnowledgeGraph(query: GraphQueryParams = {}): Promise<N1KnowledgeGraphPayload> {
+    return this.getKnowledgeGraphV3(query);
   }
 
   private async folderItem(path: string): Promise<N1ReaderItem> {
