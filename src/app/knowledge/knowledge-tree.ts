@@ -75,7 +75,12 @@ function catalog(db: SqlDatabase, filter: N1KnowledgeFilter): N1KnowledgeEntry[]
   return entries;
 }
 
-export function knowledgeTree(engine: EngineForPanel, control: SqlDatabase | undefined, input: N1KnowledgeFilter): N1KnowledgeTree {
+export function knowledgeTree(
+  engine: EngineForPanel,
+  control: SqlDatabase | undefined,
+  input: N1KnowledgeFilter,
+  allowedIds?: ReadonlySet<string>,
+): N1KnowledgeTree {
   const stats = { all: 0, vault: 0, feishu: 0, memory: 0, function: 0 };
   if (input.category && !Object.hasOwn(stats, input.category)) throw new N1KnowledgeError('INVALID_CATEGORY', '请选择有效分类');
   let rows: N1KnowledgeEntry[] = [];
@@ -115,6 +120,7 @@ export function knowledgeTree(engine: EngineForPanel, control: SqlDatabase | und
     if (input.scopeKind && entry.scopeKind !== input.scopeKind) continue;
     if (input.status && entry.status !== input.status) continue;
     if (query && ![entry.title, entry.directory, ...entry.tags].join(' ').toLowerCase().includes(query)) continue;
+    if (allowedIds && !allowedIds.has(entry.id)) continue;
     for (const tag of entry.tags) available.add(tag);
     if (input.tag && !entry.tags.includes(input.tag)) continue;
     items.push(entry);

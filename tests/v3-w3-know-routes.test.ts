@@ -1,11 +1,12 @@
 // @vitest-environment node
 import { describe, expect, it, vi } from 'vitest';
 import { handleW3KnowledgeRoutes } from '../src/host/routes/w3-knowledge-routes.ts';
+import { N1KnowledgeService } from '../src/app/knowledge/n1-knowledge-service.ts';
 import type { RouteContext } from '../src/host/route-helpers.ts';
 
 type Response = { status: number; ok: boolean; data: unknown; error: unknown };
 
-function ctx(subpath: string, method = 'GET', isOwner = true) {
+function ctx(subpath: string, method = 'GET', isOwner = true, body: Record<string, unknown> = { reason: 'x' }) {
   const responses: Response[] = [];
   const engine = {
     listMissingVaultDocs: vi.fn(() => ({ ok: true, data: [{ docId: 'd1', title: '缺失稿' }], effects: [] })),
@@ -15,7 +16,7 @@ function ctx(subpath: string, method = 'GET', isOwner = true) {
   const rctx = {
     method, subpath, isOwner, deps: { engine, controlDb: undefined }, engine, sp: new URLSearchParams(),
     requireOwner: () => isOwner ? true : (responses.push({ status: 403, ok: false, data: null, error: { code: 'OWNER_REQUIRED' } }), false),
-    readJsonBodyOrReply: async () => ({ body: { reason: 'x' }, rawText: '{}' }),
+    readJsonBodyOrReply: async () => ({ body, rawText: '{}' }),
     respondDomain: async (result: { ok: boolean; data: unknown }) => { responses.push({ status: result.ok ? 200 : 400, ok: result.ok, data: result.data, error: null }); },
     sendJson: (status: number, ok: boolean, data: unknown, error: unknown) => responses.push({ status, ok, data, error }),
     actorFromBody: () => 'human:owner', panelAttribution: () => ({ actorKind: 'human', attribution: {} }),
@@ -49,5 +50,38 @@ describe('w3-knowledge-routes 挂载契约', () => {
     expect(await handleW3KnowledgeRoutes(c.rctx)).toBe(true);
     expect(c.responses[0]?.status).toBe(404);
     expect((c.responses[0]?.error as { code?: string }).code).toBe('W3_KNOWLEDGE_NOT_FOUND');
+  });
+  it('confirm-delete 缺 confirmPermanent/原因 → 400 且不调用 engine.confirmDeleteMissingVaultDoc', async () => {
+    for (const body of [
+      { reason: '有原因', confirmVersionCount: 1 },
+      { confirmPermanent: true, confirmVersionCount: 1 },
+      { confirmPermanent: true, reason: '有原因', confirmVersionCount: '1' },
+    ]) {
+      const c = ctx('/n1/knowledge/w3/missing-docs/d1/confirm-delete', 'POST', true, body);
+      expect(await handleW3KnowledgeRoutes(c.rctx)).toBe(true);
+      expect(c.responses[0]?.status).toBe(400);
+      expect(c.engine.confirmDeleteMissingVaultDoc).not.toHaveBeenCalled();
+    }
+  });
+  it('confirm-delete 合法请求带齐 confirmPermanent/confirmVersionCount/reason 后才调用 engine', async () => {
+    const c = ctx('/n1/knowledge/w3/missing-docs/d1/confirm-delete', 'POST', true, {
+      confirmPermanent: true, confirmVersionCount: 3, reason: '已核对', actor: 'evil:boss',
+    });
+    const countSpy = vi.spyOn(N1KnowledgeService.prototype, 'countMissingDocVersions').mockReturnValue(3);
+    expect(await handleW3KnowledgeRoutes(c.rctx)).toBe(true);
+    expect(c.engine.confirmDeleteMissingVaultDoc).toHaveBeenCalledTimes(1);
+    expect(c.engine.confirmDeleteMissingVaultDoc.mock.calls[0]?.[2]).toBe('human:owner');
+    countSpy.mockRestore();
+  });
+  it('confirmVersionCount 与真实快照数不一致 → 409，不调用 engine', async () => {
+    const c = ctx('/n1/knowledge/w3/missing-docs/d1/confirm-delete', 'POST', true, {
+      confirmPermanent: true, confirmVersionCount: 1, reason: '已核对',
+    });
+    const countSpy = vi.spyOn(N1KnowledgeService.prototype, 'countMissingDocVersions').mockReturnValue(4);
+    expect(await handleW3KnowledgeRoutes(c.rctx)).toBe(true);
+    expect(c.responses[0]?.status).toBe(409);
+    expect((c.responses[0]?.error as { code?: string }).code).toBe('VAULT_VERSION_COUNT_CHANGED');
+    expect(c.engine.confirmDeleteMissingVaultDoc).not.toHaveBeenCalled();
+    countSpy.mockRestore();
   });
 });

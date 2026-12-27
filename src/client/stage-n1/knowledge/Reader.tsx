@@ -99,7 +99,8 @@ export function Reader({ client, openSession, query, initialSide, initialId, loc
   const currentSide = item?.side ?? all.find(row => row.id === target)?.side ?? chosenSide;
   const group = all.filter(row => row.side === currentSide);
   const directories = Array.from(new Set(group.map(row => row.directory).filter(Boolean)));
-  const matches = directory ? group.filter(row => row.directory === directory) : group;
+  // 目录选择采用子树前缀语义：选 A 也包含 A/B 下的条目（与服务端 directory 过滤一致）。
+  const matches = directory ? group.filter(row => row.directory === directory || row.directory.startsWith(`${directory}/`)) : group;
   const shown = Math.max(limit, matches.findIndex(row => row.id === id) + 1);
   useEffect(() => {
     rows.current?.querySelector('[aria-pressed=true]')?.scrollIntoView?.({ block: 'nearest' });

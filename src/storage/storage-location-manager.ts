@@ -8,12 +8,15 @@
  *  - Zero hardcoded platform drive paths.
  *  - Atomic writes via temp file + fsync + rename (UTF-8 without BOM).
  */
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import {
   closeSync,
+  constants,
+  copyFileSync,
   createReadStream,
   createWriteStream,
   existsSync,
+  fsyncSync,
   lstatSync,
   mkdirSync,
   openSync,
@@ -25,6 +28,7 @@ import {
   statfsSync,
   statSync,
   unlinkSync,
+  writeSync,
 } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { sha256Hex } from "../domain/hashing.ts";
@@ -2233,7 +2237,8 @@ export class StorageLocationManager {
     const rows = this.memoryDb
       .prepare(
         `SELECT d.doc_id, d.rel_path, d.title, d.current_version, d.missing_since, d.last_checked_at,
-                EXISTS(SELECT 1 FROM vault_version v WHERE v.doc_id = d.doc_id) AS has_snapshot
+                EXISTS(SELECT 1 FROM vault_version v WHERE v.doc_id = d.doc_id) AS has_snapshot,
+                (SELECT count(*) FROM vault_version v WHERE v.doc_id = d.doc_id) AS version_count
          FROM vault_doc d
          WHERE d.presence = 'missing'
          ORDER BY COALESCE(d.missing_since, d.updated_at) DESC`,
@@ -2247,6 +2252,7 @@ export class StorageLocationManager {
       currentVersion: Number(r.current_version ?? 0),
       missingSince: strOrNull(r.missing_since),
       hasSnapshot: Number(r.has_snapshot ?? 0) === 1,
+      versionCount: Number(r.version_count ?? 0),
       lastCheckedAt: strOrNull(r.last_checked_at),
     }));
   }
@@ -2254,7 +2260,7 @@ export class StorageLocationManager {
   restoreMissingVaultDoc(docId: string, actorId: string): RestoreMissingVaultDocResult {
     const doc = this.memoryDb
       .prepare(
-        `SELECT d.doc_id, d.root_fingerprint, d.rel_path, d.title, d.current_version,
+        `SELECT d.doc_id, d.root_fingerprint, d.rel_path, d.title, d.current_version, d.presence,
                 r.root_path, r.materialize_policy
          FROM vault_doc d
          JOIN vault_root r ON r.root_fingerprint = d.root_fingerprint
@@ -2264,6 +2270,13 @@ export class StorageLocationManager {
 
     if (!doc) {
       return { ok: false, code: "VAULT_DOC_NOT_FOUND", message: `未找到知识库文档：${docId}` };
+    }
+    if (String(doc.presence ?? "") !== "missing") {
+      return {
+        ok: false,
+        code: "VAULT_DOC_NOT_MISSING",
+        message: "该文档当前并非缺失状态，拒绝用旧快照覆盖现有文件",
+      };
     }
 
     const latestVer = this.memoryDb
@@ -2298,39 +2311,107 @@ export class StorageLocationManager {
       };
     }
 
-    const writeRes = atomicWriteFile(absPath, body);
+    if (existsSync(absPath)) {
+      return {
+        ok: false,
+        code: "VAULT_RESTORE_TARGET_EXISTS",
+        message: "目标路径在磁盘上已存在文件（可能已被外部恢复），为避免覆盖未执行还原",
+      };
+    }
 
-    inImmediateTx(this.memoryDb, () => {
-      this.memoryDb
-        .prepare(
-          `UPDATE vault_doc
-           SET presence = 'present',
-               missing_since = NULL,
-               current_version = ?,
-               observed_sha256 = ?,
-               observed_size = ?,
-               last_checked_at = ?,
-               updated_at = ?
-           WHERE doc_id = ?`,
-        )
-        .run(restoredVersion, writeRes.rawSha256, writeRes.sizeBytes, now, now, docId);
+    // Exclusive write: a private temp file beside the target, then COPYFILE_EXCL (never overwrite).
+    // A target that appears between the check and the copy throws EEXIST and is reported as conflict.
+    const buf = Buffer.from(body, "utf8");
+    const tmpPath = join(dirname(absPath), `.tmp.restore.${process.pid}.${randomBytes(6).toString("hex")}`);
+    let writeRes: { sizeBytes: number; rawSha256: string } | undefined;
+    try {
+      mkdirSync(dirname(absPath), { recursive: true });
+      const fd = openSync(tmpPath, "wx", 0o600);
+      try {
+        let offset = 0;
+        while (offset < buf.length) offset += writeSync(fd, buf, offset, buf.length - offset);
+        fsyncSync(fd);
+      } finally {
+        closeSync(fd);
+      }
+      try {
+        copyFileSync(tmpPath, absPath, constants.COPYFILE_EXCL);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code === "EEXIST") {
+          return {
+            ok: false,
+            code: "VAULT_RESTORE_TARGET_EXISTS",
+            message: "目标路径在磁盘上已存在文件（可能已被外部恢复），为避免覆盖未执行还原",
+          };
+        }
+        throw err;
+      }
+      writeRes = { sizeBytes: buf.length, rawSha256: sha256Hex(buf) };
+    } catch (err) {
+      return { ok: false, code: "VAULT_RESTORE_FAILED", message: err instanceof Error ? err.message : String(err) };
+    } finally {
+      try { if (existsSync(tmpPath)) unlinkSync(tmpPath); } catch { /* best-effort temp cleanup */ }
+    }
+    if (!writeRes) {
+      return { ok: false, code: "VAULT_RESTORE_FAILED", message: "临时文件写入未完成" };
+    }
 
-      this.memoryDb
-        .prepare(
-          "UPDATE vault_root SET status = 'active', last_seen_at = ?, updated_at = ? WHERE root_fingerprint = ? AND status = 'missing'",
-        )
-        .run(now, now, String(doc.root_fingerprint));
+    try {
+      inImmediateTx(this.memoryDb, () => {
+        const upd = this.memoryDb
+          .prepare(
+            `UPDATE vault_doc
+             SET presence = 'present',
+                 missing_since = NULL,
+                 current_version = ?,
+                 observed_sha256 = ?,
+                 observed_size = ?,
+                 last_checked_at = ?,
+                 updated_at = ?
+             WHERE doc_id = ? AND presence = 'missing'`,
+          )
+          .run(restoredVersion, writeRes!.rawSha256, writeRes!.sizeBytes, now, now, docId);
+        if (Number(upd.changes) !== 1) {
+          let compensationNote = "";
+          try {
+            const cur = readFileSync(absPath);
+            if (sha256Hex(cur) === writeRes!.rawSha256) {
+              unlinkSync(absPath);
+              compensationNote = "已删除本次写入的文件";
+            } else {
+              compensationNote = "磁盘文件已被外部改动，未删除（请人工核对）";
+            }
+          } catch (err) {
+            compensationNote = `补偿删除失败：${err instanceof Error ? err.message : String(err)}（请人工核对 ${absPath}）`;
+          }
+          const conflict = Object.assign(new Error(`文档状态已变化，还原未提交；${compensationNote}`), {
+            code: "VAULT_RESTORE_STATE_CHANGED",
+          });
+          throw conflict;
+        }
 
-      this.memoryDb.prepare("DELETE FROM vault_fts WHERE doc_id = ?").run(docId);
-      this.memoryDb
-        .prepare("INSERT INTO vault_fts (doc_id, version, tokens_title, tokens_body) VALUES (?, ?, ?, ?)")
-        .run(
-          docId,
-          restoredVersion,
-          ftsTerms(tokenize(title)).join(" "),
-          ftsTerms(tokenize(body)).join(" "),
-        );
-    });
+        this.memoryDb
+          .prepare(
+            "UPDATE vault_root SET status = 'active', last_seen_at = ?, updated_at = ? WHERE root_fingerprint = ? AND status = 'missing'",
+          )
+          .run(now, now, String(doc.root_fingerprint));
+
+        this.memoryDb.prepare("DELETE FROM vault_fts WHERE doc_id = ?").run(docId);
+        this.memoryDb
+          .prepare("INSERT INTO vault_fts (doc_id, version, tokens_title, tokens_body) VALUES (?, ?, ?, ?)")
+          .run(
+            docId,
+            restoredVersion,
+            ftsTerms(tokenize(title)).join(" "),
+            ftsTerms(tokenize(body)).join(" "),
+          );
+      });
+    } catch (err) {
+      const code = (err as { code?: string })?.code === "VAULT_RESTORE_STATE_CHANGED"
+        ? "VAULT_RESTORE_STATE_CHANGED"
+        : "VAULT_RESTORE_FAILED";
+      return { ok: false, code, message: err instanceof Error ? err.message : String(err) };
+    }
 
     return {
       ok: true,
@@ -2351,7 +2432,11 @@ export class StorageLocationManager {
     actorId: string,
   ): ConfirmDeleteMissingVaultDocResult {
     const doc = this.memoryDb
-      .prepare("SELECT doc_id, root_fingerprint, rel_path, presence FROM vault_doc WHERE doc_id = ?")
+      .prepare(
+        `SELECT d.doc_id, d.root_fingerprint, d.rel_path, d.presence, r.root_path
+         FROM vault_doc d LEFT JOIN vault_root r ON r.root_fingerprint = d.root_fingerprint
+         WHERE d.doc_id = ?`,
+      )
       .get(docId);
 
     if (!doc) {
@@ -2370,6 +2455,27 @@ export class StorageLocationManager {
 
     const rootFingerprint = String(doc.root_fingerprint);
     const relPath = String(doc.rel_path);
+    const rawRootPath = String(doc.root_path ?? "").trim();
+    const targetRootDir = rawRootPath.length > 0 ? resolve(rawRootPath) : this.locations.vaultRoot;
+    try {
+      if (!existsSync(targetRootDir)) {
+        return {
+          ok: false,
+          code: "VAULT_ROOT_UNAVAILABLE",
+          message: "知识库根目录不可达，无法确认磁盘文件状态，拒绝按缺失记录永久删除",
+        };
+      }
+      const absPath = resolveSafeSubpath(targetRootDir, relPath);
+      if (existsSync(absPath)) {
+        return {
+          ok: false,
+          code: "VAULT_DOC_PRESENT_ON_DISK",
+          message: "磁盘上已重新出现该文件，拒绝按缺失记录永久删除；请先刷新对账或移入回收站",
+        };
+      }
+    } catch (err) {
+      return { ok: false, code: "INVALID_VAULT_PATH", message: err instanceof Error ? err.message : String(err) };
+    }
     const cleanReason = reason.trim() || "user_confirmed_delete";
     const cleanActor = actorId.trim() || "owner";
     const now = nowIso();

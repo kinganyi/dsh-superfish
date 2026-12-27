@@ -10,10 +10,13 @@
  * delegates, so StoragePort callers need no change.
  */
 import {
+  constants,
+  copyFileSync,
   existsSync,
   lstatSync,
   mkdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   unlinkSync,
@@ -111,6 +114,7 @@ import {
 } from "./store-helpers.ts";
 import {
   atomicWriteFile,
+  normalizePathForCompare,
   OptimisticLockError,
   PathSecurityError,
   VersionedFileStore,
@@ -1962,9 +1966,19 @@ export class M3MemoryVaultStore {
       const code = (err as NodeJS.ErrnoException)?.code;
       if (code !== "EXDEV") throw err;
       const buf = readFileSync(fromAbs);
-      atomicWriteFile(toAbs, buf);
+      try {
+        copyFileSync(fromAbs, toAbs, constants.COPYFILE_EXCL);
+      } catch (copyErr) {
+        if ((copyErr as NodeJS.ErrnoException)?.code === "EEXIST") {
+          throw Object.assign(new Error(`同名文件已存在：${toAbs}`), { code: "VAULT_DOC_EXISTS" });
+        }
+        throw copyErr;
+      }
       if (sha256Hex(readFileSync(toAbs)) !== sha256Hex(buf)) {
         throw new Error("CROSS_VOLUME_COPY_VERIFY_FAILED");
+      }
+      if (sha256Hex(readFileSync(fromAbs)) !== sha256Hex(buf)) {
+        throw new Error("CROSS_VOLUME_SOURCE_CHANGED");
       }
       unlinkSync(fromAbs);
     }
@@ -2111,7 +2125,13 @@ export class M3MemoryVaultStore {
    * Owner renames/moves a vault document (same root): moves the real file and updates
    * vault_doc.rel_path in one compensation-guarded step. Version history, tags and links stay.
    */
-  moveVaultDoc(params: { readonly docId: string; readonly relPath: string; readonly actorId: string }): VaultDocCreateResult {
+  moveVaultDoc(params: {
+    readonly docId: string;
+    readonly relPath: string;
+    readonly actorId: string;
+    readonly expectedRelPath?: string;
+    readonly baseVersion?: number;
+  }): VaultDocCreateResult {
     const pathCheck = validateVaultRelPath(params.relPath);
     if (!pathCheck.ok) return this.vaultFailure(pathCheck.code, pathCheck.message);
     const relPath = pathCheck.relPath;
@@ -2121,11 +2141,40 @@ export class M3MemoryVaultStore {
       return this.vaultFailure("VAULT_DOC_NOT_PRESENT", "该文档当前不在磁盘上，无法重命名或移动");
     }
     const oldRel = String(row.rel_path);
+    if (params.expectedRelPath !== undefined && params.expectedRelPath !== oldRel) {
+      return this.vaultFailure("VAULT_MOVE_CONFLICT", "文件已被他人移动或修改，请刷新后重试", {
+        expectedRelPath: params.expectedRelPath,
+        actualRelPath: oldRel,
+      });
+    }
+    if (params.baseVersion !== undefined && Number(row.current_version) !== params.baseVersion) {
+      return this.vaultFailure("VAULT_MOVE_CONFLICT", "文件已被他人移动或修改，请刷新后重试", {
+        expectedVersion: params.baseVersion,
+        actualVersion: Number(row.current_version),
+      });
+    }
     if (oldRel === relPath) {
       const same = this.getVaultDocDetail(params.docId);
       return same ? { ok: true, doc: same } : this.vaultFailure("VAULT_DOC_NOT_FOUND", "未找到知识库文档");
     }
     const rootFp = String(row.root_fingerprint);
+    // Root identity: the document's registered vault_root.root_path must be this store's root.
+    // Never resolve a relative path against a root the document was not registered under.
+    const rootRow = this.memoryDb
+      .prepare("SELECT root_path FROM vault_root WHERE root_fingerprint = ?")
+      .get(rootFp);
+    const registeredRoot = String(rootRow?.root_path ?? "").trim();
+    let sameRoot = false;
+    if (registeredRoot.length > 0) {
+      try {
+        sameRoot = normalizePathForCompare(realpathSync(registeredRoot)) === normalizePathForCompare(realpathSync(this.vaultFiles.rootDir));
+      } catch {
+        sameRoot = normalizePathForCompare(registeredRoot) === normalizePathForCompare(this.vaultFiles.rootDir);
+      }
+    }
+    if (!sameRoot) {
+      return this.vaultFailure("VAULT_ROOT_MISMATCH", "该文档登记的根目录与当前知识库根目录不一致，拒绝跨根移动");
+    }
     const dup = this.memoryDb
       .prepare("SELECT doc_id FROM vault_doc WHERE root_fingerprint = ? AND lower(rel_path) = lower(?) AND doc_id <> ? LIMIT 1")
       .get(rootFp, relPath, params.docId);
@@ -2138,18 +2187,46 @@ export class M3MemoryVaultStore {
       return this.vaultFailure("INVALID_VAULT_PATH", err instanceof Error ? err.message : String(err));
     }
     if (existsSync(toAbs)) return this.vaultFailure("VAULT_DOC_EXISTS", `同名文件已存在：${relPath}`, { relPath });
-    if (!existsSync(fromAbs)) return this.vaultFailure("VAULT_FILE_MISSING", "磁盘文件不存在，无法移动");
+    let fromStat;
+    try { fromStat = lstatSync(fromAbs); } catch { return this.vaultFailure("VAULT_FILE_MISSING", "磁盘文件不存在，无法移动"); }
+    if (!fromStat.isFile()) {
+      return this.vaultFailure("VAULT_SOURCE_NOT_REGULAR", "源路径不是普通文件，拒绝移动", { relPath: oldRel });
+    }
     try { this.moveVaultFile(fromAbs, toAbs); }
-    catch (err) { return this.vaultFailure("VAULT_MOVE_FAILED", err instanceof Error ? err.message : String(err)); }
+    catch (err) {
+      if ((err as { code?: string } | null)?.code === "VAULT_DOC_EXISTS") {
+        return this.vaultFailure("VAULT_DOC_EXISTS", `同名文件已存在：${relPath}`, { relPath });
+      }
+      return this.vaultFailure("VAULT_MOVE_FAILED", err instanceof Error ? err.message : String(err));
+    }
     try {
       inImmediateTx(this.memoryDb, () => {
-        this.memoryDb.prepare("UPDATE vault_doc SET rel_path = ?, updated_at = ? WHERE doc_id = ?")
-          .run(relPath, nowIso(), params.docId);
+        const upd = this.memoryDb
+          .prepare("UPDATE vault_doc SET rel_path = ?, updated_at = ? WHERE doc_id = ? AND rel_path = ? AND current_version = ?")
+          .run(relPath, nowIso(), params.docId, oldRel, Number(row.current_version));
+        if (Number(upd.changes) !== 1) {
+          throw Object.assign(new Error("文档已被他人移动或修改，请刷新后重试"), { code: "VAULT_MOVE_CONFLICT" });
+        }
         this.rebuildVaultLinksInTx(rootFp);
       });
     } catch (err) {
-      try { this.moveVaultFile(toAbs, fromAbs); } catch { /* best-effort compensation */ }
-      return this.vaultFailure("VAULT_MOVE_FAILED", err instanceof Error ? err.message : String(err));
+      let compensationOk = false;
+      let compensationDetail = "";
+      try {
+        if (existsSync(fromAbs)) throw new Error("原路径已被他人占用");
+        this.moveVaultFile(toAbs, fromAbs);
+        compensationOk = true;
+      } catch (err2) {
+        compensationDetail = err2 instanceof Error ? err2.message : String(err2);
+      }
+      if (!compensationOk) {
+        return this.vaultFailure(
+          "VAULT_MOVE_COMPENSATION_FAILED",
+          `文件已移动到新位置但数据库更新失败且回滚失败，请人工核对源路径与目标路径（${oldRel} → ${relPath}）：${compensationDetail}`,
+        );
+      }
+      const code = (err as { code?: string } | null)?.code === "VAULT_MOVE_CONFLICT" ? "VAULT_MOVE_CONFLICT" : "VAULT_MOVE_FAILED";
+      return this.vaultFailure(code, err instanceof Error ? err.message : String(err));
     }
     const doc = this.getVaultDocDetail(params.docId);
     if (!doc) return this.vaultFailure("VAULT_MOVE_FAILED", "文档已移动但无法读取详情");

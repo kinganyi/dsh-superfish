@@ -9438,6 +9438,55 @@ export class SuperfishEngine {
   }
 
   /** Owner / Panel Gate ONLY (NOT exposed on `EngineForTools`). v3.1 */
+  moveVaultDoc(
+    docId: string,
+    params: {
+      readonly relPath: string;
+      readonly expectedRelPath?: string;
+      readonly baseVersion?: number;
+    },
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<VaultDocDetailView> {
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:vault",
+      override: options?.attribution,
+    });
+    try {
+      const before = this.storage.getVaultDocDetail(docId);
+      const fromRelPath = before?.relPath ?? params.expectedRelPath ?? "";
+      const res = this.storage.moveVaultDoc({
+        docId,
+        relPath: params.relPath,
+        ...(params.expectedRelPath !== undefined ? { expectedRelPath: params.expectedRelPath } : {}),
+        ...(params.baseVersion !== undefined ? { baseVersion: params.baseVersion } : {}),
+        actorId: attr.actorId,
+      });
+      if (!res.ok) return errResult(res.code, res.message, res.detail);
+      this.recordVaultMutation(attr, {
+        eventType: "vault.doc_moved",
+        action: "vault.doc.move",
+        targetKind: "vault_doc",
+        targetId: docId,
+        refs: [{ kind: "vault_doc", id: docId }],
+        payload: {
+          fromRelPath,
+          relPath: res.doc.relPath,
+          toRelPath: res.doc.relPath,
+          version: res.doc.currentVersion,
+          aiVisible: res.doc.aiVisible,
+        },
+        reason: `move ${fromRelPath} -> ${res.doc.relPath}`,
+      });
+      return okResult(res.doc, [{ kind: "refresh_panel", scope: "memory" }]);
+    } catch (err) {
+      return errResult("VAULT_MOVE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /** Owner / Panel Gate ONLY (NOT exposed on `EngineForTools`). v3.1 */
   trashVaultDoc(
     docId: string,
     params: { readonly baseSha256?: string; readonly reason?: string },
@@ -14397,6 +14446,7 @@ export type EngineForPanel = Pick<
   | "rollbackImportBatch"
   | "createVaultDoc"
   | "updateVaultDocContent"
+  | "moveVaultDoc"
   | "trashVaultDoc"
   | "listVaultTrash"
   | "restoreVaultTrash"
