@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import type { KnowledgeApiClient, N1BrokenLink, N1KnowledgeBatch, N1TrashDoc } from '../../../shared/stage-n1-contracts.ts';
+import { SfDialog } from '../../components/ui/SfDialog.tsx';
 import { confirmDeleteMissingVaultDoc, ingestVaultBatch, listMissingVaultDocs, restoreMissingVaultDoc, type W3MissingVaultDoc } from './w3-knowledge-api.ts';
 
 type Props = { client: KnowledgeApiClient; onChanged: () => void; onOpenItem: (id: string, line?: number) => void };
@@ -154,6 +155,8 @@ function MaintenancePanel({ client, onChanged }: { client: KnowledgeApiClient; o
 function MissingPanel({ onChanged }: { onChanged: () => void }) {
   const [list, setList] = useState<readonly W3MissingVaultDoc[] | null>(null);
   const [busy, setBusy] = useState(''); const [error, setError] = useState(''); const [note, setNote] = useState('');
+  const [confirmRow, setConfirmRow] = useState<W3MissingVaultDoc | null>(null);
+  const [reason, setReason] = useState(''); const [confirmBusy, setConfirmBusy] = useState(false); const [confirmError, setConfirmError] = useState('');
   const load = async () => {
     if (busy) return; setBusy('load'); setError('');
     try { setList(await listMissingVaultDocs()); } catch (err) { setError(textOf(err, '缺失文档加载失败，请重试')); }
@@ -166,12 +169,17 @@ function MissingPanel({ onChanged }: { onChanged: () => void }) {
     catch (err) { setError(textOf(err, '快照还原失败，请重试')); }
     finally { setBusy(''); }
   };
+  const openConfirm = (row: W3MissingVaultDoc) => { setConfirmRow(row); setReason(''); setConfirmError(''); };
   const remove = async (row: W3MissingVaultDoc) => {
-    if (busy) return; setBusy('del:' + row.docId); setError('');
-    try { await confirmDeleteMissingVaultDoc(row.docId); setNote(`已确认删除「${row.title}」的缺失记录`); onChanged();
-      try { setList(await listMissingVaultDocs()); } catch { /* 列表刷新失败保留原列表 */ } }
-    catch (err) { setError(textOf(err, '确认删除失败，请重试')); }
-    finally { setBusy(''); }
+    if (confirmBusy) return; setConfirmBusy(true); setConfirmError('');
+    try {
+      await confirmDeleteMissingVaultDoc(row.docId, { confirmVersionCount: row.versionCount ?? 0, reason: reason.trim() });
+      setConfirmRow(null); setNote(`已确认永久删除「${row.title}」的缺失记录`); onChanged();
+      try { setList(await listMissingVaultDocs()); } catch { /* 列表刷新失败保留原列表 */ }
+    } catch (err) {
+      setConfirmError(textOf(err, '确认删除失败，请重试'));
+      try { setList(await listMissingVaultDocs()); } catch { /* 列表刷新失败保留原列表 */ }
+    } finally { setConfirmBusy(false); }
   };
   return <div className="n1k-gov-panel" aria-label="缺失文档">
     <div className="n1k-line"><button type="button" disabled={!!busy} onClick={() => void load()}>查看缺失文档</button>
@@ -182,9 +190,26 @@ function MissingPanel({ onChanged }: { onChanged: () => void }) {
       <span>{row.hasSnapshot ? '有历史快照可还原' : '没有历史快照'}</span>
       <div className="n1k-line">
         {row.hasSnapshot && <button type="button" disabled={!!busy} onClick={() => void restore(row)}>快照还原</button>}
-        <button type="button" disabled={!!busy} onClick={() => void remove(row)}>确认删除缺失记录</button>
+        <button type="button" disabled={!!busy} onClick={() => openConfirm(row)}>确认删除缺失记录</button>
       </div>
     </div>)}
+    {confirmRow && <SfDialog open title="确认永久删除缺失记录" width={560}
+      panelStyle={{ maxHeight: 'min(860px, 88vh)' }} onClose={() => { if (!confirmBusy) setConfirmRow(null); }}
+      footer={<div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+        <button type="button" style={{ fontSize: 15, padding: '7px 14px' }} disabled={confirmBusy} onClick={() => setConfirmRow(null)}>取消</button>
+        <button type="button" style={{ fontSize: 15, padding: '7px 16px', fontWeight: 600 }} disabled={confirmBusy || !reason.trim()}
+          onClick={() => void remove(confirmRow)}>确认永久删除缺失记录</button>
+      </div>}>
+      <div style={{ display: 'grid', gap: 10, fontSize: 15, lineHeight: 1.6 }}>
+        <p style={{ margin: 0 }}>将永久删除该缺失文档的 {confirmRow.versionCount ?? 0} 个历史快照，删除后不可恢复（回收站无法找回），仅留无正文的删除记录。</p>
+        <p style={{ margin: 0 }}>《{confirmRow.title}》 · {confirmRow.relPath}</p>
+        <label style={{ display: 'grid', gap: 6, fontSize: 15 }}>确认删除原因
+          <input aria-label="确认删除原因" value={reason} disabled={confirmBusy} onChange={e => setReason(e.target.value)}
+            style={{ fontSize: 15, padding: '6px 8px' }} />
+        </label>
+        {confirmError && <p role="alert" style={{ margin: 0, color: '#a32d24', fontSize: 15 }}>{confirmError}</p>}
+      </div>
+    </SfDialog>}
   </div>;
 }
 

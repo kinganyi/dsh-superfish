@@ -16,11 +16,13 @@ import { N1KnowledgeError, conflict, unwrap } from './knowledge-common.ts';
 export { N1KnowledgeError } from './knowledge-common.ts';
 import { readCorpusTextSafe } from "../../domain/redact.ts";
 import { extractVaultBodyText, toLfText } from "../../domain/vault-edit.ts";
+import { truncateCodePoints } from "../../domain/text-codepoint.ts";
 import type { DomainResult } from "../../domain/types.ts";
-import { buildMatchPlan } from '../../domain/search-provenance.ts';
+import { buildMatchPlan, isCjkChar, passesCoverageFilter } from '../../domain/search-provenance.ts';
 import { dirname, join } from 'node:path';
 import { openSqlite, type SqlDatabase } from '../../storage/sqlite-engine.ts';
-import { databaseFile } from './knowledge-tree.ts';
+import { escapeLikePattern } from '../../storage/store-helpers.ts';
+import { databaseFile, knowledgeTree } from './knowledge-tree.ts';
 import {
   clampGraphMaxPerSide,
   normalizeGraphDepth,
@@ -62,6 +64,11 @@ function splitReaderId(raw: string): { prefix: string; id: string } {
 
 function stripYamlFrontmatter(md: string): string {
   return (md || '').replace(/^\uFEFF?---[ \t]*\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/, '');
+}
+
+/** 列表摘要：必须先去 YAML 头并全文脱敏，再按码点安全截断到 240 码元。 */
+function listPreviewText(raw: string): string {
+  return truncateCodePoints(readCorpusTextSafe(stripYamlFrontmatter(String(raw ?? '')).trim()), 240);
 }
 
 function cleanPreviewText(raw: string, title = ''): string {
@@ -744,7 +751,7 @@ export class N1KnowledgeService extends VaultFullService implements KnowledgeApi
       category: safe(doc.category || "文档", 120),
       versionLabel: `v${doc.currentVersion}`,
       directory: directoryOf(doc.relPath),
-      bodyMarkdown: body,
+      bodyMarkdown: listPreviewText(body),
       relatedIds: [],
       relatedTitles: [],
       tags: asStringArray(doc.tags),
@@ -797,11 +804,12 @@ export class N1KnowledgeService extends VaultFullService implements KnowledgeApi
   private entrySummaryItem(entry: N1KnowledgeEntry): N1ReaderItem {
     const isSkill = entry.id.startsWith('skill:');
     const isProposal = entry.id.startsWith('proposal:');
+    const isDoc = entry.id.startsWith('doc:');
     return {
       id: entry.id,
-      side: 'memory',
+      side: isDoc ? 'knowledge' : 'memory',
       title: safe(entry.title, 120),
-      category: isSkill ? '职能' : isProposal ? (entry.status === 'rejected' ? '已拒绝记忆' : '待核对记忆') : safe(entry.category, 120),
+      category: isDoc ? safe(entry.category, 120) : isSkill ? '职能' : isProposal ? (entry.status === 'rejected' ? '已拒绝记忆' : '待核对记忆') : safe(entry.category, 120),
       versionLabel: isSkill ? entry.status : isProposal ? (entry.status === 'rejected' ? '已拒绝' : '待核对') : '',
       directory: entry.directory,
       bodyMarkdown: '',
@@ -821,19 +829,68 @@ export class N1KnowledgeService extends VaultFullService implements KnowledgeApi
     };
   }
 
-  /** 一次 SQL 取所有文档的短摘要与来源会话；不读磁盘、不算哈希、不触发读时建版。 */
-  private vaultSummaryDetails(): Map<string, { body: string; sourceSessionId: string | null }> {
-    const out = new Map<string, { body: string; sourceSessionId: string | null }>();
+  /**
+   * 按 docId 分批取文档安全摘要（完整正文，调用方统一用 listPreviewText 全文脱敏后才截断）。
+   * 不读磁盘、不算哈希、不触发读时建版；IN 分块 ≤400 个变量。
+   */
+  private vaultSummaryDetails(docIds: readonly string[]): Map<string, {
+    doc: VaultDocSummaryView; body: string; sourceSessionId: string | null;
+  }> {
+    const out = new Map<string, { doc: VaultDocSummaryView; body: string; sourceSessionId: string | null }>();
     const file = databaseFile(this.controlDb);
-    if (!file) return out;
+    if (!file || docIds.length === 0) return out;
     let db: SqlDatabase | undefined;
     try {
       db = openSqlite(join(dirname(file), 'memory.sqlite'), { readOnly: true });
-      const rows = db.prepare(`SELECT d.doc_id AS doc_id, substr(v.body, 1, 240) AS body,
-          COALESCE(json_extract(v.frontmatter_json, '$.sourceSessionId'), json_extract(v.frontmatter_json, '$.source_session_id')) AS source_session
-        FROM vault_doc d JOIN vault_version v ON v.doc_id = d.doc_id AND v.version = d.current_version`).all() as Array<Record<string, unknown>>;
-      for (const row of rows) {
-        out.set(String(row.doc_id), { body: String(row.body ?? ''), sourceSessionId: typeof row.source_session === 'string' ? row.source_session : null });
+      const unique = [...new Set(docIds.filter((id) => typeof id === 'string' && id.length > 0))];
+      for (let i = 0; i < unique.length; i += 400) {
+        const chunk = unique.slice(i, i + 400);
+        const marks = chunk.map(() => '?').join(',');
+        const rows = db.prepare(`SELECT d.doc_id AS doc_id, d.root_fingerprint AS root_fingerprint, d.rel_path AS rel_path,
+            d.title AS title, d.current_version AS current_version, d.presence AS presence, d.ai_visible AS ai_visible,
+            d.updated_at AS updated_at, v.body AS body,
+            COALESCE(json_extract(v.frontmatter_json, '$.sourceSessionId'), json_extract(v.frontmatter_json, '$.source_session_id')) AS source_session
+          FROM vault_doc d JOIN vault_version v ON v.doc_id = d.doc_id AND v.version = d.current_version
+          WHERE d.doc_id IN (${marks})`).all(...chunk) as Array<Record<string, unknown>>;
+        const tagsByDoc = new Map<string, string[]>();
+        try {
+          for (const tr of db.prepare(`SELECT doc_id, tag FROM vault_tag WHERE doc_id IN (${marks})`).all(...chunk) as Array<Record<string, unknown>>) {
+            const id = String(tr.doc_id);
+            const arr = tagsByDoc.get(id) ?? [];
+            arr.push(String(tr.tag));
+            tagsByDoc.set(id, arr);
+          }
+        } catch { /* 旧库没有 vault_tag 时按无标签处理 */ }
+        const metaByDoc = new Map<string, { category?: string; summary?: string }>();
+        try {
+          const metaRows = (this.controlDb?.prepare(`SELECT doc_id, category, summary FROM sf_vault_doc_meta WHERE doc_id IN (${marks})`).all(...chunk) ?? []) as Array<Record<string, unknown>>;
+          for (const m of metaRows) {
+            metaByDoc.set(String(m.doc_id), { category: String(m.category ?? ''), summary: String(m.summary ?? '') });
+          }
+        } catch { /* 旧控制库无此表 */ }
+        for (const row of rows) {
+          const id = String(row.doc_id);
+          const meta = metaByDoc.get(id);
+          const tagList = tagsByDoc.get(id);
+          out.set(id, {
+            doc: {
+              docId: id,
+              rootFingerprint: String(row.root_fingerprint ?? ''),
+              relPath: String(row.rel_path ?? ''),
+              title: String(row.title || row.rel_path || ''),
+              currentVersion: Number(row.current_version ?? 0),
+              presence: String(row.presence ?? 'unknown'),
+              aiVisible: Number(row.ai_visible ?? 1) === 1,
+              brokenLinkCount: 0,
+              ...(meta?.category ? { category: meta.category } : {}),
+              ...(meta?.summary ? { analysisSummary: meta.summary } : {}),
+              ...(tagList && tagList.length > 0 ? { tags: tagList } : {}),
+              updatedAt: String(row.updated_at ?? ''),
+            },
+            body: String(row.body ?? ''),
+            sourceSessionId: typeof row.source_session === 'string' ? row.source_session : null,
+          });
+        }
       }
     } catch { /* 旧库无该表时按空摘要处理 */ } finally { try { db?.close(); } catch { /* best effort */ } }
     return out;
@@ -850,14 +907,29 @@ export class N1KnowledgeService extends VaultFullService implements KnowledgeApi
     try {
       db = openSqlite(join(dirname(file), 'memory.sqlite'), { readOnly: true });
       const out = new Set<string>();
-      for (const row of db.prepare('SELECT doc_id FROM vault_fts WHERE vault_fts MATCH ?').all(plan.matchExpr) as Array<Record<string, unknown>>) {
+      const vaultRows = db.prepare('SELECT doc_id, tokens_title, tokens_body FROM vault_fts WHERE vault_fts MATCH ?').all(plan.matchExpr) as Array<Record<string, unknown>>;
+      for (const row of vaultRows) {
+        const tokens = `${String(row.tokens_title ?? '')} ${String(row.tokens_body ?? '')}`;
+        if (!passesCoverageFilter(tokens, plan.coverageTerms, plan.minMatches)) continue;
         out.add(`doc:${String(row.doc_id)}`);
       }
       try {
-        for (const row of db.prepare('SELECT DISTINCT entry_id FROM mem_fts WHERE mem_fts MATCH ?').all(plan.matchExpr) as Array<Record<string, unknown>>) {
+        const memRows = db.prepare('SELECT entry_id, tokens FROM mem_fts WHERE mem_fts MATCH ?').all(plan.matchExpr) as Array<Record<string, unknown>>;
+        for (const row of memRows) {
+          if (!passesCoverageFilter(String(row.tokens ?? ''), plan.coverageTerms, plan.minMatches)) continue;
           out.add(`mem:${String(row.entry_id)}`);
         }
       } catch { /* 旧库没有 mem_fts 时只做文档正文候选 */ }
+      const trimmed = query.trim();
+      if (Array.from(trimmed).length === 1 && isCjkChar(trimmed)) {
+        // 单字 CJK 不进双字 FTS 词项：有界参数化 LIKE 兜底，只查当前版本正文。
+        const like = `%${escapeLikePattern(trimmed)}%`;
+        const likeRows = db.prepare(`SELECT d.doc_id AS doc_id FROM vault_doc d
+            JOIN vault_version v ON v.doc_id = d.doc_id AND v.version = d.current_version
+           WHERE d.presence <> 'missing' AND v.body LIKE ? ESCAPE '\\'
+           ORDER BY d.doc_id LIMIT 500`).all(like) as Array<Record<string, unknown>>;
+        for (const row of likeRows) out.add(`doc:${String(row.doc_id)}`);
+      }
       return out;
     } catch { return null; } finally { try { db?.close(); } catch { /* best effort */ } }
   }
@@ -866,7 +938,8 @@ export class N1KnowledgeService extends VaultFullService implements KnowledgeApi
   private async readerEntries(input: N1KnowledgeFilter): Promise<N1KnowledgeEntry[]> {
     try {
       return (await this.getKnowledgeTree(input)).items;
-    } catch {
+    } catch (error) {
+      if (error instanceof N1KnowledgeError) throw error;
       const out: N1KnowledgeEntry[] = [];
       for (const doc of this.listDocs(undefined, 2000)) out.push({ id: `doc:${doc.docId}`, title: doc.title,
         directory: directoryOf(doc.relPath), tags: [...(doc.tags ?? [])], category: 'vault', status: doc.presence,
@@ -886,18 +959,21 @@ export class N1KnowledgeService extends VaultFullService implements KnowledgeApi
     // 目录/标签/作用域都走元数据目录；query 不交给元数据目录预筛（它只看标题/路径/标签），
     // 改由全文索引候选集在最终过滤时合并，正文里的词才不会被提前筛掉。
     const entries = await this.readerEntries({ ...input, query: undefined });
-    const selected = entries.filter(i => (!input.side || (i.id.startsWith('doc:') ? 'knowledge' : 'memory') === input.side)
-      && (!directory || i.directory === directory || i.directory.startsWith(`${directory}/`)));
+    const selected = entries.filter(i => (!input.side || (i.id.startsWith('doc:') ? 'knowledge' : 'memory') === input.side));
+    const selectedDocIds = selected.filter(i => i.id.startsWith('doc:')).map(i => i.id.slice(4));
     const docMap = new Map((!input.side || input.side === "knowledge") ? this.listDocs(undefined, 2000).map(doc => [doc.docId, doc] as const) : []);
-    const detailMap = (!input.side || input.side === "knowledge") ? this.vaultSummaryDetails() : new Map<string, { body: string; sourceSessionId: string | null }>();
+    const detailMap = (!input.side || input.side === "knowledge")
+      ? this.vaultSummaryDetails(selectedDocIds)
+      : new Map<string, { doc: VaultDocSummaryView; body: string; sourceSessionId: string | null }>();
     const memMap = new Map<string, MemoryEntryView>();
     if (!input.side || input.side === "memory") for (const memory of this.listMemories()) memMap.set(memory.entryId, memory);
     const items: N1ReaderItem[] = [];
     for (const entry of selected) {
       if (entry.id.startsWith('doc:')) {
-        const doc = docMap.get(entry.id.slice(4));
+        const docId = entry.id.slice(4);
+        const extra = detailMap.get(docId);
+        const doc = extra?.doc ?? docMap.get(docId);
         if (doc) {
-          const extra = detailMap.get(doc.docId);
           items.push(this.docSummaryItem(doc, extra?.body ?? doc.analysisSummary ?? '', extra?.sourceSessionId ?? null));
         } else items.push(this.entrySummaryItem(entry));
       } else if (entry.id.startsWith('mem:')) {
@@ -910,16 +986,23 @@ export class N1KnowledgeService extends VaultFullService implements KnowledgeApi
       }
     }
     if (!input.side || input.side === "knowledge") {
-      const docs = [...docMap.values()];
-      for (const folder of folderPathSet(docs.map(doc => doc.relPath))) {
-        const children = docs.filter(doc => doc.relPath.replace(/\\/g, '/').startsWith(`${folder}/`));
+      const docEntries = selected.filter(e => e.id.startsWith('doc:'));
+      const folderSet = new Set<string>();
+      for (const e of docEntries) {
+        const dir = e.directory.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+        if (!dir || dir === '根目录') continue;
+        const parts = dir.split('/').filter(Boolean);
+        for (let i = 1; i <= parts.length; i += 1) folderSet.add(parts.slice(0, i).join('/'));
+      }
+      for (const folder of [...folderSet].sort((a, b) => a.localeCompare(b))) {
+        const children = docEntries.filter(e => e.directory === folder || e.directory.startsWith(`${folder}/`));
         items.push({
           id: `folder:${folder}`, side: 'knowledge', title: safe(folder.split('/').at(-1) ?? folder, 120),
           category: '目录', versionLabel: '目录', directory: folder,
-          bodyMarkdown: children.map(doc => `- [${doc.title}](doc:${doc.docId})`).join('\n'),
-          relatedIds: children.map(doc => `doc:${doc.docId}`), relatedTitles: children.map(doc => doc.title),
+          bodyMarkdown: children.map(e => `- [${safe(e.title, 120)}](doc:${e.id.slice(4)})`).join('\n'),
+          relatedIds: children.map(e => e.id), relatedTitles: children.map(e => safe(e.title, 120)),
           tags: [], sourceFilePath: null, sourceSessionId: null, sourceSessionTitle: null,
-          provenanceText: '真实知识库目录', updatedAt: children.map(doc => doc.updatedAt).sort().at(-1) ?? new Date(0).toISOString(),
+          provenanceText: '真实知识库目录', updatedAt: children.map(e => e.updatedAt).sort().at(-1) ?? new Date(0).toISOString(),
           canEdit: false,
         });
       }
@@ -931,6 +1014,29 @@ export class N1KnowledgeService extends VaultFullService implements KnowledgeApi
       const hay = [item.title, item.category, item.directory, item.bodyMarkdown, ...item.tags].join(" ").toLowerCase();
       return hay.includes(query) || (candidates?.has(item.id) ?? false);
     });
+  }
+
+  /** 树接口与列表同一命中语义：带 query 时用同一过滤集合派生，不能只看元数据。 */
+  override async getKnowledgeTree(input: N1KnowledgeFilter = {}) {
+    if (!clean(input.query)) return super.getKnowledgeTree(input);
+    const matched = new Set((await this.listReaderItems(input)).map((item) => item.id));
+    return knowledgeTree(this.engine, this.controlDb, { ...input, query: undefined }, matched);
+  }
+
+  /** R2：确认删除前核对当前真实快照数（只读；读不到时返回 null）。 */
+  countMissingDocVersions(docId: string): number | null {
+    const file = databaseFile(this.controlDb);
+    if (!file) return null;
+    let db: SqlDatabase | undefined;
+    try {
+      db = openSqlite(join(dirname(file), 'memory.sqlite'), { readOnly: true });
+      const row = db.prepare('SELECT COUNT(*) AS n FROM vault_version WHERE doc_id = ?').get(docId) as { n?: unknown } | undefined;
+      return Number(row?.n ?? 0);
+    } catch {
+      return null;
+    } finally {
+      try { db?.close(); } catch { /* best effort */ }
+    }
   }
 
   private listPendingAdmissionProposals(): Array<{ proposalId: string; title: string; body: string; scopeId: string; tags?: readonly string[] }> {
@@ -1147,17 +1253,43 @@ export class N1KnowledgeService extends VaultFullService implements KnowledgeApi
     return this.docItem(rawId, true);
   }
 
-  /** 重命名/移动（同根目录内）：改相对路径。真实走 M3 存储的 moveVaultDoc 事务（移盘+改 rel_path+重建链接）。 */
-  async moveReaderDocument(id: string, relPath: string, actorId = "human:owner"): Promise<N1ReaderItem> {
+  /** 重命名/移动（同根目录内）：改相对路径。走引擎公开的 moveVaultDoc（审计 + 基线 + 冲突映射）。 */
+  async moveReaderDocument(
+    id: string,
+    relPath: string,
+    actorId = "human:owner",
+    attribution?: ServiceAttribution,
+    expected?: { expectedRelPath?: string; baseVersion?: number },
+  ): Promise<N1ReaderItem> {
     const { prefix, id: rawId } = splitReaderId(id);
     if (prefix !== "doc") throw new N1KnowledgeError("READER_ITEM_NOT_EDITABLE", "只有知识文档可以重命名或移动", 400);
-    const storage = (this.engine as unknown as {
-      storage?: { m3?: { moveVaultDoc?: (p: { docId: string; relPath: string; actorId: string }) => { ok: boolean; code?: string; message?: string; doc?: unknown } } };
-    }).storage;
-    const move = storage?.m3?.moveVaultDoc;
+    const move = (this.engine as unknown as {
+      moveVaultDoc?: (
+        docId: string,
+        params: { relPath: string; expectedRelPath?: string; baseVersion?: number },
+        actorId: string,
+        options?: { actorKind?: string; attribution?: Record<string, unknown> },
+      ) => DomainResult<unknown>;
+    }).moveVaultDoc;
     if (typeof move !== "function") throw new N1KnowledgeError("VAULT_MOVE_UNAVAILABLE", "当前环境不支持重命名或移动", 501);
-    const result = move.call(storage!.m3, { docId: rawId, relPath, actorId });
-    if (!result.ok) throw new N1KnowledgeError(String(result.code ?? "VAULT_MOVE_FAILED"), String(result.message ?? "移动失败，请重试"), 400);
+    const result = move.call(
+      this.engine,
+      rawId,
+      {
+        relPath,
+        ...(expected?.expectedRelPath !== undefined ? { expectedRelPath: expected.expectedRelPath } : {}),
+        ...(expected?.baseVersion !== undefined ? { baseVersion: expected.baseVersion } : {}),
+      },
+      actorId,
+      { actorKind: attribution?.actorKind ?? "human", attribution: attribution?.attribution },
+    );
+    if (!result.ok) {
+      const code = String(result.code ?? "VAULT_MOVE_FAILED");
+      const status = ["VAULT_DOC_EXISTS", "VAULT_MOVE_CONFLICT", "VAULT_ROOT_MISMATCH", "VAULT_DOC_NOT_PRESENT"].includes(code)
+        ? 409
+        : ["VAULT_DOC_NOT_FOUND", "VAULT_FILE_MISSING"].includes(code) ? 404 : 400;
+      throw new N1KnowledgeError(code, String(result.message ?? "移动失败，请重试"), status);
+    }
     return this.docItem(rawId, true);
   }
 

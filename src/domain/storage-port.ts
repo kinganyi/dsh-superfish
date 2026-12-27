@@ -1046,6 +1046,13 @@ export interface StoragePort {
     readonly mode: "source" | "body";
     readonly actorId: string;
   }): VaultDocEditResult;
+  moveVaultDoc(params: {
+    readonly docId: string;
+    readonly relPath: string;
+    readonly expectedRelPath?: string;
+    readonly baseVersion?: number;
+    readonly actorId: string;
+  }): VaultDocCreateResult;
   trashVaultDoc(params: {
     readonly docId: string;
     readonly baseSha256?: string;

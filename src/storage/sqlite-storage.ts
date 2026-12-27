@@ -1102,7 +1102,7 @@ const SAME_NAME_FORWARDS = {
     "searchFederated", "resolveProvenance2Hop", "listVaultDocs",
     "getVaultDocDetail", "setVaultDocAiVisible", "listVaultBrokenLinks",
     "ingestVaultBatch", "listVaultImportBatches", "rollbackVaultImportBatch",
-    "createVaultDoc", "updateVaultDocContent", "trashVaultDoc",
+    "createVaultDoc", "updateVaultDocContent", "moveVaultDoc", "trashVaultDoc",
     "listVaultTrash", "restoreVaultTrash", "purgeVaultTrash",
     "listVaultTags", "backfillVaultTags", "linkMemories",
     "buildMemoryLinksBatch", "getDualBrainGraph", "assembleInjectContext",

@@ -2,6 +2,8 @@
 export interface W3MissingVaultDoc {
   docId: string; relPath: string; title: string; currentVersion: number;
   missingSince: string | null; hasSnapshot: boolean; lastCheckedAt: string | null;
+  /** 当前历史快照数（确认永久删除前必须向用户明确告知并回传）。 */
+  versionCount?: number;
 }
 
 const BASE = '/superfish/api/n1/knowledge/w3';
@@ -24,12 +26,16 @@ export function restoreMissingVaultDoc(docId: string): Promise<unknown> {
   return call(`/missing-docs/${encodeURIComponent(docId)}/restore`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
 }
 
-export function confirmDeleteMissingVaultDoc(docId: string): Promise<unknown> {
-  return call(`/missing-docs/${encodeURIComponent(docId)}/confirm-delete`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ reason: 'owner_confirmed_delete' }) });
+export function confirmDeleteMissingVaultDoc(docId: string, confirm: { confirmVersionCount: number; reason: string }): Promise<unknown> {
+  return call(`/missing-docs/${encodeURIComponent(docId)}/confirm-delete`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ confirmPermanent: true, confirmVersionCount: confirm.confirmVersionCount, reason: confirm.reason }) });
 }
 
-export function moveKnowledgeDoc(docId: string, relPath: string): Promise<unknown> {
-  return call(`/docs/${encodeURIComponent(docId)}/move`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ relPath }) });
+export function moveKnowledgeDoc(docId: string, relPath: string, baseline?: { expectedRelPath?: string; baseVersion?: number }): Promise<unknown> {
+  return call(`/docs/${encodeURIComponent(docId)}/move`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ relPath,
+      ...(baseline?.expectedRelPath !== undefined ? { expectedRelPath: baseline.expectedRelPath } : {}),
+      ...(baseline?.baseVersion !== undefined ? { baseVersion: baseline.baseVersion } : {}) }) });
 }
 
 /** 批量录入走现有 /superfish/api/vault/ingest（memory-vault-routes 的 owner 门禁入口）。 */
