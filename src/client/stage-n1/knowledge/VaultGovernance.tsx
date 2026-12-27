@@ -1,8 +1,9 @@
 import { useState } from 'react';
 import type { KnowledgeApiClient, N1BrokenLink, N1KnowledgeBatch, N1TrashDoc } from '../../../shared/stage-n1-contracts.ts';
+import { confirmDeleteMissingVaultDoc, ingestVaultBatch, listMissingVaultDocs, restoreMissingVaultDoc, type W3MissingVaultDoc } from './w3-knowledge-api.ts';
 
-type Props = { client: KnowledgeApiClient; onChanged: () => void; onOpenItem: (id: string) => void };
-type Tab = 'trash' | 'links' | 'batches' | 'maintenance';
+type Props = { client: KnowledgeApiClient; onChanged: () => void; onOpenItem: (id: string, line?: number) => void };
+type Tab = 'trash' | 'links' | 'batches' | 'maintenance' | 'missing';
 
 const textOf = (err: unknown, fallback: string) => err instanceof Error && err.message ? err.message : fallback;
 
@@ -49,7 +50,7 @@ function TrashPanel({ client, onChanged }: { client: KnowledgeApiClient; onChang
   </div>;
 }
 
-function LinkPanel({ client, onOpenItem }: { client: KnowledgeApiClient; onOpenItem: (id: string) => void }) {
+function LinkPanel({ client, onOpenItem }: { client: KnowledgeApiClient; onOpenItem: (id: string, line?: number) => void }) {
   const [list, setList] = useState<readonly N1BrokenLink[] | null>(null);
   const [busy, setBusy] = useState(false); const [error, setError] = useState('');
   const check = async () => {
@@ -57,7 +58,7 @@ function LinkPanel({ client, onOpenItem }: { client: KnowledgeApiClient; onOpenI
     try { setList(await client.checkKnowledgeBrokenLinks()); } catch (err) { setError(textOf(err, '断链检查失败，请重试')); }
     finally { setBusy(false); }
   };
-  const open = (b: N1BrokenLink) => onOpenItem(b.docId.startsWith('doc:') ? b.docId : `doc:${b.docId}`);
+  const open = (b: N1BrokenLink) => onOpenItem(b.docId.startsWith('doc:') ? b.docId : `doc:${b.docId}`, b.lineNo);
   return <div className="n1k-gov-panel" aria-label="断链检查">
     <div className="n1k-line"><button type="button" disabled={busy} onClick={() => void check()}>检查断链</button>
       <span className="n1k-gov-note">文档双链随编辑自动更新，此列表用于核对失效链接。</span></div>
@@ -66,7 +67,7 @@ function LinkPanel({ client, onOpenItem }: { client: KnowledgeApiClient; onOpenI
     {list?.map((b, i) => <div className="n1k-gov-row" key={`${b.docId}:${b.lineNo}:${i}`}>
       <strong>{b.docTitle}</strong><span>{b.docRelPath} · 第 {b.lineNo} 行 · 目标 {b.targetRaw}</span>
       <span>{b.resolution === 'ambiguous' ? `有歧义（候选：${b.candidates.join('、')}）` : '目标不存在'}</span>
-      <div><button type="button" onClick={() => open(b)}>打开原文</button></div>
+      <div><button type="button" aria-label="打开原文" onClick={() => open(b)}>打开原文并跳到第 {b.lineNo} 行</button></div>
     </div>)}
   </div>;
 }
@@ -75,6 +76,7 @@ function BatchPanel({ client, onChanged }: { client: KnowledgeApiClient; onChang
   const [list, setList] = useState<readonly N1KnowledgeBatch[] | null>(null);
   const [busy, setBusy] = useState(''); const [error, setError] = useState('');
   const [confirm, setConfirm] = useState<string>(); const [note, setNote] = useState('');
+  const [bulk, setBulk] = useState('');
   const load = async () => {
     if (busy) return; setBusy('load'); setError('');
     try { setList(await client.listKnowledgeBatches()); } catch (err) { setError(textOf(err, '批次加载失败，请重试')); }
@@ -98,6 +100,23 @@ function BatchPanel({ client, onChanged }: { client: KnowledgeApiClient; onChang
   return <div className="n1k-gov-panel" aria-label="导入批次">
     <div className="n1k-line"><button type="button" disabled={!!busy} onClick={() => void load()}>导入批次</button>
       {note && <span role="status">{note}</span>}{error && <span role="alert" className="n1k-danger">{error}</span>}</div>
+    <details className="n1k-gov-note"><summary>批量录入</summary>
+      <textarea aria-label="批量录入内容" placeholder='[{"relPath":"资料/新文档.md","content":"正文"}]' value={bulk} onChange={e => setBulk(e.target.value)} />
+      <button type="button" disabled={!!busy || !bulk.trim()} onClick={() => {
+        void (async () => {
+          let files: Array<{ relPath: string; content: string }>;
+          try {
+            const parsed = JSON.parse(bulk) as unknown;
+            if (!Array.isArray(parsed) || parsed.some(f => !f || typeof f !== 'object' || typeof (f as { relPath?: unknown }).relPath !== 'string' || typeof (f as { content?: unknown }).content !== 'string')) throw new Error('bad');
+            files = parsed.map(f => ({ relPath: String((f as { relPath: string }).relPath), content: String((f as { content: string }).content) }));
+          } catch { setError('请按 [{"relPath":"…","content":"…"}] 的 JSON 数组格式填写'); return; }
+          if (busy) return; setBusy('bulk'); setError(''); setNote('');
+          try { await ingestVaultBatch({ sourceKind: 'markdown', sourceLabel: '知识页批量录入', files }); setNote('已批量录入'); setBulk(''); onChanged(); setList(await client.listKnowledgeBatches()); }
+          catch (err) { setError(textOf(err, '批量录入失败，请重试')); }
+          finally { setBusy(''); }
+        })();
+      }}>提交批量录入</button>
+    </details>
     {list?.map(b => <div className="n1k-gov-row" key={b.batchId}>
       <strong>{b.sourceLabel}</strong>
       <span>{b.docIds.length} 篇文档 · {b.createdAt} · {b.status === 'committed' ? '已入库' : '已回滚'}</span>
@@ -132,10 +151,47 @@ function MaintenancePanel({ client, onChanged }: { client: KnowledgeApiClient; o
   </div>;
 }
 
+function MissingPanel({ onChanged }: { onChanged: () => void }) {
+  const [list, setList] = useState<readonly W3MissingVaultDoc[] | null>(null);
+  const [busy, setBusy] = useState(''); const [error, setError] = useState(''); const [note, setNote] = useState('');
+  const load = async () => {
+    if (busy) return; setBusy('load'); setError('');
+    try { setList(await listMissingVaultDocs()); } catch (err) { setError(textOf(err, '缺失文档加载失败，请重试')); }
+    finally { setBusy(''); }
+  };
+  const restore = async (row: W3MissingVaultDoc) => {
+    if (busy) return; setBusy('restore:' + row.docId); setError(''); setNote('');
+    try { await restoreMissingVaultDoc(row.docId); setNote(`已从快照还原「${row.title}」`); onChanged();
+      try { setList(await listMissingVaultDocs()); } catch { /* 列表刷新失败保留原列表 */ } }
+    catch (err) { setError(textOf(err, '快照还原失败，请重试')); }
+    finally { setBusy(''); }
+  };
+  const remove = async (row: W3MissingVaultDoc) => {
+    if (busy) return; setBusy('del:' + row.docId); setError('');
+    try { await confirmDeleteMissingVaultDoc(row.docId); setNote(`已确认删除「${row.title}」的缺失记录`); onChanged();
+      try { setList(await listMissingVaultDocs()); } catch { /* 列表刷新失败保留原列表 */ } }
+    catch (err) { setError(textOf(err, '确认删除失败，请重试')); }
+    finally { setBusy(''); }
+  };
+  return <div className="n1k-gov-panel" aria-label="缺失文档">
+    <div className="n1k-line"><button type="button" disabled={!!busy} onClick={() => void load()}>查看缺失文档</button>
+      {note && <span role="status">{note}</span>}{error && <span role="alert" className="n1k-danger">{error}</span>}</div>
+    {list && list.length === 0 && <p className="n1k-gov-note">当前没有缺失文档。</p>}
+    {list?.map(row => <div className="n1k-gov-row" key={row.docId}>
+      <strong>{row.title}</strong><span>{row.relPath} · v{row.currentVersion} · 缺失于 {row.missingSince ?? '—'}</span>
+      <span>{row.hasSnapshot ? '有历史快照可还原' : '没有历史快照'}</span>
+      <div className="n1k-line">
+        {row.hasSnapshot && <button type="button" disabled={!!busy} onClick={() => void restore(row)}>快照还原</button>}
+        <button type="button" disabled={!!busy} onClick={() => void remove(row)}>确认删除缺失记录</button>
+      </div>
+    </div>)}
+  </div>;
+}
+
 export function VaultGovernance({ client, onChanged, onOpenItem }: Props) {
   const [open, setOpen] = useState(false);
   const [tab, setTab] = useState<Tab>('trash');
-  const tabs: readonly [Tab, string][] = [['trash', '回收站'], ['links', '断链检查'], ['batches', '批次与回滚'], ['maintenance', '图谱与标签维护']];
+  const tabs: readonly [Tab, string][] = [['trash', '回收站'], ['links', '断链检查'], ['batches', '批次与回滚'], ['maintenance', '图谱与标签维护'], ['missing', '缺失文档']];
   return <div className="n1k-gov">
     <button type="button" aria-expanded={open} onClick={() => setOpen(!open)}>书房治理 <span aria-hidden="true">{open ? '▾' : '▸'}</span></button>
     {open && <div className="n1k-gov-body">
@@ -147,6 +203,7 @@ export function VaultGovernance({ client, onChanged, onOpenItem }: Props) {
       {tab === 'links' && <LinkPanel client={client} onOpenItem={onOpenItem} />}
       {tab === 'batches' && <BatchPanel client={client} onChanged={onChanged} />}
       {tab === 'maintenance' && <MaintenancePanel client={client} onChanged={onChanged} />}
+      {tab === 'missing' && <MissingPanel onChanged={onChanged} />}
     </div>}
   </div>;
 }

@@ -2108,6 +2108,55 @@ export class M3MemoryVaultStore {
   }
 
   /**
+   * Owner renames/moves a vault document (same root): moves the real file and updates
+   * vault_doc.rel_path in one compensation-guarded step. Version history, tags and links stay.
+   */
+  moveVaultDoc(params: { readonly docId: string; readonly relPath: string; readonly actorId: string }): VaultDocCreateResult {
+    const pathCheck = validateVaultRelPath(params.relPath);
+    if (!pathCheck.ok) return this.vaultFailure(pathCheck.code, pathCheck.message);
+    const relPath = pathCheck.relPath;
+    const row = this.readVaultDocRowForEdit(params.docId);
+    if (!row) return this.vaultFailure("VAULT_DOC_NOT_FOUND", `未找到知识库文档：${params.docId}`);
+    if (String(row.presence) !== "present") {
+      return this.vaultFailure("VAULT_DOC_NOT_PRESENT", "该文档当前不在磁盘上，无法重命名或移动");
+    }
+    const oldRel = String(row.rel_path);
+    if (oldRel === relPath) {
+      const same = this.getVaultDocDetail(params.docId);
+      return same ? { ok: true, doc: same } : this.vaultFailure("VAULT_DOC_NOT_FOUND", "未找到知识库文档");
+    }
+    const rootFp = String(row.root_fingerprint);
+    const dup = this.memoryDb
+      .prepare("SELECT doc_id FROM vault_doc WHERE root_fingerprint = ? AND lower(rel_path) = lower(?) AND doc_id <> ? LIMIT 1")
+      .get(rootFp, relPath, params.docId);
+    if (dup) return this.vaultFailure("VAULT_DOC_EXISTS", `同名文档已存在（大小写不敏感）：${relPath}`, { relPath });
+    let fromAbs: string, toAbs: string;
+    try {
+      fromAbs = this.vaultFiles.resolvePath(oldRel);
+      toAbs = this.vaultFiles.resolvePath(relPath);
+    } catch (err) {
+      return this.vaultFailure("INVALID_VAULT_PATH", err instanceof Error ? err.message : String(err));
+    }
+    if (existsSync(toAbs)) return this.vaultFailure("VAULT_DOC_EXISTS", `同名文件已存在：${relPath}`, { relPath });
+    if (!existsSync(fromAbs)) return this.vaultFailure("VAULT_FILE_MISSING", "磁盘文件不存在，无法移动");
+    try { this.moveVaultFile(fromAbs, toAbs); }
+    catch (err) { return this.vaultFailure("VAULT_MOVE_FAILED", err instanceof Error ? err.message : String(err)); }
+    try {
+      inImmediateTx(this.memoryDb, () => {
+        this.memoryDb.prepare("UPDATE vault_doc SET rel_path = ?, updated_at = ? WHERE doc_id = ?")
+          .run(relPath, nowIso(), params.docId);
+        this.rebuildVaultLinksInTx(rootFp);
+      });
+    } catch (err) {
+      try { this.moveVaultFile(toAbs, fromAbs); } catch { /* best-effort compensation */ }
+      return this.vaultFailure("VAULT_MOVE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+    const doc = this.getVaultDocDetail(params.docId);
+    if (!doc) return this.vaultFailure("VAULT_MOVE_FAILED", "文档已移动但无法读取详情");
+    return { ok: true, doc };
+  }
+
+  /**
    * Edits a real Markdown file with raw-byte optimistic locking (`baseSha256`).
    *  - `mode:"source"`: whole Markdown document (frontmatter included when present)
    *  - `mode:"body"`: only the Markdown body; the original frontmatter prefix is preserved verbatim

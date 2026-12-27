@@ -2,12 +2,14 @@ import type {
   KnowledgeApiClient,
   N1DocumentBase,
   N1KnowledgeFilter,
+  N1KnowledgeEntry,
   N1CorpusExcerpt, N1CorpusQuery, N1CorpusResource, N1CorpusSegmentRef, N1CorpusWindow,
   N1GraphEdge,
   N1GraphNode,
   N1KnowledgeGraphPayload,
   N1ReaderItem,
 } from "../../shared/stage-n1-contracts.ts";
+import type { MemoryEntryView, VaultDocSummaryView } from '../../domain/vault-push.ts';
 import { VaultFullService } from './vault-full-service.ts';
 import { CorpusExplorerService } from './corpus-explorer-service.ts';
 import { N1KnowledgeError, conflict, unwrap } from './knowledge-common.ts';
@@ -15,6 +17,7 @@ export { N1KnowledgeError } from './knowledge-common.ts';
 import { readCorpusTextSafe } from "../../domain/redact.ts";
 import { extractVaultBodyText, toLfText } from "../../domain/vault-edit.ts";
 import type { DomainResult } from "../../domain/types.ts";
+import { buildMatchPlan } from '../../domain/search-provenance.ts';
 import { dirname, join } from 'node:path';
 import { openSqlite, type SqlDatabase } from '../../storage/sqlite-engine.ts';
 import { databaseFile } from './knowledge-tree.ts';
@@ -685,7 +688,7 @@ export class N1KnowledgeService extends VaultFullService implements KnowledgeApi
     const memory = unwrap(this.engine.getMemoryDetail(memoryId));
     const refs = memory.sourceRefs.map(parseSourceRef).filter((ref): ref is { kind: string; id: string } => ref !== null);
     const relatedIds = refs.map((ref) => `${ref.kind === "vault_doc" || ref.kind === "doc" ? "doc" : ref.kind === "memory" || ref.kind === "mem" ? "mem" : ref.kind}:${ref.id}`);
-    return {
+    return Object.assign(({
       id: `mem:${memory.entryId}`,
       side: "memory",
       title: safe(memory.title, 120),
@@ -704,7 +707,7 @@ export class N1KnowledgeService extends VaultFullService implements KnowledgeApi
       updatedAt: memory.updatedAt,
       aiVisible: memory.aiVisible, status: memory.status, scopeId: memory.scopeId, scopeKind: memory.scopeKind,
       canEdit: false,
-    };
+    } as N1ReaderItem), this.memoryChainFields(memory));
   }
 
   private skillItem(functionId: string): N1ReaderItem {
@@ -732,33 +735,201 @@ export class N1KnowledgeService extends VaultFullService implements KnowledgeApi
     };
   }
 
+  /** 列表轻量条目：只用元数据（vault_doc/vault_version 的短摘要），不读盘、不算哈希、不建版。 */
+  private docSummaryItem(doc: VaultDocSummaryView, body: string, sourceSessionId: string | null): N1ReaderItem {
+    return {
+      id: `doc:${doc.docId}`,
+      side: "knowledge",
+      title: safe(doc.title || doc.relPath, 120),
+      category: safe(doc.category || "文档", 120),
+      versionLabel: `v${doc.currentVersion}`,
+      directory: directoryOf(doc.relPath),
+      bodyMarkdown: body,
+      relatedIds: [],
+      relatedTitles: [],
+      tags: asStringArray(doc.tags),
+      sourceFilePath: doc.relPath,
+      sourceSessionId,
+      sourceSessionTitle: null,
+      provenanceText: `知识库文件：${doc.relPath}`,
+      updatedAt: doc.updatedAt,
+      version: doc.currentVersion,
+      aiVisible: doc.aiVisible,
+      status: doc.presence,
+      canEdit: doc.presence !== "missing",
+    };
+  }
+
+  private memorySummaryItem(memory: MemoryEntryView): N1ReaderItem {
+    const refs = memory.sourceRefs.map(parseSourceRef).filter((ref): ref is { kind: string; id: string } => ref !== null);
+    const relatedIds = refs.map((ref) => `${ref.kind === "vault_doc" || ref.kind === "doc" ? "doc" : ref.kind === "memory" || ref.kind === "mem" ? "mem" : ref.kind}:${ref.id}`);
+    return Object.assign(({
+      id: `mem:${memory.entryId}`,
+      side: "memory",
+      title: safe(memory.title, 120),
+      category: kindLabel(memory.kind),
+      versionLabel: new Map([['active', '现行'], ['superseded', '已被取代'], ['archived', '已归档'],
+        ['deprecated', '已停用'], ['rejected', '已拒绝']]).get(memory.status) ?? '待核对',
+      directory: memory.scopeDisplayName,
+      bodyMarkdown: readCorpusTextSafe(memory.body),
+      relatedIds: [...new Set(relatedIds)],
+      relatedTitles: [],
+      tags: [...new Set([...asStringArray(memory.tags), kindLabel(memory.kind)])],
+      sourceFilePath: refs.find((ref) => ref.kind === "vault_doc" || ref.kind === "doc")?.id ?? null,
+      sourceSessionId: refs.find((ref) => ref.kind === "session")?.id ?? null,
+      sourceSessionTitle: null,
+      provenanceText: memory.sourceRefs.length > 0 ? "记录包含真实来源引用" : "暂无来源记录",
+      updatedAt: memory.updatedAt,
+      aiVisible: memory.aiVisible, status: memory.status, scopeId: memory.scopeId, scopeKind: memory.scopeKind,
+      canEdit: false,
+    } as N1ReaderItem), this.memoryChainFields(memory));
+  }
+
+  /** 记忆链查看（引用/成功/失败/被取代）：原样带出 MemoryEntryView 的真实用量与取代指针。 */
+  private memoryChainFields(memory: MemoryEntryView) {
+    return {
+      accessCount: memory.accessCount,
+      utility: memory.utility,
+      supersedesEntryId: memory.supersedesEntryId ?? null,
+    };
+  }
+
+  private entrySummaryItem(entry: N1KnowledgeEntry): N1ReaderItem {
+    const isSkill = entry.id.startsWith('skill:');
+    const isProposal = entry.id.startsWith('proposal:');
+    return {
+      id: entry.id,
+      side: 'memory',
+      title: safe(entry.title, 120),
+      category: isSkill ? '职能' : isProposal ? (entry.status === 'rejected' ? '已拒绝记忆' : '待核对记忆') : safe(entry.category, 120),
+      versionLabel: isSkill ? entry.status : isProposal ? (entry.status === 'rejected' ? '已拒绝' : '待核对') : '',
+      directory: entry.directory,
+      bodyMarkdown: '',
+      relatedIds: [],
+      relatedTitles: [],
+      tags: [...entry.tags],
+      sourceFilePath: null,
+      sourceSessionId: null,
+      sourceSessionTitle: null,
+      provenanceText: null,
+      updatedAt: entry.updatedAt,
+      aiVisible: entry.aiVisible,
+      status: entry.status,
+      ...(entry.scopeKind ? { scopeKind: entry.scopeKind } : {}),
+      ...(entry.scopeId ? { scopeId: entry.scopeId } : {}),
+      canEdit: false,
+    };
+  }
+
+  /** 一次 SQL 取所有文档的短摘要与来源会话；不读磁盘、不算哈希、不触发读时建版。 */
+  private vaultSummaryDetails(): Map<string, { body: string; sourceSessionId: string | null }> {
+    const out = new Map<string, { body: string; sourceSessionId: string | null }>();
+    const file = databaseFile(this.controlDb);
+    if (!file) return out;
+    let db: SqlDatabase | undefined;
+    try {
+      db = openSqlite(join(dirname(file), 'memory.sqlite'), { readOnly: true });
+      const rows = db.prepare(`SELECT d.doc_id AS doc_id, substr(v.body, 1, 240) AS body,
+          COALESCE(json_extract(v.frontmatter_json, '$.sourceSessionId'), json_extract(v.frontmatter_json, '$.source_session_id')) AS source_session
+        FROM vault_doc d JOIN vault_version v ON v.doc_id = d.doc_id AND v.version = d.current_version`).all() as Array<Record<string, unknown>>;
+      for (const row of rows) {
+        out.set(String(row.doc_id), { body: String(row.body ?? ''), sourceSessionId: typeof row.source_session === 'string' ? row.source_session : null });
+      }
+    } catch { /* 旧库无该表时按空摘要处理 */ } finally { try { db?.close(); } catch { /* best effort */ } }
+    return out;
+  }
+
+  /** 正文全文候选（vault_fts / mem_fts）；返回 null 表示当前环境没有可用的全文索引。 */
+  private ftsReaderCandidateIds(query: string): Set<string> | null {
+    const file = databaseFile(this.controlDb);
+    if (!file) return null;
+    const plan = buildMatchPlan(query);
+    if (!plan.ok) return null;
+    if (plan.empty || !plan.matchExpr) return new Set();
+    let db: SqlDatabase | undefined;
+    try {
+      db = openSqlite(join(dirname(file), 'memory.sqlite'), { readOnly: true });
+      const out = new Set<string>();
+      for (const row of db.prepare('SELECT doc_id FROM vault_fts WHERE vault_fts MATCH ?').all(plan.matchExpr) as Array<Record<string, unknown>>) {
+        out.add(`doc:${String(row.doc_id)}`);
+      }
+      try {
+        for (const row of db.prepare('SELECT DISTINCT entry_id FROM mem_fts WHERE mem_fts MATCH ?').all(plan.matchExpr) as Array<Record<string, unknown>>) {
+          out.add(`mem:${String(row.entry_id)}`);
+        }
+      } catch { /* 旧库没有 mem_fts 时只做文档正文候选 */ }
+      return out;
+    } catch { return null; } finally { try { db?.close(); } catch { /* best effort */ } }
+  }
+
+  /** 目录元数据：优先走 knowledgeTree（真实 SQLite 目录）；旧式领域端口桩缺少目录依赖时退回元数据列表。 */
+  private async readerEntries(input: N1KnowledgeFilter): Promise<N1KnowledgeEntry[]> {
+    try {
+      return (await this.getKnowledgeTree(input)).items;
+    } catch {
+      const out: N1KnowledgeEntry[] = [];
+      for (const doc of this.listDocs(undefined, 2000)) out.push({ id: `doc:${doc.docId}`, title: doc.title,
+        directory: directoryOf(doc.relPath), tags: [...(doc.tags ?? [])], category: 'vault', status: doc.presence,
+        aiVisible: doc.aiVisible, updatedAt: doc.updatedAt });
+      for (const memory of this.listMemories()) out.push({ id: `mem:${memory.entryId}`, title: memory.title,
+        directory: memory.scopeDisplayName, tags: [...memory.tags], category: 'memory', status: memory.status,
+        scopeKind: memory.scopeKind, scopeId: memory.scopeId, aiVisible: memory.aiVisible, updatedAt: memory.updatedAt });
+      for (const fn of this.listFunctions()) out.push({ id: `skill:${fn.functionId}`, title: fn.name,
+        directory: '职能', tags: [fn.level, fn.status], category: 'function', status: fn.status, updatedAt: fn.updatedAt });
+      return out;
+    }
+  }
+
   async listReaderItems(input: N1KnowledgeFilter & { side?: ReaderSide; directory?: string } = {}): Promise<N1ReaderItem[]> {
     const query = clean(input.query).toLowerCase();
     const directory = clean(input.directory);
-    if (input.category || input.scopeKind || input.status || input.tag) {
-      const { items } = await this.getKnowledgeTree(input);
-      const selected = items.filter(i => (!input.side || (i.id.startsWith('doc:') ? 'knowledge' : 'memory') === input.side)
-        && (!directory || i.directory === directory || i.directory.startsWith(`${directory}/`)));
-      return Promise.all(selected.map(i => this.getReaderItem(i.id, { forEdit: false })));
-    }
+    // 目录/标签/作用域都走元数据目录；query 不交给元数据目录预筛（它只看标题/路径/标签），
+    // 改由全文索引候选集在最终过滤时合并，正文里的词才不会被提前筛掉。
+    const entries = await this.readerEntries({ ...input, query: undefined });
+    const selected = entries.filter(i => (!input.side || (i.id.startsWith('doc:') ? 'knowledge' : 'memory') === input.side)
+      && (!directory || i.directory === directory || i.directory.startsWith(`${directory}/`)));
+    const docMap = new Map((!input.side || input.side === "knowledge") ? this.listDocs(undefined, 2000).map(doc => [doc.docId, doc] as const) : []);
+    const detailMap = (!input.side || input.side === "knowledge") ? this.vaultSummaryDetails() : new Map<string, { body: string; sourceSessionId: string | null }>();
+    const memMap = new Map<string, MemoryEntryView>();
+    if (!input.side || input.side === "memory") for (const memory of this.listMemories()) memMap.set(memory.entryId, memory);
     const items: N1ReaderItem[] = [];
-    if (!input.side || input.side === "knowledge") {
-      const docs = this.listDocs(input.query);
-      for (const doc of docs) items.push(await this.docItem(doc.docId));
-      for (const folder of folderPathSet(docs.map((doc) => doc.relPath))) items.push(await this.folderItem(folder));
-    }
-    if (!input.side || input.side === "memory") {
-      const memIds = new Set<string>();
-      for (const memory of this.listMemories()) { memIds.add(memory.entryId); items.push(this.memoryItem(memory.entryId)); }
-      for (const proposal of this.listPendingAdmissionProposals()) {
-        if (!memIds.has(proposal.proposalId)) items.push(this.proposalItem(proposal.proposalId));
+    for (const entry of selected) {
+      if (entry.id.startsWith('doc:')) {
+        const doc = docMap.get(entry.id.slice(4));
+        if (doc) {
+          const extra = detailMap.get(doc.docId);
+          items.push(this.docSummaryItem(doc, extra?.body ?? doc.analysisSummary ?? '', extra?.sourceSessionId ?? null));
+        } else items.push(this.entrySummaryItem(entry));
+      } else if (entry.id.startsWith('mem:')) {
+        const memory = memMap.get(entry.id.slice(4));
+        items.push(memory ? this.memorySummaryItem(memory) : this.entrySummaryItem(entry));
+      } else if (entry.id.startsWith('skill:')) {
+        items.push(this.skillItem(entry.id.slice(6)));
+      } else {
+        items.push(this.entrySummaryItem(entry));
       }
-      for (const skill of this.listFunctions()) items.push(this.skillItem(skill.functionId));
     }
+    if (!input.side || input.side === "knowledge") {
+      const docs = [...docMap.values()];
+      for (const folder of folderPathSet(docs.map(doc => doc.relPath))) {
+        const children = docs.filter(doc => doc.relPath.replace(/\\/g, '/').startsWith(`${folder}/`));
+        items.push({
+          id: `folder:${folder}`, side: 'knowledge', title: safe(folder.split('/').at(-1) ?? folder, 120),
+          category: '目录', versionLabel: '目录', directory: folder,
+          bodyMarkdown: children.map(doc => `- [${doc.title}](doc:${doc.docId})`).join('\n'),
+          relatedIds: children.map(doc => `doc:${doc.docId}`), relatedTitles: children.map(doc => doc.title),
+          tags: [], sourceFilePath: null, sourceSessionId: null, sourceSessionTitle: null,
+          provenanceText: '真实知识库目录', updatedAt: children.map(doc => doc.updatedAt).sort().at(-1) ?? new Date(0).toISOString(),
+          canEdit: false,
+        });
+      }
+    }
+    const candidates = query ? this.ftsReaderCandidateIds(query) : null;
     return items.filter((item) => {
       if (directory && item.directory !== directory && !item.directory.startsWith(`${directory}/`)) return false;
       if (!query) return true;
-      return [item.title, item.category, item.directory, item.bodyMarkdown, ...item.tags].join(" ").toLowerCase().includes(query);
+      const hay = [item.title, item.category, item.directory, item.bodyMarkdown, ...item.tags].join(" ").toLowerCase();
+      return hay.includes(query) || (candidates?.has(item.id) ?? false);
     });
   }
 
@@ -850,7 +1021,13 @@ export class N1KnowledgeService extends VaultFullService implements KnowledgeApi
       }
       return { title: "职能来源", body: "该职能来自真实职能表与版本记录。" };
     }
-    const kind = prefix === "doc" ? "vault_doc" : "memory";
+    // 待审提案（proposal:）与准入记录（adm:，图谱 pendingCheck 节点的 readerRef）都指向
+    // mem_admissions 的 admission 节点：它保存了提案已留存的 source_refs，不能当正式记忆查。
+    const kind = prefix === "doc" ? "vault_doc"
+      : prefix === "mem" || prefix === "memory" ? "memory"
+      : prefix === "proposal" || prefix === "adm" ? "admission"
+      : null;
+    if (kind === null) throw new N1KnowledgeError("READER_ITEM_NOT_FOUND", "找不到这条查阅记录的来源", 404);
     const graph = unwrap(this.engine.resolveProvenance2Hop(kind, rawId));
     const relLabels: Record<string, string> = {
       belongs_to_project: "所属项目", derived_from: "来源出处", proposed_from: "摘录自",
@@ -967,6 +1144,20 @@ export class N1KnowledgeService extends VaultFullService implements KnowledgeApi
       actorId,
       { actorKind: attribution?.actorKind ?? "human", attribution: attribution?.attribution },
     ));
+    return this.docItem(rawId, true);
+  }
+
+  /** 重命名/移动（同根目录内）：改相对路径。真实走 M3 存储的 moveVaultDoc 事务（移盘+改 rel_path+重建链接）。 */
+  async moveReaderDocument(id: string, relPath: string, actorId = "human:owner"): Promise<N1ReaderItem> {
+    const { prefix, id: rawId } = splitReaderId(id);
+    if (prefix !== "doc") throw new N1KnowledgeError("READER_ITEM_NOT_EDITABLE", "只有知识文档可以重命名或移动", 400);
+    const storage = (this.engine as unknown as {
+      storage?: { m3?: { moveVaultDoc?: (p: { docId: string; relPath: string; actorId: string }) => { ok: boolean; code?: string; message?: string; doc?: unknown } } };
+    }).storage;
+    const move = storage?.m3?.moveVaultDoc;
+    if (typeof move !== "function") throw new N1KnowledgeError("VAULT_MOVE_UNAVAILABLE", "当前环境不支持重命名或移动", 501);
+    const result = move.call(storage!.m3, { docId: rawId, relPath, actorId });
+    if (!result.ok) throw new N1KnowledgeError(String(result.code ?? "VAULT_MOVE_FAILED"), String(result.message ?? "移动失败，请重试"), 400);
     return this.docItem(rawId, true);
   }
 

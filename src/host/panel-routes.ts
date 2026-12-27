@@ -60,6 +60,7 @@ import { listToolsSafe, type DshToolsServiceLike } from "./tool-presence.ts";
 import { getOrCreateSampleV3Runtime, handleSampleV3Request } from "./routes/sample-v3-dispatch.ts";
 import { handleN1ProjectRoutes } from "./routes/n1-project-routes.ts";
 import { handleN1KnowledgeBotRoutes } from "./routes/n1-knowledge-bot-routes.ts";
+import { handleW3KnowledgeRoutes } from "./routes/w3-knowledge-routes.ts";
 import { handleN1BotFunctionsRoutes } from "./routes/n1-bot-functions-routes.ts";
 import { handleW3PartnerRoutes } from "./routes/w3-partner-routes.ts";
 import { tryHandleW3StorageRoutes } from "./routes/w3-storage-routes.ts";
@@ -209,6 +210,7 @@ const DOMAIN_ROUTES: readonly DomainRouteHandler[] = [
   handleSidebarRailRoutes,
   handleN1ProjectRoutes,
   handleN1KnowledgeBotRoutes,
+  handleW3KnowledgeRoutes,
   handleN1BotFunctionsRoutes,
   handleW3PartnerRoutes,
   tryHandleLibraryRoutes,
