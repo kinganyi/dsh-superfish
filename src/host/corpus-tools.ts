@@ -16,6 +16,7 @@ import type {
 import type { EngineForTools } from "../domain/engine.ts";
 import { nowIso } from "../domain/ids.ts";
 import { readCorpusTextSafe } from "../domain/redact.ts";
+import { normalizeCorpusTimestamp } from "../storage/corpus-v3-store.ts";
 import {
   DEFAULT_TOOL_OUTPUT,
   resolveTrustedToolActor,
@@ -39,6 +40,7 @@ export interface NormalizeProtocolSegmentsOptions {
   readonly maxItems?: number;
   readonly allowReasoning?: boolean;
   readonly preservePart?: boolean;
+  readonly onInvalidOccurredAt?: (info: { readonly index: number; readonly field: "occurredAt"; readonly reasonCode: "INVALID_OCCURRED_AT" }) => void;
 }
 
 export function normalizeProtocolCorpusSegments(
@@ -50,7 +52,9 @@ export function normalizeProtocolCorpusSegments(
   const now = nowIso();
   const segments: CorpusSegmentInput[] = [];
 
-  for (const item of list.slice(0, limit)) {
+  const limited = list.slice(0, limit);
+  for (let index = 0; index < limited.length; index += 1) {
+    const item = limited[index];
     if (!item || typeof item !== "object") continue;
     const rec = item as Record<string, unknown>;
     const loc = typeof rec.loc === "string" ? rec.loc.trim() : "";
@@ -72,16 +76,24 @@ export function normalizeProtocolCorpusSegments(
         ? rec.part
         : 0;
 
+    let occurredAt = now;
+    if (typeof rec.occurredAt === "string" && rec.occurredAt.trim().length > 0) {
+      const normalized = normalizeCorpusTimestamp(rec.occurredAt);
+      if (normalized === null) {
+        opts.onInvalidOccurredAt?.({ index, field: "occurredAt", reasonCode: "INVALID_OCCURRED_AT" });
+        console.warn(`[corpus] invalid occurredAt ignored at segment #${String(index)}`);
+        continue;
+      }
+      occurredAt = normalized;
+    }
+
     segments.push({
       host: opts.host,
       sessionId: opts.sessionId,
       loc,
       part,
       role,
-      occurredAt:
-        typeof rec.occurredAt === "string" && rec.occurredAt.trim().length > 0
-          ? rec.occurredAt.trim()
-          : now,
+      occurredAt,
       text,
       recordKind,
       sourceKind:
@@ -183,6 +195,8 @@ export function buildCorpusToolDefinitions(
           });
         }
 
+        const invalidOccurredAt: string[] = [];
+        const rawSegmentCount = Math.min(Array.isArray(args.segments) ? args.segments.length : 0, 100);
         const segments = normalizeProtocolCorpusSegments(args.segments, {
           host,
           sessionId,
@@ -191,13 +205,16 @@ export function buildCorpusToolDefinitions(
           maxItems: 100,
           allowReasoning: false,
           preservePart: false,
+          onInvalidOccurredAt: (info) => { invalidOccurredAt.push(`segment #${String(info.index)}: ${info.reasonCode}`); },
         });
+        const normalizedRejected = Math.max(0, rawSegmentCount - segments.length);
 
         if (segments.length === 0) {
           return toolErrorResponse(
             "superfish_ingest_corpus_turn",
-            "EMPTY_SEGMENTS",
-            "segments 至少需包含 1 条有效片段（loc/role/text）",
+            rawSegmentCount > 0 ? "ALL_SEGMENTS_REJECTED" : "EMPTY_SEGMENTS",
+            rawSegmentCount > 0 ? "全部片段因校验失败被拒绝，未写入语料" : "segments 至少需包含 1 条有效片段（loc/role/text）",
+            { received: rawSegmentCount, accepted: 0, rejectedCount: rawSegmentCount, errors: invalidOccurredAt },
           );
         }
 
@@ -231,9 +248,16 @@ export function buildCorpusToolDefinitions(
         });
         await deps.corpusIngestClient.flushNow();
         const result = await ingestPromise;
+        const totalRejected = normalizedRejected + Number(result.rejectedCount ?? 0);
         return toLosslessJsonObject({
           ok: true,
           ...result,
+          received: rawSegmentCount,
+          accepted: result.accepted,
+          rejectedCount: totalRejected,
+          errors: [...result.errors, ...invalidOccurredAt],
+          ...(totalRejected > 0 ? { partial: result.accepted > 0 } : {}),
+          ...(invalidOccurredAt.length > 0 ? { invalidOccurredAt } : {}),
           recordedBy: "tool:superfish_ingest_corpus_turn",
           delegationRef: actor.delegationRef,
         });

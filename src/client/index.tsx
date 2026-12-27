@@ -6,9 +6,15 @@
  *  - `sidebar.panellist` list slot (`id: "superfish"`, `order: 30`, `label: "SuperFish"`)
  * Wrapped in an isolated React ErrorBoundary so rendering errors never crash DSH shell.
  */
-import { Component, useState, type ReactNode } from "react";
+import { Component, useEffect, useState, type ReactNode } from "react";
+import { detectDshDarkMode, resolvePalette, tokensToCssVars, type ThemeMode } from "./theme.ts";
+import { peekSuperfishCache } from "./cache.ts";
+import type { SettingsOverviewDto } from "./api.ts";
 import { SuperfishBrandMark, SuperfishMainPanel } from "./App.tsx";
 import { StageN1Shell } from "./stage-n1/shell/index.tsx";
+import { FiveShellEvolutionPage, FiveShellSettingsPage } from "./stage-n1/shell/ShellFiveBridge.tsx";
+import { SfDialog } from "./components/ui/SfDialog.tsx";
+import { FeedbackLayer } from "./components/Feedback.tsx";
 import { ProjectFollowPage } from "./stage-n1/project-follow/index.tsx";
 import { KnowledgePage } from "./stage-n1/knowledge/index.tsx";
 import { PartnerBotPage } from "./stage-n1/partner-bot/index.tsx";
@@ -23,6 +29,10 @@ import {
 import { startSessionOpenBridge } from "./companion/session-open-bridge.ts";
 import { applySpectate } from "./spectate/index.tsx";
 import { applySidebarRail } from "./sidebar-rail/index.tsx";
+import { registerNativeSlots } from "./native-slots/index.ts";
+import { registerSyncChannel } from "./sync/index.ts";
+import { registerHomeOverlay } from "./agent/overlay/registerHomeOverlay.ts";
+import { OneSelfHomeProduction } from "./agent/home/OneSelfHomeProduction.tsx";
 
 const n1Clients = createStageN1Clients({ baseUrl: "/superfish/api" });
 const n1Pages = { ProjectPage: ProjectFollowPage, KnowledgePage: KnowledgePage, BotPage: PartnerBotPage };
@@ -140,7 +150,7 @@ export function readInitialClassicMode(search: string, getStored: () => string |
   }
 }
 
-/** Build the main workspace component: a persistent one-click switch between the N1 three-page shell and the full classic workbench. */
+/** Build the main workspace component: single 5-tab shell (项目/记忆/BOT/进化/设置); self-home via brand egg; classic panel via settings secondary entry. */
 export function createMainWithWorkspace(
   openSession: (sessionId: string) => SessionOpenResult,
 ): () => ReactNode {
@@ -151,6 +161,26 @@ export function createMainWithWorkspace(
         try { return window.localStorage.getItem(CLASSIC_MODE_STORAGE_KEY); } catch { return null; }
       });
     });
+    const [eggOpen, setEggOpen] = useState<boolean>(false);
+    const [themeMode, setThemeMode] = useState<ThemeMode>(() => {
+      const persisted = peekSuperfishCache<SettingsOverviewDto>("/settings/overview")?.data?.prefs?.themeMode;
+      return persisted === "auto" || persisted === "light" || persisted === "dark" ? persisted : "auto";
+    });
+    const [hostDark, setHostDark] = useState<boolean>(() => detectDshDarkMode());
+    useEffect(() => {
+      if (typeof document === "undefined") return;
+      const sync = () => setHostDark(detectDshDarkMode());
+      sync();
+      const bodyObs = typeof MutationObserver !== "undefined" && document.body ? new MutationObserver(sync) : null;
+      bodyObs?.observe(document.body, { attributes: true, attributeFilter: ["data-ds-dark-theme"] });
+      // N-YELLOW-2：与 App.tsx 一致同时监听 documentElement 的 data-ds-theme-source / style（detectDshDarkMode 读取它们）
+      const docObs = typeof MutationObserver !== "undefined" && document.documentElement ? new MutationObserver(sync) : null;
+      docObs?.observe(document.documentElement, { attributes: true, attributeFilter: ["data-ds-theme-source", "style"] });
+      const mq = typeof window !== "undefined" && typeof window.matchMedia === "function" ? window.matchMedia("(prefers-color-scheme: dark)") : null;
+      mq?.addEventListener?.("change", sync);
+      return () => { bodyObs?.disconnect(); docObs?.disconnect(); mq?.removeEventListener?.("change", sync); };
+    }, []);
+    const palette = resolvePalette(themeMode, hostDark);
 
     function setClassicMode(next: boolean): void {
       setClassic(next);
@@ -164,28 +194,33 @@ export function createMainWithWorkspace(
     }
 
     return (
-      <div style={{ display: "flex", flexDirection: "column", width: "100%", height: "100%", minHeight: 0 }}>
-        <div
-          role="group"
-          aria-label="界面视图切换"
-          style={{
-            flex: "0 0 auto",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "flex-end",
-            gap: 8,
-            padding: "4px 16px",
-            fontSize: 15,
-            background: "var(--dsw-alias-background-base, transparent)",
-          }}
-        >
-          <button type="button" style={{ fontSize: 15 }} onClick={() => setClassicMode(false)} aria-pressed={!classic}>三页总览</button>
-          <button type="button" style={{ fontSize: 15 }} onClick={() => setClassicMode(true)} aria-pressed={classic}>完整经典界面</button>
-        </div>
+      <div
+        className="sf-root"
+        data-theme={palette.dark ? "dark" : "light"}
+        style={{
+          display: "flex",
+          flexDirection: "column",
+          width: "100%",
+          height: "100%",
+          minHeight: 0,
+          ...tokensToCssVars(palette, "system"),
+          colorScheme: palette.dark ? "dark" : "light",
+        }}
+      >
         <div style={{ flex: "1 1 auto", minHeight: 0, minWidth: 0, position: "relative" }}>
-          {classic
-            ? <SuperfishMainPanel openSession={openSession} />
-            : <StageN1Shell
+          <FeedbackLayer>
+            {classic ? (
+              <div style={{ display: "flex", flexDirection: "column", width: "100%", height: "100%", minHeight: 0 }}>
+                <div style={{ flex: "0 0 auto", display: "flex", alignItems: "center", justifyContent: "space-between", padding: "4px 16px", fontSize: 15, borderBottom: "1px solid var(--dsw-alias-border-default, transparent)" }}>
+                  <span style={{ fontSize: 15 }}>经典高级设置面板（二级入口）</span>
+                  <button type="button" style={{ fontSize: 15 }} onClick={() => setClassicMode(false)}>返回主界面</button>
+                </div>
+                <div style={{ flex: "1 1 auto", minHeight: 0 }}>
+                  <SuperfishMainPanel openSession={openSession} />
+                </div>
+              </div>
+            ) : (
+              <StageN1Shell
                 pages={n1Pages}
                 projectClient={n1Clients.projectClient}
                 knowledgeClient={n1Clients.knowledgeClient}
@@ -194,7 +229,15 @@ export function createMainWithWorkspace(
                   const res = openSession(hostSessionId);
                   if (!res.ok) throw new Error(res.message || "未能打开会话");
                 }}
-              />}
+                evolutionPage={<FiveShellEvolutionPage isActive={true} />}
+                settingsPage={<FiveShellSettingsPage isActive={true} themeMode={themeMode} onThemeModeChange={setThemeMode} onOpenSelfHome={() => setEggOpen(true)} onOpenClassic={() => setClassicMode(true)} />}
+                onOpenSelfHome={() => setEggOpen(true)}
+              />
+            )}
+            <SfDialog open={eggOpen} title="超级肥鱼 · 本体主页" width={1180} onClose={() => setEggOpen(false)}>
+              <OneSelfHomeProduction apiBase="/superfish/api/v3" onOpenSession={(sessionId: string) => openSession(sessionId).ok} />
+            </SfDialog>
+          </FeedbackLayer>
         </div>
       </div>
     );
@@ -226,6 +269,39 @@ export function apply(ctx: ClientContext): void {
     applySpectate(ctx, { openSession: (sessionId) => { openSession(sessionId); } });
   } catch {
     // Ignore optional spectate activation failure.
+  }
+
+  // W24 M2 W2-D native slots: session context card, selection/message forwarding,
+  // official deliverable file actions, /sf-ingest and /sf-init. Every seat is optional and
+  // individually isolated inside registerNativeSlots; the disposer rides ctx.effect.
+  try {
+    if (typeof ctx.effect === "function") {
+      ctx.effect(() => registerNativeSlots(ctx), "dsh-superfish: native slots");
+    } else {
+      registerNativeSlots(ctx);
+    }
+  } catch {
+    // Optional native slots failure must stay isolated.
+  }
+
+  // W24 M2 W2-A shared incremental sync channel: one long-poll loop per tab. It binds its own
+  // disposer through ctx.effect when present; the default cache bridge invalidates the existing
+  // N3 tag/prefix caches for each received topic.
+  try {
+    registerSyncChannel(ctx);
+  } catch {
+    // The sync channel is optional; never let it break the SuperFish panel.
+  }
+
+  // W3 Self: Companion orb on shell.overlay + her right-side tab (disposer via ctx.effect).
+  try {
+    if (typeof ctx.effect === "function") {
+      ctx.effect(() => registerHomeOverlay(ctx as any), "dsh-superfish: home overlay");
+    } else {
+      registerHomeOverlay(ctx as any);
+    }
+  } catch {
+    // Optional home overlay failure must never block panel activation.
   }
 
   // Right-sidebar "SuperFish 项目助手" (IN-013/IN-014): wait for official sidebarRightTabs service via Cordis inject.

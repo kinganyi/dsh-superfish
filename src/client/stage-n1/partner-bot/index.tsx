@@ -6,6 +6,8 @@ import { partnerStyles } from "./styles.ts";
 import { createBotEnhancementsClient } from "./bot-enhancements-client.ts";
 import { BotFunctionsSection } from "./function-lifecycle.tsx";
 import { MemoryBucketsSection } from "./memory-buckets.tsx";
+import { createW3PartnerClient, type W3PartnerClient, type W3PartnerCreateResult, type W3PartnerMemoryCount } from "./w3-partner-client.ts";
+import { W3PartnerCreateDialog } from "./w3-partner-create-dialog.tsx";
 
 // Keep the last successful read during revalidation, never across identities.
 function useResource<T>(read: () => Promise<T>) {
@@ -43,17 +45,22 @@ function matches(bot: Pick<N1BotSummary, "name" | "tagline">, query: string) {
   return bot.name.toLowerCase().includes(query) || bot.tagline.toLowerCase().includes(query);
 }
 
-export type PartnerBotPageProps = StageN1BotPageProps & { enhancementsClient?: BotEnhancementsClient };
+export type PartnerBotPageProps = StageN1BotPageProps & { enhancementsClient?: BotEnhancementsClient; w3Client?: W3PartnerClient };
 
 export function PartnerBotPage(props: PartnerBotPageProps) {
   const { client } = props;
   const [fallbackEnhancements] = useState(() => createBotEnhancementsClient());
   const enhancementsClient = props.enhancementsClient ?? fallbackEnhancements;
+  const [fallbackW3] = useState(() => createW3PartnerClient());
+  const w3Client = props.w3Client ?? fallbackW3;
   const list = useResource(useCallback(() => client.listBotSummaries(), [client]));
   const [selection, select] = useState<string>();
   const [search, setSearch] = useState("");
   const [writing, setWriting] = useState(false);
   const [drafts, setDrafts] = useState(() => new Map<string, ProfileDraft>());
+  const [createOpen, setCreateOpen] = useState(false);
+  const [createdNotice, setCreatedNotice] = useState("");
+  const [memoryCounts, setMemoryCounts] = useState<Record<string, number> | null>(null);
   const query = search.trim().toLowerCase();
   const visible = list.data?.filter(bot => matches(bot, query)) ?? [];
   const active = visible.find(bot => bot.botId === selection) ?? visible[0];
@@ -62,6 +69,15 @@ export function PartnerBotPage(props: PartnerBotPageProps) {
   useEffect(() => {
     setDrafts(prev => prev.size ? new Map() : prev);
   }, [client]);
+  useEffect(() => {
+    let cancelled = false;
+    w3Client.getMemoryCounts()
+      .then((counts: readonly W3PartnerMemoryCount[]) => {
+        if (!cancelled) setMemoryCounts(Object.fromEntries(counts.map((count) => [count.botId, count.totalCount])));
+      })
+      .catch(() => { /* older hosts: keep the server-reported summary count */ });
+    return () => { cancelled = true; };
+  }, [w3Client, list.data]);
 
   function changeDraft(botId: string, draft?: ProfileDraft) {
     setDrafts(prev => {
@@ -79,8 +95,19 @@ export function PartnerBotPage(props: PartnerBotPageProps) {
     void list.refresh();
   }
 
+  function created(result: W3PartnerCreateResult) {
+    setCreatedNotice(`已创建伙伴「${result.name}」`);
+    setSearch("");
+    select(result.botId);
+    void list.refresh();
+  }
+
   return <div className="n1b-page">
     <style>{partnerStyles}</style>
+    <div className="n1b-pagehead">
+      <button type="button" onClick={() => setCreateOpen(true)}>新建伙伴</button>
+      {createdNotice && <span role="status">{createdNotice}</span>}
+    </div>
     <div className="n1b-layout">
       <aside className="n1b-directory" aria-label="伙伴名录">
         <h2>伙伴{list.data && <span className="n1b-count">{visible.length}</span>}</h2>
@@ -101,31 +128,33 @@ export function PartnerBotPage(props: PartnerBotPageProps) {
             <span className="n1b-summary">
               <strong title={bot.name}>{bot.name}</strong>
               {bot.tagline && <span title={bot.tagline}>{bot.tagline}</span>}
-              <span>职能 {bot.skillCount} · 记忆 {bot.memoryCount}</span>
+              <span>职能 {bot.skillCount} · 记忆 {memoryCounts?.[bot.botId] ?? bot.memoryCount}</span>
             </span>
           </button>)}
         </div>
       </aside>
-      {active ? <Partner key={active.botId} {...props} enhancementsClient={enhancementsClient} botId={active.botId}
+      {active ? <Partner key={active.botId} {...props} enhancementsClient={enhancementsClient} w3Client={w3Client} botId={active.botId}
         draft={drafts.get(active.botId)} onDraft={draft => changeDraft(active.botId, draft)}
         onWriting={setWriting} onCommit={committed} /> :
         <div className="n1b-blank">
           {list.data && <><Icon name="person" /><p>{list.data.length ? "换个名字或定位试试" : "在项目中添加伙伴后，就能在这里查看它的资料。"}</p></>}
-        </div>}
+      </div>}
     </div>
+    <W3PartnerCreateDialog open={createOpen} client={w3Client} onClose={() => setCreateOpen(false)} onCreated={created} />
   </div>;
 }
 
 type PartnerProps = StageN1BotPageProps & {
   botId: string;
   enhancementsClient: BotEnhancementsClient;
+  w3Client: W3PartnerClient;
   draft?: ProfileDraft;
   onDraft: (draft?: ProfileDraft) => void;
   onWriting: (writing: boolean) => void;
   onCommit: (detail: N1BotDetail) => void;
 };
 
-function Partner({ client, openSession, botId, enhancementsClient, draft, onDraft, onWriting, onCommit }: PartnerProps) {
+function Partner({ client, openSession, botId, enhancementsClient, w3Client, draft, onDraft, onWriting, onCommit }: PartnerProps) {
   const detail = useResource(useCallback(async () => {
     const result = await client.getBotDetail(botId);
     if (result.botId !== botId) throw new Error("伙伴资料不匹配");
@@ -184,7 +213,7 @@ function Partner({ client, openSession, botId, enhancementsClient, draft, onDraf
       <Sessions sessions={bot.activeSessions} openSession={openSession} />
     </div>
     <div className="n1b-enhance">
-      <MemoryBucketsSection botId={botId} client={enhancementsClient}
+      <MemoryBucketsSection botId={botId} client={enhancementsClient} w3Client={w3Client}
         externalBusy={!!pending}
         onForgetMemory={memoryId => commit("memory", async () => {
           await client.forgetBotMemory(botId, memoryId);

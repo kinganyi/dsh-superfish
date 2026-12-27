@@ -12,7 +12,12 @@ import { PathGovernanceService } from "../../storage/path-governance-service.ts"
 import { CapabilityCatalogStore } from "../../storage/capability-catalog-store.ts";
 import { TruthProvenanceStore } from "../../storage/truth-provenance-store.ts";
 import { VaultStudyStore } from "../../storage/vault-study-store.ts";
-import { PartnerOnboardingSaga } from "../../app/provisioning/partner-onboarding-saga.ts";
+import {
+  PartnerOnboardingSaga,
+  type BotProfilePort,
+  type MembershipPort,
+  type SessionProvisionPort,
+} from "../../app/provisioning/partner-onboarding-saga.ts";
 import { RuntimePlacementPreview } from "../../app/provisioning/runtime-placement-preview.ts";
 import { HandoffReceiptStore } from "../../storage/handoff-receipt-store.ts";
 import { SteeringLoopGuard } from "../../app/steering-handoff/loop-guard-service.ts";
@@ -51,6 +56,33 @@ interface KernelHandlers {
 
 const handlersByDb = new WeakMap<SqlDatabase, KernelHandlers>();
 
+/** Host-wired partner provisioning ports for the W2-B partner-onboarding saga (real ids only). */
+export interface WaveBProvisioningPorts {
+  readonly profile: BotProfilePort;
+  readonly session: SessionProvisionPort;
+  readonly membership: MembershipPort;
+}
+
+const waveBProvisioningPortsByDb = new WeakMap<SqlDatabase, WaveBProvisioningPorts>();
+
+/**
+ * Register the host's real provisioning ports for one control DB. `panel-routes.ts` calls this
+ * when the panel handler is built; tests may call it directly. Without a registration the saga
+ * still gets the explicit safe port below (throws → step fails → no fake success).
+ */
+export function setWaveBProvisioningPorts(
+  db: SqlDatabase,
+  ports: WaveBProvisioningPorts | null | undefined,
+): void {
+  if (ports) waveBProvisioningPortsByDb.set(db, ports);
+  else waveBProvisioningPortsByDb.delete(db);
+  // Cached routers read the WeakMap at call time below, so no handler rebuild is needed.
+}
+
+export function hasWaveBProvisioningPorts(db: SqlDatabase): boolean {
+  return waveBProvisioningPortsByDb.has(db);
+}
+
 /** Explicit safe port: refuses rather than fabricating profile/session/membership creation before host wiring. */
 async function unconfiguredProvisioningPort(): Promise<never> {
   throw new Error("PROVISIONING_PORT_NOT_CONFIGURED");
@@ -77,9 +109,18 @@ function getHandlers(db: SqlDatabase): KernelHandlers {
     }),
     prov: createPartnerProvisioningRouter({
       saga: new PartnerOnboardingSaga(db, {
-        profile: { createProfile: unconfiguredProvisioningPort },
-        session: { ensureSession: unconfiguredProvisioningPort },
-        membership: { ensureMembership: unconfiguredProvisioningPort },
+        profile: {
+          createProfile: (input) =>
+            waveBProvisioningPortsByDb.get(db)?.profile.createProfile(input) ?? unconfiguredProvisioningPort(),
+        },
+        session: {
+          ensureSession: (input) =>
+            waveBProvisioningPortsByDb.get(db)?.session.ensureSession(input) ?? unconfiguredProvisioningPort(),
+        },
+        membership: {
+          ensureMembership: (input) =>
+            waveBProvisioningPortsByDb.get(db)?.membership.ensureMembership(input) ?? unconfiguredProvisioningPort(),
+        },
       }),
       preview: new RuntimePlacementPreview(db),
     }),

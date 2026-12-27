@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { N1ReaderItem, N1KnowledgeTreeNode, StageN1KnowledgePageProps } from '../../../shared/stage-n1-contracts.ts';
+import type { DocumentLeaveGuard, ReaderLeaveGuard } from './autosave.ts';
 import { Document } from './Document.tsx';
 import type { Side } from './layout.ts';
 import { Icon, ReadState, useRead } from './ui.tsx';
@@ -15,6 +16,7 @@ type Props = StageN1KnowledgePageProps & {
   onLock: (locked: boolean) => void;
   onLocate: (id: string) => void;
   onChange: (message: string) => void;
+  leaveGuardRef?: { current: ReaderLeaveGuard | null };
 };
 
 const pageSize = 50;
@@ -31,7 +33,7 @@ function seedExpanded(nodes: N1KnowledgeTreeNode[]): string[] {
   return nodes.map(node => node.path);
 }
 
-export function Reader({ client, openSession, query, initialSide, initialId, locked, onLock, onLocate, onChange }: Props) {
+export function Reader({ client, openSession, query, initialSide, initialId, locked, onLock, onLocate, onChange, leaveGuardRef }: Props) {
   const [side, setSide] = useState(initialSide);
   const [directory, setDirectory] = useState('');
   const [target, setTarget] = useState(initialId);
@@ -40,6 +42,8 @@ export function Reader({ client, openSession, query, initialSide, initialId, loc
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [createKind, setCreateKind] = useState<'doc' | 'memory' | null>(null);
   const [lockNote, setLockNote] = useState('');
+  const [lineNo, setLineNo] = useState<number | undefined>();
+  const docGuard = useRef<DocumentLeaveGuard | null>(null);
   const rows = useRef<HTMLDivElement>(null);
 
   const listInput = useMemo(() => ({
@@ -95,7 +99,8 @@ export function Reader({ client, openSession, query, initialSide, initialId, loc
   const currentSide = item?.side ?? all.find(row => row.id === target)?.side ?? chosenSide;
   const group = all.filter(row => row.side === currentSide);
   const directories = Array.from(new Set(group.map(row => row.directory).filter(Boolean)));
-  const matches = directory ? group.filter(row => row.directory === directory) : group;
+  // 目录选择采用子树前缀语义：选 A 也包含 A/B 下的条目（与服务端 directory 过滤一致）。
+  const matches = directory ? group.filter(row => row.directory === directory || row.directory.startsWith(`${directory}/`)) : group;
   const shown = Math.max(limit, matches.findIndex(row => row.id === id) + 1);
   useEffect(() => {
     rows.current?.querySelector('[aria-pressed=true]')?.scrollIntoView?.({ block: 'nearest' });
@@ -117,6 +122,12 @@ export function Reader({ client, openSession, query, initialSide, initialId, loc
     if (next.has(path)) next.delete(path); else next.add(path);
     return next;
   });
+  const expandAll = () => {
+    const all = new Set<string>();
+    const walk = (nodes: readonly N1KnowledgeTreeNode[]) => { for (const node of nodes) { all.add(node.path); walk(node.children); } };
+    walk(tree.data?.nodes ?? []);
+    setExpanded(all);
+  };
   const changed = (message: string, saved?: N1ReaderItem, removed?: boolean) => {
     if (saved) { detail.replace(saved); setTarget(saved.id); list.retry(); tree.retry(); }
     if (removed) { filter(currentSide); list.retry(); }
@@ -128,10 +139,22 @@ export function Reader({ client, openSession, query, initialSide, initialId, loc
   const refresh = () => { list.retry(); tree.retry(); detail.retry(); };
   const guarded = (run: () => void) => {
     if (locked) { setLockNote('当前有未保存的修改，请先保存或取消编辑'); return; }
-    setLockNote(''); run();
+    setLockNote('');
+    const guard = docGuard.current;
+    if (guard?.hasUnsaved()) { void guard.requestLeave().then(ok => { if (ok) run(); }); return; }
+    run();
   };
   useEffect(() => { if (!locked) setLockNote(''); }, [locked]);
   useEffect(() => { if (locked) setCreateKind(null); }, [locked]);
+  useEffect(() => {
+    if (!leaveGuardRef) return;
+    const handle: ReaderLeaveGuard = {
+      hasUnsaved: () => docGuard.current?.hasUnsaved() ?? false,
+      requestLeave: () => docGuard.current ? docGuard.current.requestLeave() : Promise.resolve(true),
+    };
+    leaveGuardRef.current = handle;
+    return () => { if (leaveGuardRef.current === handle) leaveGuardRef.current = null; };
+  }, [leaveGuardRef]);
 
   return <div className="n1k-reader">
     <div className="n1k-vault-col">
@@ -141,12 +164,13 @@ export function Reader({ client, openSession, query, initialSide, initialId, loc
         onFilter={next => guarded(() => changeVaultFilter(next))} directory={directory}
         onDirectory={path => guarded(() => chooseDirectory(path))}
         expanded={expanded} onToggle={toggleDirectory}
-        onCreateDoc={() => guarded(() => setCreateKind('doc'))} onCreateMemory={() => guarded(() => setCreateKind('memory'))} />
+        onCreateDoc={() => guarded(() => setCreateKind('doc'))} onCreateMemory={() => guarded(() => setCreateKind('memory'))}
+        onExpandAll={expandAll} onCollapseAll={() => setExpanded(new Set())} />
       <VaultGovernance client={client} onChanged={() => { list.retry(); tree.retry(); }}
-        onOpenItem={next => guarded(() => { setDirectory(''); setTarget(next); })} />
+        onOpenItem={(next, line) => guarded(() => { setDirectory(''); setTarget(next); setLineNo(line); })} />
     </div>
     <aside className="n1k-directory" aria-label="查阅目录" inert={locked}>
-      <div className="n1k-line n1k-sections">
+      <div data-sf-cap="library.m11.books-filter" className="n1k-line n1k-sections">
         {(['knowledge', 'memory'] as const).map(key => <button type="button" key={key} aria-pressed={currentSide === key}
           onClick={() => guarded(() => filter(key))}>{key === 'knowledge' ? '知识与文档' : '记忆与职能'}
           {query && list.data && ` ${all.filter(row => row.side === key).length}`}</button>)}
@@ -169,8 +193,9 @@ export function Reader({ client, openSession, query, initialSide, initialId, loc
       </div>
     </aside>
     {item ? <Document key={item.id} client={client} openSession={openSession} item={item} onLock={onLock}
+      guardRef={docGuard} initialLine={lineNo}
       onRefresh={refresh} onChange={changed} onLocate={() => onLocate(item.id)}
-      onLink={related => guarded(() => { setDirectory(''); setTarget(related); })} />
+      onLink={related => guarded(() => { setDirectory(''); setTarget(related); setLineNo(undefined); })} />
       : id ? <ReadState label="正文" {...detail} /> : <div className="n1k-state"><Icon name="book" />
         {list.data ? query ? '没有找到内容，换个关键词试试。' : '选择一条记录，查看全文与出处。' : list.failed ? '目录暂时不可用。' : '正在查找条目…'}</div>}
   </div>;

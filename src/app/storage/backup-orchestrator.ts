@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   closeSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync,
-  readSync, readdirSync, realpathSync, statSync,
+  readSync, readdirSync, realpathSync, rmSync, rmdirSync, statSync,
 } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -27,6 +27,10 @@ export class BackupRestoreError extends Error {
     this.name = "BackupRestoreError";
     this.code = code;
   }
+}
+
+export function excludedPrivateAssetsWarning(count: number): string {
+  return `为安全起见，本次备份已排除 ${count} 个私钥/配对凭据文件（不会写入备份包）；从备份恢复后相关密钥或远端配对需重新配置。`;
 }
 
 export function digestFile(file: string, checkText = false): string {
@@ -84,7 +88,11 @@ export function discoverBackupSources(dataDir: string): BackupSource[] {
   return DB_KINDS.map(kind => ({ kind, path: join(kind === "corpus" ? corpusRoot : dataDir, `${kind}.sqlite`) }));
 }
 
-export function collectBackupFiles(dataDir: string, destDir: string): string[] {
+export function collectBackupFiles(
+  dataDir: string,
+  destDir: string,
+  onExcluded?: (relPath: string, reason: string) => void,
+): string[] {
   const files: string[] = [];
   function walk(name: string): void {
     const dir = join(dataDir, name);
@@ -96,6 +104,9 @@ export function collectBackupFiles(dataDir: string, destDir: string): string[] {
     for (const child of readdirSync(dir, { withFileTypes: true })) {
       if (TEMPORARY.test(child.name)) continue;
       const nested = `${name}/${child.name}`;
+      // A private key / credential filename is never packed into a backup. Skip it and let
+      // the caller record it in the manifest exclusion list; the rest of the backup goes on.
+      if (PRIVATE_FILE.test(child.name)) { onExcluded?.(nested, "private_key_excluded"); continue; }
       if (!isBackupAsset(nested)) throw new BackupRestoreError("UNSAFE_ASSET", "请先移走敏感文件或检查文件名");
       if (child.isDirectory()) walk(nested);
       else { regular(join(dataDir, nested), false); files.push(nested); }
@@ -108,8 +119,25 @@ export function collectBackupFiles(dataDir: string, destDir: string): string[] {
   return files.sort();
 }
 
-export function snapshotAssets(dataDir: string, destDir: string, building: string): BackupFileEntry[] {
-  return collectBackupFiles(dataDir, destDir).map(relPath => {
+function removeEmptyParents(building: string, dir: string): void {
+  let current = dir;
+  while (current.length > building.length) {
+    try {
+      if (readdirSync(current).length > 0) return;
+      rmdirSync(current);
+    } catch { return; }
+    current = dirname(current);
+  }
+}
+
+export function snapshotAssets(
+  dataDir: string,
+  destDir: string,
+  building: string,
+  onExcluded?: (relPath: string, reason: string) => void,
+): BackupFileEntry[] {
+  const entries: BackupFileEntry[] = [];
+  for (const relPath of collectBackupFiles(dataDir, destDir, onExcluded)) {
     const src = join(dataDir, relPath);
     const dst = join(building, relPath);
     regular(src, false);
@@ -122,8 +150,23 @@ export function snapshotAssets(dataDir: string, destDir: string, building: strin
       throw new BackupRestoreError("SNAPSHOT_FAILED", "备份期间文件发生变化");
     }
     const checkText = /\.(?:json|jsonl|ya?ml|toml|md|txt|xml|ini|csv)$/i.test(relPath);
-    return { kind: "asset", relPath, relativeName: relPath, size, sizeBytes: size, sha256: digestFile(dst, checkText) };
-  });
+    let sha256: string;
+    try {
+      sha256 = digestFile(dst, checkText);
+    } catch (err) {
+      if (err instanceof BackupRestoreError && err.code === "UNSAFE_ASSET") {
+        // Never leave the copied credential-bearing file behind: remove the copy before
+        // recording the exclusion and continuing with the remaining assets.
+        try { rmSync(dst, { force: true }); } catch { /* best effort */ }
+        removeEmptyParents(building, dirname(dst));
+        onExcluded?.(relPath, "credential_content_excluded");
+        continue;
+      }
+      throw err;
+    }
+    entries.push({ kind: "asset", relPath, relativeName: relPath, size, sizeBytes: size, sha256 });
+  }
+  return entries.sort((a, b) => (a.relPath < b.relPath ? -1 : a.relPath > b.relPath ? 1 : 0));
 }
 
 export interface BackupIdentity { pluginVersion?: string; gitCommit?: string; hostDshVersion?: string }

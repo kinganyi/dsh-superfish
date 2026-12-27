@@ -70,7 +70,7 @@ export function Identity({ bot, draft, disabled, saving, change, save }: {
         {bot.tagline && <p className="n1b-tagline">{bot.tagline}</p>}
         <p className="n1b-bio">{bot.bio || "还没有简介"}</p>
       </div>
-      <button className="n1b-edit" ref={editButton} type="button" onClick={start} disabled={disabled}>
+      <button data-sf-cap="bot.profile.edit" className="n1b-edit" ref={editButton} type="button" onClick={start} disabled={disabled}>
         <Icon name="edit" />编辑资料
       </button>
     </>}

@@ -90,11 +90,11 @@ describe("SelectionForwardToolbar", () => {
 describe("ForwardDialog tab 1 — 发给伙伴", () => {
   it("F02: defaults to 分镜师老白, sends one to_peer request on double click with a stable requestId", async () => {
     const calls = installFetch(() => ({
-      forwardId: "fwd_1",
+      status: "queued",
+      message: "已进入投递队列",
       requestId: "x",
-      mode: "sent_to_peer",
-      deduplicated: false,
-      receiptMessage: "已发送给分镜师老白",
+      targetSessionUid: "sess_storyboard",
+      attemptedAt: "2026-12-27T00:00:00.000Z",
     }));
     render(
       createElement(ForwardDialog, {
@@ -114,7 +114,8 @@ describe("ForwardDialog tab 1 — 发给伙伴", () => {
     fireEvent.click(button);
     await waitFor(() => expect(screen.getByTestId("forward-receipt")).toBeTruthy());
     expect(calls.length).toBe(1);
-    expect(screen.getByTestId("forward-receipt").textContent).toContain("已发送给分镜师老白");
+    expect(screen.getByTestId("forward-receipt").textContent).toContain("已进入投递队列");
+    expect(String(calls[0].url)).toContain("/superfish/api/v3/w24-forward/deliver");
 
     const body = calls[0].body ?? {};
     expect(body.kind).toBe("to_peer");
@@ -135,11 +136,11 @@ describe("ForwardDialog tab 1 — 发给伙伴", () => {
       bodies.push(parseBody(init) ?? {});
       if (attempt === 1) throw new Error("network down");
       return reply({
-        forwardId: "fwd_2",
+        status: "queued",
+        message: "已进入投递队列",
         requestId: "x",
-        mode: "sent_to_peer",
-        deduplicated: false,
-        receiptMessage: "已发送",
+        targetSessionUid: "sess_storyboard",
+        attemptedAt: "2026-12-27T00:00:00.000Z",
       });
     });
     vi.stubGlobal("fetch", fake);
@@ -161,30 +162,19 @@ describe("ForwardDialog tab 1 — 发给伙伴", () => {
 });
 
 describe("ForwardDialog tab 2 — 另一个会话 (draft first)", () => {
-  it("F03: defaults to draft placement with immediateSend omitted; explicit checkbox adds immediateSend:true", async () => {
-    const calls = installFetch((_url, body) => {
-      if (body?.immediateSend === true) {
-        return {
-          forwardId: "fwd_3b",
-          requestId: String(body.requestId),
-          mode: "sent_to_session",
-          targetSessionUid: "sess_poster",
-          openSessionUrl: "/sessions/sess_poster",
-          deduplicated: false,
-          receiptMessage: "已发送到目标会话",
-        };
-      }
-      return {
-        forwardId: "fwd_3a",
-        requestId: String(body?.requestId ?? ""),
-        mode: "placed_in_draft",
-        targetSessionUid: "sess_poster",
-        draftText: `来自《言纹 · 第 3 集》 / 编剧阿纸 · 2026-12-25 01:00\n${LONG_TEXT}`,
-        deduplicated: false,
-        receiptMessage: "已放入目标输入框草稿",
-      };
-    });
+  it("F03: default 放入草稿 goes to the real host composer draft writer; explicit checkbox sends immediateSend:true to w24-forward/deliver", async () => {
+    const calls = installFetch(() => ({
+      status: "queued",
+      message: "已进入投递队列",
+      requestId: "x",
+      targetSessionUid: "sess_poster",
+      attemptedAt: "2026-12-27T00:00:00.000Z",
+    }));
     const onDone = vi.fn();
+    const hostDraftWriter = vi.fn(() => ({ ok: true as const, via: "host" as const, message: "已放入目标输入框草稿，由你确认后再发" }));
+    const peers = [
+      { botId: "bot_poster", name: "海报设计师阿蓝", sessionUid: "sess_poster", hostSessionId: "host-poster" },
+    ];
     render(
       createElement(ForwardDialog, {
         open: true,
@@ -193,6 +183,8 @@ describe("ForwardDialog tab 2 — 另一个会话 (draft first)", () => {
         sourceSessionUid: "sess_writer",
         onClose: () => {},
         onDone,
+        peers,
+        hostDraftWriter,
       }),
     );
     fireEvent.click(screen.getByTestId("forward-tab-session"));
@@ -206,10 +198,11 @@ describe("ForwardDialog tab 2 — 另一个会话 (draft first)", () => {
 
     fireEvent.click(screen.getByTestId("forward-session-send"));
     await waitFor(() => expect(screen.getByTestId("forward-draft-preview")).toBeTruthy());
-    const first = calls.find((c) => c.body?.kind === "to_session");
-    expect(first).toBeTruthy();
-    expect(Object.prototype.hasOwnProperty.call(first?.body ?? {}, "immediateSend")).toBe(false);
-    expect(first?.body?.targetSessionUid).toBe("sess_poster");
+    expect(hostDraftWriter).toHaveBeenCalledTimes(1);
+    expect(hostDraftWriter.mock.calls[0][0]).toBe("host-poster");
+    expect(String(hostDraftWriter.mock.calls[0][1])).toContain(LONG_TEXT);
+    expect(String(hostDraftWriter.mock.calls[0][1])).toContain(SOURCE_LABEL);
+    expect(calls.length).toBe(0);
     expect(onDone).toHaveBeenCalledTimes(1);
     expect(onDone.mock.calls[0][0].draftText).toContain(LONG_TEXT);
     expect(onDone.mock.calls[0][0].draftText).toContain(SOURCE_LABEL);
@@ -221,10 +214,11 @@ describe("ForwardDialog tab 2 — 另一个会话 (draft first)", () => {
     fireEvent.click(screen.getByTestId("forward-session-send"));
     await waitFor(() => {
       const sessionCalls = calls.filter((c) => c.body?.kind === "to_session");
-      expect(sessionCalls.length).toBe(2);
-      expect(sessionCalls[1].body?.immediateSend).toBe(true);
+      expect(sessionCalls.length).toBe(1);
+      expect(sessionCalls[0].body?.immediateSend).toBe(true);
+      expect(sessionCalls[0].body?.targetSessionUid).toBe("sess_poster");
     });
-    expect(screen.getByTestId("forward-immediate-link").textContent).toContain("立即发送");
+    await waitFor(() => expect(screen.getByTestId("forward-receipt").textContent).toContain("已进入投递队列"));
   });
 });
 
@@ -347,5 +341,34 @@ describe("registerSample2DeliverableActions", () => {
       },
     };
     expect(() => registerSample2DeliverableActions(throwingRegisterCtx)).not.toThrow();
+  });
+});
+
+describe("W4 M2 FE R2 — 转发回执诚实性（无 writer 不得假报草稿）", () => {
+  it("w24-forward/deliver 的 status:failed 如实显示 error，无成功回执", async () => {
+    const fake = vi.fn(async () => reply({
+      status: "failed", targetSessionUid: "sess_poster", requestId: "r", error: "FORWARD_DELIVERY_FAILED", attemptedAt: "t", message: "投递未完成",
+    }));
+    vi.stubGlobal("fetch", fake);
+    render(createElement(ForwardDialog, {
+      open: true, selectedText: "内容", sourceLabel: "来源", onClose: () => {},
+      peers: [{ botId: "bot_poster", name: "海报设计师阿蓝", sessionUid: "sess_poster" }],
+    }));
+    fireEvent.click(screen.getByTestId("forward-peer-send"));
+    await waitFor(() => expect(screen.getByTestId("forward-error")).toBeTruthy());
+    expect(screen.queryByTestId("forward-receipt")).toBeNull();
+  });
+
+  it("没有宿主草稿 writer 时：不调用任何网络，提示改用「立即发送」，绝不显示已放入草稿", () => {
+    const calls = installFetch(() => ({}));
+    render(createElement(ForwardDialog, {
+      open: true, selectedText: "内容", sourceLabel: "来源", onClose: () => {},
+      peers: [{ botId: "bot_poster", name: "海报设计师阿蓝", sessionUid: "sess_poster", hostSessionId: "host-poster" }],
+    }));
+    fireEvent.click(screen.getByTestId("forward-tab-session"));
+    fireEvent.click(screen.getByTestId("forward-session-send"));
+    expect(screen.getByTestId("forward-error").textContent).toContain("立即发送");
+    expect(screen.queryByTestId("forward-draft-preview")).toBeNull();
+    expect(calls.length).toBe(0);
   });
 });

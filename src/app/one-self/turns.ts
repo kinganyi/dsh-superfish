@@ -94,12 +94,13 @@ export class HomeTurns {
     const revision = Number.isSafeInteger(meta.streamRevision) ? Number(meta.streamRevision) : 1;
     if (!Number.isSafeInteger(after) || after < 0) throw new OneSelfError("BAD_CURSOR", "对话位置不正确。");
     if (after > text.length) {
-      if (meta.streamReset === true) return { turnId, messageId: String(row.message_id), after: 0, cursor: text.length,
-        delta: text, state: stateOf(String(row.kind)), cardId: row.card_id ?? null, reset: true, revision };
-      throw new OneSelfError("BAD_CURSOR", "对话位置不正确。");
+      // A shrinking text (stream redaction, defensive) must never strand the client: return the
+      // latest safe full text with an explicit reset flag instead of a 400 cursor error.
+      return { turnId, messageId: String(row.message_id), after: 0, cursor: text.length,
+        delta: text, state: stateOf(String(row.kind)), cardId: row.card_id ?? null, reset: true, revision, textLength: text.length };
     }
     return { turnId, messageId: String(row.message_id), after, cursor: text.length, delta: text.slice(after),
-      state: stateOf(String(row.kind)), cardId: row.card_id ?? null, revision };
+      state: stateOf(String(row.kind)), cardId: row.card_id ?? null, revision, textLength: text.length };
   }
   private history(): ModelInput["history"] {
     const rows = this.db.prepare(`SELECT u.text question,a.text response FROM sf_os_main_messages u

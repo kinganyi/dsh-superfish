@@ -282,7 +282,7 @@ export function ChatComposer(props: {
             addImages(files);
           }}
         />
-        <button type="button" className="sf-btn sf-btn-ghost sf-chat-attach" aria-label="选择图片"
+        <button data-sf-cap="steering.upload" type="button" className="sf-btn sf-btn-ghost sf-chat-attach" aria-label="选择图片"
           title="选择、粘贴或拖入图片，最多 4 张，每张约 1.5 MB" disabled={disabled || draft.attachments.length >= ATTACHMENT_MAX_COUNT}
           onClick={() => fileInputRef.current?.click()}>
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinejoin="round" aria-hidden="true">
@@ -292,7 +292,7 @@ export function ChatComposer(props: {
         </button>
         {main && <SfSelect ariaLabel={invalid ? "接收对象失效，请重新选择" : "接收对象"} value={draft.recipient} options={options} placeholder={invalid ? "请重选接收人" : "选择接收人"}
           disabled={disabled} onChange={recipient => update({ recipient })} />}
-        <button type="button" className="sf-btn sf-btn-primary sf-chat-send" aria-label={sending ? "发送中" : "发送"}
+        <button data-sf-cap="steering.send" type="button" className="sf-btn sf-btn-primary sf-chat-send" aria-label={sending ? "发送中" : "发送"}
           aria-busy={sending} disabled={!canSend} title={shortcut} onClick={send}>
           <Glyph name={sending ? "refresh" : "send"} size={16} /><BusyLabel busy={sending} pending="发送中">发送</BusyLabel>
         </button>

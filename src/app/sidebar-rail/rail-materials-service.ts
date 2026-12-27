@@ -1,11 +1,12 @@
 /** 项目资料检索与「引用篮」投递：凭据只回元数据、服务端按 refId 重新取权威内容。 */
 import { randomUUID } from "node:crypto";
 import type { LibraryItem } from "../../domain/library.ts";
+import { redactMetaString } from "../../domain/redact.ts";
 import type { SqlDatabase } from "../../storage/sqlite-engine.ts";
 import type { RailMaterialAuthorizeInput, RailMaterialAuthorizeResult, RailMaterialDetail, RailMaterialItem, RailMaterialKindFilter, RailMaterialSearchQuery, RailMaterialSearchResult, RailReferenceBasketInput, RailReferenceBasketItem, RailReferenceBasketResult, RailReferenceBasketSkip } from "../../shared/sidebar-rail-contract.ts";
 import { RAIL_LIMITS, RAIL_MATERIAL_KINDS } from "../../shared/sidebar-rail-contract.ts";
 import type { LibraryService } from "../library-service.ts";
-import { RailServiceError, nowIso, requireRailSession, trimmed, type RailPromptPort } from "./rail-common.ts";
+import { RailServiceError, logRailError, nowIso, railPromptFailureMessage, requireRailSession, trimmed, type RailPromptPort } from "./rail-common.ts";
 import { readRailNoteFile } from "./rail-note-library.ts";
 
 export interface RailMaterialsServiceDeps {
@@ -68,14 +69,16 @@ export class RailMaterialsService {
     const limit = Math.max(1, Math.min(RAIL_LIMITS.materialLimitMax, Math.floor(input.limit ?? RAIL_LIMITS.materialLimitDefault)));
     if (!session.projectId) return { items: [], total: 0, limit, query: null, kind };
     const snapshot = this.needLibrary().snapshot(session.projectId);
-    const q = typeof input.query === "string" ? input.query.trim().toLowerCase() : "";
+    const rawQuery = typeof input.query === "string" ? input.query.trim() : "";
+    const q = rawQuery.toLowerCase();
     const terms = q ? q.split(/\s+/) : [];
     const matched = snapshot.items.filter((item) => item.state === "active"
       && (kind === "all" || item.kind === kind)
       && terms.every((t) => [item.title, item.note, item.location, item.environment].join(" ").toLowerCase().includes(t)));
+    const safeQuery = rawQuery ? redactMetaString(rawQuery, 0) : "";
     return {
       items: matched.slice(0, limit).map((item) => toItem(item, session.projectId!)),
-      total: matched.length, limit, query: q || null, kind,
+      total: matched.length, limit, query: safeQuery || null, ...(safeQuery !== rawQuery ? { queryRedacted: true } : {}), kind,
     };
   }
 
@@ -188,14 +191,22 @@ export class RailMaterialsService {
       return this.replayReceipt(raced, from.sessionUid, requestId);
     }
     let state: "queued" | "failed" = "failed";
+    let confirmation: "unconfirmed_timeout" | undefined;
     let message = blocks.length === 0 ? "没有可投递的引用项：来源不可用，已全部跳过。" : "会话投递通道暂不可用，请稍后重试。";
     if (blocks.length > 0 && this.steeringDispatcher) {
       try {
         const out = await this.steeringDispatcher.promptSession({ hostSessionId: target.hostSessionId, text, requestId, mode: "queue" });
-        if (out.ok) { state = "queued"; message = "已投递到会话队列"; } else message = out.reason || "会话未能接收消息";
-      } catch { message = "会话投递失败，请稍后重试。"; }
+        if (out.ok) { state = "queued"; message = "已投递到会话队列"; }
+        else if (out.code === "PROMPT_TIMEOUT" || out.aborted === true) {
+          // 宿主可能已把消息放进入队，只是确认回执超时：不能当作明确失败（否则用户会换号重发）。
+          state = "queued"; confirmation = "unconfirmed_timeout";
+          message = "已提交会话，确认回执超时（结果待核实）。请先到目标会话确认是否已收到，避免重复发送。";
+          logRailError("deliverReferenceBasket.timeout", out.reason);
+        } else { message = railPromptFailureMessage(out.code); logRailError("deliverReferenceBasket.failed", out.reason); }
+      } catch (err) { message = "会话投递失败，请稍后重试。"; logRailError("deliverReferenceBasket.throw", err); }
     }
     const result: RailReferenceBasketResult = { state, message, targetSessionUid, itemCount: items.length, requestId, deduplicated: false, truncated,
+      ...(confirmation ? { confirmation } : {}),
       ...(skipped.length ? { skipped } : {}) };
     this.db.prepare(
       `UPDATE sf_rail_delivery_receipts SET result_status = ?, message = ?, result_json = ?, updated_at = ?
@@ -244,6 +255,10 @@ export class RailMaterialsService {
       if (found.sourceHidden === true) throw new RailServiceError("RAIL_BASKET_ITEM_SKIPPED", `第 ${index} 项资料来源已对 AI 隐藏，已跳过。`, 400);
       if (found.refState !== undefined && found.refState !== "current") {
         throw new RailServiceError("RAIL_BASKET_ITEM_SKIPPED", `第 ${index} 项资料来源${found.refState === "missing" ? "已缺失" : "已变更"}，已跳过。`, 400);
+      }
+      // The list's canQuote flag is the single authority: never package an item the list marks unquotable.
+      if (!toItem(found, from.projectId).canQuote) {
+        throw new RailServiceError("RAIL_BASKET_ITEM_SKIPPED", `第 ${index} 项资料不可引用（canQuote=false），已跳过。`, 400);
       }
       let body = found.note ?? "";
       if (found.ref) {

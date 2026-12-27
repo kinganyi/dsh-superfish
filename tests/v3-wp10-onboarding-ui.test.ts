@@ -665,7 +665,10 @@ describe("Sample 3B Cold-start B <IngestProgressCard> & entries", () => {
     };
     const dispose = registerOnboardingEntries(ctx);
     expect(injectedSlots).toContain("conversation.chat.commandview");
-    expect(injectedSlots).toContain("conversation.input.left");
+    // 3.0 安全子集：默认不再挤输入框左侧/浮层（旧开关显式开启才注册）。见 v3-w24-native-slots.test.tsx。
+    expect(injectedSlots).not.toContain("conversation.input.left");
+    expect(injectedSlots).not.toContain("conversation.input.overlay");
+    expect(injectedSlots).toContain("conversation.input.dock");
     expect(registered.some((r) => r.slot === "conversation.chat.commandview" && r.opts["key"] === "sf-ingest")).toBe(true);
     expect(commands.some((c) => c["name"] === "sf-ingest")).toBe(true);
     dispose();

@@ -39,6 +39,7 @@ import { saveAvatar, type AvatarChoice } from "./bots/avatar.ts";
 import { Blank, BotRow, CrewTabs, Profile, SearchBar, SkillCard, SkillHeader, SkillRow } from "./bots/CrewUI.tsx";
 import { CREW_CSS } from "./bots/crewStyles.ts";
 import { FunctionDraftEditor, type RevisionDraft } from "./bots/FunctionDraftEditor.tsx";
+import { BotPolicyPanel } from "./BotPolicyPanel.tsx";
 
 type Workbench = "entities" | "workshop";
 type EntityView = "rack" | "contract" | "memory";
@@ -1124,6 +1125,7 @@ export function BotsFunctionsPage(props: {
                   </>
                 )}
               </div>
+              {selectedBotId ? <BotPolicyPanel botId={selectedBotId} botName={selectedBot.name} /> : null}
             </>
           )}
         </section>
@@ -1343,7 +1345,7 @@ export function BotsFunctionsPage(props: {
           <span style={FIELD_HINT}>BOT 名称不能重复。</span>
           </label>
         </AvatarPicker>
-        <div className="sf-crew-columns">
+        <div data-sf-cap="bot.writer.takeover" className="sf-crew-columns">
         <label style={STACK}>
           <span style={FIELD_LABEL}>适用场景</span>
           <textarea

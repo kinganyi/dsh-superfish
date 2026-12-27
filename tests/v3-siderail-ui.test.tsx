@@ -82,20 +82,18 @@ describe("applySidebarRail 官方槽位挂载", () => {
 });
 
 describe("SidebarRailView 分段与角标", () => {
-  it("四个分段按钮切换正常，待办按钮旁显示 pendingCount 角标", async () => {
+  it("仅显示三个快速功能分段（项目资料/提示词便签/项目成果）切换正常，不显示待办按钮与角标", async () => {
     const { store } = await setup({ listInbox: vi.fn(async () => ({ items: [], pendingCount: 3, notes: [] })) });
     render(<SidebarRailView store={store} />);
-    const inboxTab = tab("待办");
-    expect(inboxTab.textContent).toContain("3");
-    expect(tab("资料").getAttribute("aria-pressed")).toBe("true");
+    expect(screen.queryByRole("button", { name: /待办/ })).toBeNull();
+    expect(tab("项目资料").getAttribute("aria-pressed")).toBe("true");
     expect(screen.getByLabelText("资料分段")).toBeTruthy();
-    fireEvent.click(tab("待办"));
-    expect(screen.getByLabelText("待办分段")).toBeTruthy();
-    expect(tab("待办").getAttribute("aria-pressed")).toBe("true");
-    fireEvent.click(tab("成果"));
+    fireEvent.click(tab("项目成果"));
     expect(screen.getByLabelText("成果分段")).toBeTruthy();
-    fireEvent.click(tab("便签"));
+    expect(tab("项目成果").getAttribute("aria-pressed")).toBe("true");
+    fireEvent.click(tab("提示词便签"));
     expect(screen.getByLabelText("便签分段")).toBeTruthy();
+    expect(screen.queryByLabelText("待办分段")).toBeNull();
   });
 });
 
@@ -111,7 +109,7 @@ describe("便签分段", () => {
     const store = createSidebarRailStore(m as unknown as RailClient, { uuid: () => "req-1" });
     await store.setSessionUid("s1");
     render(<SidebarRailView store={store} />);
-    fireEvent.click(tab("便签"));
+    fireEvent.click(tab("提示词便签"));
     const card = screen.getByLabelText("便签-n1");
     fireEvent.click(card.querySelector(".sfr-note-summary")!);
     const textarea = within(card).getByLabelText("便签正文-n1") as HTMLTextAreaElement;
@@ -130,7 +128,7 @@ describe("便签分段", () => {
     fireEvent.click(screen.getByLabelText("已删除"));
     await waitFor(() => expect(screen.getByLabelText("已删便签-n1")).toBeTruthy());
     fireEvent.click(screen.getByRole("button", { name: "恢复" }));
-    await waitFor(() => expect(m.restoreNote).toHaveBeenCalledWith("n1"));
+    await waitFor(() => expect(m.restoreNote).toHaveBeenCalledWith("n1", 1));
   });
 
   it("librarySync failed 显示未完成而不谎称已同步", async () => {
@@ -139,7 +137,7 @@ describe("便签分段", () => {
     const store = createSidebarRailStore(m as unknown as RailClient, { uuid: () => "req-1" });
     await store.setSessionUid("s1");
     render(<SidebarRailView store={store} />);
-    fireEvent.click(tab("便签"));
+    fireEvent.click(tab("提示词便签"));
     const card = screen.getByLabelText("便签-n1");
     fireEvent.click(card.querySelector(".sfr-note-summary")!);
     fireEvent.change(within(card).getByLabelText("便签正文-n1"), { target: { value: "超长内容" } });
@@ -166,7 +164,7 @@ describe("资料分段", () => {
     const store = createSidebarRailStore(m as unknown as RailClient, { uuid: () => "req-1" });
     await store.setSessionUid("s1");
     render(<SidebarRailView store={store} />);
-    fireEvent.click(tab("资料"));
+    fireEvent.click(tab("项目资料"));
     await screen.findByText("数据库口令");
     const credCard = screen.getByLabelText("资料-c1");
     fireEvent.click(credCard.querySelector(".sfr-material-head")!);
@@ -184,24 +182,14 @@ describe("资料分段", () => {
   });
 });
 
-describe("待办分段", () => {
-  it("点「仅本次批准」调用 decideApproval decision:approved scope:once 并刷新角标", async () => {
-    const approval = {
-      kind: "approval" as const, id: "ap1", approvalId: "ap1", subjectKind: "deliverable", subjectId: "d1",
-      title: "批准发布周报", note: "请确认", requestedBy: "小鲸", requestedAt: TS,
-    };
-    let approved = false;
-    const listInbox = vi.fn(async () => approved
-      ? { items: [], pendingCount: 0, notes: [] }
-      : { items: [approval], pendingCount: 1, notes: [] });
-    const { m, store } = await setup({ listInbox });
-    m.decideApproval.mockImplementation(async () => { approved = true; return { approvalId: "ap1", decision: "approved" as const, scope: "once" as const }; });
+describe("右栏去除待办分段（IN-2026-12-27-021）", () => {
+  it("即使存在待审批项与新待办提示，右栏也不渲染待办入口、待办面板或待办数读不到提示", async () => {
+    const { store } = await setup({ listInbox: vi.fn(async () => ({ items: [], pendingCount: 2, notes: [] })) });
     render(<SidebarRailView store={store} />);
-    expect(tab("待办").textContent).toContain("1");
-    fireEvent.click(tab("待办"));
-    fireEvent.click(screen.getByRole("button", { name: "批准此单" }));
-    await waitFor(() => expect(m.decideApproval).toHaveBeenCalledWith("ap1", { decision: "approved" }));
-    await waitFor(() => expect(store.getState().context?.pendingCount).toBe(0));
+    expect(screen.queryByRole("button", { name: /待办/ })).toBeNull();
+    expect(screen.queryByLabelText("待办分段")).toBeNull();
+    expect(screen.queryByText(/有 \d+ 个新待办/)).toBeNull();
+    expect(screen.queryByText("待办数暂时读不到")).toBeNull();
   });
 });
 
@@ -287,7 +275,7 @@ describe("发送状态与跨段引用篮（Y2/Y3）", () => {
     const queued = note({ noteId: "n2", lastSentStatus: "queued", lastSentAt: TS });
     const { store } = await setup({ listNotes: vi.fn(async () => ({ items: [failed, queued], total: 2 })) });
     render(<SidebarRailView store={store} />);
-    fireEvent.click(tab("便签"));
+    fireEvent.click(tab("提示词便签"));
     fireEvent.click(screen.getByLabelText("便签-n1").querySelector(".sfr-note-summary")!);
     expect(await screen.findByText(/发送失败（可重试）/)).toBeTruthy();
     fireEvent.click(screen.getByLabelText("便签-n2").querySelector(".sfr-note-summary")!);
@@ -298,7 +286,7 @@ describe("发送状态与跨段引用篮（Y2/Y3）", () => {
     const n = note({ noteId: "note_test_1", title: "测试便签", body: "便签正文" });
     const { m, store } = await setup({ listNotes: vi.fn(async () => ({ items: [n], total: 1 })) });
     render(<SidebarRailView store={store} />);
-    fireEvent.click(tab("便签"));
+    fireEvent.click(tab("提示词便签"));
     fireEvent.click(screen.getByLabelText("便签-note_test_1").querySelector(".sfr-note-summary")!);
     fireEvent.click(within(screen.getByLabelText("便签-note_test_1")).getByRole("button", { name: "加入引用篮" }));
     expect(store.getState().basket.items[0]).toMatchObject({ kind: "note", refId: "note_test_1" });
@@ -313,7 +301,7 @@ describe("发送状态与跨段引用篮（Y2/Y3）", () => {
     const outcome = { outcomeId: "out_test_1", name: "成果甲", status: "review", updatedAt: TS, versions: [version] };
     const { m, store } = await setup({ listOutcomes: vi.fn(async () => ({ items: [outcome], total: 1, filter: "review" })) });
     render(<SidebarRailView store={store} />);
-    fireEvent.click(tab("成果"));
+    fireEvent.click(tab("项目成果"));
     const card = await screen.findByLabelText("成果-out_test_1");
     fireEvent.click(card.querySelector(".sfr-outcome-row")!);
     fireEvent.click(within(card).getByRole("button", { name: "加入引用篮" }));

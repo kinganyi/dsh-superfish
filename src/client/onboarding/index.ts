@@ -4,4 +4,8 @@ export { IngestProgressCard, DirectoryIngestModal } from "./IngestProgressCard.t
 export type { IngestProgressCardProps, DirectoryIngestModalProps } from "./IngestProgressCard.tsx";
 export { registerOnboardingEntries, registerOnboarding } from "./registerOnboarding.ts";
 export type { OnboardingRegistrationContextLike, RegisterOnboardingOptions } from "./registerOnboarding.ts";
+export { registerSfInitCommand, SfInitCommandView, SfInitWizardHost } from "./registerSfInitCommand.ts";
+export type { SfInitRegistrationOptions } from "./registerSfInitCommand.ts";
+export { OnboardingProductionEntry } from "./OnboardingProductionEntry.tsx";
+export type { OnboardingProductionEntryProps } from "./OnboardingProductionEntry.tsx";
 export * from "./types.ts";

@@ -24,6 +24,8 @@ type Props = {
   onToggle: (path: string) => void;
   onCreateDoc: () => void;
   onCreateMemory: () => void;
+  onExpandAll: () => void;
+  onCollapseAll: () => void;
 };
 
 type BranchProps = {
@@ -59,7 +61,7 @@ function Branch({ nodes, directory, onDirectory, expanded, onToggle }: BranchPro
 }
 
 export function VaultTree(props: Props) {
-  const { tree, failed, retry, filter, onFilter, directory, onDirectory, expanded, onToggle, onCreateDoc, onCreateMemory } = props;
+  const { tree, failed, retry, filter, onFilter, directory, onDirectory, expanded, onToggle, onCreateDoc, onCreateMemory, onExpandAll, onCollapseAll } = props;
   const scopeOptions = Array.from(new Set([...(tree?.scopeKinds ?? []), ...(filter.scopeKind ? [filter.scopeKind] : [])]));
   const statusOptions = Array.from(new Set([...(tree?.statuses ?? []), ...(filter.status ? [filter.status] : [])]));
   const tagOptions = Array.from(new Set([...(tree?.tags ?? []), ...(filter.tag ? [filter.tag] : [])]));
@@ -68,6 +70,10 @@ export function VaultTree(props: Props) {
       <div className="n1k-vault-actions">
         <button type="button" onClick={onCreateDoc}>新建文档</button>
         <button type="button" onClick={onCreateMemory}>新建记忆</button>
+      </div>
+      <div className="n1k-treeactions">
+        <button type="button" onClick={onExpandAll}>展开全部</button>
+        <button type="button" onClick={onCollapseAll}>收起全部</button>
       </div>
       <div className="n1k-vcats" role="group" aria-label="内容分类">
         {vaultCategories.map(([value, label]) => <button type="button" key={value} aria-pressed={filter.category === value}

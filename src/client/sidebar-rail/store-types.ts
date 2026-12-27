@@ -42,7 +42,7 @@ export interface SidebarRailStore {
   editNoteLocal(noteId: string, patch: RailNotePatch): void;
   saveNote(noteId: string): Promise<void>;
   deleteNote(noteId: string): Promise<void>;
-  restoreNote(noteId: string): Promise<void>;
+  restoreNote(noteId: string, baseRevision?: number): Promise<void>;
   sendNote(noteId: string, targetSessionUid?: string): Promise<void>;
   addToBasket(item: Omit<RailBasketItem, "key"> & { key?: string }): void;
   removeFromBasket(key: string): void;

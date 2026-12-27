@@ -22,7 +22,7 @@ export interface AuditsSectionProps {
 
 export function AuditsSection(props: AuditsSectionProps): ReactNode {
   return (
-    <div className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+    <div data-sf-cap="audits.view" className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
       <strong style={{ fontSize: 15 }}>
         安全审计日志（{props.audits.length} 条）
       </strong>

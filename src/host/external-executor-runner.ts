@@ -407,6 +407,15 @@ function runControlledExecFile(
       },
     );
 
+    // Close child stdin immediately via pipe EOF: CLIs like `codex exec` block waiting for piped stdin EOF
+    // even when a prompt argument is supplied ("Reading additional input from stdin. Close stdin to start
+    // the turn."). Note: stdio:'ignore' alone does NOT emit 'end' reliably on Windows, child.stdin.end() does.
+    try {
+      child.stdin?.end();
+    } catch {
+      // Child may have already exited.
+    }
+
     let timer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
       timedOut = true;
       killProcessTree(child.pid);

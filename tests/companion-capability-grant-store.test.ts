@@ -214,9 +214,9 @@ describe("migration 0042 (control v42, now in a 43-control chain) — single-use
     expect(control[41]!.name).toBe(GRANT_MIGRATION);
     expect(control[41]!.version).toBe(42);
     expect(control[40]!.name).toBe("0041_v56_companion_model_call_audit.sql");
-    expect(loadMigrations("memory")).toHaveLength(10);
-    expect(loadMigrations("corpus")).toHaveLength(4);
-    expect(control.length + 10 + 4).toBe(ALL_MIGRATION_COUNT);
+    expect(loadMigrations("memory")).toHaveLength(11);
+    expect(loadMigrations("corpus")).toHaveLength(5);
+    expect(control.length + 11 + 5).toBe(ALL_MIGRATION_COUNT);
 
     const db = openSqlite(":memory:");
     cleanups.push(() => { try { db.close(); } catch { /* closed */ } });

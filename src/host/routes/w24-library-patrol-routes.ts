@@ -34,7 +34,7 @@ export async function tryHandleW24LibraryPatrolRoutes(ctx: RouteContext, deps: W
   if (tail === null) return false;
   if (!ctx.requireOwner()) return true;
   const ok = (value: unknown) => {
-    if (!ctx.res.destroyed) ctx.sendJson(200, true, value, null);
+    if (!ctx.res.writableEnded && !ctx.res.destroyed) ctx.sendJson(200, true, value, null);
     return true;
   };
   try {
@@ -72,7 +72,7 @@ export async function tryHandleW24LibraryPatrolRoutes(ctx: RouteContext, deps: W
     ctx.sendJson(404, false, null, { code: "W24_PATROL_NOT_FOUND", message: "未知的巡检路由。" });
     return true;
   } catch (error) {
-    if (!ctx.res.destroyed) {
+    if (!ctx.res.writableEnded && !ctx.res.destroyed) {
       ctx.sendJson(503, false, null, { code: "W24_PATROL_UNAVAILABLE", message: "资料巡检服务暂不可用。" });
     }
     return true;

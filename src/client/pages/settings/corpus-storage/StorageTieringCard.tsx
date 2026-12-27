@@ -85,7 +85,7 @@ export function StorageTieringCard(props: StorageTieringCardProps): ReactNode {
   };
 
   return (
-    <div className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+    <div data-sf-cap="storage.tiering" className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
         <div>
           <strong style={{ fontSize: 15 }}>存储分层与容量管理</strong>

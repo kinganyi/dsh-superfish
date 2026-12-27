@@ -420,7 +420,7 @@ export function ProjectRosterBar(props: {
             推进组成员 {steeringMemberCount} 位 · 未 @ 默认发给项目经理
           </span>
         </div>
-        <button
+        <button data-sf-cap="roster.assign"
           type="button"
           className={`sf-btn ${assigning ? "" : "sf-btn-primary"}`}
           style={{ padding: "4px 10px", fontSize: 13 }}
@@ -678,7 +678,7 @@ export function ProjectRosterBar(props: {
                       </button>
                     )}
 
-                    <button
+                    <button data-sf-cap="roster.retire"
                       type="button"
                       className="sf-btn"
                       style={{

@@ -178,7 +178,7 @@ export function ModelsBudgetSection(props: ModelsBudgetSectionProps): ReactNode 
             aria-label="后台并发上限" value={budgetLimit}
             onChange={(e) => setBudgetLimit(e.target.value)}
           />
-          <button
+          <button data-sf-cap="settings.model.budget"
             type="button"
             className="sf-btn sf-btn-primary"
             disabled={busyKey === "budget"}

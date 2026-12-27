@@ -233,9 +233,9 @@ describe("0030 capability registry migration and manifest", () => {
     expect(control[37]!.version).toBe(38);
     expect(control[37]!.version).toBe(38);
     expect(control[34]!.version).toBe(35);
-    expect(loadMigrations("memory")).toHaveLength(10);
-    expect(loadMigrations("corpus")).toHaveLength(4);
-    expect(control.length + 10 + 4).toBe(ALL_MIGRATION_COUNT);
+    expect(loadMigrations("memory")).toHaveLength(11);
+    expect(loadMigrations("corpus")).toHaveLength(5);
+    expect(control.length + 11 + 5).toBe(ALL_MIGRATION_COUNT);
 
     const db = openSqlite(":memory:");
     cleanups.push(() => { try { db.close(); } catch { /* closed */ } });

@@ -117,15 +117,16 @@ describe("sidebar rail store — 便签编辑与乐观锁", () => {
     expect(store.getState().notes.items[0].deletedAt).toBe(TS);
     m.restoreNote.mockResolvedValue(note());
     await store.restoreNote("n1");
-    expect(m.restoreNote).toHaveBeenCalledWith("n1");
+    expect(m.restoreNote).toHaveBeenCalledWith("n1", 1);
   });
 
-  it("删除遇 409 提示「便签已被更新，请刷新后重试」并标记冲突", async () => {
+  it("删除遇 409 重新拉取最新便签并提示，不静默覆盖", async () => {
     const { m, store } = await setup();
+    m.listNotes.mockResolvedValue({ items: [note({ body: "服务端最新", baseRevision: 2 })], total: 1 });
     m.deleteNote.mockRejectedValue(Object.assign(new Error("conflict"), { status: 409 }));
     await store.deleteNote("n1");
-    expect(store.getState().notes.error).toBe("便签已被更新，请刷新后重试");
-    expect(store.getState().notes.conflictIds).toContain("n1");
+    expect(store.getState().notes.error).toContain("已加载最新状态");
+    expect(store.getState().notes.items[0]?.body).toBe("服务端最新");
   });
 
   it("sendNote 生成 requestId，写入 lastSentAt 与回执 message", async () => {

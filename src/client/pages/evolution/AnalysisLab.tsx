@@ -1,12 +1,14 @@
 import { BusyLabel } from "../../components/BusyLabel.tsx";
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react";
-import type {
-  AiTaskDto,
-  AnalysisAutoRunGroupKindDto,
-  AnalysisAutoRunStateDto,
-  AnalysisBatchDto,
-  AnalysisGroupKindDto,
-  AnalysisOverviewDto,
+import {
+  fetchSuperfish,
+  jsonRequestInit,
+  type AiTaskDto,
+  type AnalysisAutoRunGroupKindDto,
+  type AnalysisAutoRunStateDto,
+  type AnalysisBatchDto,
+  type AnalysisGroupKindDto,
+  type AnalysisOverviewDto,
 } from "../../api.ts";
 import { Badge, LinearProgressBar, StatusDot } from "../../components/Primitives.tsx";
 import { SfSelect, type SfSelectOption } from "../../components/SfSelect.tsx";
@@ -273,6 +275,94 @@ function BatchRecord({ batch: b, busyId, onAbort, onPull, pullBlocked }: Pick<La
   );
 }
 
+/**
+ * parked 后台任务的人门操作：重新排队（requeue）或处置关闭（dismiss）。
+ * 只对 task.status === "parked" 的任务渲染；成功判据是 HTTP 2xx 且响应 ok === true。
+ * 写后失效由 fetchSuperfish 的 /evolution 域规则通知 useSwrSuperfish 的
+ * `/evolution/tasks` 订阅者自动重新拉取（页面现有 reload 通道）。
+ */
+function TaskUnparkActions({ task }: { task: AiTaskDto }): ReactNode {
+  const [busy, setBusy] = useState<"requeue" | "dismiss" | null>(null);
+  const [confirmDismiss, setConfirmDismiss] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  const run = async (action: "requeue" | "dismiss"): Promise<void> => {
+    if (busy !== null) return;
+    setBusy(action);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await fetchSuperfish<{ readonly taskId: string; readonly status: string }>(
+        `/evolution/tasks/${encodeURIComponent(task.taskId)}/unpark`,
+        jsonRequestInit({ action }),
+      );
+      if (!res.ok) {
+        setError(res.message);
+        return;
+      }
+      setConfirmDismiss(false);
+      setNotice(action === "requeue" ? "已重新排队，等待执行" : "已处置关闭");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 4, marginTop: 4 }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+        <button
+          type="button"
+          className="sf-btn sf-btn-primary sf-btn-sm"
+          style={{ fontSize: 15 }}
+          data-sf-cap="ai.task.unpark"
+          disabled={busy !== null}
+          onClick={() => void run("requeue")}
+        >
+          {busy === "requeue" ? "处理中…" : "重新排队"}
+        </button>
+        {confirmDismiss ? (
+          <>
+            <span style={{ fontSize: 15 }}>确认处置关闭该任务？</span>
+            <button
+              type="button"
+              className="sf-btn sf-btn-danger sf-btn-sm"
+              style={{ fontSize: 15 }}
+              disabled={busy !== null}
+              onClick={() => void run("dismiss")}
+            >
+              {busy === "dismiss" ? "处理中…" : "确认关闭"}
+            </button>
+            <button
+              type="button"
+              className="sf-btn sf-btn-sm"
+              style={{ fontSize: 15 }}
+              disabled={busy !== null}
+              onClick={() => setConfirmDismiss(false)}
+            >
+              取消
+            </button>
+          </>
+        ) : (
+          <button
+            type="button"
+            className="sf-btn sf-btn-sm"
+            style={{ fontSize: 15 }}
+            disabled={busy !== null}
+            onClick={() => setConfirmDismiss(true)}
+          >
+            处置关闭
+          </button>
+        )}
+      </div>
+      {error && <span role="alert" style={{ fontSize: 15, color: "var(--sf-danger)" }}>{error}</span>}
+      {notice && <span role="status" style={{ fontSize: 15, color: "var(--sf-ok)" }}>{notice}</span>}
+    </div>
+  );
+}
+
 function TaskRecord({ task }: { task: AiTaskDto }): ReactNode {
   const meta = AI_TASK_STATUS_META[task.status] ?? { label: task.status, tone: "neutral" as const };
   return (
@@ -287,6 +377,7 @@ function TaskRecord({ task }: { task: AiTaskDto }): ReactNode {
         <time dateTime={task.updatedAt}>{formatIso(task.updatedAt, "minute")}</time>
       </div>
       {task.parkReason && <p className="ev-warning">{parkReasonLabel(task.parkReason)}</p>}
+      {task.status === "parked" && <TaskUnparkActions task={task} />}
     </article>
   );
 }

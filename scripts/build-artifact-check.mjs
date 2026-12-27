@@ -165,13 +165,15 @@ const requiredMigrations = [
   "migrations/memory/0008_v31_vault_trash.sql",
   "migrations/memory/0009_v35_mem_access_retention.sql",
   "migrations/memory/0010_v36_w24_truth_projection.sql",
+  "migrations/memory/0011_v37_w3_partner_personal_memory.sql",
   "migrations/corpus/0001_v21_corpus.sql",
   "migrations/corpus/0003_v3_corpus_realtime_tiered.sql",
   "migrations/corpus/0004_v26_perf_indexes.sql",
   "migrations/corpus/0005_v35_tool_stats_json_guard.sql",
+  "migrations/corpus/0006_v36_corpus_source_truncation_time_norm.sql",
 ];
 // The build-artifact contract is exactly: 16 build outputs (15 shipped runtime + 1 non-shipped
-// test-exports artifact) + 95 SQL migrations = 111 files.
+// test-exports artifact) + 97 SQL migrations = 113 files.
 // `lib/build-stamp.json` (the manifest) and source maps are build metadata rather than independently
 // shipped runtime artifacts, so they stay outside this set. The generated tsconfig lives in the
 // git-ignored `.tmp/` directory (it embeds machine-specific absolute `typeRoots`), never in `lib/`.
@@ -195,14 +197,14 @@ const requiredBuildArtifacts = [
 ];
 const requiredArtifacts = [...requiredBuildArtifacts, ...requiredMigrations];
 check(
-  "build-artifact manifest is complete (111 files: 16 build outputs + 95 SQL migrations)",
-  requiredArtifacts.length === 111 && new Set(requiredArtifacts).size === 111,
+  "build-artifact manifest is complete (113 files: 16 build outputs + 97 SQL migrations)",
+  requiredArtifacts.length === 113 && new Set(requiredArtifacts).size === 113,
   `manifest lists ${String(requiredArtifacts.length)} entries / ${String(new Set(requiredArtifacts).size)} unique`,
 );
 check(
-  "shipped migration manifest is complete (95 SQL files)",
-  requiredMigrations.length === 95,
-  `expected 95 migrations, manifest lists ${String(requiredMigrations.length)}`,
+  "shipped migration manifest is complete (97 SQL files)",
+  requiredMigrations.length === 97,
+  `expected 97 migrations, manifest lists ${String(requiredMigrations.length)}`,
 );
 for (const m of requiredMigrations) {
   check(`lib/${m} exists & non-empty`, sizeOf(join(LIB, m)) > 0);

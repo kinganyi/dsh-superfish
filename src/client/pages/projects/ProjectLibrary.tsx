@@ -170,7 +170,7 @@ export function LibraryBrowser({ projectId, projectName, itemId, initialItemId, 
               disabled={locked} onClick={() => void load()}><Glyph name="refresh" /></button>
             {!global && <button type="button" className="sf-btn sf-btn-sm" disabled={locked}
               onClick={() => setEditor({ type: "reference" })}><Glyph name="link" size={14}/>引用已有</button>}
-            <button type="button" className="sf-btn sf-btn-sm sf-btn-primary" disabled={locked} onClick={newItem}>
+            <button data-sf-cap="proj.library.manage" type="button" className="sf-btn sf-btn-sm sf-btn-primary" disabled={locked} onClick={newItem}>
               <Glyph name="plus" size={15}/>{global ? "新增凭据" : "新增资料"}
             </button>
           </div>

@@ -7,6 +7,19 @@ import { arrange, layoutLabels, VIEW_W, VIEW_H, CENTER_X, CENTER_Y } from '../..
 import { toBrainGraphEdge, toBrainGraphNode } from './graph-adapter.ts';
 import { GraphNodeDetailModal, type GraphNeighborEntry } from './GraphNodeDetailModal.tsx';
 import { Icon, ReadState, useRead } from './ui.tsx';
+import {
+  GRAPH_THEME_CSS,
+  GraphEmptyState,
+  GraphToolbar,
+  ThemeContours,
+  bridgeLineForKnowledgeCanvas,
+  collectSourceBridges,
+  graphSurfaceStyle,
+  graphThemeClass,
+  graphThemeStyle,
+  type BridgeLine,
+  type GraphTheme,
+} from './GraphExtras.tsx';
 
 const sides = ['knowledge', 'memory'] as const;
 const sideName = { knowledge: '我的知识库', memory: 'AI 记忆与职能' };
@@ -67,6 +80,8 @@ type Props = {
   onClearPending: () => void;
   view?: GraphViewState;
   onViewChange?: (next: GraphViewState) => void;
+  readonly onOpenScribe?: () => void;
+  readonly onStartEvolveMemory?: () => void;
 };
 
 function Provenance({ node, client, close }: { node: KnowledgeGraphNodeV3; client: KnowledgeApiClient; close: () => void }) {
@@ -100,7 +115,7 @@ function Caption({ side, node, client, onRead, onReviewed, pending, onClearPendi
     finally { onLock(false); }
   };
   const read = () => onRead(side, node.readerRef);
-  return <div className="n1k-leaf" data-side={side}>
+  return <div data-sf-cap="library.m06.leaf-summary" className="n1k-leaf" data-side={side}>
     <div className="n1k-line">
       <span className="n1k-mark"><Icon name={memory ? node.kind === 'skill' ? 'skill' : 'memory' : 'bookmark'} /></span>
       <button type="button" className="n1k-leafTitle n1k-cut" title={node.title} onClick={read}>{node.title}</button>
@@ -138,9 +153,11 @@ type CanvasProps = {
   onSelect: (node: KnowledgeGraphNodeV3) => void;
   onZoom: (pct: number) => void;
   onPan: (pan: { x: number; y: number }) => void;
+  theme: GraphTheme;
+  bridgeLines?: readonly BridgeLine[];
 };
 
-function GraphCanvas({ side, nodes, edges, focusId, zoomPct, pan, activeId, pressedIds, labels, onSelect, onZoom, onPan }: CanvasProps) {
+function GraphCanvas({ side, nodes, edges, focusId, zoomPct, pan, activeId, pressedIds, labels, onSelect, onZoom, onPan, theme, bridgeLines }: CanvasProps) {
   const [hovered, setHovered] = useState('');
   const [dragging, setDragging] = useState(false);
   const gRef = useRef<SVGGElement | null>(null);
@@ -222,7 +239,7 @@ function GraphCanvas({ side, nodes, edges, focusId, zoomPct, pan, activeId, pres
     || a.node.label.localeCompare(b.node.label) || a.node.id.localeCompare(b.node.id),
   ), [layout.positioned]);
 
-  return <svg className="n1k-gsvg" viewBox={`0 0 ${VIEW_W} ${VIEW_H}`} role="group" tabIndex={-1}
+  return <svg data-sf-cap="library.m05.force-layout" className="n1k-gsvg" viewBox={`0 0 ${VIEW_W} ${VIEW_H}`} role="group" tabIndex={-1}
     aria-label={`${sideName[side]}关系图谱`}
     onPointerDown={handleSvgMouseDown} onPointerMove={handleSvgMouseMove} onPointerUp={stopDragging} onPointerCancel={stopDragging}
     onLostPointerCapture={stopDragging}
@@ -237,23 +254,34 @@ function GraphCanvas({ side, nodes, edges, focusId, zoomPct, pan, activeId, pres
         <path d="M0 0 8 4 0 8 2 4Z" fill="currentColor" />
       </marker>
     </defs>
+    <g className="n1k-gsvg-bg" aria-hidden="true" pointerEvents="none">
+      <rect x={0} y={0} width={VIEW_W} height={VIEW_H} fill="var(--n1k-g-bg)" opacity={1} />
+      <ThemeContours theme={theme} />
+    </g>
     <g ref={attachGraphGroup}>
       <g pointerEvents="none">
         {layout.positioned.slice(0, 10).map(p => <circle key={p.node.id} cx={p.x} cy={p.y}
           r={p.r * 6} fill={`url(#${uid}-halo)`} opacity={lit ? .05 : .1} />)}
       </g>
+      {bridgeLines && bridgeLines.length > 0 && <g className="n1k-bridge-layer" data-bridge-layer="1" pointerEvents="none" aria-hidden="true">
+        {bridgeLines.map(line => <line key={line.id} className="n1k-bridge-line" data-bridge-line={line.id} data-bridge-rel={line.rel}
+          x1={line.x1} y1={line.y1} x2={line.x2} y2={line.y2}
+          stroke="var(--n1k-g-line)" strokeDasharray="4 4" strokeWidth={1} opacity={0.45}>
+          <title>跨侧来源桥线 · {line.rel}</title>
+        </line>)}
+      </g>}
       <g fill="none" aria-hidden="true">
         {layout.paths.map(({ a, b, edge, path }, i) => {
           const active = lit === edge.from || lit === edge.to;
           const muted = Boolean(lit) && !active;
           return <g key={edge.id} opacity={active ? 1 : muted ? .075 : .42 + (edge.weight ?? 0) * .15}>
-            <path d={path} stroke={active ? '#e0fcff' : 'currentColor'}
+            <path d={path} stroke={active ? 'var(--n1k-g-active)' : 'currentColor'}
               strokeDasharray={edge.dashed ? '4 5' : undefined} strokeWidth={active ? 1.35 : 1}
               markerEnd={active ? `url(#${uid}-arrow)` : undefined}>
-              <title>{a.node.label} → {b.node.label} · {edge.rel}{edge.dashed ? ' · 弱关联' : ''}</title>
+              <title data-sf-cap="library.m08.edge-labels">{a.node.label} → {b.node.label} · {edge.rel}{edge.dashed ? ' · 弱关联' : ''}</title>
             </path>
             {i % 13 === 0 && !edge.dashed && <path d={path} pathLength="100" className="n1k-gpulse"
-              style={{ animationDelay: -(i % 7) * .5 + 's' }} stroke="white" strokeWidth="2.5" strokeLinecap="round" strokeDasharray="3 97" />}
+              style={{ animationDelay: -(i % 7) * .5 + 's' }} stroke="var(--n1k-g-pulse)" strokeWidth="2.5" strokeLinecap="round" strokeDasharray="3 97" />}
           </g>;
         })}
       </g>
@@ -279,10 +307,10 @@ function GraphCanvas({ side, nodes, edges, focusId, zoomPct, pan, activeId, pres
           <g pointerEvents="none">
             <circle r={active ? r * 4.2 : r * 2.8} fill={`url(#${uid}-halo)`} opacity={active ? .9 : .3 + power * .25} />
             {power > .76 && <path d="M-22 0h44M0-22v44" stroke="currentColor" strokeWidth=".75" opacity=".5" />}
-            {(active || node.id === focusId) && <circle r={r + 6} fill="none" stroke="#fff" strokeWidth="1.5" strokeDasharray="6 3" />}
-            {fn ? <rect x={-r} y={-r} width={2 * r} height={2 * r} rx="1.6" transform="rotate(45)" strokeWidth="1.75" fill="#443582" stroke="currentColor" /> :
-              <circle r={r} fill="currentColor" stroke="#fff" strokeWidth={1.2} />}
-            <circle r={r * .48} fill="#fff" opacity={.55 + power * .45} />
+            {(active || node.id === focusId) && <circle r={r + 6} fill="none" stroke="var(--n1k-g-node-ring)" strokeWidth="1.5" strokeDasharray="6 3" />}
+            {fn ? <rect x={-r} y={-r} width={2 * r} height={2 * r} rx="1.6" transform="rotate(45)" strokeWidth="1.75" fill="var(--n1k-g-folder)" stroke="currentColor" /> :
+              <circle r={r} fill="currentColor" stroke="var(--n1k-g-node-ring)" strokeWidth={1.2} />}
+            <circle r={r * .48} fill="var(--n1k-g-node-core)" opacity={.55 + power * .45} />
           </g>
         </g>;
       })}
@@ -291,8 +319,8 @@ function GraphCanvas({ side, nodes, edges, focusId, zoomPct, pan, activeId, pres
           const lw = Math.max(w * 1.18, 24);
           return <g key={p.node.id} data-graph-caption="" onClick={() => onSelect(nodeById.get(p.node.id)!)}>
             <path pointerEvents="none" d={`M${p.x} ${p.y} L${x} ${y}`} stroke="currentColor" strokeWidth="1" opacity=".75" />
-            <rect x={x - lw} y={y - 15} width={lw * 2} height="30" rx="4" fill="#08182d" fillOpacity=".91" stroke="currentColor" strokeOpacity=".54" />
-            <text x={x} y={y + 5} fill="white" fontSize="15" fontWeight="550" textAnchor="middle">{text}</text>
+            <rect x={x - lw} y={y - 15} width={lw * 2} height="30" rx="4" fill="var(--n1k-g-label-bg)" fillOpacity=".91" stroke="currentColor" strokeOpacity=".54" />
+            <text x={x} y={y + 5} fill="var(--n1k-g-label-fg)" fontSize="15" fontWeight="550" textAnchor="middle">{text}</text>
           </g>;
         })}
       </g>
@@ -306,6 +334,8 @@ export function Graph(props: Props) {
   const onViewChange = props.onViewChange ?? (() => undefined);
   const [labels, setLabels] = useState(true);
   const [detailId, setDetailId] = useState<string | null>(null);
+  const [bridgeOn, setBridgeOn] = useState(false);
+  const [theme, setTheme] = useState<GraphTheme>('paper');
   const { peers, links } = useMemo(() => indexGraph(graph), [graph]);
 
   const kDepth = view.knowledge.depth;
@@ -317,6 +347,7 @@ export function Graph(props: Props) {
       return allowed(n) && (depth === 'all' || n.layer <= depth);
     });
   }, [graph, pending, peers, kDepth, mDepth]);
+  const rawSideCounts = useMemo(() => ({ knowledge: graph.nodes.filter(n => n.side === 'knowledge').length, memory: graph.nodes.filter(n => n.side === 'memory').length }), [graph.nodes]);
   const grouped = useMemo(() => sides.map(side => {
     const allSideNodes = visible.filter(n => n.side === side);
     const shouldTrim = allSideNodes.length > 120 && !view[side].focusId;
@@ -329,6 +360,26 @@ export function Graph(props: Props) {
     const sideEdges = links.filter(e => e.side === side && sideIds.has(e.from) && sideIds.has(e.to));
     return { side, sideNodes, sideEdges, totalVisible: allSideNodes.length, trimmed: shouldTrim };
   }), [visible, links, view.knowledge.focusId, view.memory.focusId]);
+  const sourceBridges = useMemo(() => collectSourceBridges(graph.nodes, graph.edges), [graph]);
+  const shownNodeIds = useMemo(() => new Set(grouped.flatMap(group => group.sideNodes.map(node => node.id))), [grouped]);
+  const visibleBridges = useMemo(
+    () => sourceBridges.filter(bridge => shownNodeIds.has(bridge.knowledgeId) && shownNodeIds.has(bridge.memoryId)),
+    [sourceBridges, shownNodeIds],
+  );
+  const bridgeLines = useMemo<BridgeLine[]>(() => {
+    if (!bridgeOn || visibleBridges.length === 0) return [];
+    const points = new Map<string, { x: number; y: number }>();
+    for (const group of grouped) {
+      const positioned = arrange(group.sideNodes.map(toBrainGraphNode), group.sideEdges.map(toBrainGraphEdge), view[group.side].focusId).positioned;
+      for (const point of positioned) points.set(point.node.id, { x: point.x, y: point.y });
+    }
+    const lines: BridgeLine[] = [];
+    for (const bridge of visibleBridges) {
+      const line = bridgeLineForKnowledgeCanvas(bridge, points, view.knowledge, view.memory);
+      if (line) lines.push(line);
+    }
+    return lines;
+  }, [bridgeOn, visibleBridges, grouped, view.knowledge, view.memory]);
   const ids = new Set(visible.map(n => n.id));
   const partner = (n: KnowledgeGraphNodeV3) => peers.get(n.id)?.find(other => ids.has(other.id));
   const anchor = visible.find(n => n.id === selected) ?? (pending ? visible.find(n => n.side === 'memory') : visible.find(partner));
@@ -372,8 +423,9 @@ export function Graph(props: Props) {
     ? `${left.docs} 篇文档 · ${left.links} 条关联`
     : `${right.memories} 条记忆 · ${right.skills} 项职能`;
 
-  return <div className="n1k-spread" inert={props.locked} aria-busy={props.locked}>
-    <section className="n1k-sea" aria-label="双图谱">
+  return <div className={`n1k-spread ${graphThemeClass(theme)}`} data-theme={theme} style={graphThemeStyle(theme)} inert={props.locked} aria-busy={props.locked}>
+    <style>{GRAPH_THEME_CSS}</style>
+    <section data-sf-cap="library.m01.dual-graph-home" className="n1k-sea" style={graphSurfaceStyle(theme)} aria-label="双图谱">
       <img className="n1k-ambient" src={pelagic} alt="" aria-hidden="true" draggable={false} />
       <div className="n1k-art-frame" style={{ position: 'absolute', inset: 0, width: '100%', height: '100%' }}>
         <div className="n1k-g2grid">
@@ -383,12 +435,12 @@ export function Graph(props: Props) {
             const shown = side === 'knowledge' ? meta?.shownKnowledge : meta?.shownMemory;
             return <section key={side} className="n1k-g2pane" data-side={side} aria-label={`${sideName[side]}图谱区`}>
               <div className="n1k-g2head">
-                <button type="button" className="n1k-name" title={trimmed ? '全景下精选核心节点展示；点 1/2/3 层可按真实层深分层细看' : sideStat(side)} onClick={() => onRead(side)}>
+                <button data-sf-cap="library.m02.lens-bar" type="button" className="n1k-name" title={trimmed ? '全景下精选核心节点展示；点 1/2/3 层可按真实层深分层细看' : sideStat(side)} onClick={() => onRead(side)}>
                   <strong>{sideName[side]} <Icon name="arrow" /></strong>
                    <span>{meta?.truncated && typeof total === 'number' && shown !== total ? `当前显示 ${shown} / 共 ${total} 个节点` : sideStat(side)}{trimmed ? ` · 核心 ${sideNodes.length}/${totalVisible}` : ''}</span>
                 </button>
                 <div className="n1k-g2tools">
-                  <div className="n1k-lens" role="group" aria-label={side === 'knowledge' ? '知识图谱层数' : '记忆图谱层数'}>
+                  <div data-sf-cap="library.m03.depth-segments" className="n1k-lens" role="group" aria-label={side === 'knowledge' ? '知识图谱层数' : '记忆图谱层数'}>
                     {(['all', 1, 2, 3] as const).map(d => <button key={String(d)} type="button"
                       aria-pressed={sideView.depth === d}
                       title={d === 'all' ? '显示全部层级' : `显示前 ${d} 层（含第 1 层至第 ${d} 层）`}
@@ -400,15 +452,24 @@ export function Graph(props: Props) {
               </div>
               <div className="n1k-gviewport">
                 {sideNodes.length === 0
-                  ? <span className="n1k-noPoints">{sideView.depth === 'all' ? (side === 'knowledge' ? '还没有知识文档' : '还没有记忆或职能') : '这一层没有条目'}</span>
+                  ? (rawSideCounts[side] > 0
+                    ? <div className="n1k-empty-guide" data-filtered-empty={side} style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: 12, height: '100%', fontSize: 15 }}>
+                        <span style={{ fontSize: 15 }}>当前筛选条件下暂无显示条目（并非空库）</span>
+                        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', justifyContent: 'center' }}>
+                          {sideView.depth !== 'all' && <button type="button" style={{ fontSize: 15 }} onClick={() => changeSide(side, { depth: 'all' })}>显示全部层级</button>}
+                          {pending && props.onClearPending && <button type="button" style={{ fontSize: 15 }} onClick={props.onClearPending}>关闭「待核对」筛选</button>}
+                        </div>
+                      </div>
+                    : <GraphEmptyState side={side} depthAll={sideView.depth === 'all'} onReviewed={props.onReviewed}
+                        onOpenScribe={props.onOpenScribe} onStartEvolveMemory={props.onStartEvolveMemory} />)
                   : <GraphCanvas side={side} nodes={sideNodes} edges={sideEdges} focusId={sideView.focusId}
                     zoomPct={sideView.zoomPct} pan={sideView.pan} activeId={anchor?.id} pressedIds={activeIds}
-                    labels={labels} onSelect={choose}
+                    labels={labels} onSelect={choose} theme={theme} bridgeLines={side === 'knowledge' ? bridgeLines : undefined}
                     onZoom={pct => changeSide(side, { zoomPct: Math.max(ZOOM_MIN, Math.min(ZOOM_MAX, pct)) })}
                     onPan={pan => changeSide(side, { pan })} />}
               </div>
               <div className="n1k-g2foot">
-                <div className="n1k-zoom" role="group" aria-label={`${sideName[side]}缩放`}>
+                <div data-sf-cap="library.m04.zoom-depth" className="n1k-zoom" role="group" aria-label={`${sideName[side]}缩放`}>
                   <button type="button" aria-label={`${sideName[side]}缩小`} disabled={sideView.zoomPct <= ZOOM_MIN}
                     onClick={() => changeSide(side, { zoomPct: Math.max(ZOOM_MIN, sideView.zoomPct - ZOOM_STEP) })}>−</button>
                   <input type="range" aria-label={`${sideName[side]}缩放比例`} min={ZOOM_MIN} max={ZOOM_MAX} step={5}
@@ -424,6 +485,12 @@ export function Graph(props: Props) {
           })}
         </div>
       </div>
+      <GraphToolbar bridgeOn={bridgeOn} theme={theme}
+        onToggleBridge={() => setBridgeOn(value => !value)}
+        onToggleTheme={() => setTheme(value => (value === 'paper' ? 'abyss' : 'paper'))} />
+      {bridgeOn && <div className="n1k-bridge-note" role="status">
+        {visibleBridges.length > 0 ? `已显示 ${visibleBridges.length} 条跨侧来源桥线` : '当前图谱范围暂无跨侧来源关联数据'}
+      </div>}
       <button type="button" className="n1k-labels" aria-pressed={labels} onClick={() => setLabels(!labels)}>
         <Icon name="label" />{labels ? '收起标注' : '显示标注'}
       </button>

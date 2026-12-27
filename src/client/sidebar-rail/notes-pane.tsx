@@ -15,6 +15,7 @@ export const NOTE_COLOR_HEX: Record<RailNoteColor, string> = {
 export const LIBRARY_SYNC_LABEL: Record<string, string> = {
   synced: "已进项目资料", unbound: "未绑项目，仅存在便签",
   unavailable: "资料库暂不可用", failed: "已保存到便签，但同步到项目资料未完成",
+  paused: "已关闭同步（仅便签私有）",
 };
 
 function formatTime(value: string | null): string {
@@ -59,7 +60,7 @@ export function NotesPane({ store, state, insertDraft }: PaneProps & { insertDra
         <article className="sfr-note" aria-label={`已删便签-${note.noteId}`} key={note.noteId}>
           <h4>{note.title || "（无标题）"}</h4>
           <p className="sfr-muted">删除时间：{formatTime(note.deletedAt)}</p>
-          <button type="button" onClick={() => void store.restoreNote(note.noteId)}>恢复</button>
+          <button type="button" onClick={() => void store.restoreNote(note.noteId, note.baseRevision)}>恢复</button>
         </article>
       ) : (
         <NoteCard key={note.noteId} note={note} store={store} state={state} insertDraft={insertDraft}
@@ -79,6 +80,7 @@ function NoteCard({ note, store, state, insertDraft, expanded, onToggle }: { not
   const pinned = draft.pinned ?? note.pinned;
   const done = draft.done ?? note.done;
   const share = draft.shareWithBot ?? note.shareWithBot;
+  const syncToLibrary = draft.syncToLibrary ?? note.syncToLibrary ?? true;
   const dirty = state.notes.dirtyIds.includes(note.noteId);
   const conflict = state.notes.conflictIds.includes(note.noteId);
   const saving = state.notes.savingIds.includes(note.noteId);
@@ -126,6 +128,8 @@ function NoteCard({ note, store, state, insertDraft, expanded, onToggle }: { not
             </select>
             <label className="sfr-row"><input type="checkbox" checked={share}
               onChange={() => toggle({ shareWithBot: !share })} />允许本会话伙伴参考</label>
+            <label className="sfr-row"><input type="checkbox" checked={syncToLibrary}
+              onChange={() => toggle({ syncToLibrary: !syncToLibrary })} />同步到项目资料库</label>
             <button type="button" onClick={() => void store.deleteNote(note.noteId)}>删除</button>
             <button type="button" disabled={!dirty || conflict || saving} onClick={() => void store.saveNote(note.noteId)}>{saving ? "保存中…" : "保存"}</button>
           </div>
@@ -135,6 +139,7 @@ function NoteCard({ note, store, state, insertDraft, expanded, onToggle }: { not
             <button type="button" onClick={() => store.addToBasket({ kind: "note", refId: note.noteId, label: title || body.slice(0, 20) || "便签", text: body.slice(0, 4000) })}>加入引用篮</button>
             {insertDraft && <button type="button" onClick={() => insertDraft(body)}>放进输入框</button>}
           </div>
+          <p className="sfr-muted">「允许本会话伙伴参考」只控制是否自动带入本会话上下文；「同步到项目资料库」是另一个独立开关，关闭后便签仅存于便签（仅便签私有），项目资料检索不到，已同步的副本会归档。</p>
           {note.lastSentStatus === "failed" && <p className="sfr-warn">发送失败（可重试）{note.lastSentAt ? ` · ${formatTime(note.lastSentAt)}` : ""}</p>}
           {note.lastSentStatus === "queued" && <p className="sfr-muted">已提交排队中{note.lastSentAt ? ` · ${formatTime(note.lastSentAt)}` : ""}</p>}
           {note.lastSentStatus === null && note.lastSentAt && <p className="sfr-muted">已发送 · {formatTime(note.lastSentAt)}</p>}

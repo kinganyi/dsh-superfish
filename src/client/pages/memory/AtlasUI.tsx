@@ -120,7 +120,7 @@ export function ReaderActions(props: {
           <AtlasIcon name="trash" /> 移入回收站
         </button>
       )}
-      <button type="button" className="atlas-icon" title={label} aria-label={label}
+      <button data-sf-cap="library.m14.focus-read" type="button" className="atlas-icon" title={label} aria-label={label}
         aria-pressed={props.focus} onClick={props.onFocus}>
         <AtlasIcon name={props.focus ? "shrink" : "expand"} />
       </button>

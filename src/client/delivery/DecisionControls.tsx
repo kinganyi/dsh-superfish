@@ -120,7 +120,7 @@ export function DecisionControls(props: DecisionControlsProps): ReactElement {
   return (
     <div className="sf-dl-decision-controls" style={{ display: "flex", flexDirection: "column", gap: 7 }} onClick={(e) => e.stopPropagation()}>
       <div style={{ display: "flex", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
-        <button
+        <button data-sf-cap="delivery.accept"
           type="button"
           className="sf-dl-btn sf-dl-btn-sm sf-dl-btn-ok"
           data-testid={`accept-kr-${kr.krId}`}
@@ -129,7 +129,7 @@ export function DecisionControls(props: DecisionControlsProps): ReactElement {
         >
           通过验收
         </button>
-        <button
+        <button data-sf-cap="delivery.reject"
           type="button"
           className="sf-dl-btn sf-dl-btn-sm sf-dl-btn-danger"
           data-testid={`open-reject-${kr.krId}`}

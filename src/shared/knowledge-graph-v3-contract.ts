@@ -25,6 +25,8 @@ export interface KnowledgeGraphNodeMetaV3 {
   tags?: string[];
   path?: string;
   relCount?: number;
+  /** 真实来源引用字符串数组（如 doc:xxx），供跨脑来源桥线读取。 */
+  sourceRefs?: string[];
 }
 
 export interface KnowledgeGraphNodeV3 extends N1GraphNode {
@@ -39,6 +41,8 @@ export interface KnowledgeGraphNodeV3 extends N1GraphNode {
   /** 节点权重（默认 = degree，用于视觉大小/排序）。 */
   weight?: number;
   meta?: KnowledgeGraphNodeMetaV3;
+  /** 真实来源引用字符串数组（由后端按记忆 sourceRefs 原样给出，绝不按标题猜测）。 */
+  sourceRefs?: string[];
 }
 
 export interface KnowledgeGraphEdgeV3 extends N1GraphEdge {

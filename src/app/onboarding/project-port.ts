@@ -8,8 +8,15 @@ import { safeSessionId } from "./scan-privacy.ts";
 
 type Engine = Pick<SuperfishEngine, "createProject" | "createStream" | "getProjectDetail" |
   "getSessionByHostId" | "upsertSession" | "claimSessionToProject" | "deleteProject">;
+export interface OnboardingPendingFollowUp {
+  readonly field: "goalText" | "recommendedBots";
+  readonly label: string;
+  readonly reason: string;
+  readonly status: "pending_owner_confirmation";
+}
 export type ProjectReceipt = { projectId?: string; projectKey: string; title: string; streamCount: number; sessionCount: number;
-  pendingActions?: ("goal_review" | "member_appointment")[] };
+  pendingActions?: ("goal_review" | "member_appointment")[];
+  pendingFollowUps?: OnboardingPendingFollowUp[] };
 export interface OnboardingProjectPort {
   /** Same control connection as the drafts service; nested engine writes use savepoints. */
   create(key: string, draft: OnboardingDraft, attr: OwnerAttribution4): ProjectReceipt;
@@ -43,9 +50,19 @@ export function createOnboardingProjectPort(engine: Engine): OnboardingProjectPo
           streams.length === 1 ? streams[0]!.streamId : null, attr.actor, actor));
       }
       const pendingActions: NonNullable<ProjectReceipt["pendingActions"]> = [];
-      if (d.goalText.trim()) pendingActions.push("goal_review");
-      if (d.recommendedBots.some(b => b.selected)) pendingActions.push("member_appointment");
-      return { projectId: p.projectId, projectKey, title: p.name, streamCount: streams.length, sessionCount: sessions.length, pendingActions };
+      const pendingFollowUps: OnboardingPendingFollowUp[] = [];
+      if (d.goalText.trim()) {
+        pendingActions.push("goal_review");
+        pendingFollowUps.push({ field: "goalText", label: "一句话目标",
+          reason: "目标文本已保留在草案，需本人确认后单独设置正式目标，未自动写入。", status: "pending_owner_confirmation" });
+      }
+      if (d.recommendedBots.some(b => b.selected)) {
+        pendingActions.push("member_appointment");
+        pendingFollowUps.push({ field: "recommendedBots", label: "推荐成员",
+          reason: "推荐成员已保留在草案，需本人确认后按正式岗位流程逐一任命，未自动写入。", status: "pending_owner_confirmation" });
+      }
+      return { projectId: p.projectId, projectKey, title: p.name, streamCount: streams.length, sessionCount: sessions.length,
+        pendingActions, pendingFollowUps };
     },
     fingerprint(key) {
       const detail = engine.getProjectDetail(key);
@@ -125,7 +142,9 @@ export function commitRealDrafts(db: SqlDatabase, port: OnboardingProjectPort | 
     }
     return { batchId, createdProjects, proposedByKind: "bot", skippedStaleIds: stale,
       message: `已创建 ${createdProjects.length} 个项目` + (stale.length ? `，另有 ${stale.length} 项已失效，已跳过。` : "。") +
-        (createdProjects.some(p => p.pendingActions?.length) ? "草案中的目标和推荐成员尚未应用，请分别确认目标和任命成员。" : "") };
+        (createdProjects.some(p => p.pendingActions?.length) ? "草案中的目标和推荐成员尚未应用，请分别确认目标和任命成员。" : ""),
+      ...(createdProjects.some(p => p.pendingFollowUps?.length)
+        ? { pendingFollowUps: createdProjects.flatMap(p => p.pendingFollowUps ?? []) } : {}) };
   });
 }
 

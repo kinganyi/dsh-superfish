@@ -77,7 +77,7 @@ export interface RailClient {
   createNote(input: RailNoteCreateInput): Promise<RailNoteDto>;
   updateNote(noteId: string, input: { baseRevision: number; patch: RailNotePatch }): Promise<RailNoteDto>;
   deleteNote(noteId: string, baseRevision: number): Promise<RailNoteDto>;
-  restoreNote(noteId: string): Promise<RailNoteDto>;
+  restoreNote(noteId: string, baseRevision: number): Promise<RailNoteDto>;
   sendNote(noteId: string, input: { extraText?: string; requestId?: string; targetSessionUid?: string }): Promise<RailNoteSendResult>;
   syncNotes(sessionUid: string): Promise<RailNoteSyncSummary>;
   searchMaterials(sessionUid: string, query: { query?: string; kind?: RailMaterialKindFilter; limit?: number }): Promise<RailMaterialSearchResult>;
@@ -117,6 +117,8 @@ export function buildSnapshotStreamUrl(deliveryId: string, sha256?: string): str
   return `/superfish/api/n1/file?${params.toString()}`;
 }
 
+import { invalidateSuperfishByMutation, invalidateTags } from "../cache.ts";
+
 export function createRailClient(options: RailClientOptions = {}): RailClient {
   const apiBase = (options.apiBaseUrl ?? "/superfish/api").replace(/\/+$/, "");
   const base = (options.baseUrl ?? `${apiBase}/n1/rail`).replace(/\/+$/, "");
@@ -151,6 +153,19 @@ export function createRailClient(options: RailClientOptions = {}): RailClient {
         throw new RailRequestError(message, response.status, payload?.error?.code);
       }
       if (!payload || !("data" in payload)) throw new RailRequestError("服务响应缺少数据，请重试", response.status);
+      // N3 write-after invalidation: rail client uses standalone fetch rather than fetchSuperfish,
+      // so successful non-GET writes must invalidate shared N3 path/tag caches explicitly.
+      const upperMethod = method.toUpperCase();
+      if (upperMethod !== "GET" && upperMethod !== "HEAD") {
+        try {
+          const parsed = new URL(url, "http://superfish.local");
+          const pathOnly = parsed.pathname.replace(/^\/superfish\/api/, "") || parsed.pathname;
+          invalidateSuperfishByMutation(pathOnly);
+          invalidateTags(["rail"]);
+        } catch {
+          // Cache invalidation diagnostics must never turn a committed write into a failure.
+        }
+      }
       return payload.data;
     } finally {
       clearTimeout(timer);
@@ -177,7 +192,7 @@ export function createRailClient(options: RailClientOptions = {}): RailClient {
     deleteNote: async (noteId, baseRevision) => (await request<{ note: RailNoteDto }>(
       "DELETE", withQuery(`/notes/${id(noteId)}`, { baseRevision }),
     )).note,
-    restoreNote: async noteId => (await request<{ note: RailNoteDto }>("POST", `/notes/${id(noteId)}/restore`, {})).note,
+    restoreNote: async (noteId, baseRevision) => (await request<{ note: RailNoteDto }>("POST", `/notes/${id(noteId)}/restore`, { baseRevision })).note,
     sendNote: (noteId, input) => request("POST", `/notes/${id(noteId)}/send`, input),
     syncNotes: sessionUid => request("POST", "/notes/sync", { sessionUid }),
     searchMaterials: (sessionUid, query) => request("GET", withQuery("/materials", {

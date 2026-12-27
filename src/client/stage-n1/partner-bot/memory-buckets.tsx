@@ -5,8 +5,10 @@ import type {
   N1BotMemoryBucketItem,
   N1BotMemoryBuckets,
 } from "../../../shared/n1-bot-overview-contract.ts";
+import type { W3PartnerClient, W3PartnerMemoryBuckets } from "./w3-partner-client.ts";
+import { W3MemoryBucketsView } from "./w3-memory-buckets.tsx";
 
-type BucketForget = {
+export type BucketForget = {
   readonly confirmId: string | null;
   readonly forgetting: boolean;
   readonly externalBusy: boolean;
@@ -83,12 +85,19 @@ function BucketGroups({ groups, emptyText, shared = false, forget }: {
   </div>;
 }
 
-type State = { botId: string; status: "loading" | "ready" | "failed"; data?: N1BotMemoryBuckets };
+type State = {
+  botId: string;
+  status: "loading" | "ready" | "failed";
+  data?: N1BotMemoryBuckets;
+  w3?: W3PartnerMemoryBuckets;
+  mode?: "legacy" | "w3";
+};
 
 /** 伙伴详情内的三类记忆分区：① 自身长期记忆 ② 参与项目的共享记忆（按项目）③ 在该项目中的个人记忆。 */
-export function MemoryBucketsSection({ botId, client, onForgetMemory, onMemoryChanged, externalBusy = false }: {
+export function MemoryBucketsSection({ botId, client, w3Client, onForgetMemory, onMemoryChanged, externalBusy = false }: {
   botId: string;
   client: BotEnhancementsClient;
+  w3Client?: W3PartnerClient;
   onForgetMemory?: (memoryId: string) => Promise<boolean | void>;
   onMemoryChanged?: () => void;
   externalBusy?: boolean;
@@ -110,13 +119,22 @@ export function MemoryBucketsSection({ botId, client, onForgetMemory, onMemoryCh
   const load = useCallback(async () => {
     const request = ++sequence.current;
     setState({ botId, status: "loading" });
+    if (w3Client) {
+      try {
+        const w3 = await w3Client.getMemoryBuckets(botId);
+        if (request === sequence.current) setState({ botId, status: "ready", mode: "w3", w3 });
+        return;
+      } catch {
+        // W3 routes not mounted (older host) → fall through to the legacy three-bucket read.
+      }
+    }
     try {
       const data = await client.getBotMemoryBuckets(botId);
-      if (request === sequence.current) setState({ botId, status: "ready", data });
+      if (request === sequence.current) setState({ botId, status: "ready", mode: "legacy", data });
     } catch {
       if (request === sequence.current) setState({ botId, status: "failed" });
     }
-  }, [botId, client]);
+  }, [botId, client, w3Client]);
   useEffect(() => {
     void load();
     return () => { sequence.current++; };
@@ -174,6 +192,10 @@ export function MemoryBucketsSection({ botId, client, onForgetMemory, onMemoryCh
   const forget: BucketForget | undefined = onForgetMemory
     ? { confirmId, forgetting, externalBusy, error: forgetError, ask: askForget, cancel: cancelForget, confirm: memoryId => { void confirmForget(memoryId); }, setForgetButton, setCancelButton }
     : undefined;
+  if (current.status === "ready" && current.mode === "w3" && current.w3 && w3Client) {
+    return <W3MemoryBucketsView botId={botId} data={current.w3} client={w3Client} reload={load}
+      externalBusy={externalBusy} forget={forget} />;
+  }
   return <section className="n1e-section" aria-label="三类记忆" style={{ fontSize: 15 }}>
     <h3 className="n1e-title">三类记忆</h3>
     {current.status === "loading" && <p role="status" className="n1e-empty">正在读取三类记忆…</p>}

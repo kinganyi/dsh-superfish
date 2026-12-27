@@ -50,33 +50,32 @@ describe("StageN1Shell", () => {
   it("只挂载访问过的页，切回保留草稿、滚动容器和会话回调", () => {
     expect(Shell).toBe(StageN1Shell);
     const { container, openSession } = mount();
-    expect(screen.getAllByRole("tab").map(t => t.textContent)).toEqual(["项目跟进", "知识记忆", "伙伴 BOT"]);
-    const first = checkActive("项目跟进");
+    expect(screen.getAllByRole("tab").map(t => t.textContent)).toEqual(["项目", "记忆", "BOT", "进化", "设置"]);
+    const first = checkActive("项目");
     expect(screen.queryByText("打开原话")).toBeNull();
     expect(screen.queryByText("打开对话")).toBeNull();
     first.scrollTop = 120;
     const draft = screen.getByRole("textbox");
     fireEvent.change(draft, { target: { value: "待补充" } });
-    fireEvent.click(tab("知识记忆"));
-    checkActive("知识记忆");
+    fireEvent.click(tab("记忆"));
+    checkActive("记忆");
     expect(screen.queryByRole("textbox")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "打开原话" }));
-    fireEvent.click(tab("伙伴 BOT"));
-    checkActive("伙伴 BOT");
+    fireEvent.click(tab("BOT"));
+    checkActive("BOT");
     fireEvent.click(screen.getByRole("button", { name: "打开对话" }));
     expect(openSession.mock.calls).toEqual([["knowledge-source"], ["bot-work"]]);
-    fireEvent.click(tab("项目跟进"));
-    expect(checkActive("项目跟进").scrollTop).toBe(120);
+    fireEvent.click(tab("项目"));
+    expect(checkActive("项目").scrollTop).toBe(120);
     expect(screen.getByDisplayValue("待补充")).toBe(draft);
-    expect(container.textContent).not.toMatch(/进化|工作线/);
   });
 
   it("接受指定初始页，方向键循环切页并同步焦点", () => {
     mount("knowledge");
-    checkActive("知识记忆");
+    checkActive("记忆");
     expect(screen.queryByLabelText("项目草稿")).toBeNull();
     expect(screen.queryByText("打开对话")).toBeNull();
-    for (const [key, name] of [["End", "伙伴 BOT"], ["ArrowRight", "项目跟进"], ["ArrowLeft", "伙伴 BOT"], ["Home", "项目跟进"]]) {
+    for (const [key, name] of [["End", "设置"], ["ArrowRight", "项目"], ["ArrowLeft", "设置"], ["Home", "项目"]]) {
       fireEvent.keyDown(screen.getByRole("tab", { selected: true }), { key });
       checkActive(name);
       expect(document.activeElement).toBe(tab(name));

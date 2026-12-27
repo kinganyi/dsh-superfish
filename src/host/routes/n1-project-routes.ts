@@ -8,6 +8,7 @@ import { N1ProjectFollowService, N1RequestError, type N1FollowPorts, type N1Turn
 import { N1ExecutionBridge, type N1ExecutionBridgePorts, type TrustedExecutionEvent } from '../../app/orchestration/n1-execution-bridge.ts';
 import { N1OutcomeStore } from '../../storage/n1-outcome-store.ts';
 import type { N1AskPushInput, N1OutcomeCreateInput, N1ProjectSettings, N1SessionBindInput } from '../../shared/stage-n1-contracts.ts';
+import { handleW3ProjectRoutes } from './w3-project-routes.ts';
 
 type Obj = Record<string, unknown>;
 function obj(value: unknown): Obj { return value && typeof value === 'object' ? value as Obj : {}; }
@@ -86,7 +87,16 @@ export function createN1ExecutionObserver(deps: N1RouteDeps) {
   };
 }
 
-type Route = (service: N1ProjectFollowService, id: string, uid: string, body: Obj) => unknown;
+const RESOURCE_STATES = ['active', 'pending', 'archived', 'ignored'] as const;
+function resourceOptions(sp: URLSearchParams): { includeArchived?: boolean; state?: string } {
+  const state = (sp.get('state') ?? '').trim();
+  if (state && !(RESOURCE_STATES as readonly string[]).includes(state)) {
+    throw new N1RequestError('请选择有效的资料状态', 'INVALID_RESOURCE_STATE', 400);
+  }
+  const flag = (sp.get('includeArchived') ?? '').toLowerCase();
+  return { ...(state ? { state } : {}), ...(['1', 'true', 'yes'].includes(flag) ? { includeArchived: true } : {}) };
+}
+type Route = (service: N1ProjectFollowService, id: string, uid: string, body: Obj, sp: URLSearchParams) => unknown;
 const routes: Record<string, Route> = {
   'GET /n1/projects': s => s.listProjects(),
   'POST /n1/projects': (s, _id, _uid, b) => s.createProject(b as { name: string; goal?: string }),
@@ -95,7 +105,7 @@ const routes: Record<string, Route> = {
   'POST /n1/projects/:id/archive': (s, id, _, b) => s.archiveProject(id, b.archived as boolean),
   'DELETE /n1/projects/:id': (s, id) => s.deleteProject(id),
   'PUT /n1/projects/:id/goal': (s, id, _, b) => s.saveProjectGoal(id, b.content as string),
-  'GET /n1/projects/:id/resources': (s, id) => s.listProjectResources(id),
+  'GET /n1/projects/:id/resources': (s, id, _uid, _body, sp) => s.listProjectResources(id, resourceOptions(sp)),
   'GET /n1/executor-catalog': s => s.getExecutorCatalog(),
   'GET /n1/bots/options': s => s.listBots(),
   'GET /n1/projects/:id/sessions': (s, id) => s.listProjectSessions(id),
@@ -115,6 +125,9 @@ const routes: Record<string, Route> = {
 };
 
 export async function handleN1ProjectRoutes(rctx: RouteContext): Promise<boolean> {
+  // W3 项目跟进深化路由（成果 8+2 预览 / 版内批注 / 一步建会话）随本 handler 一并转交，
+  // 无需 PM 再改共享 panel-routes.ts；未匹配会立即返回 false，不影响既有 N1 路由。
+  if (await handleW3ProjectRoutes(rctx)) return true;
   const { method, subpath, deps } = rctx;
   if (!subpath.startsWith('/n1/')) return false;
   const parts = subpath.split('/');
@@ -141,7 +154,7 @@ export async function handleN1ProjectRoutes(rctx: RouteContext): Promise<boolean
       body = parsed.body;
     }
     const actor = rctx.panelAttribution(rctx.isOwner, 'owner', key === 'DELETE /n1/projects/:id' ? 'human_gate:project.delete' : undefined);
-    const result = await handler(followService(deps, actor), id, uid, body);
+    const result = await handler(followService(deps, actor), id, uid, body, rctx.sp);
     rctx.sendJson(200, true, result, null);
   } catch (error) {
     if (!(error instanceof N1RequestError)) console.error('[n1-project-route-error]', key, error);

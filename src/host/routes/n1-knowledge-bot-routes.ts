@@ -64,7 +64,9 @@ async function governance(ctx: RouteContext, seg: string[], service: N1Knowledge
   let result: unknown;
   switch (path) {
     case 'docs': result = await service.createKnowledgeDoc({ title: b.title as string, relPath: b.relPath as string,
-      bodyMarkdown: b.bodyMarkdown as string }, actor, attr); break;
+      bodyMarkdown: b.bodyMarkdown as string,
+      ...(typeof b.sourceDocId === 'string' && b.sourceDocId.trim() ? { sourceDocId: b.sourceDocId.trim() } : {}),
+      ...(typeof b.aiVisible === 'boolean' ? { aiVisible: b.aiVisible } : {}) }, actor, attr); break;
     case 'memories': result = await service.createKnowledgeMemory(b as unknown as N1KnowledgeMemoryInput, actor,
       ctx.panelAttribution(ctx.isOwner, actor, 'human_gate:memory.write')); break;
     case 'items/visibility': await service.setDocumentAiVisible(id!, b.visible as boolean, actor, attr); break;

@@ -72,7 +72,7 @@ export function RevisionEvidence({ fn, rev, dirty, busy, setBusy, onNotice, onRe
     <section className="sf-crew-form" aria-label="校验与测试记录">
       <div className="sf-crew-row sf-crew-apart">
         <h3>校验与测试记录 · v{rev.revision}</h3>
-        {(trialable || rollback) && <button type="button" className="sf-btn sf-btn-sm" disabled={busy || dirty}
+        {(trialable || rollback) && <button data-sf-cap="fn.rollback" type="button" className="sf-btn sf-btn-sm" disabled={busy || dirty}
           aria-expanded={open} onClick={() => { setOpen(!open); setConfirm(false); setResult(null); }}>
           {open ? "收起" : actionLabel}
         </button>}

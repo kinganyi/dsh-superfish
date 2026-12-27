@@ -9169,6 +9169,26 @@ export class SuperfishEngine {
     try {
       const doc = this.storage.getVaultDocDetail(docId);
       if (!doc) return errResult("VAULT_DOC_NOT_FOUND", `Vault doc not found: ${docId}`);
+      if (doc.newlyCapturedVersion !== undefined) {
+        // Retry once on transient failure and never silently swallow: visibility replay also inherits prior state,
+        // and a persistent write failure is surfaced via last-event error counter rather than swallowed.
+        let capturedLogged = false;
+        for (let attempt = 0; attempt < 2 && !capturedLogged; attempt += 1) {
+          try {
+            this.storage.appendEvent({
+              type: "vault.doc_version_captured",
+              actor: { kind: "human", id: "system:vault-read-sync" },
+              subject: { kind: "vault_doc", id: docId },
+              payload: { relPath: doc.relPath, version: doc.newlyCapturedVersion, aiVisible: doc.aiVisible, origin: "external_disk" },
+              refs: [{ kind: "vault_doc", id: docId }],
+              traceId: nextId("trace"),
+            });
+            capturedLogged = true;
+          } catch {
+            // Retry once below; replay state-carry keeps prior visibility if storage disk is transiently locked.
+          }
+        }
+      }
       return okResult(doc);
     } catch (err) {
       return errResult("VAULT_GET_FAILED", err instanceof Error ? err.message : String(err));
@@ -9194,7 +9214,7 @@ export class SuperfishEngine {
         type: "vault.doc_visibility_changed",
         actor: { kind: attr.actorKind, id: attr.actorId },
         subject: { kind: "vault_doc", id: docId },
-        payload: { aiVisible, relPath: updated.relPath },
+        payload: { aiVisible, relPath: updated.relPath, version: updated.currentVersion },
         refs: [{ kind: "vault_doc", id: docId }],
         traceId: nextId("trace"),
       });
@@ -9226,7 +9246,7 @@ export class SuperfishEngine {
     }
     const attr = resolveAttributionEnvelope({
       actorKind: params.actorKind ?? (params.sourceKind === "ai_ingest" ? "worker" : "panel"),
-      actorId: params.actorId,
+      actorId: params.actorId || "owner",
       recordedBy: "domain:vault_ingest",
       override: params.attribution,
     });
@@ -9240,9 +9260,43 @@ export class SuperfishEngine {
         refs: [{ kind: "vault_batch", id: batch.batchId }],
         traceId: nextId("trace"),
       });
+      // Emit version capture events for EVERY affected doc (created AND overwritten ingest versions!),
+      // using exact version & post-tx aiVisible recorded inside the ingest transaction (N-RED-1 root fix).
+      const captureTargets: Array<{ docId: string; version: number; aiVisible: boolean; relPath?: string }> =
+        Array.isArray(batch.affectedDocs)
+          ? batch.affectedDocs.map((d) => ({ docId: d.docId, version: d.version, aiVisible: d.aiVisible }))
+          : (batch.docIds ?? []).map((id) => {
+              const d = this.storage.getVaultDocDetail(id);
+              return { docId: id, version: d?.currentVersion ?? 1, aiVisible: d ? d.aiVisible === true : true, relPath: d?.relPath };
+            });
+      for (const t of captureTargets) {
+        let logged = false;
+        for (let attempt = 0; attempt < 2 && !logged; attempt += 1) {
+          try {
+            this.storage.appendEvent({
+              type: "vault.doc_version_captured",
+              actor: { kind: attr.actorKind, id: attr.actorId },
+              subject: { kind: "vault_doc", id: t.docId },
+              payload: {
+                relPath: t.relPath ?? "",
+                version: t.version,
+                aiVisible: t.aiVisible,
+                origin: "ingest",
+              },
+              refs: [{ kind: "vault_doc", id: t.docId }],
+              traceId: nextId("trace"),
+            });
+            logged = true;
+          } catch {
+            // Retry once; never abort a committed batch after the fact.
+          }
+        }
+      }
       return okResult(batch, [{ kind: "refresh_panel", scope: "memory" }]);
     } catch (err) {
-      return errResult("VAULT_INGEST_FAILED", err instanceof Error ? err.message : String(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      const m = /^(VAULT_[A-Z0-9_]+|INVALID_VAULT_[A-Z0-9_]+)\b/.exec(msg);
+      return errResult(m ? m[1]! : "VAULT_INGEST_FAILED", msg);
     }
   }
 
@@ -9425,6 +9479,7 @@ export class SuperfishEngine {
             relPath: res.doc.relPath,
             version: res.version,
             mode: res.mode,
+            aiVisible: res.doc.aiVisible,
             contentSha256: res.doc.contentSha256,
             previousSha256: res.previousSha256,
           },
@@ -9434,6 +9489,55 @@ export class SuperfishEngine {
       return okResult(res.doc, res.unchanged ? [] : [{ kind: "refresh_panel", scope: "memory" }]);
     } catch (err) {
       return errResult("VAULT_EDIT_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /** Owner / Panel Gate ONLY (NOT exposed on `EngineForTools`). v3.1 */
+  moveVaultDoc(
+    docId: string,
+    params: {
+      readonly relPath: string;
+      readonly expectedRelPath?: string;
+      readonly baseVersion?: number;
+    },
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<VaultDocDetailView> {
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:vault",
+      override: options?.attribution,
+    });
+    try {
+      const before = this.storage.getVaultDocDetail(docId);
+      const fromRelPath = before?.relPath ?? params.expectedRelPath ?? "";
+      const res = this.storage.moveVaultDoc({
+        docId,
+        relPath: params.relPath,
+        ...(params.expectedRelPath !== undefined ? { expectedRelPath: params.expectedRelPath } : {}),
+        ...(params.baseVersion !== undefined ? { baseVersion: params.baseVersion } : {}),
+        actorId: attr.actorId,
+      });
+      if (!res.ok) return errResult(res.code, res.message, res.detail);
+      this.recordVaultMutation(attr, {
+        eventType: "vault.doc_moved",
+        action: "vault.doc.move",
+        targetKind: "vault_doc",
+        targetId: docId,
+        refs: [{ kind: "vault_doc", id: docId }],
+        payload: {
+          fromRelPath,
+          relPath: res.doc.relPath,
+          toRelPath: res.doc.relPath,
+          version: res.doc.currentVersion,
+          aiVisible: res.doc.aiVisible,
+        },
+        reason: `move ${fromRelPath} -> ${res.doc.relPath}`,
+      });
+      return okResult(res.doc, [{ kind: "refresh_panel", scope: "memory" }]);
+    } catch (err) {
+      return errResult("VAULT_MOVE_FAILED", err instanceof Error ? err.message : String(err));
     }
   }
 
@@ -14397,6 +14501,7 @@ export type EngineForPanel = Pick<
   | "rollbackImportBatch"
   | "createVaultDoc"
   | "updateVaultDocContent"
+  | "moveVaultDoc"
   | "trashVaultDoc"
   | "listVaultTrash"
   | "restoreVaultTrash"

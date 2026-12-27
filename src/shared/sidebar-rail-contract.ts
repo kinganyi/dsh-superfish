@@ -23,7 +23,7 @@ export type RailMaterialKind = (typeof RAIL_MATERIAL_KINDS)[number];
 export type RailMaterialKindFilter = RailMaterialKind | "all";
 
 export type RailNoteScope = "session" | "project";
-export type RailLibrarySyncState = "synced" | "unbound" | "unavailable" | "failed";
+export type RailLibrarySyncState = "synced" | "unbound" | "unavailable" | "failed" | "paused";
 export type RailNoteSendState = "queued" | "failed";
 export type RailRole = "pm" | "leader" | "worker";
 export type RailOutcomeFilter = "review" | "active" | "done";
@@ -52,6 +52,8 @@ export interface RailNoteDto {
   readonly pinned: boolean;
   readonly done: boolean;
   readonly shareWithBot: boolean;
+  /** 是否把便签同步为项目资料（默认 true，兼容旧数据）。false = 仅便签私有，项目资料检索不到。 */
+  readonly syncToLibrary?: boolean;
   readonly libraryItemId: string | null;
   /** Live sync outcome from the write that produced this DTO; null means "not measured here".
    * synced = the complete body is in the library; failed = nothing (or no incomplete copy) was written,
@@ -89,6 +91,7 @@ export interface RailNoteCreateInput {
   readonly pinned?: boolean;
   readonly done?: boolean;
   readonly shareWithBot?: boolean;
+  readonly syncToLibrary?: boolean;
 }
 
 export interface RailNotePatch {
@@ -98,6 +101,7 @@ export interface RailNotePatch {
   readonly pinned?: boolean;
   readonly done?: boolean;
   readonly shareWithBot?: boolean;
+  readonly syncToLibrary?: boolean;
 }
 
 export interface RailNoteUpdateInput {
@@ -118,6 +122,8 @@ export interface RailNoteSendReceipt {
   readonly state: RailNoteSendState;
   readonly message: string;
   readonly targetSessionUid: string;
+  /** 宿主确认回执超时（结果未核实）时标注，避免被当作明确失败而盲目重发。 */
+  readonly confirmation?: "unconfirmed_timeout";
 }
 
 export interface RailNoteSendResult {
@@ -172,6 +178,8 @@ export interface RailMaterialSearchResult {
   readonly total: number;
   readonly limit: number;
   readonly query: string | null;
+  /** query 回显已按脱敏规则清洗（原词疑似凭据/敏感串）时置 true。 */
+  readonly queryRedacted?: boolean;
   readonly kind: RailMaterialKindFilter;
 }
 
@@ -229,6 +237,8 @@ export interface RailReferenceBasketResult {
   readonly truncated?: boolean;
   /** Items deliberately not sent (hidden source / changed or missing source / unreadable). */
   readonly skipped?: readonly RailReferenceBasketSkip[];
+  /** 宿主已提交但确认回执超时（结果待核实）：state 仍为 queued，但绝不是“已确认入队”。 */
+  readonly confirmation?: "unconfirmed_timeout";
 }
 
 export interface RailReferenceBasketSkip {

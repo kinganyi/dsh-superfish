@@ -70,7 +70,7 @@ export function AboutSection(props: {
       >
         <div style={{ display: "flex", flexDirection: "column", gap: 4, minWidth: 0 }}>
           <div style={{ display: "flex", alignItems: "baseline", gap: 10, flexWrap: "wrap" }}>
-            <span style={{ fontSize: 26, fontWeight: 700, letterSpacing: "-0.02em", color: "var(--sf-ink)" }}>
+            <span data-sf-cap="about.view" style={{ fontSize: 26, fontWeight: 700, letterSpacing: "-0.02em", color: "var(--sf-ink)" }}>
               SuperFish
             </span>
             <span style={{ fontSize: 13, fontWeight: 500, color: "var(--sf-ink-3)" }}>dsh-superfish</span>

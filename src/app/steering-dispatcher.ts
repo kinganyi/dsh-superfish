@@ -237,6 +237,8 @@ export type PromptSessionResult =
       readonly reason: string;
       readonly requestId?: string;
       readonly hostSessionId: string;
+      /** true = the prompt call was aborted by our timeout (result unconfirmed), not an explicit rejection. */
+      readonly aborted?: boolean;
     };
 
 export interface SpawnRoleSessionParams {
@@ -1971,6 +1973,7 @@ export class SteeringDispatcher {
         reason,
         requestId,
         hostSessionId,
+        ...(aborted ? { aborted: true } : {}),
       };
     } finally {
       timed.cleanup();

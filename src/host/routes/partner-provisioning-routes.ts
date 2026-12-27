@@ -2,6 +2,7 @@ import {
   PartnerSagaNotFound, type PartnerOnboardingSaga, type ProvisioningAudit,
 } from "../../app/provisioning/partner-onboarding-saga.js";
 import { isPlacementSelection, type RuntimePlacementPreview } from "../../app/provisioning/runtime-placement-preview.js";
+import type { SqlDatabase } from "../../storage/sqlite-engine.js";
 
 const PREFIX = "/superfish/api/v3/provisioning";
 const POST_ROUTES = new Set([
@@ -24,6 +25,33 @@ const record = (v: unknown): v is Record<string, unknown> => !!v && typeof v ===
 const text = (v: unknown): v is string => typeof v === "string" && v.trim().length > 0;
 const optionalText = (v: unknown): v is string | null | undefined => v == null || text(v);
 const optionalBool = (v: unknown): v is boolean | undefined => v === undefined || typeof v === "boolean";
+const PROJECT_ROLES: readonly string[] = ["pm", "leader", "worker"];
+
+/** The saga/preview objects hold the same SqlDatabase privately; resolve it for a read-only precheck. */
+function databaseOf(deps: { saga: PartnerOnboardingSaga; preview: RuntimePlacementPreview }): SqlDatabase | null {
+  for (const candidate of [deps as unknown, deps.saga as unknown, deps.preview as unknown]) {
+    const db = (candidate as { readonly db?: SqlDatabase }).db;
+    if (db && typeof db.prepare === "function") return db;
+  }
+  return null;
+}
+
+/** R-1 precheck: a partner-onboarding saga must never silently displace an incumbent role holder. */
+function roleSlotOccupied(db: SqlDatabase | null, projectKey: string, role: string, streamId: string | null): boolean {
+  if (!db || role === "worker") return false;
+  try {
+    const proj = db.prepare(`SELECT project_id FROM sf_projects WHERE key = ? OR project_id = ?`).get(projectKey, projectKey) as
+      { project_id?: string } | undefined;
+    if (!proj?.project_id) return false;
+    const sql = role === "leader"
+      ? `SELECT 1 AS x FROM sf_project_memberships WHERE project_id = ? AND status = 'active' AND role = 'leader' AND stream_id = ? LIMIT 1`
+      : `SELECT 1 AS x FROM sf_project_memberships WHERE project_id = ? AND status = 'active' AND role = 'pm' LIMIT 1`;
+    const hit = role === "leader"
+      ? db.prepare(sql).get(String(proj.project_id), streamId ?? "")
+      : db.prepare(sql).get(String(proj.project_id));
+    return Boolean(hit);
+  } catch { return false; }
+}
 
 function auditFields(body: Record<string, unknown>): ProvisioningAudit | null {
   const { actor, onBehalfOf, recordedBy, delegationRef } = body;
@@ -59,9 +87,22 @@ export function createPartnerProvisioningRouter(deps: { saga: PartnerOnboardingS
         if (!text(idempotencyKey) || !text(name) || !text(responsibility) || !record(runtimeSpec) || !text(projectKey)
           || !optionalText(streamId) || !optionalText(role)
           || (draftTextToRestore !== undefined && typeof draftTextToRestore !== "string")) return badRequest();
+        // Y-5: strict role enum + role/streamId combination — reject BEFORE any BOT/session is created.
+        const normalizedRole = role === undefined || role === null || role === "" ? "worker" : role;
+        if (typeof normalizedRole !== "string" || !PROJECT_ROLES.includes(normalizedRole)) {
+          return error(400, "INVALID_ROLE", "岗位只能是项目经理（pm）、工作线负责人（leader）或执行成员（worker）");
+        }
+        if (normalizedRole === "leader" && !text(streamId)) {
+          return error(400, "STREAM_REQUIRED", "工作线负责人（leader）必须指定所属工作线 streamId");
+        }
+        // R-1: occupied PM/leader slot → business conflict before the saga starts; no side effects.
+        if (roleSlotOccupied(databaseOf(deps), projectKey, normalizedRole, text(streamId) ? streamId : null)) {
+          return error(409, "ROLE_SLOT_OCCUPIED", "该岗位已有在任成员，伙伴建档不能直接顶替；请先走正式的岗位交接");
+        }
         return ok(await deps.saga.start({
           ...audit, idempotencyKey, name, responsibility, runtimeSpec, projectKey, streamId: streamId ?? null,
-          role: role ?? null, ...(draftTextToRestore !== undefined && { draftTextToRestore }),
+          role: normalizedRole === "worker" && (role === undefined || role === null || role === "") ? null : normalizedRole,
+          ...(draftTextToRestore !== undefined && { draftTextToRestore }),
         }));
       }
       if (route === "/partner-saga/resume" || route === "/partner-saga/cancel") {

@@ -15,6 +15,9 @@ export const partnerStyles = `
   font:400 16px/1.5 var(--sf-font-sans,var(--dsh-font-family-text,system-ui,"Microsoft YaHei",sans-serif));
   font-variant-numeric:tabular-nums;
 }
+.n1b-pagehead { display:flex; justify-content:flex-end; align-items:center; gap:12px; padding:12px 20px 0; font-size:15px }
+.n1b-pagehead [role=status] { color:var(--n1b-accent) }
+.n1b-pagehead button { border:1px solid var(--n1b-line); background:var(--n1b-canvas) }
 [data-ds-dark-theme] .n1b-page, [data-theme="dark"] .n1b-page { color-scheme:dark }
 [data-theme="light"] .n1b-page { color-scheme:light }
 .n1b-page *, .n1b-page *::before, .n1b-page *::after { box-sizing:border-box; min-width:0 }

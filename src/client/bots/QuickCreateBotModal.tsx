@@ -211,7 +211,7 @@ export function QuickCreateBotModal(props: QuickCreateBotModalProps): ReactEleme
         </div>
 
         <div style={{ marginTop: 12 }}>
-          <button
+          <button data-sf-cap="bot.create.advanced"
             type="button"
             data-testid="quick-create-advanced-toggle"
             aria-expanded={advancedOpen}

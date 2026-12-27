@@ -6,6 +6,11 @@ export type CorpusSelection = { ref: N1CorpusSessionRef; anchorSegmentId?: numbe
 
 type Props = { client: KnowledgeApiClient; openSession: (hostSessionId: string) => void; selection: CorpusSelection | null };
 type FormState = { kind: 'excerpt'; segId: number } | null;
+type CorpusSegmentView = N1CorpusSegment & {
+  sourceTruncated?: boolean | null;
+  sourceOriginalChars?: number | null;
+  previewTruncated?: boolean;
+};
 
 export function formatCorpusTime(value: string | null | undefined): string {
   if (!value) return '';
@@ -224,12 +229,15 @@ export function CorpusReader({ client, openSession, selection }: Props) {
                 <time className="n1k-cnote" dateTime={seg.occurredAt}>{formatCorpusTime(seg.occurredAt)}</time></div>
               <p>{detail?.text ?? seg.text}</p>
               {seg.truncated && !detail && <>
+                <p className="n1k-cnote" style={{ fontSize: 15 }}>本窗口还有后续内容，继续加载</p>
                 <button type="button" disabled={!!detailBusy[seg.id]} onClick={() => void loadDetail(seg)}>
                   {detailBusy[seg.id] ? '正在加载…' : '展开完整段'}</button>
                 {detailError[seg.id] && <span role="alert" className="n1k-danger">{detailError[seg.id]}
                   <button type="button" onClick={() => void loadDetail(seg)}>重试</button></span>}
               </>}
             </div>}
+            {((detail ?? seg) as CorpusSegmentView).sourceTruncated === true && <p role="note" className="n1k-cnote" style={{ fontSize: 15 }}>
+              本段入库时因超长已被截断，仅展示留存部分</p>}
             <div className="n1k-line n1k-cactions">
               <span className="n1k-grow" />
               <button type="button" onClick={() => openExcerpt(seg)}>摘录为记忆</button>

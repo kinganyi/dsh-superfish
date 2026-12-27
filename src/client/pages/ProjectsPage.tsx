@@ -69,6 +69,13 @@ import {
 } from "./projects/krQuickActions.ts";
 import { summarizeOwnerAttention } from "./projects/projectAttention.ts";
 import { shouldRefreshKrDetail, shouldRefreshProjectDetail } from "./projects/krRefresh.ts";
+import {
+  KrDeliveryReverifyButton,
+  KrDeliveryWithdrawButton,
+  KrProposeButton,
+  KrReviseButton,
+  KrSubmitDeliveryButton,
+} from "./projects/KrLifecycleActions.tsx";
 
 const STATUS_ZH: Readonly<Record<string, { readonly label: string; readonly tone: "ok" | "warn" | "neutral" }>> = {
   active: { label: "推进中", tone: "ok" },
@@ -639,10 +646,10 @@ export function ProjectsPage(props: {
         actions={<>
           {projectReady && <>
             <button className="sf-btn sf-btn-sm sf-btn-primary" type="button" onClick={()=>openDrawer("goal")}><Glyph name="prefs" size={14}/>目标文档</button>
-            <button className="sf-btn sf-btn-sm" type="button" onClick={() => setLibrary({ projectKey: project.key })}>
+            <button data-sf-cap="proj.library.open" className="sf-btn sf-btn-sm" type="button" onClick={() => setLibrary({ projectKey: project.key })}>
               <Glyph name="folder" size={14}/>项目资料{detail.libraryPending ? <span title="有新资料待确认" className="sf-mono">{detail.libraryPending}</span> : null}
             </button>
-            <button className="sf-btn sf-btn-sm" type="button" onClick={()=>openDrawer("sessions")}
+            <button data-sf-cap="proj.session.attribution" className="sf-btn sf-btn-sm" type="button" onClick={()=>openDrawer("sessions")}
               title="管理项目会话">
               <Glyph name="link" size={14}/>会话归属
             </button>
@@ -650,7 +657,7 @@ export function ProjectsPage(props: {
             <button className="sf-btn sf-btn-sm" type="button" onClick={()=>openDrawer("settings")}><Glyph name="settings" size={14}/>项目设置</button>
           </>}
           {projectOptions.length === 0 && (
-            <button className="sf-btn sf-btn-sm" type="button" onClick={()=>openDrawer("create")}><Glyph name="plus" size={14}/>新建项目</button>
+            <button data-sf-cap="proj.create" className="sf-btn sf-btn-sm" type="button" onClick={()=>openDrawer("create")}><Glyph name="plus" size={14}/>新建项目</button>
           )}
         </>} />
       {!drawerOpen && feedback}
@@ -732,10 +739,13 @@ export function ProjectsPage(props: {
                     </CoordTag>
                   )}
                 </div>
-                <button type="button" className="sf-btn sf-btn-sm" onClick={() => openDrawer("krs")}>
-                  <Glyph name="folder" size={14}/>
-                  成果区目录
-                </button>
+                <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                  <KrProposeButton projectKey={krProjectKey} onChanged={refreshAll} />
+                  <button type="button" className="sf-btn sf-btn-sm" onClick={() => openDrawer("krs")}>
+                    <Glyph name="folder" size={14}/>
+                    成果区目录
+                  </button>
+                </div>
               </div>
 
               {krExpanded && (
@@ -776,7 +786,7 @@ export function ProjectsPage(props: {
                                     </div>
                                   </div>
                                   <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                                    <button
+                                    <button data-sf-cap="kr.approve"
                                       type="button"
                                       className="sf-btn sf-btn-primary sf-btn-sm"
                                       disabled={krBusy !== null}
@@ -852,6 +862,8 @@ export function ProjectsPage(props: {
                                 </div>
                               </div>
                               <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                                <KrReviseButton projectKey={krProjectKey} kr={kr} onChanged={refreshAll} />
+                                <KrSubmitDeliveryButton projectKey={krProjectKey} kr={kr} onChanged={refreshAll} />
                                 {krCanReopen(kr.lifecycle) && (krConfirm === reopenKey ? (
                                   <>
                                     <button
@@ -901,7 +913,7 @@ export function ProjectsPage(props: {
                                     </button>
                                   </>
                                 ) : (
-                                  <button
+                                  <button data-sf-cap="kr.retire"
                                     type="button"
                                     className="sf-btn sf-btn-sm"
                                     disabled={krBusy !== null}
@@ -967,6 +979,8 @@ export function ProjectsPage(props: {
                                         >
                                           <BusyLabel busy={krBusy === rejectKey} pending="退回中…">退回</BusyLabel>
                                         </button>
+                                        <KrDeliveryWithdrawButton projectKey={krProjectKey} krId={kr.krId} deliveryId={d.deliveryId} onChanged={refreshAll} />
+                                        <KrDeliveryReverifyButton projectKey={krProjectKey} krId={kr.krId} deliveryId={d.deliveryId} onChanged={refreshAll} />
                                       </div>
                                     </div>
                                   );

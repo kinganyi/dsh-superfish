@@ -176,23 +176,41 @@ export function createNotesActions(deps: NotesActionDeps): SidebarRailNotesActio
       if (!epochs.alive(key, t) || state().sessionUid !== uid) return;
       const notes = state().notes;
       if (statusOf(error) === 409) {
-        set({ notes: { ...notes, conflictIds: [...new Set([...notes.conflictIds, noteId])], error: "便签已被更新，请刷新后重试" } });
+        // Conflict is not a silent overwrite: reload the latest server state and tell the user.
+        await loadNotes();
+        if (epochs.alive(key, t) && state().sessionUid === uid) {
+          set({ notes: { ...state().notes, error: "便签已被其他窗口修改，已加载最新状态，请确认后再操作" } });
+        }
       } else { set({ notes: { ...notes, error: messageOf(error) } }); }
     }
   }
 
-  async function restoreNote(noteId: string): Promise<void> {
+  async function restoreNote(noteId: string, baseRevision?: number): Promise<void> {
     const uid = state().sessionUid;
     if (!uid) return;
+    const note = state().notes.items.find(item => item.noteId === noteId);
+    const rev = baseRevision ?? note?.baseRevision;
+    if (!rev || !Number.isInteger(rev) || rev < 1) {
+      set({ notes: { ...state().notes, error: "便签版本号无效，请刷新后重试" } });
+      return;
+    }
     const key = `notesRestore:${noteId}`;
     const t = epochs.begin(key);
     try {
-      await client.restoreNote(noteId);
+      await client.restoreNote(noteId, rev);
       if (!epochs.alive(key, t) || state().sessionUid !== uid) return;
       await loadNotes();
       if (state().sessionUid === uid) set({ actionMessage: "已恢复便签" });
     } catch (error) {
-      if (epochs.alive(key, t) && state().sessionUid === uid) set({ notes: { ...state().notes, error: messageOf(error) } });
+      if (!epochs.alive(key, t) || state().sessionUid !== uid) return;
+      if (statusOf(error) === 409) {
+        await loadNotes();
+        if (epochs.alive(key, t) && state().sessionUid === uid) {
+          set({ notes: { ...state().notes, error: "便签已被其他窗口修改，已加载最新状态，请确认后再操作" } });
+        }
+      } else {
+        set({ notes: { ...state().notes, error: messageOf(error) } });
+      }
     }
   }
 
