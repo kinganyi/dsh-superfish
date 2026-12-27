@@ -266,7 +266,12 @@ it("C: real async chunks, cursor replay, history, restart interruption and no te
   const end = (await api(`${cursor}&after=${chunk.cursor}`)).data;
   expect(end).toMatchObject({ state: "completed", delta: "，白鹭🪶" });
   expect((await api(`${cursor}&after=${end.cursor}`)).data.delta).toBe("");
-  expect(await api(`${cursor}&after=999`)).toMatchObject({ status: 400, error: { code: "BAD_CURSOR" } });
+  // A cursor beyond the text no longer strands the client with 400: return reset + the latest
+  // safe full text (Y7 defensive response; the shrinking-text path also uses this shape).
+  const overflow = await api(`${cursor}&after=999`);
+  expect(overflow).toMatchObject({ status: 200, ok: true, data: { reset: true, after: 0, delta: "首段:观察，白鹭🪶" } });
+  expect(overflow.data.cursor).toBe(overflow.data.textLength);
+  expect(overflow.data.revision).toBeGreaterThanOrEqual(1);
   const b = await api("chat", { message: "继续" });
   expect(b.data.turns).toHaveLength(2);
   expect(seen[1]?.history).toEqual([{ role: "user", text: "观察" }, { role: "assistant", text: "首段:观察，白鹭🪶" }]);

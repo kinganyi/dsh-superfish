@@ -165,11 +165,18 @@ export function createEvolutionPort(engine: Engine, scopeId = "bot:superfish", m
   return {
     scopeId,
     propose(e) {
+      // Boundary guard: even direct callers of the evolution port must never persist a
+      // credential-bearing sourceRef into the formal source_refs JSON.
+      const sourceRef = typeof e.sourceRef === "string" ? e.sourceRef.trim() : "";
+      if (sourceRef.length > 0 && (sourceRef.length > 256 || /[\u0000-\u0020\u007f]/u.test(sourceRef)
+        || containsUnredactedCredential(sourceRef) || sourceRef.includes("〔已脱敏"))) {
+        throw new OneSelfError("GROWTH_SOURCE_INVALID", "成长来源参数不合法。", 400);
+      }
       const lesson = e.source === "knowledge_distillation" || e.source === "project_review";
       const r = engine.proposeEvolutionItem({ scopeId, kind: lesson ? "lesson" : "preference",
         title: `${lesson ? "经验" : "对话偏好"}：${e.habit}`.slice(0, 80).toWellFormed(),
         body: e.habit, sourceRefs: [{ kind: "one_self", messageId: e.messageId, source: e.source,
-          ...(e.sourceRef ? { sourceRef: e.sourceRef } : {}), quote: e.quote, intentKey: e.intentKey }],
+          ...(sourceRef ? { sourceRef } : {}), quote: e.quote, intentKey: e.intentKey }],
         tags: ["one-self", e.source], proposedBy: proposer, proposerKind: "worker" });
       if (!r.ok || r.data.status !== "proposed") throw new OneSelfError("PROPOSAL_FAILED", "未取得正式提案回执。", 409);
       return { status: "proposed", proposalId: r.data.proposalId };
