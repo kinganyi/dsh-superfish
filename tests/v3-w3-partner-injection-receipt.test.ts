@@ -63,8 +63,14 @@ describe("W3 伙伴页 · 「本轮实际注入回执」分层不造假", () => 
     expect(batch.traceId.length).toBeGreaterThan(0);
     const bySession = await svc.getReceipt(bot.botId, { sessionUid: session.sessionUid });
     expect(bySession.ledger.totalRows).toBe(receipt.ledger.totalRows);
-    const otherSession = await svc.getReceipt(bot.botId, { sessionUid: "no-such-session" });
+    const session2 = okData(engine.upsertSession({ host: "dsh", sessionId: "host-ir-2", botId: bot.botId, projectId: project.projectId, title: "回执会话二", status: "active" }), "session2");
+    const otherSession = await svc.getReceipt(bot.botId, { sessionUid: session2.sessionUid });
     expect(otherSession.ledger.totalRows).toBe(0);
+    // W4 O03 收紧：不属于该 BOT 的 sessionUid 不再返回空回执，而是 403 拒绝。
+    await expect(svc.getReceipt(bot.botId, { sessionUid: "no-such-session" })).rejects.toMatchObject({
+      code: "SESSION_NOT_BOUND_TO_BOT",
+      status: 403,
+    });
   });
 
   it("configured 分块：自身记忆条数与预览、bio/人设来源、挂载职能、共享便签来源都存在", async () => {

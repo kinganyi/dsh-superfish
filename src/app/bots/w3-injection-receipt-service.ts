@@ -86,6 +86,29 @@ function flat(text: unknown, max = 160): string {
   return s.length <= max ? s : `${s.slice(0, max)}…`;
 }
 
+type ReceiptCursor =
+  | { readonly kind: "keyset"; readonly ts: string; readonly accessId: string }
+  | { readonly kind: "legacy"; readonly ts: string };
+
+function encodeReceiptCursor(ts: string, accessId: string): string {
+  return Buffer.from(JSON.stringify({ v: 1, ts, accessId }), "utf8").toString("base64url");
+}
+
+function decodeReceiptCursor(raw: string): ReceiptCursor | null {
+  const text = raw.trim();
+  if (!text) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(text, "base64url").toString("utf8")) as Record<string, unknown>;
+    if (parsed && parsed.v === 1 && typeof parsed.ts === "string" && typeof parsed.accessId === "string"
+      && parsed.ts.length > 0 && parsed.accessId.length > 0) {
+      return { kind: "keyset", ts: parsed.ts, accessId: parsed.accessId };
+    }
+    return null;
+  } catch { /* not a v1 cursor: fall through to the legacy ISO timestamp form */ }
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/.test(text)) return { kind: "legacy", ts: text };
+  return null;
+}
+
 export class W3InjectionReceiptService {
   constructor(
     private readonly engine: EngineForPanel,
@@ -111,6 +134,28 @@ export class W3InjectionReceiptService {
     }
   }
 
+  /** 会话是否真的绑定这位 BOT（sf_sessions.bot_id / 活跃岗位成员关系，不依赖可见根过滤）。 */
+  private isSessionBoundToBot(botId: string, sessionUid: string): boolean {
+    if (this.controlDb) {
+      try {
+        const row = this.controlDb
+          .prepare("SELECT bot_id FROM sf_sessions WHERE session_uid = ? LIMIT 1")
+          .get(sessionUid) as Record<string, unknown> | undefined;
+        if (row) return String(row.bot_id) === botId;
+        const membership = this.controlDb
+          .prepare("SELECT 1 AS hit FROM sf_project_memberships WHERE session_uid = ? AND bot_id = ? AND status = 'active' LIMIT 1")
+          .get(sessionUid, botId);
+        return !!membership;
+      } catch { /* fall back to the engine session list below */ }
+    }
+    try {
+      const res = this.engine.listSessionsByBot(botId);
+      return res.ok && res.data.some((session) => session.sessionUid === sessionUid);
+    } catch {
+      return false;
+    }
+  }
+
   private projectName(projectId: string): string | null {
     try {
       const detail = this.engine.getProjectDetail(projectId);
@@ -130,24 +175,78 @@ export class W3InjectionReceiptService {
       this.memoryDb.prepare(`SELECT COUNT(DISTINCT trace_id) AS n FROM mem_access WHERE ${baseWhere}`).get(...params)?.n ?? 0,
     );
 
-    const pageConds = [...conds];
-    const pageParams: unknown[] = [...params];
-    if (cursor) { pageConds.push("ts < ?"); pageParams.push(cursor); }
-    const scanLimit = Math.max(1, Math.min(500, limit * 12));
-    const rows = this.memoryDb
-      .prepare(
-        `SELECT access_id, entry_id, session_uid, ts, trace_id, context_json
-           FROM mem_access WHERE ${pageConds.join(" AND ")}
-          ORDER BY ts DESC, access_id DESC LIMIT ?`,
-      )
-      .all(...pageParams, scanLimit) as Array<Record<string, unknown>>;
+    let cursorInfo: ReceiptCursor | null = null;
+    if (cursor) {
+      cursorInfo = decodeReceiptCursor(cursor);
+      if (!cursorInfo) throw new W3PartnerError("INVALID_RECEIPT_CURSOR", "分页游标格式无效，请从第一页重新获取", 400);
+    }
+
+    // Two-stage pagination over complete trace batches: first pick the ordered trace_id page
+    // with a (ts, access_id) keyset over each batch's head row (MAX(ts || '|' || access_id)),
+    // then load every row of the chosen batches in full — a batch is never torn across pages.
+    const batchPageLimit = limit + 1;
+    let traceRows: Array<Record<string, unknown>>;
+    if (cursorInfo?.kind === "keyset") {
+      traceRows = this.memoryDb
+        .prepare(
+          `SELECT trace_id, MAX(ts || '|' || access_id) AS sort_key
+             FROM mem_access
+            WHERE ${baseWhere}
+            GROUP BY trace_id
+           HAVING MAX(ts || '|' || access_id) < ?
+            ORDER BY sort_key DESC
+            LIMIT ?`,
+        )
+        .all(...params, `${cursorInfo.ts}|${cursorInfo.accessId}`, batchPageLimit) as Array<Record<string, unknown>>;
+    } else if (cursorInfo?.kind === "legacy") {
+      traceRows = this.memoryDb
+        .prepare(
+          `SELECT trace_id, MAX(ts || '|' || access_id) AS sort_key
+             FROM mem_access
+            WHERE ${baseWhere} AND ts < ?
+            GROUP BY trace_id
+            ORDER BY sort_key DESC
+            LIMIT ?`,
+        )
+        .all(...params, cursorInfo.ts, batchPageLimit) as Array<Record<string, unknown>>;
+    } else {
+      traceRows = this.memoryDb
+        .prepare(
+          `SELECT trace_id, MAX(ts || '|' || access_id) AS sort_key
+             FROM mem_access
+            WHERE ${baseWhere}
+            GROUP BY trace_id
+            ORDER BY sort_key DESC
+            LIMIT ?`,
+        )
+        .all(...params, batchPageLimit) as Array<Record<string, unknown>>;
+    }
+    const hasMore = traceRows.length > limit;
+    const pageTraceIds = traceRows.slice(0, limit).map((row) => String(row.trace_id));
+    let rows: Array<Record<string, unknown>> = [];
+    if (pageTraceIds.length > 0) {
+      const traceMarks = pageTraceIds.map(() => "?").join(",");
+      rows = this.memoryDb
+        .prepare(
+          `SELECT access_id, entry_id, session_uid, ts, trace_id, context_json
+             FROM mem_access WHERE ${baseWhere} AND trace_id IN (${traceMarks})
+            ORDER BY ts DESC, access_id DESC`,
+        )
+        .all(...params, ...pageTraceIds) as Array<Record<string, unknown>>;
+    }
 
     const ids = [...new Set(rows.map((row) => String(row.entry_id)))];
     const details = new Map<string, { title: string; kind: string; excerpt: string }>();
     if (ids.length > 0) {
       const marks = ids.map(() => "?").join(",");
       const memoryRows = this.memoryDb
-        .prepare(`SELECT entry_id, kind, title, substr(body, 1, 200) AS excerpt FROM mem_entries WHERE entry_id IN (${marks})`)
+        .prepare(
+          `SELECT e.entry_id, e.kind, e.title, substr(e.body, 1, 200) AS excerpt
+             FROM mem_entries e
+            WHERE e.entry_id IN (${marks})
+              AND e.status = 'active'
+              AND NOT EXISTS (SELECT 1 FROM mem_tombstones t WHERE t.entry_id = e.entry_id)`,
+        )
         .all(...ids) as Array<Record<string, unknown>>;
       for (const row of memoryRows) {
         details.set(String(row.entry_id), { title: String(row.title), kind: String(row.kind), excerpt: flat(row.excerpt) });
@@ -173,15 +272,21 @@ export class W3InjectionReceiptService {
       const kind = detail?.kind ?? "";
       batch.entries.push({
         entryId,
-        title: detail?.title ?? "（记忆已删除或不可读）",
+        title: detail?.title ?? "（记忆已遗忘或不可用）",
         kind,
         kindLabel: KIND_LABELS[kind] ?? (kind || "记忆"),
         excerpt: detail?.excerpt ?? "",
       });
     }
-    const all = [...grouped.values()].sort((a, b) => String(b.ts).localeCompare(String(a.ts)));
-    const batches = all.slice(0, limit);
-    const truncated = batches.length < all.length || totalBatches > batches.length || totalRows > rows.length;
+    const batches = pageTraceIds
+      .map((traceId) => grouped.get(traceId))
+      .filter((batch): batch is BatchAcc => !!batch);
+    let nextCursor: string | null = null;
+    if (hasMore && pageTraceIds.length > 0) {
+      const lastKey = String(traceRows[limit - 1]!.sort_key ?? "");
+      const sep = lastKey.indexOf("|");
+      if (sep > 0) nextCursor = encodeReceiptCursor(lastKey.slice(0, sep), lastKey.slice(sep + 1));
+    }
     return {
       basis: "mem_access_action_inject",
       label: "真实注入记录（mem_access 记忆注入流水）",
@@ -189,8 +294,8 @@ export class W3InjectionReceiptService {
       totalRows,
       totalBatches,
       batches,
-      truncated,
-      nextCursor: truncated && batches.length > 0 ? String(batches[batches.length - 1]!.ts) : null,
+      truncated: hasMore,
+      nextCursor,
     };
   }
 
@@ -203,16 +308,16 @@ export class W3InjectionReceiptService {
     try {
       const total = Number(
         this.memoryDb
-          .prepare("SELECT COUNT(*) AS n FROM mem_entries WHERE scope_kind = 'bot' AND scope_id = ? AND status = 'active' AND ai_visible = 1")
+          .prepare("SELECT COUNT(*) AS n FROM mem_entries e WHERE e.scope_kind = 'bot' AND e.scope_id = ? AND e.status = 'active' AND e.ai_visible = 1 AND NOT EXISTS (SELECT 1 FROM sf_bot_project_personal_memory p WHERE p.memory_id = e.entry_id)")
           .get(botId)?.n ?? 0,
       );
       const hidden = Number(
         this.memoryDb
-          .prepare("SELECT COUNT(*) AS n FROM mem_entries WHERE scope_kind = 'bot' AND scope_id = ? AND status = 'active' AND ai_visible = 0")
+          .prepare("SELECT COUNT(*) AS n FROM mem_entries e WHERE e.scope_kind = 'bot' AND e.scope_id = ? AND e.status = 'active' AND e.ai_visible = 0 AND NOT EXISTS (SELECT 1 FROM sf_bot_project_personal_memory p WHERE p.memory_id = e.entry_id)")
           .get(botId)?.n ?? 0,
       );
       const titles = (this.memoryDb
-        .prepare("SELECT title FROM mem_entries WHERE scope_kind = 'bot' AND scope_id = ? AND status = 'active' AND ai_visible = 1 ORDER BY updated_at DESC LIMIT 5")
+        .prepare("SELECT e.title FROM mem_entries e WHERE e.scope_kind = 'bot' AND e.scope_id = ? AND e.status = 'active' AND e.ai_visible = 1 AND NOT EXISTS (SELECT 1 FROM sf_bot_project_personal_memory p WHERE p.memory_id = e.entry_id) ORDER BY e.updated_at DESC LIMIT 5")
         .all(botId) as Array<Record<string, unknown>>).map((row) => String(row.title));
       sources.push({
         key: "self_memory",
@@ -220,6 +325,28 @@ export class W3InjectionReceiptService {
         detail: `${total} 条可注入（ai_visible=1）；另有 ${hidden} 条对 AI 隐藏（不注入）`,
         count: total,
         items: titles,
+      });
+    } catch { /* leave source out on read failure */ }
+
+    try {
+      const bucketRows = this.memoryDb
+        .prepare(
+          `SELECT p.project_id AS project_id, COUNT(*) AS n
+             FROM sf_bot_project_personal_memory p
+             JOIN mem_entries e ON e.entry_id = p.memory_id
+            WHERE p.bot_id = ? AND e.status = 'active' AND e.ai_visible = 1
+              AND e.scope_kind = 'bot' AND e.scope_id = p.bot_id
+            GROUP BY p.project_id
+            ORDER BY p.project_id ASC`,
+        )
+        .all(botId) as Array<Record<string, unknown>>;
+      const total = bucketRows.reduce((sum, row) => sum + Number(row.n ?? 0), 0);
+      sources.push({
+        key: "project_personal_memory",
+        label: "项目个人记忆",
+        detail: `${total} 条可注入，分属 ${bucketRows.length} 个项目的个人项目记忆桶（仅在对应项目上下文注入）`,
+        count: total,
+        items: bucketRows.slice(0, 10).map((row) => `${this.projectName(String(row.project_id))}：${Number(row.n ?? 0)} 条`),
       });
     } catch { /* leave source out on read failure */ }
 
@@ -256,8 +383,8 @@ export class W3InjectionReceiptService {
         : [];
       sources.push({
         key: "shared_notes",
-        label: "共享便签",
-        detail: sessionUid ? `${notes.length} 条本会话共享便签` : "共享便签按会话生效：选择会话后列出",
+        label: "该会话的共享便签",
+        detail: sessionUid ? `${notes.length} 条该会话的共享便签（按会话读取，非只发给该伙伴）` : "共享便签按会话生效：选择会话后列出",
         count: notes.length,
         items: notes.slice(0, 5).map((note) => `${note.title}：${flat(note.body, 100)}`),
       });
@@ -292,6 +419,9 @@ export class W3InjectionReceiptService {
     } catch { /* the engine detail still carries the persona text */ }
     const sessions = this.sessionsOf(id);
     const normalizedSession = sessionUid ?? null;
+    if (normalizedSession && !this.isSessionBoundToBot(id, normalizedSession)) {
+      throw new W3PartnerError("SESSION_NOT_BOUND_TO_BOT", "该会话未绑定到这位伙伴，不能查看其会话注入来源", 403);
+    }
     return {
       botId: id,
       generatedAt: new Date().toISOString(),
@@ -304,6 +434,7 @@ export class W3InjectionReceiptService {
         notes: [
           "共享记忆注入是否启用、单次上限，由宿主配置 sharedMemoryInjection / sharedMemoryMaxItems 决定（未在库内落盘，此处不臆测其开关）。",
           "「真实注入记录」只覆盖 mem_access action='inject' 的记忆条目流水（有保留期，可能被滚动清理）；人设、职能、共享便签没有逐轮记录。",
+          "「该会话的共享便签」按所选会话的 session_uid 读取该会话的共享便签（share_with_bot=1），不是只发给该伙伴的专属便签。",
         ],
       },
       sessions,

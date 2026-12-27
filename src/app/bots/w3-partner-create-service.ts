@@ -27,6 +27,32 @@ function clean(value: unknown): string {
   return typeof value === "string" ? value.trim() : "";
 }
 
+const AVATAR_URL_MAX_LENGTH = 2048;
+const AVATAR_DATA_MAX_BYTES = 512 * 1024;
+const AVATAR_DATA_URL_RE = /^data:image\/(?:png|jpeg|jpg|webp|gif);base64,([A-Za-z0-9+/=]+)$/i;
+
+function isValidAvatarUrl(value: string): boolean {
+  if (/^data:/i.test(value)) {
+    const match = AVATAR_DATA_URL_RE.exec(value);
+    if (!match) return false;
+    const b64 = match[1]!;
+    if (b64.length % 4 === 1) return false;
+    const decoded = Buffer.from(b64, "base64");
+    // Non-canonical base64 (e.g. "====" garbage) must not pass; buffer round-trip needs to match.
+    if (decoded.toString("base64").replace(/=+$/, "") !== b64.replace(/=+$/, "")) return false;
+    return decoded.length <= AVATAR_DATA_MAX_BYTES;
+  }
+  if (value.length > AVATAR_URL_MAX_LENGTH) return false;
+  if (/[\s\x00-\x1F\x7F]/.test(value)) return false;
+  if (!/^https?:\/\//i.test(value)) return false;
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
 export class W3PartnerCreateService {
   constructor(private readonly engine: EngineForPanel) {}
 
@@ -37,8 +63,12 @@ export class W3PartnerCreateService {
     const responsibility = clean(input?.responsibility);
     if (!responsibility) throw new W3PartnerError("INVALID_PARTNER_RESPONSIBILITY", "请填写一句话职责", 400);
     const avatarUrl = clean(input?.avatarUrl) || null;
-    if (avatarUrl && !/^(?:https?:|data:image\/)/i.test(avatarUrl)) {
-      throw new W3PartnerError("INVALID_AVATAR_URL", "头像地址需以 http(s) 或 data:image/ 开头", 400);
+    if (avatarUrl && !isValidAvatarUrl(avatarUrl)) {
+      throw new W3PartnerError(
+        "INVALID_AVATAR_URL",
+        "头像地址需为 http(s) 链接（≤2048 字符）或 png/jpeg/webp/gif 的 base64 data URL（≤512KB）",
+        400,
+      );
     }
 
     const listed = this.engine.listBots();
