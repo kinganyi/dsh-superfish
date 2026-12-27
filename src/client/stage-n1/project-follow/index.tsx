@@ -7,6 +7,8 @@ import { panels, type Panel } from './panels.tsx';
 import { projectStyles } from './styles.ts';
 import { SfDialog } from '../../components/ui/SfDialog.tsx';
 import { LibraryManagerModal } from '../../library-core/LibraryManagerModal.tsx';
+import { ArtifactReviewDialog } from './artifact-review.tsx';
+import { QuickSessionDialog } from './quick-session.tsx';
 
 interface Projects {
   client: StageN1ProjectPageProps['client'];
@@ -89,6 +91,9 @@ function Project({ projects }: { projects: Projects }) {
   const bots = useLoad(() => id ? client.listBots() : Promise.resolve([]), '伙伴');
   const [panel, setPanel] = useState<Panel>();
   const [libraryOpen, setLibraryOpen] = useState(false);
+  const [reviewOpen, setReviewOpen] = useState(false);
+  const [reviewDeliveryId, setReviewDeliveryId] = useState<string>();
+  const [quickOpen, setQuickOpen] = useState(false);
   const [switching, setSwitching] = useState(false);
   const [rename, setRename] = useState<string>();
   const [outcomeId, setOutcomeId] = useState<string>();
@@ -109,7 +114,13 @@ function Project({ projects }: { projects: Projects }) {
   const workspace: Workspace | undefined = data ? {
     client, data, busy, run, openSession: projects.openSession,
     patch: next => setValue(previous => previous ? { ...previous, ...next } : previous),
+    openArtifactReview: deliveryId => { setReviewDeliveryId(deliveryId); setReviewOpen(true); },
   } : undefined;
+  const refreshSessionsAfterQuick = async () => {
+    if (!id) return;
+    const sessions = await client.listProjectSessions(id);
+    setValue(previous => previous ? { ...previous, sessions } : previous);
+  };
   const item = data?.outcomes.find(o => o.id === outcomeId);
   const PanelBody = panel && panels[panel];
   const refresh = () => run(async () => {
@@ -143,15 +154,20 @@ function Project({ projects }: { projects: Projects }) {
         }}>切换项目<Icon name="down" /></button>
         {switching && <Switcher {...projects} select={next => { setSwitching(false); projects.select(next); }} />}
       </div>
-      {data && <nav aria-label="项目工具">{(['项目目标', '项目资料', '项目会话', '催收与设置'] as const).map(name => <button key={name}
-        className="pf-quiet" disabled={busy} aria-expanded={name === '项目资料' ? libraryOpen : panel === name} onClick={e => {
-          activePanel.current = e.currentTarget; setSwitching(false);
-          if (name === '项目资料') setLibraryOpen(v => !v);
-          else setPanel(panel === name ? undefined : name);
-        }}>
-        {name === '项目会话' ? <Avatars team={data.sessions} bots={bots.value} /> :
-          <Icon name={name === '项目目标' ? 'goal' : name === '项目资料' ? 'folder' : 'settings'} />}{name}
-      </button>)}</nav>}
+      {data && <div className="pf-row">
+        <nav aria-label="项目工具">{(['项目目标', '项目资料', '项目会话', '催收与设置'] as const).map(name => <button key={name}
+          className="pf-quiet" disabled={busy} title={name === '项目资料' ? '管理项目资料（全量）' : undefined}
+          aria-expanded={name === '项目资料' ? libraryOpen : panel === name} onClick={e => {
+            activePanel.current = e.currentTarget; setSwitching(false);
+            if (name === '项目资料') setLibraryOpen(v => !v);
+            else setPanel(panel === name ? undefined : name);
+          }}>
+          {name === '项目会话' ? <Avatars team={data.sessions} bots={bots.value} /> :
+            <Icon name={name === '项目目标' ? 'goal' : name === '项目资料' ? 'folder' : 'settings'} />}{name}
+        </button>)}</nav>
+        <button className="pf-primary" disabled={busy} onClick={() => setQuickOpen(true)}>一步建项目会话</button>
+        <button className="pf-quiet" disabled={busy} onClick={() => { setReviewDeliveryId(undefined); setReviewOpen(true); }}>成果审阅</button>
+      </div>}
     </header>
     {alert}
     {!id ? <div className="pf-empty"><Icon name="folder" size={32} /><strong>还没有进行中的项目</strong>
@@ -168,7 +184,14 @@ function Project({ projects }: { projects: Projects }) {
           }} />}
       </>}
     {libraryOpen && data && <LibraryManagerModal open projectId={data.project.id} projectName={data.project.name}
-      onClose={() => setLibraryOpen(false)} />}
+      openSession={projects.openSession} onClose={() => setLibraryOpen(false)} />}
+    {reviewOpen && data && workspace && <ArtifactReviewDialog open projectId={data.project.id} projectName={data.project.name}
+      outcomes={data.outcomes} initialDeliveryId={reviewDeliveryId} workspace={workspace}
+      onClose={() => { setReviewOpen(false); setReviewDeliveryId(undefined); }} />}
+    {quickOpen && data && <QuickSessionDialog open project={data.project} projects={list} bots={bots.value ?? []}
+      onClose={() => setQuickOpen(false)} onOpenSession={projects.openSession}
+      onSessionCreated={refreshSessionsAfterQuick}
+      onProjectCreated={async projectId => { const next = await client.listProjects(); setList(next); projects.select(projectId); }} />}
     {panel && workspace && PanelBody && <SfDialog open title={panel} width={panel === '催收与设置' ? 640 : 860}
       onClose={closePanel} dismissOnBackdrop={false} panelStyle={{ maxHeight: 'min(860px, 88vh)' }}>
       <div className="pf-dialog-body"><PanelBody {...workspace} bots={bots} /></div>

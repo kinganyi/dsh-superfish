@@ -19,6 +19,8 @@ export interface Workspace {
   busy: boolean;
   run: (work: () => Promise<void>) => void;
   openSession?: (hostSessionId: string) => void;
+  /** W3: open the artifact review dialog for one delivery/version (8+2 preview + annotations). */
+  openArtifactReview?: (deliveryId?: string) => void;
 }
 
 function failure(reason: unknown, fallback: string) {
