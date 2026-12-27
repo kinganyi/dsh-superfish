@@ -166,6 +166,7 @@ export function TrueBackupPanel(props: TrueBackupPanelProps): ReactNode {
               {fmtBytes(lastRun.databaseSizes.corpus)}
             </div>
             <div className="w3s-ok">自校验通过：清单、哈希与文件一致。</div>
+            {lastRun.warnings.length > 0 && <div className="w3s-sub">提示：{lastRun.warnings.join("；")}</div>}
           </div>
         )}
       </div>

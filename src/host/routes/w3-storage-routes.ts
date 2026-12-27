@@ -28,7 +28,7 @@
  * 恢复演练只写 <dataDir>/backup-sandboxes 下一次性沙箱，绝不写正式库文件。
  */
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import type { RouteContext } from "../route-helpers.ts";
 import { safeService } from "../host-ctx.ts";
@@ -37,12 +37,12 @@ import { buildCapabilityCatalog } from "../../app/capabilities/capability-descri
 import { CapabilityCatalogStore, type AuthoredRule } from "../../storage/capability-catalog-store.ts";
 import { isPolicyEffect, sha256Json } from "../../domain/capabilities/index.ts";
 import { createBackupOrchestrator, replayMigrations } from "../../app/storage/index.ts";
-import { BACKUP_ID, BackupRestoreError, digestFile } from "../../app/storage/backup-orchestrator.ts";
+import { BACKUP_ID, BackupRestoreError, digestFile, excludedPrivateAssetsWarning } from "../../app/storage/backup-orchestrator.ts";
 import { measureStorageUsage, type W3UsageReport } from "../../app/storage/w3-storage-usage.ts";
 import { probeLocalRuntime, type LocalRuntimeProbeResult } from "../../app/storage/w3-local-runtime-probe.ts";
 import { SfPathRegistry } from "../../app/storage/sf-path-registry.ts";
 import { RuntimeCatalogService, createRuntimeProbeAdapter } from "../../app/runtime-detect/runtime-catalog-service.ts";
-import type { SqlDatabase } from "../../storage/sqlite-engine.ts";
+import { inImmediateTx, type SqlDatabase } from "../../storage/sqlite-engine.ts";
 
 export const W3_STORAGE_ROUTE_PREFIX = "/superfish/api/w3/storage";
 export const W3_STORAGE_SUBPATH = "/w3/storage";
@@ -255,6 +255,7 @@ export interface W3DrillRecord {
 }
 
 const DRILL_LEDGER_FILE = "w3-backup-drills.json";
+const DRILL_LEDGER_NOT_PERSISTED = "恢复演练已完成，但演练账本写入磁盘失败，本次演练记录未持久化到历史列表";
 
 function readDrillLedger(dataDir: string): W3DrillRecord[] {
   try {
@@ -282,21 +283,90 @@ function appendDrillLedger(dataDir: string, record: W3DrillRecord): boolean {
   }
 }
 
+interface ExternalBackupManifestShape {
+  readonly backupId: string;
+}
+
+function readExternalBackupManifest(dir: string): ExternalBackupManifestShape | null {
+  try {
+    const manifestPath = path.join(dir, "manifest.json");
+    const st = lstatSync(manifestPath);
+    if (st.isSymbolicLink() || !st.isFile()) return null;
+    const parsed = JSON.parse(readFileSync(manifestPath, "utf8")) as unknown;
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
+    const m = parsed as Record<string, unknown>;
+    if (typeof m.backupId !== "string" || !BACKUP_ID.test(m.backupId)) return null;
+    if (m.formatTag !== "sf-backup-v1") return null;
+    if (!Array.isArray(m.files) || m.files.length === 0) return null;
+    if (typeof m.databases !== "object" || m.databases === null || Array.isArray(m.databases)) return null;
+    const databases = m.databases as Record<string, unknown>;
+    for (const kind of ["control", "memory", "corpus"]) {
+      if (typeof databases[kind] !== "object" || databases[kind] === null) return null;
+    }
+    for (const entry of m.files as unknown[]) {
+      if (typeof entry !== "object" || entry === null) return null;
+      const f = entry as Record<string, unknown>;
+      if (typeof f.kind !== "string" || typeof f.relPath !== "string" || typeof f.sha256 !== "string") return null;
+    }
+    return { backupId: m.backupId };
+  } catch {
+    return null;
+  }
+}
+
+function resolveExternalBackupDir(
+  dataDir: string,
+  rawDir: string,
+  expectedId: string,
+): { dir: string; id: string } | W3StorageRouterResponse {
+  if (!path.isAbsolute(rawDir)) return failCode("TARGET_DIR_FORBIDDEN");
+  const dir = path.resolve(rawDir);
+  if (path.parse(dir).root === dir) return failCode("TARGET_DIR_FORBIDDEN");
+  if (isPathInside(dataDir, dir)) return failCode("TARGET_DIR_FORBIDDEN");
+  let st;
+  try { st = lstatSync(dir); } catch { return failCode("BACKUP_NOT_FOUND"); }
+  if (st.isSymbolicLink() || !st.isDirectory()) return failCode("TARGET_DIR_FORBIDDEN");
+  let realDir = "";
+  let realData = path.resolve(dataDir);
+  try { realDir = realpathSync(dir); } catch { return failCode("BACKUP_NOT_FOUND"); }
+  try { realData = realpathSync(dataDir); } catch { /* use resolved path */ }
+  if (isPathInside(realData, realDir)) return failCode("TARGET_DIR_FORBIDDEN");
+  const manifest = readExternalBackupManifest(dir);
+  if (!manifest) return failCode("TARGET_DIR_FORBIDDEN");
+  if (expectedId && manifest.backupId !== expectedId) {
+    return fail(400, "BACKUP_ID_MISMATCH", "备份编号与目录内清单不一致");
+  }
+  return { dir, id: manifest.backupId };
+}
+
 function resolveBackupDir(dataDir: string, body: Record<string, unknown>): { dir: string; id: string } | W3StorageRouterResponse {
   const backupRoot = path.join(dataDir, "backups");
   const backupId = readString(body, "backupId", "backup_id").trim();
+  const rawDir = readString(body, "backupDir", "backup_dir", "destDir", "dest_dir").trim();
   if (backupId) {
     if (!BACKUP_ID.test(backupId)) return failCode("BACKUP_ID_INVALID");
     const dir = path.join(backupRoot, backupId);
-    if (!existsSync(dir)) return failCode("BACKUP_NOT_FOUND");
-    return { dir, id: backupId };
+    if (existsSync(dir)) return { dir, id: backupId };
+    if (rawDir) {
+      let candidate = path.resolve(rawDir);
+      if (!isPathInside(backupRoot, candidate) && existsSync(path.join(candidate, backupId))) {
+        candidate = path.join(candidate, backupId);
+      }
+      if (isPathInside(backupRoot, candidate)) {
+        if (existsSync(candidate) && path.basename(candidate) === backupId) return { dir: candidate, id: backupId };
+        return failCode("BACKUP_NOT_FOUND");
+      }
+      return resolveExternalBackupDir(dataDir, candidate, backupId);
+    }
+    return failCode("BACKUP_NOT_FOUND");
   }
-  const rawDir = readString(body, "backupDir", "backup_dir").trim();
   if (rawDir) {
     const dir = path.resolve(rawDir);
-    if (!isPathInside(backupRoot, dir)) return failCode("TARGET_DIR_FORBIDDEN");
-    if (!existsSync(dir)) return failCode("BACKUP_NOT_FOUND");
-    return { dir, id: path.basename(dir) };
+    if (isPathInside(backupRoot, dir)) {
+      if (!existsSync(dir)) return failCode("BACKUP_NOT_FOUND");
+      return { dir, id: path.basename(dir) };
+    }
+    return resolveExternalBackupDir(dataDir, rawDir, "");
   }
   return failCode("BACKUP_ID_INVALID");
 }
@@ -385,6 +455,12 @@ async function runBackup(deps: W3StorageRouterDeps, grid: W3StorageGrid, body: R
       destDir,
     });
     const manifest = result.manifest;
+    const excludedPrivateCount = manifest.excludedPrivateAssets?.length ?? 0;
+    const warnings = [...(result.warnings ?? [])];
+    if (excludedPrivateCount > 0) {
+      const message = excludedPrivateAssetsWarning(excludedPrivateCount);
+      if (!warnings.includes(message)) warnings.push(message);
+    }
     return ok({
       ok: true,
       backupId: result.backupId,
@@ -399,7 +475,8 @@ async function runBackup(deps: W3StorageRouterDeps, grid: W3StorageGrid, body: R
         memory: manifest.files.find((f) => f.kind === "memory")?.sizeBytes ?? 0,
         corpus: manifest.files.find((f) => f.kind === "corpus")?.sizeBytes ?? 0,
       },
-      warnings: result.warnings ?? [],
+      warnings,
+      excludedPrivateCount,
       manifest,
     });
   } catch (err) {
@@ -420,6 +497,24 @@ function decorateCriteria(criteria: ReadonlyArray<{ criterion: number; ok: boole
     ok: c.ok === true,
     detailZh: c.detailZh ?? "",
   }));
+}
+
+export function safeCleanupDrillSandbox(sandboxRoot: string, targetDir: string, expectedDrillId: string): boolean {
+  try {
+    if (!/^drill-\d+-[a-f0-9]{8}$/.test(expectedDrillId)) return false;
+    if (path.basename(targetDir) !== expectedDrillId) return false;
+    if (path.dirname(path.resolve(targetDir)) !== path.resolve(sandboxRoot)) return false;
+    if (!existsSync(targetDir)) return false;
+    if (lstatSync(targetDir).isSymbolicLink()) return false;
+    const realRoot = realpathSync(sandboxRoot);
+    const realTarget = realpathSync(targetDir);
+    const rel = path.relative(realRoot, realTarget);
+    if (rel === "" || rel.startsWith("..") || path.isAbsolute(rel)) return false;
+    rmSync(targetDir, { recursive: true, force: true });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 async function runRestoreDrill(deps: W3StorageRouterDeps, body: Record<string, unknown>): Promise<W3StorageRouterResponse> {
@@ -443,13 +538,7 @@ async function runRestoreDrill(deps: W3StorageRouterDeps, body: Record<string, u
     });
     const criteria = decorateCriteria(result.criteria ?? []);
     const allOk = result.ok === true && criteria.length === 3 && criteria.every((c) => c.ok === true);
-    let sandboxCleaned = false;
-    try {
-      rmSync(targetDir, { recursive: true, force: true });
-      sandboxCleaned = true;
-    } catch {
-      sandboxCleaned = false;
-    }
+    const sandboxCleaned = safeCleanupDrillSandbox(sandboxRoot, targetDir, drillId);
     const record: W3DrillRecord = {
       drillId,
       backupId,
@@ -463,15 +552,18 @@ async function runRestoreDrill(deps: W3StorageRouterDeps, body: Record<string, u
       warnings: result.warnings ?? [],
       sandboxCleaned,
     };
-    appendDrillLedger(deps.dataDir, record);
+    const ledgerSaved = appendDrillLedger(deps.dataDir, record);
+    const warnings = ledgerSaved ? record.warnings : [...record.warnings, DRILL_LEDGER_NOT_PERSISTED];
     return ok({
       ...record,
+      warnings,
+      ledgerPersisted: ledgerSaved,
       checks: result.checks ?? [],
       sandboxDir: targetDir,
     });
   } catch {
     try {
-      rmSync(targetDir, { recursive: true, force: true });
+      safeCleanupDrillSandbox(sandboxRoot, targetDir, drillId);
     } catch {
       /* ignore cleanup error */
     }
@@ -663,40 +755,47 @@ function toggleCapability(deps: W3StorageRouterDeps, capabilityIdRaw: string, en
   }
 }
 
+class RuleIdExistsSentinel extends Error {}
+
 function savePolicyRule(deps: W3StorageRouterDeps, grid: W3StorageGrid, body: Record<string, unknown>): W3StorageRouterResponse {
   const capabilityId = readString(body, "capabilityId", "capability_id").trim();
   const effect = readString(body, "effect");
   if (!capabilityId || !isPolicyEffect(effect)) return failCode("CAPABILITY_BAD_REQUEST");
   if (!ensureCatalogRow(deps, capabilityId)) return failCode("CAPABILITY_NOT_FOUND");
   const store = new CapabilityCatalogStore(deps.controlDb);
-  try {
-    const existing = store.getRules().filter((r) => r.capabilityPattern === capabilityId);
-    for (const old of existing) store.disableRule(old.ruleId, nowIso(deps.now ?? (() => new Date())));
-  } catch {
-    /* no old rule to disable */
-  }
   const ruleId = readString(body, "ruleId", "rule_id").trim() || `w3-${Date.now()}-${randomBytes(3).toString("hex")}`;
   const priority = Number.isInteger(body.priority) ? Number(body.priority) : 100;
   const requireTicket = body.requireTicket === true || body.require_ticket === true;
   const scopeFilter = Array.isArray(body.scopeFilter) ? body.scopeFilter.map(String) : [];
+  const ts = nowIso(deps.now ?? (() => new Date()));
+  const rule: AuthoredRule = {
+    ruleId,
+    capabilityPattern: capabilityId,
+    effect: effect as "allow" | "deny" | "require_approval",
+    priority,
+    scopeFilter,
+    requireTicket,
+    enabled: true,
+    actor: grid.actor,
+    onBehalfOf: grid.onBehalfOf,
+    recordedBy: grid.recordedBy,
+    delegationRef: grid.delegationRef,
+  };
   try {
-    const rule: AuthoredRule = {
-      ruleId,
-      capabilityPattern: capabilityId,
-      effect: effect as "allow" | "deny" | "require_approval",
-      priority,
-      scopeFilter,
-      requireTicket,
-      enabled: true,
-      actor: grid.actor,
-      onBehalfOf: grid.onBehalfOf,
-      recordedBy: grid.recordedBy,
-      delegationRef: grid.delegationRef,
-    };
-    const added = store.addRule(rule, nowIso(deps.now ?? (() => new Date())));
-    if (!added) return fail(409, "RULE_EXISTS", "规则编号已存在");
+    const outcome = inImmediateTx(deps.controlDb, (): "saved" | "exists" => {
+      // Check the whole table (including disabled historical rows): the primary key is global,
+      // so a colliding ruleId must be rejected BEFORE any active rule is disabled.
+      const clash = deps.controlDb.prepare("SELECT 1 AS hit FROM sf_capability_policy_rules WHERE rule_id = ? LIMIT 1").get(ruleId);
+      if (clash) return "exists";
+      const existing = store.getRules().filter((r) => r.capabilityPattern === capabilityId);
+      for (const old of existing) store.disableRule(old.ruleId, ts);
+      if (!store.addRule(rule, ts)) throw new RuleIdExistsSentinel();
+      return "saved";
+    });
+    if (outcome === "exists") return fail(409, "RULE_EXISTS", "规则编号已存在");
     return ok({ ruleId, capabilityId, effect, priority, requireTicket, scopeFilter, saved: true });
-  } catch {
+  } catch (err) {
+    if (err instanceof RuleIdExistsSentinel) return fail(409, "RULE_EXISTS", "规则编号已存在");
     return failCode("CAPABILITY_WRITE_FAILED");
   }
 }
@@ -711,7 +810,6 @@ function runtimeCatalog(deps: W3StorageRouterDeps): RuntimeCatalogService {
   const probe = createRuntimeProbeAdapter({
     db: deps.controlDb,
     ...(deps.probeExecutor ? { probeExecutor: deps.probeExecutor } : {}),
-    localReady: async () => true,
     localModels: async () => [],
   });
   return new RuntimeCatalogService(deps.controlDb, { probe });
@@ -760,9 +858,9 @@ async function runtimeProbe(deps: W3StorageRouterDeps, grid: W3StorageGrid, body
   }
 }
 
-function runtimeEnvironmentProbe(deps: W3StorageRouterDeps): W3StorageRouterResponse {
+async function runtimeEnvironmentProbe(deps: W3StorageRouterDeps): Promise<W3StorageRouterResponse> {
   try {
-    const result = probeLocalRuntime({ now: deps.now ?? (() => new Date()) });
+    const result = await probeLocalRuntime({ now: deps.now ?? (() => new Date()) });
     environmentProbeCache.set(deps.dataDir, result);
     return ok(result);
   } catch {
@@ -842,7 +940,7 @@ export function createW3StorageRouter(deps: W3StorageRouterDeps): (req: W3Storag
       if (method === "POST" && pathname === "/capabilities/policy-rule") return savePolicyRule(deps, req.grid, body);
       if (method === "GET" && pathname === "/runtime/state") return runtimeState(deps);
       if (method === "POST" && pathname === "/runtime/probe") return await runtimeProbe(deps, req.grid, body);
-      if (method === "POST" && pathname === "/runtime/environment/probe") return runtimeEnvironmentProbe(deps);
+      if (method === "POST" && pathname === "/runtime/environment/probe") return await runtimeEnvironmentProbe(deps);
       return failCode("NOT_FOUND");
     } catch {
       return fail(500, "W3_STORAGE_INTERNAL", "存储服务暂时不可用，请稍后重试");
@@ -873,10 +971,11 @@ export async function tryHandleW3StorageRoutes(rctx: RouteContext): Promise<bool
     if (!parsed) return true;
     body = parsed.body;
   }
-  const actor = rctx.actorFromBody(body, rctx.isOwner);
-  const attribution = rctx.panelAttribution(rctx.isOwner, actor).attribution ?? {};
+  // Owner gate above is the only verified identity. Never trust body.actor for the
+  // execution actor: bind the grid to the verified human owner subject.
+  const attribution = rctx.panelAttribution(rctx.isOwner, "human:owner").attribution ?? {};
   const grid: W3StorageGrid = {
-    actor: attribution.actorId ?? actor,
+    actor: "human:owner",
     onBehalfOf: attribution.onBehalfOf ?? "human:owner",
     recordedBy: attribution.recordedBy ?? "panel:http",
     delegationRef: attribution.delegationRef ?? "human_gate:owner_panel",

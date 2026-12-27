@@ -337,11 +337,11 @@ export function openSqlite(dbPath: string, options: OpenSqliteOptions = {}): Sql
     db.exec(`PRAGMA busy_timeout = ${String(busyMs)};`);
   } else {
     db.exec(`
+      PRAGMA busy_timeout = ${String(busyMs)};
       PRAGMA journal_mode = WAL;
       PRAGMA synchronous = NORMAL;
       PRAGMA foreign_keys = ON;
       PRAGMA recursive_triggers = ON;
-      PRAGMA busy_timeout = ${String(busyMs)};
     `);
   }
   if (options.profile !== undefined) {

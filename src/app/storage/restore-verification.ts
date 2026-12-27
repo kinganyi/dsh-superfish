@@ -8,7 +8,7 @@ import { openSqlite, type SqlDatabase } from "../../storage/sqlite-engine.ts";
 import { M1ProjectsStore } from "../../storage/m1-projects-store.ts";
 import { M3MemoryVaultStore } from "../../storage/m3-memory-vault-store.ts";
 import { VersionedFileStore } from "../../storage/versioned-file-store.ts";
-import { DB_KINDS, digestFile } from "./backup-orchestrator.ts";
+import { DB_KINDS, digestFile, excludedPrivateAssetsWarning } from "./backup-orchestrator.ts";
 
 const ledgers = { control: "sf_migrations", memory: "mem_migrations", corpus: "corpus_migrations" } as const;
 const businessTables = { control: "sf_events", memory: "mem_entries", corpus: "corpus_segment" } as const;
@@ -78,13 +78,34 @@ function checkChain(db: SqlDatabase, expected: DatabaseSummary, failures: string
 }
 
 /** Only inspect identifiers and hashes from the snapshot; never follow paths from database rows. */
-function checkReferences(control: SqlDatabase, memory: SqlDatabase, corpus: SqlDatabase,
+function checkReferences(root: string, control: SqlDatabase, memory: SqlDatabase, corpus: SqlDatabase,
   manifest: BackupManifest, failures: string[], warnings: string[]): void {
   const counts = manifest.databases.control.rowCounts;
   const files = new Map(manifest.files.map(f => [f.relPath, f.sha256]));
+  const driftPaths = new Set(Array.isArray(manifest.sourceReferenceDrift?.documentPaths)
+    ? manifest.sourceReferenceDrift.documentPaths.filter((p): p is string => typeof p === "string") : []);
+  const missingPaths = new Set(Array.isArray(manifest.missingSourceDocuments)
+    ? manifest.missingSourceDocuments.filter((p): p is string => typeof p === "string") : []);
   if (counts.sf_docs) {
     for (const doc of control.prepare("SELECT path,sha256 FROM sf_docs WHERE status='active' AND path LIKE 'docs/%'").iterate()) {
-      if (files.get(String(doc.path)) !== doc.sha256) { failures.push("document_ref_mismatch"); break; }
+      const docPath = String(doc.path);
+      const archived = files.get(docPath);
+      if (archived === doc.sha256) continue;
+      if (archived === undefined && missingPaths.has(docPath)) {
+        warnings.push(`document_ref_source_missing:${docPath}`);
+        continue;
+      }
+      if (archived !== undefined && driftPaths.has(docPath)) {
+        let archiveHashOk = false;
+        try { archiveHashOk = digestFile(join(root, docPath)) === archived; } catch { archiveHashOk = false; }
+        if (archiveHashOk) {
+          warnings.push(`document_ref_source_drift:${docPath}`);
+          warnings.push(`源库既有哈希漂移：${docPath} 的源库哈希与磁盘原文在备份前即不一致，已按原样保留并披露`);
+          continue;
+        }
+      }
+      failures.push("document_ref_mismatch");
+      break;
     }
   }
   if (counts.sf_avatar_artifacts) {
@@ -134,7 +155,7 @@ export function logicalMismatches(root: string, manifest: BackupManifest, warnin
     withReadOnly(root, "control", control => {
       checkChain(control, manifest.databases.control, errors);
       withReadOnly(root, "memory", memory => withReadOnly(root, "corpus", corpus =>
-        checkReferences(control, memory, corpus, manifest, errors, warnings)));
+        checkReferences(root, control, memory, corpus, manifest, errors, warnings)));
     });
   } catch { errors.push("logical_read_failed"); }
   return errors;
@@ -264,6 +285,9 @@ export class RestoreVerification {
       } catch { errors.push(`smoke_failed:${kind}`); }
     }
     const warnings: string[] = [];
+    if (Array.isArray(manifest.excludedPrivateAssets) && manifest.excludedPrivateAssets.length > 0) {
+      warnings.push(excludedPrivateAssetsWarning(manifest.excludedPrivateAssets.length));
+    }
     if (business) {
       logical.push(...logicalMismatches(root, manifest, warnings));
       try {
