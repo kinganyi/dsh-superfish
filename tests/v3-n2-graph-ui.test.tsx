@@ -105,8 +105,9 @@ describe('v3 graph interaction state', () => {
       getItemProvenance: vi.fn(), excerptToMemory: vi.fn(), reviewMemoryItem: vi.fn(), updateReaderDocument: vi.fn(), trashReaderItem: vi.fn(),
     } as unknown as KnowledgeApiClient;
     render(<KnowledgePage client={client} openSession={() => {}} />);
+    const lens = await screen.findByRole('group', { name: '知识图谱层数' });
+    fireEvent.click(within(lens).getByRole('button', { name: '全景' }));
     await screen.findByRole('button', { name: '文档 · 甲文档' });
-    const lens = screen.getByRole('group', { name: '知识图谱层数' });
     fireEvent.click(within(lens).getByRole('button', { name: '1层' }));
     expect(screen.queryByRole('button', { name: '文档 · 甲文档' })).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: '查阅' }));

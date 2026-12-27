@@ -66,11 +66,11 @@ export const knowledgeCss = `
 .n1k-lobe[data-side=memory] { left:auto; right:20px; align-items:flex-end; text-align:right }
 .n1k-root .n1k-name { display:grid; gap:2px; justify-items:inherit; text-align:inherit; color:inherit; text-shadow:0 2px 5px #00121e; pointer-events:auto; padding:3px 6px; max-width:100% }
 .n1k-root .n1k-name strong { font-size:20px; line-height:1.4 }
-.n1k-name span { color:#f3fbff; font-size:15px; white-space:normal }
+.n1k-root .n1k-name span { color:#f3fbff; font-size:15px; white-space:normal }
 .n1k-root .n1k-name:enabled:hover { background:#062333b3; color:#fff }
 .n1k-noPoints { color:#fff; text-shadow:0 2px 5px #00121e; background:#062333cc; padding:6px 12px; border-radius:8px }
 .n1k-lens, .n1k-root .n1k-labels { pointer-events:auto; display:flex; align-items:center; background:#041e2edb; border:1px solid #bbecf060; border-radius:24px; box-shadow:0 3px 8px #00182445; padding:3px; gap:2px }
-.n1k-root .n1k-lens button { color:#e0eef4; min-height:34px; min-width:46px; border-radius:20px; padding:4px 10px }
+.n1k-root .n1k-lens button { color:#e0eef4; min-height:34px; min-width:46px; border-radius:20px; padding:4px 10px; font-size:15px }
 .n1k-root .n1k-lens [aria-pressed=true] { background:currentColor; color:#062536; font-weight:700 }
 .n1k-root [data-side=knowledge] .n1k-lens [aria-pressed=true] { background:#ffdc96 }
 .n1k-root [data-side=memory] .n1k-lens [aria-pressed=true] { background:#9aefef }
@@ -96,14 +96,14 @@ export const knowledgeCss = `
 .n1k-tooltip[data-show=true], .n1k-dot:is(:hover,:focus-visible) .n1k-tooltip { display:block }
 .n1k-dot:is(:hover,:focus-visible) .n1k-tooltip { border-color:currentColor }
 
-.n1k-compare { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); background:#fdfdf8 }
-.n1k-leaf { position:relative; padding:12px clamp(16px,1.65cqw,28px); min-width:0; display:grid; grid-template-rows:auto minmax(50px,auto) auto; gap:4px; background:linear-gradient(108deg,#fff7e795,transparent 55%) }
+.n1k-compare { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); max-height:120px; overflow:auto; background:#fdfdf8 }
+.n1k-leaf { position:relative; padding:10px 14px; min-width:0; display:grid; grid-template-rows:auto minmax(0,40px) auto; gap:4px; background:linear-gradient(108deg,#fff7e795,transparent 55%) }
 .n1k-leaf + .n1k-leaf { border-left:1px solid var(--line); background:linear-gradient(108deg,#e4f7f58c,transparent 55%) }
 .n1k-mark { display:grid; place-items:center; flex:none; width:32px; height:32px; background:#ffe7b6; color:#87490c; border-radius:50% }
 [data-side=memory] > .n1k-line .n1k-mark { background:#cbeeed; color:#006366 }
 .n1k-root .n1k-leafTitle { display:block; font-size:18px; font-weight:700; text-align:left; padding:0 3px; flex:0 1 auto }
 .n1k-leaf .n1k-action { margin-left:auto }
-.n1k-preview { display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; max-height:50px; overflow:hidden; overflow-wrap:anywhere; font-size:16px; line-height:25px }
+.n1k-preview { display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; max-height:40px; overflow:hidden; overflow-wrap:anywhere; font-size:16px; line-height:20px }
 .n1k-meta { min-height:36px; color:var(--muted); font-size:15px }
 .n1k-meta .n1k-cut { flex:1 }
 .n1k-empty { display:flex; flex-wrap:wrap; align-items:center; align-content:center; gap:10px; padding-block:24px; color:var(--muted) }
@@ -275,9 +275,10 @@ export const knowledgeCss = `
 .n1k-gnode:focus { outline:none }
 .n1k-g2foot { display:flex; justify-content:space-between; align-items:center; gap:6px; flex-wrap:wrap; font-size:15px }
 .n1k-zoom { display:flex; align-items:center; gap:4px; font-size:15px }
+.n1k-zoom button { font-size:15px }
 .n1k-zoom input { width:90px }
 .n1k-zoompct { font-size:15px; min-width:42px; text-align:center }
-.n1k-g2count { font-size:15px; color:#d7ecf5 }
+.n1k-g2count { font-size:15px; color:#c8d8e8 }
 .n1k-gpulse { animation:n1k-flow 5s linear infinite; pointer-events:none }
 .n1k-gd-title { font-size:20px !important }
 .n1k-gd, .n1k-gd p, .n1k-gd li, .n1k-gd button, .n1k-gd span { font-size:15px }
