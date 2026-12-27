@@ -2975,6 +2975,7 @@ export class M3MemoryVaultStore {
     }
 
     const writtenThisBatch: VaultUndo[] = [];
+    const affectedDocVersions: Array<{ docId: string; version: number; aiVisible: boolean }> = [];
 
     try {
       const prepared = canonicalFiles.map((item) => {
@@ -3057,6 +3058,11 @@ export class M3MemoryVaultStore {
               params.actorId,
             );
 
+          const postVisRow = this.memoryDb
+            .prepare("SELECT ai_visible FROM vault_doc WHERE doc_id = ?")
+            .get(docId) as { ai_visible?: unknown } | undefined;
+          affectedDocVersions.push({ docId, version: nextVer, aiVisible: Number(postVisRow?.ai_visible ?? 1) === 1 });
+
           // Update vault_fts & vault_tag synchronously inside the same transaction
           this.memoryDb.prepare("DELETE FROM vault_fts WHERE doc_id = ?").run(docId);
           this.memoryDb
@@ -3109,6 +3115,7 @@ export class M3MemoryVaultStore {
       sourceLabel: params.sourceLabel.trim(),
       files: createdFiles,
       docIds: createdDocIds,
+      affectedDocs: affectedDocVersions,
       status: "committed",
       createdBy: params.actorId,
       createdAt: now,

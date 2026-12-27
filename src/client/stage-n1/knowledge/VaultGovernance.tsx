@@ -78,6 +78,28 @@ function BatchPanel({ client, onChanged }: { client: KnowledgeApiClient; onChang
   const [busy, setBusy] = useState(''); const [error, setError] = useState('');
   const [confirm, setConfirm] = useState<string>(); const [note, setNote] = useState('');
   const [bulk, setBulk] = useState('');
+  const [bulkConflict, setBulkConflict] = useState(false);
+  const runBulk = async (overwrite: boolean) => {
+    let files: Array<{ relPath: string; content: string }>;
+    try {
+      const parsed = JSON.parse(bulk) as unknown;
+      if (!Array.isArray(parsed) || parsed.some(f => !f || typeof f !== 'object' || typeof (f as { relPath?: unknown }).relPath !== 'string' || typeof (f as { content?: unknown }).content !== 'string')) throw new Error('bad');
+      files = parsed.map(f => ({ relPath: String((f as { relPath: string }).relPath), content: String((f as { content: string }).content) }));
+    } catch { setError('请按 [{"relPath":"…","content":"…"}] 的 JSON 数组格式填写'); return; }
+    if (busy) return; setBusy('bulk'); setError(''); setNote(''); setBulkConflict(false);
+    try {
+      await ingestVaultBatch({ sourceKind: 'markdown', sourceLabel: '知识页批量录入', files, ...(overwrite ? { overwriteExisting: true } : {}) });
+      setNote(overwrite ? '已批量录入（已确认覆盖同名文档）' : '已批量录入');
+      setBulk('');
+      onChanged();
+      try { setList(await client.listKnowledgeBatches()); } catch { setError('录入已成功，但批次列表刷新失败，请点击「导入批次」重新加载'); }
+    } catch (err) {
+      const code = (err as { code?: string })?.code ?? '';
+      const msg = textOf(err, '批量录入失败，请重试');
+      if (code === 'VAULT_IMPORT_EXISTS_CONFIRM_REQUIRED' || msg.includes('同名文档已存在')) setBulkConflict(true);
+      setError(msg);
+    } finally { setBusy(''); }
+  };
   const load = async () => {
     if (busy) return; setBusy('load'); setError('');
     try { setList(await client.listKnowledgeBatches()); } catch (err) { setError(textOf(err, '批次加载失败，请重试')); }
@@ -103,20 +125,12 @@ function BatchPanel({ client, onChanged }: { client: KnowledgeApiClient; onChang
       {note && <span role="status">{note}</span>}{error && <span role="alert" className="n1k-danger">{error}</span>}</div>
     <details data-sf-cap="library.m18.ingest" className="n1k-gov-note"><summary>批量录入</summary>
       <textarea aria-label="批量录入内容" placeholder='[{"relPath":"资料/新文档.md","content":"正文"}]' value={bulk} onChange={e => setBulk(e.target.value)} />
-      <button type="button" disabled={!!busy || !bulk.trim()} onClick={() => {
-        void (async () => {
-          let files: Array<{ relPath: string; content: string }>;
-          try {
-            const parsed = JSON.parse(bulk) as unknown;
-            if (!Array.isArray(parsed) || parsed.some(f => !f || typeof f !== 'object' || typeof (f as { relPath?: unknown }).relPath !== 'string' || typeof (f as { content?: unknown }).content !== 'string')) throw new Error('bad');
-            files = parsed.map(f => ({ relPath: String((f as { relPath: string }).relPath), content: String((f as { content: string }).content) }));
-          } catch { setError('请按 [{"relPath":"…","content":"…"}] 的 JSON 数组格式填写'); return; }
-          if (busy) return; setBusy('bulk'); setError(''); setNote('');
-          try { await ingestVaultBatch({ sourceKind: 'markdown', sourceLabel: '知识页批量录入', files }); setNote('已批量录入'); setBulk(''); onChanged(); setList(await client.listKnowledgeBatches()); }
-          catch (err) { setError(textOf(err, '批量录入失败，请重试')); }
-          finally { setBusy(''); }
-        })();
-      }}>提交批量录入</button>
+      <button type="button" disabled={!!busy || !bulk.trim()} onClick={() => void runBulk(false)}>提交批量录入</button>
+      {bulkConflict && <div className="n1k-line">
+        <span>同名文档已存在，确认覆盖后重新提交？</span>
+        <button type="button" disabled={!!busy} onClick={() => void runBulk(true)}>确认覆盖同名文档</button>
+        <button type="button" disabled={!!busy} onClick={() => { setBulkConflict(false); setError(''); }}>取消</button>
+      </div>}
     </details>
     {list?.map(b => <div className="n1k-gov-row" key={b.batchId}>
       <strong>{b.sourceLabel}</strong>

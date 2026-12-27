@@ -173,9 +173,12 @@ export function createMainWithWorkspace(
       sync();
       const bodyObs = typeof MutationObserver !== "undefined" && document.body ? new MutationObserver(sync) : null;
       bodyObs?.observe(document.body, { attributes: true, attributeFilter: ["data-ds-dark-theme"] });
+      // N-YELLOW-2：与 App.tsx 一致同时监听 documentElement 的 data-ds-theme-source / style（detectDshDarkMode 读取它们）
+      const docObs = typeof MutationObserver !== "undefined" && document.documentElement ? new MutationObserver(sync) : null;
+      docObs?.observe(document.documentElement, { attributes: true, attributeFilter: ["data-ds-theme-source", "style"] });
       const mq = typeof window !== "undefined" && typeof window.matchMedia === "function" ? window.matchMedia("(prefers-color-scheme: dark)") : null;
       mq?.addEventListener?.("change", sync);
-      return () => { bodyObs?.disconnect(); mq?.removeEventListener?.("change", sync); };
+      return () => { bodyObs?.disconnect(); docObs?.disconnect(); mq?.removeEventListener?.("change", sync); };
     }, []);
     const palette = resolvePalette(themeMode, hostDark);
 

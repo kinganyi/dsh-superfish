@@ -62,6 +62,8 @@ export interface VaultStudyVersionItem {
   readonly sha256: string;
   readonly bodySha256: string;
   readonly aiVisible: boolean;
+  /** False only when no historical visibility signal exists anywhere in this doc's chain (display fallback only). */
+  readonly aiVisibleKnown?: boolean;
   readonly createdAt: string;
 }
 
@@ -100,8 +102,9 @@ export function listVaultStudyVersions(
       versionId: String(row.version_id ?? ''),
       sha256: String(row.source_sha256 ?? ''),
       bodySha256: String(row.body_sha256 ?? ''),
-      // 已知历史值取历史值；未知不伪装成私密也不伪装成公开，如实回退当前值
+      // 已知历史值取历史值（沿版本生存期继承）；确无历史记录时回退当前值并用 aiVisibleKnown=false 明示
       aiVisible: info && info.known ? info.aiVisible === true : detail.aiVisible === true,
+      aiVisibleKnown: Boolean(info && info.known),
       createdAt: String(row.captured_at ?? ''),
     };
   });
@@ -119,6 +122,7 @@ export interface VaultStudyVersionContentView {
   readonly version: number;
   readonly content: string;
   readonly aiVisible: boolean;
+  readonly aiVisibleKnown?: boolean;
   readonly sha256: string;
   readonly bodySha256: string;
 }
@@ -166,6 +170,7 @@ export function readVaultStudyVersionContent(
     version,
     content: String(row.body ?? ''),
     aiVisible: info && info.known ? info.aiVisible === true : detail.aiVisible === true,
+    aiVisibleKnown: Boolean(info && info.known),
     sha256: String(row.source_sha256 ?? ''),
     bodySha256: String(row.body_sha256 ?? ''),
   });
@@ -202,32 +207,56 @@ function computeAllVersionVisibilities(
          AND json_extract(subject, '$.id') = ?
        ORDER BY seq ASC`,
     ).all(docId) as Array<Record<string, unknown>>;
-    const events: VersionEventRow[] = [];
+    const versions = vrows.map((v) => ({ ver: Number(v.version), tStart: String(v.captured_at ?? '') }));
+    const maxVer = versions[versions.length - 1].ver;
+    const clampVer = (n: number) => Math.min(maxVer, Math.max(1, Math.floor(n)));
+    // For events lacking payload.version (legacy pre-upgrade events), locate the version lifetime [tStart, nextStart)
+    const lifetimeAtTs = (ts: string): number => {
+      let assigned = 1;
+      for (let i = 0; i < versions.length; i += 1) {
+        const start = versions[i].tStart;
+        const nextStart = i + 1 < versions.length ? versions[i + 1].tStart : null;
+        if (ts >= start && (nextStart === null || ts < nextStart)) { assigned = versions[i].ver; break; }
+        if (ts >= start) assigned = versions[i].ver;
+      }
+      return assigned;
+    };
+    const buckets = new Map<number, VersionEventRow[]>();
     for (const r of erows) {
-      try {
-        events.push({ seq: Number(r.seq ?? 0), type: String(r.type ?? ''), ts: String(r.ts ?? ''), payload: JSON.parse(String(r.payload ?? '{}')) as Record<string, unknown> });
-      } catch { /* skip malformed */ }
+      let payload: Record<string, unknown>;
+      try { payload = JSON.parse(String(r.payload ?? '{}')) as Record<string, unknown>; } catch { continue; }
+      const type = String(r.type ?? '');
+      const ts = String(r.ts ?? '');
+      const seq = Number(r.seq ?? 0);
+      const pVer = Number(payload.version);
+      const hasPVer = Number.isFinite(pVer) && pVer >= 1;
+      let lv: number;
+      if (type === 'vault.doc_created') lv = hasPVer ? clampVer(pVer) : 1;
+      else if (hasPVer) lv = clampVer(pVer);
+      else lv = clampVer(lifetimeAtTs(ts));
+      const arr = buckets.get(lv) ?? [];
+      arr.push({ seq, type, ts, payload });
+      buckets.set(lv, arr);
     }
-    for (let i = 0; i < vrows.length; i++) {
-      const ver = Number(vrows[i].version);
-      const tStart = String(vrows[i].captured_at ?? '');
-      const tEnd = i + 1 < vrows.length ? String(vrows[i + 1].captured_at ?? '') : null;
-      let state: boolean | null = null;
-      for (const ev of events) {
-        const pVer = Number(ev.payload.version);
-        const hasPVer = Number.isFinite(pVer) && pVer >= 1;
-        if (ev.type === 'vault.doc_created' || ev.type === 'vault.doc_edited' || ev.type === 'vault.doc_version_captured') {
-          if (hasPVer) {
-            if (pVer === ver && typeof ev.payload.aiVisible === 'boolean') state = ev.payload.aiVisible;
-          } else if (ev.type === 'vault.doc_created' && ver === 1 && typeof ev.payload.aiVisible === 'boolean') {
-            state = ev.payload.aiVisible;
+    for (const arr of buckets.values()) arr.sort((a, b) => a.seq - b.seq);
+
+    // N-ORANGE-1 root fix: visibility is a continuous state inherited across versions; it ONLY changes
+    // when an explicit visibility signal arrives (doc_created / doc_version_captured / doc_edited with
+    // aiVisible / doc_visibility_changed). Legacy doc_edited without aiVisible NEVER resets state to null.
+    let cur: boolean | null = null;
+    for (const v of versions) {
+      const arr = buckets.get(v.ver);
+      if (arr) {
+        for (const ev of arr) {
+          if (typeof ev.payload.aiVisible === 'boolean') {
+            if (ev.type === 'vault.doc_visibility_changed' || ev.type === 'vault.doc_created'
+              || ev.type === 'vault.doc_version_captured' || ev.type === 'vault.doc_edited') {
+              cur = ev.payload.aiVisible;
+            }
           }
-        } else if (ev.type === 'vault.doc_visibility_changed' && typeof ev.payload.aiVisible === 'boolean') {
-          const inVer = hasPVer ? (pVer === ver) : (ev.ts >= tStart && (tEnd === null || ev.ts < tEnd));
-          if (inVer) state = ev.payload.aiVisible;
         }
       }
-      out.set(ver, { aiVisible: state, known: state !== null });
+      out.set(v.ver, { aiVisible: cur, known: cur !== null });
     }
     return out;
   } catch {
@@ -384,6 +413,42 @@ function escapeRegExpLiteral(text: string): string {
 
 /** 精确替换 [[oldTarget]] / [[oldTarget|任意别名]] / [[oldTarget#锚点]]，返回总命中数。 */
 /** 精确替换非代码区的 [[oldTarget]] / [[oldTarget|别名]] / [[oldTarget#锚点]]；跳过围栏代码块与行内代码示例（Y3）。 */
+function replaceOutsideInlineCodeSpans(line: string, replacePlain: (s: string) => string): string {
+  // CommonMark code span: opening backtick run of length N closes at next backtick run of EXACT length N.
+  // Unmatched backtick runs are literal text. Double/triple backtick examples stay untouched.
+  let out = '';
+  let plainStart = 0;
+  let i = 0;
+  while (i < line.length) {
+    if (line[i] !== '`') { i += 1; continue; }
+    let j = i;
+    while (j < line.length && line[j] === '`') j += 1;
+    const runLen = j - i;
+    let k = j;
+    let closeStart = -1;
+    let closeEnd = -1;
+    while (k < line.length) {
+      if (line[k] !== '`') { k += 1; continue; }
+      let kEnd = k;
+      while (kEnd < line.length && line[kEnd] === '`') kEnd += 1;
+      if (kEnd - k === runLen) { closeStart = k; closeEnd = kEnd; break; }
+      k = kEnd;
+    }
+    if (closeStart === -1) {
+      out += replacePlain(line.slice(plainStart, j));
+      plainStart = j;
+      i = j;
+      continue;
+    }
+    out += replacePlain(line.slice(plainStart, i)) + line.slice(i, closeEnd);
+    plainStart = closeEnd;
+    i = closeEnd;
+  }
+  out += replacePlain(line.slice(plainStart));
+  return out;
+}
+
+/** 精确替换非代码区的 [[oldTarget]] / [[oldTarget|别名]] / [[oldTarget#锚点]]；跳过围栏代码块、缩进代码块与行内 code span（含多反引号）。 */
 export function replaceVaultWikilinkTarget(
   text: string,
   oldTarget: string,
@@ -399,21 +464,26 @@ export function replaceVaultWikilinkTarget(
       return `[[${newTarget}${anchor ?? ''}]]`;
     });
   const lines = text.split(/(?<=\n)/);
-  let inFence = false;
-  let fenceMarker = '';
+  let fenceChar = '';
+  let fenceLen = 0;
   const outLines = lines.map((line) => {
-    const trimmedStart = line.trimStart();
-    const fenceMatch = /^(```+|~~~+)/.exec(trimmedStart);
-    if (fenceMatch) {
-      const marker = fenceMatch[1][0];
-      if (!inFence) { inFence = true; fenceMarker = marker; }
-      else if (marker === fenceMarker) { inFence = false; }
-      return line; // keep fence lines untouched
+    const bodyLine = line.replace(/\r?\n$/, '');
+    if (fenceChar) {
+      const closeM = /^ {0,3}([`~]+)[ \t]*$/.exec(bodyLine);
+      if (closeM && closeM[1][0] === fenceChar && closeM[1].length >= fenceLen) {
+        fenceChar = '';
+        fenceLen = 0;
+      }
+      return line;
     }
-    if (inFence) return line;
-    // Split by inline code spans (`...`) and only replace outside backticks
-    const parts = line.split(/(`[^`\n]*`)/g);
-    return parts.map((p) => (p.startsWith('`') && p.endsWith('`') && p.length >= 2 ? p : replaceInPlain(p))).join('');
+    const openM = /^ {0,3}(`{3,}|~{3,})/.exec(bodyLine);
+    if (openM) {
+      fenceChar = openM[1][0];
+      fenceLen = openM[1].length;
+      return line;
+    }
+    if (/^(?: {4}|\t)/.test(bodyLine)) return line;
+    return replaceOutsideInlineCodeSpans(line, replaceInPlain);
   });
   return { text: outLines.join(''), count };
 }
@@ -507,15 +577,26 @@ export function relinkVaultStudyDoc(
     } else {
       const isExists = created.code === 'VAULT_DOC_EXISTS' || created.message.includes('VAULT_DOC_EXISTS');
       if (isExists && needSourceRelink) {
-        // 幂等续跑：复用目标路径已存在的文档（不改动其内容），继续同步源文档链接
+        // N-ORANGE-2 修复：仅当已存在同名文档仍是本接口生成的纯空模板（无任何用户正文）时才幂等续跑；
+        // 若为用户手写或已编辑过的非空同名文档，诚实返回 409，绝不把源链接静默改指到无关文档。
         const foundRow = refs.memoryDb
           ? (() => {
               try { return refs.memoryDb.prepare("SELECT doc_id FROM vault_doc WHERE lower(rel_path) = lower(?) AND presence = 'present' LIMIT 1").get(relPath) as { doc_id?: string } | undefined; }
               catch { return undefined; }
             })()
           : undefined;
-        targetDocId = String(foundRow?.doc_id ?? '');
-        if (!targetDocId) return studyFail(409, 'VAULT_DOC_EXISTS', `目标路径已存在但未能读取其标识（${created.message}），未修改源链接`);
+        const existingId = String(foundRow?.doc_id ?? '');
+        if (!existingId) {
+          return studyFail(409, 'VAULT_DOC_EXISTS', `目标路径已存在但未能核实其内容（${created.message}），未修改源链接`);
+        }
+        const existDetail = refs.engine.getVaultDocDetail(existingId);
+        const existNorm = existDetail.ok
+          ? String(typeof existDetail.data.sourceContent === 'string' ? existDetail.data.sourceContent : existDetail.data.body ?? '').replace(/\r\n/g, '\n')
+          : '';
+        if (!existDetail.ok || existNorm !== `# ${titleName}\n\n`) {
+          return studyFail(409, 'VAULT_DOC_EXISTS', `目标路径已存在非空同名文档：${relPath}（不是上次未完成的空白补写模板），为避免误指到你的手写文档未自动复用，也未修改源链接；请换一个目标名称`);
+        }
+        targetDocId = existingId;
         reusedExisting = true;
       } else {
         return studyFail(isExists ? 409 : 400, isExists ? 'VAULT_DOC_EXISTS' : created.code, isExists ? `目标文档已存在：${relPath}` : created.message);
@@ -643,6 +724,7 @@ export async function generateVaultScribeDraft(
     readonly agentDefaultModel?: DshAgentDefaultModelLike | null;
   },
   input: VaultScribeDraftInput,
+  externalSignal?: AbortSignal,
 ): Promise<VaultStudyResult<VaultScribeDraftView>> {
   const instruction = typeof input.instruction === 'string' ? input.instruction.trim() : '';
   if (!instruction) return studyFail(400, 'INVALID_SCRIBE_INSTRUCTION', '请填写起草要求（instruction 不能为空）');
@@ -679,30 +761,42 @@ export async function generateVaultScribeDraft(
     ].join('\n');
 
     const controller = new AbortController();
-    const result = await streamLlmText(
-      { llm },
-      {
-        provider: route.provider,
-        model: route.model,
-        system,
-        prompt,
-        signal: controller.signal,
-        timeoutMs: 60_000,
-        maxTokens: 4096,
-        defaultFinishErrorMsg: '模型生成未完成',
-        defaultStreamErrorMsg: '模型生成失败',
-      },
-    );
-    if (!result.ok || result.timedOut || result.finishKind === 'aborted' || result.finishKind === 'error') {
-      return studyFail(
-        result.timedOut || result.finishKind === 'aborted' ? 504 : 502,
-        result.timedOut || result.finishKind === 'aborted' ? 'SCRIBE_LLM_TIMEOUT' : 'SCRIBE_LLM_FAILED',
-        result.errorMsg || '模型生成未完成，请稍后重试',
-      );
+    const onExternalAbort = () => controller.abort();
+    if (externalSignal) {
+      if (externalSignal.aborted) controller.abort();
+      else externalSignal.addEventListener('abort', onExternalAbort, { once: true });
     }
-    const draft = result.text.trim();
-    if (!draft) return studyFail(502, 'SCRIBE_LLM_EMPTY', '模型未返回草稿内容');
-    return studyOk({ draft, model: `${route.provider}/${route.model}` });
+    try {
+      const result = await streamLlmText(
+        { llm },
+        {
+          provider: route.provider,
+          model: route.model,
+          system,
+          prompt,
+          signal: controller.signal,
+          timeoutMs: 60_000,
+          maxTokens: 4096,
+          defaultFinishErrorMsg: '模型生成未完成',
+          defaultStreamErrorMsg: '模型生成失败',
+        },
+      );
+      if (controller.signal.aborted) {
+        return studyFail(504, 'SCRIBE_LLM_ABORTED', '客户端已取消本次润色，模型请求已中止');
+      }
+      if (!result.ok || result.timedOut || result.finishKind === 'aborted' || result.finishKind === 'error') {
+        return studyFail(
+          result.timedOut || result.finishKind === 'aborted' ? 504 : 502,
+          result.timedOut || result.finishKind === 'aborted' ? 'SCRIBE_LLM_TIMEOUT' : 'SCRIBE_LLM_FAILED',
+          result.errorMsg || '模型生成未完成，请稍后重试',
+        );
+      }
+      const draft = result.text.trim();
+      if (!draft) return studyFail(502, 'SCRIBE_LLM_EMPTY', '模型未返回草稿内容');
+      return studyOk({ draft, model: `${route.provider}/${route.model}` });
+    } finally {
+      externalSignal?.removeEventListener('abort', onExternalAbort);
+    }
   } catch (err) {
     return studyFail(502, 'SCRIBE_LLM_FAILED', err instanceof Error ? err.message : String(err));
   }
@@ -809,8 +903,25 @@ export function createVaultStudyRevisionProposal(
   }
 
   // 普通记忆修订默认绑定替代目标（显式传入 supersedesEntryId 时优先用显式值），防止提案丢失修订对象。
-  const supersedesEntryId = typeof input.supersedesEntryId === 'string' && input.supersedesEntryId.trim()
-    ? input.supersedesEntryId.trim()
+  const explicitSupersedes = typeof input.supersedesEntryId === 'string' ? input.supersedesEntryId.trim() : '';
+  if (explicitSupersedes && refs.memoryDb) {
+    const supLookupId = explicitSupersedes.replace(/^(?:mem|memory):/i, '').trim();
+    if (!supLookupId) return studyFail(400, 'INVALID_SUPERSEDES_ID', 'supersedesEntryId 不能为空字符串');
+    try {
+      const row = refs.memoryDb.prepare('SELECT status FROM mem_entries WHERE entry_id = ?').get(supLookupId) as { status?: unknown } | undefined;
+      if (!row) {
+        return studyFail(404, 'SUPERSEDES_TARGET_NOT_FOUND', `要取代的记忆条目不存在（${supLookupId}），未创建悬空替代提案`);
+      }
+      const st = String(row.status ?? 'active');
+      if (st !== 'active') {
+        return studyFail(409, 'SUPERSEDES_TARGET_NOT_ACTIVE', `要取代的记忆已非 active 状态（${st}），不能作为被取代目标`);
+      }
+    } catch {
+      return studyFail(503, 'SUPERSEDES_CHECK_UNAVAILABLE', '暂时无法核实被取代记忆状态，未创建提案');
+    }
+  }
+  const supersedesEntryId = explicitSupersedes
+    ? explicitSupersedes
     : (targetKind === 'memory' && cleanEntryId ? cleanEntryId : undefined);
   const tags = Array.isArray(input.tags)
     ? input.tags.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)

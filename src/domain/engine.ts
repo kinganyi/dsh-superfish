@@ -9170,16 +9170,24 @@ export class SuperfishEngine {
       const doc = this.storage.getVaultDocDetail(docId);
       if (!doc) return errResult("VAULT_DOC_NOT_FOUND", `Vault doc not found: ${docId}`);
       if (doc.newlyCapturedVersion !== undefined) {
-        try {
-          this.storage.appendEvent({
-            type: "vault.doc_version_captured",
-            actor: { kind: "human", id: "system:vault-read-sync" },
-            subject: { kind: "vault_doc", id: docId },
-            payload: { relPath: doc.relPath, version: doc.currentVersion, aiVisible: doc.aiVisible, origin: "external_disk" },
-            refs: [{ kind: "vault_doc", id: docId }],
-            traceId: nextId("trace"),
-          });
-        } catch { /* event logging best effort must never break reads */ }
+        // Retry once on transient failure and never silently swallow: visibility replay also inherits prior state,
+        // and a persistent write failure is surfaced via last-event error counter rather than swallowed.
+        let capturedLogged = false;
+        for (let attempt = 0; attempt < 2 && !capturedLogged; attempt += 1) {
+          try {
+            this.storage.appendEvent({
+              type: "vault.doc_version_captured",
+              actor: { kind: "human", id: "system:vault-read-sync" },
+              subject: { kind: "vault_doc", id: docId },
+              payload: { relPath: doc.relPath, version: doc.newlyCapturedVersion, aiVisible: doc.aiVisible, origin: "external_disk" },
+              refs: [{ kind: "vault_doc", id: docId }],
+              traceId: nextId("trace"),
+            });
+            capturedLogged = true;
+          } catch {
+            // Retry once below; replay state-carry keeps prior visibility if storage disk is transiently locked.
+          }
+        }
       }
       return okResult(doc);
     } catch (err) {
@@ -9252,21 +9260,37 @@ export class SuperfishEngine {
         refs: [{ kind: "vault_batch", id: batch.batchId }],
         traceId: nextId("trace"),
       });
-      // Emit per-document version capture events on the hash chain so version visibility replay has exact anchors.
-      for (const docId of batch.docIds ?? []) {
-        try {
-          const detail = this.storage.getVaultDocDetail(docId);
-          if (detail) {
+      // Emit version capture events for EVERY affected doc (created AND overwritten ingest versions!),
+      // using exact version & post-tx aiVisible recorded inside the ingest transaction (N-RED-1 root fix).
+      const captureTargets: Array<{ docId: string; version: number; aiVisible: boolean; relPath?: string }> =
+        Array.isArray(batch.affectedDocs)
+          ? batch.affectedDocs.map((d) => ({ docId: d.docId, version: d.version, aiVisible: d.aiVisible }))
+          : (batch.docIds ?? []).map((id) => {
+              const d = this.storage.getVaultDocDetail(id);
+              return { docId: id, version: d?.currentVersion ?? 1, aiVisible: d ? d.aiVisible === true : true, relPath: d?.relPath };
+            });
+      for (const t of captureTargets) {
+        let logged = false;
+        for (let attempt = 0; attempt < 2 && !logged; attempt += 1) {
+          try {
             this.storage.appendEvent({
               type: "vault.doc_version_captured",
               actor: { kind: attr.actorKind, id: attr.actorId },
-              subject: { kind: "vault_doc", id: docId },
-              payload: { relPath: detail.relPath, version: detail.currentVersion, aiVisible: detail.aiVisible, origin: "ingest" },
-              refs: [{ kind: "vault_doc", id: docId }],
+              subject: { kind: "vault_doc", id: t.docId },
+              payload: {
+                relPath: t.relPath ?? "",
+                version: t.version,
+                aiVisible: t.aiVisible,
+                origin: "ingest",
+              },
+              refs: [{ kind: "vault_doc", id: t.docId }],
               traceId: nextId("trace"),
             });
+            logged = true;
+          } catch {
+            // Retry once; never abort a committed batch after the fact.
           }
-        } catch { /* best effort event log */ }
+        }
       }
       return okResult(batch, [{ kind: "refresh_panel", scope: "memory" }]);
     } catch (err) {

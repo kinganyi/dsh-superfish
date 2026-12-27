@@ -171,6 +171,8 @@ export interface VaultImportBatchView {
   readonly createdAt: string;
   readonly rolledBackAt: string | null;
   readonly rollbackReason: string | null;
+  /** Present on fresh ingest commits: every affected doc (created AND overwritten) with exact post-tx version & aiVisible. */
+  readonly affectedDocs?: ReadonlyArray<{ readonly docId: string; readonly version: number; readonly aiVisible: boolean }>;
 }
 
 export interface InjectContextBundle {

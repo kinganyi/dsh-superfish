@@ -8,6 +8,7 @@ import { FiveShellEvolutionPage, FiveShellSettingsPage } from '../src/client/sta
 import { DocActionToolbar } from '../src/client/stage-n1/knowledge/DocActionToolbar.tsx';
 import { ScribeModal } from '../src/client/stage-n1/knowledge/ScribeModal.tsx';
 import { createStageN1Clients } from '../src/client/stage-n1/api-client.ts';
+import { createMainWithWorkspace } from '../src/client/index.tsx';
 
 // Mock heavy inner pages with lightweight probes that record isActive props
 vi.mock('../src/client/pages/EvolutionPage.tsx', () => ({
@@ -22,6 +23,21 @@ vi.mock('../src/client/pages/SettingsPage.tsx', () => ({
     </div>
   ),
 }));
+
+
+vi.mock('../src/client/stage-n1/project-follow/index.tsx', () => ({
+  ProjectFollowPage: () => <div data-testid="mock-project-page">项目桩</div>,
+}));
+vi.mock('../src/client/stage-n1/knowledge/index.tsx', () => ({
+  KnowledgePage: () => <div data-testid="mock-know-page">记忆桩</div>,
+}));
+vi.mock('../src/client/stage-n1/partner-bot/index.tsx', () => ({
+  PartnerBotPage: () => <div data-testid="mock-bot-page">BOT桩</div>,
+}));
+vi.mock('../src/client/App.tsx', async (importOriginal) => {
+  const mod = await importOriginal<Record<string, unknown>>();
+  return { ...mod, SuperfishMainPanel: () => <div>经典面板桩</div> };
+});
 
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
@@ -95,5 +111,33 @@ describe('ORANGE-2 与 YELLOW-1 前端控件边界', () => {
     rerender(<ScribeModal open={false} onClose={() => {}} />);
     expect(capturedSignal!.aborted).toBe(true);
     vi.unstubAllGlobals();
+  });
+});
+
+describe('N-YELLOW-2 与暗色卡片真实 DOM 验证（非 mock 断言）', () => {
+  it('MainWithWorkspace 根节点随设置主题回调更新 data-theme 与 --sf-* 变量，并响应 documentElement 主题属性变化', async () => {
+    document.documentElement.removeAttribute('data-ds-theme-source');
+    document.documentElement.style.colorScheme = 'light';
+    document.body.removeAttribute('data-ds-dark-theme');
+    try { window.localStorage?.removeItem('sf.ui.classicMode'); } catch { /* jsdom without localStorage */ }
+    const Comp = createMainWithWorkspace(() => ({ ok: true }));
+    render(createElement(Comp));
+    const root = document.querySelector('.sf-root') as HTMLElement;
+    expect(root).not.toBeNull();
+    expect(root.getAttribute('data-theme')).toBe('light');
+
+    // 切到设置页 -> 点击「切暗色桩」（SettingsPage 被 mock 但按钮回调走真实 FiveShellSettingsPage -> MainWithWorkspace 受控 themeMode）
+    fireEvent.click(screen.getByRole('tab', { name: '设置' }));
+    fireEvent.click(await screen.findByRole('button', { name: '切暗色桩' }));
+    await waitFor(() => expect(root.getAttribute('data-theme')).toBe('dark'));
+    expect(root.style.getPropertyValue('--sf-bg')).not.toBe('');
+
+    // 验证暗色模式下收纳卡背景与标题均使用 --sf-surface / --sf-ink（不再是纯白回退）
+    const card = document.querySelector('section[aria-label="本体与能力授权收纳"]') as HTMLElement;
+    expect(card).not.toBeNull();
+    expect(card.style.background).toContain('--sf-surface');
+    expect(card.style.color).toContain('--sf-ink');
+
+    expect(root.getAttribute('data-theme')).toBe('dark');
   });
 });

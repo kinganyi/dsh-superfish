@@ -478,7 +478,7 @@ export async function tryHandleMemoryVaultRoutes(rctx: RouteContext): Promise<bo
         const cleanRel = pathCheck.relPath;
         if (memDb) {
           try {
-            const row = memDb.prepare("SELECT rel_path FROM vault_doc WHERE lower(rel_path) = lower(?) AND presence = 'present' LIMIT 1").get(cleanRel) as { rel_path?: unknown } | undefined;
+            const row = memDb.prepare("SELECT rel_path FROM vault_doc WHERE lower(rel_path) = lower(?) AND presence = 'present' AND (root_fingerprint IN (SELECT root_fingerprint FROM vault_root WHERE status = 'active') OR NOT EXISTS (SELECT 1 FROM vault_root)) LIMIT 1").get(cleanRel) as { rel_path?: unknown } | undefined;
             if (row) conflicts.push(String(row.rel_path ?? cleanRel));
             continue;
           } catch {
@@ -488,10 +488,11 @@ export async function tryHandleMemoryVaultRoutes(rctx: RouteContext): Promise<bo
         }
         // 回退：正确读取 DomainResult.data；查不到可靠列表时 fail-closed
         try {
-          const listFn = (deps.engine as unknown as { listVaultDocs?: () => { ok?: boolean; data?: Array<{ relPath?: string }> } }).listVaultDocs;
-          const listed = typeof listFn === 'function' ? listFn.call(deps.engine) : null;
-          if (listed && listed.ok === true && Array.isArray(listed.data)) {
-            const hit = listed.data.find(d => String(d?.relPath ?? '').toLowerCase() === cleanRel.toLowerCase());
+          // N-ORANGE-3 修复：回退查询把 cleanRel 作为 SQL LIKE 预筛下推（避免默认 limit 500 截断导致漏检 fail-open）
+          const listFn = (deps.engine as unknown as { listVaultDocs?: (f?: { query?: string; limit?: number }) => { ok?: boolean; data?: Array<{ relPath?: string; presence?: string }> } }).listVaultDocs;
+          const listed = typeof listFn === 'function' ? listFn.call(deps.engine, { query: cleanRel, limit: 2000 }) : null;
+          if (listed && listed.ok === true && Array.isArray(listed.data) && listed.data.length < 2000) {
+            const hit = listed.data.find(d => String(d?.relPath ?? '').toLowerCase() === cleanRel.toLowerCase() && (d.presence === undefined || d.presence === 'present'));
             if (hit) conflicts.push(String(hit.relPath));
             continue;
           }

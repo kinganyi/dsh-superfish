@@ -7,6 +7,17 @@ import { fetchSuperfish, type DoctorDto, type HealthDto } from '../../api.ts';
 
 type ThemeMode = 'auto' | 'light' | 'dark';
 
+const cardBtnStyle = {
+  fontSize: 15,
+  minHeight: 36,
+  padding: '6px 12px',
+  borderRadius: 8,
+  border: '1px solid var(--sf-border, #d8dee9)',
+  background: 'var(--sf-surface-subtle, var(--sf-bg, #f4f5ef))',
+  color: 'var(--sf-ink, #162e38)',
+  cursor: 'pointer',
+} as const;
+
 export function FiveShellEvolutionPage(props: { isActive: boolean }): ReactNode {
   const ctxTab = useContext(ShellActiveTabContext);
   const realActive = ctxTab === null ? props.isActive : ctxTab === 'evolution';
@@ -115,25 +126,25 @@ export function FiveShellSettingsPage(props: {
   return (
     <div style={{ padding: 16, fontSize: 15 }}>
       <section aria-label="本体与能力授权收纳" style={{
-        marginBottom: 16, padding: 16, borderRadius: 12, border: '1px solid var(--dsw-alias-border-default, #d8dee9)',
-        background: 'var(--dsw-alias-background-layer-1, #ffffff)', fontSize: 15,
+        marginBottom: 16, padding: 16, borderRadius: 12, border: '1px solid var(--sf-border, #d8dee9)',
+        background: 'var(--sf-surface, #ffffff)', color: 'var(--sf-ink, #162e38)', fontSize: 15,
       }}>
-        <h2 style={{ fontSize: 18, margin: '0 0 8px' }}>超级肥鱼本体与能力授权（原主页设置收纳）</h2>
-        <p style={{ fontSize: 15, margin: '0 0 12px', color: 'var(--dsw-alias-text-secondary, #4a5568)' }}>
+        <h2 style={{ fontSize: 18, margin: '0 0 8px', color: 'var(--sf-ink, #162e38)' }}>超级肥鱼本体与能力授权（原主页设置收纳）</h2>
+        <p style={{ fontSize: 15, margin: '0 0 12px', color: 'var(--sf-ink-2, #4a5568)' }}>
           本体主页常规入口已暂时搁置（点击左上角 SuperFish 品牌标识可唤醒彩蛋主页）；她的后台与随身球照常工作。
           一键全能力授权仅开启 L0 只读快速开关与 L1 常规能力，外发与人门动作仍按规则需你拍板；可随时点击「撤回批量开启」还原 L0 开关。
         </p>
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10 }}>
-          <button type="button" style={{ fontSize: 15 }} disabled={authBusy} onClick={() => void runCapabilityBatch(true)}>
+          <button type="button" style={cardBtnStyle} disabled={authBusy} onClick={() => void runCapabilityBatch(true)}>
             {authBusy ? '正在处理…' : '一键全能力授权（开启 L0/L1）'}
           </button>
-          <button type="button" style={{ fontSize: 15 }} disabled={authBusy} onClick={() => void runCapabilityBatch(false)}>撤回批量开启（关 L0）</button>
-          {props.onOpenSelfHome && <button type="button" style={{ fontSize: 15 }} onClick={props.onOpenSelfHome}>打开本体主页</button>}
-          <button type="button" style={{ fontSize: 15 }} onClick={() => setRequestedGroup('storage' as SettingsGroupId)}>存储与语料归档/备份</button>
-          {props.onOpenClassic && <button type="button" style={{ fontSize: 15 }} onClick={props.onOpenClassic}>经典高级设置面板</button>}
+          <button type="button" style={cardBtnStyle} disabled={authBusy} onClick={() => void runCapabilityBatch(false)}>撤回批量开启（关 L0）</button>
+          {props.onOpenSelfHome && <button type="button" style={cardBtnStyle} onClick={props.onOpenSelfHome}>打开本体主页</button>}
+          <button type="button" style={cardBtnStyle} onClick={() => setRequestedGroup('storage' as SettingsGroupId)}>存储与语料归档/备份</button>
+          {props.onOpenClassic && <button type="button" style={cardBtnStyle} onClick={props.onOpenClassic}>经典高级设置面板</button>}
         </div>
-        {authNote && <p role="status" style={{ fontSize: 15, marginTop: 10, color: '#0f7350' }}>{authNote}</p>}
-        {authError && <p role="alert" style={{ fontSize: 15, marginTop: 10, color: '#b42318' }}>{authError}</p>}
+        {authNote && <p role="status" style={{ fontSize: 15, marginTop: 10, color: 'var(--sf-ok, #0f7350)' }}>{authNote}</p>}
+        {authError && <p role="alert" style={{ fontSize: 15, marginTop: 10, color: 'var(--sf-danger, #b42318)' }}>{authError}</p>}
       </section>
       <SettingsPage
         isActive={realIsActive}

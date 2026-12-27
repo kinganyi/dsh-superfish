@@ -39,12 +39,20 @@ export function moveKnowledgeDoc(docId: string, relPath: string, baseline?: { ex
 }
 
 /** 批量录入走现有 /superfish/api/vault/ingest（memory-vault-routes 的 owner 门禁入口）。 */
-export async function ingestVaultBatch(input: { sourceKind?: string; sourceLabel?: string; files: Array<{ relPath: string; content: string; aiVisible?: boolean }> }): Promise<unknown> {
+export async function ingestVaultBatch(input: { sourceKind?: string; sourceLabel?: string; files: Array<{ relPath: string; content: string; aiVisible?: boolean }>; overwriteExisting?: boolean }): Promise<unknown> {
   const response = await fetch('/superfish/api/vault/ingest', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(input),
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ strictConflictCheck: true, ...input }),
   });
-  let body: { ok?: boolean; data?: unknown; error?: { message?: string } } | null = null;
+  let body: { ok?: boolean; data?: unknown; error?: { code?: string; message?: string } } | null = null;
   try { body = await response.json(); } catch { /* status only */ }
-  if (!response.ok || body?.ok !== true) throw new Error(body?.error?.message || `请求失败（HTTP ${response.status}）`);
+  if (!response.ok || body?.ok !== true) {
+    const err = new Error(body?.error?.message || `请求失败（HTTP ${response.status}）`) as Error & { code?: string; status?: number };
+    if (body?.error?.code) err.code = body.error.code;
+    else if (response.status === 409) err.code = 'VAULT_IMPORT_EXISTS_CONFIRM_REQUIRED';
+    err.status = response.status;
+    throw err;
+  }
   return body.data;
 }
