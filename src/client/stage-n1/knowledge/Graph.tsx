@@ -3,7 +3,7 @@ import type { KnowledgeApiClient } from '../../../shared/stage-n1-contracts.ts';
 import type { GraphDepth, KnowledgeGraphEdgeV3, KnowledgeGraphNodeV3, N1KnowledgeGraphPayloadV3 } from '../../../shared/knowledge-graph-v3-contract.ts';
 import { pelagic } from './assets/pelagic.ts';
 import { indexGraph, type Side } from './layout.ts';
-import { arrange, captions, VIEW_W, VIEW_H, CENTER_X, CENTER_Y } from '../../pages/memory/graph/constellation.ts';
+import { arrange, layoutLabels, VIEW_W, VIEW_H, CENTER_X, CENTER_Y } from '../../pages/memory/graph/constellation.ts';
 import { toBrainGraphEdge, toBrainGraphNode } from './graph-adapter.ts';
 import { GraphNodeDetailModal, type GraphNeighborEntry } from './GraphNodeDetailModal.tsx';
 import { Icon, ReadState, useRead } from './ui.tsx';
@@ -24,8 +24,8 @@ export type GraphSideView = {
 export type GraphViewState = Record<Side, GraphSideView>;
 
 export const INITIAL_GRAPH_VIEW: GraphViewState = {
-  knowledge: { depth: 'all', focusId: null, zoomPct: 100, pan: { x: 0, y: 0 } },
-  memory: { depth: 'all', focusId: null, zoomPct: 100, pan: { x: 0, y: 0 } },
+  knowledge: { depth: 1, focusId: null, zoomPct: 100, pan: { x: 0, y: 0 } },
+  memory: { depth: 1, focusId: null, zoomPct: 100, pan: { x: 0, y: 0 } },
 };
 
 function cleanSummary(raw: string, title = ''): string {
@@ -200,13 +200,21 @@ function GraphCanvas({ side, nodes, edges, focusId, zoomPct, pan, activeId, pres
   const lit = activeId || hovered || '';
   const neighborIds = useMemo(() => {
     const set = new Set<string>();
-    if (!activeId) return set;
-    set.add(activeId);
-    for (const edge of edges) if (edge.from === activeId || edge.to === activeId) { set.add(edge.from); set.add(edge.to); }
+    if (!lit) return set;
+    set.add(lit);
+    for (const edge of edges) if (edge.from === lit || edge.to === lit) { set.add(edge.from); set.add(edge.to); }
     return set;
-  }, [activeId, edges]);
+  }, [edges, lit]);
 
-  const captionList = useMemo(() => (labels && !activeId ? captions(layout.positioned, lit, null) : []), [labels, activeId, layout, lit]);
+  const captionList = useMemo(() => labels ? layoutLabels(layout.positioned, lit || null, {
+    maxLabels: lit ? 13 : 18,
+    minSpacing: lit ? 48 : 92,
+    matches: lit ? neighborIds : null,
+  }) : [], [labels, layout, lit, neighborIds]);
+  const renderPoints = useMemo(() => layout.positioned.slice().sort((a, b) =>
+    a.node.degree - b.node.degree
+    || a.node.label.localeCompare(b.node.label) || a.node.id.localeCompare(b.node.id),
+  ), [layout.positioned]);
 
   return <svg className="n1k-gsvg" viewBox={`0 0 ${VIEW_W} ${VIEW_H}`} role="group" tabIndex={-1}
     aria-label={`${sideName[side]}关系图谱`}
@@ -243,7 +251,8 @@ function GraphCanvas({ side, nodes, edges, focusId, zoomPct, pan, activeId, pres
           </g>;
         })}
       </g>
-      {layout.positioned.map(({ node, x, y, r, power }, i) => {
+      {renderPoints.map(({ node, x, y, r: rawR, power }, i) => {
+        const r = Math.max(4.5, rawR);
         const pnode = nodeById.get(node.id)!;
         const selected = activeId === node.id;
         const active = selected || hovered === node.id;
@@ -256,11 +265,11 @@ function GraphCanvas({ side, nodes, edges, focusId, zoomPct, pan, activeId, pres
           aria-label={`${kindName[pnode.kind]} · ${pnode.title}`}
           onMouseEnter={() => setHovered(node.id)} onMouseLeave={() => setHovered('')}
           onFocus={() => setHovered(node.id)} onBlur={() => setHovered('')}
-          onClick={() => onSelect(pnode)}
-          onKeyDown={ev => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); onSelect(pnode); } }}
-          opacity={muted && !active ? .2 : 1}>
-          <title>{pnode.title} · {pnode.layer} 层 · {pnode.degree} 条关联</title>
-          <circle r={Math.max(9, r + 3)} fill="transparent" />
+           onClick={event => { event.stopPropagation(); onSelect(pnode); }}
+           onKeyDown={ev => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); ev.stopPropagation(); onSelect(pnode); } }}
+           opacity={muted && !active ? .2 : 1}>
+           <title>{pnode.title} · {pnode.layer} 层 · {pnode.degree} 条关联</title>
+           <circle r={Math.max(10, r + 4)} fill="transparent" />
           <g pointerEvents="none">
             <circle r={active ? r * 5 : r * 3.6} fill={`url(#${uid}-halo)`} opacity={active ? 1 : .45 + power * .46} />
             {power > .76 && <path d="M-22 0h44M0-22v44" stroke="currentColor" strokeWidth=".75" opacity=".65" />}
@@ -303,11 +312,17 @@ export function Graph(props: Props) {
     });
   }, [graph, pending, peers, kDepth, mDepth]);
   const grouped = useMemo(() => sides.map(side => {
-    const sideNodes = visible.filter(n => n.side === side);
+    const allSideNodes = visible.filter(n => n.side === side);
+    const shouldTrim = allSideNodes.length > 120 && !view[side].focusId;
+    const sideNodes = shouldTrim
+      ? allSideNodes.slice().sort((a, b) =>
+        b.degree - a.degree || a.layer - b.layer || a.title.localeCompare(b.title) || a.id.localeCompare(b.id),
+      ).slice(0, 120)
+      : allSideNodes;
     const sideIds = new Set(sideNodes.map(n => n.id));
     const sideEdges = links.filter(e => e.side === side && sideIds.has(e.from) && sideIds.has(e.to));
-    return { side, sideNodes, sideEdges };
-  }), [visible, links]);
+    return { side, sideNodes, sideEdges, totalVisible: allSideNodes.length, trimmed: shouldTrim };
+  }), [visible, links, view.knowledge.focusId, view.memory.focusId]);
   const ids = new Set(visible.map(n => n.id));
   const partner = (n: KnowledgeGraphNodeV3) => peers.get(n.id)?.find(other => ids.has(other.id));
   const anchor = visible.find(n => n.id === selected) ?? (pending ? visible.find(n => n.side === 'memory') : visible.find(partner));
@@ -356,7 +371,7 @@ export function Graph(props: Props) {
       <img className="n1k-ambient" src={pelagic} alt="" aria-hidden="true" draggable={false} />
       <div className="n1k-art-frame" style={{ position: 'absolute', inset: 0, width: '100%', height: '100%' }}>
         <div className="n1k-g2grid">
-          {grouped.map(({ side, sideNodes, sideEdges }) => {
+          {grouped.map(({ side, sideNodes, sideEdges, totalVisible, trimmed }) => {
             const sideView = view[side];
             const total = side === 'knowledge' ? meta?.totalKnowledgeNodes : meta?.totalMemoryNodes;
             const shown = side === 'knowledge' ? meta?.shownKnowledge : meta?.shownMemory;
@@ -364,7 +379,10 @@ export function Graph(props: Props) {
               <div className="n1k-g2head">
                 <button type="button" className="n1k-name" onClick={() => onRead(side)}>
                   <strong>{sideName[side]} <Icon name="arrow" /></strong>
-                  <span>{sideStat(side)}{typeof total === 'number' && shown !== total ? ` · 当前显示 ${shown} / 共 ${total} 个节点` : ''}</span>
+                   <span>{sideStat(side)}
+                     {typeof total === 'number' && shown !== total ? ` · 当前显示 ${shown} / 共 ${total} 个节点` : ''}
+                     {trimmed ? ` · 显示核心 ${sideNodes.length} / 共 ${totalVisible} 个节点 · 点 1/2/3 层分层细看` : ''}
+                   </span>
                 </button>
                 <div className="n1k-g2tools">
                   <div className="n1k-lens" role="group" aria-label={side === 'knowledge' ? '知识图谱层数' : '记忆图谱层数'}>
