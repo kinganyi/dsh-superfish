@@ -122,7 +122,7 @@ export async function handleSidebarRailRoutes(rctx: RouteContext): Promise<boole
     }
     if (method === "POST" && seg.length === 5 && seg[2] === "notes" && seg[4] === "send") {
       const b = await body(); if (!b) return true;
-      rctx.sendJson(200, true, await svc.notes.sendNoteToSession({ noteId: seg[3]!, extraText: typeof b.extraText === "string" ? b.extraText : undefined, requestId: typeof b.requestId === "string" && b.requestId.trim() !== "" ? b.requestId.trim() : undefined }), null); return true;
+      rctx.sendJson(200, true, await svc.notes.sendNoteToSession({ noteId: seg[3]!, extraText: typeof b.extraText === "string" ? b.extraText : undefined, requestId: typeof b.requestId === "string" && b.requestId.trim() !== "" ? b.requestId.trim() : undefined, targetSessionUid: typeof b.targetSessionUid === "string" ? b.targetSessionUid : undefined }), null); return true;
     }
 
     if (method === "GET" && seg.length === 3 && seg[2] === "materials") {

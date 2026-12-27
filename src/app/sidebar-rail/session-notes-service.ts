@@ -197,11 +197,22 @@ export class SessionNotesService {
     return rows.map((r) => ({ noteId: String(r.note_id), title: String(r.title), body: String(r.body) }));
   }
 
-  async sendNoteToSession(input: { noteId: string; extraText?: string; requestId?: string }): Promise<RailNoteSendResult> {
+  async sendNoteToSession(input: { noteId: string; extraText?: string; requestId?: string; targetSessionUid?: string }): Promise<RailNoteSendResult> {
     const row = this.requireRow(input.noteId);
     if (row.deleted_at) throw new RailServiceError("RAIL_NOTE_DELETED", "便签已在回收状态，请先恢复。", 409);
-    const session = requireRailSession(this.db, row.session_uid);
-    const targetSessionUid = row.session_uid;
+    let session = requireRailSession(this.db, row.session_uid);
+    const requested = typeof input.targetSessionUid === "string" ? input.targetSessionUid.trim() : "";
+    let targetSessionUid = row.session_uid;
+    if (requested && requested !== row.session_uid) {
+      if (!row.project_id) throw new RailServiceError("RAIL_TARGET_SESSION_INVALID", "该便签不属于项目，不能发到其他会话。", 400);
+      if (!isActiveRailMember(this.db, requested, String(row.project_id))) {
+        throw new RailServiceError("RAIL_TARGET_NOT_MEMBER", "目标会话不是该项目的有效成员。", 403);
+      }
+      const target = requireRailSession(this.db, requested);
+      if (target.projectId !== row.project_id) throw new RailServiceError("RAIL_TARGET_NOT_MEMBER", "目标会话不是该项目的有效成员。", 403);
+      session = target;
+      targetSessionUid = requested;
+    }
     const text = `${row.title}\n\n${row.body}${input.extraText ? `\n\n${input.extraText}` : ""}`;
     let state: "queued" | "failed" = "failed";
     let message = "会话投递通道暂不可用，请稍后重试。";

@@ -239,10 +239,15 @@ export class RailMaterialsService {
       truncated = shown.truncated;
     } else if (item.kind === "outcome") {
       if (!from.projectId) throw new RailServiceError("RAIL_BASKET_ITEM_FORBIDDEN", `第 ${index} 项成果无法证明属于当前项目。`, 403);
+      const deliveryId = typeof item.deliveryId === "string" ? item.deliveryId.trim() : "";
+      if (!deliveryId) throw new RailServiceError("RAIL_BASKET_OUTCOME_DELIVERY_REQUIRED", `第 ${index} 项成果没有指定具体版本，请重新选择版本。`, 400);
       const row = this.db.prepare("SELECT outcome_id, name, status, project_id FROM sf_outcome_requests WHERE outcome_id = ?").get(String(item.refId ?? ""));
       if (!row || row.project_id !== from.projectId) throw new RailServiceError("RAIL_BASKET_OUTCOME_MISSING", `第 ${index} 项成果不存在。`, 400);
-      const v = this.db.prepare("SELECT title, uri FROM sf_outcome_deliveries WHERE outcome_id = ? ORDER BY created_at DESC LIMIT 1").get(String(row.outcome_id));
-      content = `成果《${String(row.name)}》（状态：${String(row.status)}）${v ? `｜最新交付：${String(v.title)}｜${String(v.uri)}` : ""}`;
+      const v = this.db.prepare("SELECT delivery_id, outcome_id, version_label, title, uri, summary FROM sf_outcome_deliveries WHERE delivery_id = ?").get(deliveryId);
+      if (!v || String(v.outcome_id) !== String(row.outcome_id)) {
+        throw new RailServiceError("RAIL_BASKET_OUTCOME_DELIVERY_MISSING", `第 ${index} 项成果的指定版本不存在或不属于该成果。`, 400);
+      }
+      content = `成果《${String(row.name)}》（状态：${String(row.status)}）｜${String(v.version_label)}：${String(v.title)}｜${String(v.uri)}${v.summary ? `｜${String(v.summary)}` : ""}`;
     } else throw new RailServiceError("RAIL_BASKET_KIND_INVALID", `第 ${index} 项类型无效。`, 400);
     const note = typeof item.note === "string" && item.note.trim() ? `\n备注：${item.note.trim()}` : "";
     return { text: `${index}. [${item.kind}] ${label}\n${content}${note}`, truncated };

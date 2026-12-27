@@ -110,6 +110,8 @@ export interface RailNoteSendInput {
   readonly noteId: string;
   readonly extraText?: string;
   readonly requestId?: string;
+  /** Explicit target for "发到当前查看会话": must be an active member session of the same project. */
+  readonly targetSessionUid?: string;
 }
 
 export interface RailNoteSendReceipt {
@@ -203,6 +205,8 @@ export interface RailReferenceBasketItem {
   readonly label: string;
   readonly text?: string;
   readonly note?: string;
+  /** Required for outcome items: the exact delivery version the user chose (never "latest"). */
+  readonly deliveryId?: string;
 }
 
 export interface RailReferenceBasketInput {
