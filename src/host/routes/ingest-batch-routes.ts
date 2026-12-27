@@ -72,6 +72,8 @@ export function createIngestBatchRouter({ ledger, service }: { ledger: IngestBat
           validInput(body.newBudgetCapTokens === undefined || typeof body.newBudgetCapTokens === "number");
           return reply(service.resumeRun(runId, { newBudgetCapTokens: body.newBudgetCapTokens }));
         case "commit": {
+          // Direct/demo routers have no formal write ports: fail closed BEFORE any reservation or receipt.
+          if (!service.formalPortsConfigured()) return { status: 503, body: { ok: false, code: "FORMAL_PORTS_UNAVAILABLE" } };
           // No count, predicate or preview object can stand in for the two exact ID sets.
           validInput(Object.keys(body).every((key) => ["runId", "batchToken", "selectedMaterialIds", "selectedMemoryIds"].includes(key)));
           validInput(batchToken === undefined || isId(batchToken));
@@ -90,6 +92,7 @@ export function createIngestBatchRouter({ ledger, service }: { ledger: IngestBat
           return reply(result);
         }
         case "revoke": {
+          if (!service.formalPortsConfigured()) return { status: 503, body: { ok: false, code: "FORMAL_PORTS_UNAVAILABLE" } };
           validInput(isId(batchToken) && (body.reason === undefined || typeof body.reason === "string"));
           const outcome = await service.revokeBatch(runId, { batchToken, actor: run.actor, reason: body.reason });
           // Legacy previews acknowledge a ledger operation over HTTP; the body still reports no downstream removal.
