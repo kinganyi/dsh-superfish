@@ -14,6 +14,13 @@ export interface RailMaterialsServiceDeps {
   readonly steeringDispatcher?: RailPromptPort;
 }
 
+/** Optional safe extensions supplied by the library-service integration (checked at runtime). */
+type SafeLibraryExt = {
+  grantForSessionAdditive?: (projectId: string, id: string, version: number,
+    member: { sessionUid: string; botId: string; membershipId: string }) => Promise<unknown>;
+  sourceText?: (id: string, opts?: { forBotDelivery?: boolean; targetSessionUid?: string }) => { text: string; truncated?: boolean } | unknown;
+};
+
 function previewOf(note: string): string {
   const flat = note.replace(/\s+/g, " ").trim();
   return flat.length > 240 ? `${flat.slice(0, 240)}…` : flat;
@@ -114,6 +121,11 @@ export class RailMaterialsService {
     const member = snapshot.members.find((m) => m.sessionUid === session.sessionUid);
     if (!member) throw new RailServiceError("RAIL_NOT_MEMBER", "当前会话不是该项目有效成员，不能授权。", 403);
     const reader = { sessionUid: member.sessionUid, botId: member.botId, membershipId: member.membershipId };
+    const ext = this.library as unknown as SafeLibraryExt;
+    if (typeof ext.grantForSessionAdditive === "function") {
+      await ext.grantForSessionAdditive(session.projectId, item.id, item.version, reader);
+      return { ok: true, message: "已授权本会话使用该凭据。", credentialExposed: false };
+    }
     // Append-only: keep every existing reader exactly as stored (including author flags);
     // never filter by the transient member snapshot and never touch link.shared.
     const readers = link.readers.map((r) => ({ ...r }));
@@ -149,7 +161,7 @@ export class RailMaterialsService {
     let truncated = false;
     for (let i = 0; i < items.length; i += 1) {
       try {
-        const rendered = this.renderBasketItem(items[i]!, i + 1, from);
+        const rendered = this.renderBasketItem(items[i]!, i + 1, from, targetSessionUid);
         blocks.push(rendered.text);
         if (rendered.truncated) truncated = true;
       } catch (error) {
@@ -214,7 +226,7 @@ export class RailMaterialsService {
     ).get(sessionUid, projectId));
   }
 
-  private renderBasketItem(item: RailReferenceBasketItem, index: number, from: { sessionUid: string; projectId: string | null }): { text: string; truncated: boolean } {
+  private renderBasketItem(item: RailReferenceBasketItem, index: number, from: { sessionUid: string; projectId: string | null }, targetSessionUid: string): { text: string; truncated: boolean } {
     const label = trimmed(item.label);
     if (!label) throw new RailServiceError("RAIL_BASKET_ITEM_LABEL_REQUIRED", `第 ${index} 项缺少名称。`, 400);
     let content = "";
@@ -235,8 +247,15 @@ export class RailMaterialsService {
       }
       let body = found.note ?? "";
       if (found.ref) {
-        try { body = this.library!.sourceText(found.id).text; }
-        catch { throw new RailServiceError("RAIL_BASKET_ITEM_SKIPPED", `第 ${index} 项资料来源读取失败，已跳过。`, 400); }
+        const ext = this.library as unknown as SafeLibraryExt;
+        try {
+          if (typeof ext.sourceText === "function") {
+            const safe = ext.sourceText(found.id, { forBotDelivery: true, targetSessionUid }) as { text?: unknown };
+            body = typeof safe?.text === "string" ? safe.text : "";
+          } else {
+            body = this.library!.sourceText(found.id).text;
+          }
+        } catch { throw new RailServiceError("RAIL_BASKET_ITEM_SKIPPED", `第 ${index} 项资料来源读取失败，已跳过。`, 400); }
       }
       const shown = cutWithFlag(body, RAIL_LIMITS.basketMaterialPreviewMax);
       content = `出处：项目资料《${found.title}》（${found.id}）\n${shown.text}`;

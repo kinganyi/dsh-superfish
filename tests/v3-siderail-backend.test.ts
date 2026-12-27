@@ -240,6 +240,31 @@ describe("W24 G5A review fixes: hidden-source basket, authorization merge, long-
     await expect(w.svc.notes.sendNoteToSession({ noteId: n.noteId, targetSessionUid: "sess-3" }))
       .rejects.toMatchObject({ status: 403 });
   });
+
+  it("prefers optional SafeLibraryExt methods when the integrated library-service provides them", async () => {
+    const w = makeWorld();
+    await w.library.mutate({ action: "save", projectId: "proj-1", input: { kind: "credential", title: "扩展凭据", secret: "FAKE-EXT-1" } });
+    const cred = w.library.snapshot("proj-1").items.find((i) => i.title === "扩展凭据")!;
+    const grantForSessionAdditive = vi.fn(async () => ({}));
+    (w.library as unknown as { grantForSessionAdditive?: unknown }).grantForSessionAdditive = grantForSessionAdditive;
+    await w.svc.materials.authorizeMaterial({ sessionUid: "sess-1", materialId: cred.id });
+    expect(grantForSessionAdditive).toHaveBeenCalledWith("proj-1", cred.id, cred.version, { sessionUid: "sess-1", botId: "bot-1", membershipId: "mem-1" });
+
+    await w.library.mutate({ action: "save", projectId: "proj-1", input: { kind: "document", title: "扩展资料", location: "docs/ext.md", note: "说明" } });
+    const doc = w.library.snapshot("proj-1").items.find((i) => i.title === "扩展资料")!;
+    const original = w.library.snapshot.bind(w.library);
+    vi.spyOn(w.library, "snapshot").mockImplementation((pid?: string) => {
+      const s = original(pid);
+      return { ...s, items: s.items.map((i) => i.id === doc.id ? { ...i, ref: { kind: "memory" as const, id: "mem-x" }, refState: "current" as const, sourceHidden: false } : i) };
+    });
+    const sourceText = vi.fn((_id: string, _opts?: { forBotDelivery?: boolean; targetSessionUid?: string }) => ({ text: "安全来源正文" }));
+    (w.library as unknown as { sourceText?: unknown }).sourceText = sourceText;
+    const out = await w.svc.materials.deliverReferenceBasket({ fromSessionUid: "sess-1", target: "current", requestId: "ext-1",
+      items: [{ kind: "material", refId: doc.id, label: "扩展资料" }] });
+    expect(out.state).toBe("queued");
+    expect(sourceText).toHaveBeenCalledWith(doc.id, { forBotDelivery: true, targetSessionUid: "sess-1" });
+    expect(String(w.state.promptCalls.at(-1)?.text)).toContain("安全来源正文");
+  });
 });
 
 describe("sidebar rail notes: library sync (one-to-one, active, no pending)", () => {
