@@ -16,7 +16,7 @@ const context: RailContextDto = {
   botId: "b1", botName: "小鲸", role: "worker", roleLabel: "执行", streamId: "st1", executorLabel: "本机",
   mountedFunctions: [], pendingCount: 0,
 };
-function mocks() {
+function mocks(over: Record<string, unknown> = {}) {
   return {
     getContext: vi.fn(async () => context), getContextReceipt: vi.fn(), listFunctions: vi.fn(async () => ({ items: [] })),
     mountFunction: vi.fn(), unmountFunction: vi.fn(), listOutcomes: vi.fn(async () => ({ items: [], total: 0, filter: "review" as const })),
@@ -25,6 +25,7 @@ function mocks() {
     deliverBasket: vi.fn(async () => ({ state: "queued" as const, message: "已投递到会话队列", targetSessionUid: "s1", itemCount: 1, requestId: "r", deduplicated: false })),
     listInbox: vi.fn(async () => ({ items: [], pendingCount: 0, notes: [] })), answerQuestion: vi.fn(), decideApproval: vi.fn(),
     getArtifactSnapshot: vi.fn(), captureArtifactSnapshot: vi.fn(), reviewAnnotation: vi.fn(), listProjectSessions: vi.fn(async () => []),
+    ...over,
   };
 }
 type Item = Record<string, unknown> & { id: string; kind: string; title: string; state: string; version: number; links: unknown[] };
@@ -131,5 +132,45 @@ describe("W24 资料工作台：library-core snapshot / 全类筛选 / 行内收
     fireEvent.change(screen.getByLabelText("搜索资料"), { target: { value: "项目 上册" } });
     expect(screen.getByText("项目规范 上册")).toBeTruthy();
     expect(screen.queryByText("项目规范 下册")).toBeNull();
+  });
+});
+
+describe("W24 顶部窄条：伙伴详情、会话切换确认、查看其他会话提示", () => {
+  it("点伙伴名显示伙伴详情（岗位/职能标签/上下文来源与时间）并可返回", async () => {
+    const receipt = { basis: "current_configured_sources", note: "当前可用来源说明", generatedAt: TS,
+      items: [{ kind: "function", id: "f1", title: "职能甲", detail: "职能详情" }], memorySummary: { count: 2, titles: [] } };
+    const withFn = { ...context, mountedFunctions: [{ functionId: "f1", title: "职能甲" }] };
+    const m = mocks({ getContextReceipt: vi.fn(async () => receipt), getContext: vi.fn(async () => withFn) });
+    const store = createSidebarRailStore(m as unknown as RailClient, { uuid: () => "r" });
+    await store.setSessionUid("s1");
+    render(<SidebarRailView store={store} />);
+    fireEvent.click(screen.getByRole("button", { name: "小鲸" }));
+    expect(screen.getByLabelText("伙伴详情")).toBeTruthy();
+    expect(screen.getByText(/岗位：执行/)).toBeTruthy();
+    expect(screen.getByText(/职能甲/)).toBeTruthy();
+    await screen.findByText(/当前可用来源说明/);
+    fireEvent.click(screen.getByRole("button", { name: "返回" }));
+    expect(screen.getByLabelText("资料分段")).toBeTruthy();
+  });
+
+  it("有未保存草稿时切换会话先确认；切换后显示查看其他会话并可回到当前", async () => {
+    const c2 = { ...context, sessionUid: "s2", hostSessionId: "h2", sessionTitle: "会话二" };
+    const m = mocks();
+    m.getContext.mockImplementation(async (uid: string) => uid === "s2" ? c2 : context);
+    const options = [{ sessionUid: "s2", hostSessionId: "h2", title: "会话二", botName: "伙伴二", projectId: "p1", projectName: "项目一" }];
+    const store = createSidebarRailStore(m as unknown as RailClient, { uuid: () => "r" });
+    await store.setSessionUid("s1");
+    render(<SidebarRailView store={store} sessionCandidate="h1" listSessionOptions={async () => options} />);
+    store.editNoteLocal("n1", { body: "草稿" });
+    await waitFor(() => expect(screen.getAllByRole("button").some(b => b.className.includes("sfr-scope-button"))).toBe(true));
+    fireEvent.click(screen.getAllByRole("button").find(b => b.className.includes("sfr-scope-button"))!);
+    fireEvent.click(await screen.findByRole("button", { name: /会话二/ }));
+    expect(screen.getByRole("alertdialog")).toBeTruthy();
+    expect(store.getState().sessionUid).toBe("s1");
+    fireEvent.click(screen.getByRole("button", { name: "放弃并切换" }));
+    await waitFor(() => expect(store.getState().sessionUid).toBe("s2"));
+    expect(screen.getByText("查看其他会话")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "回到当前" }));
+    await waitFor(() => expect(store.getState().sessionUid).toBe("s1"));
   });
 });
