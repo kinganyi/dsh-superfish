@@ -94,7 +94,7 @@ export function MaterialPatrolPanel(props: MaterialPatrolPanelProps): ReactNode 
             <p className="w24-gov-sub">
               项目 {packet.projectId} · 现有资料 {packet.existingCount} 条 · 待确认 {packet.pendingCount} 条 · {packet.canPropose ? "当前可以提议" : "当前暂不可提议"}
             </p>
-            <h4 className="w24-gov-title">可提议的巡检类别与理由</h4>
+            <h4 className="w24-gov-title">巡检建议条目与理由（可提议类别）</h4>
             <ul className="w24-gov-list">
               {packet.allowedKinds.map((kind) => (
                 <li key={kind}>

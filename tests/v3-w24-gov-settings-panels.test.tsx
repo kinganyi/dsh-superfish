@@ -221,7 +221,7 @@ describe("W24 governance — MaterialPatrolPanel", () => {
     fireEvent.click(screen.getByText("刷新巡检提示"));
     await waitFor(() => expect(screen.getByText(/现有资料 2 条/)).toBeTruthy());
     expect(screen.getByText(/当前可以提议/)).toBeTruthy();
-    expect(screen.getByText("可提议的巡检类别与理由")).toBeTruthy();
+    expect(screen.getByText("巡检建议条目与理由（可提议类别）")).toBeTruthy();
     expect(screen.getByText("文档")).toBeTruthy();
     expect(container.textContent).toContain("可长期复用的重要文档");
     expect(screen.getByText(/先对照现有摘要查重/)).toBeTruthy();
