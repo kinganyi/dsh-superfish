@@ -62,7 +62,7 @@ export function GraphNodeDetailModal(props: GraphNodeDetailModalProps): ReactNod
           <section className="n1k-gd-neighbors" aria-label="相邻节点关系">
             <strong style={{ fontSize: 16 }}>相邻节点关系（{neighbors.length}）</strong>
             {neighbors.length === 0 && <p style={{ margin: 0, fontSize: 15 }}>暂无相邻节点</p>}
-            <ul style={{ margin: 0, padding: 0, listStyle: 'none', display: 'grid', gap: 4 }}>
+            <ul style={{ margin: 0, padding: 0, listStyle: 'none', display: 'grid', gap: 4, maxHeight: 260, overflowY: 'auto' }}>
               {neighbors.map(({ node: neighbor, edge }) => (
                 <li key={`${edge.id}:${neighbor.id}`}>
                   <button type="button" style={{ fontSize: 15, width: '100%', justifyContent: 'flex-start' }}
