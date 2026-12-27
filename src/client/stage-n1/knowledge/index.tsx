@@ -53,9 +53,18 @@ export function KnowledgePage(props: StageN1KnowledgePageProps) {
     if (!t || evolveBusy) return;
     setEvolveBusy(true); setEvolveError('');
     try {
-      await client.excerptToMemory({ sourceId: `manual-dialog-${Date.now()}`, text: t });
+      const response = await fetch('/superfish/api/n1/knowledge/w3/study/revision-proposal', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          targetKind: 'memory', targetId: '', scopeId: 'role:knowledge', kind: 'lesson',
+          title: `对话提炼：${t.replace(/\s+/g, ' ').slice(0, 24)}`, body: t,
+        }),
+      });
+      const body = await response.json().catch(() => null);
+      if (!response.ok || body?.ok !== true) throw new Error(body?.error?.message || `提案提交失败（HTTP ${response.status}）`);
       setEvolveOpen(false); setEvolveText('');
-      changed('已提交记忆准入，已加入待核对。');
+      changed('已提交记忆准入提案，已加入待核对。');
     } catch (e) {
       setEvolveError(e instanceof Error && e.message ? e.message : '提炼提交失败，请重试。');
     } finally {

@@ -133,7 +133,11 @@ export function DocRelinkPanel(props: DocRelinkPanelProps): ReactElement {
       return;
     }
     if (!oldTarget.trim() || !newTarget.trim()) {
-      setError('请填写原链接目标 oldTarget 与新链接目标 newTarget。');
+      setError('请填写原链接目标与新链接目标。');
+      return;
+    }
+    if (oldTarget.trim() === newTarget.trim()) {
+      setError('新旧链接目标相同，无需替换，未执行修改。');
       return;
     }
     if (busy) return;
@@ -154,8 +158,12 @@ export function DocRelinkPanel(props: DocRelinkPanelProps): ReactElement {
       });
       const body = await readResponseBody(response);
       if (!response.ok || body?.ok !== true) throw new Error(errorText(body, response.status));
-      const data = (body?.data ?? {}) as { replacedCount?: number; newVersion?: number };
-      setSuccess(`已替换 ${data.replacedCount} 处链接指向，生成新版本 v${data.newVersion}`);
+      const data = (body?.data ?? {}) as { replacedCount?: number; newVersion?: number; versionCreated?: boolean };
+      setSuccess(
+        data.versionCreated === false
+          ? `已处理 ${data.replacedCount ?? 0} 处链接，内容未变化未新增版本（当前 v${data.newVersion}）`
+          : `已替换 ${data.replacedCount} 处链接指向，生成新版本 v${data.newVersion}`,
+      );
       props.onRepaired?.();
       void loadBrokenLinks();
     } catch (err) {
@@ -167,7 +175,7 @@ export function DocRelinkPanel(props: DocRelinkPanelProps): ReactElement {
 
   const handleWriteTarget = async (): Promise<void> => {
     if (!oldTarget.trim() || !newTarget.trim()) {
-      setError('请填写原链接目标 oldTarget 与新链接目标 newTarget。');
+      setError('请填写原链接目标与新链接目标。');
       return;
     }
     if (busy) return;

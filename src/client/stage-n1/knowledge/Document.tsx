@@ -24,6 +24,27 @@ type Props = StageN1KnowledgePageProps & {
   initialLine?: number;
 };
 
+export function classifyReaderEntry(item: Pick<N1ReaderItem, 'id' | 'side' | 'category'>): {
+  kind: 'doc' | 'memory' | 'skill';
+  rawId: string;
+  showVaultTools: boolean;
+  showMemoryRelations: boolean;
+} {
+  const idx = item.id.indexOf(':');
+  const prefix = idx > 0 ? item.id.slice(0, idx) : '';
+  const rawId = idx > 0 ? item.id.slice(idx + 1) : item.id;
+  const kind: 'doc' | 'memory' | 'skill' =
+    (prefix === 'skill' || item.category === '职能') ? 'skill'
+      : (prefix === 'mem' || prefix === 'memory' || prefix === 'proposal' || prefix === 'adm' || (item.side === 'memory' && prefix !== 'doc')) ? 'memory'
+      : 'doc';
+  return {
+    kind,
+    rawId,
+    showVaultTools: prefix === 'doc',
+    showMemoryRelations: kind === 'memory' && (prefix === 'mem' || prefix === 'memory'),
+  };
+}
+
 type ConflictState = {
   message: string;
   latest?: N1ReaderItem;
@@ -387,11 +408,12 @@ export function Document({ client, item, openSession, onLocate, onLink, onChange
     finally { setAuxBusy(''); }
   };
   const source = item.sourceSessionId;
-  const cleanDocId = item.id.replace(/^doc:/, '');
-  const cleanMemId = item.id.replace(/^mem:/, '');
-  const isDocItem = item.side === 'knowledge' || item.id.startsWith('doc:');
-  const relKind = item.category === 'memory' ? 'memory' : item.category === 'function' ? 'skill' : 'doc';
-  const isMemoryItem = relKind === 'memory';
+  const classified = classifyReaderEntry(item);
+  const cleanDocId = classified.rawId;
+  const cleanMemId = classified.rawId;
+  const isDocItem = classified.showVaultTools;
+  const relKind = classified.kind;
+  const isMemoryItem = classified.showMemoryRelations;
   const chain = item.side === 'memory' ? item as N1ReaderItem & {
     accessCount?: number; utility?: { uses?: number; successes?: number; failures?: number; failureStreak?: number };
     supersedesEntryId?: string | null;

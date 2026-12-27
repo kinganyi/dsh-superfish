@@ -1,4 +1,4 @@
-import type { ComponentType } from 'react';
+import type { ComponentType, ReactNode } from 'react';
 
 /**
  * Stage N1 · 核心三页（项目跟进 / 知识记忆 / 伙伴 BOT）共享类型契约（冻结基线 v1）。
@@ -563,5 +563,11 @@ export interface StageN1ShellProps {
   knowledgeClient: KnowledgeApiClient;
   botClient: BotPageApiClient;
   openSession: (hostSessionId: string) => void;
-  initialTab?: 'project' | 'knowledge' | 'bot';
+  initialTab?: 'project' | 'knowledge' | 'bot' | 'evolution' | 'settings';
+  /** 5 页壳：系统进化页节点（由外层装配真实 EvolutionPage） */
+  evolutionPage?: ReactNode;
+  /** 5 页壳：设置页节点（由外层装配真实 SettingsPage 与本体收纳设置） */
+  settingsPage?: ReactNode;
+  /** 彩蛋入口：点击面板内 SuperFish 品牌标识唤醒本体主页 */
+  onOpenSelfHome?: () => void;
 }

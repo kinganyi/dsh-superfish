@@ -384,7 +384,18 @@ export class N1KnowledgeService extends VaultFullService implements KnowledgeApi
         pendingCheck: pending,
         tags: memoryTags,
         readerRef: `mem:${memory.entryId}`,
-        meta: { tags: memoryTags, relCount: 0 },
+        sourceRefs: (memory.sourceRefs ?? [])
+          .map((r: unknown) => parseSourceRef(r))
+          .filter((r: { kind: string; id: string } | null): r is { kind: string; id: string } => r !== null)
+          .map((r: { kind: string; id: string }) => (r.kind === 'vault_doc' || r.kind === 'doc') ? `doc:${r.id}` : `${r.kind}:${r.id}`),
+        meta: {
+          tags: memoryTags,
+          relCount: 0,
+          sourceRefs: (memory.sourceRefs ?? [])
+            .map((r: unknown) => parseSourceRef(r))
+            .filter((r: { kind: string; id: string } | null): r is { kind: string; id: string } => r !== null)
+            .map((r: { kind: string; id: string }) => (r.kind === 'vault_doc' || r.kind === 'doc') ? `doc:${r.id}` : `${r.kind}:${r.id}`),
+        },
       });
     }
 

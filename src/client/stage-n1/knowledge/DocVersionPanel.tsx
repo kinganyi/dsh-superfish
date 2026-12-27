@@ -260,8 +260,13 @@ export function DocVersionPanel(props: DocVersionPanelProps): ReactElement {
         }
         throw new Error(errorText(body, response.status));
       }
-      const data = (body?.data ?? {}) as { newVersion?: number };
-      setM12Success(`已恢复生成新版本 v${data.newVersion}`);
+      const data = (body?.data ?? {}) as { newVersion?: number; versionCreated?: boolean; aiVisible?: boolean };
+      const visNote = data.aiVisible === false ? '（已确保 AI 不可见）' : '';
+      setM12Success(
+        data.versionCreated === false
+          ? `目标版本内容与当前一致，未新增版本（当前 v${data.newVersion}）${visNote}`
+          : `已恢复生成新版本 v${data.newVersion}${visNote}`,
+      );
       setM12Confirm(false);
       if (typeof data.newVersion === 'number') setM12Selected(String(data.newVersion));
       props.onRestored?.();
