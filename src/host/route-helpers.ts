@@ -205,6 +205,8 @@ export interface PanelRouteDeps {
   readonly dataDir?: string;
   /** W24-W2C: memory DB handle for the unified truth projection service (truth_objects lives in memory.sqlite). */
   readonly memoryDb?: SqlDatabase;
+  /** W24-W2-B: one shared budget reservation ledger (capability gateway + capability governance route). */
+  readonly w24BudgetReservations?: import("../app/capabilities/budget-reservation.ts").BudgetReservationLedger;
   /** Wave 2 W1-C: host-wired N1 execution bridge ports (ACP adapter). Never sourced from an HTTP body. */
   readonly n1Execution?: import("../app/orchestration/n1-execution-bridge.ts").N1ExecutionBridgePorts;
   /** Wave 2 W1-D: host-wired sample-3 production ports (evaluated per /v3 request; never an HTTP body). */

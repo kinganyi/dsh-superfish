@@ -493,7 +493,7 @@ function getW24GovRuntime(deps: PanelRouteDeps): W24GovRuntime {
       }
     },
   });
-  const budgetReservations = new BudgetReservationLedger();
+  const budgetReservations = deps.w24BudgetReservations ?? new BudgetReservationLedger();
   const capabilityHandler = createW24CapabilityRouteHandler({ describer, budgetReservations });
 
   let forwardHandler: W24GovRuntime["forwardHandler"] = null;

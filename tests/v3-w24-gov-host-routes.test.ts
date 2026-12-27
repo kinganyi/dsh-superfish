@@ -12,6 +12,7 @@ import { SqliteStorage } from "../src/storage/sqlite-storage.ts";
 import { ensureMigrations } from "../src/storage/migrator.ts";
 import { SuperfishEngine } from "../src/domain/engine.ts";
 import { EffectsOutbox } from "../src/app/effects-outbox.ts";
+import { BudgetReservationLedger } from "../src/app/capabilities/budget-reservation.ts";
 import {
   createPanelRequestHandler,
   DEFAULT_PANEL_API_PREFIX,
@@ -147,7 +148,8 @@ describe("W24-M2 host routes — production panel dispatch mounts all five route
 
   it("budget reservation read + owner probe endpoints are mounted and gate writes", async () => {
     const fixture = openHost();
-    const handler = handlerFor(fixture);
+    const ledger = new BudgetReservationLedger();
+    const handler = handlerFor(fixture, { w24BudgetReservations: ledger });
 
     const before = await call(handler, "GET", `${CAP_BASE}/budget-reservations`);
     expect(before.status).toBe(200);
@@ -164,6 +166,8 @@ describe("W24-M2 host routes — production panel dispatch mounts all five route
     expect(probe.status).toBe(200);
     expect(probe.body.data.claim.ok).toBe(true);
     expect(probe.body.data.snapshot.pools[0].poolId).toBe("demo");
+    // The same ledger instance is the host-injected one (shared with the capability gateway).
+    expect(ledger.snapshot().pools[0]?.poolId).toBe("demo");
   });
 
   it("POST /v3/w24-forward/deliver and GET /receipts/:id are mounted; receipt is real and idempotent", async () => {

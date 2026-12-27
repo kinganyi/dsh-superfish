@@ -55,6 +55,7 @@ import { CompanionChangeLedgerService } from "../app/companion-change-ledger-ser
 import { CompanionCapabilityRegistryStore } from "../storage/companion-capability-registry-store.ts";
 import { CompanionToolCapabilitiesService } from "../app/companion-tool-capabilities-service.ts";
 import { CompanionCapabilityGateway } from "../app/companion-capability-gateway.ts";
+import { BudgetReservationLedger } from "../app/capabilities/budget-reservation.ts";
 import { CompanionCapabilityGrantStore } from "../storage/companion-capability-grant-store.ts";
 import { CompanionCapabilityGrantRequestStore } from "../storage/companion-capability-grant-request-store.ts";
 import { CompanionCapabilityGrantRequestService } from "../app/companion-capability-grant-request-service.ts";
@@ -2839,6 +2840,8 @@ function bootRuntime(
   // A damaged optional journal must not take down project and memory management.
   let home: HomeService | undefined;
   let companionV2Runtime: CompanionV2HostRuntime | undefined;
+  // W24-W2-B: one ledger shared by the capability gateway and the owner capability governance route.
+  const w24BudgetReservations = new BudgetReservationLedger();
   let companionSummaryAutoTimer: ReturnType<typeof setInterval> | null = null;
   let companionSummaryAutoTickAbort: AbortController | null = null;
   let companionCapabilityTicketTimer: ReturnType<typeof setInterval> | null = null;
@@ -2985,6 +2988,7 @@ function bootRuntime(
           registryStore: capabilityRegistry,
           grantsStore: capabilityGrantStore,
           invocationsStore: capabilityInvocationsStore,
+          budgetReservations: w24BudgetReservations,
           handlers: {
             [COMPANION_BUILTIN_SYSTEM_STATUS_STABLE_KEY]: readCompanionBuiltinSystemStatus,
           },
@@ -3517,6 +3521,7 @@ function bootRuntime(
     allowUnauthenticatedLocalOwner,
     controlDb: storage.controlDb,
     memoryDb: storage.memoryDb,
+    w24BudgetReservations,
     dataDir,
     n1Execution: wave2Execution.n1Execution,
     sample3Ports: wave2Sample3Ports,
