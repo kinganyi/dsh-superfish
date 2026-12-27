@@ -1,11 +1,13 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { StageN1KnowledgePageProps } from '../../../shared/stage-n1-contracts.ts';
+import type { N1KnowledgeGraphPayloadV3 } from '../../../shared/knowledge-graph-v3-contract.ts';
 import { Corpus } from './Corpus.tsx';
-import { Graph } from './Graph.tsx';
+import { Graph, INITIAL_GRAPH_VIEW, type GraphViewState } from './Graph.tsx';
+import { loadKnowledgeGraph } from './graph-data.ts';
 import type { Side } from './layout.ts';
 import { Reader } from './Reader.tsx';
 import { knowledgeCss } from './styles.ts';
-import { Icon, ReadState, useRead } from './ui.tsx';
+import { Icon, ReadState } from './ui.tsx';
 
 type Reading = { side?: Side; id?: string };
 type ViewMode = 'graph' | 'reader' | 'corpus';
@@ -20,8 +22,25 @@ export function KnowledgePage(props: StageN1KnowledgePageProps) {
   const [locked, setLocked] = useState(false);
   const [message, setMessage] = useState('');
   const search = useRef<HTMLInputElement>(null);
-  const requestGraph = useCallback(() => client.getKnowledgeGraph(), [client]);
-  const graph = useRead(requestGraph);
+  const [graphView, setGraphView] = useState<GraphViewState>(INITIAL_GRAPH_VIEW);
+  const [graphData, setGraphData] = useState<N1KnowledgeGraphPayloadV3>();
+  const [graphFailed, setGraphFailed] = useState(false);
+  const [graphRevision, setGraphRevision] = useState(0);
+
+  // 左右 depth/focus 是页面级状态：切到查阅/语料再回来不丢；变化时带上参数重新取图谱。
+  useEffect(() => {
+    let active = true;
+    setGraphFailed(false);
+    loadKnowledgeGraph({
+      kDepth: graphView.knowledge.depth, mDepth: graphView.memory.depth,
+      kFocus: graphView.knowledge.focusId, mFocus: graphView.memory.focusId,
+      maxPerSide: 600,
+    }, client).then(data => { if (active) setGraphData(data); })
+      .catch(() => { if (active) setGraphFailed(true); });
+    return () => { active = false; };
+  }, [client, graphView.knowledge.depth, graphView.memory.depth, graphView.knowledge.focusId, graphView.memory.focusId, graphRevision]);
+
+  const graph = { data: graphData, failed: graphFailed, retry: () => setGraphRevision(n => n + 1) };
   const waiting = graph.data?.nodes.filter(n => n.side === 'memory' && n.pendingCheck) ?? [];
 
   useEffect(() => {
@@ -78,8 +97,9 @@ export function KnowledgePage(props: StageN1KnowledgePageProps) {
     {mode === 'corpus' ? <Corpus client={client} openSession={props.openSession} />
       : mode === 'reader' ? <Reader {...props} key={query.trim()} initialSide={reading?.side} initialId={reading?.id} query={query.trim()}
         locked={locked} onLock={setLocked} onLocate={locate} onChange={changed} />
-        : graph.data ? <Graph key={String(pending)} graph={graph.data} client={client} selected={selected} pending={pending}
-          locked={locked} onLock={setLocked} onSelect={setSelected} onRead={read} onReviewed={changed} onClearPending={() => showGraph()} />
+        : graph.data ? <Graph graph={graph.data} client={client} selected={selected} pending={pending}
+          locked={locked} onLock={setLocked} onSelect={setSelected} onRead={read} onReviewed={changed} onClearPending={() => showGraph()}
+          view={graphView} onViewChange={setGraphView} />
           : <ReadState label="图谱" {...graph} />}
   </section>;
 }

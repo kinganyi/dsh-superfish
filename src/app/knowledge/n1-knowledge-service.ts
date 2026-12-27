@@ -14,6 +14,17 @@ import { N1KnowledgeError, conflict, unwrap } from './knowledge-common.ts';
 export { N1KnowledgeError } from './knowledge-common.ts';
 import { readCorpusTextSafe } from "../../domain/redact.ts";
 import type { DomainResult } from "../../domain/types.ts";
+import { dirname, join } from 'node:path';
+import { openSqlite, type SqlDatabase } from '../../storage/sqlite-engine.ts';
+import { databaseFile } from './knowledge-tree.ts';
+import {
+  clampGraphMaxPerSide,
+  normalizeGraphDepth,
+  type GraphQueryParams,
+  type KnowledgeGraphEdgeV3,
+  type KnowledgeGraphNodeV3,
+  type N1KnowledgeGraphPayloadV3,
+} from '../../shared/knowledge-graph-v3-contract.ts';
 
 type ReaderSide = "knowledge" | "memory";
 type ServiceAttribution = {
@@ -110,6 +121,104 @@ function kindLabel(kind: string): string {
   return labels[kind] ?? (kind || "记忆");
 }
 
+function parseTagList(raw: unknown): string[] {
+  try {
+    const value = JSON.parse(String(raw ?? '[]'));
+    return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string').map((item) => item.trim()).filter(Boolean) : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * 多源 BFS：每个连通分量取度数最高的代表节点做种子（同度取 id 字典序最小），
+ * 从所有种子同时出发做 BFS。孤立节点自成种子 → distance 0 → layer 1。
+ * 返回 id → 0-based hop（真实最短跳数，不截断到 3）。
+ */
+export function multiSourceBfsDistances(
+  ids: readonly string[],
+  adjacency: ReadonlyMap<string, ReadonlySet<string>>,
+): Map<string, number> {
+  const idSet = new Set(ids);
+  const seen = new Set<string>();
+  const seeds: string[] = [];
+  for (const start of ids) {
+    if (seen.has(start)) continue;
+    const component: string[] = [];
+    const stack: string[] = [start];
+    seen.add(start);
+    while (stack.length > 0) {
+      const cur = stack.pop()!;
+      component.push(cur);
+      for (const next of adjacency.get(cur) ?? []) {
+        if (idSet.has(next) && !seen.has(next)) { seen.add(next); stack.push(next); }
+      }
+    }
+    let seed = component[0]!;
+    let best = -1;
+    for (const id of component) {
+      const degree = adjacency.get(id)?.size ?? 0;
+      if (degree > best || (degree === best && id < seed)) { best = degree; seed = id; }
+    }
+    seeds.push(seed);
+  }
+  const distance = new Map<string, number>();
+  const queue: string[] = [];
+  for (const seed of seeds) {
+    if (!distance.has(seed)) { distance.set(seed, 0); queue.push(seed); }
+  }
+  let head = 0;
+  while (head < queue.length) {
+    const cur = queue[head++]!;
+    const nextDistance = distance.get(cur)! + 1;
+    for (const next of adjacency.get(cur) ?? []) {
+      if (idSet.has(next) && !distance.has(next)) { distance.set(next, nextDistance); queue.push(next); }
+    }
+  }
+  return distance;
+}
+
+/** 单源 BFS（聚焦子图）：从 focus 出发，只返回可达节点的距离。 */
+export function bfsDistancesFrom(
+  ids: readonly string[],
+  adjacency: ReadonlyMap<string, ReadonlySet<string>>,
+  seeds: readonly string[],
+): Map<string, number> {
+  const idSet = new Set(ids);
+  const distance = new Map<string, number>();
+  const queue: string[] = [];
+  for (const seed of seeds) {
+    if (idSet.has(seed) && !distance.has(seed)) { distance.set(seed, 0); queue.push(seed); }
+  }
+  let head = 0;
+  while (head < queue.length) {
+    const cur = queue[head++]!;
+    const nextDistance = distance.get(cur)! + 1;
+    for (const next of adjacency.get(cur) ?? []) {
+      if (idSet.has(next) && !distance.has(next)) { distance.set(next, nextDistance); queue.push(next); }
+    }
+  }
+  return distance;
+}
+
+function layerOfDistance(distance: number): 1 | 2 | 3 {
+  return Math.min(3, distance + 1) as 1 | 2 | 3;
+}
+
+function histogramOf(nodes: readonly KnowledgeGraphNodeV3[]): Record<string, number> {
+  const histogram: Record<string, number> = { '1': 0, '2': 0, '3': 0 };
+  for (const node of nodes) histogram[String(node.layer)] = (histogram[String(node.layer)] ?? 0) + 1;
+  return histogram;
+}
+
+function resolveGraphFocus(raw: string, ids: ReadonlySet<string>): string | null {
+  if (ids.has(raw)) return raw;
+  for (const prefix of ['doc:', 'memory:', 'skill:', 'folder:', 'proposal:']) {
+    if (ids.has(prefix + raw)) return prefix + raw;
+  }
+  return null;
+}
+
 export class N1KnowledgeService extends VaultFullService implements KnowledgeApiClient {
   private readonly corpus = new CorpusExplorerService(this.engine, this.controlDb, this.extras);
   getCorpusFacets(input?: N1CorpusQuery) { return this.corpus.getCorpusFacets(input); }
@@ -134,37 +243,41 @@ export class N1KnowledgeService extends VaultFullService implements KnowledgeApi
     return unwrap(this.engine.listFunctions());
   }
 
-  private graphRaw() {
-    return unwrap(this.engine.getDualBrainGraph({ humanDepth: "all", aiDepth: "all", maxNodesPerSide: 80 }));
+  private graphRaw(maxNodesPerSide = 500) {
+    return unwrap(this.engine.getDualBrainGraph({ humanDepth: "all", aiDepth: "all", maxNodesPerSide }));
   }
 
-  private docNodeMap(raw: ReturnType<N1KnowledgeService["graphRaw"]>): Map<string, { hop: 1 | 2 | 3; groupKey: string; tags: string[] }> {
-    const out = new Map<string, { hop: 1 | 2 | 3; groupKey: string; tags: string[] }>();
-    for (const node of raw.human.nodes) {
-      out.set(node.id, {
-        hop: node.hop === 2 || node.hop === 3 ? node.hop : 1,
-        groupKey: node.groupKey || "未分类",
-        tags: asStringArray(node.meta.tags),
-      });
+  /** 只读打开同目录 memory.sqlite 的原始关系表（vault_link / mem_links）与全部 active 记忆。 */
+  private readMemoryGraphSnapshot(): {
+    vaultLinks: Array<{ id: string; from: string; to: string }>;
+    memLinks: Array<{ id: string; from: string; to: string; rel: string; weight: number }>;
+    memories: Array<{ entryId: string; scopeKind: string; scopeId: string; kind: string; title: string; bodyHead: string; tags: string[] }>;
+  } | null {
+    const file = databaseFile(this.controlDb);
+    if (!file) return null;
+    let db: SqlDatabase | undefined;
+    try {
+      db = openSqlite(join(dirname(file), 'memory.sqlite'), { readOnly: true });
+      const vaultLinks = (db.prepare(`SELECT l.link_id AS link_id, l.doc_id AS doc_id, l.resolved_doc_id AS to_id
+          FROM vault_link l JOIN vault_doc d ON d.doc_id = l.doc_id
+          JOIN vault_version v ON v.version_id = l.version_id AND v.version = d.current_version
+          WHERE l.resolution = 'resolved' AND l.resolved_doc_id IS NOT NULL`).all() as Array<Record<string, unknown>>)
+        .map((row) => ({ id: String(row.link_id), from: String(row.doc_id), to: String(row.to_id) }));
+      const memLinks = (db.prepare('SELECT link_id, from_entry_id, to_entry_id, rel, weight FROM mem_links').all() as Array<Record<string, unknown>>)
+        .map((row) => ({ id: String(row.link_id), from: String(row.from_entry_id), to: String(row.to_entry_id), rel: String(row.rel ?? ''), weight: Number(row.weight ?? 1) }));
+      const memories = (db.prepare(`SELECT entry_id, scope_kind, scope_id, kind, title, substr(body, 1, 400) AS body_head, tags_json, updated_at
+          FROM mem_entries WHERE status = 'active' ORDER BY updated_at DESC, entry_id`).all() as Array<Record<string, unknown>>)
+        .map((row) => ({ entryId: String(row.entry_id), scopeKind: String(row.scope_kind), scopeId: String(row.scope_id), kind: String(row.kind),
+          title: String(row.title ?? ''), bodyHead: String(row.body_head ?? ''), tags: parseTagList(row.tags_json) }));
+      return { vaultLinks, memLinks, memories };
+    } catch {
+      return null;
+    } finally {
+      try { db?.close(); } catch { /* best effort */ }
     }
-    return out;
   }
 
-  private aiNodeMap(raw: ReturnType<N1KnowledgeService["graphRaw"]>): Map<string, { hop: 1 | 2 | 3; groupKey: string; tags: string[]; pending: boolean }> {
-    const out = new Map<string, { hop: 1 | 2 | 3; groupKey: string; tags: string[]; pending: boolean }>();
-    for (const node of raw.ai.nodes) {
-      const status = clean(node.meta.status).toLowerCase();
-      out.set(node.id, {
-        hop: node.hop === 2 || node.hop === 3 ? node.hop : 1,
-        groupKey: node.groupKey || "记忆",
-        tags: asStringArray(node.meta.tags),
-        pending: ["pending", "pending_check", "pending_review", "proposed", "review"].includes(status),
-      });
-    }
-    return out;
-  }
-
-  private graphFolderNodes(docs: readonly { readonly relPath: string; readonly title: string; readonly docId: string }[]): N1GraphNode[] {
+  private graphFolderNodes(docs: readonly { readonly relPath: string; readonly title: string; readonly docId: string }[]): KnowledgeGraphNodeV3[] {
     const paths = folderPathSet(docs.map((doc) => doc.relPath));
     return paths.map((path) => {
       const title = path.split("/").at(-1) ?? path;
@@ -177,60 +290,121 @@ export class N1KnowledgeService extends VaultFullService implements KnowledgeApi
         subtitle: safe(path, 120),
         preview: safe(path),
         layer: 1,
+        distance: 0,
+        degree: 0,
+        group: path.split("/")[0] ?? path,
+        weight: 0,
         clusterKey: path.split("/")[0] ?? path,
         pendingCheck: false,
         tags: [],
         readerRef: firstDoc ? `doc:${firstDoc.docId}` : `folder:${path}`,
-      } satisfies N1GraphNode;
+        meta: { tags: [], path, relCount: 0 },
+      } satisfies KnowledgeGraphNodeV3;
     });
   }
 
-  async getKnowledgeGraph(): Promise<N1KnowledgeGraphPayload> {
+  async getKnowledgeGraphV3(query: GraphQueryParams = {}): Promise<N1KnowledgeGraphPayloadV3> {
+    const kDepth = normalizeGraphDepth(query.kDepth, "all");
+    const mDepth = normalizeGraphDepth(query.mDepth, "all");
+    const kFocus = clean(query.kFocus) || null;
+    const mFocus = clean(query.mFocus) || null;
+    const maxPerSide = clampGraphMaxPerSide(query.maxPerSide);
+
     const docs = this.listDocs();
     const memories = this.listMemories();
     const functions = this.listFunctions();
-    const raw = this.graphRaw();
-    const docMeta = this.docNodeMap(raw);
-    const aiMeta = this.aiNodeMap(raw);
-    const nodes: N1GraphNode[] = [];
+    const proposals = this.listPendingAdmissionProposals();
+    const raw = this.graphRaw(500);
+    const snapshot = this.readMemoryGraphSnapshot();
 
+    const rawDocById = new Map(raw.human.nodes.map((node) => [node.id, node] as const));
+    const rawAiById = new Map(raw.ai.nodes.map((node) => [node.id, node] as const));
+    const functionIds = new Set(functions.map((fn) => fn.functionId));
+
+    // ── 节点全集（不受 depth / maxPerSide 影响；后面统一做多源 BFS 与截断）──
+    const docNodes: KnowledgeGraphNodeV3[] = [];
     for (const doc of docs) {
-      const meta = docMeta.get(doc.docId) ?? { hop: 1 as const, groupKey: doc.category || directoryOf(doc.relPath), tags: asStringArray(doc.tags) };
+      const meta = rawDocById.get(doc.docId);
       const detail = unwrap(this.engine.getVaultDocDetail(doc.docId));
-      nodes.push({
+      const clusterKey = meta?.groupKey || doc.category || directoryOf(doc.relPath);
+      const docTags = [...new Set([...asStringArray(doc.tags), ...asStringArray(meta?.meta.tags)])];
+      docNodes.push({
         id: `doc:${doc.docId}`,
         side: "knowledge",
         kind: "doc",
         title: safe(doc.title, 120),
         subtitle: safe(doc.category || doc.relPath, 120),
         preview: safe(cleanPreviewText(detail.body || doc.analysisSummary || doc.title, doc.title)),
-        layer: meta.hop,
-        clusterKey: meta.groupKey || directoryOf(doc.relPath),
+        layer: 1,
+        distance: 0,
+        degree: 0,
+        group: clusterKey,
+        weight: 0,
+        clusterKey,
         pendingCheck: false,
-        tags: [...new Set([...asStringArray(doc.tags), ...meta.tags])],
+        tags: docTags,
         readerRef: `doc:${doc.docId}`,
+        meta: { tags: docTags, path: doc.relPath, relCount: 0 },
       });
     }
-    nodes.push(...this.graphFolderNodes(docs));
+    const folderNodes = this.graphFolderNodes(docs);
 
+    const memoryNodes: KnowledgeGraphNodeV3[] = [];
     for (const memory of memories) {
-      const meta = aiMeta.get(memory.entryId) ?? { hop: 1 as const, groupKey: `${memory.scopeKind}:${memory.scopeId}`, tags: [...memory.tags], pending: ["pending", "proposed", "review"].includes(memory.status) };
-      nodes.push({
+      const meta = rawAiById.get(memory.entryId);
+      const status = clean(meta?.meta.status).toLowerCase();
+      const pending = ["pending", "pending_check", "pending_review", "proposed", "review"].includes(status)
+        || ["pending", "proposed", "review"].includes(memory.status);
+      const clusterKey = meta?.groupKey || `${memory.scopeKind}:${memory.scopeId}`;
+      const memoryTags = [...new Set([...asStringArray(memory.tags), kindLabel(memory.kind)])];
+      memoryNodes.push({
         id: `memory:${memory.entryId}`,
         side: "memory",
         kind: "memory",
         title: safe(memory.title, 120),
         subtitle: safe(`${kindLabel(memory.kind)} · ${memory.scopeDisplayName}`, 120),
         preview: safe(memory.body),
-        layer: meta.hop,
-        clusterKey: meta.groupKey,
-        pendingCheck: meta.pending,
-        tags: [...new Set([...asStringArray(memory.tags), kindLabel(memory.kind)])],
+        layer: 1,
+        distance: 0,
+        degree: 0,
+        group: clusterKey,
+        weight: 0,
+        clusterKey,
+        pendingCheck: pending,
+        tags: memoryTags,
         readerRef: `mem:${memory.entryId}`,
+        meta: { tags: memoryTags, relCount: 0 },
       });
     }
-    for (const proposal of this.listPendingAdmissionProposals()) {
-      nodes.push({
+
+    // listMemories 单次上限 200：从同目录 memory.sqlite 只读补齐其余 active 记忆（只补缺，不改写）。
+    const knownMemoryIds = new Set(memories.map((memory) => memory.entryId));
+    for (const row of snapshot?.memories ?? []) {
+      if (knownMemoryIds.has(row.entryId)) continue;
+      const clusterKey = `${row.scopeKind}:${row.scopeId}`;
+      const rowTags = [...new Set([...row.tags, kindLabel(row.kind)])];
+      memoryNodes.push({
+        id: `memory:${row.entryId}`,
+        side: "memory",
+        kind: "memory",
+        title: safe(row.title, 120),
+        subtitle: safe(`${kindLabel(row.kind)} · ${row.scopeKind}`, 120),
+        preview: safe(cleanPreviewText(row.bodyHead, row.title)),
+        layer: 1,
+        distance: 0,
+        degree: 0,
+        group: clusterKey,
+        weight: 0,
+        clusterKey,
+        pendingCheck: false,
+        tags: rowTags,
+        readerRef: `mem:${row.entryId}`,
+        meta: { tags: rowTags, relCount: 0 },
+      });
+    }
+
+    for (const proposal of proposals) {
+      memoryNodes.push({
         id: `proposal:${proposal.proposalId}`,
         side: "memory",
         kind: "memory",
@@ -238,60 +412,211 @@ export class N1KnowledgeService extends VaultFullService implements KnowledgeApi
         subtitle: "摘录 · 待核对",
         preview: cleanPreviewText(proposal.body, proposal.title),
         layer: 1,
+        distance: 0,
+        degree: 0,
+        group: proposal.scopeId || "admission:pending",
+        weight: 0,
         clusterKey: proposal.scopeId || "admission:pending",
         pendingCheck: true,
         tags: ["待核对", ...(proposal.tags ?? [])],
         readerRef: `adm:${proposal.proposalId}`,
+        meta: { tags: ["待核对", ...(proposal.tags ?? [])], relCount: 0 },
       });
     }
+
     for (const skill of functions) {
-      const meta = aiMeta.get(skill.functionId) ?? { hop: 1 as const, groupKey: skill.slug || "职能", tags: [], pending: false };
-      nodes.push({
+      const meta = rawAiById.get(skill.functionId);
+      const clusterKey = meta?.groupKey || skill.slug || "职能";
+      memoryNodes.push({
         id: `skill:${skill.functionId}`,
         side: "memory",
         kind: "skill",
         title: safe(skill.name, 120),
         subtitle: safe(`${skill.level} · ${skill.status}`, 120),
         preview: safe(skill.summary),
-        layer: meta.hop,
-        clusterKey: meta.groupKey,
+        layer: 1,
+        distance: 0,
+        degree: 0,
+        group: clusterKey,
+        weight: 0,
+        clusterKey,
         pendingCheck: false,
         tags: [skill.level, skill.status],
         readerRef: `skill:${skill.functionId}`,
+        meta: { tags: [skill.level, skill.status], relCount: 0 },
       });
     }
 
-    const edges: N1GraphEdge[] = [];
+    // ── 真实关系边：优先原始链接表（全量），再用 store 已返回的 links 补齐 function 关系 ──
+    const knowledgeNodeIds = new Set<string>([...docNodes.map((node) => node.id), ...folderNodes.map((node) => node.id)]);
+    const memoryNodeIds = new Set<string>(memoryNodes.map((node) => node.id));
+    const knowledgeEdges: KnowledgeGraphEdgeV3[] = [];
+    const memoryEdges: KnowledgeGraphEdgeV3[] = [];
+    const seenKnowledgePair = new Set<string>();
+    const seenMemoryKey = new Set<string>();
+
+    const addKnowledgeEdge = (edge: KnowledgeGraphEdgeV3): void => {
+      if (edge.from === edge.to || !knowledgeNodeIds.has(edge.from) || !knowledgeNodeIds.has(edge.to)) return;
+      const key = `${edge.from}\0${edge.to}`;
+      if (seenKnowledgePair.has(key)) return;
+      seenKnowledgePair.add(key);
+      knowledgeEdges.push(edge);
+    };
+    for (const link of snapshot?.vaultLinks ?? []) {
+      addKnowledgeEdge({ id: `knowledge:${link.id}`, side: "knowledge", from: `doc:${link.from}`, to: `doc:${link.to}`, rel: "wikilink", weight: 1, dashed: false });
+    }
     for (const edge of raw.human.edges) {
-      edges.push({ id: `knowledge:${edge.id}`, side: "knowledge", from: `doc:${edge.from}`, to: `doc:${edge.to}` });
+      addKnowledgeEdge({ id: `knowledge:${edge.id}`, side: "knowledge", from: `doc:${edge.from}`, to: `doc:${edge.to}`,
+        rel: edge.rel || "wikilink", weight: edge.weight ?? 1, dashed: edge.dashed ?? false });
+    }
+
+    const addMemoryEdge = (edge: KnowledgeGraphEdgeV3): void => {
+      if (edge.from === edge.to || !memoryNodeIds.has(edge.from) || !memoryNodeIds.has(edge.to)) return;
+      const key = `${edge.from}\0${edge.to}\0${edge.rel ?? ""}`;
+      if (seenMemoryKey.has(key)) return;
+      seenMemoryKey.add(key);
+      memoryEdges.push(edge);
+    };
+    for (const link of snapshot?.memLinks ?? []) {
+      addMemoryEdge({ id: `memory:${link.id}`, side: "memory", from: `memory:${link.from}`, to: `memory:${link.to}`,
+        rel: link.rel || "related", weight: Number.isFinite(link.weight) ? link.weight : 1, dashed: false });
     }
     for (const edge of raw.ai.edges) {
-      const kindFor = (id: string): string => {
-        if (functions.some((fn) => fn.functionId === id)) return "skill";
-        return "memory";
-      };
-      edges.push({
-        id: `memory:${edge.id}`,
-        side: "memory",
-        from: `${kindFor(edge.from)}:${edge.from}`,
-        to: `${kindFor(edge.to)}:${edge.to}`,
-      });
+      const from = functionIds.has(edge.from) ? `skill:${edge.from}` : `memory:${edge.from}`;
+      const to = functionIds.has(edge.to) ? `skill:${edge.to}` : `memory:${edge.to}`;
+      addMemoryEdge({ id: `memory:${edge.id}`, side: "memory", from, to, rel: edge.rel || "related",
+        weight: edge.weight ?? 1, dashed: edge.dashed ?? false });
     }
-    for (const folder of nodes.filter((node) => node.kind === "folder")) {
-      const folderPath = folder.id.slice("folder:".length);
-      for (const doc of docs.filter((item) => item.relPath.replace(/\\/g, "/").startsWith(`${folderPath}/`))) {
-        edges.push({ id: `folder:${folderPath}:${doc.docId}`, side: "knowledge", from: folder.id, to: `doc:${doc.docId}` });
+
+    const adjacencyOf = (edges: readonly KnowledgeGraphEdgeV3[]): Map<string, Set<string>> => {
+      const adjacency = new Map<string, Set<string>>();
+      for (const edge of edges) {
+        if (!adjacency.has(edge.from)) adjacency.set(edge.from, new Set());
+        if (!adjacency.has(edge.to)) adjacency.set(edge.to, new Set());
+        adjacency.get(edge.from)!.add(edge.to);
+        adjacency.get(edge.to)!.add(edge.from);
+      }
+      return adjacency;
+    };
+    const knowledgeAdj = adjacencyOf(knowledgeEdges);
+    const memoryAdj = adjacencyOf(memoryEdges);
+
+    // ── 多源 BFS 层深（无 focus：每个连通分量取度数最高的代表做种子；有 focus：单源 BFS）──
+    const docIds = docNodes.map((node) => node.id);
+    let knowledgeDistance: Map<string, number>;
+    if (kFocus) {
+      const focus = resolveGraphFocus(kFocus, knowledgeNodeIds);
+      if (focus && focus.startsWith("folder:")) {
+        const focusPath = focus.slice("folder:".length);
+        const seeds = docs.filter((doc) => doc.relPath.replace(/\\/g, "/").startsWith(`${focusPath}/`)).map((doc) => `doc:${doc.docId}`);
+        knowledgeDistance = bfsDistancesFrom(docIds, knowledgeAdj, seeds);
+        knowledgeDistance.set(focus, 0);
+      } else if (focus) {
+        knowledgeDistance = bfsDistancesFrom(docIds, knowledgeAdj, [focus]);
+      } else {
+        knowledgeDistance = multiSourceBfsDistances(docIds, knowledgeAdj);
+      }
+    } else {
+      knowledgeDistance = multiSourceBfsDistances(docIds, knowledgeAdj);
+    }
+
+    const memoryIds = memoryNodes.map((node) => node.id);
+    const memoryFocus = mFocus ? resolveGraphFocus(mFocus, memoryNodeIds) : null;
+    const memoryDistance = memoryFocus
+      ? bfsDistancesFrom(memoryIds, memoryAdj, [memoryFocus])
+      : multiSourceBfsDistances(memoryIds, memoryAdj);
+
+    const reachedDocs = docNodes.filter((node) => knowledgeDistance.has(node.id));
+    for (const node of reachedDocs) {
+      const distance = knowledgeDistance.get(node.id)!;
+      node.distance = distance;
+      node.layer = layerOfDistance(distance);
+      node.degree = knowledgeAdj.get(node.id)?.size ?? 0;
+      node.weight = node.degree;
+      if (node.meta) node.meta.relCount = node.degree;
+    }
+    const reachedFolders: KnowledgeGraphNodeV3[] = [];
+    for (const folder of folderNodes) {
+      const path = folder.id.slice("folder:".length);
+      const children = reachedDocs.filter((doc) => (doc.meta?.path ?? "").replace(/\\/g, "/").startsWith(`${path}/`));
+      if (!children.length) {
+        if (kFocus && (kFocus === folder.id || `folder:${kFocus}` === folder.id)) {
+          folder.distance = 0; folder.layer = 1; reachedFolders.push(folder);
+        }
+        continue;
+      }
+      folder.distance = Math.min(...children.map((doc) => doc.distance));
+      folder.layer = Math.min(...children.map((doc) => doc.layer)) as 1 | 2 | 3;
+      folder.degree = children.length;
+      folder.weight = children.length;
+      if (folder.meta) folder.meta.relCount = children.length;
+      reachedFolders.push(folder);
+    }
+
+    const reachedMemory = memoryNodes.filter((node) => memoryDistance.has(node.id));
+    for (const node of reachedMemory) {
+      const distance = memoryDistance.get(node.id)!;
+      node.distance = distance;
+      node.layer = layerOfDistance(distance);
+      node.degree = memoryAdj.get(node.id)?.size ?? 0;
+      node.weight = node.degree;
+      if (node.meta) node.meta.relCount = node.degree;
+    }
+
+    // ── layer <= depth 累积过滤（两侧独立）──
+    const byLayerThenDegree = (a: KnowledgeGraphNodeV3, b: KnowledgeGraphNodeV3): number =>
+      a.layer - b.layer || b.degree - a.degree || a.id.localeCompare(b.id);
+    let shownKnowledge = [...reachedDocs, ...reachedFolders]
+      .filter((node) => kDepth === "all" || node.layer <= kDepth)
+      .sort(byLayerThenDegree);
+    let shownMemory = reachedMemory
+      .filter((node) => mDepth === "all" || node.layer <= mDepth)
+      .sort(byLayerThenDegree);
+
+    const truncatedKnowledge = shownKnowledge.length > maxPerSide;
+    const truncatedMemory = shownMemory.length > maxPerSide;
+    if (truncatedKnowledge) shownKnowledge = shownKnowledge.slice(0, maxPerSide);
+    if (truncatedMemory) shownMemory = shownMemory.slice(0, maxPerSide);
+
+    const finalKnowledgeIds = new Set(shownKnowledge.map((node) => node.id));
+    const finalMemoryIds = new Set(shownMemory.map((node) => node.id));
+    const outKnowledgeEdges = knowledgeEdges.filter((edge) => finalKnowledgeIds.has(edge.from) && finalKnowledgeIds.has(edge.to));
+    const outMemoryEdges = memoryEdges.filter((edge) => finalMemoryIds.has(edge.from) && finalMemoryIds.has(edge.to));
+
+    // 目录 → 子文档的层级边（显示用，不参与 BFS 层深）。
+    for (const folder of shownKnowledge) {
+      if (folder.kind !== "folder") continue;
+      const path = folder.id.slice("folder:".length);
+      for (const doc of docs) {
+        const docId = `doc:${doc.docId}`;
+        if (finalKnowledgeIds.has(docId) && doc.relPath.replace(/\\/g, "/").startsWith(`${path}/`)) {
+          outKnowledgeEdges.push({ id: `folder:${path}:${doc.docId}`, side: "knowledge", from: folder.id, to: docId, rel: "contains", weight: 0.5, dashed: true });
+        }
       }
     }
 
-    const nodeIds = new Set(nodes.map((node) => node.id));
-    const connectedEdges = edges.filter((edge) => nodeIds.has(edge.from) && nodeIds.has(edge.to));
     return {
-      knowledgeCount: { docs: raw.stats.humanTotalDocs || docs.length, links: raw.stats.humanTotalLinks || raw.human.edges.length },
+      knowledgeCount: { docs: raw.stats.humanTotalDocs || docs.length, links: raw.stats.humanTotalLinks || knowledgeEdges.length },
       memoryCount: { memories: raw.stats.aiTotalMemories || memories.length, skills: raw.stats.aiTotalFunctions || functions.length },
-      nodes,
-      edges: connectedEdges,
+      nodes: [...shownKnowledge, ...shownMemory],
+      edges: [...outKnowledgeEdges, ...outMemoryEdges],
+      meta: {
+        truncated: truncatedKnowledge || truncatedMemory,
+        totalKnowledgeNodes: docNodes.length + folderNodes.length,
+        totalMemoryNodes: memoryNodes.length,
+        shownKnowledge: shownKnowledge.length,
+        shownMemory: shownMemory.length,
+        layerHistogram: histogramOf([...shownKnowledge, ...shownMemory]),
+        knowledgeLayerHistogram: histogramOf(shownKnowledge),
+        memoryLayerHistogram: histogramOf(shownMemory),
+        depth: { knowledge: kDepth, memory: mDepth },
+        focus: { knowledge: kFocus, memory: mFocus },
+      },
     };
+  }
+
+  async getKnowledgeGraph(query: GraphQueryParams = {}): Promise<N1KnowledgeGraphPayload> {
+    return this.getKnowledgeGraphV3(query);
   }
 
   private async folderItem(path: string): Promise<N1ReaderItem> {
