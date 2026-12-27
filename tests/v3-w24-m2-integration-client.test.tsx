@@ -103,6 +103,9 @@ describe("W24 M2 · SyncChannel URL matches the host route and bridge invalidate
     const fetchImpl = vi.fn(async () => {
       fetchCount += 1;
       if (fetchCount === 1) {
+        return Response.json({ ok: true, data: { cursor: 1, events: [] } });
+      }
+      if (fetchCount === 2) {
         return Response.json({
           ok: true,
           data: { cursor: 1, events: [{ seq: 1, topic: "project.changed", at: "2026-12-27T00:00:00.000Z" }] },

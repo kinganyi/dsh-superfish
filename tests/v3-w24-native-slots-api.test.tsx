@@ -64,7 +64,8 @@ function installLiveFetch(): CapturedCall[] {
     }
     if (url.includes("/superfish/api/v3/context-card")) return makeCard();
     if (url.endsWith("/superfish/api/library")) return { saved: true, id: "lib_live_1" };
-    if (url.endsWith("/superfish/api/v3/artifacts/from-presented-ref")) return { saved: true };
+    if (url.endsWith("/superfish/api/v3/artifacts/from-presented-ref")) return { saved: true, deliveryId: "dlv_live_1" };
+    if (url.endsWith("/superfish/api/n1/knowledge/docs")) return { id: "doc:doc_live_1", title: "交付文件" };
     return {};
   });
 }
@@ -126,7 +127,7 @@ describe("MessageForwardAction — reads the real message text, never sends an e
 describe("DeliverableFileActionsSlot — available / pending / real action URLs", () => {
   const ACTION_URL = "api/present.open?sessionId=host-live-1&seq=3&index=0";
 
-  it("renders the file actions and posts the real library / from-presented-ref URLs", async () => {
+  it("renders the file actions and posts the real knowledge-doc / from-presented-ref URLs", async () => {
     const calls = installLiveFetch();
     render(createElement(DeliverableFileActionsSlot, { actionUrl: ACTION_URL, available: true, pending: false, sessionId: "host-live-1" }));
     expect(screen.getByTestId("native-deliverable-collect").textContent).toBe("收进书房");
@@ -134,25 +135,23 @@ describe("DeliverableFileActionsSlot — available / pending / real action URLs"
     await waitFor(() => expect(calls.some((c) => c.url.includes("/context-card"))).toBe(true));
 
     fireEvent.click(screen.getByTestId("native-deliverable-collect"));
-    await waitFor(() => expect(screen.getByTestId("native-deliverable-feedback").textContent).toBe("已收进书房"));
-    const libCall = calls.find((c) => c.url.endsWith("/superfish/api/library"));
-    expect(libCall?.body).toMatchObject({
-      action: "save",
-      projectId: "proj_live_1",
-      input: { kind: "document", location: ACTION_URL, title: "官方交付文件" },
-    });
+    await waitFor(() => expect(screen.getByTestId("native-deliverable-feedback").textContent).toContain("已收进书房"));
+    const docCall = calls.find((c) => c.url.endsWith("/superfish/api/n1/knowledge/docs"));
+    expect(docCall?.body).toMatchObject({ title: expect.any(String), relPath: expect.stringMatching(/\.md$/) });
+    expect(String(docCall?.body?.bodyMarkdown)).toContain(ACTION_URL);
 
     fireEvent.click(screen.getByTestId("native-deliverable-submit"));
-    await waitFor(() => expect(screen.getByTestId("native-deliverable-feedback").textContent).toBe("已提交为项目成果"));
+    await waitFor(() => expect(screen.getByTestId("native-deliverable-feedback").textContent).toContain("已提交为项目成果"));
     const fromRef = calls.find((c) => c.url.endsWith("/superfish/api/v3/artifacts/from-presented-ref"));
-    expect(fromRef?.body).toMatchObject({ input: { actionUrl: ACTION_URL } });
+    expect(fromRef?.body).toMatchObject({ projectId: "proj_live_1", input: { actionUrl: ACTION_URL } });
   });
 
-  it("honours available=false (renders nothing) and pending=true (all buttons disabled)", () => {
+  it("available=false does not hide backend-only actions (O4) and pending=true disables all buttons", () => {
     const { container } = render(
       createElement(DeliverableFileActionsSlot, { actionUrl: ACTION_URL, available: false, pending: false }),
     );
-    expect(container.querySelector('[data-testid="native-deliverable-actions"]')).toBeNull();
+    expect(container.querySelector('[data-testid="native-deliverable-actions"]')).not.toBeNull();
+    expect((screen.getByTestId("native-deliverable-collect") as HTMLButtonElement).disabled).toBe(false);
     cleanup();
 
     render(createElement(DeliverableFileActionsSlot, { actionUrl: ACTION_URL, available: true, pending: true }));
