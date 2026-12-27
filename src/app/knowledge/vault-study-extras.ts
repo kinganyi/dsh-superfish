@@ -77,7 +77,7 @@ export function listVaultStudyVersions(
   docIdRaw: unknown,
 ): VaultStudyResult<VaultStudyVersionsView> {
   const docId = typeof docIdRaw === 'string' ? docIdRaw.trim() : '';
-  if (!docId) return studyFail(400, 'INVALID_DOC_ID', '缺少 docId 参数');
+  if (!docId) return studyFail(400, 'INVALID_DOC_ID', '缺少文档编号参数');
   const detailRes = refs.engine.getVaultDocDetail(docId);
   if (!detailRes.ok) {
     return studyFail(detailRes.code === 'VAULT_DOC_NOT_FOUND' ? 404 : 400, detailRes.code, detailRes.message);
@@ -123,7 +123,7 @@ export function readVaultStudyVersionContent(
   versionRaw: unknown,
 ): VaultStudyResult<VaultStudyVersionContentView> {
   const docId = typeof docIdRaw === 'string' ? docIdRaw.trim() : '';
-  if (!docId) return studyFail(400, 'INVALID_DOC_ID', '缺少 docId 参数');
+  if (!docId) return studyFail(400, 'INVALID_DOC_ID', '缺少文档编号参数');
   const version = typeof versionRaw === 'number' ? versionRaw : Number(String(versionRaw ?? '').trim());
   if (!Number.isInteger(version) || version < 1) {
     return studyFail(400, 'INVALID_VERSION', 'version 必须是正整数');
@@ -205,7 +205,7 @@ export function restoreVaultStudyVersion(
   attribution: CallAttributionOptions,
 ): VaultStudyResult<VaultStudyRestoreView> {
   const docId = typeof input.docId === 'string' ? input.docId.trim() : '';
-  if (!docId) return studyFail(400, 'INVALID_DOC_ID', '缺少 docId 参数');
+  if (!docId) return studyFail(400, 'INVALID_DOC_ID', '缺少文档编号参数');
   const targetVersion = typeof input.targetVersion === 'number'
     ? input.targetVersion
     : Number(String(input.targetVersion ?? '').trim());
@@ -350,7 +350,7 @@ export function relinkVaultStudyDoc(
   }
 
   const docId = typeof input.docId === 'string' ? input.docId.trim() : '';
-  if (!docId) return studyFail(400, 'INVALID_DOC_ID', '缺少 docId 参数');
+  if (!docId) return studyFail(400, 'INVALID_DOC_ID', '缺少文档编号参数');
   const oldTarget = typeof input.oldTarget === 'string' ? input.oldTarget.trim() : '';
   const newTarget = typeof input.newTarget === 'string' ? input.newTarget.trim() : '';
   if (!oldTarget || !newTarget) return studyFail(400, 'INVALID_RELINK_TARGET', 'oldTarget 与 newTarget 不能为空');

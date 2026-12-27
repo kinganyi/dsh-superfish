@@ -128,7 +128,7 @@ export function applySidebarRail(ctx: SidebarRailContext, options: SidebarRailOp
     const tabs = ctx.get?.("sidebarRightTabs") as { register?: (definition: Record<string, unknown>) => () => void } | undefined;
     remember(tabs?.register?.({
       id: SIDEBAR_RAIL_TAB_KEY, kind: SIDEBAR_RAIL_TAB_KIND, title: () => "SuperFish 项目助手",
-      guide: [{ id: "open", order: 35, title: () => "SuperFish 项目助手", description: () => "待办、资料、成果和便签" }],
+      guide: [{ id: "open", order: 35, title: () => "SuperFish 项目助手", description: () => "项目资料、提示词便签、项目成果" }],
     }));
   } catch { /* tab type registration is optional for unit tests */ }
 

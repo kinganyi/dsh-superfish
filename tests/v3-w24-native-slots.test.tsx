@@ -242,16 +242,16 @@ describe("SelectionForwardSlot — slot props readText / clearSelection / dismis
     });
   }
 
-  it("shows a truncated preview but sends the full readText() text, then clears the selection", async () => {
+  it("shows ONLY a clean 转发 button without preview and sends the full readText() text, then clears the selection", async () => {
     const calls = installForwardFetch();
     const clearSelection = vi.fn();
     const dismiss = vi.fn();
     render(createElement(SelectionForwardSlot, { readText: () => LONG_TEXT, clearSelection, dismiss, sessionId: "host-live-1" }));
 
-    const preview = screen.getByTestId("selection-forward-slot-preview").textContent ?? "";
-    expect(preview.length).toBeLessThan(LONG_TEXT.length);
-    expect(preview).toBe(`已选 ${LONG_TEXT.length} 字`);
-    expect(preview.length).toBeLessThanOrEqual(16);
+    expect(screen.queryByTestId("selection-forward-slot-preview")).toBeNull();
+    const btn = screen.getByTestId("selection-forward-slot-button");
+    expect(btn.textContent).toBe("转发");
+    expect(Number.parseFloat(btn.style.fontSize)).toBeGreaterThanOrEqual(15);
 
     fireEvent.click(screen.getByTestId("selection-forward-slot-button"));
     expect(screen.getByTestId("forward-selected-text").textContent).toBe(LONG_TEXT);

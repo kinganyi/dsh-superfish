@@ -162,7 +162,7 @@ export function registerNativeSlots(ctx: unknown, options: RegisterNativeSlotsOp
   // 2. conversation.chat.selection-actions — the floating selection pill's "转发这段".
   addSlot(
     "conversation.chat.selection-actions",
-    { name: "conversation.chat.selection-actions", id: NATIVE_SELECTION_FORWARD_ID, order: 40, label: () => "转发这段" },
+    { name: "conversation.chat.selection-actions", id: NATIVE_SELECTION_FORWARD_ID, order: 40, label: () => "转发" },
     SelectionForwardSlot,
   );
 

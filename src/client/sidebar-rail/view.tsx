@@ -1,9 +1,8 @@
-/** SidebarRailView: one-line scope bar (项目名 / 会话名 ▾ — 伙伴), four tabs, partner details. */
+/** SidebarRailView: one-line scope bar (项目名 / 会话名 ▾ — 伙伴), three quick-function tabs (项目资料 / 提示词便签 / 项目成果), partner details. */
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { SidebarRailStore } from "./store-types.ts";
 import type { SidebarRailState } from "./state.ts";
 import type { RailSessionOption } from "./client.ts";
-import { InboxPane } from "./tabs-inbox-materials.tsx";
 import { MaterialsPane } from "./materials-workbench.tsx";
 import { OutcomesPane } from "./tabs-outcomes.tsx";
 import { NotesPane } from "./notes-pane.tsx";
@@ -21,8 +20,9 @@ export interface SidebarRailViewProps {
 }
 
 export const RAIL_TABS: Array<{ key: SidebarRailState["viewTab"]; label: string }> = [
-  { key: "materials", label: "资料" }, { key: "notes", label: "便签" },
-  { key: "outcomes", label: "成果" }, { key: "inbox", label: "待办" },
+  { key: "materials", label: "项目资料" },
+  { key: "notes", label: "提示词便签" },
+  { key: "outcomes", label: "项目成果" },
 ];
 const TABS = RAIL_TABS;
 
@@ -179,10 +179,11 @@ export function SidebarRailView({ store, sessionCandidate, insertDraft, listSess
   const libState = useLibraryCoreState(state.context?.projectId ?? null);
   const libCounts = libState.snapshot ? stateCounts(libState.snapshot.items) : null;
   const pendingMaterials = libCounts?.pending ?? 0;
-  const projectPending = state.inboxProject?.pendingCount ?? null;
-  const inboxBadge = projectPending !== null && projectPending > 0 ? (projectPending > 9 ? "9+" : String(projectPending)) : null;
   const viewingOther = !!sessionCandidate && homeUid.current !== null && state.sessionUid !== homeUid.current;
   const ready = state.sessionUid !== null && state.context !== null;
+  useEffect(() => {
+    if (state.viewTab === 'inbox') store.setViewTab('materials');
+  }, [state.viewTab, store]);
 
   if (!ready) {
     return (
@@ -244,22 +245,13 @@ export function SidebarRailView({ store, sessionCandidate, insertDraft, listSess
                 onClick={() => store.setViewTab(tab.key)}>
                 {tab.label}
                 {tab.key === "materials" && pendingMaterials > 0 ? <span className="sfr-badge">{pendingMaterials}</span> : null}
-                {tab.key === "inbox" && inboxBadge ? <span className="sfr-badge">{inboxBadge}</span> : null}
               </button>
             ))}
           </nav>
           {state.actionMessage && <p className="sfr-notice" role="status">{state.actionMessage}</p>}
-          {state.inboxHint !== null && state.viewTab !== "inbox" && (
-            <div className="sfr-inbox-hint" role="status">有 {state.inboxHint} 个新待办
-              <button type="button" onClick={() => store.setViewTab("inbox")}>查看</button>
-            </div>
-          )}
-          {state.inboxProjectError && <p className="sfr-error">待办数暂时读不到
-            <button type="button" onClick={() => void store.loadInbox()}>重试</button></p>}
-          {state.viewTab === "materials" && <MaterialsPane store={store} state={state} />}
+          {(state.viewTab !== "notes" && state.viewTab !== "outcomes") && <MaterialsPane store={store} state={state} />}
           {state.viewTab === "notes" && <NotesPane store={store} state={state} insertDraft={insertDraft} />}
           {state.viewTab === "outcomes" && <OutcomesPane store={store} state={state} />}
-          {state.viewTab === "inbox" && <InboxPane store={store} state={state} />}
           <BasketBar store={store} state={state} />
         </>
       )}

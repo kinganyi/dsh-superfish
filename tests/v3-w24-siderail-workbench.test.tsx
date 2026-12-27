@@ -35,9 +35,9 @@ function item(patch: Partial<Item>): Item {
 }
 
 describe("W24 侧栏顺序、默认页签与会话记忆", () => {
-  it("TABS 顺序为 资料→便签→成果→待办，首次默认资料", async () => {
-    expect(RAIL_TABS.map(t => t.label)).toEqual(["资料", "便签", "成果", "待办"]);
-    expect(RAIL_TABS.map(t => t.key)).toEqual(["materials", "notes", "outcomes", "inbox"]);
+  it("TABS 仅含 项目资料→提示词便签→项目成果 三项（无待办），首次默认项目资料", async () => {
+    expect(RAIL_TABS.map(t => t.label)).toEqual(["项目资料", "提示词便签", "项目成果"]);
+    expect(RAIL_TABS.map(t => t.key)).toEqual(["materials", "notes", "outcomes"]);
     const store = createSidebarRailStore(mocks() as unknown as RailClient, { uuid: () => "req-1" });
     await store.setSessionUid("s1");
     expect(store.getState().viewTab).toBe("materials");

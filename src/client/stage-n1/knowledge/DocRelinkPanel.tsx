@@ -213,7 +213,7 @@ export function DocRelinkPanel(props: DocRelinkPanelProps): ReactElement {
         onClose={() => setOpen(false)}
       >
         <div style={BLOCK}>
-          {!docId && <p style={{ margin: 0, fontSize: 15, color: '#8A3B16' }}>未提供当前文档 docId：可直接输入 oldTarget，但「修改链接指向」需先打开具体文档。</p>}
+          {!docId && <p style={{ margin: 0, fontSize: 15, color: '#8A3B16' }}>未打开具体文档：可先补写同名文档；若要修改已有链接指向，请先打开对应文档。</p>}
           {docId && (
             <section aria-label="断链列表" style={{ display: 'grid', gap: 6 }}>
               <strong style={{ fontSize: 16 }}>当前断链</strong>

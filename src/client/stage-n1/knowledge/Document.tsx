@@ -6,6 +6,10 @@ import {
 } from './autosave.ts';
 import { Icon } from './ui.tsx';
 import { moveKnowledgeDoc } from './w3-knowledge-api.ts';
+import { DocActionToolbar } from './DocActionToolbar.tsx';
+import { DocVersionPanel } from './DocVersionPanel.tsx';
+import { DocRelinkPanel } from './DocRelinkPanel.tsx';
+import { MemoryRelationButton } from './MemoryRelationModal.tsx';
 
 type Props = StageN1KnowledgePageProps & {
   item: N1ReaderItem;
@@ -383,6 +387,11 @@ export function Document({ client, item, openSession, onLocate, onLink, onChange
     finally { setAuxBusy(''); }
   };
   const source = item.sourceSessionId;
+  const cleanDocId = item.id.replace(/^doc:/, '');
+  const cleanMemId = item.id.replace(/^mem:/, '');
+  const isDocItem = item.side === 'knowledge' || item.id.startsWith('doc:');
+  const relKind = item.category === 'memory' ? 'memory' : item.category === 'function' ? 'skill' : 'doc';
+  const isMemoryItem = relKind === 'memory';
   const chain = item.side === 'memory' ? item as N1ReaderItem & {
     accessCount?: number; utility?: { uses?: number; successes?: number; failures?: number; failureStreak?: number };
     supersedesEntryId?: string | null;
@@ -411,6 +420,36 @@ export function Document({ client, item, openSession, onLocate, onLink, onChange
       {item.canEdit && <button type="button" className="n1k-primary" disabled={!!action} onClick={() => start('edit')}><Icon name="edit" />编辑</button>}
       {item.canEdit && !action && <button type="button" onClick={() => { setMoveOpen(v => !v); setMovePath(item.sourceFilePath ?? ''); }}>重命名移动</button>}
     </div>
+    {!action && <div className="n1k-line" role="group" aria-label="进阶查阅工具" style={{ display: 'flex', flexWrap: 'wrap', gap: 8, padding: '6px 0' }}>
+      <DocActionToolbar
+        docId={isDocItem ? cleanDocId : cleanMemId}
+        kind={relKind}
+        title={item.title}
+        version={item.version ?? 1}
+        bodyMarkdown={item.bodyMarkdown}
+        scopeId={item.scopeId}
+        aiVisible={item.aiVisible}
+        onEditSource={item.canEdit ? () => start('edit') : undefined}
+      />
+      {isDocItem && <DocVersionPanel
+        docId={cleanDocId}
+        currentVersion={item.version}
+        currentSha256={item.sha256}
+        currentBody={item.bodyMarkdown}
+        onRestored={() => { void reloadLatest(); onRefresh?.(); }}
+      />}
+      {isDocItem && <DocRelinkPanel
+        docId={cleanDocId}
+        bodyMarkdown={item.bodyMarkdown}
+        currentSha256={item.sha256}
+        onRepaired={() => { void reloadLatest(); onRefresh?.(); }}
+      />}
+      {isMemoryItem && <MemoryRelationButton
+        memoryId={cleanMemId}
+        scopeId={item.scopeId}
+        onChanged={() => { void reloadLatest(); onRefresh?.(); }}
+      />}
+    </div>}
     {!action && moveOpen && <form className="n1k-line n1k-moveform" onSubmit={e => { e.preventDefault(); void submitMove(); }}>
       <label>新相对路径<input aria-label="新相对路径" value={movePath} disabled={moveBusy} onChange={e => setMovePath(e.target.value)} /></label>
       <button type="submit" disabled={moveBusy || !movePath.trim()}>{moveBusy ? '移动中…' : '确认移动'}</button>

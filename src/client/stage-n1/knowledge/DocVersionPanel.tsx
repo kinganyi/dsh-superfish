@@ -183,7 +183,7 @@ export function DocVersionPanel(props: DocVersionPanelProps): ReactElement {
     setVersionsLoading(true);
     setVersionsError('');
     try {
-      const url = `${apiBase}/n1/knowledge/w3/study/versions?docId=${encodeURIComponent(docId)}`;
+      const url = `${apiBase}/n1/knowledge/w3/study/versions?${new URLSearchParams({ docId }).toString()}`;
       const response = await fetch(url);
       const body = await readResponseBody(response);
       if (!response.ok || body?.ok !== true) throw new Error(errorText(body, response.status));
@@ -220,7 +220,7 @@ export function DocVersionPanel(props: DocVersionPanelProps): ReactElement {
     setM12Error('');
     setM12Conflict('');
     try {
-      const url = `${apiBase}/n1/knowledge/w3/study/versions/content?docId=${encodeURIComponent(docId)}&version=${encodeURIComponent(m12Selected)}`;
+      const url = `${apiBase}/n1/knowledge/w3/study/versions/content?${new URLSearchParams({ docId, version: String(m12Selected) }).toString()}`;
       const response = await fetch(url);
       const body = await readResponseBody(response);
       if (!response.ok || body?.ok !== true) throw new Error(errorText(body, response.status));
@@ -283,7 +283,7 @@ export function DocVersionPanel(props: DocVersionPanelProps): ReactElement {
     setDiffResult(null);
     try {
       const fetchContent = async (versionValue: string): Promise<string> => {
-        const url = `${apiBase}/n1/knowledge/w3/study/versions/content?docId=${encodeURIComponent(docId)}&version=${encodeURIComponent(versionValue)}`;
+        const url = `${apiBase}/n1/knowledge/w3/study/versions/content?${new URLSearchParams({ docId, version: String(versionValue) }).toString()}`;
         const response = await fetch(url);
         const body = await readResponseBody(response);
         if (!response.ok || body?.ok !== true) throw new Error(errorText(body, response.status));

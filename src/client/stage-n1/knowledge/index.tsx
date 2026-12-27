@@ -9,9 +9,12 @@ import { Reader } from './Reader.tsx';
 import type { ReaderLeaveGuard } from './autosave.ts';
 import { knowledgeCss } from './styles.ts';
 import { Icon, ReadState } from './ui.tsx';
+import { ScribeEntryButton, ScribeModal } from './ScribeModal.tsx';
+import { CredentialLibrary } from '../../pages/projects/ProjectLibrary.tsx';
+import { SfDialog } from '../../components/ui/SfDialog.tsx';
 
 type Reading = { side?: Side; id?: string };
-type ViewMode = 'graph' | 'reader' | 'corpus';
+type ViewMode = 'graph' | 'reader' | 'corpus' | 'credentials';
 
 export function KnowledgePage(props: StageN1KnowledgePageProps) {
   const { client } = props;
@@ -28,6 +31,37 @@ export function KnowledgePage(props: StageN1KnowledgePageProps) {
   const [graphFailed, setGraphFailed] = useState(false);
   const [graphRevision, setGraphRevision] = useState(0);
   const readerLeave = useRef<ReaderLeaveGuard | null>(null);
+  const [scribeOpen, setScribeOpen] = useState(false);
+  const [evolveOpen, setEvolveOpen] = useState(false);
+  const [evolveText, setEvolveText] = useState('');
+  const [evolveBusy, setEvolveBusy] = useState(false);
+  const [evolveError, setEvolveError] = useState('');
+
+  useEffect(() => {
+    const onScribe = () => setScribeOpen(true);
+    const onEvolve = () => setEvolveOpen(true);
+    window.addEventListener('sf-open-scribe', onScribe);
+    window.addEventListener('sf-evolve-memory-from-dialog', onEvolve);
+    return () => {
+      window.removeEventListener('sf-open-scribe', onScribe);
+      window.removeEventListener('sf-evolve-memory-from-dialog', onEvolve);
+    };
+  }, []);
+
+  const submitEvolveDialog = async () => {
+    const t = evolveText.trim();
+    if (!t || evolveBusy) return;
+    setEvolveBusy(true); setEvolveError('');
+    try {
+      await client.excerptToMemory({ sourceId: `manual-dialog-${Date.now()}`, text: t });
+      setEvolveOpen(false); setEvolveText('');
+      changed('已提交记忆准入，已加入待核对。');
+    } catch (e) {
+      setEvolveError(e instanceof Error && e.message ? e.message : '提炼提交失败，请重试。');
+    } finally {
+      setEvolveBusy(false);
+    }
+  };
 
   // 左右 depth/focus 是页面级状态：切到查阅/语料再回来不丢；变化时带上参数重新取图谱。
   useEffect(() => {
@@ -96,6 +130,7 @@ export function KnowledgePage(props: StageN1KnowledgePageProps) {
     <header className="n1k-header">
       <div className="n1k-line n1k-top">
         <h1>知识记忆</h1>
+        <ScribeEntryButton onClick={() => setScribeOpen(true)} />
         <button data-sf-cap="library.m26.stale-check" type="button" className="n1k-pending" aria-pressed={pending} disabled={locked || (!waiting.length && !pending)}
           onClick={() => leaveThen(() => pending ? showGraph() : showGraph(waiting[0]?.id, true))}>
           <Icon name="review" />待核对 {graph.data ? waiting.length : '—'}</button>
@@ -109,19 +144,39 @@ export function KnowledgePage(props: StageN1KnowledgePageProps) {
         <button type="button" disabled={locked} aria-pressed={mode === 'graph'} onClick={() => switchMode('graph')}><Icon name="graph" />双图谱</button>
         <button type="button" disabled={locked} aria-pressed={mode === 'reader'} onClick={() => switchMode('reader')}><Icon name="book" />查阅</button>
         <button type="button" disabled={locked} aria-pressed={mode === 'corpus'} onClick={() => switchMode('corpus')}><Icon name="layers" />语料</button>
+        <button type="button" style={{ fontSize: 15 }} disabled={locked} aria-pressed={mode === 'credentials'} onClick={() => leaveThen(() => { setMessage(''); setPending(false); setReading(undefined); setMode('credentials'); })}>密码与凭证</button>
         {pending && <button className="n1k-action" disabled={locked} type="button" onClick={() => leaveThen(() => showGraph())}>只看待核对 <Icon name="close" /></button>}
         {message && <div className="n1k-line n1k-note" role="status">{message}
           <button type="button" aria-label="关闭提示" onClick={() => setMessage('')}><Icon name="close" /></button></div>}
         {mode === 'reader' && graph.failed && <button type="button" onClick={graph.retry}>重试加载图谱</button>}
       </div>
     </header>
-    {mode === 'corpus' ? <Corpus client={client} openSession={props.openSession} />
+    {mode === 'credentials' ? <div className="n1k-cred-safe" style={{ fontSize: 15 }}>
+        <style>{'.n1k-cred-safe button, .n1k-cred-safe input, .n1k-cred-safe select, .n1k-cred-safe textarea, .n1k-cred-safe small, .n1k-cred-safe span, .n1k-cred-safe p { font-size: 15px !important; }'}</style>
+        <CredentialLibrary />
+      </div>
+      : mode === 'corpus' ? <Corpus client={client} openSession={props.openSession} />
       : mode === 'reader' ? <Reader {...props} key={query.trim()} initialSide={reading?.side} initialId={reading?.id} query={query.trim()}
         locked={locked} onLock={setLocked} onLocate={locate} onChange={changed} leaveGuardRef={readerLeave} />
         : graph.data ? <Graph graph={graph.data} client={client} selected={selected} pending={pending}
           locked={locked} onLock={setLocked} onSelect={setSelected} onRead={read} onReviewed={changed} onClearPending={() => showGraph()}
-          view={graphView} onViewChange={setGraphView} />
+          view={graphView} onViewChange={setGraphView}
+          onOpenScribe={() => setScribeOpen(true)} onStartEvolveMemory={() => setEvolveOpen(true)} />
           : <ReadState label="图谱" {...graph} />}
+    <ScribeModal open={scribeOpen} onClose={() => setScribeOpen(false)}
+      onSaved={() => { setScribeOpen(false); graph.retry(); changed('笔记已保存到书房。'); }} />
+    <SfDialog open={evolveOpen} title="从对话提炼记忆" onClose={() => setEvolveOpen(false)}
+      footer={<div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
+        <button type="button" style={{ fontSize: 15 }} onClick={() => setEvolveOpen(false)}>取消</button>
+        <button type="button" style={{ fontSize: 15 }} disabled={evolveBusy || !evolveText.trim()} onClick={() => void submitEvolveDialog()}>{evolveBusy ? '提交中…' : '提炼为记忆（进入待核对）'}</button>
+      </div>}>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 10, fontSize: 15 }}>
+        <p style={{ fontSize: 15, margin: 0 }}>粘贴一段你与伙伴的对话或讨论片段，系统会将其提交为记忆准入提案，经核对后纳入记忆库。</p>
+        <textarea aria-label="待提炼对话内容" value={evolveText} onChange={e => setEvolveText(e.target.value)} rows={8}
+          style={{ width: '100%', fontSize: 15, padding: 10, boxSizing: 'border-box' }} placeholder="粘贴对话原文…" />
+        {evolveError && <p role="alert" style={{ fontSize: 15, color: '#b42318', margin: 0 }}>{evolveError}</p>}
+      </div>
+    </SfDialog>
   </section>;
 }
 

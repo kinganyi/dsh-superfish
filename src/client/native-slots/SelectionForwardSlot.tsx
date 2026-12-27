@@ -2,7 +2,8 @@
  * `conversation.chat.selection-actions` adapter.
  *
  * The host passes `{ readText, clearSelection, dismiss }` for the current text selection.
- * We show a short truncated preview but hand the FULL `readText()` text to ForwardDialog.
+ * Owner IN-2026-12-27-021: show ONLY a clean 「转发」 button (no character-count/content preview in the pill);
+ * hand the FULL `readText()` text to ForwardDialog.
  * An empty selection shows honest guidance and makes no network request.
  */
 import { useRef, useState, type ReactElement } from "react";
@@ -44,10 +45,6 @@ export function SelectionForwardSlot(props: SelectionForwardSlotProps): ReactEle
     );
   }
 
-  // Y3: the host selection capsule is a compact secondary action seat — show only the size,
-  // never a 48-character preview that squeezes the capsule; the full text lives in the dialog.
-  const preview = `已选 ${text.length} 字`;
-
   const cleanupSelection = (): void => {
     if (cleaned.current) return;
     cleaned.current = true;
@@ -69,18 +66,27 @@ export function SelectionForwardSlot(props: SelectionForwardSlotProps): ReactEle
   };
 
   return (
-    <span data-testid="selection-forward-slot" className={props.className} style={{ fontSize: 15 }}>
-      <span data-testid="selection-forward-slot-preview" style={{ fontSize: 15 }}>
-        {preview}
-      </span>
+    <>
+      <style>{`.sf-sel-forward-btn:hover{background:var(--dsw-alias-button-floating-hover, rgba(127,127,127,0.14));}`}</style>
       <button
         type="button"
+        className={`sf-sel-forward-btn${props.className ? " " + props.className : ""}`}
         data-testid="selection-forward-slot-button"
+        aria-label="转发"
         onClick={() => setOpen(true)}
         onPointerDown={(e) => e.preventDefault()}
-        style={{ fontSize: 15, padding: "2px 8px", marginLeft: 4 }}
+        style={{
+          fontSize: 15,
+          padding: "5px 10px",
+          border: 0,
+          borderRadius: 0,
+          background: "transparent",
+          color: "var(--dsw-alias-label-primary, inherit)",
+          whiteSpace: "nowrap",
+          cursor: "pointer",
+        }}
       >
-        转发这段
+        转发
       </button>
       <ForwardDialog
         open={open}
@@ -96,6 +102,6 @@ export function SelectionForwardSlot(props: SelectionForwardSlotProps): ReactEle
         }}
         onDone={handleDone}
       />
-    </span>
+    </>
   );
 }
