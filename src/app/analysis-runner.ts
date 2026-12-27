@@ -215,6 +215,7 @@ function prefetchExistingMemories(
           readonly data?: {
             readonly hits?: ReadonlyArray<{
               readonly source?: string;
+              readonly aiVisible?: boolean;
               readonly id?: string;
               readonly title?: string;
               readonly snippet?: string;
@@ -232,7 +233,7 @@ function prefetchExistingMemories(
         });
         if (res && res.ok && res.data && Array.isArray(res.data.hits)) {
           const digests = res.data.hits
-            .filter((h) => h.source === "memory" && typeof h.id === "string" && h.id.trim().length > 0)
+            .filter((h) => h.source === "memory" && h.aiVisible === true && typeof h.id === "string" && h.id.trim().length > 0)
             .slice(0, limit)
             .map((h) => ({
               entryId: String(h.id).trim(),
@@ -248,9 +249,9 @@ function prefetchExistingMemories(
     }
   }
   try {
-    const res = engine.listMemories({ limit });
+    const res = engine.listMemories({ limit, aiVisibleOnly: true });
     if (!res.ok) return [];
-    return res.data.slice(0, limit).map((m) => ({
+    return res.data.filter(m => m.aiVisible === true && m.status === 'active').slice(0, limit).map((m) => ({
       entryId: m.entryId,
       title: readCorpusTextSafe(String(m.title ?? "")),
       kind: m.kind,
@@ -1376,6 +1377,12 @@ export class AnalysisRunner {
     // Step 0: clean up any previously orphaned stale running batches
     this.reapStaleRunningBatches();
 
+    // A memory sample carries the store's live visibility check. Re-read after async boundaries,
+    // including retries, so revocation also removes the title and the terms used for context recall.
+    const visible = (item: Record<string, unknown>) => batch.groupKind !== 'memory_consolidate'
+      || (item.aiVisible === true && item.status === 'active');
+    items = items.filter(visible);
+
     if (items.length === 0) {
       const rep = this.engine.reportAnalysisBatch({ batchId, actorId: "analysis-runner" });
       if (rep.ok && rep.effects.length > 0 && !this.disposed) {
@@ -1399,8 +1406,6 @@ export class AnalysisRunner {
     }
 
     const handler = this.resolveHandler(batch.groupKind);
-    // Stage 1 optional cognitive context prefetch BEFORE leaving SQLite (Phase C slot)
-    const context = handler.prepareContext ? handler.prepareContext(this.engine, batch, items.slice(0, 8)) : undefined;
     const acc = handler.createAccumulator ? handler.createAccumulator() : undefined;
 
     const route = await resolveLlmRoute({
@@ -1437,7 +1442,8 @@ export class AnalysisRunner {
     }
 
     while (queue.length > 0) {
-      const chunk = queue.shift()!;
+      let chunk = queue.shift()!.filter(visible);
+      if (!chunk.length) continue;
       if (this.disposed || controller.signal.aborted) {
         const msg = this.disposed ? "插件已卸载，分析批次已中止" : "已由用户手动中止";
         if (!this.disposed) this.engine.failAnalysisBatch(batchId, msg, processedCount, "aborted");
@@ -1468,6 +1474,9 @@ export class AnalysisRunner {
       }
 
       // Stage 2: async LLM streaming OUTSIDE SQLite
+      chunk = chunk.filter(visible);
+      if (!chunk.length) continue;
+      const context = handler.prepareContext?.(this.engine, batch, items.slice(0, 8).filter(visible));
       const { system, prompt, maxTokens } = handler.buildPrompt(chunk, context);
       if (llmCalls >= this.maxLlmCallsPerBatch) {
         // Self-healing halving splits can push a batch past its initial chunk count; stop here

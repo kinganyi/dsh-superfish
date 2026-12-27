@@ -2344,7 +2344,7 @@ export class M4DecisionEvolutionStore {
             `SELECT entry_id, scope_kind, scope_id, kind, title, tags_json, content_hash,
                     source_refs_json, decay_class, status, access_count, supersedes_entry_id, updated_at
              FROM mem_entries
-             WHERE status = 'active'
+             WHERE status = 'active' AND ai_visible = 1
              ORDER BY scope_kind ASC, scope_id ASC, kind ASC, updated_at ${orderDir}`,
           )
           .all();
@@ -2373,18 +2373,25 @@ export class M4DecisionEvolutionStore {
           const bodyIds = selectedMemRows.map((row) => String(row.entry_id));
           const bodyPh = bodyIds.map(() => "?").join(", ");
           for (const bodyRow of this.memoryDb
-            .prepare(`SELECT entry_id, body FROM mem_entries WHERE entry_id IN (${bodyPh})`)
+            .prepare(`SELECT entry_id, body FROM mem_entries WHERE status='active' AND ai_visible=1 AND entry_id IN (${bodyPh})`)
             .all(...bodyIds)) {
             bodyByEntryId.set(String(bodyRow.entry_id), String(bodyRow.body ?? ""));
           }
         }
 
+        // Only a live boolean crosses the restricted tools boundary. No raw memory reader is exposed.
+        const visible = this.memoryDb.prepare(`SELECT 1 FROM mem_entries
+          WHERE entry_id=? AND content_hash=? AND status='active' AND ai_visible=1`);
         for (const row of selectedMemRows) {
           const entryId = String(row.entry_id);
           const itemKey = memItemKeyOf(row);
-          const body = bodyByEntryId.get(entryId) ?? "";
+          const body = bodyByEntryId.get(entryId);
+          if (body === undefined) continue;
           items.push({
             entryId,
+            get aiVisible() {
+              try { return !!visible.get(entryId, row.content_hash); } catch { return false; }
+            },
             scopeKind: String(row.scope_kind),
             scopeId: String(row.scope_id),
             kind: String(row.kind),
