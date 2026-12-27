@@ -473,3 +473,176 @@ export function projectEntries(entries: readonly SpectateEntryLike[]): SpectateP
   };
   return { blocks: out, status };
 }
+
+/* --------------------------------------------------------------------------
+ * 语义内容单元（首屏最后 12 条完整内容 + 上滚再展开更早）
+ *
+ * 绝不能裸切投影数组或 entries 的最后 12 个元素：一条回复可能是 601 个
+ * same-attempt delta 分片，裸切只剩 12 个字。这里从尾部按「语义内容单元」
+ * 归组——1 条用户消息 / 同 attempt 的一次完整助手回复（全部流式思考+正文
+ * delta 合并为一个单元）/ 一次工具调用与对应结果（按 callId 跨页配对）/
+ * 一条独立错误各算 1 个单元；分页提示与系统状态标签（turn/end 完成的
+ * 「本轮已结束」等）不占 12 条名额。
+ * -------------------------------------------------------------------------- */
+
+/** 首屏默认展开的语义内容单元数。 */
+export const SPECTATE_INITIAL_SEMANTIC_UNITS = 12;
+/** 每次上滚本地再展开的语义内容单元数。 */
+export const SPECTATE_REVEAL_STEP = 10;
+
+export interface SpectateSemanticUnit {
+  readonly kind: 'user' | 'assistant' | 'tool' | 'error' | 'attempt';
+  /** 该单元覆盖的 entry 起点（含）。 */
+  readonly startIndex: number;
+  /** 该单元覆盖的 entry 终点（不含）。 */
+  readonly endIndex: number;
+}
+
+/**
+ * 从 entries 按语义边界归组。纯函数、无副作用。
+ * - transient delta 按 attemptId 合并（缺 attemptId 时退化为 seq 键），turn/step 同键的
+ *   assistant/message 也并入同一单元（流式草稿与正式消息是同一回复）。
+ * - tool/call 与 tool/result 按 callId 合并（跨分页相遇也能配成 1 个单元）。
+ * - error / turn/error / aborted 系列与 assistant/attempt 各算 1 个单元。
+ */
+export function groupSemanticUnits(entries: readonly SpectateEntryLike[]): SpectateSemanticUnit[] {
+  type MutableUnit = { kind: SpectateSemanticUnit['kind']; startIndex: number; endIndex: number };
+  const units: MutableUnit[] = [];
+  const byAttempt = new Map<string, MutableUnit>();
+  const byTurnStep = new Map<string, MutableUnit>();
+  const byCallId = new Map<string, MutableUnit>();
+
+  const grow = (unit: MutableUnit, index: number): void => {
+    if (index < unit.startIndex) unit.startIndex = index;
+    if (index + 1 > unit.endIndex) unit.endIndex = index + 1;
+  };
+
+  for (let index = 0; index < entries.length; index += 1) {
+    const entry = entries[index];
+    const ev = entry?.event;
+    if (!ev || typeof ev !== 'object') continue;
+    const type = str(ev.type);
+    const data = record(ev.data);
+
+    if (entry.type === 'transient') {
+      const attemptId = str(data.attemptId) || `seq-${String(ev.seq ?? index)}`;
+      let unit = byAttempt.get(attemptId);
+      if (!unit) {
+        unit = { kind: 'assistant', startIndex: index, endIndex: index + 1 };
+        units.push(unit);
+        byAttempt.set(attemptId, unit);
+      } else grow(unit, index);
+      const turn = num(data.turn);
+      const step = num(data.step);
+      if (turn !== undefined && step !== undefined) byTurnStep.set(`${turn}:${step}`, unit);
+      continue;
+    }
+
+    switch (type) {
+      case 'user/message':
+        units.push({ kind: 'user', startIndex: index, endIndex: index + 1 });
+        break;
+      case 'assistant/message': {
+        const turn = num(data.turn);
+        const step = num(data.step);
+        const key = turn !== undefined && step !== undefined ? `${turn}:${step}` : '';
+        let unit = key ? byTurnStep.get(key) : undefined;
+        if (!unit) {
+          unit = { kind: 'assistant', startIndex: index, endIndex: index + 1 };
+          units.push(unit);
+        } else grow(unit, index);
+        if (key) byTurnStep.delete(key);
+        break;
+      }
+      case 'tool/call':
+      case 'tool/result': {
+        const message = record(data.message);
+        const callId =
+          type === 'tool/call'
+            ? str(data.callId) || `call-${String(ev.seq ?? index)}`
+            : str(message.toolCallId) || str(data.callId) || `call-${String(ev.seq ?? index)}`;
+        let unit = byCallId.get(callId);
+        if (!unit) {
+          unit = { kind: 'tool', startIndex: index, endIndex: index + 1 };
+          units.push(unit);
+          byCallId.set(callId, unit);
+        } else grow(unit, index);
+        break;
+      }
+      case 'error':
+      case 'turn/error':
+      case 'aborted':
+      case 'abort':
+      case 'turn/aborted':
+        units.push({ kind: 'error', startIndex: index, endIndex: index + 1 });
+        break;
+      case 'assistant/attempt':
+        units.push({ kind: 'attempt', startIndex: index, endIndex: index + 1 });
+        break;
+      default:
+        // turn/start、turn/end、step/start、step/end 等是结构/状态标签，不占 12 条名额。
+        break;
+    }
+  }
+
+  return units.sort((left, right) => left.startIndex - right.startIndex);
+}
+
+/** 首屏默认向用户展开的起点：最后 12 个语义单元的起始 entry 序号（不足 12 条时为 0）。 */
+export function initialSpectateRevealStart(
+  entries: readonly SpectateEntryLike[],
+  limit: number = SPECTATE_INITIAL_SEMANTIC_UNITS,
+): number {
+  const units = groupSemanticUnits(entries);
+  if (units.length <= limit) return 0;
+  return units[units.length - limit].startIndex;
+}
+
+/** 已展开的语义单元数（从 revealStart 到末尾覆盖了几个单元）。 */
+export function countSpectateRevealedUnits(entries: readonly SpectateEntryLike[], revealStart: number): number {
+  return groupSemanticUnits(entries).filter((unit) => unit.endIndex > revealStart).length;
+}
+
+/**
+ * 本地再展开下一批（默认 10 个语义单元）后的新起点。
+ * 返回 currentStart 表示已到顶（没有更多本地驻留）。
+ */
+export function expandSpectateRevealStart(
+  entries: readonly SpectateEntryLike[],
+  currentStart: number,
+  step: number = SPECTATE_REVEAL_STEP,
+): number {
+  if (currentStart <= 0) return 0;
+  const units = groupSemanticUnits(entries);
+  const before = units.filter((unit) => unit.startIndex < currentStart);
+  if (before.length === 0) return 0;
+  return before[Math.max(0, before.length - step)].startIndex;
+}
+
+/** 首屏窗口投影：只投影已展开的完整语义单元范围，其余驻留内存、不渲染。 */
+export interface SpectateWindowProjection extends SpectateProjection {
+  readonly revealedStartIndex: number;
+  readonly revealedUnitCount: number;
+  readonly totalUnitCount: number;
+}
+
+export function projectSpectateWindow(
+  entries: readonly SpectateEntryLike[],
+  revealedStartIndex?: number,
+): SpectateWindowProjection {
+  const units = groupSemanticUnits(entries);
+  let start =
+    revealedStartIndex === undefined ? initialSpectateRevealStart(entries) : Math.max(0, Math.floor(revealedStartIndex));
+  if (start > entries.length) start = entries.length;
+  // 调用方给的起点若落在某个语义单元内部，回退到这个单元的起点：绝不切半个单元。
+  const covering = units.find((unit) => unit.startIndex <= start && start < unit.endIndex);
+  if (covering !== undefined && covering.startIndex < start) start = covering.startIndex;
+  if (start < 0) start = 0;
+  const projection = projectEntries(entries.slice(start));
+  return {
+    ...projection,
+    revealedStartIndex: start,
+    revealedUnitCount: units.filter((unit) => unit.endIndex > start).length,
+    totalUnitCount: units.length,
+  };
+}

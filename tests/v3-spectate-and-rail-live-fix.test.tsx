@@ -138,7 +138,7 @@ describe("旁观 resolveSessions：ctx.sessions 抛 inject 异常时仍走 ctx.g
     expect(oldResolveSessionsSimulator(proxyCtx)).toBeUndefined();
     expect(resolveSessions(proxyCtx)).toBe(fakeSessions);
 
-    const manager = createSpectateManager({ resolveSessions: () => resolveSessions(proxyCtx) });
+    const manager = createSpectateManager({ resolveSessions: () => resolveSessions(proxyCtx), keepAlive: false });
     await act(async () => {
       manager.open("s1", "测试会话");
       fake.ready.resolve(fake.binding);
@@ -191,7 +191,7 @@ describe("旁观 resolveSessions：ctx.sessions 抛 inject 异常时仍走 ctx.g
 describe("manager releaseAttempt：每条路径的 ref.release() 恰好一次", () => {
   it("已就绪窗口 close：unsubscribe 一次、release 恰一次，之后 disposeAll 不重复", async () => {
     const fake = makeFakeSession("s1", [userMessageEntry("x")]);
-    const manager = createSpectateManager({ sessions: { retain: vi.fn(() => fake.ref) } as unknown as SpectateSessionsLike });
+    const manager = createSpectateManager({ sessions: { retain: vi.fn(() => fake.ref) } as unknown as SpectateSessionsLike, keepAlive: false });
     await act(async () => {
       manager.open("s1", "会话一");
       fake.ready.resolve(fake.binding);

@@ -32,6 +32,8 @@ export const SPECTATE_DARK_RADIUS = 'var(--dsw-radius-lg, 12px)';
 export const SPECTATE_DARK_SHADOW = 'var(--dsw-shadow-lv3, 0 12px 32px rgba(0,0,0,0.35))';
 /** 黑框内所有用户可读文字的字号（全局阅读文字 >= 15px 的硬底线）。 */
 export const SPECTATE_FONT_SIZE = 15;
+/** 黑框高度上限（外框与滚动内容区共用；短内容自然变矮）。 */
+export const SPECTATE_MAX_HEIGHT_CSS = 'min(360px, 44vh)';
 
 /**
  * 黑框在快照 windows 中按索引的错位排布：落在左侧栏右侧的空白区，并夹紧在视口内。
@@ -42,14 +44,20 @@ export function spectateWindowPlacement(
   viewportWidth: number,
   viewportHeight: number,
 ): { left: number; top: number } {
-  // First two windows sit side-by-side with a clean 24px gap (zero text-sliver overlap); extra windows cascade lightly.
-  const baseLeft = Math.min(290, Math.max(16, viewportWidth - 420));
-  const stepX = Math.min(424, Math.max(0, viewportWidth - 420 - baseLeft - 16));
-  const col = index % 2;
-  const row = Math.floor(index / 2);
-  const left = baseLeft + col * stepX + row * 24;
-  const baseTop = Math.min(88, Math.max(16, viewportHeight - 220));
-  const top = Math.min(baseTop + row * 44, Math.max(16, viewportHeight - 220));
+  // 更矮的黑框：2×2 并排时行距 = 框高 + 12；前两个并排保持 24px 干净间隔（零文字残片重叠）。
+  const windowWidth = 400;
+  const gap = 24;
+  const maxHeight = Math.min(360, Math.floor(viewportHeight * 0.44));
+  const twoColumns = viewportWidth >= windowWidth * 2 + gap + 16;
+  const baseLeft = twoColumns
+    ? Math.min(290, Math.max(16, viewportWidth - windowWidth * 2 - gap - 16))
+    : 16;
+  const col = twoColumns ? index % 2 : 0;
+  const row = twoColumns ? Math.floor(index / 2) : index;
+  const left = baseLeft + col * (windowWidth + gap);
+  const maxTop = Math.max(16, viewportHeight - maxHeight - 16);
+  const baseTop = Math.min(88, maxTop);
+  const top = Math.min(baseTop + row * (maxHeight + 12), maxTop);
   return { left, top };
 }
 
