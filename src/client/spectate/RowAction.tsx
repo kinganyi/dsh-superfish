@@ -4,6 +4,7 @@
  */
 import { useState, useSyncExternalStore, type ReactNode } from 'react';
 import type { SpectateManager } from './manager.ts';
+import type { SpectateAnchorRect } from './types.ts';
 
 export interface SpectateRowOwnerProps {
   readonly sessionId: string;
@@ -12,6 +13,16 @@ export interface SpectateRowOwnerProps {
 
 export interface SpectateRowButtonProps extends SpectateRowOwnerProps {
   readonly manager: SpectateManager;
+}
+
+/** 从旁观按钮事件找它所在的会话行矩形（getBoundingClientRect 全 0 = 无布局单测，不传）。 */
+function readRowAnchorRect(target: EventTarget | null): SpectateAnchorRect | undefined {
+  const el = target as HTMLElement | null;
+  if (el === null || typeof el.closest !== 'function') return undefined;
+  const rowEl = (el.closest('[role="treeitem"]') as HTMLElement | null) || (el.closest('li') as HTMLElement | null) || el;
+  const r = rowEl.getBoundingClientRect();
+  if (r.width === 0 && r.height === 0) return undefined;
+  return { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height };
 }
 
 export function SpectateRowButton({ sessionId, displayTitle, manager }: SpectateRowButtonProps): ReactNode {
@@ -31,17 +42,20 @@ export function SpectateRowButton({ sessionId, displayTitle, manager }: Spectate
         event.stopPropagation();
         event.preventDefault();
         if (isOpen) manager.close(sessionId);
-        else manager.open(sessionId, displayTitle ?? '未命名会话');
+        else {
+          const anchorRect = readRowAnchorRect(event.currentTarget);
+          manager.open(sessionId, displayTitle ?? '未命名会话', anchorRect === undefined ? undefined : { anchorRect });
+        }
       }}
-      onMouseEnter={() => {
+      onMouseEnter={(event) => {
         setHovered(true);
-        manager.noteRowHover(sessionId);
+        manager.noteRowHover(sessionId, readRowAnchorRect(event.currentTarget));
       }}
       onMouseLeave={() => {
         setHovered(false);
         manager.noteRowLeave(sessionId);
       }}
-      onFocus={() => manager.noteRowFocus(sessionId)}
+      onFocus={(event) => manager.noteRowFocus(sessionId, readRowAnchorRect(event.currentTarget))}
       onBlur={() => manager.noteRowBlur(sessionId)}
       style={{
         display: 'inline-flex',

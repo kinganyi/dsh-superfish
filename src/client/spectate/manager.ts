@@ -18,6 +18,7 @@ import {
 } from './reducer.ts';
 import { clampSpectateSize } from './size-prefs.ts';
 import type {
+  SpectateAnchorRect,
   SpectateBlock,
   SpectateBindingLike,
   SpectateEntryLike,
@@ -253,6 +254,8 @@ export class SpectateManager {
   private readonly keepAlivePool = new Map<string, KeepAliveEntry>();
   /** 3 秒内的被动小页预览（只存内存）。 */
   private readonly previews = new Map<string, PreviewEntry>();
+  /** noteRowHover 顺带带来的会话行锚点：open 未显式给 anchorRect 时补用。 */
+  private readonly hoverAnchors = new Map<string, SpectateAnchorRect>();
   /** 悬停≥250ms 的计时器。 */
   private readonly hoverTimers = new Map<string, unknown>();
   /** 当前唯一在途的被动预取（最多 1 路）。 */
@@ -591,8 +594,9 @@ export class SpectateManager {
   }
 
   /** 悬停意图：必须持续 ≥250ms 才发起被动小页预取。 */
-  noteRowHover(sessionId: string): void {
+  noteRowHover(sessionId: string, anchorRect?: SpectateAnchorRect): void {
     if (this.disposed) return;
+    if (anchorRect !== undefined) this.hoverAnchors.set(sessionId, anchorRect);
     if (this.records.has(sessionId) || this.keepAlivePool.has(sessionId)) return;
     if (this.hoverTimers.has(sessionId)) return;
     const delay = this.options.hoverDelayMs ?? SPECTATE_PREFETCH_HOVER_MS;
@@ -613,8 +617,9 @@ export class SpectateManager {
   }
 
   /** 键盘 focus：无需等待 250ms，直接视为明确意图。 */
-  noteRowFocus(sessionId: string): void {
+  noteRowFocus(sessionId: string, anchorRect?: SpectateAnchorRect): void {
     if (this.disposed) return;
+    if (anchorRect !== undefined) this.hoverAnchors.set(sessionId, anchorRect);
     if (this.records.has(sessionId) || this.keepAlivePool.has(sessionId)) return;
     const timer = this.hoverTimers.get(sessionId);
     if (timer !== undefined) {
@@ -633,11 +638,17 @@ export class SpectateManager {
    * -------------------------------------------------------------------- */
 
   /** 打开（或把已有窗口提到最前）。返回是否得到/保留了该窗口。 */
-  open(sessionId: string, title = '未命名会话'): boolean {
+  open(sessionId: string, title = '未命名会话', options?: { anchorRect?: SpectateAnchorRect }): boolean {
     if (this.disposed || typeof sessionId !== 'string' || sessionId.length === 0) return false;
+    const anchorRect = options?.anchorRect ?? this.hoverAnchors.get(sessionId);
+    if (anchorRect !== undefined) this.hoverAnchors.delete(sessionId);
     const existing = this.records.get(sessionId);
     if (existing) {
-      this.update(existing, { z: ++this.zSeq, collapsed: false });
+      this.update(existing, {
+        z: ++this.zSeq,
+        collapsed: false,
+        ...(anchorRect !== undefined ? { anchorRect } : {}),
+      });
       return true;
     }
     if (this.records.size >= MAX_SPECTATE_WINDOWS) {
@@ -677,6 +688,7 @@ export class SpectateManager {
         hasMore: false,
         loadingOlder: false,
         previewActive: false,
+        ...(anchorRect !== undefined ? { anchorRect } : {}),
       },
       closed: false,
     };
@@ -708,7 +720,12 @@ export class SpectateManager {
     if (sessionsReady) {
       const kept = this.takeKeepAlive(sessionId);
       if (kept) {
-        record.state = { ...kept.state, z: record.state.z, collapsed: false };
+        record.state = {
+          ...kept.state,
+          z: record.state.z,
+          collapsed: false,
+          ...(anchorRect !== undefined ? { anchorRect } : {}),
+        };
         this.records.set(sessionId, record);
         this.emit();
         this.attachKept(record, kept);
@@ -1183,6 +1200,7 @@ export class SpectateManager {
       this.prefetch = undefined;
     }
     this.previews.clear();
+    this.hoverAnchors.clear();
     this.emit();
     this.listeners.clear();
   }
