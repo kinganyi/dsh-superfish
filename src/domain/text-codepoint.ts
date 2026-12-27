@@ -33,15 +33,20 @@ export function countCodePoints(text: string): number {
 
 /**
  * Slice [start, end) in UTF-16 code units without ever cutting a surrogate pair.
- * A boundary that falls inside a pair is moved back to the pair's first code unit
- * on the right edge (the result never exceeds the requested budget).
+ *
+ * A start boundary that falls inside a pair skips forward past the pair's low surrogate
+ * (never widening the slice to the left); an end boundary that falls inside a pair steps
+ * back to the pair's first code unit. The result therefore never contains a lone surrogate
+ * and its length never exceeds the requested budget (`e - s <= end - start`).
+ * When the adjusted boundaries cross, the result is "".
  */
 export function sliceCodePoints(text: string, start = 0, end = text.length): string {
-  let s = Math.max(0, Math.min(text.length, Math.trunc(start)));
-  let e = Math.max(s, Math.min(text.length, Math.trunc(end)));
-  if (s > 0 && s < text.length && isLowSurrogate(text.charCodeAt(s))) s -= 1;
+  const wantedStart = Math.max(0, Math.min(text.length, Math.trunc(start)));
+  let s = wantedStart;
+  let e = Math.max(wantedStart, Math.min(text.length, Math.trunc(end)));
+  if (s > 0 && s < text.length && isLowSurrogate(text.charCodeAt(s))) s += 1;
   if (e > 0 && e < text.length && isLowSurrogate(text.charCodeAt(e))) e -= 1;
-  if (e < s) e = s;
+  if (e < s) return "";
   return text.slice(s, e);
 }
 

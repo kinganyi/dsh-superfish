@@ -6,10 +6,9 @@ import { readCorpusTextSafe } from '../../domain/redact.ts';
 import type { CorpusVolumeView } from '../../domain/corpus-v3.ts';
 import type { N1CorpusQuery, N1CorpusSession } from '../../shared/stage-n1-contracts.ts';
 import {
-  CorpusV3Store, corpusVolumeProbeStats, peekVolumeAvailability, rememberVolumeAvailability,
+  CorpusV3Store, corpusVolumeProbeStats, normalizeCorpusTimestamp, peekVolumeAvailability, rememberVolumeAvailability,
   type CorpusHitKey, type CorpusSessionKey, type CorpusVolumeWithAvailability,
 } from '../../storage/corpus-v3-store.ts';
-import { ensureMigrations, hasPendingMigrations } from '../../storage/migrator.ts';
 import { openSqlite, type SqlDatabase } from '../../storage/sqlite-engine.ts';
 import { N1KnowledgeError, type KnowledgeExtras, required, unwrap } from './knowledge-common.ts';
 import { databaseFile } from './knowledge-tree.ts';
@@ -26,7 +25,7 @@ export function session(row: Row, volumeId: string): N1CorpusSession {
     title: readCorpusTextSafe(String(row.title || '未命名会话')), workspace: readCorpusTextSafe(String(row.workspace ?? '')),
     projectId: row.project_id ? String(row.project_id) : null, botId: row.bot_id ? String(row.bot_id) : null,
     botName: row.bot_name ? readCorpusTextSafe(String(row.bot_name)) : null,
-    lastEventAt: row.last_event_at == null ? null : String(row.last_event_at), segmentCount: Number(row.segments) };
+    lastEventAt: row.last_event_at == null ? null : (normalizeCorpusTimestamp(row.last_event_at) ?? String(row.last_event_at)), segmentCount: Number(row.segments) };
 }
 
 export function normalizeFilters(input: N1CorpusQuery) {
@@ -75,7 +74,10 @@ export function cursor(raw: string | null | undefined, kind: 'search' | 'list') 
 export const encode = (values: CorpusSessionKey | CorpusHitKey) => Buffer.from(JSON.stringify(values)).toString('base64url');
 export const compare = (a: string, b: string) => Buffer.compare(Buffer.from(a), Buffer.from(b));
 
-const coldSchemaChecked = new Set<string>();
+/** W4 O4: read-only schema state of a cold volume (never persists a migration on it). */
+export interface CorpusReadSchema {
+  readonly legacySchema: boolean;
+}
 
 function attach(db: SqlDatabase, path: string, name: 'control' | 'hot') {
   db.prepare(`ATTACH DATABASE ? AS ${name}`).run(`${pathToFileURL(path).href}?mode=ro`);
@@ -86,6 +88,7 @@ export class CorpusReads {
   readonly controlPath: string;
   readonly hotPath: string;
   readonly root: string;
+  private legacySeen = false;
   constructor(engine: EngineForPanel, control: SqlDatabase | undefined, extra: KnowledgeExtras) {
     const controlPath = databaseFile(control);
     if (!controlPath) throw new N1KnowledgeError('CONTROL_UNAVAILABLE', '暂时无法读取项目归属', 503);
@@ -109,22 +112,33 @@ export class CorpusReads {
     return new CorpusV3Store({ corpusRoot: this.root, db, readOnly: true });
   }
 
-  /** 旧冷卷没有 0006 列：首次访问时原地补迁移；只读失败则由读路径按 NULL 兼容。 */
-  private ensureColdSchema(path: string): void {
-    if (coldSchemaChecked.has(path)) return;
+  /**
+   * W4 O4: probe a cold volume's schema STRICTLY READ-ONLY (PRAGMA table_info / user_version).
+   * A sealed volume is byte-addressed by its ledger sha256; we must never open it RW or run
+   * migrations in place. A pre-0006 volume is read through the read-only compatibility path
+   * (normalized time expressions) and flagged `degradedLegacySchema: true` in the DTO.
+   * No stale path-only cache: probed on each opened connection (a replaced file is re-probed).
+   */
+  private schemaOf(db: SqlDatabase): CorpusReadSchema {
     try {
-      const probe = openSqlite(path, { readOnly: true, profile: 'corpus_ro', busyTimeoutMs: 250 });
-      let pending = false;
-      try { pending = hasPendingMigrations(probe, 'corpus'); } finally { probe.close(); }
-      if (pending) {
-        const rw = openSqlite(path, { profile: 'corpus_rw', busyTimeoutMs: 250 });
-        try { ensureMigrations(rw, 'corpus'); } finally { rw.close(); }
-      }
-      coldSchemaChecked.add(path);
-    } catch { /* 只读旧卷：查询层按缺列/NULL 兼容，不阻断读取 */ }
+      const uv = db.prepare('PRAGMA user_version').get() as Record<string, unknown> | undefined;
+      const columns = db.prepare("PRAGMA table_info('corpus_segment')").all().map((row) => String(row.name ?? ''));
+      const hasSourceColumns = columns.includes('source_truncated') && columns.includes('source_original_chars');
+      const legacySchema = Number(uv?.user_version ?? 0) < 6 || !hasSourceColumns;
+      if (legacySchema) this.legacySeen = true;
+      return { legacySchema };
+    } catch {
+      this.legacySeen = true;
+      return { legacySchema: true };
+    }
   }
 
-  async one<T>(id: string | undefined, run: (db: SqlDatabase, volume: string) => T | Promise<T>): Promise<T> {
+  /** True when any read in this instance touched an unmigrated legacy cold volume. */
+  get sawLegacySchema(): boolean {
+    return this.legacySeen;
+  }
+
+  async one<T>(id: string | undefined, run: (db: SqlDatabase, volume: string, schema?: CorpusReadSchema) => T | Promise<T>): Promise<T> {
     const volume = required(id ?? 'hot', '语料卷');
     const hot = this.open(this.hotPath);
     try {
@@ -132,9 +146,8 @@ export class CorpusReads {
       const v = this.store(hot).getVolumeMetadata(volume);
       if (!v || basename(v.fileName) !== v.fileName) throw new N1KnowledgeError('VOLUME_MISSING', '归档卷不可用，请检查存储位置', 404);
       if (!this.volumeUsable(v)) throw new N1KnowledgeError('VOLUME_MISSING', '归档卷不可用，请检查存储位置', 404);
-      this.ensureColdSchema(v.absPath);
       const db = this.open(v.absPath);
-      try { return await run(db, volume); } finally { db.close(); }
+      try { return await run(db, volume, this.schemaOf(db)); } finally { db.close(); }
     } finally { hot.close(); }
   }
 
@@ -157,7 +170,7 @@ export class CorpusReads {
     return state === 'available';
   }
 
-  async each(includeCold: boolean, warnings: string[], run: (db: SqlDatabase, id: string) => void | Promise<void>,
+  async each(includeCold: boolean, warnings: string[], run: (db: SqlDatabase, id: string, schema?: CorpusReadSchema) => void | Promise<void>,
     describe?: (volumes: CorpusVolumeWithAvailability[]) => void) {
     const hot = this.open(this.hotPath);
     try {
@@ -169,11 +182,10 @@ export class CorpusReads {
       for (const v of volumes) {
         if (v.availability !== 'available' || basename(v.fileName) !== v.fileName
           || (v.status !== 'sealed' && v.status !== 'missing')) { warnings.push('有归档卷尚不可用，已跳过'); continue; }
-        this.ensureColdSchema(v.absPath);
         await new Promise<void>(done => setImmediate(done));
         try {
           const db = this.open(v.absPath);
-          try { await run(db, v.volumeId); } finally { db.close(); }
+          try { await run(db, v.volumeId, this.schemaOf(db)); } finally { db.close(); }
         } catch (e) {
           if (e instanceof N1KnowledgeError) throw e;
           warnings.push('有归档卷读取失败，结果可能不完整');
