@@ -13,7 +13,12 @@
 import { createSpectateManager, SpectateManager } from './manager.ts';
 import { SpectateRowButton, type SpectateRowOwnerProps } from './RowAction.tsx';
 import { SpectateOverlayHost } from './SpectateWindows.tsx';
-import type { SpectateApplyOptions, SpectateClientContext, SpectateSessionsLike } from './types.ts';
+import type {
+  SpectateApplyOptions,
+  SpectateClientContext,
+  SpectatePassiveEventsFn,
+  SpectateSessionsLike,
+} from './types.ts';
 
 /**
  * 读最新会话服务：优先 ctx.get('sessions')（Cordis 的 ReflectService.get 不需要 inject 声明），
@@ -43,6 +48,49 @@ export function resolveSessions(ctx: SpectateClientContext): SpectateSessionsLik
 }
 
 /**
+ * 运行时能力检查：ctx.remote.session.events（宿主被动小页读口）。
+ * 拿不到（旧宿主 / 未注入）就返回 undefined —— 静默跳过预热，直接走点击主链。
+ */
+export function resolvePassiveEvents(ctx: SpectateClientContext): SpectatePassiveEventsFn | undefined {
+  const pick = (value: unknown): SpectatePassiveEventsFn | undefined => {
+    if (!value || typeof value !== 'object') return undefined;
+    const session = (value as { session?: unknown }).session;
+    if (!session || typeof session !== 'object') return undefined;
+    const events = (session as { events?: unknown }).events;
+    return typeof events === 'function' ? (events as SpectatePassiveEventsFn).bind(session) : undefined;
+  };
+  if (typeof ctx.get === 'function') {
+    try {
+      const found = pick(ctx.get('remote'));
+      if (found) return found;
+    } catch {
+      // fall through to direct property
+    }
+  }
+  try {
+    const found = pick(ctx.remote);
+    if (found) return found;
+  } catch {
+    // Cordis Context proxies throw for un-injected service reads; capability is optional.
+  }
+  return undefined;
+}
+
+/** 被动预览的 address：普通会话 {kind:'session', sessionId}；能确认的子会话用 subagentAddress。 */
+export function resolvePassiveAddress(ctx: SpectateClientContext, sessionId: string): unknown {
+  try {
+    const sessions = resolveSessions(ctx);
+    if (sessions && typeof sessions.subagentAddress === 'function') {
+      const sub = sessions.subagentAddress(sessionId);
+      if (sub !== undefined && sub !== null) return sub;
+    }
+  } catch {
+    // A subagent lookup failure falls back to the plain session address.
+  }
+  return { kind: 'session', sessionId };
+}
+
+/**
  * 把「旁观」模块挂进宿主客户端：两个槽位注册 + 窗口管理器。
  * @param ctx 最小 ClientContext（与 src/client/index.tsx 的 ClientContext 结构兼容）
  * @param options.openSession 打开完整会话的既有回调；不传则小窗不显示「打开完整会话」按钮
@@ -50,7 +98,11 @@ export function resolveSessions(ctx: SpectateClientContext): SpectateSessionsLik
  */
 export function applySpectate(ctx: SpectateClientContext, options: SpectateApplyOptions = {}): () => void {
   // Resolve lazily on every open/retry: the sessions service can arrive after applySpectate.
-  const manager: SpectateManager = createSpectateManager({ resolveSessions: () => resolveSessions(ctx) });
+  const manager: SpectateManager = createSpectateManager({
+    resolveSessions: () => resolveSessions(ctx),
+    resolvePassiveEvents: () => resolvePassiveEvents(ctx),
+    resolvePassiveAddress: (sessionId: string) => resolvePassiveAddress(ctx, sessionId),
+  });
   const disposers: Array<() => void> = [];
   let disposed = false;
 

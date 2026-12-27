@@ -23,6 +23,7 @@ export function SpectateRowButton({ sessionId, displayTitle, manager }: Spectate
   return (
     <button
       type="button"
+      data-spectate-toggle="1"
       aria-label="旁观此会话"
       title="旁观：实时查看运行，不打开会话"
       aria-pressed={isOpen}
@@ -32,8 +33,16 @@ export function SpectateRowButton({ sessionId, displayTitle, manager }: Spectate
         if (isOpen) manager.close(sessionId);
         else manager.open(sessionId, displayTitle ?? '未命名会话');
       }}
-      onMouseEnter={() => setHovered(true)}
-      onMouseLeave={() => setHovered(false)}
+      onMouseEnter={() => {
+        setHovered(true);
+        manager.noteRowHover(sessionId);
+      }}
+      onMouseLeave={() => {
+        setHovered(false);
+        manager.noteRowLeave(sessionId);
+      }}
+      onFocus={() => manager.noteRowFocus(sessionId)}
+      onBlur={() => manager.noteRowBlur(sessionId)}
       style={{
         display: 'inline-flex',
         alignItems: 'center',
