@@ -81,6 +81,45 @@ export type ForwardOutcome =
   | { readonly ok: true; readonly data: ForwardResult }
   | { readonly ok: false; readonly code: string; readonly message: string };
 
+/** W2-B K7 — async real delivery receipt. `queued`/`delivered` are never "read/offered". */
+export type ForwardReceiptStatus = "queued" | "delivered" | "failed";
+
+export interface ForwardReceipt {
+  readonly status: ForwardReceiptStatus;
+  readonly targetSessionUid: string;
+  readonly targetBotId?: string;
+  readonly requestId: string;
+  readonly queuedCount?: number;
+  readonly error?: string;
+  readonly attemptedAt: string;
+  /** True only on a repeat submission that returned the first receipt without re-sending. */
+  readonly deduplicated?: boolean;
+  /** Safe wording: "已进入投递队列" / "已交由宿主投递" (never a read receipt). */
+  readonly message?: string;
+}
+
+export interface ForwardDeliveryPortInput {
+  readonly kind: "to_peer" | "to_session";
+  readonly requestId: string;
+  readonly text: string;
+  readonly targetBotId?: string;
+  readonly targetSessionUid?: string;
+}
+
+export type ForwardDeliveryPortResult =
+  | void
+  | {
+    readonly ok?: boolean;
+    readonly status?: "queued" | "delivered";
+    readonly queuedCount?: number;
+    readonly error?: string;
+  };
+
+/** Injected async delivery port: may return a Promise or a real result. */
+export type ForwardDeliveryPort = (
+  input: ForwardDeliveryPortInput,
+) => ForwardDeliveryPortResult | Promise<ForwardDeliveryPortResult>;
+
 export interface ForwardServiceOptions {
   readonly db: SqlDatabase;
   readonly now?: () => string;
@@ -88,6 +127,8 @@ export interface ForwardServiceOptions {
   readonly promptSession?: (input: { readonly sessionUid: string; readonly text: string; readonly requestId: string }) => void;
   /** Sandbox delivery spy for `to_peer` (record-only in the isolated preview environment). */
   readonly deliverPeer?: (input: { readonly botId: string; readonly text: string; readonly requestId: string; readonly forwardId: string }) => void;
+  /** W2-B K7: async real delivery port returning a real result/Promise (optional). */
+  readonly deliverPort?: ForwardDeliveryPort;
 }
 
 function isForwardKind(value: unknown): value is ForwardKind {
@@ -236,12 +277,17 @@ export class ForwardService {
   private readonly now: () => string;
   private readonly promptSession?: ForwardServiceOptions["promptSession"];
   private readonly deliverPeer?: ForwardServiceOptions["deliverPeer"];
+  private readonly deliverPort?: ForwardDeliveryPort;
+  /** In-process idempotent receipts keyed by requestId (first receipt wins). */
+  private readonly asyncReceipts = new Map<string, ForwardReceipt>();
+  private readonly inflightDeliveries = new Map<string, Promise<ForwardReceipt>>();
 
   constructor(options: ForwardServiceOptions) {
     this.db = options.db;
     this.now = options.now ?? (() => new Date().toISOString());
     this.promptSession = options.promptSession;
     this.deliverPeer = options.deliverPeer;
+    this.deliverPort = options.deliverPort;
   }
 
   private deriveRequestId(body: Record<string, unknown>): string {
@@ -473,6 +519,154 @@ export class ForwardService {
     this.db
       .prepare(`UPDATE sf_forward_drafts SET draft_text = ?, request_id = ?, source_label = ?, updated_at = ? WHERE target_session_uid = ?`)
       .run(merged, requestId, sourceLabel, now, targetSessionUid);
+  }
+
+  // ── W2-B K7: async real delivery confirmation ─────────────────────────────────────────
+  // The legacy `submit()` stays a synchronous draft path for old callers. `deliverAsync()`
+  // validates the real target, awaits the injected delivery port (which can return a Promise or
+  // a real result), and returns an honest receipt. Same `requestId` reports the first receipt
+  // again without calling the port a second time. Failure is always `status:"failed"`, never a
+  // fake success; wording says only "已进入投递队列"/"已交由宿主投递" — never claimed read.
+
+  async deliverAsync(raw: unknown): Promise<ForwardReceipt> {
+    const validated = this.validate(raw);
+    if (!validated.ok) {
+      const rawObj = typeof raw === "object" && raw !== null && !Array.isArray(raw)
+        ? (raw as Record<string, unknown>) : {};
+      const requestIdGuess = typeof rawObj.requestId === "string" ? rawObj.requestId.trim() : "";
+      const sessionGuess = typeof rawObj.targetSessionUid === "string" ? rawObj.targetSessionUid.trim() : "";
+      const botGuess = typeof rawObj.targetBotId === "string" ? rawObj.targetBotId.trim() : "";
+      return {
+        status: "failed",
+        targetSessionUid: sessionGuess,
+        ...(botGuess ? { targetBotId: botGuess } : {}),
+        requestId: requestIdGuess,
+        error: validated.code,
+        attemptedAt: this.now(),
+      };
+    }
+    const request = validated.value;
+    const cached = this.asyncReceipts.get(request.requestId);
+    if (cached) return { ...cached, deduplicated: true };
+    const pending = this.inflightDeliveries.get(request.requestId);
+    if (pending) return pending;
+    const promise = this.deliverOnce(request);
+    this.inflightDeliveries.set(request.requestId, promise);
+    try {
+      const receipt = await promise;
+      this.asyncReceipts.set(request.requestId, receipt);
+      return receipt;
+    } finally {
+      this.inflightDeliveries.delete(request.requestId);
+    }
+  }
+
+  getAsyncReceipt(requestId: string): ForwardReceipt | null {
+    const receipt = this.asyncReceipts.get(requestId);
+    return receipt ? { ...receipt } : null;
+  }
+
+  private async deliverOnce(request: ForwardRequestInput & { requestId: string }): Promise<ForwardReceipt> {
+    const attemptedAt = this.now();
+    let resolvedSessionUid = request.targetSessionUid ?? "";
+    const failed = (error: string, targetSessionUid = resolvedSessionUid): ForwardReceipt => ({
+      status: "failed",
+      targetSessionUid,
+      ...(request.targetBotId ? { targetBotId: request.targetBotId } : {}),
+      requestId: request.requestId,
+      error,
+      attemptedAt,
+      message: "投递未完成",
+    });
+    if (request.kind === "cross_tool") return failed("FORWARD_KIND_NOT_DELIVERABLE");
+
+    if (request.kind === "to_session") {
+      const sessionUid = request.targetSessionUid ?? "";
+      let exists = false;
+      try {
+        exists = Boolean(this.db.prepare(`SELECT session_uid FROM sf_s2_session_streams WHERE session_uid = ?`).get(sessionUid));
+      } catch { /* schema missing is just absent */ }
+      if (!exists) {
+        try {
+          exists = Boolean(this.db.prepare(`SELECT session_uid FROM sf_sessions WHERE session_uid = ?`).get(sessionUid));
+        } catch { /* absent */ }
+      }
+      if (!exists) return failed("FORWARD_TARGET_SESSION_NOT_FOUND", sessionUid);
+    } else {
+      const botId = request.targetBotId ?? "";
+      let row: { session_uid?: string } | undefined;
+      try {
+        row = this.db.prepare(`SELECT session_uid FROM sf_s2_bot_runtime WHERE bot_id = ?`).get(botId) as
+          { session_uid?: string } | undefined;
+      } catch { row = undefined; }
+      if (!row) return failed("FORWARD_TARGET_BOT_NOT_FOUND", request.targetSessionUid ?? "");
+      if (row.session_uid) resolvedSessionUid = row.session_uid;
+    }
+
+    let result: ForwardDeliveryPortResult | undefined;
+    try {
+      if (this.deliverPort) {
+        result = await this.deliverPort({
+          kind: request.kind as "to_peer" | "to_session",
+          requestId: request.requestId,
+          text: request.text,
+          ...(request.targetBotId ? { targetBotId: request.targetBotId } : {}),
+          ...(request.targetSessionUid ? { targetSessionUid: request.targetSessionUid } : {}),
+        });
+      } else if (request.kind === "to_session" && this.promptSession) {
+        await this.promptSession({
+          sessionUid: request.targetSessionUid!,
+          text: request.text,
+          requestId: request.requestId,
+        });
+      } else if (request.kind === "to_peer" && this.deliverPeer) {
+        await this.deliverPeer({
+          botId: request.targetBotId!,
+          text: request.text,
+          requestId: request.requestId,
+          forwardId: `fw_${stableSampleKey(`forward-id:${request.requestId}`)}`,
+        });
+      } else {
+        return failed("FORWARD_DELIVERY_PORT_NOT_CONFIGURED");
+      }
+    } catch (error) {
+      return failed(`FORWARD_DELIVERY_FAILED: ${error instanceof Error ? error.message : "投递端口异常"}`.slice(0, 240));
+    }
+
+    if (result && typeof result === "object") {
+      if (result.ok === false) return failed(String(result.error ?? "FORWARD_DELIVERY_REJECTED").slice(0, 240));
+      if (result.status === "queued") {
+        const queuedCount = typeof result.queuedCount === "number" && Number.isFinite(result.queuedCount)
+          ? Math.max(0, Math.floor(result.queuedCount)) : undefined;
+        return {
+          status: "queued",
+          targetSessionUid: resolvedSessionUid,
+          ...(request.targetBotId ? { targetBotId: request.targetBotId } : {}),
+          requestId: request.requestId,
+          ...(queuedCount === undefined ? {} : { queuedCount }),
+          attemptedAt,
+          message: "已进入投递队列",
+        };
+      }
+      if (result.status === "delivered") {
+        return {
+          status: "delivered",
+          targetSessionUid: resolvedSessionUid,
+          ...(request.targetBotId ? { targetBotId: request.targetBotId } : {}),
+          requestId: request.requestId,
+          attemptedAt,
+          message: "已交由宿主投递",
+        };
+      }
+    }
+    return {
+      status: "delivered",
+      targetSessionUid: resolvedSessionUid,
+      ...(request.targetBotId ? { targetBotId: request.targetBotId } : {}),
+      requestId: request.requestId,
+      attemptedAt,
+      message: "已交由宿主投递",
+    };
   }
 
   listRecords(limit: number = 20): ForwardRecordItem[] {
