@@ -2740,8 +2740,12 @@ export function corpusSessionPage(db: SqlDatabase, volume: string, filter: Corpu
  * 只流式枚举倒排命中的键，不对所有正文做排序/分组；窗口外的会话不取正文。 */
 export class CorpusSearchScanLimitError extends Error {
   readonly code = 'CORPUS_SEARCH_SCAN_LIMIT';
-  constructor(readonly scanned: number, readonly maxScan: number) {
+  readonly scanned: number;
+  readonly maxScan: number;
+  constructor(scanned: number, maxScan: number) {
     super(`语料搜索候选扫描量超过安全上限 ${maxScan}，请缩小搜索词或增加筛选条件后重试`);
+    this.scanned = scanned;
+    this.maxScan = maxScan;
     this.name = 'CorpusSearchScanLimitError';
   }
 }
