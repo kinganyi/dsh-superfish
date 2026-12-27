@@ -59,16 +59,22 @@ export function registerNativeSlots(ctx: unknown, options: RegisterNativeSlotsOp
   const addSlot = (slotName: string, registerOptions: Record<string, unknown>, component: unknown): void => {
     if (!slots || typeof slots.inject !== "function") return;
     try {
+      let innerResult: unknown;
       const outer = slots.inject(slotName, () => {
         try {
           if (typeof slots.register !== "function") return undefined;
-          return slots.register(registerOptions, component);
+          innerResult = slots.register(registerOptions, component);
+          return innerResult;
         } catch {
           return undefined;
         }
       });
       const disposer = callDisposer(outer);
       if (disposer) disposers.push(disposer);
+      else {
+        const innerDisposer = callDisposer(innerResult);
+        if (innerDisposer) disposers.push(innerDisposer);
+      }
     } catch {
       /* single seat missing must not block the rest */
     }
