@@ -379,7 +379,7 @@ function ImportMarkdownDialog({ open, onClose, onImported }: ImportMarkdownDialo
       });
       let body: { ok?: unknown; error?: { message?: string } } | null = null;
       try { body = (await response.json()) as { ok?: unknown; error?: { message?: string } }; } catch { /* non-JSON body */ }
-      if (response.status === 409 && body?.error?.message) {
+      if (response.status === 409 && (body?.error as { code?: string } | undefined)?.code === 'VAULT_IMPORT_EXISTS_CONFIRM_REQUIRED' && body?.error?.message) {
         setOverwriteRequired(true);
         setConfirmOverwrite(false);
         setError(body.error.message);

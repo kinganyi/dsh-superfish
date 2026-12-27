@@ -468,6 +468,7 @@ export function Document({ client, item, openSession, onLocate, onLink, onChange
       />}
       {isDocItem && <DocRelinkPanel
         docId={cleanDocId}
+        sourceRelPath={item.sourceFilePath ?? undefined}
         bodyMarkdown={item.bodyMarkdown}
         currentSha256={item.sha256}
         onRepaired={() => { void reloadLatest(); onRefresh?.(); }}

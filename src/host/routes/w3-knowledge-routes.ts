@@ -43,6 +43,9 @@ function fail(rctx: RouteContext, error: unknown): boolean {
 
 async function replyStudy<T>(rctx: RouteContext, result: VaultStudyResult<T>): Promise<void> {
   if (!result.ok) {
+    if (result.effects && result.effects.length > 0) {
+      try { await rctx.outbox.flush(result.effects); } catch { /* best effort */ }
+    }
     rctx.sendJson(result.status, false, null, { code: result.code, message: result.message });
     return;
   }
@@ -174,10 +177,19 @@ export async function handleW3KnowledgeRoutes(rctx: RouteContext): Promise<boole
     if (rctx.method === 'POST' && rest.length === 2 && rest[0] === 'study' && rest[1] === 'scribe-draft') {
       const parsed = await rctx.readJsonBodyOrReply();
       if (!parsed) return true;
-      await replyStudy(rctx, await generateVaultScribeDraft(
-        { engine: rctx.deps.engine, llm: rctx.deps.llm, agentDefaultModel: rctx.deps.agentDefaultModel },
-        parsed.body,
-      ));
+      const abortController = new AbortController();
+      const resLike = rctx.res as unknown as { on?: (ev: string, cb: () => void) => void; removeListener?: (ev: string, cb: () => void) => void; writableEnded?: boolean } | undefined;
+      const onClose = () => { if (resLike?.writableEnded !== true) abortController.abort(); };
+      try {
+        if (typeof resLike?.on === 'function') resLike.on('close', onClose);
+        await replyStudy(rctx, await generateVaultScribeDraft(
+          { engine: rctx.deps.engine, llm: rctx.deps.llm, agentDefaultModel: rctx.deps.agentDefaultModel },
+          parsed.body,
+          abortController.signal,
+        ));
+      } finally {
+        try { resLike?.removeListener?.('close', onClose); } catch { /* ignore cleanup error */ }
+      }
       return true;
     }
     if (rctx.method === 'POST' && rest.length === 2 && rest[0] === 'study' && rest[1] === 'revision-proposal') {

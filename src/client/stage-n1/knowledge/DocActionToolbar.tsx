@@ -186,8 +186,16 @@ export function DocActionToolbar(props: DocActionToolbarProps): ReactElement {
 
   const isSkill = props.kind === 'skill';
   const isPrivate = props.aiVisible === false;
+  const refId = (props.sourceRefId ?? '').trim();
+  // ORANGE-2 / ORANGE-8: folder/proposal/adm/skill 不支持 M27 来源前缀；proposal/folder 不支持记忆修订替代
+  const canCite = !(refId.startsWith('folder:') || refId.startsWith('proposal:') || refId.startsWith('adm:') || refId.startsWith('skill:'));
+  const canRevision = !(refId.startsWith('folder:') || refId.startsWith('proposal:') || refId.startsWith('adm:')) && !(props.kind === 'doc' && !props.onEditSource);
 
   const openRevision = (): void => {
+    if (!canRevision) {
+      setRevError('当前条目类型不支持在此提交修订建议，请打开具体文档/记忆条目操作。');
+      return;
+    }
     if (props.kind !== 'memory' && props.kind !== 'skill' && props.onEditSource) {
       props.onEditSource();
       return;
@@ -250,6 +258,7 @@ export function DocActionToolbar(props: DocActionToolbarProps): ReactElement {
   };
 
   const openCite = (): void => {
+    if (!canCite) return;
     const selection = currentSelection();
     setCiteText(selection || props.bodyMarkdown.slice(0, 600));
     setCiteProjectKey('');
@@ -281,8 +290,8 @@ export function DocActionToolbar(props: DocActionToolbarProps): ReactElement {
           projectKey: citeProjectKey.trim(),
           text: citeText,
           docTitle: props.title,
-          version: typeof props.version === 'number' ? props.version : formatVersionLabel(undefined, props.versionLabel),
-          sourceId: props.sourceRefId ?? props.docId,
+          version: typeof props.version === 'number' ? props.version : (props.versionLabel ?? undefined),
+          sourceId: refId || props.docId,
           allowPrivateExcerpt: citeConfirm,
         }),
       });
@@ -330,12 +339,12 @@ export function DocActionToolbar(props: DocActionToolbarProps): ReactElement {
 
   return (
     <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
-      <button type="button" data-sf-cap="library.m16.revision-entry" style={toolbarBtn} onClick={openRevision}>
+      <button type="button" data-sf-cap="library.m16.revision-entry" style={{ ...toolbarBtn, ...(!canRevision ? { opacity: 0.6 } : {}) }} disabled={!canRevision} title={!canRevision ? '目录、待核对提案或不可编辑条目不支持此修订入口' : undefined} onClick={openRevision}>
         {revisionLabel}
       </button>
-      <button type="button" data-sf-cap="library.m27.cite-to-steering" style={toolbarBtn} onClick={openCite}>
+      {canCite && <button type="button" data-sf-cap="library.m27.cite-to-steering" style={toolbarBtn} onClick={openCite}>
         引用到推进组
-      </button>
+      </button>}
       <button type="button" data-sf-cap="library.m28.quote-record" style={toolbarBtn} onClick={openQuote}>
         生成 / 复制引用卡
       </button>

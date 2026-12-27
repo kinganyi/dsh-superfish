@@ -6,7 +6,10 @@
  *  - `sidebar.panellist` list slot (`id: "superfish"`, `order: 30`, `label: "SuperFish"`)
  * Wrapped in an isolated React ErrorBoundary so rendering errors never crash DSH shell.
  */
-import { Component, useState, type ReactNode } from "react";
+import { Component, useEffect, useState, type ReactNode } from "react";
+import { detectDshDarkMode, resolvePalette, tokensToCssVars, type ThemeMode } from "./theme.ts";
+import { peekSuperfishCache } from "./cache.ts";
+import type { SettingsOverviewDto } from "./api.ts";
 import { SuperfishBrandMark, SuperfishMainPanel } from "./App.tsx";
 import { StageN1Shell } from "./stage-n1/shell/index.tsx";
 import { FiveShellEvolutionPage, FiveShellSettingsPage } from "./stage-n1/shell/ShellFiveBridge.tsx";
@@ -159,6 +162,25 @@ export function createMainWithWorkspace(
       });
     });
     const [eggOpen, setEggOpen] = useState<boolean>(false);
+    const [themeMode, setThemeMode] = useState<ThemeMode>(() => {
+      const persisted = peekSuperfishCache<SettingsOverviewDto>("/settings/overview")?.data?.prefs?.themeMode;
+      return persisted === "auto" || persisted === "light" || persisted === "dark" ? persisted : "auto";
+    });
+    const [hostDark, setHostDark] = useState<boolean>(() => detectDshDarkMode());
+    useEffect(() => {
+      if (typeof document === "undefined") return;
+      const sync = () => setHostDark(detectDshDarkMode());
+      sync();
+      const bodyObs = typeof MutationObserver !== "undefined" && document.body ? new MutationObserver(sync) : null;
+      bodyObs?.observe(document.body, { attributes: true, attributeFilter: ["data-ds-dark-theme"] });
+      // N-YELLOW-2：与 App.tsx 一致同时监听 documentElement 的 data-ds-theme-source / style（detectDshDarkMode 读取它们）
+      const docObs = typeof MutationObserver !== "undefined" && document.documentElement ? new MutationObserver(sync) : null;
+      docObs?.observe(document.documentElement, { attributes: true, attributeFilter: ["data-ds-theme-source", "style"] });
+      const mq = typeof window !== "undefined" && typeof window.matchMedia === "function" ? window.matchMedia("(prefers-color-scheme: dark)") : null;
+      mq?.addEventListener?.("change", sync);
+      return () => { bodyObs?.disconnect(); docObs?.disconnect(); mq?.removeEventListener?.("change", sync); };
+    }, []);
+    const palette = resolvePalette(themeMode, hostDark);
 
     function setClassicMode(next: boolean): void {
       setClassic(next);
@@ -172,7 +194,19 @@ export function createMainWithWorkspace(
     }
 
     return (
-      <div style={{ display: "flex", flexDirection: "column", width: "100%", height: "100%", minHeight: 0 }}>
+      <div
+        className="sf-root"
+        data-theme={palette.dark ? "dark" : "light"}
+        style={{
+          display: "flex",
+          flexDirection: "column",
+          width: "100%",
+          height: "100%",
+          minHeight: 0,
+          ...tokensToCssVars(palette, "system"),
+          colorScheme: palette.dark ? "dark" : "light",
+        }}
+      >
         <div style={{ flex: "1 1 auto", minHeight: 0, minWidth: 0, position: "relative" }}>
           <FeedbackLayer>
             {classic ? (
@@ -196,7 +230,7 @@ export function createMainWithWorkspace(
                   if (!res.ok) throw new Error(res.message || "未能打开会话");
                 }}
                 evolutionPage={<FiveShellEvolutionPage isActive={true} />}
-                settingsPage={<FiveShellSettingsPage isActive={true} onOpenSelfHome={() => setEggOpen(true)} onOpenClassic={() => setClassicMode(true)} />}
+                settingsPage={<FiveShellSettingsPage isActive={true} themeMode={themeMode} onThemeModeChange={setThemeMode} onOpenSelfHome={() => setEggOpen(true)} onOpenClassic={() => setClassicMode(true)} />}
                 onOpenSelfHome={() => setEggOpen(true)}
               />
             )}

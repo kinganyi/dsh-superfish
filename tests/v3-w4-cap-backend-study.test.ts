@@ -219,15 +219,18 @@ describe('POST study/versions/restore（乐观锁 / 新版本 / 可见性收紧�
     expect(newest.body).toBe(v1);
   });
 
-  it('目标版本捕获时 aiVisible=false 且当前 true → 恢复后收紧为不可见', async () => {
+  it('目标版本生存期内最后为 aiVisible=false 且当前版本已开放 true → 恢复该版本后收紧为不可见', async () => {
     const w = makeWorld();
     const docId = createDoc(w, '笔记/可见性.md', '# 第一版\n\n一');
     const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
-    await sleep(20);
-    w.engine.setVaultDocAiVisible(docId, false, 'owner');
-    await sleep(20);
     editDoc(w, docId, '# 第二版\n\n二');
     await sleep(20);
+    // v2 生存期内（进入 v3 之前）收紧为 AI 不可见
+    w.engine.setVaultDocAiVisible(docId, false, 'owner');
+    await sleep(20);
+    editDoc(w, docId, '# 第三版\n\n三');
+    await sleep(20);
+    // 当前 v3 重新开放可见
     w.engine.setVaultDocAiVisible(docId, true, 'owner');
     const before = detailOf(w, docId);
     expect(before.aiVisible).toBe(true);

@@ -1,4 +1,7 @@
-import { useId, useState, type KeyboardEvent } from "react";
+import { createContext, useId, useState, type KeyboardEvent } from "react";
+
+/** 当前壳内激活的一级页签 id；在 Provider 内被 FiveShellEvolutionPage / FiveShellSettingsPage 消费做后台轮询门控。 */
+export const ShellActiveTabContext = createContext<string | null>(null);
 import type { StageN1ShellProps } from "../../../shared/stage-n1-contracts.ts";
 
 type Tab = NonNullable<StageN1ShellProps["initialTab"]>;
@@ -109,10 +112,12 @@ export function StageN1Shell(props: StageN1ShellProps) {
         >{label}</button>)}
       </div>
     </header>
-    {tabs.map(({ id }) => <div key={id} role="tabpanel" className="n1-shell-panel" id={`${prefix}-panel-${id}`}
-      aria-labelledby={`${prefix}-tab-${id}`} hidden={active !== id} tabIndex={0}>
-      {visited.includes(id) && pages[id]}
-    </div>)}
+    <ShellActiveTabContext.Provider value={active}>
+      {tabs.map(({ id }) => <div key={id} role="tabpanel" className="n1-shell-panel" id={`${prefix}-panel-${id}`}
+        aria-labelledby={`${prefix}-tab-${id}`} hidden={active !== id} tabIndex={0}>
+        {visited.includes(id) && pages[id]}
+      </div>)}
+    </ShellActiveTabContext.Provider>
   </div>;
 }
 

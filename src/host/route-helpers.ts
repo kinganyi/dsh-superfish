@@ -652,6 +652,8 @@ export async function respondDomain<T>(
             || result.code === "SESSION_ALREADY_BOUND"
             || result.code === "ROLE_SLOT_CONFLICT"
             || result.code === "VAULT_DOC_NOT_MISSING"
+            || result.code === "VAULT_DOC_EXISTS"
+            || result.code === "VAULT_CONFLICT"
             || krConflict.has(result.code)
             || patrolConflict.has(result.code)
             ? 409

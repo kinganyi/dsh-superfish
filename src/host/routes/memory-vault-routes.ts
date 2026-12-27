@@ -7,6 +7,7 @@ import {
   normalizeBrainGraphDepth,
 } from "../../domain/cognitive-graph.ts";
 import type { MemoryDecayClass } from "../../domain/memory-scope.ts";
+import { validateVaultRelPath } from "../../domain/vault-edit.ts";
 import type { ProvenanceNodeKind } from "../../domain/search-provenance.ts";
 import type { DomainResult } from "../../domain/types.ts";
 import { SAFE_ID_RE, type RouteContext } from "../route-helpers.ts";
@@ -465,25 +466,42 @@ export async function tryHandleMemoryVaultRoutes(rctx: RouteContext): Promise<bo
       files.push({ relPath: f.relPath, content: f.content, aiVisible: f.aiVisible });
     }
     if (b.strictConflictCheck === true && b.overwriteExisting !== true) {
-      const memDb = (rctx.deps as { memoryDb?: { prepare: (sql: string) => { get: (...args: unknown[]) => unknown } } }).memoryDb
-        ?? (deps as unknown as { memoryDb?: { prepare: (sql: string) => { get: (...args: unknown[]) => unknown } } }).memoryDb;
+      // ORANGE-3 修复：先用与存储层完全一致的 validateVaultRelPath 规范化（反斜杠 → /），且 fail-closed 绝不静默放行
+      const memDb = (rctx.deps as { memoryDb?: { prepare: (sql: string) => { get: (...args: unknown[]) => unknown } } }).memoryDb;
       const conflicts: string[] = [];
       for (const f of files) {
-        const cleanRel = String(f.relPath ?? '').trim();
-        if (!cleanRel) continue;
-        let exists = false;
+        const pathCheck = validateVaultRelPath(f.relPath);
+        if (!pathCheck.ok) {
+          rctx.sendJson(400, false, null, { code: pathCheck.code || 'INVALID_VAULT_PATH', message: pathCheck.message || '导入文件路径不合法' });
+          return true;
+        }
+        const cleanRel = pathCheck.relPath;
         if (memDb) {
           try {
-            exists = Boolean(memDb.prepare("SELECT 1 AS x FROM vault_doc WHERE lower(rel_path) = lower(?) AND presence = 'present' LIMIT 1").get(cleanRel));
-          } catch { exists = false; }
+            const row = memDb.prepare("SELECT rel_path FROM vault_doc WHERE lower(rel_path) = lower(?) AND presence = 'present' AND (root_fingerprint IN (SELECT root_fingerprint FROM vault_root WHERE status = 'active') OR NOT EXISTS (SELECT 1 FROM vault_root)) LIMIT 1").get(cleanRel) as { rel_path?: unknown } | undefined;
+            if (row) conflicts.push(String(row.rel_path ?? cleanRel));
+            continue;
+          } catch {
+            rctx.sendJson(503, false, null, { code: 'VAULT_IMPORT_CHECK_UNAVAILABLE', message: '读取知识库路径索引失败，已中止导入以防误覆盖同名文件' });
+            return true;
+          }
         }
-        if (!exists && typeof (deps.engine as unknown as { listVaultDocs?: (q?: unknown) => unknown }).listVaultDocs === 'function') {
-          try {
-            const listed = (deps.engine as unknown as { listVaultDocs: () => Array<{ relPath?: string }> }).listVaultDocs();
-            if (Array.isArray(listed)) exists = listed.some(d => String(d?.relPath ?? '').toLowerCase() === cleanRel.toLowerCase());
-          } catch { /* ignore */ }
+        // 回退：正确读取 DomainResult.data；查不到可靠列表时 fail-closed
+        try {
+          // N-ORANGE-3 修复：回退查询把 cleanRel 作为 SQL LIKE 预筛下推（避免默认 limit 500 截断导致漏检 fail-open）
+          const listFn = (deps.engine as unknown as { listVaultDocs?: (f?: { query?: string; limit?: number }) => { ok?: boolean; data?: Array<{ relPath?: string; presence?: string }> } }).listVaultDocs;
+          const listed = typeof listFn === 'function' ? listFn.call(deps.engine, { query: cleanRel, limit: 2000 }) : null;
+          if (listed && listed.ok === true && Array.isArray(listed.data) && listed.data.length < 2000) {
+            const hit = listed.data.find(d => String(d?.relPath ?? '').toLowerCase() === cleanRel.toLowerCase() && (d.presence === undefined || d.presence === 'present'));
+            if (hit) conflicts.push(String(hit.relPath));
+            continue;
+          }
+          rctx.sendJson(503, false, null, { code: 'VAULT_IMPORT_CHECK_UNAVAILABLE', message: '无法核实同名冲突（缺少索引查询通道），已中止导入以防误覆盖' });
+          return true;
+        } catch {
+          rctx.sendJson(503, false, null, { code: 'VAULT_IMPORT_CHECK_UNAVAILABLE', message: '冲突检查异常，已中止导入以防误覆盖' });
+          return true;
         }
-        if (exists) conflicts.push(cleanRel);
       }
       if (conflicts.length > 0) {
         rctx.sendJson(409, false, null, {
