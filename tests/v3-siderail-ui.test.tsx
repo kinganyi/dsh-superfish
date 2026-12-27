@@ -130,7 +130,7 @@ describe("便签分段", () => {
     fireEvent.click(screen.getByLabelText("已删除"));
     await waitFor(() => expect(screen.getByLabelText("已删便签-n1")).toBeTruthy());
     fireEvent.click(screen.getByRole("button", { name: "恢复" }));
-    await waitFor(() => expect(m.restoreNote).toHaveBeenCalledWith("n1"));
+    await waitFor(() => expect(m.restoreNote).toHaveBeenCalledWith("n1", 1));
   });
 
   it("librarySync failed 显示未完成而不谎称已同步", async () => {
