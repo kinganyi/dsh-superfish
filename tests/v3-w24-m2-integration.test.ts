@@ -190,16 +190,15 @@ describe("W24 M2 · successful non-GET write auto-publishes its sync topic", () 
 describe("W24 M2 · POST /superfish/api/v3/artifacts/from-presented-ref is mounted with the real resolver", () => {
   const ACTION_URL = "api/present.open?sessionId=host-live-1&seq=3&index=0";
 
-  it("accepts a valid presented ref and returns the parsed coordinates (W2-D caller body shape)", async () => {
+  it("rejects a well-formed ref with no real source record: 404 ok:false, never saved:true", async () => {
     const fixture = openHost();
     const reply = await call(handlerFor(fixture), "POST", "/superfish/api/v3/artifacts/from-presented-ref", {
       body: { action: "submit_artifact", projectId: "proj_1", input: { actionUrl: ACTION_URL } },
     });
-    expect(reply.status).toBe(200);
-    expect(reply.body.ok).toBe(true);
-    expect(reply.body.data).toMatchObject({
-      saved: true, kind: "presented", sessionId: "host-live-1", seq: 3, index: 0,
-    });
+    expect(reply.status).toBe(404);
+    expect(reply.body.ok).toBe(false);
+    expect(reply.body.data).toBeNull();
+    expect(reply.body.error.code).toBe("PRESENTED_REF_NOT_FOUND");
   });
 
   it("rejects an invalid ref (absolute URL origin) with 400 and a resolver error code", async () => {
