@@ -35,6 +35,17 @@ export const SPECTATE_FONT_SIZE = 15;
 /** 黑框高度上限（外框与滚动内容区共用；短内容自然变矮）。 */
 export const SPECTATE_MAX_HEIGHT_CSS = 'min(360px, 44vh)';
 
+/** 黑框默认宽度（未保存用户自定义尺寸时的 400 宽）。 */
+export const SPECTATE_WINDOW_DEFAULT_WIDTH = 400;
+/** 黑框最大宽度：两侧各留 16px。 */
+export const SPECTATE_WINDOW_MAX_WIDTH_CSS = 'calc(100vw - 32px)';
+/** 用户自定义尺寸时的外框最大高度：上下各留 12px。 */
+export const SPECTATE_WINDOW_MAX_HEIGHT_CSS = 'calc(100vh - 24px)';
+/** 边缘拖拽热区的边厚（e 边 5px 让出滚动区）、角热区边长。 */
+export const SPECTATE_RESIZE_EDGE_SIZE = 6;
+export const SPECTATE_RESIZE_EAST_EDGE_SIZE = 5;
+export const SPECTATE_RESIZE_CORNER_SIZE = 12;
+
 /**
  * 黑框在快照 windows 中按索引的错位排布：落在左侧栏右侧的空白区，并夹紧在视口内。
  * 不再依赖旧 w.width/w.height 的大窗与标题栏拖动。

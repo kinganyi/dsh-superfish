@@ -5,6 +5,8 @@
  * - 黑框内不渲染任何界面控件：无标题栏、无按钮、无输入框、无底部栏。
  *   关闭靠 Esc（最上层）、再点一次行按钮，或点黑窗和旁观按钮之外的任何地方一次性全关。
  * - 首屏只看最后 12 个语义单元；上滚先在本地再展开 10 个，耗尽且 hasMore 才 loadOlder。
+ * - 外框四边与四角有 8 个纯透明拖拽热区（div，aria-hidden，零按钮零文字）：按住拖拽改宽高，
+ *   松手写 localStorage 永久生效，双击热区恢复默认 400 宽自适应矮高。
  * - 所有用户可读文字的字号 >= 15；正文 / 思考 / 工具参数与结果原样显示、不打码不截断。
  */
 import {
@@ -15,6 +17,8 @@ import {
   useSyncExternalStore,
   type CSSProperties,
   type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
+  type PointerEvent as ReactPointerEvent,
   type ReactNode,
   type TouchEvent as ReactTouchEvent,
   type WheelEvent as ReactWheelEvent,
@@ -31,10 +35,23 @@ import {
   SPECTATE_DARK_SHADOW,
   SPECTATE_FONT_SIZE,
   SPECTATE_MAX_HEIGHT_CSS,
+  SPECTATE_RESIZE_CORNER_SIZE,
+  SPECTATE_RESIZE_EAST_EDGE_SIZE,
+  SPECTATE_RESIZE_EDGE_SIZE,
+  SPECTATE_WINDOW_DEFAULT_WIDTH,
+  SPECTATE_WINDOW_MAX_HEIGHT_CSS,
+  SPECTATE_WINDOW_MAX_WIDTH_CSS,
   createOfficialHoverCardSuppressor,
   spectateWindowPlacement,
   type OfficialHoverCardSuppressor,
 } from './minimal-dark.ts';
+import {
+  clampSpectateSize,
+  clearSpectateUserSize,
+  readSpectateUserSize,
+  writeSpectateUserSize,
+  type SpectateUserSize,
+} from './size-prefs.ts';
 
 const blockTextStyle: CSSProperties = {
   fontSize: SPECTATE_FONT_SIZE,
@@ -222,6 +239,44 @@ export interface SpectateWindowProps {
   readonly index?: number;
   /** 兼容旧调用签名；极简黑框不再有「打开完整会话」入口。 */
   readonly openSession?: (sessionId: string) => void;
+  /** 顶层共享的用户自定义尺寸；null / 缺省 = 未自定义（400 宽 + 自适应矮高）。 */
+  readonly userSize?: SpectateUserSize | null;
+  /** 拖拽松手落盘 / 双击恢复默认后通知顶层，所有黑窗共享同一尺寸。 */
+  readonly onUserSizeChange?: (size: SpectateUserSize | null) => void;
+}
+
+type SpectateResizeEdge = 'n' | 's' | 'e' | 'w' | 'nw' | 'ne' | 'sw' | 'se';
+
+interface SpectateResizeHandleSpec {
+  readonly edge: SpectateResizeEdge;
+  readonly cursor: CSSProperties['cursor'];
+  readonly style: CSSProperties;
+}
+
+/** 8 个纯透明热区（零按钮、零图标、零文字）：贴边与四角，全部在 [data-spectate-window] 内部。 */
+const SPECTATE_RESIZE_HANDLES: readonly SpectateResizeHandleSpec[] = [
+  { edge: 'n', cursor: 'ns-resize', style: { left: 12, right: 12, top: 0, height: SPECTATE_RESIZE_EDGE_SIZE } },
+  { edge: 's', cursor: 'ns-resize', style: { left: 12, right: 12, bottom: 0, height: SPECTATE_RESIZE_EDGE_SIZE } },
+  { edge: 'e', cursor: 'ew-resize', style: { top: 12, bottom: 12, right: 0, width: SPECTATE_RESIZE_EAST_EDGE_SIZE } },
+  { edge: 'w', cursor: 'ew-resize', style: { top: 12, bottom: 12, left: 0, width: SPECTATE_RESIZE_EDGE_SIZE } },
+  { edge: 'nw', cursor: 'nwse-resize', style: { left: 0, top: 0, width: SPECTATE_RESIZE_CORNER_SIZE, height: SPECTATE_RESIZE_CORNER_SIZE } },
+  { edge: 'ne', cursor: 'nesw-resize', style: { right: 0, top: 0, width: SPECTATE_RESIZE_CORNER_SIZE, height: SPECTATE_RESIZE_CORNER_SIZE } },
+  { edge: 'sw', cursor: 'nesw-resize', style: { left: 0, bottom: 0, width: SPECTATE_RESIZE_CORNER_SIZE, height: SPECTATE_RESIZE_CORNER_SIZE } },
+  { edge: 'se', cursor: 'nwse-resize', style: { right: 0, bottom: 0, width: SPECTATE_RESIZE_CORNER_SIZE, height: SPECTATE_RESIZE_CORNER_SIZE } },
+];
+
+interface SpectateResizeDrag {
+  readonly edge: SpectateResizeEdge;
+  readonly startX: number;
+  readonly startY: number;
+  readonly startLeft: number;
+  readonly startTop: number;
+  readonly startWidth: number;
+  readonly startHeight: number;
+  curWidth: number;
+  curHeight: number;
+  curLeft: number;
+  curTop: number;
 }
 
 interface SpectateAnchor {
@@ -230,12 +285,19 @@ interface SpectateAnchor {
   readonly offset: number;
 }
 
-export function SpectateWindow({ manager, windowState: w, index = 0 }: SpectateWindowProps): ReactNode {
+export function SpectateWindow({ manager, windowState: w, index = 0, userSize, onUserSizeChange }: SpectateWindowProps): ReactNode {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const anchorRef = useRef<SpectateAnchor | null>(null);
   const programmaticRef = useRef(false);
   const lastScrollTopRef = useRef(0);
   const touchYRef = useRef<number | null>(null);
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const dragRef = useRef<SpectateResizeDrag | null>(null);
+  const [liveRect, setLiveRect] = useState<{ width: number; height: number; left: number; top: number } | null>(null);
+  const [positionOverride, setPositionOverride] = useState<{ left: number; top: number } | null>(null);
+  const [localUserSize, setLocalUserSize] = useState<SpectateUserSize | null>(() => readSpectateUserSize());
+  const activeUserSize = userSize === undefined ? localUserSize : userSize;
+  const reportUserSize = onUserSizeChange ?? setLocalUserSize;
 
   const markProgrammatic = (): void => {
     programmaticRef.current = true;
@@ -343,15 +405,118 @@ export function SpectateWindow({ manager, windowState: w, index = 0 }: SpectateW
 
   const viewportWidth = typeof window !== 'undefined' ? window.innerWidth : 1280;
   const viewportHeight = typeof window !== 'undefined' ? window.innerHeight : 800;
-  const { left, top } = spectateWindowPlacement(index, viewportWidth, viewportHeight);
+  const placement = spectateWindowPlacement(index, viewportWidth, viewportHeight);
+  const displayWidth = liveRect?.width ?? activeUserSize?.width ?? SPECTATE_WINDOW_DEFAULT_WIDTH;
+  const displayHeight = liveRect?.height ?? activeUserSize?.height ?? null;
+  const displayLeft = liveRect?.left ?? positionOverride?.left ?? placement.left;
+  const displayTop = liveRect?.top ?? positionOverride?.top ?? placement.top;
+  const hasCustomSize = activeUserSize !== null || liveRect !== null;
+
+  const handleResizePointerDown = (edge: SpectateResizeEdge, event: ReactPointerEvent<HTMLDivElement>): void => {
+    event.stopPropagation();
+    event.preventDefault();
+    const rect = rootRef.current?.getBoundingClientRect();
+    // 真实像素起点：自适应矮高的首拖也从当前高度起步，不跳变。
+    const startWidth = rect !== undefined && rect.width > 0 ? rect.width : displayWidth;
+    const startHeight = rect !== undefined && rect.height > 0 ? rect.height : (displayHeight ?? 360);
+    const startLeft = rect !== undefined ? rect.left : displayLeft;
+    const startTop = rect !== undefined ? rect.top : displayTop;
+    dragRef.current = {
+      edge,
+      startX: event.clientX,
+      startY: event.clientY,
+      startLeft,
+      startTop,
+      startWidth,
+      startHeight,
+      curWidth: startWidth,
+      curHeight: startHeight,
+      curLeft: startLeft,
+      curTop: startTop,
+    };
+    setLiveRect({ width: startWidth, height: startHeight, left: startLeft, top: startTop });
+    try {
+      event.currentTarget.setPointerCapture?.(event.pointerId);
+    } catch {
+      // jsdom / unsupported pointer capture: pointermove still lands on the handle in tests.
+    }
+  };
+
+  const handleResizePointerMove = (edge: SpectateResizeEdge, event: ReactPointerEvent<HTMLDivElement>): void => {
+    const drag = dragRef.current;
+    if (!drag || drag.edge !== edge) return;
+    event.stopPropagation();
+    event.preventDefault();
+    const dx = event.clientX - drag.startX;
+    const dy = event.clientY - drag.startY;
+    let width = drag.startWidth;
+    let height = drag.startHeight;
+    if (edge.includes('e')) width = drag.startWidth + dx;
+    else if (edge.includes('w')) width = drag.startWidth - dx;
+    if (edge.includes('s')) height = drag.startHeight + dy;
+    else if (edge.includes('n')) height = drag.startHeight - dy;
+
+    const clamped = clampSpectateSize(width, height, viewportWidth, viewportHeight);
+    // 夹紧后按实际宽高重算 left/top：w/n 方向固定对侧边缘，不漂移。
+    let nextLeft = edge.includes('w') ? drag.startLeft + (drag.startWidth - clamped.width) : drag.startLeft;
+    let nextTop = edge.includes('n') ? drag.startTop + (drag.startHeight - clamped.height) : drag.startTop;
+    nextLeft = Math.min(Math.max(0, nextLeft), Math.max(0, viewportWidth - clamped.width));
+    nextTop = Math.min(Math.max(0, nextTop), Math.max(0, viewportHeight - clamped.height));
+
+    drag.curWidth = clamped.width;
+    drag.curHeight = clamped.height;
+    drag.curLeft = nextLeft;
+    drag.curTop = nextTop;
+    setLiveRect({ width: clamped.width, height: clamped.height, left: nextLeft, top: nextTop });
+  };
+
+  const finishResizeDrag = (event?: ReactPointerEvent<HTMLDivElement>): void => {
+    const drag = dragRef.current;
+    if (!drag) return;
+    dragRef.current = null;
+    const finalWidth = drag.curWidth;
+    const finalHeight = drag.curHeight;
+    const finalLeft = drag.curLeft;
+    const finalTop = drag.curTop;
+    manager.resize(w.sessionId, finalWidth, finalHeight);
+    if (finalLeft !== placement.left || finalTop !== placement.top) {
+      manager.move(w.sessionId, finalLeft, finalTop);
+      setPositionOverride({ left: finalLeft, top: finalTop });
+    } else {
+      setPositionOverride(null);
+    }
+    writeSpectateUserSize({ width: finalWidth, height: finalHeight });
+    reportUserSize({ width: finalWidth, height: finalHeight });
+    setLiveRect(null);
+    try {
+      const target = event?.currentTarget;
+      const pointerId = event?.pointerId;
+      if (target && pointerId !== undefined && target.hasPointerCapture?.(pointerId)) {
+        target.releasePointerCapture(pointerId);
+      }
+    } catch {
+      // pointer capture already gone: nothing to release.
+    }
+  };
+
+  const handleResizeDoubleClick = (event: ReactMouseEvent<HTMLDivElement>): void => {
+    event.stopPropagation();
+    clearSpectateUserSize();
+    reportUserSize(null);
+    dragRef.current = null;
+    setLiveRect(null);
+    setPositionOverride(null);
+  };
 
   const baseStyle: CSSProperties = {
     position: 'fixed',
-    left,
-    top,
-    width: 400,
-    maxWidth: 'calc(100vw - 320px)',
-    maxHeight: SPECTATE_MAX_HEIGHT_CSS,
+    left: displayLeft,
+    top: displayTop,
+    width: displayWidth,
+    maxWidth: SPECTATE_WINDOW_MAX_WIDTH_CSS,
+    ...(hasCustomSize
+      ? { height: displayHeight ?? undefined, maxHeight: SPECTATE_WINDOW_MAX_HEIGHT_CSS }
+      : { maxHeight: SPECTATE_MAX_HEIGHT_CSS }),
     zIndex: w.z,
     pointerEvents: 'auto',
     display: 'flex',
@@ -385,7 +550,7 @@ export function SpectateWindow({ manager, windowState: w, index = 0 }: SpectateW
   }
 
   return (
-    <div data-spectate-window={w.sessionId} role="dialog" aria-modal={false} aria-label={`旁观：${w.title}`} style={baseStyle}>
+    <div ref={rootRef} data-spectate-window={w.sessionId} role="dialog" aria-modal={false} aria-label={`旁观：${w.title}`} style={baseStyle}>
       <div
         ref={scrollRef}
         role="log"
@@ -400,7 +565,9 @@ export function SpectateWindow({ manager, windowState: w, index = 0 }: SpectateW
           display: 'flex',
           flexDirection: 'column',
           gap: 10,
-          maxHeight: SPECTATE_MAX_HEIGHT_CSS,
+          ...(hasCustomSize
+            ? { flex: 1, minHeight: 0, maxHeight: 'none' }
+            : { maxHeight: SPECTATE_MAX_HEIGHT_CSS }),
           boxSizing: 'border-box',
           overflowY: 'auto',
           overflowX: 'hidden',
@@ -412,6 +579,26 @@ export function SpectateWindow({ manager, windowState: w, index = 0 }: SpectateW
       >
         {body}
       </div>
+      {SPECTATE_RESIZE_HANDLES.map((handle) => (
+        <div
+          key={handle.edge}
+          data-spectate-resize={handle.edge}
+          aria-hidden="true"
+          onPointerDown={(event) => handleResizePointerDown(handle.edge, event)}
+          onPointerMove={(event) => handleResizePointerMove(handle.edge, event)}
+          onPointerUp={finishResizeDrag}
+          onPointerCancel={finishResizeDrag}
+          onLostPointerCapture={finishResizeDrag}
+          onDoubleClick={handleResizeDoubleClick}
+          style={{
+            position: 'absolute',
+            background: 'transparent',
+            zIndex: 6,
+            ...handle.style,
+            cursor: handle.cursor,
+          }}
+        />
+      ))}
     </div>
   );
 }
@@ -448,6 +635,7 @@ function isSpectateProtectedClick(event: MouseEvent): boolean {
 export function SpectateOverlayHost({ manager }: SpectateOverlayHostProps): ReactNode {
   const snapshot = useSyncExternalStore(manager.subscribe, manager.getSnapshot);
   const [suppressor] = useState<OfficialHoverCardSuppressor>(() => createOfficialHoverCardSuppressor());
+  const [userSize, setUserSize] = useState<SpectateUserSize | null>(() => readSpectateUserSize());
   const windowsActive = snapshot.windows.length > 0;
 
   // 官方 HoverCard 悬停黑框抑制：只要有旁观黑框在场就启；关掉最后一个立刻恢复。
@@ -493,7 +681,14 @@ export function SpectateOverlayHost({ manager }: SpectateOverlayHostProps): Reac
   return (
     <div data-spectate-root="" style={{ position: 'fixed', inset: 0, zIndex: 950, pointerEvents: 'none' }}>
       {snapshot.windows.map((windowState, index) => (
-        <SpectateWindow key={windowState.sessionId} manager={manager} windowState={windowState} index={index} />
+        <SpectateWindow
+          key={windowState.sessionId}
+          manager={manager}
+          windowState={windowState}
+          index={index}
+          userSize={userSize}
+          onUserSizeChange={setUserSize}
+        />
       ))}
     </div>
   );
