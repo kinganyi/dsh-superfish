@@ -141,7 +141,7 @@ export function BatchRuntimeDialog(props: BatchRuntimeDialogProps): ReactElement
                 onChange={() => toggle(peer.sessionUid)}
               />
               <span>{peer.name}</span>
-              <span style={{ color: "#6b7280", fontSize: 12 }}>
+              <span style={{ color: "#6b7280", fontSize: 15 }}>
                 {peer.deviceLabel} · {peer.agentLabel}
               </span>
             </label>
@@ -162,7 +162,7 @@ export function BatchRuntimeDialog(props: BatchRuntimeDialogProps): ReactElement
         {preview ? (
           <div data-testid="batch-runtime-preview" style={{ marginTop: 10, border: "1px solid #e5e7eb", borderRadius: 8, padding: 8 }}>
             <div>{preview.diffSummary}</div>
-            <div style={{ color: "#6b7280", fontSize: 12 }}>
+            <div style={{ color: "#6b7280", fontSize: 15 }}>
               影响 {preview.affectedCount} 个会话；正在运行不受影响 {preview.runningUnaffectedCount} 个；来源：{preview.nextSourceLabel}
             </div>
           </div>

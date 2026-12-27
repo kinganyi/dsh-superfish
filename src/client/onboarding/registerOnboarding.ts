@@ -5,8 +5,12 @@
  * Registers (each guarded with `try/catch` and idempotent disposers):
  *  1. `/sf-ingest` slash command via `ctx.commandUi.register` (falls back to `decorate` on collision).
  *  2. `conversation.chat.commandview` keyed slot `key: "sf-ingest"` -> `<IngestProgressCard>` view.
- *  3. `conversation.input.left` toolbar button 「目录初建」 -> same `<DirectoryIngestModal>` flow.
- *  4. `conversation.input.overlay` modal host + `conversation.input.dock` active run cards.
+ *  3. `conversation.input.dock` non-intrusive active-run cards + the SfDialog picker host.
+ *
+ * The 3.0 safe default subset is exactly 1 + 2 + the dock cards. The old
+ * `conversation.input.left` button (default OFF, opt in with `enableComposerLeftButton`) and
+ * `conversation.input.overlay` host (default OFF, opt in with `enableInputOverlay`) are kept
+ * for backwards compatibility only — the picker modal itself is a shared <SfDialog> portal.
  */
 import { createElement, useEffect, useState, type ReactElement } from "react";
 import { SfSurfaceScope } from "../platform/surface-scope.tsx";
@@ -31,10 +35,21 @@ export interface OnboardingRegistrationContextLike {
 
 export interface RegisterOnboardingOptions {
   readonly apiBase?: string;
+  /** 显式开启输入框左侧「目录初建」按钮（默认关：3.0 不给输入框左右塞满）。 */
+  readonly enableComposerLeftButton?: boolean;
+  /** 显式开启 conversation.input.overlay 的旧宿主（默认关：大弹窗走共享 SfDialog portal）。 */
+  readonly enableInputOverlay?: boolean;
+  /** 非侵入的输入框上方进度停靠卡（默认开）。 */
+  readonly enableDockCards?: boolean;
+  /** conversation.chat.commandview 的 sf-ingest 进度卡（默认开）。 */
+  readonly enableCommandView?: boolean;
+  /** ctx.commandUi.register 的 sf-ingest 斜杠命令（默认开）。 */
+  readonly enableCommand?: boolean;
 }
 
 export const INGEST_COMMAND_NAME = "sf-ingest";
 export const INGEST_COMPOSER_BUTTON_ID = "superfish-ingest-button";
+export const INGEST_PICKER_HOST_ID = "superfish-ingest-picker-host";
 
 function safeCall(fn: () => unknown): unknown {
   try {
@@ -154,7 +169,7 @@ function ComposerIngestButton(props: { readonly apiBase?: string }): ReactElemen
         e.stopPropagation();
         requestIngestPicker();
       },
-      style: { fontSize: 12, cursor: "pointer", padding: "4px 8px", borderRadius: 6, border: "1px solid var(--sf-border, #d5e0e5)", background: "transparent", color: "inherit" },
+      style: { fontSize: 15, cursor: "pointer", padding: "4px 8px", borderRadius: 6, border: "1px solid var(--sf-border, #d5e0e5)", background: "transparent", color: "inherit" },
     },
     "目录初建",
   );
@@ -206,7 +221,7 @@ function IngestDockCards(props: { readonly apiBase?: string }): ReactElement | n
               e.stopPropagation();
               removeIngestRun(id);
             },
-            style: { position: "absolute", top: 8, right: 12, zIndex: 2, fontSize: 12, cursor: "pointer", border: 0, background: "transparent" },
+            style: { position: "absolute", top: 8, right: 12, zIndex: 2, fontSize: 15, cursor: "pointer", border: 0, background: "transparent" },
           },
           "收起",
         ),
@@ -245,39 +260,56 @@ export function registerOnboardingEntries(
   const apiBase = options?.apiBase;
 
   // 1. Keyed commandview for `sf-ingest` command rows (`CommandNodeView` dispatches `entryKey: command.name`).
-  safeInject(
-    ctx.slots,
-    "conversation.chat.commandview",
-    { name: "conversation.chat.commandview", key: INGEST_COMMAND_NAME },
-    (props: { node?: unknown }) => createElement(IngestCommandView, { node: props?.node, apiBase }),
-    track,
-  );
+  if (options?.enableCommandView !== false) {
+    safeInject(
+      ctx.slots,
+      "conversation.chat.commandview",
+      { name: "conversation.chat.commandview", key: INGEST_COMMAND_NAME },
+      (props: { node?: unknown }) => createElement(IngestCommandView, { node: props?.node, apiBase }),
+      track,
+    );
+  }
 
-  // 2. Composer left toolbar button 「目录初建」 (second entry point converging on same modal + ledger).
-  safeInject(
-    ctx.slots,
-    "conversation.input.left",
-    { name: "conversation.input.left", id: INGEST_COMPOSER_BUTTON_ID, order: 30 },
-    () => createElement(ComposerIngestButton, { apiBase }),
-    track,
-  );
+  // 2. Composer left toolbar button 「目录初建」 — legacy opt-in only (3.0 default off).
+  if (options?.enableComposerLeftButton === true) {
+    safeInject(
+      ctx.slots,
+      "conversation.input.left",
+      { name: "conversation.input.left", id: INGEST_COMPOSER_BUTTON_ID, order: 30 },
+      () => createElement(ComposerIngestButton, { apiBase }),
+      track,
+    );
+  }
 
-  // 3. Input overlay picker modal host + input dock active progress cards.
-  safeInject(
-    ctx.slots,
-    "conversation.input.overlay",
-    { name: "conversation.input.overlay", id: "superfish-ingest-picker", order: 25 },
-    () => createElement(IngestPickerOverlayHost, { apiBase }),
-    track,
-  );
+  // 3. Input overlay picker modal host — legacy opt-in only (default off; the shared
+  //    SfDialog portal below carries the same DirectoryIngestModal without an overlay seat).
+  if (options?.enableInputOverlay === true) {
+    safeInject(
+      ctx.slots,
+      "conversation.input.overlay",
+      { name: "conversation.input.overlay", id: "superfish-ingest-picker", order: 25 },
+      () => createElement(IngestPickerOverlayHost, { apiBase }),
+      track,
+    );
+  }
 
-  safeInject(
-    ctx.slots,
-    "conversation.input.dock",
-    { name: "conversation.input.dock", id: "superfish-ingest-runs", order: 20 },
-    () => createElement(IngestDockCards, { apiBase }),
-    track,
-  );
+  // 4. Non-intrusive input dock cards + the SfDialog picker portal host (default on).
+  if (options?.enableDockCards !== false) {
+    safeInject(
+      ctx.slots,
+      "conversation.input.dock",
+      { name: "conversation.input.dock", id: "superfish-ingest-runs", order: 20 },
+      () => createElement(IngestDockCards, { apiBase }),
+      track,
+    );
+    safeInject(
+      ctx.slots,
+      "conversation.input.dock",
+      { name: "conversation.input.dock", id: INGEST_PICKER_HOST_ID, order: 25 },
+      () => createElement(IngestPickerOverlayHost, { apiBase }),
+      track,
+    );
+  }
 
   // 4. `/sf-ingest` slash command entry via `commandUi`.
   const commandUi = (() => {
@@ -290,7 +322,7 @@ export function registerOnboardingEntries(
     return undefined;
   })();
 
-  if (commandUi) {
+  if (commandUi && options?.enableCommand !== false) {
     let registered = false;
     if (typeof commandUi.register === "function") {
       const reg = commandUi.register;

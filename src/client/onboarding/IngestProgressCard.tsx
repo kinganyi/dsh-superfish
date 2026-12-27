@@ -469,7 +469,7 @@ export function IngestProgressCard(props: IngestProgressCardProps): ReactElement
         ) : null}
       </div>
 
-      {actionError ? <div role="alert" style={{ fontSize: 12, color: "#a32e24" }}>{actionError}</div> : null}
+      {actionError ? <div role="alert" style={{ fontSize: 15, color: "#a32e24" }}>{actionError}</div> : null}
 
       <SfDialog
         open={previewOpen}
@@ -519,7 +519,7 @@ export function IngestProgressCard(props: IngestProgressCardProps): ReactElement
                   {expandedNoteId === n.id ? (
                     <blockquote
                       data-testid={`note-excerpt-${n.id}`}
-                      style={{ margin: 0, padding: "8px 12px", background: "var(--sf-surface-subtle, #f4f8fa)", borderLeft: "3px solid var(--sf-border-strong, #b8c8cf)", borderRadius: 6, fontSize: 12, whiteSpace: "pre-wrap" }}
+                      style={{ margin: 0, padding: "8px 12px", background: "var(--sf-surface-subtle, #f4f8fa)", borderLeft: "3px solid var(--sf-border-strong, #b8c8cf)", borderRadius: 6, fontSize: 15, whiteSpace: "pre-wrap" }}
                     >
                       {n.sourceExcerpt || "（未返回原文摘录）"}
                     </blockquote>
@@ -699,7 +699,7 @@ export function DirectoryIngestModal(props: DirectoryIngestModalProps): ReactEle
             </div>
 
             {previewInfo ? <p className="sf-muted" style={{ margin: 0 }}>{previewInfo}</p> : null}
-            {error ? <p role="alert" style={{ margin: 0, color: "#a32e24", fontSize: 13 }}>{error}</p> : null}
+            {error ? <p role="alert" style={{ margin: 0, color: "#a32e24", fontSize: 15 }}>{error}</p> : null}
 
             <div className="sf-ingest-actions">
               <button
