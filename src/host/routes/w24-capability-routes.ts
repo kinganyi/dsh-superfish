@@ -27,6 +27,8 @@ export interface W24CapabilityRequest {
   readonly path: string;
   readonly isOwner: boolean;
   readonly body?: unknown;
+  /** True when `path` already came through parseSafeSubpath (decoded once) — do not decode again. */
+  readonly pathDecoded?: boolean;
 }
 
 export interface W24CapabilityRouteResult {
@@ -45,9 +47,12 @@ export interface W24CapabilityRoutesDeps {
 }
 
 function routeSuffix(path: string): string | null {
-  const index = path.indexOf("w24-capabilities");
+  const qIndex = path.indexOf("?");
+  const pathname = qIndex >= 0 ? path.slice(0, qIndex) : path;
+  const index = pathname.indexOf("w24-capabilities");
   if (index < 0) return null;
-  return path.slice(index + "w24-capabilities".length).replace(/\/+$/, "") || "/";
+  const tail = pathname.slice(index + "w24-capabilities".length).replace(/\/+$/, "") || "/";
+  return qIndex >= 0 ? `${tail}${path.slice(qIndex)}` : tail;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -91,7 +96,14 @@ export function createW24CapabilityRouter(deps: W24CapabilityRoutesDeps) {
       }
       const parametersMatch = /^\/catalog\/(.+)\/parameters$/.exec(routePath);
       if (method === "GET" && parametersMatch) {
-        const capabilityId = decodeURIComponent(parametersMatch[1]!);
+        // rctx.subpath is produced by parseSafeSubpath, which already decoded the pathname
+        // once (pathDecoded=true) — decoding again would corrupt a literal "%25" payload or
+        // throw URIError. A direct pure-router caller may still pass an encoded path.
+        const rawId = parametersMatch[1]!;
+        let capabilityId = rawId;
+        if (req.pathDecoded !== true) {
+          try { capabilityId = decodeURIComponent(rawId); } catch { capabilityId = rawId; }
+        }
         const item = await deps.describer.getCapability(capabilityId);
         if (!item) return fail(404, "CAPABILITY_NOT_FOUND", "没有找到这项能力");
         return reply(200, {
@@ -119,6 +131,9 @@ export function createW24CapabilityRouter(deps: W24CapabilityRoutesDeps) {
           ...(ttlMs === undefined ? {} : { ttlMs }),
           ...(used === undefined ? {} : { used }),
         });
+        if (!claim.ok) {
+          return fail(400, claim.code ?? "BUDGET_INVALID", claim.message ?? "预算预留未生效");
+        }
         return reply(200, { claim, snapshot: deps.budgetReservations.snapshot(poolId) });
       }
       if (method === "POST" && routePath === "/budget-reservations/settle") {
@@ -131,6 +146,7 @@ export function createW24CapabilityRouter(deps: W24CapabilityRoutesDeps) {
             ? deps.budgetReservations.release(req.body.reservationId)
             : null;
         if (result === null) return fail(400, "INVALID_BODY", "请说明是提交还是释放");
+        if (result === false) return fail(404, "BUDGET_RESERVATION_NOT_FOUND", "没有找到这条预算预留，未作任何更改");
         return reply(200, { settlement: req.body.outcome, applied: result, snapshot: deps.budgetReservations.snapshot() });
       }
       return fail(404, "NOT_FOUND", "没有找到对应的能力路由");
@@ -157,7 +173,7 @@ export function createW24CapabilityRouteHandler(deps: W24CapabilityRoutesDeps): 
       if (!parsed) return true;
       body = parsed.body;
     }
-    const res = await router({ method: rctx.method, path: pathText + (rctx.sp?.toString() ? `?${rctx.sp.toString()}` : ""), isOwner: true, ...(body === undefined ? {} : { body }) });
+    const res = await router({ method: rctx.method, path: pathText + (rctx.sp?.toString() ? `?${rctx.sp.toString()}` : ""), isOwner: true, pathDecoded: true, ...(body === undefined ? {} : { body }) });
     rctx.sendJson(res.status, res.body.ok, res.body.data, res.body.error);
     return true;
   };

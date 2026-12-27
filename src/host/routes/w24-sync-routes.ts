@@ -74,6 +74,13 @@ export function createW24SyncRouteHandler(
       rctx.sendJson(405, false, null, { code: "W24_SYNC_METHOD_NOT_ALLOWED", message: "仅支持 GET。" });
       return true;
     }
+    // A request/response already closed before the long poll starts would register a waiter
+    // nobody can wake (Node emits 'close' only once). Return at once instead of hanging.
+    const reqState = rctx.req as unknown as { destroyed?: boolean; aborted?: boolean; readableEnded?: boolean };
+    if (reqState.destroyed === true || reqState.aborted === true || reqState.readableEnded === true
+      || rctx.res.destroyed === true || rctx.res.writableEnded === true) {
+      return true;
+    }
 
     const cursor = parseCursor(rctx.sp.get("cursor"));
     const waitMs = parseWaitMs(rctx.sp.get("waitMs"), maxWaitMs);
@@ -98,10 +105,10 @@ export function createW24SyncRouteHandler(
 
     try {
       const result = await hub.waitForEvents(cursor, waitMs, abort.signal);
-      if (!rctx.res.destroyed) rctx.sendJson(200, true, result, null);
+      if (!rctx.res.writableEnded && !rctx.res.destroyed) rctx.sendJson(200, true, result, null);
       return true;
     } catch {
-      if (!rctx.res.destroyed) {
+      if (!rctx.res.writableEnded && !rctx.res.destroyed) {
         rctx.sendJson(503, false, null, { code: "W24_SYNC_UNAVAILABLE", message: "同步通道暂不可用。" });
       }
       return true;

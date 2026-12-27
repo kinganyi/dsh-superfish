@@ -41,7 +41,7 @@ export async function tryHandleW24TruthRoutes(ctx: RouteContext, deps: W24TruthR
   if (!ctx.requireOwner()) return true;
   const service = deps?.truth;
   const ok = (value: unknown) => {
-    if (!ctx.res.destroyed) ctx.sendJson(200, true, value, null);
+    if (!ctx.res.writableEnded && !ctx.res.destroyed) ctx.sendJson(200, true, value, null);
     return true;
   };
   try {
@@ -93,12 +93,17 @@ export async function tryHandleW24TruthRoutes(ctx: RouteContext, deps: W24TruthR
     if (tail === "/forget") {
       const key = [body.id, body.canonicalKey, body.canonicalKeyOrId].find((x): x is string => typeof x === "string" && x.length > 0);
       if (!key) { ctx.sendJson(400, false, null, { code: "W24_TRUTH_BAD_REQUEST", message: "缺少 id 或 canonicalKey。" }); return true; }
-      return ok(service.markForgotten(key));
+      const change = service.markForgotten(key);
+      if (change.changed === false && change.id === null) {
+        ctx.sendJson(404, false, null, { code: "W24_TRUTH_NOT_FOUND", message: "未找到该真相对象。" });
+        return true;
+      }
+      return ok(change);
     }
     ctx.sendJson(404, false, null, { code: "W24_TRUTH_NOT_FOUND", message: "未知的 truth 路由。" });
     return true;
   } catch (error) {
-    if (!ctx.res.destroyed) {
+    if (!ctx.res.writableEnded && !ctx.res.destroyed) {
       if (error instanceof TruthProjectionError) ctx.sendJson(400, false, null, { code: error.code, message: error.message });
       else ctx.sendJson(503, false, null, { code: "W24_TRUTH_UNAVAILABLE", message: "统一真相服务暂不可用。" });
     }
