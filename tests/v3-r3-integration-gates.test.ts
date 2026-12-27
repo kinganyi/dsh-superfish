@@ -35,14 +35,14 @@ describe("R3 integration: formal migration 0080 and mounted sidebar rail backend
   it("formal 0080 migration applies cleanly to v80, creates rail tables and indexes, and is idempotent", () => {
     const db = freshControlDb();
     const first = ensureMigrations(db, "control");
-    expect(first).toEqual({ version: 80, applied: 80 });
-    expect(db.prepare("PRAGMA user_version").get()?.user_version).toBe(80);
+    expect(first).toEqual({ version: 81, applied: 81 });
+    expect(db.prepare("PRAGMA user_version").get()?.user_version).toBe(81);
     expect(db.prepare("SELECT name FROM sf_migrations WHERE version=80").get()?.name).toBe("0080_v95_sidebar_session_notes.sql");
     const tables = db.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name LIKE 'sf_rail_%' ORDER BY name").all().map((r) => String(r.name));
     expect(tables).toEqual(["sf_rail_delivery_receipts", "sf_rail_session_notes"]);
     const indexes = db.prepare("SELECT name FROM sqlite_schema WHERE type='index' AND name LIKE 'idx_sf_rail_%' ORDER BY name").all().map((r) => String(r.name));
     expect(indexes).toEqual(["idx_sf_rail_delivery_target", "idx_sf_rail_notes_project", "idx_sf_rail_notes_session"]);
-    expect(ensureMigrations(db, "control")).toEqual({ applied: 0, version: 80 });
+    expect(ensureMigrations(db, "control")).toEqual({ applied: 0, version: 81 });
     expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
     expect(db.prepare("PRAGMA integrity_check").all()).toEqual([{ integrity_check: "ok" }]);
   });

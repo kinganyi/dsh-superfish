@@ -69,8 +69,8 @@ function fixture() {
 describe('N1 project API through the panel envelope + real engine and control migrations', () => {
   it('uses migration prefix 80, is idempotent, enforces checks and foreign keys', () => {
     const { db } = fixture();
-    expect(ensureMigrations(db, 'control')).toEqual({ applied: 0, version: 80 });
-    expect(db.prepare('PRAGMA user_version').get()?.user_version).toBe(80);
+    expect(ensureMigrations(db, 'control')).toEqual({ applied: 0, version: 81 });
+    expect(db.prepare('PRAGMA user_version').get()?.user_version).toBe(81);
     expect(db.prepare(`SELECT name FROM sf_migrations WHERE version=76`).get()?.name).toBe('0076_v91_n1_outcome_follow.sql');
     expect(db.prepare(`SELECT name FROM sf_migrations WHERE version=77`).get()?.name).toBe('0077_v92_n1_session_slot_guard.sql');
     expect(db.prepare(`SELECT name FROM sf_migrations WHERE version=78`).get()?.name).toBe('0078_v93_n1_execution_links.sql');

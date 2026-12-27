@@ -209,9 +209,9 @@ describe("migrations 0032/0033 (control v35 after 0035) — append-only capabili
     expect(control[37]!.version).toBe(38);
     expect(control[34]!.version).toBe(35);
     expect(control[30]!.name).toBe("0031_v46_companion_record_validity.sql");
-    expect(loadMigrations("memory")).toHaveLength(9);
+    expect(loadMigrations("memory")).toHaveLength(10);
     expect(loadMigrations("corpus")).toHaveLength(4);
-    expect(control.length + 9 + 4).toBe(ALL_MIGRATION_COUNT);
+    expect(control.length + 10 + 4).toBe(ALL_MIGRATION_COUNT);
 
     const db = openSqlite(":memory:");
     cleanups.push(() => { try { db.close(); } catch { /* closed */ } });

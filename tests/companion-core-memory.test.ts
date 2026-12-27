@@ -280,9 +280,9 @@ describe("0028 core memory migration and manifest", () => {
     expect(control[37]!.version).toBe(38);
     expect(control[37]!.version).toBe(38);
     expect(control[34]!.version).toBe(35);
-    expect(loadMigrations("memory")).toHaveLength(9);
+    expect(loadMigrations("memory")).toHaveLength(10);
     expect(loadMigrations("corpus")).toHaveLength(4);
-    expect(control.length + 9 + 4).toBe(ALL_MIGRATION_COUNT);
+    expect(control.length + 10 + 4).toBe(ALL_MIGRATION_COUNT);
 
     const db = memoryDb();
     expect(ensureMigrations(db, "control")).toEqual({ applied: CONTROL_MIGRATION_COUNT, version: CONTROL_MAX_VERSION });
