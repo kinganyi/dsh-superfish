@@ -6,6 +6,7 @@ import { Graph, INITIAL_GRAPH_VIEW, type GraphViewState } from './Graph.tsx';
 import { loadKnowledgeGraph } from './graph-data.ts';
 import type { Side } from './layout.ts';
 import { Reader } from './Reader.tsx';
+import type { ReaderLeaveGuard } from './autosave.ts';
 import { knowledgeCss } from './styles.ts';
 import { Icon, ReadState } from './ui.tsx';
 
@@ -26,6 +27,7 @@ export function KnowledgePage(props: StageN1KnowledgePageProps) {
   const [graphData, setGraphData] = useState<N1KnowledgeGraphPayloadV3>();
   const [graphFailed, setGraphFailed] = useState(false);
   const [graphRevision, setGraphRevision] = useState(0);
+  const readerLeave = useRef<ReaderLeaveGuard | null>(null);
 
   // 左右 depth/focus 是页面级状态：切到查阅/语料再回来不丢；变化时带上参数重新取图谱。
   useEffect(() => {
@@ -70,25 +72,44 @@ export function KnowledgePage(props: StageN1KnowledgePageProps) {
   };
   const changed = (text: string) => { setMessage(text); graph.retry(); };
   const openCorpus = () => { setMessage(''); setPending(false); setMode('corpus'); };
+  /** 切走查阅前先问遗留守卫：有未保存更改时由编辑器 flush / 弹确认。 */
+  const leaveThen = (run: () => void) => {
+    if (mode === 'reader' && readerLeave.current?.hasUnsaved()) {
+      void readerLeave.current.requestLeave().then(ok => { if (ok) run(); });
+      return;
+    }
+    run();
+  };
+  const switchMode = (next: ViewMode) => {
+    if (next === mode) { if (next === 'graph') showGraph(selected); return; }
+    leaveThen(() => {
+      if (next === 'graph') showGraph(selected);
+      else if (next === 'corpus') openCorpus();
+      else read();
+    });
+  };
+  const changeSearch = (value: string) => {
+    leaveThen(() => { setMessage(''); setQuery(value); setPending(false); setReading({}); setMode('reader'); });
+  };
   return <section aria-label="知识记忆" className="n1k-root">
     <style>{knowledgeCss}</style>
     <header className="n1k-header">
       <div className="n1k-line n1k-top">
         <h1>知识记忆</h1>
         <button type="button" className="n1k-pending" aria-pressed={pending} disabled={locked || (!waiting.length && !pending)}
-          onClick={() => pending ? showGraph() : showGraph(waiting[0]?.id, true)}>
+          onClick={() => leaveThen(() => pending ? showGraph() : showGraph(waiting[0]?.id, true))}>
           <Icon name="review" />待核对 {graph.data ? waiting.length : '—'}</button>
         {mode !== 'corpus' && <label className="n1k-search"><Icon name="search" />
           <input type="search" ref={search} disabled={locked} value={query} aria-label="搜索文档、记忆与职能" placeholder="搜索文档、记忆与职能" aria-keyshortcuts="/"
-            onChange={e => { setMessage(''); setQuery(e.target.value); setPending(false); setReading({}); setMode('reader'); }} />
+            onChange={e => changeSearch(e.target.value)} />
           {!query && <kbd>/</kbd>}
         </label>}
       </div>
       <div className="n1k-line n1k-switch">
-        <button type="button" disabled={locked} aria-pressed={mode === 'graph'} onClick={() => showGraph(selected)}><Icon name="graph" />双图谱</button>
-        <button type="button" disabled={locked} aria-pressed={mode === 'reader'} onClick={() => { if (mode !== 'reader') read(); }}><Icon name="book" />查阅</button>
-        <button type="button" disabled={locked} aria-pressed={mode === 'corpus'} onClick={openCorpus}><Icon name="layers" />语料</button>
-        {pending && <button className="n1k-action" disabled={locked} type="button" onClick={() => showGraph()}>只看待核对 <Icon name="close" /></button>}
+        <button type="button" disabled={locked} aria-pressed={mode === 'graph'} onClick={() => switchMode('graph')}><Icon name="graph" />双图谱</button>
+        <button type="button" disabled={locked} aria-pressed={mode === 'reader'} onClick={() => switchMode('reader')}><Icon name="book" />查阅</button>
+        <button type="button" disabled={locked} aria-pressed={mode === 'corpus'} onClick={() => switchMode('corpus')}><Icon name="layers" />语料</button>
+        {pending && <button className="n1k-action" disabled={locked} type="button" onClick={() => leaveThen(() => showGraph())}>只看待核对 <Icon name="close" /></button>}
         {message && <div className="n1k-line n1k-note" role="status">{message}
           <button type="button" aria-label="关闭提示" onClick={() => setMessage('')}><Icon name="close" /></button></div>}
         {mode === 'reader' && graph.failed && <button type="button" onClick={graph.retry}>重试加载图谱</button>}
@@ -96,7 +117,7 @@ export function KnowledgePage(props: StageN1KnowledgePageProps) {
     </header>
     {mode === 'corpus' ? <Corpus client={client} openSession={props.openSession} />
       : mode === 'reader' ? <Reader {...props} key={query.trim()} initialSide={reading?.side} initialId={reading?.id} query={query.trim()}
-        locked={locked} onLock={setLocked} onLocate={locate} onChange={changed} />
+        locked={locked} onLock={setLocked} onLocate={locate} onChange={changed} leaveGuardRef={readerLeave} />
         : graph.data ? <Graph graph={graph.data} client={client} selected={selected} pending={pending}
           locked={locked} onLock={setLocked} onSelect={setSelected} onRead={read} onReviewed={changed} onClearPending={() => showGraph()}
           view={graphView} onViewChange={setGraphView} />
