@@ -40,6 +40,9 @@ export interface ContextCardProps {
   readonly style?: CSSProperties;
 }
 
+const CONTEXT_CARD_CSS =
+  '[data-testid="context-card"] button, [data-testid="context-card"] select, [data-testid="context-card"] input { font-size: 15px; }';
+
 function HelmetAvatar(props: { color?: string; name: string }): ReactElement {
   return (
     <span data-testid="peer-helmet-avatar" aria-label={`${props.name} 的头盔头像`} style={{ display: "inline-flex" }}>
@@ -108,11 +111,13 @@ export function ContextCard(props: ContextCardProps): ReactElement {
     );
   }
 
-  const streamChoices = props.streams ?? SAMPLE2_DEFAULT_STREAMS;
+  const streamChoices = props.streams ?? data.availableStreams ?? SAMPLE2_DEFAULT_STREAMS;
   const runtimeOptions: readonly RuntimeOption[] =
-    data.availableTargets && data.availableTargets.length > 0
+    data.availableTargets !== undefined
       ? data.availableTargets
-      : SAMPLE2_DEFAULT_RUNTIME_OPTIONS;
+      : props.initialData
+        ? SAMPLE2_DEFAULT_RUNTIME_OPTIONS
+        : [];
   const bot = data.bot;
   const botStatus = botStatusMeta(bot.status);
 
@@ -154,8 +159,9 @@ export function ContextCard(props: ContextCardProps): ReactElement {
 
   return (
     <section data-testid="context-card" className={props.className} style={props.style}>
-      <div data-testid="context-card-session-title" style={{ fontSize: 12, color: "#6b7280" }}>
-        {props.sessionTitle}
+      <style>{CONTEXT_CARD_CSS}</style>
+      <div data-testid="context-card-session-title" style={{ fontSize: 15, color: "#6b7280" }}>
+        {props.sessionTitle || data.sessionTitle || ""}
       </div>
 
       <div data-testid="context-card-line1" style={{ display: "flex", alignItems: "center", gap: 4 }}>
@@ -170,7 +176,7 @@ export function ContextCard(props: ContextCardProps): ReactElement {
         <div data-testid="assign-stream-dialog" role="dialog" aria-label="更改所属工作线">
           <div data-testid="assign-stream-col-projects" style={{ display: "inline-block", verticalAlign: "top", minWidth: 120 }}>
             <div style={{ fontWeight: 600 }}>{data.projectName}</div>
-            <div style={{ color: "#6b7280", fontSize: 11 }}>项目</div>
+            <div style={{ color: "#6b7280", fontSize: 15 }}>项目</div>
           </div>
           <div data-testid="assign-stream-col-streams" style={{ display: "inline-block", verticalAlign: "top", marginLeft: 12 }}>
             {streamChoices.map((stream) => (
@@ -205,7 +211,7 @@ export function ContextCard(props: ContextCardProps): ReactElement {
         <span>
           本会话伙伴：{bot.name} · {bot.deviceLabel} · {bot.agentLabel} · {bot.modelLabel}
         </span>
-        <span data-testid="context-card-bot-source" style={{ color: "#6b7280", fontSize: 12, marginLeft: 6 }}>
+        <span data-testid="context-card-bot-source" style={{ color: "#6b7280", fontSize: 15, marginLeft: 6 }}>
           {bot.runtimeSourceLabel}
         </span>
         <span className="sf-steering-dot" style={{ background: botStatus.color, marginLeft: 6 }} />
@@ -231,7 +237,7 @@ export function ContextCard(props: ContextCardProps): ReactElement {
               <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                 <HelmetAvatar color={peer.helmetColor} name={peer.name} />
                 <span>{peer.name}</span>
-                <span style={{ color: "#6b7280", fontSize: 12 }}>
+                <span style={{ color: "#6b7280", fontSize: 15 }}>
                   {peer.deviceLabel} · {peer.agentLabel}
                 </span>
                 <button
@@ -245,7 +251,7 @@ export function ContextCard(props: ContextCardProps): ReactElement {
                   <span className="sf-steering-dot" style={{ background: meta.color, marginRight: 4 }} />
                   {meta.label}
                 </button>
-                <span data-testid={`peer-source-${peer.botId}`} style={{ color: "#6b7280", fontSize: 11 }}>
+                <span data-testid={`peer-source-${peer.botId}`} style={{ color: "#6b7280", fontSize: 15 }}>
                   {peer.runtimeSourceLabel}
                 </span>
               </div>
@@ -269,7 +275,7 @@ export function ContextCard(props: ContextCardProps): ReactElement {
       </div>
 
       {notice ? (
-        <div data-testid="context-card-notice" style={{ color: "#0f7350", fontSize: 12 }}>
+        <div data-testid="context-card-notice" style={{ color: "#0f7350", fontSize: 15 }}>
           {notice}
         </div>
       ) : null}

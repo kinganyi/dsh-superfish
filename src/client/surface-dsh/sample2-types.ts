@@ -43,7 +43,13 @@ export interface ContextCardData {
   readonly streamName: string;
   readonly bot: BotRuntimeRow;
   readonly peers: readonly BotRuntimeRow[];
+  /** Optional flat alias of the same non-PM partners returned by the real context-card API. */
+  readonly bots?: readonly BotRuntimeRow[];
   readonly availableTargets?: readonly RuntimeOption[];
+  /** Real workline choices returned by the context-card API (`availableStreams`). */
+  readonly availableStreams?: readonly { readonly streamId: string; readonly streamName: string }[];
+  readonly sessionTitle?: string;
+  readonly sessionRole?: string;
 }
 
 export interface RuntimeSelection {

@@ -484,7 +484,7 @@ export function OnboardingWizard(props: OnboardingWizardProps): ReactElement {
       </nav>
 
       {actionError ? (
-        <div role="alert" style={{ padding: "10px 14px", borderRadius: 8, background: "#fff0ee", color: "#a32e24", fontSize: 13 }}>
+        <div role="alert" style={{ padding: "10px 14px", borderRadius: 8, background: "#fff0ee", color: "#a32e24", fontSize: 15 }}>
           {actionError}
         </div>
       ) : null}
@@ -527,7 +527,7 @@ export function OnboardingWizard(props: OnboardingWizardProps): ReactElement {
             </ul>
           </div>
 
-          <p className="sf-muted" data-testid="local-free-tip" style={{ margin: 0, fontSize: 13, color: "#145c45" }}>
+          <p className="sf-muted" data-testid="local-free-tip" style={{ margin: 0, fontSize: 15, color: "#145c45" }}>
             本地预扫不调用任何模型、不花一分钱
           </p>
 
@@ -981,7 +981,7 @@ export function OnboardingWizard(props: OnboardingWizardProps): ReactElement {
 
           <div className="sf-ob-card" data-testid="unassigned-sessions">
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-              <span style={{ fontSize: 14 }}>
+              <span style={{ fontSize: 15 }}>
                 <strong>未分配</strong>
                 <span style={{ marginLeft: 8 }}>会话池（{unassignedSessions.length}）</span>
               </span>
@@ -990,7 +990,7 @@ export function OnboardingWizard(props: OnboardingWizardProps): ReactElement {
             {unassignedSessions.length === 0 ? (
               <span className="sf-muted">当前没有未分配的会话。</span>
             ) : (
-              <ul style={{ margin: 0, paddingLeft: 20, fontSize: 13, lineHeight: 1.7 }} data-testid="unassigned-session-list">
+              <ul style={{ margin: 0, paddingLeft: 20, fontSize: 15, lineHeight: 1.7 }} data-testid="unassigned-session-list">
                 {unassignedSessions.map((s) => (
                   <li key={s.sessionId} data-session-id={s.sessionId}>{s.title}</li>
                 ))}
@@ -1050,7 +1050,7 @@ export function OnboardingWizard(props: OnboardingWizardProps): ReactElement {
                 }}
               >
                 <span>{p.title}</span>
-                <span style={{ fontSize: 12, fontWeight: 400 }}>
+                <span style={{ fontSize: 15, fontWeight: 400 }}>
                   {p.streamCount !== undefined ? `工作线 ${String(p.streamCount)}` : ""}
                   {p.sessionCount !== undefined ? ` · 会话 ${String(p.sessionCount)}` : ""}
                 </span>

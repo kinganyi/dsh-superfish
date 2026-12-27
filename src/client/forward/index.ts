@@ -3,10 +3,15 @@ export { SelectionForwardToolbar, readWindowSelectionText, type SelectionForward
 export {
   DeliverableActions,
   registerSample2DeliverableActions,
+  registerNativeDeliverableActions,
+  DeliverableFileActionsSlot,
+  DeliverableReviewFileActionsSlot,
   DELIVERABLES_FILE_ACTIONS_SLOT,
+  DELIVERABLES_REVIEW_FILE_ACTIONS_SLOT,
   type DeliverableActionsProps,
   type Sample2DeliverableFile,
   type Sample2DeliverableActionHandlers,
   type DeliverableActionContribution,
+  type DeliverableFileActionSlotProps,
 } from "./registerDeliverableActions.ts";
 export * from "./sample2-client.ts";
