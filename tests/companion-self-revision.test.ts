@@ -156,7 +156,7 @@ describe("Companion self-revision migration 0025 (control v35 after 0035)", () =
     expect(control[33]!.version).toBe(34);
     expect(control[34]!.version).toBe(35);
     expect(loadMigrations("memory")).toHaveLength(11);
-    expect(loadMigrations("corpus")).toHaveLength(4);
+    expect(loadMigrations("corpus")).toHaveLength(5);
     expect(control.length + loadMigrations("memory").length + loadMigrations("corpus").length).toBe(ALL_MIGRATION_COUNT);
 
     const { storage } = openFixture();

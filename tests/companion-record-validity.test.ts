@@ -126,8 +126,8 @@ describe("migration 0031 (control v31; chain now v35) — companion record valid
     expect(control[34]!.version).toBe(35);
     expect(control[29]!.name).toBe("0030_v45_companion_capability_registry.sql");
     expect(loadMigrations("memory")).toHaveLength(11);
-    expect(loadMigrations("corpus")).toHaveLength(4);
-    expect(control.length + 11 + 4).toBe(ALL_MIGRATION_COUNT);
+    expect(loadMigrations("corpus")).toHaveLength(5);
+    expect(control.length + 11 + 5).toBe(ALL_MIGRATION_COUNT);
 
     const db = openDb(":memory:");
     expect(ensureMigrations(db, "control")).toEqual({ applied: CONTROL_MIGRATION_COUNT, version: CONTROL_MAX_VERSION });
