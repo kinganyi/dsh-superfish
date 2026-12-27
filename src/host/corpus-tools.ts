@@ -16,6 +16,7 @@ import type {
 import type { EngineForTools } from "../domain/engine.ts";
 import { nowIso } from "../domain/ids.ts";
 import { readCorpusTextSafe } from "../domain/redact.ts";
+import { normalizeCorpusTimestamp } from "../storage/corpus-v3-store.ts";
 import {
   DEFAULT_TOOL_OUTPUT,
   resolveTrustedToolActor,
@@ -39,6 +40,7 @@ export interface NormalizeProtocolSegmentsOptions {
   readonly maxItems?: number;
   readonly allowReasoning?: boolean;
   readonly preservePart?: boolean;
+  readonly onInvalidOccurredAt?: (loc: string, raw: string) => void;
 }
 
 export function normalizeProtocolCorpusSegments(
@@ -72,16 +74,24 @@ export function normalizeProtocolCorpusSegments(
         ? rec.part
         : 0;
 
+    let occurredAt = now;
+    if (typeof rec.occurredAt === "string" && rec.occurredAt.trim().length > 0) {
+      const normalized = normalizeCorpusTimestamp(rec.occurredAt);
+      if (normalized === null) {
+        opts.onInvalidOccurredAt?.(loc, rec.occurredAt);
+        console.warn("[corpus] invalid occurredAt ignored", loc);
+        continue;
+      }
+      occurredAt = normalized;
+    }
+
     segments.push({
       host: opts.host,
       sessionId: opts.sessionId,
       loc,
       part,
       role,
-      occurredAt:
-        typeof rec.occurredAt === "string" && rec.occurredAt.trim().length > 0
-          ? rec.occurredAt.trim()
-          : now,
+      occurredAt,
       text,
       recordKind,
       sourceKind:
@@ -183,6 +193,7 @@ export function buildCorpusToolDefinitions(
           });
         }
 
+        const invalidOccurredAt: string[] = [];
         const segments = normalizeProtocolCorpusSegments(args.segments, {
           host,
           sessionId,
@@ -191,6 +202,7 @@ export function buildCorpusToolDefinitions(
           maxItems: 100,
           allowReasoning: false,
           preservePart: false,
+          onInvalidOccurredAt: (loc, raw) => { invalidOccurredAt.push(`${loc}: ${raw.slice(0, 64)}`); },
         });
 
         if (segments.length === 0) {
@@ -234,6 +246,7 @@ export function buildCorpusToolDefinitions(
         return toLosslessJsonObject({
           ok: true,
           ...result,
+          ...(invalidOccurredAt.length > 0 ? { invalidOccurredAt } : {}),
           recordedBy: "tool:superfish_ingest_corpus_turn",
           delegationRef: actor.delegationRef,
         });

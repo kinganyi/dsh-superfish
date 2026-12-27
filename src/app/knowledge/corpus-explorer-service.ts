@@ -74,11 +74,15 @@ export class CorpusExplorerService {
         const options = (sql: string) => db.prepare(sql).all().map(r => ({ id: String(r.id), name: readCorpusTextSafe(String(r.name)) }));
         data.projects = options('SELECT project_id AS id,name FROM control.sf_projects ORDER BY name');
         data.bots = options('SELECT bot_id AS id,name FROM control.sf_bots ORDER BY name');
-        data.volumes.push({ volumeId: 'hot', label: '近期语料', status: 'hot', sessionCount: counts.reduce((n, r) => n + Number(r.n), 0) });
+        data.volumes.push({ volumeId: 'hot', label: '近期语料', status: 'hot', sessionCount: counts.reduce((n, r) => n + Number(r.n), 0),
+          availability: 'available' } as N1CorpusFacets['volumes'][number] & { availability: string });
       }
       for (const row of counts) hosts.set(String(row.host), (hosts.get(String(row.host)) ?? 0) + Number(row.n));
     }, volumes => {
-      for (const v of volumes) data.volumes.push({ volumeId: v.volumeId, label: readCorpusTextSafe(v.label), status: v.status, sessionCount: v.sessionCount });
+      for (const v of volumes) data.volumes.push({
+        volumeId: v.volumeId, label: readCorpusTextSafe(v.label), status: v.status,
+        sessionCount: v.sessionCount, availability: v.availability,
+      } as N1CorpusFacets['volumes'][number] & { availability: string });
     });
     data.hosts = Array.from(hosts, ([host, count]) => ({ host, count }));
     if (byFilter.size >= 8) byFilter.clear();
