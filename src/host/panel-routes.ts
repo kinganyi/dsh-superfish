@@ -64,6 +64,18 @@ import { handleN1BotFunctionsRoutes } from "./routes/n1-bot-functions-routes.ts"
 import { handleN1FileStream } from "./routes/n1-file-stream.ts";
 import { handleN1ArtifactLedgerRoutes } from "./routes/n1-artifact-ledger-routes.ts";
 import { handleSidebarRailRoutes } from "./routes/sidebar-rail-routes.ts";
+import { CapabilityDescriber, type HostToolSchemaLike } from "../app/capabilities/capability-describer.ts";
+import { BudgetReservationLedger } from "../app/capabilities/budget-reservation.ts";
+import { TruthProjectionService } from "../app/truth/truth-projection-service.ts";
+import { SfPathRegistry } from "../app/storage/sf-path-registry.ts";
+import { MaterialPatrolService } from "../app/library/material-patrol-service.ts";
+import { ForwardService, type ForwardDeliveryPort } from "../app/forward-service.ts";
+import { createW24CapabilityRouteHandler } from "./routes/w24-capability-routes.ts";
+import { createW24ForwardRouteHandler } from "./routes/w24-forward-routes.ts";
+import { tryHandleW24TruthRoutes } from "./routes/w24-truth-routes.ts";
+import { tryHandleW24PathRoutes } from "./routes/w24-path-routes.ts";
+import { tryHandleW24LibraryPatrolRoutes } from "./routes/w24-library-patrol-routes.ts";
+import { setWaveBProvisioningPorts, type WaveBProvisioningPorts } from "./routes/waveb-kernel-dispatch.ts";
 
 export {
   DEFAULT_PANEL_API_PREFIX,
@@ -85,7 +97,53 @@ const READONLY_POST_PATHS: ReadonlySet<string> = new Set([
 
 type DomainRouteHandler = (rctx: RouteContext) => Promise<boolean>;
 
+/** W24 governance runtime (W2-B/W2-C): lazily built per PanelRouteDeps object (WeakMap, test isolation). */
+interface W24GovRuntime {
+  readonly capabilityHandler: (rctx: RouteContext) => Promise<boolean>;
+  readonly forwardHandler: ((rctx: RouteContext) => Promise<boolean>) | null;
+  readonly truth: TruthProjectionService | null;
+  readonly registry: SfPathRegistry | null;
+  readonly patrol: MaterialPatrolService | null;
+}
+
+function w24SubpathIs(subpath: string, prefix: string): boolean {
+  return subpath === prefix || subpath.startsWith(`${prefix}/`);
+}
+
+async function tryHandleW24TruthDomainRoute(rctx: RouteContext): Promise<boolean> {
+  if (!w24SubpathIs(rctx.subpath, "/n1/w24/truth")) return false;
+  const runtime = getW24GovRuntime(rctx.deps);
+  if (!runtime.truth) {
+    rctx.sendJson(503, false, null, { code: "W24_TRUTH_UNAVAILABLE", message: "统一真相服务暂不可用。" });
+    return true;
+  }
+  return tryHandleW24TruthRoutes(rctx, { truth: runtime.truth });
+}
+
+async function tryHandleW24PathDomainRoute(rctx: RouteContext): Promise<boolean> {
+  if (!w24SubpathIs(rctx.subpath, "/n1/w24/paths")) return false;
+  const runtime = getW24GovRuntime(rctx.deps);
+  if (!runtime.registry) {
+    rctx.sendJson(503, false, null, { code: "W24_PATH_UNAVAILABLE", message: "路径注册服务暂不可用。" });
+    return true;
+  }
+  return tryHandleW24PathRoutes(rctx, { registry: runtime.registry });
+}
+
+async function tryHandleW24LibraryPatrolDomainRoute(rctx: RouteContext): Promise<boolean> {
+  if (!w24SubpathIs(rctx.subpath, "/n1/w24/library-patrol")) return false;
+  const runtime = getW24GovRuntime(rctx.deps);
+  if (!runtime.patrol) {
+    rctx.sendJson(503, false, null, { code: "W24_PATROL_UNAVAILABLE", message: "资料巡检服务暂不可用。" });
+    return true;
+  }
+  return tryHandleW24LibraryPatrolRoutes(rctx, { patrol: runtime.patrol });
+}
+
 const DOMAIN_ROUTES: readonly DomainRouteHandler[] = [
+  tryHandleW24TruthDomainRoute,
+  tryHandleW24PathDomainRoute,
+  tryHandleW24LibraryPatrolDomainRoute,
   handleN1FileStream,
   handleN1ArtifactLedgerRoutes,
   handleSidebarRailRoutes,
@@ -130,6 +188,15 @@ const TOOLS_PROBE_CACHE_TTL_MS = 30_000;
 
 export function createPanelRequestHandler(deps: PanelRouteDeps): PanelRequestHandler {
   const allowLocalOwner = deps.allowUnauthenticatedLocalOwner === true;
+  // W2-B partner provisioning: register the host's real three-stage provisioning ports for this
+  // control DB. Absent a usable host, the saga keeps its explicit PROVISIONING_PORT_NOT_CONFIGURED
+  // safe port (step fails → no fake success) instead of fabricating ids.
+  try {
+    const provisioningPorts = buildWaveBProvisioningPorts(deps);
+    if (provisioningPorts && deps.controlDb) setWaveBProvisioningPorts(deps.controlDb, provisioningPorts);
+  } catch {
+    /* optional wiring: keep the safe unconfigured fallback */
+  }
   type DoctorRunResult = ReturnType<EngineForPanel["runDoctor"]>;
   let inFlightVerifyChainDoctor: Promise<DoctorRunResult> | null = null;
   let inFlightFastDoctor: Promise<DoctorRunResult> | null = null;
@@ -245,6 +312,20 @@ export function createPanelRequestHandler(deps: PanelRouteDeps): PanelRequestHan
       // All three sample backends share the one `/superfish/api/v3` prefix which can only be
       // registered once; this branch is their only entry. The dispatcher never writes seeds.
       if (parsed.subpath === "/v3" || parsed.subpath.startsWith("/v3/")) {
+        // W2-B owner-only governance routes also live under /v3 but are not sample backends.
+        if (w24SubpathIs(parsed.subpath, "/v3/w24-capabilities")) {
+          await getW24GovRuntime(deps).capabilityHandler(rctx);
+          return;
+        }
+        if (w24SubpathIs(parsed.subpath, "/v3/w24-forward")) {
+          const forwardHandler = getW24GovRuntime(deps).forwardHandler;
+          if (!forwardHandler) {
+            rctx.sendJson(503, false, null, { code: "W24_FORWARD_UNAVAILABLE", message: "异步转发服务暂不可用。" });
+            return;
+          }
+          await forwardHandler(rctx);
+          return;
+        }
         const v3db = deps.controlDb;
         const v3dataDir = deps.dataDir;
         if (!v3db || !v3dataDir) {
@@ -356,4 +437,214 @@ export function installPanelRoutes(
     path: deps.prefix.replace(/\/+$/, ""),
     handler,
   });
+}
+
+// ── W24 governance runtime (W2-B capabilities/forward + W2-C truth/paths/library-patrol) ──
+const w24GovRuntimeByDeps = new WeakMap<PanelRouteDeps, W24GovRuntime>();
+
+/**
+ * ForwardService's W2-B K7 `deliverPort`: hands the text to the existing host steering
+ * `promptSession` path. Never reports a read receipt: only the host's own status is mapped.
+ */
+function buildW24ForwardDeliveryPort(deps: PanelRouteDeps): ForwardDeliveryPort {
+  return async (input) => {
+    const dispatcher = deps.steeringDispatcher;
+    if (!dispatcher || typeof dispatcher.promptSession !== "function") {
+      return { ok: false, error: "FORWARD_DELIVERY_PORT_NOT_CONFIGURED" };
+    }
+    try {
+      let hostSessionId: string | null = null;
+      if (input.kind === "to_session") {
+        const found = deps.engine.getSessionByUid(input.targetSessionUid ?? "");
+        if (found.ok && found.data) hostSessionId = found.data.sessionId;
+      } else if (input.kind === "to_peer") {
+        const found = deps.engine.listSessionsByBot(input.targetBotId ?? "");
+        const session = found.ok ? found.data.find((s) => s.status === "active" || s.status === "idle") : undefined;
+        hostSessionId = session?.sessionId ?? null;
+      }
+      if (!hostSessionId) return { ok: false, error: "FORWARD_TARGET_SESSION_NOT_FOUND" };
+      const result = await dispatcher.promptSession({
+        hostSessionId,
+        text: input.text,
+        mode: "queue",
+        requestId: input.requestId,
+      });
+      if (!result.ok) return { ok: false, error: result.code || "FORWARD_DELIVERY_FAILED" };
+      return { ok: true, status: result.status === "delivered" ? "delivered" : "queued" };
+    } catch {
+      return { ok: false, error: "FORWARD_DELIVERY_FAILED" };
+    }
+  };
+}
+
+function getW24GovRuntime(deps: PanelRouteDeps): W24GovRuntime {
+  const cached = w24GovRuntimeByDeps.get(deps);
+  if (cached) return cached;
+
+  const describer = new CapabilityDescriber({
+    listToolSchemas: () => {
+      const toolsSvc = safeService<DshToolsServiceLike>(deps.ctx, "tools");
+      if (!toolsSvc || typeof toolsSvc.getAll !== "function") return [];
+      try {
+        const raw = toolsSvc.getAll();
+        return Array.isArray(raw) ? (raw as unknown as readonly HostToolSchemaLike[]) : [];
+      } catch {
+        return [];
+      }
+    },
+  });
+  const budgetReservations = new BudgetReservationLedger();
+  const capabilityHandler = createW24CapabilityRouteHandler({ describer, budgetReservations });
+
+  let forwardHandler: W24GovRuntime["forwardHandler"] = null;
+  if (deps.controlDb) {
+    const forwardService = new ForwardService({
+      db: deps.controlDb,
+      deliverPort: buildW24ForwardDeliveryPort(deps),
+    });
+    forwardHandler = createW24ForwardRouteHandler({ forwardService });
+  }
+
+  let truth: TruthProjectionService | null = null;
+  if (deps.memoryDb) {
+    try {
+      truth = new TruthProjectionService({ db: deps.memoryDb });
+    } catch {
+      truth = null;
+    }
+  }
+
+  let registry: SfPathRegistry | null = null;
+  if (deps.controlDb) {
+    let vaultRoot: string | null = null;
+    try {
+      if (typeof deps.engine?.getStorageLocations === "function") {
+        const loc = deps.engine.getStorageLocations();
+        if (loc.ok) vaultRoot = loc.data.vaultRoot ?? null;
+      }
+    } catch {
+      vaultRoot = null;
+    }
+    try {
+      registry = new SfPathRegistry({
+        db: deps.controlDb,
+        dataRoot: deps.dataDir ?? null,
+        vaultRoot,
+      });
+      try {
+        if (deps.dataDir) registry.registerRoot("data", deps.dataDir, "data");
+      } catch { /* invalid builtin root must not break the list */ }
+      try {
+        if (vaultRoot) registry.registerRoot("vault", vaultRoot, "vault");
+      } catch { /* invalid builtin root must not break the list */ }
+    } catch {
+      registry = null;
+    }
+  }
+
+  let patrol: MaterialPatrolService | null = null;
+  if (deps.library) {
+    try {
+      patrol = new MaterialPatrolService({ libraryService: deps.library });
+    } catch {
+      patrol = null;
+    }
+  }
+
+  const runtime: W24GovRuntime = { capabilityHandler, forwardHandler, truth, registry, patrol };
+  w24GovRuntimeByDeps.set(deps, runtime);
+  return runtime;
+}
+
+/**
+ * W2-B K6 partner-onboarding saga ports built from the host's existing primitives:
+ *  - profile.createProfile → engine.createBot (real bot id)
+ *  - session.ensureSession → steeringDispatcher.spawnRoleSession(... bindToRole:false)
+ *  - membership.ensureMembership → steeringDispatcher.provisionProjectRole (existing-session bind branch)
+ * Every branch throws on a host refusal → the saga records STEP_PORT_FAILED and never fakes an id.
+ */
+function buildWaveBProvisioningPorts(deps: PanelRouteDeps): WaveBProvisioningPorts | null {
+  const engine = deps.engine;
+  const dispatcher = deps.steeringDispatcher;
+  if (!engine || typeof engine.createBot !== "function") return null;
+  if (!dispatcher || typeof dispatcher.spawnRoleSession !== "function"
+    || typeof dispatcher.provisionProjectRole !== "function") return null;
+
+  return {
+    profile: {
+      createProfile: async (input) => {
+        try {
+          const listed = engine.listBots();
+          if (listed.ok) {
+            const existing = listed.data.find((bot) => bot.name === input.name);
+            if (existing) return { botId: existing.botId, createdNew: false };
+          }
+        } catch { /* fall through to create */ }
+        const created = engine.createBot(
+          { name: input.name, kind: "agent", scopeKind: "org", scopeId: "org:default", whenText: input.responsibility },
+          "partner-saga",
+        );
+        if (!created.ok) throw new Error(`${created.code}: ${created.message}`);
+        return { botId: created.data.botId, createdNew: true };
+      },
+    },
+    session: {
+      ensureSession: async (input) => {
+        try {
+          const listed = engine.listSessionsByBot(input.botId);
+          if (listed.ok) {
+            const reused = listed.data.find((s) => s.title === input.name && s.status !== "closed" && s.status !== "lost");
+            if (reused) return { sessionUid: reused.sessionUid, createdNew: false };
+          }
+        } catch { /* fall through to spawn */ }
+        let projectKey = "";
+        let streamId: string | null = null;
+        let role: "pm" | "leader" | "worker" = "worker";
+        try {
+          const row = deps.controlDb?.prepare(
+            "SELECT project_key, stream_id, role FROM sf_partner_onboarding_sagas WHERE saga_id = ?",
+          ).get(input.sagaId) as { project_key?: string; stream_id?: string | null; role?: string | null } | undefined;
+          if (row?.project_key) projectKey = String(row.project_key);
+          if (row?.stream_id) streamId = String(row.stream_id);
+          if (row?.role === "pm" || row?.role === "leader") role = row.role;
+        } catch { /* missing row → clear failure below */ }
+        if (!projectKey) throw new Error("PARTNER_PROVISIONING_PROJECT_MISSING");
+        const spawned = await dispatcher.spawnRoleSession({
+          projectKey,
+          botId: input.botId,
+          role,
+          ...(streamId ? { streamId } : {}),
+          title: input.name,
+          actorId: "partner-saga",
+          bindToRole: false,
+        });
+        if (!spawned.ok) throw new Error(`${spawned.code}: ${spawned.message}`);
+        return { sessionUid: spawned.sessionUid, createdNew: true };
+      },
+    },
+    membership: {
+      ensureMembership: async (input) => {
+        try {
+          const listed = engine.listProjectMemberships(input.projectKey);
+          if (listed.ok) {
+            const existing = listed.data.find((m) => m.sessionUid === input.sessionUid && m.botId === input.botId);
+            if (existing) return { membershipId: existing.membershipId, createdNew: false };
+          }
+        } catch { /* fall through to provision */ }
+        const sess = engine.getSessionByUid(input.sessionUid);
+        const sessionTitle = sess.ok && sess.data ? sess.data.title ?? undefined : undefined;
+        const provisioned = await dispatcher.provisionProjectRole({
+          projectKey: input.projectKey,
+          botId: input.botId,
+          role: input.role === "pm" || input.role === "leader" || input.role === "worker" ? input.role : "worker",
+          ...(input.streamId ? { streamId: input.streamId } : {}),
+          sessionUid: input.sessionUid,
+          ...(sessionTitle ? { sessionTitle } : {}),
+          actorId: "partner-saga",
+        });
+        if (!provisioned.ok) throw new Error(`${provisioned.code}: ${provisioned.message}`);
+        return { membershipId: provisioned.membershipId, createdNew: true };
+      },
+    },
+  };
 }

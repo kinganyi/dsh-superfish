@@ -3516,6 +3516,7 @@ function bootRuntime(
     },
     allowUnauthenticatedLocalOwner,
     controlDb: storage.controlDb,
+    memoryDb: storage.memoryDb,
     dataDir,
     n1Execution: wave2Execution.n1Execution,
     sample3Ports: wave2Sample3Ports,
