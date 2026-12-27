@@ -262,4 +262,25 @@ export const knowledgeCss = `
 @media (prefers-reduced-motion:reduce) {
   .n1k-root *, .n1k-root *::before,.n1k-root *::after { animation:none!important; transition:none!important }
 }
+
+/* ---- N1 双图谱 v3：经典 constellation 引擎 + 详情弹窗 ---- */
+.n1k-g2grid { position:absolute; inset:0; z-index:2; display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:0 }
+.n1k-g2pane { display:flex; flex-direction:column; min-width:0; min-height:0; padding:8px 12px 4px; position:relative }
+.n1k-g2head { display:flex; flex-direction:column; align-items:flex-start; gap:4px; flex:none }
+.n1k-g2pane[data-side=memory] .n1k-g2head { align-items:flex-end; text-align:right }
+.n1k-g2tools { display:flex; align-items:center; gap:4px; flex-wrap:wrap }
+.n1k-gviewport { position:relative; flex:1 1 0; min-height:0 }
+.n1k-gsvg { display:block; width:100%; height:100%; overflow:visible }
+.n1k-gnode { cursor:pointer }
+.n1k-gnode:focus { outline:none }
+.n1k-g2foot { display:flex; justify-content:space-between; align-items:center; gap:6px; flex-wrap:wrap; font-size:15px }
+.n1k-zoom { display:flex; align-items:center; gap:4px; font-size:15px }
+.n1k-zoom input { width:90px }
+.n1k-zoompct { font-size:15px; min-width:42px; text-align:center }
+.n1k-g2count { font-size:15px; color:#d7ecf5 }
+.n1k-gpulse { animation:n1k-flow 5s linear infinite; pointer-events:none }
+.n1k-gd-title { font-size:20px !important }
+.n1k-gd, .n1k-gd p, .n1k-gd li, .n1k-gd button, .n1k-gd span { font-size:15px }
+.n1k-gd-summary { white-space:pre-wrap; overflow-wrap:anywhere }
+.n1k-gd-neighbors ul { max-height:240px; overflow:auto }
 `;
