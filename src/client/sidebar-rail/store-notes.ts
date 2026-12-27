@@ -204,7 +204,7 @@ export function createNotesActions(deps: NotesActionDeps): SidebarRailNotesActio
       await saveNote(noteId);
       const after = state().notes;
       if (after.dirtyIds.includes(noteId) || after.conflictIds.includes(noteId)) {
-        set({ notes: { ...after, error: after.error ?? "便签保存失败，未发送；请先解决后再发" } });
+        set({ notes: { ...after, error: `便签保存失败，未发送${after.error ? `（${after.error}）` : ""}；请先解决后再发` } });
         return;
       }
     }

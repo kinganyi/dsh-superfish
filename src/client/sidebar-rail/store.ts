@@ -174,7 +174,7 @@ export function createSidebarRailStore(client: RailClient, options: SidebarRailS
       if (!epochs.alive("inboxAction", t)) return;
       set({ busyActionId: null, actionMessage: result.unblockedLive
         ? "答案已保存，对方会话已继续运行"
-        : "答案已保存，待办已更新（对方会话未确认继续运行）" });
+        : "答案已保存，待办已更新" });
     } catch (error) { if (epochs.alive("inboxAction", t)) set({ busyActionId: null, inboxError: messageOf(error) }); }
   }
 
@@ -298,7 +298,8 @@ export function createSidebarRailStore(client: RailClient, options: SidebarRailS
     const requestId = state.basket.pendingRequestId ?? uuid();
     const t = epochs.begin("basket");
     const fromUid = state.sessionUid ?? "";
-    const sentKeys = new Set(state.basket.items.map(item => item.key));
+    const submitted = state.basket.items;
+    const sentKeys = new Set(submitted.map(item => item.key));
     set({ basket: { ...state.basket, sending: true, error: null, notice: null, pendingRequestId: requestId } });
     try {
       const result = await client.deliverBasket({
@@ -315,7 +316,9 @@ export function createSidebarRailStore(client: RailClient, options: SidebarRailS
       });
       if (!epochs.alive("basket", t)) return;
       if (result.state === "queued") {
-        set({ basket: { ...state.basket, items: state.basket.items.filter(item => !sentKeys.has(item.key)), sending: false, pendingRequestId: null, lastResult: result, error: null } });
+        const skippedIndexes = new Set((result.skipped ?? []).map(skip => skip.index - 1));
+        const skippedKeys = new Set(submitted.filter((_, index) => skippedIndexes.has(index)).map(item => item.key));
+        set({ basket: { ...state.basket, items: state.basket.items.filter(item => !sentKeys.has(item.key) || skippedKeys.has(item.key)), sending: false, pendingRequestId: null, lastResult: result, error: null } });
       } else {
         set({ basket: { ...state.basket, sending: false, lastResult: result, error: result.message } });
       }

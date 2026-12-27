@@ -80,6 +80,10 @@ export function BasketBar({ store, state }: BasketBarProps) {
               （{basket.lastResult.itemCount} 项）{basket.lastResult.deduplicated ? "（已去重）" : ""}
             </p>
           )}
+          {basket.lastResult?.skipped?.length ? (
+            <p className="sfr-warn">已跳过 {basket.lastResult.skipped.length} 项：
+              {basket.lastResult.skipped.map(item => `${item.index}. ${item.label}（${item.reason}）`).join("；")}</p>
+          ) : null}
         </div>
       )}
     </section>
