@@ -28,10 +28,14 @@ export const INITIAL_GRAPH_VIEW: GraphViewState = {
   memory: { depth: 'all', focusId: null, zoomPct: 100, pan: { x: 0, y: 0 } },
 };
 
-function cleanSummary(raw: string, title = ''): string {
+export function cleanSummary(raw: string, title = ''): string {
   let text = (raw || '').replace(/\r?\n/g, ' ').trim();
   text = text
     .replace(/^---\s*(?:tags\s*:[^\n]*?\]\s*)?---\s*/i, '')
+    .replace(/<\/?[a-zA-Z][^>]*>/g, ' ')
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/\\([~*_[\]#()!-])/g, '$1')
     .replace(/(?:^|\s+)#{1,6}\s+/g, ' ')
     .replace(/\[\[([^\]|]+)\|([^\]]+)\]\]/g, '$2')
     .replace(/\[\[([^\]]+)\]\]/g, '$1')
@@ -377,12 +381,9 @@ export function Graph(props: Props) {
             const shown = side === 'knowledge' ? meta?.shownKnowledge : meta?.shownMemory;
             return <section key={side} className="n1k-g2pane" data-side={side} aria-label={`${sideName[side]}图谱区`}>
               <div className="n1k-g2head">
-                <button type="button" className="n1k-name" onClick={() => onRead(side)}>
+                <button type="button" className="n1k-name" title={trimmed ? '全景下精选核心节点展示；点 1/2/3 层可按真实层深分层细看' : sideStat(side)} onClick={() => onRead(side)}>
                   <strong>{sideName[side]} <Icon name="arrow" /></strong>
-                   <span>{sideStat(side)}
-                     {typeof total === 'number' && shown !== total ? ` · 当前显示 ${shown} / 共 ${total} 个节点` : ''}
-                     {trimmed ? ` · 显示核心 ${sideNodes.length} / 共 ${totalVisible} 个节点 · 点 1/2/3 层分层细看` : ''}
-                   </span>
+                   <span>{meta?.truncated && typeof total === 'number' && shown !== total ? `当前显示 ${shown} / 共 ${total} 个节点` : sideStat(side)}{trimmed ? ` · 核心 ${sideNodes.length}/${totalVisible}` : ''}</span>
                 </button>
                 <div className="n1k-g2tools">
                   <div className="n1k-lens" role="group" aria-label={side === 'knowledge' ? '知识图谱层数' : '记忆图谱层数'}>

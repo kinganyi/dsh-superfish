@@ -66,7 +66,7 @@ export const knowledgeCss = `
 .n1k-lobe[data-side=memory] { left:auto; right:20px; align-items:flex-end; text-align:right }
 .n1k-root .n1k-name { display:grid; gap:2px; justify-items:inherit; text-align:inherit; color:inherit; text-shadow:0 2px 5px #00121e; pointer-events:auto; padding:3px 6px; max-width:100% }
 .n1k-root .n1k-name strong { font-size:20px; line-height:1.4; color:#fff8e8 }
-.n1k-root .n1k-name span { color:#f3fbff; font-size:15px; white-space:normal }
+.n1k-root .n1k-name span { color:#e8f4fc; font-size:15px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
 .n1k-root .n1k-name:enabled:hover { background:#062333b3; color:#fff }
 .n1k-noPoints { color:#fff; text-shadow:0 2px 5px #00121e; background:#062333cc; padding:6px 12px; border-radius:8px }
 .n1k-lens, .n1k-root .n1k-labels { pointer-events:auto; display:flex; align-items:center; background:#041e2edb; border:1px solid #bbecf060; border-radius:24px; box-shadow:0 3px 8px #00182445; padding:3px; gap:2px }
@@ -260,9 +260,9 @@ export const knowledgeCss = `
 .n1k-gsvg { display:block; width:100%; height:100%; overflow:visible }
 .n1k-gnode { cursor:pointer }
 .n1k-gnode:focus { outline:none }
-.n1k-g2foot { display:flex; justify-content:space-between; align-items:center; gap:6px; flex-wrap:wrap; font-size:15px }
-.n1k-zoom { display:flex; align-items:center; gap:4px; font-size:15px }
-.n1k-zoom button { font-size:15px }
+.n1k-g2foot { display:flex; justify-content:space-between; align-items:center; gap:6px; flex-wrap:nowrap; font-size:15px; background:rgba(5,26,42,.78); border-radius:8px; padding:4px 10px; margin:0 6px; color:#e6f3fb }
+.n1k-zoom { display:flex; align-items:center; gap:6px; font-size:15px; color:#e6f3fb }
+.n1k-zoom button { font-size:15px; color:#e6f3fb !important; background:rgba(255,255,255,.08) !important; border:1px solid rgba(255,255,255,.2) !important }
 .n1k-zoom input { width:90px }
 .n1k-zoompct { font-size:15px; min-width:42px; text-align:center }
 .n1k-g2count { font-size:15px; color:#c8d8e8 }

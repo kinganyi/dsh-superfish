@@ -155,7 +155,7 @@ export function layoutLabels(points: readonly Point[], activeId: string | null, 
     const offsets = activeId ? [26, 40, 56, 72] : [28, 44, 60];
     const candidates = [-1, 1].flatMap(dir => [-1, 1].flatMap(up => offsets.map(offset => ({
       x: Math.min(VIEW_W - halfWidth - 6, Math.max(halfWidth + 6, p.x + dir * (halfWidth + 16))),
-      y: Math.min(VIEW_H - 16, Math.max(16, p.y + up * offset)),
+      y: Math.min(VIEW_H - 54, Math.max(54, p.y + up * offset)),
     }))));
     let best: CaptionPlacement | undefined;
     let score = Infinity;
