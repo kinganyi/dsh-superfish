@@ -258,21 +258,17 @@ describe('查阅与出处', () => {
     click('编辑'); const text = screen.getByRole('textbox', { name: '编辑正文' });
     fireEvent.change(text, { target: { value: '冲突里的草稿' } }); click('保存');
     expect(await screen.findByText('文档已被其他地方修改，请刷新后重新编辑')).toBeTruthy();
-    expect((screen.getByRole('textbox', { name: '编辑正文' }) as HTMLTextAreaElement).value).toBe('冲突里的草稿');
+    expect((screen.getByLabelText('编辑正文') as HTMLTextAreaElement).value).toBe('冲突里的草稿');
     expect(f.client.updateReaderDocument).toHaveBeenCalledTimes(1);
   });
 
-  it('编辑未保存期间左栏目录与条目的切换被锁住并提示', async () => {
+  it('编辑未保存期间切换文档会先自动保存再离开', async () => {
     const f = await readFirst(); click('编辑'); const text = screen.getByRole('textbox', { name: '编辑正文' });
     fireEvent.change(text, { target: { value: '未保存草稿' } });
-    const calls = f.client.getReaderItem.mock.calls.length;
     const rows = document.querySelector('.n1k-rows') as HTMLElement;
     fireEvent.click(within(rows).getByRole('button', { name: /剪辑稿/ }));
-    expect(screen.getByText('当前有未保存的修改，请先保存或取消编辑')).toBeTruthy();
-    expect(f.client.getReaderItem.mock.calls.length).toBe(calls);
-    expect((screen.getByRole('textbox', { name: '编辑正文' }) as HTMLTextAreaElement).value).toBe('未保存草稿');
-    fireEvent.change(screen.getByLabelText('目录筛选'), { target: { value: '交接' } });
-    expect(screen.getByRole('textbox', { name: '编辑正文' })).toBeTruthy();
+    await waitFor(() => expect(f.client.updateReaderDocument).toHaveBeenCalledWith('doc:a', '未保存草稿', { version: 2, sha256: BASE_SHA }));
+    await article('剪辑稿');
   });
 
   it('移入回收站需二次确认，完成后重新展示剩余文档', async () => {
