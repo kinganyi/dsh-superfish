@@ -12,6 +12,17 @@
  */
 import type { RouteContext } from '../route-helpers.ts';
 import { N1KnowledgeError, N1KnowledgeService } from '../../app/knowledge/n1-knowledge-service.ts';
+import {
+  citeVaultTextToSteering,
+  createVaultStudyMemoryLink,
+  createVaultStudyRevisionProposal,
+  generateVaultScribeDraft,
+  listVaultStudyVersions,
+  readVaultStudyVersionContent,
+  relinkVaultStudyDoc,
+  restoreVaultStudyVersion,
+  type VaultStudyResult,
+} from '../../app/knowledge/vault-study-extras.ts';
 
 export const W3_KNOWLEDGE_ROUTE_PREFIX = '/n1/knowledge/w3';
 
@@ -28,6 +39,17 @@ function fail(rctx: RouteContext, error: unknown): boolean {
   }
   rctx.sendJson(500, false, null, { code: 'W3_KNOWLEDGE_FAILED', message: '知识查阅服务暂时不可用，请稍后重试' });
   return true;
+}
+
+async function replyStudy<T>(rctx: RouteContext, result: VaultStudyResult<T>): Promise<void> {
+  if (!result.ok) {
+    rctx.sendJson(result.status, false, null, { code: result.code, message: result.message });
+    return;
+  }
+  if (result.effects.length > 0) {
+    try { await rctx.outbox.flush(result.effects); } catch { /* best effort, same as respondDomain */ }
+  }
+  rctx.sendJson(200, true, result.data, null);
 }
 
 export async function handleW3KnowledgeRoutes(rctx: RouteContext): Promise<boolean> {
@@ -104,6 +126,89 @@ export async function handleW3KnowledgeRoutes(rctx: RouteContext): Promise<boole
         { ...(expectedRelPath !== undefined ? { expectedRelPath } : {}), ...(baseVersion !== undefined ? { baseVersion } : {}) },
       );
       rctx.sendJson(200, true, item, null);
+      return true;
+    }
+    if (rctx.method === 'GET' && rest.length === 2 && rest[0] === 'study' && rest[1] === 'versions') {
+      await replyStudy(rctx, listVaultStudyVersions(
+        { engine: rctx.deps.engine, memoryDb: rctx.deps.memoryDb, controlDb: rctx.deps.controlDb },
+        rctx.sp.get('docId') ?? '',
+      ));
+      return true;
+    }
+    if (rctx.method === 'GET' && rest.length === 3 && rest[0] === 'study' && rest[1] === 'versions' && rest[2] === 'content') {
+      await replyStudy(rctx, readVaultStudyVersionContent(
+        { engine: rctx.deps.engine, memoryDb: rctx.deps.memoryDb, controlDb: rctx.deps.controlDb },
+        rctx.sp.get('docId') ?? '',
+        rctx.sp.get('version') ?? '',
+      ));
+      return true;
+    }
+    if (rctx.method === 'POST' && rest.length === 3 && rest[0] === 'study' && rest[1] === 'versions' && rest[2] === 'restore') {
+      const parsed = await rctx.readJsonBodyOrReply();
+      if (!parsed) return true;
+      const actor = rctx.actorFromBody({}, rctx.isOwner);
+      await replyStudy(rctx, restoreVaultStudyVersion(
+        { engine: rctx.deps.engine, memoryDb: rctx.deps.memoryDb, controlDb: rctx.deps.controlDb },
+        parsed.body,
+        actor,
+        rctx.panelAttribution(rctx.isOwner, actor),
+      ));
+      return true;
+    }
+    if (rctx.method === 'GET' && rest.length === 2 && rest[0] === 'study' && rest[1] === 'broken-links') {
+      await rctx.respondDomain(rctx.deps.engine.listVaultBrokenLinks());
+      return true;
+    }
+    if (rctx.method === 'POST' && rest.length === 2 && rest[0] === 'study' && rest[1] === 'relink') {
+      const parsed = await rctx.readJsonBodyOrReply();
+      if (!parsed) return true;
+      const actor = rctx.actorFromBody({}, rctx.isOwner);
+      await replyStudy(rctx, relinkVaultStudyDoc(
+        { engine: rctx.deps.engine, memoryDb: rctx.deps.memoryDb, controlDb: rctx.deps.controlDb },
+        parsed.body,
+        actor,
+        rctx.panelAttribution(rctx.isOwner, actor),
+      ));
+      return true;
+    }
+    if (rctx.method === 'POST' && rest.length === 2 && rest[0] === 'study' && rest[1] === 'scribe-draft') {
+      const parsed = await rctx.readJsonBodyOrReply();
+      if (!parsed) return true;
+      await replyStudy(rctx, await generateVaultScribeDraft(
+        { engine: rctx.deps.engine, llm: rctx.deps.llm, agentDefaultModel: rctx.deps.agentDefaultModel },
+        parsed.body,
+      ));
+      return true;
+    }
+    if (rctx.method === 'POST' && rest.length === 2 && rest[0] === 'study' && rest[1] === 'revision-proposal') {
+      const parsed = await rctx.readJsonBodyOrReply();
+      if (!parsed) return true;
+      const actor = rctx.actorFromBody({}, rctx.isOwner);
+      await replyStudy(rctx, createVaultStudyRevisionProposal(
+        { engine: rctx.deps.engine, memoryDb: rctx.deps.memoryDb, controlDb: rctx.deps.controlDb },
+        parsed.body,
+        actor,
+        rctx.panelAttribution(rctx.isOwner, actor),
+      ));
+      return true;
+    }
+    if (rctx.method === 'POST' && rest.length === 2 && rest[0] === 'study' && rest[1] === 'memory-links') {
+      const parsed = await rctx.readJsonBodyOrReply();
+      if (!parsed) return true;
+      const actor = rctx.actorFromBody({}, rctx.isOwner);
+      await replyStudy(rctx, createVaultStudyMemoryLink({ engine: rctx.deps.engine }, parsed.body, actor));
+      return true;
+    }
+    if (rctx.method === 'POST' && rest.length === 2 && rest[0] === 'study' && rest[1] === 'cite-to-steering') {
+      const parsed = await rctx.readJsonBodyOrReply();
+      if (!parsed) return true;
+      const actor = rctx.actorFromBody({}, rctx.isOwner);
+      await replyStudy(rctx, citeVaultTextToSteering(
+        { engine: rctx.deps.engine, memoryDb: rctx.deps.memoryDb },
+        parsed.body,
+        actor,
+        rctx.panelAttribution(rctx.isOwner, actor),
+      ));
       return true;
     }
     rctx.sendJson(404, false, null, { code: 'W3_KNOWLEDGE_NOT_FOUND', message: '未知的知识查阅路由' });
