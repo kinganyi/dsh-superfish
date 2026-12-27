@@ -2,6 +2,7 @@ import { N1KnowledgeError, N1KnowledgeService } from "../../app/knowledge/n1-kno
 import { N1BotError, N1BotOverviewService } from "../../app/bots/n1-bot-overview-service.ts";
 import type { RouteContext } from "../route-helpers.ts";
 import type { N1CorpusQuery, N1DocumentBase, N1KnowledgeFilter, N1KnowledgeMemoryInput } from '../../shared/stage-n1-contracts.ts';
+import { clampGraphMaxPerSide, normalizeGraphDepth } from '../../shared/knowledge-graph-v3-contract.ts';
 
 function partsOf(subpath: string): string[] {
   return subpath
@@ -135,7 +136,14 @@ export async function handleN1KnowledgeBotRoutes(rctx: RouteContext): Promise<bo
 
     if (method === "GET" && subpath === "/n1/knowledge/graph") {
       if (!rctx.requireOwner()) return true;
-      rctx.sendJson(200, true, await knowledge.getKnowledgeGraph(), null);
+      const maxRaw = rctx.sp.get("maxPerSide");
+      rctx.sendJson(200, true, await knowledge.getKnowledgeGraphV3({
+        kDepth: normalizeGraphDepth(rctx.sp.get("kDepth"), "all"),
+        mDepth: normalizeGraphDepth(rctx.sp.get("mDepth"), "all"),
+        kFocus: rctx.sp.get("kFocus") ?? undefined,
+        mFocus: rctx.sp.get("mFocus") ?? undefined,
+        maxPerSide: maxRaw === null ? undefined : clampGraphMaxPerSide(maxRaw),
+      }), null);
       return true;
     }
     if (method === "GET" && seg.length === 3 && seg[0] === "n1" && seg[1] === "knowledge" && seg[2] === "items") {
