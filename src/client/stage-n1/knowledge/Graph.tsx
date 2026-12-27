@@ -293,13 +293,21 @@ export function Graph(props: Props) {
   const [detailId, setDetailId] = useState<string | null>(null);
   const { peers, links } = useMemo(() => indexGraph(graph), [graph]);
 
+  const kDepth = view.knowledge.depth;
+  const mDepth = view.memory.depth;
   const visible = useMemo(() => {
     const allowed = (n: KnowledgeGraphNodeV3) => !pending || (n.side === 'memory' ? n.pendingCheck : peers.get(n.id)?.some(p => p.pendingCheck));
     return graph.nodes.filter(n => {
-      const depth = view[n.side].depth;
+      const depth = n.side === 'knowledge' ? kDepth : mDepth;
       return allowed(n) && (depth === 'all' || n.layer <= depth);
     });
-  }, [graph, pending, peers, view]);
+  }, [graph, pending, peers, kDepth, mDepth]);
+  const grouped = useMemo(() => sides.map(side => {
+    const sideNodes = visible.filter(n => n.side === side);
+    const sideIds = new Set(sideNodes.map(n => n.id));
+    const sideEdges = links.filter(e => e.side === side && sideIds.has(e.from) && sideIds.has(e.to));
+    return { side, sideNodes, sideEdges };
+  }), [visible, links]);
   const ids = new Set(visible.map(n => n.id));
   const partner = (n: KnowledgeGraphNodeV3) => peers.get(n.id)?.find(other => ids.has(other.id));
   const anchor = visible.find(n => n.id === selected) ?? (pending ? visible.find(n => n.side === 'memory') : visible.find(partner));
@@ -348,10 +356,7 @@ export function Graph(props: Props) {
       <img className="n1k-ambient" src={pelagic} alt="" aria-hidden="true" draggable={false} />
       <div className="n1k-art-frame" style={{ position: 'absolute', inset: 0, width: '100%', height: '100%' }}>
         <div className="n1k-g2grid">
-          {sides.map(side => {
-            const sideNodes = visible.filter(n => n.side === side);
-            const sideIds = new Set(sideNodes.map(n => n.id));
-            const sideEdges = links.filter(e => e.side === side && sideIds.has(e.from) && sideIds.has(e.to));
+          {grouped.map(({ side, sideNodes, sideEdges }) => {
             const sideView = view[side];
             const total = side === 'knowledge' ? meta?.totalKnowledgeNodes : meta?.totalMemoryNodes;
             const shown = side === 'knowledge' ? meta?.shownKnowledge : meta?.shownMemory;
