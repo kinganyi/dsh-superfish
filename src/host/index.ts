@@ -46,7 +46,7 @@ import {
 import { CompanionAutonomyStore } from "../storage/companion-autonomy-store.ts";
 import { CompanionAutonomyPulseScheduler, COMPANION_AUTONOMY_POLL_INTERVAL_MS } from "../app/companion-autonomy-pulse-scheduler.ts";
 import { CompanionAutonomyProposalInboxService } from "../app/companion-autonomy-proposal-inbox.ts";
-import { createCompanionAutonomyNoopPlanner } from "../app/companion-autonomy-planner.ts";
+import { createCompanionTastePlanner } from "../app/companion-autonomy-planner.ts";
 import { CompanionForgetService } from "../app/companion-forget-service.ts";
 import { CompanionForgetAuditStore } from "../storage/companion-forget-audit-store.ts";
 import { CompanionModelCallAuditStore } from "../storage/companion-model-call-audit-store.ts";
@@ -198,6 +198,11 @@ import {
   createWave2ExecutionPorts,
   createWave2Sample3Ports,
 } from "./adapters/wave2-production-ports.ts";
+import { getCachedSampleV3Runtime } from "./routes/sample-v3-dispatch.ts";
+import { createDirectoryGrants } from "../app/onboarding/ingest-directory.ts";
+import { createFormalIngestPorts } from "../app/ingest-batch/formal-ports.ts";
+import { createEvolutionPort, createGrowthSourcePorts } from "../app/one-self/growth.ts";
+import { createGrowthSourceSelection } from "../app/one-self/growth-source-selection.ts";
 import type { TrustedExecutionEvent } from "../app/orchestration/n1-execution-bridge.ts";
 import { installSuperfishTools } from "./tool-registry.ts";
 import { readPluginBuildInfo } from "./build-info.ts";
@@ -3085,7 +3090,13 @@ function bootRuntime(
           ? new CompanionAutonomyPulseScheduler({
             isEnabled: () => companionV2Config.config.autonomy.enabled === true,
             store: companionAutonomyStore,
-            planner: createCompanionAutonomyNoopPlanner(),
+            planner: createCompanionTastePlanner({
+              periodicReview: (messageId: string) => {
+                const runtime = getCachedSampleV3Runtime(storage.controlDb);
+                const p = runtime?.sample3.oneSelf.periodicReview(messageId) ?? null;
+                return p ? { proposalId: p.proposalId, status: p.status, evidenceQuote: p.evidenceQuote } : null;
+              },
+            }),
           })
           : undefined;
         // Phase II P2: forget propagation is wired only inside this explicit opt-in V2 block,
@@ -3430,11 +3441,22 @@ function bootRuntime(
     reportEvent: (event) => n1TrustedEventHandler?.(event),
     logger: ctx.logger,
   });
-  const wave2Sample3Ports = () => createWave2Sample3Ports({
-    engine,
-    controlDb: storage.controlDb,
-    llm: dynamicLlm,
-    agentDefaultModel: dynamicDefaultModel,
+  const directoryGrants = createDirectoryGrants();
+  const growthSourceSelection = createGrowthSourceSelection(storage.controlDb);
+  const wave2Sample3Ports = () => ({
+    ...createWave2Sample3Ports({
+      engine,
+      controlDb: storage.controlDb,
+      llm: dynamicLlm,
+      agentDefaultModel: dynamicDefaultModel,
+      directoryHandles: directoryGrants.handles,
+    }),
+    ingestPorts: createFormalIngestPorts(storage.controlDb, engine, undefined, storage.memoryDb),
+    evolutionPort: createEvolutionPort(engine, undefined, storage.memoryDb),
+    growthSources: {
+      ...createGrowthSourcePorts(engine, growthSourceSelection, storage.controlDb),
+      evidenceProvider: growthSourceSelection.evidenceProvider,
+    },
   });
   const routeDeps = {
     library,

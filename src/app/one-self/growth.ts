@@ -57,8 +57,17 @@ function rejectSourceInput(db: SqlDatabase | undefined, field: string, value: un
 export function createGrowthSourcePorts(engine: GrowthSourceEngine, selection: GrowthSelection,
   auditDb?: SqlDatabase): GrowthSourcePorts {
   const audit = auditDb ?? selection.auditDb;
+  const auditAccess = (kind: string, count: number) => {
+    try {
+      audit?.prepare(`INSERT INTO sf_os_audit_log
+        (audit_id,ts,category,action,target_id,actor,on_behalf_of,recorded_by,delegation_ref,detail_json)
+        VALUES(?,?,'home_growth_source_access','read',?,?,?,?,?,?)`).run(randomUUID(), new Date().toISOString(),
+        kind, "worker:one-self", "human:owner", "one_self:growth", `source:${kind}`, JSON.stringify({ kind, count }));
+    } catch { /* audit sink failure never turns an authorised read into a crash */ }
+  };
   const corpusSelection = () => {
     const rows = selection.corpus();
+    auditAccess("corpus", Array.isArray(rows) ? rows.length : 0);
     if (!Array.isArray(rows)) rejectSourceInput(audit, "corpus", rows);
     for (const row of rows) {
       if (!row || typeof row !== "object" || !Number.isInteger(row.segmentId) || row.segmentId <= 0) {
@@ -73,6 +82,7 @@ export function createGrowthSourcePorts(engine: GrowthSourceEngine, selection: G
   };
   const projectSelection = () => {
     const rows = selection.projects();
+    auditAccess("projects", Array.isArray(rows) ? rows.length : 0);
     if (!Array.isArray(rows)) rejectSourceInput(audit, "projects", rows);
     for (const projectId of rows) {
       if (typeof projectId !== "string" || !PROJECT_ID.test(projectId.trim())) {
@@ -94,7 +104,9 @@ export function createGrowthSourcePorts(engine: GrowthSourceEngine, selection: G
       });
     },
     knowledgeDistillation() {
-      return selection.knowledge().slice(0, 20).flatMap(id => {
+      const ids = selection.knowledge();
+      auditAccess("knowledge", ids.length);
+      return ids.slice(0, 20).flatMap(id => {
         const r = engine.getVaultDocDetail(id);
         if (!r.ok || r.data.docId !== id || !r.data.aiVisible || r.data.diskChanged || r.data.presence !== "present") return [];
         const quote = r.data.body.split(/\r?\n/).map(s => s.trim()).find(s => s.length >= 8 && !/^(#|---|来源：)/.test(s));
@@ -120,15 +132,35 @@ export interface EvolutionPort {
   propose(evidence: GrowthEvidence): { status: "proposed"; proposalId: string };
   decide(id: string, action: Decision, owner: OwnerAttribution, edit?: string): boolean;
   read(id: string): { status: string; body: string; effective: boolean } | null;
+  /** Formal-idempotency recovery: find the original proposal for exactly this evidence intent. */
+  findByIntent?(evidence: GrowthEvidence): { proposalId: string } | null;
 }
 type Engine = Pick<SuperfishEngine, "proposeEvolutionItem" | "getEvolutionProposal" | "rejectEvolutionProposal" |
   "adoptEvolutionProposal" | "getMemoryDetail">;
 const proposer = "worker:one-self";
 /** Formal admissions are authoritative. The home table holds only an evidence projection keyed by their real ids. */
-export function createEvolutionPort(engine: Engine, scopeId = "bot:superfish"): EvolutionPort {
+export function createEvolutionPort(engine: Engine, scopeId = "bot:superfish", memoryDb?: SqlDatabase): EvolutionPort {
   function lookup(id: string) {
     const p = engine.getEvolutionProposal(id);
     return p.ok && p.data.scopeId === scopeId && p.data.proposedBy === proposer ? p.data : null;
+  }
+  function findByIntent(e: GrowthEvidence): { proposalId: string } | null {
+    if (!memoryDb) return null;
+    const rows = memoryDb.prepare(`SELECT proposal_id, source_refs_json FROM mem_admissions
+      WHERE scope_id=? AND proposed_by=? AND body=? ORDER BY proposed_at ASC, proposal_id ASC`).all(scopeId, proposer, e.habit);
+    for (const row of rows) {
+      let refs: unknown = null;
+      try { refs = JSON.parse(String(row.source_refs_json ?? "[]")); } catch { continue; }
+      if (!Array.isArray(refs)) continue;
+      const hit = refs.some((ref) => ref && typeof ref === "object"
+        && (ref as Record<string, unknown>).intentKey === e.intentKey
+        && (ref as Record<string, unknown>).messageId === e.messageId
+        && (ref as Record<string, unknown>).source === e.source
+        && (ref as Record<string, unknown>).quote === e.quote
+        && (e.sourceRef === undefined || (ref as Record<string, unknown>).sourceRef === e.sourceRef));
+      if (hit) return { proposalId: String(row.proposal_id) };
+    }
+    return null;
   }
   return {
     scopeId,
@@ -156,6 +188,7 @@ export function createEvolutionPort(engine: Engine, scopeId = "bot:superfish"): 
       const active = m?.ok && m.data.scopeId === scopeId && m.data.aiVisible && m.data.status === "active" ? m.data : null;
       return { status: p.status, body: active?.body ?? p.body, effective: !!active && ["admitted", "published"].includes(p.status) };
     },
+    findByIntent,
   };
 }
 
@@ -180,6 +213,39 @@ export class HomeGrowth {
       JOIN sf_os_chat_turns t ON t.turn_id=m.turn_id WHERE m.role='user' AND m.message_id=?`).get(messageId);
     if (!row) throw new OneSelfError("EVIDENCE_NOT_FOUND", "找不到对应的原话。", 404);
     return { text: String(row.text), turn: String(row.turn_id), proposalId: row.proposal_id ? String(row.proposal_id) : null };
+  }
+
+  /** Control-DB write-ahead intent: recorded before the formal proposal so retry can rebuild the projection. */
+  private recordGrowthIntent(source: GrowthSource, messageId: string, quote: string, habit: string, scopeId: string, intentKey: string) {
+    try {
+      this.db.prepare(`INSERT OR IGNORE INTO sf_os_audit_log
+        (audit_id,ts,category,action,target_id,actor,on_behalf_of,recorded_by,delegation_ref,detail_json)
+        VALUES(?,?,'home_growth_intent','propose',NULL,?,?,?,?,?)`).run(`growth_intent_${intentKey}`, this.now(),
+        proposer, scopeId, "one_self:growth", `evidence:${intentKey}`,
+        JSON.stringify({ source, messageId, quote, habit, intentKey, scopeId }));
+    } catch { /* best effort: a missing intent row must not block the formal proposal */ }
+  }
+
+  private writeMessageProjection(id: string, source: GrowthSource, habit: string, quote: string, turn: string,
+    messageId: string, intentKey: string, scopeId: string) {
+    inImmediateTx(this.db, () => {
+      this.db.prepare(`INSERT OR IGNORE INTO sf_os_proposals (proposal_id,kind,habit_text,evidence_quote,status,created_at)
+        VALUES(?,?,?,?,'proposed',?)`).run(id, source, habit, quote, this.now());
+      this.db.prepare("UPDATE sf_os_chat_turns SET proposal_id=? WHERE turn_id=? AND proposal_id IS NULL").run(id, turn);
+      this.db.prepare("UPDATE sf_os_main_messages SET meta_json=? WHERE message_id=?").run(JSON.stringify({ source, intentKey, scopeId, proposalId: id }), messageId);
+    });
+  }
+
+  private writeSourceProjection(id: string, source: GrowthSource, habit: string, quote: string, messageId: string,
+    intentKey: string, scopeId: string) {
+    const auditId = `growth_${intentKey}`;
+    inImmediateTx(this.db, () => {
+      this.db.prepare(`INSERT OR IGNORE INTO sf_os_proposals (proposal_id,kind,habit_text,evidence_quote,status,created_at)
+        VALUES(?,?,?,?,'proposed',?)`).run(id, source, habit, quote, this.now());
+      this.db.prepare(`INSERT OR IGNORE INTO sf_os_audit_log(audit_id,ts,category,action,target_id,actor,on_behalf_of,recorded_by,delegation_ref,detail_json)
+        VALUES(?,?,'home_growth_propose',?,?,?,?,'one_self:growth',?,?)`).run(auditId, this.now(), source, id, proposer, scopeId,
+          `evidence:${intentKey}`, JSON.stringify({ source, messageId, intentKey, scopeId }));
+    });
   }
 
   /** Only actual owner utterances are evidence. A user correction can have only one canonical intent per message. */
@@ -209,15 +275,16 @@ export class HomeGrowth {
     const scopeId = this.port.scopeId;
     const intentKey = sha256Hex(JSON.stringify([scopeId, messageId, text.normalize("NFKC").replace(/\s+/g, "")]));
     const habit = source === "periodic" ? `留意这条反馈：${quote}` : quote;
+    const prior = this.port.findByIntent?.({ source, quote, habit, messageId, scopeId, intentKey });
+    if (prior?.proposalId) {
+      this.writeMessageProjection(prior.proposalId, source, habit, quote, turn, messageId, intentKey, scopeId);
+      return this.get(prior.proposalId);
+    }
+    this.recordGrowthIntent(source, messageId, quote, habit, scopeId, intentKey);
     const result = this.port.propose({ source, quote, habit, messageId, scopeId, intentKey });
     if (result?.status !== "proposed" || !result.proposalId?.trim() || this.port.read(result.proposalId)?.status !== "proposed") throw unavailable();
     const id = result.proposalId;
-    inImmediateTx(this.db, () => {
-      this.db.prepare(`INSERT INTO sf_os_proposals (proposal_id,kind,habit_text,evidence_quote,status,created_at)
-        VALUES(?,?,?,?,'proposed',?)`).run(id, source, habit, quote, this.now());
-      this.db.prepare("UPDATE sf_os_chat_turns SET proposal_id=? WHERE turn_id=? AND proposal_id IS NULL").run(id, turn);
-      this.db.prepare("UPDATE sf_os_main_messages SET meta_json=? WHERE message_id=?").run(JSON.stringify({ source, intentKey, scopeId, proposalId: id }), messageId);
-    });
+    this.writeMessageProjection(id, source, habit, quote, turn, messageId, intentKey, scopeId);
     return this.get(id);
   }
 
@@ -229,12 +296,20 @@ export class HomeGrowth {
     const sourceRef = typeof input.sourceRef === "string" ? input.sourceRef.trim() : "";
     if (quote.length < 4 || quote.length > 480 || !habit || habit.length > 1000 || !messageId || messageId.length > 512 ||
         [quote, habit, messageId].some(s => containsUnredactedCredential(s) || s.includes("〔已脱敏")) ||
+        (sourceRef.length > 0 && (sourceRef.length > 256 || /[\u0000-\u0020\u007f]/u.test(sourceRef)
+          || containsUnredactedCredential(sourceRef) || sourceRef.includes("〔已脱敏"))) ||
         (source === "corpus_reflection" && transient.test(quote))) return null;
     if (!this.port) throw unavailable();
     const scopeId = input.scopeId?.trim() || this.port.scopeId;
     if (scopeId !== this.port.scopeId) throw new OneSelfError("GROWTH_SCOPE_MISMATCH", "成长证据不属于当前本体范围。", 409);
     const intentKey = sha256Hex(JSON.stringify([scopeId, source, messageId, quote, habit]));
     const auditId = `growth_${intentKey}`;
+    const recovered = this.port.findByIntent?.({ source, quote, habit, messageId, scopeId, intentKey, ...(sourceRef ? { sourceRef } : {}) });
+    if (recovered?.proposalId) {
+      this.writeSourceProjection(recovered.proposalId, source, habit, quote, messageId, intentKey, scopeId);
+      return this.get(recovered.proposalId);
+    }
+    this.recordGrowthIntent(source, messageId, quote, habit, scopeId, intentKey);
     const previous = this.db.prepare("SELECT target_id FROM sf_os_audit_log WHERE audit_id=? AND category='home_growth_propose'").get(auditId);
     if (previous) {
       const existing = this.get(String(previous.target_id));
@@ -248,13 +323,7 @@ export class HomeGrowth {
       throw unavailable();
     }
     const id = result.proposalId;
-    inImmediateTx(this.db, () => {
-      this.db.prepare(`INSERT INTO sf_os_proposals (proposal_id,kind,habit_text,evidence_quote,status,created_at)
-        VALUES(?,?,?,?,'proposed',?)`).run(id, source, habit, quote, this.now());
-      this.db.prepare(`INSERT INTO sf_os_audit_log(audit_id,ts,category,action,target_id,actor,on_behalf_of,recorded_by,delegation_ref,detail_json)
-        VALUES(?,?,'home_growth_propose',?,?,?,?,'one_self:growth',?,?)`).run(auditId, this.now(), source, id, proposer, scopeId,
-          `evidence:${intentKey}`, JSON.stringify({ source, messageId, intentKey, scopeId }));
-    });
+    this.writeSourceProjection(id, source, habit, quote, messageId, intentKey, scopeId);
     return this.get(id);
   }
 
@@ -306,11 +375,20 @@ export class HomeGrowth {
   }
   effective() {
     if (!this.port) return [];
-    const rows = this.db.prepare("SELECT proposal_id FROM sf_os_proposals ORDER BY created_at DESC LIMIT 40").all();
-    return rows.flatMap(r => {
-      const p = this.port!.read(String(r.proposal_id));
-      return p?.effective && ["published", "admitted"].includes(p.status) ? [p.body] : [];
-    });
+    // Filter by formal effective state BEFORE applying the 40-item context budget: new pending or
+    // rejected proposals must not push an older, still-effective preference out of the list.
+    const out: string[] = [];
+    const page = this.db.prepare("SELECT proposal_id FROM sf_os_proposals ORDER BY created_at DESC, proposal_id ASC LIMIT ? OFFSET ?");
+    for (let offset = 0; out.length < 40; offset += 100) {
+      const rows = page.all(100, offset) as Array<{ proposal_id?: unknown }>;
+      if (!rows.length) break;
+      for (const row of rows) {
+        const p = this.port.read(String(row.proposal_id));
+        if (p?.effective && ["published", "admitted"].includes(p.status)) out.push(p.body);
+        if (out.length >= 40) break;
+      }
+    }
+    return out;
   }
   decide(id: string, action: string, edit: unknown, actor?: OwnerAttribution) {
     if (!actor || !this.verifyOwner?.(actor) || ![actor.actor, actor.onBehalfOf, actor.recordedBy, actor.delegationRef].every(v => v?.trim())) {

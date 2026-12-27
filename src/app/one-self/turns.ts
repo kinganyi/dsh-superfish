@@ -21,6 +21,20 @@ export interface HomePorts {
 const live = new Set<string>();
 const stateOf = (kind: string) => ["streaming", "interrupted", "failed"].includes(kind) ? kind : "completed";
 export const ONE_SELF_DEMO_MODE_LABEL = "样板本地演示流（非外部模型调用）";
+/** Keep a possible credential tail private until the next chunk proves it cannot grow a match. */
+const TOKEN_TAIL = /[A-Za-z0-9_\-+/=.@:~]+$/;
+function stableStreamCut(text: string): number {
+  const privateKey = text.lastIndexOf("-----BEGIN");
+  if (privateKey >= 0 && text.indexOf("-----END", privateKey) < 0) {
+    const tokenStart = TOKEN_TAIL.exec(text)?.index ?? text.length;
+    return Math.min(privateKey, tokenStart);
+  }
+  const token = TOKEN_TAIL.exec(text);
+  if (token) return token.index;
+  const label = /[A-Za-z][A-Za-z0-9_-]*(?:[ \t]*[:=：][ \t]*|[ \t]+)$/.exec(text);
+  if (label) return label.index;
+  return text.length;
+}
 export class HomeTurns {
   private readonly controllers = new Map<string, AbortController>();
   readonly tools: InlineTools;
@@ -71,13 +85,21 @@ export class HomeTurns {
   }
   /** Cursor is the count of already received UTF-16 units for this turn, independent of HTTP connection lifetime. */
   delta(turnId: string, after = 0) {
-    const row = this.db.prepare(`SELECT message_id,text,kind,card_id FROM sf_os_main_messages
+    const row = this.db.prepare(`SELECT message_id,text,kind,card_id,meta_json FROM sf_os_main_messages
       WHERE turn_id=? AND role='assistant' AND kind<>'inline_decision' ORDER BY seq LIMIT 1`).get(turnId);
     if (!row) throw new OneSelfError("CHAT_TURN_NOT_FOUND", "这轮对话不存在。", 404);
     const text = String(row.text);
-    if (!Number.isSafeInteger(after) || after < 0 || after > text.length) throw new OneSelfError("BAD_CURSOR", "对话位置不正确。");
+    let meta: Record<string, unknown> = {};
+    try { meta = JSON.parse(String(row.meta_json ?? "{}")) as Record<string, unknown>; } catch { /* no revision */ }
+    const revision = Number.isSafeInteger(meta.streamRevision) ? Number(meta.streamRevision) : 1;
+    if (!Number.isSafeInteger(after) || after < 0) throw new OneSelfError("BAD_CURSOR", "对话位置不正确。");
+    if (after > text.length) {
+      if (meta.streamReset === true) return { turnId, messageId: String(row.message_id), after: 0, cursor: text.length,
+        delta: text, state: stateOf(String(row.kind)), cardId: row.card_id ?? null, reset: true, revision };
+      throw new OneSelfError("BAD_CURSOR", "对话位置不正确。");
+    }
     return { turnId, messageId: String(row.message_id), after, cursor: text.length, delta: text.slice(after),
-      state: stateOf(String(row.kind)), cardId: row.card_id ?? null };
+      state: stateOf(String(row.kind)), cardId: row.card_id ?? null, revision };
   }
   private history(): ModelInput["history"] {
     const rows = this.db.prepare(`SELECT u.text question,a.text response FROM sf_os_main_messages u
@@ -143,6 +165,7 @@ export class HomeTurns {
   private async consume(model: ModelPort, request: ModelInput, reply: string, user: string) {
     const { turnId, signal } = request;
     let text = "", tool: ToolRequest | undefined;
+    let published = "", revision = 1;
     try {
       const stream = await model(request);
       if (signal.aborted) return;
@@ -157,12 +180,32 @@ export class HomeTurns {
         const part = typeof chunk === "string" ? chunk : chunk.type === "text" ? chunk.text : undefined;
         if (typeof part !== "string" || text.length + part.length > 200000) throw new Error("INVALID_OUTPUT");
         text += part;
-        const safe = redactCorpusText(text, 0).storedText;
-        this.db.prepare("UPDATE sf_os_main_messages SET text=? WHERE message_id=? AND kind='streaming'").run(safe, reply);
-        if (safe !== text) throw new Error("MODEL_OUTPUT_REDACTED");
+        // Publish only a prefix that cannot become part of a credential with a later chunk.
+        const safe = redactCorpusText(text.slice(0, stableStreamCut(text)), 0).storedText;
+        if (safe.startsWith(published)) {
+          if (safe !== published) {
+            published = safe;
+            this.db.prepare("UPDATE sf_os_main_messages SET text=? WHERE message_id=? AND kind='streaming'").run(safe, reply);
+          }
+        } else {
+          // Explicit revision + reset: the client sees the final state instead of a stale cursor error.
+          revision += 1;
+          published = redactCorpusText(text, 0).storedText;
+          this.db.prepare("UPDATE sf_os_main_messages SET text=?, meta_json=? WHERE message_id=? AND kind='streaming'")
+            .run(published, JSON.stringify({ streamRevision: revision, streamReset: true }), reply);
+        }
       }
       if (signal.aborted) return;
       if (!text.trim() && !tool) throw new Error("EMPTY_MODEL_OUTPUT");
+      const finalSafe = redactCorpusText(text, 0).storedText;
+      if (finalSafe !== published) {
+        if (!finalSafe.startsWith(published)) {
+          revision += 1;
+          this.db.prepare("UPDATE sf_os_main_messages SET meta_json=? WHERE message_id=? AND kind='streaming'")
+            .run(JSON.stringify({ streamRevision: revision, streamReset: true }), reply);
+        }
+        this.db.prepare("UPDATE sf_os_main_messages SET text=? WHERE message_id=? AND kind='streaming'").run(finalSafe, reply);
+      }
       inImmediateTx(this.db, () => {
         if (tool) this.tools.create(turnId, tool);
         this.db.prepare("UPDATE sf_os_main_messages SET kind=? WHERE message_id=? AND kind='streaming'").run(tool ? "inline_grant" : "text", reply);

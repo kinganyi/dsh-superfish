@@ -76,12 +76,43 @@ export interface CommittedItem {
 export interface SelectionChange { kind: CandidateKind; selectIds: string[]; deselectIds: string[] }
 export interface CommitSelection { selectedMaterialIds: string[]; selectedMemoryIds: string[] }
 export interface CommitReceipt { committedRefs: CommittedItem[]; failedCandidateIds: string[] }
+/** A durable per-item write intent: the stable source key is independent of the candidate/run id. */
+export interface CommitIntent {
+  intentKey: string;
+  candidateId: string;
+  kind: CandidateKind;
+  sourceRef: string;
+  contentSha256: string;
+  title?: string;
+  text?: string;
+}
 export interface ProgressChange {
   deltaProcessed?: number;
   deltaTokens?: number;
   status?: IngestStatus;
   stopReason?: string | null;
   expectedRevision?: number;
+}
+
+export interface RevokeClaimInfo {
+  claim: string;
+  actor: string;
+  at: number;
+  exp: number;
+  stage: "claimed" | "acting";
+}
+
+export interface RevokeTerminalItem {
+  committedRefId: string;
+  kind: CandidateKind;
+  disposition: "manual_edit" | "content_changed";
+}
+
+export interface RevokeClaimResult {
+  items: CommittedItem[];
+  claimValue: string;
+  terminal: RevokeTerminalItem[];
+  reclaimedRefIds: string[];
 }
 
 export class IngestError extends Error {
@@ -410,6 +441,65 @@ export class IngestBatchLedger {
     });
   }
 
+  private commitIntents(runId: string): CommitIntent[] {
+    const row = this.db.prepare("SELECT commit_receipts_json FROM sf_ingest_batch_runs WHERE run_id=?").get(runId);
+    if (!row) return [];
+    let parsed: unknown;
+    try { parsed = JSON.parse(String(row.commit_receipts_json)); } catch { return []; }
+    if (!Array.isArray(parsed)) return [];
+    const out: CommitIntent[] = [];
+    for (const entry of parsed) {
+      if (!entry || typeof entry !== "object") continue;
+      const e = entry as Record<string, unknown>;
+      if (typeof e.ingestWriteIntent !== "string" || !isId(e.ingestWriteIntent)) continue;
+      out.push({ intentKey: e.ingestWriteIntent, candidateId: String(e.candidateId ?? ""),
+        kind: e.kind === "memory" ? "memory" : "material", sourceRef: String(e.sourceRef ?? ""),
+        contentSha256: String(e.contentSha256 ?? ""), ...(typeof e.title === "string" ? { title: e.title } : {}),
+        ...(typeof e.text === "string" ? { text: e.text } : {}) });
+    }
+    return out;
+  }
+
+  /** Persist the per-item write intent before any formal port is called. Reuses commit_receipts_json
+   *  with a distinct `ingestWriteIntent` key so it never acquires a receipt's batchToken lookup. */
+  recordCommitIntents(runId: string, batchToken: string, intents: readonly CommitIntent[]): number {
+    validInput(isId(runId) && isId(batchToken) && Array.isArray(intents));
+    for (const it of intents) {
+      validInput(isKind(it.kind) && isId(it.intentKey) && isId(it.candidateId) && isId(it.sourceRef) && isId(it.contentSha256));
+    }
+    return inImmediateTx(this.db, () => {
+      const run = this.readRun(runId);
+      if (run.status !== "committing" || run.commitBatchToken !== batchToken) return 0;
+      const seen = new Set(this.commitIntents(runId).map((it) => it.intentKey));
+      const append = this.db.prepare(`UPDATE sf_ingest_batch_runs
+        SET commit_receipts_json=json_insert(commit_receipts_json,'$[#]',json(?)) WHERE run_id=?`);
+      let added = 0;
+      for (const it of intents) {
+        if (seen.has(it.intentKey)) continue;
+        seen.add(it.intentKey);
+        append.run(JSON.stringify({ ingestWriteIntent: it.intentKey, candidateId: it.candidateId, kind: it.kind,
+          sourceRef: it.sourceRef, contentSha256: it.contentSha256, ...(it.title !== undefined ? { title: it.title } : {}),
+          ...(it.text !== undefined ? { text: it.text } : {}), at: now() }), runId);
+        added++;
+      }
+      return added;
+    });
+  }
+
+  listCommitIntents(runId: string): CommitIntent[] {
+    validInput(isId(runId));
+    return inImmediateTx(this.db, () => this.commitIntents(runId));
+  }
+
+  /** Every non-revoked receipt of this run across all tokens (used for whole-run index verification). */
+  listActiveCommittedItems(runId: string): CommittedItem[] {
+    validInput(isId(runId));
+    return this.db.prepare(`SELECT candidate_id,kind,committed_ref_id,content_sha256
+      FROM sf_ingest_commit_ledger WHERE run_id=? AND revoked_at IS NULL ORDER BY id`).all(runId)
+      .map((row) => ({ candidateId: String(row.candidate_id), kind: row.kind as CandidateKind,
+        committedRefId: String(row.committed_ref_id), contentSha256: row.content_sha256 as string | null ?? undefined }));
+  }
+
   finishCommit(runId: string, batchToken: string): CommitReceipt {
     return inImmediateTx(this.db, () => {
       const run = this.readRun(runId);
@@ -424,17 +514,74 @@ export class IngestBatchLedger {
     });
   }
 
-  /** Reserve only live references owned by this run AND batch, never a whole run or a caller-supplied ref list. */
-  claimRevoke(runId: string, token: string, claim: string) {
+  /**
+   * Reserve only live references owned by this run AND batch, never a whole run or a caller-supplied ref list.
+   * The claim stores its owner, expiry and stage. Expired claims may be reclaimed for a safe recovery pass;
+   * terminal dispositions (manual retention / content change) are replayed from revoke_note and never re-run.
+   */
+  claimRevoke(runId: string, token: string, claim: string,
+    opts: { actor?: string; nowMs?: number; ttlMs?: number } = {}): RevokeClaimResult {
     validInput(isId(token) && isId(claim));
+    const at = opts.nowMs ?? Date.now();
+    const ttl = opts.ttlMs ?? 5 * 60_000;
+    validInput(Number.isFinite(ttl) && ttl > 0);
+    const claimValue = JSON.stringify({ claim, actor: opts.actor ?? "", at, exp: at + ttl, stage: "claimed" });
     return inImmediateTx(this.db, () => {
       const run = this.readRun(runId);
       if (run.status === "committing" && run.commitBatchToken === token) throw new IngestError("RUN_STATE_CONFLICT");
-      const items = this.committedItems(runId, token, true);
-      const result = this.db.prepare(`UPDATE sf_ingest_commit_ledger SET revoke_claim=?
-        WHERE run_id=? AND batch_token=? AND revoked_at IS NULL AND revoke_claim IS NULL`).run(claim, runId, token);
-      if (Number(result.changes) !== items.length) throw new IngestError("REVOKE_IN_PROGRESS");
-      return items;
+      const rows = this.db.prepare(`SELECT candidate_id,kind,committed_ref_id,content_sha256,
+        revoke_claim,revoke_note,revoked_at FROM sf_ingest_commit_ledger
+        WHERE run_id=? AND batch_token=? ORDER BY id`).all(runId, token);
+      const items: CommittedItem[] = [];
+      const terminal: RevokeTerminalItem[] = [];
+      const reclaimedRefIds: string[] = [];
+      let activeClaims = 0;
+      for (const row of rows) {
+        if (row.revoked_at !== null && row.revoked_at !== undefined) continue;
+        let disposition = "";
+        try { disposition = String((JSON.parse(String(row.revoke_note ?? "{}")) as Record<string, unknown>).disposition ?? ""); } catch { /* ignore */ }
+        if (disposition === "manual_edit" || disposition === "content_changed") {
+          terminal.push({ committedRefId: String(row.committed_ref_id), kind: row.kind === "memory" ? "memory" : "material",
+            disposition });
+          continue;
+        }
+        if (row.revoke_claim === null || row.revoke_claim === undefined) {
+          items.push({ candidateId: String(row.candidate_id), kind: row.kind === "memory" ? "memory" : "material",
+            committedRefId: String(row.committed_ref_id), contentSha256: row.content_sha256 ? String(row.content_sha256) : undefined });
+          continue;
+        }
+        let info: RevokeClaimInfo | null = null;
+        try {
+          const p = JSON.parse(String(row.revoke_claim)) as Record<string, unknown>;
+          if (p && typeof p.claim === "string" && typeof p.exp === "number") {
+            info = { claim: p.claim, actor: String(p.actor ?? ""), at: Number(p.at ?? 0), exp: Number(p.exp),
+              stage: p.stage === "acting" ? "acting" : "claimed" };
+          }
+        } catch { /* malformed legacy claim is treated as recoverable */ }
+        if (info && info.exp > at) { activeClaims++; continue; }
+        items.push({ candidateId: String(row.candidate_id), kind: row.kind === "memory" ? "memory" : "material",
+          committedRefId: String(row.committed_ref_id), contentSha256: row.content_sha256 ? String(row.content_sha256) : undefined });
+        reclaimedRefIds.push(String(row.committed_ref_id));
+      }
+      if (activeClaims > 0) throw new IngestError("REVOKE_IN_PROGRESS");
+      const claimByRef = this.db.prepare(`UPDATE sf_ingest_commit_ledger SET revoke_claim=?
+        WHERE run_id=? AND batch_token=? AND committed_ref_id=? AND revoked_at IS NULL
+          AND (revoke_claim IS NULL OR revoke_claim=?)`);
+      for (const item of items) {
+        const old = rows.find((r) => String(r.committed_ref_id) === item.committedRefId)?.revoke_claim ?? null;
+        if (!claimByRef.run(claimValue, runId, token, item.committedRefId, old).changes) throw new IngestError("REVOKE_IN_PROGRESS");
+      }
+      return { items, claimValue, terminal, reclaimedRefIds };
+    });
+  }
+
+  /** Advance a live claim's stage (claimed -> acting) before the downstream call, so a crash shows as an interrupted action. */
+  markRevokeStage(runId: string, token: string, claimValue: string, refId: string, stage: "acting"): boolean {
+    validInput(isId(token) && isId(claimValue) && isId(refId));
+    return inImmediateTx(this.db, () => {
+      const r = this.db.prepare(`UPDATE sf_ingest_commit_ledger SET revoke_claim=json_set(revoke_claim,'$.stage',?)
+        WHERE run_id=? AND batch_token=? AND committed_ref_id=? AND revoke_claim=? AND revoked_at IS NULL`).run(stage, runId, token, refId, claimValue);
+      return Number(r.changes) > 0;
     });
   }
 
@@ -458,8 +605,9 @@ export class IngestBatchLedger {
   settleRevoke(runId: string, token: string, claim: string, refId: string, revoked: boolean, note: string) {
     inImmediateTx(this.db, () => {
       const result = this.db.prepare(`UPDATE sf_ingest_commit_ledger SET revoked_at=?, revoke_note=?, revoke_claim=NULL
-        WHERE run_id=? AND batch_token=? AND revoke_claim=? AND committed_ref_id=? AND revoked_at IS NULL`)
-        .run(revoked ? now() : null, note, runId, token, claim, refId);
+        WHERE run_id=? AND batch_token=? AND committed_ref_id=? AND revoked_at IS NULL
+          AND (revoke_claim=? OR CASE WHEN json_valid(revoke_claim) THEN json_extract(revoke_claim,'$.claim') END=?)`)
+        .run(revoked ? now() : null, note, runId, token, refId, claim, claim);
       if (!result.changes) throw new IngestError("RUN_STATE_CONFLICT");
     });
   }

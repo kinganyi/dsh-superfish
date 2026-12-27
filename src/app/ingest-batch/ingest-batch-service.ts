@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
+import { sha256Hex } from "../../domain/hashing.ts";
 import {
   IngestBatchLedger, isId, isIds, validInput,
-  type Candidate, type CandidateKind, type CommitReceipt, type CommitSelection, type CommittedItem,
+  type Candidate, type CandidateKind, type CommitIntent, type CommitReceipt, type CommitSelection, type CommittedItem,
 } from "../../storage/ingest-batch-ledger.ts";
 import type { SqlDatabase } from "../../storage/sqlite-engine.ts";
 
@@ -11,7 +12,8 @@ const activeCommitCountsByDb = new WeakMap<SqlDatabase, Map<string, number>>();
 type Awaitable<T> = T | Promise<T>;
 type WriteResult = Omit<CommittedItem, "kind">;
 interface CurrentMeta { lastModifiedBy: string; contentSha256?: string }
-interface RevokeGuard { runId: string; batchToken: string; actor: string; expected: CurrentMeta }
+interface RevokeGuard { runId: string; batchToken: string; actor: string; expected: CurrentMeta;
+  candidateId?: string; sourceRef?: string }
 /** Downstream adapters must compare the supplied version and ownership in their own write transaction. */
 type RevokePort = (refId: string, guard: RevokeGuard) => Awaitable<void | boolean | { ok: boolean }>;
 export interface IngestBatchPorts {
@@ -29,6 +31,10 @@ export interface IngestBatchPorts {
   getCommittedCurrentMeta?: (ids: string[]) => Awaitable<Record<string, CurrentMeta>>;
   revokeMaterialRef?: RevokePort;
   revokeMemoryRef?: RevokePort;
+  /** Verify an interrupted write intent against the formal store; returns the original receipt when it proves the same object. */
+  verifyCommitIntent?: (intent: CommitIntent) => Awaitable<WriteResult | null>;
+  /** Terminal-state lookup used when a stale revoke claim is reclaimed after a crash. */
+  getCommittedRevokeState?: (id: string, kind: CandidateKind) => Awaitable<"revoked" | "present" | "unknown">;
 }
 
 function summarize(rows: Candidate[], visibleIds?: string[]) {
@@ -59,11 +65,19 @@ export class IngestBatchService {
     return names;
   }
 
+  /** The direct/demo routers construct the service without any port; they must fail closed before reserving. */
+  formalPortsConfigured(): boolean {
+    return !!(this.ports.commitMaterial || this.ports.commitMemory || this.ports.revokeMaterialRef
+      || this.ports.revokeMemoryRef);
+  }
+
   private result(runId: string, batchToken: string, { committedRefs, failedCandidateIds }: CommitReceipt) {
     const { material, memory } = this.ledger.getReview(runId);
     const byId = new Map([...material, ...memory].map(c => [c.candidateId, c]));
     const metaFailedRefIds: string[] = [];
-    for (const item of committedRefs) {
+    // Verify every still-live document of this run, not only this token's receipt: a retry after
+    // a partial commit can carry a new token while an older receipt has never been indexed.
+    for (const item of this.ledger.listActiveCommittedItems(runId)) {
       if (item.kind !== "material") continue;
       if (!this.ports.vaultMeta) {
         if (this.ports.requireVaultMeta || item.contentSha256) metaFailedRefIds.push(item.committedRefId);
@@ -120,6 +134,14 @@ export class IngestBatchService {
   private async submitKind(runId: string, token: string, kind: CandidateKind, rows: Candidate[]) {
     if (!rows.length) return;
     if (kind === "material" && this.ports.requireVaultMeta && !this.ports.vaultMeta) return;
+    // Durable per-item write intent FIRST: the stable source key survives a crash between the
+    // formal write and the receipt insert below, so a restarted process can prove what it wrote.
+    this.ledger.recordCommitIntents(runId, token, rows.map((row) => {
+      const text = row.excerptText ?? row.title;
+      return { intentKey: sha256Hex(JSON.stringify([kind, row.sourceRef, row.title, text])),
+        candidateId: row.candidateId, kind, sourceRef: row.sourceRef, contentSha256: sha256Hex(text),
+        title: row.title, text };
+    }));
     let written: WriteResult[] | undefined;
     try {
       written = kind === "material"
@@ -171,6 +193,32 @@ export class IngestBatchService {
     return (activeCommitCountsByDb.get(this.ledger.activeCommitScope())?.get(runId) ?? 0) > 0;
   }
 
+  /**
+   * Reconcile an orphaned 'committing' reservation before it is released: for every durable
+   * write intent of this run, verify the formal store by the same source/scope/writer/version/
+   * content hash and fill the missing receipt. Never claims a same-title object by title only.
+   */
+  async recoverStaleCommit(runId: string): Promise<number> {
+    const run = this.ledger.getRun(runId);
+    if (run.status !== "committing" || !run.commitBatchToken || !this.ports.verifyCommitIntent) return 0;
+    const review = this.ledger.getReview(runId);
+    const committed = new Set([...review.material, ...review.memory].filter(c => c.committed).map(c => c.candidateId));
+    let recovered = 0;
+    for (const intent of this.ledger.listCommitIntents(runId)) {
+      if (committed.has(intent.candidateId)) continue;
+      try {
+        const found = await this.ports.verifyCommitIntent(intent);
+        if (found && isId(found.committedRefId)) {
+          recovered += this.ledger.recordCommittedItems(runId, [{ kind: intent.kind, candidateId: intent.candidateId,
+            committedRefId: found.committedRefId, contentSha256: isId(found.contentSha256) ? found.contentSha256 : undefined }],
+            run.commitBatchToken);
+          committed.add(intent.candidateId);
+        }
+      } catch { /* leave this item for the ordinary retry path */ }
+    }
+    return recovered;
+  }
+
   private async submitBatch(runId: string, batchToken: string, expected?: CommitSelection) {
     const start = this.ledger.beginCommit(runId, batchToken, expected);
     if (!start.ok) return start;
@@ -181,6 +229,7 @@ export class IngestBatchService {
       return this.result(runId, batchToken, this.ledger.finishCommit(runId, batchToken));
     } catch (error) {
       // Never leave a stale 'committing' reservation behind after an unexpected local failure.
+      try { await this.recoverStaleCommit(runId); } catch { /* preserve the original error */ }
       try { this.ledger.releaseStaleCommit(runId, batchToken); } catch { /* preserve the original error */ }
       throw error;
     }
@@ -190,10 +239,25 @@ export class IngestBatchService {
     const { batchToken, actor, reason } = opts;
     validInput(isId(actor) && (reason === undefined || typeof reason === "string"));
     const claim = randomUUID();
-    const items = this.ledger.claimRevoke(runId, batchToken, claim);
+    const claimed = this.ledger.claimRevoke(runId, batchToken, claim, { actor });
+    const items = claimed.items;
     const retainedByManualEdit: string[] = [], retainedByContentChange: string[] = [], unverifiedRefIds: string[] = [];
     const revokedRefIds: string[] = [], failedRefIds: string[] = [], ledgerOnlyRefIds: string[] = [];
+    for (const t of claimed.terminal) {
+      if (t.disposition === "manual_edit") retainedByManualEdit.push(t.committedRefId);
+      else retainedByContentChange.push(t.committedRefId);
+    }
+    const reclaimedTerminal = new Set<string>();
+    for (const id of claimed.reclaimedRefIds) {
+      const item = items.find((i) => i.committedRefId === id);
+      if (!item) continue;
+      try {
+        if (await this.ports.getCommittedRevokeState?.(id, item.kind) === "revoked") reclaimedTerminal.add(id);
+      } catch { /* unknown: continue with the normal verified path */ }
+    }
     let revokedMaterialCount = 0, revokedMemoryCount = 0;
+    const candidateSourceRefs = new Map([...this.ledger.getReview(runId).material,
+      ...this.ledger.getReview(runId).memory].map((c) => [c.candidateId, c.sourceRef]));
     let metadata: Record<string, CurrentMeta> | undefined;
     if (items.length && this.ports.getCommittedCurrentMeta) {
       try {
@@ -207,7 +271,9 @@ export class IngestBatchService {
       const meta = metadata && Object.hasOwn(metadata, id) ? metadata[id] : undefined;
       const port = item.kind === "material" ? this.ports.revokeMaterialRef : this.ports.revokeMemoryRef;
       let disposition: "manual_edit" | "content_changed" | "unverified" | "failed" | "ledger_only" | "revoked";
-      if (meta && isId(meta.lastModifiedBy) && (meta.lastModifiedBy.trim() === "owner" || meta.lastModifiedBy.trim().startsWith("human:"))) {
+      if (reclaimedTerminal.has(id)) {
+        disposition = "revoked";
+      } else if (meta && isId(meta.lastModifiedBy) && (meta.lastModifiedBy.trim() === "owner" || meta.lastModifiedBy.trim().startsWith("human:"))) {
         retainedByManualEdit.push(id);
         disposition = "manual_edit";
       } else if ((port || this.ports.getCommittedCurrentMeta) && (!meta || !isId(meta.lastModifiedBy)
@@ -226,7 +292,9 @@ export class IngestBatchService {
         disposition = "ledger_only";
       } else {
         try {
-          const out = await port(id, { runId, batchToken, actor, expected: meta! });
+          this.ledger.markRevokeStage(runId, batchToken, claimed.claimValue, id, "acting");
+          const out = await port(id, { runId, batchToken, actor, expected: meta!, candidateId: item.candidateId,
+            sourceRef: candidateSourceRefs.get(item.candidateId) });
           disposition = out === undefined || out === true || (typeof out === "object" && out?.ok === true) ? "revoked" : "failed";
         } catch {
           disposition = "failed";

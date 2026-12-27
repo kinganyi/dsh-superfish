@@ -270,26 +270,53 @@ export class OneSelfService {
     return { items, total: items.length };
   }
 
-  mergePortableToMain(input?: { messageIds?: string[] }): { merged: true; mainMessageId: string; summary: string; mergedCount: number } {
+  mergePortableToMain(input?: { messageIds?: string[] }): { merged: true; mainMessageId: string; summary: string; mergedCount: number; mainMessageIds: string[] } {
     const ids = Array.isArray(input?.messageIds) ? input!.messageIds!.filter((id): id is string => typeof id === "string") : null;
     let rows = this.db.prepare("SELECT * FROM sf_os_portable_messages WHERE merged_to_main = 0 ORDER BY seq ASC").all();
     // Explicit selection (including []) only merges the requested ids; only omitted messageIds merges all unmerged.
     if (ids !== null) rows = rows.filter((row) => ids.includes(String(row.message_id)));
     if (rows.length === 0) throw new OneSelfError("PORTABLE_MERGE_EMPTY", "没有可并入主页的随身记录。");
     const pieces = rows.map((row) => `${String(row.role) === "user" ? "你" : "她"}：${String(row.text)}`);
-    const summary = `随身摘要：${pieces.join("；")}`.slice(0, 1000);
-    const mainMessageId = `msg_merge_${randomUUID()}`;
+    // Segmented merge: never cut the tail away and still call every selected row merged. Every
+    // record is fully carried by one or more <=1000-unit summary messages; only covered rows are marked.
+    const budget = 1000 - "随身摘要：".length;
+    const segments: Array<{ text: string; messageIds: string[] }> = [];
+    let cur = "", curIds: string[] = [];
+    for (let i = 0; i < pieces.length; i++) {
+      let rest = pieces[i]!;
+      while (rest.length) {
+        const sep = cur ? "；" : "";
+        const room = budget - cur.length - sep.length;
+        if (room <= 0) { segments.push({ text: cur, messageIds: curIds }); cur = ""; curIds = []; continue; }
+        if (rest.length <= room) { cur += sep + rest; curIds.push(String(rows[i]!.message_id)); rest = ""; }
+        else {
+          let cut = room; const code = rest.charCodeAt(cut - 1);
+          if (code >= 0xD800 && code <= 0xDBFF) cut--;
+          cur += sep + rest.slice(0, cut); rest = rest.slice(cut);
+          if (cut > 0) curIds.push(String(rows[i]!.message_id));
+          segments.push({ text: cur, messageIds: curIds }); cur = ""; curIds = [];
+        }
+      }
+    }
+    if (cur) segments.push({ text: cur, messageIds: curIds });
     const ts = this.now();
+    const mainMessageIds = segments.map(() => `msg_merge_${randomUUID()}`);
     inImmediateTx(this.db, () => {
-      this.db.prepare("INSERT INTO sf_os_main_messages (message_id, turn_id, role, text, kind, card_id, created_at, meta_json) VALUES (?, NULL, 'assistant', ?, 'portable_summary', NULL, ?, ?)")
-        .run(mainMessageId, summary, ts, JSON.stringify({ source: "portable", messageIds: rows.map((r) => String(r.message_id)) }));
+      for (let i = 0; i < segments.length; i++) {
+        const seg = segments[i]!, text = `随身摘要：${seg.text}`;
+        this.db.prepare("INSERT INTO sf_os_main_messages (message_id, turn_id, role, text, kind, card_id, created_at, meta_json) VALUES (?, NULL, 'assistant', ?, 'portable_summary', NULL, ?, ?)")
+          .run(mainMessageIds[i], text, ts, JSON.stringify({ source: "portable", messageIds: seg.messageIds }));
+        this.db.prepare("INSERT INTO sf_os_portable_merge_log (merge_id, summary, message_ids_json, main_message_id, created_at) VALUES (?, ?, ?, ?, ?)")
+          .run(`pmerge_${randomUUID()}`, text, JSON.stringify(seg.messageIds), mainMessageIds[i], ts);
+      }
+      const covered = new Set(segments.flatMap((s) => s.messageIds));
       for (const row of rows) {
+        if (!covered.has(String(row.message_id))) continue;
         this.db.prepare("UPDATE sf_os_portable_messages SET merged_to_main = 1, merged_at = ? WHERE message_id = ?").run(ts, String(row.message_id));
       }
-      this.db.prepare("INSERT INTO sf_os_portable_merge_log (merge_id, summary, message_ids_json, main_message_id, created_at) VALUES (?, ?, ?, ?, ?)")
-        .run(`pmerge_${randomUUID()}`, summary, JSON.stringify(rows.map((r) => String(r.message_id))), mainMessageId, ts);
     });
-    return { merged: true, mainMessageId, summary, mergedCount: rows.length };
+    return { merged: true, mainMessageId: mainMessageIds[0]!, summary: segments.map((s) => `随身摘要：${s.text}`).join("\n"),
+      mergedCount: rows.length, mainMessageIds };
   }
 
   // ── Portrait manifest (owner-created art is optional; placeholder otherwise) ──

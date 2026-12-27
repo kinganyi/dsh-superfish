@@ -132,7 +132,7 @@ function directory() {
   writeFileSync(join(root, "observations.md"), "# 迁徙观察\n在湿地每周记录一次白鹭的出现时间和数量。\n复核比对相同潮位。");
   writeFileSync(join(root, "empty.txt"), "");
   const opts = { db: f.db, dataDir: f.dir, directoryHandles: new Map([["grant", root]]) };
-  const ports = createFormalIngestPorts(f.db, f.engine);
+  const ports = createFormalIngestPorts(f.db, f.engine, undefined, f.storage.memoryDb);
   const ingest = new IngestService({ ...opts, ingestPorts: ports });
   expect(() => ingest.previewDirectory({ directoryName: root })).toThrowError(expect.objectContaining({ status: 403 }));
   const start = () => ingest.startRun({ clientRequestId: "same", directoryName: "grant" });
@@ -168,7 +168,8 @@ it("B: failure details, retry only unwritten items, formal readback, replay and 
   expect(db.prepare("SELECT count(*) n FROM sf_ob3_ingested_docs").get()?.n).toBe(0);
   expect(await ingest.rollback(run, owner)).toMatchObject({ ok: true, revokedDocsCount: 1, revokedMemoryCount: 1 });
   expect(engine.getVaultDocDetail(docId!).ok).toBe(false);
-  expect(engine.getEvolutionProposal(proposalId!)).toMatchObject({ data: { status: "rejected" } });
+  // O6: revoking a pending ingestion excerpt withdraws it; it is not a user rejection signal.
+  expect(engine.getEvolutionProposal(proposalId!)).toMatchObject({ data: { status: "withdrawn" } });
   expect(db.prepare("SELECT count(*) n FROM sf_vault_doc_meta").get()?.n).toBe(0);
   expect(refs().every(r => !!r.revoked_at)).toBe(true);
 });
