@@ -26,12 +26,15 @@ import { PoliciesSection } from "./settings/PoliciesSection.tsx";
 import { PrefsSection } from "./settings/PrefsSection.tsx";
 import { StationsSection } from "./settings/StationsSection.tsx";
 import { StorageCorpusSection } from "./settings/StorageCorpusSection.tsx";
+import { GovernanceSection } from "./settings/w24-governance/GovernanceSection.tsx";
 import { shortGitCommit } from "../utils/build-info.ts";
 
 export type SettingsGroupId = import("../cache.ts").SettingsGroupMemory;
+/** Page-local module ids: includes the W24 M2 "协作与存储治理" group without widening the persisted union. */
+type SettingsModuleId = SettingsGroupId | "w24gov";
 
 interface SettingsModuleMeta {
-  readonly id: SettingsGroupId;
+  readonly id: SettingsModuleId;
   readonly label: string;
   readonly duty: string;
 }
@@ -52,6 +55,11 @@ const MODULES: readonly SettingsModuleMeta[] = [
     id: "storage",
     label: "存储与语料",
     duty: "管理目录迁移、存储分层、接入来源、令牌与访问日志。",
+  },
+  {
+    id: "w24gov",
+    label: "协作与存储治理",
+    duty: "能力参数与预算预留、伙伴建档与转发回执，统一真相、路径根与资料巡检。",
   },
   {
     id: "security",
@@ -107,11 +115,11 @@ export function SettingsPage(props: {
 }): ReactNode {
   const isActive = props.isActive !== false;
   const requestedGroup = props.requestedGroup ?? null;
-  const initialGroup: SettingsGroupId = requestedGroup ?? uiMemory.lastSettingsGroup;
+  const initialGroup: SettingsModuleId = requestedGroup ?? uiMemory.lastSettingsGroup;
 
-  const [group, setGroup] = useState<SettingsGroupId>(initialGroup);
-  const [visitedGroups, setVisitedGroups] = useState<ReadonlySet<SettingsGroupId>>(
-    () => new Set<SettingsGroupId>([initialGroup]),
+  const [group, setGroup] = useState<SettingsModuleId>(initialGroup);
+  const [visitedGroups, setVisitedGroups] = useState<ReadonlySet<SettingsModuleId>>(
+    () => new Set<SettingsModuleId>([initialGroup]),
   );
   const { notice, setNotice, error, setError } = useFeedback();
   const [showTechIds, setShowTechIds] = useState(false);
@@ -138,8 +146,8 @@ export function SettingsPage(props: {
 
   // Lazy-mount once, then keep alive so returning to a group is instant.
   useEffect(() => {
-    uiMemory.lastSettingsGroup = group;
-    setVisitedGroups((prev) => (prev.has(group) ? prev : new Set<SettingsGroupId>([...prev, group])));
+    if (group !== "w24gov") uiMemory.lastSettingsGroup = group;
+    setVisitedGroups((prev) => (prev.has(group) ? prev : new Set<SettingsModuleId>([...prev, group])));
   }, [group]);
 
   // External deep-link (e.g. from the knowledge-base root-missing banner).
@@ -193,14 +201,14 @@ export function SettingsPage(props: {
   const backups = data?.backups ?? [];
 
   /** Keep-alive slot: mounted once, hidden with `display` so no request re-fires. */
-  const groupStyle = (id: SettingsGroupId): { display: "flex" | "none"; flexDirection: "column"; gap: number } => ({
+  const groupStyle = (id: SettingsModuleId): { display: "flex" | "none"; flexDirection: "column"; gap: number } => ({
     display: group === id ? "flex" : "none",
     flexDirection: "column",
     gap: 10,
   });
 
   /** 每个子系统行底的实时遥测（计数 / 状态灯 / 当前生效值），左栏一眼看清底数。 */
-  const telemetry = (id: SettingsGroupId): ReactNode => {
+  const telemetry = (id: SettingsModuleId): ReactNode => {
     switch (id) {
       case "executors": {
         const ready = (data?.executors ?? []).filter((e) => e.lastProbeStatus === "ready").length;
@@ -224,6 +232,8 @@ export function SettingsPage(props: {
         );
       case "storage":
         return <span className="sf-mono">{tailPath(props.health?.storageLocations?.corpusRoot)}</span>;
+      case "w24gov":
+        return null;
       case "security":
         return (
           <>
@@ -260,7 +270,7 @@ export function SettingsPage(props: {
 
   const [query,setQuery] = useState("");
   const matches = MODULES.filter(m => [m.label,m.duty,m.id].join(" ").toLowerCase().includes(query.trim().toLowerCase()));
-  const groupIcon = {executors:"executors",models:"branch",storage:"storage",security:"security",prefs:"settings",health:"pulse",about:"about"} as const;
+  const groupIcon = {executors:"executors",models:"branch",storage:"storage",w24gov:"security",security:"security",prefs:"settings",health:"pulse",about:"about"} as const;
   const settingsRef = useRef<HTMLDivElement>(null);
   useEffect(()=>{
     if (!isActive) return;
@@ -298,6 +308,7 @@ export function SettingsPage(props: {
           <nav aria-label="设置分组">
             {matches.length===0 && <button className="sf-btn sf-btn-sm" onClick={()=>setQuery("")}>清空搜索</button>}
             {matches.map(m=><button key={m.id} className="sf-module" type="button" title={m.duty} aria-current={group===m.id?"page":undefined}
+              style={m.id==="w24gov"?{fontSize:15}:undefined}
               onClick={()=>{setQuery("");setGroup(m.id);}}>
               <Glyph name={groupIcon[m.id]} size={17}/>
               <span>{m.label}</span>
@@ -307,7 +318,7 @@ export function SettingsPage(props: {
         </aside>
         <section className="sf-sys-panel" aria-label={activeModule.label}>
           <header>
-            <div><h2>{activeModule.label}</h2><p>{activeModule.duty}</p></div>
+            <div><h2>{activeModule.label}</h2><p style={group==="w24gov"?{fontSize:15}:undefined}>{activeModule.duty}</p></div>
           </header>
           {bannerError && <ErrorBanner {...bannerError} inline={!data}
             retryLabel="重新读取" onDismiss={() => setError(null)}
@@ -364,6 +375,12 @@ export function SettingsPage(props: {
                   onError={setError}
                   onNotice={setNotice}
                 />
+              </div>
+            )}
+
+            {visitedGroups.has("w24gov") && (
+              <div style={groupStyle("w24gov")}>
+                <GovernanceSection isActive={isActive && group === "w24gov"} />
               </div>
             )}
 

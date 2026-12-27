@@ -1,0 +1,232 @@
+/**
+ * W24-M2 governance — Unified truth projection + sf:// path registry + cold migration preview.
+ * Real W2-C GET routes: /n1/w24/truth/search · /n1/w24/paths/roots · /n1/w24/paths/plan (dry-run).
+ */
+import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { fetchSuperfish } from "../../../api.ts";
+import { SfDialog } from "../../../components/ui/SfDialog.tsx";
+import { W24_GOV_CSS } from "./styles.ts";
+
+export interface TruthPathMigrationPanelProps {
+  readonly isActive?: boolean;
+}
+
+interface TruthHitView {
+  readonly id: string;
+  readonly objectKind: string;
+  readonly canonicalKey: string;
+  readonly lifecycleState: string;
+  readonly title: string;
+  readonly snippet: string;
+  readonly version: number;
+  readonly updatedAt: string;
+}
+
+interface TruthSearchView {
+  readonly query: string;
+  readonly count: number;
+  readonly hits: readonly TruthHitView[];
+}
+
+interface TruthDetailView extends TruthHitView {
+  readonly bodyText: string;
+  readonly versions?: readonly unknown[];
+  readonly sourceRefs?: readonly unknown[];
+}
+
+interface PathRootView {
+  readonly alias: string;
+  readonly kind: string;
+  readonly absPath: string;
+  readonly health: { readonly status: string; readonly drift: boolean; readonly message: string };
+}
+
+interface MigrationPlanView {
+  readonly dryRun: boolean;
+  readonly planId: string;
+  readonly sourceRoot: string;
+  readonly targetRoot: string;
+  readonly files: readonly { readonly rel: string; readonly size: number; readonly sha256: string }[];
+  readonly totalFiles: number;
+  readonly totalBytes: number;
+  readonly createdAt: string;
+}
+
+function healthText(status: string): string {
+  if (status === "ok") return "可用";
+  if (status === "missing") return "目录不存在";
+  if (status === "unreadable") return "无法访问";
+  return status;
+}
+
+export function TruthPathMigrationPanel(props: TruthPathMigrationPanelProps): ReactNode {
+  const isActive = props.isActive !== false;
+  const [roots, setRoots] = useState<readonly PathRootView[] | null>(null);
+  const [rootsLoading, setRootsLoading] = useState(true);
+  const [rootsError, setRootsError] = useState<string | null>(null);
+
+  const [truthQuery, setTruthQuery] = useState("");
+  const [truthResult, setTruthResult] = useState<TruthSearchView | null>(null);
+  const [truthError, setTruthError] = useState<string | null>(null);
+  const [truthLoading, setTruthLoading] = useState(false);
+  const [detail, setDetail] = useState<TruthDetailView | null>(null);
+
+  const [sourceRoot, setSourceRoot] = useState("");
+  const [targetRoot, setTargetRoot] = useState("");
+  const [plan, setPlan] = useState<MigrationPlanView | null>(null);
+  const [planError, setPlanError] = useState<string | null>(null);
+  const [planning, setPlanning] = useState(false);
+
+  const loadRoots = useCallback(async (): Promise<void> => {
+    setRootsLoading(true);
+    setRootsError(null);
+    const res = await fetchSuperfish<{ roots: readonly PathRootView[] }>("/n1/w24/paths/roots");
+    if (res.ok) setRoots(res.data.roots);
+    else setRootsError(`路径根注册表读取失败：${res.message}`);
+    setRootsLoading(false);
+  }, []);
+
+  useEffect(() => {
+    if (isActive) void loadRoots();
+  }, [isActive, loadRoots]);
+
+  const searchTruth = useCallback(async (): Promise<void> => {
+    const q = truthQuery.trim();
+    if (!q) {
+      setTruthError("请输入检索关键词。");
+      return;
+    }
+    setTruthLoading(true);
+    setTruthError(null);
+    const res = await fetchSuperfish<TruthSearchView>(`/n1/w24/truth/search?q=${encodeURIComponent(q)}&limit=50`);
+    if (res.ok) setTruthResult(res.data);
+    else setTruthError(`统一真相检索失败：${res.message}`);
+    setTruthLoading(false);
+  }, [truthQuery]);
+
+  const openDetail = useCallback(async (hit: TruthHitView): Promise<void> => {
+    const res = await fetchSuperfish<TruthDetailView>(`/n1/w24/truth/detail?id=${encodeURIComponent(hit.id)}`);
+    if (res.ok) setDetail(res.data);
+    else setTruthError(`统一真相详情读取失败：${res.message}`);
+  }, []);
+
+  const runPlan = useCallback(async (): Promise<void> => {
+    if (!sourceRoot.trim() || !targetRoot.trim()) {
+      setPlanError("请填写源目录与目标目录。");
+      return;
+    }
+    setPlanning(true);
+    setPlanError(null);
+    setPlan(null);
+    const res = await fetchSuperfish<MigrationPlanView>("/n1/w24/paths/plan", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ sourceRoot: sourceRoot.trim(), targetRoot: targetRoot.trim() }),
+    });
+    if (res.ok) setPlan(res.data);
+    else setPlanError(`冷迁移预演失败：${res.message}`);
+    setPlanning(false);
+  }, [sourceRoot, targetRoot]);
+
+  return (
+    <section className="w24-gov-root" aria-label="统一真相与路径治理">
+      <style>{W24_GOV_CSS}</style>
+
+      <div className="w24-gov-card">
+        <h3 className="w24-gov-title">统一真相投影统计</h3>
+        <p className="w24-gov-sub">按关键词检索统一真相投影，显示真实命中的条数与摘要。</p>
+        <div className="w24-gov-row">
+          <label htmlFor="w24-gov-truth-q">检索关键词</label>
+          <input id="w24-gov-truth-q" className="w24-gov-input" value={truthQuery}
+            onChange={(event) => setTruthQuery(event.target.value)} placeholder="输入关键词" />
+          <button type="button" className="w24-gov-btn" disabled={truthLoading} onClick={() => void searchTruth()}>
+            {truthLoading ? "检索中…" : "检索统一真相"}
+          </button>
+        </div>
+        {truthError ? <div className="w24-gov-alert" role="alert">{truthError}</div> : null}
+        {truthResult ? (
+          <>
+            <p className="w24-gov-sub">关键词「{truthResult.query}」命中 {truthResult.count} 条。</p>
+            {truthResult.hits.length === 0 ? <p className="w24-gov-sub">没有命中记录。</p> : null}
+            <ul className="w24-gov-list">
+              {truthResult.hits.map((hit) => (
+                <li key={hit.id}>
+                  <strong>{hit.title}</strong> · {hit.objectKind} · {hit.lifecycleState} · v{hit.version}
+                  <p className="w24-gov-sub">{hit.snippet}</p>
+                  <button type="button" className="w24-gov-btn" onClick={() => void openDetail(hit)}>查看详情</button>
+                </li>
+              ))}
+            </ul>
+          </>
+        ) : <p className="w24-gov-sub">尚未检索。</p>}
+      </div>
+
+      <div className="w24-gov-card">
+        <div className="w24-gov-row">
+          <h3 className="w24-gov-title">sf:// 路径根注册表</h3>
+          <button type="button" className="w24-gov-btn" onClick={() => void loadRoots()} disabled={rootsLoading}>
+            {rootsLoading ? "读取中…" : "刷新"}
+          </button>
+        </div>
+        {rootsError ? (
+          <div className="w24-gov-alert" role="alert">
+            <span>{rootsError}</span>
+            <button type="button" className="w24-gov-btn" onClick={() => void loadRoots()}>重试</button>
+          </div>
+        ) : null}
+        {roots === null ? <p className="w24-gov-sub">{rootsLoading ? "正在读取路径根注册表…" : "尚未读取。"}</p> : (
+          <>
+            <p className="w24-gov-sub">共 {roots.length} 个路径根。</p>
+            {roots.length === 0 ? <p className="w24-gov-sub">还没有登记路径根。</p> : null}
+            <ul className="w24-gov-list">
+              {roots.map((root) => (
+                <li key={root.alias}>
+                  <strong>{root.alias}</strong> · 类型 {root.kind} · {root.absPath} · 状态 {healthText(root.health.status)} · {root.health.message}
+                  {root.health.drift ? " · 路径漂移" : ""}
+                </li>
+              ))}
+            </ul>
+          </>
+        )}
+      </div>
+
+      <div className="w24-gov-card">
+        <h3 className="w24-gov-title">冷迁移预演</h3>
+        <p className="w24-gov-sub">只做计划预演，不会移动任何文件。</p>
+        <div className="w24-gov-row">
+          <label htmlFor="w24-gov-plan-source">源目录</label>
+          <input id="w24-gov-plan-source" className="w24-gov-input" value={sourceRoot}
+            onChange={(event) => setSourceRoot(event.target.value)} placeholder="输入源目录绝对路径" />
+        </div>
+        <div className="w24-gov-row">
+          <label htmlFor="w24-gov-plan-target">目标目录</label>
+          <input id="w24-gov-plan-target" className="w24-gov-input" value={targetRoot}
+            onChange={(event) => setTargetRoot(event.target.value)} placeholder="输入目标目录绝对路径" />
+          <button type="button" className="w24-gov-btn" disabled={planning} onClick={() => void runPlan()}>
+            {planning ? "预演中…" : "生成迁移预演"}
+          </button>
+        </div>
+        {planError ? <div className="w24-gov-alert" role="alert">{planError}</div> : null}
+        {plan ? (
+          <>
+            <p className="w24-gov-sub">
+              预演编号 {plan.planId} · 共 {plan.totalFiles} 个文件 · {plan.totalBytes} 字节 · 预演时间 {plan.createdAt}
+            </p>
+            <p className="w24-gov-sub">源目录 {plan.sourceRoot} → 目标目录 {plan.targetRoot}</p>
+            <pre className="w24-gov-pre">{JSON.stringify(plan, null, 2)}</pre>
+          </>
+        ) : null}
+      </div>
+
+      <SfDialog open={detail !== null} title={detail ? `真相详情 · ${detail.title}` : "真相详情"} size="lg"
+        onClose={() => setDetail(null)}>
+        {detail ? (
+          <div className="w24-gov-root">
+            <p className="w24-gov-sub">编号 {detail.id} · 规范键 {detail.canonicalKey} · 状态 {detail.lifecycleState} · 版本 v{detail.version}</p>
+            <pre className="w24-gov-pre">{detail.bodyText}</pre>
+          </div>
+        ) : null}
+      </SfDialog>
+    </section>
+  );
+}
