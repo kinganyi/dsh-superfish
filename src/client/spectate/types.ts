@@ -94,8 +94,8 @@ export interface SpectateProjection {
   status: SpectateStatus;
 }
 
-/** 小窗的加载状态机。 */
-export type SpectateLoadState = 'loading' | 'ready' | 'error' | 'unavailable';
+/** 小窗的加载状态机。preview = 3 秒内的被动小页预览在屏，正式实时源仍在后台接续。 */
+export type SpectateLoadState = 'loading' | 'preview' | 'ready' | 'error' | 'unavailable';
 
 /** 单个旁观小窗的完整 ViewModel（Manager 快照里的只读项）。 */
 export interface SpectateWindowState {
@@ -117,6 +117,16 @@ export interface SpectateWindowState {
   readonly sending: boolean;
   readonly sendReceipt: string | null;
   readonly sendReceiptOk: boolean | null;
+  /** 当前向用户展开的起始 entry 序号（默认 = 最后 12 个语义单元的起点）。 */
+  readonly revealedStartIndex: number;
+  /** 当前已向用户展开的语义单元数（默认 12；上滚本地展开后递增）。 */
+  readonly revealedUnitCount: number;
+  /** eventSource 是否还声明有更早的历史可 loadOlder。 */
+  readonly hasMore: boolean;
+  /** 一次 session.loadOlder() 是否在途（同会话单飞）。 */
+  readonly loadingOlder: boolean;
+  /** 当前 blocks 是否来自 3 秒内的被动小页预览（正式快照到达后原子替换）。 */
+  readonly previewActive: boolean;
 }
 
 export interface SpectateManagerSnapshot {
@@ -147,6 +157,22 @@ export interface SpectateSessionLike {
     signal?: AbortSignal,
     requestId?: string,
   ): Promise<unknown>;
+  /** 运行时可能存在的会话快照读口：openState/openError/removed/hasMore 等。 */
+  getSnapshot?(): SpectateSessionSnapshotLike;
+  subscribe?(listener: () => void): () => void;
+  /** 会话原生上翻接口：同会话单飞由 manager 管。 */
+  loadOlder?(options?: { deferConsumption?: boolean }): Promise<void>;
+  consumeOlder?(): boolean;
+}
+
+/** SessionFace.getSnapshot() 的最小读取面（旧 fake 无此方法时按 ready 成功处理）。 */
+export interface SpectateSessionSnapshotLike {
+  readonly openState?: 'cold' | 'loading' | 'open' | 'error' | string;
+  readonly openError?: unknown;
+  readonly removed?: boolean;
+  readonly hasMore?: boolean;
+  readonly loadingOlder?: boolean;
+  readonly historyLoadStatus?: unknown;
 }
 
 export interface SpectateBindingLike {
@@ -163,7 +189,19 @@ export interface SpectateReferenceLike {
 
 export interface SpectateSessionsLike {
   retain(target: string, options: { source: string }): SpectateReferenceLike;
+  /** 可选：子会话地址解析（宿主 ISessions.subagentAddress）。没有就只对普通会话地址发被动预览。 */
+  subagentAddress?(id: string): unknown;
 }
+
+/** 宿主被动小页读口：ctx.remote.session.events(request, signal)。 */
+export interface SpectatePassiveEventsRequest {
+  readonly address: unknown;
+  readonly maxMessages: number;
+}
+export type SpectatePassiveEventsFn = (
+  request: SpectatePassiveEventsRequest,
+  signal: AbortSignal,
+) => Promise<unknown>;
 
 /** applySpectate 接受的最小 ClientContext（与 src/client/index.tsx 的 ClientContext 结构兼容）。 */
 export interface SpectateSlotsPort {
@@ -175,6 +213,8 @@ export interface SpectateClientContext {
   slots: SpectateSlotsPort;
   /** DSH 客户端在 ctx 上直接暴露的会话服务（与 ctx.get('sessions') 同一对象）。 */
   sessions?: SpectateSessionsLike;
+  /** 客户端 Remote 命名空间（可能需 ctx.get('remote') 才拿得到；不存在就静默跳过预览）。 */
+  remote?: unknown;
   get?(name: string): unknown;
   effect?(callback: () => (() => void) | void, label?: string): void;
 }
