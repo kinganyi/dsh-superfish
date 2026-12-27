@@ -7,7 +7,7 @@
  * and shows the partner-onboarding saga + async forward receipt lookups (real GETs).
  * No sample rows: everything shown is the response of a request made just now.
  */
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { fetchSuperfish } from "../../../api.ts";
 import { SfDialog } from "../../../components/ui/SfDialog.tsx";
 import { W24_GOV_CSS } from "./styles.ts";
@@ -116,14 +116,28 @@ export function CapabilityGovernancePanel(props: CapabilityGovernancePanelProps)
   const [receiptId, setReceiptId] = useState("");
   const [receipt, setReceipt] = useState<ForwardReceiptView | null>(null);
   const [receiptError, setReceiptError] = useState<string | null>(null);
+  // W3 复位：写操作防重入（同步 ref 锁 + state 禁用）与只读查询的乱序守卫（只让最新一次请求落库）。
+  const [probing, setProbing] = useState(false);
+  const probingRef = useRef(false);
+  const [probeReservationId, setProbeReservationId] = useState<string | null>(null);
+  const [releasing, setReleasing] = useState(false);
+  const releasingRef = useRef(false);
+  const [receiptLoading, setReceiptLoading] = useState(false);
+  const receiptSeqRef = useRef(0);
+  const receiptPendingRef = useRef(false);
+  const loadSeqRef = useRef(0);
+  const sagaSeqRef = useRef(0);
+  const sagaPendingRef = useRef(false);
 
   const load = useCallback(async (): Promise<void> => {
+    const seq = ++loadSeqRef.current;
     setLoading(true);
     setError(null);
     const [catalogRes, budgetRes] = await Promise.all([
       fetchSuperfish<CapabilityCatalogView>("/v3/w24-capabilities/catalog?limit=200"),
       fetchSuperfish<BudgetLedgerView>("/v3/w24-capabilities/budget-reservations"),
     ]);
+    if (seq !== loadSeqRef.current) return; // 旧的慢响应晚到：丢弃，不覆盖最新一次请求
     if (catalogRes.ok) setCatalog(catalogRes.data);
     if (budgetRes.ok) setBudget(budgetRes.data);
     const problems: string[] = [];
@@ -138,30 +152,71 @@ export function CapabilityGovernancePanel(props: CapabilityGovernancePanelProps)
   }, [isActive, load]);
 
   const probe = useCallback(async (): Promise<void> => {
+    if (probingRef.current) return; // 同步锁：同一 tick 的连点也只允许一次真实预留
     const poolId = probePool.trim();
     if (!poolId) {
       setProbeNote("请先填写预算池标识。");
       return;
     }
-    const res = await fetchSuperfish<{ claim: { ok: boolean; message?: string; reservationId?: string } }>(
-      "/v3/w24-capabilities/budget-reservations/probe",
-      { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ poolId, capacity: 1, units: 1 }) },
-    );
-    if (!res.ok) {
-      setProbeNote(`预算预留探测失败：${res.message}`);
-      return;
+    probingRef.current = true;
+    setProbing(true);
+    setProbeNote(null);
+    try {
+      const res = await fetchSuperfish<{ claim: { ok: boolean; message?: string; reservationId?: string } }>(
+        "/v3/w24-capabilities/budget-reservations/probe",
+        { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ poolId, capacity: 1, units: 1 }) },
+      );
+      if (!res.ok) {
+        setProbeNote(`预算预留探测失败：${res.message}`);
+        return;
+      }
+      if (res.data.claim.ok && res.data.claim.reservationId) {
+        setProbeReservationId(res.data.claim.reservationId);
+        setProbeNote(`已预留一个席位：${res.data.claim.reservationId}`);
+      } else {
+        setProbeReservationId(null);
+        setProbeNote(res.data.claim.message ?? "未能预留");
+      }
+      await load();
+    } finally {
+      probingRef.current = false;
+      setProbing(false);
     }
-    setProbeNote(res.data.claim.ok ? `已预留一个席位：${res.data.claim.reservationId ?? "成功"}` : (res.data.claim.message ?? "未能预留"));
-    await load();
   }, [probePool, load]);
 
+  const releaseReservation = useCallback(async (): Promise<void> => {
+    if (!probeReservationId || releasingRef.current) return;
+    releasingRef.current = true;
+    setReleasing(true);
+    try {
+      const res = await fetchSuperfish<{ settlement: string; applied: boolean }>(
+        "/v3/w24-capabilities/budget-reservations/settle",
+        { method: "POST", headers: { "content-type": "application/json" },
+          body: JSON.stringify({ reservationId: probeReservationId, outcome: "release" }) },
+      );
+      if (!res.ok) {
+        setProbeNote(`释放预留失败：${res.message}`);
+        return;
+      }
+      setProbeNote(`已释放预留：${probeReservationId}`);
+      setProbeReservationId(null);
+      await load();
+    } finally {
+      releasingRef.current = false;
+      setReleasing(false);
+    }
+  }, [probeReservationId, load]);
+
   const lookupSaga = useCallback(async (): Promise<void> => {
+    if (sagaPendingRef.current) return;
     const key = sagaKey.trim();
     if (!key) {
       setSagaError("请先填写建档幂等键。");
       setSagaResult(null);
       return;
     }
+    sagaPendingRef.current = true;
+    const seq = ++sagaSeqRef.current;
     setSagaLoading(true);
     setSagaError(null);
     setSagaResult(null);
@@ -171,6 +226,7 @@ export function CapabilityGovernancePanel(props: CapabilityGovernancePanelProps)
       });
       let parsed: unknown = null;
       try { parsed = JSON.parse(await res.text()); } catch { parsed = null; }
+      if (seq !== sagaSeqRef.current) return;
       if (!res.ok) {
         const message = parsed && typeof parsed === "object" && typeof (parsed as { message?: unknown }).message === "string"
           ? String((parsed as { message?: unknown }).message)
@@ -182,25 +238,37 @@ export function CapabilityGovernancePanel(props: CapabilityGovernancePanelProps)
         setSagaError("返回内容无法辨读。");
       }
     } catch {
-      setSagaError("无法连接本地服务，请确认 DSH 正在运行。");
+      if (seq === sagaSeqRef.current) setSagaError("无法连接本地服务，请确认 DSH 正在运行。");
+    } finally {
+      if (seq === sagaSeqRef.current) setSagaLoading(false);
+      sagaPendingRef.current = false;
     }
-    setSagaLoading(false);
   }, [sagaKey]);
 
   const lookupReceipt = useCallback(async (): Promise<void> => {
+    if (receiptPendingRef.current) return;
     const id = receiptId.trim();
     if (!id) {
       setReceiptError("请先填写转发请求编号。");
       setReceipt(null);
       return;
     }
+    receiptPendingRef.current = true;
+    const seq = ++receiptSeqRef.current;
+    setReceiptLoading(true);
     setReceiptError(null);
-    const res = await fetchSuperfish<ForwardReceiptView>(`/v3/w24-forward/receipts/${encodeURIComponent(id)}`);
-    if (res.ok) {
-      setReceipt(res.data);
-    } else {
-      setReceipt(null);
-      setReceiptError(res.message);
+    try {
+      const res = await fetchSuperfish<ForwardReceiptView>(`/v3/w24-forward/receipts/${encodeURIComponent(id)}`);
+      if (seq !== receiptSeqRef.current) return; // 后发起者胜出，旧的慢响应不覆盖
+      if (res.ok) {
+        setReceipt(res.data);
+      } else {
+        setReceipt(null);
+        setReceiptError(res.message);
+      }
+    } finally {
+      if (seq === receiptSeqRef.current) setReceiptLoading(false);
+      receiptPendingRef.current = false;
     }
   }, [receiptId]);
 
@@ -218,7 +286,7 @@ export function CapabilityGovernancePanel(props: CapabilityGovernancePanelProps)
         {error ? (
           <div className="w24-gov-alert" role="alert">
             <span>{error}</span>
-            <button type="button" className="w24-gov-btn" onClick={() => void load()}>重试</button>
+            <button type="button" className="w24-gov-btn" disabled={loading} onClick={() => void load()}>重试</button>
           </div>
         ) : null}
         {catalog ? (
@@ -263,7 +331,14 @@ export function CapabilityGovernancePanel(props: CapabilityGovernancePanelProps)
           <label htmlFor="w24-gov-probe-pool">预算池标识</label>
           <input id="w24-gov-probe-pool" className="w24-gov-input" value={probePool}
             onChange={(event) => setProbePool(event.target.value)} placeholder="输入预算池标识" />
-          <button type="button" className="w24-gov-btn" onClick={() => void probe()}>预留探测</button>
+          <button type="button" className="w24-gov-btn" disabled={probing} onClick={() => void probe()}>
+            {probing ? "处理中…" : "预留探测"}
+          </button>
+          {probeReservationId ? (
+            <button type="button" className="w24-gov-btn" disabled={releasing} onClick={() => void releaseReservation()}>
+              {releasing ? "释放中…" : "释放预留"}
+            </button>
+          ) : null}
         </div>
         {probeNote ? <p className="w24-gov-sub">{probeNote}</p> : null}
       </div>
@@ -295,7 +370,9 @@ export function CapabilityGovernancePanel(props: CapabilityGovernancePanelProps)
           <label htmlFor="w24-gov-receipt-id">转发请求编号</label>
           <input id="w24-gov-receipt-id" className="w24-gov-input" value={receiptId}
             onChange={(event) => setReceiptId(event.target.value)} placeholder="输入转发请求编号" />
-          <button type="button" className="w24-gov-btn" onClick={() => void lookupReceipt()}>查询转发回执</button>
+          <button type="button" className="w24-gov-btn" disabled={receiptLoading} onClick={() => void lookupReceipt()}>
+            {receiptLoading ? "查询中…" : "查询转发回执"}
+          </button>
         </div>
         {receiptError ? <div className="w24-gov-alert" role="alert">{receiptError}</div> : null}
         {receipt ? (
