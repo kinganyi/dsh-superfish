@@ -35,7 +35,7 @@ export interface SidebarRailStore {
   captureSnapshot(deliveryId: string): Promise<void>;
   reviewAnnotation(annotationId: string, verdict: "confirmed" | "rejected" | "iterate" | "adopted", deliveryId: string): Promise<void>;
   loadNotes(): Promise<void>;
-  reloadNotes(): Promise<void>;
+  reloadNotes(noteId?: string): Promise<void>;
   setNotesScope(scope: RailNoteScope): Promise<void>;
   setNotesShowDeleted(show: boolean): Promise<void>;
   createNote(input: { title?: string; body: string; color?: RailNoteColor | null }): Promise<RailNoteDto | null>;
@@ -43,7 +43,7 @@ export interface SidebarRailStore {
   saveNote(noteId: string): Promise<void>;
   deleteNote(noteId: string): Promise<void>;
   restoreNote(noteId: string): Promise<void>;
-  sendNote(noteId: string): Promise<void>;
+  sendNote(noteId: string, targetSessionUid?: string): Promise<void>;
   addToBasket(item: Omit<RailBasketItem, "key"> & { key?: string }): void;
   removeFromBasket(key: string): void;
   updateBasketItemNote(key: string, note: string): void;

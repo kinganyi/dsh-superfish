@@ -1,4 +1,4 @@
-/** 成果 pane: outcome list, version picker, preview + snapshot annotations. */
+/** 成果 pane: compact list (name + version count) → click opens preview, version switch and folded annotations. */
 import { useState } from "react";
 import type { RailOutcomeItem, RailOutcomeVersionItem } from "../../shared/sidebar-rail-contract.ts";
 import { buildSnapshotStreamUrl } from "./client.ts";
@@ -24,15 +24,23 @@ export function anchorText(anchor: unknown): string {
 
 function OutcomeVersion({ version, outcomeId, store, state }: { version: RailOutcomeVersionItem; outcomeId: string } & PaneProps) {
   const [imageFailed, setImageFailed] = useState(false);
+  const [comment, setComment] = useState("");
   const snapshot = state.outcomes.snapshots[version.deliveryId];
   const streamUrl = buildSnapshotStreamUrl(version.deliveryId);
   const reviewable = (snapshot?.data?.annotations ?? []).filter(a => a.verdict === "confirmed" || a.verdict === "iterate");
   const sendNotes = (): void => {
     const text = reviewable.map(a => `[${VERDICT_LABEL[a.verdict ?? ""] ?? a.verdict ?? ""}] ${a.body}`).join("\n");
-    store.addToBasket({ kind: "text", label: `批注意见-${version.versionLabel}`, text });
+    store.addToBasket({ kind: "text", label: `批注意见-${version.versionLabel}`, text, deliveryId: version.deliveryId,
+      note: `针对《${version.title}》${version.versionLabel}（deliveryId: ${version.deliveryId}）的批注意见` });
+  };
+  const addComment = (): void => {
+    if (!comment.trim()) return;
+    store.addToBasket({ kind: "text", label: `批注意见-${version.versionLabel}`, text: comment.trim(),
+      deliveryId: version.deliveryId, note: `针对《${version.title}》${version.versionLabel}（deliveryId: ${version.deliveryId}）` });
+    setComment("");
   };
   return (
-    <div className="sfr-card">
+    <div className="sfr-card sfr-outcome-version">
       <h4>{version.versionLabel} · {version.title}</h4>
       <p className="sfr-muted">类型：{version.kind} · 生成于 {version.createdAt}</p>
       <p>{version.summary}</p>
@@ -53,9 +61,16 @@ function OutcomeVersion({ version, outcomeId, store, state }: { version: RailOut
         <span className="sfr-muted">原件：{version.uri || "未提供"}</span>
       )}
       <div className="sfr-actions">
-        <button type="button" onClick={() => store.addToBasket({ kind: "outcome", refId: outcomeId, label: version.title || version.versionLabel, text: version.summary })}>加入引用篮</button>
+        <button type="button" onClick={() => store.addToBasket({ kind: "outcome", refId: outcomeId, label: version.title || version.versionLabel,
+          text: version.summary, deliveryId: version.deliveryId })}>加入引用篮</button>
         <button type="button" onClick={() => void store.loadSnapshot(version.deliveryId)}>展开快照与批注</button>
       </div>
+      <details className="sfr-annotation-input">
+        <summary>写批注</summary>
+        <textarea aria-label={`批注-${version.deliveryId}`} placeholder="写下对这份成果的批注意见…" value={comment}
+          onChange={event => setComment(event.target.value)} />
+        <button type="button" disabled={!comment.trim()} onClick={addComment}>将批注意见加入引用篮</button>
+      </details>
       {snapshot?.loading && <p className="sfr-state">正在读取快照与批注…</p>}
       {snapshot?.notReady && (
         <div className="sfr-warn">
@@ -82,7 +97,7 @@ function OutcomeVersion({ version, outcomeId, store, state }: { version: RailOut
               )}
             </div>
           ))}
-          <button type="button" disabled={reviewable.length === 0} onClick={sendNotes}>把批注意见发给伙伴改稿</button>
+          <button type="button" disabled={reviewable.length === 0} onClick={sendNotes}>将批注意见加入引用篮</button>
         </div>
       )}
     </div>
@@ -90,21 +105,25 @@ function OutcomeVersion({ version, outcomeId, store, state }: { version: RailOut
 }
 
 function OutcomeCard({ item, store, state }: { item: RailOutcomeItem } & PaneProps) {
+  const [open, setOpen] = useState(false);
   const [selectedId, setSelectedId] = useState(item.versions[0]?.deliveryId ?? "");
   const version = item.versions.find(v => v.deliveryId === selectedId) ?? item.versions[0];
   return (
     <article className="sfr-outcome" aria-label={`成果-${item.outcomeId}`}>
-      <div className="sfr-row">
-        <h4 className="sfr-grow">{item.name}</h4>
+      <button type="button" className="sfr-outcome-row" aria-expanded={open} onClick={() => setOpen(v => !v)}>
+        <strong className="sfr-grow">{item.name}</strong>
         <span className="sfr-chip">{STATUS_LABEL[item.status] ?? item.status}</span>
-      </div>
-      {item.versions.length > 0 && (
-        <select aria-label={`成果版本-${item.outcomeId}`} value={version?.deliveryId ?? ""}
-          onChange={event => setSelectedId(event.target.value)}>
-          {item.versions.map(v => <option key={v.deliveryId} value={v.deliveryId}>{v.versionLabel} · {v.title}</option>)}
-        </select>
-      )}
-      {version ? <OutcomeVersion key={version.deliveryId} version={version} outcomeId={item.outcomeId} store={store} state={state} /> : <p className="sfr-state">还没有版本。</p>}
+        <span className="sfr-muted">{item.versions.length} 个版本</span>
+      </button>
+      {open && <>
+        {item.versions.length > 0 && (
+          <select aria-label={`成果版本-${item.outcomeId}`} value={version?.deliveryId ?? ""}
+            onChange={event => setSelectedId(event.target.value)}>
+            {item.versions.map(v => <option key={v.deliveryId} value={v.deliveryId}>{v.versionLabel} · {v.title}</option>)}
+          </select>
+        )}
+        {version ? <OutcomeVersion key={version.deliveryId} version={version} outcomeId={item.outcomeId} store={store} state={state} /> : <p className="sfr-state">还没有版本。</p>}
+      </>}
     </article>
   );
 }

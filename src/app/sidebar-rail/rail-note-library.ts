@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { resolve, sep } from "node:path";
 import type { LibraryInput } from "../../domain/library.ts";
-import { redactMetaString } from "../../domain/redact.ts";
+import { containsUnredactedCredential, redactMetaString } from "../../domain/redact.ts";
 import type { SqlDatabase } from "../../storage/sqlite-engine.ts";
 import type { RailLibrarySyncState } from "../../shared/sidebar-rail-contract.ts";
 import type { LibraryService } from "../library-service.ts";
@@ -115,6 +115,11 @@ function buildLibraryInput(db: SqlDatabase, row: RailNoteRow): { input: LibraryI
     return { input, change: null };
   }
   if (!isWell(row.body) || MCTRL.test(row.body)) throw new Error("便签正文含不能写入项目资料或长便签文件的字符。");
+  // The full body is what gets written to the .md file; the short-note precheck only saw the
+  // first 2000 chars, so check the whole text for credential patterns before touching disk.
+  if (containsUnredactedCredential(row.body) || redactMetaString(row.body, 0) !== row.body || URL_CREDS.test(row.body)) {
+    throw new Error("便签正文包含不能写入项目资料的内容。");
+  }
   let preview = row.body.slice(0, 2000);
   if (preview.length > 0) {
     const lastUnit = preview.charCodeAt(preview.length - 1);

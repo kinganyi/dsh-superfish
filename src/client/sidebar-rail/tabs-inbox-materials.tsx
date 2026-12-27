@@ -1,15 +1,10 @@
-/** 待办 (inbox questions & approvals) and 资料 (material search) panes. */
+/** 待办 (inbox questions & approvals) pane. Materials live in materials-workbench.tsx. */
 import { useState } from "react";
-import type { RailInboxQuestionItem, RailMaterialItem, RailQuestionAnswer } from "../../shared/sidebar-rail-contract.ts";
+import type { RailInboxQuestionItem, RailQuestionAnswer } from "../../shared/sidebar-rail-contract.ts";
 import type { SidebarRailStore } from "./store-types.ts";
 import type { SidebarRailState } from "./state.ts";
 
 export interface PaneProps { store: SidebarRailStore; state: SidebarRailState }
-
-export const MATERIAL_KIND_LABEL: Record<string, string> = {
-  credential: "凭据", machine: "机器", workspace: "工作目录", dependency: "依赖",
-  document: "文档", artifact: "成果附件", service: "服务", note: "笔记",
-};
 
 function QuestionCard({ item, store, state }: { item: RailInboxQuestionItem } & PaneProps) {
   const [draft, setDraft] = useState<Record<string, { selected: string[]; custom: string }>>({});
@@ -33,8 +28,8 @@ function QuestionCard({ item, store, state }: { item: RailInboxQuestionItem } & 
   return (
     <article className="sfr-card" aria-label={`提问-${item.ticketId}`}>
       <h4>{item.title || item.sourceBotName || "伙伴提问"}</h4>
-      {item.sourceBotName && <p className="sfr-muted">来自：{item.sourceBotName}</p>}
-      {item.leaderContext && <p className="sfr-muted">背景：{item.leaderContext}</p>}
+      <p className="sfr-muted">提问者：{item.sourceBotName ?? "未署名伙伴"}</p>
+      {item.leaderContext && <p className="sfr-muted">影响说明：{item.leaderContext}</p>}
       {item.recommendation && <p className="sfr-muted">建议：{item.recommendation}</p>}
       {item.questions.map(q => (
         <div className="sfr-question" key={q.id}>
@@ -64,6 +59,9 @@ function QuestionCard({ item, store, state }: { item: RailInboxQuestionItem } & 
 
 export function InboxPane({ store, state }: PaneProps) {
   const inbox = state.inbox;
+  const questions = (inbox?.items ?? []).filter((item): item is RailInboxQuestionItem => item.kind === "question");
+  const approvals = (inbox?.items ?? []).filter(item => item.kind === "approval");
+  const failed = !!state.inboxError;
   return (
     <div className="sfr-root" aria-label="待办分段">
       <div className="sfr-row">
@@ -72,88 +70,32 @@ export function InboxPane({ store, state }: PaneProps) {
         <button type="button" onClick={() => void store.loadInbox()}>刷新待办</button>
       </div>
       {state.inboxLoading && <p className="sfr-state">正在加载待办…</p>}
-      {state.inboxError && <p className="sfr-error">{state.inboxError}</p>}
-      {inbox?.notes.map((line, index) => <p className="sfr-muted" key={`${index}-${line}`}>{line}</p>)}
-      {inbox !== null && inbox.items.length === 0 && !state.inboxLoading && <p className="sfr-state">现在没有等你处理的待办。</p>}
-      {inbox?.items.map(item => item.kind === "question"
-        ? <QuestionCard key={item.id} item={item} store={store} state={state} />
-        : (
+      {state.inboxError && <p className="sfr-error" role="alert">待办读取失败：{state.inboxError}
+        <button type="button" onClick={() => void store.loadInbox()}>重试</button></p>}
+      {!failed && inbox?.notes.map((line, index) => <p className="sfr-muted" key={`${index}-${line}`}>{line}</p>)}
+      {!failed && inbox !== null && inbox.items.length === 0 && !state.inboxLoading && <p className="sfr-state">现在没有等你处理的待办。</p>}
+      {!failed && <section className="sfr-inbox-group" aria-label="等我回答">
+        <h3>等我回答（{questions.length}）</h3>
+        {questions.length === 0 && inbox !== null && <p className="sfr-muted">没有等你回答的提问。</p>}
+        {questions.map(item => <QuestionCard key={item.id} item={item} store={store} state={state} />)}
+      </section>}
+      {!failed && <section className="sfr-inbox-group" aria-label="等我批准">
+        <h3>等我批准（{approvals.length}）</h3>
+        {approvals.length === 0 && inbox !== null && <p className="sfr-muted">没有等你批准的审批。</p>}
+        {approvals.map(item => item.kind === "approval" && (
           <article className="sfr-card" aria-label={`审批-${item.approvalId}`} key={item.id}>
             <h4>{item.title}</h4>
-            <p className="sfr-muted">事项：{item.subjectKind} / {item.subjectId}</p>
-            {item.note && <p>{item.note}</p>}
-            <p className="sfr-muted">请求方：{item.requestedBy}</p>
+            <p className="sfr-muted">申请者：{item.requestedBy}</p>
+            <p className="sfr-muted">影响说明：{item.note || `${item.subjectKind} / ${item.subjectId}`}</p>
             <div className="sfr-actions">
               <button type="button" disabled={state.busyActionId === `approval:${item.approvalId}`}
-                onClick={() => void store.decideApproval(item.approvalId, "approved", "once")}>仅本次批准</button>
-              <button type="button" disabled={state.busyActionId === `approval:${item.approvalId}`}
-                onClick={() => void store.decideApproval(item.approvalId, "approved", "session")}>本会话内批准</button>
+                onClick={() => void store.decideApproval(item.approvalId, "approved")}>批准此单</button>
               <button type="button" disabled={state.busyActionId === `approval:${item.approvalId}`}
                 onClick={() => void store.decideApproval(item.approvalId, "rejected")}>拒绝</button>
             </div>
           </article>
         ))}
-    </div>
-  );
-}
-
-function MaterialCard({ item, store, state }: { item: RailMaterialItem } & PaneProps) {
-  const detail = state.materials.selectedDetail?.id === item.id ? state.materials.selectedDetail : null;
-  return (
-    <article className="sfr-material" aria-label={`资料-${item.id}`}>
-      <div className="sfr-row">
-        <h4 className="sfr-grow">{item.title}</h4>
-        <span className="sfr-chip">{MATERIAL_KIND_LABEL[item.kind] ?? item.kind}</span>
-      </div>
-      <p className="sfr-muted">位置：{item.location || "—"}</p>
-      <p>{item.notePreview}</p>
-      {item.environment && <p className="sfr-muted">环境：{item.environment}</p>}
-      {item.isCredential ? (
-        <div className="sfr-card">
-          <p className="sfr-warn">凭据不直接引用，授权后可在本会话内使用，不展示凭据明文。</p>
-          <button type="button" onClick={() => void store.authorizeMaterial(item.id)}>授权本会话使用</button>
-        </div>
-      ) : (
-        <div className="sfr-actions">
-          <button type="button" onClick={() => void store.loadMaterialDetail(item.id)}>预览</button>
-          <button type="button" onClick={() => store.addToBasket({ kind: "material", refId: item.id, label: item.title })}>加入引用篮</button>
-        </div>
-      )}
-      {state.materials.detailLoading && detail === null && <p className="sfr-state">正在读取详情…</p>}
-      {detail && (
-        <div className="sfr-card">
-          <p>{detail.preview ? detail.preview.text : detail.note}</p>
-          {detail.preview?.truncated && <p className="sfr-muted">内容已截断，仅展示预览。</p>}
-        </div>
-      )}
-    </article>
-  );
-}
-
-export function MaterialsPane({ store, state }: PaneProps) {
-  const [query, setQuery] = useState(state.materials.query);
-  const [kind, setKind] = useState<string>(state.materials.kind);
-  const submit = (): void => { void store.searchMaterials(query, kind as SidebarRailState["materials"]["kind"]); };
-  return (
-    <div className="sfr-root" aria-label="资料分段">
-      <div className="sfr-row">
-        <input aria-label="检索资料" placeholder="搜索项目资料" value={query} className="sfr-grow"
-          onChange={event => setQuery(event.target.value)}
-          onKeyDown={event => { if (event.key === "Enter") { event.preventDefault(); submit(); } }} />
-        <select aria-label="资料分类" value={kind} onChange={event => setKind(event.target.value)}>
-          <option value="all">全部</option>
-          {Object.keys(MATERIAL_KIND_LABEL).map(value => (
-            <option key={value} value={value}>{MATERIAL_KIND_LABEL[value]}</option>
-          ))}
-        </select>
-        <button type="button" onClick={submit}>检索</button>
-      </div>
-      {state.materials.loading && <p className="sfr-state">正在检索资料…</p>}
-      {state.materials.error && <p className="sfr-error">{state.materials.error}</p>}
-      {state.materials.detailError && <p className="sfr-error">{state.materials.detailError}</p>}
-      {state.materials.authorizeMessage && <p className="sfr-notice">{state.materials.authorizeMessage}</p>}
-      {state.materials.items.length === 0 && !state.materials.loading && <p className="sfr-state">没有找到资料。</p>}
-      {state.materials.items.map(item => <MaterialCard key={item.id} item={item} store={store} state={state} />)}
+      </section>}
     </div>
   );
 }

@@ -3,7 +3,7 @@ import type {
   N1BotOption, N1DeviceGroup, N1ExecutorKind, N1LocationGroup, N1RoleKey, N1SessionBinding, N1ShareRule,
 } from '../../../shared/stage-n1-contracts.ts';
 import { N1_ROLE_LABELS } from '../../../shared/stage-n1-contracts.ts';
-import { Avatars, Icon, sessionLabel, useLoad, webUrl, type Workspace } from './common.tsx';
+import { Avatars, Icon, sessionLabel, useLoad, type Workspace } from './common.tsx';
 
 function ProjectGoal({ client, data: { project }, busy, patch, run }: Workspace) {
   const [goal, setGoal] = useState(project.goalContent ?? '');
@@ -18,17 +18,6 @@ function ProjectGoal({ client, data: { project }, busy, patch, run }: Workspace)
     <label>目标正文<textarea rows={10} value={goal} disabled={busy} onChange={e => setGoal(e.target.value)} /></label>
     <button className="pf-primary" disabled={busy || !goal.trim() || goal.trim() === project.goalContent}>保存目标</button>
   </form>;
-}
-
-function Resources({ client, data: { project } }: Workspace) {
-  const { value, pending } = useLoad(() => client.listProjectResources(project.id), '项目资料');
-  if (!value) return pending;
-  if (!value.length) return <p className="pf-hint">这个项目还没有资料。</p>;
-  return value.map(item => <article className="pf-entry" key={item.id}>
-    <div className="pf-row"><strong>{item.title}</strong><span className="pf-hint">{item.kind}</span></div>
-    {webUrl(item.location) ? <a href={item.location} target="_blank" rel="noopener noreferrer">{item.location}</a> : <p>{item.location}</p>}
-    {item.note && <p className="pf-hint">{item.note}</p>}
-  </article>);
 }
 
 function Settings({ client, data: { project, sessions, settings, outcomes }, patch, busy, run }: Workspace) {
@@ -232,5 +221,5 @@ function Sessions(workspace: Workspace & { bots: ReturnType<typeof useLoad<N1Bot
   </>;
 }
 
-export const panels = { 项目目标: ProjectGoal, 项目资料: Resources, 项目会话: Sessions, 催收与设置: Settings };
+export const panels = { 项目目标: ProjectGoal, 项目会话: Sessions, 催收与设置: Settings };
 export type Panel = keyof typeof panels;

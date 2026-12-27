@@ -114,8 +114,11 @@ export class RailInboxService {
     if (input.decision !== "approved" && input.decision !== "rejected") {
       throw new RailServiceError("RAIL_DECISION_INVALID", "审批结论只能是 approved 或 rejected。", 400);
     }
-    const scope = input.scope === "session" ? "session" : "once";
-    const scopeNote = scope === "session" ? "范围：仅本会话（不形成长期允许）" : "范围：仅此一次（不形成长期允许）";
+    if (input.scope === "session") {
+      throw new RailServiceError("RAIL_SESSION_SCOPE_UNSUPPORTED", "暂不支持会话级免批，请批准本单", 400);
+    }
+    const scope = "once" as const;
+    const scopeNote = "范围：仅此一次（不形成长期允许）";
     const userNote = trimmed(input.note);
     const note = userNote ? `${userNote}；${scopeNote}` : scopeNote;
     const res = this.engine.decideHighRiskApproval({

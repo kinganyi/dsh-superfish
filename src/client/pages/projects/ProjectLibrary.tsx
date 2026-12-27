@@ -8,12 +8,18 @@ import { SfSelect } from "../../components/SfSelect.tsx";
 import { LibraryDetails } from "./LibraryDetails.tsx";
 import { LibraryEditor, LibrarySearch, type LibraryEditorMode } from "./LibraryEditor.tsx";
 import { libraryStyles } from "./libraryStyles.ts";
-import { categories, kindOptions, matchesLibraryItem, sourceLabels, stateLabels, type LibraryState } from "./libraryView.ts";
+import { categories, isSessionNote, kindOptions, matchesLibraryItem, sourceLabels, stateLabels, type LibraryState } from "./libraryView.ts";
 
 interface ProjectLibraryProps {
   projectId: string;
   projectName: string;
   itemId?: string;
+  /** Optional XL width for the 3.0 manager modal (defaults to the classic 960). */
+  width?: number;
+  /** Alias of itemId used by LibraryManagerModal callers. */
+  initialItemId?: string;
+  /** Open the "new item" editor immediately when the browser mounts. */
+  autoOpenNew?: boolean;
   onCredential?: (id: string) => void;
   openSession?: (sessionId: string) => void;
   onClose: () => void;
@@ -31,7 +37,7 @@ const messages = {
 };
 
 export function ProjectLibrary(props: ProjectLibraryProps) {
-  return <SfGlassModal open title="项目资料" subtitle={props.projectName} width={960} onClose={props.onClose}>
+  return <SfGlassModal open title="项目资料" subtitle={props.projectName} width={props.width ?? 960} onClose={props.onClose}>
     <LibraryBrowser {...props} />
   </SfGlassModal>;
 }
@@ -41,7 +47,7 @@ export function CredentialLibrary({ itemId }: { itemId?: string }) {
   return <LibraryBrowser itemId={itemId} />;
 }
 
-function LibraryBrowser({ projectId, projectName, itemId, onCredential, openSession, onClose }: Partial<ProjectLibraryProps>) {
+export function LibraryBrowser({ projectId, projectName, itemId, initialItemId, autoOpenNew, onCredential, openSession, onClose }: Partial<ProjectLibraryProps>) {
   const [data, setData] = useState<LibrarySnapshot>();
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -49,8 +55,9 @@ function LibraryBrowser({ projectId, projectName, itemId, onCredential, openSess
   const request = useRef<AbortController | null>(null);
   const [query, setQuery] = useState("");
   const [kind, setKind] = useState<LibraryKind | "">("");
+  const [noteOnly, setNoteOnly] = useState(false);
   const [selection, select] = useState<LibrarySelection>({ state: "active", detail: false });
-  const [editor, setEditor] = useState<LibraryEditorMode | null>(null);
+  const [editor, setEditor] = useState<LibraryEditorMode | null>(autoOpenNew ? { type: "new" } : null);
   const { notice, setNotice, error, setError } = useFeedback();
   const list = useRef<HTMLDivElement>(null);
   const global = !projectId;
@@ -90,12 +97,12 @@ function LibraryBrowser({ projectId, projectName, itemId, onCredential, openSess
   }, [projectId, setError]);
 
   useEffect(() => {
-    void load(itemId);
+    void load(initialItemId ?? itemId);
     return () => {
       request.current?.abort();
       request.current = null;
     };
-  }, [load, itemId]);
+  }, [load, itemId, initialItemId]);
 
   const submit = async (body: LibraryMutation) => {
     if (mutation.current) return;
@@ -119,13 +126,14 @@ function LibraryBrowser({ projectId, projectName, itemId, onCredential, openSess
   };
 
   const items = data?.items ?? [];
-  const filtered = items.filter(item => item.state === selection.state && matchesLibraryItem(item, query, kind));
+  const filtered = items.filter(item => item.state === selection.state
+    && (!noteOnly || isSessionNote(item)) && matchesLibraryItem(item, query, kind));
   const current = filtered.find(item => item.id === selection.id) ?? filtered[0];
   const states = (["active", "pending", "archived", "ignored"] as const)
     .map(state => ({ state, count: items.filter(item => item.state === state).length }));
-  const filterActive = !!query.trim() || !!kind;
+  const filterActive = !!query.trim() || !!kind || noteOnly;
   const reset = (state = selection.state) => {
-    setQuery(""); setKind(""); select({ state, detail: false });
+    setQuery(""); setKind(""); setNoteOnly(false); select({ state, detail: false });
   };
   const newItem = () => setEditor({ type: "new", draft: kind ? { kind, title: "" } : undefined });
   const alert = error && <ErrorBanner {...error} onDismiss={() => setError(null)} />;
@@ -172,6 +180,8 @@ function LibraryBrowser({ projectId, projectName, itemId, onCredential, openSess
             <LibrarySearch value={query} onChange={setQuery} label={global ? "搜索名称、账号或项目" : "搜索名称、位置、环境或说明"} />
             {!global && <SfSelect<LibraryKind | ""> ariaLabel="筛选资料类型" value={kind} onChange={setKind}
               options={[{ value: "", label: "全部类型" }, ...kindOptions]} />}
+            <button type="button" className="sf-btn sf-btn-sm sf-btn-ghost" aria-pressed={noteOnly}
+              onClick={() => setNoteOnly(v => !v)}>会话便签</button>
             {filterActive && <div className="sfl-row">
               <small>匹配 {filtered.length} 条</small>
               <button type="button" className="sf-btn sf-btn-sm sf-btn-ghost" onClick={() => reset()}>清除筛选</button>

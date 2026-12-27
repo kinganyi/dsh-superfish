@@ -110,6 +110,8 @@ export interface RailNoteSendInput {
   readonly noteId: string;
   readonly extraText?: string;
   readonly requestId?: string;
+  /** Explicit target for "发到当前查看会话": must be an active member session of the same project. */
+  readonly targetSessionUid?: string;
 }
 
 export interface RailNoteSendReceipt {
@@ -203,6 +205,8 @@ export interface RailReferenceBasketItem {
   readonly label: string;
   readonly text?: string;
   readonly note?: string;
+  /** Required for outcome items: the exact delivery version the user chose (never "latest"). */
+  readonly deliveryId?: string;
 }
 
 export interface RailReferenceBasketInput {
@@ -223,6 +227,15 @@ export interface RailReferenceBasketResult {
   readonly deduplicated: boolean;
   /** True only when a rendered item preview was actually cut at the basket preview limit. */
   readonly truncated?: boolean;
+  /** Items deliberately not sent (hidden source / changed or missing source / unreadable). */
+  readonly skipped?: readonly RailReferenceBasketSkip[];
+}
+
+export interface RailReferenceBasketSkip {
+  /** 1-based position in the submitted basket. */
+  readonly index: number;
+  readonly label: string;
+  readonly reason: string;
 }
 
 /* ── 等我处理：提问与审批收件箱 ────────────────────────────────────────── */

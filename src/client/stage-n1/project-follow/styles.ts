@@ -50,6 +50,7 @@ export const projectStyles = `
 .pf-row,.pf-meta,.pf-actions,.pf-caption,.pf-identity,.pf-bar,.pf-bar nav,.pf-toolbar {display:flex; gap:8px; align-items:center; min-width:0}
 .pf-row {flex-wrap:wrap}
 .pf-stack {display:flex; flex-direction:column; gap:12px; min-width:0}
+.pf-dialog-body {display:flex; flex-direction:column; gap:12px; min-width:0; max-height:calc(min(860px,88vh) - 120px); overflow:auto}
 .pf-root .pf-grow {flex:1; min-width:0; width:auto}
 .pf-clip {display:block; min-width:0; max-width:100%; white-space:nowrap; text-overflow:ellipsis; overflow:hidden}
 .pf-root .pf-alert {display:flex; align-items:center; gap:12px; padding:8px 16px; background:#fff0f0; color:#9e2535; font-size:15px; z-index:8}
@@ -64,15 +65,10 @@ export const projectStyles = `
 .pf-root button.pf-title {flex:0 1 auto; font-weight:650; padding-inline:0 8px; font-size:20px}
 .pf-title svg {color:var(--pf-muted)}
 .pf-bar nav {flex-wrap:wrap; gap:4px}
-.pf-switcher,.pf-drawer {position:absolute; background:var(--pf-overlay); z-index:5; display:flex; flex-direction:column; gap:16px; border:1px solid var(--pf-line); padding:20px; box-shadow:0 10px 32px #13293f24; overflow:auto}
+.pf-switcher {position:absolute; background:var(--pf-overlay); z-index:5; display:flex; flex-direction:column; gap:16px; border:1px solid var(--pf-line); padding:20px; box-shadow:0 10px 32px #13293f24; overflow:auto}
 .pf-switcher {left:0; top:calc(100% + 6px); width:min(464px, calc(100cqw - 48px)); max-height:min(740px, 78vh); border-radius:12px}
 .pf-projects {overflow:auto; min-height:60px}
 .pf-root .pf-project-pick {text-align:left; justify-content:flex-start}
-.pf-drawer {right:8px; top:64px; bottom:8px; max-height:min(860px,88vh); width:min(464px,calc(100% - 16px)); border-radius:12px; overflow:hidden; animation:pf-reveal .2s cubic-bezier(.16,1,.3,1)}
-@keyframes pf-reveal {from {transform:translateX(16px);opacity:.5}}
-.pf-drawer-body {min-height:0; overflow:auto; padding:4px; display:flex; flex-direction:column; gap:12px}
-.pf-drawer-body > * {flex:none}
-.pf-drawer-body > button {align-self:flex-start}
 .pf-entry {border-bottom:1px solid var(--pf-line); padding-block:12px; display:grid; gap:6px; grid-template-columns:minmax(0,1fr)}
 .pf-entry:last-child {border:0}
 .pf-root .pf-session {width:100%; justify-content:flex-start; text-align:left; padding:8px; gap:12px}
@@ -192,7 +188,6 @@ export const projectStyles = `
   .pf-scroll > .pf-requirement {display:flex}
   .pf-panes[data-compare=true] {overflow-x:auto}
   .pf-panes[data-compare=true] .pf-pane {min-width:230px}
-  .pf-drawer {top:12px}
   .pf-bar nav {gap:0}
   .pf-identity {max-width:none}
 }

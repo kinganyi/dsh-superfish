@@ -1,10 +1,11 @@
 /** Pure sidebar-rail state + command layer (no React DOM; driven by useSyncExternalStore). */
 import type { RailNoteScope, RailOutcomeFilter, RailQuestionAnswer } from "../../shared/sidebar-rail-contract.ts";
 import type { RailClient } from "./client.ts";
-import { createInitialRailState, type RailBasketItem, type RailSnapshotState, type SidebarRailState } from "./state.ts";
+import { createInitialRailState, rememberedViewTab, rememberViewTab, type RailBasketItem, type RailSnapshotState, type SidebarRailState } from "./state.ts";
 import type { SidebarRailStore, SidebarRailStoreOptions } from "./store-types.ts";
 import { createNotesActions } from "./store-notes.ts";
 import { codeOf, createEpochKeeper, EMPTY_SNAPSHOT, messageOf, statusOf } from "./store-utils.ts";
+import { getLibraryStore } from "../library-core/store.ts";
 
 export function createSidebarRailStore(client: RailClient, options: SidebarRailStoreOptions = {}): SidebarRailStore {
   let state = createInitialRailState();
@@ -52,8 +53,26 @@ export function createSidebarRailStore(client: RailClient, options: SidebarRailS
       const inbox = await client.listInbox(uid, nextScope);
       if (!epochs.alive("inbox", t)) return;
       const context = state.context ? { ...state.context, pendingCount: inbox.pendingCount } : state.context;
-      set({ inbox, inboxLoading: false, inboxError: null, context });
+      const previous = state.inbox?.pendingCount ?? 0;
+      set({ inbox, inboxLoading: false, inboxError: null, context,
+        ...(state.viewTab !== "inbox" && inbox.pendingCount > previous ? { inboxHint: inbox.pendingCount } : {}) });
     } catch (error) { if (epochs.alive("inbox", t)) set({ inboxLoading: false, inboxError: messageOf(error) }); }
+    void loadInboxProject();
+  }
+
+  /** Project-wide inbox count for the 4th tab badge: independent of the scoped list filter. */
+  async function loadInboxProject(): Promise<void> {
+    const uid = state.sessionUid;
+    if (!uid) return;
+    const t = epochs.begin("inboxProject");
+    set({ inboxProjectLoading: true, inboxProjectError: null });
+    try {
+      const inboxProject = await client.listInbox(uid, "project");
+      if (!epochs.alive("inboxProject", t)) return;
+      set({ inboxProject, inboxProjectLoading: false, inboxProjectError: null });
+    } catch (error) {
+      if (epochs.alive("inboxProject", t)) set({ inboxProjectLoading: false, inboxProjectError: messageOf(error) });
+    }
   }
 
   async function loadOutcomes(): Promise<void> {
@@ -82,22 +101,23 @@ export function createSidebarRailStore(client: RailClient, options: SidebarRailS
     const t = epochs.begin("refresh");
     await loadContext(autoCandidate);
     if (!epochs.aliveSession(t) || !state.context) return;
-    await Promise.all([loadInbox(), loadOutcomes(), notesActions.loadNotes(), loadFunctions()]);
+    if (state.context.projectId) void getLibraryStore(state.context.projectId).refresh();
+    await Promise.all([loadInbox(), loadInboxProject(), loadOutcomes(), notesActions.loadNotes(), loadFunctions()]);
   }
 
   async function setSessionUid(next: string | null, setOptions?: { autoCandidate?: boolean }): Promise<void> {
     const trimmed = typeof next === "string" ? next.trim() : "";
     epochs.bumpSession();
     if (!trimmed) { state = createInitialRailState(); notify(); return; }
-    const keepTab = state.viewTab;
-    state = { ...createInitialRailState(), viewTab: keepTab, sessionUid: trimmed };
+    state = { ...createInitialRailState(), viewTab: rememberedViewTab(trimmed), sessionUid: trimmed };
     notify();
     await refreshAll(setOptions?.autoCandidate === true);
   }
 
   function setViewTab(tab: SidebarRailState["viewTab"]): void {
-    set({ viewTab: tab });
-    if (tab === "materials" && state.materials.items.length === 0 && !state.materials.loading) void searchMaterials();
+    rememberViewTab(state.sessionUid, tab);
+    set({ viewTab: tab, ...(tab === "inbox" ? { inboxHint: null } : {}) });
+    if (tab === "materials" && state.context?.projectId) void getLibraryStore(state.context.projectId).ensureLoaded();
     if (tab === "outcomes" && state.outcomes.items.length === 0 && !state.outcomes.loading) void loadOutcomes();
     if (tab === "notes" && state.notes.items.length === 0 && !state.notes.loading) void notesActions.loadNotes();
     if (tab === "inbox" && state.inbox === null && !state.inboxLoading) void loadInbox();
@@ -148,11 +168,13 @@ export function createSidebarRailStore(client: RailClient, options: SidebarRailS
     const t = epochs.begin("inboxAction");
     set({ busyActionId: `question:${ticketId}`, inboxError: null, actionMessage: null });
     try {
-      await client.answerQuestion(ticketId, { answers, requestId: uuid() });
+      const result = await client.answerQuestion(ticketId, { answers, requestId: uuid() });
       if (!epochs.alive("inboxAction", t)) return;
       await loadInbox();
       if (!epochs.alive("inboxAction", t)) return;
-      set({ busyActionId: null, actionMessage: "已回答并发送，待办已更新" });
+      set({ busyActionId: null, actionMessage: result.unblockedLive
+        ? "答案已保存，对方会话已继续运行"
+        : "答案已保存，待办已更新" });
     } catch (error) { if (epochs.alive("inboxAction", t)) set({ busyActionId: null, inboxError: messageOf(error) }); }
   }
 
@@ -166,7 +188,7 @@ export function createSidebarRailStore(client: RailClient, options: SidebarRailS
       await loadInbox();
       if (!epochs.alive("inboxAction", t)) return;
       set({ busyActionId: null, actionMessage: decision === "approved"
-        ? (scope === "session" ? "已批准，本会话内有效" : "已批准，仅本次有效") : "已拒绝" });
+        ? "已批准，仅本次有效" : "已拒绝" });
     } catch (error) { if (epochs.alive("inboxAction", t)) set({ busyActionId: null, inboxError: messageOf(error) }); }
   }
 
@@ -248,10 +270,11 @@ export function createSidebarRailStore(client: RailClient, options: SidebarRailS
   }
 
   function addToBasket(item: Omit<RailBasketItem, "key"> & { key?: string }): void {
-    const ref = item.refId ?? item.label;
+    const ref = item.kind === "outcome" && item.deliveryId ? `${item.refId ?? item.label}::${item.deliveryId}` : (item.refId ?? item.label);
     const key = item.key ?? `${item.kind}:${ref}`;
     const exists = state.basket.items.some(entry => entry.key === key
-      || (entry.kind === item.kind && (entry.refId ?? entry.label) === ref));
+      || (entry.kind === item.kind && (entry.refId ?? entry.label) === (item.refId ?? item.label)
+        && (entry.deliveryId ?? "") === (item.deliveryId ?? "")));
     if (exists) { set({ basket: { ...state.basket, open: true, notice: "已在引用篮中" } }); return; }
     set({ basket: { ...state.basket, items: [...state.basket.items, { ...item, key }], open: true, notice: "已加入引用篮" } });
   }
@@ -272,17 +295,19 @@ export function createSidebarRailStore(client: RailClient, options: SidebarRailS
     if (input.target === "seat" && !(input.targetSessionUid ?? "").trim()) {
       set({ basket: { ...state.basket, error: "请填写目标席位的会话标识" } }); return;
     }
-    const requestId = uuid();
+    const requestId = state.basket.pendingRequestId ?? uuid();
     const t = epochs.begin("basket");
     const fromUid = state.sessionUid ?? "";
-    const sentKeys = new Set(state.basket.items.map(item => item.key));
-    set({ basket: { ...state.basket, sending: true, error: null, notice: null } });
+    const submitted = state.basket.items;
+    const sentKeys = new Set(submitted.map(item => item.key));
+    set({ basket: { ...state.basket, sending: true, error: null, notice: null, pendingRequestId: requestId } });
     try {
       const result = await client.deliverBasket({
         fromSessionUid: fromUid,
         items: state.basket.items.map(item => ({
           kind: item.kind, ...(item.refId !== undefined ? { refId: item.refId } : {}), label: item.label,
           ...(item.text !== undefined ? { text: item.text } : {}), ...(item.note !== undefined ? { note: item.note } : {}),
+          ...(item.deliveryId !== undefined ? { deliveryId: item.deliveryId } : {}),
         })),
         target: input.target,
         ...(input.target === "seat" && input.targetSessionUid ? { targetSessionUid: input.targetSessionUid } : {}),
@@ -291,7 +316,9 @@ export function createSidebarRailStore(client: RailClient, options: SidebarRailS
       });
       if (!epochs.alive("basket", t)) return;
       if (result.state === "queued") {
-        set({ basket: { ...state.basket, items: state.basket.items.filter(item => !sentKeys.has(item.key)), sending: false, lastResult: result, error: null } });
+        const skippedIndexes = new Set((result.skipped ?? []).map(skip => skip.index - 1));
+        const skippedKeys = new Set(submitted.filter((_, index) => skippedIndexes.has(index)).map(item => item.key));
+        set({ basket: { ...state.basket, items: state.basket.items.filter(item => !sentKeys.has(item.key) || skippedKeys.has(item.key)), sending: false, pendingRequestId: null, lastResult: result, error: null } });
       } else {
         set({ basket: { ...state.basket, sending: false, lastResult: result, error: result.message } });
       }

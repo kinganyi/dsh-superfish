@@ -15,6 +15,8 @@ export interface RailBasketItem {
   readonly label: string;
   readonly text?: string;
   readonly note?: string;
+  /** Locked delivery version for outcome basket items; never silently replaced by "latest". */
+  readonly deliveryId?: string;
 }
 
 export interface RailMaterialsState {
@@ -62,6 +64,7 @@ export interface RailBasketState {
   readonly items: readonly RailBasketItem[];
   readonly open: boolean;
   readonly sending: boolean;
+  readonly pendingRequestId: string | null;
   readonly lastResult: RailReferenceBasketResult | null;
   readonly error: string | null;
   readonly notice: string | null;
@@ -84,6 +87,12 @@ export interface SidebarRailState {
   readonly inboxLoading: boolean;
   readonly inboxError: string | null;
   readonly inboxScope: RailNoteScope;
+  /** Project-wide inbox summary used for the 4th tab badge (independent of the current list filter). */
+  readonly inboxProject: RailInboxResult | null;
+  readonly inboxProjectLoading: boolean;
+  readonly inboxProjectError: string | null;
+  /** New-inbox hint count: shown on non-inbox tabs, click to jump (never auto-switches). */
+  readonly inboxHint: number | null;
   readonly busyActionId: string | null;
   readonly actionMessage: string | null;
   readonly materials: RailMaterialsState;
@@ -95,7 +104,7 @@ export interface SidebarRailState {
 export function createInitialRailState(): SidebarRailState {
   return {
     sessionUid: null,
-    viewTab: "inbox",
+    viewTab: "materials",
     context: null,
     contextLoading: false,
     contextError: null,
@@ -109,6 +118,10 @@ export function createInitialRailState(): SidebarRailState {
     inboxLoading: false,
     inboxError: null,
     inboxScope: "session",
+    inboxProject: null,
+    inboxProjectLoading: false,
+    inboxProjectError: null,
+    inboxHint: null,
     busyActionId: null,
     actionMessage: null,
     materials: {
@@ -120,6 +133,22 @@ export function createInitialRailState(): SidebarRailState {
       items: [], loading: false, error: null, scope: "session", showDeleted: false,
       dirtyIds: [], conflictIds: [], drafts: {}, savedIds: [], savingIds: [], sendReceipts: {},
     },
-    basket: { items: [], open: false, sending: false, lastResult: null, error: null, notice: null, seatOptions: [] },
+    basket: { items: [], open: false, sending: false, pendingRequestId: null, lastResult: null, error: null, notice: null, seatOptions: [] },
   };
 }
+
+/**
+ * Module-level per-session tab memory: closing/reopening the rail in the same page re-opens the
+ * tab the user last picked for that session; a different session never inherits the previous tab.
+ */
+const rememberedViewTabs = new Map<string, RailViewTab>();
+
+export function rememberedViewTab(sessionUid: string | null): RailViewTab {
+  return (sessionUid ? rememberedViewTabs.get(sessionUid) : undefined) ?? "materials";
+}
+
+export function rememberViewTab(sessionUid: string | null, tab: RailViewTab): void {
+  if (sessionUid) rememberedViewTabs.set(sessionUid, tab);
+}
+
+export function clearRememberedViewTabs(): void { rememberedViewTabs.clear(); }

@@ -103,7 +103,7 @@ function chooseRoute(text: string) {
   const option = screen.getByRole('option', { name: text }) as HTMLOptionElement;
   fill(/位置与执行代理/, option.value);
 }
-afterEach(() => { cleanup(); vi.restoreAllMocks(); });
+afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
 describe('项目跟进 · 总览优先', () => {
   it('默认读取全项目，不自动进入单件预览；展示作品、等待态与受阻原因', async () => {
@@ -256,11 +256,15 @@ describe('作品与常驻追问', () => {
 });
 
 describe('项目侧栏', () => {
-  it('目标直接保存并显示版本，项目资料按当前项目读取', async () => {
+  it('目标直接保存并显示版本，项目资料改为打开资料管理弹窗（不再读旧 Resources）', async () => {
     const client = await mount(); click('项目目标'); fill('目标正文', '制作影集'); click('保存目标');
     await screen.findByText('第 4 版已生效'); expect(client.saveProjectGoal).toHaveBeenCalledWith('p', '制作影集');
-    click('项目资料'); await screen.findByRole('link', { name: 'https://example.org/details' });
-    expect(client.listProjectResources).toHaveBeenCalledWith('p');
+    fireEvent.click(screen.getByRole('button', { name: '关闭' }));
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, status: 200,
+      text: async () => JSON.stringify({ ok: true, data: { items: [], projects: [], members: [], supported: true, sources: [] }, error: null, meta: { ts: '', durationMs: 0 } }) })));
+    click('项目资料'); expect(await screen.findByRole('dialog')).toBeTruthy();
+    expect(screen.getByRole('dialog').textContent).toContain('项目资料');
+    expect(client.listProjectResources).not.toHaveBeenCalled();
   });
   it('位置分组与执行模型联动，切换代理不保留无效模型', async () => {
     await editSession();

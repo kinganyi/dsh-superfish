@@ -78,7 +78,7 @@ export interface RailClient {
   updateNote(noteId: string, input: { baseRevision: number; patch: RailNotePatch }): Promise<RailNoteDto>;
   deleteNote(noteId: string, baseRevision: number): Promise<RailNoteDto>;
   restoreNote(noteId: string): Promise<RailNoteDto>;
-  sendNote(noteId: string, input: { extraText?: string; requestId?: string }): Promise<RailNoteSendResult>;
+  sendNote(noteId: string, input: { extraText?: string; requestId?: string; targetSessionUid?: string }): Promise<RailNoteSendResult>;
   syncNotes(sessionUid: string): Promise<RailNoteSyncSummary>;
   searchMaterials(sessionUid: string, query: { query?: string; kind?: RailMaterialKindFilter; limit?: number }): Promise<RailMaterialSearchResult>;
   getMaterialDetail(materialId: string, sessionUid: string): Promise<RailMaterialDetail>;

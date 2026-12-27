@@ -9,10 +9,12 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { applySidebarRail, SidebarRailView } from "../src/client/sidebar-rail/index.tsx";
 import { createSidebarRailStore } from "../src/client/sidebar-rail/store.ts";
 import { sidebarRailCss } from "../src/client/sidebar-rail/styles.ts";
+import { clearRememberedViewTabs } from "../src/client/sidebar-rail/state.ts";
+import { getLibraryStore, resetLibraryStores } from "../src/client/library-core/store.ts";
 import type { RailClient } from "../src/client/sidebar-rail/client.ts";
 import type { RailContextDto, RailNoteDto } from "../src/shared/sidebar-rail-contract.ts";
 
-afterEach(cleanup);
+afterEach(() => { cleanup(); clearRememberedViewTabs(); resetLibraryStores(); });
 const TS = "2026-12-26T10:00:00.000Z";
 const context: RailContextDto = {
   sessionUid: "s1", hostSessionId: "h1", sessionTitle: "会话一", projectId: "p1", projectName: "项目一",
@@ -43,6 +45,12 @@ function mocks() {
 }
 async function setup(over: Record<string, unknown> = {}) {
   const m = { ...mocks(), ...over } as ReturnType<typeof mocks>;
+  resetLibraryStores();
+  getLibraryStore("p1", { client: {
+    snapshot: vi.fn(async () => ({ items: [], projects: [], members: [], supported: true, sources: [] })),
+    mutate: vi.fn(async () => ({ saved: true as const, id: "x" })), source: vi.fn(async () => ({ title: "", text: "", truncated: false })),
+    authorizeForSession: vi.fn(async () => ({ ok: true, message: "已授权本会话使用该凭据。", credentialExposed: false as const })),
+  } as never });
   const store = createSidebarRailStore(m as unknown as RailClient, { uuid: () => "req-1" });
   await store.setSessionUid("s1");
   return { m, store };
@@ -79,11 +87,11 @@ describe("SidebarRailView 分段与角标", () => {
     render(<SidebarRailView store={store} />);
     const inboxTab = tab("待办");
     expect(inboxTab.textContent).toContain("3");
-    expect(inboxTab.getAttribute("aria-pressed")).toBe("true");
-    expect(screen.getByLabelText("待办分段")).toBeTruthy();
-    fireEvent.click(tab("资料"));
-    expect(screen.getByLabelText("资料分段")).toBeTruthy();
     expect(tab("资料").getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByLabelText("资料分段")).toBeTruthy();
+    fireEvent.click(tab("待办"));
+    expect(screen.getByLabelText("待办分段")).toBeTruthy();
+    expect(tab("待办").getAttribute("aria-pressed")).toBe("true");
     fireEvent.click(tab("成果"));
     expect(screen.getByLabelText("成果分段")).toBeTruthy();
     fireEvent.click(tab("便签"));
@@ -105,6 +113,7 @@ describe("便签分段", () => {
     render(<SidebarRailView store={store} />);
     fireEvent.click(tab("便签"));
     const card = screen.getByLabelText("便签-n1");
+    fireEvent.click(card.querySelector(".sfr-note-summary")!);
     const textarea = within(card).getByLabelText("便签正文-n1") as HTMLTextAreaElement;
     fireEvent.change(textarea, { target: { value: "改过的" } });
     expect(store.getState().notes.dirtyIds).toContain("n1");
@@ -112,10 +121,10 @@ describe("便签分段", () => {
     fireEvent.click(within(card).getByRole("button", { name: "保存" }));
     await waitFor(() => expect(m.updateNote).toHaveBeenCalledWith("n1", { baseRevision: 1, patch: { body: "改过的" } }));
     expect(store.getState().notes.items[0].baseRevision).toBe(2);
-    fireEvent.click(within(card).getByRole("button", { name: "发到本会话" }));
+    fireEvent.click(within(card).getByRole("button", { name: "发回来源会话" }));
     await waitFor(() => expect(m.sendNote).toHaveBeenCalled());
-    expect((await screen.findAllByText("已投递到会话队列")).length).toBeGreaterThan(0);
-    fireEvent.click(within(card).getByRole("button", { name: "允许伙伴参考" }));
+    expect((await screen.findAllByText(/已投递到会话队列/)).length).toBeGreaterThan(0);
+    fireEvent.click(within(card).getByRole("checkbox", { name: "允许本会话伙伴参考" }));
     await waitFor(() => expect(m.updateNote).toHaveBeenLastCalledWith("n1", { baseRevision: 2, patch: { shareWithBot: true } }));
     m.listNotes.mockResolvedValue({ items: [note({ deletedAt: TS })], total: 1 });
     fireEvent.click(screen.getByLabelText("已删除"));
@@ -132,6 +141,7 @@ describe("便签分段", () => {
     render(<SidebarRailView store={store} />);
     fireEvent.click(tab("便签"));
     const card = screen.getByLabelText("便签-n1");
+    fireEvent.click(card.querySelector(".sfr-note-summary")!);
     fireEvent.change(within(card).getByLabelText("便签正文-n1"), { target: { value: "超长内容" } });
     fireEvent.click(within(card).getByRole("button", { name: "保存" }));
     expect(await screen.findByText("已保存到便签，但同步到项目资料未完成")).toBeTruthy();
@@ -141,21 +151,36 @@ describe("便签分段", () => {
 
 describe("资料分段", () => {
   it("凭据项显示授权按钮且不显示密码明文；点授权调接口显示 message；非凭据点加入引用篮进列表", async () => {
-    const credential = { id: "c1", kind: "credential", title: "数据库口令", location: "保险柜", notePreview: "", environment: "生产", state: "active", projectId: "p1", isCredential: true, canQuote: false };
-    const document = { id: "m1", kind: "document", title: "项目规范", location: "资料库", notePreview: "规范预览", environment: "", state: "active", projectId: "p1", isCredential: false, canQuote: true };
-    const { m, store } = await setup({ searchMaterials: vi.fn(async () => ({ items: [credential, document], total: 2, limit: 30, query: "", kind: "all" })) });
+    const base = { version: 1, account: "", note: "", links: [], source: "owner", sessionId: null, botId: null, updatedAt: TS };
+    const snapshot = { projects: [], members: [], supported: true, sources: [], items: [
+      { ...base, id: "c1", kind: "credential", title: "数据库口令", location: "保险柜", environment: "生产", state: "active" },
+      { ...base, id: "m1", kind: "document", title: "项目规范", location: "资料库", note: "规范预览", environment: "", state: "active" },
+    ] };
+    const lib = {
+      snapshot: vi.fn(async () => snapshot), mutate: vi.fn(async () => ({ saved: true as const, id: "x" })),
+      source: vi.fn(async () => ({ title: "项目规范", text: "规范正文", truncated: false })),
+      authorizeForSession: vi.fn(async () => ({ ok: true, message: "已授权本会话使用该凭据。", credentialExposed: false as const })),
+    };
+    const m = mocks();
+    resetLibraryStores(); getLibraryStore("p1", { client: lib as never });
+    const store = createSidebarRailStore(m as unknown as RailClient, { uuid: () => "req-1" });
+    await store.setSessionUid("s1");
     render(<SidebarRailView store={store} />);
     fireEvent.click(tab("资料"));
     await screen.findByText("数据库口令");
     const credCard = screen.getByLabelText("资料-c1");
+    fireEvent.click(credCard.querySelector(".sfr-material-head")!);
     expect(within(credCard).getByRole("button", { name: "授权本会话使用" })).toBeTruthy();
     expect(screen.queryByText(/密码|secret|口令明文/)).toBeNull();
     fireEvent.click(within(credCard).getByRole("button", { name: "授权本会话使用" }));
-    await waitFor(() => expect(m.authorizeMaterial).toHaveBeenCalledWith("c1", { sessionUid: "s1", scope: "session" }));
-    expect(await screen.findByText("已授权本会话使用")).toBeTruthy();
-    fireEvent.click(within(screen.getByLabelText("资料-m1")).getByRole("button", { name: "加入引用篮" }));
+    await waitFor(() => expect(lib.authorizeForSession).toHaveBeenCalledWith("c1", "s1"));
+    expect(await screen.findByText("已授权本会话使用该凭据。")).toBeTruthy();
+    const docCard = screen.getByLabelText("资料-m1");
+    fireEvent.click(docCard.querySelector(".sfr-material-head")!);
+    await waitFor(() => expect(lib.source).toHaveBeenCalledWith("m1"));
+    fireEvent.click(within(docCard).getByRole("button", { name: "加入引用篮" }));
     expect(store.getState().basket.items).toHaveLength(1);
-    expect(within(screen.getByLabelText("引用篮")).getByText("项目规范")).toBeTruthy();
+    expect(screen.getByLabelText("引用篮")).toBeTruthy();
   });
 });
 
@@ -165,15 +190,17 @@ describe("待办分段", () => {
       kind: "approval" as const, id: "ap1", approvalId: "ap1", subjectKind: "deliverable", subjectId: "d1",
       title: "批准发布周报", note: "请确认", requestedBy: "小鲸", requestedAt: TS,
     };
-    let n = 0;
-    const listInbox = vi.fn(async () => n++ === 0
-      ? { items: [approval], pendingCount: 1, notes: [] }
-      : { items: [], pendingCount: 0, notes: [] });
+    let approved = false;
+    const listInbox = vi.fn(async () => approved
+      ? { items: [], pendingCount: 0, notes: [] }
+      : { items: [approval], pendingCount: 1, notes: [] });
     const { m, store } = await setup({ listInbox });
+    m.decideApproval.mockImplementation(async () => { approved = true; return { approvalId: "ap1", decision: "approved" as const, scope: "once" as const }; });
     render(<SidebarRailView store={store} />);
     expect(tab("待办").textContent).toContain("1");
-    fireEvent.click(screen.getByRole("button", { name: "仅本次批准" }));
-    await waitFor(() => expect(m.decideApproval).toHaveBeenCalledWith("ap1", { decision: "approved", scope: "once" }));
+    fireEvent.click(tab("待办"));
+    fireEvent.click(screen.getByRole("button", { name: "批准此单" }));
+    await waitFor(() => expect(m.decideApproval).toHaveBeenCalledWith("ap1", { decision: "approved" }));
     await waitFor(() => expect(store.getState().context?.pendingCount).toBe(0));
   });
 });
@@ -261,7 +288,9 @@ describe("发送状态与跨段引用篮（Y2/Y3）", () => {
     const { store } = await setup({ listNotes: vi.fn(async () => ({ items: [failed, queued], total: 2 })) });
     render(<SidebarRailView store={store} />);
     fireEvent.click(tab("便签"));
+    fireEvent.click(screen.getByLabelText("便签-n1").querySelector(".sfr-note-summary")!);
     expect(await screen.findByText(/发送失败（可重试）/)).toBeTruthy();
+    fireEvent.click(screen.getByLabelText("便签-n2").querySelector(".sfr-note-summary")!);
     expect(screen.getByText(/已提交排队中/)).toBeTruthy();
   });
 
@@ -270,6 +299,7 @@ describe("发送状态与跨段引用篮（Y2/Y3）", () => {
     const { m, store } = await setup({ listNotes: vi.fn(async () => ({ items: [n], total: 1 })) });
     render(<SidebarRailView store={store} />);
     fireEvent.click(tab("便签"));
+    fireEvent.click(screen.getByLabelText("便签-note_test_1").querySelector(".sfr-note-summary")!);
     fireEvent.click(within(screen.getByLabelText("便签-note_test_1")).getByRole("button", { name: "加入引用篮" }));
     expect(store.getState().basket.items[0]).toMatchObject({ kind: "note", refId: "note_test_1" });
     fireEvent.click(screen.getByRole("button", { name: "确认投递" }));
@@ -285,12 +315,13 @@ describe("发送状态与跨段引用篮（Y2/Y3）", () => {
     render(<SidebarRailView store={store} />);
     fireEvent.click(tab("成果"));
     const card = await screen.findByLabelText("成果-out_test_1");
+    fireEvent.click(card.querySelector(".sfr-outcome-row")!);
     fireEvent.click(within(card).getByRole("button", { name: "加入引用篮" }));
-    expect(store.getState().basket.items[0]).toMatchObject({ kind: "outcome", refId: "out_test_1" });
+    expect(store.getState().basket.items[0]).toMatchObject({ kind: "outcome", refId: "out_test_1", deliveryId: "od_test_1" });
     fireEvent.click(screen.getByRole("button", { name: "确认投递" }));
     await waitFor(() => expect(m.deliverBasket).toHaveBeenCalledTimes(1));
-    const sent = m.deliverBasket.mock.calls[0]?.[0] as { items: Array<{ kind: string; refId?: string }> };
-    expect(sent.items).toEqual(expect.arrayContaining([expect.objectContaining({ kind: "outcome", refId: "out_test_1" })]));
+    const sent = m.deliverBasket.mock.calls[0]?.[0] as { items: Array<{ kind: string; refId?: string; deliveryId?: string }> };
+    expect(sent.items).toEqual(expect.arrayContaining([expect.objectContaining({ kind: "outcome", refId: "out_test_1", deliveryId: "od_test_1" })]));
     expect(sent.items[0]?.refId).not.toBe("od_test_1");
   });
 });
@@ -300,7 +331,7 @@ describe("样式字号", () => {
     const sizes = [...sidebarRailCss.matchAll(/font-size\s*:\s*(\d+)px/g)].map(match => Number(match[1]));
     expect(sizes.length).toBeGreaterThan(8);
     expect(Math.min(...sizes)).toBeGreaterThanOrEqual(15);
-    const files = ["view.tsx", "tabs-inbox-materials.tsx", "tabs-outcomes.tsx", "notes-pane.tsx", "basket.tsx", "index.tsx"];
+    const files = ["view.tsx", "tabs-inbox-materials.tsx", "tabs-outcomes.tsx", "notes-pane.tsx", "basket.tsx", "index.tsx", "materials-workbench.tsx"];
     const here = dirname(fileURLToPath(import.meta.url));
     for (const file of files) {
       const text = readFileSync(join(here, "..", "src", "client", "sidebar-rail", file), "utf8");

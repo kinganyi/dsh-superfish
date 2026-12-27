@@ -5,6 +5,8 @@ import { Follow, type FollowMemory } from './follow.tsx';
 import { Overview } from './overview.tsx';
 import { panels, type Panel } from './panels.tsx';
 import { projectStyles } from './styles.ts';
+import { SfDialog } from '../../components/ui/SfDialog.tsx';
+import { LibraryManagerModal } from '../../library-core/LibraryManagerModal.tsx';
 
 interface Projects {
   client: StageN1ProjectPageProps['client'];
@@ -86,6 +88,7 @@ function Project({ projects }: { projects: Projects }) {
   }, '项目');
   const bots = useLoad(() => id ? client.listBots() : Promise.resolve([]), '伙伴');
   const [panel, setPanel] = useState<Panel>();
+  const [libraryOpen, setLibraryOpen] = useState(false);
   const [switching, setSwitching] = useState(false);
   const [rename, setRename] = useState<string>();
   const [outcomeId, setOutcomeId] = useState<string>();
@@ -140,9 +143,11 @@ function Project({ projects }: { projects: Projects }) {
         }}>切换项目<Icon name="down" /></button>
         {switching && <Switcher {...projects} select={next => { setSwitching(false); projects.select(next); }} />}
       </div>
-      {data && <nav aria-label="项目工具">{(Object.keys(panels) as Panel[]).map(name => <button key={name}
-        className="pf-quiet" disabled={busy} aria-expanded={panel === name} onClick={e => {
-          activePanel.current = e.currentTarget; setSwitching(false); setPanel(panel === name ? undefined : name);
+      {data && <nav aria-label="项目工具">{(['项目目标', '项目资料', '项目会话', '催收与设置'] as const).map(name => <button key={name}
+        className="pf-quiet" disabled={busy} aria-expanded={name === '项目资料' ? libraryOpen : panel === name} onClick={e => {
+          activePanel.current = e.currentTarget; setSwitching(false);
+          if (name === '项目资料') setLibraryOpen(v => !v);
+          else setPanel(panel === name ? undefined : name);
         }}>
         {name === '项目会话' ? <Avatars team={data.sessions} bots={bots.value} /> :
           <Icon name={name === '项目目标' ? 'goal' : name === '项目资料' ? 'folder' : 'settings'} />}{name}
@@ -161,11 +166,13 @@ function Project({ projects }: { projects: Projects }) {
           bind={() => setPanel('项目会话')} back={() => {
             setOutcomeId(undefined); setPanel(undefined); requestAnimationFrame(() => lastCard.current?.focus({ preventScroll: true }));
           }} />}
-        {PanelBody && <aside className="pf-drawer" aria-label={panel}>
-          <div className="pf-row"><h2 className="pf-grow">{panel}</h2><button autoFocus className="pf-quiet" disabled={busy} onClick={closePanel} aria-label="关闭面板"><Icon name="close" /></button></div>
-          <div className="pf-drawer-body"><PanelBody {...workspace} bots={bots} /></div>
-        </aside>}
       </>}
+    {libraryOpen && data && <LibraryManagerModal open projectId={data.project.id} projectName={data.project.name}
+      onClose={() => setLibraryOpen(false)} />}
+    {panel && workspace && PanelBody && <SfDialog open title={panel} width={panel === '催收与设置' ? 640 : 860}
+      onClose={closePanel} dismissOnBackdrop={false} panelStyle={{ maxHeight: 'min(860px, 88vh)' }}>
+      <div className="pf-dialog-body"><PanelBody {...workspace} bots={bots} /></div>
+    </SfDialog>}
   </section>;
 }
 
