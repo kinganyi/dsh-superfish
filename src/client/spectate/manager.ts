@@ -16,6 +16,7 @@ import {
   initialSpectateRevealStart,
   projectSpectateWindow,
 } from './reducer.ts';
+import { clampSpectateSize } from './size-prefs.ts';
 import type {
   SpectateBlock,
   SpectateBindingLike,
@@ -1007,6 +1008,16 @@ export class SpectateManager {
     const height = record.state.collapsed ? SPECTATE_COLLAPSED_HEIGHT : record.state.height;
     const next = this.clampPosition(x, y, width, height);
     this.update(record, { x: next.x, y: next.y });
+  }
+
+  /** 用户拖拽外框松手：夹紧到安全尺寸并把外框收回视口内，单次 update + emit。 */
+  resize(sessionId: string, width: number, height: number): void {
+    const record = this.records.get(sessionId);
+    if (!record) return;
+    const view = this.viewport();
+    const next = clampSpectateSize(width, height, view.width, view.height);
+    const pos = this.clampPosition(record.state.x, record.state.y, next.width, next.height);
+    this.update(record, { width: next.width, height: next.height, x: pos.x, y: pos.y });
   }
 
   bringToFront(sessionId: string): void {
