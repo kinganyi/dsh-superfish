@@ -14,6 +14,16 @@ export class DirectoryCommit {
     this.service = new IngestBatchService(this.ledger, { ...ports, requireVaultMeta: true });
   }
 
+  /** Reconcile durable intents BEFORE releasing an orphaned committing reservation, then release it. */
+  private async recoverInterrupted(runId: string): Promise<void> {
+    let state: ReturnType<IngestBatchLedger["getReview"]>["run"];
+    try { state = this.ledger.getReview(runId).run; } catch { return; }
+    if (state.status === "committing" && !this.service.hasActiveCommit(runId)) {
+      await this.service.recoverStaleCommit(runId);
+      this.ledger.releaseStaleCommit(runId, state.commitBatchToken ?? undefined);
+    }
+  }
+
   private prepare(row: IngestRunRow, actor: OwnerAttribution4) {
     const runId = row.run_id;
     const notes: IngestNotePreview[] = JSON.parse(row.notes_json);
@@ -53,6 +63,7 @@ export class DirectoryCommit {
   async confirm(row: IngestRunRow, docs: readonly string[], memories: readonly string[], actor: OwnerAttribution4) {
     const runId = row.run_id;
     if (!["ready_for_confirm", "completed"].includes(row.status)) throw new OnboardingError("INGEST_RUN_NOT_READY", "暂时不能确认入库。", 409);
+    await this.recoverInterrupted(runId);
     const { pending, stale, ids, token } = inImmediateTx(this.db, () => {
       const review = this.prepare(row, actor);
       const stale = new Set<string>();
@@ -88,17 +99,16 @@ export class DirectoryCommit {
     const importBatchId = String(live[0]?.batch_token ?? row.import_batch_id ?? token);
     const skippedStaleIds = [...stale].sort();
     const metaFailedRefIds = result && "metaFailedRefIds" in result ? result.metaFailedRefIds : [];
-    if (row.status !== "completed" && (!pending || row.import_batch_id)) {
+    if (row.status !== "completed") {
       const material = this.ledger.getReview(runId).material;
       for (const ref of live.filter(r => r.kind === "material")) {
-        if (pending && ref.batch_token === token) continue;
         const source = material.find(c => c.candidateId === ref.candidate_id)!;
         const id = String(ref.committed_ref_id);
         try {
           if (this.ports.vaultMeta?.prefill({ kind: "material", committedRefId: id, candidateId: source.candidateId,
             contentSha256: String(ref.content_sha256) }, source)) continue;
         } catch { /* retry metadata only */ }
-        metaFailedRefIds.push(id);
+        if (!metaFailedRefIds.includes(id)) metaFailedRefIds.push(id);
       }
     }
     const ok = (!result || result.ok) && !metaFailedRefIds.length;
@@ -116,6 +126,7 @@ export class DirectoryCommit {
     return this.db.prepare("SELECT * FROM sf_ingest_commit_ledger WHERE run_id=? AND revoked_at IS NULL ORDER BY id").all(runId);
   }
   async rollback(runId: string, actor: OwnerAttribution4) {
+    await this.recoverInterrupted(runId);
     const runState = this.ledger.getReview(runId).run;
     if (runState.status === "committing" && !this.service.hasActiveCommit(runId)) {
       this.ledger.releaseStaleCommit(runId, runState.commitBatchToken ?? undefined);
