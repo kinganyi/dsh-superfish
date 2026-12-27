@@ -20,6 +20,12 @@ export const sourceLabels = { vault: "知识库", memory: "AI 记忆库", projec
 export const stateLabels = { active: "在用", pending: "待确认", archived: "已归档", ignored: "已忽略" };
 export const originLabels = { owner: "本人", session: "会话", agent: "BOT" };
 
+/** 会话便签 = a note item synced from a session note (rail-note-library writes this environment). */
+export function isSessionNote(item: Pick<LibraryItem, "kind" | "environment">): boolean {
+  return item.kind === "note" && item.environment === "会话便签";
+}
+export const notePartition = isSessionNote;
+
 export function referenceDraft(source: LibrarySource): LibraryDraft {
   const kind = source.kind === "vault" || source.kind === "memory" || source.kind === "project" ? "document" : source.kind;
   return {
