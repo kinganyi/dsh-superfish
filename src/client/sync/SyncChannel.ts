@@ -258,6 +258,10 @@ export class SyncChannel {
     return this.#cursor;
   }
 
+  getCursor(): number {
+    return this.#cursor;
+  }
+
   isRunning(): boolean {
     return this.#running;
   }
