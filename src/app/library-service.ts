@@ -168,18 +168,79 @@ export class LibraryService {
   }
 
   /** Resolve the current body by trusted source id, never by a client-supplied file path. */
-  sourceText(id: string) {
+  sourceText(id: string, options?: { forBotDelivery?: boolean; targetSessionUid?: string }) {
     const record = this.store.get(id);
     check(record?.item.ref && record.item.links.length === 1);
     const ref = record.item.ref;
-    const source = this.sources(this.project(record.item.links[0].projectId))
-      .find(s => s.kind === ref.kind && s.id === ref.id);
+    const projectId = record.item.links[0].projectId;
+    const delivery = options?.forBotDelivery === true;
+    let who: Principal | null = null;
+    if (delivery) {
+      check(typeof options?.targetSessionUid === "string" && options.targetSessionUid.length > 0, "缺少目标会话。");
+      const session = this.storage.getSessionByUid(options.targetSessionUid);
+      who = session ? this.forSession(session.sessionId) : null;
+      check(who && who.projectId === projectId && who.uid === options.targetSessionUid, "目标会话没有该项目的有效成员身份。");
+      check(this.allowed(record, who) && !this.blocked(who, "read", record.item.kind === "credential"), "该会话无权读取这份资料。");
+    }
+    const resolveSource = () => {
+      const found = this.sources(this.project(projectId)).find(s => s.kind === ref.kind && s.id === ref.id);
+      if (delivery) {
+        check(found && found.visible === true, "资料来源已对 AI 隐藏，不能投递给会话。");
+        check(record.stamp !== null && record.stamp === stamp(found), "资料来源已变更，请刷新后重试。");
+      }
+      return found;
+    };
+    let source = resolveSource();
     check(source, "来源已移除，请刷新资料。");
-    const text = ref.kind === "vault" ? this.storage.getVaultDocDetail(ref.id)?.body
-      : ref.kind === "memory" ? this.storage.getMemoryDetail(ref.id)?.body
-      : ref.kind === "project" && source.docId ? this.storage.readDocContent(source.docId)?.content : undefined;
+    let text: string | undefined;
+    try {
+      text = ref.kind === "vault" ? this.storage.getVaultDocDetail(ref.id)?.body
+        : ref.kind === "memory" ? this.storage.getMemoryDetail(ref.id)?.body
+        : ref.kind === "project" && source.docId ? this.storage.readDocContent(source.docId)?.content : undefined;
+    } catch { text = undefined; }
     check(text !== undefined, "无法读取来源。");
+    if (delivery) {
+      const fresh = this.store.get(id);
+      check(fresh && fresh.item.version === record.item.version && fresh.stamp === record.stamp
+        && fresh.item.ref?.kind === ref.kind && fresh.item.ref?.id === ref.id, "资料来源已变更，请刷新后重试。");
+      const again = resolveSource();
+      check(again && again.visible === true && record.stamp === stamp(again), "资料来源已变更，请刷新后重试。");
+      source = again;
+    }
     return { title: source.title, text: text.slice(0, 64000), truncated: text.length > 64000 };
+  }
+
+  /**
+   * Append one valid member to the credential readers without rebuilding the list.
+   * Existing readers (including offline members and author marks) stay byte-identical, and a
+   * project-shared link is never narrowed back to a reader list.
+   */
+  async grantForSessionAdditive(projectId: string, id: string, version: number,
+    member: { sessionUid: string; botId: string; membershipId: string }): Promise<{ saved: true; id: string }> {
+    check(typeof projectId === "string" && !!projectId && typeof id === "string" && !!id);
+    check(Number.isInteger(version) && version >= 1, stale);
+    check(member && typeof member === "object" && typeof member.sessionUid === "string" && !!member.sessionUid
+      && typeof member.botId === "string" && !!member.botId && typeof member.membershipId === "string" && !!member.membershipId);
+    return this.store.transaction(() => {
+      const record = this.store.get(id);
+      check(record && record.item.version === version, stale);
+      const p = this.project(projectId);
+      const link = record.item.links.find(l => l.projectId === p.projectId);
+      check(link && record.item.state === "active", "该资料当前不可授权。");
+      check(record.item.kind === "credential", "只有凭据可以指定可访问的会话。");
+      const session = this.storage.getSessionByUid(member.sessionUid);
+      const active = session ? this.forSession(session.sessionId) : null;
+      check(active && active.projectId === p.projectId && active.uid === member.sessionUid
+        && active.botId === member.botId && active.membershipId === member.membershipId,
+        "成员或会话已变更，请刷新后重新选择。");
+      check(!this.blocked(active, "read", true), "拒绝策略拦截了该会话读取此凭据。");
+      if (link.shared === true || link.readers.some(r => sameReader(r, member))) return { saved: true as const, id };
+      link.readers = [...link.readers, { sessionUid: member.sessionUid, botId: member.botId, membershipId: member.membershipId }];
+      record.item.version++;
+      record.item.updatedAt = new Date().toISOString();
+      this.store.save(record, "grant", "owner");
+      return { saved: true as const, id };
+    });
   }
 
   pending(projectId: string) {
@@ -469,10 +530,15 @@ export class LibraryService {
           check(credential, "只有凭据可以指定可访问的会话。");
           const members = this.members(p.projectId);
           check(m.readers.length <= members.length);
+          const priorReaders = link.readers;
           link.readers = m.readers.map(reader => {
             const member = reader && members.find(x => sameReader(reader, x));
             check(member, "成员或会话已变更，请刷新后重新选择。");
-            return { sessionUid: member.sessionUid, membershipId: member.membershipId, botId: member.botId };
+            // The server-stored author mark is the only source of authorship: a client-supplied
+            // `author` field is never trusted, and the marker survives a rebuild by full identity.
+            const storedAuthor = priorReaders.some(r => r.author === true && sameReader(r, member));
+            return { sessionUid: member.sessionUid, membershipId: member.membershipId, botId: member.botId,
+              ...(storedAuthor ? { author: true } : {}) };
           });
           link.shared = false;
           break;
