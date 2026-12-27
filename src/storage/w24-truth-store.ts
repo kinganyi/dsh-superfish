@@ -503,6 +503,21 @@ export class W24TruthStore {
     }));
   }
 
+  /** 只读：按 object_kind 与（可选）lifecycle_state 列出对象记录（对账用，无 LIMIT）。 */
+  listObjectsByKinds(kinds: readonly string[], states?: readonly W24TruthLifecycleState[]): TruthObjectRecord[] {
+    if (kinds.length === 0) return [];
+    const kindMarks = kinds.map(() => "?").join(", ");
+    const stateClause = states && states.length > 0 ? ` AND lifecycle_state IN (${states.map(() => "?").join(", ")})` : "";
+    const rows = this.db
+      .prepare(
+        `SELECT id, object_kind, canonical_key, lifecycle_state, current_version, created_at, updated_at
+         FROM truth_objects WHERE object_kind IN (${kindMarks})${stateClause}
+         ORDER BY created_at ASC, id ASC`,
+      )
+      .all(...kinds, ...(states ?? [])) as Row[];
+    return rows.map(objectFromRow);
+  }
+
   /** 统计（供路由/诊断只读）。 */
   countByLifecycle(): Record<string, number> {
     const rows = this.db.prepare("SELECT lifecycle_state AS s, COUNT(*) AS n FROM truth_objects GROUP BY lifecycle_state").all() as Row[];
