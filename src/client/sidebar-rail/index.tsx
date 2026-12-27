@@ -216,5 +216,5 @@ export { createSidebarRailStore } from "./store.ts";
 export type { SidebarRailStore, SidebarRailStoreOptions } from "./store-types.ts";
 export { createInitialRailState } from "./state.ts";
 export type { SidebarRailState, RailViewTab, RailBasketItem, RailMaterialsState, RailOutcomesState, RailNotesState, RailBasketState, RailSnapshotState } from "./state.ts";
-export { SidebarRailView, PartnerCard } from "./view.tsx";
+export { SidebarRailView } from "./view.tsx";
 export { sidebarRailCss, ensureSidebarRailStyle } from "./styles.ts";

@@ -44,10 +44,27 @@ export function createNotesActions(deps: NotesActionDeps): SidebarRailNotesActio
     }
   }
 
-  /** Explicit user reload ("加载最新版本") discards local drafts/conflicts and re-reads from server. */
-  async function reloadNotes(): Promise<void> {
-    set({ notes: { ...state().notes, drafts: {}, dirtyIds: [], conflictIds: [], savedIds: [] } });
+  /**
+   * Conflict reload: with a noteId only that one conflicted note gets the server copy;
+   * every other note's unsaved local draft survives the reload (and a failed reload keeps all drafts).
+   */
+  async function reloadNotes(noteId?: string): Promise<void> {
+    if (!noteId) {
+      set({ notes: { ...state().notes, drafts: {}, dirtyIds: [], conflictIds: [], savedIds: [] } });
+      await loadNotes();
+      return;
+    }
     await loadNotes();
+    const after = state().notes;
+    if (after.error) return;
+    const drafts = { ...after.drafts };
+    delete drafts[noteId];
+    set({ notes: {
+      ...after, drafts,
+      dirtyIds: after.dirtyIds.filter(id => id !== noteId),
+      conflictIds: after.conflictIds.filter(id => id !== noteId),
+      savedIds: after.savedIds.filter(id => id !== noteId),
+    } });
   }
 
   async function setNotesScope(scope: RailNoteScope): Promise<void> {
@@ -179,14 +196,23 @@ export function createNotesActions(deps: NotesActionDeps): SidebarRailNotesActio
     }
   }
 
-  async function sendNote(noteId: string): Promise<void> {
+  async function sendNote(noteId: string, targetSessionUid?: string): Promise<void> {
     const uid = state().sessionUid;
     if (!uid || sendInFlight.has(noteId)) return;
+    // Unsaved edits must be saved first; a failed save stops the send and says so.
+    if (state().notes.dirtyIds.includes(noteId) || state().notes.drafts[noteId]) {
+      await saveNote(noteId);
+      const after = state().notes;
+      if (after.dirtyIds.includes(noteId) || after.conflictIds.includes(noteId)) {
+        set({ notes: { ...after, error: after.error ?? "便签保存失败，未发送；请先解决后再发" } });
+        return;
+      }
+    }
     sendInFlight.add(noteId);
     const key = `notesSend:${noteId}`;
     const t = epochs.begin(key);
     try {
-      const result = await client.sendNote(noteId, { requestId: uuid() });
+      const result = await client.sendNote(noteId, { requestId: uuid(), ...(targetSessionUid ? { targetSessionUid } : {}) });
       if (!epochs.alive(key, t) || state().sessionUid !== uid) return;
       const notes = state().notes;
       // Only update send receipt fields; never replace baseRevision/body of a dirty or conflicted local note.
