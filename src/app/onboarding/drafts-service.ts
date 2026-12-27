@@ -40,7 +40,7 @@ function rowToDraft(row: DraftRow): OnboardingDraft {
   };
 }
 
-import { createRealDrafts, commitRealDrafts, rollbackRealDrafts, type OnboardingProjectPort } from "./project-port.ts";
+import { createRealDrafts, commitRealDrafts, rollbackRealDrafts, type OnboardingProjectPort, type ProjectReceipt } from "./project-port.ts";
 
 export interface OnboardingDraftServiceOptions {
   readonly projectPort?: OnboardingProjectPort;
@@ -178,7 +178,7 @@ export class OnboardingDraftService {
   }
 
   commit(input: { runId: string; selectedDraftIds: readonly string[]; attribution: OwnerAttribution4 }): {
-    batchId: string; createdProjects: Array<{ projectKey: string; title: string; streamCount: number; sessionCount: number }>;
+    batchId: string; createdProjects: ProjectReceipt[];
     message: string; proposedByKind: string; skippedStaleIds?: string[];
   } {
     const run = this.requireRun(input.runId);
@@ -261,7 +261,7 @@ export class OnboardingDraftService {
 
   rollback(batchId: string, attribution: OwnerAttribution4, verifiedConfirmation = false): {
     rolledBack: true; removedCount: number; skippedEditedItems: Array<{ label: string; reason: string }>;
-    removedWorklineCount: number; removedSessionCount: number;
+    removedWorklineCount: number; removedSessionCount: number; detachedCredentialCount?: number; notices?: string[];
   } {
     const batch = this.db.prepare("SELECT * FROM sf_ob3_commit_batches WHERE batch_id = ?").get(batchId);
     if (!batch) throw new OnboardingError("ONBOARDING_BATCH_NOT_FOUND", "找不到这批创建记录。", 404);
