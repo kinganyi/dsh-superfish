@@ -307,3 +307,35 @@ describe('SpectateManager.resize', () => {
     manager.disposeAll();
   });
 });
+
+describe('edge resize drag outside-click protection window', () => {
+  it('keeps window open for click right after resize drag and closes on genuine outside click after quiet period', async () => {
+    const fake = makeFake([user('消息一')]);
+    const manager = new SpectateManager({ sessions: { retain: () => fake.ref } as unknown as SpectateSessionsLike });
+    let nowVal = 1_000_000;
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => nowVal);
+    try {
+      render(<SpectateOverlayHost manager={manager} />);
+      await openWindow(manager);
+      const handle = document.querySelector('[data-spectate-resize="se"]') as HTMLElement;
+      fireEvent.pointerDown(handle, { pointerId: 7, clientX: 400, clientY: 400 });
+      fireEvent.pointerMove(handle, { pointerId: 7, clientX: 460, clientY: 440 });
+      fireEvent.pointerUp(handle, { pointerId: 7, clientX: 460, clientY: 440 });
+      expect(windowElement()).toBeTruthy();
+
+      // Immediately after drag end (within 250ms), even a redirected click on document.body must NOT close windows
+      nowVal += 50;
+      fireEvent.click(document.body);
+      expect(windowElement()).toBeTruthy();
+
+      // After quiet period (>250ms without resize activity), genuine outside click closes windows normally
+      nowVal += 300;
+      fireEvent.click(document.body);
+      expect(document.querySelector('[data-spectate-window]')).toBeNull();
+    } finally {
+      nowSpy.mockRestore();
+      manager.disposeAll();
+    }
+  });
+});
+

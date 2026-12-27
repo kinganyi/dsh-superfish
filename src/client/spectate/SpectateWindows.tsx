@@ -413,6 +413,7 @@ export function SpectateWindow({ manager, windowState: w, index = 0, userSize, o
   const hasCustomSize = activeUserSize !== null || liveRect !== null;
 
   const handleResizePointerDown = (edge: SpectateResizeEdge, event: ReactPointerEvent<HTMLDivElement>): void => {
+    lastSpectateResizeActivityAt = Date.now();
     event.stopPropagation();
     event.preventDefault();
     const rect = rootRef.current?.getBoundingClientRect();
@@ -473,6 +474,7 @@ export function SpectateWindow({ manager, windowState: w, index = 0, userSize, o
   const finishResizeDrag = (event?: ReactPointerEvent<HTMLDivElement>): void => {
     const drag = dragRef.current;
     if (!drag) return;
+    lastSpectateResizeActivityAt = Date.now();
     dragRef.current = null;
     const finalWidth = drag.curWidth;
     const finalHeight = drag.curHeight;
@@ -488,15 +490,9 @@ export function SpectateWindow({ manager, windowState: w, index = 0, userSize, o
     writeSpectateUserSize({ width: finalWidth, height: finalHeight });
     reportUserSize({ width: finalWidth, height: finalHeight });
     setLiveRect(null);
-    try {
-      const target = event?.currentTarget;
-      const pointerId = event?.pointerId;
-      if (target && pointerId !== undefined && target.hasPointerCapture?.(pointerId)) {
-        target.releasePointerCapture(pointerId);
-      }
-    } catch {
-      // pointer capture already gone: nothing to release.
-    }
+    // Let the browser implicitly release pointer capture after pointerup:
+    // manually releasing inside pointerup retargets the subsequent click to document,
+    // which the outside-click guard would misread as an outside click and close all windows.
   };
 
   const handleResizeDoubleClick = (event: ReactMouseEvent<HTMLDivElement>): void => {
@@ -590,6 +586,7 @@ export function SpectateWindow({ manager, windowState: w, index = 0, userSize, o
           onPointerCancel={finishResizeDrag}
           onLostPointerCapture={finishResizeDrag}
           onDoubleClick={handleResizeDoubleClick}
+          onClick={(event) => event.stopPropagation()}
           style={{
             position: 'absolute',
             background: 'transparent',
@@ -608,6 +605,9 @@ export interface SpectateOverlayHostProps {
   /** 兼容旧调用签名（index.tsx 仍传入）；极简黑框不再有「打开完整会话」入口。 */
   readonly openSession?: (sessionId: string) => void;
 }
+
+/** 边缘缩放拖拽刚发生的时间戳（250ms 保护窗内忽略外部 click 关闭，防拖拽收尾 click 目标重定向误关黑窗）。 */
+let lastSpectateResizeActivityAt = 0;
 
 /** 点击路径是否命中「黑窗本体」或「旁观按钮」（含内部 SVG 子节点）。 */
 function isSpectateProtectedClick(event: MouseEvent): boolean {
@@ -671,6 +671,7 @@ export function SpectateOverlayHost({ manager }: SpectateOverlayHostProps): Reac
   useEffect(() => {
     if (!windowsActive) return;
     const handleClick = (event: MouseEvent): void => {
+      if (Date.now() - lastSpectateResizeActivityAt < 250) return;
       if (isSpectateProtectedClick(event)) return;
       manager.closeAll();
     };
