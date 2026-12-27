@@ -138,7 +138,12 @@ export const SUITES = [
 // Explicitly optional suites: not part of the offline deterministic gate below because they
 // require locally installed external browser tooling (Playwright + Edge). Keep every other
 // `scripts/verify-*.mjs` either in SUITES or in this list; the drift guard fails closed.
-export const OPTIONAL_SUITES = ["verify-library-browser"];
+export const OPTIONAL_SUITES = [
+  "verify-library-browser",
+  // W4 Q7 concurrency benchmark launches an isolated host plus worker_threads load workers and
+  // measures load-dependent throughput/p50/p95/p99; run explicitly on demand, never in default offline gates.
+  "verify-3.0-q7-concurrency",
+];
 // `verify-vitest` and `verify-all-selftest` are helpers invoked by gates, not standalone suites.
 export const VERIFY_HELPERS = ["verify-all", "verify-vitest", "verify-all-selftest"];
 
