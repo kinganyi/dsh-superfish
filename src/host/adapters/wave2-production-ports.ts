@@ -411,6 +411,7 @@ export interface Wave2Sample3Ports {
 }
 
 export interface Wave2Sample3PortsOptions {
+  readonly directoryHandles?: DirectoryHandles;
   readonly engine: SuperfishEngine;
   readonly controlDb: SqlDatabase;
   readonly llm?: DshLlmRuntimeLike | null;
@@ -429,6 +430,7 @@ export function createWave2Sample3Ports(options: Wave2Sample3PortsOptions): Wave
     ...(modelPort ? { modelPort } : {}),
     evolutionPort: createEvolutionPort(options.engine),
     projectPort: createOnboardingProjectPort(options.engine),
+    directoryHandles: options.directoryHandles ?? new Map(),
     ingestPorts: createFormalIngestPorts(options.controlDb, options.engine),
   };
 }
