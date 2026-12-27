@@ -25,6 +25,8 @@ import { applySpectate } from "./spectate/index.tsx";
 import { applySidebarRail } from "./sidebar-rail/index.tsx";
 import { registerNativeSlots } from "./native-slots/index.ts";
 import { registerSyncChannel } from "./sync/index.ts";
+import { registerHomeOverlay } from "./agent/overlay/registerHomeOverlay.ts";
+import { OneSelfHomeProduction } from "./agent/home/OneSelfHomeProduction.tsx";
 
 const n1Clients = createStageN1Clients({ baseUrl: "/superfish/api" });
 const n1Pages = { ProjectPage: ProjectFollowPage, KnowledgePage: KnowledgePage, BotPage: PartnerBotPage };
@@ -153,6 +155,7 @@ export function createMainWithWorkspace(
         try { return window.localStorage.getItem(CLASSIC_MODE_STORAGE_KEY); } catch { return null; }
       });
     });
+    const [selfHome, setSelfHome] = useState<boolean>(false);
 
     function setClassicMode(next: boolean): void {
       setClassic(next);
@@ -181,11 +184,14 @@ export function createMainWithWorkspace(
             background: "var(--dsw-alias-background-base, transparent)",
           }}
         >
-          <button type="button" style={{ fontSize: 15 }} onClick={() => setClassicMode(false)} aria-pressed={!classic}>三页总览</button>
-          <button type="button" style={{ fontSize: 15 }} onClick={() => setClassicMode(true)} aria-pressed={classic}>完整经典界面</button>
+          <button type="button" style={{ fontSize: 15 }} onClick={() => { setSelfHome(false); setClassicMode(false); }} aria-pressed={!classic && !selfHome}>三页总览</button>
+          <button type="button" style={{ fontSize: 15 }} onClick={() => { setSelfHome(false); setClassicMode(true); }} aria-pressed={classic && !selfHome}>完整经典界面</button>
+          <button type="button" style={{ fontSize: 15 }} onClick={() => setSelfHome(true)} aria-pressed={selfHome}>她 · 超级肥鱼</button>
         </div>
         <div style={{ flex: "1 1 auto", minHeight: 0, minWidth: 0, position: "relative" }}>
-          {classic
+          {selfHome
+            ? <OneSelfHomeProduction apiBase="/superfish/api/v3" onOpenSession={open_session_expr} />
+            : classic
             ? <SuperfishMainPanel openSession={openSession} />
             : <StageN1Shell
                 pages={n1Pages}
@@ -250,6 +256,17 @@ export function apply(ctx: ClientContext): void {
     registerSyncChannel(ctx);
   } catch {
     // The sync channel is optional; never let it break the SuperFish panel.
+  }
+
+  // W3 Self: Companion orb on shell.overlay + her right-side tab (disposer via ctx.effect).
+  try {
+    if (typeof ctx.effect === "function") {
+      ctx.effect(() => registerHomeOverlay(ctx as any), "dsh-superfish: home overlay");
+    } else {
+      registerHomeOverlay(ctx as any);
+    }
+  } catch {
+    // Optional home overlay failure must never block panel activation.
   }
 
   // Right-sidebar "SuperFish 项目助手" (IN-013/IN-014): wait for official sidebarRightTabs service via Cordis inject.

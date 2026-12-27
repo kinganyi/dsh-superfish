@@ -40,7 +40,7 @@ export const PORTRAIT_CSS = `
 }
 .sf-portrait-caption {
   margin-top: 8px;
-  font-size: 12px;
+  font-size: 15px;
   color: var(--sf-ink-3, #566772);
   text-align: center;
 }
@@ -53,7 +53,7 @@ export const PORTRAIT_CSS = `
   border-radius: 999px;
   background: #b94712;
   color: #ffffff;
-  font-size: 14px;
+  font-size: 15px;
   font-weight: 700;
   display: inline-flex;
   align-items: center;
@@ -82,7 +82,7 @@ export const PORTRAIT_CSS = `
   gap: 8px;
 }
 .sf-portrait-btn-group-label {
-  font-size: 12px;
+  font-size: 15px;
   font-weight: 600;
   color: var(--sf-ink-2, #3d4f5b);
 }
@@ -125,7 +125,7 @@ export const HOME_CSS = `
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  font-size: 13px;
+  font-size: 15px;
   font-weight: 600;
   color: var(--sf-ink-2, #3d4f5b);
 }
@@ -174,7 +174,7 @@ export const HOME_CSS = `
 }
 .sf-home-hero-sub {
   margin: 0;
-  font-size: 14px;
+  font-size: 15px;
   color: var(--sf-ink-2, #3d4f5b);
   line-height: 1.6;
 }
@@ -203,7 +203,7 @@ export const HOME_CSS = `
   border: 1px solid var(--sf-border-strong, #c3d0d6);
   background: var(--sf-surface, #ffffff);
   color: var(--sf-ink, #17262f);
-  font-size: 14px;
+  font-size: 15px;
   font-weight: 500;
   line-height: 1.4;
   cursor: pointer;
@@ -240,7 +240,7 @@ export const HOME_CSS = `
 .sf-btn-sm {
   min-height: 32px;
   padding: 4px 12px;
-  font-size: 12px;
+  font-size: 15px;
 }
 .sf-btn:focus-visible, .sf-chip:focus-visible, .sf-input:focus-visible, .sf-textarea:focus-visible {
   outline: 2px solid var(--sf-accent, #0f6f74);
@@ -256,7 +256,7 @@ export const HOME_CSS = `
   border: 1px solid #a8d8c8;
   background: #edf9f4;
   color: #145c45;
-  font-size: 14px;
+  font-size: 15px;
 }
 .sf-self-summary-grid {
   display: grid;
@@ -268,7 +268,7 @@ export const HOME_CSS = `
   display: flex;
   flex-direction: column;
   gap: 12px;
-  font-size: 14px;
+  font-size: 15px;
 }
 .sf-kv-row {
   display: flex;
@@ -276,7 +276,7 @@ export const HOME_CSS = `
   justify-content: space-between;
   gap: 12px;
 }
-.sf-kv-label { color: var(--sf-ink-3, #5c6d78); font-size: 13px; }
+.sf-kv-label { color: var(--sf-ink-3, #5c6d78); font-size: 15px; }
 .sf-kv-value { color: var(--sf-ink, #17262f); font-weight: 600; }
 .sf-bodies-grid {
   display: grid;
@@ -292,9 +292,9 @@ export const HOME_CSS = `
   background: var(--sf-surface-subtle, #f6f9fa);
   border: 1px solid var(--sf-hairline, #e8eef1);
 }
-.sf-body-tile-title { font-size: 14px; font-weight: 600; color: var(--sf-ink, #17262f); }
-.sf-body-tile-status { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--sf-ink-2, #3d4f5b); }
-.sf-muted { color: var(--sf-ink-3, #5c6d78); font-size: 12px; line-height: 1.6; }
+.sf-body-tile-title { font-size: 15px; font-weight: 600; color: var(--sf-ink, #17262f); }
+.sf-body-tile-status { display: flex; align-items: center; gap: 6px; font-size: 15px; color: var(--sf-ink-2, #3d4f5b); }
+.sf-muted { color: var(--sf-ink-3, #5c6d78); font-size: 15px; line-height: 1.6; }
 .sf-chip-row { display: flex; flex-wrap: wrap; gap: 8px; }
 .sf-chip {
   display: inline-flex;
@@ -306,7 +306,7 @@ export const HOME_CSS = `
   border: 1px solid var(--sf-border, #d5e0e5);
   background: var(--sf-surface, #ffffff);
   color: var(--sf-ink-2, #3d4f5b);
-  font-size: 13px;
+  font-size: 15px;
   cursor: pointer;
 }
 .sf-chip[aria-pressed="true"] {
@@ -320,7 +320,7 @@ export const HOME_CSS = `
   padding: 0 6px;
   border-radius: 999px;
   background: rgba(15, 111, 116, 0.12);
-  font-size: 12px;
+  font-size: 15px;
   font-weight: 600;
   text-align: center;
 }
@@ -359,14 +359,14 @@ export const HOME_CSS = `
   color: inherit;
 }
 .sf-inbox-row-btn:hover { background: var(--sf-surface-hover, #f2f7f9); }
-.sf-inbox-title { font-size: 14px; font-weight: 600; color: var(--sf-ink, #17262f); }
-.sf-inbox-summary { margin-top: 4px; font-size: 13px; color: var(--sf-ink-2, #3d4f5b); line-height: 1.5; }
+.sf-inbox-title { font-size: 15px; font-weight: 600; color: var(--sf-ink, #17262f); }
+.sf-inbox-summary { margin-top: 4px; font-size: 15px; color: var(--sf-ink-2, #3d4f5b); line-height: 1.5; }
 .sf-badge {
   display: inline-flex;
   align-items: center;
   padding: 2px 8px;
   border-radius: 999px;
-  font-size: 12px;
+  font-size: 15px;
   font-weight: 500;
   background: var(--sf-surface-well, #eef3f5);
   color: var(--sf-ink-2, #3d4f5b);
@@ -385,7 +385,7 @@ export const HOME_CSS = `
   flex-direction: column;
   gap: 8px;
   padding: 16px 0 4px;
-  font-size: 14px;
+  font-size: 15px;
   line-height: 1.6;
 }
 .sf-grant-actions { display: flex; flex-wrap: wrap; gap: 8px; }
@@ -408,9 +408,9 @@ export const HOME_CSS = `
   color: inherit;
 }
 .sf-pinned-card:hover { border-color: var(--sf-accent, #0f6f74); }
-.sf-pinned-title { font-size: 14px; font-weight: 600; color: var(--sf-ink, #17262f); }
+.sf-pinned-title { font-size: 15px; font-weight: 600; color: var(--sf-ink, #17262f); }
 .sf-chat-status-pill {
-  font-size: 12px;
+  font-size: 15px;
   color: var(--sf-ink-2, #3d4f5b);
   background: var(--sf-surface-well, #eef3f5);
   padding: 4px 10px;
@@ -431,7 +431,7 @@ export const HOME_CSS = `
   max-width: 84%;
   padding: 12px 16px;
   border-radius: 12px;
-  font-size: 14px;
+  font-size: 15px;
   line-height: 1.6;
 }
 .sf-chat-msg--user {
@@ -452,7 +452,7 @@ export const HOME_CSS = `
   gap: 8px;
   padding: 4px 10px;
   border-radius: 999px;
-  font-size: 12px;
+  font-size: 15px;
   background: var(--sf-surface-well, #e9f1f4);
   color: var(--sf-ink, #17262f);
 }
@@ -469,7 +469,7 @@ export const HOME_CSS = `
   border: 1px solid var(--sf-border-strong, #c3d0d6);
   background: var(--sf-surface, #ffffff);
   color: var(--sf-ink, #17262f);
-  font-size: 14px;
+  font-size: 15px;
   font-family: inherit;
   line-height: 1.5;
 }
@@ -496,7 +496,7 @@ export const HOME_CSS = `
   border-radius: 6px;
   background: rgba(124, 92, 214, 0.09);
   color: var(--sf-ink, #17262f);
-  font-size: 14px;
+  font-size: 15px;
   line-height: 1.6;
 }
 .sf-orb-preview-box {
@@ -528,7 +528,7 @@ export const HOME_CSS = `
   border: 1px solid transparent;
   background: transparent;
   color: var(--sf-ink-2, #3d4f5b);
-  font-size: 14px;
+  font-size: 15px;
   cursor: pointer;
 }
 .sf-manage-nav-btn[aria-current="true"] {
@@ -553,7 +553,7 @@ export const HOME_CSS = `
   display: flex;
   flex-direction: column;
   gap: 8px;
-  font-size: 14px;
+  font-size: 15px;
   line-height: 1.6;
 }
 @media (max-width: 760px) {
