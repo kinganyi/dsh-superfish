@@ -47,25 +47,29 @@ export function SpectateRowButton({ sessionId, displayTitle, manager }: Spectate
         display: 'inline-flex',
         alignItems: 'center',
         justifyContent: 'center',
-        width: 28,
-        height: 28,
+        // Match official row iconButton (_1Zbj0W_iconButton) geometry and hover semantics exactly:
+        // background stays transparent; icon stroke color goes tertiary (light) -> primary (dark).
+        width: 24,
+        height: 24,
+        margin: -4,
         padding: 0,
         border: 'none',
-        borderRadius: 6,
-        background: hovered ? 'rgba(127,127,127,0.18)' : 'transparent',
-        color: 'inherit',
-        opacity: hovered || isOpen ? 1 : 0.75,
+        borderRadius: 'var(--dsw-radius-xs, 4px)',
+        background: 'transparent',
+        color: hovered || isOpen ? 'var(--dsw-alias-label-primary, #0f1115)' : 'var(--dsw-alias-label-tertiary, #81858c)',
+        opacity: 1,
+        transition: 'color 0.12s ease',
         cursor: 'pointer',
         flex: '0 0 auto',
       }}
     >
       <svg
-        width="15"
-        height="15"
+        width="14"
+        height="14"
         viewBox="0 0 24 24"
         fill="none"
         stroke="currentColor"
-        strokeWidth="2"
+        strokeWidth="1.8"
         strokeLinecap="round"
         strokeLinejoin="round"
         aria-hidden="true"
