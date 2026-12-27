@@ -23,11 +23,14 @@
  * the pure request→result factory used by sandbox tests.
  */
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { createReadStream } from "node:fs";
-import { basename, dirname } from "node:path";
+import { randomUUID } from "node:crypto";
+import { createReadStream, statSync } from "node:fs";
+import { basename, dirname, isAbsolute, relative, resolve } from "node:path";
 import { parseRangeHeader, streamArtifactSnapshot } from "./n1-file-stream.ts";
 import type { SqlDatabase } from "../../storage/sqlite-engine.ts";
 import { ArtifactApiError, ArtifactSampleService } from "../../app/artifacts/artifact-service.ts";
+import { ArtifactLedgerService } from "../../app/artifacts/artifact-ledger-service.ts";
+import { N1OutcomeStore } from "../../storage/n1-outcome-store.ts";
 import {
   SAMPLE1_API_PREFIX,
   SAMPLE1_PROJECT_KEY,
@@ -50,6 +53,10 @@ export interface ArtifactRouterOptions {
   readonly db: SqlDatabase;
   readonly mediaDir?: string;
   readonly now?: () => string;
+  /** Data root for the artifact blob store (defaults to the parent of a seed-media dir). */
+  readonly dataRoot?: string;
+  /** Host context for the authoritative presented-ref re-read (sessionQuery). */
+  readonly hostContext?: HostContextLike;
 }
 
 export interface ArtifactRouteRequest {
@@ -83,7 +90,14 @@ export type ArtifactRouteResult =
       readonly range?: ArtifactFileRange;
     };
 
-export type ArtifactRouter = (request: ArtifactRouteRequest) => ArtifactRouteResult;
+export type ArtifactRouter = (request: ArtifactRouteRequest) => ArtifactRouteResult | Promise<ArtifactRouteResult>;
+
+/** Host context registered by `createPanelRequestHandler` for the authoritative event re-read. */
+const artifactHostContextByDb = new WeakMap<object, HostContextLike>();
+
+export function setArtifactHostContext(db: object, ctx: HostContextLike | null | undefined): void {
+  if (ctx && typeof ctx === "object") artifactHostContextByDb.set(db, ctx);
+}
 
 const OWNER_REQUIRED_MESSAGE = "需要宿主所有者授权后才能操作";
 
@@ -155,10 +169,204 @@ function toAnnotationInput(body: Record<string, unknown>): AddAnnotationInput {
   };
 }
 
+// ── O-1: `/artifacts/from-presented-ref` — real presented-file → artifact ledger write ────────
+
+type PresentedRefSaveResult =
+  | { readonly ok: true; readonly status: 200; readonly data: Record<string, unknown> }
+  | { readonly ok: false; readonly status: number; readonly code: string; readonly message: string };
+
+function isInsideRootPath(root: string, target: string): boolean {
+  try {
+    const rel = relative(resolve(root), resolve(target));
+    return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+  } catch { return false; }
+}
+
+function presentedFileKind(pathText: string): "image" | "video" | "audio" | "file" {
+  if (/\.(png|jpe?g|webp|gif|avif)$/i.test(pathText)) return "image";
+  if (/\.(mp4|mov|webm|m4v)$/i.test(pathText)) return "video";
+  if (/\.(aac|mp3|wav|m4a|ogg|flac)$/i.test(pathText)) return "audio";
+  return "file";
+}
+
+/**
+ * Re-read the addressed session event through the host sessionQuery service (never trust the
+ * client-supplied coordinates alone) and return its `deliverables/presented.files` array.
+ */
+async function readPresentedEventFiles(
+  hostContext: HostContextLike | undefined,
+  sessionId: string,
+  seq: number,
+): Promise<readonly Record<string, unknown>[] | null> {
+  if (!hostContext) return null;
+  const sessionQuery = safeService<Record<string, unknown>>(hostContext, "sessionQuery");
+  if (!sessionQuery) return null;
+  try {
+    const readEvent = sessionQuery.readEvent;
+    if (typeof readEvent === "function") {
+      const read = await (readEvent as (...args: unknown[]) => unknown).call(sessionQuery, {
+        sessionId, seq, before: 0, after: 0,
+      }) as { target?: { type?: string; data?: unknown } } | null | undefined;
+      const target = read?.target;
+      const data = target?.data as { files?: unknown } | undefined;
+      if (target?.type === "deliverables/presented" && data && Array.isArray(data.files)) {
+        return data.files as Record<string, unknown>[];
+      }
+      return null;
+    }
+    const observeSession = sessionQuery.observeSession;
+    if (typeof observeSession === "function") {
+      const observed = await (observeSession as (...args: unknown[]) => unknown).call(sessionQuery, sessionId) as
+        { events?: readonly Record<string, unknown>[] } | null | undefined;
+      const ev = observed?.events?.find((e) => Number(e.seq) === seq);
+      const data = ev?.data as { files?: unknown } | undefined;
+      if (ev?.type === "deliverables/presented" && data && Array.isArray(data.files)) {
+        return data.files as Record<string, unknown>[];
+      }
+    }
+  } catch { return null; }
+  return null;
+}
+
+async function savePresentedRefAsArtifact(
+  options: ArtifactRouterOptions,
+  actionUrl: string,
+  projectHint: string,
+  now: () => string,
+): Promise<PresentedRefSaveResult> {
+  const db = options.db;
+  const parsed = parsePresentedRefUrl(actionUrl);
+  if (!parsed.ok) return { ok: false, status: 400, code: parsed.code, message: parsed.message };
+  const coords = parsed.value;
+  if (coords.kind !== "presented") {
+    return { ok: false, status: 400, code: "PRESENTED_REF_KIND_UNSUPPORTED", message: "只支持已呈报文件的来源地址" };
+  }
+  let sessionRow: { session_uid?: string; session_id?: string; project_id?: string | null; cwd?: string | null } | undefined;
+  try {
+    sessionRow = db.prepare(`SELECT session_uid, session_id, project_id, cwd FROM sf_sessions
+      WHERE session_id = ? OR session_uid = ? LIMIT 1`).get(coords.sessionId, coords.sessionId) as typeof sessionRow;
+  } catch { sessionRow = undefined; }
+  if (!sessionRow?.session_uid) {
+    return { ok: false, status: 404, code: "PRESENTED_REF_NOT_FOUND", message: "没有找到这条来源记录的会话" };
+  }
+  let project: { project_id?: string; root_path?: string | null } | undefined;
+  try {
+    if (projectHint) {
+      project = db.prepare(`SELECT project_id, root_path FROM sf_projects WHERE project_id = ? OR key = ?`)
+        .get(projectHint, projectHint) as typeof project;
+    }
+    if (!project && sessionRow.project_id) {
+      project = db.prepare(`SELECT project_id, root_path FROM sf_projects WHERE project_id = ?`)
+        .get(sessionRow.project_id) as typeof project;
+    }
+  } catch { project = undefined; }
+  if (!project?.project_id) {
+    return projectHint
+      ? { ok: false, status: 404, code: "ARTIFACT_PROJECT_NOT_FOUND", message: "没有找到这个项目" }
+      : { ok: false, status: 400, code: "ARTIFACT_PROJECT_REQUIRED", message: "提交为项目成果需要项目归属（projectId），当前来源无法确定所属项目" };
+  }
+  const hostContext = options.hostContext ?? artifactHostContextByDb.get(db as unknown as object);
+  const files = await readPresentedEventFiles(hostContext, coords.sessionId, coords.seq);
+  if (!files) {
+    return { ok: false, status: 404, code: "PRESENTED_REF_NOT_FOUND", message: "这条来源记录里没有找到对应的文件" };
+  }
+  const resolved = resolvePresentedRef(actionUrl, () => files as never);
+  if (!resolved.ok) {
+    return {
+      ok: false, status: resolved.code === "PRESENTED_REF_NOT_FOUND" ? 404 : 400,
+      code: resolved.code, message: resolved.message,
+    };
+  }
+  const pathText = String(resolved.value.path ?? "");
+  const absPath = isAbsolute(pathText)
+    ? pathText
+    : resolve(sessionRow.cwd ?? project.root_path ?? process.cwd(), pathText);
+  try {
+    if (!statSync(absPath).isFile()) throw new Error("not a file");
+  } catch {
+    return { ok: false, status: 404, code: "PRESENTED_REF_FILE_NOT_FOUND", message: "来源文件不存在或不是普通文件" };
+  }
+  let extraRoots: string[] = [];
+  try {
+    extraRoots = (db.prepare(`SELECT path FROM sf_project_roots WHERE project_id = ?`).all(project.project_id) as
+      Array<{ path?: string }>).map((r) => String(r.path ?? "")).filter(Boolean);
+  } catch { extraRoots = []; }
+  const allowedRoots = [project.root_path, sessionRow.cwd, ...extraRoots].filter((v): v is string => Boolean(v));
+  if (!allowedRoots.some((root) => isInsideRootPath(root, absPath))) {
+    return { ok: false, status: 409, code: "PRESENTED_REF_OUTSIDE_PROJECT", message: "来源文件不在项目可访问的目录内" };
+  }
+  const prior = (() => {
+    try {
+      return db.prepare(`SELECT d.delivery_id AS deliveryId, d.outcome_id AS outcomeId, s.snapshot_sha256 AS snapshotSha256
+        FROM sf_outcome_deliveries d LEFT JOIN sf_artifact_snapshots s ON s.delivery_id = d.delivery_id
+        WHERE d.source_kind = 'presented_ref' AND d.source_seq = ? AND d.by_session_uid = ? LIMIT 1`)
+        .get(coords.seq, sessionRow.session_uid) as { deliveryId?: string; outcomeId?: string; snapshotSha256?: string } | undefined;
+    } catch { return undefined; }
+  })();
+  if (prior?.deliveryId) {
+    return {
+      ok: true, status: 200, data: {
+        saved: true, deliveryId: prior.deliveryId, outcomeId: prior.outcomeId,
+        artifactId: prior.deliveryId, versionId: prior.deliveryId,
+        snapshotSha256: prior.snapshotSha256 ?? null, kind: coords.kind,
+        sessionId: coords.sessionId, seq: coords.seq, index: coords.index, path: pathText,
+        projectId: project.project_id,
+      },
+    };
+  }
+  const deliveryId = `od_${randomUUID()}`;
+  const outcomeId = (() => {
+    try {
+      return new N1OutcomeStore(db).insert(project.project_id!, {
+        name: `提交成果：${basename(absPath).slice(0, 120)}`,
+        spec: `来自来源文件 ${pathText}`.slice(0, 2000),
+        teamSessionUids: [],
+      });
+    } catch { return ""; }
+  })();
+  if (!outcomeId) {
+    return { ok: false, status: 500, code: "PRESENTED_REF_SAVE_FAILED", message: "成果记录没有写入成功，请稍后重试" };
+  }
+  try {
+    const store = new N1OutcomeStore(db);
+    const title = String(resolved.value.description ?? "").trim().slice(0, 300) || basename(absPath).slice(0, 300);
+    store.addVersion(outcomeId, {
+      id: deliveryId, groupId: `og_${randomUUID()}`, versionLabel: "第 1 版",
+      kind: presentedFileKind(pathText), title, uri: absPath, summary: "",
+      bySessionUid: sessionRow.session_uid ?? null, byHostSessionId: sessionRow.session_id ?? coords.sessionId,
+      byBotName: null, createdAt: now(),
+    }, "presented_ref", coords.seq);
+    store.state(outcomeId, "review", 0);
+    store.addEvent(outcomeId, {
+      kind: "delivery", text: `收到第 1 版：${title}`, deliveryId,
+      source: { uid: sessionRow.session_uid, seq: coords.seq },
+    });
+    const dataRoot = options.dataRoot
+      ?? (options.mediaDir && basename(options.mediaDir) === "seed-media" ? dirname(options.mediaDir) : undefined)
+      ?? sessionRow.cwd ?? project.root_path ?? dirname(absPath);
+    const ledger = new ArtifactLedgerService({ controlDb: db, dataRoot });
+    const snapshot = await ledger.captureDelivery(deliveryId);
+    return {
+      ok: true, status: 200, data: {
+        saved: true, deliveryId, outcomeId, artifactId: deliveryId, versionId: deliveryId,
+        snapshotSha256: snapshot.snapshotSha256, sizeBytes: snapshot.sizeBytes,
+        kind: coords.kind, sessionId: coords.sessionId, seq: coords.seq, index: coords.index,
+        path: pathText, projectId: project.project_id,
+      },
+    };
+  } catch {
+    try { db.prepare(`DELETE FROM sf_artifact_snapshots WHERE delivery_id = ?`).run(deliveryId); } catch { /* ignore */ }
+    try { db.prepare(`DELETE FROM sf_outcome_events WHERE delivery_id = ?`).run(deliveryId); } catch { /* ignore */ }
+    try { db.prepare(`DELETE FROM sf_outcome_deliveries WHERE delivery_id = ?`).run(deliveryId); } catch { /* ignore */ }
+    try { db.prepare(`DELETE FROM sf_outcome_requests WHERE outcome_id = ?`).run(outcomeId); } catch { /* ignore */ }
+    return { ok: false, status: 409, code: "PRESENTED_REF_SAVE_FAILED", message: "来源文件没有通过成果核验，未保存" };
+  }
+}
+
 export function createArtifactRouter(options: ArtifactRouterOptions): ArtifactRouter {
   const service = new ArtifactSampleService(options.db, { now: options.now, mediaDir: options.mediaDir });
 
-  return (request: ArtifactRouteRequest): ArtifactRouteResult => {
+  return (request: ArtifactRouteRequest): ArtifactRouteResult | Promise<ArtifactRouteResult> => {
     const startedAt = Date.now();
     const method = (request.method || "GET").toUpperCase();
     const { pathname, query } = splitPath(request.path || "");
@@ -249,17 +457,13 @@ export function createArtifactRouter(options: ArtifactRouterOptions): ArtifactRo
         if (action !== "" && action !== "submit_artifact") {
           return fail(400, "ARTIFACT_ACTION_UNSUPPORTED", "不支持的成果提交操作");
         }
-        const parsedRef = parsePresentedRefUrl(actionUrl);
-        if (!parsedRef.ok) return fail(400, parsedRef.code, parsedRef.message);
-        const resolved = resolvePresentedRef(actionUrl);
-        if (!resolved.ok) return fail(400, resolved.code, resolved.message);
-        return json(200, {
-          saved: true,
-          kind: resolved.value.kind,
-          sessionId: resolved.value.sessionId,
-          seq: resolved.value.seq,
-          index: resolved.value.index,
-        });
+        const projectHint = typeof body.projectId === "string" ? body.projectId.trim() : "";
+        const pendingSave: Promise<ArtifactRouteResult> = savePresentedRefAsArtifact(
+          options, actionUrl, projectHint, options.now ?? (() => new Date().toISOString()),
+        ).then((outcome) => (outcome.ok
+          ? json(outcome.status, outcome.data)
+          : fail(outcome.status, outcome.code, outcome.message)));
+        return pendingSave;
       }
 
       if (subpath === "/sessions/assign-stream") {
@@ -367,7 +571,14 @@ export function createArtifactHttpHandler(
           ? dirname(options.mediaDir) : undefined);
         return await streamArtifactSnapshot(req, res, query, options.db, root);
       }
-      result = router({ method, path: url, body, isOwner });
+      const routed = router({ method, path: url, body, isOwner });
+      result = routed instanceof Promise ? await routed : routed;
+      if (result.kind === "json" && result.body.ok && pathname === `${SAMPLE1_API_PREFIX}/artifacts/from-presented-ref`) {
+        const savedData = result.body.data as { deliveryId?: unknown } | null;
+        if (savedData && typeof savedData.deliveryId === "string") {
+          (res as unknown as { __w24ResourceKey?: string }).__w24ResourceKey = `delivery:${savedData.deliveryId}`;
+        }
+      }
     } catch (err) {
       result = artifactFailure(err, splitPath(url).pathname === `${SAMPLE1_API_PREFIX}/kr-versions/simulate`, startedAt);
     }

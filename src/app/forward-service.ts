@@ -113,6 +113,8 @@ export type ForwardDeliveryPortResult =
     readonly status?: "queued" | "delivered";
     readonly queuedCount?: number;
     readonly error?: string;
+    /** The real session the port actually delivered to (needed for to_peer receipt honesty). */
+    readonly targetSessionUid?: string;
   };
 
 /** Injected async delivery port: may return a Promise or a real result. */
@@ -129,6 +131,10 @@ export interface ForwardServiceOptions {
   readonly deliverPeer?: (input: { readonly botId: string; readonly text: string; readonly requestId: string; readonly forwardId: string }) => void;
   /** W2-B K7: async real delivery port returning a real result/Promise (optional). */
   readonly deliverPort?: ForwardDeliveryPort;
+  /** Bounded async-receipt cache: max retained entries (default 1000, oldest evicted first). */
+  readonly asyncReceiptMaxEntries?: number;
+  /** Bounded async-receipt cache: TTL in ms (default 24h). */
+  readonly asyncReceiptTtlMs?: number;
 }
 
 function isForwardKind(value: unknown): value is ForwardKind {
@@ -280,6 +286,9 @@ export class ForwardService {
   private readonly deliverPort?: ForwardDeliveryPort;
   /** In-process idempotent receipts keyed by requestId (first receipt wins). */
   private readonly asyncReceipts = new Map<string, ForwardReceipt>();
+  private readonly asyncReceiptTimes = new Map<string, number>();
+  private readonly asyncReceiptMaxEntries: number;
+  private readonly asyncReceiptTtlMs: number;
   private readonly inflightDeliveries = new Map<string, Promise<ForwardReceipt>>();
 
   constructor(options: ForwardServiceOptions) {
@@ -288,6 +297,89 @@ export class ForwardService {
     this.promptSession = options.promptSession;
     this.deliverPeer = options.deliverPeer;
     this.deliverPort = options.deliverPort;
+    const maxEntries = Math.floor(Number(options.asyncReceiptMaxEntries ?? 1000));
+    this.asyncReceiptMaxEntries = Number.isFinite(maxEntries) && maxEntries > 0 ? maxEntries : 1000;
+    const ttlMs = Math.floor(Number(options.asyncReceiptTtlMs ?? 24 * 60 * 60 * 1000));
+    this.asyncReceiptTtlMs = Number.isFinite(ttlMs) && ttlMs > 0 ? ttlMs : 24 * 60 * 60 * 1000;
+  }
+
+  private asyncReceiptNowMs(): number {
+    const parsed = Date.parse(this.now());
+    return Number.isFinite(parsed) ? parsed : Date.now();
+  }
+
+  private asyncReceiptStoreKey(requestId: string): string {
+    return `w24.forward.receipt.${requestId}`;
+  }
+
+  /**
+   * Persist the latest receipt beside the in-memory cache when the shared key-value table is
+   * available: a fresh ForwardService instance (or a restarted process) can still answer a
+   * GET /w24-forward/receipts/:requestId that this instance delivered. Best-effort only —
+   * the in-memory cache remains the fast path and the receipt's source of truth for this call.
+   */
+  private persistAsyncReceipt(receipt: ForwardReceipt): void {
+    try {
+      this.db.prepare(`INSERT INTO sf_meta (key, value, updated_at) VALUES (?,?,?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`)
+        .run(this.asyncReceiptStoreKey(receipt.requestId), JSON.stringify(receipt), this.now());
+    } catch { /* optional persistence must never break delivery */ }
+  }
+
+  private readPersistedAsyncReceipt(requestId: string): ForwardReceipt | null {
+    try {
+      const row = this.db.prepare(`SELECT value FROM sf_meta WHERE key = ?`)
+        .get(this.asyncReceiptStoreKey(requestId)) as { value?: string } | undefined;
+      if (!row?.value) return null;
+      const parsed = JSON.parse(String(row.value)) as ForwardReceipt | null;
+      if (!parsed || typeof parsed !== "object" || typeof parsed.requestId !== "string") return null;
+      const atMs = Date.parse(String(parsed.attemptedAt ?? ""));
+      if (Number.isFinite(atMs) && this.asyncReceiptNowMs() - atMs > this.asyncReceiptTtlMs) return null;
+      return parsed;
+    } catch { return null; }
+  }
+
+  /** Bound the receipt cache: evict expired entries then the oldest entries over capacity. */
+  private rememberAsyncReceipt(receipt: ForwardReceipt): void {
+    const nowMs = this.asyncReceiptNowMs();
+    this.asyncReceipts.delete(receipt.requestId);
+    this.asyncReceipts.set(receipt.requestId, receipt);
+    this.asyncReceiptTimes.set(receipt.requestId, nowMs);
+    for (const [key, at] of this.asyncReceiptTimes) {
+      if (nowMs - at > this.asyncReceiptTtlMs) {
+        this.asyncReceiptTimes.delete(key);
+        this.asyncReceipts.delete(key);
+      } else break;
+    }
+    while (this.asyncReceipts.size > this.asyncReceiptMaxEntries) {
+      const oldest = this.asyncReceipts.keys().next().value as string | undefined;
+      if (oldest === undefined) break;
+      this.asyncReceipts.delete(oldest);
+      this.asyncReceiptTimes.delete(oldest);
+    }
+    this.persistAsyncReceipt(receipt);
+  }
+
+  private lookupAsyncReceipt(requestId: string): ForwardReceipt | null {
+    const cached = this.asyncReceipts.get(requestId);
+    if (cached) {
+      const at = this.asyncReceiptTimes.get(requestId) ?? 0;
+      if (this.asyncReceiptNowMs() - at <= this.asyncReceiptTtlMs) return cached;
+      this.asyncReceipts.delete(requestId);
+      this.asyncReceiptTimes.delete(requestId);
+    }
+    const persisted = this.readPersistedAsyncReceipt(requestId);
+    if (persisted) {
+      this.asyncReceipts.set(requestId, persisted);
+      this.asyncReceiptTimes.set(requestId, this.asyncReceiptNowMs());
+      while (this.asyncReceipts.size > this.asyncReceiptMaxEntries) {
+        const oldest = this.asyncReceipts.keys().next().value as string | undefined;
+        if (oldest === undefined) break;
+        this.asyncReceipts.delete(oldest);
+        this.asyncReceiptTimes.delete(oldest);
+      }
+    }
+    return persisted;
   }
 
   private deriveRequestId(body: Record<string, unknown>): string {
@@ -546,7 +638,7 @@ export class ForwardService {
       };
     }
     const request = validated.value;
-    const cached = this.asyncReceipts.get(request.requestId);
+    const cached = this.lookupAsyncReceipt(request.requestId);
     if (cached) return { ...cached, deduplicated: true };
     const pending = this.inflightDeliveries.get(request.requestId);
     if (pending) return pending;
@@ -554,7 +646,7 @@ export class ForwardService {
     this.inflightDeliveries.set(request.requestId, promise);
     try {
       const receipt = await promise;
-      this.asyncReceipts.set(request.requestId, receipt);
+      this.rememberAsyncReceipt(receipt);
       return receipt;
     } finally {
       this.inflightDeliveries.delete(request.requestId);
@@ -562,7 +654,7 @@ export class ForwardService {
   }
 
   getAsyncReceipt(requestId: string): ForwardReceipt | null {
-    const receipt = this.asyncReceipts.get(requestId);
+    const receipt = this.lookupAsyncReceipt(requestId);
     return receipt ? { ...receipt } : null;
   }
 
@@ -599,8 +691,29 @@ export class ForwardService {
         row = this.db.prepare(`SELECT session_uid FROM sf_s2_bot_runtime WHERE bot_id = ?`).get(botId) as
           { session_uid?: string } | undefined;
       } catch { row = undefined; }
-      if (!row) return failed("FORWARD_TARGET_BOT_NOT_FOUND", request.targetSessionUid ?? "");
-      if (row.session_uid) resolvedSessionUid = row.session_uid;
+      if (row) {
+        if (row.session_uid) resolvedSessionUid = row.session_uid;
+      } else {
+        // Ordinary real BOTs live in sf_bots (created via engine.createBot), not in the
+        // sample-2 preview seeding table sf_s2_bot_runtime. Resolve against the real tables.
+        let botRow: { bot_id?: string; status?: string; kind?: string } | undefined;
+        try {
+          botRow = this.db.prepare(`SELECT bot_id, status, kind FROM sf_bots WHERE bot_id = ?`).get(botId) as
+            { bot_id?: string; status?: string; kind?: string } | undefined;
+        } catch { botRow = undefined; }
+        if (!botRow || String(botRow.status ?? "") === "retired" || String(botRow.kind ?? "agent") === "tool_carrier") {
+          return failed("FORWARD_TARGET_BOT_NOT_FOUND", request.targetSessionUid ?? "");
+        }
+        let sessionRow: { session_uid?: string } | undefined;
+        try {
+          sessionRow = this.db.prepare(`SELECT session_uid FROM sf_sessions
+            WHERE bot_id = ? AND status IN ('active','idle')
+            ORDER BY CASE status WHEN 'active' THEN 0 ELSE 1 END, COALESCE(last_seen_at, '') DESC, rowid ASC
+            LIMIT 1`).get(botId) as { session_uid?: string } | undefined;
+        } catch { sessionRow = undefined; }
+        if (!sessionRow?.session_uid) return failed("FORWARD_TARGET_SESSION_NOT_FOUND", request.targetSessionUid ?? "");
+        resolvedSessionUid = String(sessionRow.session_uid);
+      }
     }
 
     let result: ForwardDeliveryPortResult | undefined;
@@ -631,6 +744,10 @@ export class ForwardService {
       }
     } catch (error) {
       return failed(`FORWARD_DELIVERY_FAILED: ${error instanceof Error ? error.message : "投递端口异常"}`.slice(0, 240));
+    }
+
+    if (result && typeof result === "object" && typeof result.targetSessionUid === "string" && result.targetSessionUid.trim()) {
+      resolvedSessionUid = result.targetSessionUid.trim();
     }
 
     if (result && typeof result === "object") {

@@ -42,7 +42,7 @@ export async function tryHandleW24PathRoutes(ctx: RouteContext, deps: W24PathRou
   if (tail === null) return false;
   if (!ctx.requireOwner()) return true;
   const ok = (value: unknown) => {
-    if (!ctx.res.destroyed) ctx.sendJson(200, true, value, null);
+    if (!ctx.res.writableEnded && !ctx.res.destroyed) ctx.sendJson(200, true, value, null);
     return true;
   };
   try {
@@ -89,7 +89,7 @@ export async function tryHandleW24PathRoutes(ctx: RouteContext, deps: W24PathRou
     ctx.sendJson(404, false, null, { code: "W24_PATH_NOT_FOUND", message: "未知的 path 路由（本路由不提供写盘迁移）。" });
     return true;
   } catch (error) {
-    if (!ctx.res.destroyed) {
+    if (!ctx.res.writableEnded && !ctx.res.destroyed) {
       if (error instanceof SfPathError || error instanceof ColdMigrationError) {
         ctx.sendJson(400, false, null, { code: error.code, message: error.message });
       } else {
