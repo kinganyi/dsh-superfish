@@ -63,7 +63,7 @@ export async function tryHandleW24LibraryPatrolRoutes(ctx: RouteContext, deps: W
       const projectId = typeof body.projectId === "string" ? body.projectId.trim() : "";
       const sessionUid = typeof body.sessionUid === "string" ? body.sessionUid.trim() : "";
       if (!projectId || !sessionUid || !Array.isArray(body.candidates)) {
-        ctx.sendJson(400, false, null, { code: "W24_PATROL_BAD_REQUEST", message: "需要 projectId、sessionUid 与 candidates 数组。" });
+        ctx.sendJson(400, false, null, { code: "W24_PATROL_BAD_REQUEST", message: "请提供项目编号、来源会话标识与候选资料列表。" });
         return true;
       }
       const result = await deps.patrol.ingestPatrolCandidates(projectId, sessionUid, body.candidates as unknown[]);
