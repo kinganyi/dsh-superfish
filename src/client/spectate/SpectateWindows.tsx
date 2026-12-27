@@ -21,6 +21,7 @@ import {
 } from 'react';
 import type { SpectateManager } from './manager.ts';
 import type { SpectateBlock, SpectateWindowState } from './types.ts';
+import { SpectateMarkdown } from './SpectateMarkdown.tsx';
 import {
   SPECTATE_DARK_BACKGROUND,
   SPECTATE_DARK_ERROR,
@@ -55,7 +56,7 @@ function ReasoningBlockView({ block }: { block: Extract<SpectateBlock, { kind: '
       <div style={{ fontSize: SPECTATE_FONT_SIZE, fontWeight: 600, lineHeight: 1.5, color: SPECTATE_DARK_SECONDARY }}>
         思考
       </div>
-      <div style={{ ...blockTextStyle, color: SPECTATE_DARK_SECONDARY }}>{block.text}</div>
+      <SpectateMarkdown text={block.text} tone="secondary" maxLines={4} />
     </div>
   );
 }
@@ -76,11 +77,21 @@ function ToolBlockView({ block }: { block: Extract<SpectateBlock, { kind: 'tool'
       <div style={{ fontSize: SPECTATE_FONT_SIZE, fontWeight: 600 }}>
         调用工具：{block.name} · {statusText}
       </div>
-      <div style={{ ...blockTextStyle, color: SPECTATE_DARK_SECONDARY }}>工具参数：{block.argsSummary || '无'}</div>
+      <div style={{ fontSize: SPECTATE_FONT_SIZE, fontWeight: 600, lineHeight: 1.5, color: SPECTATE_DARK_SECONDARY }}>
+        工具参数：
+      </div>
+      <SpectateMarkdown text={block.argsSummary || '无'} tone="secondary" maxLines={2} />
       {block.status !== 'running' ? (
-        <div style={{ ...blockTextStyle, color: SPECTATE_DARK_SECONDARY }}>
-          工具结果：{block.resultSummary !== undefined && block.resultSummary !== '' ? block.resultSummary : '暂无'}
-        </div>
+        <>
+          <div style={{ fontSize: SPECTATE_FONT_SIZE, fontWeight: 600, lineHeight: 1.5, color: SPECTATE_DARK_SECONDARY }}>
+            工具结果：
+          </div>
+          <SpectateMarkdown
+            text={block.resultSummary !== undefined && block.resultSummary !== '' ? block.resultSummary : '暂无'}
+            tone="secondary"
+            maxLines={3}
+          />
+        </>
       ) : null}
     </div>
   );
@@ -111,16 +122,31 @@ function SpectateBlockView({ block }: { block: SpectateBlock }): ReactNode {
     if (block.isContextNote === true) {
       return (
         <div style={{ ...blockTextStyle, color: SPECTATE_DARK_SECONDARY }}>
-          [上下文注入/系统消息] {block.text}
+          <div style={{ fontSize: SPECTATE_FONT_SIZE, lineHeight: 1.5, color: SPECTATE_DARK_SECONDARY }}>
+            [上下文注入/系统消息]
+          </div>
+          <SpectateMarkdown text={block.text} tone="secondary" />
         </div>
       );
     }
-    return <div style={blockTextStyle}>{block.text}</div>;
+    return (
+      <div
+        style={{
+          ...blockTextStyle,
+          borderLeft: '3px solid rgba(140,200,255,0.75)',
+          background: 'rgba(140,200,255,0.09)',
+          padding: '8px 12px',
+          borderRadius: '0 8px 8px 0',
+        }}
+      >
+        <SpectateMarkdown text={block.text} />
+      </div>
+    );
   }
   if (block.kind === 'assistant') {
     return (
       <div style={blockTextStyle}>
-        {block.text}
+        <SpectateMarkdown text={block.text} />
         {block.streaming ? (
           <span
             aria-hidden="true"
