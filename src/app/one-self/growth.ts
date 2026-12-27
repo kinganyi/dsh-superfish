@@ -104,8 +104,9 @@ export function createGrowthSourcePorts(engine: GrowthSourceEngine, selection: G
       });
     },
     knowledgeDistillation() {
-      auditAccess("knowledge", selection.knowledge().length);
-      return selection.knowledge().slice(0, 20).flatMap(id => {
+      const ids = selection.knowledge();
+      auditAccess("knowledge", ids.length);
+      return ids.slice(0, 20).flatMap(id => {
         const r = engine.getVaultDocDetail(id);
         if (!r.ok || r.data.docId !== id || !r.data.aiVisible || r.data.diskChanged || r.data.presence !== "present") return [];
         const quote = r.data.body.split(/\r?\n/).map(s => s.trim()).find(s => s.length >= 8 && !/^(#|---|来源：)/.test(s));

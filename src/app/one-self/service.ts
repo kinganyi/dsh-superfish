@@ -315,7 +315,7 @@ export class OneSelfService {
         this.db.prepare("UPDATE sf_os_portable_messages SET merged_to_main = 1, merged_at = ? WHERE message_id = ?").run(ts, String(row.message_id));
       }
     });
-    return { merged: true, mainMessageId: mainMessageIds[0]!, summary: `随身摘要：${segments[0]?.text ?? ""}`,
+    return { merged: true, mainMessageId: mainMessageIds[0]!, summary: segments.map((s) => `随身摘要：${s.text}`).join("\n"),
       mergedCount: rows.length, mainMessageIds };
   }
 

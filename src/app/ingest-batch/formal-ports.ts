@@ -7,7 +7,7 @@ import type { CommitIntent } from "../../storage/ingest-batch-ledger.ts";
 import type { IngestBatchPorts } from "./ingest-batch-service.ts";
 
 type Engine = Pick<SuperfishEngine, "createVaultDoc" | "getVaultDocDetail" | "trashVaultDoc" |
-  "proposeEvolutionItem" | "getEvolutionProposal" | "rejectEvolutionProposal" | "listVaultTrash" | "listVaultDocs">;
+  "proposeEvolutionItem" | "getEvolutionProposal" | "listVaultTrash" | "listVaultDocs">;
 const writer = "worker:directory-ingest";
 const prefix = "k8:sha256:";
 const revokeReason = "撤回目录导入";
@@ -108,8 +108,7 @@ export function createFormalIngestPorts(db: SqlDatabase, engine: Engine, scopeId
       try { refs = JSON.parse(String(row.source_refs_json ?? "[]")); } catch { continue; }
       if (!Array.isArray(refs)) continue;
       const matches = refs.some((r) => r && typeof r === "object" && (r as Record<string, unknown>).kind === "ingest"
-        && (r as Record<string, unknown>).sourceRef === sourceRef
-        && ((r as Record<string, unknown>).candidateId === candidateId || (r as Record<string, unknown>).candidateId === undefined));
+        && (r as Record<string, unknown>).sourceRef === sourceRef);
       if (!matches) continue;
       const view = engine.getEvolutionProposal(String(row.proposal_id));
       if (!view.ok || view.data.proposedBy !== writer || view.data.body !== content || view.data.editCount !== 0) continue;

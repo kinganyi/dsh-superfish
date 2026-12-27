@@ -68,7 +68,7 @@ export class IngestBatchService {
   /** The direct/demo routers construct the service without any port; they must fail closed before reserving. */
   formalPortsConfigured(): boolean {
     return !!(this.ports.commitMaterial || this.ports.commitMemory || this.ports.revokeMaterialRef
-      || this.ports.revokeMemoryRef || this.ports.vaultMeta);
+      || this.ports.revokeMemoryRef);
   }
 
   private result(runId: string, batchToken: string, { committedRefs, failedCandidateIds }: CommitReceipt) {
