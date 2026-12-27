@@ -177,6 +177,7 @@ export function clearSuperfishCache(): void {
   cacheEpoch += 1;
   inFlight.clear();
   cacheEntries.clear();
+  clearSuperfishTagCache();
 }
 
 export function superfishCacheSize(): number {
@@ -730,4 +731,271 @@ export function notifySuperfishCachePath(path: string): void {
   inFlight.delete(path);
   if (cacheEntries.has(path)) cacheEntries.delete(path);
   notifySuperfishCache(path);
+}
+
+// ──────────────────────────────────────────────────────────────────────────────
+// Tag-scoped read cache, scope version counters and invalidation bus (v3.0 W2-A)
+// ──────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Default freshness window for a tag-scoped read (3–5s). A tag cache is a short
+ * "cross-page hand-off" cache: it removes repeated first-paint reads while a
+ * page is being mounted, but can never hide a just-completed write.
+ */
+export const SUPERFISH_TAG_CACHE_DEFAULT_TTL_MS = 4_000;
+
+/** Bounded capacity for the tag-scoped read map (long sessions stay bounded). */
+export const SUPERFISH_TAG_CACHE_LIMIT = 300;
+
+/** Browser event name dispatched after a successful write invalidation. */
+export const SUPERFISH_CACHE_INVALIDATED_EVENT = "sf:cache-invalidated";
+
+/**
+ * One tag-scoped cache record. `versions` is the per-tag scope-version snapshot
+ * taken when the entry was written: an entry is usable only while every tag's
+ * current version still equals the snapshot (in addition to its TTL).
+ */
+export interface SuperfishTaggedCacheEntry<T> {
+  readonly data: T;
+  readonly tags: readonly string[];
+  readonly fetchedAt: number;
+  readonly ttlMs: number;
+  readonly versions: readonly number[];
+}
+
+export interface SuperfishTaggedReadOptions<T> {
+  /** Freshness window for this read; defaults to 4s. 0 disables completed-promise caching. */
+  readonly ttlMs?: number;
+  /** Extra tags derived from the payload (e.g. each `outcome:<id>` inside a list). */
+  readonly extraTags?: (data: T) => readonly string[];
+}
+
+export interface SuperfishCacheInvalidatedDetail {
+  /** The tags passed to `invalidateTags` (deduplicated, in call order). */
+  readonly tags: readonly string[];
+  /** Monotonic tag-cache epoch after this invalidation. */
+  readonly version: number;
+}
+
+export type SuperfishCacheInvalidatedListener = (detail: SuperfishCacheInvalidatedDetail) => void;
+
+const taggedCacheEntries = new Map<string, SuperfishTaggedCacheEntry<unknown>>();
+
+interface TaggedCacheInFlight {
+  promise: Promise<unknown>;
+  readonly tags: readonly string[];
+}
+
+const taggedCacheInFlight = new Map<string, TaggedCacheInFlight>();
+
+/** Per-tag scope versions: every invalidation bumps every matched tag's version. */
+const tagVersions = new Map<string, number>();
+let tagCacheEpoch = 0;
+
+/** Global tag-cache epoch. Any invalidation advances it. */
+export function superfishTagCacheEpoch(): number {
+  return tagCacheEpoch;
+}
+
+/** Current scope version of one tag (0 before any invalidation). */
+export function superfishTagVersion(tag: string): number {
+  return tagVersions.get(tag) ?? 0;
+}
+
+export function superfishTaggedCacheSize(): number {
+  return taggedCacheEntries.size;
+}
+
+export function superfishTaggedCacheKeys(): readonly string[] {
+  return [...taggedCacheEntries.keys()];
+}
+
+export function peekSuperfishTaggedCache<T>(key: string): SuperfishTaggedCacheEntry<T> | undefined {
+  return taggedCacheEntries.get(key) as SuperfishTaggedCacheEntry<T> | undefined;
+}
+
+function isTaggedEntryUsable(entry: SuperfishTaggedCacheEntry<unknown>): boolean {
+  if (Date.now() - entry.fetchedAt > entry.ttlMs) return false;
+  for (let i = 0; i < entry.tags.length; i += 1) {
+    if ((tagVersions.get(entry.tags[i]) ?? 0) !== entry.versions[i]) return false;
+  }
+  return true;
+}
+
+/** Whether `key` currently holds an unexpired, un-invalidated tag-cache entry. */
+export function isSuperfishTaggedCacheFresh(key: string): boolean {
+  const entry = taggedCacheEntries.get(key);
+  return entry !== undefined && isTaggedEntryUsable(entry);
+}
+
+export function writeSuperfishTaggedCache<T>(
+  key: string,
+  data: T,
+  tags: readonly string[],
+  ttlMs: number = SUPERFISH_TAG_CACHE_DEFAULT_TTL_MS,
+): SuperfishTaggedCacheEntry<T> {
+  const cleanTags = [...new Set(tags.filter((tag) => typeof tag === "string" && tag.length > 0))];
+  const entry: SuperfishTaggedCacheEntry<T> = {
+    data,
+    tags: cleanTags,
+    fetchedAt: Date.now(),
+    ttlMs: Math.max(0, ttlMs),
+    versions: cleanTags.map((tag) => tagVersions.get(tag) ?? 0),
+  };
+  if (taggedCacheEntries.has(key)) taggedCacheEntries.delete(key);
+  taggedCacheEntries.set(key, entry as SuperfishTaggedCacheEntry<unknown>);
+  while (taggedCacheEntries.size > SUPERFISH_TAG_CACHE_LIMIT) {
+    const oldest = taggedCacheEntries.keys().next();
+    if (oldest.done === true) break;
+    taggedCacheEntries.delete(oldest.value);
+  }
+  return entry;
+}
+
+/**
+ * Read-through tag cache with in-flight de-duplication:
+ *  - a fresh entry (within TTL and all scope versions unchanged) answers synchronously;
+ *  - a same-key promise already in flight is shared (one fetch for N callers);
+ *  - a loader failure always removes its in-flight record so a retry can fetch;
+ *  - nothing is written when an invalidation happened while the loader was pending.
+ */
+export function readSuperfishTaggedCache<T>(
+  key: string,
+  tags: readonly string[],
+  loader: () => Promise<T>,
+  options: SuperfishTaggedReadOptions<T> = {},
+): Promise<T> {
+  const existing = taggedCacheEntries.get(key) as SuperfishTaggedCacheEntry<T> | undefined;
+  if (existing) {
+    if (isTaggedEntryUsable(existing)) return Promise.resolve(existing.data);
+    taggedCacheEntries.delete(key);
+  }
+  const pending = taggedCacheInFlight.get(key);
+  if (pending) return pending.promise as Promise<T>;
+
+  const ttlMs = options.ttlMs ?? SUPERFISH_TAG_CACHE_DEFAULT_TTL_MS;
+  const startedAtEpoch = tagCacheEpoch;
+  const record: TaggedCacheInFlight = { promise: Promise.resolve(), tags: [...tags] };
+  const promise = Promise.resolve()
+    .then(loader)
+    .then((data) => {
+      if (tagCacheEpoch === startedAtEpoch) {
+        const extra = options.extraTags ? options.extraTags(data) : [];
+        writeSuperfishTaggedCache(key, data, [...new Set([...tags, ...extra])], ttlMs);
+      }
+      return data;
+    })
+    .finally(() => {
+      if (taggedCacheInFlight.get(key) === record) taggedCacheInFlight.delete(key);
+    });
+  record.promise = promise;
+  taggedCacheInFlight.set(key, record);
+  return promise;
+}
+
+/** Drop one exact tag-cache key (and its in-flight read) to force the next read to fetch. */
+export function refreshSuperfishTaggedCache(key: string): boolean {
+  const had = taggedCacheEntries.delete(key);
+  const hadFlight = taggedCacheInFlight.delete(key);
+  if (had || hadFlight) tagCacheEpoch += 1;
+  return had || hadFlight;
+}
+
+export function clearSuperfishTagCache(): void {
+  taggedCacheEntries.clear();
+  taggedCacheInFlight.clear();
+  tagVersions.clear();
+  tagCacheEpoch += 1;
+}
+
+const cacheInvalidatedListeners = new Set<SuperfishCacheInvalidatedListener>();
+
+/**
+ * Subscribe to every tag invalidation. Returns an unsubscribe function.
+ * Works in SSR/Node (module-level listener set) and also receives the browser
+ * custom event `sf:cache-invalidated` (detail: { tags, version }).
+ */
+export function onCacheInvalidated(listener: SuperfishCacheInvalidatedListener): () => void {
+  cacheInvalidatedListeners.add(listener);
+  return () => {
+    cacheInvalidatedListeners.delete(listener);
+  };
+}
+
+function emitCacheInvalidated(tags: readonly string[]): void {
+  const detail: SuperfishCacheInvalidatedDetail = Object.freeze({ tags: [...tags], version: tagCacheEpoch });
+  for (const listener of [...cacheInvalidatedListeners]) {
+    try {
+      listener(detail);
+    } catch {
+      // A subscriber must never break the invalidation fan-out.
+    }
+  }
+  if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
+    try {
+      window.dispatchEvent(new CustomEvent<SuperfishCacheInvalidatedDetail>(SUPERFISH_CACHE_INVALIDATED_EVENT, { detail }));
+    } catch {
+      // Browser event delivery is best-effort; the module listener set still fired.
+    }
+  }
+}
+
+function escapeTagPattern(pattern: string): string {
+  return pattern.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/\\\*/g, ".*");
+}
+
+function tagMatchesPattern(tag: string, pattern: RegExp): boolean {
+  pattern.lastIndex = 0;
+  return pattern.test(tag);
+}
+
+/**
+ * Invalidate tag-scoped read cache entries (exact tag or `*` wildcard such as
+ * `project:p1:*`), bump each matched scope version, and broadcast the
+ * invalidation to all subscribers / the browser custom event.
+ */
+export function invalidateTags(tags: string | readonly string[]): readonly string[] {
+  const raw = typeof tags === "string" ? [tags] : tags;
+  const patterns: string[] = [];
+  for (const item of raw) {
+    const p = String(item ?? "").trim();
+    if (p && !patterns.includes(p)) patterns.push(p);
+  }
+  if (patterns.length === 0) return [];
+
+  // Exact tag OR descendant prefix (`project:p1` also clears `project:p1:*`).
+  const matchers = patterns.map(
+    (p) => new RegExp(`^${escapeTagPattern(p)}${p.includes("*") ? "" : "(?::.*)?"}$`),
+  );
+  const touched = new Set<string>();
+
+  for (const tag of tagVersions.keys()) {
+    if (matchers.some((m) => tagMatchesPattern(tag, m))) touched.add(tag);
+  }
+  for (const [key, entry] of [...taggedCacheEntries]) {
+    if (entry.tags.some((tag) => matchers.some((m) => tagMatchesPattern(tag, m)))) {
+      for (const tag of entry.tags) touched.add(tag);
+      taggedCacheEntries.delete(key);
+    }
+  }
+  for (const [key, record] of [...taggedCacheInFlight]) {
+    if (record.tags.some((tag) => matchers.some((m) => tagMatchesPattern(tag, m)))) {
+      for (const tag of record.tags) touched.add(tag);
+      taggedCacheInFlight.delete(key);
+    }
+  }
+  for (const p of patterns) {
+    if (!p.includes("*")) touched.add(p);
+  }
+  for (const tag of touched) tagVersions.set(tag, (tagVersions.get(tag) ?? 0) + 1);
+  tagCacheEpoch += 1;
+  emitCacheInvalidated(patterns);
+  return [...touched];
+}
+
+/** Prefix convenience: invalidate every tag starting with `prefix`. */
+export function invalidateTagPrefix(prefix: string): readonly string[] {
+  const p = String(prefix ?? "").trim();
+  if (!p) return [];
+  return invalidateTags(p.endsWith("*") ? p : `${p}*`);
 }
