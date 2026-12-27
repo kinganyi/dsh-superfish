@@ -117,6 +117,8 @@ export function buildSnapshotStreamUrl(deliveryId: string, sha256?: string): str
   return `/superfish/api/n1/file?${params.toString()}`;
 }
 
+import { invalidateSuperfishByMutation, invalidateTags } from "../cache.ts";
+
 export function createRailClient(options: RailClientOptions = {}): RailClient {
   const apiBase = (options.apiBaseUrl ?? "/superfish/api").replace(/\/+$/, "");
   const base = (options.baseUrl ?? `${apiBase}/n1/rail`).replace(/\/+$/, "");
@@ -151,6 +153,19 @@ export function createRailClient(options: RailClientOptions = {}): RailClient {
         throw new RailRequestError(message, response.status, payload?.error?.code);
       }
       if (!payload || !("data" in payload)) throw new RailRequestError("服务响应缺少数据，请重试", response.status);
+      // N3 write-after invalidation: rail client uses standalone fetch rather than fetchSuperfish,
+      // so successful non-GET writes must invalidate shared N3 path/tag caches explicitly.
+      const upperMethod = method.toUpperCase();
+      if (upperMethod !== "GET" && upperMethod !== "HEAD") {
+        try {
+          const parsed = new URL(url, "http://superfish.local");
+          const pathOnly = parsed.pathname.replace(/^\/superfish\/api/, "") || parsed.pathname;
+          invalidateSuperfishByMutation(pathOnly);
+          invalidateTags(["rail"]);
+        } catch {
+          // Cache invalidation diagnostics must never turn a committed write into a failure.
+        }
+      }
       return payload.data;
     } finally {
       clearTimeout(timer);

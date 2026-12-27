@@ -384,6 +384,11 @@ export interface CachePrefixInvalidationRule {
  */
 export const CACHE_PREFIX_INVALIDATION_RULES: readonly CachePrefixInvalidationRule[] = Object.freeze([
   {
+    id: "sidebar-rail",
+    fromPrefixes: ["/n1/rail", "/rail"],
+    toPrefixes: ["/n1/rail", "/rail", "/inbox", "/tickets", "/attention"],
+  },
+  {
     id: "projects",
     fromPrefixes: ["/projects"],
     toPrefixes: ["/projects", "/overview", "/sessions", "/bots", "/artifacts", "/one-self", "/stations", "/rooms", "/key-results"],

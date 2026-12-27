@@ -37,12 +37,16 @@ export interface SyncTopicCacheRule {
 
 /** Topic → existing cache invalidation surface (tag cache + path prefix cache). */
 export const SYNC_TOPIC_CACHE_RULES: Readonly<Record<string, SyncTopicCacheRule>> = Object.freeze({
-  "project.changed": { tags: ["projects"], prefixes: ["/projects", "/overview", "/sessions", "/key-results"] },
+  // Note: backend w24-sync-hub topicForWritePath maps rail writes to the existing domain topics
+  // (notes/context -> project.changed, inbox -> inbox.changed, functions -> bot.changed,
+  // materials -> library.changed, reference-basket -> delivery.changed), so those five rules must
+  // carry the rail path prefixes for cross-tab N3 cache invalidation to reach rail caches.
+  "project.changed": { tags: ["projects"], prefixes: ["/projects", "/overview", "/sessions", "/key-results", "/rail", "/n1/rail"] },
   "delivery.changed": {
     tags: ["outcomes"],
-    prefixes: ["/artifacts", "/artifact-versions", "/annotations", "/materials", "/delivery", "/deliveries", "/outcomes", "/key-results", "/projects"],
+    prefixes: ["/artifacts", "/artifact-versions", "/annotations", "/materials", "/delivery", "/deliveries", "/outcomes", "/key-results", "/projects", "/rail", "/n1/rail"],
   },
-  "inbox.changed": { tags: [], prefixes: ["/inbox", "/attention", "/overview"] },
+  "inbox.changed": { tags: [], prefixes: ["/inbox", "/attention", "/overview", "/rail", "/n1/rail"] },
   "ticket.changed": { tags: [], prefixes: ["/tickets", "/questions", "/overview"] },
   "policy.changed": { tags: [], prefixes: ["/policies", "/capabilities", "/approvals", "/settings"] },
   "steering.changed": { tags: [], prefixes: ["/steering", "/rooms", "/room-messages", "/forward"] },
@@ -63,8 +67,8 @@ export const SYNC_TOPIC_CACHE_RULES: Readonly<Record<string, SyncTopicCacheRule>
   "onboarding.changed": { tags: [], prefixes: ["/onboarding", "/kb-ingest"] },
   "session.changed": { tags: ["projects"], prefixes: ["/sessions", "/projects"] },
   "turn.changed": { tags: [], prefixes: ["/one-self", "/companion"] },
-  "library.changed": { tags: [], prefixes: ["/library", "/projects"] },
-  "bot.changed": { tags: ["bots"], prefixes: ["/bots", "/functions", "/avatars"] },
+  "library.changed": { tags: [], prefixes: ["/library", "/projects", "/rail", "/n1/rail"] },
+  "bot.changed": { tags: ["bots"], prefixes: ["/bots", "/functions", "/avatars", "/rail", "/n1/rail"] },
   "settings.changed": { tags: ["executor-catalog"], prefixes: ["/settings", "/executors", "/storage", "/backups"] },
   "evolution.changed": { tags: [], prefixes: ["/evolution", "/analysis"] },
   "orchestration.changed": { tags: [], prefixes: ["/orchestration", "/placements"] },
