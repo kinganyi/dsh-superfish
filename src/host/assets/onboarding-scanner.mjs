@@ -9,6 +9,7 @@
  * Usage as a function: const r = await scanOnboardingSessions(rootDir, { onBatch }).
  */
 import { createReadStream, readFileSync, readdirSync, statSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { basename, join, relative } from "node:path";
 import { createInterface } from "node:readline";
 import { parentPort, workerData } from "node:worker_threads";
@@ -25,7 +26,7 @@ const MAX_PLAIN_BYTES = 32 * 1024 * 1024;
 const MAX_LINES_PER_FILE = 50000;
 const MAX_WALK_FILES = 20000;
 const KEYWORD_SAMPLE_LIMIT = 40;
-const CREDENTIAL_KEY_PATTERN = String.raw`(?:api[ _-]?key|access[ _-]?token|refresh[ _-]?token|token|password|passwd|secret)`;
+const CREDENTIAL_KEY_PATTERN = String.raw`(?:api[ _-]?key|access[ _-]?(?:key|token)|refresh[ _-]?token|token|password|passwd|pwd|passphrase|secret(?:[ _-]?key)?|密码|口令|密钥|凭据|令牌|私钥)`;
 
 function isSessionFile(name) {
   const lower = String(name).toLowerCase();
@@ -42,14 +43,14 @@ function stripSessionFileSuffix(file) {
   return basename(file).replace(/(?:\.jsonl)?\.(?:zstd|zst)$/i, "").replace(/\.jsonl$/i, "");
 }
 
-function listSessionFiles(rootDir) {
+function listSessionFiles(rootDir, stats) {
   const out = [];
   const walk = (dir) => {
     if (out.length >= MAX_WALK_FILES) return;
     let entries;
-    try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    try { entries = readdirSync(dir, { withFileTypes: true }); } catch { stats.failedDirectoryCount++; return; }
     for (const entry of entries) {
-      if (out.length >= MAX_WALK_FILES) break;
+      if (out.length >= MAX_WALK_FILES) { stats.walkTruncated = true; break; }
       if (entry.isSymbolicLink()) continue;
       if (entry.isDirectory()) {
         if (entry.name.startsWith(".") || SKIP_DIR_NAMES.has(entry.name.toLowerCase())) continue;
@@ -77,29 +78,19 @@ function isSubagentRecord(obj) {
   return false;
 }
 
-/** Inline minimal redaction fallback (the worker cannot import the TS domain module). */
+/** Run before clipping excerpts. The standalone worker has no TypeScript runtime. */
 export function redactSnippet(text) {
   let out = String(text ?? "");
   let count = 0;
-  // 1) Quoted values (including spaces inside quotes): replace whole quoted body, idempotent on already-masked value.
-  out = out.replace(new RegExp(`((?:["']?${CREDENTIAL_KEY_PATTERN}["']?\\s*[=:：]\\s*))(?:"[^"]*"|'[^']*')`, "gi"), (m, prefix) => {
-    const inner = String(m).slice(String(prefix).length);
-    if (inner === '"〔已脱敏:credential〕"') return m;
-    count += 1;
-    return `${prefix}"〔已脱敏:credential〕"`;
-  });
-  // 2) Unquoted values: skip values already masked so repeated passes never double-count or wrap twice.
-  out = out.replace(new RegExp(`((?:["']?${CREDENTIAL_KEY_PATTERN}["']?\\s*[=:：]\\s*))(?!["'])([^\\s，。;；}]+)`, "gi"), (m, prefix) => {
-    const val = String(m).slice(String(prefix).length);
-    if (val.startsWith("〔已脱敏")) return m;
-    count += 1;
-    return `${prefix}〔已脱敏:credential〕`;
-  });
-  out = out.replace(/(Authorization\s*:\s*Bearer\s+)([^\s，。;；]+)/gi, (_m, a, val) => {
-    if (String(val).startsWith("〔已脱敏")) return _m;
-    count += 1;
-    return `${a}〔已脱敏:bearer〕`;
-  });
+  const mask = () => { count++; return "〔已脱敏:credential〕"; };
+  out = out.replace(/-----BEGIN (?:[A-Z0-9]+ ){0,3}PRIVATE KEY-----[\s\S]*?(?:-----END (?:[A-Z0-9]+ ){0,3}PRIVATE KEY-----|$)/g, mask);
+  const assignment = new RegExp(String.raw`(["']?${CREDENTIAL_KEY_PATTERN}["']?\s*[=:：是为]\s*)("(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|“[^”]*(?:”|$)|(?:Bearer\s+)?[^\s,，。;；}]+)`, "gi");
+  out = out.replace(assignment, (m, prefix, value) => /^〔已脱敏:[a-z_]+〕$/i.test(value) ? m : prefix + mask());
+  out = out.replace(/\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, mask)
+    .replace(/(?:gh[pousr]_|github_pat_|fsh_|sk-|[sr]k_(?:live|test)_)[A-Za-z0-9_-]{8,}|(?:AKIA|ASIA)[0-9A-Z]{16}|eyJ[\w-]+\.[\w-]+\.[\w-]+/gi, mask)
+    .replace(/(?:https?:\/\/)?open\.(?:feishu\.cn|larksuite\.com)\/open-apis\/bot\/v2\/hook\/[A-Za-z0-9-]+/gi, mask)
+    .replace(/([a-z][a-z0-9+.-]{1,15}:\/\/[^\s/@:]{1,64}:)(?!〔已脱敏:)[^\s/]+@/gi, (_, p) => p + mask() + "@")
+    .replace(/[A-Za-z0-9+/_-]{32,}={0,2}/g, v => /^[a-f\d]{32,}$/i.test(v) || new Set(v).size >= 12 ? mask() : v);
   return { text: out, count };
 }
 
@@ -124,7 +115,7 @@ function unpack(record) {
   return {
     title: str(record.title, event.title, meta.title),
     folder: str(record.folder, meta.folder, meta.cwd, record.cwd),
-    id: str(record.id, record.sessionId, event.sessionId, meta.sessionId, meta.session_id, record.session_id),
+    id: str(record.sessionId, event.sessionId, meta.sessionId, meta.session_id, record.session_id, kind === "session" ? record.id : ""),
     sub: [record, event, meta].some(x => isSubagentRecord(x) || !!x.parentSessionId || !!x.parentSession),
     message, human,
   };
@@ -147,10 +138,12 @@ function classifySession(session) {
   return { clusterId: `topic-misc:${session.folder || "其他主题"}`, label: session.folder || "其他主题" };
 }
 
-function buildBubbles(sessions) {
+function buildBubbles(sessions, synthetic) {
   const groups = new Map();
   for (const s of sessions) {
-    const a = classifySession(s);
+    const key = s.folder.trim() || s.title;
+    const a = synthetic ? classifySession(s) : { clusterId: `folder:${createHash("sha256").update(key).digest("hex").slice(0, 20)}`,
+      label: key.split(/[\\/]/).filter(Boolean).at(-1) || s.title };
     let g = groups.get(a.clusterId);
     if (!g) { g = { label: a.label, titles: [], folders: new Set() }; groups.set(a.clusterId, g); }
     g.titles.push(s.title);
@@ -171,22 +164,20 @@ async function readBoundedLines(file) {
     if (st.size > MAX_COMPRESSED_BYTES) return { status: "too_large", lines: [] };
     try {
       const buf = zstdDecompressSync(readFileSync(file), { maxOutputLength: MAX_DECOMPRESSED_BYTES });
-      const all = String(buf).split(/\r?\n/);
-      return { status: "ok", lines: all.slice(0, MAX_LINES_PER_FILE) };
-    } catch { return { status: "unreadable", lines: [] }; }
+      const all = String(buf).split(/\r?\n/, MAX_LINES_PER_FILE + 1);
+      return { status: "ok", lines: all.slice(0, MAX_LINES_PER_FILE), truncated: all.length > MAX_LINES_PER_FILE };
+    } catch (e) { return { status: e.code === "ERR_BUFFER_TOO_LARGE" ? "too_large" : "unreadable", lines: [] }; }
   }
+  if (st.size > MAX_PLAIN_BYTES) return { status: "too_large", lines: [] };
   const input = createReadStream(file, { encoding: "utf8", highWaterMark: 64 * 1024 });
   const lines = [];
   try {
     const rl = createInterface({ input, crlfDelay: Infinity });
     let bytes = 0;
     for await (const line of rl) {
-      bytes += line.length + 1;
+      bytes += Buffer.byteLength(line) + 1;
+      if (lines.length >= MAX_LINES_PER_FILE || bytes > MAX_PLAIN_BYTES + 1) return { status: "ok", lines, truncated: true };
       lines.push(line);
-      if (bytes >= MAX_PLAIN_BYTES || lines.length >= MAX_LINES_PER_FILE) {
-        rl.close();
-        break;
-      }
     }
     return { status: "ok", lines };
   } catch {
@@ -198,9 +189,7 @@ async function readBoundedLines(file) {
 
 function fallbackSessionId(file, rootDir) {
   const rel = relative(rootDir, file).replace(/\\/g, "/");
-  const clean = rel.replace(/(?:\.jsonl)?\.(?:zstd|zst)$/i, "").replace(/\.jsonl$/i, "")
-    .replace(/[^a-zA-Z0-9一-龥_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 80);
-  return clean || stripSessionFileSuffix(file);
+  return `unverified-${createHash("sha256").update(rel).digest("hex").slice(0, 20)}`;
 }
 
 async function summarizeFile(file, rootDir) {
@@ -229,8 +218,9 @@ async function summarizeFile(file, rootDir) {
     if (item.message) {
       if (!firstAnyText) firstAnyText = item.message;
       if (item.human && !firstUser) firstUser = item.message;
-      if (sampleTexts.length < KEYWORD_SAMPLE_LIMIT) sampleTexts.push(item.message.slice(0, 1500));
-      textRedacted += redactSnippet(item.message).count;
+      const safe = redactSnippet(item.message);
+      if (sampleTexts.length < KEYWORD_SAMPLE_LIMIT) sampleTexts.push(safe.text.slice(0, 1500));
+      textRedacted += safe.count;
     }
   }
   const p = file.replace(/\\/g, "/");
@@ -240,6 +230,9 @@ async function summarizeFile(file, rootDir) {
   if (sub) return { kind: "subagent", file, lineLength, redactedCount: 0, session: null };
   if (loopFile || title.includes(LOOP_MARKER)) return { kind: "loop", file, lineLength, redactedCount: 0, session: null };
   if (!firstAnyText && !title && !metaSessionId) return { kind: "empty", file, lineLength, redactedCount: 0, session: null };
+  const uuid = /^(?:session-)?[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i;
+  if (metaSessionId && (!/^[\p{L}\d][\p{L}\d_.-]{0,127}$/u.test(metaSessionId) ||
+      (!uuid.test(metaSessionId) && redactSnippet(metaSessionId).count))) return { kind: "invalidId" };
   const excerpt = firstUser || firstAnyText || "";
   const safeExcerpt = redactSnippet(excerpt);
   const safeTitle = redactSnippet(title || stripSessionFileSuffix(file));
@@ -247,11 +240,11 @@ async function summarizeFile(file, rootDir) {
   const redactedCount = textRedacted + safeTitle.count + safeFolder.count;
   const keywords = keywordTokens(`${safeTitle.text} ${sampleTexts.join(" ")}`);
   return {
-    kind: "main", file, lineLength, redactedCount,
+    kind: "main", file, lineLength, redactedCount, truncated: r.truncated,
     session: {
       sessionId: metaSessionId || fallbackSessionId(file, rootDir),
-      title: safeTitle.text,
-      folder: safeFolder.text,
+      title: safeTitle.text.slice(0, 512),
+      folder: safeFolder.text.slice(0, 1024),
       keywords,
       excerpt: safeExcerpt.text.slice(0, 240),
     },
@@ -261,70 +254,68 @@ async function summarizeFile(file, rootDir) {
 /**
  * Stream all session files under rootDir with bounded per-file memory and return the scan snapshot.
  * @param {string} rootDir
- * @param {{ batchSize?: number, batchDelayMs?: number, onBatch?: (snapshot: object) => void }} [options]
+ * @param {{ mode?: string, batchSize?: number, batchDelayMs?: number, onBatch?: (snapshot: object) => void }} [options]
  */
 export async function scanOnboardingSessions(rootDir, options = {}) {
-  const files = listSessionFiles(rootDir);
-  const batchSize = Number(options.batchSize) > 0 ? Number(options.batchSize) : 4;
-  const summaries = [];
-  for (const file of files) summaries.push(await summarizeFile(file, rootDir));
-
-  const totalMainCount = summaries.filter((s) => s.kind === "main").length;
-  const skippedSubagentCount = summaries.filter((s) => s.kind === "subagent").length;
-  const skippedLoopCount = summaries.filter((s) => s.kind === "loop").length;
-  const skippedUnreadableCount = summaries.filter((s) => s.kind === "unreadable").length;
-  const skippedTooLargeCount = summaries.filter((s) => s.kind === "too_large").length;
-
+  const synthetic = options.mode === "synthetic";
+  const stats = { skippedSubagentCount: 0, skippedLoopCount: 0, skippedUnreadableCount: 0, skippedTooLargeCount: 0,
+    failedDirectoryCount: 0, truncatedFileCount: 0, walkTruncated: false, invalidIdCount: 0, redactedCount: 0 };
+  const files = listSessionFiles(rootDir, stats);
+  const batchSize = Number(options.batchSize) > 0 ? Math.ceil(options.batchSize) : 32;
   const sessions = [];
-  let scannedMainCount = 0;
-  let redactedCount = 0;
+  const seenIds = new Set();
   let totalRecordCount = 0;
   let filteredRecordCount = 0;
-
-  for (const s of summaries) {
-    if (s.kind !== "subagent" && s.kind !== "loop" && s.kind !== "main") continue;
-    totalRecordCount += s.lineLength;
-    if (s.kind === "subagent" || s.kind === "loop") { filteredRecordCount += s.lineLength; continue; }
-    scannedMainCount += 1;
-    redactedCount += s.redactedCount;
-    sessions.push(s.session);
-    if (scannedMainCount % batchSize === 0 || scannedMainCount === totalMainCount) {
-      const snapshot = {
-        scannedMainCount,
-        totalMainCount,
-        skippedSubagentCount,
-        skippedLoopCount,
-        redactedCount,
-        bubbles: buildBubbles(sessions),
-        sessions,
-      };
-      if (typeof options.onBatch === "function") options.onBatch(snapshot);
-      if (parentPort) parentPort.postMessage({ type: "batch", payload: snapshot });
-      if (Number(options.batchDelayMs) > 0) await new Promise((r) => setTimeout(r, Number(options.batchDelayMs)));
+  let sent = 0;
+  function emit(end) {
+    const delta = sessions.slice(sent, end);
+    const snapshot = { ...stats, scannedMainCount: end, totalMainCount: synthetic ? sessions.length : 0,
+      bubbles: buildBubbles(delta, synthetic), sessions: delta };
+    sent = end;
+    options.onBatch?.(snapshot);
+    parentPort?.postMessage({ type: "batch", payload: snapshot });
+  }
+  for (const file of files) {
+    const s = await summarizeFile(file, rootDir);
+    if (s.kind === "unreadable") { stats.skippedUnreadableCount++; continue; }
+    if (s.kind === "too_large") { stats.skippedTooLargeCount++; continue; }
+    if (s.kind === "invalidId" || (options.mode === "real_local_free" && s.session?.sessionId.startsWith("unverified-"))) {
+      stats.invalidIdCount++; continue;
     }
+    if (s.kind === "empty") continue;
+    totalRecordCount += s.lineLength;
+    if (s.kind === "subagent") { stats.skippedSubagentCount++; filteredRecordCount += s.lineLength; continue; }
+    if (s.kind === "loop") { stats.skippedLoopCount++; filteredRecordCount += s.lineLength; continue; }
+    if (seenIds.has(s.session.sessionId)) { stats.invalidIdCount++; continue; }
+    seenIds.add(s.session.sessionId);
+    if (s.truncated) stats.truncatedFileCount++;
+    stats.redactedCount += s.redactedCount;
+    sessions.push(s.session);
+    if (!synthetic && sessions.length - sent >= batchSize) emit(sessions.length);
+  }
+  if (synthetic) parentPort?.postMessage({ type: "header", payload: { ...stats, totalMainCount: sessions.length } });
+  while (sent < sessions.length) {
+    emit(Math.min(sent + batchSize, sessions.length));
+    if (synthetic && options.batchDelayMs > 0) await new Promise(r => setTimeout(r, options.batchDelayMs));
   }
 
   const ratio = totalRecordCount > 0 ? Math.round((filteredRecordCount / totalRecordCount) * 100) : 0;
   return {
     totalFiles: files.length,
-    totalMainCount,
-    scannedMainCount,
-    skippedSubagentCount,
-    skippedLoopCount,
-    redactedCount,
-    bubbles: buildBubbles(sessions),
+    ...stats,
+    totalMainCount: sessions.length,
+    scannedMainCount: sessions.length,
+    bubbles: buildBubbles(sessions, synthetic),
     sessions,
     totalRecordCount,
     filteredRecordCount,
     filteredPercentText: `${ratio}%`,
     filterBasis: "records",
-    skippedUnreadableCount,
-    skippedTooLargeCount,
   };
 }
 
 if (parentPort && workerData && typeof workerData.rootDir === "string") {
-  scanOnboardingSessions(workerData.rootDir, { batchSize: workerData.batchSize, batchDelayMs: workerData.batchDelayMs })
+  scanOnboardingSessions(workerData.rootDir, workerData)
     .then((result) => parentPort.postMessage({ type: "done", payload: result }))
-    .catch((err) => parentPort.postMessage({ type: "error", message: String(err && err.message ? err.message : err) }));
+    .catch(() => parentPort.postMessage({ type: "error", message: "扫描未完成" }));
 }

@@ -4,13 +4,15 @@ import { sha256Hex } from "../../domain/hashing.ts";
 import { inImmediateTx, type SqlDatabase } from "../../storage/sqlite-engine.ts";
 import type { OwnerAttribution4 } from "./drafts-service.ts";
 import { OnboardingError } from "./scan-service.ts";
+import { safeSessionId } from "./scan-privacy.ts";
 
 type Engine = Pick<SuperfishEngine, "createProject" | "createStream" | "getProjectDetail" |
   "getSessionByHostId" | "upsertSession" | "claimSessionToProject" | "deleteProject">;
-type Receipt = { projectKey: string; title: string; streamCount: number; sessionCount: number };
+export type ProjectReceipt = { projectId?: string; projectKey: string; title: string; streamCount: number; sessionCount: number;
+  pendingActions?: ("goal_review" | "member_appointment")[] };
 export interface OnboardingProjectPort {
   /** Same control connection as the drafts service; nested engine writes use savepoints. */
-  create(key: string, draft: OnboardingDraft, attr: OwnerAttribution4): Receipt;
+  create(key: string, draft: OnboardingDraft, attr: OwnerAttribution4): ProjectReceipt;
   fingerprint(key: string): string | null;
   remove(key: string, attr: OwnerAttribution4, verified: boolean): void;
 }
@@ -40,7 +42,10 @@ export function createOnboardingProjectPort(engine: Engine): OnboardingProjectPo
         requireOk(engine.claimSessionToProject(session.sessionUid, p.projectId,
           streams.length === 1 ? streams[0]!.streamId : null, attr.actor, actor));
       }
-      return { projectKey, title: p.name, streamCount: streams.length, sessionCount: sessions.length };
+      const pendingActions: NonNullable<ProjectReceipt["pendingActions"]> = [];
+      if (d.goalText.trim()) pendingActions.push("goal_review");
+      if (d.recommendedBots.some(b => b.selected)) pendingActions.push("member_appointment");
+      return { projectId: p.projectId, projectKey, title: p.name, streamCount: streams.length, sessionCount: sessions.length, pendingActions };
     },
     fingerprint(key) {
       const detail = engine.getProjectDetail(key);
@@ -92,15 +97,15 @@ export function commitRealDrafts(db: SqlDatabase, port: OnboardingProjectPort | 
   return inImmediateTx(db, () => {
     const scan = db.prepare("SELECT * FROM sf_ob3_scan_runs WHERE run_id=?").get(runId);
     if (!scan || scan.state !== "done") throw new OnboardingError("SCAN_NOT_READY", "请等待扫描完成。", 409);
-    const valid = new Set((JSON.parse(String(scan.sessions_json)) as OnboardingSessionSummary[]).map(s => s.sessionId));
+    const valid = new Set((JSON.parse(String(scan.sessions_json)) as OnboardingSessionSummary[]).map(s => s.sessionId).filter(safeSessionId));
     const existing = db.prepare("SELECT batch_id,status FROM sf_ob3_commit_batches WHERE run_id=? LIMIT 1").get(runId);
-    let createdProjects: Receipt[] = [];
+    let createdProjects: ProjectReceipt[] = [];
     if (existing) {
       if (existing.batch_id !== batchId || existing.status !== "active") {
         throw new OnboardingError("BATCH_ALREADY_CONFIRMED", "本批已处理，请重新扫描后再确认。", 409);
       }
       createdProjects = db.prepare("SELECT snapshot_json FROM sf_ob3_commit_items WHERE batch_id=? ORDER BY rowid").all(batchId)
-        .map(row => JSON.parse(String(row.snapshot_json)) as Receipt);
+        .map(row => JSON.parse(String(row.snapshot_json)) as ProjectReceipt);
     } else {
       db.prepare(`INSERT INTO sf_ob3_commit_batches (batch_id,run_id,status,created_at,actor,on_behalf_of,recorded_by,delegation_ref)
         VALUES (?,?,'active',?,?,?,?,?)`).run(batchId, runId, ts, attr.actor, attr.onBehalfOf, attr.recordedBy, attr.delegationRef);
@@ -119,8 +124,44 @@ export function commitRealDrafts(db: SqlDatabase, port: OnboardingProjectPort | 
       audit(db, ts, "onboarding_commit", batchId, attr, { createdProjects, skippedStaleIds: stale });
     }
     return { batchId, createdProjects, proposedByKind: "bot", skippedStaleIds: stale,
-      message: `已创建 ${createdProjects.length} 个项目` + (stale.length ? `，另有 ${stale.length} 项已失效，已跳过。` : "。") };
+      message: `已创建 ${createdProjects.length} 个项目` + (stale.length ? `，另有 ${stale.length} 项已失效，已跳过。` : "。") +
+        (createdProjects.some(p => p.pendingActions?.length) ? "草案中的目标和推荐成员尚未应用，请分别确认目标和任命成员。" : "") };
   });
+}
+
+// Project creation writes no library items. Every ordinary link is therefore external to
+// the batch, even with identical timestamps. Never read the sealed credential envelope.
+function removalGuard(db: SqlDatabase, key: string, receipt: ProjectReceipt) {
+  const reasons: string[] = [];
+  let credentials = 0;
+  try {
+    const rows = db.prepare("SELECT project_id, key FROM sf_projects WHERE key=? OR project_id=?").all(key, key);
+    const id = receipt.projectId;
+    if (!id || rows.length !== 1 || rows[0]?.project_id !== id || rows[0].key !== key) {
+      reasons.push("无法核对创建时的项目编号");
+      return { reasons, credentials };
+    }
+    const links = db.prepare(`SELECT p.item_id,i.kind,i.version,i.metadata,
+      (SELECT count(*) FROM sf_library_versions v WHERE v.item_id=p.item_id) versions,
+      (SELECT count(*) FROM sf_library_events e WHERE e.item_id=p.item_id) events
+      FROM sf_library_projects p LEFT JOIN sf_library_items i ON i.id=p.item_id WHERE p.project_id=?`).all(id);
+    for (const link of links) {
+      const item = JSON.parse(String(link.metadata));
+      if (link.kind === "credential" && item?.kind === link.kind && item.id === link.item_id &&
+          item.version === link.version && Array.isArray(item.links) && item.links.every((x: unknown) => !!x) &&
+          item.links.some((x: { projectId: string }) => x.projectId === id)) credentials++;
+      else reasons.push(`发现批次外或无法核实的项目资料（${link.versions} 版，${link.events} 条记录）`);
+    }
+    if (db.prepare(`SELECT 1 FROM sf_station_tasks WHERE project_id=? OR room_id IN
+        (SELECT room_id FROM sf_rooms WHERE project_id=?) OR membership_id IN
+        (SELECT membership_id FROM sf_project_memberships WHERE project_id=?) LIMIT 1`).get(id, id, id)) reasons.push("已有驻点任务");
+    for (const [table, label] of [["sf_docs", "文档"], ["sf_goal_proposals", "目标提案"], ["sf_project_roots", "项目目录"],
+      ["sf_kr_deliveries", "成果交付"], ["sf_kr_proposals", "成果提案"], ["sf_project_key_results", "关键成果"],
+      ["sf_project_memberships", "项目成员"], ["sf_question_tickets", "提问"], ["sf_approvals", "审批"], ["sf_attention", "提醒"]]) {
+      if (db.prepare(`SELECT 1 FROM ${table} WHERE project_id=? LIMIT 1`).get(id)) reasons.push(`已有${label}`);
+    }
+  } catch { reasons.push("无法核对项目关联资料及版本"); }
+  return { reasons, credentials };
 }
 export function rollbackRealDrafts(db: SqlDatabase, port: OnboardingProjectPort | undefined, batchId: string,
   attr: OwnerAttribution4, verified: boolean, ts: string) {
@@ -128,21 +169,25 @@ export function rollbackRealDrafts(db: SqlDatabase, port: OnboardingProjectPort 
   if (!verified) throw new OnboardingError("OWNER_CONFIRM_REQUIRED", "撤回正式项目需要本人再次确认。", 403);
   return inImmediateTx(db, () => {
     const skippedEditedItems: { label: string; reason: string }[] = [];
-    let removedCount = 0, removedSessionCount = 0, removedWorklineCount = 0;
+    let removedCount = 0, removedSessionCount = 0, removedWorklineCount = 0, detachedCredentialCount = 0;
     for (const item of db.prepare("SELECT * FROM sf_ob3_commit_items WHERE batch_id=? AND status='active'").all(batchId)) {
       const key = String(item.project_key);
-      const same = service.fingerprint(key) === item.snapshot_hash;
+      const receipt = JSON.parse(String(item.snapshot_json)) as ProjectReceipt;
+      const { reasons, credentials } = removalGuard(db, key, receipt);
+      if (service.fingerprint(key) !== item.snapshot_hash) reasons.push("项目、工作线或会话已改变或无法核实");
+      const same = !reasons.length;
       if (same) {
-        const receipt = JSON.parse(String(item.snapshot_json)) as Receipt;
         service.remove(key, attr, verified);
+        detachedCredentialCount += credentials;
         removedCount++; removedSessionCount += receipt.sessionCount; removedWorklineCount += receipt.streamCount;
-      } else skippedEditedItems.push({ label: String(item.label), reason: "已改变或无法核实，保留原项目及会话" });
+      } else skippedEditedItems.push({ label: String(item.label), reason: `${reasons.join("，")}。已保留项目、会话和资料。` });
       db.prepare("UPDATE sf_ob3_commit_items SET status=?,rolled_at=? WHERE item_id=?").run(
         same ? "rolled_back" : "skipped_edited", ts, item.item_id);
     }
     db.prepare("UPDATE sf_ob3_commit_batches SET status='rolled_back',removed_count=?,skipped_count=? WHERE batch_id=?")
       .run(removedCount, skippedEditedItems.length, batchId);
-    audit(db, ts, "onboarding_rollback", batchId, attr, { removedCount, skippedEditedItems });
-    return { rolledBack: true as const, removedCount, removedWorklineCount, removedSessionCount, skippedEditedItems };
+    const notices = detachedCredentialCount ? [`已解除 ${detachedCredentialCount} 个凭据关联，全局凭据已保留。`] : [];
+    audit(db, ts, "onboarding_rollback", batchId, attr, { removedCount, skippedEditedItems, detachedCredentialCount, notices });
+    return { rolledBack: true as const, removedCount, removedWorklineCount, removedSessionCount, skippedEditedItems, detachedCredentialCount, notices };
   });
 }

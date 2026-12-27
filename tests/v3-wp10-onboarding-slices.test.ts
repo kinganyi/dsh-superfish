@@ -116,7 +116,7 @@ describe("WP10 cold-start A — synthetic seed and self-contained scanner", () =
 
     const mod: any = await import("../src/host/assets/onboarding-scanner.mjs");
     expect(typeof mod.scanOnboardingSessions).toBe("function");
-    const res = await mod.scanOnboardingSessions(ws, { batchSize: 4 });
+    const res = await mod.scanOnboardingSessions(ws, { batchSize: 4, mode: "synthetic" });
     expect(res.skippedSubagentCount).toBe(42);
     expect(res.skippedLoopCount).toBe(5);
     expect(res.scannedMainCount).toBe(21);

@@ -53,10 +53,11 @@ export async function tryHandleKbIngestRoute(runtime: Sample3Runtime, rctx: Rout
     switch (path) {
       case "/ingest/preview-directory":
         return sendOk(rctx, runtime.ingest.previewDirectory({
-          source: str(body.source) || "synthetic", directoryName: body.directoryName === undefined ? undefined : str(body.directoryName),
+          source: body.source === undefined ? undefined : str(body.source), directoryName: body.directoryName === undefined ? undefined : str(body.directoryName),
         }));
       case "/ingest/runs/start":
         return sendOk(rctx, runtime.ingest.startRun({
+          source: body.source === undefined ? undefined : str(body.source),
           directoryName: str(body.directoryName) || undefined,
           clientRequestId: body.clientRequestId === undefined ? undefined : str(body.clientRequestId),
           maxTokens: body.maxTokens === undefined ? undefined : Number(body.maxTokens),

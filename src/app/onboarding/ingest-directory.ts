@@ -1,4 +1,5 @@
 import { readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { randomUUID } from "node:crypto";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { containsUnredactedCredential, redactCorpusText } from "../../domain/redact.ts";
 import type { IngestMemoryPreview, IngestNotePreview, IngestPrivacyReport } from "../../domain/onboarding/types.ts";
@@ -45,6 +46,22 @@ const TEXT_EXTS = new Set([".md", ".txt", ".csv", ".json", ".yml", ".yaml"]);
 const LARGE_BYTES = 512 * 1024;
 export type DirectoryHandles = ReadonlyMap<string, string>;
 
+/** The host calls grant only with a trusted native chooser result. Never rebind a handle. */
+export function createDirectoryGrants() {
+  const roots = new Map<string, string>();
+  return {
+    handles: roots as DirectoryHandles,
+    grant(selectedPath: string) {
+      const name = `dir_${randomUUID()}`;
+      const root = resolveIngestDirectory("", name, new Map([[name, selectedPath]]));
+      roots.set(name, root);
+      return name;
+    },
+    revoke: (name: string) => roots.delete(name),
+    clear: () => roots.clear(),
+  };
+}
+
 function toSizeText(size: number): string {
   if (size >= 1024 * 1024) return `${Math.round(size / (1024 * 1024))} MB`;
   if (size >= 1024) return `${Math.max(1, Math.round(size / 1024))} KB`;
@@ -56,10 +73,10 @@ function extOf(name: string): string {
   return i >= 0 ? name.slice(i).toLowerCase() : "";
 }
 
-export function resolveIngestDirectory(dataDir: string, directoryName?: string | null, handles?: DirectoryHandles): string {
+export function resolveIngestDirectory(dataDir: string, directoryName?: string | null, handles?: DirectoryHandles, syntheticPreview = false): string {
   // Only the authenticated host maps an opaque selection to a local root. No raw HTTP path grants.
-  if (handles) {
-    const path = handles.get(directoryName ?? "");
+  if (!syntheticPreview || handles) {
+    const path = directoryName && /^[\w-]{1,128}$/.test(directoryName) && handles?.get(directoryName);
     if (!path || !isAbsolute(path)) throw new OnboardingError("DIRECTORY_NOT_AUTHORIZED", "请重新选择并授权资料夹。", 403);
     try {
       const root = realpathSync(path);
@@ -114,7 +131,7 @@ function walkFiles(rootDir: string): { files: string[]; unreadableDirs: string[]
 
 export function analyzeIngestDirectory(dataDir: string, directoryName?: string | null, handles?: DirectoryHandles,
   syntheticPreview = false): IngestAnalysis {
-  const rootDir = resolveIngestDirectory(dataDir, directoryName, handles);
+  const rootDir = resolveIngestDirectory(dataDir, directoryName, handles, syntheticPreview);
   const walkResult = walkFiles(rootDir);
   const all = walkResult.files;
   const files: AnalyzedFile[] = [];

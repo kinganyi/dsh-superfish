@@ -18,6 +18,7 @@
     "lib/index.d.ts",
     "lib/client.js",
     "lib/corpus-worker.js",
+    "lib/host/assets/onboarding-scanner.mjs",
     "lib/station-worker.mjs",
     "lib/avatar-worker-v2.mjs",
     "lib/avatar-bridge-mcp.mjs",

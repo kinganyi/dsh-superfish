@@ -15,7 +15,7 @@ import type { SqlDatabase } from "../../storage/sqlite-engine.ts";
 import type { IngestMemoryPreview, IngestNotePreview, IngestPrivacyReport } from "../../domain/onboarding/types.ts";
 import { INGEST_DIRECTORY_NAME } from "./seed-preview.ts";
 import { OnboardingError } from "./scan-service.ts";
-import { analyzeIngestDirectory, type PreviewDirectoryView, type DirectoryHandles } from "./ingest-directory.ts";
+import { analyzeIngestDirectory, resolveIngestDirectory, type PreviewDirectoryView, type DirectoryHandles } from "./ingest-directory.ts";
 export { resolveIngestDirectory, type PreviewDirectoryView, type PreviewFileView } from "./ingest-directory.ts";
 import { LegacyPreview } from "./legacy-preview.ts";
 import { DirectoryCommit } from "./directory-commit.ts";
@@ -101,6 +101,8 @@ export interface IngestServiceOptions {
 export class IngestService {
   private readonly syntheticPreview: boolean;
   private readonly handles?: DirectoryHandles;
+  private readonly previewRoots = new Map<string, string>();
+  private readonly isolatedFixture: boolean;
   private readonly commit: DirectoryCommit;
   private readonly db: SqlDatabase;
   private readonly dataDir: string;
@@ -112,6 +114,7 @@ export class IngestService {
   constructor(options: IngestServiceOptions) {
     this.handles = options.directoryHandles;
     this.syntheticPreview = options.syntheticPreview === true && !this.handles && !options.ingestPorts;
+    this.isolatedFixture = !options.dataDir && !this.handles && !options.ingestPorts;
     this.commit = new DirectoryCommit(options.db, options.ingestPorts);
     this.db = options.db;
     this.dataDir = options.dataDir;
@@ -125,19 +128,35 @@ export class IngestService {
   /** Test hook: observe each claimed slice without changing the state machine. */
   setSliceHook(hook: ((sliceId: string) => void) | null): void { this.sliceHook = hook; }
 
+  private authorize(name: string, source?: string, expected?: string) {
+    if (source !== undefined && (this.syntheticPreview ? source !== "synthetic" : !["local", "real", "real_local_free"].includes(source))) {
+      throw new OnboardingError("DIRECTORY_NOT_AUTHORIZED", "请先授权资料夹。", 403);
+    }
+    const root = resolveIngestDirectory(this.dataDir, name, this.handles, this.syntheticPreview);
+    if ((expected !== undefined && expected !== root) || (this.previewRoots.has(name) && this.previewRoots.get(name) !== root)) {
+      throw new OnboardingError("DIRECTORY_REQUEST_CONFLICT", "授权范围已变化，请重新选择资料夹。", 409);
+    }
+  }
+
   previewDirectory(input: { source?: string; directoryName?: string }): PreviewDirectoryView {
-    if (input.source && input.source !== "synthetic" && !this.handles) throw new OnboardingError("DIRECTORY_NOT_AUTHORIZED", "请先授权资料夹。", 403);
+    this.authorize(input.directoryName ?? "", input.source);
     const analysis = analyzeIngestDirectory(this.dataDir, input.directoryName, this.handles, this.syntheticPreview);
+    if (!this.syntheticPreview) this.previewRoots.set(input.directoryName!, analysis.rootDir);
     return analysis.preview;
   }
 
-  startRun(input: { directoryName?: string; clientRequestId?: string; maxTokens?: number }): Record<string, unknown> {
-    const directoryName = input.directoryName || (this.handles ? "" : INGEST_DIRECTORY_NAME);
+  startRun(input: { source?: string; directoryName?: string; clientRequestId?: string; maxTokens?: number }): Record<string, unknown> {
+    const directoryName = input.directoryName || (this.syntheticPreview ? INGEST_DIRECTORY_NAME : "");
+    this.authorize(directoryName, input.source);
     const existing = input.clientRequestId
       ? this.db.prepare("SELECT run_id,directory_name FROM sf_ingest_runs WHERE client_request_id = ?").get(input.clientRequestId)
       : undefined;
     if (existing && existing.directory_name !== directoryName) throw new OnboardingError("DIRECTORY_REQUEST_CONFLICT", "请求对应了不同的资料夹。", 409);
-    if (existing) return this.getStatus(String(existing.run_id));
+    if (existing) {
+      const row = this.row(String(existing.run_id));
+      this.authorize(directoryName, input.source, row.directory_path);
+      return this.getStatus(row.run_id);
+    }
     const analysis = analyzeIngestDirectory(this.dataDir, directoryName, this.handles, this.syntheticPreview);
     const runId = `${this.syntheticPreview ? "preview_" : ""}ing_${randomUUID()}`;
     const ts = this.clock();
@@ -240,13 +259,14 @@ export class IngestService {
 
   confirm(runId: string, notes: readonly string[], memories: readonly string[], actor: OwnerAttribution4) {
     const row = this.row(runId);
-    if (this.syntheticPreview || (!row.directory_path && !this.dataDir)) return new LegacyPreview(this.db, this.clock).confirm(runId, notes, memories, actor);
+    if (this.syntheticPreview || (!row.directory_path && this.isolatedFixture)) return new LegacyPreview(this.db, this.clock).confirm(runId, notes, memories, actor);
+    this.authorize(row.directory_name, undefined, row.directory_path);
     return this.commit.confirm(row, notes, memories, actor);
   }
 
   rollback(runId: string, actor: OwnerAttribution4) {
     const row = this.row(runId);
-    if (this.syntheticPreview || (!row.directory_path && !this.dataDir)) return new LegacyPreview(this.db, this.clock).rollback(runId, actor);
+    if (this.syntheticPreview || (!row.directory_path && this.isolatedFixture)) return new LegacyPreview(this.db, this.clock).rollback(runId, actor);
     return this.commit.rollback(runId, actor);
   }
 
