@@ -77,7 +77,7 @@ export interface RailClient {
   createNote(input: RailNoteCreateInput): Promise<RailNoteDto>;
   updateNote(noteId: string, input: { baseRevision: number; patch: RailNotePatch }): Promise<RailNoteDto>;
   deleteNote(noteId: string, baseRevision: number): Promise<RailNoteDto>;
-  restoreNote(noteId: string): Promise<RailNoteDto>;
+  restoreNote(noteId: string, baseRevision: number): Promise<RailNoteDto>;
   sendNote(noteId: string, input: { extraText?: string; requestId?: string; targetSessionUid?: string }): Promise<RailNoteSendResult>;
   syncNotes(sessionUid: string): Promise<RailNoteSyncSummary>;
   searchMaterials(sessionUid: string, query: { query?: string; kind?: RailMaterialKindFilter; limit?: number }): Promise<RailMaterialSearchResult>;
@@ -177,7 +177,7 @@ export function createRailClient(options: RailClientOptions = {}): RailClient {
     deleteNote: async (noteId, baseRevision) => (await request<{ note: RailNoteDto }>(
       "DELETE", withQuery(`/notes/${id(noteId)}`, { baseRevision }),
     )).note,
-    restoreNote: async noteId => (await request<{ note: RailNoteDto }>("POST", `/notes/${id(noteId)}/restore`, {})).note,
+    restoreNote: async (noteId, baseRevision) => (await request<{ note: RailNoteDto }>("POST", `/notes/${id(noteId)}/restore`, { baseRevision })).note,
     sendNote: (noteId, input) => request("POST", `/notes/${id(noteId)}/send`, input),
     syncNotes: sessionUid => request("POST", "/notes/sync", { sessionUid }),
     searchMaterials: (sessionUid, query) => request("GET", withQuery("/materials", {

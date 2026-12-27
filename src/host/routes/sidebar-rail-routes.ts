@@ -1,5 +1,5 @@
 import type { RouteContext } from "../route-helpers.ts";
-import { RailServiceError } from "../../app/sidebar-rail/rail-common.ts";
+import { RailServiceError, sanitizeRailErrorText } from "../../app/sidebar-rail/rail-common.ts";
 import { SidebarRailService, type RailSidebarEnginePort } from "../../app/sidebar-rail/sidebar-rail-service.ts";
 import type { RailNotePatch } from "../../shared/sidebar-rail-contract.ts";
 
@@ -17,7 +17,7 @@ function boolParam(v: string | null): boolean {
 
 function pickPatch(source: Record<string, unknown>): RailNotePatch {
   const out: Record<string, unknown> = {};
-  for (const key of ["title", "body", "color", "pinned", "done", "shareWithBot"]) {
+  for (const key of ["title", "body", "color", "pinned", "done", "shareWithBot", "syncToLibrary"]) {
     if (Object.prototype.hasOwnProperty.call(source, key)) out[key] = source[key];
   }
   return out as RailNotePatch;
@@ -25,7 +25,7 @@ function pickPatch(source: Record<string, unknown>): RailNotePatch {
 
 function respondFailure(rctx: RouteContext, error: unknown): true {
   if (error instanceof RailServiceError) {
-    rctx.sendJson(error.status, false, null, { code: error.code, message: error.message });
+    rctx.sendJson(error.status, false, null, { code: error.code, message: sanitizeRailErrorText(error.message) || "请求未能完成。" });
     return true;
   }
   rctx.sendJson(500, false, null, { code: "RAIL_INTERNAL_ERROR", message: "侧栏服务暂时不可用，请稍后重试" });
@@ -72,11 +72,13 @@ export async function handleSidebarRailRoutes(rctx: RouteContext): Promise<boole
     }
     if (method === "POST" && seg.length === 5 && seg[2] === "functions" && seg[4] === "mount") {
       const b = await body(); if (!b) return true;
-      rctx.sendJson(200, true, await svc.mountFunction({ sessionUid: String(b.sessionUid ?? ""), functionId: seg[3]!, note: typeof b.note === "string" ? b.note : undefined }, rctx.actorFromBody(b, rctx.isOwner)), null); return true;
+      await rctx.respondDomain(await svc.mountFunctionResult({ sessionUid: String(b.sessionUid ?? ""), functionId: seg[3]!, note: typeof b.note === "string" ? b.note : undefined }, rctx.actorFromBody(b, rctx.isOwner)));
+      return true;
     }
     if (method === "POST" && seg.length === 5 && seg[2] === "functions" && seg[4] === "unmount") {
       const b = await body(); if (!b) return true;
-      rctx.sendJson(200, true, await svc.unmountFunction({ sessionUid: String(b.sessionUid ?? ""), functionId: seg[3]! }, rctx.actorFromBody(b, rctx.isOwner)), null); return true;
+      await rctx.respondDomain(await svc.unmountFunctionResult({ sessionUid: String(b.sessionUid ?? ""), functionId: seg[3]! }, rctx.actorFromBody(b, rctx.isOwner)));
+      return true;
     }
     if (method === "GET" && seg.length === 3 && seg[2] === "outcomes") {
       const filter = q("filter") || "review";
@@ -95,7 +97,7 @@ export async function handleSidebarRailRoutes(rctx: RouteContext): Promise<boole
       const note = await svc.notes.createNote({
         sessionUid: String(b.sessionUid ?? ""), body: String(b.body ?? ""), title: typeof b.title === "string" ? b.title : undefined,
         color: (b.color ?? null) as never, pinned: b.pinned as boolean | undefined, done: b.done as boolean | undefined,
-        shareWithBot: b.shareWithBot as boolean | undefined,
+        shareWithBot: b.shareWithBot as boolean | undefined, syncToLibrary: b.syncToLibrary as boolean | undefined,
       });
       rctx.sendJson(200, true, { note }, null); return true;
     }
@@ -118,7 +120,12 @@ export async function handleSidebarRailRoutes(rctx: RouteContext): Promise<boole
       rctx.sendJson(200, true, { note }, null); return true;
     }
     if (method === "POST" && seg.length === 5 && seg[2] === "notes" && seg[4] === "restore") {
-      rctx.sendJson(200, true, { note: await svc.notes.restoreNote(seg[3]!) }, null); return true;
+      const qRaw: unknown = rctx.sp.get("baseRevision");
+      let rawValue: unknown = qRaw;
+      if (qRaw === null) { const b = await body(); if (!b) return true; rawValue = b.baseRevision; }
+      const baseRevision = typeof rawValue === "number" ? rawValue : typeof rawValue === "string" && rawValue.trim() !== "" ? Number(rawValue) : NaN;
+      if (!Number.isInteger(baseRevision) || baseRevision < 1) throw new RailServiceError("BASE_REVISION_REQUIRED", "恢复便签必须提供正整数 baseRevision。", 400);
+      rctx.sendJson(200, true, { note: await svc.notes.restoreNote(seg[3]!, baseRevision) }, null); return true;
     }
     if (method === "POST" && seg.length === 5 && seg[2] === "notes" && seg[4] === "send") {
       const b = await body(); if (!b) return true;

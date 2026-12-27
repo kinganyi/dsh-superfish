@@ -1,4 +1,5 @@
 /** Shared helpers for the sidebar-rail service module (errors, session lookups, prompt port). */
+import { redactMetaString } from "../../domain/redact.ts";
 import type { SqlDatabase } from "../../storage/sqlite-engine.ts";
 import type { RailLibrarySyncState, RailNoteColor, RailNoteDto, RailRole } from "../../shared/sidebar-rail-contract.ts";
 import { RAIL_NOTE_COLORS } from "../../shared/sidebar-rail-contract.ts";
@@ -11,6 +12,51 @@ export class RailServiceError extends Error {
     this.name = "RailServiceError";
     this.code = code;
     this.status = status;
+  }
+}
+
+const RAIL_ERROR_TEXT_MAX = 240;
+
+/**
+ * Sanitize an upstream error text before it can reach an HTTP response or a stored receipt.
+ * Runs the repository redaction rules first (sk- keys, Bearer tokens, password assignments, URL
+ * credentials), then strips absolute filesystem paths and URL secret parameters, then caps length.
+ * Never returns the raw exception text.
+ */
+export function sanitizeRailErrorText(value: unknown): string {
+  const raw = value instanceof Error ? value.message : typeof value === "string" ? value : "";
+  if (!raw) return "";
+  let text = redactMetaString(raw, 0);
+  text = text.replace(/(?:[A-Za-z]:[\\/]|\\\\)[^\s"'`<>|]+/g, "〔路径已省略〕");
+  text = text.replace(/(^|[\s(（])\/(?:[^\s"'`<>|/]+\/)+[^\s"'`<>|]+/g, "$1〔路径已省略〕");
+  text = text.replace(/[?&](?:token|key|secret|signature|password|auth|sig|api_key)=[^&\s]+/gi, "〔参数已脱敏〕");
+  text = text.replace(/\s+/g, " ").trim();
+  return text.length > RAIL_ERROR_TEXT_MAX ? `${text.slice(0, RAIL_ERROR_TEXT_MAX)}…` : text;
+}
+
+let railErrorSeq = 0;
+
+/** Write a sanitized, traceId-tagged server log for an internal failure (details never go to the client). */
+export function logRailError(scope: string, error: unknown): void {
+  try {
+    railErrorSeq += 1;
+    const traceId = `rail-${Date.now().toString(36)}-${railErrorSeq.toString(36)}`;
+    console.warn(`[sidebar-rail] ${scope} traceId=${traceId} ${sanitizeRailErrorText(error)}`);
+  } catch { /* logging must never break a request */ }
+}
+
+/** Stable, user-facing Chinese text for a host prompt failure code (never echoes the raw reason). */
+export function railPromptFailureMessage(code: string): string {
+  switch (code) {
+    case "MODEL_UNAVAILABLE": return "目标会话没有可用模型，消息未发送。";
+    case "SESSION_NOT_FOUND": return "目标会话不存在，消息未发送。";
+    case "SESSION_UNREACHABLE": return "目标会话暂时不可达，消息未发送。";
+    case "PROMPT_REJECTED": return "目标会话拒绝接收该消息。";
+    case "PROMPT_FAILED": return "会话未能接收消息。";
+    default: {
+      const safeCode = /^[A-Za-z0-9_]{1,40}$/.test(code) ? code : "PROMPT_FAILED";
+      return `会话未能接收消息（错误码：${safeCode}）。`;
+    }
   }
 }
 
@@ -119,6 +165,8 @@ export type RailPromptResult =
       readonly reason: string;
       readonly requestId?: string;
       readonly hostSessionId: string;
+      /** 因超时被中止：结果未确认，可与明确拒收/失败区分（code=PROMPT_TIMEOUT）。 */
+      readonly aborted?: boolean;
     };
 
 export interface RailPromptPort {
@@ -149,12 +197,12 @@ export function mapRailNoteRow(r: Record<string, unknown>): RailNoteRow {
   };
 }
 
-export function railNoteToDto(row: RailNoteRow, librarySync: RailLibrarySyncState | null = null, sourceSessionTitle: string | null = null, librarySyncError: string | null = null): RailNoteDto {
+export function railNoteToDto(row: RailNoteRow, librarySync: RailLibrarySyncState | null = null, sourceSessionTitle: string | null = null, librarySyncError: string | null = null, syncToLibrary: boolean = true): RailNoteDto {
   const status = row.last_sent_status === "queued" || row.last_sent_status === "failed" ? row.last_sent_status : null;
   const color = row.color && (RAIL_NOTE_COLORS as readonly string[]).includes(row.color) ? (row.color as RailNoteColor) : null;
   return {
     noteId: row.note_id, sessionUid: row.session_uid, projectId: row.project_id, title: row.title, body: row.body,
-    color, pinned: row.pinned === 1, done: row.done === 1, shareWithBot: row.share_with_bot === 1,
+    color, pinned: row.pinned === 1, done: row.done === 1, shareWithBot: row.share_with_bot === 1, syncToLibrary,
     libraryItemId: row.library_item_id, librarySync, baseRevision: row.base_revision, deletedAt: row.deleted_at,
     lastSentAt: row.last_sent_at, lastSentStatus: status, createdAt: row.created_at, updatedAt: row.updated_at,
     librarySyncError, sourceSessionTitle,
