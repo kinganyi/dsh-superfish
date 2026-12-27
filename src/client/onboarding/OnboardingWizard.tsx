@@ -17,6 +17,7 @@ import type {
   DraftSession,
   DraftWorkline,
   ModelBudgetInfo,
+  OnboardingPendingFollowUp,
   ProjectDraft,
   RollbackResponseData,
   RollbackSkippedItem,
@@ -95,6 +96,15 @@ function normalizeProgress(raw: unknown, runId: string): ScanProgressData {
       : "92%",
     bubbles,
     modelBudget,
+    skippedUnreadableCount: Math.max(0, Math.round(num(r["skippedUnreadableCount"], 0))),
+    skippedTooLargeCount: Math.max(0, Math.round(num(r["skippedTooLargeCount"], 0))),
+    failedDirectoryCount: Math.max(0, Math.round(num(r["failedDirectoryCount"], 0))),
+    truncatedFileCount: Math.max(0, Math.round(num(r["truncatedFileCount"], 0))),
+    walkTruncated: r["walkTruncated"] === true,
+    invalidIdCount: Math.max(0, Math.round(num(r["invalidIdCount"], 0))),
+    partial: r["partial"] === true,
+    ...(typeof r["warning"] === "string" ? { warning: r["warning"] } : {}),
+    ...(typeof r["completionNote"] === "string" ? { completionNote: r["completionNote"] } : {}),
   };
 }
 
@@ -385,6 +395,9 @@ export function OnboardingWizard(props: OnboardingWizardProps): ReactElement {
   const totalSessions = selectedDrafts.reduce((sum, d) => sum + d.sessions.filter((s) => s.selected).length, 0);
 
   const skippedDraftCount = commitResult?.skippedStaleIds?.length ?? 0;
+  const pendingFollowUpList = commitResult?.pendingFollowUps
+    ?? commitResult?.createdProjects.flatMap((p) => p.pendingFollowUps ?? [])
+    ?? [];
   const doCommit = async (): Promise<void> => {
     if (committing) return;
     setCommitting(true);
@@ -401,13 +414,36 @@ export function OnboardingWizard(props: OnboardingWizardProps): ReactElement {
         title: typeof p?.title === "string" ? p.title : String(p?.projectKey ?? "项目"),
         streamCount: typeof p?.streamCount === "number" ? p.streamCount : undefined,
         sessionCount: typeof p?.sessionCount === "number" ? p.sessionCount : undefined,
+        pendingActions: Array.isArray(p?.pendingActions) ? p.pendingActions.filter((x: unknown): x is string => typeof x === "string") : undefined,
+        pendingFollowUps: Array.isArray(p?.pendingFollowUps)
+          ? p.pendingFollowUps.filter((x: unknown) => x !== null && typeof x === "object") as OnboardingPendingFollowUp[] : undefined,
       }));
+      const pendingFollowUps: OnboardingPendingFollowUp[] = [];
+      const seenFollowUps = new Set<string>();
+      const addFollowUps = (list: unknown): void => {
+        if (!Array.isArray(list)) return;
+        for (const raw of list) {
+          const rec = asRecord(raw);
+          if (!rec || typeof rec["field"] !== "string" || typeof rec["label"] !== "string") continue;
+          if (seenFollowUps.has(rec["field"])) continue;
+          seenFollowUps.add(rec["field"]);
+          pendingFollowUps.push({
+            field: rec["field"],
+            label: rec["label"],
+            reason: typeof rec["reason"] === "string" ? rec["reason"] : "",
+            ...(typeof rec["status"] === "string" ? { status: rec["status"] } : {}),
+          });
+        }
+      };
+      addFollowUps(res?.pendingFollowUps);
+      for (const p of createdRaw) addFollowUps(p?.pendingFollowUps);
       const batchId = typeof res?.batchId === "string" && res.batchId ? res.batchId : `batch-${Date.now()}`;
       setCommitResult({
         batchId,
         createdProjects: created,
         skippedStaleIds: Array.isArray(res?.skippedStaleIds) ? res.skippedStaleIds.filter((id) => typeof id === "string") : undefined,
         message: typeof res?.message === "string" ? res.message : "已经为你建好啦！",
+        ...(pendingFollowUps.length > 0 ? { pendingFollowUps } : {}),
       });
       setConfirmOpen(false);
       setRollbackResult(null);
@@ -578,10 +614,19 @@ export function OnboardingWizard(props: OnboardingWizardProps): ReactElement {
             </span>
           </div>
 
+          {progress?.partial ? (
+            <div role="status" data-testid="scan-partial-warning" style={{ fontSize: 15, lineHeight: 1.6, color: "#8a4b08" }}>
+              {progress.warning || progress.completionNote || "部分会话未能读取或内容有截断，请核对扫描范围。"}
+              {" "}不可读 {progress.skippedUnreadableCount ?? 0} 个 · 超限 {progress.skippedTooLargeCount ?? 0} 个 · 目录失败 {progress.failedDirectoryCount ?? 0} 个 · 截断 {progress.truncatedFileCount ?? 0} 个
+            </div>
+          ) : null}
+
           <div className="sf-bubble-canvas" data-testid="bubble-canvas">
             {(progress?.bubbles ?? []).length === 0 ? (
               <p className="sf-muted" data-testid="bubble-placeholder" style={{ margin: 0 }}>
-                {progress?.state === "done" ? "这批目录里没有聚出更多主题气泡，可以直接生成草案看看。" : "主题气泡会随预扫进度一批批冒出来…"}
+                {progress?.state === "done"
+                  ? progress.partial ? "这次没有读到可用的会话：部分文件未能读取或被截断，请查看上方提示。" : "这批目录里没有聚出更多主题气泡，可以直接生成草案看看。"
+                  : "主题气泡会随预扫进度一批批冒出来…"}
               </p>
             ) : null}
             {(progress?.bubbles ?? []).map((b) => {
@@ -1022,7 +1067,9 @@ export function OnboardingWizard(props: OnboardingWizardProps): ReactElement {
       {step === 4 && commitResult ? (
         <section className="sf-ob-card" data-testid="onboarding-step-4" aria-labelledby="ob-s4-title">
           <h2 id="ob-s4-title" className="sf-ob-title" data-testid="commit-success-heading" style={{ color: "#145c45" }}>
-            {skippedDraftCount > 0 ? `已创建 ${commitResult.createdProjects.length} 个项目` : "已经为你建好啦！"}
+            {skippedDraftCount > 0
+              ? `已创建 ${commitResult.createdProjects.length} 个项目`
+              : pendingFollowUpList.length > 0 ? "项目已创建，还有事项等你确认" : "已经为你建好啦！"}
           </h2>
           {skippedDraftCount > 0 ? (
             <p role="status" data-testid="commit-skipped-stale" style={{ margin: 0, fontSize: 16 }}>
@@ -1030,6 +1077,18 @@ export function OnboardingWizard(props: OnboardingWizardProps): ReactElement {
             </p>
           ) : commitResult.message && commitResult.message !== "已经为你建好啦！" ? (
             <p style={{ margin: 0 }}>{commitResult.message}</p>
+          ) : null}
+          {pendingFollowUpList.length > 0 ? (
+            <div role="status" data-testid="commit-pending-followups" style={{ fontSize: 15, lineHeight: 1.7 }}>
+              <strong style={{ fontSize: 16 }}>还有 {pendingFollowUpList.length} 项没有自动写入，需要你确认后再设置：</strong>
+              <ul style={{ margin: "4px 0 0", paddingLeft: 20 }}>
+                {pendingFollowUpList.map((f) => (
+                  <li key={f.field} data-testid={`pending-followup-${f.field}`}>
+                    {f.label}：{f.reason || "已保留在草案，需本人确认后单独设置，未自动写入。"}
+                  </li>
+                ))}
+              </ul>
+            </div>
           ) : null}
           <p className="sf-muted" style={{ margin: 0 }}>
             {skippedDraftCount > 0

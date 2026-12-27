@@ -2,6 +2,8 @@ export { SelfPortrait, PortraitDirectionShowcase } from "./portrait/SelfPortrait
 export type { SelfPortraitProps, PortraitDirectionShowcaseProps } from "./portrait/SelfPortrait.tsx";
 export { HomeView } from "./HomeView.tsx";
 export type { HomeViewProps } from "./HomeView.tsx";
+export { OneSelfHomeProduction } from "./OneSelfHomeProduction.tsx";
+export type { OneSelfHomeProductionProps } from "./OneSelfHomeProduction.tsx";
 export { HabitProposalCard } from "./HabitProposalCard.tsx";
 export type { HabitProposalCardProps } from "./HabitProposalCard.tsx";
 export { ManageSelfModal, MANAGE_SELF_TABS } from "./ManageSelfModal.tsx";

@@ -3,7 +3,7 @@
  * 「随身聊天记录」 drawer (search, merge-to-main, two settings switches) +
  * `<SelfSideTabView>` compact body for the right-sidebar 「她」 tab.
  */
-import { useCallback, useEffect, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent, type ReactElement } from "react";
+import { useCallback, useEffect, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent, type ReactElement } from "react";
 import { apiGet, apiPost } from "../api.ts";
 import { ORB_CSS, HOME_CSS } from "../styles.ts";
 import { SelfPortrait } from "../home/portrait/SelfPortrait.tsx";
@@ -134,6 +134,9 @@ export function CompanionOrb(props: CompanionOrbProps): ReactElement {
   });
   const [mergeNotice, setMergeNotice] = useState("");
   const mountedRef = useRef(true);
+  const [dragOffset, setDragOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const dragRef = useRef<{ startX: number; startY: number; originX: number; originY: number; moved: boolean } | null>(null);
+  const suppressClickRef = useRef(false);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -334,7 +337,7 @@ export function CompanionOrb(props: CompanionOrbProps): ReactElement {
         >
           查看来源
         </a>
-        {label ? <span className="sf-muted" style={{ marginLeft: 6, fontSize: 12 }}>{label}</span> : null}
+        {label ? <span className="sf-muted" style={{ marginLeft: 6, fontSize: 15 }}>{label}</span> : null}
       </div>
     );
   };
@@ -342,12 +345,40 @@ export function CompanionOrb(props: CompanionOrbProps): ReactElement {
   const layerStyle: CSSProperties = containerMode === "fixed"
     ? { position: "fixed", inset: 0, pointerEvents: "none", zIndex: 1150 }
     : { position: "relative", width: "100%", height: 540, pointerEvents: "none" };
+  const anchorStyle: CSSProperties = {
+    ...(containerMode === "fixed"
+      ? { bottom: 132, transform: `translate(${dragOffset.x}px, ${dragOffset.y}px)` }
+      : { bottom: 8 }),
+    pointerEvents: "none",
+  };
+  const onOrbPointerDown = (e: ReactPointerEvent<HTMLButtonElement>): void => {
+    if (containerMode !== "fixed" || e.button !== 0) return;
+    dragRef.current = { startX: e.clientX, startY: e.clientY, originX: dragOffset.x, originY: dragOffset.y, moved: false };
+    try { e.currentTarget.setPointerCapture?.(e.pointerId); } catch { /* optional host support */ }
+  };
+  const onOrbPointerMove = (e: ReactPointerEvent<HTMLButtonElement>): void => {
+    const d = dragRef.current;
+    if (!d) return;
+    const dx = e.clientX - d.startX, dy = e.clientY - d.startY;
+    if (Math.abs(dx) + Math.abs(dy) > 3) d.moved = true;
+    if (!d.moved) return;
+    const maxX = typeof window !== "undefined" ? Math.max(0, window.innerWidth - 80) : 1200;
+    const maxY = typeof window !== "undefined" ? Math.max(0, window.innerHeight - 80) : 800;
+    setDragOffset({ x: Math.max(-maxX, Math.min(maxX, d.originX + dx)), y: Math.max(-maxY, Math.min(maxY, d.originY + dy)) });
+  };
+  const onOrbPointerUp = (e: ReactPointerEvent<HTMLButtonElement>): void => {
+    if (!dragRef.current) return;
+    const moved = dragRef.current.moved;
+    dragRef.current = null;
+    if (moved) suppressClickRef.current = true;
+    try { e.currentTarget.releasePointerCapture?.(e.pointerId); } catch { /* optional host support */ }
+  };
 
   return (
     <div className="sf-orb-layer" style={layerStyle} data-testid="companion-orb-layer">
       <style>{ORB_CSS}</style>
       <style>{HOME_CSS}</style>
-      <div className="sf-orb-anchor">
+      <div className="sf-orb-anchor" data-testid="companion-orb-anchor" style={anchorStyle}>
         {open ? (
           <div
             role="dialog"
@@ -356,7 +387,7 @@ export function CompanionOrb(props: CompanionOrbProps): ReactElement {
             data-testid="companion-bubble"
             data-width="360"
             data-height="480"
-            style={{ width: 360, height: 480 }}
+            style={{ width: 360, height: 480, pointerEvents: "auto" }}
             onClick={(e) => e.stopPropagation()}
           >
             <div className="sf-orb-bubble-head">
@@ -448,11 +479,15 @@ export function CompanionOrb(props: CompanionOrbProps): ReactElement {
           aria-label="随身超级肥鱼"
           aria-expanded={open}
           data-testid="companion-orb"
-          style={{ width: 56, height: 56, borderRadius: "50%" }}
+          style={{ width: 56, height: 56, borderRadius: "50%", pointerEvents: "auto" }}
           onClick={(e) => {
             e.stopPropagation();
+            if (suppressClickRef.current) { suppressClickRef.current = false; return; }
             setOpen((v) => !v);
           }}
+          onPointerDown={onOrbPointerDown}
+          onPointerMove={onOrbPointerMove}
+          onPointerUp={onOrbPointerUp}
         >
           <svg width="36" height="36" viewBox="0 0 40 40" aria-hidden="true" focusable="false">
             <path d="M8 24 C12 12, 28 12, 32 24 C27 19, 13 19, 8 24 Z" fill="#8fd3ff" opacity="0.9" />
@@ -512,7 +547,7 @@ export function CompanionOrb(props: CompanionOrbProps): ReactElement {
                 data-testid={`portable-history-item-${m.id}`}
               >
                 <span className="sf-muted">{m.role === "user" ? "你" : "超级肥鱼"}</span>
-                <span style={{ fontSize: 13 }}>{m.text}</span>
+                <span style={{ fontSize: 15 }}>{m.text}</span>
               </div>
             ))}
           </div>
@@ -551,7 +586,7 @@ export function CompanionOrb(props: CompanionOrbProps): ReactElement {
               搬到主页聊
             </button>
             {mergeNotice ? (
-              <span role="status" data-testid="portable-merge-notice" style={{ fontSize: 12, color: "#16634a" }}>
+              <span role="status" data-testid="portable-merge-notice" style={{ fontSize: 15, color: "#16634a" }}>
                 {mergeNotice}
               </span>
             ) : null}
