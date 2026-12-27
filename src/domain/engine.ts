@@ -9270,13 +9270,14 @@ export class SuperfishEngine {
     try {
       const rolled = this.storage.rollbackVaultImportBatch(batchId, reason);
       if (!rolled) return errResult("BATCH_ROLLBACK_FAILED", `Batch not found or already rolled back: ${batchId}`);
+      const receipt = rolled as VaultImportBatchView & { restoredCount?: number; skipped?: readonly unknown[] };
       this.storage.runControlTx(() => {
         const traceId = nextId("trace");
         const evt = this.storage.appendEvent({
           type: "vault.batch_rolled_back",
           actor: { kind: attr.actorKind, id: attr.actorId },
           subject: { kind: "vault_batch", id: batchId },
-          payload: { reason, fileCount: rolled.files.length },
+          payload: { reason, fileCount: receipt.restoredCount ?? rolled.files.length, skippedCount: receipt.skipped?.length ?? 0 },
           refs: [{ kind: "vault_batch", id: batchId }],
           traceId,
         });

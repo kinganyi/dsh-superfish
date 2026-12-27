@@ -128,6 +128,11 @@ export function buildAnalysisToolDefinitions(
               sessionUid: markRes.ok ? markRes.data.sessionUid : actor.sessionUid,
             });
           }
+          if (gk === 'memory_consolidate') {
+            const items = res.data.items.filter(item => item.status === 'active' && item.aiVisible === true);
+            return toLosslessJsonObject({ batch: { ...res.data.batch, itemCount: items.length }, items,
+              recordedBy: 'tool:superfish_pull_analysis_batch', delegationRef: actor.delegationRef });
+          }
           if (gk === "corpus_triage" || gk === "corpus_distill") {
             deps.engine.recordCorpusAccess({
               actorKind: "bot",

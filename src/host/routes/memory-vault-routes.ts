@@ -450,15 +450,20 @@ export async function tryHandleMemoryVaultRoutes(rctx: RouteContext): Promise<bo
     const sourceKind = ["feishu", "markdown", "folder", "ai_ingest"].includes(String(b.sourceKind))
       ? (String(b.sourceKind) as "feishu" | "markdown" | "folder" | "ai_ingest")
       : "feishu";
-    const files = Array.isArray(b.files)
-      ? b.files
-          .filter((f): f is Record<string, unknown> => Boolean(f && typeof f === "object"))
-          .map((f) => ({
-            relPath: String(f.relPath ?? ""),
-            content: String(f.content ?? ""),
-            aiVisible: f.aiVisible !== false,
-          }))
-      : [];
+    if (!Array.isArray(b.files) || (b.sourceLabel !== undefined && typeof b.sourceLabel !== 'string')
+      || (b.sourceKind !== undefined && b.sourceKind !== sourceKind)) {
+      rctx.sendJson(400, false, null, { code: 'INVALID_BATCH', message: '请检查导入来源与文件列表' });
+      return true;
+    }
+    const files = [];
+    for (const [index, f] of b.files.entries()) {
+      if (!f || typeof f !== 'object' || Array.isArray(f) || typeof f.relPath !== 'string' || typeof f.content !== 'string'
+        || (f.aiVisible !== undefined && typeof f.aiVisible !== 'boolean')) {
+        rctx.sendJson(400, false, null, { code: 'INVALID_BATCH_FILE', message: `请检查 files[${index}] 的路径、正文和可见性` });
+        return true;
+      }
+      files.push({ relPath: f.relPath, content: f.content, aiVisible: f.aiVisible });
+    }
     await rctx.respondDomain(
       deps.engine.ingestVaultBatch({
         sourceKind,
