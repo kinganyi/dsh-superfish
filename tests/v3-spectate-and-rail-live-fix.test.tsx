@@ -407,7 +407,7 @@ const OPTION_2: RailSessionOption = {
 };
 
 describe("SidebarRailView：首页未绑定自动候选静默 + 真实项目会话下拉主入口", () => {
-  it("自动候选 404 不亮红错；下拉有 2 个可读选项；选第 2 项点「打开这个会话」后四分段渲染", async () => {
+  it("自动候选 404 不亮红错；下拉有 2 个可读选项；选第 2 项点「查看这个会话」后四分段渲染", async () => {
     const m = makeRailMocks();
     m.getContext.mockImplementation(async (uid: string) => {
       if (uid === "ses_2") {
@@ -427,9 +427,9 @@ describe("SidebarRailView：首页未绑定自动候选静默 + 真实项目会�
     expect(store.getState().contextLoading).toBe(false);
     expect(container.querySelector(".sfr-error")).toBeNull();
 
-    const select = screen.getByLabelText("选择要查看的会话") as HTMLSelectElement;
+    const select = screen.getByLabelText("选择已绑定会话") as HTMLSelectElement;
     await waitFor(() => expect(select.options.length).toBe(3));
-    expect(select.options[0].textContent).toBe("请选择要查看的会话");
+    expect(select.options[0].textContent).toBe("选择已绑定会话");
     expect(select.options[1].textContent).toBe("项目甲 · 周报整理（小鲸）");
     expect(select.options[2].textContent).toBe("项目乙 · 方案评审");
     expect(select.options[1].value).toBe("ses_1");
@@ -443,16 +443,16 @@ describe("SidebarRailView：首页未绑定自动候选静默 + 真实项目会�
     expect(screen.getByLabelText("会话 UID")).toBeTruthy();
     expect(screen.getByPlaceholderText("输入会话的 UID")).toBeTruthy();
 
-    const openButton = screen.getByRole("button", { name: "打开这个会话" }) as HTMLButtonElement;
+    const openButton = container.querySelector(".sfr-row > button") as HTMLButtonElement;
+    expect(openButton.textContent).toBe("查看这个会话");
     expect(openButton.disabled).toBe(true);
     fireEvent.change(select, { target: { value: "ses_2" } });
     expect(openButton.disabled).toBe(false);
     fireEvent.click(openButton);
     await waitFor(() => expect(store.getState().context?.sessionTitle).toBe("方案评审"));
     expect(store.getState().sessionUid).toBe("ses_2");
-    for (const label of ["待办", "资料", "成果", "便签"]) {
-      expect(screen.getByRole("button", { name: new RegExp("^" + label) })).toBeTruthy();
-    }
+    const tabs = Array.from(container.querySelectorAll(".sfr-tabs .sfr-tab")).map(el => (el.textContent || "").replace(/\d+/g, ""));
+    expect(tabs).toEqual(["资料", "便签", "成果", "待办"]);
     expect(container.textContent).not.toContain("您");
     expect(container.textContent).not.toContain("Owner");
     expect(container.textContent).not.toMatch(/[✓✗]/);
@@ -491,7 +491,7 @@ describe("SidebarRailView：首页未绑定自动候选静默 + 真实项目会�
     const input = screen.getByLabelText("会话 UID") as HTMLInputElement;
     expect(input.placeholder).toBe("输入会话的 UID");
     fireEvent.change(input, { target: { value: "bad-manual-id" } });
-    fireEvent.click(screen.getByRole("button", { name: "查看这个会话" }));
+    fireEvent.click(within(details).getByRole("button", { name: "查看这个会话" }));
     await waitFor(() => expect(store.getState().contextError).toBe("找不到该会话，请刷新后重试。"));
     expect(screen.getByText("找不到该会话，请刷新后重试。")).toBeTruthy();
   });
@@ -529,25 +529,28 @@ describe("resolveSessions 后备分支", () => {
 
 
 describe("SidebarRailView bound session switcher and NewNoteForm double-click guard", () => {
-  it("bound state still renders session switcher dropdown to switch session and refresh context", async () => {
+  it("bound state 顶部极简窄条可展开会话列表切换会话并刷新上下文", async () => {
     const m = makeRailMocks();
     m.getContext.mockImplementation(async (uid: string) => ({ ...railContext, sessionUid: uid, sessionTitle: uid === "ses_2" ? "方案评审" : "周报整理" }));
     const store = createSidebarRailStore(m as unknown as RailClient);
-    render(<SidebarRailView store={store} listSessionOptions={vi.fn(async () => [OPTION_1, OPTION_2])} />);
+    const { container } = render(<SidebarRailView store={store} listSessionOptions={vi.fn(async () => [OPTION_1, OPTION_2])} />);
     await act(async () => { await store.setSessionUid("ses_1"); });
-    const refreshBtn = await screen.findByRole("button", { name: "刷新上下文" }) as HTMLButtonElement;
-    expect(refreshBtn).toBeTruthy();
-    const select = screen.getByLabelText("选择要查看的会话") as HTMLSelectElement;
-    await waitFor(() => expect(select.options.length).toBe(3));
-    fireEvent.change(select, { target: { value: "ses_2" } });
-    fireEvent.click(screen.getByRole("button", { name: "打开这个会话" }));
+    const scopeBtn = await waitFor(() => {
+      const b = container.querySelector(".sfr-scope-button") as HTMLButtonElement | null;
+      expect(b).toBeTruthy();
+      return b!;
+    });
+    expect(scopeBtn.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(scopeBtn);
+    await waitFor(() => expect(container.querySelectorAll(".sfr-session-option").length).toBe(2));
+    const options = Array.from(container.querySelectorAll(".sfr-session-option")) as HTMLButtonElement[];
+    fireEvent.click(options[1]!);
     await waitFor(() => expect(store.getState().sessionUid).toBe("ses_2"));
     await waitFor(() => expect(store.getState().context?.sessionTitle).toBe("方案评审"));
-    fireEvent.click(screen.getByRole("button", { name: "刷新上下文" }));
-    await waitFor(() => expect((m.getContext as any).mock.calls.filter((c: unknown[]) => c[0] === "ses_2").length).toBeGreaterThanOrEqual(2));
+    await waitFor(() => expect((m.getContext as any).mock.calls.filter((c: unknown[]) => c[0] === "ses_2").length).toBeGreaterThanOrEqual(1));
   });
 
-  it("NewNoteForm double-click only submits one create request and disables save button while busy", async () => {
+  it("快速新建便签连点只提交一次请求并在保存中禁用按钮", async () => {
     const m = makeRailMocks();
     m.getContext.mockImplementation(async (uid: string) => ({ ...railContext, sessionUid: uid }));
     let releaseCreate!: (v: unknown) => void;
@@ -556,13 +559,14 @@ describe("SidebarRailView bound session switcher and NewNoteForm double-click gu
     render(<SidebarRailView store={store} />);
     await act(async () => { await store.setSessionUid("ses_1"); });
     fireEvent.click(await screen.findByRole("button", { name: /^便签/ }));
-    fireEvent.click(screen.getByRole("button", { name: "+ 新建便签" }));
-    fireEvent.change(screen.getByLabelText("新便签正文"), { target: { value: "连点只建一条" } });
-    const saveBtn = screen.getByRole("button", { name: "保存新便签" }) as HTMLButtonElement;
+    const input = await screen.findByLabelText("记一条便签") as HTMLInputElement;
+    fireEvent.change(input, { target: { value: "连点只建一条" } });
+    const saveBtn = screen.getByRole("button", { name: "保存便签" }) as HTMLButtonElement;
     fireEvent.click(saveBtn);
-    fireEvent.click(screen.getByRole("button", { name: "保存中…" }));
+    await waitFor(() => expect(saveBtn.disabled).toBe(true));
+    fireEvent.click(saveBtn);
     expect((m as any).createNote).toHaveBeenCalledTimes(1);
     await act(async () => { releaseCreate({ noteId: "n-1", sessionUid: "ses_1", projectId: null, title: "", body: "连点只建一条", color: "yellow", pinned: false, done: false, shareWithBot: false, libraryItemId: null, librarySync: null, baseRevision: 1, deletedAt: null, lastSentAt: null, lastSentStatus: null, createdAt: "2026-12-27T00:00:00Z", updatedAt: "2026-12-27T00:00:00Z", sourceSessionTitle: null }); });
-    await waitFor(() => expect(screen.queryByLabelText("新便签正文")).toBeNull());
+    await waitFor(() => expect(input.value).toBe(""));
   });
 });
