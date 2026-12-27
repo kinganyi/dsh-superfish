@@ -3,6 +3,21 @@ import type {
   KnowledgeApiClient,
   StageN1ProjectApiClient,
 } from "../../shared/stage-n1-contracts.ts";
+import {
+  invalidateTags,
+  onCacheInvalidated,
+  readSuperfishTaggedCache,
+  refreshSuperfishTaggedCache,
+  superfishTaggedCacheKeys,
+} from "../cache.ts";
+import {
+  stageN1ReadTags,
+  stageN1WriteInvalidationTags,
+  type StageN1TagContext,
+} from "../cache-tags.ts";
+
+export { invalidateTags, onCacheInvalidated } from "../cache.ts";
+export type { SuperfishCacheInvalidatedDetail } from "../cache.ts";
 
 type Method = "GET" | "POST" | "PATCH" | "PUT" | "DELETE";
 
@@ -18,9 +33,30 @@ const outcome = (id: string) => `/outcomes/${encodeURIComponent(id)}`;
 const item = (id: string) => `/knowledge/items/${encodeURIComponent(id)}`;
 const bot = (id: string) => `/bots/${encodeURIComponent(id)}`;
 
+let stageN1ClientSequence = 0;
+
+/**
+ * Explicit refresh channel for the stage-n1 tag cache: drop every cached read
+ * whose URL path equals (or, with a query, starts with) the given path.
+ * `path` is the n1-relative path without the `/superfish/api/n1` base.
+ */
+export function refreshStageN1Resource(path: string): boolean {
+  const suffix = path.startsWith("/") ? path : `/${path}`;
+  let hit = false;
+  for (const key of superfishTaggedCacheKeys()) {
+    if (key.endsWith(suffix) || key.includes(`${suffix}?`)) {
+      hit = refreshSuperfishTaggedCache(key) || hit;
+    }
+  }
+  return hit;
+}
+
 export function createStageN1Clients(options: { baseUrl?: string; fetchImpl?: typeof fetch } = {}) {
   const base = (options.baseUrl ?? "/superfish/api").replace(/\/+$/, "") + "/n1";
   const fetchImpl = options.fetchImpl ?? fetch;
+  // Each client instance gets its own read-cache namespace so two isolated
+  // instances (tests, previews, separate hosts) never share stale payloads.
+  const scope = `n1:${++stageN1ClientSequence}:`;
 
   async function request<T>(method: Method, path: string, body?: object): Promise<T> {
     // URL parsers normalize standalone dot segments even after encodeURIComponent.
@@ -52,36 +88,106 @@ export function createStageN1Clients(options: { baseUrl?: string; fetchImpl?: ty
     return result.data;
   }
 
+  // Outcome-only writes are addressed by outcome id; remember id → projectId
+  // from any outcome-shaped response so their project-level tags resolve too.
+  const outcomeProjectIds = new Map<string, string>();
+
+  function rememberOutcomeProjects(value: unknown): void {
+    if (!value || typeof value !== "object") return;
+    if (Array.isArray(value)) {
+      for (const child of value) rememberOutcomeProjects(child);
+      return;
+    }
+    const rec = value as Record<string, unknown>;
+    if (typeof rec.id === "string" && typeof rec.projectId === "string") {
+      outcomeProjectIds.set(rec.id, rec.projectId);
+    }
+    for (const child of Object.values(rec)) {
+      if (child && typeof child === "object") rememberOutcomeProjects(child);
+    }
+  }
+
+  function writeContext(context: StageN1TagContext): StageN1TagContext {
+    if (context.outcomeId && !context.projectId) {
+      const projectId = outcomeProjectIds.get(context.outcomeId);
+      if (projectId) return { ...context, projectId };
+    }
+    return context;
+  }
+
+  function afterWriteSuccess(methodName: string, context: StageN1TagContext, data: unknown): void {
+    rememberOutcomeProjects(data);
+    const tags = stageN1WriteInvalidationTags(methodName, writeContext(context));
+    if (tags.length > 0) invalidateTags(tags);
+  }
+
+  // Tagged read-through: short TTL + in-flight single-flight; a write success
+  // invalidates every tag variant (all query-string keys carry the same tags).
+  function read<T>(methodName: string, path: string, context: StageN1TagContext = {}): Promise<T> {
+    const tags = stageN1ReadTags(methodName, context);
+    if (tags.length === 0) {
+      return request<T>("GET", path).then(result => { rememberOutcomeProjects(result); return result; });
+    }
+    const key = `${scope}${base}${path}`;
+    const extraTags = methodName === "listOutcomes"
+      ? (data: T) => Array.isArray(data)
+        ? (data as Array<{ id?: unknown }>)
+          .filter(entry => entry !== null && typeof entry === "object" && typeof entry.id === "string")
+          .map(entry => `outcome:${String(entry.id)}`)
+        : []
+      : undefined;
+    return readSuperfishTaggedCache<T>(key, tags, () => request<T>("GET", path), { extraTags })
+      .then(result => { rememberOutcomeProjects(result); return result; });
+  }
+
+  // Successful write → invalidate mapped read tags (and broadcast the event);
+  // a failed write never invalidates and its promise is never cached.
+  async function write<T>(methodName: string, method: Method, path: string, body?: object, context: StageN1TagContext = {}): Promise<T> {
+    const data = await request<T>(method, path, body);
+    afterWriteSuccess(methodName, context, data);
+    return data;
+  }
+
   // These commands return an acknowledgement on the wire, but no value to the page.
-  async function command(method: "POST" | "DELETE", path: string, body?: object): Promise<void> {
-    await request(method, path, body);
+  async function command(methodName: string, method: "POST" | "DELETE", path: string, body?: object, context: StageN1TagContext = {}): Promise<void> {
+    const data = await request<unknown>(method, path, body);
+    afterWriteSuccess(methodName, context, data);
+  }
+
+  function refreshResource(path: string): boolean {
+    const suffix = path.startsWith("/") ? path : `/${path}`;
+    let hit = false;
+    for (const key of superfishTaggedCacheKeys()) {
+      if (key.startsWith(`${scope}${base}${suffix}`)) hit = refreshSuperfishTaggedCache(key) || hit;
+    }
+    return hit;
   }
 
   const projectClient: StageN1ProjectApiClient = {
-    listProjects: () => request("GET", "/projects"),
-    createProject: input => request("POST", "/projects", input),
-    getProject: pid => request("GET", project(pid)),
-    renameProject: (pid, name) => request("PATCH", project(pid), { name }),
-    archiveProject: (pid, archived) => command("POST", `${project(pid)}/archive`, { archived }),
-    deleteProject: pid => command("DELETE", project(pid)),
-    saveProjectGoal: (pid, content) => request("PUT", `${project(pid)}/goal`, { content }),
-    listProjectResources: pid => request("GET", `${project(pid)}/resources`),
-    getExecutorCatalog: () => request("GET", "/executor-catalog"),
-    listBots: () => request("GET", "/bots/options"),
-    listProjectSessions: pid => request("GET", `${project(pid)}/sessions`),
-    listCandidateSessions: pid => request("GET", `${project(pid)}/session-candidates`),
-    bindProjectSessions: (pid, input) => request("POST", `${project(pid)}/sessions`, input),
-    updateProjectSession: (pid, uid, patch) => request("PATCH", session(pid, uid), patch),
-    unbindProjectSession: (pid, uid) => command("DELETE", session(pid, uid)),
-    getProjectSettings: pid => request("GET", `${project(pid)}/settings`),
-    saveProjectSettings: (pid, settings) => request("PUT", `${project(pid)}/settings`, settings),
-    listOutcomes: pid => request("GET", `${project(pid)}/outcomes`),
-    createOutcome: (pid, input) => request("POST", `${project(pid)}/outcomes`, input),
-    updateOutcomeRequirement: (oid, input) => request("PATCH", outcome(oid), input),
-    pushOutcomeAsk: (oid, input) => request("POST", `${outcome(oid)}/ask`, input),
-    acceptOutcomeVersion: (oid, versionId) => request("POST", `${outcome(oid)}/accept`, { versionId }),
-    intakeOutcomeVersion: (oid, input) => request("POST", `${outcome(oid)}/intake`, input),
-    organizeOutcomeGroups: (oid, input) => request("POST", `${outcome(oid)}/organize`, input),
+    listProjects: () => read("listProjects", "/projects"),
+    createProject: input => write("createProject", "POST", "/projects", input),
+    getProject: pid => read("getProject", project(pid), { projectId: pid }),
+    renameProject: (pid, name) => write("renameProject", "PATCH", project(pid), { name }, { projectId: pid }),
+    archiveProject: (pid, archived) => command("archiveProject", "POST", `${project(pid)}/archive`, { archived }, { projectId: pid }),
+    deleteProject: pid => command("deleteProject", "DELETE", project(pid), undefined, { projectId: pid }),
+    saveProjectGoal: (pid, content) => write("saveProjectGoal", "PUT", `${project(pid)}/goal`, { content }, { projectId: pid }),
+    listProjectResources: pid => read("listProjectResources", `${project(pid)}/resources`, { projectId: pid }),
+    getExecutorCatalog: () => read("getExecutorCatalog", "/executor-catalog"),
+    listBots: () => read("listBots", "/bots/options"),
+    listProjectSessions: pid => read("listProjectSessions", `${project(pid)}/sessions`, { projectId: pid }),
+    listCandidateSessions: pid => read("listCandidateSessions", `${project(pid)}/session-candidates`, { projectId: pid }),
+    bindProjectSessions: (pid, input) => write("bindProjectSessions", "POST", `${project(pid)}/sessions`, input, { projectId: pid }),
+    updateProjectSession: (pid, uid, patch) => write("updateProjectSession", "PATCH", session(pid, uid), patch, { projectId: pid }),
+    unbindProjectSession: (pid, uid) => command("unbindProjectSession", "DELETE", session(pid, uid), undefined, { projectId: pid }),
+    getProjectSettings: pid => read("getProjectSettings", `${project(pid)}/settings`, { projectId: pid }),
+    saveProjectSettings: (pid, settings) => write("saveProjectSettings", "PUT", `${project(pid)}/settings`, settings, { projectId: pid }),
+    listOutcomes: pid => read("listOutcomes", `${project(pid)}/outcomes`, { projectId: pid }),
+    createOutcome: (pid, input) => write("createOutcome", "POST", `${project(pid)}/outcomes`, input, { projectId: pid }),
+    updateOutcomeRequirement: (oid, input) => write("updateOutcomeRequirement", "PATCH", outcome(oid), input, { outcomeId: oid }),
+    pushOutcomeAsk: (oid, input) => write("pushOutcomeAsk", "POST", `${outcome(oid)}/ask`, input, { outcomeId: oid }),
+    acceptOutcomeVersion: (oid, versionId) => write("acceptOutcomeVersion", "POST", `${outcome(oid)}/accept`, { versionId }, { outcomeId: oid }),
+    intakeOutcomeVersion: (oid, input) => write("intakeOutcomeVersion", "POST", `${outcome(oid)}/intake`, input, { outcomeId: oid }),
+    organizeOutcomeGroups: (oid, input) => write("organizeOutcomeGroups", "POST", `${outcome(oid)}/organize`, input, { outcomeId: oid }),
   };
 
   function knowledgeQuery(path: string, input?: object) {
@@ -92,53 +198,53 @@ export function createStageN1Clients(options: { baseUrl?: string; fetchImpl?: ty
     return `/knowledge/${path}${params.size ? `?${params}` : ''}`;
   }
   const knowledgeClient: KnowledgeApiClient = {
-    getKnowledgeGraph: () => request("GET", "/knowledge/graph"),
-    getKnowledgeTree: input => request("GET", knowledgeQuery("tree", input)),
-    listKnowledgeTags: () => request("GET", "/knowledge/tags"),
-    createKnowledgeDoc: input => request("POST", "/knowledge/docs", input),
-    createKnowledgeMemory: input => request("POST", "/knowledge/memories", input),
-    setDocumentAiVisible: (id, visible) => command("POST", `${item(id)}/visibility`, { visible }),
-    listTrashDocs: () => request("GET", "/knowledge/trash"),
-    restoreTrashedDoc: id => request("POST", `/knowledge/trash/${encodeURIComponent(id)}/restore`, {}),
-    purgeTrashedDoc: id => command("POST", `/knowledge/trash/${encodeURIComponent(id)}/purge`, { confirm: true }),
-    checkKnowledgeBrokenLinks: () => request("GET", "/knowledge/broken-links"),
-    listKnowledgeBatches: () => request("GET", "/knowledge/batches"),
-    rollbackKnowledgeBatch: id => request("POST", `/knowledge/batches/${encodeURIComponent(id)}/rollback`, {}),
-    rebuildGraphLinks: () => request("POST", "/knowledge/rebuild-links", {}),
-    backfillKnowledgeTags: () => request("POST", "/knowledge/backfill-tags", {}),
-    getCorpusFacets: input => request("GET", knowledgeQuery("corpus/facets", input)),
-    listCorpusSessions: input => request("GET", knowledgeQuery("corpus/sessions", input)),
-    searchCorpus: input => request("GET", knowledgeQuery("corpus/search", input)),
-    getCorpusTranscript: input => request("GET", knowledgeQuery("corpus/transcript", input)),
-    getCorpusSegment: input => request("GET", knowledgeQuery("corpus/segment", input)),
-    excerptCorpusToMemory: input => request("POST", "/knowledge/corpus/excerpt", input),
-    proposeCorpusResource: input => request("POST", "/knowledge/corpus/resource", input),
+    getKnowledgeGraph: () => read("getKnowledgeGraph", "/knowledge/graph"),
+    getKnowledgeTree: input => read("getKnowledgeTree", knowledgeQuery("tree", input)),
+    listKnowledgeTags: () => read("listKnowledgeTags", "/knowledge/tags"),
+    createKnowledgeDoc: input => write("createKnowledgeDoc", "POST", "/knowledge/docs", input),
+    createKnowledgeMemory: input => write("createKnowledgeMemory", "POST", "/knowledge/memories", input),
+    setDocumentAiVisible: (id, visible) => command("setDocumentAiVisible", "POST", `${item(id)}/visibility`, { visible }, { documentId: id }),
+    listTrashDocs: () => read("listTrashDocs", "/knowledge/trash"),
+    restoreTrashedDoc: id => write("restoreTrashedDoc", "POST", `/knowledge/trash/${encodeURIComponent(id)}/restore`, {}),
+    purgeTrashedDoc: id => command("purgeTrashedDoc", "POST", `/knowledge/trash/${encodeURIComponent(id)}/purge`, { confirm: true }),
+    checkKnowledgeBrokenLinks: () => read("checkKnowledgeBrokenLinks", "/knowledge/broken-links"),
+    listKnowledgeBatches: () => read("listKnowledgeBatches", "/knowledge/batches"),
+    rollbackKnowledgeBatch: id => write("rollbackKnowledgeBatch", "POST", `/knowledge/batches/${encodeURIComponent(id)}/rollback`, {}),
+    rebuildGraphLinks: () => write("rebuildGraphLinks", "POST", "/knowledge/rebuild-links", {}),
+    backfillKnowledgeTags: () => write("backfillKnowledgeTags", "POST", "/knowledge/backfill-tags", {}),
+    getCorpusFacets: input => read("getCorpusFacets", knowledgeQuery("corpus/facets", input)),
+    listCorpusSessions: input => read("listCorpusSessions", knowledgeQuery("corpus/sessions", input)),
+    searchCorpus: input => read("searchCorpus", knowledgeQuery("corpus/search", input)),
+    getCorpusTranscript: input => read("getCorpusTranscript", knowledgeQuery("corpus/transcript", input)),
+    getCorpusSegment: input => read("getCorpusSegment", knowledgeQuery("corpus/segment", input)),
+    excerptCorpusToMemory: input => write("excerptCorpusToMemory", "POST", "/knowledge/corpus/excerpt", input),
+    proposeCorpusResource: input => write("proposeCorpusResource", "POST", "/knowledge/corpus/resource", input),
     listReaderItems(input) {
       const filters = new URLSearchParams();
       for (const key of ["side", "query", "directory", "category", "scopeKind", "status", "tag"] as const) {
         const value = input?.[key];
         if (value !== undefined) filters.set(key, value);
       }
-      return request("GET", `/knowledge/items${filters.size ? `?${filters}` : ""}`);
+      return read("listReaderItems", `/knowledge/items${filters.size ? `?${filters}` : ""}`);
     },
-    getReaderItem: id => request("GET", item(id)),
-    getItemProvenance: id => request("GET", `${item(id)}/provenance`),
-    excerptToMemory: input => request("POST", "/knowledge/excerpt", input),
-    reviewMemoryItem: input => command("POST", "/knowledge/review", input),
+    getReaderItem: id => read("getReaderItem", item(id), { documentId: id }),
+    getItemProvenance: id => read("getItemProvenance", `${item(id)}/provenance`, { documentId: id }),
+    excerptToMemory: input => write("excerptToMemory", "POST", "/knowledge/excerpt", input),
+    reviewMemoryItem: input => command("reviewMemoryItem", "POST", "/knowledge/review", input),
     updateReaderDocument: async (id, bodyMarkdown, expectedBase) => {
       if (!expectedBase || (expectedBase.version === undefined && !expectedBase.sha256)) {
         throw new Error("缺少原始版本，请刷新后重新编辑");
       }
-      return request("PUT", item(id), { bodyMarkdown, expectedBase });
+      return write("updateReaderDocument", "PUT", item(id), { bodyMarkdown, expectedBase }, { documentId: id });
     },
-    trashReaderItem: id => command("POST", `${item(id)}/trash`),
+    trashReaderItem: id => command("trashReaderItem", "POST", `${item(id)}/trash`, undefined, { documentId: id }),
   };
 
   const botClient: BotPageApiClient = {
-    listBotSummaries: () => request("GET", "/bots"),
-    getBotDetail: id => request("GET", bot(id)),
-    updateBotProfile: (id, input) => request("PATCH", bot(id), input),
-    forgetBotMemory: (id, mid) => command("POST", `${bot(id)}/memories/${encodeURIComponent(mid)}/forget`),
+    listBotSummaries: () => read("listBotSummaries", "/bots"),
+    getBotDetail: id => read("getBotDetail", bot(id), { botId: id }),
+    updateBotProfile: (id, input) => write("updateBotProfile", "PATCH", bot(id), input, { botId: id }),
+    forgetBotMemory: (id, mid) => command("forgetBotMemory", "POST", `${bot(id)}/memories/${encodeURIComponent(mid)}/forget`, undefined, { botId: id }),
   };
-  return { projectClient, knowledgeClient, botClient };
+  return { projectClient, knowledgeClient, botClient, refreshResource, onCacheInvalidated };
 }
