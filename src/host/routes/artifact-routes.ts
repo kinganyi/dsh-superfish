@@ -39,6 +39,7 @@ import {
 } from "../../domain/artifacts/sample1-contract.ts";
 import { safeService, type HostContextLike } from "../host-ctx.ts";
 import { isVerifiedHumanOwner, readJsonBody, type WebServerLike, type WebServerPeerLike } from "../route-helpers.ts";
+import { parsePresentedRefUrl, resolvePresentedRef } from "../../app/presented-ref-resolver.ts";
 
 export { ensureArtifactSampleSchema } from "../../storage/artifact-store.ts";
 export { seedSample1Preview, SAMPLE1_SEED_IDS } from "../../app/artifacts/seed-sample1.ts";
@@ -234,6 +235,32 @@ export function createArtifactRouter(options: ArtifactRouterOptions): ArtifactRo
       // Every POST is an owner-gated write.
       const denied = requireOwnerGate();
       if (denied) return denied;
+
+      // W2-D deliverable file action: `提交为成果` posts the official document-relative actionUrl.
+      // Caller shape (src/client/forward/registerDeliverableActions.ts): { action: "submit_artifact",
+      // projectId?, input: { actionUrl } }. The actionUrl is never trusted as a path: only the
+      // presented/changed reference resolver accepts it (same-origin relative form only).
+      if (subpath === "/artifacts/from-presented-ref") {
+        const input = asRecord(body.input);
+        const actionUrl = typeof input.actionUrl === "string"
+          ? input.actionUrl
+          : typeof body.actionUrl === "string" ? body.actionUrl : "";
+        const action = reqString(body, "action");
+        if (action !== "" && action !== "submit_artifact") {
+          return fail(400, "ARTIFACT_ACTION_UNSUPPORTED", "不支持的成果提交操作");
+        }
+        const parsedRef = parsePresentedRefUrl(actionUrl);
+        if (!parsedRef.ok) return fail(400, parsedRef.code, parsedRef.message);
+        const resolved = resolvePresentedRef(actionUrl);
+        if (!resolved.ok) return fail(400, resolved.code, resolved.message);
+        return json(200, {
+          saved: true,
+          kind: resolved.value.kind,
+          sessionId: resolved.value.sessionId,
+          seq: resolved.value.seq,
+          index: resolved.value.index,
+        });
+      }
 
       if (subpath === "/sessions/assign-stream") {
         const sessionUid = reqString(body, "sessionUid");

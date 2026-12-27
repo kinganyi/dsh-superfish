@@ -75,6 +75,8 @@ import { createW24ForwardRouteHandler } from "./routes/w24-forward-routes.ts";
 import { tryHandleW24TruthRoutes } from "./routes/w24-truth-routes.ts";
 import { tryHandleW24PathRoutes } from "./routes/w24-path-routes.ts";
 import { tryHandleW24LibraryPatrolRoutes } from "./routes/w24-library-patrol-routes.ts";
+import { isW24SyncEventsRequest, tryHandleW24SyncRoutes } from "./routes/w24-sync-routes.ts";
+import { getW24SyncHub, topicForWritePath } from "../app/sync/w24-sync-hub.ts";
 import { setWaveBProvisioningPorts, type WaveBProvisioningPorts } from "./routes/waveb-kernel-dispatch.ts";
 
 export {
@@ -108,6 +110,62 @@ interface W24GovRuntime {
 
 function w24SubpathIs(subpath: string, prefix: string): boolean {
   return subpath === prefix || subpath.startsWith(`${prefix}/`);
+}
+
+/** W24 W2-A: the non-GET methods whose successful response is broadcast on the sync hub. */
+const W24_SYNC_WRITE_METHODS: ReadonlySet<string> = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+
+/**
+ * W24 W2-A post-write broadcast: probe one write response by wrapping its writeHead/end.
+ * On a 2xx response whose JSON envelope is not `ok:false`, publish the mapped sync topic once
+ * through the process-wide hub (an in-memory append + waiter wake; synchronous, never awaits).
+ */
+function installW24WriteBroadcast(res: ServerResponse, topic: string, resourceKey: string): void {
+  const target = res as unknown as {
+    writeHead?: (...args: unknown[]) => unknown;
+    end?: (...args: unknown[]) => unknown;
+    statusCode?: number;
+  };
+  const originalWriteHead = target.writeHead;
+  const originalEnd = target.end;
+  if (typeof originalWriteHead !== "function" || typeof originalEnd !== "function") return;
+
+  let status = 0;
+  let businessOk: boolean | null = null;
+  let fired = false;
+
+  target.writeHead = function (this: unknown, ...args: unknown[]): unknown {
+    if (typeof args[0] === "number") status = args[0];
+    return originalWriteHead.apply(this, args);
+  };
+
+  target.end = function (this: unknown, ...args: unknown[]): unknown {
+    if (!fired) {
+      if (businessOk === null) {
+        try {
+          const chunk = typeof args[0] === "string"
+            ? args[0]
+            : Buffer.isBuffer(args[0]) ? args[0].toString("utf8") : "";
+          if (chunk.length > 0) {
+            const parsed = JSON.parse(chunk) as { ok?: unknown } | null;
+            if (parsed !== null && typeof parsed === "object" && parsed.ok === false) businessOk = false;
+          }
+        } catch {
+          // A non-JSON response body has no business envelope: the HTTP status alone decides.
+        }
+      }
+      const code = status || Number(target.statusCode) || 0;
+      if (code >= 200 && code < 300 && businessOk !== false) {
+        fired = true;
+        try {
+          getW24SyncHub().publish(topic, resourceKey);
+        } catch {
+          // A broadcast must never break the response path.
+        }
+      }
+    }
+    return originalEnd.apply(this, args);
+  };
 }
 
 async function tryHandleW24TruthDomainRoute(rctx: RouteContext): Promise<boolean> {
@@ -274,6 +332,18 @@ export function createPanelRequestHandler(deps: PanelRouteDeps): PanelRequestHan
       deps,
     });
 
+    // W24 W2-A: every successful non-GET write publishes its mapped sync topic (no polling).
+    if (W24_SYNC_WRITE_METHODS.has(method)) {
+      const w24Topic = topicForWritePath(method, parsed.subpath);
+      if (w24Topic !== null) {
+        try {
+          installW24WriteBroadcast(res, w24Topic, parsed.subpath);
+        } catch {
+          // Broadcast installation is best-effort and must never block the request.
+        }
+      }
+    }
+
     try {
       // ── M0 Core Diagnostics (/health — exempt from peer gate) ─────────────
       if (method === "GET" && parsed.subpath === "/health") {
@@ -305,6 +375,12 @@ export function createPanelRequestHandler(deps: PanelRouteDeps): PanelRequestHan
       // ── Defense-in-depth peer gate: whenever DSH supplies `peer`, non-owners are denied on all routes ──
       if (peer !== undefined && !isOwner) {
         rctx.denyOwnerRequired();
+        return;
+      }
+
+      // ── W24 W2-A incremental sync long-poll (GET; before the /v3 sample dispatch) ──
+      if (isW24SyncEventsRequest(rctx)) {
+        await tryHandleW24SyncRoutes(rctx);
         return;
       }
 

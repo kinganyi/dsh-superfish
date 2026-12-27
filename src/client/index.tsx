@@ -23,6 +23,8 @@ import {
 import { startSessionOpenBridge } from "./companion/session-open-bridge.ts";
 import { applySpectate } from "./spectate/index.tsx";
 import { applySidebarRail } from "./sidebar-rail/index.tsx";
+import { registerNativeSlots } from "./native-slots/index.ts";
+import { registerSyncChannel } from "./sync/index.ts";
 
 const n1Clients = createStageN1Clients({ baseUrl: "/superfish/api" });
 const n1Pages = { ProjectPage: ProjectFollowPage, KnowledgePage: KnowledgePage, BotPage: PartnerBotPage };
@@ -226,6 +228,28 @@ export function apply(ctx: ClientContext): void {
     applySpectate(ctx, { openSession: (sessionId) => { openSession(sessionId); } });
   } catch {
     // Ignore optional spectate activation failure.
+  }
+
+  // W24 M2 W2-D native slots: session context card, selection/message forwarding,
+  // official deliverable file actions, /sf-ingest and /sf-init. Every seat is optional and
+  // individually isolated inside registerNativeSlots; the disposer rides ctx.effect.
+  try {
+    if (typeof ctx.effect === "function") {
+      ctx.effect(() => registerNativeSlots(ctx), "dsh-superfish: native slots");
+    } else {
+      registerNativeSlots(ctx);
+    }
+  } catch {
+    // Optional native slots failure must stay isolated.
+  }
+
+  // W24 M2 W2-A shared incremental sync channel: one long-poll loop per tab. It binds its own
+  // disposer through ctx.effect when present; the default cache bridge invalidates the existing
+  // N3 tag/prefix caches for each received topic.
+  try {
+    registerSyncChannel(ctx);
+  } catch {
+    // The sync channel is optional; never let it break the SuperFish panel.
   }
 
   // Right-sidebar "SuperFish 项目助手" (IN-013/IN-014): wait for official sidebarRightTabs service via Cordis inject.

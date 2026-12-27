@@ -132,6 +132,7 @@ export const SUITES = [
   "verify-3.0-migration-45-77",
   "verify-3.0-storage-backup",
   "verify-3.0-truth",
+  "verify-3.0-ui-capabilities",
 ];
 
 // Explicitly optional suites: not part of the offline deterministic gate below because they
