@@ -101,7 +101,7 @@ import {
   type ScopeNameCache,
 } from "./m3-federated-search-store.ts";
 import { PushEngineStore } from "./m3-push-engine-store.ts";
-import { inImmediateTx, type SqlDatabase } from "./sqlite-engine.ts";
+import { inImmediateTx, openSqlite, type SqlDatabase } from "./sqlite-engine.ts";
 import { DEPENDENCY_RELATIONS, downstreamClosure, memorySourceIds } from "../domain/truth/index.ts";
 import {
   escapeLikePattern,
@@ -907,18 +907,97 @@ export class M3MemoryVaultStore {
 
   // ── Unified 2-Hop Provenance Graph Resolver ───────────────────────────────
 
+  private corpusArchiveDir(): string | null {
+    try {
+      const row = this.corpusDb.prepare("PRAGMA database_list").all().find((r) => String(r.name) === "main");
+      const file = typeof row?.file === "string" ? row.file : "";
+      return file ? join(dirname(file), "corpus-archive") : null;
+    } catch { return null; }
+  }
+
+  private listCorpusVolumeRows(): Array<{ volumeId: string; fileName: string }> {
+    try {
+      return this.corpusDb.prepare("SELECT volume_id, file_name FROM corpus_volumes ORDER BY sealed_at DESC, volume_id DESC").all()
+        .map((r) => ({ volumeId: String(r.volume_id), fileName: String(r.file_name) }));
+    } catch { return []; }
+  }
+
+  private withCorpusVolume<T>(volumeId: string, run: (db: SqlDatabase) => T): T | null {
+    if (volumeId === "hot") { try { return run(this.corpusDb); } catch { return null; } }
+    try {
+      const row = this.corpusDb.prepare("SELECT file_name FROM corpus_volumes WHERE volume_id = ?").get(volumeId);
+      if (!row) return null;
+      const dir = this.corpusArchiveDir();
+      if (!dir) return null;
+      const file = join(dir, String(row.file_name ?? ""));
+      if (!file || !existsSync(file)) return null;
+      const db = openSqlite(file, { readOnly: true, profile: "corpus_ro", busyTimeoutMs: 250 });
+      try { db.exec("PRAGMA query_only=ON"); return run(db); } finally { db.close(); }
+    } catch { return null; }
+  }
+
+  private findCorpusSegment(id: number, volumeHint?: string): { row: Record<string, unknown>; volumeId: string } | null {
+    const sql = `SELECT c.id, c.host, c.session_id, c.loc, c.part, c.role, c.occurred_at, c.text, c.record_kind, c.shadowed,
+                        s.title AS session_title, s.session_uid, s.project_id, s.bot_id, s.privacy_tier
+                 FROM corpus_segment c
+                 LEFT JOIN corpus_session s ON s.host = c.host AND s.session_id = c.session_id
+                 WHERE c.id = ?`;
+    const probe = (db: SqlDatabase, volumeId: string) => {
+      const row = db.prepare(sql).get(id);
+      return row ? { row, volumeId } : null;
+    };
+    if (volumeHint) {
+      const hinted = this.withCorpusVolume(volumeHint, db => probe(db, volumeHint));
+      if (hinted) return hinted;
+    }
+    // 卷身份可能已随冷热迁移改变（旧摘录记的是摘录时的 volumeId），按全卷兜底再找一次。
+    try { const hot = probe(this.corpusDb, "hot"); if (hot) return hot; } catch { /* fall through to cold */ }
+    for (const v of this.listCorpusVolumeRows()) {
+      const hit = this.withCorpusVolume(v.volumeId, db => probe(db, v.volumeId));
+      if (hit) return hit;
+    }
+    return null;
+  }
+
+  private findCorpusByPointer(p: NonNullable<ReturnType<typeof parseCorpusPointer>>): { id: number; volumeId: string } | null {
+    const probe = (db: SqlDatabase): number | null => {
+      const row = p.part !== null
+        ? db.prepare("SELECT id FROM corpus_segment WHERE host = ? AND session_id = ? AND loc = ? AND part = ? LIMIT 1")
+            .get(p.host, p.sessionId, p.loc, p.part)
+        : db.prepare("SELECT id FROM corpus_segment WHERE host = ? AND session_id = ? AND loc = ? ORDER BY part ASC LIMIT 1")
+            .get(p.host, p.sessionId, p.loc);
+      return row ? Number(row.id) : null;
+    };
+    try { const id = probe(this.corpusDb); if (id !== null) return { id, volumeId: "hot" }; } catch { /* cold */ }
+    for (const v of this.listCorpusVolumeRows()) {
+      const id = this.withCorpusVolume(v.volumeId, probe);
+      if (id !== null && id !== undefined) return { id, volumeId: v.volumeId };
+    }
+    return null;
+  }
+
+  private isCorpusTombstoned(host: string, sessionId: string): boolean {
+    try { return !!this.corpusDb.prepare("SELECT 1 AS hit FROM corpus_tombstones WHERE host = ? AND session_id = ? LIMIT 1").get(host, sessionId); }
+    catch { return false; }
+  }
+
+  private corpusVolumeUnavailableReason(volumeId: string): string {
+    try {
+      const row = this.corpusDb.prepare("SELECT file_name, status FROM corpus_volumes WHERE volume_id = ?").get(volumeId);
+      if (!row) return "语料卷不存在或未登记";
+      const dir = this.corpusArchiveDir();
+      if (!dir || !existsSync(join(dir, String(row.file_name ?? "")))) return "语料卷文件缺失";
+      if (String(row.status) === "missing") return "语料卷已标记缺失";
+      return "语料片段不存在或已删除";
+    } catch { return "语料卷查询失败"; }
+  }
+
   private resolveSourceRefNode(sr: unknown): ProvenanceRef | null {
     if (typeof sr === "string") {
       const parsedPtr = parseCorpusPointer(sr);
       if (parsedPtr) {
-        const row = parsedPtr.part !== null
-          ? this.corpusDb
-              .prepare("SELECT id FROM corpus_segment WHERE host = ? AND session_id = ? AND loc = ? AND part = ? LIMIT 1")
-              .get(parsedPtr.host, parsedPtr.sessionId, parsedPtr.loc, parsedPtr.part)
-          : this.corpusDb
-              .prepare("SELECT id FROM corpus_segment WHERE host = ? AND session_id = ? AND loc = ? ORDER BY part ASC LIMIT 1")
-              .get(parsedPtr.host, parsedPtr.sessionId, parsedPtr.loc);
-        if (row) return this.loadProvenanceNode("corpus_segment", String(row.id));
+        const hit = this.findCorpusByPointer(parsedPtr);
+        if (hit) return this.loadProvenanceNode("corpus_segment", String(hit.id), hit.volumeId);
       }
       const segPrefix = /^corpus_segment:(\d+)$/.exec(sr.trim());
       if (segPrefix) {
@@ -932,8 +1011,16 @@ export class M3MemoryVaultStore {
     const rawId = ref.id ?? ref.segmentId ?? ref.segment_id ?? ref.docId ?? ref.doc_id ?? ref.entry_id ?? ref.proposal_id;
     const rId = rawId !== undefined && rawId !== null ? String(rawId).trim() : "";
     if (rId && ["vault_doc", "doc", "memory", "session", "event", "corpus_segment", "admission", "function"].includes(rKind)) {
-      const node = this.loadProvenanceNode(rKind, rId);
+      const volumeId = typeof ref.volumeId === "string" ? ref.volumeId : typeof ref.volume_id === "string" ? ref.volume_id : undefined;
+      const node = rKind === "corpus_segment" && volumeId
+        ? this.loadProvenanceNode(rKind, rId, volumeId)
+        : this.loadProvenanceNode(rKind, rId);
       if (node) return node;
+      if (rKind === "corpus_segment" && volumeId) {
+        const reason = this.corpusVolumeUnavailableReason(volumeId);
+        return { kind: "corpus_segment", id: rId, title: "语料来源不可用", excerpt: `语料来源不可用：${reason}`,
+          timestamp: null, meta: { unavailable: true, unavailableReason: reason, volumeId } };
+      }
     }
     const ptr = typeof ref.pointer === "string" ? ref.pointer : typeof ref.ref === "string" ? ref.ref : "";
     if (ptr) {
@@ -942,7 +1029,7 @@ export class M3MemoryVaultStore {
     return null;
   }
 
-  private loadProvenanceNode(kind: ProvenanceNodeKind, id: string): ProvenanceRef | null {
+  private loadProvenanceNode(kind: ProvenanceNodeKind, id: string, volumeHint?: string): ProvenanceRef | null {
     if (kind === "memory") {
       const m = this.getMemoryDetail(id);
       if (!m || m.status === "forgotten" || m.status === "deprecated") return null;
@@ -968,55 +1055,53 @@ export class M3MemoryVaultStore {
       };
     }
     if (kind === "corpus_segment") {
-      const r = this.corpusDb
-        .prepare(
-          `SELECT c.id, c.host, c.session_id, c.loc, c.part, c.role, c.occurred_at, c.text, c.record_kind, c.shadowed,
-                  s.title AS session_title, s.session_uid, s.project_id, s.bot_id, s.privacy_tier
-           FROM corpus_segment c
-           LEFT JOIN corpus_session s ON s.host = c.host AND s.session_id = c.session_id
-           WHERE c.id = ?`,
-        )
-        .get(Number(id));
-      if (!r) return null;
+      const hit = this.findCorpusSegment(Number(id), volumeHint);
+      if (!hit) return null;
+      const r = hit.row;
       const segId = Number(r.id);
       const host = String(r.host);
       const sessionId = String(r.session_id);
+      if (this.isCorpusTombstoned(host, sessionId)) return null;
       const loc = String(r.loc ?? "");
       const part = Number(r.part ?? 0);
       const fullText = String(r.text ?? "");
       const summary = makeSnippet(fullText, 220);
       const pointer = formatCorpusPointer(host, sessionId, loc, part, "corpus");
-      const contextBefore = this.corpusDb
-        .prepare(
-          `SELECT id, role, loc, occurred_at, text
-           FROM corpus_segment
-           WHERE host = ? AND session_id = ? AND shadowed = 0 AND record_kind = 'dialogue' AND id < ?
-           ORDER BY id DESC LIMIT 2`,
-        )
-        .all(host, sessionId, segId)
-        .reverse()
-        .map((n) => ({
-          id: Number(n.id),
-          role: String(n.role),
-          loc: String(n.loc),
-          occurredAt: String(n.occurred_at),
-          text: String(n.text ?? ""),
-        }));
-      const contextAfter = this.corpusDb
-        .prepare(
-          `SELECT id, role, loc, occurred_at, text
-           FROM corpus_segment
-           WHERE host = ? AND session_id = ? AND shadowed = 0 AND record_kind = 'dialogue' AND id > ?
-           ORDER BY id ASC LIMIT 2`,
-        )
-        .all(host, sessionId, segId)
-        .map((n) => ({
-          id: Number(n.id),
-          role: String(n.role),
-          loc: String(n.loc),
-          occurredAt: String(n.occurred_at),
-          text: String(n.text ?? ""),
-        }));
+      const ctx = this.withCorpusVolume(hit.volumeId, (db) => ({
+        before: db
+          .prepare(
+            `SELECT id, role, loc, occurred_at, text
+             FROM corpus_segment
+             WHERE host = ? AND session_id = ? AND shadowed = 0 AND record_kind = 'dialogue' AND id < ?
+             ORDER BY id DESC LIMIT 2`,
+          )
+          .all(host, sessionId, segId)
+          .reverse()
+          .map((n) => ({
+            id: Number(n.id),
+            role: String(n.role),
+            loc: String(n.loc),
+            occurredAt: String(n.occurred_at),
+            text: String(n.text ?? ""),
+          })),
+        after: db
+          .prepare(
+            `SELECT id, role, loc, occurred_at, text
+             FROM corpus_segment
+             WHERE host = ? AND session_id = ? AND shadowed = 0 AND record_kind = 'dialogue' AND id > ?
+             ORDER BY id ASC LIMIT 2`,
+          )
+          .all(host, sessionId, segId)
+          .map((n) => ({
+            id: Number(n.id),
+            role: String(n.role),
+            loc: String(n.loc),
+            occurredAt: String(n.occurred_at),
+            text: String(n.text ?? ""),
+          })),
+      })) ?? { before: [], after: [] };
+      const contextBefore = ctx.before;
+      const contextAfter = ctx.after;
       return {
         kind: "corpus_segment",
         id: String(segId),
@@ -1035,6 +1120,7 @@ export class M3MemoryVaultStore {
           occurredAt: String(r.occurred_at),
           role: String(r.role),
           pointer,
+          volumeId: hit.volumeId,
           fullText,
           summary,
           contextBefore,

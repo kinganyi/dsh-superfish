@@ -2738,8 +2738,21 @@ export function corpusSessionPage(db: SqlDatabase, volume: string, filter: Corpu
 
 /** 一组的排序键是最新合格命中的 (id DESC, volume ASC)，不是本页最后一个预览段。
  * 只流式枚举倒排命中的键，不对所有正文做排序/分组；窗口外的会话不取正文。 */
+export class CorpusSearchScanLimitError extends Error {
+  readonly code = 'CORPUS_SEARCH_SCAN_LIMIT';
+  readonly scanned: number;
+  readonly maxScan: number;
+  constructor(scanned: number, maxScan: number) {
+    super(`语料搜索候选扫描量超过安全上限 ${maxScan}，请缩小搜索词或增加筛选条件后重试`);
+    this.scanned = scanned;
+    this.maxScan = maxScan;
+    this.name = 'CorpusSearchScanLimitError';
+  }
+}
+export const CORPUS_SEARCH_SCAN_MAX = 50_000;
+
 export async function searchCascadePage(db: SqlDatabase, volume: string, filter: CorpusExploreFilter,
-  query: string, key: CorpusHitKey | null, limit: number) {
+  query: string, key: CorpusHitKey | null, limit: number, scanBudget: { maxScan?: number } = {}) {
   const plan = buildMatchPlan(query);
   if (!plan.ok || plan.empty || !plan.matchExpr) return [];
   const { conditions, values } = exploreConditions(volume, filter, true);
@@ -2767,16 +2780,23 @@ export async function searchCascadePage(db: SqlDatabase, volume: string, filter:
   const groups = new Map<string, { meta: Row; hitCount: number; hits: Row[] }>();
   const excluded = new Set<string>();
   let seen = 0, floor = Infinity;
+  const maxScan = Number.isFinite(scanBudget.maxScan) && (scanBudget.maxScan as number) > 0
+    ? Math.floor(scanBudget.maxScan as number) : Math.max(CORPUS_SEARCH_SCAN_MAX, limit * 200);
+  const charge = async () => {
+    seen += 1;
+    if (seen > maxScan) throw new CorpusSearchScanLimitError(seen, maxScan);
+    if (seen % 128 === 0) await new Promise<void>(done => setImmediate(done));
+  };
   for (const row of matches) {
     if (groups.size >= limit && Number(row.id) < floor) break;
-    if (++seen % 128 === 0) await new Promise<void>(done => setImmediate(done));
+    await charge();
     const id = JSON.stringify([row.host, row.session_id]);
     let group = groups.get(id);
     if ((!group && groups.size >= limit) || excluded.has(id) || !qualifies(row)) continue;
     if (!group) {
       if (prior && key) {
         for (const newer of prior.iterate(row.host, row.session_id, key[0], plan.matchExpr)) {
-          if (++seen % 128 === 0) await new Promise<void>(done => setImmediate(done));
+          await charge();
           if (qualifies(newer)) { excluded.add(id); break; }
         }
         if (excluded.has(id)) continue;

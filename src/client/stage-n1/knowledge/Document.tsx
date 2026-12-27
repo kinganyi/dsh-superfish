@@ -84,6 +84,8 @@ export function Document({ client, item, openSession, onLocate, onLink, onChange
   const [auxNote, setAuxNote] = useState('');
   const content = useRef<HTMLDivElement>(null);
   const isDoc = item.side === 'knowledge';
+  // The reader body is redacted for display; the owner-only edit draft is the lossless text.
+  const editDraft = (item as N1ReaderItem & { editBodyMarkdown?: string }).editBodyMarkdown;
   useEffect(() => () => { onLock(false); }, [onLock]);
   const capture = () => {
     const selection = window.getSelection();
@@ -92,7 +94,7 @@ export function Document({ client, item, openSession, onLocate, onLink, onChange
   };
   const start = (next?: Action) => {
     setError(''); setAction(next); onLock(!!next);
-    setText(next === 'edit' ? item.bodyMarkdown : next === 'excerpt' ? quote || stripFrontmatter(item.bodyMarkdown).trim().split(/\n\s*\n/).find(p => !p.startsWith('#')) || stripFrontmatter(item.bodyMarkdown).trim() : '');
+    setText(next === 'edit' ? (editDraft ?? item.bodyMarkdown) : next === 'excerpt' ? quote || stripFrontmatter(item.bodyMarkdown).trim().split(/\n\s*\n/).find(p => !p.startsWith('#')) || stripFrontmatter(item.bodyMarkdown).trim() : '');
   };
   const submit = async () => {
     if (saving || !action) return;
