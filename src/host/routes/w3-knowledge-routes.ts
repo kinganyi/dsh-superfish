@@ -42,15 +42,47 @@ export async function handleW3KnowledgeRoutes(rctx: RouteContext): Promise<boole
     }
     if (rctx.method === 'POST' && rest.length === 3 && rest[0] === 'missing-docs' && rest[2] === 'restore') {
       const actor = rctx.actorFromBody({}, rctx.isOwner);
-      await rctx.respondDomain(rctx.deps.engine.restoreMissingVaultDoc(rest[1]!, actor, rctx.panelAttribution(rctx.isOwner, actor)));
+      const result = rctx.deps.engine.restoreMissingVaultDoc(rest[1]!, actor, rctx.panelAttribution(rctx.isOwner, actor));
+      if (!result.ok && (result.code === 'VAULT_RESTORE_TARGET_EXISTS' || result.code === 'VAULT_DOC_NOT_MISSING')) {
+        rctx.sendJson(409, false, null, { code: result.code, message: result.message });
+        return true;
+      }
+      await rctx.respondDomain(result);
       return true;
     }
     if (rctx.method === 'POST' && rest.length === 3 && rest[0] === 'missing-docs' && rest[2] === 'confirm-delete') {
       const parsed = await rctx.readJsonBodyOrReply();
       if (!parsed) return true;
-      const actor = rctx.actorFromBody(parsed.body, rctx.isOwner);
-      const reason = typeof parsed.body.reason === 'string' && parsed.body.reason.trim() ? parsed.body.reason.trim() : 'owner_confirmed_delete';
-      await rctx.respondDomain(rctx.deps.engine.confirmDeleteMissingVaultDoc(rest[1]!, reason, actor, rctx.panelAttribution(rctx.isOwner, actor)));
+      if (parsed.body.confirmPermanent !== true) {
+        return fail(rctx, new N1KnowledgeError('VAULT_CONFIRM_PERMANENT_REQUIRED', '永久删除缺失记录需要显式确认：确认将永久删除后才会执行（confirmPermanent: true）', 400));
+      }
+      const reason = typeof parsed.body.reason === 'string' ? parsed.body.reason.trim() : '';
+      if (!reason) {
+        return fail(rctx, new N1KnowledgeError('VAULT_CONFIRM_REASON_REQUIRED', '请填写确认永久删除的原因（reason 不能为空）', 400));
+      }
+      if (!Number.isInteger(parsed.body.confirmVersionCount)) {
+        return fail(rctx, new N1KnowledgeError('VAULT_CONFIRM_VERSION_COUNT_REQUIRED', '请确认要永久删除的历史快照数（confirmVersionCount 必须是整数）', 400));
+      }
+      const docId = rest[1]!;
+      const service = new N1KnowledgeService(rctx.deps.engine, rctx.deps.controlDb);
+      const currentCount = service.countMissingDocVersions(docId);
+      if (currentCount === null) {
+        return fail(rctx, new N1KnowledgeError('VAULT_VERSION_COUNT_UNAVAILABLE', '无法确认当前历史快照数，请稍后重试', 500));
+      }
+      if (currentCount !== Number(parsed.body.confirmVersionCount)) {
+        rctx.sendJson(409, false, null, {
+          code: 'VAULT_VERSION_COUNT_CHANGED',
+          message: `该文档当前有 ${currentCount} 个历史快照，与你确认的 ${String(parsed.body.confirmVersionCount)} 个不一致，请刷新后重新确认`,
+        });
+        return true;
+      }
+      const actor = rctx.actorFromBody({}, rctx.isOwner);
+      const result = rctx.deps.engine.confirmDeleteMissingVaultDoc(docId, reason, actor, rctx.panelAttribution(rctx.isOwner, actor));
+      if (!result.ok && (result.code === 'VAULT_DOC_PRESENT_ON_DISK' || result.code === 'VAULT_DOC_NOT_MISSING')) {
+        rctx.sendJson(409, false, null, { code: result.code, message: result.message });
+        return true;
+      }
+      await rctx.respondDomain(result);
       return true;
     }
     if (rctx.method === 'POST' && rest.length === 3 && rest[0] === 'docs' && rest[2] === 'move') {
@@ -58,8 +90,19 @@ export async function handleW3KnowledgeRoutes(rctx: RouteContext): Promise<boole
       if (!parsed) return true;
       const relPath = typeof parsed.body.relPath === 'string' ? parsed.body.relPath.trim() : '';
       if (!relPath) return fail(rctx, new N1KnowledgeError('INVALID_VAULT_PATH', '请填写新的相对路径', 400));
+      const expectedRelPathRaw = typeof parsed.body.expectedRelPath === 'string' ? parsed.body.expectedRelPath.trim() : '';
+      const expectedRelPath = expectedRelPathRaw ? expectedRelPathRaw : undefined;
+      const baseVersion = typeof parsed.body.baseVersion === 'number' && Number.isInteger(parsed.body.baseVersion)
+        ? parsed.body.baseVersion : undefined;
+      const actor = rctx.actorFromBody({}, rctx.isOwner);
       const service = new N1KnowledgeService(rctx.deps.engine, rctx.deps.controlDb);
-      const item = await service.moveReaderDocument(`doc:${rest[1]!}`, relPath, rctx.actorFromBody(parsed.body, rctx.isOwner));
+      const item = await service.moveReaderDocument(
+        `doc:${rest[1]!}`,
+        relPath,
+        actor,
+        rctx.panelAttribution(rctx.isOwner, actor),
+        { ...(expectedRelPath !== undefined ? { expectedRelPath } : {}), ...(baseVersion !== undefined ? { baseVersion } : {}) },
+      );
       rctx.sendJson(200, true, item, null);
       return true;
     }

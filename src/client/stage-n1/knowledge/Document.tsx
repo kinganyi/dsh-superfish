@@ -302,7 +302,8 @@ export function Document({ client, item, openSession, onLocate, onLink, onChange
       const relPath = `${stem}-冲突另存.md`;
       const created = await client.createKnowledgeDoc({
         title: `${item.title}（冲突另存）`, relPath, bodyMarkdown: textRef.current,
-      });
+        sourceDocId: item.id.replace(/^doc:/, ''),
+      } as Parameters<typeof client.createKnowledgeDoc>[0] & { sourceDocId: string });
       clearTimer(); setStatus('clean'); setConflict(undefined); setAction(undefined); onLock(false);
       onChange('已另存为新文档，原文档未被覆盖。', created);
     } catch (e) {
@@ -324,7 +325,10 @@ export function Document({ client, item, openSession, onLocate, onLink, onChange
     if (moveBusy || !movePath.trim()) return;
     setMoveBusy(true); setError('');
     try {
-      const updated = await moveKnowledgeDoc(item.id.replace(/^doc:/, ''), movePath.trim()) as N1ReaderItem;
+      const updated = await moveKnowledgeDoc(item.id.replace(/^doc:/, ''), movePath.trim(), {
+        ...(item.sourceFilePath ? { expectedRelPath: item.sourceFilePath } : {}),
+        ...(item.version !== undefined ? { baseVersion: item.version } : {}),
+      }) as N1ReaderItem;
       setMoveOpen(false); onChange('已重命名移动。', updated);
     } catch (e) { setError(e instanceof Error ? e.message : '重命名移动失败，请重试。'); }
     finally { setMoveBusy(false); }
