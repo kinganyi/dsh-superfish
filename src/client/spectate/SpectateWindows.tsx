@@ -412,17 +412,23 @@ export function SpectateWindow({ manager, windowState: w, index = 0, userSize, o
   const displayTop = liveRect?.top ?? positionOverride?.top ?? placement.top;
   const hasCustomSize = activeUserSize !== null || liveRect !== null;
 
+  const cleanupWindowDragRef = useRef<(() => void) | null>(null);
+  useEffect(() => {
+    return () => { cleanupWindowDragRef.current?.(); };
+  }, []);
+
   const handleResizePointerDown = (edge: SpectateResizeEdge, event: ReactPointerEvent<HTMLDivElement>): void => {
-    lastSpectateResizeActivityAt = Date.now();
     event.stopPropagation();
     event.preventDefault();
+    cleanupWindowDragRef.current?.();
     const rect = rootRef.current?.getBoundingClientRect();
-    // 真实像素起点：自适应矮高的首拖也从当前高度起步，不跳变。
     const startWidth = rect !== undefined && rect.width > 0 ? rect.width : displayWidth;
     const startHeight = rect !== undefined && rect.height > 0 ? rect.height : (displayHeight ?? 360);
     const startLeft = rect !== undefined ? rect.left : displayLeft;
     const startTop = rect !== undefined ? rect.top : displayTop;
-    dragRef.current = {
+    const vw = viewportWidth;
+    const vh = viewportHeight;
+    const drag: SpectateResizeDrag = {
       edge,
       startX: event.clientX,
       startY: event.clientY,
@@ -435,64 +441,78 @@ export function SpectateWindow({ manager, windowState: w, index = 0, userSize, o
       curLeft: startLeft,
       curTop: startTop,
     };
+    dragRef.current = drag;
     setLiveRect({ width: startWidth, height: startHeight, left: startLeft, top: startTop });
-    try {
-      event.currentTarget.setPointerCapture?.(event.pointerId);
-    } catch {
-      // jsdom / unsupported pointer capture: pointermove still lands on the handle in tests.
-    }
-  };
 
-  const handleResizePointerMove = (edge: SpectateResizeEdge, event: ReactPointerEvent<HTMLDivElement>): void => {
-    const drag = dragRef.current;
-    if (!drag || drag.edge !== edge) return;
-    event.stopPropagation();
-    event.preventDefault();
-    const dx = event.clientX - drag.startX;
-    const dy = event.clientY - drag.startY;
-    let width = drag.startWidth;
-    let height = drag.startHeight;
-    if (edge.includes('e')) width = drag.startWidth + dx;
-    else if (edge.includes('w')) width = drag.startWidth - dx;
-    if (edge.includes('s')) height = drag.startHeight + dy;
-    else if (edge.includes('n')) height = drag.startHeight - dy;
+    const computeRect = (clientX: number, clientY: number): { width: number; height: number; left: number; top: number } => {
+      const dx = clientX - drag.startX;
+      const dy = clientY - drag.startY;
+      let width = drag.startWidth;
+      let height = drag.startHeight;
+      if (edge.includes('e')) width = drag.startWidth + dx;
+      else if (edge.includes('w')) width = drag.startWidth - dx;
+      if (edge.includes('s')) height = drag.startHeight + dy;
+      else if (edge.includes('n')) height = drag.startHeight - dy;
+      const clamped = clampSpectateSize(width, height, vw, vh);
+      let nextLeft = edge.includes('w') ? drag.startLeft + (drag.startWidth - clamped.width) : drag.startLeft;
+      let nextTop = edge.includes('n') ? drag.startTop + (drag.startHeight - clamped.height) : drag.startTop;
+      nextLeft = Math.min(Math.max(0, nextLeft), Math.max(0, vw - clamped.width));
+      nextTop = Math.min(Math.max(0, nextTop), Math.max(0, vh - clamped.height));
+      return { width: clamped.width, height: clamped.height, left: nextLeft, top: nextTop };
+    };
 
-    const clamped = clampSpectateSize(width, height, viewportWidth, viewportHeight);
-    // 夹紧后按实际宽高重算 left/top：w/n 方向固定对侧边缘，不漂移。
-    let nextLeft = edge.includes('w') ? drag.startLeft + (drag.startWidth - clamped.width) : drag.startLeft;
-    let nextTop = edge.includes('n') ? drag.startTop + (drag.startHeight - clamped.height) : drag.startTop;
-    nextLeft = Math.min(Math.max(0, nextLeft), Math.max(0, viewportWidth - clamped.width));
-    nextTop = Math.min(Math.max(0, nextTop), Math.max(0, viewportHeight - clamped.height));
+    const onMove = (ev: PointerEvent): void => {
+      if (dragRef.current !== drag) return;
+      if (ev.cancelable) ev.preventDefault();
+      const next = computeRect(ev.clientX, ev.clientY);
+      drag.curWidth = next.width;
+      drag.curHeight = next.height;
+      drag.curLeft = next.left;
+      drag.curTop = next.top;
+      setLiveRect(next);
+    };
 
-    drag.curWidth = clamped.width;
-    drag.curHeight = clamped.height;
-    drag.curLeft = nextLeft;
-    drag.curTop = nextTop;
-    setLiveRect({ width: clamped.width, height: clamped.height, left: nextLeft, top: nextTop });
-  };
+    const cleanupWindowListeners = (): void => {
+      window.removeEventListener('pointermove', onMove, true);
+      window.removeEventListener('pointerup', onUp, true);
+      window.removeEventListener('pointercancel', onCancel, true);
+      cleanupWindowDragRef.current = null;
+    };
 
-  const finishResizeDrag = (event?: ReactPointerEvent<HTMLDivElement>): void => {
-    const drag = dragRef.current;
-    if (!drag) return;
-    lastSpectateResizeActivityAt = Date.now();
-    dragRef.current = null;
-    const finalWidth = drag.curWidth;
-    const finalHeight = drag.curHeight;
-    const finalLeft = drag.curLeft;
-    const finalTop = drag.curTop;
-    manager.resize(w.sessionId, finalWidth, finalHeight);
-    if (finalLeft !== placement.left || finalTop !== placement.top) {
-      manager.move(w.sessionId, finalLeft, finalTop);
-      setPositionOverride({ left: finalLeft, top: finalTop });
-    } else {
-      setPositionOverride(null);
-    }
-    writeSpectateUserSize({ width: finalWidth, height: finalHeight });
-    reportUserSize({ width: finalWidth, height: finalHeight });
-    setLiveRect(null);
-    // Let the browser implicitly release pointer capture after pointerup:
-    // manually releasing inside pointerup retargets the subsequent click to document,
-    // which the outside-click guard would misread as an outside click and close all windows.
+    const onUp = (ev: PointerEvent): void => {
+      if (dragRef.current !== drag) { cleanupWindowListeners(); return; }
+      cleanupWindowListeners();
+      const movedDistance = Math.hypot(ev.clientX - drag.startX, ev.clientY - drag.startY);
+      const next = computeRect(ev.clientX, ev.clientY);
+      dragRef.current = null;
+      if (movedDistance < 4) {
+        // Treat tiny movement as a plain click/double-click on edge: keep current size unchanged.
+        setLiveRect(null);
+        return;
+      }
+      manager.resize(w.sessionId, next.width, next.height);
+      if (next.left !== placement.left || next.top !== placement.top) {
+        manager.move(w.sessionId, next.left, next.top);
+        setPositionOverride({ left: next.left, top: next.top });
+      }
+      writeSpectateUserSize({ width: next.width, height: next.height });
+      reportUserSize({ width: next.width, height: next.height });
+      setLiveRect(null);
+      armSpectateResizeClickGuard();
+    };
+
+    const onCancel = (): void => {
+      if (dragRef.current === drag) {
+        dragRef.current = null;
+        setLiveRect(null);
+      }
+      cleanupWindowListeners();
+    };
+
+    window.addEventListener('pointermove', onMove, true);
+    window.addEventListener('pointerup', onUp, true);
+    window.addEventListener('pointercancel', onCancel, true);
+    cleanupWindowDragRef.current = cleanupWindowListeners;
   };
 
   const handleResizeDoubleClick = (event: ReactMouseEvent<HTMLDivElement>): void => {
@@ -581,10 +601,6 @@ export function SpectateWindow({ manager, windowState: w, index = 0, userSize, o
           data-spectate-resize={handle.edge}
           aria-hidden="true"
           onPointerDown={(event) => handleResizePointerDown(handle.edge, event)}
-          onPointerMove={(event) => handleResizePointerMove(handle.edge, event)}
-          onPointerUp={finishResizeDrag}
-          onPointerCancel={finishResizeDrag}
-          onLostPointerCapture={finishResizeDrag}
           onDoubleClick={handleResizeDoubleClick}
           onClick={(event) => event.stopPropagation()}
           style={{
@@ -606,8 +622,20 @@ export interface SpectateOverlayHostProps {
   readonly openSession?: (sessionId: string) => void;
 }
 
-/** 边缘缩放拖拽刚发生的时间戳（250ms 保护窗内忽略外部 click 关闭，防拖拽收尾 click 目标重定向误关黑窗）。 */
-let lastSpectateResizeActivityAt = 0;
+/** 拖拽松手后只吞掉紧随的一次 click（防浏览器重定向 click 到外部误关全部黑窗；600ms 自动复位绝不误吞后续点击）。 */
+let swallowNextSpectateClick = false;
+let swallowResetTimer: ReturnType<typeof setTimeout> | null = null;
+function armSpectateResizeClickGuard(): void {
+  swallowNextSpectateClick = true;
+  if (swallowResetTimer !== null) clearTimeout(swallowResetTimer);
+  swallowResetTimer = setTimeout(() => { swallowNextSpectateClick = false; swallowResetTimer = null; }, 600);
+}
+function consumeSpectateResizeClickGuard(): boolean {
+  if (!swallowNextSpectateClick) return false;
+  swallowNextSpectateClick = false;
+  if (swallowResetTimer !== null) { clearTimeout(swallowResetTimer); swallowResetTimer = null; }
+  return true;
+}
 
 /** 点击路径是否命中「黑窗本体」或「旁观按钮」（含内部 SVG 子节点）。 */
 function isSpectateProtectedClick(event: MouseEvent): boolean {
@@ -671,7 +699,7 @@ export function SpectateOverlayHost({ manager }: SpectateOverlayHostProps): Reac
   useEffect(() => {
     if (!windowsActive) return;
     const handleClick = (event: MouseEvent): void => {
-      if (Date.now() - lastSpectateResizeActivityAt < 250) return;
+      if (consumeSpectateResizeClickGuard()) return;
       if (isSpectateProtectedClick(event)) return;
       manager.closeAll();
     };
