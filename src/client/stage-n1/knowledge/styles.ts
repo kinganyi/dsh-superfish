@@ -74,7 +74,7 @@ export const knowledgeCss = `
 .n1k-root .n1k-lens [aria-pressed=true] { background:currentColor; color:#062536; font-weight:700 }
 .n1k-root [data-side=knowledge] .n1k-lens [aria-pressed=true] { background:#ffdc96 }
 .n1k-root [data-side=memory] .n1k-lens [aria-pressed=true] { background:#9aefef }
-.n1k-root .n1k-labels { position:absolute; z-index:3; bottom:16px; left:50%; transform:translateX(-50%); min-height:42px; padding:6px 16px; gap:6px; color:#ecfbfc }
+.n1k-root .n1k-labels { position:absolute; z-index:3; top:14px; bottom:auto; left:50%; transform:translateX(-50%); min-height:38px; padding:4px 14px; gap:6px; color:#ecfbfc }
 .n1k-root .n1k-lens button[aria-pressed=false]:hover,.n1k-root .n1k-labels:hover { color:white; background:#224659 }
 .n1k-plane { position:absolute; inset:0 }
 .n1k-links { position:absolute; inset:0; width:100%; height:100%; overflow:visible; pointer-events:none; fill:none }
