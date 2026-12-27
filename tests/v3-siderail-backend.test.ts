@@ -139,7 +139,7 @@ describe("sidebar rail notes: CRUD, optimistic lock, soft delete, scope", () => 
     expect(w.svc.notes.listNotes({ sessionUid: "sess-1" }).items).toHaveLength(0);
     expect(w.svc.notes.listNotes({ sessionUid: "sess-1", includeDeleted: true }).items.map((x) => x.noteId)).toEqual([a.noteId]);
     expect(w.svc.notes.listNotes({ sessionUid: "sess-1", onlyDeleted: true }).items.map((x) => x.noteId)).toEqual([a.noteId]);
-    const restored = await w.svc.notes.restoreNote(a.noteId);
+    const restored = await w.svc.notes.restoreNote(a.noteId, 2);
     expect(restored.deletedAt).toBeNull();
     expect(w.svc.notes.listNotes({ sessionUid: "sess-1" }).items.map((x) => x.noteId)).toEqual([a.noteId]);
   });
@@ -178,23 +178,24 @@ describe("W24 G5A review fixes: hidden-source basket, authorization merge, long-
     const cred2 = w.library.snapshot("proj-1").items.find((i) => i.title === "追加凭据")!;
     await w.library.mutate({ action: "grant", projectId: "proj-1", id: cred2.id, version: cred2.version,
       readers: [{ sessionUid: "sess-2", botId: "bot-2", membershipId: "mem-2" }] });
-    const spy = vi.spyOn(w.library, "mutate");
+    const spy = vi.spyOn(w.library, "grantForSessionAdditive");
+    const beforeVersion = w.library.snapshot("proj-1").items.find((i) => i.id === cred2.id)!.version;
     await w.svc.materials.authorizeMaterial({ sessionUid: "sess-1", materialId: cred2.id });
-    const arg = spy.mock.calls.find((call) => (call[0] as { action?: string }).action === "grant")?.[0] as { readers?: Array<Record<string, unknown>> } | undefined;
+    expect(spy).toHaveBeenCalledWith("proj-1", cred2.id, beforeVersion, { sessionUid: "sess-1", botId: "bot-1", membershipId: "mem-1" });
     const after = w.library.snapshot("proj-1").items.find((i) => i.id === cred2.id)!.links[0]!;
     expect(after.readers.some((x) => x.sessionUid === "sess-2")).toBe(true);
     expect(after.readers.some((x) => x.sessionUid === "sess-1")).toBe(true);
-    expect(arg?.readers?.length).toBeGreaterThanOrEqual(2);
     // author flag on an existing reader must survive our append-only mapping
     const original = w.library.snapshot.bind(w.library);
     vi.spyOn(w.library, "snapshot").mockImplementation((pid?: string) => {
       const s = original(pid);
       return { ...s, items: s.items.map((i) => i.id === cred2.id ? { ...i, links: i.links.map((l) => ({ ...l, readers: l.readers.map((x) => x.sessionUid === "sess-2" ? { ...x, author: true } : x) })) } : i) };
     });
-    spy.mockClear();
+    const before = w.library.snapshot("proj-1").items.find((i) => i.id === cred2.id)!.links[0]!.readers.find((x) => x.sessionUid === "sess-2");
+    expect(before?.author).toBe(true);
     await w.svc.materials.authorizeMaterial({ sessionUid: "sess-1", materialId: cred2.id });
-    const arg2 = spy.mock.calls.find((call) => (call[0] as { action?: string }).action === "grant")?.[0] as { readers?: Array<Record<string, unknown>> } | undefined;
-    expect(arg2?.readers?.some((x) => x.sessionUid === "sess-2" && x.author === true)).toBe(true);
+    const afterAuthors = w.library.snapshot("proj-1").items.find((i) => i.id === cred2.id)!.links[0]!.readers;
+    expect(afterAuthors.some((x) => x.sessionUid === "sess-2" && x.author === true)).toBe(true);
   });
 
   it("O3: a long note whose tail contains a credential pattern is rejected before the .md file is written", async () => {
@@ -713,7 +714,7 @@ describe("sidebar rail review R1 round 1 fixes", () => {
     expect(item.state).toBe("archived");
     expect(w.svc.materials.searchMaterials({ sessionUid: "sess-1" }).items.some((i) => i.id === note.libraryItemId)).toBe(false);
     expect(w.svc.notes.listNotes({ sessionUid: "sess-1", includeDeleted: true }).items.some((x) => x.noteId === note.noteId)).toBe(true);
-    const restored = await w.svc.notes.restoreNote(note.noteId);
+    const restored = await w.svc.notes.restoreNote(note.noteId, 2);
     expect(restored.deletedAt).toBeNull();
     item = w.library.snapshot("proj-1").items.find((i) => i.id === note.libraryItemId)!;
     expect(item.state).toBe("active");
@@ -781,12 +782,12 @@ describe("sidebar rail review R2 round fixes: failure consistency and replays", 
     await w.svc.notes.deleteNote(n.noteId, 1);
     expect(w.library.snapshot("proj-1").items.find((i) => i.id === n.libraryItemId)!.state).toBe("archived");
     const spy = vi.spyOn(w.library, "mutate").mockRejectedValueOnce(new Error("restore boom"));
-    const first = await w.svc.notes.restoreNote(n.noteId);
+    const first = await w.svc.notes.restoreNote(n.noteId, 2);
     expect(first.librarySync).toBe("failed");
     expect(first.librarySyncError).toContain("restore boom");
     expect(w.library.snapshot("proj-1").items.find((i) => i.id === n.libraryItemId)!.state).toBe("archived");
     expect(w.svc.notes.getNote(n.noteId).librarySync).toBe("failed");
-    const second = await w.svc.notes.restoreNote(n.noteId);
+    const second = await w.svc.notes.restoreNote(n.noteId, 3);
     expect(second.librarySync).toBe("synced");
     expect(second.deletedAt).toBeNull();
     expect(w.library.snapshot("proj-1").items.find((i) => i.id === n.libraryItemId)!.state).toBe("active");
@@ -801,7 +802,7 @@ describe("sidebar rail review R2 round fixes: failure consistency and replays", 
     expect(first.librarySyncError).toContain("archive boom");
     expect(first.deletedAt).toBeTruthy();
     expect(w.library.snapshot("proj-1").items.find((i) => i.id === n.libraryItemId)!.state).toBe("active");
-    const second = await w.svc.notes.deleteNote(n.noteId);
+    const second = await w.svc.notes.deleteNote(n.noteId, 2);
     expect(second.librarySync).toBe("synced");
     expect(w.library.snapshot("proj-1").items.find((i) => i.id === n.libraryItemId)!.state).toBe("archived");
   });

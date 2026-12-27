@@ -1,5 +1,6 @@
 /** SidebarRailService 门面：上下文卡、已挂职能挂卸、成果列表与「家底」回执聚合。 */
 import type { CallAttributionOptions, SuperfishEngine } from "../../domain/engine.ts";
+import type { DomainResult } from "../../domain/types.ts";
 import type { SqlDatabase } from "../../storage/sqlite-engine.ts";
 import { N1OutcomeStore } from "../../storage/n1-outcome-store.ts";
 import type { RailContextDto, RailContextReceipt, RailContextReceiptItem, RailFunctionListResult, RailFunctionOption, RailMountedFunction, RailMountedFunctionsResult, RailOutcomeFilter, RailOutcomeItem, RailOutcomeListResult } from "../../shared/sidebar-rail-contract.ts";
@@ -85,19 +86,32 @@ export class SidebarRailService {
   }
 
   async mountFunction(input: { sessionUid: string; functionId: string; note?: string }, actorId = "owner"): Promise<RailMountedFunctionsResult> {
+    const out = await this.mountFunctionResult(input, actorId);
+    if (!out.ok) throw new RailServiceError(out.code, out.message, errStatus(out.code));
+    return out.data;
+  }
+
+  /** DomainResult form for the route: lets the route use respondDomain's standard post-commit effect flush. */
+  async mountFunctionResult(input: { sessionUid: string; functionId: string; note?: string }, actorId = "owner"): Promise<DomainResult<RailMountedFunctionsResult>> {
     const s = requireRailSession(this.db, input.sessionUid);
     if (!s.botId) throw new RailServiceError("RAIL_BOT_MISSING", "该会话没有绑定伙伴。", 400);
     const res = this.engine.mountBotFunction(s.botId, input.functionId, input.note ?? "", actorId, this.attr(actorId));
-    if (!res.ok) throw new RailServiceError(res.code, res.message, errStatus(res.code));
-    return { mountedFunctions: this.mountedFor(s.botId) };
+    if (!res.ok) return res;
+    return { ok: true, data: { mountedFunctions: this.mountedFor(s.botId) }, effects: res.effects };
   }
 
   async unmountFunction(input: { sessionUid: string; functionId: string }, actorId = "owner"): Promise<RailMountedFunctionsResult> {
+    const out = await this.unmountFunctionResult(input, actorId);
+    if (!out.ok) throw new RailServiceError(out.code, out.message, errStatus(out.code));
+    return out.data;
+  }
+
+  async unmountFunctionResult(input: { sessionUid: string; functionId: string }, actorId = "owner"): Promise<DomainResult<RailMountedFunctionsResult>> {
     const s = requireRailSession(this.db, input.sessionUid);
     if (!s.botId) throw new RailServiceError("RAIL_BOT_MISSING", "该会话没有绑定伙伴。", 400);
     const res = this.engine.unmountBotFunction(s.botId, input.functionId, actorId, this.attr(actorId));
-    if (!res.ok) throw new RailServiceError(res.code, res.message, errStatus(res.code));
-    return { mountedFunctions: this.mountedFor(s.botId) };
+    if (!res.ok) return res;
+    return { ok: true, data: { mountedFunctions: this.mountedFor(s.botId) }, effects: res.effects };
   }
 
   listOutcomes(input: { sessionUid: string; filter?: RailOutcomeFilter }): RailOutcomeListResult {
