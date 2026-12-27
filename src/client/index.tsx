@@ -9,6 +9,9 @@
 import { Component, useState, type ReactNode } from "react";
 import { SuperfishBrandMark, SuperfishMainPanel } from "./App.tsx";
 import { StageN1Shell } from "./stage-n1/shell/index.tsx";
+import { FiveShellEvolutionPage, FiveShellSettingsPage } from "./stage-n1/shell/ShellFiveBridge.tsx";
+import { SfDialog } from "./components/ui/SfDialog.tsx";
+import { FeedbackLayer } from "./components/Feedback.tsx";
 import { ProjectFollowPage } from "./stage-n1/project-follow/index.tsx";
 import { KnowledgePage } from "./stage-n1/knowledge/index.tsx";
 import { PartnerBotPage } from "./stage-n1/partner-bot/index.tsx";
@@ -144,7 +147,7 @@ export function readInitialClassicMode(search: string, getStored: () => string |
   }
 }
 
-/** Build the main workspace component: a persistent one-click switch between the N1 three-page shell and the full classic workbench. */
+/** Build the main workspace component: single 5-tab shell (项目/记忆/BOT/进化/设置); self-home via brand egg; classic panel via settings secondary entry. */
 export function createMainWithWorkspace(
   openSession: (sessionId: string) => SessionOpenResult,
 ): () => ReactNode {
@@ -155,7 +158,7 @@ export function createMainWithWorkspace(
         try { return window.localStorage.getItem(CLASSIC_MODE_STORAGE_KEY); } catch { return null; }
       });
     });
-    const [selfHome, setSelfHome] = useState<boolean>(false);
+    const [eggOpen, setEggOpen] = useState<boolean>(false);
 
     function setClassicMode(next: boolean): void {
       setClassic(next);
@@ -170,30 +173,20 @@ export function createMainWithWorkspace(
 
     return (
       <div style={{ display: "flex", flexDirection: "column", width: "100%", height: "100%", minHeight: 0 }}>
-        <div
-          role="group"
-          aria-label="界面视图切换"
-          style={{
-            flex: "0 0 auto",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "flex-end",
-            gap: 8,
-            padding: "4px 16px",
-            fontSize: 15,
-            background: "var(--dsw-alias-background-base, transparent)",
-          }}
-        >
-          <button type="button" style={{ fontSize: 15 }} onClick={() => { setSelfHome(false); setClassicMode(false); }} aria-pressed={!classic && !selfHome}>三页总览</button>
-          <button type="button" style={{ fontSize: 15 }} onClick={() => { setSelfHome(false); setClassicMode(true); }} aria-pressed={classic && !selfHome}>完整经典界面</button>
-          <button type="button" style={{ fontSize: 15 }} onClick={() => setSelfHome(true)} aria-pressed={selfHome}>她 · 超级肥鱼</button>
-        </div>
         <div style={{ flex: "1 1 auto", minHeight: 0, minWidth: 0, position: "relative" }}>
-          {selfHome
-            ? <OneSelfHomeProduction apiBase="/superfish/api/v3" onOpenSession={(sessionId: string) => openSession(sessionId).ok} />
-            : classic
-            ? <SuperfishMainPanel openSession={openSession} />
-            : <StageN1Shell
+          <FeedbackLayer>
+            {classic ? (
+              <div style={{ display: "flex", flexDirection: "column", width: "100%", height: "100%", minHeight: 0 }}>
+                <div style={{ flex: "0 0 auto", display: "flex", alignItems: "center", justifyContent: "space-between", padding: "4px 16px", fontSize: 15, borderBottom: "1px solid var(--dsw-alias-border-default, transparent)" }}>
+                  <span style={{ fontSize: 15 }}>经典高级设置面板（二级入口）</span>
+                  <button type="button" style={{ fontSize: 15 }} onClick={() => setClassicMode(false)}>返回主界面</button>
+                </div>
+                <div style={{ flex: "1 1 auto", minHeight: 0 }}>
+                  <SuperfishMainPanel openSession={openSession} />
+                </div>
+              </div>
+            ) : (
+              <StageN1Shell
                 pages={n1Pages}
                 projectClient={n1Clients.projectClient}
                 knowledgeClient={n1Clients.knowledgeClient}
@@ -202,7 +195,15 @@ export function createMainWithWorkspace(
                   const res = openSession(hostSessionId);
                   if (!res.ok) throw new Error(res.message || "未能打开会话");
                 }}
-              />}
+                evolutionPage={<FiveShellEvolutionPage isActive={true} />}
+                settingsPage={<FiveShellSettingsPage isActive={true} onOpenSelfHome={() => setEggOpen(true)} onOpenClassic={() => setClassicMode(true)} />}
+                onOpenSelfHome={() => setEggOpen(true)}
+              />
+            )}
+            <SfDialog open={eggOpen} title="超级肥鱼 · 本体主页" width={1180} onClose={() => setEggOpen(false)}>
+              <OneSelfHomeProduction apiBase="/superfish/api/v3" onOpenSession={(sessionId: string) => openSession(sessionId).ok} />
+            </SfDialog>
+          </FeedbackLayer>
         </div>
       </div>
     );

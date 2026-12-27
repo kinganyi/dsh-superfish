@@ -67,7 +67,7 @@ export function SelectionForwardSlot(props: SelectionForwardSlotProps): ReactEle
 
   return (
     <>
-      <style>{`.sf-sel-forward-btn:hover{background:var(--dsw-alias-button-floating-hover, rgba(127,127,127,0.14));}`}</style>
+      <style>{`.sf-sel-forward-btn{background:transparent;transition:background-color 120ms ease-out;}.sf-sel-forward-btn:hover{background:var(--dsw-alias-button-floating-hover, rgba(127,127,127,0.14));}.sf-sel-forward-btn:focus-visible{background:var(--dsw-alias-button-floating-hover, rgba(127,127,127,0.14));outline:2px solid var(--dsw-alias-text-accent, #4f7cff);outline-offset:-2px;}`}</style>
       <button
         type="button"
         className={`sf-sel-forward-btn${props.className ? " " + props.className : ""}`}
@@ -80,7 +80,6 @@ export function SelectionForwardSlot(props: SelectionForwardSlotProps): ReactEle
           padding: "5px 10px",
           border: 0,
           borderRadius: 0,
-          background: "transparent",
           color: "var(--dsw-alias-label-primary, inherit)",
           whiteSpace: "nowrap",
           cursor: "pointer",

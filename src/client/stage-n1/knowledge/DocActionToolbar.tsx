@@ -20,9 +20,11 @@ export interface DocActionToolbarProps {
   kind: 'doc' | 'memory' | 'skill' | string;
   title: string;
   version?: number;
+  versionLabel?: string;
   bodyMarkdown: string;
   scopeId?: string;
   aiVisible?: boolean;
+  sourceRefId?: string;
   apiBase?: string;
   onEditSource?: () => void;
   onNavigateSkill?: (skillId: string) => void;
@@ -121,12 +123,26 @@ function pickProposalId(data: unknown): string {
 
 function currentSelection(): string {
   try {
-    return typeof window !== 'undefined' && typeof window.getSelection === 'function'
-      ? (window.getSelection()?.toString() ?? '').trim()
-      : '';
+    if (typeof window === 'undefined' || typeof window.getSelection !== 'function') return '';
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed) return '';
+    const containers = Array.from(document.querySelectorAll('[data-sf-reader-body="1"]'));
+    if (containers.length === 0) return '';
+    const a = sel.anchorNode;
+    const f = sel.focusNode;
+    if (!a || !f) return '';
+    // O9：仅接受当前阅读正文容器内的选段，外部残留选区绝不冠上当前条目标题。
+    const inside = containers.some((c) => c.contains(a) && c.contains(f));
+    return inside ? (sel.toString() || '').trim() : '';
   } catch {
     return '';
   }
+}
+
+function formatVersionLabel(version: number | undefined, versionLabel?: string): string {
+  if (typeof version === 'number' && Number.isFinite(version)) return `v${version}`;
+  const lbl = String(versionLabel ?? '').trim();
+  return lbl || '无版本号';
 }
 
 function formatNow(): string {
@@ -135,9 +151,9 @@ function formatNow(): string {
   return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}`;
 }
 
-function buildQuoteCard(quote: string, title: string, version: number, time: string, docId: string): string {
+function buildQuoteCard(quote: string, title: string, versionText: string, time: string, docId: string): string {
   const quoted = quote.split(/\r?\n/).map((line) => `> ${line}`).join('\n');
-  return `${quoted}\n\n——《${title}》 v${version}\n时间：${time}\n出处：${docId}`;
+  return `${quoted}\n\n——《${title}》 ${versionText}\n时间：${time}\n出处：${docId}`;
 }
 
 type ActiveDialog = 'revision' | 'cite' | 'quote' | null;
@@ -157,7 +173,7 @@ export function DocActionToolbar(props: DocActionToolbarProps): ReactElement {
 
   // —— M27 引用到推进组 ——
   const [citeText, setCiteText] = useState('');
-  const [citeProjectKey, setCiteProjectKey] = useState('superfish-14x56x');
+  const [citeProjectKey, setCiteProjectKey] = useState('');
   const [citeConfirm, setCiteConfirm] = useState(false);
   const [citeBusy, setCiteBusy] = useState(false);
   const [citeError, setCiteError] = useState('');
@@ -199,14 +215,17 @@ export function DocActionToolbar(props: DocActionToolbarProps): ReactElement {
     }
     setRevBusy(true);
     try {
-      const targetKind = isSkill ? 'skill' : 'memory';
+      // O2：职能建议以记忆提案进入待核对（不冒充修改职能正式版本），scopeId 缺省回退到改进建议域
+      const targetKind = 'memory';
+      const targetId = isSkill ? '' : props.docId;
+      const scopeIdFinal = revScope.trim() || (isSkill ? 'role:function-improvement' : '');
       const response = await fetch(`${apiBase}/n1/knowledge/w3/study/revision-proposal`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           targetKind,
-          targetId: props.docId,
-          scopeId: revScope.trim(),
+          targetId,
+          scopeId: scopeIdFinal,
           kind: revKind,
           title: revTitle.trim(),
           body: revBody,
@@ -233,7 +252,7 @@ export function DocActionToolbar(props: DocActionToolbarProps): ReactElement {
   const openCite = (): void => {
     const selection = currentSelection();
     setCiteText(selection || props.bodyMarkdown.slice(0, 600));
-    setCiteProjectKey('superfish-14x56x');
+    setCiteProjectKey('');
     setCiteConfirm(false);
     setCiteError('');
     setCiteNotice('');
@@ -246,7 +265,7 @@ export function DocActionToolbar(props: DocActionToolbarProps): ReactElement {
     setCiteError('');
     setCiteNotice('');
     if (!citeProjectKey.trim()) {
-      setCiteError('请填写目标项目标识 projectKey');
+      setCiteError('请填写目标项目标识（可在项目列表查看项目标识）');
       return;
     }
     if (!citeText.trim()) {
@@ -262,8 +281,8 @@ export function DocActionToolbar(props: DocActionToolbarProps): ReactElement {
           projectKey: citeProjectKey.trim(),
           text: citeText,
           docTitle: props.title,
-          version: props.version ?? 1,
-          sourceId: props.docId,
+          version: typeof props.version === 'number' ? props.version : formatVersionLabel(undefined, props.versionLabel),
+          sourceId: props.sourceRefId ?? props.docId,
           allowPrivateExcerpt: citeConfirm,
         }),
       });
@@ -274,7 +293,7 @@ export function DocActionToolbar(props: DocActionToolbarProps): ReactElement {
       }
       const data = body.data && typeof body.data === 'object' ? (body.data as Record<string, unknown>) : null;
       const messageId = data && typeof data.messageId === 'string' ? data.messageId : '';
-      setCiteNotice(`已发送到推进组，消息号：${messageId || '—'}`);
+      setCiteNotice(`已投递到目标项目（${citeProjectKey.trim()}）推进组，消息号：${messageId || '—'}；分发进度以房间回执为准`);
     } catch (err) {
       setCiteError(err instanceof Error && err.message ? err.message : '引用到推进组失败，请稍后重试');
     } finally {
@@ -285,7 +304,7 @@ export function DocActionToolbar(props: DocActionToolbarProps): ReactElement {
   const openQuote = (): void => {
     const selection = currentSelection();
     const quote = selection || props.bodyMarkdown.slice(0, 300);
-    setQuoteText(buildQuoteCard(quote, props.title, props.version ?? 1, formatNow(), props.docId));
+    setQuoteText(buildQuoteCard(quote, props.title, formatVersionLabel(props.version, props.versionLabel), formatNow(), props.docId));
     setCopyNotice('');
     setActive('quote');
   };
@@ -323,7 +342,7 @@ export function DocActionToolbar(props: DocActionToolbarProps): ReactElement {
 
       <SfDialog
         open={active === 'revision'}
-        title={isSkill ? '提交职能修订提案' : '提交记忆修订提案'}
+        title={isSkill ? '提交职能改进建议（记忆提案）' : '提交记忆修订提案'}
         width={720}
         panelStyle={{ maxHeight: 'min(860px, 88vh)' }}
         onClose={() => setActive(null)}
@@ -335,18 +354,22 @@ export function DocActionToolbar(props: DocActionToolbarProps): ReactElement {
               取消
             </button>
             <button type="button" style={primaryBtn} disabled={revBusy} onClick={() => void submitRevision()}>
-              {isSkill ? '提交职能修订提案' : '提交修订提案'}
+              {isSkill ? '提交改进建议（进记忆待核对）' : '提交修订提案'}
             </button>
           </div>
         }
       >
         <div style={{ display: 'grid', gap: 10, fontSize: 15, lineHeight: 1.6, color: '#1B2A24' }}>
           {isSkill && (
-            <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-              <button type="button" style={secondaryBtn} onClick={() => props.onNavigateSkill?.(props.docId)}>
-                去职能编辑
-              </button>
-              <span style={hintStyle}>直接进入职能编辑器改原文，或提交下面的修订提案待人工拍板。</span>
+            <div style={{ display: 'grid', gap: 8, fontSize: 15 }}>
+              {props.onNavigateSkill && (
+                <div>
+                  <button type="button" style={secondaryBtn} onClick={() => props.onNavigateSkill?.(props.docId)}>
+                    去职能编辑
+                  </button>
+                </div>
+              )}
+              <span style={hintStyle}>说明：此处提交的是职能改进经验建议（以记忆提案进入待核对，需人工拍板），不会直接修改职能正式版本。</span>
             </div>
           )}
           <label style={labelStyle}>
@@ -444,7 +467,7 @@ export function DocActionToolbar(props: DocActionToolbarProps): ReactElement {
               onChange={(event) => setCiteProjectKey(event.target.value)}
               style={inputStyle}
             />
-            <span style={hintStyle}>默认 superfish-14x56x，可改为其它项目 key。</span>
+            <span style={hintStyle}>请填写要投递到的目标项目标识（不预填默认项目，避免误投）。</span>
           </label>
           <label style={labelStyle}>
             引用摘录（可编辑）

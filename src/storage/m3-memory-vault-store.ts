@@ -2990,7 +2990,7 @@ export class M3MemoryVaultStore {
           cleanRel: item.cleanRel,
           storageRel: item.storageRel,
           content: item.content,
-          aiVisible: item.aiVisible ?? snap?.prevAiVisible ?? 1,
+          aiVisible: snap ? Math.min(Number(snap.prevAiVisible), item.aiVisible === undefined ? Number(snap.prevAiVisible) : (item.aiVisible ? 1 : 0)) : (item.aiVisible ? 1 : 0),
           writeRes,
           parsed,
         };
@@ -3016,7 +3016,7 @@ export class M3MemoryVaultStore {
             this.memoryDb
               .prepare(
                 `UPDATE vault_doc
-                 SET title = ?, current_version = ?, presence = 'present', ai_visible = ?,
+                 SET title = ?, current_version = ?, presence = 'present', ai_visible = MIN(ai_visible, ?),
                      observed_sha256 = ?, observed_size = ?, updated_at = ?
                  WHERE doc_id = ?`,
               )

@@ -3,9 +3,11 @@ import type { StageN1ShellProps } from "../../../shared/stage-n1-contracts.ts";
 
 type Tab = NonNullable<StageN1ShellProps["initialTab"]>;
 const tabs = [
-  { id: "project", label: "项目跟进" },
-  { id: "knowledge", label: "知识记忆" },
-  { id: "bot", label: "伙伴 BOT" },
+  { id: "project", label: "项目", full: "项目跟进" },
+  { id: "knowledge", label: "记忆", full: "知识记忆" },
+  { id: "bot", label: "BOT", full: "BOT职能" },
+  { id: "evolution", label: "进化", full: "系统进化" },
+  { id: "settings", label: "设置", full: "设置" },
 ] as const;
 
 const styles = `
@@ -91,15 +93,17 @@ export function StageN1Shell(props: StageN1ShellProps) {
     project: <ProjectPage client={props.projectClient} openSession={props.openSession} />,
     knowledge: <KnowledgePage client={props.knowledgeClient} openSession={props.openSession} />,
     bot: <BotPage client={props.botClient} openSession={props.openSession} />,
+    evolution: props.evolutionPage ?? null,
+    settings: props.settingsPage ?? null,
   };
 
   return <div className="n1-shell">
     <style>{styles}</style>
     <header className="n1-shell-bar">
-      <strong className="n1-shell-brand">SuperFish</strong>
+      <button type="button" className="n1-shell-brand" title="点击唤醒超级肥鱼（本体主页彩蛋）" aria-label="唤醒超级肥鱼" onClick={props.onOpenSelfHome} style={{ background: "none", border: 0, padding: 0, cursor: props.onOpenSelfHome ? "pointer" : "default", fontFamily: "inherit", fontSize: 20, color: "inherit" }}>SuperFish</button>
       <div role="tablist" aria-label="页面" className="n1-shell-tabs">
-        {tabs.map(({ id, label }, index) => <button
-          key={id} type="button" className="n1-shell-tab" role="tab" id={`${prefix}-tab-${id}`}
+        {tabs.map(({ id, label, full }, index) => <button
+          key={id} type="button" className="n1-shell-tab" role="tab" title={full} id={`${prefix}-tab-${id}`}
           aria-controls={`${prefix}-panel-${id}`} aria-selected={active === id}
           tabIndex={active === id ? 0 : -1} onClick={() => select(id)} onKeyDown={event => navigate(event, index)}
         >{label}</button>)}

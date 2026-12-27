@@ -1,4 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { invalidateTags } from '../../cache.ts';
+import { stageN1ReadTags } from '../../cache-tags.ts';
 import type { N1ReaderItem, StageN1KnowledgePageProps } from '../../../shared/stage-n1-contracts.ts';
 import { ConflictDialog, LeavePromptDialog } from './AutosaveDialogs.tsx';
 import {
@@ -23,6 +25,27 @@ type Props = StageN1KnowledgePageProps & {
   /** 断链跳源行：进入原文态并把这一行标出来。 */
   initialLine?: number;
 };
+
+export function classifyReaderEntry(item: Pick<N1ReaderItem, 'id' | 'side' | 'category'>): {
+  kind: 'doc' | 'memory' | 'skill';
+  rawId: string;
+  showVaultTools: boolean;
+  showMemoryRelations: boolean;
+} {
+  const idx = item.id.indexOf(':');
+  const prefix = idx > 0 ? item.id.slice(0, idx) : '';
+  const rawId = idx > 0 ? item.id.slice(idx + 1) : item.id;
+  const kind: 'doc' | 'memory' | 'skill' =
+    (prefix === 'skill' || item.category === '职能') ? 'skill'
+      : (prefix === 'mem' || prefix === 'memory' || prefix === 'proposal' || prefix === 'adm' || (item.side === 'memory' && prefix !== 'doc')) ? 'memory'
+      : 'doc';
+  return {
+    kind,
+    rawId,
+    showVaultTools: prefix === 'doc',
+    showMemoryRelations: kind === 'memory' && (prefix === 'mem' || prefix === 'memory'),
+  };
+}
 
 type ConflictState = {
   message: string;
@@ -287,8 +310,10 @@ export function Document({ client, item, openSession, onLocate, onLink, onChange
     setConflict(prev => prev ? { ...prev, actionError: undefined } : prev);
     let latest = conflict?.latest;
     if (!latest) {
-      try { latest = await client.getReaderItem(item.id); }
-      catch (e) { setConflict(prev => prev ? { ...prev, actionError: e instanceof Error ? e.message : '重新加载失败' } : prev); return; }
+      try {
+        invalidateTags(stageN1ReadTags('getReaderItem', { documentId: item.id }));
+        latest = await client.getReaderItem(item.id);
+      } catch (e) { setConflict(prev => prev ? { ...prev, actionError: e instanceof Error ? e.message : '重新加载失败' } : prev); onChange('操作已提交，但读取最新内容失败，请稍后手动刷新。'); return; }
     }
     const draft = (latest as N1ReaderItem & { editBodyMarkdown?: string }).editBodyMarkdown ?? latest.bodyMarkdown;
     textRef.current = draft; baselineRef.current = draft;
@@ -387,11 +412,12 @@ export function Document({ client, item, openSession, onLocate, onLink, onChange
     finally { setAuxBusy(''); }
   };
   const source = item.sourceSessionId;
-  const cleanDocId = item.id.replace(/^doc:/, '');
-  const cleanMemId = item.id.replace(/^mem:/, '');
-  const isDocItem = item.side === 'knowledge' || item.id.startsWith('doc:');
-  const relKind = item.category === 'memory' ? 'memory' : item.category === 'function' ? 'skill' : 'doc';
-  const isMemoryItem = relKind === 'memory';
+  const classified = classifyReaderEntry(item);
+  const cleanDocId = classified.rawId;
+  const cleanMemId = classified.rawId;
+  const isDocItem = classified.showVaultTools;
+  const relKind = classified.kind;
+  const isMemoryItem = classified.showMemoryRelations;
   const chain = item.side === 'memory' ? item as N1ReaderItem & {
     accessCount?: number; utility?: { uses?: number; successes?: number; failures?: number; failureStreak?: number };
     supersedesEntryId?: string | null;
@@ -403,7 +429,7 @@ export function Document({ client, item, openSession, onLocate, onLink, onChange
     : editStatus === 'error' ? '保存失败'
     : '外部冲突，已暂停自动保存';
 
-  return <article className="n1k-document" aria-label={item.title}>
+  return <article className="n1k-document" aria-label={item.title} data-sf-reader-body="1">
     <div className="n1k-line n1k-tools">
       <button data-sf-cap="library.m17.graph-reader-locate" type="button" disabled={!!action} onClick={onLocate}><Icon name="locate" />定位图谱</button>
       {!action && <div data-sf-cap="library.m36.export" className="n1k-line" role="group" aria-label="阅读方式">
@@ -423,9 +449,11 @@ export function Document({ client, item, openSession, onLocate, onLink, onChange
     {!action && <div className="n1k-line" role="group" aria-label="进阶查阅工具" style={{ display: 'flex', flexWrap: 'wrap', gap: 8, padding: '6px 0' }}>
       <DocActionToolbar
         docId={isDocItem ? cleanDocId : cleanMemId}
+        sourceRefId={item.id}
         kind={relKind}
         title={item.title}
-        version={item.version ?? 1}
+        version={item.version}
+        versionLabel={item.versionLabel}
         bodyMarkdown={item.bodyMarkdown}
         scopeId={item.scopeId}
         aiVisible={item.aiVisible}

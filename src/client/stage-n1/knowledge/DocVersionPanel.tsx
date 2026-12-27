@@ -4,6 +4,8 @@
  * SfDialog 经 portal 挂在 body 下（不在 .n1k-root 内），字号与布局必须自包含。
  */
 import { useCallback, useEffect, useState, type CSSProperties, type ReactElement } from 'react';
+import { invalidateTags } from '../../cache.ts';
+import { stageN1ReadTags } from '../../cache-tags.ts';
 import { SfDialog } from '../../components/ui/SfDialog.tsx';
 
 export interface DiffRow {
@@ -172,6 +174,10 @@ export function DocVersionPanel(props: DocVersionPanelProps): ReactElement {
   const [m12Success, setM12Success] = useState('');
   const [m12Error, setM12Error] = useState('');
   const [m12Conflict, setM12Conflict] = useState('');
+  const [baseShaOverride, setBaseShaOverride] = useState('');
+  const currentShaNow = baseShaOverride || props.currentSha256 || '';
+  const selectedInfo = versions.find((v) => String(v.version) === m12Selected);
+  const selectedIsCurrent = Boolean(selectedInfo && m12Selected && currentShaNow && String(selectedInfo.sha256 ?? '') === currentShaNow);
 
   const [diffA, setDiffA] = useState('');
   const [diffB, setDiffB] = useState('current');
@@ -189,8 +195,12 @@ export function DocVersionPanel(props: DocVersionPanelProps): ReactElement {
       if (!response.ok || body?.ok !== true) throw new Error(errorText(body, response.status));
       const data = body?.data as { versions?: unknown } | undefined;
       const list = Array.isArray(data?.versions) ? (data.versions as VersionInfo[]) : [];
+      const dObj = (data ?? {}) as { currentSha256?: unknown; currentVersion?: unknown };
+      const latestSha = typeof dObj.currentSha256 === 'string' ? dObj.currentSha256 : '';
+      if (latestSha) setBaseShaOverride(latestSha);
       setVersions(list);
-      setM12Selected((prev) => (prev && list.some((v) => String(v.version) === prev) ? prev : list.length > 0 ? String(list[0].version) : ''));
+      const fallbackPick = list.find((v) => !latestSha || String(v.sha256 ?? '') !== latestSha) ?? list[0];
+      setM12Selected((prev) => (prev && list.some((v) => String(v.version) === prev) ? prev : fallbackPick ? String(fallbackPick.version) : ''));
       setDiffA((prev) => {
         if (prev && list.some((v) => String(v.version) === prev)) return prev;
         if (list.length > 0) return String(list.reduce((min, v) => (v.version < min.version ? v : min)).version);
@@ -249,7 +259,7 @@ export function DocVersionPanel(props: DocVersionPanelProps): ReactElement {
       const response = await fetch(`${apiBase}/n1/knowledge/w3/study/versions/restore`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ docId, targetVersion: Number(m12Selected), baseSha256: props.currentSha256 }),
+        body: JSON.stringify({ docId, targetVersion: Number(m12Selected), baseSha256: baseShaOverride || props.currentSha256 || '' }),
       });
       const body = await readResponseBody(response);
       if (!response.ok || body?.ok !== true) {
@@ -260,10 +270,16 @@ export function DocVersionPanel(props: DocVersionPanelProps): ReactElement {
         }
         throw new Error(errorText(body, response.status));
       }
-      const data = (body?.data ?? {}) as { newVersion?: number };
-      setM12Success(`已恢复生成新版本 v${data.newVersion}`);
+      const data = (body?.data ?? {}) as { newVersion?: number; versionCreated?: boolean; aiVisible?: boolean };
+      const visNote = data.aiVisible === false ? '（已确保 AI 不可见）' : '';
+      setM12Success(
+        data.versionCreated === false
+          ? `目标版本内容与当前一致，未新增版本（当前 v${data.newVersion}）${visNote}`
+          : `已恢复生成新版本 v${data.newVersion}${visNote}`,
+      );
       setM12Confirm(false);
       if (typeof data.newVersion === 'number') setM12Selected(String(data.newVersion));
+      if (typeof invalidateTags === 'function') invalidateTags([...stageN1ReadTags('getReaderItem', { documentId: docId }), ...stageN1ReadTags('getReaderItem', { documentId: 'doc:' + docId })]);
       props.onRestored?.();
       await loadVersions();
     } catch (error) {
@@ -293,15 +309,7 @@ export function DocVersionPanel(props: DocVersionPanelProps): ReactElement {
       const aText = await fetchContent(diffA);
       let bText: string;
       if (diffB === 'current') {
-        if (typeof props.currentBody === 'string') {
-          bText = props.currentBody;
-        } else {
-          const latestVersion = versions.length > 0
-            ? String(Math.max(...versions.map((v) => v.version)))
-            : (props.currentVersion !== undefined ? String(props.currentVersion) : '');
-          if (!latestVersion) throw new Error('暂无可用版本，无法读取当前正文。');
-          bText = await fetchContent(latestVersion);
-        }
+        bText = await fetchContent('current');
       } else {
         bText = await fetchContent(diffB);
       }
@@ -384,9 +392,10 @@ export function DocVersionPanel(props: DocVersionPanelProps): ReactElement {
             </section>
           )}
           <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-            <button type="button" style={PRIMARY_BTN} disabled={!m12Selected || m12Busy} onClick={() => setM12Confirm(true)}>
+            <button type="button" style={PRIMARY_BTN} disabled={!m12Selected || m12Busy || selectedIsCurrent} title={selectedIsCurrent ? '所选版本与当前最新内容一致，无需重复恢复' : undefined} onClick={() => setM12Confirm(true)}>
               恢复到所选版本
             </button>
+            {selectedIsCurrent && <span style={{ fontSize: 15, color: '#4A5D57' }}>所选版本与当前内容一致，无需重复恢复</span>}
           </div>
           {m12Confirm && (
             <section aria-label="恢复确认" style={{ display: 'grid', gap: 8, padding: '8px 10px', border: '1px solid #C9D9D4', borderRadius: 6, background: '#F7FBFA' }}>
@@ -408,9 +417,13 @@ export function DocVersionPanel(props: DocVersionPanelProps): ReactElement {
                 type="button"
                 style={{ fontSize: 15 }}
                 onClick={() => {
-                  setM12Conflict('');
                   setM12Confirm(false);
-                  void loadVersions().then((list) => { if (list[0]) setM12Selected(String(list[0].version)); });
+                  setM12Content(null);
+                  setM12Success('');
+                  void loadVersions().then((list) => {
+                    setM12Conflict('');
+                    if (list[0]) setM12Selected(String(list[0].version));
+                  });
                 }}
               >
                 重新读取最新版本

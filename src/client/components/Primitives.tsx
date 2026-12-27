@@ -28,7 +28,7 @@ export function Badge(props: {
         gap: 4,
         padding: "1px 6px",
         borderRadius: 4,
-        fontSize: 12,
+        fontSize: 15,
         fontWeight: 600,
         color: s.color,
         background: s.bg,
@@ -357,10 +357,10 @@ export function ErrorBanner(props: {
       }}
     >
       <div>
-        <div style={{ fontWeight: 600, fontSize: 13 }} title={props.code}>
+        <div style={{ fontWeight: 600, fontSize: 15 }} title={props.code}>
           {errorBannerHeading(props.code)}
         </div>
-        <div style={{ fontSize: 13, marginTop: 1 }}>{props.message}</div>
+        <div style={{ fontSize: 15, marginTop: 1 }}>{props.message}</div>
       </div>
       {props.onRetry && (
         <button type="button" className="sf-btn sf-btn-sm" onClick={props.onRetry}>

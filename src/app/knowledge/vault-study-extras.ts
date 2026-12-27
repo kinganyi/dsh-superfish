@@ -90,15 +90,19 @@ export function listVaultStudyVersions(
     ).all(docId),
   );
   if (!rowsRes.ok) return rowsRes;
-  const versions: VaultStudyVersionItem[] = rowsRes.data.map((row) => ({
-    version: Number(row.version),
-    versionId: String(row.version_id ?? ''),
-    sha256: String(row.source_sha256 ?? ''),
-    bodySha256: String(row.body_sha256 ?? ''),
-    // vault_version 没有 ai_visible 列：如实取当前 doc 的 aiVisible，并在每条版本上保持一致。
-    aiVisible: detail.aiVisible === true,
-    createdAt: String(row.captured_at ?? ''),
-  }));
+  const versions: VaultStudyVersionItem[] = rowsRes.data.map((row) => {
+    const verNum = Number(row.version);
+    const eff = resolveEffectiveVersionAiVisible(refs.controlDb, docId, verNum, detail.aiVisible === true);
+    return {
+      version: verNum,
+      versionId: String(row.version_id ?? ''),
+      sha256: String(row.source_sha256 ?? ''),
+      bodySha256: String(row.body_sha256 ?? ''),
+      // 与预览、恢复同一判断口径：该版本捕获时的真实 aiVisible（未知从严 false）
+      aiVisible: eff.aiVisible,
+      createdAt: String(row.captured_at ?? ''),
+    };
+  });
   return studyOk({
     docId: detail.docId || docId,
     currentVersion: detail.currentVersion,
@@ -124,13 +128,27 @@ export function readVaultStudyVersionContent(
 ): VaultStudyResult<VaultStudyVersionContentView> {
   const docId = typeof docIdRaw === 'string' ? docIdRaw.trim() : '';
   if (!docId) return studyFail(400, 'INVALID_DOC_ID', '缺少文档编号参数');
-  const version = typeof versionRaw === 'number' ? versionRaw : Number(String(versionRaw ?? '').trim());
-  if (!Number.isInteger(version) || version < 1) {
-    return studyFail(400, 'INVALID_VERSION', 'version 必须是正整数');
-  }
   const detailRes = refs.engine.getVaultDocDetail(docId);
   if (!detailRes.ok) {
     return studyFail(detailRes.code === 'VAULT_DOC_NOT_FOUND' ? 404 : 400, detailRes.code, detailRes.message);
+  }
+  const detail = detailRes.data;
+  const isCurrentDisk = typeof versionRaw === 'string' && versionRaw.trim() === 'current';
+  if (isCurrentDisk) {
+    // O7：与历史版本同为完整源文本（含 YAML frontmatter、原 EOL 磁盘源文），不用去头脱敏的阅读摘要。
+    const source = typeof detail.sourceContent === 'string' ? detail.sourceContent : String(detail.body ?? '');
+    return studyOk({
+      docId,
+      version: detail.currentVersion,
+      content: source,
+      aiVisible: detail.aiVisible === true,
+      sha256: String(detail.contentSha256 ?? ''),
+      bodySha256: String(detail.contentSha256 ?? ''),
+    });
+  }
+  const version = typeof versionRaw === 'number' ? versionRaw : Number(String(versionRaw ?? '').trim());
+  if (!Number.isInteger(version) || version < 1) {
+    return studyFail(400, 'INVALID_VERSION', 'version 必须是正整数或 current');
   }
   const rowRes = withVaultStudyDb(refs, (db) =>
     db.prepare(
@@ -140,47 +158,75 @@ export function readVaultStudyVersionContent(
   if (!rowRes.ok) return rowRes;
   const row = rowRes.data;
   if (!row) return studyFail(404, 'VAULT_VERSION_NOT_FOUND', `未找到该文档的指定历史版本：${docId} v${version}`);
+  const eff = resolveEffectiveVersionAiVisible(refs.controlDb, docId, version, detail.aiVisible === true);
   return studyOk({
     docId,
     version,
     content: String(row.body ?? ''),
-    aiVisible: detailRes.data.aiVisible === true,
+    aiVisible: eff.aiVisible,
     sha256: String(row.source_sha256 ?? ''),
     bodySha256: String(row.body_sha256 ?? ''),
   });
 }
 
 /**
- * 从 sf_events 的 vault.doc_visibility_changed 事件还原某个版本捕获时的 aiVisible。
- * vault_version 无 ai_visible 列；无事件记录时回退到当前 doc 的 aiVisible（绝不凭空放宽）。
+ * 按 sf_events.seq 顺序回放该文档的创建/编辑/可见性事件，还原 targetVersion 时代的真实 aiVisible。
+ * 关键点（盲审实测修复）：初建 aiVisible=false 只写 vault.doc_created（payload 带 aiVisible），
+ * 不写 vault.doc_visibility_changed；若只查后者并回退到「当前」aiVisible，会把初建私密文档误放宽为可见。
+ * 因此在版本号推进到 > targetVersion 的 doc_created / doc_edited 事件处截断回放，之后的开放可见不影响目标版本。
  */
 export function resolveVaultVersionAiVisibleAtCapture(
   controlDb: SqlDatabase | null | undefined,
   docId: string,
-  capturedAt: string,
-  fallback: boolean,
-): boolean {
-  if (!controlDb || !capturedAt) return fallback;
+  targetVersion: number,
+): boolean | null {
+  if (!controlDb || !Number.isInteger(targetVersion) || targetVersion < 1) return null;
   try {
     const rows = controlDb
       .prepare(
-        `SELECT ts, payload FROM sf_events
-         WHERE type = 'vault.doc_visibility_changed' AND json_extract(subject, '$.id') = ?
+        `SELECT type, payload FROM sf_events
+         WHERE type IN ('vault.doc_created', 'vault.doc_edited', 'vault.doc_visibility_changed')
+           AND json_extract(subject, '$.id') = ?
          ORDER BY seq ASC`,
       )
       .all(docId) as Array<Record<string, unknown>>;
     let state: boolean | null = null;
     for (const row of rows) {
-      if (String(row.ts ?? '') > capturedAt) continue;
+      const type = String(row.type ?? '');
+      let payload: Record<string, unknown>;
       try {
-        const payload = JSON.parse(String(row.payload ?? '{}')) as { aiVisible?: unknown };
+        payload = JSON.parse(String(row.payload ?? '{}')) as Record<string, unknown>;
+      } catch { continue; }
+      if (type === 'vault.doc_created') {
+        const ver = Number(payload.version ?? 1);
+        if (Number.isFinite(ver) && ver >= targetVersion) {
+          if (typeof payload.aiVisible === 'boolean') state = payload.aiVisible;
+          break;
+        }
         if (typeof payload.aiVisible === 'boolean') state = payload.aiVisible;
-      } catch { /* ignore malformed payload */ }
+      } else if (type === 'vault.doc_edited') {
+        const ver = Number(payload.version ?? 0);
+        if (Number.isFinite(ver) && ver >= targetVersion) break;
+      } else if (type === 'vault.doc_visibility_changed') {
+        if (typeof payload.aiVisible === 'boolean') state = payload.aiVisible;
+      }
     }
-    return state === null ? fallback : state;
+    return state;
   } catch {
-    return fallback;
+    return null;
   }
+}
+
+/** 列表/预览/恢复共用口径：能还原则取真实历史值，无法确定（无任何历史事件）时从严按不可见 false 处理。 */
+export function resolveEffectiveVersionAiVisible(
+  controlDb: SqlDatabase | null | undefined,
+  docId: string,
+  targetVersion: number,
+  fallbackCurrent: boolean,
+): { aiVisible: boolean; known: boolean } {
+  const resolved = resolveVaultVersionAiVisibleAtCapture(controlDb, docId, targetVersion);
+  if (resolved !== null) return { aiVisible: resolved, known: true };
+  return { aiVisible: false, known: false };
 }
 
 export interface RestoreVaultStudyVersionInput {
@@ -194,6 +240,8 @@ export interface VaultStudyRestoreView {
   readonly newVersion: number;
   readonly restoredFromVersion: number;
   readonly aiVisible: boolean;
+  readonly versionCreated: boolean;
+  readonly visibilityTightened: boolean;
 }
 
 export function restoreVaultStudyVersion(
@@ -219,7 +267,10 @@ export function restoreVaultStudyVersion(
   const detail = detailRes.data;
   const currentSha = String(detail.contentSha256 ?? '');
   const base = typeof input.baseSha256 === 'string' ? input.baseSha256.trim().toLowerCase() : '';
-  if (base && base !== currentSha.toLowerCase()) {
+  if (!base) {
+    return studyFail(400, 'BASE_SHA256_REQUIRED', '缺少当前文档版本指纹参数，请刷新文档后重试');
+  }
+  if (base !== currentSha.toLowerCase()) {
     return studyFail(409, 'VAULT_VERSION_CONFLICT', '文档已被修改，请刷新后重试');
   }
   const rowRes = withVaultStudyDb(refs, (db) =>
@@ -231,6 +282,30 @@ export function restoreVaultStudyVersion(
   const row = rowRes.data;
   if (!row) return studyFail(404, 'VAULT_VERSION_NOT_FOUND', `未找到该文档的指定历史版本：${docId} v${targetVersion}`);
 
+  const maxBeforeRow = withVaultStudyDb(refs, (db) =>
+    db.prepare('SELECT MAX(version) AS mv FROM vault_version WHERE doc_id = ?').get(docId) as Record<string, unknown> | undefined,
+  );
+  if (!maxBeforeRow.ok) return maxBeforeRow;
+  const beforeMaxVersion = Number(maxBeforeRow.data?.mv ?? 0) || 0;
+
+  // R1 关键顺序：先完成可见性收紧，再写正文！收紧失败时正文一字未写（绝不留下可见私密正文）。
+  const effVis = resolveEffectiveVersionAiVisible(refs.controlDb, docId, targetVersion, detail.aiVisible === true);
+  const effects: Effect[] = [];
+  let visibilityTightened = false;
+  let tightenedAlready = false;
+  if (effVis.aiVisible === false && detail.aiVisible === true) {
+    const visRes = refs.engine.setVaultDocAiVisible(docId, false, actor, attribution);
+    if (!visRes.ok) {
+      return studyFail(500, visRes.code, `收紧 AI 可见性失败（${visRes.message}），已中止恢复，正文未做任何写入`);
+    }
+    if (visRes.data.aiVisible !== false) {
+      return studyFail(500, 'VISIBILITY_TIGHTEN_UNCONFIRMED', '可见性收紧未生效，已中止恢复，正文未做任何写入');
+    }
+    visibilityTightened = true;
+    tightenedAlready = true;
+    effects.push(...visRes.effects);
+  }
+
   // vault_version.body 就是完整源文本（含 frontmatter，EOL 与写盘一致）→ 用 source 模式原样恢复。
   const updateRes = refs.engine.updateVaultDocContent(
     docId,
@@ -239,32 +314,22 @@ export function restoreVaultStudyVersion(
     attribution,
   );
   if (!updateRes.ok) {
+    const extra = tightenedAlready ? '（文档已预先收紧为 AI 不可见，正文未变更）' : '';
     if (updateRes.code === 'VAULT_CONFLICT') {
-      return studyFail(409, 'VAULT_VERSION_CONFLICT', '文档已被修改，请刷新后重试');
+      return studyFail(409, 'VAULT_VERSION_CONFLICT', `文档已被修改，请刷新后重试${extra}`);
     }
-    return studyFail(updateRes.code.endsWith('NOT_FOUND') ? 404 : 400, updateRes.code, updateRes.message);
+    return studyFail(updateRes.code.endsWith('NOT_FOUND') ? 404 : 400, updateRes.code, `${updateRes.message}${extra}`);
   }
-  let finalAiVisible = updateRes.data.aiVisible === true;
-  const effects: Effect[] = [...updateRes.effects];
-  const targetAiVisible = resolveVaultVersionAiVisibleAtCapture(
-    refs.controlDb,
-    docId,
-    String(row.captured_at ?? ''),
-    detail.aiVisible === true,
-  );
-  // 可见性取严交集：只有历史版本当时不可见、当前可见时才收紧为不可见；绝不放宽。
-  if (targetAiVisible === false && detail.aiVisible === true) {
-    const visRes = refs.engine.setVaultDocAiVisible(docId, false, actor, attribution);
-    if (!visRes.ok) return studyFail(500, visRes.code, visRes.message);
-    finalAiVisible = visRes.data.aiVisible === true;
-    effects.push(...visRes.effects);
-  }
+  const finalAiVisible = updateRes.data.aiVisible === true;
+  effects.push(...updateRes.effects);
   return studyOk(
     {
       docId,
       newVersion: updateRes.data.currentVersion,
       restoredFromVersion: targetVersion,
       aiVisible: finalAiVisible,
+      versionCreated: updateRes.data.currentVersion > beforeMaxVersion,
+      visibilityTightened,
     },
     effects,
   );
@@ -277,6 +342,7 @@ export interface RelinkVaultStudyInput {
   readonly baseSha256?: unknown;
   readonly action?: unknown;
   readonly baseRelPath?: unknown;
+  readonly targetDir?: unknown;
 }
 
 function escapeRegExpLiteral(text: string): string {
@@ -333,11 +399,13 @@ export function relinkVaultStudyDoc(
   if (!action) return studyFail(400, 'INVALID_RELINK_ACTION', "action 必须是 'relink' 或 'write-target'");
 
   if (action === 'write-target') {
-    const titleName = sanitizeVaultTargetName(
-      typeof input.newTarget === 'string' && input.newTarget.trim() ? input.newTarget : input.oldTarget,
-    );
-    if (!titleName) return studyFail(400, 'INVALID_RELINK_TARGET', '缺少要创建的目标文档名');
-    const dir = safeDirFromBaseRelPath(input.baseRelPath);
+    const oldNameRaw = typeof input.oldTarget === 'string' ? input.oldTarget.trim() : '';
+    const newNameRaw = typeof input.newTarget === 'string' ? input.newTarget.trim() : '';
+    const titleName = sanitizeVaultTargetName(newNameRaw || oldNameRaw);
+    if (!titleName) return studyFail(400, 'INVALID_RELINK_TARGET', '缺少要补写的目标文档名，请先填写原链接目标或新标题');
+    // O8：显式 targetDir 是完整目录路径（保留所有层级，绝不截掉末段）；未传时才按原文档路径取所在目录。
+    const hasTargetDir = typeof input.targetDir === 'string' && input.targetDir.trim().length > 0;
+    const dir = hasTargetDir ? safeDirFromBaseRelPath(`${String(input.targetDir).trim().replace(/[\\/]+$/g, '')}/_`) : safeDirFromBaseRelPath(input.baseRelPath);
     const relPath = dir ? `${dir}/${titleName}.md` : `${titleName}.md`;
     const created = refs.engine.createVaultDoc(
       { relPath, content: `# ${titleName}\n\n`, aiVisible: true, actorId: actor },
@@ -346,7 +414,44 @@ export function relinkVaultStudyDoc(
     if (!created.ok) {
       return studyFail(created.code === 'VAULT_DOC_EXISTS' ? 409 : 400, created.code, created.message);
     }
-    return studyOk({ docId: created.data.docId, relPath, created: true }, created.effects);
+    const effects: Effect[] = [...created.effects];
+    // 补写后同步处理源文档：若新名与旧链接目标不同，显式把源文档内链接改为新目标；相同则同名解析自动生效。
+    let sourceRelinkedCount = 0;
+    let sourceNewVersion: number | undefined;
+    const sourceDocId = typeof input.docId === 'string' ? input.docId.trim() : '';
+    const finalLinkTarget = newNameRaw || oldNameRaw;
+    if (sourceDocId && oldNameRaw && oldNameRaw !== finalLinkTarget) {
+      const srcDetail = refs.engine.getVaultDocDetail(sourceDocId);
+      if (srcDetail.ok) {
+        const srcSha = String(srcDetail.data.contentSha256 ?? '');
+        const srcText = typeof srcDetail.data.sourceContent === 'string' ? srcDetail.data.sourceContent : String(srcDetail.data.body ?? '');
+        const rep = replaceVaultWikilinkTarget(srcText, oldNameRaw, finalLinkTarget);
+        if (rep.count > 0) {
+          const upd = refs.engine.updateVaultDocContent(
+            sourceDocId,
+            { baseSha256: srcSha, content: rep.text, mode: 'source' },
+            actor,
+            attribution,
+          );
+          if (!upd.ok) {
+            return studyFail(409, 'SOURCE_RELINK_AFTER_CREATE_FAILED', `已补写目标文档 ${relPath}，但同步更新当前文档链接失败（${upd.message}），请手动修改链接指向`);
+          }
+          sourceRelinkedCount = rep.count;
+          sourceNewVersion = upd.data.currentVersion;
+          effects.push(...upd.effects);
+        }
+      }
+    }
+    return studyOk(
+      {
+        docId: created.data.docId,
+        relPath,
+        created: true,
+        sourceRelinkedCount,
+        ...(sourceNewVersion !== undefined ? { sourceNewVersion } : {}),
+      },
+      effects,
+    );
   }
 
   const docId = typeof input.docId === 'string' ? input.docId.trim() : '';
@@ -354,6 +459,7 @@ export function relinkVaultStudyDoc(
   const oldTarget = typeof input.oldTarget === 'string' ? input.oldTarget.trim() : '';
   const newTarget = typeof input.newTarget === 'string' ? input.newTarget.trim() : '';
   if (!oldTarget || !newTarget) return studyFail(400, 'INVALID_RELINK_TARGET', 'oldTarget 与 newTarget 不能为空');
+  if (oldTarget === newTarget) return studyFail(400, 'RELINK_TARGET_UNCHANGED', '新旧链接目标相同，内容未变化，未生成新版本');
   const detailRes = refs.engine.getVaultDocDetail(docId);
   if (!detailRes.ok) {
     return studyFail(detailRes.code === 'VAULT_DOC_NOT_FOUND' ? 404 : 400, detailRes.code, detailRes.message);
@@ -361,9 +467,17 @@ export function relinkVaultStudyDoc(
   const detail = detailRes.data;
   const currentSha = String(detail.contentSha256 ?? '');
   const base = typeof input.baseSha256 === 'string' ? input.baseSha256.trim().toLowerCase() : '';
-  if (base && base !== currentSha.toLowerCase()) {
+  if (!base) {
+    return studyFail(400, 'BASE_SHA256_REQUIRED', '缺少当前文档版本指纹参数，请刷新文档后重试');
+  }
+  if (base !== currentSha.toLowerCase()) {
     return studyFail(409, 'VAULT_VERSION_CONFLICT', '文档已被修改，请刷新后重试');
   }
+  const maxBeforeRow = withVaultStudyDb(refs, (db) =>
+    db.prepare('SELECT MAX(version) AS mv FROM vault_version WHERE doc_id = ?').get(docId) as Record<string, unknown> | undefined,
+  );
+  if (!maxBeforeRow.ok) return maxBeforeRow;
+  const beforeMaxVersion = Number(maxBeforeRow.data?.mv ?? 0) || 0;
   // 完整源文本：sourceContent 是磁盘原文（BOM 已剥离、原 EOL），无则回退 body（vault_version 全量文本）。
   const sourceText = typeof detail.sourceContent === 'string' ? detail.sourceContent : String(detail.body ?? '');
   const replaced = replaceVaultWikilinkTarget(sourceText, oldTarget, newTarget);
@@ -381,7 +495,12 @@ export function relinkVaultStudyDoc(
     return studyFail(updateRes.code.endsWith('NOT_FOUND') ? 404 : 400, updateRes.code, updateRes.message);
   }
   return studyOk(
-    { docId, replacedCount: replaced.count, newVersion: updateRes.data.currentVersion },
+    {
+      docId,
+      replacedCount: replaced.count,
+      newVersion: updateRes.data.currentVersion,
+      versionCreated: updateRes.data.currentVersion > beforeMaxVersion,
+    },
     updateRes.effects,
   );
 }
@@ -464,11 +583,11 @@ export async function generateVaultScribeDraft(
         defaultStreamErrorMsg: '模型生成失败',
       },
     );
-    if (!result.ok) {
+    if (!result.ok || result.timedOut || result.finishKind === 'aborted' || result.finishKind === 'error') {
       return studyFail(
-        result.timedOut ? 504 : 502,
-        'SCRIBE_LLM_FAILED',
-        result.errorMsg || '模型生成失败，请稍后重试',
+        result.timedOut || result.finishKind === 'aborted' ? 504 : 502,
+        result.timedOut || result.finishKind === 'aborted' ? 'SCRIBE_LLM_TIMEOUT' : 'SCRIBE_LLM_FAILED',
+        result.errorMsg || '模型生成未完成，请稍后重试',
       );
     }
     const draft = result.text.trim();
@@ -543,16 +662,22 @@ export function createVaultStudyRevisionProposal(
 
   let scopeId = typeof input.scopeId === 'string' ? input.scopeId.trim() : '';
   const targetId = typeof input.targetId === 'string' ? input.targetId.trim() : '';
-  if (!scopeId && targetKind === 'memory' && targetId) {
-    scopeId = readMemoryScopeId(refs, targetId) ?? '';
+  const cleanEntryId = targetId.replace(/^(?:mem|memory):/i, '').trim();
+  if (targetKind === 'memory' && cleanEntryId) {
+    const realScope = readMemoryScopeId(refs, targetId);
+    if (scopeId && realScope && scopeId !== realScope) {
+      return studyFail(400, 'PROPOSAL_SCOPE_MISMATCH', '提案范围与目标记忆的实际归属不一致，已拒绝跨域提交');
+    }
+    if (!scopeId) scopeId = realScope ?? '';
   }
   if (!scopeId) {
-    return studyFail(400, 'INVALID_PROPOSAL_SCOPE', '缺少提案范围 scopeId，且无法从目标记忆条目推断 scopeId');
+    return studyFail(400, 'INVALID_PROPOSAL_SCOPE', '缺少提案范围，且无法从目标记忆条目推断归属范围');
   }
 
+  // 普通记忆修订默认绑定替代目标（显式传入 supersedesEntryId 时优先用显式值），防止提案丢失修订对象。
   const supersedesEntryId = typeof input.supersedesEntryId === 'string' && input.supersedesEntryId.trim()
     ? input.supersedesEntryId.trim()
-    : undefined;
+    : (targetKind === 'memory' && cleanEntryId ? cleanEntryId : undefined);
   const tags = Array.isArray(input.tags)
     ? input.tags.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
     : undefined;
@@ -616,27 +741,74 @@ export interface VaultStudyCiteInput {
   readonly allowPrivateExcerpt?: unknown;
 }
 
-function lookupVaultDocAiVisible(
-  deps: { readonly engine: Pick<EngineForPanel, 'getVaultDocDetail'>; readonly memoryDb?: SqlDatabase | null },
+interface CiteSourceLookup {
+  readonly found: boolean;
+  readonly aiVisible: boolean | null;
+}
+
+function lookupCiteSourceVisibility(
+  deps: {
+    readonly engine: Pick<EngineForPanel, 'getVaultDocDetail'> & { getMemoryDetail?: unknown };
+    readonly memoryDb?: SqlDatabase | null;
+  },
   sourceId: string,
-): boolean | null {
+): CiteSourceLookup {
   const raw = sourceId.trim();
-  if (!raw) return null;
-  const docId = raw.replace(/^doc:/i, '').trim();
-  if (!docId) return null;
-  try {
-    const detail = deps.engine.getVaultDocDetail(docId);
-    if (detail.ok) return detail.data.aiVisible === true;
-  } catch { /* fall through to read-only SQL */ }
-  if (deps.memoryDb) {
+  if (!raw) return { found: false, aiVisible: null };
+
+  const tryDoc = (docIdRaw: string): CiteSourceLookup | null => {
+    const docId = docIdRaw.trim();
+    if (!docId) return null;
     try {
-      const row = deps.memoryDb.prepare('SELECT ai_visible FROM vault_doc WHERE doc_id = ?').get(docId) as
-        | { ai_visible?: unknown }
-        | undefined;
-      if (row) return Number(row.ai_visible) === 1;
-    } catch { /* ignore */ }
+      const detail = deps.engine.getVaultDocDetail(docId);
+      if (detail.ok) return { found: true, aiVisible: detail.data.aiVisible === true };
+    } catch { /* fall through */ }
+    if (deps.memoryDb) {
+      try {
+        const row = deps.memoryDb.prepare('SELECT ai_visible FROM vault_doc WHERE doc_id = ?').get(docId) as
+          | { ai_visible?: unknown }
+          | undefined;
+        if (row) return { found: true, aiVisible: Number(row.ai_visible) === 1 };
+      } catch { /* ignore */ }
+    }
+    return null;
+  };
+
+  const tryMemory = (memIdRaw: string): CiteSourceLookup | null => {
+    const memId = memIdRaw.trim();
+    if (!memId) return null;
+    const anyEngine = deps.engine as unknown as {
+      getMemoryDetail?: (id: string) => { ok: boolean; data?: { aiVisible?: unknown } };
+    };
+    if (typeof anyEngine.getMemoryDetail === 'function') {
+      try {
+        const detail = anyEngine.getMemoryDetail(memId);
+        if (detail.ok && detail.data && typeof detail.data.aiVisible === 'boolean') {
+          return { found: true, aiVisible: detail.data.aiVisible };
+        }
+      } catch { /* fall through to SQL */ }
+    }
+    if (deps.memoryDb) {
+      try {
+        const row = deps.memoryDb.prepare('SELECT ai_visible FROM mem_entries WHERE entry_id = ?').get(memId) as
+          | { ai_visible?: unknown }
+          | undefined;
+        if (row) return { found: true, aiVisible: Number(row.ai_visible) === 1 };
+      } catch { /* ignore */ }
+    }
+    return null;
+  };
+
+  const lower = raw.toLowerCase();
+  if (lower.startsWith('doc:')) {
+    return tryDoc(raw.slice(4)) ?? { found: false, aiVisible: null };
   }
-  return null;
+  if (lower.startsWith('mem:') || lower.startsWith('memory:')) {
+    const idPart = lower.startsWith('mem:') ? raw.slice(4) : raw.slice(7);
+    return tryMemory(idPart) ?? { found: false, aiVisible: null };
+  }
+  // 无前缀来源：先按文档查，再按记忆查；两者都查不到视为未知来源拒绝发送。
+  return tryDoc(raw) ?? tryMemory(raw) ?? { found: false, aiVisible: null };
 }
 
 export function citeVaultTextToSteering(
@@ -656,14 +828,19 @@ export function citeVaultTextToSteering(
   if (!projectKey) return studyFail(400, 'INVALID_PROJECT_KEY', '缺少项目标识 projectKey');
   const sourceId = typeof input.sourceId === 'string' ? input.sourceId.trim() : '';
 
-  // 隐私门：源文档为私密（AI 不可见）时，未显式确认只引用可公开片段就拦截；查不到源文档不强行拦截。
-  const aiVisible = sourceId ? lookupVaultDocAiVisible(deps, sourceId) : null;
-  if (aiVisible === false && input.allowPrivateExcerpt !== true) {
-    return studyFail(
-      400,
-      'PRIVATE_DOC_CITE_BLOCKED',
-      '该文档为私密（AI 不可见）内容，引用到共享推进组前请勾选确认仅引用可公开片段',
-    );
+  // 隐私门（R4）：非空来源必须在真实库核实存在与可见性；文档与记忆同等取严。
+  if (sourceId) {
+    const lookup = lookupCiteSourceVisibility(deps, sourceId);
+    if (!lookup.found || lookup.aiVisible === null) {
+      return studyFail(404, 'CITE_SOURCE_NOT_FOUND', '引用的来源条目不存在、已删除或无法核实其可见性，已阻止发送引用');
+    }
+    if (lookup.aiVisible === false && input.allowPrivateExcerpt !== true) {
+      return studyFail(
+        400,
+        'PRIVATE_DOC_CITE_BLOCKED',
+        '该来源为私密（AI 不可见）内容，引用到共享推进组前请勾选确认仅引用可公开片段',
+      );
+    }
   }
 
   const detailRes = deps.engine.getProjectDetail(projectKey);

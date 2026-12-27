@@ -717,6 +717,18 @@ export async function streamLlmText(
           : (params.defaultFinishErrorMsg ?? "llm_finish_missing"),
       };
     }
+    if (combinedSignal.aborted) {
+      const timedOut = !params.signal.aborted;
+      return {
+        ok: false,
+        text: collected,
+        finishKind: params.signal.aborted ? "aborted" : "error",
+        ...(timedOut ? { timedOut: true } : {}),
+        errorMsg: timedOut
+          ? (params.defaultStreamErrorMsg ?? "模型生成超时已取消")
+          : (params.defaultStreamErrorMsg ?? "模型生成已取消"),
+      };
+    }
     return {
       ok: finishKind === "stop" || finishKind === "tool-calls",
       text: collected,

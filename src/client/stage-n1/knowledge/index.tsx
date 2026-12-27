@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { invalidateTags } from '../../cache.ts';
 import type { StageN1KnowledgePageProps } from '../../../shared/stage-n1-contracts.ts';
 import type { N1KnowledgeGraphPayloadV3 } from '../../../shared/knowledge-graph-v3-contract.ts';
 import { Corpus } from './Corpus.tsx';
@@ -53,9 +54,19 @@ export function KnowledgePage(props: StageN1KnowledgePageProps) {
     if (!t || evolveBusy) return;
     setEvolveBusy(true); setEvolveError('');
     try {
-      await client.excerptToMemory({ sourceId: `manual-dialog-${Date.now()}`, text: t });
+      const response = await fetch('/superfish/api/n1/knowledge/w3/study/revision-proposal', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          targetKind: 'memory', targetId: '', scopeId: 'role:knowledge', kind: 'lesson',
+          title: `对话提炼：${t.replace(/\s+/g, ' ').slice(0, 24)}`, body: t,
+        }),
+      });
+      const body = await response.json().catch(() => null);
+      if (!response.ok || body?.ok !== true) throw new Error(body?.error?.message || `提案提交失败（HTTP ${response.status}）`);
+      invalidateTags(['knowledge:vault', 'knowledge:graph', 'knowledge:tree']);
       setEvolveOpen(false); setEvolveText('');
-      changed('已提交记忆准入，已加入待核对。');
+      changed('已提交记忆准入提案，已加入待核对。');
     } catch (e) {
       setEvolveError(e instanceof Error && e.message ? e.message : '提炼提交失败，请重试。');
     } finally {
@@ -152,7 +163,7 @@ export function KnowledgePage(props: StageN1KnowledgePageProps) {
       </div>
     </header>
     {mode === 'credentials' ? <div className="n1k-cred-safe" style={{ fontSize: 15 }}>
-        <style>{'.n1k-cred-safe button, .n1k-cred-safe input, .n1k-cred-safe select, .n1k-cred-safe textarea, .n1k-cred-safe small, .n1k-cred-safe span, .n1k-cred-safe p { font-size: 15px !important; }'}</style>
+        <style>{'.n1k-cred-safe, .n1k-cred-safe div, .n1k-cred-safe button, .n1k-cred-safe input, .n1k-cred-safe select, .n1k-cred-safe textarea, .n1k-cred-safe small, .n1k-cred-safe span, .n1k-cred-safe p, .n1k-cred-safe label, .n1k-cred-safe li, .n1k-cred-safe .sf-feedback { font-size: 15px !important; }'}</style>
         <CredentialLibrary />
       </div>
       : mode === 'corpus' ? <Corpus client={client} openSession={props.openSession} />

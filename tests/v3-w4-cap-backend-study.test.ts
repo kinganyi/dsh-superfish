@@ -210,7 +210,7 @@ describe('POST study/versions/restore（乐观锁 / 新版本 / 可见性收紧�
     expect(await handleW3KnowledgeRoutes(c.rctx)).toBe(true);
     expect(c.responses[0]!.status).toBe(200);
     const data = c.responses[0]!.data as { docId: string; newVersion: number; restoredFromVersion: number; aiVisible: boolean };
-    expect(data).toEqual({ docId, newVersion: 3, restoredFromVersion: 1, aiVisible: true });
+    expect(data).toEqual({ docId, newVersion: 3, restoredFromVersion: 1, aiVisible: true, versionCreated: true, visibilityTightened: false });
     expect(detailOf(w, docId).currentVersion).toBe(3);
     const vaultRoot = w.storage.getStorageLocations().vaultRoot;
     expect(readFileSync(join(vaultRoot, '笔记/恢复成功.md'), 'utf8')).toBe(v1);
@@ -249,9 +249,77 @@ describe('POST study/versions/restore（乐观锁 / 新版本 / 可见性收紧�
     await handleW3KnowledgeRoutes(again.rctx);
     expect(detailOf(w, docId).aiVisible).toBe(false);
   });
+
+  it('真实回归（盲审复现）：初建 aiVisible=false 的 v1，经 v2 与开放可见后恢复 v1 必须收紧为不可见', async () => {
+    const w = makeWorld();
+    const docId = createDoc(w, '笔记/初建私密恢复.md', '# 私密 v1\n\n原始秘密正文\n', false);
+    expect(detailOf(w, docId).aiVisible).toBe(false);
+    editDoc(w, docId, '# v2\n\n第二版正文\n');
+    w.engine.setVaultDocAiVisible(docId, true, 'owner');
+    expect(detailOf(w, docId).aiVisible).toBe(true);
+
+    const c = makeCtx('/n1/knowledge/w3/study/versions/restore', {
+      method: 'POST',
+      body: { docId, targetVersion: 1, baseSha256: detailOf(w, docId).contentSha256 },
+      deps: worldDeps(w),
+    });
+    await handleW3KnowledgeRoutes(c.rctx);
+    expect(c.responses[0]!.status).toBe(200);
+    const data = c.responses[0]!.data as { aiVisible: boolean; versionCreated: boolean; newVersion: number };
+    expect(data.aiVisible).toBe(false);
+    expect(data.versionCreated).toBe(true);
+    expect(detailOf(w, docId).aiVisible).toBe(false);
+    expect(readFileSync(join(w.storage.getStorageLocations().vaultRoot, '笔记/初建私密恢复.md'), 'utf8')).toBe('# 私密 v1\n\n原始秘密正文\n');
+
+    // 再次恢复同一内容（幂等无变化）：不得谎报新增版本，且保持不可见
+    const again = makeCtx('/n1/knowledge/w3/study/versions/restore', {
+      method: 'POST',
+      body: { docId, targetVersion: 1, baseSha256: detailOf(w, docId).contentSha256 },
+      deps: worldDeps(w),
+    });
+    await handleW3KnowledgeRoutes(again.rctx);
+    expect(again.responses[0]!.status).toBe(200);
+    const data2 = again.responses[0]!.data as { versionCreated: boolean; newVersion: number; aiVisible: boolean };
+    expect(data2.versionCreated).toBe(false);
+    expect(data2.aiVisible).toBe(false);
+  });
+
+  it('强制乐观锁 baseSha256：缺失返回 400 BASE_SHA256_REQUIRED（恢复与 relink 同规）', async () => {
+    const w = makeWorld();
+    const docId = createDoc(w, '笔记/强锁.md', '# v1 [[旧目标]]\n');
+    editDoc(w, docId, '# v2 [[旧目标]]\n');
+    const r1 = makeCtx('/n1/knowledge/w3/study/versions/restore', {
+      method: 'POST', body: { docId, targetVersion: 1 }, deps: worldDeps(w),
+    });
+    await handleW3KnowledgeRoutes(r1.rctx);
+    expect(r1.responses[0]!.status).toBe(400);
+    expect((r1.responses[0]!.error as { code: string }).code).toBe('BASE_SHA256_REQUIRED');
+
+    const r2 = makeCtx('/n1/knowledge/w3/study/relink', {
+      method: 'POST', body: { docId, action: 'relink', oldTarget: '旧目标', newTarget: '新目标' }, deps: worldDeps(w),
+    });
+    await handleW3KnowledgeRoutes(r2.rctx);
+    expect(r2.responses[0]!.status).toBe(400);
+    expect((r2.responses[0]!.error as { code: string }).code).toBe('BASE_SHA256_REQUIRED');
+  });
 });
 
 describe('POST study/relink + GET study/broken-links', () => {
+  it('同名链接目标（oldTarget === newTarget）→ 400 拒绝且不写版本', async () => {
+    const w = makeWorld();
+    const docId = createDoc(w, '笔记/同名重链.md', '[[目标甲]]\n');
+    const before = detailOf(w, docId);
+    const c = makeCtx('/n1/knowledge/w3/study/relink', {
+      method: 'POST',
+      body: { docId, action: 'relink', oldTarget: '目标甲', newTarget: '目标甲', baseSha256: before.contentSha256 },
+      deps: worldDeps(w),
+    });
+    await handleW3KnowledgeRoutes(c.rctx);
+    expect(c.responses[0]!.status).toBe(400);
+    expect((c.responses[0]!.error as { code: string }).code).toBe('RELINK_TARGET_UNCHANGED');
+    expect(detailOf(w, docId).currentVersion).toBe(before.currentVersion);
+  });
+
   it('relink 精确替换两种形式并生成新版本；0 命中 400 RELINK_TARGET_NOT_FOUND', async () => {
     const w = makeWorld();
     const src = '# 标题\n\n参见 [[旧目标]] 和 [[旧目标|显示别名]]，不是 [[旧目标二]]。\n';
@@ -577,7 +645,7 @@ describe('POST study/cite-to-steering：隐私门 / 引用卡 / 校验', () => {
     expect((tooLong.responses[0]!.error as { code: string }).code).toBe('INVALID_CITE_TEXT');
   });
 
-  it('查不到源文档（非 vault 条目）不强行拦截，仍可发送', async () => {
+  it('R4：未知或不存在的来源一律 404 拒绝且绝不发送', async () => {
     const e = citeEngine(null);
     const c = makeCtx('/n1/knowledge/w3/study/cite-to-steering', {
       method: 'POST',
@@ -585,7 +653,82 @@ describe('POST study/cite-to-steering：隐私门 / 引用卡 / 校验', () => {
       deps: { engine: e.engine },
     });
     await handleW3KnowledgeRoutes(c.rctx);
-    expect(c.responses[0]!.status).toBe(200);
-    expect(e.postRoomMessage).toHaveBeenCalledTimes(1);
+    expect(c.responses[0]!.status).toBe(404);
+    expect((c.responses[0]!.error as { code: string }).code).toBe('CITE_SOURCE_NOT_FOUND');
+    expect(e.postRoomMessage).not.toHaveBeenCalled();
+
+    const e2 = citeEngine(null);
+    const c2 = makeCtx('/n1/knowledge/w3/study/cite-to-steering', {
+      method: 'POST',
+      body: { projectKey: 'p1', text: '引文', sourceId: 'doc:not-exist-1' },
+      deps: { engine: e2.engine },
+    });
+    await handleW3KnowledgeRoutes(c2.rctx);
+    expect(c2.responses[0]!.status).toBe(404);
+    expect(e2.postRoomMessage).not.toHaveBeenCalled();
+  });
+
+  it('R4 真实库：私密记忆未确认返回 400 拦截（隐私门在投递之前）', async () => {
+    const w = makeWorld();
+    const now = new Date().toISOString();
+    w.storage.memoryDb.prepare(
+      "INSERT INTO mem_entries (entry_id, kind, title, body, scope_kind, scope_id, status, ai_visible, visibility, content_hash, created_by_kind, created_by_id, trace_id, created_at, updated_at) VALUES (?, 'lesson', '私密记忆', '私密正文', 'role', 'role:cite-test', 'active', 0, 'scope', ?, 'human', 'owner', 'trace-cite-1', ?, ?)",
+    ).run('mem_priv_cite_1', 'b'.repeat(64), now, now);
+
+    const spyPost = vi.spyOn(w.engine, 'postRoomMessage');
+    const blocked = makeCtx('/n1/knowledge/w3/study/cite-to-steering', {
+      method: 'POST',
+      body: { projectKey: 'any-proj', text: '摘录私密记忆', sourceId: `mem:mem_priv_cite_1`, docTitle: '私密记忆' },
+      deps: { engine: w.engine, memoryDb: w.storage.memoryDb },
+    });
+    await handleW3KnowledgeRoutes(blocked.rctx);
+    expect(blocked.responses[0]!.status).toBe(400);
+    expect((blocked.responses[0]!.error as { code: string }).code).toBe('PRIVATE_DOC_CITE_BLOCKED');
+    expect(spyPost).not.toHaveBeenCalled();
+    spyPost.mockRestore();
+  });
+
+  it('R1 收紧接口失败时中止恢复：返回 500 且 updateVaultDocContent 完全不被调用、版本不变', async () => {
+    const w = makeWorld();
+    const docId = createDoc(w, '笔记/收紧失败保护.md', '# v1私密', false);
+    editDoc(w, docId, '# v2公开');
+    w.engine.setVaultDocAiVisible(docId, true, 'owner');
+    const spyUpdate = vi.spyOn(w.engine, 'updateVaultDocContent');
+    const spyVis = vi.spyOn(w.engine, 'setVaultDocAiVisible').mockReturnValue({ ok: false, code: 'MOCK_VIS_FAIL', message: '模拟收紧失败' } as never);
+    const rFail = makeCtx('/n1/knowledge/w3/study/versions/restore', {
+      method: 'POST', body: { docId, targetVersion: 1, baseSha256: detailOf(w, docId).contentSha256 },
+      deps: worldDeps(w),
+    });
+    await handleW3KnowledgeRoutes(rFail.rctx);
+    expect(rFail.responses[0]!.status).toBe(500);
+    expect(spyUpdate).not.toHaveBeenCalled();
+    expect(detailOf(w, docId).currentVersion).toBe(2);
+    spyVis.mockRestore();
+    spyUpdate.mockRestore();
+  });
+
+});
+describe('O2 修订提案目标与跨域校验', () => {
+  it('目标记忆归属与显式 scopeId 冲突时拒绝 400；普通记忆修订默认绑定替代目标', async () => {
+    const w = makeWorld();
+    // Insert directly a known entry into mem_entries for deterministic scopeId read
+    const now = new Date().toISOString();
+    w.storage.memoryDb.prepare(
+      "INSERT INTO mem_entries (entry_id, kind, title, body, scope_kind, scope_id, status, ai_visible, visibility, content_hash, created_by_kind, created_by_id, trace_id, created_at, updated_at) VALUES (?, 'lesson', '原记忆', '原文', 'role', 'role:src', 'active', 1, 'scope', ?, 'human', 'owner', 'trace-o2-1', ?, ?)",
+    ).run('mem_target_o2', 'a'.repeat(64), now, now);
+    const realScope = (() => {
+      const r = w.storage.memoryDb.prepare("SELECT scope_id FROM mem_entries WHERE entry_id = ?").get('mem_target_o2') as { scope_id: string };
+      return r.scope_id;
+    })();
+    expect(realScope).toBe('role:src');
+
+    const mismatch = makeCtx('/n1/knowledge/w3/study/revision-proposal', {
+      method: 'POST',
+      body: { targetKind: 'memory', targetId: 'mem:mem_target_o2', title: '修订', body: '新文', scopeId: 'role:other' },
+      deps: worldDeps(w),
+    });
+    await handleW3KnowledgeRoutes(mismatch.rctx);
+    expect(mismatch.responses[0]!.status).toBe(400);
+    expect((mismatch.responses[0]!.error as { code: string }).code).toBe('PROPOSAL_SCOPE_MISMATCH');
   });
 });

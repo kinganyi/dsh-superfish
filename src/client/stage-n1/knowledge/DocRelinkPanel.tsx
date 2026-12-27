@@ -5,6 +5,7 @@
  */
 import { useCallback, useEffect, useState, type CSSProperties, type ReactElement } from 'react';
 import { SfDialog } from '../../components/ui/SfDialog.tsx';
+import { invalidateTags } from '../../cache.ts';
 
 export interface DocRelinkPanelProps {
   docId?: string;
@@ -95,6 +96,8 @@ export function DocRelinkPanel(props: DocRelinkPanelProps): ReactElement {
   const [brokenItems, setBrokenItems] = useState<BrokenLinkItem[]>([]);
   const [brokenLoading, setBrokenLoading] = useState(false);
   const [brokenError, setBrokenError] = useState('');
+  const [otherDocsBrokenCount, setOtherDocsBrokenCount] = useState(0);
+  const [baseShaOverride, setBaseShaOverride] = useState('');
 
   const [oldTarget, setOldTarget] = useState('');
   const [newTarget, setNewTarget] = useState('');
@@ -111,7 +114,9 @@ export function DocRelinkPanel(props: DocRelinkPanelProps): ReactElement {
       const response = await fetch(`${apiBase}/n1/knowledge/w3/study/broken-links`);
       const body = await readResponseBody(response);
       if (!response.ok || body?.ok !== true) throw new Error(errorText(body, response.status));
-      setBrokenItems(parseBrokenList(body?.data));
+      const allItems = parseBrokenList(body?.data);
+      setOtherDocsBrokenCount(allItems.filter((it) => String(it.docId ?? '') !== String(docId ?? '')).length);
+      setBrokenItems(allItems.filter((it) => String(it.docId ?? '') === String(docId ?? '')));
     } catch (err) {
       setBrokenItems([]);
       setBrokenError(`${err instanceof Error && err.message ? err.message : '断链列表读取失败'}（可手动输入 oldTarget）`);
@@ -127,13 +132,33 @@ export function DocRelinkPanel(props: DocRelinkPanelProps): ReactElement {
     if (docId) void loadBrokenLinks();
   }, [open, docId, loadBrokenLinks]);
 
+  const reloadLatestBase = async (): Promise<void> => {
+    if (!docId) return;
+    setError('');
+    try {
+      const response = await fetch(`${apiBase}/n1/knowledge/w3/study/versions?${new URLSearchParams({ docId }).toString()}`);
+      const body = await readResponseBody(response);
+      if (!response.ok || body?.ok !== true) throw new Error(errorText(body, response.status));
+      const sha = (body?.data as { currentSha256?: unknown } | undefined)?.currentSha256;
+      if (typeof sha === 'string' && sha) setBaseShaOverride(sha);
+      else throw new Error('后端未返回最新基线指纹');
+      setSuccess('已读取最新基线指纹，请确认后重试修改。');
+    } catch (e) {
+      setError(e instanceof Error && e.message ? e.message : '读取最新基线失败');
+    }
+  };
+
   const handleRelink = async (): Promise<void> => {
     if (!docId) {
       setError('未指定当前文档，请先打开具体文档再修复。');
       return;
     }
     if (!oldTarget.trim() || !newTarget.trim()) {
-      setError('请填写原链接目标 oldTarget 与新链接目标 newTarget。');
+      setError('请填写原链接目标与新链接目标。');
+      return;
+    }
+    if (oldTarget.trim() === newTarget.trim()) {
+      setError('新旧链接目标相同，无需替换，未执行修改。');
       return;
     }
     if (busy) return;
@@ -148,17 +173,23 @@ export function DocRelinkPanel(props: DocRelinkPanelProps): ReactElement {
           docId,
           oldTarget: oldTarget.trim(),
           newTarget: newTarget.trim(),
-          baseSha256: props.currentSha256,
+          ...(baseShaOverride || props.currentSha256 ? { baseSha256: baseShaOverride || props.currentSha256 } : {}),
           action: 'relink',
         }),
       });
       const body = await readResponseBody(response);
       if (!response.ok || body?.ok !== true) throw new Error(errorText(body, response.status));
-      const data = (body?.data ?? {}) as { replacedCount?: number; newVersion?: number };
-      setSuccess(`已替换 ${data.replacedCount} 处链接指向，生成新版本 v${data.newVersion}`);
+      const data = (body?.data ?? {}) as { replacedCount?: number; newVersion?: number; versionCreated?: boolean };
+      invalidateTags(['knowledge:vault', 'knowledge:item:' + docId, 'knowledge:item:doc:' + docId, 'knowledge:broken-links', 'knowledge:graph']);
+      setSuccess(
+        data.versionCreated === false
+          ? `已处理 ${data.replacedCount ?? 0} 处链接，内容未变化未新增版本（当前 v${data.newVersion}）`
+          : `已替换 ${data.replacedCount} 处链接指向，生成新版本 v${data.newVersion}`,
+      );
       props.onRepaired?.();
       void loadBrokenLinks();
     } catch (err) {
+      setBaseShaOverride('');
       setError(err instanceof Error && err.message ? err.message : '修改链接指向失败');
     } finally {
       setBusy('');
@@ -166,8 +197,8 @@ export function DocRelinkPanel(props: DocRelinkPanelProps): ReactElement {
   };
 
   const handleWriteTarget = async (): Promise<void> => {
-    if (!oldTarget.trim() || !newTarget.trim()) {
-      setError('请填写原链接目标 oldTarget 与新链接目标 newTarget。');
+    if (!oldTarget.trim() && !newTarget.trim()) {
+      setError('请填写要补写的原链接目标（新标题可不填，默认同原名）。');
       return;
     }
     if (busy) return;
@@ -175,7 +206,7 @@ export function DocRelinkPanel(props: DocRelinkPanelProps): ReactElement {
     setError('');
     setSuccess('');
     try {
-      const trimmedBase = baseRelPath.trim();
+      const trimmedDir = baseRelPath.trim();
       const response = await fetch(`${apiBase}/n1/knowledge/w3/study/relink`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -184,13 +215,19 @@ export function DocRelinkPanel(props: DocRelinkPanelProps): ReactElement {
           oldTarget: oldTarget.trim(),
           newTarget: newTarget.trim(),
           action: 'write-target',
-          ...(trimmedBase ? { baseRelPath: trimmedBase } : {}),
+          ...(baseShaOverride || props.currentSha256 ? { baseSha256: baseShaOverride || props.currentSha256 } : {}),
+          ...(trimmedDir ? { targetDir: trimmedDir } : {}),
         }),
       });
       const body = await readResponseBody(response);
       if (!response.ok || body?.ok !== true) throw new Error(errorText(body, response.status));
-      const data = (body?.data ?? {}) as { relPath?: string };
-      setSuccess(`已创建同名文档：${data.relPath}`);
+      const data = (body?.data ?? {}) as { relPath?: string; sourceRelinkedCount?: number };
+      invalidateTags(['knowledge:vault', 'knowledge:broken-links', 'knowledge:tree', 'knowledge:graph']);
+      setSuccess(
+        data.sourceRelinkedCount && data.sourceRelinkedCount > 0
+          ? `已创建同名文档：${data.relPath}（已同步更新当前文档 ${data.sourceRelinkedCount} 处链接）`
+          : `已创建同名文档：${data.relPath}`,
+      );
       props.onRepaired?.();
       void loadBrokenLinks();
     } catch (err) {
@@ -240,8 +277,13 @@ export function DocRelinkPanel(props: DocRelinkPanelProps): ReactElement {
                   })}
                 </ul>
               )}
+              {otherDocsBrokenCount > 0 && <p style={{ margin: 0, fontSize: 15, color: '#4A5D57' }}>其它文档另有 {otherDocsBrokenCount} 条断链，为避免改错文档未在此列出，请到对应文档中处理。</p>}
             </section>
           )}
+          <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', fontSize: 15 }}>
+            <span style={{ fontSize: 15 }}>{docId ? '写入对象：当前打开的这篇文档' : '未打开具体文档：仅可补写新文档'}</span>
+            <button type="button" style={{ fontSize: 15 }} onClick={() => void reloadLatestBase()}>重新读取最新文档基线</button>
+          </div>
           <label style={{ fontSize: 15, display: 'grid', gap: 4 }}>
             原链接目标 oldTarget
             <input aria-label="原链接目标 oldTarget" value={oldTarget} onChange={(event) => setOldTarget(event.target.value)} style={FIELD} />
@@ -251,8 +293,8 @@ export function DocRelinkPanel(props: DocRelinkPanelProps): ReactElement {
             <input aria-label="新链接目标 / 同名标题 newTarget" value={newTarget} onChange={(event) => setNewTarget(event.target.value)} style={FIELD} />
           </label>
           <label style={{ fontSize: 15, display: 'grid', gap: 4 }}>
-            可选目录 baseRelPath（补写同名文档时使用）
-            <input aria-label="可选目录 baseRelPath（补写同名文档时使用）" value={baseRelPath} onChange={(event) => setBaseRelPath(event.target.value)} style={FIELD} />
+            补写所在目录
+            <input aria-label="补写所在目录" value={baseRelPath} onChange={(event) => setBaseRelPath(event.target.value)} style={FIELD} />
           </label>
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
             <button type="button" style={PRIMARY_BTN} disabled={busy !== ''} onClick={() => void handleRelink()}>
