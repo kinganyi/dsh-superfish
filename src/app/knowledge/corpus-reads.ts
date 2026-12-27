@@ -1,9 +1,15 @@
 import { dirname, join, basename } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { statSync } from 'node:fs';
 import type { EngineForPanel } from '../../domain/engine.ts';
 import { readCorpusTextSafe } from '../../domain/redact.ts';
+import type { CorpusVolumeView } from '../../domain/corpus-v3.ts';
 import type { N1CorpusQuery, N1CorpusSession } from '../../shared/stage-n1-contracts.ts';
-import { CorpusV3Store, type CorpusHitKey, type CorpusSessionKey } from '../../storage/corpus-v3-store.ts';
+import {
+  CorpusV3Store, corpusVolumeProbeStats, peekVolumeAvailability, rememberVolumeAvailability,
+  type CorpusHitKey, type CorpusSessionKey, type CorpusVolumeWithAvailability,
+} from '../../storage/corpus-v3-store.ts';
+import { ensureMigrations, hasPendingMigrations } from '../../storage/migrator.ts';
 import { openSqlite, type SqlDatabase } from '../../storage/sqlite-engine.ts';
 import { N1KnowledgeError, type KnowledgeExtras, required, unwrap } from './knowledge-common.ts';
 import { databaseFile } from './knowledge-tree.ts';
@@ -69,6 +75,8 @@ export function cursor(raw: string | null | undefined, kind: 'search' | 'list') 
 export const encode = (values: CorpusSessionKey | CorpusHitKey) => Buffer.from(JSON.stringify(values)).toString('base64url');
 export const compare = (a: string, b: string) => Buffer.compare(Buffer.from(a), Buffer.from(b));
 
+const coldSchemaChecked = new Set<string>();
+
 function attach(db: SqlDatabase, path: string, name: 'control' | 'hot') {
   db.prepare(`ATTACH DATABASE ? AS ${name}`).run(`${pathToFileURL(path).href}?mode=ro`);
 }
@@ -97,8 +105,23 @@ export class CorpusReads {
     } catch (error) { db.close(); throw error; }
   }
 
-  private volumes(db: SqlDatabase) {
-    return new CorpusV3Store({ corpusRoot: this.root, db, readOnly: true }).listVolumesWithDiskCheck();
+  private store(db: SqlDatabase) {
+    return new CorpusV3Store({ corpusRoot: this.root, db, readOnly: true });
+  }
+
+  /** 旧冷卷没有 0006 列：首次访问时原地补迁移；只读失败则由读路径按 NULL 兼容。 */
+  private ensureColdSchema(path: string): void {
+    if (coldSchemaChecked.has(path)) return;
+    try {
+      const probe = openSqlite(path, { readOnly: true, profile: 'corpus_ro', busyTimeoutMs: 250 });
+      let pending = false;
+      try { pending = hasPendingMigrations(probe, 'corpus'); } finally { probe.close(); }
+      if (pending) {
+        const rw = openSqlite(path, { profile: 'corpus_rw', busyTimeoutMs: 250 });
+        try { ensureMigrations(rw, 'corpus'); } finally { rw.close(); }
+      }
+      coldSchemaChecked.add(path);
+    } catch { /* 只读旧卷：查询层按缺列/NULL 兼容，不阻断读取 */ }
   }
 
   async one<T>(id: string | undefined, run: (db: SqlDatabase, volume: string) => T | Promise<T>): Promise<T> {
@@ -106,24 +129,47 @@ export class CorpusReads {
     const hot = this.open(this.hotPath);
     try {
       if (volume === 'hot') return await run(hot, volume);
-      const v = this.volumes(hot).find(v => v.volumeId === volume && v.status === 'sealed');
+      const v = this.store(hot).getVolumeMetadata(volume);
       if (!v || basename(v.fileName) !== v.fileName) throw new N1KnowledgeError('VOLUME_MISSING', '归档卷不可用，请检查存储位置', 404);
+      if (!this.volumeUsable(v)) throw new N1KnowledgeError('VOLUME_MISSING', '归档卷不可用，请检查存储位置', 404);
+      this.ensureColdSchema(v.absPath);
       const db = this.open(v.absPath);
       try { return await run(db, volume); } finally { db.close(); }
     } finally { hot.close(); }
   }
 
+  /**
+   * G3-Y1: single-volume existence/size probe through the short-lived shared cache.
+   * A cold miss stats only the one target file (one statSync call); a fresh cache hit does none.
+   * The actual open below still runs and propagates any ENOENT — a cached "available" is never
+   * allowed to swallow a real open failure.
+   */
+  private volumeUsable(v: CorpusVolumeView): boolean {
+    if (v.status !== 'sealed' && v.status !== 'missing') return false;
+    let state = peekVolumeAvailability(this.root, v.volumeId);
+    if (state === 'unknown') {
+      let usable = false;
+      corpusVolumeProbeStats.syncProbeCalls += 1;
+      try { usable = statSync(v.absPath).isFile(); } catch { usable = false; }
+      state = usable ? 'available' : 'unavailable';
+      rememberVolumeAvailability(this.root, v.volumeId, state);
+    }
+    return state === 'available';
+  }
+
   async each(includeCold: boolean, warnings: string[], run: (db: SqlDatabase, id: string) => void | Promise<void>,
-    describe?: (volumes: ReturnType<CorpusV3Store['listVolumesWithDiskCheck']>) => void) {
+    describe?: (volumes: CorpusVolumeWithAvailability[]) => void) {
     const hot = this.open(this.hotPath);
     try {
       await run(hot, 'hot');
       if (!includeCold && !describe) return;
-      const volumes = this.volumes(hot);
+      const volumes = await this.store(hot).listVolumesWithAvailability();
       describe?.(volumes);
       if (!includeCold) return;
       for (const v of volumes) {
-        if (v.status !== 'sealed' || basename(v.fileName) !== v.fileName) { warnings.push('有归档卷尚不可用，已跳过'); continue; }
+        if (v.availability !== 'available' || basename(v.fileName) !== v.fileName
+          || (v.status !== 'sealed' && v.status !== 'missing')) { warnings.push('有归档卷尚不可用，已跳过'); continue; }
+        this.ensureColdSchema(v.absPath);
         await new Promise<void>(done => setImmediate(done));
         try {
           const db = this.open(v.absPath);

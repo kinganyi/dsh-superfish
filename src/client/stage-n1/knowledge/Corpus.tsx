@@ -124,7 +124,12 @@ export function Corpus({ client, openSession }: Props) {
       <label className="n1k-ccheck"><input type="checkbox" checked={includeCold} onChange={e => setIncludeCold(e.target.checked)} />包含冷归档卷（按需加载较慢）</label>
       {facetsError && <div role="alert" className="n1k-danger">{facetsError} <button type="button" onClick={() => setFacetsTry(n => n + 1)}>重试</button></div>}
       <details className="n1k-cvolumes"><summary>数据卷状态</summary>
-        {(facets?.volumes ?? []).map(v => <p key={v.volumeId}>{v.label} · {v.status === 'online' ? '在线' : v.status === 'offline' ? '离线' : v.status} · {v.sessionCount} 个会话</p>)}
+        {(facets?.volumes ?? []).map(v => {
+          const availability = (v as typeof v & { availability?: string }).availability;
+          const state = availability === 'available' ? '在线' : availability === 'unavailable' ? '离线'
+            : availability === 'unknown' ? '可用性待确认' : v.status;
+          return <p key={v.volumeId} style={{ fontSize: 15 }}>{v.label} · {state} · {v.sessionCount} 个会话</p>;
+        })}
       </details>
     </aside>
     <section className="n1k-cmid" aria-label="语料列表">

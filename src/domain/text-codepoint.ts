@@ -1,0 +1,59 @@
+/**
+ * Unicode code point safe text slicing helpers for corpus previews.
+ *
+ * JavaScript string indices are UTF-16 code units. A supplementary character such as
+ * "😀" or "𝄞" is stored as a surrogate pair (length 2); cutting at its midpoint yields
+ * a lone surrogate (U+D800..U+DFFF) which cannot be encoded as UTF-8 and is not a
+ * character. Every preview slice in the corpus read path goes through these helpers.
+ */
+
+export function isHighSurrogate(codeUnit: number): boolean {
+  return codeUnit >= 0xd800 && codeUnit <= 0xdbff;
+}
+
+export function isLowSurrogate(codeUnit: number): boolean {
+  return codeUnit >= 0xdc00 && codeUnit <= 0xdfff;
+}
+
+/** True when the text contains an unpaired surrogate code unit. */
+export function hasLoneSurrogate(text: string): boolean {
+  return /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(text);
+}
+
+/** Number of Unicode code points (surrogate pairs count once). */
+export function countCodePoints(text: string): number {
+  let n = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (isHighSurrogate(code) && i + 1 < text.length && isLowSurrogate(text.charCodeAt(i + 1))) i += 1;
+    n += 1;
+  }
+  return n;
+}
+
+/**
+ * Slice [start, end) in UTF-16 code units without ever cutting a surrogate pair.
+ * A boundary that falls inside a pair is moved back to the pair's first code unit
+ * on the right edge (the result never exceeds the requested budget).
+ */
+export function sliceCodePoints(text: string, start = 0, end = text.length): string {
+  let s = Math.max(0, Math.min(text.length, Math.trunc(start)));
+  let e = Math.max(s, Math.min(text.length, Math.trunc(end)));
+  if (s > 0 && s < text.length && isLowSurrogate(text.charCodeAt(s))) s -= 1;
+  if (e > 0 && e < text.length && isLowSurrogate(text.charCodeAt(e))) e -= 1;
+  if (e < s) e = s;
+  return text.slice(s, e);
+}
+
+/** Prefix slice of at most `maxUnits` UTF-16 code units, never splitting a pair. */
+export function truncateCodePoints(text: string, maxUnits: number): string {
+  if (!Number.isFinite(maxUnits) || maxUnits < 0) return "";
+  if (text.length <= maxUnits) return text;
+  return sliceCodePoints(text, 0, Math.trunc(maxUnits));
+}
+
+/** Whitespace-collapsed snippet at most `maxLen` code units (same shape as makeSnippet). */
+export function makeSnippetCodePointSafe(text: string, maxLen = 180): string {
+  const clean = text.replace(/\s+/g, " ").trim();
+  return clean.length <= maxLen ? clean : `${truncateCodePoints(clean, maxLen)}…`;
+}
