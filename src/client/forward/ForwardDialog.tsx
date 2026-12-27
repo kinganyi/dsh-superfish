@@ -11,6 +11,7 @@ import { SfDialog } from "../components/ui/SfDialog.tsx";
 import { SAMPLE2_DEFAULT_FORWARD_PEERS } from "../surface-dsh/sample2-defaults.ts";
 import type { ForwardDialogPeer, ForwardRequest, ForwardResult } from "../surface-dsh/sample2-types.ts";
 import { SAMPLE2_API_BASE, makeSample2RequestId, sample2PostJson } from "./sample2-client.ts";
+import { getActiveHostDraftWriter, type HostDraftWriter } from "./hostDraftWriter.ts";
 
 export type ForwardDialogTab = "peer" | "session" | "cross";
 
@@ -27,6 +28,84 @@ export interface ForwardDialogProps {
   readonly apiBase?: string;
   readonly peers?: readonly ForwardDialogPeer[];
   readonly capturedAt?: string;
+  /** W4 M2 FE R2: optional override of the host composer draft writer (normally set globally). */
+  readonly hostDraftWriter?: HostDraftWriter | null;
+  /** W4 M2 FE O2: loading / unbound / failure note for the target list (never silent). */
+  readonly targetsNotice?: string | null;
+}
+
+interface W24ForwardReceiptData {
+  readonly status: "queued" | "delivered";
+  readonly message?: string;
+  readonly requestId?: string;
+  readonly targetSessionUid?: string;
+  readonly queuedCount?: number;
+  readonly deduplicated?: boolean;
+}
+
+function errorMessageFromPayload(payload: unknown, fallback: string): string {
+  const rec = payload as { error?: unknown; message?: unknown } | null;
+  if (rec && typeof rec === "object") {
+    const err = rec.error as { message?: unknown } | string | null | undefined;
+    if (err && typeof err === "object" && typeof err.message === "string" && err.message.trim()) return err.message.trim();
+    if (typeof err === "string" && err.trim()) return err.trim();
+    if (typeof rec.message === "string" && rec.message.trim()) return rec.message.trim();
+  }
+  return fallback;
+}
+
+class ForwardDeliveryError extends Error {}
+
+/** POST the production-deliver route; it is wired with the real steeringDispatcher promptSession port. */
+async function postW24ForwardDelivery(apiBase: string, body: ForwardRequest): Promise<W24ForwardReceiptData> {
+  let response: Response;
+  try {
+    response = await fetch(`${apiBase.replace(/\/+$/, "")}/w24-forward/deliver`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+  } catch {
+    throw new ForwardDeliveryError("无法连接服务，请稍后重试");
+  }
+  let payload: unknown = null;
+  try {
+    payload = await response.json();
+  } catch {
+    payload = null;
+  }
+  const envelope = payload as { ok?: unknown; data?: unknown } | null;
+  if (!response || response.ok !== true || (envelope && envelope.ok === false)) {
+    throw new ForwardDeliveryError(errorMessageFromPayload(payload, "转发未成功，请稍后重试"));
+  }
+  const data = (envelope && envelope.ok === true ? envelope.data : payload) as W24ForwardReceiptData | null;
+  if (!data || typeof data !== "object") throw new ForwardDeliveryError("转发回执格式异常，请稍后重试");
+  const status = (data as { status?: unknown }).status;
+  if (status === "failed") throw new ForwardDeliveryError(errorMessageFromPayload(data, "转发未完成"));
+  if (status !== "queued" && status !== "delivered") throw new ForwardDeliveryError("转发回执缺少投递状态，未确认成功");
+  return data;
+}
+
+function deliveryResultOf(data: W24ForwardReceiptData, kind: ForwardRequest["kind"], targetSessionUid?: string): ForwardResult {
+  const message = typeof data.message === "string" && data.message.trim()
+    ? data.message.trim()
+    : data.status === "queued" ? "已进入投递队列" : "已交由宿主投递";
+  return {
+    forwardId: "",
+    requestId: data.requestId ?? "",
+    mode: kind === "to_peer" ? "sent_to_peer" : "sent_to_session",
+    ...(typeof data.targetSessionUid === "string" ? { targetSessionUid: data.targetSessionUid } : targetSessionUid ? { targetSessionUid } : {}),
+    deduplicated: data.deduplicated === true,
+    receiptMessage: message,
+  };
+}
+
+function buildHostDraftText(selectedText: string, sourceLabel: string, sourceSessionUid?: string, note?: string): string {
+  const quoted = selectedText.split(/\r?\n/).map((line) => (line.length > 0 ? `> ${line}` : ">")).join("\n");
+  const lines = [`> 转发自「${sourceLabel || "当前会话"}」：`, quoted];
+  if (note && note.trim()) lines.push(`> 附言：${note.trim()}`);
+  if (sourceSessionUid) lines.push(`查看来源：superfish://session/${encodeURIComponent(sourceSessionUid)}`);
+  return lines.join("\n");
 }
 
 export interface CrossToolCardInput {
@@ -138,12 +217,17 @@ export function ForwardDialog(props: ForwardDialogProps): ReactElement {
         await handleCopy(markdown);
         return;
       }
-      const result = await sample2PostJson<ForwardResult>(apiBase, "/forward", body);
+      // W4 M2 FE R2: to_peer / to_session(立即发送) go to the production delivery route that
+      // is wired with the real steeringDispatcher promptSession deliverPort.
+      const receiptData = await postW24ForwardDelivery(apiBase, body);
       if (requestIds.current !== ids) return;
+      const result = deliveryResultOf(receiptData, payload.kind, payload.targetSessionUid);
       setReceipt(result);
       props.onDone?.(result);
-    } catch {
-      if (requestIds.current === ids) setError("转发未成功，请再试一次");
+    } catch (error) {
+      if (requestIds.current === ids) {
+        setError(error instanceof ForwardDeliveryError ? error.message : "转发未成功，请再试一次");
+      }
     } finally {
       if (requestIds.current === ids) {
         busyRef.current = false;
@@ -172,6 +256,12 @@ export function ForwardDialog(props: ForwardDialogProps): ReactElement {
       setError("请先选择目标会话");
       return;
     }
+    if (!immediate) {
+      // W4 M2 FE R2 "放入目标输入框草稿": write the REAL host composer draft through the
+      // official conversation.input.requestDraftInitialization seam — no backend dead table.
+      void placeHostDraft();
+      return;
+    }
     const payload: Omit<ForwardRequest, "requestId"> = {
       kind: "to_session",
       targetSessionUid: targetSession.sessionUid,
@@ -179,11 +269,51 @@ export function ForwardDialog(props: ForwardDialogProps): ReactElement {
       note: note.trim(),
       sourceLabel: props.sourceLabel,
       ...(props.sourceSessionUid ? { sourceSessionUid: props.sourceSessionUid } : {}),
+      immediateSend: true,
     };
-    if (immediate) {
-      (payload as { immediateSend?: boolean }).immediateSend = true;
-    }
     void submit(payload);
+  };
+
+  const placeHostDraft = async (): Promise<void> => {
+    if (busyRef.current || !targetSession) return;
+    const hostSessionId = (targetSession as ForwardDialogPeer & { hostSessionId?: string }).hostSessionId;
+    const writer = props.hostDraftWriter ?? getActiveHostDraftWriter();
+    if (!hostSessionId || !writer) {
+      setError("当前宿主不支持直接写入其它会话草稿，请勾选「立即发送」把内容投递到目标会话队列");
+      return;
+    }
+    const ids = requestIds.current;
+    busyRef.current = true;
+    setBusy(true);
+    setError(null);
+    setReceipt(null);
+    try {
+      const text = buildHostDraftText(props.selectedText, props.sourceLabel, props.sourceSessionUid, note);
+      const outcome = await Promise.resolve(writer(hostSessionId, text));
+      if (requestIds.current !== ids) return;
+      if (!outcome.ok) {
+        setError(outcome.message || "未能写入目标会话草稿");
+        return;
+      }
+      const result: ForwardResult = {
+        forwardId: "",
+        requestId: "",
+        mode: "placed_in_draft",
+        draftText: text,
+        targetSessionUid: targetSession.sessionUid,
+        deduplicated: false,
+        receiptMessage: outcome.message || "已放入目标输入框草稿，由你确认后再发",
+      };
+      setReceipt(result);
+      props.onDone?.(result);
+    } catch {
+      if (requestIds.current === ids) setError("未能写入目标会话草稿，请稍后重试");
+    } finally {
+      if (requestIds.current === ids) {
+        busyRef.current = false;
+        setBusy(false);
+      }
+    }
   };
 
   const handleCopy = async (text: string): Promise<void> => {
@@ -247,6 +377,11 @@ export function ForwardDialog(props: ForwardDialogProps): ReactElement {
         <div data-testid="forward-selected-text" style={{ borderLeft: "3px solid #d1d5db", paddingLeft: 8, marginBottom: 8, whiteSpace: "pre-wrap" }}>
           {props.selectedText}
         </div>
+        {props.targetsNotice ? (
+          <div data-testid="forward-targets-notice" role="status" style={{ fontSize: 15, color: "#6b7280", marginBottom: 6 }}>
+            {props.targetsNotice}
+          </div>
+        ) : null}
 
         {tab === "peer" ? (
           <div data-testid="forward-pane-peer">
@@ -356,11 +491,10 @@ export function ForwardDialog(props: ForwardDialogProps): ReactElement {
             {receipt.deduplicated ? <div>（未重复发送）</div> : null}
             {receipt.mode === "placed_in_draft" ? (
               <div data-testid="forward-draft-preview">
-                <div>已放入目标输入框草稿，由你确认后再发</div>
                 <pre style={{ whiteSpace: "pre-wrap" }}>{receipt.draftText ?? ""}</pre>
               </div>
             ) : null}
-            {receipt.mode === "sent_to_session" ? (
+            {receipt.mode === "sent_to_session" && receipt.openSessionUrl ? (
               <a data-testid="forward-immediate-link" href={receipt.openSessionUrl || "#"}>
                 立即发送
               </a>

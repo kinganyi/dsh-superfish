@@ -15,6 +15,7 @@ import { SessionContextCardSlot } from "./SessionContextCardSlot.tsx";
 import { SelectionForwardSlot } from "./SelectionForwardSlot.tsx";
 import { AssistantMessageForwardAction, UserMessageForwardAction } from "./MessageForwardAction.tsx";
 import { registerNativeDeliverableActions } from "../forward/registerDeliverableActions.ts";
+import { createHostDraftWriter, getActiveHostDraftWriter, setActiveHostDraftWriter } from "../forward/hostDraftWriter.ts";
 import { registerOnboardingEntries } from "../onboarding/registerOnboarding.ts";
 import { registerSfInitCommand } from "../onboarding/registerSfInitCommand.ts";
 
@@ -35,16 +36,61 @@ interface SlotsLike {
 type Disposer = () => void;
 
 const activeByCtx = new WeakMap<object, Disposer>();
+const calledDisposers = new WeakSet<object>();
 
 function callDisposer(raw: unknown): Disposer | null {
   if (typeof raw !== "function") return null;
   return () => {
+    // Shared one-shot guard: the same underlying disposer may arrive via several collectors.
+    if (calledDisposers.has(raw as object)) return;
+    calledDisposers.add(raw as object);
     try {
       (raw as () => unknown)();
     } catch {
       /* a disposer must never throw */
     }
   };
+}
+
+/**
+ * W4 M2 FE O1-class leak guard: wrap the ctx handed to sub-registrars so every `slots.inject`
+ * / `slots.register` disposer they obtain is captured at the moment it is created — even when
+ * the sub-registrar throws halfway and never returns its local array (attemptSub then pushes
+ * the captured disposers live). The shared one-shot guard prevents double-disposal.
+ */
+function withLiveDisposerCollector(
+  ctx: object,
+  collect: (raw: unknown) => void,
+): unknown {
+  const slots = (ctx as { slots?: SlotsLike }).slots;
+  if (!slots || typeof slots !== "object") return ctx;
+  const wrappedSlots = new Proxy(slots as object, {
+    get(target, prop) {
+      const value = Reflect.get(target, prop, target);
+      if (prop === "inject" && typeof value === "function") {
+        return (name: string, factory: () => unknown) => {
+          const disposer = (value as (n: string, f: () => unknown) => unknown).call(target, name, factory);
+          collect(disposer);
+          return disposer;
+        };
+      }
+      if (prop === "register" && typeof value === "function") {
+        return (options: Record<string, unknown>, component: unknown) => {
+          const disposer = (value as (o: Record<string, unknown>, c: unknown) => unknown).call(target, options, component);
+          collect(disposer);
+          return disposer;
+        };
+      }
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  return new Proxy(ctx, {
+    get(target, prop) {
+      if (prop === "slots") return wrappedSlots;
+      const value = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
 }
 
 export function registerNativeSlots(ctx: unknown, options: RegisterNativeSlotsOptions = {}): () => void {
@@ -55,6 +101,32 @@ export function registerNativeSlots(ctx: unknown, options: RegisterNativeSlotsOp
 
   const disposers: Disposer[] = [];
   const slots = (ctx as { slots?: SlotsLike }).slots;
+  // Every sub-registrar runs against a collecting view. On a halfway throw its aggregate
+  // disposer never comes back, so the per-slot disposers already collected are pushed live.
+  const attemptSub = (run: (subCtx: unknown) => unknown): void => {
+    const collected: Disposer[] = [];
+    const subCtx = withLiveDisposerCollector(ctx as object, (raw) => {
+      const guarded = callDisposer(raw);
+      if (guarded) collected.push(guarded);
+    });
+    try {
+      const result = run(subCtx);
+      if (typeof result === "function") disposers.push(result as Disposer);
+      else for (const d of collected) disposers.push(d);
+    } catch {
+      for (const d of collected) disposers.push(d);
+    }
+  };
+
+  // W4 M2 FE R2: the real host composer draft writer is created from the live client ctx;
+  // components read it through the module-level accessor at submit time.
+  let hostDraftWriter: ReturnType<typeof createHostDraftWriter> = null;
+  try {
+    hostDraftWriter = createHostDraftWriter(ctx);
+    setActiveHostDraftWriter(hostDraftWriter);
+  } catch {
+    hostDraftWriter = null;
+  }
 
   const addSlot = (slotName: string, registerOptions: Record<string, unknown>, component: unknown): void => {
     if (!slots || typeof slots.inject !== "function") return;
@@ -115,20 +187,10 @@ export function registerNativeSlots(ctx: unknown, options: RegisterNativeSlotsOp
   }
 
   // 5. /sf-ingest safe subset: commandview key sf-ingest + commandUi sf-ingest + dock cards.
-  try {
-    const disposeOnboarding = registerOnboardingEntries(ctx, { apiBase: options.apiBase });
-    if (typeof disposeOnboarding === "function") disposers.push(disposeOnboarding);
-  } catch {
-    /* onboarding seats optional */
-  }
+  attemptSub((subCtx) => registerOnboardingEntries(subCtx as never, { apiBase: options.apiBase }));
 
   // 6. /sf-init command + its commandview key sf-init + wizard host.
-  try {
-    const disposeSfInit = registerSfInitCommand(ctx, { apiBase: options.apiBase });
-    if (typeof disposeSfInit === "function") disposers.push(disposeSfInit);
-  } catch {
-    /* sf-init seats optional */
-  }
+  attemptSub((subCtx) => registerSfInitCommand(subCtx as never, { apiBase: options.apiBase }));
 
   let disposed = false;
   const dispose: Disposer = () => {
@@ -142,6 +204,7 @@ export function registerNativeSlots(ctx: unknown, options: RegisterNativeSlotsOp
       }
     }
     disposers.length = 0;
+    if (getActiveHostDraftWriter() === hostDraftWriter) setActiveHostDraftWriter(null);
     activeByCtx.delete(key);
   };
   activeByCtx.set(key, dispose);

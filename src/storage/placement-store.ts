@@ -657,7 +657,220 @@ export function listRuntimeOptions(db: SqlDatabase): RuntimeOption[] {
   });
 }
 
+type N1ContextCardData = ContextCardData & { readonly projectId?: string; readonly unbound?: boolean };
+type N1ContextBotRow = BotRuntimeRow & { readonly hostSessionId?: string; readonly roleLabel?: string };
+
+const N1_CONTEXT_ROLE_LABELS: Record<string, string> = {
+  pm: "项目经理",
+  leader: "工作线负责人",
+  worker: "执行成员",
+};
+const N1_CONTEXT_EXECUTOR_LABELS: Record<string, string> = {
+  dsh: "DSH 原生",
+  codex: "Codex",
+  claude: "Claude Code",
+  custom: "自定义",
+};
+
+function n1Text(value: unknown): string {
+  return value === null || value === undefined ? "" : String(value);
+}
+
+/** Build one BotRuntimeRow from the real N1 session binding (sf_sessions + sf_bots + exec config). */
+function makeN1ContextBotRow(
+  db: SqlDatabase,
+  projectId: string,
+  input: { botId: string; name: string; sessionUid: string; hostSessionId?: string; role?: string },
+): N1ContextBotRow {
+  let deviceLabel = "当前设备";
+  let agentLabel = "DSH 原生";
+  let modelLabel = "默认模型";
+  try {
+    const cfg = db
+      .prepare(`SELECT device_id, executor_kind, executor_model FROM sf_n1_session_exec_config WHERE project_id = ? AND session_uid = ?`)
+      .get(projectId, input.sessionUid) as Record<string, unknown> | undefined;
+    if (cfg) {
+      if (cfg.device_id) deviceLabel = String(cfg.device_id);
+      const kind = String(cfg.executor_kind ?? "dsh");
+      agentLabel = N1_CONTEXT_EXECUTOR_LABELS[kind] ?? kind;
+      if (cfg.executor_model) modelLabel = String(cfg.executor_model);
+    }
+  } catch {
+    /* old test databases may not have the optional exec-config table */
+  }
+  return {
+    botId: input.botId,
+    name: input.name,
+    sessionUid: input.sessionUid,
+    deviceLabel,
+    agentLabel,
+    modelLabel,
+    status: "idle",
+    currentTaskText: "",
+    runtimeSource: "inherited",
+    runtimeSourceLabel: "继承自会话设置",
+    locationHint: "",
+    ...(input.hostSessionId ? { hostSessionId: input.hostSessionId } : {}),
+    ...(input.role ? { roleLabel: N1_CONTEXT_ROLE_LABELS[input.role] ?? input.role } : {}),
+  };
+}
+
+/**
+ * W4 M2 FE O2: build the context card from the real N1 binding tables first.
+ * N1 truth is `sf_sessions` + `sf_project_memberships` + `sf_bots` (+ `sf_streams`).
+ * A host session that exists but belongs to no project gets an explicit `unbound` marker
+ * (200 with empty project fields) instead of a 404 crash.
+ */
+function getN1ContextCard(db: SqlDatabase, sessionUid: string): N1ContextCardData | null {
+  let session: Record<string, unknown> | undefined;
+  try {
+    session = db
+      .prepare(`SELECT session_uid, session_id, project_id, stream_id, bot_id, title, status FROM sf_sessions WHERE session_uid = ? AND host = 'dsh'`)
+      .get(sessionUid) as Record<string, unknown> | undefined;
+  } catch {
+    return null;
+  }
+  if (!session) return null;
+  const sessionAny = session as Record<string, unknown>;
+
+  let seat: Record<string, unknown> | undefined;
+  try {
+    seat = db
+      .prepare(`SELECT membership_id, project_id, stream_id, bot_id, role, session_uid FROM sf_project_memberships WHERE session_uid = ? AND status = 'active' ORDER BY created_at ASC, membership_id ASC LIMIT 1`)
+      .get(sessionUid) as Record<string, unknown> | undefined;
+  } catch {
+    seat = undefined;
+  }
+  const projectId = n1Text(seat?.project_id ?? sessionAny.project_id);
+  const sessionTitle = n1Text(sessionAny.title) || n1Text(sessionAny.session_id);
+  if (!projectId) {
+    let botName = n1Text(sessionAny.bot_id);
+    try {
+      const b = db.prepare(`SELECT name FROM sf_bots WHERE bot_id = ?`).get(n1Text(sessionAny.bot_id)) as Record<string, unknown> | undefined;
+      if (b?.name) botName = String(b.name);
+    } catch {
+      /* sf_bots may be absent in minimal fixtures */
+    }
+    return {
+      projectKey: "",
+      projectName: "",
+      streamId: "",
+      streamName: "",
+      bot: makeN1ContextBotRow(db, "", { botId: n1Text(sessionAny.bot_id), name: botName, sessionUid }),
+      peers: [],
+      bots: [],
+      availableTargets: [],
+      availableStreams: [],
+      sessionTitle,
+      sessionRole: "",
+      unbound: true,
+    } as unknown as N1ContextCardData;
+  }
+
+  let project: Record<string, unknown> | undefined;
+  try {
+    project = db.prepare(`SELECT project_id, key, name FROM sf_projects WHERE project_id = ?`).get(projectId) as Record<string, unknown> | undefined;
+  } catch {
+    project = undefined;
+  }
+  if (!project) return null;
+
+  const streamId = n1Text(seat?.stream_id ?? sessionAny.stream_id);
+  let streamName = "";
+  const streamRows = (() => {
+    try {
+      return db.prepare(`SELECT stream_id, name FROM sf_streams WHERE project_id = ? AND status = 'active' ORDER BY created_at ASC, stream_id ASC`).all(projectId) as Array<Record<string, unknown>>;
+    } catch {
+      return [] as Array<Record<string, unknown>>;
+    }
+  })();
+  for (const row of streamRows) {
+    if (String(row.stream_id) === streamId) streamName = n1Text(row.name);
+  }
+  const availableStreams: ContextStreamOption[] = streamRows.map((row) => ({
+    streamId: String(row.stream_id),
+    streamName: n1Text(row.name),
+  }));
+
+  const botId = n1Text(seat?.bot_id ?? sessionAny.bot_id);
+  let botName = botId;
+  try {
+    const b = db.prepare(`SELECT name FROM sf_bots WHERE bot_id = ?`).get(botId) as Record<string, unknown> | undefined;
+    if (b?.name) botName = String(b.name);
+  } catch {
+    /* names fall back to botId */
+  }
+  const bot = makeN1ContextBotRow(db, projectId, {
+    botId,
+    name: botName,
+    sessionUid,
+    hostSessionId: n1Text(sessionAny.session_id),
+    role: n1Text(seat?.role),
+  });
+
+  const seatRows = (() => {
+    try {
+      return db
+        .prepare(
+          `SELECT m.membership_id, m.bot_id, m.role, m.session_uid, m.stream_id,
+                  b.name AS bot_name, s.session_id AS host_session_id
+             FROM sf_project_memberships m
+             LEFT JOIN sf_bots b ON b.bot_id = m.bot_id
+             LEFT JOIN sf_sessions s ON s.session_uid = m.session_uid
+            WHERE m.project_id = ? AND m.status = 'active'
+            ORDER BY m.role ASC, m.bot_id ASC`,
+        )
+        .all(projectId) as Array<Record<string, unknown>>;
+    } catch {
+      return [] as Array<Record<string, unknown>>;
+    }
+  })();
+  const selfMembership = n1Text(seat?.membership_id);
+  const peers: N1ContextBotRow[] = seatRows
+    .filter((row) => n1Text(row.membership_id) !== selfMembership && n1Text(row.session_uid) !== sessionUid)
+    .map((row) =>
+      makeN1ContextBotRow(db, projectId, {
+        botId: n1Text(row.bot_id),
+        name: n1Text(row.bot_name) || n1Text(row.bot_id),
+        sessionUid: n1Text(row.session_uid),
+        hostSessionId: n1Text(row.host_session_id),
+        role: n1Text(row.role),
+      }),
+    );
+
+  return {
+    projectKey: n1Text(project.key),
+    projectName: n1Text(project.name),
+    streamId,
+    streamName,
+    bot,
+    peers,
+    bots: [bot, ...peers],
+    availableTargets: [],
+    availableStreams,
+    sessionTitle,
+    sessionRole: N1_CONTEXT_ROLE_LABELS[n1Text(seat?.role)] ?? n1Text(seat?.role),
+    projectId,
+  } as unknown as N1ContextCardData;
+}
+
+/** Resolve a DSH host sessionId (`sf_sessions.session_id`) to the internal session_uid. */
+export function resolveContextCardSessionUid(db: SqlDatabase, hostSessionId: string): string | null {
+  const raw = String(hostSessionId ?? "").trim();
+  if (!raw) return null;
+  try {
+    const row = db.prepare(`SELECT session_uid FROM sf_sessions WHERE session_id = ? ORDER BY session_uid LIMIT 1`).get(raw) as Record<string, unknown> | undefined;
+    return row ? String(row.session_uid) : null;
+  } catch {
+    return null;
+  }
+}
+
 export function getContextCard(db: SqlDatabase, sessionUid: string): ContextCardData | null {
+  // W4 M2 FE O2: N1 formal project binding is the primary source; the sample-2 demo projection is
+  // only a fallback for its own seeded fixtures.
+  const n1Card = getN1ContextCard(db, sessionUid);
+  if (n1Card) return n1Card;
   const session = db.prepare(`SELECT * FROM sf_s2_session_streams WHERE session_uid = ?`).get(sessionUid);
   if (!session) return null;
   const bot = readBotRuntimeBySession(db, sessionUid);

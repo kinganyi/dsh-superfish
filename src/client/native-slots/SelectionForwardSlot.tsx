@@ -8,7 +8,7 @@
 import { useRef, useState, type ReactElement } from "react";
 import { ForwardDialog } from "../forward/ForwardDialog.tsx";
 import type { ForwardResult } from "../surface-dsh/sample2-types.ts";
-import { useForwardTargets } from "./useForwardTargets.ts";
+import { forwardTargetsNotice, useForwardTargets } from "./useForwardTargets.ts";
 
 export interface SelectionForwardSlotProps {
   readonly readText?: () => string | null;
@@ -18,8 +18,6 @@ export interface SelectionForwardSlotProps {
   readonly apiBase?: string;
   readonly className?: string;
 }
-
-const PREVIEW_LIMIT = 48;
 
 function readSelectedText(readText: (() => string | null) | undefined): string {
   try {
@@ -46,7 +44,9 @@ export function SelectionForwardSlot(props: SelectionForwardSlotProps): ReactEle
     );
   }
 
-  const preview = text.length > PREVIEW_LIMIT ? `${text.slice(0, PREVIEW_LIMIT)}…` : text;
+  // Y3: the host selection capsule is a compact secondary action seat — show only the size,
+  // never a 48-character preview that squeezes the capsule; the full text lives in the dialog.
+  const preview = `已选 ${text.length} 字`;
 
   const cleanupSelection = (): void => {
     if (cleaned.current) return;
@@ -64,6 +64,7 @@ export function SelectionForwardSlot(props: SelectionForwardSlotProps): ReactEle
   };
 
   const handleDone = (_result: ForwardResult): void => {
+    setOpen(false);
     cleanupSelection();
   };
 
@@ -76,6 +77,7 @@ export function SelectionForwardSlot(props: SelectionForwardSlotProps): ReactEle
         type="button"
         data-testid="selection-forward-slot-button"
         onClick={() => setOpen(true)}
+        onPointerDown={(e) => e.preventDefault()}
         style={{ fontSize: 15, padding: "2px 8px", marginLeft: 4 }}
       >
         转发这段
@@ -87,6 +89,7 @@ export function SelectionForwardSlot(props: SelectionForwardSlotProps): ReactEle
         sourceSessionUid={targets.sessionUid ?? undefined}
         apiBase={props.apiBase}
         peers={targets.peers}
+        targetsNotice={forwardTargetsNotice(targets)}
         onClose={() => {
           setOpen(false);
           cleanupSelection();
