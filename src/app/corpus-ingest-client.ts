@@ -203,6 +203,65 @@ function extractTurnsAndDegraded(batch: CorpusIngestBatchInput): {
   };
 }
 
+function itemSessionKeys(item: QueuedBatchItem): Set<string> {
+  const keys = new Set<string>();
+  for (const turn of item.turns) {
+    const h = typeof turn.session?.host === "string" ? turn.session.host.trim() : "";
+    const s = typeof turn.session?.sessionId === "string" ? turn.session.sessionId.trim() : "";
+    if (h && s) keys.add(`${h}\u0000${s}`);
+    for (const seg of turn.segments ?? []) {
+      const sh = typeof (seg as { host?: unknown }).host === "string" ? String((seg as { host?: unknown }).host).trim() : "";
+      const ss = typeof (seg as { sessionId?: unknown }).sessionId === "string" ? String((seg as { sessionId?: unknown }).sessionId).trim() : "";
+      if (sh && ss) keys.add(`${sh}\u0000${ss}`);
+    }
+  }
+  return keys;
+}
+
+/**
+ * W4 R6: split the one aggregate ingest_batch result into per-caller results. Without this,
+ * every queued caller saw the merged totals and every other caller's error lines.
+ */
+function scopedIngestResult(
+  result: CorpusIngestBatchResult,
+  item: QueuedBatchItem,
+  itemCount: number,
+): CorpusIngestBatchResult {
+  if (result.perSession === undefined) {
+    if (itemCount === 1) return result;
+    // A legacy worker without per-session stats cannot attribute the aggregate safely:
+    // withhold totals and errors instead of fanning another caller's data to this item.
+    return {
+      accepted: 0,
+      inserted: 0,
+      updated: 0,
+      deduplicated: 0,
+      redactedSegments: 0,
+      tombstonedSkipped: 0,
+      sessionsUpserted: 0,
+      received: 0,
+      rejectedCount: 0,
+      perSession: [],
+      errors: ["RESULT_SCOPING_UNAVAILABLE: per-session totals unavailable for a shared micro-batch"],
+    };
+  }
+  const keys = itemSessionKeys(item);
+  const matched = result.perSession.filter((s) => keys.has(`${s.host}\u0000${s.sessionId}`));
+  return {
+    accepted: matched.reduce((n, s) => n + s.accepted, 0),
+    inserted: matched.reduce((n, s) => n + s.inserted, 0),
+    updated: matched.reduce((n, s) => n + s.updated, 0),
+    deduplicated: matched.reduce((n, s) => n + s.deduplicated, 0),
+    redactedSegments: matched.reduce((n, s) => n + s.redactedSegments, 0),
+    tombstonedSkipped: matched.reduce((n, s) => n + s.tombstonedSkipped, 0),
+    sessionsUpserted: matched.length,
+    received: matched.reduce((n, s) => n + s.received, 0),
+    rejectedCount: matched.reduce((n, s) => n + s.rejectedCount, 0),
+    perSession: matched,
+    errors: matched.flatMap((s) => s.errors),
+  };
+}
+
 function resolveDefaultWorkerScriptPath(explicitPath?: string): string | null {
   if (explicitPath && explicitPath.trim().length > 0) {
     const abs = resolve(explicitPath.trim());
@@ -1098,7 +1157,7 @@ export class CorpusIngestClient {
         this.quiescing,
       );
       for (const item of items) {
-        item.resolve(result);
+        item.resolve(scopedIngestResult(result, item, items.length));
       }
     } catch (err) {
       const error = err instanceof Error ? err : new Error(String(err));

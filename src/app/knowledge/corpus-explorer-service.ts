@@ -58,7 +58,7 @@ export class CorpusExplorerService {
     } catch { return 0; }
   }
 
-  async getCorpusFacets(input: N1CorpusQuery = {}): Promise<N1CorpusFacets> {
+  async getCorpusFacets(input: N1CorpusQuery = {}): Promise<N1CorpusFacets & { degradedLegacySchema?: boolean }> {
     const reads = this.reads();
     const filter = normalizeFilters({ includeCold: input.includeCold, includeAnalyst: input.includeAnalyst,
       includeSubagents: input.includeSubagents });
@@ -66,10 +66,12 @@ export class CorpusExplorerService {
     const byFilter = cache.get(this.control!) ?? new Map<string, { at: number; data: N1CorpusFacets }>();
     const prev = byFilter.get(key);
     if (prev && Date.now() - prev.at < 1000) return prev.data;
-    const data: N1CorpusFacets = { projects: [], bots: [], hosts: [], volumes: [], warnings: [] };
+    const data: N1CorpusFacets & { degradedLegacySchema?: boolean } = { projects: [], bots: [], hosts: [], volumes: [], warnings: [] };
     const hosts = new Map<string, number>();
-    await reads.each(filter.includeCold, data.warnings, (db, id) => {
-      const counts = corpusHostCounts(db, id, filter);
+    let degradedLegacySchema = false;
+    await reads.each(filter.includeCold, data.warnings, (db, id, schema) => {
+      if (schema?.legacySchema) degradedLegacySchema = true;
+      const counts = corpusHostCounts(db, id, filter, schema?.legacySchema === true);
       if (id === 'hot') {
         const options = (sql: string) => db.prepare(sql).all().map(r => ({ id: String(r.id), name: readCorpusTextSafe(String(r.name)) }));
         data.projects = options('SELECT project_id AS id,name FROM control.sf_projects ORDER BY name');
@@ -85,27 +87,30 @@ export class CorpusExplorerService {
       } as N1CorpusFacets['volumes'][number] & { availability: string });
     });
     data.hosts = Array.from(hosts, ([host, count]) => ({ host, count }));
+    if (degradedLegacySchema) data.degradedLegacySchema = true;
     if (byFilter.size >= 8) byFilter.clear();
     byFilter.set(key, { at: Date.now(), data }); cache.set(this.control!, byFilter);
     return data;
   }
 
-  async listCorpusSessions(input: N1CorpusQuery = {}): Promise<N1CorpusPage<N1CorpusSession>> {
+  async listCorpusSessions(input: N1CorpusQuery = {}): Promise<N1CorpusPage<N1CorpusSession> & { degradedLegacySchema?: boolean }> {
     const filter = normalizeFilters(input), key = cursor(input.cursor, 'list'), limit = pageSize(input.limit);
     const items: N1CorpusSession[] = [], warnings: string[] = [];
-    await this.reads().each(filter.includeCold, warnings, async (db, id) => {
+    let degradedLegacySchema = false;
+    await this.reads().each(filter.includeCold, warnings, async (db, id, schema) => {
+      if (schema?.legacySchema) degradedLegacySchema = true;
       if (id === 'hot') checkVerdict(db, filter.verdict);
-      for (const row of corpusSessionPage(db, id, filter, key, limit + 1)) {
+      for (const row of corpusSessionPage(db, id, filter, key, limit + 1, schema?.legacySchema === true)) {
         items.push((await this.resolveSessionProject(session(row, id), id)).session);
       }
       items.sort(order).splice(limit + 1);
     });
     const last = items[limit - 1];
     const nextCursor = items.length > limit && last ? encode([last.lastEventAt, last.host, last.sessionId, last.volumeId]) : null;
-    return { items: items.slice(0, limit), nextCursor, warnings };
+    return { items: items.slice(0, limit), nextCursor, warnings, ...(degradedLegacySchema ? { degradedLegacySchema: true } : {}) };
   }
 
-  async searchCorpus(input: N1CorpusQuery & { q: string }): Promise<N1CorpusPage<N1CorpusGroup>> {
+  async searchCorpus(input: N1CorpusQuery & { q: string }): Promise<N1CorpusPage<N1CorpusGroup> & { degradedLegacySchema?: boolean }> {
     const q = required(input.q, '搜索词'), filter = normalizeFilters(input), limit = pageSize(input.limit);
     const asked = Number((input as N1CorpusQuery & { searchScanLimit?: unknown }).searchScanLimit);
     const scanLimit = Number.isSafeInteger(asked) && asked > 0 ? Math.min(asked, CORPUS_SEARCH_SCAN_MAX) : CORPUS_SEARCH_SCAN_MAX;
@@ -114,11 +119,13 @@ export class CorpusExplorerService {
     if (plan.empty) bad('请填写有效的搜索词');
     const key = cursor(input.cursor, 'search'), warnings: string[] = [];
     const groups: N1CorpusGroup[] = [];
-    await this.reads().each(filter.includeCold, warnings, async (db, id) => {
+    let degradedLegacySchema = false;
+    await this.reads().each(filter.includeCold, warnings, async (db, id, schema) => {
+      if (schema?.legacySchema) degradedLegacySchema = true;
       if (id === 'hot') checkVerdict(db, filter.verdict);
       let page: Awaited<ReturnType<typeof searchCascadePage>>;
       try {
-        page = await searchCascadePage(db, id, filter, q, key, limit + 1, { maxScan: scanLimit });
+        page = await searchCascadePage(db, id, filter, q, key, limit + 1, { maxScan: scanLimit }, schema?.legacySchema === true);
       } catch (error) {
         if (error instanceof CorpusSearchScanLimitError) {
           throw new N1KnowledgeError('CORPUS_SEARCH_SCAN_LIMIT', '搜索范围过大，已停止扫描；请缩小搜索词或增加筛选条件后重试', 422);
@@ -134,14 +141,20 @@ export class CorpusExplorerService {
     });
     const last = groups[limit - 1]?.hits[0];
     const nextCursor = groups.length > limit && last ? encode([last.segmentId, last.volumeId]) : null;
-    return { items: groups.slice(0, limit), nextCursor, warnings };
+    return { items: groups.slice(0, limit), nextCursor, warnings, ...(degradedLegacySchema ? { degradedLegacySchema: true } : {}) };
   }
 
   async getCorpusTranscript(input: N1CorpusWindow) {
-    const t = await transcript(this.reads(), input);
-    return { ...t, session: (await this.resolveSessionProject(t.session, input.volumeId ?? 'hot')).session };
+    const reads = this.reads();
+    const t = await transcript(reads, input);
+    const out = { ...t, session: (await this.resolveSessionProject(t.session, input.volumeId ?? 'hot')).session };
+    return reads.sawLegacySchema ? { ...out, degradedLegacySchema: true } : out;
   }
-  async getCorpusSegment(input: N1CorpusSegmentRef) { return (await segmentDetail(this.reads(), input)).segment; }
+  async getCorpusSegment(input: N1CorpusSegmentRef) {
+    const reads = this.reads();
+    const seg = (await segmentDetail(reads, input)).segment;
+    return reads.sawLegacySchema ? { ...seg, degradedLegacySchema: true } : seg;
+  }
 
   async excerptCorpusToMemory(input: N1CorpusExcerpt) {
     const detail = await segmentDetail(this.reads(), input);

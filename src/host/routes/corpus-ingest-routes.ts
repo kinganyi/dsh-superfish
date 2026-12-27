@@ -83,6 +83,8 @@ export async function tryHandleCorpusIngestRoutes(rctx: RouteContext): Promise<b
       return true;
     }
 
+    const rawSegmentCount = Math.min(Array.isArray(b.segments) ? b.segments.length : 0, 200);
+    const invalidOccurredAt: string[] = [];
     const segments = normalizeProtocolCorpusSegments(b.segments, {
       host,
       sessionId,
@@ -91,12 +93,23 @@ export async function tryHandleCorpusIngestRoutes(rctx: RouteContext): Promise<b
       maxItems: 200,
       allowReasoning: true,
       preservePart: true,
+      onInvalidOccurredAt: (info) => { invalidOccurredAt.push(`segment #${String(info.index)}: ${info.reasonCode}`); },
     });
+    const normalizedRejected = Math.max(0, rawSegmentCount - segments.length);
+    const preErrors = normalizedRejected > invalidOccurredAt.length
+      ? [...invalidOccurredAt, `INVALID_SEGMENT: ${String(normalizedRejected - invalidOccurredAt.length)} segment(s) failed protocol validation`]
+      : [...invalidOccurredAt];
     if (segments.length === 0) {
-      rctx.sendJson(400, false, null, {
-        code: "EMPTY_SEGMENTS",
-        message: "请至少提供一条有效内容",
-      });
+      if (rawSegmentCount > 0) {
+        rctx.sendJson(400, false, {
+          received: rawSegmentCount, accepted: 0, rejectedCount: rawSegmentCount, errors: preErrors,
+        }, { code: "ALL_SEGMENTS_REJECTED", message: "全部片段因校验失败被拒绝，未写入语料" });
+      } else {
+        rctx.sendJson(400, false, null, {
+          code: "EMPTY_SEGMENTS",
+          message: "请至少提供一条有效内容",
+        });
+      }
       return true;
     }
 
@@ -142,6 +155,8 @@ export async function tryHandleCorpusIngestRoutes(rctx: RouteContext): Promise<b
     });
     await deps.corpusIngestClient.flushNow();
     const ingestRes = await ingestPromise;
+    const totalRejected = normalizedRejected + Number(ingestRes.rejectedCount ?? 0);
+    const totalErrors = [...preErrors, ...ingestRes.errors];
     deps.engine.recordCorpusAccess({
       actorKind,
       actorId,
@@ -151,9 +166,22 @@ export async function tryHandleCorpusIngestRoutes(rctx: RouteContext): Promise<b
       targetRef: `${host}:${sessionId}`,
       privacyTier,
       decision: "allow",
-      reason: `http_ingest(accepted=${String(ingestRes.accepted)},inserted=${String(ingestRes.inserted)})`,
+      reason: `http_ingest(received=${String(rawSegmentCount)},accepted=${String(ingestRes.accepted)},rejected=${String(totalRejected)},inserted=${String(ingestRes.inserted)})`,
     });
-    rctx.sendJson(201, true, ingestRes, null);
+    if (ingestRes.accepted === 0 && totalRejected > 0) {
+      rctx.sendJson(400, false, {
+        received: rawSegmentCount, accepted: 0, rejectedCount: totalRejected, errors: totalErrors,
+      }, { code: "ALL_SEGMENTS_REJECTED", message: "全部片段因校验失败被拒绝，未写入语料" });
+      return true;
+    }
+    rctx.sendJson(201, true, {
+      ...ingestRes,
+      received: rawSegmentCount,
+      accepted: ingestRes.accepted,
+      rejectedCount: totalRejected,
+      errors: totalErrors,
+      ...(totalRejected > 0 ? { partial: true } : {}),
+    }, null);
     return true;
   }
 
@@ -288,6 +316,7 @@ export async function tryHandleCorpusIngestRoutes(rctx: RouteContext): Promise<b
     });
     await deps.corpusIngestClient.flushNow();
     const ingestRes = await ingestPromise;
+    const imRejected = Number(ingestRes.rejectedCount ?? 0);
     deps.engine.recordCorpusAccess({
       actorKind,
       actorId,
@@ -297,9 +326,20 @@ export async function tryHandleCorpusIngestRoutes(rctx: RouteContext): Promise<b
       targetRef: `${host}:${externalThreadId}`,
       privacyTier,
       decision: "allow",
-      reason: `im_webhook(${channel},inserted=${String(ingestRes.inserted)})`,
+      reason: `im_webhook(${channel},accepted=${String(ingestRes.accepted)},rejected=${String(imRejected)},inserted=${String(ingestRes.inserted)})`,
     });
-    rctx.sendJson(201, true, { channel, host, externalThreadId, ...ingestRes }, null);
+    if (ingestRes.accepted === 0 && imRejected > 0) {
+      rctx.sendJson(400, false, {
+        received: 1, accepted: 0, rejectedCount: imRejected, errors: ingestRes.errors,
+      }, { code: "ALL_SEGMENTS_REJECTED", message: "片段因校验失败被拒绝，未写入语料" });
+      return true;
+    }
+    rctx.sendJson(201, true, {
+      channel, host, externalThreadId, ...ingestRes,
+      received: 1, accepted: ingestRes.accepted, rejectedCount: imRejected,
+      errors: ingestRes.errors,
+      ...(imRejected > 0 ? { partial: true } : {}),
+    }, null);
     return true;
   }
 

@@ -153,6 +153,24 @@ export interface CorpusIngestTurnInput {
   readonly ingestMode?: CorpusIngestMode;
 }
 
+export interface CorpusIngestSessionStat {
+  readonly host: string;
+  readonly sessionId: string;
+  /** 本批进入逐段校验的段数（不含整会话 tombstone 跳过）。 */
+  readonly received: number;
+  /** 通过校验并接受入库的段数（含 inserted / updated / deduplicated）。 */
+  readonly accepted: number;
+  readonly inserted: number;
+  readonly updated: number;
+  readonly deduplicated: number;
+  readonly redactedSegments: number;
+  readonly tombstonedSkipped: number;
+  /** 因校验失败被拒绝的段数。 */
+  readonly rejectedCount: number;
+  /** 本会话自己的去原文拒绝原因（不与其他会话混用）。 */
+  readonly errors: readonly string[];
+}
+
 export interface CorpusIngestBatchResult {
   readonly accepted: number;
   readonly inserted: number;
@@ -162,6 +180,12 @@ export interface CorpusIngestBatchResult {
   readonly tombstonedSkipped: number;
   readonly sessionsUpserted: number;
   readonly errors: readonly string[];
+  /** W4 复审 R6/O7 修复：本批进入逐段校验的段数，恒等于 accepted + rejectedCount。 */
+  readonly received?: number;
+  /** W4 复审 R6/O7 修复：因校验失败被拒绝的段数。 */
+  readonly rejectedCount?: number;
+  /** W4 复审 R6/O7 修复：按 (host, sessionId) 精确拆分的分项计数与去原文拒绝明细（仅用于微批结果隔离，不含原始输入）。 */
+  readonly perSession?: readonly CorpusIngestSessionStat[];
 }
 
 // ── Storage, Volume, Adapter & Backfill Views ────────────────────────────────
