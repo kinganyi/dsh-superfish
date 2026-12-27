@@ -83,15 +83,25 @@ export class N1OutcomeStore {
       goalVersion: goal ? Number(goal.version) : null };
   }
 
-  /** Artifact bookmarks are projected by ProjectOutcomesService. Never select sealed or credential metadata. */
-  resources(id: string): N1ProjectResourceItem[] {
-    return this.db.prepare(`SELECT i.id,i.kind,json_extract(i.metadata,'$.title') AS title,
-        json_extract(i.metadata,'$.location') AS location,json_extract(i.metadata,'$.note') AS note
+  /**
+   * Artifact bookmarks are projected by ProjectOutcomesService. Never select sealed or credential metadata.
+   * G5a-Y8: the list default is the live library only (`state = active`). Callers that need history
+   * must ask explicitly with `includeArchived: true` or `state: 'archived'`; every row carries its state.
+   */
+  resources(id: string, options: { includeArchived?: boolean; state?: string } = {}): Array<N1ProjectResourceItem & { state: string }> {
+    const wanted = typeof options.state === 'string' && options.state.trim() ? options.state.trim() : null;
+    const stateFilter = wanted !== null ? `AND coalesce(json_extract(i.metadata,'$.state'),'active')=?`
+      : options.includeArchived === true ? '' : `AND coalesce(json_extract(i.metadata,'$.state'),'active')='active'`;
+    const stmt = this.db.prepare(`SELECT i.id,i.kind,json_extract(i.metadata,'$.title') AS title,
+        json_extract(i.metadata,'$.location') AS location,json_extract(i.metadata,'$.note') AS note,
+        coalesce(json_extract(i.metadata,'$.state'),'active') AS state
       FROM sf_library_items i JOIN sf_library_projects p ON p.item_id=i.id
       WHERE p.project_id=? AND i.kind IN ('machine','workspace','dependency','document','service','note')
-        AND coalesce(json_extract(i.metadata,'$.kind'), i.kind)=i.kind ORDER BY i.id`).all(id)
-      .map(r => ({ id: String(r.id), kind: String(r.kind), title: readCorpusTextSafe(String(r.title ?? r.id)),
-        location: readCorpusTextSafe(String(r.location ?? '')), note: readCorpusTextSafe(String(r.note ?? '')) }));
+        AND coalesce(json_extract(i.metadata,'$.kind'), i.kind)=i.kind ${stateFilter} ORDER BY i.id`);
+    const rows = wanted !== null ? stmt.all(id, wanted) : stmt.all(id);
+    return rows.map(r => ({ id: String(r.id), kind: String(r.kind), title: readCorpusTextSafe(String(r.title ?? r.id)),
+      location: readCorpusTextSafe(String(r.location ?? '')), note: readCorpusTextSafe(String(r.note ?? '')),
+      state: String(r.state ?? 'active') }));
   }
 
   botOptions(): N1BotOption[] {
