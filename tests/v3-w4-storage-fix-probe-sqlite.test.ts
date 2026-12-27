@@ -91,7 +91,9 @@ describe("I · sqlite-engine openSqlite：busy_timeout 先于 journal_mode=WAL",
         expect(String(Object.values(mode)[0]).toLowerCase()).toBe("wal");
       } finally { db.close(); }
     }
-    expect(cleanRounds, `cleanRounds=${cleanRounds} totalFailures=${totalFailures}`).toBeGreaterThan(0);
-    expect(totalFailures, `totalFailures=${totalFailures}/240`).toBeLessThan(60);
+    expect(cleanRounds, `cleanRounds=${cleanRounds} totalFailures=${totalFailures}`).toBe(20);
+    // Deterministic root-cause gate: WAL transition lock contention is handled by bounded retry
+    // in openSqlite, so all 240 concurrent first-opens must succeed (zero probabilistic allowance).
+    expect(totalFailures, `totalFailures=${totalFailures}/240`).toBe(0);
   }, 120_000);
 });

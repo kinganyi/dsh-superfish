@@ -336,9 +336,28 @@ export function openSqlite(dbPath: string, options: OpenSqliteOptions = {}): Sql
   if (readOnly) {
     db.exec(`PRAGMA busy_timeout = ${String(busyMs)};`);
   } else {
+    db.exec(`PRAGMA busy_timeout = ${String(busyMs)};`);
+    // SQLite WAL mode transition / -shm recovery locks can return SQLITE_BUSY ("database is
+    // locked") immediately WITHOUT invoking the busy handler, even with busy_timeout set first.
+    // Retry only that specific lock contention with a bounded time budget (<= busyMs) and staggered
+    // OS-level sleeps so concurrent first-open connections converge instead of failing fast.
+    const deadline = Date.now() + busyMs;
+    const sleepCell = new Int32Array(new SharedArrayBuffer(4));
+    let attempt = 0;
+    for (;;) {
+      try {
+        db.exec("PRAGMA journal_mode = WAL;");
+        break;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        const isLockBusy = /database is locked|database table is locked/i.test(msg);
+        if (!isLockBusy || Date.now() >= deadline) throw err;
+        attempt += 1;
+        const sleepMs = Math.min(50, 5 + ((attempt * 13) % 23));
+        Atomics.wait(sleepCell, 0, 0, sleepMs);
+      }
+    }
     db.exec(`
-      PRAGMA busy_timeout = ${String(busyMs)};
-      PRAGMA journal_mode = WAL;
       PRAGMA synchronous = NORMAL;
       PRAGMA foreign_keys = ON;
       PRAGMA recursive_triggers = ON;
