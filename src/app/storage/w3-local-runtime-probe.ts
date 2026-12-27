@@ -4,8 +4,9 @@
  * 只在用户点击「探测本机运行环境」时调用；通过短超时的 `--version` 子进程读取真实版本，
  * 找不到的项如实返回 available=false（界面显示「未检测到」），绝不填假版本号。
  * 探测只读：不安装、不修改 PATH、不写任何配置。
+ * 子进程探测全部异步（spawn，不阻塞宿主事件循环），并发上限 3。
  */
-import { spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { accessSync, constants, statSync } from "node:fs";
 import { delimiter, isAbsolute, join } from "node:path";
 
@@ -37,8 +38,10 @@ export interface LocalRuntimeProbeResult {
 export interface LocalRuntimeProbeOptions {
   readonly now?: () => Date;
   readonly timeoutMs?: number;
-  /** Test hook: switch off real child process probing. */
-  readonly probe?: (command: string, args: readonly string[]) => { ok: boolean; output: string };
+  /** Test hook: switch off real child process probing (sync or async). */
+  readonly probe?: (command: string, args: readonly string[]) =>
+    | { ok: boolean; output: string }
+    | Promise<{ ok: boolean; output: string }>;
 }
 
 function isExecutableFile(file: string): boolean {
@@ -72,40 +75,70 @@ export function findExecutableOnPath(command: string): string | null {
   return null;
 }
 
-function defaultProbe(command: string, args: readonly string[]): { ok: boolean; output: string } {
-  try {
-    const result = spawnSync(command, args as string[], {
-      timeout: 1500,
-      windowsHide: true,
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    const output = `${result.stdout ?? ""}${result.stderr ?? ""}`.trim().split(/\r?\n/)[0] ?? "";
-    return { ok: result.status === 0 || output.length > 0, output: output.slice(0, 200) };
-  } catch {
-    return { ok: false, output: "" };
-  }
+/**
+ * Non-blocking child probe with a hard timeout kill. `ok` is true ONLY when the process
+ * actually exited with code 0 and there was no spawn error — stderr text is never success.
+ */
+export function defaultProbe(
+  command: string,
+  args: readonly string[],
+  timeoutMs = 1500,
+): Promise<{ ok: boolean; output: string }> {
+  return new Promise((resolve) => {
+    let settled = false;
+    let timer: NodeJS.Timeout | undefined;
+    let stdout = "";
+    let stderr = "";
+    const finish = (value: { ok: boolean; output: string }): void => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolve(value);
+    };
+    try {
+      const child = spawn(command, args as string[], {
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "pipe"],
+        ...(process.platform === "win32" && /\.(?:cmd|bat)$/i.test(command) ? { shell: true } : {}),
+      });
+      timer = setTimeout(() => {
+        try { child.kill("SIGKILL"); } catch { /* ignore */ }
+        finish({ ok: false, output: "" });
+      }, timeoutMs);
+      child.stdout?.setEncoding("utf8");
+      child.stderr?.setEncoding("utf8");
+      child.stdout?.on("data", (chunk: string) => { if (stdout.length < 8192) stdout += chunk; });
+      child.stderr?.on("data", (chunk: string) => { if (stderr.length < 8192) stderr += chunk; });
+      child.on("error", () => finish({ ok: false, output: "" }));
+      child.on("close", (code) => {
+        const output = `${stdout}${stderr}`.trim().split(/\r?\n/)[0] ?? "";
+        finish({ ok: code === 0, output: output.slice(0, 200) });
+      });
+    } catch {
+      finish({ ok: false, output: "" });
+    }
+  });
 }
 
-function versionOfPython(output: string): string | null {
-  const match = /Python\s+([0-9][0-9A-Za-z.+_-]*)/i.exec(output);
-  return match ? match[1]! : output ? output.slice(0, 60) : null;
+export function versionOfPython(output: string): string | null {
+  const match = /Python\s+(\d+\.\d+(?:\.\d+)?[0-9A-Za-z.+-]*)/i.exec(output);
+  return match ? match[1]! : null;
 }
 
-function probeOne(
+async function probeOne(
   id: string,
   name: string,
   kind: "runtime" | "toolchain",
   command: string,
   args: readonly string[],
-  probe: (command: string, args: readonly string[]) => { ok: boolean; output: string },
+  probe: (command: string, args: readonly string[]) => { ok: boolean; output: string } | Promise<{ ok: boolean; output: string }>,
   parse: (output: string) => string | null,
-): LocalRuntimeItem {
+): Promise<LocalRuntimeItem> {
   const located = findExecutableOnPath(command);
   if (!located) {
     return { id, name, kind, available: false, version: null, path: null, detail: "未检测到" };
   }
-  const result = probe(located, args);
+  const result = await probe(located, args);
   if (!result.ok) {
     return { id, name, kind, available: false, version: null, path: located, detail: "已找到命令但版本探测未成功" };
   }
@@ -125,7 +158,7 @@ function probeOne(
  * Probe Node.js (always available — it is the host process), Python, Git and npm.
  * Results are honest: missing candidates stay `available:false` with detail 「未检测到」.
  */
-export function probeLocalRuntime(options: LocalRuntimeProbeOptions = {}): LocalRuntimeProbeResult {
+export async function probeLocalRuntime(options: LocalRuntimeProbeOptions = {}): Promise<LocalRuntimeProbeResult> {
   const probe = options.probe ?? defaultProbe;
   const now = options.now ?? (() => new Date());
 
@@ -139,46 +172,39 @@ export function probeLocalRuntime(options: LocalRuntimeProbeOptions = {}): Local
     detail: `当前宿主进程：${process.version}`,
   };
 
-  const pythonCandidates: LocalRuntimeItem[] = [];
-  for (const command of ["python", "python3", "py"]) {
-    const item = probeOne(
-      `python:${command}`,
-      "Python",
-      "runtime",
-      command,
-      ["--version"],
-      probe,
-      versionOfPython,
-    );
-    if (item.available) {
-      pythonCandidates.push(item);
-      break;
-    }
-    pythonCandidates.push(item);
-  }
+  const pythonCommands = ["python", "python3", "py"];
+  const pythonCandidates: LocalRuntimeItem[] = await Promise.all(
+    pythonCommands.map((command) =>
+      probeOne(`python:${command}`, "Python", "runtime", command, ["--version"], probe, versionOfPython),
+    ),
+  );
   const pythonItem =
     pythonCandidates.find((item) => item.available) ??
     ({ ...pythonCandidates[0]!, id: "python", detail: "未检测到" } as LocalRuntimeItem);
 
-  const gitItem = probeOne(
-    "git",
-    "Git",
-    "toolchain",
-    "git",
-    ["--version"],
-    probe,
-    (output) => (/git version\s+([0-9][0-9A-Za-z.+_-]*)/i.exec(output)?.[1] ?? output.slice(0, 60)) || null,
-  );
-
-  const npmItem = probeOne(
-    "npm",
-    "npm",
-    "toolchain",
-    "npm",
-    ["--version"],
-    probe,
-    (output) => output.trim().split(/\r?\n/)[0]?.slice(0, 40) || null,
-  );
+  const [gitItem, npmItem] = await Promise.all([
+    probeOne(
+      "git",
+      "Git",
+      "toolchain",
+      "git",
+      ["--version"],
+      probe,
+      (output) => (/git version\s+(\d+\.\d+(?:\.\d+)?[0-9A-Za-z.+-]*)/i.exec(output)?.[1] ?? null),
+    ),
+    probeOne(
+      "npm",
+      "npm",
+      "toolchain",
+      "npm",
+      ["--version"],
+      probe,
+      (output) => {
+        const line = output.trim().split(/\r?\n/)[0]?.trim() ?? "";
+        return /^v?\d+\.\d+(?:\.\d+)?(?:[-+][0-9A-Za-z.-]+)?$/.test(line) ? line.replace(/^v/, "") : null;
+      },
+    ),
+  ]);
 
   const items: LocalRuntimeItem[] = [nodeItem, pythonItem, gitItem, npmItem];
   const missingCount = items.filter((item) => !item.available).length;

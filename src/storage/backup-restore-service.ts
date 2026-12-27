@@ -32,7 +32,7 @@ import { backupSqlite, openSqlite, type SqlDatabase } from "./sqlite-engine.ts";
 import type { BackupManifestDto, RestoreVerificationReportDto } from "../domain/api-contract/contract-storage.ts";
 import {
   BACKUP_ID, BackupRestoreError, DB_KINDS, backupIdentity, controlRoot, digestFile as sha256OfFile,
-  discoverBackupSources, isBackupAsset, snapshotAssets, type BackupIdentity,
+  discoverBackupSources, excludedPrivateAssetsWarning, isBackupAsset, snapshotAssets, type BackupIdentity,
 } from "../app/storage/backup-orchestrator.ts";
 import {
   hasCompleteBusinessSchema, isBusinessBackup, logicalMismatches, RestoreVerification, summarizeSnapshot, verificationReport, type DatabaseSummary,
@@ -85,6 +85,11 @@ export interface BackupManifest extends BackupManifestDto {
   readonly createdAt: string;
   readonly files: BackupFileEntry[];
   readonly fourGrid: BackupFourGrid;
+  /** Private-key / credential files deliberately left out of the archive (path + reason only). */
+  readonly excludedPrivateAssets?: readonly { readonly relPath: string; readonly reason: string }[];
+  /** Source database hashes that already disagreed with disk before the backup was taken. */
+  readonly sourceReferenceDrift?: { readonly documentPaths: readonly string[] };
+  readonly missingSourceDocuments?: readonly string[];
 }
 
 export interface CreateBackupOptions {
@@ -171,6 +176,41 @@ function quoteIdentifier(name: string): string {
 
 export function computeFileSha256(filePath: string): string {
   return sha256OfFile(filePath);
+}
+
+/**
+ * Compare the sf_docs reference hash kept in the control snapshot with the archive's own
+ * file hash at backup time. A difference means the source database was already stale before
+ * this backup (historical edit not synced to sf_docs); record it for the report instead of
+ * turning a faithful backup into a false restore failure.
+ */
+function detectSourceReferenceDrift(
+  controlSnapshotPath: string,
+  files: readonly BackupFileEntry[],
+): { documentPaths: string[]; missingSourceDocuments: string[] } {
+  const byPath = new Map(files.map((entry) => [entry.relPath, entry.sha256]));
+  const documentPaths = new Set<string>();
+  const missingSourceDocuments = new Set<string>();
+  let db: SqlDatabase | undefined;
+  try {
+    db = openReadonlyHandle(controlSnapshotPath);
+    const hasDocs = db.prepare("SELECT 1 AS present FROM sqlite_master WHERE type='table' AND name='sf_docs'").get();
+    if (!hasDocs) return { documentPaths: [], missingSourceDocuments: [] };
+    for (const doc of db.prepare("SELECT path, sha256 FROM sf_docs WHERE status='active' AND path LIKE 'docs/%'").iterate()) {
+      const docPath = String(doc.path);
+      const archived = byPath.get(docPath);
+      if (archived === undefined) missingSourceDocuments.add(docPath);
+      else if (archived !== String(doc.sha256)) documentPaths.add(docPath);
+    }
+  } catch {
+    return { documentPaths: [], missingSourceDocuments: [] };
+  } finally {
+    try { db?.close(); } catch { /* ignore */ }
+  }
+  return {
+    documentPaths: [...documentPaths].sort(),
+    missingSourceDocuments: [...missingSourceDocuments].sort(),
+  };
 }
 
 /** 列出当前库内所有用户表（含 FTS 影子表，排除 sqlite_ 开头的内部表）。 */
@@ -524,7 +564,12 @@ export class BackupRestoreService {
       }
 
       if (seenKinds.size !== 3 || !dataDir) throw new BackupRestoreError("INVALID_SOURCES", "请提供全部三库");
-      files.push(...snapshotAssets(dataDir, destDir, buildingDir));
+      const excludedPrivateAssets: Array<{ relPath: string; reason: string }> = [];
+      files.push(...snapshotAssets(dataDir, destDir, buildingDir, (relPath, reason) => {
+        excludedPrivateAssets.push({ relPath, reason });
+      }));
+      excludedPrivateAssets.sort((a, b) => (a.relPath < b.relPath ? -1 : a.relPath > b.relPath ? 1 : 0));
+      const sourceDrift = detectSourceReferenceDrift(path.join(buildingDir, "control.sqlite"), files);
       const locations = path.join(buildingDir, "storage-locations.json");
       const vault = existsSync(locations) ? JSON.parse(readFileSync(locations, "utf8"))?.vaultRoot : "";
       const memoryCounts = databases.memory.rowCounts;
@@ -548,6 +593,9 @@ export class BackupRestoreService {
           recorded_by: recordedBy,
           delegation_ref: delegationRef,
         },
+        ...(excludedPrivateAssets.length > 0 ? { excludedPrivateAssets } : {}),
+        ...(sourceDrift.documentPaths.length > 0 ? { sourceReferenceDrift: { documentPaths: sourceDrift.documentPaths } } : {}),
+        ...(sourceDrift.missingSourceDocuments.length > 0 ? { missingSourceDocuments: sourceDrift.missingSourceDocuments } : {}),
       };
       if ((!opts.sources || isBusinessBackup(manifest)) && !hasCompleteBusinessSchema(manifest)) {
         throw new BackupRestoreError("INVALID_SOURCES", "业务库或迁移记录不完整");
@@ -736,6 +784,9 @@ export class BackupRestoreService {
     // also disqualify the candidate *before* applying keepLast to eligible backups.
     if (actual.size && (forPruning || [...actual].some(name => !name.endsWith("/")))) mismatches.push("unexpected_backup_files");
     const warnings: string[] = [];
+    if (Array.isArray(manifest.excludedPrivateAssets) && manifest.excludedPrivateAssets.length > 0) {
+      warnings.push(excludedPrivateAssetsWarning(manifest.excludedPrivateAssets.length));
+    }
     if (databasesFound.size !== 3) mismatches.push("database_set_incomplete");
     else mismatches.push(...logicalMismatches(baseDir, manifest, warnings));
     return { ok: mismatches.length === 0, mismatches, manifest, warnings };
