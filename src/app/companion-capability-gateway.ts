@@ -70,6 +70,7 @@ import { CompanionCapabilityGrantStore as GrantStore } from "../storage/companio
 import type { CompanionCapabilityRegistryStore } from "../storage/companion-capability-registry-store.ts";
 import { storeDatabaseOf } from "../storage/store-database.ts";
 import { insertAuditRowSql } from "../storage/approval-ticket-store.ts";
+import { BudgetReservationLedger } from "./capabilities/budget-reservation.ts";
 
 export type CompanionCapabilityHandler = (args?: unknown) => unknown | Promise<unknown>;
 
@@ -201,6 +202,12 @@ export interface CompanionCapabilityGatewayOptions {
   readonly now?: () => string;
   /** Monotonic-ish millisecond clock for durationMs measurement. Injectable for tests. */
   readonly monotonicNowMs?: () => number;
+  /**
+   * Optional shared in-process budget reservation ledger (W2-B K4). When omitted the gateway
+   * creates a private ledger over the same `now` clock. Sharing the instance across gateways in
+   * one process lets their concurrent admissions see each other's active seats.
+   */
+  readonly budgetReservations?: BudgetReservationLedger;
 }
 
 export interface CompanionCapabilityExecuteOptions {
@@ -419,8 +426,8 @@ export class CompanionCapabilityGateway {
   private readonly now: () => string;
   private readonly monotonicNowMs: () => number;
   private readonly pdp: ToolPolicyPdpRegistry | undefined;
-  /** Per-capability host-side queue: makes budget check → `started` → handler atomic per key. */
-  private readonly capabilityQueues = new Map<string, Promise<void>>();
+  /** Short, synchronous budget seat ledger; the slow handler never runs inside a lock. */
+  private readonly budgetReservations: BudgetReservationLedger;
 
   constructor(options: CompanionCapabilityGatewayOptions) {
     if (!isPlainRecord(options)) throw new TypeError("CompanionCapabilityGateway options are required");
@@ -449,6 +456,12 @@ export class CompanionCapabilityGateway {
     this.now = options.now ?? (() => new Date().toISOString());
     this.monotonicNowMs = options.monotonicNowMs ?? (() => Date.now());
     this.pdp = options.pdp;
+    this.budgetReservations = options.budgetReservations ?? new BudgetReservationLedger({
+      now: () => {
+        const parsed = Date.parse(this.now());
+        return Number.isFinite(parsed) ? parsed : Date.now();
+      },
+    });
     const ownerId = options.registryStore.getBinding().ownerId;
     if (options.invocationsStore !== undefined) {
       const supplied = options.invocationsStore as unknown;
@@ -599,16 +612,11 @@ export class CompanionCapabilityGateway {
       && (decision.outcome === "auto_allowed" || decision.outcome === "owner_confirm");
   }
 
-  private withCapabilityQueue<T>(capabilityId: string, task: () => Promise<T>): Promise<T> {
-    const previous = this.capabilityQueues.get(capabilityId) ?? Promise.resolve();
-    const run = previous.catch(() => undefined).then(task);
-    const tail = run.then(() => undefined, () => undefined);
-    this.capabilityQueues.set(capabilityId, tail);
-    void tail.finally(() => {
-      if (this.capabilityQueues.get(capabilityId) === tail) this.capabilityQueues.delete(capabilityId);
-    });
-    return run;
-  }
+  // W2-B K4: the old `withCapabilityQueue` promise chain was removed. It held a per-capability
+  // lock across the whole handler await, so one slow handler blocked every later call of the same
+  // capability (including an already-approved ticket). Admission is now a synchronous
+  // budget-seat reservation inside `executeQueued` (see capabilities/budget-reservation.ts);
+  // no lock is held while the handler runs.
 
   /**
    * Host-internal automatic execution entrypoint. Never exposed as an HTTP route or model tool and
@@ -622,8 +630,7 @@ export class CompanionCapabilityGateway {
       || !CAPABILITY_ID_RE.test(capabilityId)) {
       return errResult("CAPABILITY_INVALID", COMPANION_CAPABILITY_GATEWAY_MESSAGES.CAPABILITY_INVALID);
     }
-    // Serialize per capability so two concurrent calls cannot both observe a free budget slot.
-    return this.withCapabilityQueue(capabilityId, () => this.executeQueued(capabilityId, options, "auto"));
+    return this.executeQueued(capabilityId, options, "auto");
   }
 
   /**
@@ -645,11 +652,7 @@ export class CompanionCapabilityGateway {
       || !CAPABILITY_ID_RE.test(capabilityId)) {
       return errResult("CAPABILITY_INVALID", COMPANION_CAPABILITY_GATEWAY_MESSAGES.CAPABILITY_INVALID);
     }
-    // The same per-capability queue as `execute()`, so budget accounting is atomic across channels.
-    const result = await this.withCapabilityQueue(
-      capabilityId,
-      () => this.executeQueued(capabilityId, options, "owner_confirmed"),
-    );
+    const result = await this.executeQueued(capabilityId, options, "owner_confirmed");
     if (!result.ok) return result;
     if (result.data.outcome !== "executed") {
       // The owner-confirmed channel never returns approval_required; fail closed if that changes.
@@ -677,10 +680,7 @@ export class CompanionCapabilityGateway {
       || !CAPABILITY_ID_RE.test(capabilityId)) {
       return errResult("CAPABILITY_INVALID", COMPANION_CAPABILITY_GATEWAY_MESSAGES.CAPABILITY_INVALID);
     }
-    const result = await this.withCapabilityQueue(
-      capabilityId,
-      () => this.executeQueued(capabilityId, options, "owner_grant"),
-    );
+    const result = await this.executeQueued(capabilityId, options, "owner_grant");
     if (!result.ok) return result;
     if (result.data.outcome !== "executed") {
       return errResult("CAPABILITY_UNSUPPORTED", COMPANION_CAPABILITY_GATEWAY_MESSAGES.CAPABILITY_UNSUPPORTED);
@@ -713,10 +713,7 @@ export class CompanionCapabilityGateway {
       || !CAPABILITY_ID_RE.test(capabilityId)) {
       return errResult("CAPABILITY_INVALID", COMPANION_CAPABILITY_GATEWAY_MESSAGES.CAPABILITY_INVALID);
     }
-    const result = await this.withCapabilityQueue(
-      capabilityId,
-      () => this.executeQueued(capabilityId, options, "ticket_authorized"),
-    );
+    const result = await this.executeQueued(capabilityId, options, "ticket_authorized");
     if (!result.ok) return result;
     if (result.data.outcome !== "executed") {
       return errResult("CAPABILITY_UNSUPPORTED", COMPANION_CAPABILITY_GATEWAY_MESSAGES.CAPABILITY_UNSUPPORTED);
@@ -742,7 +739,7 @@ export class CompanionCapabilityGateway {
     if (!isPlainRecord(options) || typeof options.scope !== "string" || options.scope.length > 256) {
       return errResult("CAPABILITY_INVALID", COMPANION_CAPABILITY_GATEWAY_MESSAGES.CAPABILITY_INVALID);
     }
-    return this.withCapabilityQueue(capabilityId, async () => {
+    return (async () => {
       const atIso = options.now ?? this.now();
       const parsedAt = parseIso(atIso);
       if (!parsedAt) return errResult("CAPABILITY_INVALID", COMPANION_CAPABILITY_GATEWAY_MESSAGES.CAPABILITY_INVALID);
@@ -831,7 +828,7 @@ export class CompanionCapabilityGateway {
         writePolicyAudit("allow_policy", pdpDecision.policyId, pdpDecision.policyVersion);
       }
       return executed;
-    });
+    })();
   }
 
   private async executeQueued(
@@ -1001,16 +998,49 @@ export class CompanionCapabilityGateway {
     // `allow_policy` has already passed PDP eligibility above; for non-auto decision rows the
     // shared execution path requires enabled config/budget but skips only the raw auto_allowed flag.
 
-    // 5. Sliding-window budget, counting only successful (`executed`) invocations.
+    // 5. Sliding-window budget, counting only committed successful (`executed`) invocations.
+    // W2-B K4: this check-and-claim is a synchronous critical section — no await sits between the
+    // read, the comparison and the seat claim. The ledger's active reservations cover concurrent
+    // attempts whose `executed` row has not been written yet. The slow handler runs outside any
+    // lock, so it no longer blocks a different capability or an already-approved ticket.
+    let budgetReservationId: string | null = null;
     if (decision.budget !== null) {
+      const windowStart = new Date(start.ms - decision.budget.windowSeconds * 1000).toISOString();
       let used: number;
       try {
-        const windowStart = new Date(start.ms - decision.budget.windowSeconds * 1000).toISOString();
         used = this.invocationsStore.countExecutedInWindow(capabilityId, windowStart, start.iso);
       } catch {
         return errResult("CAPABILITY_AUDIT_FAILED", COMPANION_CAPABILITY_GATEWAY_MESSAGES.CAPABILITY_AUDIT_FAILED);
       }
-      if (used >= decision.budget.maxCallsPerWindow) {
+      const poolId = `capability:${capabilityId}:${String(decision.budget.windowSeconds)}`;
+      let claim = this.budgetReservations.tryReserve({
+        poolId,
+        capacity: decision.budget.maxCallsPerWindow,
+        units: 1,
+        used,
+        nowMs: start.ms,
+      });
+      if (!claim.ok && claim.code === "BUDGET_EXHAUSTED" && claim.activeUnits > 0) {
+        // A concurrent admission of the same budget holds the last seat. Wait for its settlement
+        // and re-read the committed count before declaring budget_exceeded: the familiar sequential
+        // outcome (executed → budget_exceeded) is preserved without blocking other capabilities.
+        // Bound the wait: an unrelated capability is never held by this path, and a stuck
+        // handler can delay only its own budget's loser by at most this short threshold.
+        await this.budgetReservations.waitForChange(poolId, 1_000);
+        try {
+          used = this.invocationsStore.countExecutedInWindow(capabilityId, windowStart, start.iso);
+        } catch {
+          return errResult("CAPABILITY_AUDIT_FAILED", COMPANION_CAPABILITY_GATEWAY_MESSAGES.CAPABILITY_AUDIT_FAILED);
+        }
+        claim = this.budgetReservations.tryReserve({
+          poolId,
+          capacity: decision.budget.maxCallsPerWindow,
+          units: 1,
+          used,
+          nowMs: start.ms,
+        });
+      }
+      if (!claim.ok) {
         const audit = this.singleDecision({
           capabilityId,
           configVersion: decision.configVersion,
@@ -1024,8 +1054,10 @@ export class CompanionCapabilityGateway {
           auditId: audit.id,
         });
       }
+      budgetReservationId = claim.reservationId;
     }
 
+    try {
     // 5b. Owner-grant channel: redeem atomically after every ordinary gate has passed and before
     // any `started` audit or handler call. A successful redeem is final (no rollback on later
     // failure): consumed happens before the handler and the grant can never be used a second time.
@@ -1145,6 +1177,10 @@ export class CompanionCapabilityGateway {
         startedAuditId: started.id,
       });
     }
+    if (budgetReservationId !== null) {
+      this.budgetReservations.commit(budgetReservationId);
+      budgetReservationId = null;
+    }
     return okResult({
       outcome: "executed",
       output: validated.output,
@@ -1153,6 +1189,11 @@ export class CompanionCapabilityGateway {
       executedVia: mode === "owner_grant" || mode === "ticket_authorized"
         ? "owner_grant" : mode === "owner_confirmed" ? "owner_confirmed" : "auto_allowed",
     });
+    } finally {
+      if (budgetReservationId !== null) {
+        try { this.budgetReservations.release(budgetReservationId); } catch { /* in-memory ledger */ }
+      }
+    }
   }
 }
 
