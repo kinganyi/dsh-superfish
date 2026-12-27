@@ -24,7 +24,7 @@ import {
   type WheelEvent as ReactWheelEvent,
 } from 'react';
 import type { SpectateManager } from './manager.ts';
-import type { SpectateBlock, SpectateWindowState } from './types.ts';
+import type { SpectateAnchorRect, SpectateBlock, SpectateWindowState } from './types.ts';
 import { SpectateMarkdown } from './SpectateMarkdown.tsx';
 import {
   SPECTATE_DARK_BACKGROUND,
@@ -42,6 +42,7 @@ import {
   SPECTATE_WINDOW_MAX_HEIGHT_CSS,
   SPECTATE_WINDOW_MAX_WIDTH_CSS,
   createOfficialHoverCardSuppressor,
+  spectateAnchorPlacement,
   spectateWindowPlacement,
   type OfficialHoverCardSuppressor,
 } from './minimal-dark.ts';
@@ -243,6 +244,8 @@ export interface SpectateWindowProps {
   readonly userSize?: SpectateUserSize | null;
   /** 拖拽松手落盘 / 双击恢复默认后通知顶层，所有黑窗共享同一尺寸。 */
   readonly onUserSizeChange?: (size: SpectateUserSize | null) => void;
+  /** 同屏其它已打开黑窗的预估外框：锚点定位时用来避开明显重叠。 */
+  readonly otherWindowRects?: readonly SpectateAnchorRect[];
 }
 
 type SpectateResizeEdge = 'n' | 's' | 'e' | 'w' | 'nw' | 'ne' | 'sw' | 'se';
@@ -285,7 +288,14 @@ interface SpectateAnchor {
   readonly offset: number;
 }
 
-export function SpectateWindow({ manager, windowState: w, index = 0, userSize, onUserSizeChange }: SpectateWindowProps): ReactNode {
+export function SpectateWindow({
+  manager,
+  windowState: w,
+  index = 0,
+  userSize,
+  onUserSizeChange,
+  otherWindowRects,
+}: SpectateWindowProps): ReactNode {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const anchorRef = useRef<SpectateAnchor | null>(null);
   const programmaticRef = useRef(false);
@@ -405,9 +415,17 @@ export function SpectateWindow({ manager, windowState: w, index = 0, userSize, o
 
   const viewportWidth = typeof window !== 'undefined' ? window.innerWidth : 1280;
   const viewportHeight = typeof window !== 'undefined' ? window.innerHeight : 800;
-  const placement = spectateWindowPlacement(index, viewportWidth, viewportHeight);
   const displayWidth = liveRect?.width ?? activeUserSize?.width ?? SPECTATE_WINDOW_DEFAULT_WIDTH;
   const displayHeight = liveRect?.height ?? activeUserSize?.height ?? null;
+  const anchorRect = w.anchorRect;
+  const anchorWidth = anchorRect === undefined ? 0 : (anchorRect.width ?? anchorRect.right - anchorRect.left);
+  const anchorHeight = anchorRect === undefined ? 0 : (anchorRect.height ?? anchorRect.bottom - anchorRect.top);
+  const anchorCardHeight = displayHeight ?? Math.min(360, Math.floor(viewportHeight * 0.44));
+  const anchorPlacement =
+    anchorRect !== undefined && (anchorWidth !== 0 || anchorHeight !== 0)
+      ? spectateAnchorPlacement(anchorRect, displayWidth, anchorCardHeight, viewportWidth, viewportHeight, otherWindowRects)
+      : null;
+  const placement = anchorPlacement ?? spectateWindowPlacement(index, viewportWidth, viewportHeight);
   const displayLeft = liveRect?.left ?? positionOverride?.left ?? placement.left;
   const displayTop = liveRect?.top ?? positionOverride?.top ?? placement.top;
   const hasCustomSize = activeUserSize !== null || liveRect !== null;
@@ -566,7 +584,15 @@ export function SpectateWindow({ manager, windowState: w, index = 0, userSize, o
   }
 
   return (
-    <div ref={rootRef} data-spectate-window={w.sessionId} role="dialog" aria-modal={false} aria-label={`旁观：${w.title}`} style={baseStyle}>
+    <div
+      ref={rootRef}
+      data-spectate-window={w.sessionId}
+      data-spectate-anchor-mode={w.anchorRect ? 'row' : 'fixed'}
+      role="dialog"
+      aria-modal={false}
+      aria-label={`旁观：${w.title}`}
+      style={baseStyle}
+    >
       <div
         ref={scrollRef}
         role="log"
@@ -707,6 +733,24 @@ export function SpectateOverlayHost({ manager }: SpectateOverlayHostProps): Reac
     return () => window.removeEventListener('click', handleClick, true);
   }, [manager, windowsActive]);
 
+  const viewportWidth = typeof window !== 'undefined' ? window.innerWidth : 1280;
+  const viewportHeight = typeof window !== 'undefined' ? window.innerHeight : 800;
+  const predictedWidth = userSize?.width ?? SPECTATE_WINDOW_DEFAULT_WIDTH;
+  const predictedHeight = userSize?.height ?? Math.min(360, Math.floor(viewportHeight * 0.44));
+  const windowRects: SpectateAnchorRect[][] = [];
+  const placed: SpectateAnchorRect[] = [];
+  snapshot.windows.forEach((windowState, index) => {
+    windowRects.push(placed.slice());
+    const anchor = windowState.anchorRect;
+    const anchorWidth = anchor === undefined ? 0 : (anchor.width ?? anchor.right - anchor.left);
+    const anchorHeight = anchor === undefined ? 0 : (anchor.height ?? anchor.bottom - anchor.top);
+    const usable = anchor !== undefined && (anchorWidth !== 0 || anchorHeight !== 0);
+    const pos = usable
+      ? spectateAnchorPlacement(anchor, predictedWidth, predictedHeight, viewportWidth, viewportHeight, placed)
+      : spectateWindowPlacement(index, viewportWidth, viewportHeight);
+    placed.push({ left: pos.left, top: pos.top, right: pos.left + predictedWidth, bottom: pos.top + predictedHeight });
+  });
+
   return (
     <div data-spectate-root="" style={{ position: 'fixed', inset: 0, zIndex: 950, pointerEvents: 'none' }}>
       {snapshot.windows.map((windowState, index) => (
@@ -717,6 +761,7 @@ export function SpectateOverlayHost({ manager }: SpectateOverlayHostProps): Reac
           index={index}
           userSize={userSize}
           onUserSizeChange={setUserSize}
+          otherWindowRects={windowRects[index]}
         />
       ))}
     </div>

@@ -13,6 +13,9 @@
  * 纯 TS + 少量 DOM 逻辑，可直接在 Node / jsdom 单测。
  */
 
+import type { SpectateAnchorRect } from './types.ts';
+export type { SpectateAnchorRect } from './types.ts';
+
 /** 激活态根属性：html[data-superfish-spectate-active="1"] 时才启用守卫。 */
 export const SPECTATE_ACTIVE_ATTR = 'data-superfish-spectate-active';
 /** 兜底 <style> 的标记属性名（值为 "1"）。 */
@@ -70,6 +73,126 @@ export function spectateWindowPlacement(
   const baseTop = Math.min(88, maxTop);
   const top = Math.min(baseTop + row * (maxHeight + 12), maxTop);
   return { left, top };
+}
+
+/** 锚点定位的视口安全边距（与官方 HoverCard compact 的 8px 一致）。 */
+export const SPECTATE_ANCHOR_VIEWPORT_MARGIN = 8;
+/** 锚点定位的锚点间距（与官方 HoverCard compact 的 gap 默认 8 一致）。 */
+export const SPECTATE_ANCHOR_GAP = 8;
+/** 与同屏其它黑窗的重叠面积达到卡片面积该比例才算「明显遮挡」。 */
+const SPECTATE_ANCHOR_AVOID_RATIO = 0.2;
+
+type SpectateAvoidRect = { readonly left: number; readonly top: number; readonly right: number; readonly bottom: number };
+
+function clampSpectateAnchorLeft(x: number, cardWidth: number, viewportWidth: number): number {
+  const max = Math.max(SPECTATE_ANCHOR_VIEWPORT_MARGIN, viewportWidth - cardWidth - SPECTATE_ANCHOR_VIEWPORT_MARGIN);
+  return Math.min(Math.max(SPECTATE_ANCHOR_VIEWPORT_MARGIN, x), max);
+}
+
+function spectateAnchorOverlapRatio(
+  left: number,
+  top: number,
+  width: number,
+  height: number,
+  avoidRects: readonly SpectateAvoidRect[],
+): number {
+  if (width <= 0 || height <= 0 || avoidRects.length === 0) return 0;
+  const area = width * height;
+  let worst = 0;
+  for (const rect of avoidRects) {
+    const overlapWidth = Math.min(left + width, rect.right) - Math.max(left, rect.left);
+    const overlapHeight = Math.min(top + height, rect.bottom) - Math.max(top, rect.top);
+    if (overlapWidth > 0 && overlapHeight > 0) worst = Math.max(worst, (overlapWidth * overlapHeight) / area);
+  }
+  return worst;
+}
+
+/**
+ * 官方 HoverCard compact 同策略的会话行锚点定位（确定性五级回退）：
+ * 1. 会话行右侧、顶对齐（gap 8、视口边距 8）； 2. 右侧放不下 → 左侧、顶对齐；
+ * 3. 左右都放不下 → 右侧向上收拢（`low` fallback）； 4. 下方贴行； 5. 上方贴行；
+ * 6. 最后落视口右下安全角。anchor 全 0（无布局 jsdom）→ 回退旧 spectateWindowPlacement。
+ * 传入 avoidRects（同屏其它黑窗矩形）时，优先选重叠面积 < 20% 的候选；首选右侧被占时
+ * 先试向下偏移 min(48, 行高 + 16)（夹在视口内），仍不行再换下一候选。
+ */
+export function spectateAnchorPlacement(
+  anchorRect: SpectateAnchorRect,
+  cardWidth: number,
+  cardHeight: number,
+  viewportWidth: number,
+  viewportHeight: number,
+  avoidRects?: readonly { left: number; top: number; right: number; bottom: number }[],
+): { left: number; top: number } {
+  const margin = SPECTATE_ANCHOR_VIEWPORT_MARGIN;
+  const gap = SPECTATE_ANCHOR_GAP;
+  const width = Math.max(0, cardWidth);
+  const height = Math.max(0, cardHeight);
+  const vw = Math.max(0, viewportWidth);
+  const vh = Math.max(0, viewportHeight);
+  const anchorWidth = anchorRect.width ?? anchorRect.right - anchorRect.left;
+  const anchorHeight = anchorRect.height ?? anchorRect.bottom - anchorRect.top;
+  if (anchorWidth === 0 && anchorHeight === 0) return spectateWindowPlacement(0, vw, vh);
+
+  const rightX = anchorRect.right + gap;
+  const belowX = clampSpectateAnchorLeft(anchorRect.left, width, vw);
+  const candidates: Array<{ left: number; top: number }> = [];
+
+  // 1 右侧、顶对齐
+  if (rightX >= margin && rightX + width <= vw - margin && anchorRect.top + height <= vh - margin && anchorRect.top >= margin) {
+    candidates.push({ left: rightX, top: anchorRect.top });
+  }
+  // 2 左侧、顶对齐
+  const leftX = anchorRect.left - width - gap;
+  if (leftX >= margin && leftX + width <= vw - margin && anchorRect.top + height <= vh - margin && anchorRect.top >= margin) {
+    candidates.push({ left: leftX, top: anchorRect.top });
+  }
+  // 3 右侧向上收拢（还是贴在行边上；y 夹在视口内）
+  if (rightX >= margin && rightX + width <= vw - margin) {
+    const raisedTop = Math.max(margin, Math.min(anchorRect.top, vh - height - margin));
+    candidates.push({ left: rightX, top: raisedTop });
+  }
+  // 4 下方贴行
+  if (belowX + width <= vw - margin && anchorRect.bottom + gap + height <= vh - margin) {
+    candidates.push({ left: belowX, top: anchorRect.bottom + gap });
+  }
+  // 5 上方贴行
+  if (belowX + width <= vw - margin && anchorRect.top - height - gap >= margin) {
+    candidates.push({ left: belowX, top: anchorRect.top - height - gap });
+  }
+  // 6 最后兜底：视口右下安全角
+  const fallback = {
+    left: Math.max(margin, vw - width - margin),
+    top: Math.max(margin, vh - height - margin),
+  };
+
+  const avoids = avoidRects ?? [];
+  if (avoids.length === 0) return candidates[0] ?? fallback;
+
+  let best = fallback;
+  let bestRatio = spectateAnchorOverlapRatio(fallback.left, fallback.top, width, height, avoids);
+  for (let i = 0; i < candidates.length; i += 1) {
+    const candidate = candidates[i];
+    const ratio = spectateAnchorOverlapRatio(candidate.left, candidate.top, width, height, avoids);
+    if (ratio < SPECTATE_ANCHOR_AVOID_RATIO) return candidate;
+    if (ratio < bestRatio) {
+      best = candidate;
+      bestRatio = ratio;
+    }
+    if (i === 0) {
+      // 首选右侧位置被其它黑窗占住：先在原位基础上向下挪 min(48, 行高 + 16)。
+      const shift = Math.min(48, Math.max(0, anchorRect.bottom - anchorRect.top) + 16);
+      const shiftedTop = Math.min(candidate.top + shift, Math.max(margin, vh - height - margin));
+      if (shiftedTop !== candidate.top) {
+        const shiftedRatio = spectateAnchorOverlapRatio(candidate.left, shiftedTop, width, height, avoids);
+        if (shiftedRatio < SPECTATE_ANCHOR_AVOID_RATIO) return { left: candidate.left, top: shiftedTop };
+        if (shiftedRatio < bestRatio) {
+          best = { left: candidate.left, top: shiftedTop };
+          bestRatio = shiftedRatio;
+        }
+      }
+    }
+  }
+  return best;
 }
 
 export interface OfficialHoverCardSuppressor {
