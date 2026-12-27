@@ -249,7 +249,10 @@ describe('极简黑框：官方 HoverCard 皮肤 + 零界面控件 + 原文全�
     const log = win.querySelector('[role="log"]') as HTMLElement;
     expect(log).toBeTruthy();
     expect(log.getAttribute('aria-label')).toBe('旁观实时内容');
-    expect(log.style.maxHeight).toContain('520px');
+    expect(log.style.maxHeight).toContain('360px');
+    expect(log.style.maxHeight).toContain('44vh');
+    expect(win.style.maxHeight).toContain('360px');
+    expect(win.style.maxHeight).toContain('44vh');
     expect(log.style.overflowY).toBe('auto');
 
     dispose();
@@ -319,7 +322,7 @@ describe('Esc 关闭最上层黑框 + 行按钮开关切换', () => {
   it('isComposing 的 Esc 不关；Esc 只关 z 最大的（release 恰 1 次），再按关另一个；卸载后不留监听', async () => {
     const f1 = createFakeSession('s1', [delta('一')]);
     const f2 = createFakeSession('s2', [delta('二')]);
-    const manager = new SpectateManager({ sessions: sessionsFor(f1, f2) });
+    const manager = new SpectateManager({ sessions: sessionsFor(f1, f2), keepAlive: false });
     const view = render(<SpectateOverlayHost manager={manager} />);
     await act(async () => {
       manager.open('s1', '会话一');

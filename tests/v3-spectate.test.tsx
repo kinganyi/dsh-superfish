@@ -262,7 +262,7 @@ describe('行按钮与窗口生命周期', () => {
 
   it('正常打开后关闭：unsubscribe 被调用且 release 恰好 1 次', async () => {
     const fake = createFakeSession('s1', [], true);
-    const manager = new SpectateManager({ sessions: sessionsFor(fake) });
+    const manager = new SpectateManager({ sessions: sessionsFor(fake), keepAlive: false });
     render(<SpectateOverlayHost manager={manager} />);
     await act(async () => {
       manager.open('s1', '会话一');
