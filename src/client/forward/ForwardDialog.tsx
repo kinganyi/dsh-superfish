@@ -14,6 +14,9 @@ import { SAMPLE2_API_BASE, makeSample2RequestId, sample2PostJson } from "./sampl
 
 export type ForwardDialogTab = "peer" | "session" | "cross";
 
+const FORWARD_DIALOG_CSS =
+  '[data-testid="forward-dialog"] button, [data-testid="forward-dialog"] select, [data-testid="forward-dialog"] input, [data-testid="forward-dialog"] textarea { font-size: 15px; }';
+
 export interface ForwardDialogProps {
   readonly open: boolean;
   readonly selectedText: string;
@@ -234,7 +237,8 @@ export function ForwardDialog(props: ForwardDialogProps): ReactElement {
 
   return (
     <SfDialog open={props.open} title="转发" width={660} onClose={() => props.onClose()}>
-      <div data-testid="forward-dialog">
+      <div data-testid="forward-dialog" style={{ fontSize: 15 }}>
+        <style>{FORWARD_DIALOG_CSS}</style>
         <div role="tablist" aria-label="转发方式" style={{ display: "flex", gap: 4, marginBottom: 8 }}>
           {tabButton("peer", "发给伙伴", "forward-tab-peer")}
           {tabButton("session", "另一个会话", "forward-tab-session")}
