@@ -155,7 +155,7 @@ export function BotFunctionsSection({ botId, client }: { botId: string; client: 
             {options.map((option) => <option key={option.functionId} value={option.functionId}>{option.name}（{option.level}）</option>)}
           </select>
         </label>
-        <button type="button" className="n1e-primary" aria-label="挂载职能到当前伙伴" disabled={!selected || busy}
+        <button data-sf-cap="fn.mount" type="button" className="n1e-primary" aria-label="挂载职能到当前伙伴" disabled={!selected || busy}
           onClick={() => void mountSelected()}>挂载职能</button>
         {options.length === 0 && <span className="n1e-empty">暂无可挂载的职能</span>}
       </div>

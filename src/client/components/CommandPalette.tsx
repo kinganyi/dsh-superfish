@@ -116,7 +116,7 @@ export function CommandPalette(props: {
   };
 
   return (
-    <div
+    <div data-sf-cap="library.m31.command-palette"
       ref={dialog}
       tabIndex={-1}
       className="sf-modal-backdrop"

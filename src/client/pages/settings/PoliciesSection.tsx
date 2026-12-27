@@ -246,7 +246,7 @@ export function PoliciesSection(props: PoliciesSectionProps): ReactNode {
             onChange={(e) => setPolReason(e.target.value)}
             placeholder="备注原因（选填）"
           />
-          <button
+          <button data-sf-cap="policies.manage"
             type="button"
             className="sf-btn sf-btn-primary"
             disabled={busyKey === "addPol"}

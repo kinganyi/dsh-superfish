@@ -156,7 +156,7 @@ export function QuestionTicketCard(props: {
             </button>
           )}
           {expandedAnswer && (
-            <button
+            <button data-sf-cap="ticket.answer"
               type="button"
               className="sf-btn sf-btn-primary"
               disabled={submitting || !allAnswered}

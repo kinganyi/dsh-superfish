@@ -100,7 +100,7 @@ function Caption({ side, node, client, onRead, onReviewed, pending, onClearPendi
     finally { onLock(false); }
   };
   const read = () => onRead(side, node.readerRef);
-  return <div className="n1k-leaf" data-side={side}>
+  return <div data-sf-cap="library.m06.leaf-summary" className="n1k-leaf" data-side={side}>
     <div className="n1k-line">
       <span className="n1k-mark"><Icon name={memory ? node.kind === 'skill' ? 'skill' : 'memory' : 'bookmark'} /></span>
       <button type="button" className="n1k-leafTitle n1k-cut" title={node.title} onClick={read}>{node.title}</button>
@@ -222,7 +222,7 @@ function GraphCanvas({ side, nodes, edges, focusId, zoomPct, pan, activeId, pres
     || a.node.label.localeCompare(b.node.label) || a.node.id.localeCompare(b.node.id),
   ), [layout.positioned]);
 
-  return <svg className="n1k-gsvg" viewBox={`0 0 ${VIEW_W} ${VIEW_H}`} role="group" tabIndex={-1}
+  return <svg data-sf-cap="library.m05.force-layout" className="n1k-gsvg" viewBox={`0 0 ${VIEW_W} ${VIEW_H}`} role="group" tabIndex={-1}
     aria-label={`${sideName[side]}关系图谱`}
     onPointerDown={handleSvgMouseDown} onPointerMove={handleSvgMouseMove} onPointerUp={stopDragging} onPointerCancel={stopDragging}
     onLostPointerCapture={stopDragging}
@@ -250,7 +250,7 @@ function GraphCanvas({ side, nodes, edges, focusId, zoomPct, pan, activeId, pres
             <path d={path} stroke={active ? '#e0fcff' : 'currentColor'}
               strokeDasharray={edge.dashed ? '4 5' : undefined} strokeWidth={active ? 1.35 : 1}
               markerEnd={active ? `url(#${uid}-arrow)` : undefined}>
-              <title>{a.node.label} → {b.node.label} · {edge.rel}{edge.dashed ? ' · 弱关联' : ''}</title>
+              <title data-sf-cap="library.m08.edge-labels">{a.node.label} → {b.node.label} · {edge.rel}{edge.dashed ? ' · 弱关联' : ''}</title>
             </path>
             {i % 13 === 0 && !edge.dashed && <path d={path} pathLength="100" className="n1k-gpulse"
               style={{ animationDelay: -(i % 7) * .5 + 's' }} stroke="white" strokeWidth="2.5" strokeLinecap="round" strokeDasharray="3 97" />}
@@ -373,7 +373,7 @@ export function Graph(props: Props) {
     : `${right.memories} 条记忆 · ${right.skills} 项职能`;
 
   return <div className="n1k-spread" inert={props.locked} aria-busy={props.locked}>
-    <section className="n1k-sea" aria-label="双图谱">
+    <section data-sf-cap="library.m01.dual-graph-home" className="n1k-sea" aria-label="双图谱">
       <img className="n1k-ambient" src={pelagic} alt="" aria-hidden="true" draggable={false} />
       <div className="n1k-art-frame" style={{ position: 'absolute', inset: 0, width: '100%', height: '100%' }}>
         <div className="n1k-g2grid">
@@ -383,12 +383,12 @@ export function Graph(props: Props) {
             const shown = side === 'knowledge' ? meta?.shownKnowledge : meta?.shownMemory;
             return <section key={side} className="n1k-g2pane" data-side={side} aria-label={`${sideName[side]}图谱区`}>
               <div className="n1k-g2head">
-                <button type="button" className="n1k-name" title={trimmed ? '全景下精选核心节点展示；点 1/2/3 层可按真实层深分层细看' : sideStat(side)} onClick={() => onRead(side)}>
+                <button data-sf-cap="library.m02.lens-bar" type="button" className="n1k-name" title={trimmed ? '全景下精选核心节点展示；点 1/2/3 层可按真实层深分层细看' : sideStat(side)} onClick={() => onRead(side)}>
                   <strong>{sideName[side]} <Icon name="arrow" /></strong>
                    <span>{meta?.truncated && typeof total === 'number' && shown !== total ? `当前显示 ${shown} / 共 ${total} 个节点` : sideStat(side)}{trimmed ? ` · 核心 ${sideNodes.length}/${totalVisible}` : ''}</span>
                 </button>
                 <div className="n1k-g2tools">
-                  <div className="n1k-lens" role="group" aria-label={side === 'knowledge' ? '知识图谱层数' : '记忆图谱层数'}>
+                  <div data-sf-cap="library.m03.depth-segments" className="n1k-lens" role="group" aria-label={side === 'knowledge' ? '知识图谱层数' : '记忆图谱层数'}>
                     {(['all', 1, 2, 3] as const).map(d => <button key={String(d)} type="button"
                       aria-pressed={sideView.depth === d}
                       title={d === 'all' ? '显示全部层级' : `显示前 ${d} 层（含第 1 层至第 ${d} 层）`}
@@ -408,7 +408,7 @@ export function Graph(props: Props) {
                     onPan={pan => changeSide(side, { pan })} />}
               </div>
               <div className="n1k-g2foot">
-                <div className="n1k-zoom" role="group" aria-label={`${sideName[side]}缩放`}>
+                <div data-sf-cap="library.m04.zoom-depth" className="n1k-zoom" role="group" aria-label={`${sideName[side]}缩放`}>
                   <button type="button" aria-label={`${sideName[side]}缩小`} disabled={sideView.zoomPct <= ZOOM_MIN}
                     onClick={() => changeSide(side, { zoomPct: Math.max(ZOOM_MIN, sideView.zoomPct - ZOOM_STEP) })}>−</button>
                   <input type="range" aria-label={`${sideName[side]}缩放比例`} min={ZOOM_MIN} max={ZOOM_MAX} step={5}

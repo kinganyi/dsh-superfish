@@ -58,7 +58,7 @@ function ProtectedValue({ item, supported, notice }: Pick<DetailProps, "item" | 
       {phase !== "visible" && <span aria-label="已隐藏">••••••••</span>}
       <code hidden={phase !== "visible"} ref={secretRef} />
       <div className="sfl-row">
-        <button type="button" className="sf-btn sf-btn-sm" disabled={!supported}
+        <button data-sf-cap="library.m33.credential-protection" type="button" className="sf-btn sf-btn-sm" disabled={!supported}
           onClick={() => phase === "hidden" ? void reveal() : hide()}>
           {phase === "visible" ? "隐藏" : phase === "loading" ? "取消查看" : "查看明文"}
         </button>
@@ -175,7 +175,7 @@ function ReaderPicker({ item, link, members, busy, submit }: Pick<DetailProps, "
   const credential = item.kind === "credential";
   const selected = options.filter(m => ids.includes(m.membershipId));
   return <>
-    <button type="button" className="sf-btn sf-btn-sm" disabled={busy} onClick={() => {
+    <button data-sf-cap="library.m34.credential-grants" type="button" className="sf-btn sf-btn-sm" disabled={busy} onClick={() => {
       setIds(allowed.map(m => m.membershipId)); setOpen(true);
     }}>指定会话</button>
     {open && <SfGlassModal open title="指定可访问的会话" subtitle={link.name + " · " + item.title}

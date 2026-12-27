@@ -396,12 +396,12 @@ export function Document({ client, item, openSession, onLocate, onLink, onChange
 
   return <article className="n1k-document" aria-label={item.title}>
     <div className="n1k-line n1k-tools">
-      <button type="button" disabled={!!action} onClick={onLocate}><Icon name="locate" />定位图谱</button>
-      {!action && <div className="n1k-line" role="group" aria-label="阅读方式">
+      <button data-sf-cap="library.m17.graph-reader-locate" type="button" disabled={!!action} onClick={onLocate}><Icon name="locate" />定位图谱</button>
+      {!action && <div data-sf-cap="library.m36.export" className="n1k-line" role="group" aria-label="阅读方式">
         <button type="button" aria-pressed={view === 'read'} onClick={() => setView('read')}>阅读</button>
         <button type="button" aria-pressed={view === 'source'} onClick={() => setView('source')}>原文</button>
       </div>}
-      <button type="button" disabled={!!action} onClick={() => void openProvenance()}>查看出处</button>
+      <button data-sf-cap="library.m25.provenance-trace" type="button" disabled={!!action} onClick={() => void openProvenance()}>查看出处</button>
       <span className="n1k-grow" />
       <button type="button" disabled={!!action} onClick={() => {
         try { setError(''); download(item); } catch { setError('导出失败，请重试。'); }
@@ -443,7 +443,7 @@ export function Document({ client, item, openSession, onLocate, onLink, onChange
             {item.tags.map((tag, i) => <span key={i}>{tag}</span>)}
             {item.updatedAt && <time dateTime={item.updatedAt}>{item.updatedAt.slice(0, 10)}</time>}
           </div>
-          <div ref={content} className="n1k-body" onMouseUp={capture} onKeyUp={capture}><Body item={item} onLink={onLink} /></div>
+          <div data-sf-cap="library.m13.markdown-reader" ref={content} className="n1k-body" onMouseUp={capture} onKeyUp={capture}><Body item={item} onLink={onLink} /></div>
           {item.relatedIds.length > 0 && <nav aria-label="关联条目" className="n1k-related">
             {item.relatedIds.map((id, i) => <button type="button" key={id} onClick={() => onLink(id)}><Icon name="link" />另见 {item.relatedTitles[i] || id}</button>)}
           </nav>}
@@ -463,7 +463,7 @@ export function Document({ client, item, openSession, onLocate, onLink, onChange
       {auxNote && <span role="status">{auxNote}</span>}
       {action && action !== 'edit' ? <form onSubmit={e => { e.preventDefault(); void submit(); }}>
         {action === 'excerpt' && <label>摘录内容<textarea autoFocus value={text} disabled={saving} onChange={e => setText(e.target.value)} /></label>}
-        {action === 'trash' && <p>将《{item.title}》移入回收站？之后可以恢复。</p>}
+        {action === 'trash' && <p data-sf-cap="library.m24.discard-confirm">将《{item.title}》移入回收站？之后可以恢复。</p>}
         <div className="n1k-line">
           {action === 'excerpt' && <span>核对后才会生效</span>}<span className="n1k-grow" />
           <button type="button" disabled={saving} onClick={() => start()}>取消</button>

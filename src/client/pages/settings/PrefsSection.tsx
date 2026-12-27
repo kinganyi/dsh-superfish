@@ -33,7 +33,7 @@ export function PrefsSection(props: PrefsSectionProps): ReactNode {
   };
 
   return (
-    <div className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+    <div data-sf-cap="prefs.edit" className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 16 }}>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
         <div>
           <strong style={{ fontSize: 15 }}>界面主题</strong>

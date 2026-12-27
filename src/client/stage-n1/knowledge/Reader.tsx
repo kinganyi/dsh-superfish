@@ -170,7 +170,7 @@ export function Reader({ client, openSession, query, initialSide, initialId, loc
         onOpenItem={(next, line) => guarded(() => { setDirectory(''); setTarget(next); setLineNo(line); })} />
     </div>
     <aside className="n1k-directory" aria-label="查阅目录" inert={locked}>
-      <div className="n1k-line n1k-sections">
+      <div data-sf-cap="library.m11.books-filter" className="n1k-line n1k-sections">
         {(['knowledge', 'memory'] as const).map(key => <button type="button" key={key} aria-pressed={currentSide === key}
           onClick={() => guarded(() => filter(key))}>{key === 'knowledge' ? '知识与文档' : '记忆与职能'}
           {query && list.data && ` ${all.filter(row => row.side === key).length}`}</button>)}

@@ -280,25 +280,25 @@ export function Proposal(props: {
       <div className="ev-verdict ev-proposal-actions">
         {!editing && (
           <>
-            <button className="sf-btn sf-btn-ghost ev-reject" type="button" disabled={locked} onClick={props.onReject}>
+            <button data-sf-cap="evo.reject" className="sf-btn sf-btn-ghost ev-reject" type="button" disabled={locked} onClick={props.onReject}>
               <Glyph name="cross" />拒绝 <kbd>R</kbd>
             </button>
-            <button className="sf-btn sf-btn-ghost" type="button" disabled={locked} onClick={props.onSnooze}>
+            <button data-sf-cap="evo.snooze" className="sf-btn sf-btn-ghost" type="button" disabled={locked} onClick={props.onSnooze}>
               <Glyph name="snooze" />暂缓 <kbd>S</kbd>
             </button>
           </>
         )}
-        <button type="button" className="sf-btn ev-end" disabled={locked}
+        <button data-sf-cap="evo.edit_adopt" type="button" className="sf-btn ev-end" disabled={locked}
           onClick={editing ? props.onDiscard : props.onEdit}>
           {editing ? <>放弃修改 <kbd>Esc</kbd></> : <><Glyph name="edit" />修订 <kbd>E</kbd></>}
         </button>
         {!editing && (
-          <button type="button" className="sf-btn sf-btn-soft" disabled={locked} aria-haspopup="dialog"
+          <button data-sf-cap="evo.delegate" type="button" className="sf-btn sf-btn-soft" disabled={locked} aria-haspopup="dialog"
             onClick={props.onDelegate}>
             <Glyph name="signals" />{pending ? "AI 判断中…" : failed ? "重新授权 AI 判断" : "授权 AI 判断"}
           </button>
         )}
-        <button type="button" className="sf-btn sf-btn-primary" title="采纳（Ctrl 或 ⌘ + Enter）"
+        <button data-sf-cap="evo.adopt" type="button" className="sf-btn sf-btn-primary" title="采纳（Ctrl 或 ⌘ + Enter）"
           disabled={locked || (editing && (!editBody.trim() || !editTitle.trim()))} onClick={props.onAdopt}>
           <Glyph name="check" />{editing ? "保存并采纳" : "采纳"} <kbd>Ctrl ↵</kbd>
         </button>

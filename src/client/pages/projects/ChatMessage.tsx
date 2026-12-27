@@ -249,7 +249,7 @@ export function ChatMessage(props: {
             <Glyph name="branch" size={12} />{shortThreadTag(m.threadId)}
           </button>}
           {canResumeBlocked ? (
-            <button type="button" className="sf-chat-link sf-chat-hop-retry" disabled={props.busy} onClick={props.onRetry}
+            <button data-sf-cap="steering.hop.unblock" type="button" className="sf-chat-link sf-chat-hop-retry" disabled={props.busy} onClick={props.onRetry}
               title={reason || "为防止 BOT 互聊，已达自动流转上限；点击仅放行本条一次，不重置后续跳数上限"}
               aria-label="仅放行这条被自动流转上限拦截的消息（不重置后续跳数上限）">
               <Glyph name="refresh" size={12} />

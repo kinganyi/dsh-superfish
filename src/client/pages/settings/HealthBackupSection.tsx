@@ -124,7 +124,7 @@ export function HealthBackupSection(props: HealthBackupSectionProps): ReactNode 
       </div>
 
       <div className="sf-grid-2">
-        <div className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+        <div data-sf-cap="health.view" className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
             <strong style={{ fontSize: 15 }}>数据完整性检查</strong>
             <button

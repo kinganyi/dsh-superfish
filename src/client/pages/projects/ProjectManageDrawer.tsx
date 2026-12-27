@@ -530,7 +530,7 @@ export function ProjectManageDrawer(props: {
               />
             )}
             <div style={{ display: "flex", justifyContent: "flex-end" }}>
-              <button
+              <button data-sf-cap="proj.stream.manage"
                 type="button"
                 className="sf-btn sf-btn-primary sf-btn-sm"
                 disabled={!streamName.trim() || Boolean(streamLeader && !streamLeaderSessionTitle.trim()) || busy === "stream"}
@@ -736,7 +736,7 @@ export function ProjectManageDrawer(props: {
               <SfSelect ariaLabel="绑定工作线" value={rootStream} options={streamOptions} onChange={setRootStream} style={{ minWidth: 130 }} />
             </div>
             <div style={{ display: "flex", justifyContent: "flex-end" }}>
-              <button
+              <button data-sf-cap="proj.root.manage"
                 type="button"
                 className="sf-btn sf-btn-primary sf-btn-sm"
                 disabled={!rootPath.trim() || busy === "root"}
@@ -766,7 +766,7 @@ export function ProjectManageDrawer(props: {
       {!isCreateMode && detail && props.tab === "settings" && (
         <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
           <div className="sf-well" style={{ padding: 12, display: "flex", flexDirection: "column", gap: 10 }}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+            <div data-sf-cap="proj.edit" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
               <span style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>项目名称</span>
               <SfInlineEdit
                 value={detail.project.name}
@@ -784,7 +784,7 @@ export function ProjectManageDrawer(props: {
                 style={{ minWidth: 130 }}
               />
             </div>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+            <div data-sf-cap="proj.archive" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
               <span style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>推进状态</span>
               <SfSelect
                 ariaLabel="项目状态"

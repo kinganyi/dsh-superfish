@@ -96,7 +96,7 @@ export function KnowledgePage(props: StageN1KnowledgePageProps) {
     <header className="n1k-header">
       <div className="n1k-line n1k-top">
         <h1>知识记忆</h1>
-        <button type="button" className="n1k-pending" aria-pressed={pending} disabled={locked || (!waiting.length && !pending)}
+        <button data-sf-cap="library.m26.stale-check" type="button" className="n1k-pending" aria-pressed={pending} disabled={locked || (!waiting.length && !pending)}
           onClick={() => leaveThen(() => pending ? showGraph() : showGraph(waiting[0]?.id, true))}>
           <Icon name="review" />待核对 {graph.data ? waiting.length : '—'}</button>
         {mode !== 'corpus' && <label className="n1k-search"><Icon name="search" />

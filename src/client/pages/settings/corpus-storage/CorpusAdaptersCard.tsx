@@ -84,7 +84,7 @@ export function CorpusAdaptersCard(props: CorpusAdaptersCardProps): ReactNode {
   };
 
   return (
-    <div className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+    <div data-sf-cap="corpus.sources" className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
         <div>
           <strong style={{ fontSize: 15 }}>语料采集与同步</strong>

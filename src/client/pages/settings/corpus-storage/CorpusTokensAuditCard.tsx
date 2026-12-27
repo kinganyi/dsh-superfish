@@ -157,7 +157,7 @@ export function CorpusTokensAuditCard(props: CorpusTokensAuditCardProps): ReactN
           onChange={(e) => setTokenBotId(e.target.value)}
           placeholder="绑定 BOT ID（选填）"
         />
-        <button
+        <button data-sf-cap="corpus.tokens"
           type="button"
           className="sf-btn sf-btn-primary"
           disabled={busyKey === "token:create" || !tokenName.trim()}
@@ -290,7 +290,7 @@ export function CorpusTokensAuditCard(props: CorpusTokensAuditCardProps): ReactN
           <strong style={{ fontSize: 13 }}>
             访问日志（最近 {props.accessLogs.length} 条）
           </strong>
-          <button
+          <button data-sf-cap="corpus.access_log"
             type="button"
             className="sf-btn"
             style={{ fontSize: 13, padding: "3px 9px" }}

@@ -1345,7 +1345,7 @@ export function BotsFunctionsPage(props: {
           <span style={FIELD_HINT}>BOT 名称不能重复。</span>
           </label>
         </AvatarPicker>
-        <div className="sf-crew-columns">
+        <div data-sf-cap="bot.writer.takeover" className="sf-crew-columns">
         <label style={STACK}>
           <span style={FIELD_LABEL}>适用场景</span>
           <textarea

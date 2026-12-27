@@ -451,7 +451,7 @@ export function FunctionDraftEditor(props: FunctionDraftEditorProps): ReactNode 
       <div className="sf-crew-row sf-crew-apart">
         <h3>修订历史 <span className="sf-crew-meta">{revisions.length}</span></h3>
         <div className="sf-crew-row">
-          <button type="button" className="sf-btn sf-btn-sm sf-btn-primary" disabled={!!busyAction}
+          <button data-sf-cap="fn.revision.edit" type="button" className="sf-btn sf-btn-sm sf-btn-primary" disabled={!!busyAction}
             onClick={() => void handleCreateManualDraft()}>
             <BusyLabel busy={busyAction === "create_draft"} pending="创建中…">新建修订</BusyLabel>
           </button>
@@ -856,7 +856,7 @@ export function FunctionDraftEditor(props: FunctionDraftEditorProps): ReactNode 
           {/* Bottom Action Bar (Save / Submit / Human-Gate Publish) */}
           {editable && (
             <div className="sf-crew-row sf-crew-apart sf-crew-rev-actions">
-              <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+              <div data-sf-cap="fn.publish" style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                 <button
                   type="button"
                   className="sf-btn"

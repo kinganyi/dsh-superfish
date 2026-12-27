@@ -231,7 +231,7 @@ export function DeliveryCard(props: DeliveryCardProps): ReactElement {
           </button>
         )}
         {kr.kind === "markdown" ? (
-          <button
+          <button data-sf-cap="library.m29.save-to-shelf"
             type="button"
             className="sf-dl-btn sf-dl-btn-sm"
             data-testid={`save-library-btn-${kr.krId}`}

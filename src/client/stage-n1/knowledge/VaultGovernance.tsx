@@ -33,7 +33,7 @@ function TrashPanel({ client, onChanged }: { client: KnowledgeApiClient; onChang
     catch (err) { setError(textOf(err, '永久删除失败，请重试')); }
     finally { setBusy(''); }
   };
-  return <div className="n1k-gov-panel" aria-label="回收站">
+  return <div data-sf-cap="library.m23.trash" className="n1k-gov-panel" aria-label="回收站">
     <div className="n1k-line"><button type="button" disabled={!!busy} onClick={() => void load()}>查看回收站</button>
       {note && <span role="status">{note}</span>}{error && <span role="alert" className="n1k-danger">{error}</span>}</div>
     {list && list.length === 0 && <p className="n1k-gov-note">回收站是空的。</p>}
@@ -60,14 +60,14 @@ function LinkPanel({ client, onOpenItem }: { client: KnowledgeApiClient; onOpenI
     finally { setBusy(false); }
   };
   const open = (b: N1BrokenLink) => onOpenItem(b.docId.startsWith('doc:') ? b.docId : `doc:${b.docId}`, b.lineNo);
-  return <div className="n1k-gov-panel" aria-label="断链检查">
+  return <div data-sf-cap="library.m20.broken-links-binder" className="n1k-gov-panel" aria-label="断链检查">
     <div className="n1k-line"><button type="button" disabled={busy} onClick={() => void check()}>检查断链</button>
       <span className="n1k-gov-note">文档双链随编辑自动更新，此列表用于核对失效链接。</span></div>
     {error && <span role="alert" className="n1k-danger">{error}</span>}
     {list && list.length === 0 && <p className="n1k-gov-note">没有发现断链</p>}
     {list?.map((b, i) => <div className="n1k-gov-row" key={`${b.docId}:${b.lineNo}:${i}`}>
       <strong>{b.docTitle}</strong><span>{b.docRelPath} · 第 {b.lineNo} 行 · 目标 {b.targetRaw}</span>
-      <span>{b.resolution === 'ambiguous' ? `有歧义（候选：${b.candidates.join('、')}）` : '目标不存在'}</span>
+      <span data-sf-cap="library.m07.link-resolution">{b.resolution === 'ambiguous' ? `有歧义（候选：${b.candidates.join('、')}）` : '目标不存在'}</span>
       <div><button type="button" aria-label="打开原文" onClick={() => open(b)}>打开原文并跳到第 {b.lineNo} 行</button></div>
     </div>)}
   </div>;
@@ -98,10 +98,10 @@ function BatchPanel({ client, onChanged }: { client: KnowledgeApiClient; onChang
     catch (err) { setError('批次已回滚成功，但列表刷新失败，请重新点击「导入批次」加载'); }
     finally { setBusy(''); }
   };
-  return <div className="n1k-gov-panel" aria-label="导入批次">
+  return <div data-sf-cap="library.m19.ingest-ledger" className="n1k-gov-panel" aria-label="导入批次">
     <div className="n1k-line"><button type="button" disabled={!!busy} onClick={() => void load()}>导入批次</button>
       {note && <span role="status">{note}</span>}{error && <span role="alert" className="n1k-danger">{error}</span>}</div>
-    <details className="n1k-gov-note"><summary>批量录入</summary>
+    <details data-sf-cap="library.m18.ingest" className="n1k-gov-note"><summary>批量录入</summary>
       <textarea aria-label="批量录入内容" placeholder='[{"relPath":"资料/新文档.md","content":"正文"}]' value={bulk} onChange={e => setBulk(e.target.value)} />
       <button type="button" disabled={!!busy || !bulk.trim()} onClick={() => {
         void (async () => {
@@ -181,7 +181,7 @@ function MissingPanel({ onChanged }: { onChanged: () => void }) {
       try { setList(await listMissingVaultDocs()); } catch { /* 列表刷新失败保留原列表 */ }
     } finally { setConfirmBusy(false); }
   };
-  return <div className="n1k-gov-panel" aria-label="缺失文档">
+  return <div data-sf-cap="library.m22.missing-docs" className="n1k-gov-panel" aria-label="缺失文档">
     <div className="n1k-line"><button type="button" disabled={!!busy} onClick={() => void load()}>查看缺失文档</button>
       {note && <span role="status">{note}</span>}{error && <span role="alert" className="n1k-danger">{error}</span>}</div>
     {list && list.length === 0 && <p className="n1k-gov-note">当前没有缺失文档。</p>}
