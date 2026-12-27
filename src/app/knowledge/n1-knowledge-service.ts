@@ -13,6 +13,7 @@ import { CorpusExplorerService } from './corpus-explorer-service.ts';
 import { N1KnowledgeError, conflict, unwrap } from './knowledge-common.ts';
 export { N1KnowledgeError } from './knowledge-common.ts';
 import { readCorpusTextSafe } from "../../domain/redact.ts";
+import { extractVaultBodyText, toLfText } from "../../domain/vault-edit.ts";
 import type { DomainResult } from "../../domain/types.ts";
 import { dirname, join } from 'node:path';
 import { openSqlite, type SqlDatabase } from '../../storage/sqlite-engine.ts';
@@ -642,7 +643,7 @@ export class N1KnowledgeService extends VaultFullService implements KnowledgeApi
     };
   }
 
-  private async docItem(docId: string): Promise<N1ReaderItem> {
+  private async docItem(docId: string, forEdit = false): Promise<N1ReaderItem> {
     const detail = unwrap(this.engine.getVaultDocDetail(docId));
     const relatedIds = [
       ...detail.outgoingLinks.filter((link) => link.resolvedDocId).map((link) => `doc:${link.resolvedDocId}`),
@@ -653,6 +654,10 @@ export class N1KnowledgeService extends VaultFullService implements KnowledgeApi
       ...detail.backlinks.map((link) => link.fromTitle),
     ];
     const sourceSession = (detail.frontmatter.sourceSessionId ?? detail.frontmatter.source_session_id ?? null);
+    // The lossless edit draft comes only from the raw disk text (never from the masked reader
+    // copy): no trimming, original whitespace kept, LF-normalised for the textarea round trip.
+    const editBodyMarkdown = forEdit && detail.presence === "present" && detail.diskChanged !== true
+      ? toLfText(extractVaultBodyText(detail.sourceContent ?? detail.body)) : undefined;
     return {
       id: `doc:${docId}`,
       side: "knowledge",
@@ -671,7 +676,8 @@ export class N1KnowledgeService extends VaultFullService implements KnowledgeApi
       updatedAt: detail.updatedAt,
       version: detail.currentVersion, sha256: detail.contentSha256, mtimeMs: this.mtime(detail.relPath),
       aiVisible: detail.aiVisible, status: detail.presence,
-      canEdit: detail.presence !== "missing",
+      ...(editBodyMarkdown !== undefined ? { editBodyMarkdown } : {}),
+      canEdit: detail.presence !== "missing" && (!forEdit || editBodyMarkdown !== undefined),
     };
   }
 
@@ -733,7 +739,7 @@ export class N1KnowledgeService extends VaultFullService implements KnowledgeApi
       const { items } = await this.getKnowledgeTree(input);
       const selected = items.filter(i => (!input.side || (i.id.startsWith('doc:') ? 'knowledge' : 'memory') === input.side)
         && (!directory || i.directory === directory || i.directory.startsWith(`${directory}/`)));
-      return Promise.all(selected.map(i => this.getReaderItem(i.id)));
+      return Promise.all(selected.map(i => this.getReaderItem(i.id, { forEdit: false })));
     }
     const items: N1ReaderItem[] = [];
     if (!input.side || input.side === "knowledge") {
@@ -818,10 +824,10 @@ export class N1KnowledgeService extends VaultFullService implements KnowledgeApi
     throw new N1KnowledgeError("READER_ITEM_NOT_FOUND", "找不到这条待核对记录（可能已处理）", 404);
   }
 
-  async getReaderItem(id: string): Promise<N1ReaderItem> {
+  async getReaderItem(id: string, options?: { forEdit?: boolean }): Promise<N1ReaderItem> {
     const { prefix, id: rawId } = splitReaderId(id);
     if (prefix === "proposal" || prefix === "adm") return this.proposalItem(rawId);
-    if (prefix === "doc") return this.docItem(rawId);
+    if (prefix === "doc") return this.docItem(rawId, options?.forEdit !== false);
     if (prefix === "folder") return this.folderItem(rawId);
     if (prefix === "mem" || prefix === "memory") return this.memoryItem(rawId);
     if (prefix === "skill") return this.skillItem(rawId);
@@ -878,7 +884,7 @@ export class N1KnowledgeService extends VaultFullService implements KnowledgeApi
   async excerptToMemory(input: { sourceId: string; text: string; title?: string }): Promise<{ memoryId: string }> {
     const text = clean(input.text);
     if (!text) throw new N1KnowledgeError("INVALID_EXCERPT", "摘录内容不能为空", 400);
-    const source = await this.getReaderItem(input.sourceId);
+    const source = await this.getReaderItem(input.sourceId, { forEdit: false });
     const { prefix, id } = splitReaderId(input.sourceId);
     const sourceKind = prefix === "doc" ? "vault_doc" : prefix === "mem" ? "memory" : prefix;
     const created = unwrap(this.engine.proposeEvolutionItem({
@@ -942,15 +948,26 @@ export class N1KnowledgeService extends VaultFullService implements KnowledgeApi
     if (expectedBase.version !== undefined && (typeof expectedBase.version !== 'number' || !Number.isInteger(expectedBase.version) || expectedBase.version < 1)) return invalidBase();
     if (expectedBase.sha256 !== undefined && (typeof expectedBase.sha256 !== 'string' || expectedBase.sha256.trim().length === 0)) return invalidBase();
     const current = unwrap(this.engine.getVaultDocDetail(rawId));
+    if (current.diskChanged === true) conflict();
+    // O5: a version number alone can be reused after rollback; only the byte hash of the
+    // version the editor actually read is a usable optimistic-lock baseline.
+    if (expectedBase.sha256 === undefined) conflict();
     if ((expectedBase.version !== undefined && expectedBase.version !== current.currentVersion)
       || (expectedBase.sha256 !== undefined && expectedBase.sha256 !== current.contentSha256)) conflict();
+    const viewBody = toLfText(readCorpusTextSafe(stripYamlFrontmatter(current.body).trim()));
+    const editBody = current.sourceContent !== undefined ? toLfText(extractVaultBodyText(current.sourceContent)) : undefined;
+    if (editBody !== undefined && viewBody !== editBody
+      && (toLfText(bodyMarkdown) === viewBody || toLfText(bodyMarkdown).trim() === viewBody.trim()
+        || (readCorpusTextSafe(editBody) !== editBody && toLfText(bodyMarkdown).includes("****") && !editBody.includes("****")))) {
+      throw new N1KnowledgeError('MASKED_DOCUMENT_BODY', '这是脱敏后的查阅文本，请重新打开原文底稿后再编辑保存', 409);
+    }
     unwrap(this.engine.updateVaultDocContent(
       rawId,
-      { baseSha256: expectedBase.sha256 ?? current.contentSha256, content: bodyMarkdown, mode: "body" },
+      { baseSha256: expectedBase.sha256, content: bodyMarkdown, mode: "body" },
       actorId,
       { actorKind: attribution?.actorKind ?? "human", attribution: attribution?.attribution },
     ));
-    return this.docItem(rawId);
+    return this.docItem(rawId, true);
   }
 
   async trashReaderItem(id: string, actorId = "human:owner", attribution?: ServiceAttribution): Promise<void> {
