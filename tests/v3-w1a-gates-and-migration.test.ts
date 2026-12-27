@@ -81,7 +81,7 @@ describe("W1-A | reviewed migration manifest", () => {
     expect(expectedCounts).toEqual({ control: 81, memory: 11, corpus: 5 });
     expect(versions).toEqual({ control: 81, memory: 11, corpus: 6 });
     expect(sqlTotal).toBe(97);
-    expect(names.corpus.map((s: string) => Number.parseInt(s, 10))).toEqual([1, 3, 4, 5]);
+    expect(names.corpus.map((s: string) => Number.parseInt(s, 10))).toEqual([1, 3, 4, 5, 6]);
     checkMigrationFiles(join(root, "src", "storage", "migrations"));
     const text = readFileSync(join(root, "scripts", "build-artifact-check.mjs"), "utf8");
     expect(() => parseManifest(text.replace("control/0077_", "control/0076_"))).toThrow(/duplicate, gap or unordered/);
