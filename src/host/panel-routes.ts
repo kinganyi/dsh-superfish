@@ -62,6 +62,7 @@ import { handleN1ProjectRoutes } from "./routes/n1-project-routes.ts";
 import { handleN1KnowledgeBotRoutes } from "./routes/n1-knowledge-bot-routes.ts";
 import { handleN1BotFunctionsRoutes } from "./routes/n1-bot-functions-routes.ts";
 import { handleW3PartnerRoutes } from "./routes/w3-partner-routes.ts";
+import { tryHandleW3StorageRoutes } from "./routes/w3-storage-routes.ts";
 import { handleN1FileStream } from "./routes/n1-file-stream.ts";
 import { handleN1ArtifactLedgerRoutes } from "./routes/n1-artifact-ledger-routes.ts";
 import { handleSidebarRailRoutes } from "./routes/sidebar-rail-routes.ts";
@@ -236,6 +237,7 @@ const DOMAIN_ROUTES: readonly DomainRouteHandler[] = [
   tryHandleSettingsExecutorsRoutes,
   tryHandleAttentionRoutes,
   tryHandleCorpusStorageRoutes,
+  tryHandleW3StorageRoutes,
 ];
 
 const FAST_DOCTOR_CACHE_TTL_MS = 15_000;

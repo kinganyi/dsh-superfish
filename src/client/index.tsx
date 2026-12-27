@@ -190,7 +190,7 @@ export function createMainWithWorkspace(
         </div>
         <div style={{ flex: "1 1 auto", minHeight: 0, minWidth: 0, position: "relative" }}>
           {selfHome
-            ? <OneSelfHomeProduction apiBase="/superfish/api/v3" onOpenSession={open_session_expr} />
+            ? <OneSelfHomeProduction apiBase="/superfish/api/v3" onOpenSession={(sessionId: string) => openSession(sessionId).ok} />
             : classic
             ? <SuperfishMainPanel openSession={openSession} />
             : <StageN1Shell
