@@ -353,23 +353,26 @@ describe('语料联动回执', () => {
       segmentId: 7, volumeId: 'v1', text: '请参考 https://example.com/spec' })));
     expect(await screen.findByText('已提交记忆准入，待核对后生效')).toBeTruthy();
   });
-  it('收入资料：从原话提取候选位置提交显示待确认；接口报错显示错误消息', async () => {
+  it('收入资料：先弹确认框，再走通用资料库接口并显示真实回执', async () => {
     const client = linkClient();
+    const calls: Array<{ body: Record<string, unknown> }> = [];
+    vi.stubGlobal('fetch', vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      calls.push({ body: JSON.parse(String(init?.body)) as Record<string, unknown> });
+      return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true, data: { saved: true, id: 'lib-1' }, error: null, meta: {} }) } as unknown as Response;
+    }));
     render(<CorpusReader client={client as never} openSession={vi.fn()} selection={{ ref: { host: 'dsh', sessionId: 's-host-1', volumeId: 'v1' } }} />);
     await screen.findByText(text);
     fireEvent.click(screen.getByRole('button', { name: '收入资料' }));
-    fireEvent.click(screen.getByRole('button', { name: '从原话提取候选位置' }));
-    const loc = screen.getByLabelText('文档固定路径或链接') as HTMLInputElement;
-    expect(loc.value).toBe('https://example.com/spec');
-    fireEvent.click(screen.getByRole('button', { name: '提交资料' }));
-    await waitFor(() => expect(client.proposeCorpusResource).toHaveBeenCalledWith(expect.objectContaining({
-      segmentId: 7, volumeId: 'v1', location: 'https://example.com/spec' })));
-    expect(await screen.findByText('已提交到项目资料待确认，请到项目资料中确认后生效')).toBeTruthy();
-    client.proposeCorpusResource.mockRejectedValueOnce(new Error('位置必须来自原话'));
-    fireEvent.click(screen.getByRole('button', { name: '收入资料' }));
-    fireEvent.change(screen.getByLabelText('文档固定路径或链接'), { target: { value: 'https://nope.example' } });
-    fireEvent.click(screen.getByRole('button', { name: '提交资料' }));
-    expect(await screen.findByText('位置必须来自原话')).toBeTruthy();
+    const dialog = await screen.findByRole('dialog', { name: '收入项目资料确认' });
+    expect(within(dialog).getByText(/https:\/\/example\.com\/spec/)).toBeTruthy();
+    fireEvent.change(within(dialog).getByLabelText('资料类型'), { target: { value: 'artifact' } });
+    fireEvent.change(within(dialog).getByLabelText('资料说明'), { target: { value: '来自语料的项目成果链接' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: '确认收入' }));
+    await waitFor(() => expect(calls[0]?.body).toEqual(expect.objectContaining({
+      action: 'save', projectId: 'p1', input: expect.objectContaining({ kind: 'artifact', location: 'https://example.com/spec', note: '来自语料的项目成果链接' }),
+    })));
+    expect(await within(dialog).findByText('已收入项目资料，可在资料管理中查看。')).toBeTruthy();
+    expect(client.proposeCorpusResource).not.toHaveBeenCalled();
   });
 });
 

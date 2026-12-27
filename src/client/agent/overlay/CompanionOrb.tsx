@@ -7,6 +7,7 @@ import { useCallback, useEffect, useRef, useState, type CSSProperties, type Mous
 import { apiGet, apiPost } from "../api.ts";
 import { ORB_CSS, HOME_CSS } from "../styles.ts";
 import { SelfPortrait } from "../home/portrait/SelfPortrait.tsx";
+import { StandardDialog } from "../../modals/StandardDialog.tsx";
 import {
   DEFAULT_COMPANION_SETTINGS,
   type CompanionSettingsState,
@@ -468,16 +469,16 @@ export function CompanionOrb(props: CompanionOrbProps): ReactElement {
       </div>
 
       {drawerOpen ? (
-        <aside
-          role="dialog"
-          aria-modal="false"
-          aria-label="随身聊天记录"
-          className="sf-portable-drawer"
+        <StandardDialog
+          open
+          title="随身聊天记录"
+          size="md"
           data-testid="portable-history-drawer"
-          onClick={(e) => e.stopPropagation()}
+          onClose={() => setDrawerOpen(false)}
+          dismissOnBackdrop
+          panelClassName="sf-portable-history-dialog"
         >
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-            <h2 style={{ margin: 0, fontSize: 18, fontWeight: 600 }}>随身聊天记录</h2>
             <button
               type="button"
               className="sf-btn sf-btn-ghost sf-btn-sm"
@@ -555,7 +556,7 @@ export function CompanionOrb(props: CompanionOrbProps): ReactElement {
               </span>
             ) : null}
           </div>
-        </aside>
+        </StandardDialog>
       ) : null}
     </div>
   );

@@ -6,7 +6,7 @@
  * - 所有写接口均真实 fetch，返回后立即局部合并状态，无 SWR 缓存陈旧延迟。
  */
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from "react";
-import { SfDialog } from "../components/ui/SfDialog.tsx";
+import { StandardDialog } from "../modals/StandardDialog.tsx";
 import { SfSurfaceScope } from "../platform/surface-scope.tsx";
 import { formatTimecode } from "../delivery-logic/format.ts";
 import {
@@ -25,13 +25,11 @@ import { SpreadsheetPreview, type SheetCellAnnotationInput } from "./Spreadsheet
 import { ensureDeliveryStyles, presetStyle } from "./styles.ts";
 import { VideoAnnotator, type VideoCreateAnnotationInput, seekAndPauseVideo } from "./VideoAnnotator.tsx";
 import {
-  DEFAULT_SAMPLE1_PROJECT_KEY,
   type Annotation,
   type CompareSummary,
   type DeliveryDensity,
   type DeliveryDetail,
   type DeliveryThemeMode,
-  type HostContextLike,
   type KrCard,
   type RegionBox,
   type SidebarRightLike,
@@ -66,23 +64,6 @@ export interface DeliveryReaderProps {
   readonly onKrChanged?: (updatedKr: KrCard) => void;
   /** 接口暂不可达时用于降级预览的 KR 摘要（可选） */
   readonly fallbackKr?: KrCard;
-}
-
-function resolveSidebarRight(props: DeliveryReaderProps): SidebarRightLike | null {
-  if (props.sidebarRight !== undefined) return props.sidebarRight;
-  const ctx = props.ctx as HostContextLike | undefined;
-  if (ctx) {
-    if (ctx.sidebarRight && typeof ctx.sidebarRight.openContent === "function") return ctx.sidebarRight;
-    if (typeof ctx.get === "function") {
-      try {
-        const sr = ctx.get("sidebarRight") as SidebarRightLike | undefined;
-        if (sr && typeof sr.openContent === "function") return sr;
-      } catch {
-        return null;
-      }
-    }
-  }
-  return null;
 }
 
 function shortOpenSummary(bodies: readonly string[]): string {
@@ -355,32 +336,6 @@ export function DeliveryReader(props: DeliveryReaderProps): ReactElement {
 
   const handleOpenFloat = (): void => {
     if (!detail) return;
-    const sr = resolveSidebarRight(props);
-    if (sr && typeof sr.openContent === "function") {
-      try {
-        const sharedDetail: DeliveryDetail = { ...detail, annotations: [...annotations] };
-        sr.openContent(
-          DELIVERY_READER_CONTENT_KIND,
-          {
-            krId: detail.kr.krId,
-            projectKey: props.projectKey ?? DEFAULT_SAMPLE1_PROJECT_KEY,
-            versionId: detail.activeVersion.versionId,
-            detail: sharedDetail,
-            annotations: [...annotations],
-            currentTimeSec: effectiveSec,
-            themeMode,
-            visualPreset,
-          },
-          {
-            key: `${detail.kr.krId}:${detail.activeVersion.versionId}`,
-            destination: "float",
-          },
-        );
-        return;
-      } catch {
-        // 浮窗调用失败时降级到内嵌宽 Modal
-      }
-    }
     setFloatModalOpen(true);
   };
 
@@ -777,10 +732,10 @@ export function DeliveryReader(props: DeliveryReaderProps): ReactElement {
         </div>
 
         {/* 无宿主 sidebarRight 时的降级内嵌宽 Modal（与当前审片共享 annotations 与播放进度） */}
-        <SfDialog
+        <StandardDialog
           open={floatModalOpen}
           title={`${detail.kr.title} · 宽屏审片`}
-          width={1120}
+          size="xl"
           onClose={() => setFloatModalOpen(false)}
         >
           <DeliveryReader
@@ -802,7 +757,7 @@ export function DeliveryReader(props: DeliveryReaderProps): ReactElement {
             }}
             onClose={() => setFloatModalOpen(false)}
           />
-        </SfDialog>
+        </StandardDialog>
       </div>
     </SfSurfaceScope>
   );

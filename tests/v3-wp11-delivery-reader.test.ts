@@ -540,7 +540,7 @@ describe("样板 1 DeliveryReader 审片器与批注（WP11 / 样板1前端）",
     expect(outerTimes.every((t) => t === "00:31.2")).toBe(true);
   });
 
-  it("⑤b 有宿主 sidebarRight 时点击「在浮窗打开」调用 openContent destination=float 且携带当前进度与批注", () => {
+  it("⑤b 有宿主 sidebarRight 时也直接打开 XL 审片弹窗，不再调用宿主侧栏", async () => {
     const { mock } = setupFetchMock();
     vi.stubGlobal("fetch", mock);
     const openContent = vi.fn();
@@ -554,12 +554,8 @@ describe("样板 1 DeliveryReader 审片器与批注（WP11 / 样板1前端）",
     }));
 
     fireEvent.click(screen.getByTestId("open-in-float"));
-    expect(openContent).toHaveBeenCalledTimes(1);
-    const [kind, content, opts] = openContent.mock.calls[0] as [string, Record<string, unknown>, Record<string, unknown>];
-    expect(kind).toBe("superfish-delivery-reader");
-    expect(opts.destination).toBe("float");
-    expect(content.krId).toBe("kr_video_v3");
-    expect(Array.isArray(content.annotations)).toBe(true);
-    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(openContent).not.toHaveBeenCalled();
+    const dialog = await screen.findByRole("dialog", { name: /宽屏审片/ });
+    expect(within(dialog).getByTestId("delivery-reader")).toBeTruthy();
   });
 });
