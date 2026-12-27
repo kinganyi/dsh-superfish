@@ -145,6 +145,103 @@ describe("sidebar rail notes: CRUD, optimistic lock, soft delete, scope", () => 
   });
 });
 
+describe("W24 G5A review fixes: hidden-source basket, authorization merge, long-note precheck, outcome deliveryId", () => {
+  it("R2: sourceHidden material canQuote=false and delivery skips it without leaking hidden text", async () => {
+    const w = makeWorld();
+    await w.library.mutate({ action: "save", projectId: "proj-1", input: { kind: "document", title: "隐藏记忆", location: "mem://x", note: "隐藏正文SECRET" } });
+    const doc = w.library.snapshot("proj-1").items.find((i) => i.title === "隐藏记忆")!;
+    const original = w.library.snapshot.bind(w.library);
+    vi.spyOn(w.library, "snapshot").mockImplementation((pid?: string) => {
+      const s = original(pid);
+      return { ...s, items: s.items.map((i) => i.id === doc.id ? { ...i, ref: { kind: "memory" as const, id: "mem-x" }, refState: "current" as const, sourceHidden: true } : i) };
+    });
+    const hit = w.svc.materials.searchMaterials({ sessionUid: "sess-1" }).items.find((i) => i.id === doc.id)!;
+    expect(hit.canQuote).toBe(false);
+    const out = await w.svc.materials.deliverReferenceBasket({ fromSessionUid: "sess-1", target: "current", requestId: "hidden-1",
+      items: [{ kind: "material", refId: doc.id, label: "隐藏记忆" }] });
+    expect(out.state).toBe("failed");
+    expect(out.skipped?.[0]?.reason).toContain("隐藏");
+    expect(w.state.promptCalls).toHaveLength(0);
+    expect(JSON.stringify(out)).not.toContain("隐藏正文SECRET");
+  });
+
+  it("O1: shared credential authorisation is a no-op; append keeps existing readers and author flags", async () => {
+    const w = makeWorld();
+    await w.library.mutate({ action: "save", projectId: "proj-1", input: { kind: "credential", title: "共享凭据", secret: "FAKE-SECRET-1" } });
+    const cred = w.library.snapshot("proj-1").items.find((i) => i.kind === "credential")!;
+    await w.library.mutate({ action: "share", projectId: "proj-1", id: cred.id, version: cred.version, shared: true });
+    const r = await w.svc.materials.authorizeMaterial({ sessionUid: "sess-1", materialId: cred.id });
+    expect(r.ok).toBe(true);
+    expect(w.library.snapshot("proj-1").items.find((i) => i.id === cred.id)!.links[0]!.shared).toBe(true);
+
+    await w.library.mutate({ action: "save", projectId: "proj-1", input: { kind: "credential", title: "追加凭据", secret: "FAKE-SECRET-2" } });
+    const cred2 = w.library.snapshot("proj-1").items.find((i) => i.title === "追加凭据")!;
+    await w.library.mutate({ action: "grant", projectId: "proj-1", id: cred2.id, version: cred2.version,
+      readers: [{ sessionUid: "sess-2", botId: "bot-2", membershipId: "mem-2" }] });
+    const spy = vi.spyOn(w.library, "mutate");
+    await w.svc.materials.authorizeMaterial({ sessionUid: "sess-1", materialId: cred2.id });
+    const arg = spy.mock.calls.find((call) => (call[0] as { action?: string }).action === "grant")?.[0] as { readers?: Array<Record<string, unknown>> } | undefined;
+    const after = w.library.snapshot("proj-1").items.find((i) => i.id === cred2.id)!.links[0]!;
+    expect(after.readers.some((x) => x.sessionUid === "sess-2")).toBe(true);
+    expect(after.readers.some((x) => x.sessionUid === "sess-1")).toBe(true);
+    expect(arg?.readers?.length).toBeGreaterThanOrEqual(2);
+    // author flag on an existing reader must survive our append-only mapping
+    const original = w.library.snapshot.bind(w.library);
+    vi.spyOn(w.library, "snapshot").mockImplementation((pid?: string) => {
+      const s = original(pid);
+      return { ...s, items: s.items.map((i) => i.id === cred2.id ? { ...i, links: i.links.map((l) => ({ ...l, readers: l.readers.map((x) => x.sessionUid === "sess-2" ? { ...x, author: true } : x) })) } : i) };
+    });
+    spy.mockClear();
+    await w.svc.materials.authorizeMaterial({ sessionUid: "sess-1", materialId: cred2.id });
+    const arg2 = spy.mock.calls.find((call) => (call[0] as { action?: string }).action === "grant")?.[0] as { readers?: Array<Record<string, unknown>> } | undefined;
+    expect(arg2?.readers?.some((x) => x.sessionUid === "sess-2" && x.author === true)).toBe(true);
+  });
+
+  it("O3: a long note whose tail contains a credential pattern is rejected before the .md file is written", async () => {
+    const w = makeWorld();
+    addProjectRoot(w.db, join(w.dir, "root-ok"));
+    const n = await w.svc.notes.createNote({ sessionUid: "sess-1", title: "长便签", body: "甲".repeat(2100) + " password = FAKESECRETTAIL42" });
+    expect(n.librarySync).toBe("failed");
+    expect(n.librarySyncError ?? "").toContain("不能写入项目资料");
+    expect(existsSync(join(w.dir, "root-ok", "会话便签", `${n.noteId}.md`))).toBe(false);
+  });
+
+  it("G5A-1: outcome basket uses the exact deliveryId chosen; a later v3 never replaces a v1 lock", async () => {
+    const w = makeWorld();
+    w.db.prepare(`INSERT INTO sf_outcome_requests (outcome_id, project_id, name, spec, original_spec, status, team_session_uids_json, created_at, updated_at)
+      VALUES ('out-v', 'proj-1', '方案稿', 's', 's', 'review', '[]', ?, ?)`).run(TS, TS);
+    w.db.prepare(`INSERT INTO sf_outcome_deliveries (delivery_id, outcome_id, group_id, version_label, kind, title, uri, summary, source_kind, created_at)
+      VALUES ('dv-1', 'out-v', 'g', 'v1', 'text', '方案 v1', 'C:/v1.md', '第一版', 'manual', '2026-12-26T09:00:00.000Z')`).run();
+    w.db.prepare(`INSERT INTO sf_outcome_deliveries (delivery_id, outcome_id, group_id, version_label, kind, title, uri, summary, source_kind, created_at)
+      VALUES ('dv-3', 'out-v', 'g', 'v3', 'text', '方案 v3', 'C:/v3.md', '第三版', 'manual', '2026-12-27T09:00:00.000Z')`).run();
+    const out = await w.svc.materials.deliverReferenceBasket({ fromSessionUid: "sess-1", target: "current", requestId: "out-v1-lock-1",
+      items: [{ kind: "outcome", refId: "out-v", label: "方案稿", deliveryId: "dv-1" }] });
+    expect(out.state).toBe("queued");
+    const text = String(w.state.promptCalls[0].text);
+    expect(text).toContain("方案 v1");
+    expect(text).toContain("C:/v1.md");
+    expect(text).not.toContain("方案 v3");
+    await expect(w.svc.materials.deliverReferenceBasket({ fromSessionUid: "sess-1", target: "current", requestId: "out-v-missing-1",
+      items: [{ kind: "outcome", refId: "out-v", label: "方案稿" }] })).rejects.toMatchObject({ code: "RAIL_BASKET_OUTCOME_DELIVERY_REQUIRED", status: 400 });
+  });
+
+  it("O2: client scope=session approval is rejected with a clear 400 (no note-only fake promise)", async () => {
+    const w = makeWorld();
+    await expect(w.svc.inbox.decideApproval({ approvalId: "ap-x", decision: "approved", scope: "session" }))
+      .rejects.toMatchObject({ status: 400, message: "暂不支持会话级免批，请批准本单" });
+  });
+
+  it("O4-direct: note send accepts an explicit project-member target session and rejects outsiders", async () => {
+    const w = makeWorld();
+    const n = await w.svc.notes.createNote({ sessionUid: "sess-1", title: "跨会话", body: "正文" });
+    const ok = await w.svc.notes.sendNoteToSession({ noteId: n.noteId, targetSessionUid: "sess-2" });
+    expect(ok.receipt.targetSessionUid).toBe("sess-2");
+    expect(w.state.promptCalls[0]?.hostSessionId).toBe("host-2");
+    await expect(w.svc.notes.sendNoteToSession({ noteId: n.noteId, targetSessionUid: "sess-3" }))
+      .rejects.toMatchObject({ status: 403 });
+  });
+});
+
 describe("sidebar rail notes: library sync (one-to-one, active, no pending)", () => {
   it("syncs a new note into a LibraryService note item as active and updates the same item on edit", async () => {
     const w = makeWorld();
@@ -243,11 +340,10 @@ describe("sidebar rail materials: credential red line", () => {
     const link = w.library.snapshot("proj-1").items.find((i) => i.id === cred.id)!.links.find((l) => l.projectId === "proj-1")!;
     expect(link.readers.some((r) => r.sessionUid === "sess-1")).toBe(true);
 
-    const out = await w.svc.materials.deliverReferenceBasket({ fromSessionUid: "sess-1", target: "current", requestId: "cred-basket-1",
-      items: [{ kind: "material", refId: cred.id, label: "部署凭据卡片", note: "只用作提醒" }] });
-    expect(out.state).toBe("queued");
-    expect(String(w.state.promptCalls[0].text)).not.toContain(SECRET);
-    expect(String(w.state.promptCalls[0].text)).toContain("凭据已按授权使用，不含明文");
+    await expect(w.svc.materials.deliverReferenceBasket({ fromSessionUid: "sess-1", target: "current", requestId: "cred-basket-1",
+      items: [{ kind: "material", refId: cred.id, label: "部署凭据卡片", note: "只用作提醒" }] }))
+      .rejects.toMatchObject({ code: "RAIL_BASKET_CREDENTIAL_FORBIDDEN", status: 400 });
+    expect(w.state.promptCalls).toHaveLength(0);
   });
 });
 

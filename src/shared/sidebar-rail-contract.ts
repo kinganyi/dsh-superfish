@@ -227,6 +227,15 @@ export interface RailReferenceBasketResult {
   readonly deduplicated: boolean;
   /** True only when a rendered item preview was actually cut at the basket preview limit. */
   readonly truncated?: boolean;
+  /** Items deliberately not sent (hidden source / changed or missing source / unreadable). */
+  readonly skipped?: readonly RailReferenceBasketSkip[];
+}
+
+export interface RailReferenceBasketSkip {
+  /** 1-based position in the submitted basket. */
+  readonly index: number;
+  readonly label: string;
+  readonly reason: string;
 }
 
 /* ── 等我处理：提问与审批收件箱 ────────────────────────────────────────── */

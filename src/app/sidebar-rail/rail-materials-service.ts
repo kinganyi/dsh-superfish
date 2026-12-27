@@ -2,7 +2,7 @@
 import { randomUUID } from "node:crypto";
 import type { LibraryItem } from "../../domain/library.ts";
 import type { SqlDatabase } from "../../storage/sqlite-engine.ts";
-import type { RailMaterialAuthorizeInput, RailMaterialAuthorizeResult, RailMaterialDetail, RailMaterialItem, RailMaterialKindFilter, RailMaterialSearchQuery, RailMaterialSearchResult, RailReferenceBasketInput, RailReferenceBasketItem, RailReferenceBasketResult } from "../../shared/sidebar-rail-contract.ts";
+import type { RailMaterialAuthorizeInput, RailMaterialAuthorizeResult, RailMaterialDetail, RailMaterialItem, RailMaterialKindFilter, RailMaterialSearchQuery, RailMaterialSearchResult, RailReferenceBasketInput, RailReferenceBasketItem, RailReferenceBasketResult, RailReferenceBasketSkip } from "../../shared/sidebar-rail-contract.ts";
 import { RAIL_LIMITS, RAIL_MATERIAL_KINDS } from "../../shared/sidebar-rail-contract.ts";
 import type { LibraryService } from "../library-service.ts";
 import { RailServiceError, nowIso, requireRailSession, trimmed, type RailPromptPort } from "./rail-common.ts";
@@ -21,10 +21,11 @@ function previewOf(note: string): string {
 
 function toItem(item: LibraryItem, projectId: string): RailMaterialItem {
   const credential = item.kind === "credential";
+  const quoteBlocked = !!item.ref && (item.sourceHidden === true || (item.refState !== undefined && item.refState !== "current"));
   return {
     id: item.id, kind: item.kind as RailMaterialItem["kind"], title: item.title, location: item.location,
     notePreview: credential ? "" : previewOf(item.note), environment: item.environment, state: item.state,
-    projectId, isCredential: credential, canQuote: !credential && item.state === "active",
+    projectId, isCredential: credential, canQuote: !credential && item.state === "active" && !quoteBlocked,
   };
 }
 
@@ -105,6 +106,7 @@ export class RailMaterialsService {
     if (item.state !== "active") throw new RailServiceError("RAIL_MATERIAL_NOT_ACTIVE", "该凭据当前不可授权。", 409);
     const link = item.links.find((l) => l.projectId === session.projectId!);
     if (!link) throw new RailServiceError("RAIL_MATERIAL_NOT_FOUND", "该资料不在当前项目内。", 404);
+    if (link.shared === true) return { ok: true, message: "该凭据已向本项目共享，本会话可直接使用。", credentialExposed: false };
     if (input.scope === "project") {
       await lib.mutate({ action: "share", projectId: session.projectId, id: item.id, version: item.version, shared: true });
       return { ok: true, message: "已向本项目全体成员开放该凭据（项目共享）。", credentialExposed: false };
@@ -112,10 +114,11 @@ export class RailMaterialsService {
     const member = snapshot.members.find((m) => m.sessionUid === session.sessionUid);
     if (!member) throw new RailServiceError("RAIL_NOT_MEMBER", "当前会话不是该项目有效成员，不能授权。", 403);
     const reader = { sessionUid: member.sessionUid, botId: member.botId, membershipId: member.membershipId };
-    const readers = link.readers.map((r) => ({ sessionUid: r.sessionUid, botId: r.botId, membershipId: r.membershipId }));
+    // Append-only: keep every existing reader exactly as stored (including author flags);
+    // never filter by the transient member snapshot and never touch link.shared.
+    const readers = link.readers.map((r) => ({ ...r }));
     if (!readers.some((r) => r.sessionUid === reader.sessionUid && r.botId === reader.botId && r.membershipId === reader.membershipId)) readers.push(reader);
-    const valid = readers.filter((r) => snapshot.members.some((m) => m.sessionUid === r.sessionUid && m.botId === r.botId && m.membershipId === r.membershipId));
-    await lib.mutate({ action: "grant", projectId: session.projectId, id: item.id, version: item.version, readers: valid });
+    await lib.mutate({ action: "grant", projectId: session.projectId, id: item.id, version: item.version, readers });
     return { ok: true, message: "已授权本会话使用该凭据。", credentialExposed: false };
   }
 
@@ -142,11 +145,20 @@ export class RailMaterialsService {
       throw new RailServiceError("RAIL_BASKET_ITEMS_INVALID", "引用篮需要 1~20 项。", 400);
     }
     const blocks: string[] = [];
+    const skipped: RailReferenceBasketSkip[] = [];
     let truncated = false;
     for (let i = 0; i < items.length; i += 1) {
-      const rendered = this.renderBasketItem(items[i]!, i + 1, from);
-      blocks.push(rendered.text);
-      if (rendered.truncated) truncated = true;
+      try {
+        const rendered = this.renderBasketItem(items[i]!, i + 1, from);
+        blocks.push(rendered.text);
+        if (rendered.truncated) truncated = true;
+      } catch (error) {
+        if (error instanceof RailServiceError && error.code === "RAIL_BASKET_ITEM_SKIPPED") {
+          skipped.push({ index: i + 1, label: String(items[i]?.label ?? ""), reason: error.message });
+          continue;
+        }
+        throw error;
+      }
     }
     const head = ["【参考材料包】", `来自会话：${from.sessionTitle || from.sessionUid}`, `共 ${items.length} 项`];
     if (trimmed(input.instruction)) head.push(`总体交代：${trimmed(input.instruction)}`);
@@ -164,14 +176,15 @@ export class RailMaterialsService {
       return this.replayReceipt(raced, from.sessionUid, requestId);
     }
     let state: "queued" | "failed" = "failed";
-    let message = "会话投递通道暂不可用，请稍后重试。";
-    if (this.steeringDispatcher) {
+    let message = blocks.length === 0 ? "没有可投递的引用项：来源不可用，已全部跳过。" : "会话投递通道暂不可用，请稍后重试。";
+    if (blocks.length > 0 && this.steeringDispatcher) {
       try {
         const out = await this.steeringDispatcher.promptSession({ hostSessionId: target.hostSessionId, text, requestId, mode: "queue" });
         if (out.ok) { state = "queued"; message = "已投递到会话队列"; } else message = out.reason || "会话未能接收消息";
       } catch { message = "会话投递失败，请稍后重试。"; }
     }
-    const result: RailReferenceBasketResult = { state, message, targetSessionUid, itemCount: items.length, requestId, deduplicated: false, truncated };
+    const result: RailReferenceBasketResult = { state, message, targetSessionUid, itemCount: items.length, requestId, deduplicated: false, truncated,
+      ...(skipped.length ? { skipped } : {}) };
     this.db.prepare(
       `UPDATE sf_rail_delivery_receipts SET result_status = ?, message = ?, result_json = ?, updated_at = ?
         WHERE request_id = ? AND claim_token = ?`,
@@ -215,25 +228,26 @@ export class RailMaterialsService {
       if (!from.projectId) throw new RailServiceError("RAIL_BASKET_ITEM_FORBIDDEN", `第 ${index} 项资料无法证明属于当前项目。`, 403);
       const found = this.needLibrary().snapshot(from.projectId).items.find((i) => i.id === item.refId);
       if (!found || found.state !== "active") throw new RailServiceError("RAIL_BASKET_MATERIAL_MISSING", `第 ${index} 项资料不存在。`, 400);
-      if (found.kind === "credential") content = `资料卡片：${found.title}｜位置：${found.location}（凭据已按授权使用，不含明文）`;
-      else {
-        let body = found.note ?? "";
-        if (found.ref) { try { body = this.library!.sourceText(found.id).text; } catch { /* note fallback */ } }
-        const shown = cutWithFlag(body, RAIL_LIMITS.basketMaterialPreviewMax);
-        content = `出处：项目资料《${found.title}》（${found.id}）\n${shown.text}`;
-        truncated = shown.truncated;
+      if (found.kind === "credential") throw new RailServiceError("RAIL_BASKET_CREDENTIAL_FORBIDDEN", `第 ${index} 项是凭据，不能加入引用篮。`, 400);
+      if (found.sourceHidden === true) throw new RailServiceError("RAIL_BASKET_ITEM_SKIPPED", `第 ${index} 项资料来源已对 AI 隐藏，已跳过。`, 400);
+      if (found.refState !== undefined && found.refState !== "current") {
+        throw new RailServiceError("RAIL_BASKET_ITEM_SKIPPED", `第 ${index} 项资料来源${found.refState === "missing" ? "已缺失" : "已变更"}，已跳过。`, 400);
       }
+      let body = found.note ?? "";
+      if (found.ref) {
+        try { body = this.library!.sourceText(found.id).text; }
+        catch { throw new RailServiceError("RAIL_BASKET_ITEM_SKIPPED", `第 ${index} 项资料来源读取失败，已跳过。`, 400); }
+      }
+      const shown = cutWithFlag(body, RAIL_LIMITS.basketMaterialPreviewMax);
+      content = `出处：项目资料《${found.title}》（${found.id}）\n${shown.text}`;
+      truncated = shown.truncated;
     } else if (item.kind === "note") {
       const row = this.db.prepare("SELECT title, body, project_id, deleted_at, session_uid, library_item_id FROM sf_rail_session_notes WHERE note_id = ?").get(String(item.refId ?? ""));
       if (!row || row.deleted_at) throw new RailServiceError("RAIL_BASKET_NOTE_MISSING", `第 ${index} 项便签不存在。`, 400);
       if (from.projectId ? row.project_id !== from.projectId : (String(row.session_uid) !== from.sessionUid || row.project_id !== null)) {
         throw new RailServiceError("RAIL_BASKET_ITEM_FORBIDDEN", `第 ${index} 项便签不属于当前项目。`, 403);
       }
-      let full = String(row.body);
-      if (from.projectId && row.library_item_id) {
-        const itemRow = this.library?.snapshot(from.projectId).items.find((i) => i.id === String(row.library_item_id));
-        if (itemRow && itemRow.kind === "note") { const file = readRailNoteFile(this.db, from.projectId, itemRow.location); if (file.ok) full = file.text; }
-      }
+      const full = String(row.body);
       const shown = cutWithFlag(full, RAIL_LIMITS.basketMaterialPreviewMax);
       content = `便签《${String(row.title)}》：\n${shown.text}`;
       truncated = shown.truncated;
