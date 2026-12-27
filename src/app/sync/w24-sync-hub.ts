@@ -234,6 +234,10 @@ function normalizedWritePath(path: string): string {
   else if (p.startsWith("/v3/")) p = p.slice(3);
   if (p === "/n1") p = "/";
   else if (p.startsWith("/n1/")) p = p.slice(3);
+  // W24 write mounts: /n1/w24/{truth,paths,library-patrol} → /{truth,...} and the
+  // /v3/w24-* /v3/provisioning families keep their own compound first segment.
+  if (p === "/w24") p = "/";
+  else if (p.startsWith("/w24/")) p = p.slice(4);
   if (!p.startsWith("/")) p = `/${p}`;
   return p.toLowerCase().replace(/\/+$/, "") || "/";
 }
@@ -254,6 +258,22 @@ export function topicForWritePath(method: string, path: string): string | null {
   const p = normalizedWritePath(path);
   if (!p || p === "/") return null;
 
+  const firstSegment = p.split("/").filter(Boolean)[0] ?? "";
+  // W24 W2-B/W2-C write namespaces + the sample-1 KR write surface (M2 blind-review O-6).
+  if (firstSegment === "w24-capabilities") return "policy.changed";
+  if (firstSegment === "w24-forward") return "steering.changed";
+  if (firstSegment === "provisioning") return "project.changed";
+  if (firstSegment.startsWith("kr-") || firstSegment === "asset-edit") return "delivery.changed";
+  // Sidebar rail writes (/n1/rail/*): notes/todo/approval/material actions are high-frequency
+  // web writes that must reach the other tabs (M2 blind-review supplement).
+  if (firstSegment === "rail") {
+    const railArea = p.split("/").filter(Boolean)[1] ?? "";
+    if (railArea === "inbox") return "inbox.changed";
+    if (railArea === "functions") return "bot.changed";
+    if (railArea === "materials") return "library.changed";
+    if (railArea === "reference-basket") return "delivery.changed";
+    return "project.changed";
+  }
   if (hasSegment(p, ["projects"])) {
     if (/(?:^|\/)(?:key-results|key-result-proposals|deliveries|delivery|outcomes|materials|artifacts)(?:\/|$)/.test(p)) {
       return "delivery.changed";
@@ -270,12 +290,12 @@ export function topicForWritePath(method: string, path: string): string | null {
   }
   if (hasSegment(p, ["policies", "capabilities", "approvals", "capability-catalog"])) return "policy.changed";
   if (hasSegment(p, ["truth", "provenance"])) return "truth.changed";
-  if (hasSegment(p, ["vault", "knowledge", "memories", "memory", "graph", "search", "library-study"])) {
+  if (hasSegment(p, ["vault", "knowledge", "memories", "memory", "graph", "library-study"])) {
     return "knowledge.changed";
   }
   if (hasSegment(p, ["evolution", "analysis"])) return "evolution.changed";
   if (hasSegment(p, ["onboarding", "kb-ingest", "ingest-batch"])) return "onboarding.changed";
-  if (hasSegment(p, ["library"])) return "library.changed";
+  if (hasSegment(p, ["library", "library-patrol"])) return "library.changed";
   if (hasSegment(p, ["sessions"])) return "session.changed";
   if (hasSegment(p, ["bots", "functions", "avatars", "bot-provisioning"])) return "bot.changed";
   if (hasSegment(p, ["settings", "executors", "storage", "backups", "runtime-options", "runtime-detect", "stations"])) {
