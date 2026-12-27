@@ -9,7 +9,13 @@
  */
 import { SAMPLE2_MAIN_SESSION_UID, SAMPLE2_PROJECT_KEY } from "../../domain/bot-provisioning.ts";
 import type { SqlDatabase } from "../../storage/sqlite-engine.ts";
-import { assignStream, getContextCard, getSteeringPanel, setSteeringHopBlocked } from "../../storage/placement-store.ts";
+import {
+  assignStream,
+  getContextCard,
+  getSteeringPanel,
+  resolveContextCardSessionUid,
+  setSteeringHopBlocked,
+} from "../../storage/placement-store.ts";
 import {
   sample2Error,
   sample2FromOutcome,
@@ -27,8 +33,19 @@ function bodyString(body: Record<string, unknown> | null, key: string): string {
 
 export function handleOrchestrationRoutes(req: Sample2ApiRequest, db: SqlDatabase): Sample2ApiResult | null {
   if (req.method === "GET" && req.path === "/context-card") {
-    const sessionUid = (req.search.get("sessionUid") ?? "").trim() || SAMPLE2_MAIN_SESSION_UID;
-    const card = getContextCard(db, sessionUid);
+    const fromUid = (req.search.get("sessionUid") ?? "").trim();
+    const fromSessionId = (req.search.get("sessionId") ?? "").trim();
+    let sessionUid = fromUid || fromSessionId || SAMPLE2_MAIN_SESSION_UID;
+    if (!fromUid && fromSessionId) {
+      // W4 M2 FE O2: accept both parameter names — a host sessionId resolves through sf_sessions.
+      const mapped = resolveContextCardSessionUid(db, fromSessionId);
+      if (mapped) sessionUid = mapped;
+    }
+    let card = getContextCard(db, sessionUid);
+    if (!card && fromUid) {
+      const mapped = resolveContextCardSessionUid(db, fromUid);
+      if (mapped) card = getContextCard(db, mapped);
+    }
     if (!card) return sample2Error(404, "SESSION_NOT_FOUND", "找不到这个会话的上下文卡");
     return sample2Ok(card);
   }

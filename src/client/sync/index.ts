@@ -13,6 +13,8 @@ import { createSyncChannel, type SyncChannel, type SyncChannelDeps } from "./Syn
 export * from "./SyncChannel.ts";
 
 let syncSingleton: SyncChannel | null = null;
+/** Number of live registerSyncChannel() callers sharing the process-wide singleton. */
+let syncRefCount = 0;
 
 /** Process-wide shared SyncChannel singleton (created on first use). */
 export function getSyncChannel(deps?: SyncChannelDeps): SyncChannel {
@@ -24,6 +26,7 @@ export function getSyncChannel(deps?: SyncChannelDeps): SyncChannel {
 export function resetSyncChannelForTests(): void {
   syncSingleton?.stop();
   syncSingleton = null;
+  syncRefCount = 0;
 }
 
 /**
@@ -32,11 +35,15 @@ export function resetSyncChannelForTests(): void {
  */
 export function registerSyncChannel(ctx: unknown, deps?: SyncChannelDeps): () => void {
   const channel = getSyncChannel(deps);
+  syncRefCount += 1;
   let disposed = false;
   const dispose = (): void => {
     if (disposed) return;
     disposed = true;
-    channel.stop();
+    // Each register call owns one reference. Only the last release stops the shared loop:
+    // HMR can activate the next context before the old effect disposer runs.
+    syncRefCount = Math.max(0, syncRefCount - 1);
+    if (syncRefCount === 0) channel.stop();
   };
 
   const host = ctx as { effect?: (callback: () => (() => void) | void, name?: string) => unknown } | null | undefined;

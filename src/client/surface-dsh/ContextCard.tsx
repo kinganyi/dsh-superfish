@@ -41,7 +41,8 @@ export interface ContextCardProps {
 }
 
 const CONTEXT_CARD_CSS =
-  '[data-testid="context-card"] button, [data-testid="context-card"] select, [data-testid="context-card"] input { font-size: 15px; }';
+  '[data-testid="context-card"] button, [data-testid="context-card"] select, [data-testid="context-card"] input { font-size: 15px; }' +
+  '[data-testid="context-card"], [data-testid="context-card"] * { font-size: 15px !important; }';
 
 function HelmetAvatar(props: { color?: string; name: string }): ReactElement {
   return (
@@ -105,8 +106,9 @@ export function ContextCard(props: ContextCardProps): ReactElement {
 
   if (!data) {
     return (
-      <section data-testid="context-card" className={props.className} style={props.style}>
-        {loadError ?? <span data-testid="context-card-loading">正在读取上下文卡…</span>}
+      <section data-testid="context-card" className={props.className} style={{ ...(props.style ?? {}), fontSize: 15 }}>
+        <style>{CONTEXT_CARD_CSS}</style>
+        {loadError ?? <span data-testid="context-card-loading" style={{ fontSize: 15 }}>正在读取上下文卡…</span>}
       </section>
     );
   }
@@ -158,24 +160,24 @@ export function ContextCard(props: ContextCardProps): ReactElement {
   };
 
   return (
-    <section data-testid="context-card" className={props.className} style={props.style}>
+    <section data-testid="context-card" className={props.className} style={{ ...(props.style ?? {}), fontSize: 15 }}>
       <style>{CONTEXT_CARD_CSS}</style>
       <div data-testid="context-card-session-title" style={{ fontSize: 15, color: "#6b7280" }}>
         {props.sessionTitle || data.sessionTitle || ""}
       </div>
 
       <div data-testid="context-card-line1" style={{ display: "flex", alignItems: "center", gap: 4 }}>
-        <span>所属项目：{data.projectName} / </span>
-        <strong data-testid="context-card-stream-name">{streamName}</strong>
-        <button type="button" data-testid="context-card-change-stream" onClick={openAssign}>
+        <span style={{ fontSize: 15 }}>所属项目：{data.projectName} / </span>
+        <strong data-testid="context-card-stream-name" style={{ fontSize: 15 }}>{streamName}</strong>
+        <button type="button" data-testid="context-card-change-stream" onClick={openAssign} style={{ fontSize: 15 }}>
           更改
         </button>
       </div>
 
       {assignOpen ? (
-        <div data-testid="assign-stream-dialog" role="dialog" aria-label="更改所属工作线">
-          <div data-testid="assign-stream-col-projects" style={{ display: "inline-block", verticalAlign: "top", minWidth: 120 }}>
-            <div style={{ fontWeight: 600 }}>{data.projectName}</div>
+        <div data-testid="assign-stream-dialog" role="dialog" aria-label="更改所属工作线" style={{ fontSize: 15 }}>
+          <div data-testid="assign-stream-col-projects" style={{ display: "inline-block", verticalAlign: "top", minWidth: 120, fontSize: 15 }}>
+            <div style={{ fontWeight: 600, fontSize: 15 }}>{data.projectName}</div>
             <div style={{ color: "#6b7280", fontSize: 15 }}>项目</div>
           </div>
           <div data-testid="assign-stream-col-streams" style={{ display: "inline-block", verticalAlign: "top", marginLeft: 12 }}>
@@ -187,6 +189,7 @@ export function ContextCard(props: ContextCardProps): ReactElement {
                 aria-pressed={selectedStreamId === stream.streamId}
                 style={{
                   display: "block",
+                  fontSize: 15,
                   fontWeight: selectedStreamId === stream.streamId ? 700 : 400,
                 }}
                 onClick={() => setSelectedStreamId(stream.streamId)}
@@ -195,20 +198,20 @@ export function ContextCard(props: ContextCardProps): ReactElement {
               </button>
             ))}
           </div>
-          <div style={{ marginTop: 6 }}>
-            <button type="button" data-testid="assign-stream-confirm" disabled={assignBusy} onClick={() => void confirmAssign()}>
+          <div style={{ marginTop: 6, fontSize: 15 }}>
+            <button type="button" data-testid="assign-stream-confirm" disabled={assignBusy} onClick={() => void confirmAssign()} style={{ fontSize: 15 }}>
               确认
             </button>
-            <button type="button" onClick={() => setAssignOpen(false)}>
+            <button type="button" onClick={() => setAssignOpen(false)} style={{ fontSize: 15 }}>
               取消
             </button>
-            {assignError ? <span style={{ color: "#b91c1c" }}>{assignError}</span> : null}
+            {assignError ? <span style={{ color: "#b91c1c", fontSize: 15 }}>{assignError}</span> : null}
           </div>
         </div>
       ) : null}
 
-      <div data-testid="context-card-line2">
-        <span>
+      <div data-testid="context-card-line2" style={{ fontSize: 15 }}>
+        <span style={{ fontSize: 15 }}>
           本会话伙伴：{bot.name} · {bot.deviceLabel} · {bot.agentLabel} · {bot.modelLabel}
         </span>
         <span data-testid="context-card-bot-source" style={{ color: "#6b7280", fontSize: 15, marginLeft: 6 }}>
@@ -218,15 +221,15 @@ export function ContextCard(props: ContextCardProps): ReactElement {
       </div>
 
       <div style={{ display: "flex", gap: 6, margin: "6px 0" }}>
-        <button type="button" data-testid="context-card-quick-create" onClick={() => setQuickOpen(true)}>
+        <button type="button" data-testid="context-card-quick-create" onClick={() => setQuickOpen(true)} style={{ fontSize: 15 }}>
           + 就这个项目新建伙伴
         </button>
-        <button type="button" data-testid="context-card-batch-runtime" onClick={() => setBatchOpen(true)}>
+        <button type="button" data-testid="context-card-batch-runtime" onClick={() => setBatchOpen(true)} style={{ fontSize: 15 }}>
           批量调整运行位置
         </button>
       </div>
 
-      <div data-testid="context-card-peers-title" style={{ fontWeight: 600 }}>
+      <div data-testid="context-card-peers-title" style={{ fontWeight: 600, fontSize: 15 }}>
         同项目伙伴（{peers.length}）
       </div>
       <div data-testid="context-card-peers">
@@ -236,7 +239,7 @@ export function ContextCard(props: ContextCardProps): ReactElement {
             <div key={peer.botId} data-testid={`context-peer-${peer.botId}`} style={{ padding: "4px 0" }}>
               <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                 <HelmetAvatar color={peer.helmetColor} name={peer.name} />
-                <span>{peer.name}</span>
+                <span style={{ fontSize: 15 }}>{peer.name}</span>
                 <span style={{ color: "#6b7280", fontSize: 15 }}>
                   {peer.deviceLabel} · {peer.agentLabel}
                 </span>
@@ -246,7 +249,7 @@ export function ContextCard(props: ContextCardProps): ReactElement {
                   data-status={peer.status}
                   aria-label={`${peer.name} 状态`}
                   onClick={() => setActivePeerId((prev) => (prev === peer.botId ? null : peer.botId))}
-                  style={{ color: meta.color, border: 0, background: "transparent", cursor: "pointer" }}
+                  style={{ color: meta.color, border: 0, background: "transparent", cursor: "pointer", fontSize: 15 }}
                 >
                   <span className="sf-steering-dot" style={{ background: meta.color, marginRight: 4 }} />
                   {meta.label}
@@ -256,14 +259,15 @@ export function ContextCard(props: ContextCardProps): ReactElement {
                 </span>
               </div>
               {activePeerId === peer.botId ? (
-                <div data-testid="peer-status-bubble" role="tooltip" className="sf-steering-bubble" style={{ marginTop: 4 }}>
-                  <div>模型：{peer.modelLabel}</div>
-                  <div>运行位置继承自：{peer.runtimeSourceLabel}</div>
-                  <div>当前任务：{peer.currentTaskText || "暂无"}</div>
+                <div data-testid="peer-status-bubble" role="tooltip" className="sf-context-peer-bubble" style={{ marginTop: 4, fontSize: 15 }}>
+                  <div style={{ fontSize: 15 }}>模型：{peer.modelLabel}</div>
+                  <div style={{ fontSize: 15 }}>运行位置继承自：{peer.runtimeSourceLabel}</div>
+                  <div style={{ fontSize: 15 }}>当前任务：{peer.currentTaskText || "暂无"}</div>
                   <button
                     type="button"
                     data-testid="peer-status-open-environment"
                     onClick={() => props.onOpenRuntimeEnvironment?.(peer)}
+                    style={{ fontSize: 15 }}
                   >
                     查看运行环境
                   </button>

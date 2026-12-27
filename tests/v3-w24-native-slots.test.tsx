@@ -235,8 +235,8 @@ describe("SelectionForwardSlot — slot props readText / clearSelection / dismis
         return [{ sessionUid: "sess_live_1", hostSessionId: "host-live-1", name: "现场会话" }];
       }
       if (url.includes("/superfish/api/v3/context-card")) return makeCard("潮汐现场项目", "sess_live_1", "现场编剧");
-      if (url.endsWith("/superfish/api/v3/forward")) {
-        return { forwardId: "fwd_live", requestId: "rq", mode: "placed_in_draft", deduplicated: false, receiptMessage: "已放入草稿" };
+      if (url.endsWith("/superfish/api/v3/w24-forward/deliver")) {
+        return { status: "queued", requestId: "rq", targetSessionUid: "sess_live_1", message: "已进入投递队列", attemptedAt: "2026-12-27T00:00:00.000Z" };
       }
       return {};
     });
@@ -250,8 +250,8 @@ describe("SelectionForwardSlot — slot props readText / clearSelection / dismis
 
     const preview = screen.getByTestId("selection-forward-slot-preview").textContent ?? "";
     expect(preview.length).toBeLessThan(LONG_TEXT.length);
-    expect(preview).toContain(LONG_TEXT.slice(0, 20));
-    expect(preview.endsWith("…")).toBe(true);
+    expect(preview).toBe(`已选 ${LONG_TEXT.length} 字`);
+    expect(preview.length).toBeLessThanOrEqual(16);
 
     fireEvent.click(screen.getByTestId("selection-forward-slot-button"));
     expect(screen.getByTestId("forward-selected-text").textContent).toBe(LONG_TEXT);
@@ -260,12 +260,12 @@ describe("SelectionForwardSlot — slot props readText / clearSelection / dismis
       expect(select.options.length).toBeGreaterThan(0);
     });
     fireEvent.click(screen.getByTestId("forward-peer-send"));
-    await waitFor(() => expect(screen.getByTestId("forward-receipt")).toBeTruthy());
+    await waitFor(() => expect(clearSelection).toHaveBeenCalledTimes(1));
+    expect(screen.queryByTestId("forward-dialog")).toBeNull();
 
-    const forwardCall = calls.find((c) => c.url.endsWith("/superfish/api/v3/forward"));
+    const forwardCall = calls.find((c) => c.url.endsWith("/superfish/api/v3/w24-forward/deliver"));
     expect(forwardCall).toBeTruthy();
     expect(forwardCall!.body?.text).toBe(LONG_TEXT);
-    await waitFor(() => expect(clearSelection).toHaveBeenCalledTimes(1));
     expect(dismiss).toHaveBeenCalledTimes(1);
   });
 

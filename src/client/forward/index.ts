@@ -15,3 +15,10 @@ export {
   type DeliverableFileActionSlotProps,
 } from "./registerDeliverableActions.ts";
 export * from "./sample2-client.ts";
+export {
+  createHostDraftWriter,
+  getActiveHostDraftWriter,
+  setActiveHostDraftWriter,
+  type HostDraftWriteResult,
+  type HostDraftWriter,
+} from "./hostDraftWriter.ts";

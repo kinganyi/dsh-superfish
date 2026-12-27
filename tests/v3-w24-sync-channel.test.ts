@@ -99,9 +99,12 @@ describe("SyncChannel · 游标推进 / 分发 / 缓存桥接", () => {
     const fetchImpl = vi.fn(async () => {
       calls += 1;
       if (calls === 1) {
+        return jsonResponse({ ok: true, data: { cursor: 9, events: [] } });
+      }
+      if (calls === 2) {
         return jsonResponse({
           ok: true,
-          data: { cursor: 9, events: [{ seq: 8, topic: "project.changed", at: "x" }], reset: true },
+          data: { cursor: 9, events: [{ seq: 9, topic: "project.changed", at: "x" }], reset: true },
         });
       }
       return jsonResponse({ ok: true, data: { cursor: 9, events: [] } });

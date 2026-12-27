@@ -8,7 +8,7 @@
  */
 import { useRef, useState, type ReactElement } from "react";
 import { ForwardDialog } from "../forward/ForwardDialog.tsx";
-import { useForwardTargets } from "./useForwardTargets.ts";
+import { forwardTargetsNotice, useForwardTargets } from "./useForwardTargets.ts";
 
 export type MessageForwardRole = "assistant" | "user";
 
@@ -94,7 +94,36 @@ export function readMessageTextFromElement(element: Element | null): string {
     if (!element || typeof element.closest !== "function") return "";
     const host = element.closest("[data-chat-node-key], [data-message-id], article, [role='article']");
     if (!host) return "";
-    return (host.textContent ?? "").replace(/\s+/g, " ").trim();
+    // Prefer the host's own text-interaction source containers (the real message prose).
+    const sources = typeof host.querySelectorAll === "function"
+      ? Array.from(host.querySelectorAll("[data-text-interaction-source]"))
+      : [];
+    const sourceText = sources.map((node) => (node.textContent ?? "").replace(/\s+/g, " ").trim()).filter(Boolean).join(" ");
+    if (sourceText) return sourceText;
+    // Fallback: clone the node, then strip buttons / timestamps / meta / our own toolbar so
+    // the forwarded body never picks up "17:05 转发" noise (Y3).
+    let clone: Element | null = null;
+    try {
+      clone = host.cloneNode(true) as Element;
+    } catch {
+      clone = null;
+    }
+    if (clone && typeof clone.querySelectorAll === "function") {
+      for (const child of Array.from(clone.querySelectorAll("*"))) {
+        const tag = child.tagName.toLowerCase();
+        const cls = (child.getAttribute("class") ?? "").toLowerCase();
+        const testId = child.getAttribute("data-testid") ?? "";
+        if (
+          tag === "button" || tag === "time"
+          || child.getAttribute("role") === "button" || child.hasAttribute("datetime")
+          || /time|meta|action/.test(cls)
+          || testId.startsWith("message-forward-")
+        ) {
+          child.remove();
+        }
+      }
+    }
+    return ((clone ?? host).textContent ?? "").replace(/\s+/g, " ").trim();
   } catch {
     return "";
   }
@@ -125,7 +154,8 @@ export function MessageForwardAction(props: MessageForwardActionProps & { readon
 
   if (!messageId) return null;
 
-  const handleClick = (): void => {
+  const handleClick = (event?: { stopPropagation?: () => void }): void => {
+    event?.stopPropagation?.();
     const fromChat = liveText.trim();
     const text = fromChat || readMessageTextFromElement(buttonRef.current);
     if (!text) {
@@ -144,7 +174,7 @@ export function MessageForwardAction(props: MessageForwardActionProps & { readon
         type="button"
         data-testid={`message-forward-${props.role}-button`}
         title="转给伙伴、另一个会话或生成转达卡"
-        onClick={handleClick}
+        onClick={(event) => handleClick(event)}
         style={{ fontSize: 15, padding: "2px 8px", cursor: "pointer", background: "transparent", border: "1px solid rgba(128,128,128,.3)", borderRadius: 6, color: "inherit" }}
       >
         转发
@@ -161,6 +191,7 @@ export function MessageForwardAction(props: MessageForwardActionProps & { readon
         sourceSessionUid={targets.sessionUid ?? undefined}
         apiBase={props.apiBase}
         peers={targets.peers}
+        targetsNotice={forwardTargetsNotice(targets)}
         onClose={() => setOpen(false)}
         onDone={() => setOpen(false)}
       />
