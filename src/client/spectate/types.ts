@@ -97,6 +97,16 @@ export interface SpectateProjection {
 /** 小窗的加载状态机。preview = 3 秒内的被动小页预览在屏，正式实时源仍在后台接续。 */
 export type SpectateLoadState = 'loading' | 'preview' | 'ready' | 'error' | 'unavailable';
 
+/** 会话行在视口坐标系里的矩形（getBoundingClientRect 快照；供黑框锚点定位）。 */
+export interface SpectateAnchorRect {
+  readonly left: number;
+  readonly top: number;
+  readonly right: number;
+  readonly bottom: number;
+  readonly width?: number;
+  readonly height?: number;
+}
+
 /** 单个旁观小窗的完整 ViewModel（Manager 快照里的只读项）。 */
 export interface SpectateWindowState {
   readonly sessionId: string;
@@ -127,6 +137,8 @@ export interface SpectateWindowState {
   readonly loadingOlder: boolean;
   /** 当前 blocks 是否来自 3 秒内的被动小页预览（正式快照到达后原子替换）。 */
   readonly previewActive: boolean;
+  /** 打开时所在会话行的视口矩形（锚点定位用；缺省 = 旧固定错位排布）。 */
+  readonly anchorRect?: SpectateAnchorRect;
 }
 
 export interface SpectateManagerSnapshot {
