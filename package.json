@@ -1,6 +1,6 @@
 {
   "name": "dsh-superfish",
-  "version": "2.11.2",
+  "version": "3.0.0-beta.3",
   "type": "module",
   "description": "SuperFish: a second brain and project-governance plugin for DeepSeek Harness — persistent memory, BOT x Function evolution with human gates, and a live steering console.",
   "main": "./lib/index.js",
@@ -25,8 +25,8 @@
     "lib/avatar-canary-adapter.mjs",
     "lib/avatar-acl-probe.ps1",
     "lib/build-stamp.json",
+    "lib/portrait-assets",
     "lib/migrations",
-    "src",
     "cordis.patch.yml",
     "package.json"
   ],
@@ -63,7 +63,7 @@
   },
   "engines": {
     "node": ">=24.22.3",
-    "dsh": ">=0.3.0-rc.2 <0.5.0-0"
+    "dsh": ">=0.4.0-rc.1 <0.5.0-0"
   },
   "license": "MIT",
   "author": "anyi",
