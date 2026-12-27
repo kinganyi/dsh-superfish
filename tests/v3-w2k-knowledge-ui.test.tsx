@@ -88,7 +88,7 @@ describe('三平级视图与语料默认筛选', () => {
     });
     render(<KnowledgePage client={client as never} openSession={vi.fn()} />);
     await screen.findByRole('button', { name: '文档 · 第1层文档1' });
-    const counts = () => [1, 2, 3].map(n => document.querySelectorAll(`.n1k-dot[data-layer="${n}"]`).length);
+    const counts = () => [1, 2, 3].map(n => document.querySelectorAll(`[data-graph-node="1"][data-layer="${n}"]`).length);
     expect(counts()).toEqual([1, 1, 1]);
     const lens = screen.getByRole('group', { name: '知识图谱层数' });
     fireEvent.click(within(lens).getByRole('button', { name: '2层' }));

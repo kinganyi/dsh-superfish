@@ -54,8 +54,16 @@ describe('v3 W24 graph polish', () => {
     unmount();
 
     renderGraph(graph, INITIAL_GRAPH_VIEW);
-    for (const node of document.querySelectorAll<SVGGElement>('[data-graph-node="1"]')) {
-      expect(Number(node.getAttribute('data-layer'))).toBeLessThanOrEqual(1);
+    for (const side of ['knowledge', 'memory'] as const) {
+      const pane = document.querySelector(`.n1k-g2pane[data-side="${side}"]`)!;
+      const rendered = pane.querySelectorAll('[data-graph-node="1"]').length;
+      expect(rendered).toBeGreaterThan(20);
+      expect(rendered).toBeLessThanOrEqual(120);
+    }
+    expect(document.querySelectorAll('g.n1k-dot').length).toBe(0);
+    for (const g of document.querySelectorAll<SVGGElement>('g.n1k-gnode')) {
+      expect(g.style.left).toBe('');
+      expect(g.style.top).toBe('');
     }
     cleanup();
 
@@ -100,6 +108,7 @@ describe('v3 W24 graph polish', () => {
   });
 
   it('keeps graph chrome at or above the 15px reading floor', () => {
+    expect(knowledgeCss).not.toMatch(/\.n1k-dot/);
     expect(knowledgeCss).toMatch(/\.n1k-root \.n1k-name span[^}]*font-size:15px/);
     expect(knowledgeCss).toMatch(/\.n1k-root \.n1k-lens button[^}]*font-size:15px/);
     expect(knowledgeCss).toMatch(/\.n1k-g2count\s*\{[^}]*font-size:15px/);

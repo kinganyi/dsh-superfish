@@ -65,7 +65,7 @@ export const knowledgeCss = `
 .n1k-lobe { position:absolute; z-index:3; inset:12px auto 16px 20px; display:flex; flex-direction:column; justify-content:space-between; align-items:flex-start; pointer-events:none; max-width:48% }
 .n1k-lobe[data-side=memory] { left:auto; right:20px; align-items:flex-end; text-align:right }
 .n1k-root .n1k-name { display:grid; gap:2px; justify-items:inherit; text-align:inherit; color:inherit; text-shadow:0 2px 5px #00121e; pointer-events:auto; padding:3px 6px; max-width:100% }
-.n1k-root .n1k-name strong { font-size:20px; line-height:1.4 }
+.n1k-root .n1k-name strong { font-size:20px; line-height:1.4; color:#fff8e8 }
 .n1k-root .n1k-name span { color:#f3fbff; font-size:15px; white-space:normal }
 .n1k-root .n1k-name:enabled:hover { background:#062333b3; color:#fff }
 .n1k-noPoints { color:#fff; text-shadow:0 2px 5px #00121e; background:#062333cc; padding:6px 12px; border-radius:8px }
@@ -80,21 +80,9 @@ export const knowledgeCss = `
 .n1k-links { position:absolute; inset:0; width:100%; height:100%; overflow:visible; pointer-events:none; fill:none }
 .n1k-current { animation:n1k-flow 5s linear infinite }
 @keyframes n1k-flow { to { stroke-dashoffset:-90 } }
-.n1k-root .n1k-dot,.n1k-root .n1k-dot:enabled:is(:hover,:active) { display:grid; place-items:center; position:absolute; width:40px; height:40px; min-height:0; padding:0; border:none; background:none; border-radius:50%; transform:translate(-50%,-50%) }
-.n1k-root .n1k-dot:enabled:is(:hover,:active) { color:white }
-.n1k-star { display:block; position:relative; width:13px; height:13px; background:currentColor; border:2px solid #06263b; border-radius:50%; box-shadow:0 0 0 1px currentColor,0 0 10px 2px currentColor; transition:transform .18s ease-out }
-.n1k-dot[data-kind=skill] .n1k-star,.n1k-dot[data-kind=folder] .n1k-star { border-radius:2px; rotate:45deg }
-.n1k-star::before { content:''; position:absolute; inset:26%; background:white; border-radius:50% }
-.n1k-dot[data-pending=true] .n1k-star::after { content:''; position:absolute; width:9px; height:9px; background:#ffc05e; border-radius:50%; top:-9px; right:-10px; outline:2px solid #041e2e }
-.n1k-dot:is(:hover,:focus-visible,[aria-pressed=true]) .n1k-star { transform:scale(1.35) }
-.n1k-dot[aria-pressed=true]::before,.n1k-dot[aria-pressed=true]::after { content:''; position:absolute; inset:2px; border-radius:50%; border:1px dashed currentColor }
-.n1k-dot[aria-pressed=true]::after { inset:-2px; border-style:dotted; opacity:.7 }
-.n1k-dot[aria-pressed=true] { z-index:1 }
-.n1k-dot:is(:hover,:focus-visible) { z-index:2 }
-.n1k-tooltip { position:absolute; display:none; top:38px; max-width:min(170px,19cqw); width:max-content; border:1px solid #aac9d05e; color:#f2fbff; background:#031b2de8; border-radius:6px; padding:3px 8px; font-size:15px; line-height:20px; pointer-events:none; box-shadow:0 3px 9px #00121e4d }
-.n1k-dot[aria-pressed=true] .n1k-tooltip { top:44px; border-color:currentColor; color:inherit; background:#021a2cf5; font-weight:700 }
-.n1k-tooltip[data-show=true], .n1k-dot:is(:hover,:focus-visible) .n1k-tooltip { display:block }
-.n1k-dot:is(:hover,:focus-visible) .n1k-tooltip { border-color:currentColor }
+/* SVG graph nodes are native <g transform="translate(x y)"> groups: never apply HTML absolute/grid/width rules to them. */
+.n1k-root .n1k-gsvg .n1k-gnode { cursor:pointer }
+.n1k-root .n1k-gsvg .n1k-gnode:hover { filter:brightness(1.15) }
 
 .n1k-compare { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); max-height:120px; overflow:auto; background:#fdfdf8 }
 .n1k-leaf { position:relative; padding:10px 14px; min-width:0; display:grid; grid-template-rows:auto minmax(0,40px) auto; gap:4px; background:linear-gradient(108deg,#fff7e795,transparent 55%) }
@@ -177,8 +165,7 @@ export const knowledgeCss = `
   .n1k-plane { inset:0 }
   .n1k-root .n1k-name strong { font-size:16px }
   .n1k-root .n1k-lens button { min-width:30px; padding:4px 2px }
-  .n1k-root .n1k-dot { width:28px; height:28px }
-  .n1k-tooltip { top:32px }
+  .n1k-root .n1k-lens button { min-width:40px }
   .n1k-lobe { left:4px }
   .n1k-lobe[data-side=memory] { right:4px }
 }

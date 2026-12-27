@@ -24,8 +24,8 @@ export type GraphSideView = {
 export type GraphViewState = Record<Side, GraphSideView>;
 
 export const INITIAL_GRAPH_VIEW: GraphViewState = {
-  knowledge: { depth: 1, focusId: null, zoomPct: 100, pan: { x: 0, y: 0 } },
-  memory: { depth: 1, focusId: null, zoomPct: 100, pan: { x: 0, y: 0 } },
+  knowledge: { depth: 'all', focusId: null, zoomPct: 100, pan: { x: 0, y: 0 } },
+  memory: { depth: 'all', focusId: null, zoomPct: 100, pan: { x: 0, y: 0 } },
 };
 
 function cleanSummary(raw: string, title = ''): string {
@@ -233,8 +233,8 @@ function GraphCanvas({ side, nodes, edges, focusId, zoomPct, pan, activeId, pres
     </defs>
     <g ref={attachGraphGroup}>
       <g pointerEvents="none">
-        {layout.positioned.slice(0, 14).map(p => <circle key={p.node.id} cx={p.x} cy={p.y}
-          r={p.r * 11} fill={`url(#${uid}-halo)`} opacity={lit ? .08 : .21} />)}
+        {layout.positioned.slice(0, 10).map(p => <circle key={p.node.id} cx={p.x} cy={p.y}
+          r={p.r * 6} fill={`url(#${uid}-halo)`} opacity={lit ? .05 : .1} />)}
       </g>
       <g fill="none" aria-hidden="true">
         {layout.paths.map(({ a, b, edge, path }, i) => {
@@ -252,31 +252,31 @@ function GraphCanvas({ side, nodes, edges, focusId, zoomPct, pan, activeId, pres
         })}
       </g>
       {renderPoints.map(({ node, x, y, r: rawR, power }, i) => {
-        const r = Math.max(4.5, rawR);
+        const r = Math.max(5, rawR);
         const pnode = nodeById.get(node.id)!;
         const selected = activeId === node.id;
         const active = selected || hovered === node.id;
         const muted = Boolean(activeId) && !neighborIds.has(node.id);
         const fn = pnode.kind === 'skill' || pnode.kind === 'folder';
-        return <g key={node.id} className="n1k-gnode n1k-dot" data-side={pnode.side} data-kind={pnode.kind} data-layer={pnode.layer}
+        return <g key={node.id} className="n1k-gnode" data-side={pnode.side} data-kind={pnode.kind} data-layer={pnode.layer}
           data-pending={pnode.pendingCheck} data-graph-node="1" data-node-id={node.id}
-          transform={`translate(${x} ${y})`} style={{ left: `${x}px`, top: `${y}px` }}
+          transform={`translate(${x} ${y})`}
           role="button" tabIndex={i === 0 ? 0 : -1} aria-pressed={pressedIds ? pressedIds.has(node.id) : selected}
           aria-label={`${kindName[pnode.kind]} · ${pnode.title}`}
           onMouseEnter={() => setHovered(node.id)} onMouseLeave={() => setHovered('')}
           onFocus={() => setHovered(node.id)} onBlur={() => setHovered('')}
-           onClick={event => { event.stopPropagation(); onSelect(pnode); }}
-           onKeyDown={ev => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); ev.stopPropagation(); onSelect(pnode); } }}
-           opacity={muted && !active ? .2 : 1}>
-           <title>{pnode.title} · {pnode.layer} 层 · {pnode.degree} 条关联</title>
-           <circle r={Math.max(10, r + 4)} fill="transparent" />
+          onClick={event => { event.stopPropagation(); onSelect(pnode); }}
+          onKeyDown={ev => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); ev.stopPropagation(); onSelect(pnode); } }}
+          opacity={muted && !active ? .2 : 1}>
+          <title>{pnode.title} · {pnode.layer} 层 · {pnode.degree} 条关联</title>
+          <circle r={Math.max(10, r + 4)} fill="transparent" />
           <g pointerEvents="none">
-            <circle r={active ? r * 5 : r * 3.6} fill={`url(#${uid}-halo)`} opacity={active ? 1 : .45 + power * .46} />
-            {power > .76 && <path d="M-22 0h44M0-22v44" stroke="currentColor" strokeWidth=".75" opacity=".65" />}
+            <circle r={active ? r * 4.2 : r * 2.8} fill={`url(#${uid}-halo)`} opacity={active ? .9 : .3 + power * .25} />
+            {power > .76 && <path d="M-22 0h44M0-22v44" stroke="currentColor" strokeWidth=".75" opacity=".5" />}
             {(active || node.id === focusId) && <circle r={r + 6} fill="none" stroke="#fff" strokeWidth="1.5" strokeDasharray="6 3" />}
             {fn ? <rect x={-r} y={-r} width={2 * r} height={2 * r} rx="1.6" transform="rotate(45)" strokeWidth="1.75" fill="#443582" stroke="currentColor" /> :
-              <circle r={r} fill="currentColor" stroke="#fff" strokeWidth={power > .5 ? 1 : .4} />}
-            <circle r={r * .53} fill="#fff" opacity={.5 + power * .5} />
+              <circle r={r} fill="currentColor" stroke="#fff" strokeWidth={1.2} />}
+            <circle r={r * .48} fill="#fff" opacity={.55 + power * .45} />
           </g>
         </g>;
       })}
