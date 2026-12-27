@@ -41,7 +41,7 @@ function rowToDraft(row: DraftRow): OnboardingDraft {
   };
 }
 
-import { createRealDrafts, commitRealDrafts, rollbackRealDrafts, type OnboardingProjectPort, type ProjectReceipt } from "./project-port.ts";
+import { createRealDrafts, commitRealDrafts, rollbackRealDrafts, type OnboardingPendingFollowUp, type OnboardingProjectPort, type ProjectReceipt } from "./project-port.ts";
 
 export interface OnboardingDraftServiceOptions {
   readonly projectPort?: OnboardingProjectPort;
@@ -180,7 +180,7 @@ export class OnboardingDraftService {
 
   commit(input: { runId: string; selectedDraftIds: readonly string[]; attribution: OwnerAttribution4 }): {
     batchId: string; createdProjects: ProjectReceipt[];
-    message: string; proposedByKind: string; skippedStaleIds?: string[];
+    message: string; proposedByKind: string; skippedStaleIds?: string[]; pendingFollowUps?: OnboardingPendingFollowUp[];
   } {
     const run = this.requireRun(input.runId);
     const ids = [...new Set((input.selectedDraftIds ?? []).filter((x) => typeof x === "string"))];

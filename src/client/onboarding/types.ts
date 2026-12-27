@@ -39,6 +39,15 @@ export interface ScanProgressData {
   readonly filteredPercentText: string;
   readonly bubbles: readonly ScanBubble[];
   readonly modelBudget?: ModelBudgetInfo;
+  readonly skippedUnreadableCount?: number;
+  readonly skippedTooLargeCount?: number;
+  readonly failedDirectoryCount?: number;
+  readonly truncatedFileCount?: number;
+  readonly walkTruncated?: boolean;
+  readonly invalidIdCount?: number;
+  readonly partial?: boolean;
+  readonly warning?: string;
+  readonly completionNote?: string;
 }
 
 export interface DraftWorkline {
@@ -76,12 +85,23 @@ export interface CommitCreatedProject {
   readonly title: string;
   readonly streamCount?: number;
   readonly sessionCount?: number;
+  readonly pendingActions?: readonly string[];
+  readonly pendingFollowUps?: readonly OnboardingPendingFollowUp[];
+}
+
+export interface OnboardingPendingFollowUp {
+  readonly field: string;
+  readonly label: string;
+  readonly reason: string;
+  readonly status?: string;
 }
 
 export interface CommitResponseData {
   readonly batchId: string;
   readonly createdProjects: readonly CommitCreatedProject[];
   readonly message?: string;
+  readonly skippedStaleIds?: readonly string[];
+  readonly pendingFollowUps?: readonly OnboardingPendingFollowUp[];
 }
 
 export interface RollbackSkippedItem {

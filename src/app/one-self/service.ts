@@ -270,7 +270,7 @@ export class OneSelfService {
     return { items, total: items.length };
   }
 
-  mergePortableToMain(input?: { messageIds?: string[] }): { merged: true; mainMessageId: string; summary: string; mergedCount: number; mainMessageIds: string[] } {
+  mergePortableToMain(input?: { messageIds?: string[] }): { merged: true; mainMessageId: string; summary: string; mergedCount: number; mainMessageIds: string[]; remainingCount: number; truncated: boolean } {
     const ids = Array.isArray(input?.messageIds) ? input!.messageIds!.filter((id): id is string => typeof id === "string") : null;
     let rows = this.db.prepare("SELECT * FROM sf_os_portable_messages WHERE merged_to_main = 0 ORDER BY seq ASC").all();
     // Explicit selection (including []) only merges the requested ids; only omitted messageIds merges all unmerged.
@@ -299,6 +299,7 @@ export class OneSelfService {
       }
     }
     if (cur) segments.push({ text: cur, messageIds: curIds });
+    const covered = new Set(segments.flatMap((s) => s.messageIds));
     const ts = this.now();
     const mainMessageIds = segments.map(() => `msg_merge_${randomUUID()}`);
     inImmediateTx(this.db, () => {
@@ -309,14 +310,14 @@ export class OneSelfService {
         this.db.prepare("INSERT INTO sf_os_portable_merge_log (merge_id, summary, message_ids_json, main_message_id, created_at) VALUES (?, ?, ?, ?, ?)")
           .run(`pmerge_${randomUUID()}`, text, JSON.stringify(seg.messageIds), mainMessageIds[i], ts);
       }
-      const covered = new Set(segments.flatMap((s) => s.messageIds));
       for (const row of rows) {
         if (!covered.has(String(row.message_id))) continue;
         this.db.prepare("UPDATE sf_os_portable_messages SET merged_to_main = 1, merged_at = ? WHERE message_id = ?").run(ts, String(row.message_id));
       }
     });
+    const remainingCount = Number((this.db.prepare("SELECT count(*) AS n FROM sf_os_portable_messages WHERE merged_to_main = 0").get() as { n?: number } | undefined)?.n ?? 0);
     return { merged: true, mainMessageId: mainMessageIds[0]!, summary: segments.map((s) => `随身摘要：${s.text}`).join("\n"),
-      mergedCount: rows.length, mainMessageIds };
+      mergedCount: covered.size, mainMessageIds, remainingCount, truncated: false };
   }
 
   // ── Portrait manifest (owner-created art is optional; placeholder otherwise) ──

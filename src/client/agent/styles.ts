@@ -579,7 +579,7 @@ export const ORB_CSS = `
   flex-direction: column;
   align-items: flex-end;
   gap: 12px;
-  pointer-events: auto;
+  pointer-events: none;
 }
 .sf-orb-btn {
   position: relative;
@@ -595,6 +595,7 @@ export const ORB_CSS = `
   align-items: center;
   justify-content: center;
   padding: 4px;
+  pointer-events: auto;
 }
 .sf-orb-badge {
   position: absolute;
@@ -606,7 +607,7 @@ export const ORB_CSS = `
   border-radius: 999px;
   background: #d9452b;
   color: #ffffff;
-  font-size: 12px;
+  font-size: 15px;
   font-weight: 700;
   line-height: 20px;
   text-align: center;
@@ -623,6 +624,7 @@ export const ORB_CSS = `
   display: flex;
   flex-direction: column;
   overflow: hidden;
+  pointer-events: auto;
 }
 .sf-orb-bubble-head {
   display: flex;
@@ -633,7 +635,7 @@ export const ORB_CSS = `
   border-bottom: 1px solid var(--sf-hairline, #e8eef1);
   background: var(--sf-surface-subtle, #f7fafb);
 }
-.sf-orb-bubble-title { font-size: 14px; font-weight: 600; display: flex; align-items: center; gap: 8px; }
+.sf-orb-bubble-title { font-size: 15px; font-weight: 600; display: flex; align-items: center; gap: 8px; }
 .sf-orb-bubble-body {
   flex: 1 1 auto;
   min-height: 0;
@@ -647,7 +649,7 @@ export const ORB_CSS = `
   max-width: 88%;
   padding: 8px 12px;
   border-radius: 12px;
-  font-size: 13px;
+  font-size: 15px;
   line-height: 1.55;
 }
 .sf-orb-msg--user { align-self: flex-end; background: #e4f0ff; color: #122c4f; }
@@ -655,7 +657,7 @@ export const ORB_CSS = `
 .sf-orb-source-link {
   display: inline-flex;
   margin-top: 6px;
-  font-size: 12px;
+  font-size: 15px;
   color: #1b62c9;
   text-decoration: underline;
   cursor: pointer;
@@ -677,7 +679,7 @@ export const ORB_CSS = `
   border: 1px solid var(--sf-border-strong, #c3d0d6);
   background: var(--sf-surface, #ffffff);
   color: var(--sf-ink, #17262f);
-  font-size: 13px;
+  font-size: 15px;
 }
 .sf-portable-history-dialog { width: min(640px, calc(100vw - 32px)); }
 .sf-portable-list {
@@ -693,7 +695,7 @@ export const ORB_CSS = `
   display: flex;
   align-items: flex-start;
   gap: 8px;
-  font-size: 13px;
+  font-size: 15px;
   line-height: 1.5;
   color: var(--sf-ink, #17262f);
 }

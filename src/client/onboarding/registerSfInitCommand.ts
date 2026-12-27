@@ -123,6 +123,15 @@ export interface SfInitRegistrationOptions {
   readonly apiBase?: string;
 }
 
+export interface SfInitRegistrationReport {
+  readonly slots: readonly string[];
+  readonly failedSlots: readonly string[];
+  readonly command: "registered" | "failed" | "unavailable";
+  readonly commandError?: string;
+  readonly errors: readonly string[];
+}
+export type SfInitCommandDisposer = (() => void) & { readonly report: SfInitRegistrationReport };
+
 function makeIdempotentDisposer(raw: unknown): () => void {
   let done = false;
   return () => {
@@ -142,9 +151,12 @@ function makeIdempotentDisposer(raw: unknown): () => void {
  * Register the `/sf-init` slash command + its `conversation.chat.commandview` key.
  * Every sub-registration is guarded; a missing seat in an older host mock is skipped only.
  */
-export function registerSfInitCommand(ctx: unknown, options: SfInitRegistrationOptions = {}): () => void {
+export function registerSfInitCommand(ctx: unknown, options: SfInitRegistrationOptions = {}): SfInitCommandDisposer {
   const disposers: Array<() => void> = [];
   let disposed = false;
+  const reportSlots: string[] = [];
+  const reportFailedSlots: string[] = [];
+  const reportErrors: string[] = [];
   const disposeAll = makeIdempotentDisposer(() => {
     if (disposed) return;
     disposed = true;
@@ -157,11 +169,13 @@ export function registerSfInitCommand(ctx: unknown, options: SfInitRegistrationO
     }
     disposers.length = 0;
   });
-  if (!ctx || typeof ctx !== "object") return disposeAll;
+  if (!ctx || typeof ctx !== "object") {
+    return Object.assign(disposeAll, { report: { slots: [], failedSlots: [], command: "unavailable", errors: [] } }) as SfInitCommandDisposer;
+  }
   const slots = (ctx as { slots?: SlotsLike }).slots;
 
-  const safeInject = (slotName: string, registerOptions: Record<string, unknown>, component: unknown): void => {
-    if (!slots || typeof slots.inject !== "function") return;
+  const safeInject = (slotName: string, registerOptions: Record<string, unknown>, component: unknown): boolean => {
+    if (!slots || typeof slots.inject !== "function") return false;
     try {
       const outer = slots.inject(slotName, () => {
         try {
@@ -172,28 +186,43 @@ export function registerSfInitCommand(ctx: unknown, options: SfInitRegistrationO
         }
       });
       if (typeof outer === "function") disposers.push(makeIdempotentDisposer(outer));
+      return true;
     } catch {
       /* seat absent in this host environment */
+      return false;
     }
   };
 
-  safeInject(
+  if (safeInject(
     "conversation.chat.commandview",
     { name: "conversation.chat.commandview", key: SF_INIT_COMMANDVIEW_KEY },
     (props: { node?: unknown } | undefined) => createElement(SfInitCommandView, { node: props?.node, apiBase: options.apiBase }),
-  );
-  safeInject(
+  )) reportSlots.push("conversation.chat.commandview");
+  else reportFailedSlots.push("conversation.chat.commandview");
+  if (safeInject(
     "conversation.input.dock",
     { name: "conversation.input.dock", id: SF_INIT_WIZARD_HOST_ID, order: 26 },
     () => createElement(SfInitWizardHost, { apiBase: options.apiBase }),
-  );
+  )) reportSlots.push("conversation.input.dock");
+  else reportFailedSlots.push("conversation.input.dock");
 
+  let reportCommand: SfInitRegistrationReport["command"] = "unavailable";
+  let reportCommandError: string | undefined;
+  const getCommandUi = (): CommandUiLike | undefined => {
+    if (typeof (ctx as { get?: unknown }).get === "function") {
+      try {
+        const got = (ctx as { get: (name: string) => unknown }).get("commandUi");
+        if (got && typeof got === "object") return got as CommandUiLike;
+      } catch { /* fall through to unavailable */ }
+    }
+    try {
+      const direct = (ctx as Record<string, unknown>)["commandUi"];
+      if (direct && typeof direct === "object") return direct as CommandUiLike;
+    } catch { /* real Cordis proxy throws for un-injected services */ }
+    return undefined;
+  };
   try {
-    const direct = (ctx as Record<string, unknown>)["commandUi"];
-    const viaGet = typeof (ctx as { get?: unknown }).get === "function"
-      ? (ctx as { get: (name: string) => unknown }).get("commandUi")
-      : undefined;
-    const commandUi = (direct && typeof direct === "object" ? direct : viaGet) as CommandUiLike | undefined;
+    const commandUi = getCommandUi();
     if (commandUi && typeof commandUi.register === "function") {
       const raw = commandUi.register({
         name: SF_INIT_COMMAND_NAME,
@@ -208,10 +237,20 @@ export function registerSfInitCommand(ctx: unknown, options: SfInitRegistrationO
         },
       });
       disposers.push(makeIdempotentDisposer(raw));
+      reportCommand = "registered";
+    } else if (commandUi) {
+      reportCommand = "failed";
+      reportCommandError = "宿主 commandUi 没有 register 能力";
+      reportErrors.push(reportCommandError);
     }
-  } catch {
-    /* commandUi is optional; slot entries above still work */
+  } catch (error) {
+    reportCommand = "failed";
+    reportCommandError = error instanceof Error ? error.message : String(error);
+    reportErrors.push("commandUi.register: " + reportCommandError);
   }
 
-  return disposeAll;
+  return Object.assign(disposeAll, { report: {
+    slots: reportSlots, failedSlots: reportFailedSlots, command: reportCommand,
+    ...(reportCommandError ? { commandError: reportCommandError } : {}), errors: reportErrors,
+  } }) as SfInitCommandDisposer;
 }

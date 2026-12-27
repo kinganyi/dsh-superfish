@@ -54,6 +54,8 @@ export interface OnboardingScanServiceOptions {
 
 export interface ScanProgressView extends ReturnType<typeof diagnostics> {
   readonly warning?: string;
+  readonly completionNote?: string;
+  readonly completion?: "completed" | "completed_with_errors" | "empty";
   readonly runId: string;
   readonly state: "running" | "done" | "cancelled";
   readonly scannedMainCount: number;
@@ -145,28 +147,74 @@ export class OnboardingScanService {
     try { worker = new Worker(scannerPath, { workerData: { rootDir, mode, ...(mode === "synthetic" ? { batchSize: 4, batchDelayMs: 20 } : {}) } }); }
     catch { cancel(); throw new OnboardingError("SCAN_START_FAILED", "无法启动扫描。", 500); }
     this.workers.set(runId, worker);
-    let lastProgress = 0;
+    // Worker batches carry only this batch's delta. Accumulate here (never re-send the whole
+    // history) and write throttled progress snapshots; the done payload is the full snapshot.
+    const accSessions: OnboardingSessionSummary[] = [];
+    const accBubbles = new Map<string, OnboardingBubble>();
+    let accStats: Record<string, unknown> = {};
+    let accScanned = 0, accTotal = 0, accSub = 0, accLoop = 0, accRedacted = 0, accPercent = "0%";
+    let lastWrite = 0;
+    let flushTimer: ReturnType<typeof setTimeout> | null = null;
+    const write = (state: "running" | "done") => {
+      const warnings = diagnostics(accStats);
+      const ts = this.clock();
+      this.db.prepare(`UPDATE sf_ob3_scan_runs SET state=?, scanned_main_count=?, total_main_count=?, skipped_subagent_count=?,
+        skipped_loop_count=?, bubbles_json=?, sessions_json=?, redacted_count=?, filtered_percent_text=?, error_text=?,
+        updated_at=?, finished_at=? WHERE run_id=? AND state='running'`).run(state, accScanned, accTotal, accSub, accLoop,
+        JSON.stringify(cleanDisplay([...accBubbles.values()])), JSON.stringify(cleanSessions(accSessions)),
+        accRedacted, accPercent, warnings.partial ? JSON.stringify(warnings) : null, ts, state === "done" ? ts : null, runId);
+    };
+    const absorb = (p: Record<string, unknown>) => {
+      if (Array.isArray(p.sessions)) for (const s of p.sessions as OnboardingSessionSummary[]) accSessions.push(s);
+      if (Array.isArray(p.bubbles)) for (const b of p.bubbles as OnboardingBubble[]) {
+        if (!b || typeof b.clusterId !== "string") continue;
+        const prev = accBubbles.get(b.clusterId);
+        if (prev) accBubbles.set(b.clusterId, { ...prev,
+          conversationCount: prev.conversationCount + Number(b.conversationCount ?? 0),
+          folderCount: Math.max(prev.folderCount, Number(b.folderCount ?? 0)),
+          sampleSessionTitles: [...new Set([...prev.sampleSessionTitles, ...b.sampleSessionTitles])].slice(0, 5) });
+        else accBubbles.set(b.clusterId, b);
+      }
+      accScanned = Number(p.scannedMainCount ?? accScanned) || accScanned;
+      accTotal = Number(p.totalMainCount ?? accTotal) || accTotal;
+      accSub = Number(p.skippedSubagentCount ?? accSub) || accSub;
+      accLoop = Number(p.skippedLoopCount ?? accLoop) || accLoop;
+      accRedacted = Number(p.redactedCount ?? accRedacted) || accRedacted;
+      if (/^\d{1,3}%$/.test(String(p.filteredPercentText ?? ""))) accPercent = String(p.filteredPercentText);
+      accStats = p;
+    };
     worker.on("message", ({ type, payload: p }: { type: string; payload: Record<string, unknown> }) => {
       try {
         if (type === "header") { header.resolve(p); return; }
         if (!p || (type !== "batch" && type !== "done")) { cancel(); return; }
         const done = type === "done";
-        if (!done && mode !== "synthetic" && Date.now() - lastProgress < 200) return;
-        lastProgress = Date.now();
-        const sessions = done ? cleanSessions(p.sessions as OnboardingSessionSummary[]) : [];
-        const warnings = diagnostics(p);
-        const ts = this.clock();
-        this.db.prepare(`UPDATE sf_ob3_scan_runs SET state=?, scanned_main_count=?, total_main_count=?, skipped_subagent_count=?,
-          skipped_loop_count=?, bubbles_json=?, sessions_json=?, redacted_count=?, filtered_percent_text=?, error_text=?,
-          updated_at=?, finished_at=? WHERE run_id=? AND state='running'`).run(done ? "done" : "running",
-          done ? sessions.length : Number(p.scannedMainCount), done ? sessions.length : Number(p.totalMainCount),
-          Number(p.skippedSubagentCount), Number(p.skippedLoopCount), JSON.stringify(cleanDisplay(p.bubbles ?? [])), JSON.stringify(sessions),
-          Number(p.redactedCount), /^\d{1,3}%$/.test(String(p.filteredPercentText)) ? String(p.filteredPercentText) : "0%",
-          warnings.partial ? JSON.stringify(warnings) : null, ts, done ? ts : null, runId);
+        if (done) {
+          if (flushTimer !== null) { clearTimeout(flushTimer); flushTimer = null; }
+          const sessions = cleanSessions(p.sessions as OnboardingSessionSummary[]);
+          accSessions.length = 0; for (const s of sessions) accSessions.push(s);
+          accBubbles.clear();
+          for (const b of Array.isArray(p.bubbles) ? p.bubbles as OnboardingBubble[] : []) accBubbles.set(b.clusterId, b);
+          accScanned = sessions.length; accTotal = sessions.length;
+          accSub = Number(p.skippedSubagentCount ?? 0); accLoop = Number(p.skippedLoopCount ?? 0);
+          accRedacted = Number(p.redactedCount ?? 0); accPercent = "0%";
+          if (/^\d{1,3}%$/.test(String(p.filteredPercentText ?? ""))) accPercent = String(p.filteredPercentText);
+          accStats = p; write("done");
+          return;
+        }
+        absorb(p);
+        if (mode === "synthetic") { write("running"); return; }
+        const now = Date.now();
+        if (now - lastWrite >= 300) { lastWrite = now; write("running"); }
+        else if (flushTimer === null) {
+          flushTimer = setTimeout(() => {
+            flushTimer = null; lastWrite = Date.now();
+            try { write("running"); } catch { cancel(); void worker.terminate(); }
+          }, Math.max(0, 300 - (now - lastWrite)));
+        }
       } catch { cancel(); void worker.terminate(); }
     });
     worker.on("error", cancel);
-    worker.on("exit", () => { this.workers.delete(runId); cancel(); });
+    worker.on("exit", () => { if (flushTimer !== null) { clearTimeout(flushTimer); flushTimer = null; } this.workers.delete(runId); cancel(); });
     return header.promise;
   }
 
@@ -177,9 +225,22 @@ export class OnboardingScanService {
     try { bubbles = cleanDisplay(JSON.parse(String(row.bubbles_json ?? "[]"))); } catch { bubbles = []; }
     let warnings = diagnostics({});
     try { warnings = diagnostics(JSON.parse(String(row.error_text ?? "{}"))); } catch { /* legacy errors are private */ }
+    const parts = [
+      warnings.skippedUnreadableCount ? `不可读 ${warnings.skippedUnreadableCount} 个` : "",
+      warnings.skippedTooLargeCount ? `超限 ${warnings.skippedTooLargeCount} 个` : "",
+      warnings.failedDirectoryCount ? `目录失败 ${warnings.failedDirectoryCount} 个` : "",
+      warnings.truncatedFileCount ? `内容截断 ${warnings.truncatedFileCount} 个` : "",
+      warnings.walkTruncated ? "目录数量达上限" : "",
+      warnings.invalidIdCount ? `无效标识 ${warnings.invalidIdCount} 个` : "",
+    ].filter(Boolean);
+    const completion = String(row.state) === "done"
+      ? (warnings.partial ? "completed_with_errors" : Number(row.scanned_main_count ?? 0) === 0 ? "empty" : "completed")
+      : undefined;
     return {
       runId,
       ...warnings, ...(warnings.partial ? { warning: "部分会话未能读取或内容有截断，请核对扫描范围。" } : {}),
+      ...(warnings.partial ? { completionNote: `部分完成：${parts.join("，")}。` } : {}),
+      ...(completion ? { completion } : {}),
       state: String(row.state) as ScanProgressView["state"],
       scannedMainCount: Number(row.scanned_main_count ?? 0),
       totalMainCount: Number(row.total_main_count ?? 0),
