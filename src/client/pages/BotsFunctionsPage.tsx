@@ -39,6 +39,7 @@ import { saveAvatar, type AvatarChoice } from "./bots/avatar.ts";
 import { Blank, BotRow, CrewTabs, Profile, SearchBar, SkillCard, SkillHeader, SkillRow } from "./bots/CrewUI.tsx";
 import { CREW_CSS } from "./bots/crewStyles.ts";
 import { FunctionDraftEditor, type RevisionDraft } from "./bots/FunctionDraftEditor.tsx";
+import { BotPolicyPanel } from "./BotPolicyPanel.tsx";
 
 type Workbench = "entities" | "workshop";
 type EntityView = "rack" | "contract" | "memory";
@@ -1124,6 +1125,7 @@ export function BotsFunctionsPage(props: {
                   </>
                 )}
               </div>
+              {selectedBotId ? <BotPolicyPanel botId={selectedBotId} botName={selectedBot.name} /> : null}
             </>
           )}
         </section>

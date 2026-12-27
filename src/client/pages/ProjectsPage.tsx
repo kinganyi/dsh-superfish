@@ -69,6 +69,13 @@ import {
 } from "./projects/krQuickActions.ts";
 import { summarizeOwnerAttention } from "./projects/projectAttention.ts";
 import { shouldRefreshKrDetail, shouldRefreshProjectDetail } from "./projects/krRefresh.ts";
+import {
+  KrDeliveryReverifyButton,
+  KrDeliveryWithdrawButton,
+  KrProposeButton,
+  KrReviseButton,
+  KrSubmitDeliveryButton,
+} from "./projects/KrLifecycleActions.tsx";
 
 const STATUS_ZH: Readonly<Record<string, { readonly label: string; readonly tone: "ok" | "warn" | "neutral" }>> = {
   active: { label: "推进中", tone: "ok" },
@@ -732,10 +739,13 @@ export function ProjectsPage(props: {
                     </CoordTag>
                   )}
                 </div>
-                <button type="button" className="sf-btn sf-btn-sm" onClick={() => openDrawer("krs")}>
-                  <Glyph name="folder" size={14}/>
-                  成果区目录
-                </button>
+                <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                  <KrProposeButton projectKey={krProjectKey} onChanged={refreshAll} />
+                  <button type="button" className="sf-btn sf-btn-sm" onClick={() => openDrawer("krs")}>
+                    <Glyph name="folder" size={14}/>
+                    成果区目录
+                  </button>
+                </div>
               </div>
 
               {krExpanded && (
@@ -852,6 +862,8 @@ export function ProjectsPage(props: {
                                 </div>
                               </div>
                               <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                                <KrReviseButton projectKey={krProjectKey} kr={kr} onChanged={refreshAll} />
+                                <KrSubmitDeliveryButton projectKey={krProjectKey} kr={kr} onChanged={refreshAll} />
                                 {krCanReopen(kr.lifecycle) && (krConfirm === reopenKey ? (
                                   <>
                                     <button
@@ -967,6 +979,8 @@ export function ProjectsPage(props: {
                                         >
                                           <BusyLabel busy={krBusy === rejectKey} pending="退回中…">退回</BusyLabel>
                                         </button>
+                                        <KrDeliveryWithdrawButton projectKey={krProjectKey} krId={kr.krId} deliveryId={d.deliveryId} onChanged={refreshAll} />
+                                        <KrDeliveryReverifyButton projectKey={krProjectKey} krId={kr.krId} deliveryId={d.deliveryId} onChanged={refreshAll} />
                                       </div>
                                     </div>
                                   );
