@@ -36,6 +36,7 @@ import {
   pushOverlay,
   removeOverlay,
   useOverlayStack,
+  type OverlayCloseReason,
   type OverlayKind,
 } from "../../platform/overlay-manager.ts";
 import {
@@ -51,11 +52,15 @@ import {
 import { acquireSurfaceStyles, releaseSurfaceStyles } from "../../platform/surface-styles.ts";
 import { SfCloseIcon } from "./icons.ts";
 
+const DIALOG_WIDTHS = { sm: 420, md: 640, lg: 860, xl: 1180 } as const;
+
 export interface SfDialogProps {
   readonly open: boolean;
   readonly title: ReactNode;
   readonly children?: ReactNode;
-  readonly onClose: (reason: "escape" | "backdrop" | "api") => void;
+  readonly onClose: (reason: OverlayCloseReason) => void;
+  /** Return false to veto the request, including Escape and the header close control. */
+  readonly onRequestClose?: (reason: OverlayCloseReason) => boolean;
   readonly footer?: ReactNode;
   readonly actions?: ReactNode;
   /** Alias for `actions` (matches existing modal header action naming). */
@@ -66,6 +71,7 @@ export interface SfDialogProps {
   readonly coord?: string;
   /** Number (`560` -> `'560px'`) or CSS length string. */
   readonly width?: number | string;
+  readonly size?: keyof typeof DIALOG_WIDTHS;
   /** Click backdrop to close (default false — protects form drafts). Escape always requests close. */
   readonly dismissOnBackdrop?: boolean;
   readonly modal?: boolean;
@@ -73,6 +79,7 @@ export interface SfDialogProps {
   readonly showCloseButton?: boolean;
   readonly closeLabel?: string;
   readonly ariaLabel?: string;
+  readonly "data-testid"?: string;
   readonly portalContainer?: HTMLElement | null;
   readonly panelClassName?: string;
   readonly className?: string;
@@ -111,7 +118,9 @@ export function SfDialog(props: SfDialogProps): ReactElement | null {
   const portalRootRef = useRef<HTMLDivElement | null>(null);
   const backdropDownRef = useRef(false);
   const onCloseRef = useRef(props.onClose);
-  onCloseRef.current = props.onClose;
+  onCloseRef.current = (reason) => {
+    if (props.onRequestClose?.(reason) !== false) props.onClose(reason);
+  };
 
   const open = props.open;
   const portalContainer = props.portalContainer ?? null;
@@ -241,17 +250,18 @@ export function SfDialog(props: SfDialogProps): ReactElement | null {
   };
 
   const palette = resolvePalette(resolvedTheme, resolvedTheme === "dark");
+  const width = normalizeDialogWidth(props.width ?? (props.size && DIALOG_WIDTHS[props.size]));
   const portalVars = {
     ...tokensToCssVars(palette, zoneToThemeZone(zone)),
     "--sf-r-panel": "8px",
     "--sf-r-ctrl": "6px",
-    "--sf-dialog-w": normalizeDialogWidth(props.width),
+    "--sf-dialog-w": width,
     zIndex,
     ...(props.style ?? {}),
   } as CSSProperties;
 
   const panelStyle = {
-    "--sf-dialog-w": normalizeDialogWidth(props.width),
+    "--sf-dialog-w": width,
     ...props.panelStyle,
   } as CSSProperties;
 
@@ -299,7 +309,7 @@ export function SfDialog(props: SfDialogProps): ReactElement | null {
               const bothOnBackdrop = backdropDownRef.current && e.target === e.currentTarget;
               backdropDownRef.current = false;
               if (bothOnBackdrop && dismissOnBackdrop && isTopOverlayEntry(entryId)) {
-                props.onClose("backdrop");
+                onCloseRef.current("backdrop");
               }
             }}
           />
@@ -313,6 +323,7 @@ export function SfDialog(props: SfDialogProps): ReactElement | null {
               aria-describedby={descText !== undefined && descText !== null && descText !== "" ? descId : undefined}
               tabIndex={-1}
               className={panelClasses}
+              data-testid={props["data-testid"]}
               style={panelStyle}
               onKeyDown={onPanelKeyDown}
             >
@@ -320,7 +331,7 @@ export function SfDialog(props: SfDialogProps): ReactElement | null {
                 <div className="sf-dialog-head-text">
                   <h2 id={titleId}>
                     {props.coord ? (
-                      <span className="sf-coord" data-tone="accent" style={{ marginRight: 8, fontSize: 11 }}>
+                      <span className="sf-coord" data-tone="accent" style={{ marginRight: 8, fontSize: 15 }}>
                         {props.coord}
                       </span>
                     ) : null}
@@ -340,7 +351,7 @@ export function SfDialog(props: SfDialogProps): ReactElement | null {
                       className="sf-dialog-close"
                       aria-label={closeLabel}
                       title={closeLabel}
-                      onClick={() => props.onClose("api")}
+                      onClick={() => onCloseRef.current("api")}
                     >
                       <SfCloseIcon size={15} />
                     </button>

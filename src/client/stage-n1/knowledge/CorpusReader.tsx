@@ -1,10 +1,11 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { KnowledgeApiClient, N1CorpusSegment, N1CorpusSessionRef, N1CorpusTranscript } from '../../../shared/stage-n1-contracts.ts';
+import { CorpusResourceModal } from '../../modals/CorpusResourceModal.tsx';
 
 export type CorpusSelection = { ref: N1CorpusSessionRef; anchorSegmentId?: number };
 
 type Props = { client: KnowledgeApiClient; openSession: (hostSessionId: string) => void; selection: CorpusSelection | null };
-type FormState = { kind: 'excerpt' | 'resource'; segId: number } | null;
+type FormState = { kind: 'excerpt'; segId: number } | null;
 
 export function formatCorpusTime(value: string | null | undefined): string {
   if (!value) return '';
@@ -44,8 +45,9 @@ export function CorpusReader({ client, openSession, selection }: Props) {
   const [detailError, setDetailError] = useState<Record<number, string>>({});
   const [form, setForm] = useState<FormState>(null);
   const [formTitle, setFormTitle] = useState(''); const [formText, setFormText] = useState('');
-  const [formLocation, setFormLocation] = useState(''); const [formError, setFormError] = useState('');
+  const [formError, setFormError] = useState('');
   const [formBusy, setFormBusy] = useState(false);
+  const [resourceSegmentId, setResourceSegmentId] = useState<number | null>(null);
   const [receipts, setReceipts] = useState<Record<number, { memory?: string; resource?: string }>>({});
   const epoch = useRef(0);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -65,7 +67,7 @@ export function CorpusReader({ client, openSession, selection }: Props) {
     setTranscript(undefined); setSegments([]); setHasMoreBefore(false); setHasMoreAfter(false);
     setBeforeBusy(false); setAfterBusy(false);
     setExpanded(new Set()); setDetails({}); setDetailBusy({}); setDetailError({});
-    setForm(null); setFormBusy(false); setReceipts({}); setError(''); setLoading(true);
+     setForm(null); setResourceSegmentId(null); setFormBusy(false); setReceipts({}); setError(''); setLoading(true);
     void (async () => {
       try {
         const t = await client.getCorpusTranscript({ host, sessionId, ...(selection.ref.volumeId ? { volumeId: selection.ref.volumeId } : {}),
@@ -149,18 +151,9 @@ export function CorpusReader({ client, openSession, selection }: Props) {
     setFormTitle(`摘录：${transcript?.session.title ?? ''}`.slice(0, 40));
     setFormText(sourceText(seg));
   };
-  const openResource = (seg: N1CorpusSegment) => {
-    submitSeq.current += 1; setFormBusy(false);
-    setForm({ kind: 'resource', segId: seg.id }); setFormError('');
-    setFormTitle(sourceText(seg).split('\n')[0].slice(0, 24)); setFormLocation('');
-  };
-  const extract = () => {
-    if (form?.kind !== 'resource') return;
-    const seg = segments.find(s => s.id === form.segId); if (!seg) return;
-    const text = sourceText(seg);
-    const match = text.match(/https?:\/\/[^\s，。）)]+/) ?? text.match(/[A-Za-z]:\\[^\s，。）)]+/) ?? text.match(/(?:^|\s)(\/[^\s，。）)]+)/);
-    if (match) setFormLocation((match[1] ?? match[0]).trim());
-    else setFormError('原话里没有找到可用的路径或链接，请手动填写。');
+  const openResourceModal = (seg: N1CorpusSegment) => {
+    submitSeq.current += 1; setForm(null); setFormBusy(false); setFormError('');
+    setResourceSegmentId(seg.id);
   };
   const submit = async () => {
     if (!form || formBusy) return;
@@ -187,13 +180,6 @@ export function CorpusReader({ client, openSession, selection }: Props) {
         await client.excerptCorpusToMemory({ segmentId: seg.id, volumeId: transcript?.session.volumeId, title, text: formText.trim() });
         if (!current()) return;
         setReceipts(prev => ({ ...prev, [seg.id]: { ...prev[seg.id], memory: '已提交记忆准入，待核对后生效' } }));
-        setForm(null);
-      } else {
-        await client.proposeCorpusResource({ segmentId: seg.id, volumeId: transcript?.session.volumeId,
-          ...(title ? { title } : {}),
-          ...(formLocation.trim() ? { location: formLocation.trim() } : {}) });
-        if (!current()) return;
-        setReceipts(prev => ({ ...prev, [seg.id]: { ...prev[seg.id], resource: '已提交到项目资料待确认，请到项目资料中确认后生效' } }));
         setForm(null);
       }
     } catch (err) { if (current()) setFormError(textOf(err, '提交失败，请重试')); }
@@ -247,29 +233,32 @@ export function CorpusReader({ client, openSession, selection }: Props) {
             <div className="n1k-line n1k-cactions">
               <span className="n1k-grow" />
               <button type="button" onClick={() => openExcerpt(seg)}>摘录为记忆</button>
-              <button type="button" onClick={() => openResource(seg)}>收入资料</button>
+               <button type="button" onClick={() => openResourceModal(seg)}>收入资料</button>
             </div>
             {form && form.segId === seg.id && <form className="n1k-cform" onSubmit={e => { e.preventDefault(); void submit(); }}>
-              {form.kind === 'excerpt' ? <>
+              {form.kind === 'excerpt' && <>
                 <label>标题<input aria-label="摘录标题" value={formTitle} disabled={formBusy} onChange={e => setFormTitle(e.target.value)} /></label>
                 <label>摘录内容<textarea aria-label="摘录内容" value={formText} disabled={formBusy} onChange={e => setFormText(e.target.value)} /></label>
                 <p className="n1k-cnote">摘录内容须为该段原话原文（可截取其中一部分，不可改写）</p>
-              </> : <>
-                <label>标题<input aria-label="资料标题" value={formTitle} disabled={formBusy} onChange={e => setFormTitle(e.target.value)} /></label>
-                <label>文档固定路径或链接<input aria-label="文档固定路径或链接" value={formLocation} disabled={formBusy} onChange={e => setFormLocation(e.target.value)} /></label>
-                <p className="n1k-cnote">位置需为该段原话中提到的固定路径或 http(s) 链接</p>
-                <button type="button" onClick={extract}>从原话提取候选位置</button>
               </>}
               {formError && <span role="alert" className="n1k-danger">{formError}</span>}
               <div className="n1k-line"><button type="button" disabled={formBusy} onClick={() => setForm(null)}>取消</button>
-                <span className="n1k-grow" /><button type="submit" className="n1k-primary" disabled={formBusy}>{formBusy ? '提交中…' : form.kind === 'excerpt' ? '提交摘录' : '提交资料'}</button></div>
+                <span className="n1k-grow" /><button type="submit" className="n1k-primary" disabled={formBusy}>{formBusy ? '提交中…' : '提交摘录'}</button></div>
             </form>}
             {receipt?.memory && <p role="status" className="n1k-cnote">{receipt.memory}</p>}
             {receipt?.resource && <p role="status" className="n1k-cnote">{receipt.resource}</p>}
           </div>;
         })}
         {hasMoreAfter && <button type="button" disabled={afterBusy} onClick={() => void loadAfter()}>{afterBusy ? '正在加载…' : '加载更新内容 ↓'}</button>}
-      </>}
+       </>}
     </div>
+    {resourceSegmentId !== null && transcript?.session ? <CorpusResourceModal
+      open
+      segment={segments.find(s => s.id === resourceSegmentId) ?? { id: resourceSegmentId, loc: '', role: '', recordKind: 'dialogue', occurredAt: '', text: '', truncated: false }}
+      session={transcript.session}
+      text={sourceText(segments.find(s => s.id === resourceSegmentId) ?? { id: resourceSegmentId, loc: '', role: '', recordKind: 'dialogue', occurredAt: '', text: '', truncated: false })}
+      onClose={() => setResourceSegmentId(null)}
+      onSubmitted={(message) => setReceipts(prev => ({ ...prev, [resourceSegmentId]: { ...prev[resourceSegmentId], resource: message } }))}
+    /> : null}
   </section>;
 }

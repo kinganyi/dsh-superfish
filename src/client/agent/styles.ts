@@ -679,23 +679,7 @@ export const ORB_CSS = `
   color: var(--sf-ink, #17262f);
   font-size: 13px;
 }
-.sf-portable-drawer {
-  position: fixed;
-  top: 16px;
-  right: 16px;
-  bottom: 16px;
-  width: min(440px, calc(100vw - 32px));
-  z-index: 1180;
-  background: var(--sf-surface, #ffffff);
-  color: var(--sf-ink, #17262f);
-  border: 1px solid var(--sf-border, #d5e0e5);
-  border-radius: 12px;
-  box-shadow: 0 15px 35px rgba(15, 30, 50, 0.24);
-  padding: 16px;
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
+.sf-portable-history-dialog { width: min(640px, calc(100vw - 32px)); }
 .sf-portable-list {
   flex: 1 1 auto;
   min-height: 120px;

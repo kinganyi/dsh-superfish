@@ -9,7 +9,7 @@
  */
 import { useEffect, useRef, useState } from "react";
 import type { CSSProperties, ClipboardEvent as ReactClipboardEvent, ReactElement } from "react";
-import { SfDialog } from "../components/ui/SfDialog.tsx";
+import { StandardDialog } from "../modals/StandardDialog.tsx";
 import { botStatusMeta } from "../surface-dsh/bot-status.ts";
 import {
   SAMPLE2_DEFAULT_STEERING_DATA,
@@ -208,19 +208,6 @@ export function SteeringPanel(props: SteeringPanelProps): ReactElement {
   };
 
   const handleFocus = (): void => {
-    const sidebarRight = props.sidebarRight ?? props.ports?.sidebarRight;
-    if (sidebarRight && typeof sidebarRight.openContent === "function") {
-      try {
-        sidebarRight.openContent(
-          "superfish.steering",
-          { projectKey: props.projectKey, roomId },
-          { key: `sf-steering-${props.projectKey}`, destination: "float" },
-        );
-        return;
-      } catch {
-        /* fall through to the in-browser preview dialog */
-      }
-    }
     setFocusOpen(true);
   };
 
@@ -514,10 +501,10 @@ export function SteeringPanel(props: SteeringPanelProps): ReactElement {
       ) : null}
 
       {focusOpen ? (
-        <SfDialog
+        <StandardDialog
           open={focusOpen}
           title="项目推进组 · 浮窗专注"
-          width={760}
+          size="lg"
           onClose={() => setFocusOpen(false)}
         >
           <SteeringPanel
@@ -525,7 +512,7 @@ export function SteeringPanel(props: SteeringPanelProps): ReactElement {
             embedded
             initialData={data ?? SAMPLE2_DEFAULT_STEERING_DATA}
           />
-        </SfDialog>
+        </StandardDialog>
       ) : null}
     </div>
   );

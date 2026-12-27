@@ -215,22 +215,22 @@ export function SfGlassModal(props: {
       <FeedbackLayer>
       <div
         className="sf-modal-panel"
-        style={{ ...(props.width ? { width: props.width } : {}), ...(props.panelStyle ?? {}) }}
+        style={{ maxHeight: "min(860px, 88vh)", fontSize: 15, ...(props.width ? { width: props.width } : {}), ...(props.panelStyle ?? {}) }}
       >
         <header className="sf-modal-head">
           <div style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}>
             <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
-              {props.coord && <CoordTag tone="accent">{props.coord}</CoordTag>}
+              {props.coord && <span className="sf-coord" data-tone="accent" title={props.coord} style={{ fontSize: 15 }}>{props.coord}</span>}
               <strong style={{ fontSize: 18, fontWeight: 700, color: "var(--sf-ink)" }}>{props.title}</strong>
             </div>
             {props.subtitle && (
-              <span style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>{props.subtitle}</span>
+              <span style={{ fontSize: 15, color: "var(--sf-ink-3)" }}>{props.subtitle}</span>
             )}
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
             {props.headerActions}
-            <button type="button" className="sf-btn sf-btn-ghost sf-btn-sm" onClick={props.onClose}>
-              关闭 <span className="sf-mono" style={{ fontSize: 13, opacity: 0.7 }}>Esc</span>
+            <button type="button" className="sf-btn sf-btn-ghost sf-btn-sm" style={{ fontSize: 15 }} onClick={props.onClose}>
+              关闭 <span className="sf-mono" style={{ fontSize: 15, opacity: 0.7 }}>Esc</span>
             </button>
           </div>
         </header>

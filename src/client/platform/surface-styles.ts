@@ -89,7 +89,9 @@ const DIALOG_CSS = `
   pointer-events: auto;
   width: min(var(--sf-dialog-w, 560px), calc(100vw - 32px));
   max-width: calc(100vw - 32px);
-  max-height: min(calc(var(--sf-height, 800px) * 0.86), calc(100vh - 32px));
+  max-height: min(860px, 88vh);
+  font-size: 15px;
+  box-sizing: border-box;
   min-width: 0;
   min-height: 0;
   display: flex;
@@ -127,7 +129,8 @@ const DIALOG_CSS = `
   flex: 1 1 auto;
 }
 .sf-dialog-subtitle {
-  font-size: 12px;
+  font-size: 15px;
+  overflow-wrap: anywhere;
   line-height: 1.5;
   color: var(--sf-ink-3);
 }
@@ -157,7 +160,8 @@ const DIALOG_CSS = `
 .sf-dialog-body {
   flex: 1 1 auto;
   min-height: 0;
-  overflow-y: auto;
+  overflow: auto;
+  overscroll-behavior: contain;
   padding: 14px 16px;
   display: flex;
   flex-direction: column;
@@ -174,6 +178,17 @@ const DIALOG_CSS = `
   padding: 11px 16px;
   border-top: 1px solid var(--sf-hairline);
   background: var(--sf-surface-subtle);
+}
+/* Compact controls and metadata retain their own colours and weight, not the rail's small type. */
+.sf-dialog-portal-root .sf-dialog-panel :is(button, input, textarea, select, option, small, label, time, code, kbd, .sf-coord, .sf-muted, .sf-badge, .sf-dl-root, .sf-dl-badge, .sf-dl-muted, .sf-dl-md, .sf-dl-md table, .sf-dl-table, .sf-dl-tree-item, .sf-dl-notice-ok, .sf-dl-notice-err) {
+  font-size: 15px;
+}
+/* Legacy readers also use inline 11–14px captions. Keep larger headings and artwork intact. */
+.sf-dialog-panel :is([style*="font-size: 10"], [style*="font-size: 11"], [style*="font-size: 12"], [style*="font-size: 13"], [style*="font-size: 14"]) {
+  font-size: 15px !important;
+}
+.sf-dialog-panel :is(.sf-steering-panel, .sf-steering-panel *, .sf-portable-list, .sf-portable-list *, .sf-switch-row, .sf-switch-row *, .sf-muted) {
+  font-size: 15px;
 }
 `;
 
