@@ -148,9 +148,7 @@ export function applySidebarRail(ctx: SidebarRailContext, options: SidebarRailOp
       listSessionOptions={listSessionOptions} />;
   }
   function RailTabTitle(): ReactNode {
-    const state = useSyncExternalStore(store.subscribe, store.getState, store.getState);
-    const pending = state.inbox?.pendingCount ?? state.context?.pendingCount ?? 0;
-    return <span>SuperFish{pending > 0 ? ` ${pending}` : ""}</span>;
+    return <span>SuperFish</span>;
   }
   type GuideTabActions = { openTab?: (kind: string, options?: { replaceTab?: boolean }) => void; close?: () => void };
   type GuideEntryProps = { useTabInfo?: () => { tab?: { actions?: GuideTabActions } } };
@@ -159,7 +157,6 @@ export function applySidebarRail(ctx: SidebarRailContext, options: SidebarRailOp
       <button type="button" onClick={onClick} style={{ display: "flex", alignItems: "center", gap: 8, width: "100%", fontSize: 15 }}>
         <svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12a8 8 0 1 1 16 0 8 8 0 0 1-16 0Zm4-1h8M8 15h5" fill="none" stroke="currentColor" strokeWidth="2" /></svg>
         <span>SuperFish 项目助手</span>
-        {pending > 0 && <span className="sfr-badge">{pending}</span>}
       </button>
     );
   }

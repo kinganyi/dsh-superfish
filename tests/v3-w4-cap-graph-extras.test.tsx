@@ -215,7 +215,8 @@ describe('M10 empty first-wave guide', () => {
     expect(init.method).toBe('POST');
     expect((init.headers as Record<string, string>)['Content-Type']).toBe('application/json');
     expect(JSON.parse(String(init.body))).toEqual({
-      sourceKind: 'markdown', sourceLabel: '空库引导导入',
+      sourceKind: 'markdown', sourceLabel: '图谱导入文档',
+      strictConflictCheck: true, overwriteExisting: false,
       files: [{ relPath: '新文档.md', content: '# 第一篇\n正文', aiVisible: true }],
     });
     await waitFor(() => expect(onReviewed).toHaveBeenCalledWith('已导入文档'));

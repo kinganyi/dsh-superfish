@@ -4,7 +4,7 @@
  *
  * 这些组件只被 Graph.tsx 真实渲染挂载；data-sf-cap 字面量只写在本文件（每个恰好一处）。
  */
-import { useState, type CSSProperties, type ReactNode } from 'react';
+import { useEffect, useState, type CSSProperties, type ReactNode } from 'react';
 import { SfDialog } from '../../components/ui/SfDialog.tsx';
 import type { KnowledgeGraphEdgeV3, KnowledgeGraphNodeV3 } from '../../../shared/knowledge-graph-v3-contract.ts';
 import { CENTER_X, CENTER_Y, VIEW_W } from '../../pages/memory/graph/constellation.ts';
@@ -135,10 +135,10 @@ export function graphThemeClass(theme: GraphTheme): string {
  * 只作用在 Graph 根容器，不改全局；所有可读文字字号 ≥15px。
  */
 export const GRAPH_THEME_CSS = `
-.n1k-graph .n1k-graphtools { position:absolute; z-index:7; top:10px; right:16px; display:flex; align-items:center; gap:8px; }
+.n1k-graph .n1k-graphtools { position:absolute; z-index:7; bottom:56px; left:50%; transform:translateX(-50%); display:flex; align-items:center; gap:8px; }
 .n1k-graph .n1k-graphtools button { font-size:15px; min-height:36px; padding:4px 12px; border-radius:18px; border:1px solid var(--n1k-g-tool-border); background:var(--n1k-g-tool-bg); color:var(--n1k-g-tool-ink); }
 .n1k-graph .n1k-graphtools button[aria-pressed="true"] { border-color:var(--n1k-g-accent); box-shadow:0 0 0 1px var(--n1k-g-accent); font-weight:700; }
-.n1k-graph .n1k-bridge-note { position:absolute; z-index:6; left:50%; top:58px; transform:translateX(-50%); font-size:15px; line-height:1.5; padding:4px 12px; border-radius:8px; background:var(--n1k-g-note-bg); color:var(--n1k-g-note-ink); pointer-events:none; white-space:nowrap; }
+.n1k-graph .n1k-bridge-note { position:absolute; z-index:6; left:50%; top:52px; transform:translateX(-50%); font-size:15px; line-height:1.5; padding:4px 12px; border-radius:8px; background:var(--n1k-g-note-bg); color:var(--n1k-g-note-ink); pointer-events:none; white-space:nowrap; }
 .n1k-graph .n1k-empty-guide { display:flex; flex-direction:column; align-items:center; justify-content:center; gap:12px; width:100%; height:100%; padding:12px; text-align:center; }
 .n1k-graph .n1k-empty-actions { display:flex; flex-wrap:wrap; justify-content:center; gap:8px; }
 .n1k-graph .n1k-empty-actions button { font-size:15px; border:1px solid var(--n1k-g-tool-border); border-radius:8px; padding:6px 14px; color:var(--n1k-g-tool-ink); background:var(--n1k-g-tool-bg); }
@@ -341,17 +341,29 @@ interface ImportMarkdownDialogProps {
 }
 
 function ImportMarkdownDialog({ open, onClose, onImported }: ImportMarkdownDialogProps): ReactNode {
-  const [name, setName] = useState(() => `笔记-${Date.now()}.md`);
+  const [name, setName] = useState('新笔记.md');
   const [markdown, setMarkdown] = useState('');
+  const [aiVisible, setAiVisible] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [overwriteRequired, setOverwriteRequired] = useState(false);
+  const [confirmOverwrite, setConfirmOverwrite] = useState(false);
 
-  const submit = async (): Promise<void> => {
+  useEffect(() => {
+    if (open) {
+      setOverwriteRequired(false);
+      setConfirmOverwrite(false);
+      setError('');
+    }
+  }, [open]);
+
+  const submit = async (allowOverwrite: boolean): Promise<void> => {
     if (busy) return;
     const relPath = name.trim();
     if (!relPath) { setError('请填写文件名（含 .md）'); return; }
     if (!relPath.toLowerCase().endsWith('.md')) { setError('文件名需以 .md 结尾'); return; }
     if (!markdown.trim()) { setError('请填写正文 Markdown'); return; }
+    if (allowOverwrite && !confirmOverwrite) { setError('请先勾选确认覆盖同名文档'); return; }
     setBusy(true); setError('');
     try {
       const response = await fetch('/superfish/api/vault/ingest', {
@@ -359,12 +371,20 @@ function ImportMarkdownDialog({ open, onClose, onImported }: ImportMarkdownDialo
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           sourceKind: 'markdown',
-          sourceLabel: '空库引导导入',
-          files: [{ relPath, content: markdown, aiVisible: true }],
+          sourceLabel: '图谱导入文档',
+          strictConflictCheck: true,
+          overwriteExisting: allowOverwrite,
+          files: [{ relPath, content: markdown, aiVisible }],
         }),
       });
       let body: { ok?: unknown; error?: { message?: string } } | null = null;
       try { body = (await response.json()) as { ok?: unknown; error?: { message?: string } }; } catch { /* non-JSON body */ }
+      if (response.status === 409 && body?.error?.message) {
+        setOverwriteRequired(true);
+        setConfirmOverwrite(false);
+        setError(body.error.message);
+        return;
+      }
       if (!response.ok || body?.ok !== true) {
         throw new Error(body?.error?.message || `请求失败（HTTP ${response.status}）`);
       }
@@ -372,42 +392,49 @@ function ImportMarkdownDialog({ open, onClose, onImported }: ImportMarkdownDialo
       onClose();
       onImported();
     } catch (cause) {
+      setError(cause instanceof Error && cause.message ? cause.message : '导入失败');
+    } finally {
       setBusy(false);
-      setError(cause instanceof Error ? cause.message : String(cause));
     }
   };
 
   return (
-    <SfDialog open={open} title="导入 Markdown 文档" width={640}
-      panelStyle={{ maxHeight: 'min(860px,88vh)' }}
-      onClose={() => { if (!busy) onClose(); }}>
-      <div style={{ display: 'grid', gap: 10, fontSize: 15, lineHeight: 1.55 }}>
-        <label style={{ display: 'grid', gap: 4, fontSize: 15 }}>
-          <span>文件名（含 .md）</span>
-          <input aria-label="文件名（含 .md）" value={name} disabled={busy}
-            onChange={event => setName(event.target.value)}
-            style={{ fontSize: 15, padding: '6px 8px', border: '1px solid #8ca9b0', borderRadius: 6 }} />
-        </label>
-        <label style={{ display: 'grid', gap: 4, fontSize: 15 }}>
-          <span>正文 Markdown</span>
-          <textarea aria-label="正文 Markdown" value={markdown} disabled={busy} rows={8}
-            onChange={event => setMarkdown(event.target.value)}
-            style={{ fontSize: 15, padding: '6px 8px', border: '1px solid #8ca9b0', borderRadius: 6 }} />
-        </label>
-        {error && <p role="alert" style={{ margin: 0, fontSize: 15, color: '#a32d24' }}>导入失败：{error}</p>}
+    <SfDialog open={open} title="导入 Markdown 文档" width={640} onClose={onClose}
+      footer={
         <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-          <button type="button" onClick={onClose} disabled={busy}
-            style={{ fontSize: 15, padding: '6px 14px', borderRadius: 6, border: '1px solid #b8cec5', background: '#f2f7f5', color: '#14261f' }}>取消</button>
-          <button type="button" onClick={() => void submit()} disabled={busy}
-            style={{ fontSize: 15, padding: '6px 14px', borderRadius: 6, border: '1px solid #0f7350', background: '#0f7350', color: '#fff' }}>
-            {busy ? '导入中…' : '确认导入'}
-          </button>
+          <button type="button" style={{ fontSize: 15 }} onClick={onClose}>取消</button>
+          {!overwriteRequired ? (
+            <button type="button" style={{ fontSize: 15 }} disabled={busy} onClick={() => void submit(false)}>{busy ? '导入中…' : '确认导入'}</button>
+          ) : (
+            <button type="button" style={{ fontSize: 15 }} disabled={busy || !confirmOverwrite} onClick={() => void submit(true)}>{busy ? '导入中…' : '确认覆盖同名文档'}</button>
+          )}
         </div>
+      }
+    >
+      <div style={{ display: 'grid', gap: 12, fontSize: 15 }}>
+        <label style={{ fontSize: 15, display: 'grid', gap: 6 }}>
+          文件名（含 .md）
+          <input aria-label="文件名（含 .md）" value={name} onChange={(e) => { setName(e.target.value); setOverwriteRequired(false); setError(''); }} style={{ fontSize: 15 }} />
+        </label>
+        <label style={{ fontSize: 15, display: 'grid', gap: 6 }}>
+          正文 Markdown
+          <textarea aria-label="正文 Markdown" value={markdown} onChange={(e) => { setMarkdown(e.target.value); setOverwriteRequired(false); setError(''); }} rows={8} style={{ fontSize: 15 }} />
+        </label>
+        <label style={{ fontSize: 15, display: 'flex', alignItems: 'center', gap: 8 }}>
+          <input type="checkbox" checked={aiVisible} onChange={(e) => setAiVisible(e.target.checked)} />
+          新文档允许 AI 读取（同名覆盖时保留原有不可见设置，不会自动放宽）
+        </label>
+        {overwriteRequired && (
+          <label style={{ fontSize: 15, display: 'flex', alignItems: 'center', gap: 8, color: '#8A3B16' }}>
+            <input type="checkbox" checked={confirmOverwrite} onChange={(e) => setConfirmOverwrite(e.target.checked)} />
+            我已知晓这是覆盖已有文档，确认继续
+          </label>
+        )}
+        {error && <div role="alert" style={{ fontSize: 15, color: '#b42318' }}>{error}</div>}
       </div>
     </SfDialog>
   );
 }
-
 export interface GraphEmptyStateProps {
   readonly side: 'knowledge' | 'memory';
   readonly depthAll: boolean;

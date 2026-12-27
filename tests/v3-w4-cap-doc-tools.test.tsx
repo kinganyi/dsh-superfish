@@ -276,12 +276,12 @@ describe('W4 cap doc-tools · M16 修订提案入口分流', () => {
     });
     render(<DocActionToolbar {...toolbarProps({ kind: 'skill', docId: 'skill-1', onNavigateSkill })} />);
     fireEvent.click(screen.getByRole('button', { name: '修订职能' }));
-    const dialog = screen.getByRole('dialog', { name: '提交职能修订提案' });
+    const dialog = screen.getByRole('dialog', { name: '提交职能改进建议（记忆提案）' });
     fireEvent.click(within(dialog).getByRole('button', { name: '去职能编辑' }));
     expect(onNavigateSkill).toHaveBeenCalledWith('skill-1');
-    fireEvent.click(within(dialog).getByRole('button', { name: '提交职能修订提案' }));
+    fireEvent.click(within(dialog).getByRole('button', { name: '提交改进建议（进记忆待核对）' }));
     await waitFor(() => expect(calls.some((c) => c.url.endsWith('/revision-proposal'))).toBe(true));
-    expect(calls.find((c) => c.url.endsWith('/revision-proposal'))!.body).toMatchObject({ targetKind: 'skill', targetId: 'skill-1' });
+    expect(calls.find((c) => c.url.endsWith('/revision-proposal'))!.body).toMatchObject({ targetKind: 'memory', targetId: '' });
     expect(screen.getByText(/尚未直接发布/)).toBeTruthy();
   });
 });
@@ -301,12 +301,13 @@ describe('W4 cap doc-tools · M27 引用到推进组隐私门', () => {
     const confirm = within(dialog).getByRole('checkbox', { name: '我确认以上引用片段可以公开到推进组' });
     fireEvent.click(confirm);
     expect(submit.disabled).toBe(false);
+    fireEvent.change(within(dialog).getByLabelText('目标项目标识 projectKey'), { target: { value: 'proj-test' } });
     fireEvent.click(submit);
 
-    await waitFor(() => expect(screen.getByText(/已发送到推进组，消息号：msg-9/)).toBeTruthy());
+    await waitFor(() => expect(screen.getByText(/已投递到目标项目（proj-test）推进组，消息号：msg-9/)).toBeTruthy());
     const call = calls.find((item) => item.url === '/superfish/api/n1/knowledge/w3/study/cite-to-steering')!;
     expect(call.body).toMatchObject({
-      projectKey: 'superfish-14x56x',
+      projectKey: 'proj-test',
       docTitle: '私密文档',
       version: 2,
       sourceId: 'doc-9',
@@ -320,6 +321,7 @@ describe('W4 cap doc-tools · M27 引用到推进组隐私门', () => {
     fireEvent.click(screen.getByRole('button', { name: '引用到推进组' }));
     const dialog = screen.getByRole('dialog', { name: '引用到推进组' });
     fireEvent.click(within(dialog).getByRole('checkbox', { name: '我确认以上引用片段可以公开到推进组' }));
+    fireEvent.change(within(dialog).getByLabelText('目标项目标识 projectKey'), { target: { value: 'proj-test' } });
     fireEvent.click(within(dialog).getByRole('button', { name: '发送到推进组' }));
     const alert = await screen.findByRole('alert');
     expect(alert.textContent).toContain('私密文档引用被拒绝');
@@ -403,5 +405,14 @@ describe('W4 cap doc-tools · M30 记忆关联与合并', () => {
     fireEvent.click(within(dialog).getByRole('button', { name: '建立关联' }));
     const alert = await screen.findByRole('alert');
     expect(alert.textContent).toContain('目标记忆不存在');
+  });
+});
+
+describe('O1/O2 补充：无回调按钮不渲染与跨域拒绝对照', () => {
+  it('skill 未传 onNavigateSkill 回调时不显示「去职能编辑」假入口', () => {
+    render(<DocActionToolbar {...toolbarProps({ kind: 'skill', docId: 'skill-no-cb' })} />);
+    fireEvent.click(screen.getByRole('button', { name: '修订职能' }));
+    const dialog = screen.getByRole('dialog', { name: '提交职能改进建议（记忆提案）' });
+    expect(within(dialog).queryByRole('button', { name: '去职能编辑' })).toBeNull();
   });
 });

@@ -17,10 +17,11 @@ export const feedback = `
   color:var(--sf-ink); background:var(--sf-surface); padding:13px 11px 13px 15px;
   border-radius:10px; border:1px solid var(--sf-border);
   box-shadow:inset 3px 0 var(--signal), 0 5px 18px rgb(5 17 29 / .19);
-  font-size:13px; line-height:1.65; overflow-wrap:anywhere;
+  font-size:15px; line-height:1.65; overflow-wrap:anywhere;
 }
 .sf-modal-backdrop > .sf-feedback-stack > .sf-feedback { align-self:center; }
-.sf-feedback-body { min-width:0; text-wrap:pretty; }
+.sf-feedback-body { min-width:0; text-wrap:pretty; font-size:15px; }
+.sf-feedback-body div { font-size:15px; }
 .sf-feedback[data-tone=warn] { --signal:var(--sf-warn); }
 .sf-feedback[data-tone=danger] { --signal:var(--sf-danger); }
 .sf-feedback > svg,.sf-feedback strong { color:var(--signal); }

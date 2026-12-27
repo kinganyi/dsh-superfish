@@ -1,6 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { Glyph } from "./Icons.tsx";
+import { feedback } from "../styles/feedback.ts";
 
 const Target = createContext<HTMLElement | null>(null);
 const Visible = createContext(true);
@@ -10,6 +11,7 @@ export function FeedbackLayer({ children }: { children: ReactNode }): ReactNode 
   const [host, setHost] = useState<HTMLDivElement | null>(null);
   return (
     <Target.Provider value={host}>
+      <style>{feedback}</style>
       {children}
       <div className="sf-feedback-stack" ref={setHost} />
     </Target.Provider>

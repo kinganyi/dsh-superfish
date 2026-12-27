@@ -347,6 +347,7 @@ export function Graph(props: Props) {
       return allowed(n) && (depth === 'all' || n.layer <= depth);
     });
   }, [graph, pending, peers, kDepth, mDepth]);
+  const rawSideCounts = useMemo(() => ({ knowledge: graph.nodes.filter(n => n.side === 'knowledge').length, memory: graph.nodes.filter(n => n.side === 'memory').length }), [graph.nodes]);
   const grouped = useMemo(() => sides.map(side => {
     const allSideNodes = visible.filter(n => n.side === side);
     const shouldTrim = allSideNodes.length > 120 && !view[side].focusId;
@@ -451,8 +452,16 @@ export function Graph(props: Props) {
               </div>
               <div className="n1k-gviewport">
                 {sideNodes.length === 0
-                  ? <GraphEmptyState side={side} depthAll={sideView.depth === 'all'} onReviewed={props.onReviewed}
-                      onOpenScribe={props.onOpenScribe} onStartEvolveMemory={props.onStartEvolveMemory} />
+                  ? (rawSideCounts[side] > 0
+                    ? <div className="n1k-empty-guide" data-filtered-empty={side} style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: 12, height: '100%', fontSize: 15 }}>
+                        <span style={{ fontSize: 15 }}>当前筛选条件下暂无显示条目（并非空库）</span>
+                        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', justifyContent: 'center' }}>
+                          {sideView.depth !== 'all' && <button type="button" style={{ fontSize: 15 }} onClick={() => changeSide(side, { depth: 'all' })}>显示全部层级</button>}
+                          {pending && props.onClearPending && <button type="button" style={{ fontSize: 15 }} onClick={props.onClearPending}>关闭「待核对」筛选</button>}
+                        </div>
+                      </div>
+                    : <GraphEmptyState side={side} depthAll={sideView.depth === 'all'} onReviewed={props.onReviewed}
+                        onOpenScribe={props.onOpenScribe} onStartEvolveMemory={props.onStartEvolveMemory} />)
                   : <GraphCanvas side={side} nodes={sideNodes} edges={sideEdges} focusId={sideView.focusId}
                     zoomPct={sideView.zoomPct} pan={sideView.pan} activeId={anchor?.id} pressedIds={activeIds}
                     labels={labels} onSelect={choose} theme={theme} bridgeLines={side === 'knowledge' ? bridgeLines : undefined}

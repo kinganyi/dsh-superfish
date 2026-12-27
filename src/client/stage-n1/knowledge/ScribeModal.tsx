@@ -8,7 +8,7 @@
  *
  * SfDialog 经 portal 挂在 document.body 下（不在 .n1k-root 内），本文件字号/布局全部自包含。
  */
-import { useEffect, useState, type CSSProperties, type ReactElement } from 'react';
+import { useEffect, useRef, useState, type CSSProperties, type ReactElement } from 'react';
 import { SfDialog } from '../../components/ui/SfDialog.tsx';
 
 const DEFAULT_API_BASE = '/superfish/api';
@@ -110,14 +110,28 @@ export function ScribeModal(props: ScribeModalProps): ReactElement | null {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+  const [pendingAiDraft, setPendingAiDraft] = useState<string | null>(null);
+  const [sendPrivateConfirmOpen, setSendPrivateConfirmOpen] = useState(false);
+  const allowPrivateSendRef = useRef(false);
+  const contentRef = useRef('');
+  const reqSeqRef = useRef(0);
+  useEffect(() => {
+    contentRef.current = content;
+  }, [content]);
 
   useEffect(() => {
+    reqSeqRef.current += 1;
+    allowPrivateSendRef.current = false;
+    setSendPrivateConfirmOpen(false);
+    setPendingAiDraft(null);
+    setDrafting(false);
     if (!props.open) return;
     setDir(props.initialDir ?? '笔记');
     setTitle(props.initialTitle ?? '');
     setTags('');
     setExtraFrontmatter('');
     setAiVisible(true);
+    contentRef.current = '';
     setContent('');
     setInstruction('');
     setError('');
@@ -128,29 +142,49 @@ export function ScribeModal(props: ScribeModalProps): ReactElement | null {
 
   const handleDraft = async (): Promise<void> => {
     if (drafting) return;
+    // O10：保存后 AI 可见性不等于本次模型传送授权。关闭 AI 可见且正文非空时，必须先确认本次发送内容。
+    if (!aiVisible && contentRef.current.trim().length > 0 && !allowPrivateSendRef.current) {
+      setSendPrivateConfirmOpen(true);
+      setNotice('当前文档设为保存后「不允许 AI 读取」，请先确认本次是否将该正文发送给模型进行润色。');
+      return;
+    }
+    allowPrivateSendRef.current = false;
+    setSendPrivateConfirmOpen(false);
+    const mySeq = ++reqSeqRef.current;
+    const baseContentSnapshot = contentRef.current;
     setDrafting(true);
     setError('');
     setNotice('');
+    setPendingAiDraft(null);
     try {
       const instructionText = instruction.trim() || DEFAULT_SCRIBE_INSTRUCTION;
-      const mode = content.trim() ? 'polish' : 'draft';
+      const mode = baseContentSnapshot.trim() ? 'polish' : 'draft';
       const response = await fetch(`${apiBase}/n1/knowledge/w3/study/scribe-draft`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ instruction: instructionText, currentText: content, mode }),
+        body: JSON.stringify({ instruction: instructionText, currentText: baseContentSnapshot, mode }),
       });
       const body = await readJson(response);
+      // 弹窗已关闭或已有更新的起草请求：忽略过期回包
+      if (mySeq !== reqSeqRef.current) return;
       const draft = body?.data?.draft;
       if (!response.ok || body?.ok !== true || typeof draft !== 'string') {
         setError(readError(response, body));
         return;
       }
-      setContent(draft);
-      setNotice('AI 草稿已填入编辑器，请核对后再点保存');
+      // R5：若等待期间用户又输入了新内容，保留用户正文，把 AI 草稿放入待选择预览，绝不覆盖！
+      if (contentRef.current !== baseContentSnapshot) {
+        setPendingAiDraft(draft);
+        setNotice('AI 草稿已生成；检测到等待期间正文有新修改，已保留当前输入，可选择是否应用草稿。');
+      } else {
+        contentRef.current = draft;
+        setContent(draft);
+        setNotice('AI 草稿已填入编辑器，请核对后再点保存');
+      }
     } catch (err) {
-      setError(err instanceof Error && err.message ? err.message : 'AI 起草请求失败，请稍后重试');
+      if (mySeq === reqSeqRef.current) setError(err instanceof Error && err.message ? err.message : 'AI 起草请求失败，请稍后重试');
     } finally {
-      setDrafting(false);
+      if (mySeq === reqSeqRef.current) setDrafting(false);
     }
   };
 
@@ -280,9 +314,10 @@ export function ScribeModal(props: ScribeModalProps): ReactElement | null {
             type="checkbox"
             aria-label="AI 可见（给助手读）"
             checked={aiVisible}
-            onChange={(event) => setAiVisible(event.target.checked)}
+            onChange={(event) => { allowPrivateSendRef.current = false; setSendPrivateConfirmOpen(false); setAiVisible(event.target.checked); }}
           />
           AI 可见（给助手读）
+          <span style={{ fontSize: 15, color: '#4A5D57' }}>（仅约束保存后是否允许 AI 读取；关闭时润色需单独确认本次发送正文）</span>
         </label>
 
         <label style={labelStyle}>
@@ -293,7 +328,7 @@ export function ScribeModal(props: ScribeModalProps): ReactElement | null {
             rows={10}
             placeholder="在这里写正文，或先填下面要求让 AI 起草…"
             disabled={saving}
-            onChange={(event) => setContent(event.target.value)}
+            onChange={(event) => { contentRef.current = event.target.value; setContent(event.target.value); }}
             style={{ ...textareaStyle, minHeight: 220 }}
           />
         </label>
@@ -318,6 +353,26 @@ export function ScribeModal(props: ScribeModalProps): ReactElement | null {
           </div>
         </div>
 
+        {sendPrivateConfirmOpen && (
+          <section role="alertdialog" aria-label="确认发送正文给模型" style={{ display: 'grid', gap: 8, padding: '10px 12px', border: '1px solid #D8A24A', borderRadius: 8, background: '#FFF9EE' }}>
+            <strong style={{ fontSize: 15 }}>本次润色将把以下正文发送给模型（保存后仍保持 AI 不可见）</strong>
+            <pre style={{ margin: 0, maxHeight: 120, overflow: 'auto', whiteSpace: 'pre-wrap', fontSize: 15 }}>{content.slice(0, 400)}</pre>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              <button type="button" style={{ fontSize: 15 }} onClick={() => { allowPrivateSendRef.current = true; setSendPrivateConfirmOpen(false); void handleDraft(); }}>确认发送此正文并润色</button>
+              <button type="button" style={{ fontSize: 15 }} onClick={() => { setSendPrivateConfirmOpen(false); setNotice('已取消发送正文，未向模型传送内容'); }}>取消，不发送正文</button>
+            </div>
+          </section>
+        )}
+        {pendingAiDraft !== null && (
+          <section aria-label="AI 待选择草稿" style={{ display: 'grid', gap: 8, padding: '10px 12px', border: '1px solid #B8D0C8', borderRadius: 8, background: '#F4FAF8' }}>
+            <strong style={{ fontSize: 15 }}>AI 草稿预览（未覆盖当前正文）</strong>
+            <pre style={{ margin: 0, maxHeight: 150, overflow: 'auto', whiteSpace: 'pre-wrap', fontSize: 15 }}>{pendingAiDraft}</pre>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              <button type="button" style={{ fontSize: 15 }} onClick={() => { contentRef.current = pendingAiDraft; setContent(pendingAiDraft); setPendingAiDraft(null); setNotice('已应用 AI 草稿到正文，请核对后再保存'); }}>应用 AI 草稿到正文</button>
+              <button type="button" style={{ fontSize: 15 }} onClick={() => { setPendingAiDraft(null); setNotice('已保留当前正文，放弃本次 AI 草稿'); }}>保留我的正文</button>
+            </div>
+          </section>
+        )}
         {notice && (
           <div role="status" style={{ fontSize: 15, color: '#0F7350' }}>
             {notice}

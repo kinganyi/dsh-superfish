@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { invalidateTags } from '../../cache.ts';
 import type { StageN1KnowledgePageProps } from '../../../shared/stage-n1-contracts.ts';
 import type { N1KnowledgeGraphPayloadV3 } from '../../../shared/knowledge-graph-v3-contract.ts';
 import { Corpus } from './Corpus.tsx';
@@ -63,6 +64,7 @@ export function KnowledgePage(props: StageN1KnowledgePageProps) {
       });
       const body = await response.json().catch(() => null);
       if (!response.ok || body?.ok !== true) throw new Error(body?.error?.message || `提案提交失败（HTTP ${response.status}）`);
+      invalidateTags(['knowledge:vault', 'knowledge:graph', 'knowledge:tree']);
       setEvolveOpen(false); setEvolveText('');
       changed('已提交记忆准入提案，已加入待核对。');
     } catch (e) {
@@ -161,7 +163,7 @@ export function KnowledgePage(props: StageN1KnowledgePageProps) {
       </div>
     </header>
     {mode === 'credentials' ? <div className="n1k-cred-safe" style={{ fontSize: 15 }}>
-        <style>{'.n1k-cred-safe button, .n1k-cred-safe input, .n1k-cred-safe select, .n1k-cred-safe textarea, .n1k-cred-safe small, .n1k-cred-safe span, .n1k-cred-safe p { font-size: 15px !important; }'}</style>
+        <style>{'.n1k-cred-safe, .n1k-cred-safe div, .n1k-cred-safe button, .n1k-cred-safe input, .n1k-cred-safe select, .n1k-cred-safe textarea, .n1k-cred-safe small, .n1k-cred-safe span, .n1k-cred-safe p, .n1k-cred-safe label, .n1k-cred-safe li, .n1k-cred-safe .sf-feedback { font-size: 15px !important; }'}</style>
         <CredentialLibrary />
       </div>
       : mode === 'corpus' ? <Corpus client={client} openSession={props.openSession} />

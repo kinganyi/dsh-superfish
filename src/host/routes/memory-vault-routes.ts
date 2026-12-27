@@ -464,6 +464,35 @@ export async function tryHandleMemoryVaultRoutes(rctx: RouteContext): Promise<bo
       }
       files.push({ relPath: f.relPath, content: f.content, aiVisible: f.aiVisible });
     }
+    if (b.strictConflictCheck === true && b.overwriteExisting !== true) {
+      const memDb = (rctx.deps as { memoryDb?: { prepare: (sql: string) => { get: (...args: unknown[]) => unknown } } }).memoryDb
+        ?? (deps as unknown as { memoryDb?: { prepare: (sql: string) => { get: (...args: unknown[]) => unknown } } }).memoryDb;
+      const conflicts: string[] = [];
+      for (const f of files) {
+        const cleanRel = String(f.relPath ?? '').trim();
+        if (!cleanRel) continue;
+        let exists = false;
+        if (memDb) {
+          try {
+            exists = Boolean(memDb.prepare("SELECT 1 AS x FROM vault_doc WHERE lower(rel_path) = lower(?) AND presence = 'present' LIMIT 1").get(cleanRel));
+          } catch { exists = false; }
+        }
+        if (!exists && typeof (deps.engine as unknown as { listVaultDocs?: (q?: unknown) => unknown }).listVaultDocs === 'function') {
+          try {
+            const listed = (deps.engine as unknown as { listVaultDocs: () => Array<{ relPath?: string }> }).listVaultDocs();
+            if (Array.isArray(listed)) exists = listed.some(d => String(d?.relPath ?? '').toLowerCase() === cleanRel.toLowerCase());
+          } catch { /* ignore */ }
+        }
+        if (exists) conflicts.push(cleanRel);
+      }
+      if (conflicts.length > 0) {
+        rctx.sendJson(409, false, null, {
+          code: 'VAULT_IMPORT_EXISTS_CONFIRM_REQUIRED',
+          message: `同名文档已存在：${conflicts.join('、')}。覆盖会生成新版本且保留原有 AI 不可见设置，请勾选确认覆盖后重试。`,
+        });
+        return true;
+      }
+    }
     await rctx.respondDomain(
       deps.engine.ingestVaultBatch({
         sourceKind,

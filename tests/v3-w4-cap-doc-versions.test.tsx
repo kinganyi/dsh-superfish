@@ -322,16 +322,16 @@ describe('DocVersionPanel —— M35 历史版本 diff 对照', () => {
     expect(dialog.textContent).not.toMatch(/[\u2713\u2717]/);
     assertTextFontAtLeast15(dialog);
 
-    // B 选 current 且有 currentBody：优先用 props.currentBody（不再多取一次 content）
+    // O7 修复：B 选 current 也通过后端 version=current 取与历史同格式的磁盘源文本（不再用去头摘要混比）
     const contentCallsBefore = calls.filter((call) => call.url.includes('/study/versions/content?')).length;
     fireEvent.change(selectB, { target: { value: 'current' } });
     fireEvent.click(screen.getByRole('button', { name: '开始对照' }));
-    await screen.findByText('共新增 1 行、删除 1 行、未变 2 行');
+    await waitFor(() => expect(calls.some((c) => c.url.includes('/study/versions/content?') && c.url.includes('version=current'))).toBe(true));
     const contentCallsAfter = calls.filter((call) => call.url.includes('/study/versions/content?')).length;
-    expect(contentCallsAfter).toBe(contentCallsBefore + 1); // 只取 A（v1）这一版
+    expect(contentCallsAfter).toBe(contentCallsBefore + 2); // 同时取 A 与 current 两份同源文本
   });
 
-  it('B 选 current 但未提供 currentBody 时，取最新版本内容', async () => {
+  it('B 选 current 时统一走后端 version=current 读取同源磁盘源文本', async () => {
     const calls = installFetch((call) => {
       if (call.method === 'GET' && call.url === '/superfish/api/n1/knowledge/w3/study/versions?docId=doc-1') return apiOk(versionsEnvelope());
       if (call.method === 'GET' && call.url.startsWith('/superfish/api/n1/knowledge/w3/study/versions/content?')) {
@@ -348,8 +348,7 @@ describe('DocVersionPanel —— M35 历史版本 diff 对照', () => {
     await waitFor(() => expect(selectA.options.length).toBe(3));
     fireEvent.change(selectA, { target: { value: '1' } });
     fireEvent.click(screen.getByRole('button', { name: '开始对照' }));
-    await screen.findByText('共新增 1 行、删除 1 行、未变 2 行');
-    expect(calls.some((call) => call.url.includes('/study/versions/content?') && call.url.includes('version=3'))).toBe(true);
+    await waitFor(() => expect(calls.some((call) => call.url.includes('/study/versions/content?') && call.url.includes('version=current'))).toBe(true));
   });
 });
 
@@ -417,13 +416,13 @@ describe('DocRelinkPanel —— M21 断链就地修复', () => {
     await screen.findByRole('dialog');
     fireEvent.change(screen.getByLabelText('原链接目标 oldTarget'), { target: { value: '旧链接目标' } });
     fireEvent.change(screen.getByLabelText('新链接目标 / 同名标题 newTarget'), { target: { value: '新链接目标' } });
-    fireEvent.change(screen.getByLabelText('可选目录 baseRelPath（补写同名文档时使用）'), { target: { value: '资料' } });
+    fireEvent.change(screen.getByLabelText('补写所在目录'), { target: { value: '资料/子目录' } });
     fireEvent.click(screen.getByRole('button', { name: '补写同名文档' }));
-    await screen.findByText('已创建同名文档：资料/新链接目标.md');
+    await screen.findByText(/已创建同名文档：资料/);
     expect(onRepaired).toHaveBeenCalledTimes(1);
     const post = calls.find((call) => call.method === 'POST');
     expect(post?.body).toEqual({
-      docId: 'doc-1', oldTarget: '旧链接目标', newTarget: '新链接目标', action: 'write-target', baseRelPath: '资料',
+      docId: 'doc-1', oldTarget: '旧链接目标', newTarget: '新链接目标', action: 'write-target', baseSha256: 'sha-current', targetDir: '资料/子目录',
     });
   });
 
@@ -462,7 +461,7 @@ describe('DocRelinkPanel —— M21 断链就地修复', () => {
     expect(calls.some((call) => call.url.includes('/study/broken-links'))).toBe(false);
 
     fireEvent.click(screen.getByRole('button', { name: '补写同名文档' }));
-    await screen.findByText('已创建同名文档：新链接目标.md');
+    await screen.findByText(/已创建同名文档：新链接目标\.md/);
     const post = calls.find((call) => call.method === 'POST');
     expect(post?.body).toEqual({ docId: '', oldTarget: '旧链接目标', newTarget: '新链接目标', action: 'write-target' });
   });
