@@ -350,9 +350,10 @@ export class LibraryService {
     return this.reveal(id, r.item.version, who);
   }
 
-  async propose(sid: string, input: LibraryInput, fromUser: boolean): Promise<Submission> {
+  async propose(sid: string, input: LibraryInput, fromUser: boolean, sourceProjectId?: string): Promise<Submission> {
     const who = this.forSession(sid);
     check(who);
+    if (sourceProjectId !== undefined) check(who.projectId === sourceProjectId, "来源项目与当前会话不一致。");
     const data = fields(input);
     const credential = data.kind === "credential";
     check(!this.blocked(who, "write", credential) && !this.blocked(who, "read", credential));
@@ -391,6 +392,7 @@ export class LibraryService {
       const active = this.forSession(sid);
       check(active && sameActor(who, active) && !this.blocked(active, "write", credential)
         && !this.blocked(active, "read", credential));
+      check(sourceProjectId === undefined || active.projectId === sourceProjectId, "来源项目已变更，请刷新后重试。");
       const all = this.store.list(p.projectId);
       if (matched && !all.some(r => r.item.id === matched.item.id && r.item.version === matched.item.version)) return { status: "ignored" };
       if (all.some(r => r.identity === identity && r.item.id !== matched?.item.id)
