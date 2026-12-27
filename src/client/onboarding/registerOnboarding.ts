@@ -12,10 +12,10 @@
  * `conversation.input.overlay` host (default OFF, opt in with `enableInputOverlay`) are kept
  * for backwards compatibility only — the picker modal itself is a shared <SfDialog> portal.
  */
-import { createElement, useEffect, useState, type ReactElement } from "react";
+import { createElement, useEffect, useRef, useState, type ReactElement } from "react";
 import { SfSurfaceScope } from "../platform/surface-scope.tsx";
 import { IngestProgressCard, DirectoryIngestModal } from "./IngestProgressCard.tsx";
-import { addIngestRun, removeIngestRun, requestIngestPicker, useIngestRunsSnapshot } from "./ingestRunStore.ts";
+import { addIngestRun, getIngestRunsSnapshot, removeIngestRun, requestIngestPicker, useIngestRunsSnapshot } from "./ingestRunStore.ts";
 
 interface SlotsLike {
   inject?(name: string, factory: () => unknown): unknown;
@@ -32,6 +32,16 @@ export interface OnboardingRegistrationContextLike {
   get?(name: string): unknown;
   effect?(fn: () => (() => void) | void, label?: string): void;
 }
+
+export interface OnboardingRegistrationReport {
+  readonly slots: readonly string[];
+  readonly failedSlots: readonly string[];
+  readonly command: "registered" | "failed" | "unavailable";
+  readonly commandVia?: "register";
+  readonly commandError?: string;
+  readonly errors: readonly string[];
+}
+export type OnboardingRegistrationDisposer = (() => void) & { readonly report: OnboardingRegistrationReport };
 
 export interface RegisterOnboardingOptions {
   readonly apiBase?: string;
@@ -76,8 +86,8 @@ function safeInject(
   registerOptions: Record<string, unknown>,
   component: unknown,
   track: (d: () => void) => void,
-): void {
-  if (!slots || typeof slots.inject !== "function") return;
+): boolean {
+  if (!slots || typeof slots.inject !== "function") return false;
   try {
     const outer = slots.inject(slotName, () => {
       try {
@@ -90,8 +100,10 @@ function safeInject(
       }
     });
     track(makeIdempotentDisposer(outer));
+    return true;
   } catch {
     // Seat absent in this host environment.
+    return false;
   }
 }
 
@@ -110,7 +122,7 @@ function extractRunIdFromNode(node: unknown): string | undefined {
   return undefined;
 }
 
-function IngestCommandView(props: { readonly node?: unknown; readonly apiBase?: string }): ReactElement {
+export function IngestCommandView(props: { readonly node?: unknown; readonly apiBase?: string }): ReactElement {
   const snap = useIngestRunsSnapshot();
   const fromNode = extractRunIdFromNode(props.node);
   const runIds: readonly string[] = fromNode
@@ -132,11 +144,12 @@ function IngestCommandView(props: { readonly node?: unknown; readonly apiBase?: 
         },
         createElement(
           "div",
-          { style: { display: "flex", alignItems: "center", gap: 8 } },
+          { style: { display: "flex", alignItems: "center", gap: 8, fontSize: 15 } },
           createElement(
             "button",
             {
               type: "button",
+              style: { fontSize: 15, cursor: "pointer", padding: "4px 8px" },
               onClick: (e: { stopPropagation(): void }) => {
                 e.stopPropagation();
                 requestIngestPicker();
@@ -175,19 +188,34 @@ function ComposerIngestButton(props: { readonly apiBase?: string }): ReactElemen
   );
 }
 
-function IngestPickerOverlayHost(props: { readonly apiBase?: string }): ReactElement | null {
+/** 全局单实例：多个 session dock 并存时只让一个 host 渲染 picker portal。 */
+let activePickerHostToken: symbol | null = null;
+
+export function IngestPickerOverlayHost(props: { readonly apiBase?: string }): ReactElement | null {
   const snap = useIngestRunsSnapshot();
   const [open, setOpen] = useState(false);
-  const [lastCount, setLastCount] = useState(0);
+  // Mount-time baseline: a request that happened before this host mounted must never auto-reopen.
+  const lastCountRef = useRef(getIngestRunsSnapshot().pickerRequestCount);
+  const tokenRef = useRef<symbol | null>(null);
+  if (tokenRef.current === null) tokenRef.current = Symbol("superfish-ingest-picker-host");
+  const [hostActive, setHostActive] = useState(false);
 
   useEffect(() => {
-    if (snap.pickerRequestCount > lastCount) {
-      setLastCount(snap.pickerRequestCount);
-      setOpen(true);
-    }
-  }, [snap.pickerRequestCount, lastCount]);
+    if (activePickerHostToken === null) activePickerHostToken = tokenRef.current;
+    setHostActive(activePickerHostToken === tokenRef.current);
+    return () => {
+      if (activePickerHostToken === tokenRef.current) activePickerHostToken = null;
+    };
+  }, []);
 
-  if (!open) return null;
+  useEffect(() => {
+    if (snap.pickerRequestCount > lastCountRef.current) {
+      lastCountRef.current = snap.pickerRequestCount;
+      if (activePickerHostToken === tokenRef.current) setOpen(true);
+    }
+  }, [snap.pickerRequestCount]);
+
+  if (!open || !hostActive) return null;
   return createElement(DirectoryIngestModal, {
     open,
     apiBase: props.apiBase,
@@ -234,9 +262,14 @@ function IngestDockCards(props: { readonly apiBase?: string }): ReactElement | n
 export function registerOnboardingEntries(
   ctx: OnboardingRegistrationContextLike | null | undefined,
   options?: RegisterOnboardingOptions,
-): () => void {
+): OnboardingRegistrationDisposer {
   const disposers: Array<() => void> = [];
   let disposed = false;
+  const reportSlots: string[] = [];
+  const reportFailedSlots: string[] = [];
+  const reportErrors: string[] = [];
+  let reportCommand: OnboardingRegistrationReport["command"] = "unavailable";
+  let reportCommandError: string | undefined;
 
   const disposeAll = makeIdempotentDisposer(() => {
     if (disposed) return;
@@ -255,75 +288,87 @@ export function registerOnboardingEntries(
     else disposers.push(d);
   };
 
-  if (!ctx || typeof ctx !== "object") return disposeAll;
+  if (!ctx || typeof ctx !== "object") {
+    return Object.assign(disposeAll, { report: { slots: [], failedSlots: [], command: "unavailable", errors: [] } }) as OnboardingRegistrationDisposer;
+  }
 
   const apiBase = options?.apiBase;
+  const noteSlot = (label: string, ok: boolean): void => {
+    if (ok) reportSlots.push(label);
+    else reportFailedSlots.push(label);
+  };
 
   // 1. Keyed commandview for `sf-ingest` command rows (`CommandNodeView` dispatches `entryKey: command.name`).
   if (options?.enableCommandView !== false) {
-    safeInject(
+    noteSlot("conversation.chat.commandview", safeInject(
       ctx.slots,
       "conversation.chat.commandview",
       { name: "conversation.chat.commandview", key: INGEST_COMMAND_NAME },
       (props: { node?: unknown }) => createElement(IngestCommandView, { node: props?.node, apiBase }),
       track,
-    );
+    ));
   }
 
   // 2. Composer left toolbar button 「目录初建」 — legacy opt-in only (3.0 default off).
   if (options?.enableComposerLeftButton === true) {
-    safeInject(
+    noteSlot("conversation.input.left", safeInject(
       ctx.slots,
       "conversation.input.left",
       { name: "conversation.input.left", id: INGEST_COMPOSER_BUTTON_ID, order: 30 },
       () => createElement(ComposerIngestButton, { apiBase }),
       track,
-    );
+    ));
   }
 
   // 3. Input overlay picker modal host — legacy opt-in only (default off; the shared
   //    SfDialog portal below carries the same DirectoryIngestModal without an overlay seat).
   if (options?.enableInputOverlay === true) {
-    safeInject(
+    noteSlot("conversation.input.overlay", safeInject(
       ctx.slots,
       "conversation.input.overlay",
       { name: "conversation.input.overlay", id: "superfish-ingest-picker", order: 25 },
       () => createElement(IngestPickerOverlayHost, { apiBase }),
       track,
-    );
+    ));
   }
 
   // 4. Non-intrusive input dock cards + the SfDialog picker portal host (default on).
   if (options?.enableDockCards !== false) {
-    safeInject(
+    noteSlot("conversation.input.dock#superfish-ingest-runs", safeInject(
       ctx.slots,
       "conversation.input.dock",
       { name: "conversation.input.dock", id: "superfish-ingest-runs", order: 20 },
       () => createElement(IngestDockCards, { apiBase }),
       track,
-    );
-    safeInject(
+    ));
+    noteSlot("conversation.input.dock#" + INGEST_PICKER_HOST_ID, safeInject(
       ctx.slots,
       "conversation.input.dock",
       { name: "conversation.input.dock", id: INGEST_PICKER_HOST_ID, order: 25 },
       () => createElement(IngestPickerOverlayHost, { apiBase }),
       track,
-    );
+    ));
   }
 
   // 4. `/sf-ingest` slash command entry via `commandUi`.
-  const commandUi = (() => {
-    const direct = (ctx as Record<string, unknown>)["commandUi"];
-    if (direct && typeof direct === "object") return direct as CommandUiLike;
+  // Real Cordis Context throws on `ctx["commandUi"]` without an inject declaration — only use
+  // the documented safe `ctx.get("commandUi")` accessor (never the direct property).
+  const getCommandUi = (): CommandUiLike | undefined => {
     if (typeof ctx.get === "function") {
       const got = safeCall(() => ctx.get!("commandUi"));
       if (got && typeof got === "object") return got as CommandUiLike;
     }
+    try {
+      const direct = (ctx as Record<string, unknown>)["commandUi"];
+      if (direct && typeof direct === "object") return direct as CommandUiLike;
+    } catch {
+      // Cordis proxy: un-injected service access throws — service simply unavailable here.
+    }
     return undefined;
-  })();
+  };
+  const commandUi = getCommandUi();
 
-  if (commandUi && options?.enableCommand !== false) {
-    let registered = false;
+  if (options?.enableCommand !== false && commandUi) {
     if (typeof commandUi.register === "function") {
       const reg = commandUi.register;
       try {
@@ -340,32 +385,28 @@ export function registerOnboardingEntries(
           },
         });
         track(makeIdempotentDisposer(raw));
-        registered = true;
-      } catch {
-        registered = false;
+        reportCommand = "registered";
+      } catch (error) {
+        reportCommand = "failed";
+        reportCommandError = error instanceof Error ? error.message : String(error);
+        reportErrors.push("commandUi.register: " + reportCommandError);
       }
-    }
-    if (!registered && typeof commandUi.decorate === "function") {
-      const dec = commandUi.decorate;
-      try {
-        const raw = dec.call(commandUi, {
-          name: INGEST_COMMAND_NAME,
-          available: () => true,
-          ui: {
-            kind: "action",
-            run: () => {
-              requestIngestPicker();
-            },
-          },
-        });
-        track(makeIdempotentDisposer(raw));
-      } catch {
-        // Already decorated or unavailable — slot entries above still work.
-      }
+    } else {
+      reportCommand = "failed";
+      reportCommandError = "宿主 commandUi 没有 register 能力";
+      reportErrors.push(reportCommandError);
     }
   }
 
-  return disposeAll;
+  const report: OnboardingRegistrationReport = {
+    slots: reportSlots,
+    failedSlots: reportFailedSlots,
+    command: reportCommand,
+    ...(reportCommand === "registered" ? { commandVia: "register" as const } : {}),
+    ...(reportCommandError ? { commandError: reportCommandError } : {}),
+    errors: reportErrors,
+  };
+  return Object.assign(disposeAll, { report }) as OnboardingRegistrationDisposer;
 }
 
 /** Convenience alias matching the file name. */
