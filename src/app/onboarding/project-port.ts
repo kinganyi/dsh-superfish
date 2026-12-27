@@ -4,6 +4,7 @@ import { sha256Hex } from "../../domain/hashing.ts";
 import { inImmediateTx, type SqlDatabase } from "../../storage/sqlite-engine.ts";
 import type { OwnerAttribution4 } from "./drafts-service.ts";
 import { OnboardingError } from "./scan-service.ts";
+import { safeSessionId } from "./scan-privacy.ts";
 
 type Engine = Pick<SuperfishEngine, "createProject" | "createStream" | "getProjectDetail" |
   "getSessionByHostId" | "upsertSession" | "claimSessionToProject" | "deleteProject">;
@@ -96,7 +97,7 @@ export function commitRealDrafts(db: SqlDatabase, port: OnboardingProjectPort | 
   return inImmediateTx(db, () => {
     const scan = db.prepare("SELECT * FROM sf_ob3_scan_runs WHERE run_id=?").get(runId);
     if (!scan || scan.state !== "done") throw new OnboardingError("SCAN_NOT_READY", "请等待扫描完成。", 409);
-    const valid = new Set((JSON.parse(String(scan.sessions_json)) as OnboardingSessionSummary[]).map(s => s.sessionId));
+    const valid = new Set((JSON.parse(String(scan.sessions_json)) as OnboardingSessionSummary[]).map(s => s.sessionId).filter(safeSessionId));
     const existing = db.prepare("SELECT batch_id,status FROM sf_ob3_commit_batches WHERE run_id=? LIMIT 1").get(runId);
     let createdProjects: ProjectReceipt[] = [];
     if (existing) {

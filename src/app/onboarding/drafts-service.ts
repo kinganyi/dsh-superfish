@@ -12,6 +12,7 @@ import {
   listCreatedWorklines,
 } from "../../storage/onboarding-store.ts";
 import { OnboardingError } from "./scan-service.ts";
+import { cleanDisplay, cleanSessions } from "./scan-privacy.ts";
 
 export interface OwnerAttribution4 {
   readonly actor: string;
@@ -67,14 +68,14 @@ export class OnboardingDraftService {
 
   listDrafts(runId: string): OnboardingDraft[] {
     const rows = this.db.prepare("SELECT * FROM sf_ob3_drafts WHERE run_id = ? ORDER BY ordinal, draft_id").all(runId) as unknown as DraftRow[];
-    return rows.map(rowToDraft);
+    return cleanDisplay(rows.map(rowToDraft));
   }
 
   private saveDrafts(runId: string, drafts: readonly OnboardingDraft[]): void {
     this.db.prepare("DELETE FROM sf_ob3_drafts WHERE run_id = ?").run(runId);
     const ts = this.clock();
     let i = 0;
-    for (const d of drafts) {
+    for (const d of cleanDisplay(drafts)) {
       i += 1;
       this.db.prepare(
         "INSERT INTO sf_ob3_drafts (draft_id, run_id, ordinal, name, goal_text, selected, worklines_json, recommended_bots_json, sessions_json, overlap_hint, merged_from_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -97,11 +98,11 @@ export class OnboardingDraftService {
     try { sessions = JSON.parse(String(run.sessions_json ?? "[]")) as OnboardingSessionSummary[]; } catch { sessions = []; }
     if (run.mode !== "synthetic") {
       if (run.state !== "done") throw new OnboardingError("SCAN_NOT_READY", "请等待本次扫描完成。", 409);
-      const drafts = createRealDrafts(sessions, input.runId);
+      const drafts = createRealDrafts(cleanSessions(sessions), input.runId);
       inImmediateTx(this.db, () => this.saveDrafts(input.runId, drafts));
       return { runId: input.runId, drafts, modelNote: "按真实会话目录归纳，未调用模型" };
     }
-    const drafts = createPreviewDrafts(sessions, input);
+    const drafts = createPreviewDrafts(cleanSessions(sessions), input);
     inImmediateTx(this.db, () => this.saveDrafts(input.runId, drafts));
     const modelNote = useModel
       ? "样板环境本地规则模拟模型归纳结果（未调用外部模型）"
@@ -144,7 +145,7 @@ export class OnboardingDraftService {
     const second = rows.find((r) => r.draft_id === secondId);
     if (!first || !second) throw new OnboardingError("DRAFT_NOT_FOUND", "要合并的草案不存在。", 404);
     if (first.run_id !== second.run_id) throw new OnboardingError("DRAFT_NOT_SAME_RUN", "只能合并同一批草案。", 400);
-    const a = rowToDraft(first); const b = rowToDraft(second);
+    const a = cleanDisplay(rowToDraft(first)); const b = cleanDisplay(rowToDraft(second));
     const wlNames = new Set<string>(); const worklines = [];
     for (const w of [...a.worklines, ...b.worklines]) { if (!wlNames.has(w.name)) { wlNames.add(w.name); worklines.push(w); } }
     const botNames = new Set<string>(); const bots = [];

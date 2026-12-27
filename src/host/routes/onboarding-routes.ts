@@ -44,7 +44,7 @@ export async function tryHandleOnboardingRoute(runtime: Sample3Runtime, rctx: Ro
     const body = parsed.body;
     switch (path) {
       case "/onboarding/scan/start":
-        return sendOk(rctx, await runtime.scans.startScan({ mode: str(body.mode) || "synthetic" }));
+        return sendOk(rctx, await runtime.scans.startScan({ mode: str(body.mode) }));
       case "/onboarding/drafts/generate":
         return sendOk(rctx, runtime.drafts.generateDrafts({
           runId: str(body.runId), useModel: body.useModel === true, approvedBudget: body.approvedBudget === true,
