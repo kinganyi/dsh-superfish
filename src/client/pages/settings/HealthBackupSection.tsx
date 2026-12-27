@@ -14,6 +14,7 @@ import { Badge, StatusDot } from "../../components/Primitives.tsx";
 import { DB_LABEL_ZH, HOST_SERVICE_ZH } from "../../i18n-labels.ts";
 import { formatBytes, formatIso } from "../../utils/format.ts";
 import { formatBuildTimeUtc, gitDirtyLabel, shortGitCommit } from "../../utils/build-info.ts";
+import { TrueBackupPanel } from "./w3-storage/TrueBackupPanel.tsx";
 
 function parseDoctorDiagnostics(doctor: DoctorDto): {
   readonly ftsOk: boolean | null;
@@ -91,6 +92,7 @@ export function HealthBackupSection(props: HealthBackupSectionProps): ReactNode 
 
   return (
     <>
+      <TrueBackupPanel isActive />
       <div className="sf-grid-3">
         {(["control", "memory", "corpus"] as const).map((dbKey) => {
           const info = props.health?.databases[dbKey];
@@ -219,7 +221,7 @@ export function HealthBackupSection(props: HealthBackupSectionProps): ReactNode 
 
         <div className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-            <strong style={{ fontSize: 15 }}>在线备份</strong>
+            <strong style={{ fontSize: 15 }}>旧版在线备份（兼容入口）</strong>
             <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
               <button
                 type="button"
@@ -240,7 +242,7 @@ export function HealthBackupSection(props: HealthBackupSectionProps): ReactNode 
             </div>
           </div>
           <div style={{ fontSize: 13, color: "var(--sf-ink-2)" }}>
-            快速备份包含配置与知识记忆；全量备份还会包含历史对话库。
+            旧版快速备份走引擎的 2.11 在线备份；3.0 主入口是上方的「执行三判据真备份」与「隔离恢复演练」（真备份含逐文件哈希与隔离恢复三判据）。
           </div>
           {props.backups.length === 0 ? (
             <div style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>暂无备份。</div>

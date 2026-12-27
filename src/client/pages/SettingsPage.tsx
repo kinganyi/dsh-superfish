@@ -27,11 +27,14 @@ import { PrefsSection } from "./settings/PrefsSection.tsx";
 import { StationsSection } from "./settings/StationsSection.tsx";
 import { StorageCorpusSection } from "./settings/StorageCorpusSection.tsx";
 import { GovernanceSection } from "./settings/w24-governance/GovernanceSection.tsx";
+import { StorageCenterSection } from "./settings/w3-storage/StorageCenterSection.tsx";
+import { CapabilityTierPanel } from "./settings/w3-storage/CapabilityTierPanel.tsx";
+import { RuntimeProbePanel } from "./settings/w3-storage/RuntimeProbePanel.tsx";
 import { shortGitCommit } from "../utils/build-info.ts";
 
 export type SettingsGroupId = import("../cache.ts").SettingsGroupMemory;
 /** Page-local module ids: includes the W24 M2 "协作与存储治理" group without widening the persisted union. */
-type SettingsModuleId = SettingsGroupId | "w24gov";
+type SettingsModuleId = SettingsGroupId | "w24gov" | "w3center" | "w3cap" | "w3probe";
 
 interface SettingsModuleMeta {
   readonly id: SettingsModuleId;
@@ -62,6 +65,21 @@ const MODULES: readonly SettingsModuleMeta[] = [
     duty: "能力参数与预算预留、伙伴建档与转发回执，统一真相、路径根与资料巡检。",
   },
   {
+    id: "w3center",
+    label: "存储与备份中心",
+    duty: "存储根位置与占用清单、外部目录纳管入口、三判据真备份与隔离恢复演练。",
+  },
+  {
+    id: "w3cap",
+    label: "全能力三层开关",
+    duty: "L0 只读快速开关、L1 可写 AI 帮配、L2 危险/外部执行人工确认矩阵。",
+  },
+  {
+    id: "w3probe",
+    label: "设备与执行器探测帮配",
+    duty: "探测本机 Node/Python/Git 与 K9 运行节点、执行器，给出真实帮配建议。",
+  },
+  {
     id: "security",
     label: "权限与审计",
     duty: "模拟测试权限、管理授权规则并查看安全审计日志。",
@@ -74,7 +92,7 @@ const MODULES: readonly SettingsModuleMeta[] = [
   {
     id: "health",
     label: "健康检查与备份",
-    duty: "检查数据完整性并管理在线备份。",
+    duty: "检查数据完整性并管理三判据真备份与隔离恢复演练。",
   },
   {
     id: "about",
@@ -146,7 +164,9 @@ export function SettingsPage(props: {
 
   // Lazy-mount once, then keep alive so returning to a group is instant.
   useEffect(() => {
-    if (group !== "w24gov") uiMemory.lastSettingsGroup = group;
+    if (group !== "w24gov" && group !== "w3center" && group !== "w3cap" && group !== "w3probe") {
+      uiMemory.lastSettingsGroup = group;
+    }
     setVisitedGroups((prev) => (prev.has(group) ? prev : new Set<SettingsModuleId>([...prev, group])));
   }, [group]);
 
@@ -234,6 +254,12 @@ export function SettingsPage(props: {
         return <span className="sf-mono">{tailPath(props.health?.storageLocations?.corpusRoot)}</span>;
       case "w24gov":
         return null;
+      case "w3center":
+        return "占用 · 三判据备份";
+      case "w3cap":
+        return "L0 · L1 · L2 三层";
+      case "w3probe":
+        return "K9 探测";
       case "security":
         return (
           <>
@@ -270,7 +296,7 @@ export function SettingsPage(props: {
 
   const [query,setQuery] = useState("");
   const matches = MODULES.filter(m => [m.label,m.duty,m.id].join(" ").toLowerCase().includes(query.trim().toLowerCase()));
-  const groupIcon = {executors:"executors",models:"branch",storage:"storage",w24gov:"security",security:"security",prefs:"settings",health:"pulse",about:"about"} as const;
+  const groupIcon = {executors:"executors",models:"branch",storage:"storage",w24gov:"security",w3center:"storage",w3cap:"security",w3probe:"pulse",security:"security",prefs:"settings",health:"pulse",about:"about"} as const;
   const settingsRef = useRef<HTMLDivElement>(null);
   useEffect(()=>{
     if (!isActive) return;
@@ -381,6 +407,27 @@ export function SettingsPage(props: {
             {visitedGroups.has("w24gov") && (
               <div style={groupStyle("w24gov")}>
                 <GovernanceSection isActive={isActive && group === "w24gov"} />
+              </div>
+            )}
+
+            {visitedGroups.has("w3center") && (
+              <div style={groupStyle("w3center")}>
+                <StorageCenterSection
+                  isActive={isActive && group === "w3center"}
+                  onOpenGroup={(id) => setGroup(id as SettingsModuleId)}
+                />
+              </div>
+            )}
+
+            {visitedGroups.has("w3cap") && (
+              <div style={groupStyle("w3cap")}>
+                <CapabilityTierPanel isActive={isActive && group === "w3cap"} />
+              </div>
+            )}
+
+            {visitedGroups.has("w3probe") && (
+              <div style={groupStyle("w3probe")}>
+                <RuntimeProbePanel isActive={isActive && group === "w3probe"} />
               </div>
             )}
 

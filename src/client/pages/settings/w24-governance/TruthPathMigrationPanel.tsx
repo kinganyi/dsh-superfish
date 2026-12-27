@@ -2,7 +2,7 @@
  * W24-M2 governance — Unified truth projection + sf:// path registry + cold migration preview.
  * Real W2-C GET routes: /n1/w24/truth/search · /n1/w24/paths/roots · /n1/w24/paths/plan (dry-run).
  */
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { fetchSuperfish } from "../../../api.ts";
 import { SfDialog } from "../../../components/ui/SfDialog.tsx";
 import { W24_GOV_CSS } from "./styles.ts";
@@ -70,6 +70,12 @@ export function TruthPathMigrationPanel(props: TruthPathMigrationPanelProps): Re
   const [truthError, setTruthError] = useState<string | null>(null);
   const [truthLoading, setTruthLoading] = useState(false);
   const [detail, setDetail] = useState<TruthDetailView | null>(null);
+  // W3 复位：所有异步查询只让最新一次请求落库（后发起者胜出），并给详情查询一个可见 pending。
+  const [detailPendingId, setDetailPendingId] = useState<string | null>(null);
+  const rootsSeqRef = useRef(0);
+  const truthSeqRef = useRef(0);
+  const detailSeqRef = useRef(0);
+  const planSeqRef = useRef(0);
 
   const [sourceRoot, setSourceRoot] = useState("");
   const [targetRoot, setTargetRoot] = useState("");
@@ -78,9 +84,11 @@ export function TruthPathMigrationPanel(props: TruthPathMigrationPanelProps): Re
   const [planning, setPlanning] = useState(false);
 
   const loadRoots = useCallback(async (): Promise<void> => {
+    const seq = ++rootsSeqRef.current;
     setRootsLoading(true);
     setRootsError(null);
     const res = await fetchSuperfish<{ roots: readonly PathRootView[] }>("/n1/w24/paths/roots");
+    if (seq !== rootsSeqRef.current) return;
     if (res.ok) setRoots(res.data.roots);
     else setRootsError(`路径根注册表读取失败：${res.message}`);
     setRootsLoading(false);
@@ -96,18 +104,28 @@ export function TruthPathMigrationPanel(props: TruthPathMigrationPanelProps): Re
       setTruthError("请输入检索关键词。");
       return;
     }
+    const seq = ++truthSeqRef.current;
     setTruthLoading(true);
     setTruthError(null);
     const res = await fetchSuperfish<TruthSearchView>(`/n1/w24/truth/search?q=${encodeURIComponent(q)}&limit=50`);
+    if (seq !== truthSeqRef.current) return;
     if (res.ok) setTruthResult(res.data);
     else setTruthError(`统一真相检索失败：${res.message}`);
     setTruthLoading(false);
   }, [truthQuery]);
 
   const openDetail = useCallback(async (hit: TruthHitView): Promise<void> => {
-    const res = await fetchSuperfish<TruthDetailView>(`/n1/w24/truth/detail?id=${encodeURIComponent(hit.id)}`);
-    if (res.ok) setDetail(res.data);
-    else setTruthError(`统一真相详情读取失败：${res.message}`);
+    const seq = ++detailSeqRef.current;
+    setDetailPendingId(hit.id);
+    setTruthError(null);
+    try {
+      const res = await fetchSuperfish<TruthDetailView>(`/n1/w24/truth/detail?id=${encodeURIComponent(hit.id)}`);
+      if (seq !== detailSeqRef.current) return; // 慢的旧详情晚到：不覆盖后点击的新详情
+      if (res.ok) setDetail(res.data);
+      else setTruthError(`统一真相详情读取失败：${res.message}`);
+    } finally {
+      if (seq === detailSeqRef.current) setDetailPendingId(null);
+    }
   }, []);
 
   const runPlan = useCallback(async (): Promise<void> => {
@@ -115,6 +133,7 @@ export function TruthPathMigrationPanel(props: TruthPathMigrationPanelProps): Re
       setPlanError("请填写源目录与目标目录。");
       return;
     }
+    const seq = ++planSeqRef.current;
     setPlanning(true);
     setPlanError(null);
     setPlan(null);
@@ -123,6 +142,7 @@ export function TruthPathMigrationPanel(props: TruthPathMigrationPanelProps): Re
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ sourceRoot: sourceRoot.trim(), targetRoot: targetRoot.trim() }),
     });
+    if (seq !== planSeqRef.current) return;
     if (res.ok) setPlan(res.data);
     else setPlanError(`冷迁移预演失败：${res.message}`);
     setPlanning(false);
@@ -153,7 +173,10 @@ export function TruthPathMigrationPanel(props: TruthPathMigrationPanelProps): Re
                 <li key={hit.id}>
                   <strong>{hit.title}</strong> · {hit.objectKind} · {hit.lifecycleState} · v{hit.version}
                   <p className="w24-gov-sub">{hit.snippet}</p>
-                  <button type="button" className="w24-gov-btn" onClick={() => void openDetail(hit)}>查看详情</button>
+                  <button type="button" className="w24-gov-btn" disabled={detailPendingId === hit.id}
+                    aria-busy={detailPendingId === hit.id} onClick={() => void openDetail(hit)}>
+                    {detailPendingId === hit.id ? "读取中…" : "查看详情"}
+                  </button>
                 </li>
               ))}
             </ul>
@@ -171,7 +194,7 @@ export function TruthPathMigrationPanel(props: TruthPathMigrationPanelProps): Re
         {rootsError ? (
           <div className="w24-gov-alert" role="alert">
             <span>{rootsError}</span>
-            <button type="button" className="w24-gov-btn" onClick={() => void loadRoots()}>重试</button>
+            <button type="button" className="w24-gov-btn" disabled={rootsLoading} onClick={() => void loadRoots()}>重试</button>
           </div>
         ) : null}
         {roots === null ? <p className="w24-gov-sub">{rootsLoading ? "正在读取路径根注册表…" : "尚未读取。"}</p> : (
