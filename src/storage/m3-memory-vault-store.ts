@@ -946,7 +946,11 @@ export class M3MemoryVaultStore {
       const row = db.prepare(sql).get(id);
       return row ? { row, volumeId } : null;
     };
-    if (volumeHint) return this.withCorpusVolume(volumeHint, db => probe(db, volumeHint));
+    if (volumeHint) {
+      const hinted = this.withCorpusVolume(volumeHint, db => probe(db, volumeHint));
+      if (hinted) return hinted;
+    }
+    // 卷身份可能已随冷热迁移改变（旧摘录记的是摘录时的 volumeId），按全卷兜底再找一次。
     try { const hot = probe(this.corpusDb, "hot"); if (hot) return hot; } catch { /* fall through to cold */ }
     for (const v of this.listCorpusVolumeRows()) {
       const hit = this.withCorpusVolume(v.volumeId, db => probe(db, v.volumeId));
@@ -977,6 +981,17 @@ export class M3MemoryVaultStore {
     catch { return false; }
   }
 
+  private corpusVolumeUnavailableReason(volumeId: string): string {
+    try {
+      const row = this.corpusDb.prepare("SELECT file_name, status FROM corpus_volumes WHERE volume_id = ?").get(volumeId);
+      if (!row) return "语料卷不存在或未登记";
+      const dir = this.corpusArchiveDir();
+      if (!dir || !existsSync(join(dir, String(row.file_name ?? "")))) return "语料卷文件缺失";
+      if (String(row.status) === "missing") return "语料卷已标记缺失";
+      return "语料片段不存在或已删除";
+    } catch { return "语料卷查询失败"; }
+  }
+
   private resolveSourceRefNode(sr: unknown): ProvenanceRef | null {
     if (typeof sr === "string") {
       const parsedPtr = parseCorpusPointer(sr);
@@ -1001,6 +1016,11 @@ export class M3MemoryVaultStore {
         ? this.loadProvenanceNode(rKind, rId, volumeId)
         : this.loadProvenanceNode(rKind, rId);
       if (node) return node;
+      if (rKind === "corpus_segment" && volumeId) {
+        const reason = this.corpusVolumeUnavailableReason(volumeId);
+        return { kind: "corpus_segment", id: rId, title: "语料来源不可用", excerpt: `语料来源不可用：${reason}`,
+          timestamp: null, meta: { unavailable: true, unavailableReason: reason, volumeId } };
+      }
     }
     const ptr = typeof ref.pointer === "string" ? ref.pointer : typeof ref.ref === "string" ? ref.ref : "";
     if (ptr) {
