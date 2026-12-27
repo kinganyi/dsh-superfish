@@ -261,7 +261,7 @@ describe("control migration chain through 0035 (v0.9 final schema + Phase1B + Co
     expect(control[37]!.version).toBe(38);
     expect(control[37]!.version).toBe(38);
     expect(control[34]!.version).toBe(35);
-    expect(loadMigrations("memory")).toHaveLength(10);
+    expect(loadMigrations("memory")).toHaveLength(11);
     expect(loadMigrations("corpus")).toHaveLength(4);
     expect(control.length + loadMigrations("memory").length + loadMigrations("corpus").length).toBe(ALL_MIGRATION_COUNT);
   });

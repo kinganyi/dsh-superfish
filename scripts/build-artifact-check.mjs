@@ -165,6 +165,7 @@ const requiredMigrations = [
   "migrations/memory/0008_v31_vault_trash.sql",
   "migrations/memory/0009_v35_mem_access_retention.sql",
   "migrations/memory/0010_v36_w24_truth_projection.sql",
+  "migrations/memory/0011_v37_w3_partner_personal_memory.sql",
   "migrations/corpus/0001_v21_corpus.sql",
   "migrations/corpus/0003_v3_corpus_realtime_tiered.sql",
   "migrations/corpus/0004_v26_perf_indexes.sql",
@@ -195,14 +196,14 @@ const requiredBuildArtifacts = [
 ];
 const requiredArtifacts = [...requiredBuildArtifacts, ...requiredMigrations];
 check(
-  "build-artifact manifest is complete (111 files: 16 build outputs + 95 SQL migrations)",
-  requiredArtifacts.length === 111 && new Set(requiredArtifacts).size === 111,
+  "build-artifact manifest is complete (112 files: 16 build outputs + 96 SQL migrations)",
+  requiredArtifacts.length === 112 && new Set(requiredArtifacts).size === 112,
   `manifest lists ${String(requiredArtifacts.length)} entries / ${String(new Set(requiredArtifacts).size)} unique`,
 );
 check(
-  "shipped migration manifest is complete (95 SQL files)",
-  requiredMigrations.length === 95,
-  `expected 95 migrations, manifest lists ${String(requiredMigrations.length)}`,
+  "shipped migration manifest is complete (96 SQL files)",
+  requiredMigrations.length === 96,
+  `expected 96 migrations, manifest lists ${String(requiredMigrations.length)}`,
 );
 for (const m of requiredMigrations) {
   check(`lib/${m} exists & non-empty`, sizeOf(join(LIB, m)) > 0);

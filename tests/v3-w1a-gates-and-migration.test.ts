@@ -78,15 +78,15 @@ describe("W1-A | Vitest inventory and executed set", () => {
 
 describe("W1-A | reviewed migration manifest", () => {
   it("checks all source filenames and distinguishes corpus row count from ceiling", () => {
-    expect(expectedCounts).toEqual({ control: 81, memory: 10, corpus: 4 });
-    expect(versions).toEqual({ control: 81, memory: 10, corpus: 5 });
-    expect(sqlTotal).toBe(95);
+    expect(expectedCounts).toEqual({ control: 81, memory: 11, corpus: 4 });
+    expect(versions).toEqual({ control: 81, memory: 11, corpus: 5 });
+    expect(sqlTotal).toBe(96);
     expect(names.corpus.map((s: string) => Number.parseInt(s, 10))).toEqual([1, 3, 4, 5]);
     checkMigrationFiles(join(root, "src", "storage", "migrations"));
     const text = readFileSync(join(root, "scripts", "build-artifact-check.mjs"), "utf8");
     expect(() => parseManifest(text.replace("control/0077_", "control/0076_"))).toThrow(/duplicate, gap or unordered/);
     expect(() => parseManifest(text.replace("corpus/0003_", "corpus/0002_"))).toThrow(/duplicate, gap or unordered/);
-    expect(() => parseManifest(text.replace("requiredMigrations.length === 95", "requiredMigrations.length === 94")))
+    expect(() => parseManifest(text.replace("requiredMigrations.length === 96", "requiredMigrations.length === 95")))
       .toThrow(/manifest length/);
   });
 });

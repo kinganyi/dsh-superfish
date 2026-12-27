@@ -225,7 +225,7 @@ describe("migration 0026 (control v35 after 0035) and manifest", () => {
     expect(control[32]!.version).toBe(33);
     expect(control[33]!.version).toBe(34);
     expect(control[34]!.version).toBe(35);
-    expect(loadMigrations("memory")).toHaveLength(10);
+    expect(loadMigrations("memory")).toHaveLength(11);
     expect(loadMigrations("corpus")).toHaveLength(4);
     expect(control.length + loadMigrations("memory").length + loadMigrations("corpus").length).toBe(ALL_MIGRATION_COUNT);
 

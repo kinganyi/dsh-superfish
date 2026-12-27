@@ -183,9 +183,9 @@ describe("migration 0035 — auto-summary policy schema (control v36 after 0036)
     expect(control[36]!.version).toBe(37);
     expect(control[37]!.version).toBe(38);
     expect(control[37]!.version).toBe(38);
-    expect(loadMigrations("memory")).toHaveLength(10);
+    expect(loadMigrations("memory")).toHaveLength(11);
     expect(loadMigrations("corpus")).toHaveLength(4);
-    expect(control.length + 10 + 4).toBe(ALL_MIGRATION_COUNT);
+    expect(control.length + 11 + 4).toBe(ALL_MIGRATION_COUNT);
 
     const db = freshDb("manifest");
     expect(ensureMigrations(db, "control")).toEqual({ applied: CONTROL_MIGRATION_COUNT, version: CONTROL_MAX_VERSION });
