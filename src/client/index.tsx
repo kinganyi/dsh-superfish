@@ -15,7 +15,6 @@ import { PartnerBotPage } from "./stage-n1/partner-bot/index.tsx";
 import { createStageN1Clients } from "./stage-n1/api-client.ts";
 import type { SessionOpenResult } from "./utils/sessionOpen.ts";
 import {
-  SuperfishAssistantCaseTagger,
   SuperfishDecisionCardBody,
   SuperfishSessionPanelSection,
   SuperfishSidebarBadge,
@@ -285,17 +284,7 @@ export function apply(ctx: ClientContext): void {
     ),
   );
 
-  // L1 Slot #3: Quiet "好案例" / "反例" tagging on assistant replies -> HumanSignalBus
-  ctx.slots.inject("conversation.chat.assistant-actions", () =>
-    ctx.slots.register(
-      {
-        name: "conversation.chat.assistant-actions",
-        id: "superfish-case-tag",
-        order: 30,
-      },
-      wrap("SuperFish 案例标注", SuperfishAssistantCaseTagger),
-    ),
-  );
+  // L1 Slot #3（回复下方「好案例 / 反例」按钮）按 owner IN-016 决定下线，不再注册到会话操作区。
 
   // L1 Slot #4: Optional client ActionCard body for `superfish.decision` (lazy when `actionCards` plugin loads)
   const fallbackCardDisposers = new WeakMap<object, () => void>();
