@@ -1,11 +1,11 @@
-<!-- source-sha256: 6d3f29280e3befe59e0f64f09569c858074aa195346b0964e91f7daefe788836 -->
+<!-- source-sha256: d01002a5a761c502e0ef3c37acdfc1c4bbf9c8205b7f4b66da5d14b9b4d31d76 -->
 # SuperFish 版本与 DSH 宿主适配对照表
 
-> 对应 npm 包 [`dsh-superfish`](https://www.npmjs.com/package/dsh-superfish) · 随发版同步更新（数据源指纹 `6d3f29280e3b`）
+> 对应 npm 包 [`dsh-superfish`](https://www.npmjs.com/package/dsh-superfish) · 随发版同步更新（数据源指纹 `d01002a5a761`）
 
 ## 先看这几条规则（选版本前必读）
 
-1. **两个安装通道**：npm `latest` 是默认正式标签，`beta` 是内测标签（当前 `latest` = `2.11.2`，`beta` = `3.0.0-beta.6`）。内测安装：`dsh plugin --profile <profile> add dsh-superfish@beta`；指定版本精确安装：`dsh plugin --profile <profile> add dsh-superfish@<版本号>`。
+1. **两个安装通道**：npm `latest` 是默认正式标签，`beta` 是内测标签（当前 `latest` = `2.11.2`，`beta` = `3.0.0-beta.7`）。内测安装：`dsh plugin --profile <profile> add dsh-superfish@beta`；指定版本精确安装：`dsh plugin --profile <profile> add dsh-superfish@<版本号>`。
 2. **「范围覆盖」不等于「实测通过」**：`engines.dsh` 是 DSH 官方自动拦截的版本范围（包不含该范围时宿主会拒绝启用或更新）；只有标 🟢 的组合才是真实环境跑过验证的。
 3. **版本号相同，内容可能不同**：个别历史阶段存在同号不同源码/数据库结构的情况，回退或选版请同时看下方的三库结构版本（`control/memory/corpus`），不要只看版本号。
 4. **回退代码 ≠ 回退数据**：数据库结构升级后旧代码不会自动把数据库降回去。凡标注 `restore-only` 的版本，回退前必须先退出桌面并恢复升级前整组三库一致备份；不要只退回代码。
@@ -15,7 +15,8 @@
 
 | 版本 | npm 当前标签 / 状态 | 声明的 `engines.dsh` | 三库结构 `C/M/K` | 降级模式 | 说明 |
 |---|---|---|---|---|---|
-| [3.0.0-beta.6](https://www.npmjs.com/package/dsh-superfish/v/3.0.0-beta.6) | 当前标签：`beta` | `>=0.4.1-alpha.1 <0.5.0-0` | `83/11/6` | `restore-only` | **当前 beta 内测推荐版**：源码树与封版完全一致，`engines.dsh` 收窄为 `>=0.4.1-alpha.1 <0.5.0-0`；附首个标准 GitHub Release 离线包与校验清单。 [Release 与离线包](https://github.com/kinganyi/dsh-superfish/releases/tag/v3.0.0-beta.6) |
+| [3.0.0-beta.7](https://www.npmjs.com/package/dsh-superfish/v/3.0.0-beta.7) | 当前标签：`beta` | `>=0.4.1-alpha.1 <0.5.0-0` | `83/11/6` | `restore-only` | 历史留档版本；升级或回退前请先备份三库数据。 [Release 与离线包](https://github.com/kinganyi/dsh-superfish/releases/tag/v3.0.0-beta.7) |
+| [3.0.0-beta.6](https://www.npmjs.com/package/dsh-superfish/v/3.0.0-beta.6) | 历史版本（无标签指向） | `>=0.4.1-alpha.1 <0.5.0-0` | `83/11/6` | `restore-only` | **当前 beta 内测推荐版**：源码树与封版完全一致，`engines.dsh` 收窄为 `>=0.4.1-alpha.1 <0.5.0-0`；附首个标准 GitHub Release 离线包与校验清单。 [Release 与离线包](https://github.com/kinganyi/dsh-superfish/releases/tag/v3.0.0-beta.6) |
 | [3.0.0-beta.5](https://www.npmjs.com/package/dsh-superfish/v/3.0.0-beta.5) | 历史版本（无标签指向） | `>=0.3.0-rc.2 <0.5.0-0` | `83/11/6` | `restore-only` | 3.0 Beta 内测第 5 版（83/11/6 结构）；其 npm 包源码树比后续 3.0.0-beta.6 多带 55 个旧源码文件，建议内测用户直接用 beta.6。 |
 | [3.0.0-beta.3](https://www.npmjs.com/package/dsh-superfish/v/3.0.0-beta.3) | 历史版本（无标签指向） | `>=0.4.0-rc.1 <0.5.0-0` | `81/11/6` | `restore-only` | 早期 3.0 内测版（81/11/6 结构，比当前少 2 项 control 迁移），已由后续版本取代。 |
 | [3.0.0-beta.2](https://www.npmjs.com/package/dsh-superfish/v/3.0.0-beta.2) | 历史版本（无标签指向） | `>=0.4.0-rc.1 <0.5.0-0` | `81/10/5` | `restore-only` | 早期 3.0 内测版（81/10/5 结构），已由内测后续版本取代。 |
@@ -44,6 +45,8 @@
 | `0.4.0-rc.1` | `3.0.0-beta.1` | ⚪ 声明覆盖·未做适配核对 | 是 | 声明范围覆盖此宿主版本，但尚未做针对性真机回归测试；如需使用请先备份并小范围验证。 |
 | `0.3.0-rc.4` | `3.0.0-beta.3` | 🟠 声明范围外·需豁免或新版 | 否 | 声明范围不含此宿主版本，DSH 官方机制会拦截加载。不建议强行豁免，请升级 DSH 或换匹配版本。 |
 | `0.4.1-alpha.1` | `3.0.0-beta.6` | 🟡 静态核对通过·待真机验证 | 是 | 推荐内测版本：源码与已验证封版一致，构建与发布测试全过，离线包与 npm 包哈希一致；首次全新安装前建议备份数据。 |
+| `0.4.1-alpha.1` | `3.0.0-beta.7` | 🟡 静态核对通过·待真机验证 | 是 | 声明范围覆盖且构建测试通过，但此精确包未单独做完整真机安装验收；首次安装前建议先备份数据。 |
+| `0.4.1-alpha.2` | `3.0.0-beta.7` | 🟡 静态核对通过·待真机验证 | 是 | 声明范围覆盖且构建测试通过，但此精确包未单独做完整真机安装验收；首次安装前建议先备份数据。 |
 
 ---
 
