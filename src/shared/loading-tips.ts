@@ -4,21 +4,25 @@
  * Single source of truth shared by the host settings routes (`/loading-tips`)
  * and the browser store / settings editor. No Node or DOM access here.
  *
- * Two validation levels on purpose ("write strict, read wide, filter on display"):
- *  - `normalizeLoadingTips` is the strict write/update gate: 2–20 visible chars per tip.
+ * Two validation levels on purpose ("write strict, read wide, show in full"):
+ *  - `normalizeLoadingTips` is the strict write/update gate: 2–80 visible chars per tip.
  *  - `sanitizeStoredLoadingTips` is the tolerant read gate for already-stored legacy
- *    lists (which may still hold old 21–80 char sentences from before the 20-char cap):
- *    it keeps those rows so the settings editor can show and slim them instead of
- *    silently replacing the user's custom list with defaults. Display code must
- *    filter with `countTipVisibleChars` and never render an over-long sentence.
+ *    lists: it keeps cleaned rows up to `LOADING_TIPS_STORED_ITEM_MAX_LENGTH` code
+ *    points so saved long sentences round-trip intact instead of being silently
+ *    replaced by defaults. Display code renders every non-blank tip in full and lets
+ *    CSS wrap it naturally (never ellipsis truncation, never dropping >20 char rows).
  */
 
 export const LOADING_TIPS_MAX_ITEMS = 60;
 /** Maximum length of one tip, counted in visible characters (whitespace ignored, punctuation counts). */
-export const LOADING_TIPS_MAX_LENGTH = 20;
+export const LOADING_TIPS_MAX_LENGTH = 80;
 export const LOADING_TIPS_MIN_LENGTH = 2;
-/** Legacy stored rows are kept up to this raw code-point cap to protect the editor from corrupt data. */
-export const LOADING_TIPS_STORED_ITEM_MAX_LENGTH = 80;
+/**
+ * Stored rows are kept up to this cleaned code-point cap to protect the editor from
+ * corrupt data while letting an 80-visible-char tip with single spaces (at most
+ * 80 + 79 = 159 code points) round-trip without being dropped on read.
+ */
+export const LOADING_TIPS_STORED_ITEM_MAX_LENGTH = 200;
 
 /**
  * Built-in tips. Every sentence was verified against the shipped UI copy in
@@ -75,8 +79,8 @@ function stripInvisibleTipChars(raw: string): string {
  *  - NFC-normalize (same form `countTipVisibleChars` counts);
  *  - collapse every whitespace run to one ASCII space and trim both ends.
  * After cleaning, raw code points = visible code points + at most (visible - 1)
- * single spaces ≤ 39 for a 20-visible-char tip — far below the legacy 80-code-point
- * storage cap, so a saved tip can never be dropped on the next read/refresh.
+ * single spaces ≤ 159 for an 80-visible-char tip — below the 200-code-point storage
+ * cap, so a saved tip can never be dropped on the next read/refresh.
  */
 function cleanTipText(raw: string): string {
   return stripInvisibleTipChars(raw).replace(/\s+/g, " ").trim();
@@ -122,9 +126,9 @@ export interface LoadingTipsSaveResult {
  *    trim each item and collapse internal whitespace/newlines to one space;
  *  - drop blank items and duplicates (first occurrence wins) — duplicates are
  *    detected on the cleaned text, so zero-width variants collapse to one row;
- *  - reject empty, over-quota, or any tip whose visible length is outside 2–20.
- * Every accepted tip is bounded to ≤ 39 code points, so it always survives the
- * tolerant 80-code-point stored cap on the next read.
+ *  - reject empty, over-quota, or any tip whose visible length is outside 2–80.
+ * Every accepted tip is bounded to ≤ 159 code points, so it always survives the
+ * 200-code-point stored cap on the next read.
  */
 export function normalizeLoadingTips(raw: unknown): LoadingTipsNormalizeResult {
   if (!Array.isArray(raw)) {
@@ -166,13 +170,12 @@ export function normalizeLoadingTips(raw: unknown): LoadingTipsNormalizeResult {
  *  - must be an array whose items are all strings (otherwise `ok:false`, caller
  *    keeps defaults / its previous list — never writes anything);
  *  - apply the SAME cleaning as the write gate (strip invisible format characters,
- *    NFC, trim + collapse whitespace) so rows saved by either the old 80-char scheme
- *    or the current 20-visible-char scheme round-trip consistently;
+ *    NFC, trim + collapse whitespace) so rows saved by either the old 20-visible-char
+ *    scheme or the current 80-visible-char scheme round-trip consistently;
  *  - drop blanks, duplicates (first occurrence wins) and corrupt items whose cleaned
- *    text exceeds the legacy 80 code-point cap;
- *  - keep at most 60 rows; do NOT reject for being outside 2–20 visible chars, so
- *    legacy 1-char rows and 21–80 visible-char sentences remain available for the
- *    settings editor to slim.
+ *    text exceeds the 200 code-point stored cap;
+ *  - keep at most 60 rows; do NOT reject for being outside 2–80 visible chars, so
+ *    legacy 1-char rows and other stored sentences remain available to display and edit.
  * Returns `ok:false` when nothing usable remains, so callers can fall back to defaults.
  */
 export function sanitizeStoredLoadingTips(raw: unknown): StoredLoadingTipsSanitizeResult {

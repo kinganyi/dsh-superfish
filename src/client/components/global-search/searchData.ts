@@ -166,14 +166,15 @@ function projectEntry(project: ProjectSearchRow): GlobalSearchEntry | null {
   const progressLabel = project.progress && typeof project.progress === "object"
     ? trimmed(project.progress.label)
     : "";
-  const context = progressLabel || (project.status === "archived" ? "已归档现场" : "现场空间");
+  const context = progressLabel || (project.status === "archived" ? "已归档" : "");
+  const keyLabel = trimmed(project.key);
   return {
     key: `project:${id}`,
     kind: "project",
     title,
     context,
-    meta: trimmed(project.key),
-    badges: [{ label: GLOBAL_SEARCH_GROUP_TITLES.project, tone: "accent" }],
+    meta: keyLabel && keyLabel !== title ? keyLabel : "",
+    badges: [],
     target: { type: "project", key: id, view: "results" },
   };
 }
@@ -181,14 +182,14 @@ function projectEntry(project: ProjectSearchRow): GlobalSearchEntry | null {
 function botEntry(bot: BotSearchRow): GlobalSearchEntry | null {
   const id = trimmed(bot.botId);
   if (!id) return null;
-  const badges: SearchEntryBadge[] = [{ label: GLOBAL_SEARCH_GROUP_TITLES.bot, tone: "ok" }];
+  const badges: SearchEntryBadge[] = [];
   if (bot.isFlagship === true) badges.push({ label: "旗舰", tone: "accent" });
   if (bot.kind === "tool_carrier") badges.push({ label: "工具型", tone: "neutral" });
   return {
     key: `bot:${id}`,
     kind: "bot",
     title: trimmed(bot.name) || id,
-    context: bot.isFlagship === true ? "旗舰伙伴 · 当前活跃" : "当前活跃伙伴",
+    context: "",
     meta: "",
     badges,
     target: { type: "bot", botId: id },
@@ -208,16 +209,16 @@ function functionEntry(fn: FunctionBriefDto): GlobalSearchEntry | null {
   const id = trimmed(fn.functionId);
   if (!id) return null;
   const mounted = typeof fn.mountedBotCount === "number" && fn.mountedBotCount > 0
-    ? `已挂载 ${fn.mountedBotCount} 位伙伴`
-    : "尚未挂载伙伴";
+    ? `已挂载 ${fn.mountedBotCount} 位`
+    : "未挂载";
   const status = FUNCTION_STATUS_ZH[fn.status] ?? fn.status;
   return {
     key: `function:${id}`,
     kind: "function",
     title: trimmed(fn.name) || id,
-    context: trimmed(fn.summary) || "暂无职能说明",
-    meta: `${status} · ${mounted}`,
-    badges: [{ label: GLOBAL_SEARCH_GROUP_TITLES.function, tone: "warn" }],
+    context: trimmed(fn.summary),
+    meta: status ? `${status} · ${mounted}` : mounted,
+    badges: [],
     functionId: id,
   };
 }
@@ -228,7 +229,7 @@ function libraryEntry(item: ProjectMatch): GlobalSearchEntry | null {
   const projectKey = trimmed(item.projectKey);
   const projectName = trimmed(item.projectName);
   const location = trimmed(item.location);
-  const context = [projectName, location].filter(Boolean).join(" · ") || "项目资料";
+  const context = [projectName, location].filter(Boolean).join(" · ");
   const itemId = trimmed(item.id);
   const target: SfNavTarget = projectKey
     ? { type: "project", key: projectKey, view: "materials" }
@@ -251,13 +252,13 @@ function libraryEntry(item: ProjectMatch): GlobalSearchEntry | null {
     kind: "library",
     title,
     context,
-    meta: projectName,
-    badges: [{ label: GLOBAL_SEARCH_GROUP_TITLES.library, tone: "accent" }],
+    meta: "",
+    badges: [],
     target,
   };
 }
 
-function hitEntry(hit: SearchHitDto, hitsQuery: string, corpusFallback: boolean): GlobalSearchEntry | null {
+function hitEntry(hit: SearchHitDto, hitsQuery: string): GlobalSearchEntry | null {
   const id = trimmed(String(hit.id ?? ""));
   if (!id) return null;
   const title = trimmed(hit.title) || "未命名条目";
@@ -266,7 +267,7 @@ function hitEntry(hit: SearchHitDto, hitsQuery: string, corpusFallback: boolean)
   const source: string = hit.source;
 
   if (source === "memory") {
-    const badges: SearchEntryBadge[] = [{ label: GLOBAL_SEARCH_GROUP_TITLES.memory, tone: "accent" }];
+    const badges: SearchEntryBadge[] = [];
     if (hit.aiVisible === false) badges.push({ label: "对 AI 隐藏", tone: "warn" });
     return {
       key: `memory:${id}`,
@@ -280,7 +281,7 @@ function hitEntry(hit: SearchHitDto, hitsQuery: string, corpusFallback: boolean)
   }
 
   if (source === "vault") {
-    const badges: SearchEntryBadge[] = [{ label: GLOBAL_SEARCH_GROUP_TITLES["vault-doc"], tone: "ok" }];
+    const badges: SearchEntryBadge[] = [];
     if (hit.aiVisible === false) badges.push({ label: "对 AI 隐藏", tone: "warn" });
     return {
       key: `vault-doc:${id}`,
@@ -300,20 +301,19 @@ function hitEntry(hit: SearchHitDto, hitsQuery: string, corpusFallback: boolean)
       title,
       context,
       meta: scope,
-      badges: [{ label: GLOBAL_SEARCH_GROUP_TITLES.session, tone: "accent" }],
+      badges: [],
       sessionId: id,
     };
   }
 
   if (source === "corpus") {
-    const meta = [scope, corpusFallback ? "点击后在书房检索" : ""].filter(Boolean).join(" · ");
     return {
       key: `corpus:${source}:${id}`,
       kind: "corpus",
       title,
       context,
-      meta,
-      badges: [{ label: GLOBAL_SEARCH_GROUP_TITLES.corpus, tone: "warn" }],
+      meta: scope,
+      badges: [],
       corpusQuery: hitsQuery,
     };
   }
@@ -359,7 +359,7 @@ export function buildGlobalSearchGroups(query: string, data: GlobalSearchData): 
 
   const hitsQuery = data.hitsQuery ?? q;
   for (const hit of data.hits) {
-    const entry = hitEntry(hit, hitsQuery, data.corpusFallback);
+    const entry = hitEntry(hit, hitsQuery);
     if (entry) byKind[entry.kind].push(entry);
   }
 

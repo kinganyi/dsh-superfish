@@ -21,7 +21,7 @@ export const railPrint = `
 .sfr-place b{font:600 18px/1.6 var(--sf-font-sans, var(--dsw-font-family, system-ui, sans-serif))}
 .sfr-desk .sfr-place b{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
 .sfr-desk .sfr-place svg{flex:none}
-.sfr-desk .sfr-tabs{flex:none;display:grid;grid-template-columns:1fr 1.2fr 1fr 1fr;border-block:1px solid var(--sfr-line);background:var(--folio-fibre),var(--sfr-bg)}
+.sfr-desk .sfr-tabs{flex:none;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));border-block:1px solid var(--sfr-line);background:var(--folio-fibre),var(--sfr-bg)}
 .sfr-desk button.sfr-tab{padding:6px 2px;min-height:32px;font-size:15px;line-height:20px;white-space:nowrap;position:relative;border:0;color:var(--sfr-muted);font-weight:600;gap:4px}
 .sfr-desk button.sfr-tab[aria-pressed=true]{background:var(--sfr-layer);color:var(--sfr-brand);box-shadow:inset 0 -3px var(--brass)}
 .sfr-desk .sfr-tab .sfr-badge{position:static;display:inline-block;margin-left:3px;min-width:20px;padding:0 4px;border-radius:10px;background:var(--sfr-error);color:var(--sfr-layer);font-size:15px;line-height:20px;vertical-align:middle}
@@ -123,19 +123,6 @@ export const railPrint = `
 .sfr-desk .sfr-toast{inset:auto 10px 10px;pointer-events:none;max-width:calc(100% - 20px);overflow-wrap:anywhere}
 .sfr-desk .sfr-toast button{pointer-events:auto}
 
-/* ── R-51 四页签纯文字入口 + 会话模式可滚动容器 + 核验说明折叠 + 外层面板瘦身 ── */
-.sfr-desk > .sfr-mode-body{flex:1 1 auto;min-height:0;height:auto;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;padding:0 10px 16px;background:none;scrollbar-width:thin;color-scheme:inherit;display:flex;flex-direction:column}
-.sfr-desk .sfr-mode-guide-bar{flex:none;display:flex;justify-content:flex-end;align-items:center;padding:4px 0 2px;gap:8px}
-.sfr-desk .sfr-mode-guide-toggle{min-height:28px;padding:2px 8px;border:0;border-radius:6px;background:transparent;color:var(--sfr-muted);font-size:15px;line-height:20px;cursor:pointer}
-.sfr-desk .sfr-mode-guide-toggle:hover{color:var(--sfr-brand);background:var(--sfr-soft)}
-.sfr-desk .sfr-mode-body[data-guide-open="false"] .sfal-head p.sfal-hint:nth-of-type(2){display:none}
-.sfr-desk .sfr-mode-body .sfal-panel{gap:8px;padding:0 2px 4px}
-.sfr-desk .sfr-mode-body .sfal-head{padding-bottom:6px;gap:4px;border-bottom-color:var(--sfr-line)}
-.sfr-desk .sfr-mode-body .sfal-head h3{display:none}
-.sfr-desk .sfr-mode-body .sfal-card{padding:10px;gap:8px}
-.sfr-desk .sfr-mode-body .sfal-panel button{min-height:32px;padding:5px 10px}
-.sfr-desk .sfr-mode-body .sfal-panel select{min-height:32px;padding:5px 10px}
-.sfr-desk .sfr-mode-body .sfal-panel input[type="text"]{min-height:32px;padding:5px 10px}
 
 /* ── R-51 项目资料一行轻工具条：搜索行 ＋ 新增更薄，筛选占左，右侧小眼睛/管理/⋯ 统一无边框 ── */
 .sfr-desk .sfr-materials-workbench button.sfr-plus{min-height:30px;height:30px;padding:3px 10px;font-size:15px;line-height:20px;border-radius:6px;flex:none}

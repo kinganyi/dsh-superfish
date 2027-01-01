@@ -348,33 +348,25 @@ export const EVOLUTION_STYLES = `
 }
 @media (max-height:650px){.sf-evolution .ev-pending .ev-fossil{display:none}}
 
-/* Evolution dialogs can be portaled to document.body; form rules must not depend on a .sf-evolution ancestor. */
-.sf-modal-panel :is(.ev-stack,.ev-row){display:flex;min-width:0}
-.sf-modal-panel .ev-stack{flex-direction:column;gap:8px}
-.sf-modal-panel .ev-row{align-items:center;gap:8px;flex-wrap:wrap}
-.sf-modal-panel .ev-end{margin-inline-start:auto}
-.sf-modal-panel .ev-form{gap:8px;min-width:0;overflow-wrap:anywhere;line-height:1.6}
-.sf-modal-panel .ev-form > *{flex:none}
-.sf-modal-panel .ev-form :is(h2,h3,p,dl,dd,ol){margin:0}
-.sf-modal-panel .ev-form :is(h2,h3,strong){color:var(--sf-ink)}
-.sf-modal-panel .ev-form h3{font-size:16px}
-.sf-modal-panel .ev-form svg{flex:none}
-.sf-modal-panel .ev-form .ev-muted{font-size:15px;color:var(--sf-ink-2);font-weight:400}
-.sf-modal-panel .ev-form label{font-size:15px;font-weight:600}
-.sf-modal-panel .ev-form > label:not(:first-child){margin-top:8px}
-.sf-modal-panel .ev-kinds{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,107px),1fr));gap:8px}
-.sf-modal-panel .ev-kinds button{display:flex;justify-content:center;align-items:center;gap:6px;font-size:15px;padding:8px;border-radius:8px;border:1px solid var(--sf-border);background:none;color:inherit;cursor:pointer}
-.sf-modal-panel .ev-kinds button[aria-pressed=true]{color:var(--sf-zone-accent);background:var(--sf-zone-soft);border-color:var(--sf-zone-line)}
-.sf-modal-panel .ev-form .ev-warning{display:flex;align-items:flex-start;gap:8px;color:var(--sf-warn);line-height:1.65;font-size:15px;padding:8px 12px;background:var(--sf-warn-soft);border-inline-start:2px solid var(--sf-warn);margin-block:4px}
-.sf-modal-panel .ev-delegation{gap:12px;color:var(--sf-ink-2);font-size:15px}
-.sf-modal-panel .ev-delegation .ev-warning{font-size:15px;padding:12px}
+/* Portaled dialog form layout helpers (SfDialog panels carry .sf-dialog-panel, never legacy .sf-modal-panel). */
+.sf-dialog-panel :is(.ev-stack,.ev-row){display:flex;min-width:0}
+.sf-dialog-panel .ev-stack{flex-direction:column;gap:8px}
+.sf-dialog-panel .ev-row{align-items:center;gap:8px;flex-wrap:wrap}
+.sf-dialog-panel .ev-end{margin-inline-start:auto}
+.sf-dialog-panel .ev-form{min-width:0;overflow-wrap:anywhere;line-height:1.6}
+.sf-dialog-panel .ev-form :is(h2,h3,p,dl,dd,ol){margin:0}
+.sf-dialog-panel .ev-form h3{font-size:16px}
+.sf-dialog-panel .ev-form svg{flex:none}
+.sf-dialog-panel .ev-form .ev-muted{font-size:15px;color:var(--sf-ink-2);font-weight:400}
+.sf-dialog-panel .ev-delegation{gap:12px;color:var(--sf-ink-2);font-size:15px}
+.sf-dialog-panel .ev-delegation .ev-warning{font-size:15px;padding:12px}
 
 /* ── M6 vivid dual-theme local palette & self-sufficient control skin ──────────────────────
    Self-contained under .sf-evolution (and evolution form dialogs portaled to body) so the
    workbench renders identically inside .sf-root shells and inside standalone SheHomePage.
    Soft dark fills are pre-composited opaque hex over #14203B (zero color-mix, zero alpha ambiguity). */
 .sf-evolution,
-.sf-modal-panel:has(.ev-form),
+.sf-dialog-panel:has(.ev-form),
 .sf-dialog-panel:has(.ev-archive) {
   --ev-bg: #F3F7FF;
   --ev-surface: #FFFFFF;
@@ -430,11 +422,11 @@ export const EVOLUTION_STYLES = `
 [data-ds-dark-theme] .sf-evolution,
 .sf-evolution[data-ds-dark-theme],
 [data-ds-theme-source="dark"] .sf-evolution,
-[data-theme="dark"] .sf-modal-panel:has(.ev-form),
+[data-theme="dark"] .sf-dialog-panel:has(.ev-form),
 .sf-modal-panel[data-theme="dark"]:has(.ev-form),
-.dark .sf-modal-panel:has(.ev-form),
-[data-ds-dark-theme] .sf-modal-panel:has(.ev-form),
-[data-ds-theme-source="dark"] .sf-modal-panel:has(.ev-form),
+.dark .sf-dialog-panel:has(.ev-form),
+[data-ds-dark-theme] .sf-dialog-panel:has(.ev-form),
+[data-ds-theme-source="dark"] .sf-dialog-panel:has(.ev-form),
 [data-theme="dark"] .sf-dialog-panel:has(.ev-archive),
 .sf-dialog-panel[data-theme="dark"]:has(.ev-archive),
 .dark .sf-dialog-panel:has(.ev-archive),
@@ -584,7 +576,7 @@ export const EVOLUTION_STYLES = `
 .sf-evolution .ev-menu-hint { color: var(--ev-ink-2); }
 
 /* ── Unified vivid buttons (page + evolution dialogs) ─────────────────────────────────── */
-:is(.sf-evolution, .sf-modal-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) .sf-btn {
+:is(.sf-evolution, .sf-dialog-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) .sf-btn {
   box-sizing: border-box;
   appearance: none;
   display: inline-flex;
@@ -611,89 +603,89 @@ export const EVOLUTION_STYLES = `
   cursor: pointer;
   transition: transform 150ms ease, opacity 150ms ease, background-color 150ms ease, border-color 150ms ease;
 }
-:is(.sf-evolution, .sf-modal-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) .sf-btn:hover:not(:disabled) {
+:is(.sf-evolution, .sf-dialog-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) .sf-btn:hover:not(:disabled) {
   background-color: var(--ev-btn-hover-bg);
   color: var(--ev-btn-fg);
   border-color: var(--ev-btn-hover-border);
 }
-:is(.sf-evolution, .sf-modal-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) .sf-btn:active:not(:disabled) {
+:is(.sf-evolution, .sf-dialog-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) .sf-btn:active:not(:disabled) {
   transform: translateY(1px);
 }
-:is(.sf-evolution, .sf-modal-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) .sf-btn:disabled {
+:is(.sf-evolution, .sf-dialog-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) .sf-btn:disabled {
   cursor: not-allowed;
   opacity: 0.5;
 }
-:is(.sf-evolution, .sf-modal-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) .sf-btn svg {
+:is(.sf-evolution, .sf-dialog-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) .sf-btn svg {
   display: block;
   flex: none;
 }
-:is(.sf-evolution, .sf-modal-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) .sf-btn .folio-die { display: block; flex: none; }
+:is(.sf-evolution, .sf-dialog-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) .sf-btn .folio-die { display: block; flex: none; }
 
-:is(.sf-evolution, .sf-modal-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) .sf-btn.sf-btn-sm {
+:is(.sf-evolution, .sf-dialog-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) .sf-btn.sf-btn-sm {
   min-height: 34px;
   padding: 6px 12px;
   font-size: 15px;
   line-height: 1.2;
 }
 
-:is(.sf-evolution, .sf-modal-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) .sf-btn.sf-btn-ghost {
+:is(.sf-evolution, .sf-dialog-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) .sf-btn.sf-btn-ghost {
   background-color: var(--ev-btn-bg);
   color: var(--ev-btn-fg);
   border-color: var(--ev-btn-border);
 }
-:is(.sf-evolution, .sf-modal-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) .sf-btn.sf-btn-ghost:hover:not(:disabled) {
+:is(.sf-evolution, .sf-dialog-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) .sf-btn.sf-btn-ghost:hover:not(:disabled) {
   background-color: var(--ev-btn-hover-bg);
   color: var(--ev-btn-fg);
   border-color: var(--ev-btn-hover-border);
 }
 
-:is(.sf-evolution, .sf-modal-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) .sf-btn.sf-btn-primary,
-:is(.sf-evolution, .sf-modal-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) .sf-confirm-trigger {
+:is(.sf-evolution, .sf-dialog-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) .sf-btn.sf-btn-primary,
+:is(.sf-evolution, .sf-dialog-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) .sf-confirm-trigger {
   background-color: var(--ev-btn-primary-bg);
   color: var(--ev-btn-primary-fg);
   border-color: var(--ev-btn-primary-bg);
   font-weight: 600;
 }
-:is(.sf-evolution, .sf-modal-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) .sf-btn.sf-btn-primary:hover:not(:disabled),
-:is(.sf-evolution, .sf-modal-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) .sf-confirm-trigger:hover:not(:disabled),
-:is(.sf-evolution, .sf-modal-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) .sf-confirm-trigger[aria-expanded="true"] {
+:is(.sf-evolution, .sf-dialog-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) .sf-btn.sf-btn-primary:hover:not(:disabled),
+:is(.sf-evolution, .sf-dialog-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) .sf-confirm-trigger:hover:not(:disabled),
+:is(.sf-evolution, .sf-dialog-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) .sf-confirm-trigger[aria-expanded="true"] {
   background-color: var(--ev-btn-primary-hover);
   color: var(--ev-btn-primary-fg);
   border-color: var(--ev-btn-primary-hover);
 }
 
-:is(.sf-evolution, .sf-modal-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) .sf-btn.sf-btn-soft {
+:is(.sf-evolution, .sf-dialog-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) .sf-btn.sf-btn-soft {
   background-color: var(--ev-sel-bg);
   color: var(--ev-sel-fg);
   border-color: var(--ev-sel-border);
 }
-:is(.sf-evolution, .sf-modal-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) .sf-btn.sf-btn-soft:hover:not(:disabled) {
+:is(.sf-evolution, .sf-dialog-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) .sf-btn.sf-btn-soft:hover:not(:disabled) {
   background-color: var(--ev-accent-soft-hover);
   color: var(--ev-sel-fg);
   border-color: var(--ev-sel-border);
 }
 
-:is(.sf-evolution, .sf-modal-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) .sf-btn.sf-btn-danger,
-:is(.sf-evolution, .sf-modal-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) .sf-btn.ev-reject,
-:is(.sf-evolution, .sf-modal-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) .ev-auto-btn[data-active="true"] {
+:is(.sf-evolution, .sf-dialog-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) .sf-btn.sf-btn-danger,
+:is(.sf-evolution, .sf-dialog-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) .sf-btn.ev-reject,
+:is(.sf-evolution, .sf-dialog-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) .ev-auto-btn[data-active="true"] {
   background-color: var(--ev-btn-danger-bg);
   color: var(--ev-btn-danger-fg);
   border-color: var(--ev-btn-danger-border);
 }
-:is(.sf-evolution, .sf-modal-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) .sf-btn.sf-btn-danger:hover:not(:disabled),
-:is(.sf-evolution, .sf-modal-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) .sf-btn.ev-reject:hover:not(:disabled),
-:is(.sf-evolution, .sf-modal-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) .ev-auto-btn[data-active="true"]:hover:not(:disabled) {
+:is(.sf-evolution, .sf-dialog-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) .sf-btn.sf-btn-danger:hover:not(:disabled),
+:is(.sf-evolution, .sf-dialog-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) .sf-btn.ev-reject:hover:not(:disabled),
+:is(.sf-evolution, .sf-dialog-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) .ev-auto-btn[data-active="true"]:hover:not(:disabled) {
   background-color: var(--ev-btn-danger-hover-bg);
   color: var(--ev-btn-danger-fg);
   border-color: var(--ev-btn-danger-hover-border);
 }
 
-:is(.sf-evolution, .sf-modal-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) .sf-btn.sf-modal-close {
+:is(.sf-evolution, .sf-dialog-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) .sf-btn.sf-modal-close {
   background-color: transparent;
   border-color: transparent;
   color: var(--ev-ink-2);
 }
-:is(.sf-evolution, .sf-modal-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) .sf-btn.sf-modal-close:hover:not(:disabled) {
+:is(.sf-evolution, .sf-dialog-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) .sf-btn.sf-modal-close:hover:not(:disabled) {
   background-color: var(--ev-surface-hover);
   color: var(--ev-ink);
 }
@@ -705,7 +697,7 @@ export const EVOLUTION_STYLES = `
 .sf-evolution .sf-confirm-wrap .sf-btn { white-space: nowrap; }
 
 /* Keyboard shortcut keycap badge: 15px, full opacity, nowrap, never shrinks. */
-:is(.sf-evolution, .sf-modal-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) kbd {
+:is(.sf-evolution, .sf-dialog-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) kbd {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -725,12 +717,12 @@ export const EVOLUTION_STYLES = `
   flex: none;
   opacity: 1;
 }
-:is(.sf-evolution, .sf-modal-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) .sf-btn kbd {
+:is(.sf-evolution, .sf-dialog-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) .sf-btn kbd {
   margin-left: 0;
   border-color: var(--ev-btn-border);
 }
-:is(.sf-evolution, .sf-modal-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) .sf-btn-primary kbd,
-:is(.sf-evolution, .sf-modal-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) .sf-confirm-trigger kbd {
+:is(.sf-evolution, .sf-dialog-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) .sf-btn-primary kbd,
+:is(.sf-evolution, .sf-dialog-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) .sf-confirm-trigger kbd {
   color: #FFFFFF;
   border-color: rgba(255, 255, 255, 0.55);
 }
@@ -777,14 +769,14 @@ export const EVOLUTION_STYLES = `
 .sf-evolution .ev-count { color: inherit; opacity: 1; font-size: 15px; }
 
 /* Filter pills, step icon buttons, queue items, kind selector buttons, chips, menus. */
-:is(.sf-evolution, .sf-modal-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) .ev-filters {
+:is(.sf-evolution, .sf-dialog-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) .ev-filters {
   background-color: var(--ev-surface-subtle);
   border: 1px solid var(--ev-border);
   border-radius: 10px;
   padding: 3px;
   gap: 2px;
 }
-:is(.sf-evolution, .sf-modal-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) .ev-filters button {
+:is(.sf-evolution, .sf-dialog-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) .ev-filters button {
   appearance: none;
   display: inline-flex;
   align-items: center;
@@ -803,12 +795,12 @@ export const EVOLUTION_STYLES = `
   cursor: pointer;
   transition: transform 150ms ease, opacity 150ms ease, background-color 150ms ease, border-color 150ms ease;
 }
-:is(.sf-evolution, .sf-modal-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) .ev-filters button:not(:disabled):hover {
+:is(.sf-evolution, .sf-dialog-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) .ev-filters button:not(:disabled):hover {
   background-color: var(--ev-surface-hover);
   color: var(--ev-ink);
 }
-:is(.sf-evolution, .sf-modal-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) .ev-filters button[aria-pressed="true"],
-:is(.sf-evolution, .sf-modal-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) .ev-filters button[aria-pressed="true"]:hover:not(:disabled) {
+:is(.sf-evolution, .sf-dialog-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) .ev-filters button[aria-pressed="true"],
+:is(.sf-evolution, .sf-dialog-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) .ev-filters button[aria-pressed="true"]:hover:not(:disabled) {
   background-color: var(--ev-sel-bg);
   color: var(--ev-sel-fg);
   border-color: var(--ev-sel-border);
@@ -834,7 +826,7 @@ export const EVOLUTION_STYLES = `
 .sf-evolution .ev-row-item:not(:disabled):hover { background-color: var(--ev-surface-hover); }
 .sf-evolution .ev-row-item[aria-current="true"]:not(:disabled):hover { background-color: var(--ev-sel-bg); }
 
-:is(.sf-evolution, .sf-modal-panel:has(.ev-form)) .ev-kinds button {
+:is(.sf-evolution, .sf-dialog-panel:has(.ev-form)) .ev-kinds button {
   appearance: none;
   display: inline-flex;
   align-items: center;
@@ -853,16 +845,16 @@ export const EVOLUTION_STYLES = `
   cursor: pointer;
   transition: transform 150ms ease, opacity 150ms ease, background-color 150ms ease, border-color 150ms ease;
 }
-:is(.sf-evolution, .sf-modal-panel:has(.ev-form)) .ev-kinds button:hover:not(:disabled) { background-color: var(--ev-btn-hover-bg); }
-:is(.sf-evolution, .sf-modal-panel:has(.ev-form)) .ev-kinds button[aria-pressed="true"],
-:is(.sf-evolution, .sf-modal-panel:has(.ev-form)) .ev-kinds button[aria-pressed="true"]:hover:not(:disabled) {
+:is(.sf-evolution, .sf-dialog-panel:has(.ev-form)) .ev-kinds button:hover:not(:disabled) { background-color: var(--ev-btn-hover-bg); }
+:is(.sf-evolution, .sf-dialog-panel:has(.ev-form)) .ev-kinds button[aria-pressed="true"],
+:is(.sf-evolution, .sf-dialog-panel:has(.ev-form)) .ev-kinds button[aria-pressed="true"]:hover:not(:disabled) {
   background-color: var(--ev-sel-bg);
   color: var(--ev-sel-fg);
   border-color: var(--ev-sel-border);
 }
-:is(.sf-evolution, .sf-modal-panel:has(.ev-form)) .ev-kinds button svg { display: block; flex: none; }
+:is(.sf-evolution, .sf-dialog-panel:has(.ev-form)) .ev-kinds button svg { display: block; flex: none; }
 
-:is(.sf-evolution, .sf-modal-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) .sf-chip {
+:is(.sf-evolution, .sf-dialog-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) .sf-chip {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -880,16 +872,16 @@ export const EVOLUTION_STYLES = `
   cursor: pointer;
   transition: transform 150ms ease, opacity 150ms ease, background-color 150ms ease, border-color 150ms ease;
 }
-:is(.sf-evolution, .sf-modal-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) .sf-chip:hover:not(:disabled) { background-color: var(--ev-btn-hover-bg); }
-:is(.sf-evolution, .sf-modal-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) .sf-chip[data-active="true"],
-:is(.sf-evolution, .sf-modal-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) .sf-chip[aria-pressed="true"] {
+:is(.sf-evolution, .sf-dialog-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) .sf-chip:hover:not(:disabled) { background-color: var(--ev-btn-hover-bg); }
+:is(.sf-evolution, .sf-dialog-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) .sf-chip[data-active="true"],
+:is(.sf-evolution, .sf-dialog-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) .sf-chip[aria-pressed="true"] {
   background-color: var(--ev-sel-bg);
   color: var(--ev-sel-fg);
   border-color: var(--ev-sel-border);
 }
 
 /* ── Inputs, textareas, select triggers: theme-bound surfaces, border, text and placeholder ── */
-:is(.sf-evolution, .sf-modal-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) :is(.sf-input, .sf-textarea, .sf-select-trigger, textarea, input[type="text"]) {
+:is(.sf-evolution, .sf-dialog-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) :is(.sf-input, .sf-textarea, .sf-select-trigger, textarea, input[type="text"]) {
   box-sizing: border-box;
   background-color: var(--ev-input-bg);
   color: var(--ev-input-fg);
@@ -900,7 +892,7 @@ export const EVOLUTION_STYLES = `
   line-height: 1.5;
   transition: background-color 150ms ease, border-color 150ms ease;
 }
-:is(.sf-evolution, .sf-modal-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) .sf-select-trigger {
+:is(.sf-evolution, .sf-dialog-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) .sf-select-trigger {
   display: inline-flex;
   align-items: center;
   justify-content: space-between;
@@ -910,12 +902,12 @@ export const EVOLUTION_STYLES = `
   cursor: pointer;
   white-space: nowrap;
 }
-:is(.sf-evolution, .sf-modal-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) .sf-select-trigger svg { display: block; flex: none; }
-:is(.sf-evolution, .sf-modal-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) :is(.sf-input, .sf-textarea, input[type="text"], textarea)::placeholder {
+:is(.sf-evolution, .sf-dialog-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) .sf-select-trigger svg { display: block; flex: none; }
+:is(.sf-evolution, .sf-dialog-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) :is(.sf-input, .sf-textarea, input[type="text"], textarea)::placeholder {
   color: var(--ev-input-placeholder);
   opacity: 1;
 }
-:is(.sf-evolution, .sf-modal-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) :is(.sf-input, .sf-textarea, .sf-select-trigger, input:not([type="checkbox"]):not([type="radio"]), textarea):is(:focus, :focus-visible) {
+:is(.sf-evolution, .sf-dialog-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) :is(.sf-input, .sf-textarea, .sf-select-trigger, input:not([type="checkbox"]):not([type="radio"]), textarea):is(:focus, :focus-visible) {
   outline: 2px solid var(--ev-focus-ring);
   outline-offset: 1px;
   border-color: var(--ev-accent-strong);
@@ -923,7 +915,7 @@ export const EVOLUTION_STYLES = `
 }
 
 /* High-contrast keyboard focus ring for non-input controls. */
-:is(.sf-evolution, .sf-modal-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) :is(button, .sf-btn, .sf-tab, summary, [role="tab"]):focus-visible {
+:is(.sf-evolution, .sf-dialog-panel:has(.ev-form), .sf-dialog-panel:has(.ev-archive)) :is(button, .sf-btn, .sf-tab, summary, [role="tab"]):focus-visible {
   outline: 2px solid var(--ev-focus-ring);
   outline-offset: 2px;
 }
@@ -935,36 +927,38 @@ export const EVOLUTION_STYLES = `
 .sf-evolution .ev-split-toggle[aria-expanded="true"] { background-color: var(--ev-sel-bg); color: var(--ev-sel-fg); border-color: var(--ev-sel-border); }
 
 /* Portaled dialog surface harmony for evolution dialogs. */
-.sf-modal-panel:has(.ev-form),
+.sf-dialog-panel:has(.ev-form),
 .sf-dialog-panel:has(.ev-archive) {
-  background: var(--ev-surface);
+  background-color: var(--ev-surface);
   color: var(--ev-ink);
   border-color: var(--ev-border);
 }
-.sf-modal-panel:has(.ev-form) .sf-modal-head,
-.sf-modal-panel:has(.ev-form) .sf-modal-foot,
+.sf-dialog-panel:has(.ev-form) .sf-dialog-head,
+.sf-dialog-panel:has(.ev-form) .sf-dialog-foot,
 .sf-dialog-panel:has(.ev-archive) .sf-dialog-head,
 .sf-dialog-panel:has(.ev-archive) .sf-dialog-foot {
-  background: var(--ev-surface);
+  background-color: var(--ev-surface);
+  background-image: none;
   color: var(--ev-ink);
   border-color: var(--ev-border);
 }
-.sf-modal-panel:has(.ev-form) .sf-modal-body,
+.sf-dialog-panel:has(.ev-form) .sf-dialog-body,
 .sf-dialog-panel:has(.ev-archive) .sf-dialog-body {
-  background: var(--ev-surface);
+  background-color: var(--ev-surface);
+  background-image: none;
   color: var(--ev-ink);
 }
-.sf-modal-panel:has(.ev-form) .sf-modal-head { box-shadow: inset 3px 0 var(--ev-accent-strong); }
+.sf-dialog-panel:has(.ev-form) .sf-dialog-head { box-shadow: inset 3px 0 var(--ev-accent-strong); }
 .sf-evolution .ev-end { margin-inline-start: auto; }
 .sf-dialog-panel:has(.ev-archive) .sf-dialog-head :is(h2, strong) { color: var(--ev-ink); }
 .sf-dialog-panel:has(.ev-archive) .sf-dialog-subtitle { color: var(--ev-ink-3); }
-.sf-modal-panel:has(.ev-form) .ev-warning,
+.sf-dialog-panel:has(.ev-form) .ev-warning,
 .sf-dialog-panel:has(.ev-archive) .ev-warning {
   color: var(--ev-warn);
   background-color: var(--ev-warn-soft);
   border-inline-start-color: var(--ev-warn);
 }
-.sf-modal-panel:has(.ev-form) .ev-item-kind { color: var(--ev-accent); }
+.sf-dialog-panel:has(.ev-form) .ev-item-kind { color: var(--ev-accent); }
 .sf-evolution .ev-archive { color: var(--ev-ink); }
 
 /* Responsive overrides re-stated after polish base so narrow containers still adapt cleanly. */
@@ -976,7 +970,7 @@ export const EVOLUTION_STYLES = `
   .sf-evolution .ev-proposal-actions .sf-btn > svg { display: none; }
 }
 
-/* ── 超级肥鱼三页签：锁死一屏高度，列表/正文各自内滚，审批底栏始终可达 ───────── */
+/* She-home tabs: fixed one-screen height, inner list/body scroll, verdict footer stays reachable. */
 .sf-she-home .she-evolution-panel > .sf-evolution.sf-page,
 .sf-she-home .she-learning-view > .sf-evolution.sf-page {
   flex: 1 1 0;
@@ -1012,7 +1006,7 @@ export const EVOLUTION_STYLES = `
   padding: 4px 2px;
 }
 
-/* 合并审批台顶部队列范围切换 */
+/* Merged triage desk queue scope switcher. */
 .sf-she-home .sf-evolution .ev-triage-bar {
   flex: none;
   display: flex;
@@ -1073,7 +1067,7 @@ export const EVOLUTION_STYLES = `
   font-size: 15px;
 }
 
-/* 详情增强：新旧做法对照 + 关联职能测试题/试用折叠工具箱 */
+/* Detail extras: old/new comparison + linked function case/outcome toolkit. */
 .sf-evolution .ev-compare {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1115,7 +1109,7 @@ export const EVOLUTION_STYLES = `
 @media (max-width: 1200px) {
   .sf-evolution .ev-compare { grid-template-columns: minmax(0, 1fr); }
 }
-/* 窄屏单列（容器 ≤760px）：队列轨道保底非零高度不塌缩，压缩次级说明让位，队列/详情各自内滚且底栏一屏可达。 */
+/* Narrow single column (container <=760px): non-zero queue track, inner scrollers, reachable footer. */
 @container sf (max-width: 760px) {
   .sf-she-home .sf-evolution .ev-view { gap: 8px; }
   .sf-she-home .sf-evolution .ev-triage-bar { gap: 8px; }
@@ -1142,5 +1136,188 @@ export const EVOLUTION_STYLES = `
     min-height: 0;
     overflow-y: auto;
   }
+}
+
+/* Opaque evolution dialog shell (portal under document.body carries panelClassName="sf-evolution"). */
+.sf-dialog-portal-root .sf-dialog-panel.sf-evolution,
+.sf-dialog-panel.sf-evolution {
+  background-color: var(--ev-surface);
+  background-image: none;
+  color: var(--ev-ink);
+  border-color: var(--ev-border);
+}
+.sf-dialog-portal-root .sf-dialog-panel.sf-evolution .sf-dialog-head {
+  background-color: var(--ev-surface);
+  background-image: none;
+  color: var(--ev-ink);
+  border-bottom: 1px solid var(--ev-border);
+  box-shadow: inset 3px 0 var(--ev-accent-strong);
+}
+.sf-dialog-portal-root .sf-dialog-panel.sf-evolution .sf-dialog-head h2 { color: var(--ev-ink); }
+.sf-dialog-portal-root .sf-dialog-panel.sf-evolution .sf-dialog-head .sf-dialog-subtitle { color: var(--ev-ink-2); }
+.sf-dialog-portal-root .sf-dialog-panel.sf-evolution .sf-dialog-close { color: var(--ev-ink); background-color: transparent; }
+.sf-dialog-portal-root .sf-dialog-panel.sf-evolution .sf-dialog-body {
+  background-color: var(--ev-surface);
+  background-image: none;
+  color: var(--ev-ink);
+}
+.sf-dialog-portal-root .sf-dialog-panel.sf-evolution .sf-dialog-foot {
+  background-color: var(--ev-surface);
+  background-image: none;
+  color: var(--ev-ink);
+  border-top: 1px solid var(--ev-border);
+}
+
+/* Experience compose form: self-contained layout independent of .ev-form ancestors. */
+.sf-dialog-portal-root .sf-evolution .sf-exp-compose,
+.sf-evolution .sf-exp-compose {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  min-width: 0;
+  margin: 0;
+  color: var(--sf-ink);
+  font-size: 15px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.sf-dialog-portal-root .sf-evolution .sf-exp-compose .sf-exp-compose-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  margin: 0;
+}
+.sf-dialog-portal-root .sf-evolution .sf-exp-compose .sf-exp-compose-label {
+  display: block;
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--sf-ink);
+}
+.sf-dialog-portal-root .sf-evolution .sf-exp-compose .sf-exp-compose-kinds {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  width: 100%;
+}
+.sf-dialog-portal-root .sf-evolution .sf-exp-compose .sf-exp-compose-kinds button.sf-exp-compose-kind {
+  appearance: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  box-sizing: border-box;
+  width: 100%;
+  height: 46px;
+  min-height: 46px;
+  max-height: 48px;
+  padding: 8px 14px;
+  margin: 0;
+  border: 1px solid var(--sf-border);
+  border-radius: 10px;
+  box-shadow: none;
+  background-color: var(--sf-surface);
+  color: var(--sf-ink);
+  font-size: 15px;
+  font-weight: 500;
+  line-height: 1.2;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.sf-dialog-portal-root .sf-evolution .sf-exp-compose .sf-exp-compose-kinds button.sf-exp-compose-kind:hover:not(:disabled) {
+  background-color: var(--sf-surface-subtle);
+  border-color: var(--sf-border-strong);
+  color: var(--sf-ink);
+}
+.sf-dialog-portal-root .sf-evolution .sf-exp-compose .sf-exp-compose-kinds button.sf-exp-compose-kind[aria-pressed="true"] {
+  background-color: var(--sf-accent-soft, var(--sf-surface-subtle));
+  border-color: var(--sf-accent);
+  color: var(--sf-accent);
+  font-weight: 600;
+  box-shadow: inset 0 0 0 1px var(--sf-accent);
+}
+.sf-dialog-portal-root .sf-evolution .sf-exp-compose .sf-exp-compose-kinds button.sf-exp-compose-kind:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+.sf-dialog-portal-root .sf-evolution .sf-exp-compose :is(.sf-ui-input, .sf-input) {
+  box-sizing: border-box;
+  display: block;
+  width: 100%;
+  min-height: 42px;
+  margin: 0;
+  padding: 8px 12px;
+  border: 1px solid var(--sf-border);
+  border-radius: 8px;
+  background-color: var(--sf-surface);
+  color: var(--sf-ink);
+  font-size: 15px;
+  line-height: 1.5;
+}
+.sf-dialog-portal-root .sf-evolution .sf-exp-compose :is(.sf-ui-textarea, .sf-textarea) {
+  box-sizing: border-box;
+  display: block;
+  width: 100%;
+  min-height: 200px;
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--sf-border);
+  border-radius: 8px;
+  background-color: var(--sf-surface);
+  color: var(--sf-ink);
+  font-size: 15px;
+  line-height: 1.6;
+}
+.sf-dialog-portal-root .sf-evolution .sf-exp-compose :is(.sf-ui-input, .sf-input, .sf-ui-textarea, .sf-textarea)::placeholder {
+  color: var(--sf-ink-2);
+  opacity: 1;
+}
+.sf-dialog-portal-root .sf-evolution .sf-exp-compose .ev-warning,
+.sf-dialog-portal-root .sf-evolution .sf-exp-compose .sf-exp-compose-error {
+  margin: 0;
+  font-size: 15px;
+}
+.sf-dialog-portal-root .sf-evolution .sf-exp-compose-foot,
+.sf-evolution .sf-exp-compose-foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 12px;
+  flex-wrap: wrap;
+  width: 100%;
+}
+.sf-dialog-portal-root .sf-evolution .sf-exp-compose-foot .sf-btn,
+.sf-evolution .sf-exp-compose-foot .sf-btn {
+  min-height: 40px;
+  padding: 8px 16px;
+  font-size: 15px;
+}
+
+/* Linked-function dialog forms (ask / outcome) readability floor and spacing. */
+.sf-dialog-portal-root .sf-evolution .ev-toolkit-dialog {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
+.sf-dialog-portal-root .sf-evolution .ev-toolkit-dialog label,
+.sf-dialog-portal-root .sf-evolution .ev-toolkit-dialog .ev-toolkit-label {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--ev-ink);
+}
+.sf-dialog-portal-root .sf-evolution .ev-toolkit-dialog :is(.sf-ui-input, .sf-input) {
+  min-height: 42px;
+  font-size: 15px;
+}
+.sf-dialog-portal-root .sf-evolution .ev-toolkit-dialog :is(.sf-ui-textarea, .sf-textarea) {
+  font-size: 15px;
+}
+.sf-dialog-portal-root .sf-evolution .ev-toolkit-notice {
+  margin: 0;
+  font-size: 15px;
+  color: var(--ev-ink-2);
 }
 `;

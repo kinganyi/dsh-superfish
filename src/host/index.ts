@@ -222,6 +222,7 @@ import { createGrowthSourceSelection } from "../app/one-self/growth-source-selec
 import type { TrustedExecutionEvent } from "../app/orchestration/n1-execution-bridge.ts";
 import { installSuperfishTools } from "./tool-registry.ts";
 import { readPluginBuildInfo } from "./build-info.ts";
+import { PRESET_DEMO_SETTING_KEY, seedPresetDemoOnFirstRun } from "../app/preset-demo/index.ts";
 
 export { runEtlFromFrozen, type EtlOptions, type EtlReceipt } from "../storage/etl-from-frozen.ts";
 export {
@@ -2035,6 +2036,7 @@ function bootRuntime(
   // (or its fresh-DB probe could not complete). Legacy databases (`already_applied` /
   // `non_empty_db`) never set it. An explicit allow clears it and resumes background once.
   let firstRunGateFailedClosed = false;
+  let firstRunFactoryApplied = false;
   const isFirstRunGateBlocked = (): boolean => firstRunGateFailedClosed || readFirstRunGatePending(storage);
   const safeSeedErrorCode = (value: unknown): string => {
     const raw = typeof value === "string" ? value.trim() : "";
@@ -2054,6 +2056,7 @@ function bootRuntime(
           "[dsh-superfish] first-run factory seed failed code=FACTORY_PRESET_PROBE_FAILED",
         );
       } else if (seeded.data.applied) {
+        firstRunFactoryApplied = true;
         ctx.logger?.info?.(
           `[dsh-superfish] 出厂预置已应用：${String(seeded.data.bots)} 个 BOT、${String(seeded.data.functionsPublished)} 项已发布职能、${String(seeded.data.functionsDraft)} 项未发布职能、${String(seeded.data.executorsSeeded)} 个执行器、${String(seeded.data.decidersSeeded)} 个决策器`,
         );
@@ -3623,7 +3626,48 @@ function bootRuntime(
       controlDb: storage.controlDb,
       llm: dynamicLlm,
       agentDefaultModel: dynamicDefaultModel,
+      tools: safeService(ctx, "tools"),
+      getTools: () => safeService(ctx, "tools"),
+      hostContext: ctx,
       directoryHandles: directoryGrants.handles,
+      getAgents: () => getAgents(),
+      getSessionController: () => getSessionController(),
+      getToolSchemas: () => {
+        const toolsSvc = safeService<{
+          getAll?: () => readonly { name?: unknown; description?: unknown; parameters?: unknown; inputSchema?: unknown }[];
+        }>(ctx, "tools");
+        if (!toolsSvc || typeof toolsSvc.getAll !== "function") return [];
+        try {
+          return toolsSvc.getAll().map((tool) => {
+            const parameters = tool.parameters && typeof tool.parameters === "object" && !Array.isArray(tool.parameters)
+              ? tool.parameters as Record<string, unknown>
+              : tool.inputSchema && typeof tool.inputSchema === "object" && !Array.isArray(tool.inputSchema)
+                ? tool.inputSchema as Record<string, unknown>
+                : { type: "object", properties: {} };
+            return {
+              name: typeof tool.name === "string" ? tool.name : "",
+              description: typeof tool.description === "string" ? tool.description : "",
+              parameters,
+            };
+          }).filter((tool) => tool.name.length > 0);
+        } catch {
+          return [];
+        }
+      },
+      hasTool: (name: string) => {
+        const toolsSvc = safeService<{
+          get?: (toolName: string) => unknown;
+          getAll?: () => readonly { name?: unknown }[];
+        }>(ctx, "tools");
+        if (!toolsSvc) return false;
+        try {
+          if (typeof toolsSvc.get === "function" && toolsSvc.get(name)) return true;
+          if (typeof toolsSvc.getAll === "function") {
+            return toolsSvc.getAll().some((tool) => tool.name === name);
+          }
+        } catch { return false; }
+        return false;
+      },
     }),
     ingestPorts: createFormalIngestPorts(storage.controlDb, engine, undefined, storage.memoryDb),
     evolutionPort: createEvolutionPort(engine, undefined, storage.memoryDb),
@@ -3704,6 +3748,33 @@ function bootRuntime(
     sample3Ports: wave2Sample3Ports,
   };
   const panelHandler = createPanelRequestHandler(routeDeps);
+  // First-install preset demo projects and prompt notes: async, single-flight, old databases never seeded.
+  let presetDemoSeedInFlight = false;
+  const schedulePresetDemoSeed = (): void => {
+    if (disposed || presetDemoSeedInFlight) return;
+    let marker: Record<string, unknown> | null = null;
+    try { marker = storage.getSetting(PRESET_DEMO_SETTING_KEY); } catch { marker = null; }
+    const pending = Boolean(marker && marker.status === "pending");
+    if (!firstRunFactoryApplied && !pending) return;
+    presetDemoSeedInFlight = true;
+    void Promise.resolve()
+      .then(() => seedPresetDemoOnFirstRun({
+        storage,
+        engine,
+        dataDir,
+        factoryApplied: firstRunFactoryApplied,
+        ...(library ? { library } : {}),
+        sessionProvisioner: steeringDispatcher,
+        getSessionController,
+        logger: ctx.logger,
+      }))
+      .catch((err: unknown) => {
+        ctx.logger?.warn?.(`[dsh-superfish] 首装演示预置未完成：${err instanceof Error ? err.message : String(err)}`);
+      })
+      .finally(() => { presetDemoSeedInFlight = false; });
+  };
+  const presetDemoSeedTimer = setTimeout(schedulePresetDemoSeed, 0);
+  presetDemoSeedTimer.unref?.();
   // Stage N1 outcome follow turn-end observer: owned by bootRuntime lifecycle (never a panel-factory side effect).
   let disposeN1TurnObserver: (() => void) | null = null;
   try {
@@ -3817,6 +3888,7 @@ function bootRuntime(
     (subCtx) => {
       liveSessionController = safeService<DshSessionControllerFullLike>(subCtx, "sessionController");
       void syncHostSessions().catch(() => {});
+      schedulePresetDemoSeed();
       return () => {
         liveSessionController = null;
       };
@@ -3931,6 +4003,7 @@ function bootRuntime(
       memoryRetentionTimer = null;
     }
     try { clearTimeout(outboxReconcileTimer); } catch { /* ignore */ }
+    try { clearTimeout(presetDemoSeedTimer); } catch { /* ignore */ }
     if (delegationTickTimer) {
       clearInterval(delegationTickTimer);
       delegationTickTimer = null;

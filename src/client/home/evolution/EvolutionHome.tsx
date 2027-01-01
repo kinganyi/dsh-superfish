@@ -1,5 +1,5 @@
 /**
- * 「超级肥鱼 · 她的进化」一级页签（`src/client/home/evolution/EvolutionHome.tsx`）。
+ * 「超级肥鱼 · 系统进化」一级页签（`src/client/home/evolution/EvolutionHome.tsx`）。
  *
  * 合并后的唯一审批台：原「成长舞台」与「经验分诊」两个名字不再出现在 UI 中。
  * 主区直接挂 `EvolutionTriageDesk`（经验分诊布局 + 成长舞台独有的新旧对照与职能测试/试用折叠区）；
@@ -14,7 +14,6 @@ import type { DecisionProposalDto } from "../../api.ts";
 import { ProvenanceDrawer } from "../../components/ProvenanceDrawer.tsx";
 import { SfDialog } from "../../components/ui/SfDialog.tsx";
 import { SfInput, SfTextarea } from "../../components/ui/index.ts";
-import { SfPlusIcon } from "../../components/ui/icons.ts";
 import { useSwrSuperfish } from "../../hooks/useSwrSuperfish.ts";
 import type { EvolutionInboxDto } from "../../api.ts";
 import { EvolutionTriageDesk } from "../../pages/evolution/EvolutionTriageDesk.tsx";
@@ -92,7 +91,7 @@ export function EvolutionHome(props: EvolutionHomeProps): ReactElement {
     const ready = res.data?.readyState === "ready";
     setCreateNotice(
       ready
-        ? "已提交经验，已通过预检并进入「她的进化」，等你拍板"
+        ? "已提交经验，已通过预检并进入「系统进化」，等你拍板"
         : "已提交经验，等待整理确认",
     );
     await inboxQuery.refresh();
@@ -100,39 +99,10 @@ export function EvolutionHome(props: EvolutionHomeProps): ReactElement {
 
   return (
     <div className="she-evolution-panel" data-testid="she-evolution-home">
-      <div className="she-subhead">
-        <div className="she-subhead-copy">
-          <strong>她的进化</strong>
-          <span>详细看、逐条批：新旧对照、修订、录入说明与授权都在这一页；测试题与试用登记收在详情底部。</span>
-        </div>
-        <div className="she-subhead-actions">
-          {createNotice ? (
-            <span className="she-subhead-notice" role="status" data-testid="sf-growth-create-notice">
-              {createNotice}
-            </span>
-          ) : null}
-          <button
-            type="button"
-            className="she-btn she-btn-sm"
-            data-testid="sf-growth-open-records"
-            onClick={() => props.onOpenRecords?.()}
-          >
-            成长记录
-          </button>
-          <button
-            type="button"
-            className="she-btn she-btn-sm she-btn-primary"
-            data-testid="sf-growth-new-experience"
-            onClick={openComposer}
-          >
-            <SfPlusIcon size={16} />
-            新建经验
-          </button>
-        </div>
-      </div>
-
       <EvolutionTriageDesk
         isActive={props.isActive}
+        onNewExperience={openComposer}
+        createNotice={createNotice}
         hasOpenOverlay={composeOpen || provTarget !== null}
         onInspectProvenance={(kind, id) => setProvTarget({ kind, id })}
         onOverviewChanged={() => void inboxQuery.refresh()}
@@ -151,16 +121,16 @@ export function EvolutionHome(props: EvolutionHomeProps): ReactElement {
           if (!creating) setComposeOpen(false);
         }}
         title="新建经验"
-        subtitle="写下来的是你的经验判断；提交后先自动检查，通过后进「她的进化」等你拍板。"
-        width={620}
+        width={660}
         layoutKind="editor"
         dismissOnBackdrop={false}
+        panelClassName="sf-evolution sf-exp-compose-panel"
         data-testid="sf-growth-compose-dialog"
         footer={
-          <div className="ev-row">
+          <div className="sf-exp-compose-foot">
             <button
               type="button"
-              className="sf-btn"
+              className="sf-btn sf-btn-ghost"
               disabled={creating}
               onClick={() => {
                 if (!creating) setComposeOpen(false);
@@ -180,60 +150,67 @@ export function EvolutionHome(props: EvolutionHomeProps): ReactElement {
           </div>
         }
       >
-        <div className="ev-stack ev-form compose-form">
-          <strong>经验类型</strong>
-          <div className="ev-row" role="group" aria-label="经验类型">
-            {COMPOSE_KINDS.map((kind) => (
-              <button
-                key={kind.id}
-                type="button"
-                className="sf-chip"
-                data-active={newKind === kind.id}
-                aria-pressed={newKind === kind.id}
+        <div className="sf-evolution">
+          <div className="sf-exp-compose">
+            <div className="sf-exp-compose-group">
+              <span className="sf-exp-compose-label">经验类型</span>
+              <div className="sf-exp-compose-kinds" role="group" aria-label="经验类型">
+                {COMPOSE_KINDS.map((kind) => (
+                  <button
+                    key={kind.id}
+                    type="button"
+                    className="sf-exp-compose-kind"
+                    data-active={newKind === kind.id}
+                    aria-pressed={newKind === kind.id}
+                    disabled={creating}
+                    onClick={() => setNewKind(kind.id)}
+                  >
+                    {kind.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="sf-exp-compose-group">
+              <label className="sf-exp-compose-label" htmlFor="sf-growth-compose-scope-input">适用领域（选填）</label>
+              <SfInput
+                id="sf-growth-compose-scope-input"
+                value={newScope}
+                onChange={(event) => setNewScope(event.target.value)}
+                placeholder="不填则归入通用经验"
                 disabled={creating}
-                onClick={() => setNewKind(kind.id)}
-              >
-                {kind.label}
-              </button>
-            ))}
+                data-testid="sf-growth-compose-scope"
+              />
+            </div>
+            <div className="sf-exp-compose-group">
+              <label className="sf-exp-compose-label" htmlFor="sf-growth-compose-title-input">标题</label>
+              <SfInput
+                id="sf-growth-compose-title-input"
+                value={newTitle}
+                onChange={(event) => setNewTitle(event.target.value)}
+                placeholder="用一句话概括这条经验"
+                disabled={creating}
+                data-testid="sf-growth-compose-title"
+              />
+            </div>
+            <div className="sf-exp-compose-group">
+              <label className="sf-exp-compose-label" htmlFor="sf-growth-compose-body-input">正文</label>
+              <SfTextarea
+                id="sf-growth-compose-body-input"
+                rows={8}
+                maxAutoHeight={360}
+                value={newBody}
+                onChange={(event) => setNewBody(event.target.value)}
+                placeholder="写清适用场景、判断依据与边界。"
+                disabled={creating}
+                data-testid="sf-growth-compose-body"
+              />
+            </div>
+            {createError ? (
+              <p className="ev-warning sf-exp-compose-error" role="alert" data-testid="sf-growth-compose-error">
+                {createError}
+              </p>
+            ) : null}
           </div>
-          <label className="ev-stack">
-            <span>适用领域（选填）</span>
-            <SfInput
-              value={newScope}
-              onChange={(event) => setNewScope(event.target.value)}
-              placeholder="不填则归入通用经验"
-              disabled={creating}
-              data-testid="sf-growth-compose-scope"
-            />
-          </label>
-          <label className="ev-stack">
-            <span>标题</span>
-            <SfInput
-              value={newTitle}
-              onChange={(event) => setNewTitle(event.target.value)}
-              placeholder="用一句话概括这条经验"
-              disabled={creating}
-              data-testid="sf-growth-compose-title"
-            />
-          </label>
-          <label className="ev-stack">
-            <span>正文</span>
-            <SfTextarea
-              rows={5}
-              maxAutoHeight={220}
-              value={newBody}
-              onChange={(event) => setNewBody(event.target.value)}
-              placeholder="写清适用场景、判断依据与边界。"
-              disabled={creating}
-              data-testid="sf-growth-compose-body"
-            />
-          </label>
-          {createError ? (
-            <p className="ev-warning" role="alert" data-testid="sf-growth-compose-error">
-              {createError}
-            </p>
-          ) : null}
         </div>
       </SfDialog>
 

@@ -19,11 +19,12 @@ import type {
   LibraryItem,
 } from "./types.ts";
 
-/** The four original in-space lens names — frozen by contract 08 Q1 (owner decision). */
+/** In-space first-level lenses (owner 2027-01-01: 会话归属 is a first-level tab). */
 export const FIELD_SCENE_TABS: readonly { readonly id: FieldSceneTabId; readonly label: string }[] = [
   { id: "active", label: "正在推进" },
   { id: "works", label: "全部作品" },
   { id: "files", label: "项目资料" },
+  { id: "sessions", label: "会话归属" },
   { id: "settings", label: "项目设置" },
 ];
 
@@ -31,6 +32,7 @@ export const FIELD_SCENE_TAB_LABELS: Readonly<Record<FieldSceneTabId, string>> =
   active: "正在推进",
   works: "全部作品",
   files: "项目资料",
+  sessions: "会话归属",
   settings: "项目设置",
 });
 
@@ -128,7 +130,7 @@ export interface SpaceProgress {
   /** 副口径真实计数（经典口径为完成叶子数/叶子总数，其余为达成数/总数）。 */
   readonly label: string;
   readonly source: "outcomes" | "keyResults" | "classic";
-  /** 主口径的人话标签：已启动工作线加权 / 加权进度（旧后端回退）/ 当前关键成果达成 / 成果定稿。 */
+  /** 主口径的人话标签：分组加权 / 加权进度 / 当前关键成果达成 / 成果定稿。 */
   readonly mainLabel: string;
   /** 副口径说明（与主口径分开标注）。 */
   readonly detail: string;
@@ -247,22 +249,22 @@ export function deriveSpaceProgress(
         pct: null,
         label,
         source: "classic",
-        mainLabel: "已启动工作线加权：尚未启动",
-        detail: `副口径附注：已标记完成叶子 ${label}（主口径尚无已启动线，如实显示尚未启动）`,
-        summary: "已启动工作线加权 · 尚未启动",
+        mainLabel: "分组加权：尚未启动",
+        detail: `副口径：已完成 ${label}（尚未启动分组）`,
+        summary: "分组加权 · 尚未启动",
         ...unstartedProp,
       };
     }
     if (typeof cp.startedFraction === "number" && Number.isFinite(cp.startedFraction)) {
       const f = Math.max(0, Math.min(1, cp.startedFraction));
       const pct = Math.round(f * 100);
-      const mainLabel = `已启动工作线加权 ${pct}%`;
+      const mainLabel = `分组加权 ${pct}%`;
       return {
         pct,
         label,
         source: "classic",
         mainLabel,
-        detail: `副口径附注：已标记完成叶子 ${label}（完成叶子仅作附注；未启动线单列展示，不计入主分母）`,
+        detail: `副口径：已完成 ${label}（未启动分组单列）`,
         summary: `${mainLabel} · 完成叶子 ${label}`,
         ...unstartedProp,
       };
@@ -275,7 +277,7 @@ export function deriveSpaceProgress(
       label,
       source: "classic",
       mainLabel: `加权进度 ${pct}%`,
-      detail: `已标记完成叶子 ${label}（progress=1，仅作副口径；主口径按分组权重加权，含未启动线计入分母）`,
+      detail: `完成进度：已标记完成 ${label}（含未启动分组）`,
       summary: `加权进度 ${pct}% · 完成叶子 ${label}`,
     };
   }

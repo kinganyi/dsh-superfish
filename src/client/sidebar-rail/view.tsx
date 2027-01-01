@@ -1,4 +1,4 @@
-/** SidebarRailView: clean project scope header + GitHub Star entry + four rail tabs on --sf-* live tokens. */
+/** SidebarRailView: clean project scope header + GitHub Star entry + three rail tabs on --sf-* live tokens. */
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { tokensToCssVars } from "../theme.ts";
 import { useResolvedPalette } from "../theme-store.ts";
@@ -10,13 +10,13 @@ import { StarEntry } from "../stage-n1/shell/StarEntry.tsx";
 import { fetchSuperfish, jsonRequestInit } from "../api.ts";
 import type { SidebarRailStore } from "./store-types.ts";
 import type { SidebarRailState } from "./state.ts";
+import { flushRailUiMemory } from "./ui-memory.ts";
 import type { RailSessionOption } from "./client.ts";
 import { MaterialsPane } from "./materials-workbench.tsx";
 import { OutcomesPane } from "./tabs-outcomes.tsx";
 import { NotesPane } from "./notes-pane.tsx";
 import { stateCounts } from "../library-core/view.ts";
 import { useLibraryCoreState } from "../library-core/react.ts";
-import { AgentLinkPanel } from "../agent-link/AgentLinkPanel.tsx";
 
 export interface SidebarRailViewProps {
   store: SidebarRailStore;
@@ -196,7 +196,6 @@ function BindCurrentSessionCard({ store, sessionCandidate, listSessionOptions }:
         {binding && <span role="status" className="sfr-gate-status"><SfLoading label="正在绑定…" variant="compact" /></span>}
         {!binding && !!candidate && projectsLoading && <span role="status" className="sfr-gate-status"><SfLoading label="读取项目中…" variant="compact" /></span>}
       </div>
-      <p className="sfr-gate-hint">将当前打开的会话绑定到一个项目，绑定后即可在这里查看它的资料与成果。</p>
       <div className="sfr-select-wrap">
         <select aria-label="选择要绑定的项目" value={selectedProjectId} disabled={projectsBlocked}
           onChange={event => { setSelectedProjectId(event.target.value); setBindError(null); }}>
@@ -253,7 +252,7 @@ function SessionGate({ store, sessionCandidate, listSessionOptions }: {
     <div className="sfr-card sfr-session-gate" data-testid="rail-session-gate">
       <div className="sfr-gate-hero" aria-hidden="true"><Plate subject="mail" size={124}/></div>
       <h2>这次跟随哪场对话？</h2>
-      <p className="sfr-gate-intro">还没有选择会话。可选择已绑定项目的会话查看，或把当前会话绑定到项目：</p>
+      <p className="sfr-gate-intro">还没有选择会话</p>
       <div className="sfr-gate-option">
         <div className="sfr-gate-option-head">
           <strong>选择已绑定的会话</strong>
@@ -343,8 +342,18 @@ export function SidebarRailView({ store, sessionCandidate, listSessionOptions }:
   const scopeRef = useRef<HTMLButtonElement>(null);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [pendingSwitch, setPendingSwitch] = useState<string | null>(null);
-  const [linkOpen, setLinkOpen] = useState(false);
-  const [modeGuideOpen, setModeGuideOpen] = useState(false);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onFlush = (): void => { flushRailUiMemory(); };
+    window.addEventListener("pagehide", onFlush);
+    if (typeof document !== "undefined") document.addEventListener("visibilitychange", onFlush);
+    return () => {
+      window.removeEventListener("pagehide", onFlush);
+      if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onFlush);
+      flushRailUiMemory();
+    };
+  }, []);
 
   const switchEpoch = useRef(0);
   useEffect(() => {
@@ -371,9 +380,6 @@ export function SidebarRailView({ store, sessionCandidate, listSessionOptions }:
   const pendingMaterials = libCounts?.pending ?? 0;
   const viewingOther = !!sessionCandidate && sessionCandidate !== state.sessionUid && state.context?.hostSessionId !== sessionCandidate;
   const ready = state.sessionUid !== null && state.context !== null;
-  useEffect(() => {
-    if (state.viewTab === 'inbox') store.setViewTab('materials');
-  }, [state.viewTab, store]);
 
   if (!ready) {
     const loadingSession = state.contextLoading || (state.sessionUid !== null && !state.contextError);
@@ -445,45 +451,18 @@ export function SidebarRailView({ store, sessionCandidate, listSessionOptions }:
       )}
       <nav className="sfr-tabs" aria-label="侧栏分段">
         {TABS.map(tab => (
-          <button key={tab.key} type="button" className="sfr-tab" aria-pressed={!linkOpen && state.viewTab === tab.key}
-            onClick={() => { setLinkOpen(false); store.setViewTab(tab.key); }}>
+          <button key={tab.key} type="button" className="sfr-tab" aria-pressed={state.viewTab === tab.key}
+            onClick={() => { store.setViewTab(tab.key); }}>
             <Stamp name={tab.key==="notes" ? "quill" : tab.key==="outcomes" ? "flag" : "archive"} size={19}/><span className="sfr-tab-label">{tab.label}</span>
             {tab.key === "materials" && pendingMaterials > 0 ? <span className="sfr-badge">{pendingMaterials}</span> : null}
           </button>
         ))}
-        <button
-          type="button"
-          className="sfr-tab sfr-tab-mode"
-          aria-pressed={linkOpen}
-          title="设置当前会话的运行方式（本体、默认指挥或程序直传）"
-          onClick={() => setLinkOpen(open => !open)}
-        >会话模式</button>
       </nav>
       {state.actionMessage && <RailNotice key={state.actionMessage} message={state.actionMessage} />}
-      {linkOpen ? (
-        <div
-          className="sfr-mode-body"
-          data-testid="rail-mode-body"
-          data-guide-open={modeGuideOpen ? "true" : "false"}
-        >
-          <div className="sfr-mode-guide-bar">
-            <button
-              type="button"
-              className="sfr-mode-guide-toggle"
-              aria-expanded={modeGuideOpen}
-              onClick={() => setModeGuideOpen(open => !open)}
-            ><span>{modeGuideOpen ? "收起核验说明" : "核验说明"}</span><ChevronDownIcon size={14} rotated={modeGuideOpen} /></button>
-          </div>
-          <AgentLinkPanel key={state.sessionUid} sessionUid={state.sessionUid} />
-        </div>
-      ) : (
-        <>
-          {(state.viewTab !== "notes" && state.viewTab !== "outcomes") && <MaterialsPane store={store} state={state} viewingOther={viewingOther} />}
-          {state.viewTab === "notes" && <NotesPane key={state.sessionUid} quick={drafts.get(state.sessionUid!) ?? ""}
-            setQuick={putDraft} busy={savingQuick} setBusy={setSavingQuick} store={store} state={state} />}
-          {state.viewTab === "outcomes" && <OutcomesPane store={store} state={state} />}
-        </>
-      )}
+      {state.viewTab === "materials" && <MaterialsPane key={state.context?.projectId ?? state.sessionUid ?? "none"} store={store} state={state} viewingOther={viewingOther} />}
+      {state.viewTab === "notes" && <NotesPane key={state.sessionUid} quick={drafts.get(state.sessionUid!) ?? ""}
+        setQuick={putDraft} busy={savingQuick} setBusy={setSavingQuick} store={store} state={state} />}
+      {state.viewTab === "outcomes" && <OutcomesPane store={store} state={state} />}
     </section>
   );
 }

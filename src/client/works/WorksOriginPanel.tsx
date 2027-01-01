@@ -12,7 +12,6 @@ import type { ReactElement } from 'react';
 import {
   SfChatIcon,
   SfFileIcon,
-  SfInfoIcon,
   SfRefreshIcon,
 } from '../components/ui/icons.ts';
 import { WorksButton, ICON_PROPS, ICON_STYLE } from './worksUi.tsx';
@@ -88,9 +87,6 @@ function VersionTimeline(props: {
     .sort((a, b) => (a.ordinal ?? 0) - (b.ordinal ?? 0));
   return (
     <div className="sfw-origin-pane" data-testid="sfw-origin-versions">
-      <p className="sfw-origin-lead">
-        这件作品一共交过 {ordered.length} 个版本，按先后顺序列出；点一个版本就能原地查看它的说明和画面。
-      </p>
       <ol className="sfw-origin-timeline" data-testid="sfw-origin-timeline">
         {ordered.map((version) => {
           const current = version.deliveryId === activeDeliveryId;
@@ -190,7 +186,7 @@ export function WorksOriginPanel(props: WorksOriginPanelProps): ReactElement {
         </div>
         {viewPhase === 'loading' || viewPhase === 'idle' ? (
           <p className="sfw-origin-note" data-testid="sfw-origin-summary-loading">
-            正在读取这一版的说明…
+            加载中…
           </p>
         ) : viewPhase === 'error' ? (
           <div className="sfw-origin-error" role="alert" data-testid="sfw-origin-summary-error">
@@ -208,7 +204,7 @@ export function WorksOriginPanel(props: WorksOriginPanelProps): ReactElement {
         ) : (
           <>
             <p className="sfw-origin-note" data-testid="sfw-origin-summary-note">
-              {summary || '这一版没有填写交付说明。'}
+              {summary || '暂无交付说明'}
             </p>
             <p className="sfw-origin-byline">
               {activeView?.byBotName ? `提交者：${activeView.byBotName}` : '提交者未记录'}
@@ -234,7 +230,7 @@ export function WorksOriginPanel(props: WorksOriginPanelProps): ReactElement {
         </div>
         {outcomeState === undefined || outcomeState.phase === 'loading' ? (
           <p className="sfw-origin-note" data-testid="sfw-origin-outcomes-loading">
-            正在翻找这项成果的往来记录…
+            加载中…
           </p>
         ) : outcomeState.phase === 'error' ? (
           <div className="sfw-origin-error" role="alert" data-testid="sfw-origin-outcomes-error">
@@ -267,11 +263,11 @@ export function WorksOriginPanel(props: WorksOriginPanelProps): ReactElement {
         ) : specText ? (
           <blockquote className="sfw-origin-quote" data-testid="sfw-origin-spec-quote">
             <p className="sfw-origin-quote-text">{specText}</p>
-            <p className="sfw-origin-quote-meta">这项成果的原始需求 · 来自成果记录</p>
+            <p className="sfw-origin-quote-meta">原始需求</p>
           </blockquote>
         ) : (
           <p className="sfw-origin-note" data-testid="sfw-origin-no-quotes">
-            这项成果还没有留下要求或追问的原话记录。
+            还没有留下要求或追问的原话记录。
           </p>
         )}
       </section>
@@ -280,38 +276,30 @@ export function WorksOriginPanel(props: WorksOriginPanelProps): ReactElement {
         <h3 className="sfw-origin-section-title">来源会话</h3>
         {activeView?.bySessionUid ? (
           openSession ? (
-            <div className="sfw-origin-session-row">
-              <WorksButton
-                variant="secondary"
-                size="sm"
-                icon={<SfChatIcon {...ICON_PROPS} />}
-                onClick={() => openSession(activeView.bySessionUid!)}
-                testId="sfw-origin-open-session"
-              >
-                打开来源会话查看当时对话
-              </WorksButton>
-              <span className="sfw-origin-byline">会打开产生这一版的真实会话。</span>
-            </div>
+            <WorksButton
+              variant="secondary"
+              size="sm"
+              icon={<SfChatIcon {...ICON_PROPS} />}
+              onClick={() => openSession(activeView.bySessionUid!)}
+              testId="sfw-origin-open-session"
+            >
+              打开来源会话
+            </WorksButton>
           ) : (
             <p className="sfw-origin-note" data-testid="sfw-origin-session-unavailable">
-              这一版记录了来源会话，但当前入口没有连接会话打开能力。
+              当前入口没有连接会话打开能力
             </p>
           )
         ) : (
           <p className="sfw-origin-note" data-testid="sfw-origin-session-none">
             {viewPhase === 'ready'
-              ? '这一版没有记录来源会话。'
+              ? '未记录来源会话'
               : viewPhase === 'error'
                 ? '这一版的说明没有读取成功，暂时无法确认来源会话；请先重试上面的读取。'
-                : '这一版的来源会话要等说明读取完成后才能确认。'}
+                : '加载中…'}
           </p>
         )}
       </section>
-
-      <p className="sfw-origin-footnote">
-        <SfInfoIcon {...ICON_PROPS} />
-        <span>上面的话来自这项成果的真实往来记录；没有原文时只如实说明，不补写引语。</span>
-      </p>
     </div>
   );
 }

@@ -19,6 +19,7 @@ import { SuperfishBrandMark } from "../../components/Icons.tsx";
 import { Feedback, useFeedback } from "../../components/Feedback.tsx";
 import { SfButton } from "../../components/ui/SfButton.tsx";
 import { SfDialog } from "../../components/ui/SfDialog.tsx";
+import { HelpTip } from "../../components/ui/HelpTip.tsx";
 import { tokensToCssVars } from "../../theme.ts";
 import { useResolvedPalette } from "../../theme-store.ts";
 import { useSuperfishNavigator } from "../../platform/navigator.ts";
@@ -193,15 +194,6 @@ function ClockIcon(): ReactElement {
   return (
     <svg width={18} height={18} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
       <circle cx="12" cy="12" r="8.5" /><path d="M12 7.5V12l3 2" />
-    </svg>
-  );
-}
-
-function HideEyeIcon(): ReactElement {
-  return (
-    <svg width={18} height={18} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-      <path d="M9.5 5.3A10.5 10.5 0 0 1 12 5c6.5 0 10 7 10 7a18 18 0 0 1-3.1 4.2M6.5 6.7C3.6 8.6 2 12 2 12s3.5 7 10 7c1.8 0 3.4-.4 4.8-1.1" />
-      <path d="M3 3l18 18" />
     </svg>
   );
 }
@@ -531,7 +523,7 @@ export function CompanionOrb(props: CompanionOrbProps): ReactElement | null {
       if (mountedRef.current) {
         setMessages((prev) => [
           ...prev,
-          { id: nextLocalId("comp-err"), role: "assistant", text: "这条随身消息暂时没有送到服务端，稍后再发一次即可。" },
+          { id: nextLocalId("comp-err"), role: "assistant", text: "发送失败，请重试。" },
         ]);
       }
     } finally {
@@ -579,21 +571,29 @@ export function CompanionOrb(props: CompanionOrbProps): ReactElement | null {
     width: 48,
     height: 48,
   };
+  const bubbleViewportSize = {
+    width: Math.max(1, Math.min(360, viewportSize.width - 16)),
+    height: Math.max(1, Math.min(480, viewportSize.height - 16)),
+  };
   const bubblePlacement = fixed
-    ? computeBubbleSafePlacement(ballViewportRect, viewportSize, { width: 360, height: 480 }, 8)
+    ? computeBubbleSafePlacement(ballViewportRect, viewportSize, bubbleViewportSize, 8)
     : null;
+  const bubbleSizeStyle: CSSProperties = {
+    width: "min(360px, calc(100vw - 16px))",
+    height: "min(480px, calc(100dvh - 16px))",
+    maxHeight: "calc(100dvh - 16px)",
+    maxWidth: "calc(100vw - 16px)",
+    pointerEvents: "auto",
+  };
   const bubbleStyle: CSSProperties = bubblePlacement
     ? {
-        width: 360,
-        height: 480,
-        pointerEvents: "auto",
+        ...bubbleSizeStyle,
         position: "absolute",
         left: Math.round((bubblePlacement.left - ballViewportRect.left) * 100) / 100,
         top: Math.round((bubblePlacement.top - ballViewportRect.top) * 100) / 100,
-        maxWidth: "calc(100vw - 16px)",
         transformOrigin: bubblePlacement.placement === "above" ? "bottom right" : "top right",
       }
-    : { width: 360, height: 480, pointerEvents: "auto" };
+    : bubbleSizeStyle;
 
   const onOrbPointerDown = (e: ReactPointerEvent<HTMLButtonElement>): void => {
     if (containerMode !== "fixed" || e.button !== 0) return;
@@ -656,7 +656,6 @@ export function CompanionOrb(props: CompanionOrbProps): ReactElement | null {
                 <span className="sf-orb-ava" aria-hidden="true"><SuperfishBrandMark size={28} /></span>
                 <div className="sf-orb-title-wrap">
                   <span className="sf-orb-bubble-title">超级肥鱼 · 随身</span>
-                  <span className="sf-orb-sub"><span className="sf-orb-live-dot" aria-hidden="true" />随身在线</span>
                 </div>
               </div>
               <div className="sf-orb-head-btns">
@@ -672,16 +671,6 @@ export function CompanionOrb(props: CompanionOrbProps): ReactElement | null {
                   }}
                 >
                   <ClockIcon />
-                </button>
-                <button
-                  type="button"
-                  className="sf-btn sf-btn-ghost sf-btn-sm sf-orb-icon-btn"
-                  aria-label="隐藏随身球"
-                  title="隐藏随身球（可在设置中重新开启）"
-                  data-testid="companion-bubble-hide"
-                  onClick={hideOrb}
-                >
-                  <HideEyeIcon />
                 </button>
                 <button
                   type="button"
@@ -702,7 +691,8 @@ export function CompanionOrb(props: CompanionOrbProps): ReactElement | null {
               {messages.length === 0 ? (
                 <div className="sf-orb-empty">
                   <span className="sf-orb-empty-badge" aria-hidden="true"><SuperfishBrandMark size={30} /></span>
-                  <p>随手问我项目里的事，我会带着来源回答；这里聊的内容不会刷进主页长对话。</p>
+                  <p>问项目里的事，回答带来源。</p>
+                  <HelpTip text="随身短聊不写入主页长对话。" label="随身短聊说明" />
                 </div>
               ) : null}
               {messages.map((m) => (
@@ -715,7 +705,7 @@ export function CompanionOrb(props: CompanionOrbProps): ReactElement | null {
                   type="text"
                   className="sf-orb-input"
                   aria-label="随身短聊输入框"
-                  placeholder="问点项目上的事…"
+                  placeholder="问项目里的事"
                   data-testid="companion-bubble-input"
                   value={draft}
                   onChange={(e) => setDraft(e.target.value)}
@@ -757,7 +747,7 @@ export function CompanionOrb(props: CompanionOrbProps): ReactElement | null {
             type="button"
             className="sf-orb-hide"
             aria-label="隐藏随身球"
-            title="隐藏随身球（可在设置中重新开启）"
+            title="隐藏随身球"
             data-testid="companion-orb-hide"
             onClick={hideOrb}
           >
@@ -811,7 +801,7 @@ export function CompanionOrb(props: CompanionOrbProps): ReactElement | null {
                   void mergeToMain();
                 }}
               >
-                搬到主页聊
+                并入主页对话
               </SfButton>
               {mergeNotice ? (
                 <Feedback key={mergeNotice.id} tone="ok" message={mergeNotice.message} onDismiss={() => setMergeNotice(null)} />
@@ -833,7 +823,7 @@ export function CompanionOrb(props: CompanionOrbProps): ReactElement | null {
               type="search"
               className="sf-input sf-orb-history-search"
               aria-label="搜索随身聊天记录"
-              placeholder="输入关键字搜索随身对话"
+              placeholder="搜索随身对话"
               data-testid="portable-history-search"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
@@ -854,24 +844,30 @@ export function CompanionOrb(props: CompanionOrbProps): ReactElement | null {
             </div>
 
             <div className="sf-orb-history-settings">
-              <label className="sf-switch-row sf-orb-switch-row">
-                <input
-                  type="checkbox"
-                  data-testid="companion-setting-keep-main-clean"
-                  checked={settings.keepMainChatClean}
-                  onChange={(e) => updateSetting("keepMainChatClean", e.target.checked)}
-                />
-                <span>主页对话保持干净（不把随身闲聊刷进主页长对话）</span>
-              </label>
-              <label className="sf-switch-row sf-orb-switch-row">
-                <input
-                  type="checkbox"
-                  data-testid="companion-setting-record-memory"
-                  checked={settings.recordToMemory}
-                  onChange={(e) => updateSetting("recordToMemory", e.target.checked)}
-                />
-                <span>随身对话也完整记入她的记忆与记录可查</span>
-              </label>
+              <div className="sf-orb-setting-row">
+                <label className="sf-switch-row sf-orb-switch-row">
+                  <input
+                    type="checkbox"
+                    data-testid="companion-setting-keep-main-clean"
+                    checked={settings.keepMainChatClean}
+                    onChange={(e) => updateSetting("keepMainChatClean", e.target.checked)}
+                  />
+                  <span>不写入主页对话</span>
+                </label>
+                <HelpTip text="开启后随身短聊不写入主页长对话。" label="不写入主页对话说明" />
+              </div>
+              <div className="sf-orb-setting-row">
+                <label className="sf-switch-row sf-orb-switch-row">
+                  <input
+                    type="checkbox"
+                    data-testid="companion-setting-record-memory"
+                    checked={settings.recordToMemory}
+                    onChange={(e) => updateSetting("recordToMemory", e.target.checked)}
+                  />
+                  <span>记入她的记忆</span>
+                </label>
+                <HelpTip text="开启后随身短聊会记入她的记忆，可在记录中查看。" label="记入她的记忆说明" />
+              </div>
             </div>
           </div>
         </SfDialog>
@@ -932,7 +928,7 @@ export function SelfSideTabView(props: SelfSideTabViewProps): ReactElement {
         setItems((prev) => [...prev, { id: nextLocalId("tab-a"), role: "assistant", text: answer, source: normalizeSource(res?.source) }]);
       }
     } catch {
-      setItems((prev) => [...prev, { id: nextLocalId("tab-err"), role: "assistant", text: "这条随身消息暂时没有送到服务端，稍后再发一次即可。" }]);
+      setItems((prev) => [...prev, { id: nextLocalId("tab-err"), role: "assistant", text: "发送失败，请重试。" }]);
     } finally {
       setBusy(false);
     }
@@ -954,10 +950,7 @@ export function SelfSideTabView(props: SelfSideTabViewProps): ReactElement {
       <div className="sf-self-tab-head">
         <div className="sf-self-tab-id">
           <span className="sf-self-tab-ava" aria-hidden="true"><SuperfishBrandMark size={28} /></span>
-          <div>
-            <div className="sf-self-tab-name">超级肥鱼</div>
-            <div className="sf-self-tab-sub">同一个她 · 右栏窗口</div>
-          </div>
+          <div className="sf-self-tab-name">超级肥鱼</div>
         </div>
         {props.onOpenHome ? (
           <SfButton
@@ -974,7 +967,7 @@ export function SelfSideTabView(props: SelfSideTabViewProps): ReactElement {
         {items.length === 0 ? (
           <div className="sf-orb-empty">
             <span className="sf-orb-empty-badge" aria-hidden="true"><SuperfishBrandMark size={30} /></span>
-            <p>想问她什么都可以，这里和随身球是同一份随身对话。</p>
+            <p>和随身球共用同一份对话。</p>
           </div>
         ) : null}
         {items.map((m) => <OrbMessageRow key={m.id} msg={m} onSourceClick={handleSourceClick} />)}
@@ -983,7 +976,7 @@ export function SelfSideTabView(props: SelfSideTabViewProps): ReactElement {
         <input
           className="sf-input sf-self-tab-input"
           aria-label="右栏随身短聊输入"
-          placeholder="和她简单说两句…"
+          placeholder="问项目里的事"
           value={draft}
           onChange={(e) => setDraft(e.target.value)}
           onKeyDown={(e) => {

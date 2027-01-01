@@ -32,7 +32,6 @@ import {
 } from "./route-helpers.ts";
 import { tryHandleLibraryRoutes } from "./routes/library-routes.ts";
 import { tryHandleHomeRoutes } from "./routes/home-routes.ts";
-import { tryHandleSelfDailySessionRoutes } from "./routes/self-daily-session-routes.ts";
 import { tryHandleCompanionSelfRoutes } from "./routes/companion-self-routes.ts";
 import { tryHandleCompanionCoreMemoryRoutes } from "./routes/companion-core-memory-routes.ts";
 import { tryHandleCompanionThreadSummaryRoutes } from "./routes/companion-thread-summary-routes.ts";
@@ -274,7 +273,6 @@ const DOMAIN_ROUTES: readonly DomainRouteHandler[] = [
   tryHandleCompanionSessionOpenRoutes,
   tryHandleCompanionChangesRoutes,
   tryHandleCompanionAutonomyRoutes,
-  tryHandleSelfDailySessionRoutes,
   tryHandleHomeRoutes,
   tryHandleGovernanceRoute,
   tryHandleProjectsKrRoutes,

@@ -1,10 +1,9 @@
 /**
  * `<ProjectIntakeDialog>` — onboarding phase 1 project intake.
  *
- * Landing screen lists real DSH workspaces/sessions read-only. Only an explicit
- * click on 「创建项目」 starts guide-session preparation, reading selected real
- * content and drafting. Closing the dialog never cancels background work; the
- * request state lives in a module store so reopening restores draft or result.
+ * Selection is a single workspace directory (official picker -> opaque handle) or one existing
+ * DSH workspace. Landing performs read-only GETs only; explicit 「创建项目」 runs `/analyze`, and
+ * progress comes from `/progress` polling (SfLoading scenes ai / ingest / works), never fake stages.
  */
 import {
   useCallback,
@@ -17,15 +16,19 @@ import {
 } from "react";
 import { SfButton } from "../../components/ui/SfButton.tsx";
 import { SfDialog } from "../../components/ui/SfDialog.tsx";
+import { SfSelect } from "../../components/ui/SfSelect.tsx";
+import { SfLoading } from "../../components/SfLoading.tsx";
 import { useSuperfishNavigator } from "../../platform/navigator.ts";
 import type {
   IntakeAnalysisResult,
   IntakeCatalog,
   IntakeCommitResult,
+  IntakeDirectoryStatusView,
   IntakeDraftSession,
   IntakeLatestView,
-  IntakeStageState,
-  IntakeStageView,
+  IntakePickDirectoryResponse,
+  IntakeProgressResponse,
+  IntakeProgressView,
 } from "./types.ts";
 import { PROJECT_INTAKE_CSS } from "./styles.ts";
 
@@ -38,6 +41,9 @@ export interface ProjectIntakeDialogProps {
 }
 
 const DEFAULT_API_BASE = "/superfish/api";
+const PROGRESS_POLL_MS = 500;
+const PARTNER_SCOPE_TIP = "只用已挂载已发布职能的既有伙伴；不新建伙伴、不改职能正文，岗位创建后确认。";
+const EMPTY_SESSIONS_HINT = "该目录暂无已记录的对话会话，将按工作区目录创建项目";
 
 function resolveIntakeBase(apiBase?: string): string {
   const raw = (apiBase ?? "").trim();
@@ -104,11 +110,20 @@ interface DraftEdit {
   bots: Record<string, string>;
 }
 
+interface WorkspaceSelection {
+  /** Opaque host grant handle — never a path. */
+  directoryHandle: string | null;
+  /** Safe directory basename shown for display. */
+  directoryName: string;
+  workspaceId: string | null;
+  directoryInfo: IntakeDirectoryStatusView | null;
+  directoryInfoLoading: boolean;
+}
+
 interface IntakeUiState {
   phase: Phase;
-  selection: { workspaceIds: string[]; sessionIds: string[] };
+  selection: WorkspaceSelection;
   clientRequestId: string | null;
-  /** Whether the read-only `/latest` recovery lookup already ran for this store. */
   latestChecked: boolean;
   catalog: IntakeCatalog | null;
   catalogLoading: boolean;
@@ -116,8 +131,9 @@ interface IntakeUiState {
   analysis: IntakeAnalysisResult | null;
   draftEdit: DraftEdit | null;
   result: IntakeCommitResult | null;
+  progress: IntakeProgressView | null;
+  pickingDirectory: boolean;
   error: { message: string; code?: string } | null;
-  notice: string | null;
 }
 
 interface StoreEntry {
@@ -129,10 +145,20 @@ const stores = new Map<string, StoreEntry>();
 const catalogPending = new Map<string, Promise<void>>();
 const latestPending = new Map<string, Promise<void>>();
 
+function emptySelection(): WorkspaceSelection {
+  return {
+    directoryHandle: null,
+    directoryName: "",
+    workspaceId: null,
+    directoryInfo: null,
+    directoryInfoLoading: false,
+  };
+}
+
 function initialState(): IntakeUiState {
   return {
     phase: "landing",
-    selection: { workspaceIds: [], sessionIds: [] },
+    selection: emptySelection(),
     clientRequestId: null,
     latestChecked: false,
     catalog: null,
@@ -141,8 +167,9 @@ function initialState(): IntakeUiState {
     analysis: null,
     draftEdit: null,
     result: null,
+    progress: null,
+    pickingDirectory: false,
     error: null,
-    notice: null,
   };
 }
 
@@ -157,7 +184,9 @@ function storeFor(base: string): StoreEntry {
 
 function patchStore(base: string, updater: (state: IntakeUiState) => Partial<IntakeUiState>): void {
   const entry = storeFor(base);
-  entry.state = { ...entry.state, ...updater(entry.state) };
+  const patch = updater(entry.state);
+  if (!patch || Object.keys(patch).length === 0) return;
+  entry.state = { ...entry.state, ...patch };
   for (const listener of [...entry.listeners]) {
     try { listener(); } catch { /* a listener must never break state propagation */ }
   }
@@ -204,10 +233,36 @@ function loadCatalog(base: string): Promise<void> {
   return run;
 }
 
-/**
- * Read-only recovery of the last persisted draft/result (`GET /latest`).
- * Never starts analyze/commit/model work; only applies while the store is still on a clean landing.
- */
+function loadDirectoryStatus(base: string, handle: string): Promise<void> {
+  patchStore(base, (current) => {
+    if (current.selection.directoryHandle !== handle) return {};
+    return { selection: { ...current.selection, directoryInfoLoading: true } };
+  });
+  return (async () => {
+    try {
+      const data = await apiRequest<IntakeDirectoryStatusView>(
+        base,
+        `/directory/status?handle=${encodeURIComponent(handle)}`,
+        "GET",
+      );
+      patchStore(base, (current) => {
+        if (current.phase !== "landing" || current.selection.directoryHandle !== handle) return {};
+        return {
+          selection: { ...current.selection, directoryInfo: data, directoryInfoLoading: false },
+        };
+      });
+    } catch (error) {
+      patchStore(base, (current) => {
+        if (current.phase !== "landing" || current.selection.directoryHandle !== handle) return {};
+        return {
+          selection: { ...current.selection, directoryInfo: null, directoryInfoLoading: false },
+          error: { message: errorMessage(error), code: errorCode(error) },
+        };
+      });
+    }
+  })();
+}
+
 function loadLatest(base: string): Promise<void> {
   const pending = latestPending.get(base);
   if (pending) return pending;
@@ -216,15 +271,49 @@ function loadLatest(base: string): Promise<void> {
       const data = await apiRequest<IntakeLatestView>(base, "/latest", "GET");
       const latest = data?.latest ?? null;
       patchStore(base, (current) => {
-        if (!latest || !latest.analysis) return { latestChecked: true };
+        if (!latest) return { latestChecked: true };
         if (current.phase !== "landing" || current.analysis || current.result || current.clientRequestId) {
           return { latestChecked: true };
         }
+        if (latest.status === "analyzing") {
+          if (latest.progress?.state === "failed") return { latestChecked: true };
+          return {
+            latestChecked: true,
+            phase: "analyzing",
+            clientRequestId: latest.clientRequestId,
+            progress: latest.progress ?? null,
+            analysis: null,
+            draftEdit: null,
+            result: null,
+            error: null,
+          };
+        }
         const analysis = latest.analysis;
-        const restoredSelection = {
-          workspaceIds: [...(analysis.draft.selectedWorkspaceIds ?? [])],
-          sessionIds: [...(analysis.draft.selectedSessionIds ?? [])],
+        if (!analysis) return { latestChecked: true };
+        if (latest.status === "committing" && latest.progress?.state !== "failed") {
+          return {
+            latestChecked: true,
+            phase: "committing",
+            clientRequestId: latest.clientRequestId,
+            progress: latest.progress ?? null,
+            analysis,
+            draftEdit: draftEditFrom(analysis),
+            result: latest.result ?? null,
+            error: null,
+          };
+        }
+        const guideWorkspaceId = analysis.guide?.workspaceId ?? null;
+        const firstWorkspaceId = (analysis.draft.selectedWorkspaceIds ?? [])
+          .find((id) => id && id !== guideWorkspaceId) ?? null;
+        const restoredSelection: WorkspaceSelection = {
+          ...emptySelection(),
+          workspaceId: firstWorkspaceId,
+          directoryName: analysis.draft.sourceDirectoryName ?? "",
         };
+        const progress = latest.progress ?? null;
+        const failedProgressError = progress?.state === "failed"
+          ? { message: progress.label || "上次提交未完成，可继续确认创建。", code: "COMMIT_FAILED" }
+          : null;
         if (latest.result) {
           return {
             latestChecked: true,
@@ -234,24 +323,21 @@ function loadLatest(base: string): Promise<void> {
             analysis,
             draftEdit: draftEditFrom(analysis),
             result: latest.result,
-            error: null,
-            notice: null,
+            progress,
+            error: failedProgressError,
           };
         }
-        if (latest.status === "draft") {
-          return {
-            latestChecked: true,
-            phase: "draft",
-            clientRequestId: latest.clientRequestId,
-            selection: restoredSelection,
-            analysis,
-            draftEdit: draftEditFrom(analysis),
-            result: null,
-            error: null,
-            notice: null,
-          };
-        }
-        return { latestChecked: true };
+        return {
+          latestChecked: true,
+          phase: "draft",
+          clientRequestId: latest.clientRequestId,
+          selection: restoredSelection,
+          analysis,
+          draftEdit: draftEditFrom(analysis),
+          result: null,
+          progress,
+          error: failedProgressError,
+        };
       });
     } catch {
       patchStore(base, () => ({ latestChecked: true }));
@@ -263,14 +349,115 @@ function loadLatest(base: string): Promise<void> {
   return run;
 }
 
+async function pickDirectory(base: string): Promise<void> {
+  const state = storeFor(base).state;
+  if (state.phase !== "landing" || state.pickingDirectory) return;
+  patchStore(base, () => ({ pickingDirectory: true, error: null }));
+  try {
+    const data = await apiRequest<IntakePickDirectoryResponse>(base, "/directory/pick", "POST", {});
+    if (data && data.cancelled === true) {
+      patchStore(base, () => ({ pickingDirectory: false }));
+      return;
+    }
+    const handle = typeof data?.handle === "string" ? data.handle.trim() : "";
+    const name = typeof data?.name === "string" ? data.name.trim() : "";
+    if (!handle || !name) {
+      patchStore(base, () => ({
+        pickingDirectory: false,
+        error: { message: "目录选择未返回有效结果，请重试。", code: "DIRECTORY_PICK_FAILED" },
+      }));
+      return;
+    }
+    patchStore(base, (current) => {
+      if (current.phase !== "landing") return { pickingDirectory: false };
+      return {
+        pickingDirectory: false,
+        selection: {
+          ...emptySelection(),
+          directoryHandle: handle,
+          directoryName: name,
+          directoryInfoLoading: true,
+        },
+        clientRequestId: null,
+        error: null,
+      };
+    });
+    void loadDirectoryStatus(base, handle);
+  } catch (error) {
+    patchStore(base, () => ({
+      pickingDirectory: false,
+      error: { message: errorMessage(error), code: errorCode(error) },
+    }));
+  }
+}
+
+function selectExistingWorkspace(base: string, workspaceId: string): void {
+  const state = storeFor(base).state;
+  if (state.phase !== "landing") return;
+  patchStore(base, () => ({
+    selection: { ...emptySelection(), workspaceId: workspaceId || null },
+    clientRequestId: null,
+    error: null,
+  }));
+}
+
+function applyProgressSnapshot(base: string, requestId: string, data: IntakeProgressResponse): void {
+  patchStore(base, (current) => {
+    if (current.clientRequestId !== requestId) return {};
+    if (current.phase !== "analyzing" && current.phase !== "committing") return {};
+    const incoming = data.progress ?? current.progress;
+    let progress = incoming;
+    if (incoming && current.progress
+      && typeof incoming.percent === "number" && typeof current.progress.percent === "number") {
+      progress = { ...incoming, percent: Math.max(current.progress.percent, incoming.percent) };
+    }
+
+    if (progress?.state === "failed") {
+      if (current.phase === "analyzing") {
+        return {
+          phase: "landing",
+          progress: null,
+          error: { message: progress.label || "归纳未完成，请重试。", code: "ANALYZE_FAILED" },
+        };
+      }
+      const fallbackAnalysis = current.analysis ?? data.analysis ?? null;
+      return {
+        phase: fallbackAnalysis ? "draft" : "landing",
+        analysis: fallbackAnalysis,
+        draftEdit: current.draftEdit ?? (fallbackAnalysis ? draftEditFrom(fallbackAnalysis) : null),
+        progress: null,
+        error: { message: progress.label || "创建未完成，请重试。", code: "COMMIT_FAILED" },
+      };
+    }
+
+    if (current.phase === "analyzing" && data.analysisReady && data.analysis) {
+      return {
+        phase: "draft",
+        analysis: data.analysis,
+        draftEdit: draftEditFrom(data.analysis),
+        progress: null,
+        error: null,
+      };
+    }
+    if (current.phase === "committing" && data.resultReady && data.result) {
+      return {
+        phase: "result",
+        result: data.result,
+        progress: null,
+        error: null,
+      };
+    }
+    return { progress };
+  });
+}
+
 function startAnalyze(base: string): void {
   const state = storeFor(base).state;
   if (state.phase !== "landing") return;
-  const { workspaceIds, sessionIds } = state.selection;
-  if (workspaceIds.length === 0 && sessionIds.length === 0) {
+  const { directoryHandle, workspaceId } = state.selection;
+  if (!directoryHandle && !workspaceId) {
     patchStore(base, () => ({
-      error: { message: "请先选择至少一个工作区或会话。", code: "NO_SESSION_SELECTED" },
-      notice: null,
+      error: { message: "请先选择一个工作区目录。", code: "NO_SESSION_SELECTED" },
     }));
     return;
   }
@@ -281,29 +468,34 @@ function startAnalyze(base: string): void {
     analysis: null,
     draftEdit: null,
     result: null,
+    progress: null,
     error: null,
-    notice: "正在读取所选会话并生成草案，可关闭窗口，完成后重开会保留结果。",
   }));
+  const body: Record<string, unknown> = directoryHandle
+    ? { clientRequestId: requestId, directoryName: directoryHandle }
+    : { clientRequestId: requestId, workspaceId };
   void (async () => {
     try {
-      const data = await apiRequest<IntakeAnalysisResult>(base, "/analyze", "POST", {
-        clientRequestId: requestId,
-        workspaceIds,
-        sessionIds,
+      const data = await apiRequest<IntakeAnalysisResult>(base, "/analyze", "POST", body);
+      patchStore(base, (current) => {
+        if (current.phase !== "analyzing" || current.clientRequestId !== requestId) return {};
+        return {
+          phase: "draft",
+          analysis: data,
+          draftEdit: draftEditFrom(data),
+          progress: null,
+          error: null,
+        };
       });
-      patchStore(base, () => ({
-        phase: "draft",
-        analysis: data,
-        draftEdit: draftEditFrom(data),
-        error: null,
-        notice: null,
-      }));
     } catch (error) {
-      patchStore(base, () => ({
-        phase: "landing",
-        error: { message: errorMessage(error), code: errorCode(error) },
-        notice: null,
-      }));
+      patchStore(base, (current) => {
+        if (current.phase !== "analyzing" || current.clientRequestId !== requestId) return {};
+        return {
+          phase: "landing",
+          progress: null,
+          error: { message: errorMessage(error), code: errorCode(error) },
+        };
+      });
     }
   })();
 }
@@ -328,50 +520,57 @@ function startCommit(base: string): void {
   const state = storeFor(base).state;
   if (state.phase === "committing" || state.phase === "analyzing") return;
   if (!state.clientRequestId || !state.analysis) {
-    patchStore(base, () => ({ error: { message: "请先完成项目归纳草案。", code: "ANALYSIS_REQUIRED" }, notice: null }));
+    patchStore(base, () => ({ error: { message: "请先完成项目归纳草案。", code: "ANALYSIS_REQUIRED" } }));
     return;
   }
+  const requestId = state.clientRequestId;
   const continuingPartial = state.phase === "result"
     && state.result?.status === "partial"
     && state.result.failedSessionCount > 0;
   let body: Record<string, unknown>;
   if (continuingPartial) {
-    body = { clientRequestId: state.clientRequestId };
+    body = { clientRequestId: requestId };
   } else {
     const payload = buildDraftPayload(state);
     if (!payload) {
-      patchStore(base, () => ({ error: { message: "草案内容尚未准备好。", code: "DRAFT_INVALID" }, notice: null }));
+      patchStore(base, () => ({ error: { message: "草案内容尚未准备好。", code: "DRAFT_INVALID" } }));
       return;
     }
     if (!payload.name) {
-      patchStore(base, () => ({ error: { message: "请填写项目名称。", code: "INVALID_PROJECT_NAME" }, notice: null }));
+      patchStore(base, () => ({ error: { message: "请填写项目名称。", code: "INVALID_PROJECT_NAME" } }));
       return;
     }
-    if (payload.selectedSessionIds.length === 0) {
-      patchStore(base, () => ({ error: { message: "请至少保留一个会话。", code: "NO_SESSION_SELECTED" }, notice: null }));
+    const allowEmptySessions = state.analysis.draft.sourceKind === "directory"
+      || state.analysis.draft.sourceKind === "workspace"
+      || state.analysis.draft.sessions.length === 0;
+    if (!allowEmptySessions && payload.selectedSessionIds.length === 0) {
+      patchStore(base, () => ({ error: { message: "请至少保留一个会话。", code: "NO_SESSION_SELECTED" } }));
       return;
     }
     if (payload.selectedSessionIds.some((sid) => !payload.sessionBots[sid])) {
-      patchStore(base, () => ({ error: { message: "请为每个选中的会话选择负责伙伴。", code: "BOT_REQUIRED" }, notice: null }));
+      patchStore(base, () => ({ error: { message: "请为每个选中的会话选择负责伙伴。", code: "BOT_REQUIRED" } }));
       return;
     }
-    body = { clientRequestId: state.clientRequestId, draft: payload };
+    body = { clientRequestId: requestId, draft: payload };
   }
-  patchStore(base, () => ({
-    phase: "committing",
-    error: null,
-    notice: "正在正式创建项目并绑定所选会话，可关闭窗口，完成后重开会保留结果。",
-  }));
+  patchStore(base, () => ({ phase: "committing", progress: null, error: null }));
   void (async () => {
     try {
       const data = await apiRequest<IntakeCommitResult>(base, "/commit", "POST", body);
-      patchStore(base, () => ({ phase: "result", result: data, error: null, notice: null }));
+      patchStore(base, (current) => {
+        if (current.phase !== "committing" || current.clientRequestId !== requestId) return {};
+        return { phase: "result", result: data, progress: null, error: null };
+      });
     } catch (error) {
-      patchStore(base, (current) => ({
-        phase: current.result ? "result" : "draft",
-        error: { message: errorMessage(error), code: errorCode(error) },
-        notice: null,
-      }));
+      patchStore(base, (current) => {
+        if (current.phase !== "committing" || current.clientRequestId !== requestId) return {};
+        const hasAnalysis = Boolean(current.analysis);
+        return {
+          phase: current.result ? "result" : hasAnalysis ? "draft" : "landing",
+          error: { message: errorMessage(error), code: errorCode(error) },
+          progress: null,
+        };
+      });
     }
   })();
 }
@@ -379,84 +578,36 @@ function startCommit(base: string): void {
 function resetForNewProject(base: string): void {
   patchStore(base, () => ({
     phase: "landing",
-    selection: { workspaceIds: [], sessionIds: [] },
+    selection: emptySelection(),
     clientRequestId: null,
     latestChecked: true,
     analysis: null,
     draftEdit: null,
     result: null,
+    progress: null,
     error: null,
-    notice: null,
   }));
   void loadCatalog(base);
 }
 
 function backToSelection(base: string): void {
+  const handle = storeFor(base).state.selection.directoryHandle;
   patchStore(base, () => ({
     phase: "landing",
     clientRequestId: null,
     analysis: null,
     draftEdit: null,
     result: null,
-    error: null,
-    notice: null,
-  }));
-}
-
-function toggleWorkspaceSelection(base: string, id: string): void {
-  const state = storeFor(base).state;
-  if (state.phase !== "landing") return;
-  const has = state.selection.workspaceIds.includes(id);
-  const workspaceIds = has
-    ? state.selection.workspaceIds.filter((x) => x !== id)
-    : [...state.selection.workspaceIds, id];
-  patchStore(base, () => ({
-    selection: { ...state.selection, workspaceIds },
-    clientRequestId: null,
+    progress: null,
     error: null,
   }));
-}
-
-function toggleSessionSelection(base: string, id: string): void {
-  const state = storeFor(base).state;
-  if (state.phase !== "landing") return;
-  const has = state.selection.sessionIds.includes(id);
-  const sessionIds = has
-    ? state.selection.sessionIds.filter((x) => x !== id)
-    : [...state.selection.sessionIds, id];
-  patchStore(base, () => ({
-    selection: { ...state.selection, sessionIds },
-    clientRequestId: null,
-    error: null,
-  }));
+  if (handle) void loadDirectoryStatus(base, handle);
 }
 
 function updateDraftEdit(base: string, updater: (edit: DraftEdit) => DraftEdit): void {
   const state = storeFor(base).state;
   if (!state.draftEdit || state.phase !== "draft") return;
-  patchStore(base, () => ({ draftEdit: updater(state.draftEdit!), error: null }));
-}
-
-function transientStages(phase: Phase): readonly IntakeStageView[] {
-  const labels: Array<[IntakeStageView["key"], string]> = [
-    ["read", "读取"],
-    ["analyze", "分析"],
-    ["draft", "草案"],
-    ["commit", "提交"],
-    ["result", "结果"],
-  ];
-  const states: IntakeStageState[] = phase === "analyzing"
-    ? ["running", "running", "pending", "pending", "pending"]
-    : phase === "committing"
-      ? ["done", "done", "done", "running", "pending"]
-      : ["pending", "pending", "pending", "pending", "pending"];
-  return labels.map(([key, label], idx) => ({ key, label, state: states[idx]! }));
-}
-
-function stagesFor(state: IntakeUiState): readonly IntakeStageView[] {
-  if (state.phase === "result" && state.result?.stages?.length) return state.result.stages;
-  if (state.phase === "draft" && state.analysis?.stages?.length) return state.analysis.stages;
-  return transientStages(state.phase);
+  patchStore(base, () => ({ draftEdit: updater(state.draftEdit!) }));
 }
 
 function roleLabel(role: string | undefined): string {
@@ -464,28 +615,6 @@ function roleLabel(role: string | undefined): string {
   if (role === "leader") return "负责人";
   if (role === "worker") return "执行成员";
   return role || "执行成员";
-}
-
-function StageStrip({ stages }: { readonly stages: readonly IntakeStageView[] }): ReactElement {
-  return (
-    <div className="sf-pi-stages" aria-label="项目创建进度">
-      {stages.map((stage, idx) => (
-        <span
-          key={stage.key}
-          className="sf-pi-stage"
-          data-state={stage.state}
-          data-testid={`intake-stage-${stage.key}`}
-          title={stage.detail}
-        >
-          <span className="sf-pi-stage-num">{idx + 1}</span>
-          <span>{stage.label}</span>
-          <span className="sf-pi-muted">
-            {stage.state === "running" ? "进行中" : stage.state === "done" ? "已完成" : stage.state === "failed" ? "未完成" : "待开始"}
-          </span>
-        </span>
-      ))}
-    </div>
-  );
 }
 
 function NoticeList({ items, testId, tone }: {
@@ -529,7 +658,38 @@ export function ProjectIntakeDialog(props: ProjectIntakeDialogProps): ReactEleme
   }, [open, base]);
 
   const state = storeFor(base).state;
-  const { phase, catalog, analysis, draftEdit, result } = state;
+  const { phase, catalog, analysis, draftEdit, result, progress } = state;
+  const requestId = state.clientRequestId;
+
+  // Poll real server progress every 500ms while an analyzing/committing view is visible.
+  // Timer is cleaned up on unmount, close, or phase/request change; reopening resumes via /latest.
+  useEffect(() => {
+    if (!open || (phase !== "analyzing" && phase !== "committing") || !requestId) return undefined;
+    let stopped = false;
+    let inFlight = false;
+    const tick = async (): Promise<void> => {
+      if (stopped || inFlight) return;
+      inFlight = true;
+      try {
+        const data = await apiRequest<IntakeProgressResponse>(
+          base,
+          `/progress?clientRequestId=${encodeURIComponent(requestId)}`,
+          "GET",
+        );
+        if (!stopped) applyProgressSnapshot(base, requestId, data);
+      } catch {
+        /* transient progress read failure keeps the real animation steady */
+      } finally {
+        inFlight = false;
+      }
+    };
+    void tick();
+    const timer = setInterval(() => { void tick(); }, PROGRESS_POLL_MS);
+    return () => {
+      stopped = true;
+      clearInterval(timer);
+    };
+  }, [base, open, phase, requestId]);
 
   const openProjectGoal = useCallback((key: string) => {
     if (onOpenProject) onOpenProject(key);
@@ -553,16 +713,16 @@ export function ProjectIntakeDialog(props: ProjectIntakeDialogProps): ReactEleme
     onClose();
   }, [navigator, onClose]);
 
-  const stages = stagesFor(state);
-
   // ── Landing content ────────────────────────────────────────────────────
-  const workspaceSelected = (id: string): boolean => state.selection.workspaceIds.includes(id);
-  const sessionChecked = (sid: string, workspaceId: string | null): boolean =>
-    state.selection.sessionIds.includes(sid)
-    || (workspaceId !== null && state.selection.workspaceIds.includes(workspaceId));
-  const selectedSessionCount = catalog
-    ? catalog.sessions.filter((s) => sessionChecked(s.hostSessionId, s.workspaceId)).length
-    : 0;
+  const selectableWorkspaces = (catalog?.workspaces ?? []).filter((ws) => !ws.isGuide);
+  const selectedWorkspace = state.selection.workspaceId
+    ? selectableWorkspaces.find((ws) => ws.id === state.selection.workspaceId) ?? null
+    : null;
+  const selectedWorkspaceSessions = selectedWorkspace
+    ? (catalog?.sessions ?? []).filter((s) => s.workspaceId === selectedWorkspace.id)
+    : [];
+  const directoryInfo = state.selection.directoryInfo;
+  const hasSelection = Boolean(state.selection.directoryHandle || selectedWorkspace);
 
   const landingContent: ReactNode = (
     <>
@@ -573,109 +733,141 @@ export function ProjectIntakeDialog(props: ProjectIntakeDialogProps): ReactEleme
         </div>
       )}
       {catalogPending.has(base) || state.catalogLoading ? (
-        <div className="sf-pi-loading" role="status">正在读取工作区与会话列表…</div>
+        <div className="sf-pi-loading-block" data-testid="intake-catalog-loading">
+          <SfLoading variant="block" scene="works" rotateTips label="正在读取工作区列表…" />
+        </div>
       ) : !catalog ? (
-        !state.catalogError && <div className="sf-pi-loading" role="status">正在准备项目创建入口…</div>
+        !state.catalogError && (
+          <div className="sf-pi-loading-block">
+            <SfLoading variant="block" scene="works" rotateTips label="正在准备工作区列表…" />
+          </div>
+        )
       ) : (
         <>
           <div className="sf-pi-section sf-pi-section-soft">
             <p className="sf-pi-lead">
               {catalog.guide
-                ? "新手指引会话已就绪，可继续创建项目；这次不会重复创建指引会话。"
-                : "点击下方「创建项目」后，才会准备新手指引会话并开始读取所选内容；现在不会创建会话、不会调用模型、不会扫描。"}
+                ? "新手指引会话已就绪，可继续创建项目。"
+                : "选定工作区后点创建项目开始归纳；现在不会创建会话、不会调用模型、不会扫描。"}
             </p>
             <p className="sf-pi-note" data-testid="intake-model-availability">{catalog.modelNote}</p>
             <NoticeList items={catalog.warnings} tone="warn" testId="intake-catalog-warnings" />
             {catalog.empty && (
               <div className="sf-pi-empty" data-testid="intake-empty">
-                还没有可选的 DSH 工作区或会话。先在 DSH 里开始一段对话，再回来创建项目。
-              </div>
-            )}
-            {catalog.guide && (
-              <p className="sf-pi-note">
-                新手指引工作区：{catalog.guide.workspaceTitle}（这是专用的指引会话，不会当作项目内容，也不会被绑定到项目。）
-              </p>
-            )}
-          </div>
-
-          <div className="sf-pi-section">
-            <h3>选择工作区（可多选）</h3>
-            <p className="sf-pi-hint">选中的工作区会包含其下所有可读取的主会话；也可以只在下方挑选具体会话。</p>
-            {catalog.workspaces.length === 0 ? (
-              <div className="sf-pi-empty">还没有可选的 DSH 工作区。</div>
-            ) : (
-              <div className="sf-pi-grid">
-                {catalog.workspaces.map((ws) => {
-                  const checked = workspaceSelected(ws.id);
-                  return (
-                    <label
-                      key={ws.id}
-                      className="sf-pi-choice"
-                      data-checked={checked}
-                      data-testid={`intake-workspace-${ws.id}`}
-                    >
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        onChange={() => toggleWorkspaceSelection(base, ws.id)}
-                        aria-label={`选择工作区 ${ws.title}`}
-                      />
-                      <span className="sf-pi-choice-text">
-                        <span className="sf-pi-choice-title">{ws.title}</span>
-                        <span className="sf-pi-choice-meta">{ws.path || "位置暂不可读"}</span>
-                        <span className="sf-pi-choice-meta">{ws.sessionIds.length} 个会话</span>
-                      </span>
-                    </label>
-                  );
-                })}
+                还没有可选的 DSH 工作区或会话；也可直接选择本地工作区目录创建项目。
               </div>
             )}
           </div>
 
           <div className="sf-pi-section">
-            <h3>选择会话（可多选）</h3>
-            {catalog.sessions.length === 0 ? (
-              <div className="sf-pi-empty">还没有可选的 DSH 会话。先在 DSH 里开始一段对话，再回来创建项目。</div>
-            ) : (
-              <div className="sf-pi-choice-list">
-                {catalog.sessions.map((session) => {
-                  const impliedByWorkspace = session.workspaceId !== null && workspaceSelected(session.workspaceId);
-                  const checked = sessionChecked(session.hostSessionId, session.workspaceId);
-                  return (
-                    <label
-                      key={session.hostSessionId}
-                      className="sf-pi-choice"
-                      data-checked={checked}
-                      data-disabled={impliedByWorkspace}
-                      data-testid={`intake-session-${session.hostSessionId}`}
-                    >
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        disabled={impliedByWorkspace}
-                        onChange={() => toggleSessionSelection(base, session.hostSessionId)}
-                        aria-label={`选择会话 ${session.title}`}
-                      />
-                      <span className="sf-pi-choice-text">
-                        <span className="sf-pi-choice-title">{session.title}</span>
-                        <span className="sf-pi-choice-meta">
-                          {session.cwd || "未记录目录"}
-                          {session.updatedAt ? ` · 更新于 ${session.updatedAt}` : ""}
-                          {impliedByWorkspace ? " · 已由所选工作区包含" : ""}
-                        </span>
-                      </span>
-                    </label>
-                  );
-                })}
+            <h3>选择工作区</h3>
+            <div className="sf-pi-picker-row">
+              <SfButton
+                variant="primary"
+                data-testid="intake-pick-directory"
+                disabled={state.pickingDirectory}
+                onClick={() => void pickDirectory(base)}
+              >
+                {state.pickingDirectory ? "正在打开选择窗口…" : "选择工作区目录"}
+              </SfButton>
+              {state.selection.directoryHandle && (
+                <SfButton
+                  variant="secondary"
+                  data-testid="intake-repick-directory"
+                  disabled={state.pickingDirectory}
+                  onClick={() => void pickDirectory(base)}
+                >
+                  重新选择
+                </SfButton>
+              )}
+            </div>
+
+            {state.selection.directoryHandle && (
+              <div className="sf-pi-selected-box" data-testid="intake-directory-selected">
+                <div className="sf-pi-selected-head">
+                  <span className="sf-pi-badge">已选目录</span>
+                  <span className="sf-pi-directory-title" data-testid="intake-directory-name">
+                    {state.selection.directoryName}
+                  </span>
+                </div>
+                <p className="sf-pi-note" data-testid="intake-directory-status">
+                  {state.selection.directoryInfoLoading && !directoryInfo
+                    ? "正在核对目录状态…"
+                    : directoryInfo
+                      ? `${directoryInfo.registered ? "已关联工作区" : "尚未登记工作区"} · 会话 ${directoryInfo.sessionCount} 个`
+                      : "目录状态待核对，创建时将重新解析"}
+                </p>
+                {directoryInfo && !directoryInfo.registered && (
+                  <p className="sf-pi-note">创建时会将该目录登记为 DSH 工作区并绑定为主目录。</p>
+                )}
+                {directoryInfo?.registered && directoryInfo.workspaceTitle && (
+                  <p className="sf-pi-note">关联工作区：{directoryInfo.workspaceTitle}</p>
+                )}
+                {directoryInfo && directoryInfo.sessionCount === 0 && (
+                  <p className="sf-pi-note" data-testid="intake-directory-empty-sessions">
+                    {EMPTY_SESSIONS_HINT}
+                  </p>
+                )}
+                {directoryInfo && directoryInfo.sessions.length > 0 && (
+                  <details className="sf-pi-details" data-testid="intake-directory-sessions">
+                    <summary>{`查看该目录下的会话 · ${directoryInfo.sessions.length} 个`}</summary>
+                    <ul className="sf-pi-session-list">
+                      {directoryInfo.sessions.map((s) => <li key={s.hostSessionId}>{s.title}</li>)}
+                    </ul>
+                  </details>
+                )}
+              </div>
+            )}
+
+            <div className="sf-pi-divider-label">或选择已有工作区</div>
+            <div className="sf-pi-field">
+              <SfSelect
+                ariaLabel="选择已有工作区"
+                value={selectedWorkspace?.id ?? ""}
+                options={selectableWorkspaces.map((ws) => ({
+                  value: ws.id,
+                  label: ws.title,
+                  hint: `${ws.sessionIds.length} 个会话`,
+                }))}
+                placeholder="请选择已有工作区"
+                emptyText="没有可选的已有工作区"
+                onChange={(id) => selectExistingWorkspace(base, id)}
+              />
+            </div>
+
+            {selectedWorkspace && (
+              <div className="sf-pi-selected-box" data-testid="intake-workspace-selected">
+                <div className="sf-pi-selected-head">
+                  <span className="sf-pi-badge">已选工作区</span>
+                  <span className="sf-pi-directory-title">{selectedWorkspace.title}</span>
+                </div>
+                <p className="sf-pi-note" data-testid="intake-workspace-session-count">
+                  {`已有会话 ${selectedWorkspaceSessions.length} 个，默认全部纳入分析`}
+                </p>
+                {selectedWorkspaceSessions.length === 0 ? (
+                  <p className="sf-pi-note" data-testid="intake-workspace-empty-sessions">
+                    {EMPTY_SESSIONS_HINT}
+                  </p>
+                ) : (
+                  <details className="sf-pi-details" data-testid="intake-workspace-sessions">
+                    <summary>{`查看该工作区的会话 · ${selectedWorkspaceSessions.length} 个`}</summary>
+                    <ul className="sf-pi-session-list">
+                      {selectedWorkspaceSessions.map((s) => <li key={s.hostSessionId}>{s.title}</li>)}
+                    </ul>
+                  </details>
+                )}
               </div>
             )}
           </div>
 
           <div className="sf-pi-section">
             <h3>负责伙伴与岗位</h3>
-            <p className="sf-pi-hint">
-              归纳与创建时，负责伙伴只能从下面这些既有伙伴与已挂载职能中选择；不会新造伙伴、修改职能正文或发布职能。
-              默认建议使用旗舰伙伴；项目经理在创建后由你确认，若要把另一位现任项目经理的会话设为项目经理，需要明确确认交接。
+            <p
+              className="sf-pi-hint"
+              title={PARTNER_SCOPE_TIP}
+              data-sf-tip={PARTNER_SCOPE_TIP}
+            >
+              只从既有伙伴与已挂载职能中选择
             </p>
             {catalog.bots.length === 0 ? (
               <div className="sf-pi-empty">没有读取到可用的既有伙伴与已挂载职能，请先在伙伴页确认。</div>
@@ -708,9 +900,6 @@ export function ProjectIntakeDialog(props: ProjectIntakeDialogProps): ReactEleme
           </span>
         </div>
         <p className="sf-pi-note" data-testid="intake-model-note">{analysis.modelNote}</p>
-        {analysis.mode === "local_rules" && (
-          <p className="sf-pi-note">模型不可用或输出未通过安全校验时，使用本地规则草案并明确标注，不伪造模型成功。</p>
-        )}
         <NoticeList items={analysis.warnings} tone="warn" testId="intake-analysis-warnings" />
         {analysis.guide && (
           <p className="sf-pi-note">新手指引会话已准备：{analysis.guide.title}（仅用于指引，不会加入项目。）</p>
@@ -745,65 +934,74 @@ export function ProjectIntakeDialog(props: ProjectIntakeDialogProps): ReactEleme
 
       <div className="sf-pi-section">
         <h3>会话与负责伙伴</h3>
-        <p className="sf-pi-hint">
-          可取消不想加入的会话；每个会话要指定一位既有伙伴。会话先以执行成员身份加入，项目经理在创建后确认。
-        </p>
-        {analysis.bots.length === 0 && (
-          <div className="sf-pi-alert" role="alert">
-            没有可用的既有伙伴与已挂载职能，请先在伙伴页确认后再创建。
-          </div>
-        )}
-        {analysis.draft.sessions.map((session: IntakeDraftSession, idx: number) => {
-          const sid = session.hostSessionId;
-          const checked = draftEdit.selected[sid] !== false;
-          const botValue = draftEdit.bots[sid] && analysis.bots.some((b) => b.botId === draftEdit.bots[sid])
-            ? draftEdit.bots[sid]
-            : "";
-          const selectId = `sf-pi-bot-${uid}-${idx}`;
-          return (
-            <div className="sf-pi-session-card" key={sid} data-testid={`intake-draft-session-${sid}`}>
-              <div className="sf-pi-session-head">
-                <label className="sf-pi-choice" data-checked={checked}>
-                  <input
-                    type="checkbox"
-                    checked={checked}
-                    onChange={() => updateDraftEdit(base, (edit) => ({
-                      ...edit,
-                      selected: { ...edit.selected, [sid]: !checked },
-                    }))}
-                    aria-label={`选择会话 ${session.title}`}
-                  />
-                  <span className="sf-pi-choice-text">
-                    <span className="sf-pi-choice-title">{session.title}</span>
-                    <span className="sf-pi-choice-meta">{session.cwd || sid}</span>
-                  </span>
-                </label>
-                <div className="sf-pi-session-bot">
-                  <label className="sf-pi-label" htmlFor={selectId}>负责伙伴</label>
-                  <select
-                    id={selectId}
-                    className="sf-pi-select"
-                    value={botValue}
-                    disabled={!checked}
-                    data-testid={`intake-bot-${sid}`}
-                    onChange={(e) => updateDraftEdit(base, (edit) => ({
-                      ...edit,
-                      bots: { ...edit.bots, [sid]: e.target.value },
-                    }))}
-                  >
-                    <option value="">请选择负责伙伴</option>
-                    {analysis.bots.map((bot) => (
-                      <option key={bot.botId} value={bot.botId}>
-                        {bot.name}{bot.isFlagship ? "（旗舰）" : ""}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              </div>
-              {session.reason && <p className="sf-pi-muted">归纳说明：{session.reason}</p>}
+        {analysis.draft.sessions.length === 0 ? (
+          <>
+            <div className="sf-pi-empty" data-testid="intake-draft-no-sessions">
+              {EMPTY_SESSIONS_HINT}
             </div>
-          );
-        })}
+            <NoticeList items={analysis.draft.pendingFollowUps} testId="intake-draft-pending" />
+          </>
+        ) : (
+          <>
+            <p className="sf-pi-hint">可取消不想加入的会话；每个会话需指定一位既有伙伴。</p>
+            {analysis.bots.length === 0 && (
+              <div className="sf-pi-alert" role="alert">
+                没有可用的既有伙伴与已挂载职能，请先在伙伴页确认后再创建。
+              </div>
+            )}
+            {analysis.draft.sessions.map((session: IntakeDraftSession, idx: number) => {
+              const sid = session.hostSessionId;
+              const checked = draftEdit.selected[sid] !== false;
+              const botValue = draftEdit.bots[sid] && analysis.bots.some((b) => b.botId === draftEdit.bots[sid])
+                ? draftEdit.bots[sid]
+                : "";
+              const selectId = `sf-pi-bot-${uid}-${idx}`;
+              return (
+                <div className="sf-pi-session-card" key={sid} data-testid={`intake-draft-session-${sid}`}>
+                  <div className="sf-pi-session-head">
+                    <label className="sf-pi-choice" data-checked={checked}>
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() => updateDraftEdit(base, (edit) => ({
+                          ...edit,
+                          selected: { ...edit.selected, [sid]: !checked },
+                        }))}
+                        aria-label={`选择会话 ${session.title}`}
+                      />
+                      <span className="sf-pi-choice-text">
+                        <span className="sf-pi-choice-title">{session.title}</span>
+                        <span className="sf-pi-choice-meta">已纳入本次归纳</span>
+                      </span>
+                    </label>
+                    <div className="sf-pi-session-bot">
+                      <label className="sf-pi-label" htmlFor={selectId}>负责伙伴</label>
+                      <select
+                        id={selectId}
+                        className="sf-pi-select"
+                        value={botValue}
+                        disabled={!checked}
+                        data-testid={`intake-bot-${sid}`}
+                        onChange={(e) => updateDraftEdit(base, (edit) => ({
+                          ...edit,
+                          bots: { ...edit.bots, [sid]: e.target.value },
+                        }))}
+                      >
+                        <option value="">请选择负责伙伴</option>
+                        {analysis.bots.map((bot) => (
+                          <option key={bot.botId} value={bot.botId}>
+                            {bot.name}{bot.isFlagship ? "（旗舰）" : ""}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+                  {session.reason && <p className="sf-pi-muted">归纳说明：{session.reason}</p>}
+                </div>
+              );
+            })}
+          </>
+        )}
         {analysis.draft.uncertainties.length > 0 && (
           <div>
             <h3>不确定项与待确认内容</h3>
@@ -811,20 +1009,11 @@ export function ProjectIntakeDialog(props: ProjectIntakeDialogProps): ReactEleme
           </div>
         )}
         <p className="sf-pi-note">
-          归纳时已核对：资料 {analysis.draft.evidence.materials.length} 份、成果记录 {analysis.draft.evidence.outcomes.length} 条、快照 {analysis.draft.evidence.snapshots.length} 个。这些仅作归纳依据，不会自动关联到新项目。
+          归纳时已核对：资料 {analysis.draft.evidence.materials.length} 份、成果记录 {analysis.draft.evidence.outcomes.length} 条、快照 {analysis.draft.evidence.snapshots.length} 个。仅作归纳依据。
         </p>
       </div>
     </>
   ) : null;
-
-  // ── Committing content ─────────────────────────────────────────────────
-  const committingContent: ReactNode = (
-    <div className="sf-pi-section">
-      <h3>正在创建项目并绑定会话</h3>
-      <p className="sf-pi-lead">正式创建项目与绑定会话在后台继续；可以关闭窗口，完成后重新打开会保留结果。</p>
-      <p className="sf-pi-note">项目名称：{draftEdit?.name || analysis?.draft.name || "未命名项目"}</p>
-    </div>
-  );
 
   // ── Result content ─────────────────────────────────────────────────────
   const resultContent: ReactNode = result ? (
@@ -885,7 +1074,6 @@ export function ProjectIntakeDialog(props: ProjectIntakeDialogProps): ReactEleme
                     ? `已绑定 · 负责伙伴：${session.botName || "未命名"} · 岗位：${roleLabel(session.role)}`
                     : `未完成：${session.error?.message || "会话绑定未完成，可继续补齐。"}`}
                 </span>
-                <span className="sf-pi-row-meta">会话标识：{session.hostSessionId}</span>
               </div>
               {session.status === "bound" && (
                 <SfButton
@@ -941,16 +1129,18 @@ export function ProjectIntakeDialog(props: ProjectIntakeDialogProps): ReactEleme
       <div className="sf-pi-footer">
         <div className="sf-pi-footer-left">
           <span className="sf-pi-hint">
-            {catalog
-              ? `已选 ${state.selection.workspaceIds.length} 个工作区、${selectedSessionCount} 个会话`
-              : "先读取可选的工作区与会话"}
+            {state.selection.directoryHandle
+              ? `已选目录：${state.selection.directoryName}`
+              : selectedWorkspace
+                ? `已选工作区：${selectedWorkspace.title}`
+                : "请选择一个工作区目录"}
           </span>
         </div>
         <SfButton variant="ghost" onClick={onClose}>关闭</SfButton>
         <SfButton
           variant="primary"
           data-testid="intake-create"
-          disabled={!catalog || catalog.empty || catalogPending.has(base) || state.catalogLoading}
+          disabled={!hasSelection || state.pickingDirectory}
           onClick={() => startAnalyze(base)}
         >
           创建项目
@@ -961,7 +1151,7 @@ export function ProjectIntakeDialog(props: ProjectIntakeDialogProps): ReactEleme
     footer = (
       <div className="sf-pi-footer">
         <div className="sf-pi-footer-left">
-          <span className="sf-pi-hint">可关闭窗口，后台继续归纳，重开不会丢失结果。</span>
+          <span className="sf-pi-hint">后台继续归纳，可关闭窗口。</span>
         </div>
         <SfButton variant="ghost" onClick={onClose}>关闭</SfButton>
       </div>
@@ -982,7 +1172,7 @@ export function ProjectIntakeDialog(props: ProjectIntakeDialogProps): ReactEleme
     footer = (
       <div className="sf-pi-footer">
         <div className="sf-pi-footer-left">
-          <span className="sf-pi-hint">正在提交，可关闭窗口，重开可查看结果。</span>
+          <span className="sf-pi-hint">正在提交，可关闭窗口稍后查看。</span>
         </div>
         <SfButton variant="ghost" onClick={onClose}>关闭</SfButton>
       </div>
@@ -1029,30 +1219,41 @@ export function ProjectIntakeDialog(props: ProjectIntakeDialogProps): ReactEleme
       open={open}
       onClose={() => onClose()}
       title="创建项目"
-      subtitle="把已有的 DSH 工作区与会话整理成一个 SuperFish 项目"
+      subtitle="从单个工作区目录整理成 SuperFish 项目"
       width={960}
       data-testid="project-intake-dialog"
       footer={footer}
     >
       <style>{PROJECT_INTAKE_CSS}</style>
       <div className="sf-pi-root">
-        <StageStrip stages={stages} />
-        {state.notice && phase !== "draft" && phase !== "result" && (
-          <p className="sf-pi-note" role="status">{state.notice}</p>
-        )}
         {errorBanner}
         {phase === "landing" && landingContent}
         {phase === "analyzing" && (
-          <div className="sf-pi-section">
-            <h3>正在归纳所选内容</h3>
-            <p className="sf-pi-lead">
-              正在读取所选工作区与会话，并生成项目名称、目标、会话分工与不确定项的草案。完成后会显示可编辑草案。
-            </p>
-            <p className="sf-pi-note">模型不可用时会明确改用本地规则草案，不会静默切换到其他模型。</p>
+          <div className="sf-pi-section" data-testid="intake-analyzing">
+            <SfLoading
+              variant="block"
+              scene="ai"
+              rotateTips
+              label={progress?.label ?? "正在分析工作区…"}
+              percent={progress?.percent ?? null}
+              testId="intake-analyzing-loading"
+            />
           </div>
         )}
         {phase === "draft" && draftContent}
-        {phase === "committing" && committingContent}
+        {phase === "committing" && (
+          <div className="sf-pi-section" data-testid="intake-committing">
+            <SfLoading
+              variant="block"
+              scene="ingest"
+              rotateTips
+              label={progress?.label ?? "正在创建项目…"}
+              percent={progress?.percent ?? null}
+              testId="intake-committing-loading"
+            />
+            <p className="sf-pi-note">项目名称：{draftEdit?.name || analysis?.draft.name || "未命名项目"}</p>
+          </div>
+        )}
         {phase === "result" && resultContent}
       </div>
     </SfDialog>

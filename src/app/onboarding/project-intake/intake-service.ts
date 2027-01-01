@@ -7,7 +7,7 @@
  * No direct writes to sf_project_memberships / sf_sessions.
  */
 import { mkdir } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { basename, isAbsolute, join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import { resolveDshHomeDir, type HostContextLike } from "../../../host/host-ctx.ts";
 import type { CallAttributionOptions, EngineForPanel, SuperfishEngine } from "../../../domain/engine.ts";
@@ -30,9 +30,12 @@ import {
   type WorkspaceRecord,
 } from "./host-bridge.ts";
 import { collectSources, toSessionView, toWorkspaceView, type LibraryReadLike } from "./source-collector.ts";
+import { resolveSelection } from "./source-collector.ts";
 import { buildDraft, extractBots } from "./draft-builder.ts";
 import { installGuidePrompt, updateGuidePrompt } from "./guide-context.ts";
 import { sanitizeFirstRunPublicMessage } from "../first-run-gate/public-message.ts";
+import { resolveIngestDirectory, type DirectoryHandles } from "../ingest-directory.ts";
+import { OnboardingError } from "../scan-service.ts";
 import type {
   GuideView,
   IntakeAnalysisResult,
@@ -40,9 +43,15 @@ import type {
   IntakeBotView,
   IntakeCatalog,
   IntakeCommitResult,
+  IntakeDirectoryStatusView,
   IntakeDraft,
   IntakeDraftSession,
+  IntakeLatestStatus,
   IntakeLatestView,
+  IntakeProgressKind,
+  IntakeProgressResponse,
+  IntakeProgressStage,
+  IntakeProgressView,
   IntakeSessionBinding,
   IntakeStageView,
 } from "./types.ts";
@@ -88,6 +97,8 @@ export interface ProjectIntakeServiceOptions {
   /** Host context used only for the whitelisted guide prompt providers. */
   readonly hostContext?: HostContextLike | null;
   readonly now?: () => string;
+  /** Canonical host opaque-handle table shared with memory intake (never created locally). */
+  readonly directoryHandles?: DirectoryHandles | null;
 }
 
 interface StoredGuide {
@@ -125,14 +136,26 @@ interface StoredCommitIntent {
 interface StoredRecord {
   readonly version: 1;
   readonly clientRequestId: string;
-  readonly status: "creating" | "draft" | "partial" | "completed";
+  readonly status: "creating" | "analyzing" | "committing" | "draft" | "partial" | "completed";
   readonly selectionKey: string;
+  /** Server-only directory identity and canonical root path; never spread into client payloads. */
+  readonly sourceDirectory?: StoredSourceDirectory;
+  readonly progress?: IntakeProgressView;
   readonly analysis?: IntakeAnalysisResult;
   readonly commit?: StoredCommitCheckpoint;
   readonly intent?: StoredCommitIntent;
   readonly result?: IntakeCommitResult;
   readonly updatedAt: string;
 }
+
+interface StoredSourceDirectory {
+  readonly rootPath: string;
+  readonly rootHash: string;
+  readonly workspaceId: string;
+  readonly workspaceTitle: string;
+  readonly kind: "directory" | "workspace";
+}
+
 
 interface GuideResult extends GuideView {
   readonly warnings: readonly string[];
@@ -176,6 +199,14 @@ function selectionKey(workspaceIds: readonly string[], sessionIds: readonly stri
   return JSON.stringify([[...workspaceIds].sort(), [...sessionIds].sort()]);
 }
 
+function directorySelectionKey(workspaceId: string, rootHash: string): string {
+  return JSON.stringify(["dir", workspaceId, rootHash]);
+}
+
+function normalizeFsPath(value: string): string {
+  return value.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+}
+
 function requestKey(clientRequestId: string): string {
   return `${REQUEST_KEY_PREFIX}${sha256Hex(clientRequestId).slice(0, 24)}`;
 }
@@ -204,6 +235,22 @@ function withDeterministicCreateKey(engine: EngineForPanel, key: string): Engine
 
 const requestLocks = new Map<string, Promise<unknown>>();
 const guideLocks = new Map<string, Promise<unknown>>();
+
+const IN_FLIGHT_KEY = Symbol.for("superfish.onboarding.projectIntake.inFlight.v1");
+type InFlightRegistry = WeakMap<object, Set<string>>;
+
+/** Process-global (HMR-safe) set of analyze/commit runs actually executing right now. */
+function inFlightSet(controlDb: object): Set<string> {
+  const holder = globalThis as unknown as Record<symbol, InFlightRegistry | undefined>;
+  if (!holder[IN_FLIGHT_KEY]) holder[IN_FLIGHT_KEY] = new WeakMap();
+  const registry = holder[IN_FLIGHT_KEY]!;
+  let set = registry.get(controlDb);
+  if (!set) {
+    set = new Set<string>();
+    registry.set(controlDb, set);
+  }
+  return set;
+}
 
 async function withGate<T>(
   locks: Map<string, Promise<unknown>>,
@@ -262,6 +309,7 @@ export class ProjectIntakeService {
   private readonly guideWorkspacePath: string;
   private readonly hostContext: HostContextLike | null;
   private readonly now: () => string;
+  private readonly directoryHandles: DirectoryHandles | null;
 
   constructor(options: ProjectIntakeServiceOptions) {
     this.engine = options.engine;
@@ -278,6 +326,7 @@ export class ProjectIntakeService {
     );
     this.hostContext = options.hostContext ?? null;
     this.now = options.now ?? (() => new Date().toISOString());
+    this.directoryHandles = options.directoryHandles ?? null;
   }
 
   private actorId(): string {
@@ -332,14 +381,27 @@ export class ProjectIntakeService {
     if (!raw || raw.version !== 1) return null;
     if (nonEmpty(raw.clientRequestId) !== clientRequestId) return null;
     const status = raw.status;
-    if (status !== "draft" && status !== "partial" && status !== "completed" && status !== "creating") return null;
+    if (
+      status !== "draft"
+      && status !== "partial"
+      && status !== "completed"
+      && status !== "creating"
+      && status !== "analyzing"
+      && status !== "committing"
+    ) return null;
     return raw as unknown as StoredRecord;
   }
 
   private saveRecord(record: StoredRecord): void {
     this.writeSetting(requestKey(record.clientRequestId), { ...record });
-    // The latest index only points at user-restorable states (never the transient create intent).
-    if (record.status === "draft" || record.status === "partial" || record.status === "completed") {
+    // The latest index points at restorable states and in-flight runs (never a bare create intent).
+    if (
+      record.status === "draft"
+      || record.status === "partial"
+      || record.status === "completed"
+      || record.status === "analyzing"
+      || record.status === "committing"
+    ) {
       try {
         this.writeSetting(LATEST_KEY, {
           version: 1,
@@ -357,7 +419,33 @@ export class ProjectIntakeService {
     const clientRequestId = nonEmpty(index?.clientRequestId);
     if (!clientRequestId) return { latest: null };
     const record = this.readRecord(clientRequestId);
-    if (!record || record.status === "creating" || !record.analysis) return { latest: null };
+    if (!record) return { latest: null };
+    if (record.status === "analyzing") {
+      return {
+        latest: {
+          clientRequestId: record.clientRequestId,
+          status: "analyzing",
+          updatedAt: record.updatedAt,
+          analysis: null,
+          result: null,
+          progress: record.progress ?? null,
+        },
+      };
+    }
+    if (!record.analysis) return { latest: null };
+    const progress = record.progress ?? null;
+    if (record.status === "committing" || record.status === "creating") {
+      return {
+        latest: {
+          clientRequestId: record.clientRequestId,
+          status: "committing",
+          updatedAt: record.updatedAt,
+          analysis: record.analysis,
+          result: record.result ?? null,
+          progress,
+        },
+      };
+    }
     return {
       latest: {
         clientRequestId: record.clientRequestId,
@@ -365,8 +453,98 @@ export class ProjectIntakeService {
         updatedAt: record.updatedAt,
         analysis: record.analysis,
         result: record.result ?? null,
+        progress,
       },
     };
+  }
+
+  /** Read-only progress snapshot for GET /progress; never takes the write lock or mutates state. */
+  getProgress(clientRequestIdInput: unknown): IntakeProgressResponse {
+    const clientRequestId = cleanClientRequestId(clientRequestIdInput);
+    const record = this.readRecord(clientRequestId);
+    if (!record) {
+      return {
+        clientRequestId,
+        status: null,
+        progress: null,
+        analysisReady: false,
+        resultReady: false,
+        analysis: null,
+        result: null,
+      };
+    }
+    const status: IntakeLatestStatus | null = record.status === "creating"
+      ? (record.intent || record.analysis ? "committing" : null)
+      : record.status;
+    const flights = inFlightSet(this.controlDb);
+    let progress = record.progress ?? null;
+    const interruptedAnalyze = record.status === "analyzing" && !flights.has(`analyze:${clientRequestId}`);
+    const interruptedCommit = (record.status === "committing" || record.status === "creating")
+      && !record.result
+      && !flights.has(`commit:${clientRequestId}`);
+    if (progress && progress.state === "running" && interruptedAnalyze) {
+      progress = { ...progress, state: "failed", label: "上次归纳已中断，请重新发起。" };
+    } else if (progress && progress.state === "running" && interruptedCommit) {
+      progress = { ...progress, state: "failed", label: "上次提交已中断，可继续确认创建。" };
+    }
+    const analysisReady = Boolean(record.analysis) && (status !== "analyzing" || interruptedAnalyze);
+    const resultReady = Boolean(record.result) && (status === "completed" || status === "partial");
+    return {
+      clientRequestId,
+      status,
+      progress,
+      analysisReady,
+      resultReady,
+      analysis: analysisReady ? record.analysis ?? null : null,
+      result: resultReady ? record.result ?? null : null,
+    };
+  }
+
+  private buildProgress(
+    kind: IntakeProgressKind,
+    stage: IntakeProgressStage,
+    label: string,
+    state: IntakeProgressView["state"],
+    completed: number,
+    total: number | null,
+    percent: number | null,
+  ): IntakeProgressView {
+    return { kind, stage, label, state, completed, total, percent, updatedAt: this.now() };
+  }
+
+  /**
+   * Persist a real milestone progress update merged over the latest stored record.
+   * Percent never decreases and a failed update never reports 100.
+   */
+  private persistProgress(
+    clientRequestId: string,
+    patch: Partial<StoredRecord>,
+    next: Omit<IntakeProgressView, "updatedAt">,
+    bestEffort = true,
+  ): void {
+    const write = (): void => {
+      const current = this.readRecord(clientRequestId);
+      if (!current) return;
+      const prevPercent = current.progress?.kind === next.kind && typeof current.progress.percent === "number"
+        ? current.progress.percent
+        : null;
+      let percent: number | null;
+      if (next.state === "failed") {
+        percent = prevPercent ?? next.percent ?? null;
+      } else if (typeof next.percent === "number") {
+        percent = prevPercent !== null ? Math.max(prevPercent, next.percent) : next.percent;
+      } else {
+        percent = prevPercent;
+      }
+      const progress: IntakeProgressView = { ...next, percent, updatedAt: this.now() };
+      const merged: StoredRecord = { ...current, ...patch, progress, updatedAt: this.now() };
+      this.saveRecord(merged);
+    };
+    if (bestEffort) {
+      try { write(); } catch { /* intermediate progress ticks never fail the business flow */ }
+    } else {
+      write();
+    }
   }
 
   /** Ledger title lookup from `sf_sessions` (fallback after the host title projection). */
@@ -554,11 +732,153 @@ export class ProjectIntakeService {
     return { ...guide, warnings: [...guide.warnings] };
   }
 
+  private resolveAuthorizedDirectory(directoryName: string): string {
+    const raw = directoryName.trim();
+    if (/[\\/]|^[A-Za-z]:|\.\./.test(raw)) {
+      throw new ProjectIntakeError("RAW_PATH_NOT_ACCEPTED", "不接受直接提交本地路径，请使用系统目录选择器。", 400);
+    }
+    if (!this.directoryHandles) {
+      throw new ProjectIntakeError("DIRECTORY_GRANTS_UNAVAILABLE", "目录授权组件尚未接入，暂时无法选择工作区目录。", 503);
+    }
+    try {
+      return resolveIngestDirectory(this.dataDir, raw, this.directoryHandles, false);
+    } catch (error) {
+      if (error instanceof OnboardingError) {
+        throw new ProjectIntakeError(error.code, error.message, error.status);
+      }
+      throw new ProjectIntakeError("DIRECTORY_NOT_AUTHORIZED", "目录授权不可用，请重新选择工作区目录。", 403);
+    }
+  }
+
+  private async findWorkspaceRecordByPath(rootPath: string): Promise<WorkspaceRecord | null> {
+    const registry = this.host.workspaceRegistry;
+    if (!registry) return null;
+    const norm = normalizeFsPath(rootPath);
+    const listed = await listWorkspaces(registry);
+    const direct = listed.find((w) => w.path && normalizeFsPath(w.path) === norm);
+    if (direct) return direct;
+    if (typeof registry.resolveByPath === "function") {
+      try {
+        const resolved = await registry.resolveByPath(rootPath);
+        const resolvedId = nonEmpty(resolved?.id);
+        if (resolved && resolvedId) {
+          const byId = listed.find((w) => w.id === resolvedId);
+          if (byId) return byId;
+          return {
+            id: resolvedId,
+            title: nonEmpty(resolved.title) || basename(rootPath) || "工作区",
+            path: workspacePathOf(registry, resolved) || rootPath,
+            sessionIds: Array.isArray(resolved.sessionIds)
+              ? resolved.sessionIds.map((x) => nonEmpty(x)).filter(Boolean)
+              : [],
+            raw: resolved,
+          };
+        }
+      } catch { /* fall through: not registered yet */ }
+    }
+    return null;
+  }
+
+  private async ensureWorkspaceRecordForDirectory(rootPath: string): Promise<WorkspaceRecord> {
+    const registry = this.host.workspaceRegistry;
+    if (!registry) {
+      throw new ProjectIntakeError("WORKSPACE_REGISTRY_UNAVAILABLE", "宿主工作区服务暂不可用，未能登记所选目录。", 503);
+    }
+    const existing = await this.findWorkspaceRecordByPath(rootPath);
+    if (existing) return existing;
+    if (typeof registry.create !== "function") {
+      throw new ProjectIntakeError("WORKSPACE_REGISTRY_UNAVAILABLE", "宿主工作区服务暂不可用，未能登记所选目录。", 503);
+    }
+    let created: WorkspaceLike;
+    try {
+      created = await registry.create(rootPath, basename(rootPath) || undefined);
+    } catch {
+      throw new ProjectIntakeError("WORKSPACE_CREATE_FAILED", "所选目录未能登记为 DSH 工作区，请检查目录后重试。", 502);
+    }
+    const id = nonEmpty(created?.id);
+    if (!id) {
+      throw new ProjectIntakeError("WORKSPACE_CREATE_FAILED", "所选目录的工作区标识未能核对，请重试。", 502);
+    }
+    const listed = await listWorkspaces(registry);
+    const found = listed.find((w) => w.id === id);
+    if (found) return found;
+    return {
+      id,
+      title: nonEmpty(created.title) || basename(rootPath) || "工作区",
+      path: workspacePathOf(registry, created) || rootPath,
+      sessionIds: [],
+      raw: created,
+    };
+  }
+
+  /**
+   * Read-only directory handle status for the selection screen: basename, registration state and
+   * main-session titles/count. Never creates a workspace and never returns an absolute path.
+   */
+  async directoryStatus(handleInput: unknown): Promise<IntakeDirectoryStatusView> {
+    const handle = nonEmpty(handleInput);
+    if (!handle) {
+      throw new ProjectIntakeError("DIRECTORY_HANDLE_REQUIRED", "请先通过系统目录选择器选择工作区目录。", 400);
+    }
+    const rootPath = this.resolveAuthorizedDirectory(handle);
+    const record = await this.findWorkspaceRecordByPath(rootPath);
+    const guide = this.readGuide();
+    const selection = await resolveSelection({
+      host: this.host,
+      library: null,
+      controlDb: this.controlDb,
+      workspaceIds: record ? [record.id] : [],
+      sessionIds: [],
+      guideWorkspaceId: guide?.workspaceId ?? null,
+      guideSessionId: guide?.hostSessionId ?? null,
+      maxSessions: MAX_SESSIONS,
+      ledgerTitleOf: this.ledgerTitleOf,
+    });
+    return {
+      handle,
+      name: basename(rootPath) || "工作区目录",
+      registered: record !== null,
+      workspaceId: record?.id ?? null,
+      workspaceTitle: record?.title ?? null,
+      sessionCount: selection.sessions.length,
+      sessions: selection.sessions.slice(0, MAX_SESSIONS).map((s) => ({ hostSessionId: s.id, title: s.title })),
+    };
+  }
+
+  private buildEmptySessionDraft(input: {
+    readonly collected: Awaited<ReturnType<typeof collectSources>>;
+    readonly workspaceIds: readonly string[];
+    readonly sourceKind: "directory" | "workspace";
+    readonly displayName: string;
+  }): IntakeDraft {
+    const name = cleanText(input.displayName, 80) || "工作区项目";
+    return {
+      name,
+      goalText: "",
+      sessions: [],
+      uncertainties: [
+        `草案名称取自目录「${input.displayName}」，该目录暂无已记录的对话会话可供归纳。`,
+      ],
+      pendingFollowUps: [
+        "尚未绑定对话会话，可在项目创建后按需添加负责会话。",
+        "项目目标尚未设置，可在项目创建后补充。",
+      ],
+      evidence: input.collected.evidence,
+      selectedWorkspaceIds: [...input.workspaceIds],
+      selectedSessionIds: [],
+      sourceKind: input.sourceKind,
+      sourceDirectoryName: input.displayName,
+    };
+  }
+
   async analyze(body: Record<string, unknown>): Promise<IntakeAnalysisResult> {
     try {
       return await this.analyzeUnlocked(body);
     } catch (error) {
       if (error instanceof ProjectIntakeError) {
+        throw new ProjectIntakeError(error.code, error.message, error.status);
+      }
+      if (error instanceof OnboardingError) {
         throw new ProjectIntakeError(error.code, error.message, error.status);
       }
       throw new ProjectIntakeError(
@@ -571,90 +891,294 @@ export class ProjectIntakeService {
 
   private async analyzeUnlocked(body: Record<string, unknown>): Promise<IntakeAnalysisResult> {
     const clientRequestId = cleanClientRequestId(body.clientRequestId);
+    if (body.directoryName !== undefined && body.directoryName !== null && typeof body.directoryName !== "string") {
+      throw new ProjectIntakeError("INVALID_DIRECTORY_HANDLE", "目录授权句柄格式不正确，请重新选择。", 400);
+    }
+    if (body.workspaceId !== undefined && body.workspaceId !== null && typeof body.workspaceId !== "string") {
+      throw new ProjectIntakeError("INVALID_WORKSPACE_ID", "工作区标识格式不正确，请重新选择。", 400);
+    }
+    const directoryName = nonEmpty(body.directoryName);
+    const singleWorkspaceId = nonEmpty(body.workspaceId);
     const workspaceIds = stringList(body.workspaceIds, 60);
     const sessionIds = stringList(body.sessionIds, MAX_SESSIONS * 2);
-    if (workspaceIds.length === 0 && sessionIds.length === 0) {
+    if (directoryName && (singleWorkspaceId || workspaceIds.length > 0 || sessionIds.length > 0)) {
+      throw new ProjectIntakeError("AMBIGUOUS_SELECTION", "目录模式不能与其他工作区或会话选择同时提交。", 400);
+    }
+    if (singleWorkspaceId && (workspaceIds.length > 0 || sessionIds.length > 0)) {
+      throw new ProjectIntakeError("AMBIGUOUS_SELECTION", "单选工作区不能与多选工作区或会话同时提交。", 400);
+    }
+    if (!directoryName && !singleWorkspaceId && workspaceIds.length === 0 && sessionIds.length === 0) {
       throw new ProjectIntakeError("NO_SESSION_SELECTED", "请至少选择一个 DSH 工作区或会话。", 400);
     }
-    const key = selectionKey(workspaceIds, sessionIds);
+    const sourceKind: "directory" | "workspace" | undefined = directoryName
+      ? "directory"
+      : singleWorkspaceId
+        ? "workspace"
+        : undefined;
+    const allowEmptySessions = sourceKind !== undefined;
+
     return withRequestLock(clientRequestId, async () => {
+      let key = "";
+      let collectWorkspaceIds: string[] = [];
+      let collectSessionIds: string[] = [];
+      let sourceDirectory: StoredSourceDirectory | null = null;
+      let displayName = "";
+
+      if (directoryName) {
+        const rootPath = this.resolveAuthorizedDirectory(directoryName);
+        const rootHash = sha256Hex(rootPath);
+        const beforeResolve = this.readRecord(clientRequestId);
+        if (beforeResolve?.sourceDirectory && beforeResolve.sourceDirectory.rootHash !== rootHash) {
+          throw new ProjectIntakeError("CLIENT_REQUEST_CONFLICT", "这次请求编号已用于另一个工作区目录，请重新开始一次归纳。", 409);
+        }
+        const wsRecord = await this.ensureWorkspaceRecordForDirectory(rootPath);
+        key = directorySelectionKey(wsRecord.id, rootHash);
+        collectWorkspaceIds = [wsRecord.id];
+        collectSessionIds = [];
+        sourceDirectory = {
+          rootPath,
+          rootHash,
+          workspaceId: wsRecord.id,
+          workspaceTitle: wsRecord.title,
+          kind: "directory",
+        };
+        displayName = basename(rootPath) || wsRecord.title;
+      } else {
+        const effectiveWorkspaceIds = singleWorkspaceId ? [singleWorkspaceId] : workspaceIds;
+        key = selectionKey(effectiveWorkspaceIds, sessionIds);
+        collectWorkspaceIds = effectiveWorkspaceIds;
+        collectSessionIds = sessionIds;
+        if (singleWorkspaceId) {
+          const listed = await listWorkspaces(this.host.workspaceRegistry);
+          const wsRecord = listed.find((w) => w.id === singleWorkspaceId) ?? null;
+          if (!wsRecord) {
+            throw new ProjectIntakeError("WORKSPACE_NOT_FOUND", "所选工作区不存在或已移除，请重新选择。", 404);
+          }
+          displayName = wsRecord.title || singleWorkspaceId;
+          if (wsRecord.path) {
+            sourceDirectory = {
+              rootPath: wsRecord.path,
+              rootHash: sha256Hex(wsRecord.path),
+              workspaceId: wsRecord.id,
+              workspaceTitle: wsRecord.title,
+              kind: "workspace",
+            };
+          }
+        }
+      }
+
       const existing = this.readRecord(clientRequestId);
-      if (existing) {
-        if (existing.selectionKey !== key) {
-          throw new ProjectIntakeError("CLIENT_REQUEST_CONFLICT", "这次请求编号已用于另一组选择，请重新开始一次归纳。", 409);
-        }
-        if (existing.analysis) {
-          this.syncGuidePrompt();
-          return existing.analysis;
-        }
+      if (existing && existing.selectionKey !== key) {
+        throw new ProjectIntakeError("CLIENT_REQUEST_CONFLICT", "这次请求编号已用于另一组选择，请重新开始一次归纳。", 409);
       }
-      const guide = await this.ensureGuide();
-      const collected = await collectSources({
-        host: this.host,
-        library: this.library,
-        controlDb: this.controlDb,
-        workspaceIds,
-        sessionIds,
-        guideWorkspaceId: guide.workspaceId,
-        guideSessionId: guide.hostSessionId,
-        maxSessions: MAX_SESSIONS,
-        ledgerTitleOf: this.ledgerTitleOf,
-      });
-      if (collected.sessions.length === 0) {
-        throw new ProjectIntakeError(
-          "NO_READABLE_SESSION",
-          collected.warnings.length > 0
-            ? `所选范围内没有可读取的主会话。${collected.warnings.join(" ")}`
-            : "所选范围内没有可读取的主会话，请换一个工作区或会话。",
-          400,
-        );
+      if (existing?.analysis && (existing.status === "draft" || existing.status === "partial" || existing.status === "completed")) {
+        this.syncGuidePrompt();
+        return existing.analysis;
       }
-      const bots = extractBots(this.engine);
-      const warnings: string[] = [...guide.warnings, ...collected.warnings];
-      if (bots.length === 0) warnings.push("没有可用的既有伙伴与已挂载职能，请在草案中暂不指定伙伴并先确认伙伴状态。");
-      const built = await buildDraft({
-        clientRequestId,
-        sources: collected,
-        bots,
-        workspaceIds,
-        sessionIds: collected.sessions.map((s) => s.info.id),
-        host: this.host,
-      });
-      warnings.push(...built.warnings);
-      if (built.mode === "local_rules" && !warnings.some((w) => w.includes("本地规则"))) {
-        warnings.push("本次使用本地规则草案，未采用模型归纳。");
-      }
-      const analysis: IntakeAnalysisResult = {
-        clientRequestId,
-        mode: built.mode,
-        modelNote: built.modelNote,
-        model: built.model,
-        modelAttempted: built.modelAttempted,
-        draft: built.draft,
-        bots,
-        workspaces: collected.workspaces.map((w) => toWorkspaceView(w, guide.workspaceId)),
-        stages: makeStages("draft"),
-        warnings: [...new Set(warnings)],
-        guide: {
-          workspaceId: guide.workspaceId,
-          workspaceTitle: guide.workspaceTitle,
-          workspacePath: guide.workspacePath,
-          hostSessionId: guide.hostSessionId,
-          title: guide.title,
-          reused: guide.reused,
-        },
-      };
-      const record: StoredRecord = {
+
+      const prevAnalyzePercent = existing?.progress?.kind === "analyze" && typeof existing.progress.percent === "number"
+        ? existing.progress.percent
+        : 0;
+      const runningRecord: StoredRecord = {
         version: 1,
         clientRequestId,
-        status: "draft",
+        status: "analyzing",
         selectionKey: key,
-        analysis,
+        ...(sourceDirectory ? { sourceDirectory } : {}),
+        progress: this.buildProgress("analyze", "guide", "正在准备新手指引会话…", "running", 0, 1, Math.max(0, prevAnalyzePercent)),
         updatedAt: this.now(),
       };
-      this.saveRecord(record);
-      this.setProgress(`已读取 ${collected.sessions.length} 个会话，草案已生成，等待用户确认。`);
-      return analysis;
+      const flights = inFlightSet(this.controlDb);
+      const flightKey = `analyze:${clientRequestId}`;
+      flights.add(flightKey);
+      try {
+        this.saveRecord(runningRecord);
+        const guide = await this.ensureGuide();
+        this.persistProgress(clientRequestId, {}, {
+          kind: "analyze",
+          stage: "read",
+          label: "指引会话已就绪，开始读取会话…",
+          state: "running",
+          completed: 0,
+          total: 0,
+          percent: 10,
+        });
+        const collected = await collectSources({
+          host: this.host,
+          library: this.library,
+          controlDb: this.controlDb,
+          workspaceIds: collectWorkspaceIds,
+          sessionIds: collectSessionIds,
+          guideWorkspaceId: guide.workspaceId,
+          guideSessionId: guide.hostSessionId,
+          maxSessions: MAX_SESSIONS,
+          ledgerTitleOf: this.ledgerTitleOf,
+          onProgress: (event) => {
+            this.persistProgress(clientRequestId, {}, {
+              kind: "analyze",
+              stage: "read",
+              label: event.total > 0 ? `正在读取会话 ${event.completed}/${event.total}` : "该目录暂无已记录的会话",
+              state: "running",
+              completed: event.completed,
+              total: event.total,
+              percent: event.total > 0 ? 10 + Math.round((event.completed / event.total) * 35) : 45,
+            });
+          },
+        });
+        if (collected.sessions.length === 0 && !allowEmptySessions) {
+          throw new ProjectIntakeError(
+            "NO_READABLE_SESSION",
+            collected.warnings.length > 0
+              ? `所选范围内没有可读取的主会话。${collected.warnings.join(" ")}`
+              : "所选范围内没有可读取的主会话，请换一个工作区或会话。",
+            400,
+          );
+        }
+        const bots = extractBots(this.engine);
+        const warnings: string[] = [...guide.warnings, ...collected.warnings];
+        if (bots.length === 0 && collected.sessions.length > 0) {
+          warnings.push("没有可用的既有伙伴与已挂载职能，请在草案中暂不指定伙伴并先确认伙伴状态。");
+        }
+
+        let mode: IntakeAnalysisResult["mode"];
+        let modelNote: string;
+        let model: IntakeAnalysisResult["model"] = null;
+        let modelAttempted = false;
+        let draft: IntakeDraft;
+
+        if (collected.sessions.length === 0) {
+          this.persistProgress(clientRequestId, {}, {
+            kind: "analyze",
+            stage: "draft",
+            label: "目录暂无会话，正在生成目录草案…",
+            state: "running",
+            completed: 0,
+            total: 0,
+            percent: 90,
+          });
+          draft = this.buildEmptySessionDraft({
+            collected,
+            workspaceIds: collectWorkspaceIds,
+            sourceKind: sourceKind ?? "workspace",
+            displayName: displayName || sourceDirectory?.workspaceTitle || "工作区目录",
+          });
+          mode = "local_rules";
+          modelNote = "该目录暂无已记录的对话会话，草案名称取自目录名，未调用模型。";
+          warnings.push("该目录暂无已记录的对话会话，未归纳对话内容。");
+        } else {
+          this.persistProgress(clientRequestId, {}, {
+            kind: "analyze",
+            stage: "analyze",
+            label: "正在分析会话内容并归纳草案…",
+            state: "running",
+            completed: collected.sessions.length,
+            total: collected.sessions.length,
+            percent: 55,
+          });
+          const built = await buildDraft({
+            clientRequestId,
+            sources: collected,
+            bots,
+            workspaceIds: collectWorkspaceIds,
+            sessionIds: collected.sessions.map((s) => s.info.id),
+            host: this.host,
+          });
+          warnings.push(...built.warnings);
+          if (built.mode === "local_rules" && !warnings.some((w) => w.includes("本地规则"))) {
+            warnings.push("本次使用本地规则草案，未采用模型归纳。");
+          }
+          mode = built.mode;
+          modelNote = built.modelNote;
+          model = built.model;
+          modelAttempted = built.modelAttempted;
+          draft = {
+            ...built.draft,
+            ...(sourceKind ? { sourceKind } : {}),
+            ...(displayName ? { sourceDirectoryName: displayName } : {}),
+          };
+          this.persistProgress(clientRequestId, {}, {
+            kind: "analyze",
+            stage: "draft",
+            label: "草案已生成，正在保存…",
+            state: "running",
+            completed: collected.sessions.length,
+            total: collected.sessions.length,
+            percent: 90,
+          });
+        }
+
+        const analysis: IntakeAnalysisResult = {
+          clientRequestId,
+          mode,
+          modelNote,
+          model,
+          modelAttempted,
+          draft,
+          bots,
+          workspaces: collected.workspaces.map((w) => ({
+            ...toWorkspaceView(w, guide.workspaceId),
+            ...(sourceKind ? { path: "" } : {}),
+          })),
+          stages: makeStages("draft"),
+          warnings: [...new Set(warnings)],
+          guide: {
+            workspaceId: guide.workspaceId,
+            workspaceTitle: guide.workspaceTitle,
+            workspacePath: guide.workspacePath,
+            hostSessionId: guide.hostSessionId,
+            title: guide.title,
+            reused: guide.reused,
+          },
+        };
+        const record: StoredRecord = {
+          version: 1,
+          clientRequestId,
+          status: "draft",
+          selectionKey: key,
+          ...(sourceDirectory ? { sourceDirectory } : {}),
+          analysis,
+          progress: this.buildProgress(
+            "analyze",
+            "result",
+            "草案已生成，等待确认",
+            "done",
+            collected.sessions.length,
+            collected.sessions.length,
+            100,
+          ),
+          updatedAt: this.now(),
+        };
+        this.saveRecord(record);
+        this.setProgress(`已读取 ${collected.sessions.length} 个会话，草案已生成，等待用户确认。`);
+        return analysis;
+      } catch (error) {
+        const current = this.readRecord(clientRequestId);
+        if (current) {
+          const message = error instanceof ProjectIntakeError || error instanceof OnboardingError
+            ? sanitizeFirstRunPublicMessage(error.message, projectIntakeErrorFallback(error.code))
+            : sanitizeFirstRunPublicMessage(error, PROJECT_INTAKE_FAILED_MESSAGE);
+          const failedStatus: StoredRecord["status"] = current.status === "analyzing"
+            ? (current.analysis ? "draft" : "creating")
+            : current.status;
+          this.persistProgress(
+            clientRequestId,
+            { status: failedStatus },
+            {
+              kind: "analyze",
+              stage: current.progress?.stage ?? "analyze",
+              label: message || "归纳未完成，请重试。",
+              state: "failed",
+              completed: current.progress?.completed ?? 0,
+              total: current.progress?.total ?? null,
+              percent: current.progress?.percent ?? 0,
+            },
+            true,
+          );
+        }
+        throw error;
+      } finally {
+        flights.delete(flightKey);
+      }
     });
   }
 
@@ -686,7 +1210,10 @@ export class ProjectIntakeService {
       selectedIds = stringList(input.selectedSessionIds, MAX_SESSIONS);
       if (!Array.isArray(input.selectedSessionIds)) throw new ProjectIntakeError("INVALID_DRAFT_SESSION", "所选会话格式不正确。", 400);
     }
-    if (selectedIds.length === 0) throw new ProjectIntakeError("NO_SESSION_SELECTED", "请至少保留一个会话。", 400);
+    const allowEmptySessions = analysis.draft.sourceKind === "directory" || analysis.draft.sourceKind === "workspace";
+    if (selectedIds.length === 0 && !allowEmptySessions) {
+      throw new ProjectIntakeError("NO_SESSION_SELECTED", "请至少保留一个会话。", 400);
+    }
     for (const sid of selectedIds) {
       if (!analyzedById.has(sid)) throw new ProjectIntakeError("INVALID_DRAFT_SESSION", "草案包含未参与本次归纳的会话。", 400);
     }
@@ -841,6 +1368,9 @@ export class ProjectIntakeService {
     if (bound.length > 0 && !input.pmSessionHostId) {
       pendingFollowUps.push("项目经理尚未任命；会话暂为执行成员，请在项目会话页确认岗位。");
     }
+    if (bound.length === 0) {
+      pendingFollowUps.push("尚未绑定负责会话，可在项目会话页补充。");
+    }
     if (failed.length > 0) pendingFollowUps.push("仍有会话未完成绑定，可继续补齐，不会重复创建项目。");
     if (materialsCount + outcomesCount === 0) {
       pendingFollowUps.push("尚未核验到项目资料或成果，可在项目资料页补充或等待真实交付。");
@@ -932,208 +1462,288 @@ export class ProjectIntakeService {
       }
       if (record.status === "completed" && record.result) return record.result;
       const follow = this.followService();
-      if (!checkpoint) {
-        const draftInput = validatedDraft ?? this.validateDraftInput(body.draft, analysis, allowedBots);
-        const deterministicKey = onboardingProjectKey(clientRequestId);
-        let created = this.findProjectByKey(deterministicKey);
-        if (!created) {
-          // Durable create intent BEFORE the project transaction: if the checkpoint save or process
-          // dies after the project commits, the same clientRequestId finds the project by key.
-          this.saveRecord({
-            version: 1,
-            clientRequestId,
-            status: "creating",
-            selectionKey: record.selectionKey,
-            analysis,
-            intent: {
-              projectKey: deterministicKey,
-              projectName: draftInput.name,
-              goalText: draftInput.goalText,
-              selectedSessionIds: draftInput.sessions.map((s) => s.hostSessionId),
-              sessionBots: Object.fromEntries(draftInput.sessions.map((s) => [s.hostSessionId, s.botId])),
-              pmSessionHostId: draftInput.pmSessionHostId,
-              confirmPmHandover: draftInput.confirmPmHandover,
-            },
-            updatedAt: this.now(),
+      const storedRootPath = record.sourceDirectory?.rootPath && isAbsolute(record.sourceDirectory.rootPath)
+        ? record.sourceDirectory.rootPath
+        : null;
+      const flights = inFlightSet(this.controlDb);
+      const flightKey = `commit:${clientRequestId}`;
+      flights.add(flightKey);
+      try {
+        this.persistProgress(clientRequestId, { status: "committing" }, {
+          kind: "commit",
+          stage: "commit",
+          label: "正在准备创建项目…",
+          state: "running",
+          completed: 0,
+          total: 0,
+          percent: 10,
+        }, false);
+        if (!checkpoint) {
+          const draftInput = validatedDraft ?? this.validateDraftInput(body.draft, analysis, allowedBots);
+          const deterministicKey = onboardingProjectKey(clientRequestId);
+          let created = this.findProjectByKey(deterministicKey);
+          if (!created) {
+            // Durable create intent BEFORE the project transaction: if the checkpoint save or process
+            // dies after the project commits, the same clientRequestId finds the project by key.
+            this.persistProgress(clientRequestId, {
+              status: "creating",
+              analysis,
+              intent: {
+                projectKey: deterministicKey,
+                projectName: draftInput.name,
+                goalText: draftInput.goalText,
+                selectedSessionIds: draftInput.sessions.map((s) => s.hostSessionId),
+                sessionBots: Object.fromEntries(draftInput.sessions.map((s) => [s.hostSessionId, s.botId])),
+                pmSessionHostId: draftInput.pmSessionHostId,
+                confirmPmHandover: draftInput.confirmPmHandover,
+              },
+            }, {
+              kind: "commit",
+              stage: "commit",
+              label: "正在创建项目…",
+              state: "running",
+              completed: 0,
+              total: draftInput.sessions.length,
+              percent: 10,
+            }, false);
+            let createError: unknown = null;
+            try {
+              const project = await this.followService(deterministicKey).createProject({
+                name: draftInput.name,
+                ...(draftInput.goalText ? { goal: draftInput.goalText } : {}),
+                ...(storedRootPath ? { rootPath: storedRootPath } : {}),
+              });
+              const id = nonEmpty(project?.id) || nonEmpty((project as { readonly projectId?: unknown } | null)?.projectId);
+              if (id) {
+                created = {
+                  id,
+                  key: nonEmpty((project as { readonly key?: unknown } | null)?.key) || deterministicKey,
+                  name: nonEmpty((project as { readonly name?: unknown } | null)?.name) || draftInput.name,
+                };
+              }
+            } catch (error) {
+              createError = error;
+            }
+            if (!created) {
+              // A post-commit detail read/flush failure must not report the committed project as absent.
+              created = this.findProjectByKey(deterministicKey);
+            }
+            if (!created) {
+              const message = sanitizeFirstRunPublicMessage(createError, projectIntakeErrorFallback("PROJECT_CREATE_FAILED"));
+              throw new ProjectIntakeError("PROJECT_CREATE_FAILED", message, 409);
+            }
+          }
+          const projectId = created.id;
+          const projectKey = created.key || deterministicKey;
+          const projectName = created.name || draftInput.name;
+          const draft: IntakeDraft = {
+            ...analysis.draft,
+            name: draftInput.name,
+            goalText: draftInput.goalText,
+            selectedSessionIds: draftInput.sessions.map((s) => s.hostSessionId),
+            sessions: analysis.draft.sessions.map((s) => {
+              const chosen = draftInput.sessions.find((x) => x.hostSessionId === s.hostSessionId);
+              return chosen ? { ...chosen, selected: true } : { ...s, selected: false };
+            }),
+          };
+          checkpoint = {
+            projectId,
+            projectKey,
+            projectName,
+            goalText: draftInput.goalText,
+            draft,
+            bindings: [],
+            pmSessionHostId: draftInput.pmSessionHostId,
+            confirmPmHandover: draftInput.confirmPmHandover,
+          };
+          this.persistProgress(clientRequestId, { status: "partial", commit: checkpoint }, {
+            kind: "commit",
+            stage: "commit",
+            label: "项目已创建，正在准备绑定会话…",
+            state: "running",
+            completed: 0,
+            total: draft.sessions.filter((s) => s.selected !== false).length,
+            percent: 25,
+          }, false);
+        }
+
+        const active: StoredCommitCheckpoint = checkpoint;
+        let working: StoredCommitCheckpoint = active;
+        const selectedSessions = working.draft.sessions.filter((s) => s.selected !== false);
+        const totalSessions = selectedSessions.length;
+        const bindings: IntakeSessionBinding[] = [...working.bindings];
+        const boundIds = new Set(bindings.filter((b) => b.status === "bound").map((b) => b.hostSessionId));
+        const replaceBinding = (next: IntakeSessionBinding): void => {
+          const idx = bindings.findIndex((b) => b.hostSessionId === next.hostSessionId);
+          if (idx >= 0) bindings[idx] = next; else bindings.push(next);
+        };
+        const persistBindingMilestone = (): void => {
+          working = { ...working, bindings: [...bindings] };
+          this.persistProgress(clientRequestId, { status: "committing", commit: working }, {
+            kind: "commit",
+            stage: "bind",
+            label: `正在绑定会话 ${processed}/${totalSessions}`,
+            state: "running",
+            completed: processed,
+            total: totalSessions,
+            percent: totalSessions > 0 ? 25 + Math.round((processed / totalSessions) * 60) : 85,
           });
-          let createError: unknown = null;
+        };
+        let processed = selectedSessions.filter((s) => boundIds.has(s.hostSessionId)).length;
+        for (const session of selectedSessions) {
+          if (boundIds.has(session.hostSessionId)) continue;
+          const bot = allowedBots.get(session.botId);
+          if (!bot) {
+            replaceBinding({
+              hostSessionId: session.hostSessionId,
+              title: session.title,
+              status: "failed",
+              botId: session.botId,
+              botName: session.botName,
+              error: { code: "BOT_NOT_ALLOWED", message: "负责伙伴当前不可用或未挂载职能。" },
+            });
+            processed += 1;
+            persistBindingMilestone();
+            continue;
+          }
           try {
-            const project = await this.followService(deterministicKey).createProject({
-              name: draftInput.name,
-              ...(draftInput.goalText ? { goal: draftInput.goalText } : {}),
-            });
-            const id = nonEmpty(project?.id) || nonEmpty((project as { readonly projectId?: unknown } | null)?.projectId);
-            if (id) {
-              created = {
-                id,
-                key: nonEmpty((project as { readonly key?: unknown } | null)?.key) || deterministicKey,
-                name: nonEmpty((project as { readonly name?: unknown } | null)?.name) || draftInput.name,
-              };
+            const existing = this.engine.getSessionByHostId("dsh", session.hostSessionId);
+            if (!existing || !existing.ok) {
+              throw Object.assign(new Error("会话记录暂不可用"), { code: "SESSION_RECORD_UNAVAILABLE" });
             }
+            let sessionUid = existing.data?.sessionUid ?? "";
+            if (existing.data?.projectId && existing.data.projectId !== working.projectId) {
+              throw Object.assign(new Error("该会话已归属其他项目"), { code: "SESSION_ALREADY_ASSIGNED" });
+            }
+            if (!existing.data) {
+              // The host runtime passes the full engine; upsertSession is the formal engine writer for a session row.
+              const engineWithUpsert = this.engine as EngineForPanel & Pick<SuperfishEngine, "upsertSession">;
+              if (typeof engineWithUpsert.upsertSession !== "function") {
+                throw Object.assign(new Error("会话记录服务暂不可用"), { code: "SESSION_RECORD_UNAVAILABLE" });
+              }
+              const upserted = engineWithUpsert.upsertSession({
+                host: "dsh",
+                sessionId: session.hostSessionId,
+                title: session.title || GUIDE_SESSION_TITLE,
+                cwd: session.cwd || null,
+                status: "idle",
+                skipAutoMatch: true,
+              });
+              if (!upserted || !upserted.ok) {
+                throw Object.assign(new Error(upserted?.message || "会话记录写入失败"), { code: upserted?.code || "SESSION_RECORD_FAILED" });
+              }
+              sessionUid = upserted.data.sessionUid;
+            }
+            const isPm = working.pmSessionHostId === session.hostSessionId;
+            await follow.bindProjectSessions(working.projectId, {
+              hostSessionIds: [session.hostSessionId],
+              botId: bot.botId,
+              ...(isPm ? { role: "pm", ...(working.confirmPmHandover ? { confirmPmHandover: true } : {}) } : {}),
+            });
+            const after = new N1OutcomeStore(this.controlDb).bindings(working.projectId)
+              .find((b) => b.hostSessionId === session.hostSessionId);
+            boundIds.add(session.hostSessionId);
+            replaceBinding({
+              hostSessionId: session.hostSessionId,
+              title: session.title,
+              status: "bound",
+              sessionUid: after?.sessionUid || sessionUid,
+              botId: bot.botId,
+              botName: bot.name,
+              role: after?.roleKey ?? (isPm ? "pm" : "worker"),
+            });
           } catch (error) {
-            createError = error;
-          }
-          if (!created) {
-            // A post-commit detail read/flush failure must not report the committed project as absent.
-            created = this.findProjectByKey(deterministicKey);
-          }
-          if (!created) {
-            const message = sanitizeFirstRunPublicMessage(createError, projectIntakeErrorFallback("PROJECT_CREATE_FAILED"));
-            throw new ProjectIntakeError("PROJECT_CREATE_FAILED", message, 409);
-          }
-        }
-        const projectId = created.id;
-        const projectKey = created.key || deterministicKey;
-        const projectName = created.name || draftInput.name;
-        const draft: IntakeDraft = {
-          ...analysis.draft,
-          name: draftInput.name,
-          goalText: draftInput.goalText,
-          selectedSessionIds: draftInput.sessions.map((s) => s.hostSessionId),
-          sessions: analysis.draft.sessions.map((s) => {
-            const chosen = draftInput.sessions.find((x) => x.hostSessionId === s.hostSessionId);
-            return chosen ? { ...chosen, selected: true } : { ...s, selected: false };
-          }),
-        };
-        checkpoint = {
-          projectId,
-          projectKey,
-          projectName,
-          goalText: draftInput.goalText,
-          draft,
-          bindings: [],
-          pmSessionHostId: draftInput.pmSessionHostId,
-          confirmPmHandover: draftInput.confirmPmHandover,
-        };
-        this.saveRecord({
-          version: 1,
-          clientRequestId,
-          status: "partial",
-          selectionKey: record.selectionKey,
-          analysis,
-          commit: checkpoint,
-          updatedAt: this.now(),
-        });
-      }
-      const selectedSessions = checkpoint.draft.sessions.filter((s) => s.selected !== false);
-      const bindings: IntakeSessionBinding[] = [...checkpoint.bindings];
-      const boundIds = new Set(bindings.filter((b) => b.status === "bound").map((b) => b.hostSessionId));
-      const replaceBinding = (next: IntakeSessionBinding): void => {
-        const idx = bindings.findIndex((b) => b.hostSessionId === next.hostSessionId);
-        if (idx >= 0) bindings[idx] = next; else bindings.push(next);
-      };
-      for (const session of selectedSessions) {
-        if (boundIds.has(session.hostSessionId)) continue;
-        const bot = allowedBots.get(session.botId);
-        if (!bot) {
-          replaceBinding({
-            hostSessionId: session.hostSessionId,
-            title: session.title,
-            status: "failed",
-            botId: session.botId,
-            botName: session.botName,
-            error: { code: "BOT_NOT_ALLOWED", message: "负责伙伴当前不可用或未挂载职能。" },
-          });
-          continue;
-        }
-        try {
-          const existing = this.engine.getSessionByHostId("dsh", session.hostSessionId);
-          if (!existing || !existing.ok) {
-            throw Object.assign(new Error("会话记录暂不可用"), { code: "SESSION_RECORD_UNAVAILABLE" });
-          }
-          let sessionUid = existing.data?.sessionUid ?? "";
-          if (existing.data?.projectId && existing.data.projectId !== checkpoint.projectId) {
-            throw Object.assign(new Error("该会话已归属其他项目"), { code: "SESSION_ALREADY_ASSIGNED" });
-          }
-          if (!existing.data) {
-            // The host runtime passes the full engine; upsertSession is the formal engine writer for a session row.
-            const engineWithUpsert = this.engine as EngineForPanel & Pick<SuperfishEngine, "upsertSession">;
-            if (typeof engineWithUpsert.upsertSession !== "function") {
-              throw Object.assign(new Error("会话记录服务暂不可用"), { code: "SESSION_RECORD_UNAVAILABLE" });
-            }
-            const upserted = engineWithUpsert.upsertSession({
-              host: "dsh",
-              sessionId: session.hostSessionId,
-              title: session.title || GUIDE_SESSION_TITLE,
-              cwd: session.cwd || null,
-              status: "idle",
-              skipAutoMatch: true,
+            const raw = error as { code?: unknown; message?: unknown };
+            const code = typeof raw?.code === "string" && /^[A-Z0-9_]{2,60}$/.test(raw.code) ? raw.code : "SESSION_BIND_FAILED";
+            const message = sanitizeFirstRunPublicMessage(raw?.message, "会话绑定未完成，可继续补齐，不会重复创建项目。");
+            replaceBinding({
+              hostSessionId: session.hostSessionId,
+              title: session.title,
+              status: "failed",
+              botId: bot.botId,
+              botName: bot.name,
+              error: { code, message },
             });
-            if (!upserted || !upserted.ok) {
-              throw Object.assign(new Error(upserted?.message || "会话记录写入失败"), { code: upserted?.code || "SESSION_RECORD_FAILED" });
-            }
-            sessionUid = upserted.data.sessionUid;
           }
-          const isPm = checkpoint.pmSessionHostId === session.hostSessionId;
-          await follow.bindProjectSessions(checkpoint.projectId, {
-            hostSessionIds: [session.hostSessionId],
-            botId: bot.botId,
-            ...(isPm ? { role: "pm", ...(checkpoint.confirmPmHandover ? { confirmPmHandover: true } : {}) } : {}),
-          });
-          const after = new N1OutcomeStore(this.controlDb).bindings(checkpoint.projectId)
-            .find((b) => b.hostSessionId === session.hostSessionId);
-          boundIds.add(session.hostSessionId);
-          replaceBinding({
-            hostSessionId: session.hostSessionId,
-            title: session.title,
-            status: "bound",
-            sessionUid: after?.sessionUid || sessionUid,
-            botId: bot.botId,
-            botName: bot.name,
-            role: after?.roleKey ?? (isPm ? "pm" : "worker"),
-          });
-        } catch (error) {
-          const raw = error as { code?: unknown; message?: unknown };
-          const code = typeof raw?.code === "string" && /^[A-Z0-9_]{2,60}$/.test(raw.code) ? raw.code : "SESSION_BIND_FAILED";
-          const message = sanitizeFirstRunPublicMessage(raw?.message, "会话绑定未完成，可继续补齐，不会重复创建项目。");
-          replaceBinding({
-            hostSessionId: session.hostSessionId,
-            title: session.title,
-            status: "failed",
-            botId: bot.botId,
-            botName: bot.name,
-            error: { code, message },
-          });
+          processed += 1;
+          persistBindingMilestone();
         }
-        checkpoint = { ...checkpoint, bindings: [...bindings] };
-        this.saveRecord({
+        this.persistProgress(clientRequestId, { status: "committing" }, {
+          kind: "commit",
+          stage: "result",
+          label: "正在核对项目结果…",
+          state: "running",
+          completed: processed,
+          total: totalSessions,
+          percent: 90,
+        });
+        const result = await this.computeResult({
+          clientRequestId,
+          projectId: working.projectId,
+          projectKey: working.projectKey,
+          projectName: working.projectName,
+          goalText: working.goalText,
+          draft: working.draft,
+          bindings,
+          pmSessionHostId: working.pmSessionHostId,
+          analysisWarnings: analysis.warnings,
+        });
+        const finalRecord: StoredRecord = {
           version: 1,
           clientRequestId,
-          status: "partial",
+          status: result.status === "completed" ? "completed" : "partial",
           selectionKey: record.selectionKey,
+          ...(record.sourceDirectory ? { sourceDirectory: record.sourceDirectory } : {}),
           analysis,
-          commit: checkpoint,
+          commit: { ...working, bindings: [...bindings] },
+          result,
+          progress: this.buildProgress(
+            "commit",
+            "result",
+            result.status === "completed" ? "项目创建已完成" : "项目已创建，部分会话待补齐",
+            "done",
+            processed,
+            totalSessions,
+            100,
+          ),
           updatedAt: this.now(),
-        });
+        };
+        this.saveRecord(finalRecord);
+        this.setProgress(
+          result.status === "completed"
+            ? `项目已创建：${result.project.name}（${result.sessionCount} 个会话）。`
+            : `项目已创建：${result.project.name}，${result.failedSessionCount} 个会话待补齐。`,
+        );
+        return result;
+      } catch (error) {
+        const current = this.readRecord(clientRequestId);
+        if (current) {
+          const message = error instanceof ProjectIntakeError
+            ? error.message
+            : sanitizeFirstRunPublicMessage(error, PROJECT_INTAKE_FAILED_MESSAGE);
+          const failedStatus: StoredRecord["status"] = current.status === "creating"
+            ? "creating"
+            : current.result
+              ? current.result.status
+              : current.commit
+                ? "partial"
+                : current.analysis
+                  ? "draft"
+                  : "creating";
+          this.persistProgress(clientRequestId, { status: failedStatus }, {
+            kind: "commit",
+            stage: current.progress?.kind === "commit" ? current.progress.stage : "commit",
+            label: message || "创建未完成，可继续重试。",
+            state: "failed",
+            completed: current.progress?.completed ?? 0,
+            total: current.progress?.total ?? null,
+            percent: current.progress?.percent ?? 0,
+          }, true);
+        }
+        throw error;
+      } finally {
+        flights.delete(flightKey);
       }
-      const result = await this.computeResult({
-        clientRequestId,
-        projectId: checkpoint.projectId,
-        projectKey: checkpoint.projectKey,
-        projectName: checkpoint.projectName,
-        goalText: checkpoint.goalText,
-        draft: checkpoint.draft,
-        bindings,
-        pmSessionHostId: checkpoint.pmSessionHostId,
-        analysisWarnings: analysis.warnings,
-      });
-      const finalRecord: StoredRecord = {
-        version: 1,
-        clientRequestId,
-        status: result.status === "completed" ? "completed" : "partial",
-        selectionKey: record.selectionKey,
-        analysis,
-        commit: { ...checkpoint, bindings: [...bindings] },
-        result,
-        updatedAt: this.now(),
-      };
-      this.saveRecord(finalRecord);
-      this.setProgress(
-        result.status === "completed"
-          ? `项目已创建：${result.project.name}（${result.sessionCount} 个会话）。`
-          : `项目已创建：${result.project.name}，${result.failedSessionCount} 个会话待补齐。`,
-      );
-      return result;
     });
   }
 

@@ -26,10 +26,6 @@ import { AppearanceProvider } from "./stage-n1/shell/Appearance.tsx";
 import { StageN1Shell } from "./stage-n1/shell/index.tsx";
 import { FiveShellSettingsPage } from "./stage-n1/shell/ShellFiveBridge.tsx";
 import { FeedbackLayer } from "./components/Feedback.tsx";
-import { ProjectFollowPage } from "./stage-n1/project-follow/index.tsx";
-import { KnowledgePage } from "./stage-n1/knowledge/index.tsx";
-import { PartnerBotPage } from "./stage-n1/partner-bot/index.tsx";
-import { createStageN1Clients } from "./stage-n1/api-client.ts";
 import type { SessionOpenResult } from "./utils/sessionOpen.ts";
 import {
   SuperfishDecisionCardBody,
@@ -42,9 +38,6 @@ import { applySidebarRail } from "./sidebar-rail/index.tsx";
 import { registerNativeSlots } from "./native-slots/index.ts";
 import { registerSyncChannel } from "./sync/index.ts";
 import { registerHomeOverlay } from "./agent/overlay/registerHomeOverlay.ts";
-
-const n1Clients = createStageN1Clients({ baseUrl: "/superfish/api" });
-const n1Pages = { ProjectPage: ProjectFollowPage, KnowledgePage: KnowledgePage, BotPage: PartnerBotPage };
 
 export const name = "dsh-superfish";
 export const inject: readonly string[] = ["slots"];
@@ -242,10 +235,6 @@ export function createMainWithWorkspace(
               <NavigatorProvider value={navInstance}>
                 <StageN1Shell
                   initialTab={readInitialTab(typeof window === "undefined" ? "" : window.location.search)}
-                  pages={n1Pages}
-                  projectClient={n1Clients.projectClient}
-                  knowledgeClient={n1Clients.knowledgeClient}
-                  botClient={n1Clients.botClient}
                   openSession={(hostSessionId: string) => {
                     const res = openSession(hostSessionId);
                     if (!res.ok) throw new Error(res.message || "未能打开会话");

@@ -97,7 +97,7 @@ export function PartnerBackdropDialog(props: PartnerBackdropDialogProps): ReactE
     setCustomReady(result.dataUrl);
     setPresetSelected(null);
     setFileName(file.name);
-    setNotice("图片已在本机压缩好，点「保存这张背景」后生效。");
+    setNotice("图片已准备好，点保存后生效。");
     setBusy(false);
   };
 
@@ -141,7 +141,7 @@ export function PartnerBackdropDialog(props: PartnerBackdropDialogProps): ReactE
     <SfDialog
       open
       title={`给「${partner.name}」换背景`}
-      subtitle="自定义背景仅保存在本机浏览器，对本机生效；不影响其它电脑。"
+      subtitle="仅本机生效"
       width={760}
       data-testid="partner-backdrop-dialog"
       onClose={() => {
@@ -235,7 +235,7 @@ export function PartnerBackdropDialog(props: PartnerBackdropDialogProps): ReactE
             />
           </div>
           <span className="sfp-muted-hint">
-            支持 PNG、JPG、WebP；会等比缩到宽不超过 960px、高不超过 400px 并压成 WebP 后只存在本机。
+            支持 PNG、JPG、WebP 图片
           </span>
           {fileName ? <span className="sfp-muted-hint">已选文件：{fileName}</span> : null}
           {customReady ? (

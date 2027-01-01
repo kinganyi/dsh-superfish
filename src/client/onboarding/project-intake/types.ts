@@ -83,6 +83,50 @@ export interface IntakeDraft {
   readonly evidence: IntakeEvidence;
   readonly selectedWorkspaceIds: readonly string[];
   readonly selectedSessionIds: readonly string[];
+  readonly sourceKind?: "directory" | "workspace";
+  readonly sourceDirectoryName?: string;
+}
+
+export type IntakeProgressKind = "analyze" | "commit";
+export type IntakeProgressStage = "guide" | "read" | "analyze" | "draft" | "commit" | "bind" | "result";
+
+export interface IntakeProgressView {
+  readonly kind: IntakeProgressKind;
+  readonly stage: IntakeProgressStage;
+  readonly label: string;
+  readonly state: "running" | "done" | "failed";
+  readonly completed: number;
+  readonly total: number | null;
+  readonly percent: number | null;
+  readonly updatedAt: string;
+}
+
+export type IntakeLatestStatus = "analyzing" | "committing" | "draft" | "partial" | "completed";
+
+export interface IntakeProgressResponse {
+  readonly clientRequestId: string;
+  readonly status: IntakeLatestStatus | null;
+  readonly progress: IntakeProgressView | null;
+  readonly analysisReady: boolean;
+  readonly resultReady: boolean;
+  readonly analysis: IntakeAnalysisResult | null;
+  readonly result: IntakeCommitResult | null;
+}
+
+export interface IntakePickDirectoryResponse {
+  readonly cancelled?: boolean;
+  readonly handle?: string;
+  readonly name?: string;
+}
+
+export interface IntakeDirectoryStatusView {
+  readonly handle: string;
+  readonly name: string;
+  readonly registered: boolean;
+  readonly workspaceId: string | null;
+  readonly workspaceTitle: string | null;
+  readonly sessionCount: number;
+  readonly sessions: readonly { readonly hostSessionId: string; readonly title: string }[];
 }
 
 export interface IntakeAnalysisResult {
@@ -151,9 +195,10 @@ export interface IntakeCatalog {
 export interface IntakeLatestView {
   readonly latest: {
     readonly clientRequestId: string;
-    readonly status: "draft" | "partial" | "completed";
+    readonly status: IntakeLatestStatus;
     readonly updatedAt: string;
-    readonly analysis: IntakeAnalysisResult;
+    readonly analysis: IntakeAnalysisResult | null;
     readonly result: IntakeCommitResult | null;
+    readonly progress?: IntakeProgressView | null;
   } | null;
 }

@@ -4,6 +4,10 @@
  */
 
 /** First 7 characters of a git commit; empty string when unknown/unavailable. */
+/** 对外版本展示代号与标题（技术包版本号仍以 package.json 为准）。 */
+export const PLUGIN_RELEASE_CODENAME = "潮汐来信";
+export const PLUGIN_RELEASE_LABEL = "3.0 Beta · 潮汐来信";
+
 export function shortGitCommit(commit: string | null | undefined): string {
   if (!commit || commit === "unknown") return "";
   return /^[0-9a-f]{7,40}$/i.test(commit) ? commit.slice(0, 7) : "";

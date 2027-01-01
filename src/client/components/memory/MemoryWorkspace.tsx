@@ -1,18 +1,16 @@
 /**
- * MemoryWorkspace —「记忆」一级入口的场景组件总装配（不含全局壳顶栏）。
- * 五枚主标签：「记忆」｜「知识库」｜「语料」｜「关系图谱」｜「密码与凭证」。
- * Live data only: memories, admission proposals, knowledge vault, corpus search, knowledge graph.
- * Owns lifted KnowledgeVault + memory edit drafts; every leave action funnels through a single
- * stacked guard (one modal at a time). Deep links are seq-deduplicated and acknowledged only after
- * the target has actually opened.
- * The credential lens is mounted only while active (and while the shell is active); it is never
- * kept alive, so plaintext/decrypted state is dropped on every lens switch.
+ * MemoryWorkspace —「记忆」一级入口的场景装配（不含全局壳顶栏）。
+ * 四枚主标签：「知识记忆」｜「语料」｜「关系图谱」｜「密码与凭证」（默认首项知识记忆）。
+ * - 记忆准入提案统一在「系统进化」审批；语料/图谱提案入口直接 `navigate({ type: "proposal" })`。
+ * - 知识记忆内部双库：「知识文档」（vault_doc）与「AI 记忆」（mem_entries），共用离开草稿守卫。
+ * - Live data only; deep links are seq-deduplicated and acknowledged only after opening.
  */
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from "react";
 import { SfTabs } from "../ui/index.ts";
 import { memoryTokensVars } from "./palette.ts";
 import { resolvePalette } from "../../theme.ts";
 import { useThemeStore } from "../../theme-store.ts";
+import { useSuperfishNavigator } from "../../platform/navigator.ts";
 import {
   MEMORY_LENS_TABS,
   type MemoryLensId,
@@ -21,13 +19,11 @@ import {
 import { useMemoryCollection } from "./useMemoryCollection.ts";
 import { useKnowledgeVault, type KnowledgeVault, type PendingKnowledgeAction } from "./useKnowledgeVault.ts";
 import { useMemoryStyles } from "./styles.ts";
-import { MemoryLens } from "./MemoryLens.tsx";
-import { KnowledgeLens } from "./KnowledgeLens.tsx";
+import { KnowledgeLens, type KnowledgeLibraryKind } from "./KnowledgeLens.tsx";
 import { KnowledgeGuardDialog } from "./KnowledgeGuardDialog.tsx";
 import { CorpusLens, type CorpusJumpTarget } from "./CorpusLens.tsx";
 import { RelationGraphLens } from "./RelationGraphLens.tsx";
 import { CredentialLens } from "./CredentialLens.tsx";
-import { StarGlyph } from "./ArtFrame.tsx";
 
 export type { MemoryNavTarget } from "./types.ts";
 
@@ -56,13 +52,12 @@ export const MEMORY_STATUS_TTL_MS = 6000;
 
 function lensIdFromTab(id: string): MemoryLensId {
   if (id === "knowledge" || id === "corpus" || id === "graph" || id === "credentials") return id;
-  return "memory";
+  return "knowledge";
 }
 
 export function MemoryWorkspace(props: MemoryWorkspaceProps): ReactElement {
   useMemoryStyles();
-  // Memory surfaces consume the shared store-resolved tokens (including the
-  // session-only custom preview and paperGrain); no local palette is baked here.
+  const navigator = useSuperfishNavigator();
   const themeState = useThemeStore();
   const resolvedTheme: "light" | "dark" =
     props.themeMode ??
@@ -74,11 +69,11 @@ export function MemoryWorkspace(props: MemoryWorkspaceProps): ReactElement {
   const themeVars = useMemo(() => memoryTokensVars(tokens), [tokens]);
   const rootStyle = useMemo(() => ({ ...themeVars, backgroundImage: "var(--folio-fibre)" }), [themeVars]);
 
-  const [activeLens, setActiveLens] = useState<MemoryLensId>(props.initialLens ?? "memory");
+  const [activeLens, setActiveLens] = useState<MemoryLensId>(() => lensIdFromTab(props.initialLens ?? "knowledge"));
+  const [knowledgeLibrary, setKnowledgeLibrary] = useState<KnowledgeLibraryKind>("docs");
   const [statusMsg, setStatusMsg] = useState<string>("");
   const [sidePanelOpen, setSidePanelOpen] = useState(false);
   const [corpusJump, setCorpusJump] = useState<CorpusJumpTarget | null>(null);
-  const [focusProposalId, setFocusProposalId] = useState<string | null>(null);
   const [draftGuard, setDraftGuard] = useState<{ readonly proceed: () => void } | null>(null);
   const [draftGuardBusy, setDraftGuardBusy] = useState(false);
   const [draftGuardError, setDraftGuardError] = useState<string | null>(null);
@@ -110,41 +105,56 @@ export function MemoryWorkspace(props: MemoryWorkspaceProps): ReactElement {
   const collectionRef = useRef(collection);
   collectionRef.current = collection;
   const vaultRef = useRef<KnowledgeVault | null>(null);
-  const activeLensRef = useRef(activeLens);
-  activeLensRef.current = activeLens;
 
-  const handleProposalFocusHandled = useCallback(() => {
-    setFocusProposalId(null);
-  }, []);
-
-  /** Single-layer guard for unsaved memory-body / proposal-inline-edit drafts. */
-  const requestMemoryDraftLeave = useCallback((proceed: () => void, includeWhenNotMemory = false): void => {
-    const dirty = collectionRef.current.hasDirtyDrafts;
-    const onMemory = activeLensRef.current === "memory";
-    if (dirty && (onMemory || includeWhenNotMemory)) {
+  /** Sequential single-modal guard: AI memory draft guard first, then document vault guard. */
+  const runWithLeaveGuards = useCallback((proceed: () => void): void => {
+    const runDocGuard = (): void => {
+      const v = vaultRef.current;
+      if (v?.isDirty) {
+        v.requestKnowledgeAction({ kind: "external-leave", proceed });
+      } else {
+        proceed();
+      }
+    };
+    if (collectionRef.current.hasDirtyDrafts) {
       setDraftGuardError(null);
-      setDraftGuard({ proceed });
+      setDraftGuard({ proceed: runDocGuard });
       return;
     }
-    proceed();
+    runDocGuard();
   }, []);
 
-  const handleOpenMemory = useCallback((memoryId: string): void => {
-    setActiveLens("memory");
-    setSidePanelOpen(false);
-    void collectionRef.current.revealMemory(memoryId).then((found) => {
-      if (found) notify("已定位到这条记忆");
-    });
-  }, [notify]);
+  const handleLibraryChange = useCallback(
+    (next: KnowledgeLibraryKind): void => {
+      runWithLeaveGuards(() => {
+        setKnowledgeLibrary(next);
+      });
+    },
+    [runWithLeaveGuards],
+  );
 
-  const handleRevealProposal = useCallback((proposalId: string): void => {
-    setActiveLens("memory");
-    setSidePanelOpen(false);
-    setFocusProposalId(proposalId);
-    void collectionRef.current.refresh().then(() => {
-      notify("已摘录为待确认的记忆提案，请在提案列表里确认收下");
-    });
-  }, [notify]);
+  const handleOpenMemory = useCallback(
+    (memoryId: string): void => {
+      runWithLeaveGuards(() => {
+        setActiveLens("knowledge");
+        setKnowledgeLibrary("memories");
+        setSidePanelOpen(false);
+        void collectionRef.current.revealMemory(memoryId).then((found) => {
+          if (found) notify("已定位到这条记忆");
+        });
+      });
+    },
+    [notify, runWithLeaveGuards],
+  );
+
+  /** Proposal confirmation lives only in 系统进化 — deep-link straight to its triage queue. */
+  const handleRevealProposal = useCallback(
+    (proposalId: string): void => {
+      setSidePanelOpen(false);
+      navigator.navigate({ type: "proposal", proposalId });
+    },
+    [navigator],
+  );
 
   const handleExecuteExternal = useCallback(
     (action: PendingKnowledgeAction): void => {
@@ -182,21 +192,35 @@ export function MemoryWorkspace(props: MemoryWorkspaceProps): ReactElement {
       setSidePanelOpen(false);
       let success = true;
       if (target.lens === "knowledge") {
+        const rawDocId = target.docId ?? "";
+        const lib: KnowledgeLibraryKind =
+          target.library ??
+          (target.memoryId || target.entryId || rawDocId.startsWith("mem:") ? "memories" : "docs");
         setActiveLens("knowledge");
-        success = (await vaultRef.current?.applyNavReveal(target, { authorized: true })) ?? false;
-      } else if (target.lens === "memory") {
-        setActiveLens("memory");
-        collectionRef.current.setCategory("全部");
-        if (target.query !== undefined) {
-          collectionRef.current.setQuery(target.query);
+        setKnowledgeLibrary(lib);
+        if (lib === "memories") {
           collectionRef.current.setCategory("全部");
-          notify(`已在记忆中筛选「${target.query}」`);
-        } else if (target.entryId) {
-          collectionRef.current.setQuery("");
-          success = await collectionRef.current.revealMemory(target.entryId);
-          if (success) notify("已定位到这条记忆");
+          collectionRef.current.setScopeKind("all");
+          if (target.query !== undefined) {
+            collectionRef.current.setQuery(target.query);
+            notify(target.query ? `已在 AI 记忆中筛选「${target.query}」` : "已切换到 AI 记忆");
+          } else {
+            const mid =
+              target.memoryId ??
+              (rawDocId.startsWith("mem:") ? rawDocId.slice(4) : undefined) ??
+              target.entryId ??
+              "";
+            if (mid) {
+              success = await collectionRef.current.revealMemory(mid);
+              if (success) notify("已定位到这条记忆");
+            } else {
+              collectionRef.current.setQuery("");
+              notify("已切换到知识记忆 · AI 记忆");
+            }
+          }
         } else {
-          notify("已切换到记忆");
+          success = (await vaultRef.current?.applyNavReveal(target, { authorized: true })) ?? false;
+          if (!target.docId && target.query === undefined) notify("已切换到知识记忆");
         }
       } else if (target.lens === "corpus") {
         setActiveLens("corpus");
@@ -210,14 +234,16 @@ export function MemoryWorkspace(props: MemoryWorkspaceProps): ReactElement {
         setActiveLens("graph");
         notify("已切换到关系图谱");
       }
-      // Acknowledge the shell target only after the target actually opened; a missing doc/memory
-      // or a cancelled/failed guard leaves the deep link un-cleared and shows a non-blocking notice.
+      // Acknowledge the shell target only after the target actually opened.
       if (success) onNavHandledRef.current?.(target.seq);
     },
     [notify],
   );
 
-  // External lens jump requests (legacy requestedLens prop) — guarded (memory drafts included).
+  const activeLensRef = useRef(activeLens);
+  activeLensRef.current = activeLens;
+
+  // External lens jump requests (legacy requestedLens prop) — guarded.
   const lastLensReqRef = useRef(props.requestedLens?.nonce ?? 0);
   useEffect(() => {
     if (!props.requestedLens) return;
@@ -225,10 +251,10 @@ export function MemoryWorkspace(props: MemoryWorkspaceProps): ReactElement {
     lastLensReqRef.current = props.requestedLens.nonce;
     const target = props.requestedLens.id;
     if (target === activeLensRef.current) return;
-    const proceed = (): void => {
-      vaultRef.current?.requestKnowledgeAction({ kind: "leave-lens", targetLens: target });
-    };
-    requestMemoryDraftLeave(proceed, false);
+    runWithLeaveGuards(() => {
+      setActiveLens(target);
+      setSidePanelOpen(false);
+    });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [props.requestedLens?.nonce]);
 
@@ -239,21 +265,9 @@ export function MemoryWorkspace(props: MemoryWorkspaceProps): ReactElement {
     if (!target) return;
     if (lastNavSeqRef.current === target.seq) return;
     lastNavSeqRef.current = target.seq;
-    const proceed = (): void => {
-      vaultRef.current?.requestKnowledgeAction({
-        kind: "external-leave",
-        reason: "这篇文档还有没保存的修改，请先选择怎么处理",
-        proceed: () => {
-          void applyNavTarget(target);
-        },
-      });
-    };
-    if (activeLensRef.current === "memory" && target.lens !== "memory" && collectionRef.current.hasDirtyDrafts) {
-      setDraftGuardError(null);
-      setDraftGuard({ proceed });
-    } else {
-      proceed();
-    }
+    runWithLeaveGuards(() => {
+      void applyNavTarget(target);
+    });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [props.navTarget?.seq]);
 
@@ -263,15 +277,9 @@ export function MemoryWorkspace(props: MemoryWorkspaceProps): ReactElement {
     if (!register) return undefined;
     const dispose = register((proceed: () => void, reason?: string) => {
       const v = vaultRef.current;
-      if (v && v.isDirty) {
+      if ((v && v.isDirty) || collectionRef.current.hasDirtyDrafts) {
         if (reason) notify(reason);
-        v.requestKnowledgeAction({ kind: "external-leave", proceed });
-        return;
-      }
-      if (collectionRef.current.hasDirtyDrafts) {
-        if (reason) notify(reason);
-        setDraftGuardError(null);
-        setDraftGuard({ proceed });
+        runWithLeaveGuards(proceed);
         return;
       }
       proceed();
@@ -279,52 +287,43 @@ export function MemoryWorkspace(props: MemoryWorkspaceProps): ReactElement {
     return () => {
       if (typeof dispose === "function") dispose();
     };
-  }, [props.registerLeaveGuard, notify]);
+  }, [props.registerLeaveGuard, notify, runWithLeaveGuards]);
 
   const handleLensTabChange = useCallback(
     (tabId: string) => {
       const next = lensIdFromTab(tabId);
       if (next === activeLens) return;
-      const proceed = (): void => {
-        vaultRef.current?.requestKnowledgeAction({ kind: "leave-lens", targetLens: next });
-      };
-      requestMemoryDraftLeave(proceed, false);
+      runWithLeaveGuards(() => {
+        setActiveLens(next);
+        setSidePanelOpen(false);
+        const label = MEMORY_LENS_TABS.find((t) => t.id === next)?.label ?? next;
+        notify(`已切换到${label}`);
+      });
     },
-    [activeLens, requestMemoryDraftLeave],
+    [activeLens, notify, runWithLeaveGuards],
   );
 
   const handleOpenDocFromGraph = useCallback((docId: string) => {
-    vaultRef.current?.requestKnowledgeAction({
-      kind: "external-leave",
-      proceed: () => {
-        setSidePanelOpen(false);
-        setActiveLens("knowledge");
-        void vaultRef.current?.applyNavReveal({ lens: "knowledge", docId, seq: 0 }, { authorized: true });
-      },
-    });
-  }, []);
-
-  const handleOpenProposalFromGraph = useCallback((proposalId: string) => {
-    const proceed = (): void => {
+    runWithLeaveGuards(() => {
       setSidePanelOpen(false);
-      setActiveLens("memory");
-      setFocusProposalId(proposalId);
-      void collectionRef.current.refresh().then(() => {
-        notify("已切到待确认提案");
-      });
-    };
-    const v = vaultRef.current;
-    if (v && v.isDirty) {
-      v.requestKnowledgeAction({ kind: "external-leave", proceed });
-    } else {
-      proceed();
-    }
-  }, [notify]);
+      setActiveLens("knowledge");
+      setKnowledgeLibrary("docs");
+      void vaultRef.current?.applyNavReveal({ lens: "knowledge", library: "docs", docId, seq: 0 }, { authorized: true });
+    });
+  }, [runWithLeaveGuards]);
+
+  const handleOpenProposalFromGraph = useCallback(
+    (proposalId: string) => {
+      setSidePanelOpen(false);
+      navigator.navigate({ type: "proposal", proposalId });
+    },
+    [navigator],
+  );
 
   const resolveDraftGuardContinue = useCallback((): void => {
     setDraftGuard(null);
     setDraftGuardError(null);
-    notify("已继续编辑，未保存的草稿已保留");
+    notify("已继续编辑，未保存的修改已保留");
   }, [notify]);
 
   const resolveDraftGuardDiscard = useCallback((): void => {
@@ -332,7 +331,7 @@ export function MemoryWorkspace(props: MemoryWorkspaceProps): ReactElement {
     collectionRef.current.discardAllDrafts();
     setDraftGuard(null);
     setDraftGuardError(null);
-    notify("已放弃未保存的草稿");
+    notify("已放弃未保存的修改");
     pending?.proceed();
   }, [notify]);
 
@@ -346,7 +345,6 @@ export function MemoryWorkspace(props: MemoryWorkspaceProps): ReactElement {
       const pending = draftGuardRef.current;
       setDraftGuard(null);
       setDraftGuardError(null);
-      notify("已保存未保存的草稿");
       pending?.proceed();
     } else {
       setDraftGuardError(collectionRef.current.lastActionError() ?? "保存失败，草稿已保留，请重试");
@@ -379,36 +377,19 @@ export function MemoryWorkspace(props: MemoryWorkspaceProps): ReactElement {
             variant="pill"
           />
         </div>
-        {activeLens === "memory" ? (
-          <div className="mem-toolbar-meta" data-testid="lens-summary">
-            <span className="mem-toolbar-star"><StarGlyph size={16} /></span>
-            <span>{`共 ${collection.activeCount} 条记忆 · ${collection.pendingCount} 条待确认`}</span>
-          </div>
-        ) : activeLens === "credentials" ? (
-          <div className="mem-toolbar-meta" data-testid="credential-toolbar-meta">
-            <span className="mem-toolbar-star"><StarGlyph size={16} /></span>
-            <span>凭据列表仅含元信息</span>
-          </div>
-        ) : null}
       </div>
 
       <div className="mem-lens-body" data-side-panel={sidePanelOpen ? "open" : "closed"}>
-        {activeLens === "memory" ? (
-          <MemoryLens
-            collection={collection}
-            onSidePanelChange={handleSidePanelChange}
-            onStatus={notify}
-            openSession={props.openSession}
-            focusProposalId={focusProposalId}
-            onProposalFocusHandled={handleProposalFocusHandled}
-          />
-        ) : activeLens === "knowledge" ? (
+        {activeLens === "knowledge" ? (
           <KnowledgeLens
             vault={vault}
             themeMode={resolvedTheme}
             hideSidePanels={vault.guardPresentation === "dialog"}
             onSidePanelChange={handleSidePanelChange}
             onStatus={notify}
+            library={knowledgeLibrary}
+            onLibraryChange={handleLibraryChange}
+            memoryCollection={collection}
           />
         ) : activeLens === "corpus" ? (
           <CorpusLens
@@ -434,27 +415,6 @@ export function MemoryWorkspace(props: MemoryWorkspaceProps): ReactElement {
 
       <footer className="mem-status-line" aria-label="状态回执">
         <span className="mem-status-text" data-testid="workspace-status" role="status">{statusMsg}</span>
-        {collection.lastAccepted ? (
-          <button
-            type="button"
-            className="mem-status-action"
-            data-testid="status-view-accepted"
-            onClick={() => {
-              const just = collection.lastAccepted;
-              if (!just) return;
-              // Really switch back to the memory lens and close the covering side panel BEFORE
-              // locating the entry. Only a successful reveal emits the located receipt; a missing
-              // memory keeps revealMemory's own honest "未找到这条记忆" notice instead.
-              setActiveLens("memory");
-              setSidePanelOpen(false);
-              void collection.revealMemory(just.memoryId).then((found) => {
-                if (found) notify(`已定位到刚收进的记忆：${just.title}`);
-              });
-            }}
-          >
-            查看刚收进的记忆
-          </button>
-        ) : null}
       </footer>
 
       <KnowledgeGuardDialog
@@ -475,22 +435,17 @@ export function MemoryWorkspace(props: MemoryWorkspaceProps): ReactElement {
       <KnowledgeGuardDialog
         open={draftGuard !== null && vault.guardPresentation !== "dialog"}
         action={DRAFT_GUARD_ACTION}
-        docTitle="未保存的草稿"
-        draftChars={collection.selectedMemory?.body.length ?? 0}
+        docTitle="未保存的记忆修改"
+        draftChars={collection.draftBody.replace(/\s/g, "").length}
         versionLabel="未保存草稿"
         themeMode={resolvedTheme}
         themeVars={themeVars}
         busy={draftGuardBusy}
         error={draftGuardError}
-        title="还有未保存的草稿"
-        description="当前有未保存的记忆正文或提案修改，离开后会丢失。可以先保存，或确认放弃后再离开。"
-        listItems={[
-          { title: "保存并离开", text: "先把当前草稿写入后端，成功后再继续。" },
-          { title: "放弃修改并离开", text: "丢弃这些未保存的修改。" },
-          { title: "继续编辑", text: "留在原处，草稿原样保留（按 Esc 同此选项）。" },
-        ]}
+        title="有未保存的修改"
+        description="当前记忆修改尚未保存，离开前请确认处理方式。"
         saveLabel="保存并离开"
-        discardLabel="放弃修改并离开"
+        discardLabel="放弃并离开"
         continueLabel="继续编辑"
         onContinue={resolveDraftGuardContinue}
         onSave={() => void resolveDraftGuardSave()}

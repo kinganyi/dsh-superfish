@@ -1,12 +1,7 @@
 /**
- * 「超级肥鱼」互动主场纯函数模型（零 React / 零 DOM 依赖，可确定性单测）。
- *
- * - 互动状态机：idle（待机循环）→ greeting（开心招呼）→ idle；
- *   idle → listening（认真倾听）→ idle；带 2.5 秒交互冷却与兜底超时。
- * - 舞台视觉解析：视频 URL 一律来自白名单单源常量，并经 `assertPresenceAssetUrl`
- *   清洗（拒绝 data: 等内联数据地址）。
- * - 「今天等你拍板」映射：只把真实 `/evolution/inbox` 返回的待拍板提案与高风险审批
- *   转成可点击条目，不构造任何示例或占位条目。
+ * 「超级肥鱼」主场纯函数与固定文案模型（零 React / 零 DOM 依赖）。
+ * 舞台在界面上固定播放 `HOME_STAGE_VISUALS.idle` 待机循环视频；
+ * 历史反应状态机导出保留给旧类型/旧测试兼容引用。
  */
 import { assertPresenceAssetUrl } from "../stage-n1/presence/types.ts";
 import {
@@ -173,12 +168,6 @@ const HOME_POSTER_URLS: Readonly<Record<HomeReactionName, string>> = {
   listening: assertPresenceAssetUrl(UI_RESHAPE_ART_URLS.sheMaster, "倾听海报地址"),
 };
 
-/** 固定界面文案（均非模型实时生成；标签在气泡里如实标注）。 */
-export const HOME_GREETING_LINE = "你来啦，我在呢。今天先一起推进哪件事？";
-export const HOME_GREETING_TAG = "她的日常招呼 · 非模型生成";
-export const HOME_LISTENING_LINE = "我在听，你慢慢说。说完我陪你一起理顺。";
-export const HOME_LISTENING_TAG = "倾听提示 · 固定界面文案";
-
 export const HOME_STAGE_VISUALS: Readonly<Record<HomeReactionName, HomeStageVisual>> = {
   idle: {
     reaction: "idle",
@@ -196,7 +185,7 @@ export const HOME_STAGE_VISUALS: Readonly<Record<HomeReactionName, HomeStageVisu
     posterUrl: HOME_POSTER_URLS.greeting,
     portraitUrl: HOME_POSTER_URLS.greeting,
     loop: false,
-    bubble: { tone: "welcome", text: HOME_GREETING_LINE, tag: HOME_GREETING_TAG },
+    bubble: null,
   },
   listening: {
     reaction: "listening",
@@ -205,7 +194,7 @@ export const HOME_STAGE_VISUALS: Readonly<Record<HomeReactionName, HomeStageVisu
     posterUrl: HOME_POSTER_URLS.listening,
     portraitUrl: HOME_POSTER_URLS.listening,
     loop: false,
-    bubble: { tone: "listen", text: HOME_LISTENING_LINE, tag: HOME_LISTENING_TAG },
+    bubble: null,
   },
 };
 
@@ -216,78 +205,38 @@ export function resolveHomeStageVisual(reaction: HomeReactionName): HomeStageVis
 /** 界面固定文案（集中单源，便于单测核对诚实红线）。 */
 export const HOME_COPY = {
   homeTab: "日常总控",
-  growthTab: "她的进化",
+  growthTab: "系统进化",
   learningTab: "经验学习",
-  stageHint: "轻点她，打个招呼",
-  reducedMotionNote: "已按系统设置减少动效，显示静态立绘",
-  fallbackNote: "视频暂时无法播放，已切换为静态立绘",
-  dailyEyebrow: "日常总控",
-  dailyTitle: "超级肥鱼",
-  statusLoading: "正在连接她的日常会话…",
-  statusIdle: "安静待命，随时可以开始",
-  statusError: "暂时没连上她的日常会话，稍后可以刷新重试",
-  dailyStatusError: "手边的事项暂时没读到，稍后可以刷新看看",
-  pendingTitle: "等你回应的事",
-  pendingLoading: "正在读取等你回应的事…",
-  pendingEmpty: "今天暂时没有等你拍板的事",
-  pendingError: "读取等你回应的事失败，请稍后重试。",
-  pendingRefresh: "刷新",
-  pendingRetry: "重试",
-  pendingRespond: "回应这件事",
-  pendingSelectedHint: "看看详情再决定",
+  settingsLabel: "设置",
+  refreshLabel: "刷新对话",
+  statusThinking: "正在思考…",
+  statusExecuting: "正在执行工具…",
+  statusConnecting: "连接中…",
+  statusOffline: "连接失败",
+  statusReady: "就绪",
   chatTitle: "对她说句话",
-  chatPlaceholder: "想对她说什么…（Enter 发送，Shift+Enter 换行）",
+  chatPlaceholder: "想对她说什么，Enter 发送",
   chatSubmit: "发送",
-  chatSending: "正在送入…",
-  chatGreet: "打个招呼",
-  chatListen: "我在听你说",
-  chatEmptyTitle: "和她说句话",
-  chatEmptyBody: "消息会直接送进她的日常会话，她会用真实的工具与记忆来回复你。",
-  chatHonestNote: "这里只显示她会话里的真实往来；发送成功只代表已入队，不代表她已回复。",
-  chatOpenedNotice: "已为你打开会话",
-  chatRequestedNotice: "已请求打开会话",
-  chatUnavailableNotice: "未能自动打开会话，请从左侧会话列表找到超级肥鱼",
-  chatOpenFailedPrefix: "未能自动打开会话",
-  chatFullSession: "完整会话（含旧记录）",
-  chatFullSessionTitle: "打开她当前的日常会话窗口，回看旧记录",
-  chatFullSessionNoTarget: "还没有可用的日常会话目标，请先开启日常会话",
-  manageSelf: "管理她",
+  chatSending: "正在思考…",
+  chatEmptyWelcome: "我在，想聊什么或需要我做什么，直接说就好。",
   refresh: "刷新",
   refreshing: "刷新中…",
-  refreshedNotice: "已刷新到最新",
-  refreshFailedPrefix: "刷新失败",
-  refreshNoSessionNotice: "已刷新：还没有开启日常会话",
-  sessionUnavailableNotice: "她的日常会话当前不可用，旧消息已清空",
-  statusNoSession: "还没有开启日常会话，点「开启日常会话」开始",
-  statusSending: "正在把这句话送进她的会话…",
-  openDailyTitle: "先开启她的日常会话",
-  openDailyBody: "点下面的按钮，才会为超级肥鱼开启一个日常会话。不会自动新建，也不会随便挑一个最近会话。",
-  openDailySubmit: "开启日常会话",
-  openDailyOpening: "正在开启会话…",
-  openDailyDoneNotice: "已开启她的日常会话",
-  openDailyReusedNotice: "已接上她的日常会话",
-  openDailyFailedPrefix: "未能开启日常会话",
-  messagesLoading: "正在读取她的消息…",
-  messagesEmptyTitle: "和她说句话",
-  messagesEmptyBody: "这里显示她会话里的真实往来；你发的每一句都会直接送进她的日常会话。",
+  messagesLoading: "正在读取对话…",
   messagesRetry: "重新读取",
-  pollWarning: "暂时没连上她的会话，稍后会自动重试",
-  sentNotice: "已送入她的会话队列，等她查看与回复",
-  sendFailedPrefix: "没能送入她的会话",
-  sendNoSessionNotice: "还没有开启日常会话，请先点「开启日常会话」",
-  enqueuedLabel: "已入队 · 等待她查看",
-  sendPending: "正在送入她的会话队列…",
+  sendFailed: "这条消息没能送达，请重试。",
+  replyFailed: "这次回复未能完成，请稍后再试。",
+  grantTitlePrefix: "工具授权",
+  grantAllow: "允许这一次",
+  grantDeny: "拒绝",
+  grantExecuting: "执行中…",
+  grantStatePending: "待你确认",
+  grantStateExecuted: "已执行",
+  grantStateDenied: "已拒绝",
+  grantStateFailed: "失败",
   messageUserLabel: "我",
   messageAssistantLabel: "超级肥鱼",
   messageTimeUnknown: "时间未记录",
-  toolCountPrefix: "调用工具",
-  toolCountSuffix: "次",
-  copyDraft: "复制这句话",
-  copiedNotice: "已复制这句话，可粘贴到会话里",
-  copyFailedNotice: "复制未成功，请手动选中复制",
-  openedPending: "正在打开会话…",
   growthNavNotFound: "未找到该提案（可能已被处理）",
-  headNote: "立绘动作取自预先录好的片段；完整对话在会话窗口里继续。",
 } as const;
 
 /** 日常会话增量轮询间隔（适度轮询，避免高频打扰宿主）。 */

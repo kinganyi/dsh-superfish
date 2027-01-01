@@ -53,6 +53,30 @@ export const SCENE_ILLUSTRATIONS: Readonly<Partial<Record<SfLoadingScene, string
   media: UI_RESHAPE_ART_URLS.artworkV2,
 };
 
+/**
+ * Intrinsic pixel size of each scene illustration asset (measured on the shipped
+ * `.webp` files): artworkV1/artworkV2/studioBg are 1920×1080 (16:9), stillLife is 960×960 (1:1).
+ */
+export const SCENE_ILLUSTRATION_SIZES: Readonly<
+  Partial<Record<SfLoadingScene, { readonly width: number; readonly height: number }>>
+> = {
+  works: { width: 1920, height: 1080 },
+  memory: { width: 960, height: 960 },
+  partners: { width: 1920, height: 1080 },
+  ai: { width: 1920, height: 1080 },
+  ingest: { width: 960, height: 960 },
+  media: { width: 1920, height: 1080 },
+};
+
+const DEFAULT_ILLUSTRATION_SIZE = { width: 1920, height: 1080 } as const;
+
+/** Intrinsic `{ width, height }` for a scene's illustration `<img>` attributes. */
+export function sceneIllustrationSize(
+  scene: SfLoadingScene,
+): { readonly width: number; readonly height: number } {
+  return SCENE_ILLUSTRATION_SIZES[scene] ?? DEFAULT_ILLUSTRATION_SIZE;
+}
+
 export type SfLoadingTipScene = Exclude<SfLoadingScene, "general" | "boot">;
 
 export const SCENE_LOADING_TIPS: Readonly<Record<SfLoadingTipScene, readonly string[]>> = {

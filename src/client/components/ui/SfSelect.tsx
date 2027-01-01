@@ -77,6 +77,7 @@ export interface SfSelectProps<T extends string = string> {
   readonly searchPlaceholder?: string;
   readonly emptyText?: string;
   readonly maxMenuHeight?: number;
+  readonly menuMaxWidth?: number;
   readonly portalContainer?: HTMLElement | null;
 }
 
@@ -85,6 +86,7 @@ interface MenuPosition {
   readonly top?: number;
   readonly bottom?: number;
   readonly minWidth: number;
+  readonly width?: number;
   readonly maxHeight: number;
 }
 
@@ -108,8 +110,15 @@ const SELECT_GEOMETRY: Omit<FloatingPopoverGeometry, "maxHeight"> = {
 
 const WINDOW_CONTROLS_GAP = 8;
 
-function fallbackMenuPosition(maxMenuHeight: number): MenuPosition {
-  return { left: 8, top: 36, minWidth: 176, maxHeight: Math.max(96, Math.min(maxMenuHeight, 260)) };
+function fallbackMenuPosition(maxMenuHeight: number, menuMaxWidth?: number): MenuPosition {
+  const w = menuMaxWidth !== undefined && menuMaxWidth > 0 ? Math.min(176, menuMaxWidth) : 176;
+  return {
+    left: 8,
+    top: 36,
+    minWidth: w,
+    ...(menuMaxWidth !== undefined ? { width: w } : {}),
+    maxHeight: Math.max(96, Math.min(maxMenuHeight, 260)),
+  };
 }
 
 /**
@@ -178,19 +187,25 @@ function avoidWindowControls(position: MenuPosition, menuWidth: number, trigger:
   return { ...position, maxHeight: nextMaxHeight };
 }
 
-function computeMenuPosition(trigger: HTMLButtonElement | null, maxMenuHeight: number): MenuPosition {
+function computeMenuPosition(
+  trigger: HTMLButtonElement | null,
+  maxMenuHeight: number,
+  menuMaxWidth?: number,
+): MenuPosition {
   if (!trigger || typeof trigger.getBoundingClientRect !== "function") {
-    return fallbackMenuPosition(maxMenuHeight);
+    return fallbackMenuPosition(maxMenuHeight, menuMaxWidth);
   }
   const coords: FloatingPopoverCoords = computeFloatingCoords(trigger, {
     ...SELECT_GEOMETRY,
     maxHeight: maxMenuHeight,
+    ...(menuMaxWidth !== undefined ? { maxWidth: menuMaxWidth } : {}),
   });
   const position: MenuPosition = {
     left: coords.left,
     ...(coords.top !== undefined ? { top: coords.top } : {}),
     ...(coords.bottom !== undefined ? { bottom: coords.bottom } : {}),
-    minWidth: coords.minWidth,
+    width: menuMaxWidth !== undefined ? Math.min(coords.width, menuMaxWidth) : coords.width,
+    minWidth: menuMaxWidth !== undefined ? Math.min(coords.width, menuMaxWidth) : coords.width,
     maxHeight: coords.maxHeight,
   };
   return avoidWindowControls(position, coords.width, trigger);
@@ -288,13 +303,14 @@ export function SfSelect<T extends string = string>(props: SfSelectProps<T>): Re
   visibleRef.current = visibleOptions;
 
   const maxMenuHeight = props.maxMenuHeight ?? 260;
+  const menuMaxWidth = props.menuMaxWidth;
   const [position, setPosition] = useState<MenuPosition>(() =>
-    computeMenuPosition(null, maxMenuHeight),
+    computeMenuPosition(null, maxMenuHeight, menuMaxWidth),
   );
 
   const recomputePosition = useCallback((): void => {
-    setPosition(computeMenuPosition(triggerRefCurrent.current, maxMenuHeight));
-  }, [maxMenuHeight, triggerRefCurrent]);
+    setPosition(computeMenuPosition(triggerRefCurrent.current, maxMenuHeight, menuMaxWidth));
+  }, [maxMenuHeight, menuMaxWidth, triggerRefCurrent]);
 
   const closeMenu = useCallback((restoreFocus: boolean): void => {
     if (!openRef.current) return;
@@ -484,7 +500,9 @@ export function SfSelect<T extends string = string>(props: SfSelectProps<T>): Re
     bottom: position.bottom,
     colorScheme: resolvedTheme,
     minWidth: position.minWidth,
-    maxWidth: `calc(100vw - 16px)`,
+    ...(position.width !== undefined
+      ? { width: position.width, maxWidth: position.width }
+      : { maxWidth: `calc(100vw - 16px)` }),
     zIndex: popoverZIndex,
     padding: 4,
   };
@@ -510,6 +528,8 @@ export function SfSelect<T extends string = string>(props: SfSelectProps<T>): Re
         style={{
           justifyContent: "space-between",
           width: "100%",
+          flexShrink: 0,
+          height: "auto",
           textAlign: "left",
           opacity: isDisabled ? 0.55 : 1,
           cursor: isDisabled ? "not-allowed" : "pointer",

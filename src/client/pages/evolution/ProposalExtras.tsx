@@ -23,8 +23,10 @@ import type {
   FunctionRevisionDto,
 } from "../../api.ts";
 import { SfInput, SfTextarea } from "../../components/ui/index.ts";
+import { SfDialog } from "../../components/ui/SfDialog.tsx";
 import { useSwrSuperfish } from "../../hooks/useSwrSuperfish.ts";
 import { formatIso } from "../../utils/format.ts";
+import { EVOLUTION_SF_BRIDGE_VARS } from "./styles.ts";
 import {
   addFunctionCase,
   recordFunctionOutcome,
@@ -186,6 +188,8 @@ export function LinkedFunctionToolkit(props: {
   }, [cases]);
 
   useEffect(() => {
+    setAskOpen(false);
+    setOutcomeOpen(false);
     setOutcomeRevisionId((prev) => (
       prev && validOutcomeRevisionIds.includes(prev)
         ? prev
@@ -194,7 +198,6 @@ export function LinkedFunctionToolkit(props: {
     setOutcomeSuccess(null);
     setOutcomeNote("");
     setOutcomeError(null);
-    setOutcomeNotice(null);
   }, [functionId, validOutcomeRevisionIds]);
 
   const selectedCase = useMemo(
@@ -226,9 +229,10 @@ export function LinkedFunctionToolkit(props: {
     setAskTitle("");
     setAskExpected("");
     setAskAvoid("");
-    setAskNotice("已保存到该职能的测试题集");
     if (newCaseId) setCaseId(newCaseId);
     await functionQuery.refresh();
+    setAskOpen(false);
+    setAskNotice("已保存到该职能的测试题集");
   };
 
   const submitOutcome = async (): Promise<void> => {
@@ -256,14 +260,15 @@ export function LinkedFunctionToolkit(props: {
     }
     setOutcomeSuccess(null);
     setOutcomeNote("");
-    setOutcomeNotice("已登记这次试用结果（仅记录，不触发自动模型评分）");
     await functionQuery.refresh();
+    setOutcomeOpen(false);
+    setOutcomeNotice("已登记这次试用结果");
   };
 
   if (!functionId) {
     return (
       <p className="ev-muted ev-toolkit-empty" data-testid="m6x-toolkit-unlinked">
-        这条提案未关联具体职能；采纳只写入她的记忆库，暂无关联测试题与试用记录。
+        未关联职能，暂无测试题
       </p>
     );
   }
@@ -272,10 +277,11 @@ export function LinkedFunctionToolkit(props: {
   const errorMessage = functionQuery.error?.message || "读取职能详情失败";
 
   return (
-    <details className="ev-expand ev-toolkit" data-testid="m6x-toolkit">
+    <>
+    <details className="ev-expand ev-toolkit" data-testid="m6x-toolkit" open>
       <summary>
         <strong>关联职能的测试题与试用登记</strong>
-        <span>来自已保存数据 · 不触发模型重跑</span>
+        <span>已保存记录</span>
       </summary>
       {pending ? (
         <p className="ev-muted" data-testid="m6x-toolkit-loading">
@@ -310,7 +316,7 @@ export function LinkedFunctionToolkit(props: {
               ))}
             </div>
           ) : (
-            <p className="ev-muted">这个职能还没有保存测试题，可以点「自己出一题」添一道。</p>
+            <p className="ev-muted">暂无测试题</p>
           )}
 
           {selectedCase ? (
@@ -333,15 +339,12 @@ export function LinkedFunctionToolkit(props: {
                     <p key={rev.revisionId}>
                       {revisionOptionLabel(rev, liveRevisionId)}：{observed
                         ? `已登记 ${observed.samples} 次（成功 ${observed.successCount}，失败 ${observed.failureCount}）`
-                        : "尚无已保存的试做记录"}
+                        : "暂无试用记录"}
                     </p>
                   );
                 })}
-                <p className="ev-muted">每道题没有单独保存的试做产出；上面是该职能各修订真实的整体登记记录，未实时重跑。</p>
               </div>
             </div>
-          ) : cases.length > 0 ? (
-            <p className="ev-muted">点一道题，看看期望她怎么做、要避免什么。</p>
           ) : null}
 
           <div className="ev-row">
@@ -350,37 +353,87 @@ export function LinkedFunctionToolkit(props: {
               className="sf-btn sf-btn-sm"
               data-testid="m6x-toolkit-ask-toggle"
               aria-expanded={askOpen}
+              aria-haspopup="dialog"
               onClick={() => {
-                setAskOpen((prev) => !prev);
+                setAskOpen(true);
                 setAskError(null);
                 setAskNotice(null);
               }}
             >
-              {askOpen ? "收起出题" : "自己出一题"}
+              自己出一题
             </button>
             <button
               type="button"
               className="sf-btn sf-btn-sm"
               data-testid="m6x-toolkit-outcome-toggle"
               aria-expanded={outcomeOpen}
+              aria-haspopup="dialog"
               onClick={() => {
-                setOutcomeOpen((prev) => !prev);
+                setOutcomeOpen(true);
                 setOutcomeError(null);
                 setOutcomeNotice(null);
               }}
             >
-              {outcomeOpen ? "收起登记" : "登记一次试用结果"}
+              登记一次试用结果
             </button>
           </div>
 
-          {askOpen ? (
-            <div className="ev-stack ev-toolkit-form" data-testid="m6x-toolkit-ask-form">
+          {askNotice ? <p className="ev-muted ev-toolkit-notice" role="status" data-testid="m6x-toolkit-ask-notice">{askNotice}</p> : null}
+          {outcomeNotice ? <p className="ev-muted ev-toolkit-notice" role="status" data-testid="m6x-toolkit-outcome-notice">{outcomeNotice}</p> : null}
+
+          {outcomeRevisions.some((rev) => readObserved(rev)?.lastOutcomes.some((outcome) => !outcome.success)) ? (
+            <details className="ev-expand">
+              <summary>查看未通过的登记记录</summary>
+              <ul className="ev-toolkit-failures">
+                {outcomeRevisions
+                  .flatMap((rev) => (readObserved(rev)?.lastOutcomes ?? [])
+                    .filter((outcome) => !outcome.success)
+                    .map((outcome) => ({ label: revisionOptionLabel(rev, liveRevisionId), ...outcome })))
+                  .map((outcome, index) => (
+                    <li key={index}>
+                      {outcome.label} · {formatDateTime(outcome.at) || "时间未记录"}：{outcome.note || "未填写原因"}
+                    </li>
+                  ))}
+              </ul>
+            </details>
+          ) : null}
+        </div>
+      ) : null}
+    </details>
+
+    <SfDialog
+      layoutKind="editor"
+      open={askOpen}
+      title="自己出一题"
+      width={560}
+      panelClassName="sf-evolution"
+      onClose={() => { if (!askBusy) setAskOpen(false); }}
+      footer={
+        <div className="ev-row" style={{ width: "100%", justifyContent: "flex-end" }}>
+          <button type="button" className="sf-btn" disabled={askBusy} onClick={() => setAskOpen(false)}>
+            取消
+          </button>
+          <button
+            type="button"
+            className="sf-btn sf-btn-primary"
+            data-testid="m6x-toolkit-ask-save"
+            disabled={askBusy || !askTitle.trim() || !askExpected.trim()}
+            onClick={() => void submitAsk()}
+          >
+            {askBusy ? "保存中…" : "保存到测试题集"}
+          </button>
+        </div>
+      }
+    >
+      <div className="sf-evolution">
+        <div className="ev-toolkit-dialog" data-testid="m6x-toolkit-ask-form" style={EVOLUTION_SF_BRIDGE_VARS}>
               <div className="ev-row" role="group" aria-label="题目类型">
                 <button
                   type="button"
                   className="sf-chip"
                   aria-pressed={askKind === "golden"}
                   data-active={askKind === "golden"}
+                  disabled={askBusy}
                   onClick={() => setAskKind("golden")}
                 >
                   正例 · 希望她这样做
@@ -390,6 +443,7 @@ export function LinkedFunctionToolkit(props: {
                   className="sf-chip"
                   aria-pressed={askKind === "negative"}
                   data-active={askKind === "negative"}
+                  disabled={askBusy}
                   onClick={() => setAskKind("negative")}
                 >
                   反例 · 要避免这样做
@@ -430,28 +484,39 @@ export function LinkedFunctionToolkit(props: {
                 />
               </label>
               {askError ? <p className="ev-warning" role="alert" data-testid="m6x-toolkit-ask-error">{askError}</p> : null}
-              {askNotice ? <p className="ev-muted" role="status" data-testid="m6x-toolkit-ask-notice">{askNotice}</p> : null}
-              <div className="ev-row">
-                <button
-                  type="button"
-                  className="sf-btn sf-btn-sm sf-btn-primary"
-                  data-testid="m6x-toolkit-ask-save"
-                  disabled={askBusy || !askTitle.trim() || !askExpected.trim()}
-                  onClick={() => void submitAsk()}
-                >
-                  {askBusy ? "保存中…" : "保存到测试题集"}
-                </button>
-              </div>
-              <p className="ev-muted">保存会写进该职能的测试题集；这里不提供实时模型试做，不会当场编出她的回答。</p>
-            </div>
-          ) : null}
+        </div>
+      </div>
+    </SfDialog>
 
-          {outcomeOpen ? (
-            <div className="ev-stack ev-toolkit-form" data-testid="m6x-toolkit-outcome-form">
-              <p className="ev-muted">只登记人工看到的试用结果（不触发模型自动执行，也不替代真实测试）。</p>
+    <SfDialog
+      layoutKind="editor"
+      open={outcomeOpen}
+      title="登记一次试用结果"
+      width={560}
+      panelClassName="sf-evolution"
+      onClose={() => { if (!outcomeBusy) setOutcomeOpen(false); }}
+      footer={
+        <div className="ev-row" style={{ width: "100%", justifyContent: "flex-end" }}>
+          <button type="button" className="sf-btn" disabled={outcomeBusy} onClick={() => setOutcomeOpen(false)}>
+            取消
+          </button>
+          <button
+            type="button"
+            className="sf-btn sf-btn-primary"
+            data-testid="m6x-toolkit-outcome-save"
+            disabled={outcomeBusy || outcomeSuccess === null || !outcomeRevisionId || !validOutcomeRevisionIds.includes(outcomeRevisionId)}
+            onClick={() => void submitOutcome()}
+          >
+            {outcomeBusy ? "登记中…" : "登记试用结果"}
+          </button>
+        </div>
+      }
+    >
+      <div className="sf-evolution">
+        <div className="ev-toolkit-dialog" data-testid="m6x-toolkit-outcome-form" style={EVOLUTION_SF_BRIDGE_VARS}>
               <div className="ev-row" role="group" aria-label="被试用的版本">
                 {outcomeRevisions.length === 0 ? (
-                  <p className="ev-muted">该职能暂无可用于登记试用的修订。</p>
+                  <p className="ev-muted">暂无可登记的版本</p>
                 ) : outcomeRevisions.map((rev) => (
                   <button
                     key={rev.revisionId}
@@ -459,6 +524,7 @@ export function LinkedFunctionToolkit(props: {
                     className="sf-chip"
                     data-active={outcomeRevisionId === rev.revisionId}
                     aria-pressed={outcomeRevisionId === rev.revisionId}
+                    disabled={outcomeBusy}
                     data-testid={`m6x-toolkit-outcome-rev-${rev.revisionId}`}
                     onClick={() => setOutcomeRevisionId(rev.revisionId)}
                   >
@@ -472,6 +538,7 @@ export function LinkedFunctionToolkit(props: {
                   className="sf-chip"
                   aria-pressed={outcomeSuccess === true}
                   data-active={outcomeSuccess === true}
+                  disabled={outcomeBusy}
                   data-testid="m6x-toolkit-outcome-ok"
                   onClick={() => setOutcomeSuccess(true)}
                 >
@@ -482,6 +549,7 @@ export function LinkedFunctionToolkit(props: {
                   className="sf-chip"
                   aria-pressed={outcomeSuccess === false}
                   data-active={outcomeSuccess === false}
+                  disabled={outcomeBusy}
                   data-testid="m6x-toolkit-outcome-fail"
                   onClick={() => setOutcomeSuccess(false)}
                 >
@@ -496,40 +564,10 @@ export function LinkedFunctionToolkit(props: {
                 data-testid="m6x-toolkit-outcome-note"
               />
               {outcomeError ? <p className="ev-warning" role="alert" data-testid="m6x-toolkit-outcome-error">{outcomeError}</p> : null}
-              {outcomeNotice ? <p className="ev-muted" role="status" data-testid="m6x-toolkit-outcome-notice">{outcomeNotice}</p> : null}
-              <div className="ev-row">
-                <button
-                  type="button"
-                  className="sf-btn sf-btn-sm sf-btn-primary"
-                  data-testid="m6x-toolkit-outcome-save"
-                  disabled={outcomeBusy || outcomeSuccess === null || !outcomeRevisionId || !validOutcomeRevisionIds.includes(outcomeRevisionId)}
-                  onClick={() => void submitOutcome()}
-                >
-                  {outcomeBusy ? "登记中…" : "登记试用结果"}
-                </button>
-              </div>
-            </div>
-          ) : null}
-
-          {outcomeRevisions.some((rev) => readObserved(rev)?.lastOutcomes.some((outcome) => !outcome.success)) ? (
-            <details className="ev-expand">
-              <summary>查看未通过的登记记录</summary>
-              <ul className="ev-toolkit-failures">
-                {outcomeRevisions
-                  .flatMap((rev) => (readObserved(rev)?.lastOutcomes ?? [])
-                    .filter((outcome) => !outcome.success)
-                    .map((outcome) => ({ label: revisionOptionLabel(rev, liveRevisionId), ...outcome })))
-                  .map((outcome, index) => (
-                    <li key={index}>
-                      {outcome.label} · {formatDateTime(outcome.at) || "时间未记录"}：{outcome.note || "未填写原因"}
-                    </li>
-                  ))}
-              </ul>
-            </details>
-          ) : null}
         </div>
-      ) : null}
-    </details>
+      </div>
+    </SfDialog>
+    </>
   );
 }
 

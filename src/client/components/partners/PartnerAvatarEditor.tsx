@@ -39,7 +39,7 @@ export function PartnerAvatarEditor(props: PartnerAvatarEditorProps): ReactEleme
     setError(null);
     setNotice(
       value === null
-        ? "已恢复按角色自动头像（已清除本机自定义，当前设备生效）"
+        ? "已恢复按角色自动头像"
         : `头像已保存在本机（当前设备生效）· ${SUIT_NAMES[value] ?? "内置头像"}`,
     );
   };
@@ -67,7 +67,7 @@ export function PartnerAvatarEditor(props: PartnerAvatarEditorProps): ReactEleme
     <SfDialog
       open
       title={`更换头像 · ${partner.name}`}
-      subtitle="头像保存在本机浏览器存储中，本设备所有伙伴页面同步显示"
+      subtitle="仅本机生效"
       width={640}
       layoutKind="picker"
       data-testid="partner-avatar-dialog"
@@ -93,7 +93,6 @@ export function PartnerAvatarEditor(props: PartnerAvatarEditorProps): ReactEleme
             <span className="sfp-muted-hint">
               当前：{local === null ? `按角色自动（${SUIT_NAMES[DEFAULT_PARTNER_AVATAR[partner.id] ?? effective] ?? "内置头像"}）` : SUIT_NAMES[Number(local)] ?? "自定义图片"}
             </span>
-            <span className="sfp-muted-hint">点下方头像立即保存，白色圆环为伙伴卡上的头像底座。</span>
           </div>
         </div>
         <div className="sfp-avatar-grid" role="radiogroup" aria-label="内置头像" onKeyDown={onGridKeyDown}>

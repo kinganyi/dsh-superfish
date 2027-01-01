@@ -30,6 +30,7 @@ import {
   SfLayersIcon,
   SfRefreshIcon,
 } from '../components/ui/icons.ts';
+import { SfSelect } from '../components/ui/SfSelect.tsx';
 import { SfLoading } from '../components/SfLoading.tsx';
 import { InspectionPanel } from '../components/scenes/index.ts';
 import { useSuperfishNavigator } from '../platform/navigator.ts';
@@ -139,7 +140,7 @@ function AnnotationsAside(props: { readonly annotations: readonly W3AnnotationVi
       <h3 className="sfw-section-title">这一版的批注（{annotations.length}）</h3>
       {annotations.length === 0 ? (
         <p className="sfw-ann-empty" data-testid="sfw-annotations-empty">
-          这一版还没有批注。在作品上框选、选中文字、按当前时刻留下意见，或者对整版提修改意见，都会出现在这里。
+          这一版还没有批注
         </p>
       ) : (
         <ul className="sfw-ann-items">
@@ -588,6 +589,14 @@ export function WorksPage(props: WorksPageProps): ReactElement {
     return Array.from(map, ([id, name]) => ({ id, name }));
   }, [works]);
 
+  const originSelectOptions = useMemo(
+    () => [
+      { value: 'all', label: '全部现场' },
+      ...originTabs.map((tab) => ({ value: tab.id, label: tab.name })),
+    ],
+    [originTabs],
+  );
+
   useEffect(() => {
     if (typeFilter !== 'all' && !typeTabs.some((tab) => tab.id === typeFilter)) {
       setTypeFilter('all');
@@ -879,9 +888,7 @@ export function WorksPage(props: WorksPageProps): ReactElement {
       } catch (error) {
         const message = worksErrorMessage(error, '提交失败，请稍后重试');
         if (snapshotIssue) {
-          throw new Error(
-            `${message}（快照没有生成成功，意见没有提交；可先点「生成快照」重试，或打开来源会话把意见发给伙伴）`,
-          );
+          throw new Error(`${message}（快照没有生成成功）`);
         }
         throw new Error(message);
       }
@@ -960,12 +967,7 @@ export function WorksPage(props: WorksPageProps): ReactElement {
     [activeReviewView, api],
   );
 
-  const countText =
-    phase === 'ready'
-      ? `共 ${works.length} 件成果作品${originTabs.length > 0 ? ` · 来自 ${originTabs.length} 个现场` : ''}`
-      : phase === 'error'
-        ? '读取失败'
-        : '正在读取真实成果作品…';
+  const countLabel = `${works.length} 件`;
 
   const originSubtitle =
     originWork && originVersion
@@ -979,29 +981,6 @@ export function WorksPage(props: WorksPageProps): ReactElement {
       data-inactive={active ? undefined : 'true'}
       data-view={reviewWork ? 'review' : 'gallery'}
     >
-      <header className="sfw-top">
-        <div className="sfw-top-heading">
-          <h1 className="sfw-top-title">作品库</h1>
-          <p className="sfw-top-sub">人和伙伴做出来的成果作品，按现场留住来路。</p>
-        </div>
-        <span className="sfw-top-count" data-testid="sfw-top-count">
-          {countText}
-        </span>
-        <div className="sfw-top-tools">
-          <WorksButton
-            variant="secondary"
-            size="sm"
-            icon={<SfRefreshIcon {...ICON_PROPS} />}
-            loading={refreshing}
-            disabled={phase === 'loading' || phase === 'idle'}
-            onClick={handleRefresh}
-            testId="sfw-refresh"
-          >
-            刷新
-          </WorksButton>
-        </div>
-      </header>
-
       <div className="sfw-body">
         {phase === 'idle' || phase === 'loading' ? (
           <div className="sfw-center">
@@ -1010,8 +989,8 @@ export function WorksPage(props: WorksPageProps): ReactElement {
               scene="works"
               label={
                 loadingStage === 'projects'
-                  ? '正在读取现场列表…'
-                  : '正在读取各现场的成果作品…'
+                  ? '加载现场…'
+                  : '加载作品…'
               }
               rotateTips
               delayMs={120}
@@ -1091,9 +1070,7 @@ export function WorksPage(props: WorksPageProps): ReactElement {
                     />
                   </div>
                   <h2>这里还没有成果作品</h2>
-                  <p>
-                    现场里交上来的图片、视频、音频、方案和链接，会按它们本来的样子陈列在这里。
-                  </p>
+                  <p>已完成的作品会陈列在这里。</p>
                   <WorksButton
                     variant="primary"
                     size="md"
@@ -1114,68 +1091,103 @@ export function WorksPage(props: WorksPageProps): ReactElement {
                   style={reviewWork ? { display: 'none' } : undefined}
                 >
                   <div className="sfw-filters" data-testid="sfw-filters">
-                    <div className="sfw-filter-row" role="group" aria-label="按成果类型筛选">
-                      <span className="sfw-filter-label">类型</span>
-                      <div className="sfw-filter-chips">
-                        <button
-                          type="button"
-                          className="sfw-filter-chip"
-                          data-testid="sfw-type-chip"
-                          data-type="all"
-                          aria-pressed={typeFilter === 'all'}
-                          onClick={() => setTypeFilter('all')}
-                        >
-                          全部
-                        </button>
-                        {typeTabs.map((tab) => (
+                    <div className="sfw-filter-main">
+                      <div className="sfw-filter-row" role="group" aria-label="按成果类型筛选">
+                        <span className="sfw-filter-label">类型</span>
+                        <div className="sfw-filter-chips">
                           <button
-                            key={tab.id}
                             type="button"
                             className="sfw-filter-chip"
                             data-testid="sfw-type-chip"
-                            data-type={tab.id}
-                            aria-pressed={typeFilter === tab.id}
-                            onClick={() => setTypeFilter(tab.id)}
+                            data-type="all"
+                            aria-pressed={typeFilter === 'all'}
+                            onClick={() => setTypeFilter('all')}
                           >
-                            {tab.label}
+                            全部
                           </button>
-                        ))}
+                          {typeTabs.map((tab) => (
+                            <button
+                              key={tab.id}
+                              type="button"
+                              className="sfw-filter-chip"
+                              data-testid="sfw-type-chip"
+                              data-type={tab.id}
+                              aria-pressed={typeFilter === tab.id}
+                              onClick={() => setTypeFilter(tab.id)}
+                            >
+                              {tab.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                      <div className="sfw-filter-row" role="group" aria-label="按来源现场筛选">
+                        <span className="sfw-filter-label">来源</span>
+                        {originTabs.length <= 5 ? (
+                          <div className="sfw-filter-chips sfw-origin-chips">
+                            <button
+                              type="button"
+                              className="sfw-filter-chip"
+                              data-testid="sfw-origin-chip"
+                              data-origin="all"
+                              aria-pressed={originFilter === 'all'}
+                              onClick={() => setOriginFilter('all')}
+                            >
+                              全部现场
+                            </button>
+                            {originTabs.map((tab) => (
+                              <button
+                                key={tab.id}
+                                type="button"
+                                className="sfw-filter-chip"
+                                data-testid="sfw-origin-chip"
+                                data-origin={tab.id}
+                                aria-pressed={originFilter === tab.id}
+                                onClick={() => setOriginFilter(tab.id)}
+                              >
+                                {tab.name}
+                              </button>
+                            ))}
+                          </div>
+                        ) : null}
+                        <div
+                          className="sfw-origin-select-wrap"
+                          data-always={originTabs.length > 5 ? 'true' : undefined}
+                          data-testid="sfw-origin-select"
+                        >
+                          <SfSelect
+                            value={originFilter}
+                            options={originSelectOptions}
+                            onChange={setOriginFilter}
+                            ariaLabel="来源现场筛选"
+                            className="sfw-origin-select"
+                          />
+                        </div>
                       </div>
                     </div>
-                    <div className="sfw-filter-row" role="group" aria-label="按来源现场筛选">
-                      <span className="sfw-filter-label">来源</span>
-                      <div className="sfw-filter-chips">
-                        <button
-                          type="button"
-                          className="sfw-filter-chip"
-                          data-testid="sfw-origin-chip"
-                          data-origin="all"
-                          aria-pressed={originFilter === 'all'}
-                          onClick={() => setOriginFilter('all')}
-                        >
-                          全部现场
-                        </button>
-                        {originTabs.map((tab) => (
-                          <button
-                            key={tab.id}
-                            type="button"
-                            className="sfw-filter-chip"
-                            data-testid="sfw-origin-chip"
-                            data-origin={tab.id}
-                            aria-pressed={originFilter === tab.id}
-                            onClick={() => setOriginFilter(tab.id)}
-                          >
-                            {tab.name}
-                          </button>
-                        ))}
-                      </div>
+                    <div className="sfw-filter-tools">
+                      <span
+                        className="sfw-count-pill"
+                        data-testid={reviewWork ? undefined : 'sfw-count'}
+                      >
+                        {countLabel}
+                      </span>
+                      <WorksButton
+                        variant="secondary"
+                        size="sm"
+                        icon={<SfRefreshIcon {...ICON_PROPS} />}
+                        loading={refreshing}
+                        onClick={handleRefresh}
+                        testId={reviewWork ? undefined : 'sfw-refresh'}
+                      >
+                        刷新
+                      </WorksButton>
                     </div>
                   </div>
                   {visibleWorks.length === 0 ? (
                     <div className="sfw-center">
                       <div className="sfw-empty-card" data-testid="sfw-empty-filter">
                         <h2>当前筛选下没有作品</h2>
-                        <p>换一个筛选条件，或者回到全部现场看看。</p>
+                        <p>换个筛选条件</p>
                         <div className="sfw-empty-actions">
                           <WorksButton
                             variant="secondary"
@@ -1209,51 +1221,74 @@ export function WorksPage(props: WorksPageProps): ReactElement {
                   <div className="sfw-review-scroll" data-testid="sfw-review-scroll">
                     <div className="sfw-review" data-testid="sfw-review">
                       <div className="sfw-review-bar">
-                        <WorksButton
-                          variant="secondary"
-                          size="sm"
-                          icon={<SfArrowLeftIcon {...ICON_PROPS} />}
-                          onClick={backToGallery}
-                          testId="sfw-back-to-gallery"
-                        >
-                          返回作品库
-                        </WorksButton>
-                        <span className="sfw-review-origin" data-testid="sfw-review-origin">
-                          来自：{reviewWork.projectName}
-                        </span>
-                        {activeReviewView?.byBotName ? (
-                          <span className="sfw-review-sub">提交者：{activeReviewView.byBotName}</span>
-                        ) : null}
-                        {activeReviewView?.bySessionUid && props.openSession ? (
+                        <div className="sfw-review-bar-info">
                           <WorksButton
-                            variant="ghost"
+                            variant="secondary"
                             size="sm"
-                            icon={<SfChatIcon {...ICON_PROPS} />}
-                            onClick={() => props.openSession?.(activeReviewView.bySessionUid!)}
-                            testId="sfw-open-session"
+                            icon={<SfArrowLeftIcon {...ICON_PROPS} />}
+                            onClick={backToGallery}
+                            testId="sfw-back-to-gallery"
                           >
-                            打开来源会话
+                            返回作品库
                           </WorksButton>
-                        ) : null}
-                        <span className="sfw-review-spacer" />
-                        <WorksButton
-                          variant="secondary"
-                          size="sm"
-                          icon={<SfLayersIcon {...ICON_PROPS} />}
-                          onClick={() => openOrigin(reviewWork.key)}
-                          testId="sfw-review-origin-btn"
-                        >
-                          原地看来路
-                        </WorksButton>
-                        <WorksButton
-                          variant="soft"
-                          size="sm"
-                          icon={<SfArrowRightIcon {...ICON_PROPS} />}
-                          onClick={() => pullToField(reviewWork)}
-                          testId="sfw-review-pull"
-                        >
-                          拉回现场
-                        </WorksButton>
+                          <span
+                            className="sfw-review-origin"
+                            data-testid="sfw-review-origin"
+                            title={reviewWork.projectName}
+                          >
+                            来自：{reviewWork.projectName}
+                          </span>
+                          {activeReviewView?.byBotName ? (
+                            <span className="sfw-review-sub" title={activeReviewView.byBotName}>
+                              提交者：{activeReviewView.byBotName}
+                            </span>
+                          ) : null}
+                          {activeReviewView?.bySessionUid && props.openSession ? (
+                            <WorksButton
+                              variant="ghost"
+                              size="sm"
+                              icon={<SfChatIcon {...ICON_PROPS} />}
+                              className="sfw-review-open-session"
+                              onClick={() => props.openSession?.(activeReviewView.bySessionUid!)}
+                              testId="sfw-open-session"
+                            >
+                              打开来源会话
+                            </WorksButton>
+                          ) : null}
+                        </div>
+                        <div className="sfw-review-bar-tools">
+                          <span className="sfw-count-pill" data-testid="sfw-count">
+                            {countLabel}
+                          </span>
+                          <WorksButton
+                            variant="secondary"
+                            size="sm"
+                            icon={<SfRefreshIcon {...ICON_PROPS} />}
+                            loading={refreshing}
+                            onClick={handleRefresh}
+                            testId="sfw-refresh"
+                          >
+                            刷新
+                          </WorksButton>
+                          <WorksButton
+                            variant="secondary"
+                            size="sm"
+                            icon={<SfLayersIcon {...ICON_PROPS} />}
+                            onClick={() => openOrigin(reviewWork.key)}
+                            testId="sfw-review-origin-btn"
+                          >
+                            原地看来路
+                          </WorksButton>
+                          <WorksButton
+                            variant="soft"
+                            size="sm"
+                            icon={<SfArrowRightIcon {...ICON_PROPS} />}
+                            onClick={() => pullToField(reviewWork)}
+                            testId="sfw-review-pull"
+                          >
+                            拉回现场
+                          </WorksButton>
+                        </div>
                       </div>
 
                       <div className="sfw-review-grid">
@@ -1315,7 +1350,7 @@ export function WorksPage(props: WorksPageProps): ReactElement {
                             <SfLoading
                               variant="block"
                               scene="works"
-                              label="正在读取作品预览…"
+                              label="加载预览…"
                               rotateTips
                               delayMs={120}
                               testId="sfw-view-loading"
@@ -1327,7 +1362,7 @@ export function WorksPage(props: WorksPageProps): ReactElement {
                           {activeReviewView ? (
                             <AnnotationsAside annotations={activeReviewView.annotations} />
                           ) : (
-                            <p className="sfw-ann-empty">这一版的批注会在预览读好后列在这里。</p>
+                            <p className="sfw-ann-empty">暂无批注</p>
                           )}
                         </aside>
                       </div>

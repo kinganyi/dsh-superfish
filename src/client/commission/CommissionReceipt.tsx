@@ -13,6 +13,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { N1OutcomeItem, N1SessionBinding } from '../../shared/stage-n1-contracts.ts';
 import { SfButton } from '../components/ui/SfButton.tsx';
+import { SfAlertIcon, SfCheckIcon, SfInfoIcon } from '../components/ui/icons.ts';
 import { commissionStyles } from './styles.ts';
 import { describeRetryReceipt, retryAskText } from './receipt.ts';
 import type { CommissionAdapter, CommissionReceiptModel } from './types.ts';
@@ -42,9 +43,20 @@ export function CommissionReceiptView({ receipt }: CommissionReceiptViewProps) {
       data-tone={receipt.tone}
     >
       <style>{commissionStyles}</style>
-      <h3 className="sf-commission-receipt-title">{receipt.title}</h3>
-      <p className="sf-commission-receipt-summary">{receipt.summary}</p>
-      {receipt.outcomeId && <p className="sf-commission-receipt-id">成果需求编号：{receipt.outcomeId}</p>}
+      <div className="sf-commission-receipt-hero">
+        <span className="sf-commission-receipt-badge" aria-hidden="true">
+          {receipt.tone === 'ok'
+            ? <SfCheckIcon size={18} />
+            : receipt.tone === 'danger' || receipt.tone === 'warn'
+              ? <SfAlertIcon size={18} />
+              : <SfInfoIcon size={18} />}
+        </span>
+        <div className="sf-commission-receipt-headtext">
+          <h3 className="sf-commission-receipt-title">{receipt.title}</h3>
+          <p className="sf-commission-receipt-summary">{receipt.summary}</p>
+        </div>
+      </div>
+      {receipt.outcomeId && <p className="sf-commission-receipt-id">编号：{receipt.outcomeId}</p>}
       {receipt.lines.length > 0 && (
         <ul className="sf-commission-receipt-lines">
           {receipt.lines.map(line => (
@@ -54,8 +66,10 @@ export function CommissionReceiptView({ receipt }: CommissionReceiptViewProps) {
               data-status={line.status}
               data-session-uid={line.sessionUid}
             >
-              <span className="sf-commission-receipt-label">{line.label}</span>
-              <span className="sf-commission-receipt-status">{line.statusLabel}</span>
+              <div className="sf-commission-receipt-line-head">
+                <span className="sf-commission-receipt-label">{line.label}</span>
+                <span className="sf-commission-receipt-status">{line.statusLabel}</span>
+              </div>
               {line.message !== line.statusLabel && (
                 <span className="sf-commission-receipt-message">{line.message}</span>
               )}
@@ -164,14 +178,12 @@ export function CommissionReceiptPanel(props: CommissionReceiptPanelProps) {
         <div className="sf-commission-receipt-actions">
           <SfButton
             variant="secondary"
-            size="sm"
             loading={retrying}
             disabled={retrying}
             onClick={() => { void retry(); }}
           >
             {retrying ? '正在重新推送…' : (model.retryLabel ?? '重试推送')}
           </SfButton>
-          {model.retryHint && <p className="sf-commission-receipt-hint">{model.retryHint}</p>}
         </div>
       )}
       {retryError && <p className="sf-commission-receipt-alert" role="alert">{retryError}</p>}

@@ -7,7 +7,7 @@
  *  - 非原生预览原样展示 `notice`（数据诚实硬约束）；
  *  - 按 `resolveWorkPresentation` 的 `mode` 渲染对应默认预设主体；
  *  - 已有批注列表（数据为空时不显示空表格噪音）；
- *  - 统一批注输入区（composer）：等待 `onSubmitAnnotation` 真实结果后才提示已提交；
+ *  - 统一批注弹窗（SfDialog composer）：不挤占舞台与底部验收操作，等待 `onSubmitAnnotation` 真实结果后才提示已提交；
  *    没有回调时明确提示「当前仅预览展示，批注请在作品验收面板提交」；
  *  - 底部验收动作：只有传入 `onAcceptVersion` 才渲染「收下这一版」并 await 真结果；
  *    否则有 `onGoField` 时诚实写「去现场验收这件作品」。
@@ -32,6 +32,7 @@ import {
   SfSendIcon,
 } from '../components/ui/icons.ts';
 import { FocusCorners } from '../components/scenes/index.ts';
+import { SfDialog } from '../components/ui/SfDialog.tsx';
 import { SfTextarea } from '../components/ui/SfTextarea.tsx';
 import { WorksButton, ICON_PROPS, ICON_STYLE } from './worksUi.tsx';
 import {
@@ -211,9 +212,7 @@ function EmptySnapshotBody(props: {
         </span>
         <div className="sfw-empty-snapshot-title">这一版还没有不可变快照</div>
         <p className="sfw-empty-snapshot-reason" role="note" data-testid="sfw-notice">{view.notice}</p>
-        <p className="sfw-empty-snapshot-desc">
-          生成快照后，这一版的内容会固定下来，可以预览并留下批注；后续修改原件不会覆盖这里的预览。
-        </p>
+        <p className="sfw-empty-snapshot-desc">生成快照后内容固定，可预览和批注。</p>
         {onGenerateSnapshot ? (
           <WorksButton
             variant="primary"
@@ -226,7 +225,7 @@ function EmptySnapshotBody(props: {
           </WorksButton>
         ) : (
           <p className="sfw-honest-note" data-testid="sfw-snapshot-unavailable">
-            当前仅预览展示，生成快照请在作品验收面板完成。
+            当前仅预览展示，请在作品验收面板生成快照。
           </p>
         )}
         {error ? (
@@ -309,9 +308,7 @@ function GenericFallbackBody(props: { readonly view: WorkGenericFallbackPresenta
       <div className="sfw-missing" data-testid="sfw-generic-missing">
         <SfInfoIcon {...ICON_PROPS} />
         <span>
-          这类作品暂时没有内置预览预设
-          {view.rawKind ? `（类型：${view.rawKind}）` : ''}
-          ，请通过原文件查看。
+          暂不支持内置预览{view.rawKind ? `（${view.rawKind}）` : ''}，请打开原文件查看
         </span>
       </div>
       {view.url ? (
@@ -599,7 +596,7 @@ export function WorksStage(props: WorksStageProps): ReactElement {
         <div className="sfw-snapshot-bar" role="note" data-testid="sfw-snapshot-bar">
           <SfInfoIcon {...ICON_PROPS} />
           <span className="sfw-snapshot-text">
-            这一版还没有生成不可变快照，生成后才能留下批注；提交意见时会先自动补建快照。
+            这一版还没有生成不可变快照，提交意见时会自动补建。
           </span>
           {props.onGenerateSnapshot ? (
             <WorksButton
@@ -645,51 +642,20 @@ export function WorksStage(props: WorksStageProps): ReactElement {
       ) : null}
 
       {composer ? (
-        <section className="sfw-composer" data-testid="sfw-composer" aria-label="作品批注">
-          <div className="sfw-composer-head">
-            <strong className="sfw-composer-title" data-testid="sfw-composer-title">{composer.title}</strong>
-            <span className="sfw-composer-anchor" data-testid="sfw-composer-anchor">{composer.summary}</span>
-          </div>
-          {composer.quote ? <blockquote className="sfw-quote">{composer.quote}</blockquote> : null}
-          {props.onSubmitAnnotation ? (
-            <>
-              <SfTextarea
-                className="sfw-textarea"
-                aria-label="批注内容"
-                data-testid="sfw-composer-body"
-                rows={3}
-                value={draft}
-                placeholder="写下这一处的意见"
-                onChange={(event) => setDraft(event.target.value)}
-              />
-              {submitError ? (
-                <p className="sfw-error-inline" role="alert" data-testid="sfw-composer-error">
-                  {submitError}
-                </p>
-              ) : null}
-              {submitError && props.onOpenSourceSession ? (
-                <div className="sfw-row">
-                  <WorksButton
-                    variant="secondary"
-                    size="sm"
-                    icon={<SfChatIcon {...ICON_PROPS} />}
-                    onClick={props.onOpenSourceSession}
-                    testId="sfw-composer-open-session"
-                  >
-                    打开来源会话把意见发给伙伴
-                  </WorksButton>
-                </div>
-              ) : null}
-              <div className="sfw-row">
-                <WorksButton
-                  variant="primary"
-                  icon={<SfSendIcon {...ICON_PROPS} />}
-                  loading={submitting}
-                  onClick={() => void handleSubmit()}
-                  testId="sfw-composer-submit"
-                >
-                  {submitting ? '正在提交…' : '提交意见'}
-                </WorksButton>
+        <SfDialog
+          open
+          modal={false}
+          layoutKind="editor"
+          width={560}
+          title={<span data-testid="sfw-composer-title">{composer.title}</span>}
+          onClose={() => closeComposer()}
+          onRequestClose={() => !submitting}
+          className="sfw-dialog-scope"
+          panelClassName="sfw-composer-dialog"
+          data-testid="sfw-composer-dialog"
+          footer={
+            props.onSubmitAnnotation ? (
+              <>
                 <WorksButton
                   variant="ghost"
                   icon={<SfCloseIcon {...ICON_PROPS} />}
@@ -699,26 +665,68 @@ export function WorksStage(props: WorksStageProps): ReactElement {
                 >
                   取消
                 </WorksButton>
-              </div>
-            </>
-          ) : (
-            <>
+                <WorksButton
+                  variant="primary"
+                  icon={<SfSendIcon {...ICON_PROPS} />}
+                  loading={submitting}
+                  onClick={() => void handleSubmit()}
+                  testId="sfw-composer-submit"
+                >
+                  {submitting ? '正在提交…' : '提交意见'}
+                </WorksButton>
+              </>
+            ) : (
+              <WorksButton
+                variant="ghost"
+                icon={<SfCloseIcon {...ICON_PROPS} />}
+                onClick={closeComposer}
+                testId="sfw-composer-cancel"
+              >
+                关闭
+              </WorksButton>
+            )
+          }
+        >
+          <section className="sfw-composer" data-testid="sfw-composer" aria-label="作品批注">
+            <div className="sfw-composer-anchor" data-testid="sfw-composer-anchor">{composer.summary}</div>
+            {composer.quote ? <blockquote className="sfw-quote">{composer.quote}</blockquote> : null}
+            {props.onSubmitAnnotation ? (
+              <>
+                <SfTextarea
+                  className="sfw-textarea"
+                  aria-label="批注内容"
+                  data-testid="sfw-composer-body"
+                  rows={3}
+                  value={draft}
+                  placeholder="写下这一处的意见"
+                  onChange={(event) => setDraft(event.target.value)}
+                />
+                {submitError ? (
+                  <p className="sfw-error-inline" role="alert" data-testid="sfw-composer-error">
+                    {submitError}
+                  </p>
+                ) : null}
+                {submitError && props.onOpenSourceSession ? (
+                  <div className="sfw-row">
+                    <WorksButton
+                      variant="secondary"
+                      size="sm"
+                      icon={<SfChatIcon {...ICON_PROPS} />}
+                      onClick={props.onOpenSourceSession}
+                      testId="sfw-composer-open-session"
+                    >
+                      打开来源会话把意见发给伙伴
+                    </WorksButton>
+                  </div>
+                ) : null}
+              </>
+            ) : (
               <p className="sfw-honest-note" role="note" data-testid="sfw-annotation-unavailable">
                 当前仅预览展示，批注请在作品验收面板提交
               </p>
-              <div className="sfw-row">
-                <WorksButton
-                  variant="ghost"
-                  icon={<SfCloseIcon {...ICON_PROPS} />}
-                  onClick={closeComposer}
-                  testId="sfw-composer-cancel"
-                >
-                  关闭
-                </WorksButton>
-              </div>
-            </>
-          )}
-        </section>
+            )}
+          </section>
+        </SfDialog>
       ) : null}
 
       {footerVisible ? (

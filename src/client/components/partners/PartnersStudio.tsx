@@ -1,12 +1,11 @@
 /**
  * PartnersStudio — the two-section「伙伴」view with real backend-bound state.
  *
- * Visible information architecture (owner IN-2026-12-31-010 #6):
- *  - 「全部伙伴」: gallery cards; clicking a partner opens the partner detail in
- *    a real SfDialog which owns mounting / unmounting.
- *  - 「全部职能」: standalone catalogue from GET /functions (all six statuses,
- *    mounted and unmounted) keyed by functionId; selecting a function shows its
- *    real detail + revision workshop. Mounting never happens here.
+ * Visible information architecture (W6 structural rebuild, no page header):
+ *  - 「全部伙伴」: gallery cards; the lens switch sits in the gallery toolbar row
+ *    where「当前活跃伙伴」used to be; clicking a card opens detail in SfDialog.
+ *  - 「全部职能」: two full-width states keyed by selectedFunctionId — directory
+ *    (null) vs 100%-width revision workshop (non-null), never side-by-side columns.
  *
  * State held here so section / function switches never drop work:
  *  - local unsaved draft buffers keyed by functionId, synced to server baselines;
@@ -16,15 +15,15 @@
  *    LivePartnersPage) — never from a single partnerId bucket.
  */
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from "react";
-import { SfAlertIcon, SfButton, SfDialog } from "../ui/index.ts";
+import { SfAlertIcon, SfArrowLeftIcon, SfButton, SfDialog } from "../ui/index.ts";
 import { SfLoading } from "../SfLoading.tsx";
 import { LeaveGuardDialog } from "./LeaveGuardDialog.tsx";
 import { FunctionWorkshop, type PublishApproval } from "./FunctionWorkshop.tsx";
 import { FunctionsDirectory } from "./FunctionsDirectory.tsx";
+import { PartnerLensSwitch } from "./PartnerLensSwitch.tsx";
 import {
   LENS_ITEMS,
   cloneDraftState,
-  countPublished,
   draftFromFunction,
   draftsEqual,
   reconcileDraftBaselineStore,
@@ -82,7 +81,7 @@ export interface PartnersStudioProps {
   readonly onOpenSheHome: () => void;
   readonly onRequestSettings?: () => void;
   readonly onOpenSettings?: (section?: string, anchor?: string) => void;
-  readonly onOpenProjectField?: (projectKey: string, view?: "settings" | "materials") => void;
+  readonly onOpenProjectField?: (projectKey: string, view?: "settings" | "materials" | "sessions") => void;
   readonly registerLeaveGuard?: (guard: (proceed: () => void, reason?: string) => void) => () => void;
   /** Old lens names stay accepted for real deep-entry callers; "detail" opens the dialog. */
   readonly initialLens?: PartnerLensInput;
@@ -219,7 +218,8 @@ export function PartnersStudio(props: PartnersStudioProps): ReactElement {
   const [detailPartnerId, setDetailPartnerId] = useState<string | null>(() =>
     props.initialLens === "detail" ? props.initialPartnerId ?? "designer" : null,
   );
-  const [selectedFunctionId, setSelectedFunctionId] = useState<string>(props.initialFunctionId ?? "");
+  const [selectedFunctionId, setSelectedFunctionId] = useState<string | null>(props.initialFunctionId ?? null);
+  const [editorFromDirectory, setEditorFromDirectory] = useState(false);
   const [galleryEntered, setGalleryEntered] = useState(false);
   const [draftStore, setDraftStore] = useState<DraftStore>({ drafts: {}, saved: {} });
   const [leaveGuard, setLeaveGuard] = useState<LeaveGuardState | null>(null);
@@ -268,23 +268,19 @@ export function PartnersStudio(props: PartnersStudioProps): ReactElement {
     [functions, mountedIdsFor],
   );
 
-  // Pick a real default function when entering「全部职能」without an explicit selection.
-  useEffect(() => {
-    if (section !== "functions" || selectedFunctionId) return;
-    if (functions.length === 0) return;
-    const preferred = representativeFor(partner?.id ?? "") ?? functions[0] ?? null;
-    if (preferred) setSelectedFunctionId(preferred.id);
-  }, [section, selectedFunctionId, functions, partner?.id, representativeFor]);
-
-  // Old initialLens="revision" without initialFunctionId: select the partner representative.
+  // Entering「全部职能」lands on the directory (selectedFunctionId === null).
+  // Only legacy initialLens="revision" without initialFunctionId picks a default function once.
   const initialSelectionDoneRef = useRef(false);
   useEffect(() => {
     if (initialSelectionDoneRef.current) return;
-    if (section !== "functions" || selectedFunctionId || functions.length === 0) return;
+    if (props.initialLens !== "revision" || selectedFunctionId || functions.length === 0) return;
     initialSelectionDoneRef.current = true;
     const preferred = representativeFor(props.initialPartnerId ?? partner?.id ?? "") ?? functions[0] ?? null;
-    if (preferred) setSelectedFunctionId(preferred.id);
-  }, [section, selectedFunctionId, functions, partner?.id, props.initialPartnerId, representativeFor]);
+    if (preferred) {
+      setEditorFromDirectory(false);
+      setSelectedFunctionId(preferred.id);
+    }
+  }, [props.initialLens, selectedFunctionId, functions, partner?.id, props.initialPartnerId, representativeFor]);
 
   // Lazy-load the full detail for brief-only catalogue entries (unmounted functions included).
   const activeReady = activeFunction ? isDetailReady(activeFunction) : false;
@@ -384,7 +380,7 @@ export function PartnersStudio(props: PartnersStudioProps): ReactElement {
         saveLabel: source === "detail" ? "保存设定并离开" : "保存草稿并离开",
         hint:
           source === "detail"
-            ? `「保存设定并离开」会先把「${detailLabel}」保存到真实长期记忆，保存成功后才离开；「放弃修改并离开」会恢复最近一次已保存内容。`
+            ? `保存「${detailLabel}」成功后离开；放弃修改则恢复最近内容。`
             : undefined,
       };
       leaveGuardRef.current = next;
@@ -648,6 +644,7 @@ export function PartnersStudio(props: PartnersStudioProps): ReactElement {
         setDetailSeed((prev) => ({ ...prev, nonce: prev.nonce + 1 }));
       }
       setSection("functions");
+      setEditorFromDirectory(false);
       setSelectedFunctionId(nextFunctionId);
       setNavNotice(null);
     };
@@ -668,11 +665,13 @@ export function PartnersStudio(props: PartnersStudioProps): ReactElement {
     if (nextFunctionId === activeFunctionRef.current?.id) return;
     if (sectionRef.current === "functions" && revisionDirtyRef.current) {
       requestLeaveRef.current(() => {
+        setEditorFromDirectory(true);
         setSelectedFunctionId(nextFunctionId);
         setNavNotice(null);
       }, "切换到另一条职能");
       return;
     }
+    setEditorFromDirectory(true);
     setSelectedFunctionId(nextFunctionId);
     setNavNotice(null);
   }, []);
@@ -680,17 +679,16 @@ export function PartnersStudio(props: PartnersStudioProps): ReactElement {
   const selectLens = (next: PartnerLens): void => {
     if (next === section && detailPartnerId === null) return;
     const action = (): void => {
-      if (next === "functions" && section === "all") setGalleryEntered(true);
+      if (section === "all" && next !== "all") setGalleryEntered(true);
       if (next === "all") {
         setDetailPartnerId(null);
+        setSelectedFunctionId(null);
         setSection("all");
         return;
       }
       setDetailPartnerId(null);
-      if (!selectedFunctionId && functions.length > 0) {
-        const preferred = representativeFor(partner?.id ?? "") ?? functions[0] ?? null;
-        if (preferred) setSelectedFunctionId(preferred.id);
-      }
+      setSelectedFunctionId(null);
+      setEditorFromDirectory(true);
       setSection("functions");
     };
     const needsGuard =
@@ -742,6 +740,7 @@ export function PartnersStudio(props: PartnersStudioProps): ReactElement {
         if (wantedFunction) {
           setFnOverrides((prev) => ({ ...prev, [wantedFunction!.id]: wantedFunction! }));
           setDetailPartnerId(null);
+          setEditorFromDirectory(false);
           setSelectedFunctionId(wantedFunction.id);
           setSection("functions");
           setFunctionDetailError(null);
@@ -862,8 +861,6 @@ export function PartnersStudio(props: PartnersStudioProps): ReactElement {
     pending.action(baseline);
   };
 
-  const publishedCount = countPublished(functions);
-
   /** Real owner/mounted partner for a function: used for the palette +「伙伴详情」entry. */
   const partnerForFunction = useCallback(
     (fn: FunctionDef): PartnerDef | null => {
@@ -906,6 +903,13 @@ export function PartnersStudio(props: PartnersStudioProps): ReactElement {
 
   const showDetailNoticeInDialog = detailPartner !== null && navNotice !== null;
   const functionDetailOwner = activeFunction ? partnerForFunction(activeFunction) : null;
+  const lensTabs = <PartnerLensSwitch section={section} onSelect={selectLens} />;
+  const backToDirectory = useCallback((): void => {
+    requestLeave(() => {
+      setSelectedFunctionId(null);
+      setNavNotice(null);
+    }, "返回职能目录");
+  }, [requestLeave]);
 
   let mainBody: ReactElement;
   if (section === "all") {
@@ -921,25 +925,74 @@ export function PartnersStudio(props: PartnersStudioProps): ReactElement {
         onOpenSheHome={props.onOpenSheHome}
         onCreatePartner={() => setPartnerEditor({ mode: "create" })}
         onOpenBackdrop={(target) => setBackdropPartner(target)}
+        lensTabs={lensTabs}
+      />
+    );
+  } else if (selectedFunctionId === null) {
+    mainBody = (
+      <FunctionsDirectory
+        functions={functions}
+        partners={selectablePartners}
+        mountsByPartner={props.mountsByPartner}
+        mountedCountFor={mountedCountFor}
+        selectedFunctionId={selectedFunctionId}
+        onSelectFunction={selectFunction}
+        lensTabs={lensTabs}
       />
     );
   } else {
-    let detailNode: ReactElement | null = null;
-    if (!activeFunction) {
-      detailNode = (
-        <div className="sfp-empty sfp-empty-page" data-testid="functions-empty-detail">
-          从左侧选择一条职能，查看详情、处理修订或登记测试。
-        </div>
+    const displayPartner = functionDetailOwner ?? props.flagshipPartner ?? partners[0] ?? null;
+    const backLabel = editorFromDirectory || !functionDetailOwner ? "返回职能" : "伙伴详情";
+    const handleEditorBack = (): void => {
+      if (editorFromDirectory || !functionDetailOwner) backToDirectory();
+      else openPartnerDialog(functionDetailOwner.id, { seedLens: "functions", keepSection: true, reason: "返回伙伴详情" });
+    };
+    let editorBody: ReactElement;
+    if (activeFunction && activeReady && activeDraft && activeSavedDraft && displayPartner) {
+      editorBody = (
+        <FunctionWorkshop
+          key={activeFunction.id}
+          partner={displayPartner}
+          func={activeFunction}
+          draft={activeDraft}
+          savedDraft={activeSavedDraft}
+          publishedSnapshot={activeFunction.publishedSnapshot ?? null}
+          allFunctions={functions}
+          isActive={props.isActive}
+          backLabel={backLabel}
+          lensTabs={lensTabs}
+          onManageMount={functionDetailOwner ? () => openOwnerPartner(activeFunction) : undefined}
+          onDraftChange={(next) => {
+            setDraftStore((prev) => ({ drafts: { ...prev.drafts, [activeFunction.id]: cloneDraftState(next) }, saved: prev.saved }));
+          }}
+          onSaveDraft={(next) => saveDraftFor(activeFunction.id, next)}
+          onSubmitReview={(next) => submitReviewFor(activeFunction.id, next)}
+          onPublishApproved={publishFor}
+          onNewRevision={(next) => newRevisionFor(activeFunction.id, next)}
+          onRollback={(targetRevisionId, reason) => rollbackFor(activeFunction.id, targetRevisionId, reason)}
+          onRecordOutcome={(input) => recordOutcomeFor(activeFunction.id, input)}
+          onAddCase={(input) => addCaseFor(activeFunction.id, input)}
+          onDraftAi={props.draftAiCommand ? (input) => props.draftAiCommand!(activeFunction.id, input) : undefined}
+          onPollAiTask={props.pollAiTaskCommand}
+          onReloadFunction={() => reloadFunctionFor(activeFunction.id)}
+          onMergeFunctions={(sourceIds, whyChange, draft) =>
+            mergeFunctionsFor(activeFunction.id, sourceIds, whyChange, draft)
+          }
+          onRequestLeave={(action, reason) => requestLeave(action, reason)}
+          onReceipt={props.onReceipt}
+          onBack={handleEditorBack}
+        />
       );
-    } else if (!activeReady) {
-      if (functionDetailLoading || !props.reloadFunctionCommand) {
-        detailNode = (
+    } else {
+      let stateContent: ReactElement;
+      if (!activeFunction || functionDetailLoading || (!functionDetailError && !activeReady)) {
+        stateContent = (
           <div className="sfp-loading-wrap" data-testid="function-detail-loading">
             <SfLoading label="正在读取职能详情…" delayMs={80} />
           </div>
         );
       } else if (functionDetailError) {
-        detailNode = (
+        stateContent = (
           <div className="sfp-load-error" role="alert" data-testid="function-detail-error">
             <SfAlertIcon size={16} strokeWidth={1.7} />
             <span>读取职能详情失败：{functionDetailError}</span>
@@ -949,69 +1002,34 @@ export function PartnersStudio(props: PartnersStudioProps): ReactElement {
           </div>
         );
       } else {
-        detailNode = (
+        stateContent = (
           <div className="sfp-empty sfp-empty-page" data-testid="functions-empty-detail">
-            这条职能还没有可编辑的详情。
+            暂无可编辑详情
           </div>
         );
       }
-    } else if (activeDraft && activeSavedDraft) {
-      const displayPartner = functionDetailOwner ?? props.flagshipPartner ?? partners[0] ?? null;
-      if (displayPartner) {
-        const backLabel = functionDetailOwner ? "伙伴详情" : "职能目录";
-        detailNode = (
-          <FunctionWorkshop
-            key={activeFunction.id}
-            partner={displayPartner}
-            func={activeFunction}
-            draft={activeDraft}
-            savedDraft={activeSavedDraft}
-            publishedSnapshot={activeFunction.publishedSnapshot ?? null}
-            allFunctions={functions}
-            isActive={props.isActive}
-            backLabel={backLabel}
-            onDraftChange={(next) => {
-              setDraftStore((prev) => ({ drafts: { ...prev.drafts, [activeFunction.id]: cloneDraftState(next) }, saved: prev.saved }));
-            }}
-            onSaveDraft={(next) => saveDraftFor(activeFunction.id, next)}
-            onSubmitReview={(next) => submitReviewFor(activeFunction.id, next)}
-            onPublishApproved={publishFor}
-            onNewRevision={(next) => newRevisionFor(activeFunction.id, next)}
-            onRollback={(targetRevisionId, reason) => rollbackFor(activeFunction.id, targetRevisionId, reason)}
-            onRecordOutcome={(input) => recordOutcomeFor(activeFunction.id, input)}
-            onAddCase={(input) => addCaseFor(activeFunction.id, input)}
-            onDraftAi={props.draftAiCommand ? (input) => props.draftAiCommand!(activeFunction.id, input) : undefined}
-            onPollAiTask={props.pollAiTaskCommand}
-            onReloadFunction={() => reloadFunctionFor(activeFunction.id)}
-            onMergeFunctions={(sourceIds, whyChange, draft) =>
-              mergeFunctionsFor(activeFunction.id, sourceIds, whyChange, draft)
-            }
-            onRequestLeave={(action, reason) => requestLeave(action, reason)}
-            onReceipt={props.onReceipt}
-            onBack={() => {
-              if (functionDetailOwner) {
-                openPartnerDialog(functionDetailOwner.id, { seedLens: "functions", keepSection: true, reason: "返回伙伴详情" });
-              } else {
-                requestLeave(() => setSelectedFunctionId(""), "返回职能目录");
-              }
-            }}
-          />
-        );
-      }
+      editorBody = (
+        <>
+          <div className="sfp-editor-state-bar">
+            <SfButton
+              size="sm"
+              variant="ghost"
+              icon={<SfArrowLeftIcon size={15} strokeWidth={1.6} />}
+              data-testid="back-to-detail"
+              onClick={handleEditorBack}
+            >
+              返回职能
+            </SfButton>
+            {lensTabs}
+          </div>
+          {stateContent}
+        </>
+      );
     }
     mainBody = (
-      <FunctionsDirectory
-        functions={functions}
-        partners={selectablePartners}
-        mountsByPartner={props.mountsByPartner}
-        mountedCountFor={mountedCountFor}
-        selectedFunctionId={selectedFunctionId}
-        onSelectFunction={selectFunction}
-        onOpenOwnerPartner={() => {
-          if (activeFunction) openOwnerPartner(activeFunction);
-        }}
-        detail={detailNode}
-      />
+      <div className="sfp-functions-stage" data-testid="lens-functions-view">
+        {editorBody}
+      </div>
     );
   }
 
@@ -1022,40 +1040,6 @@ export function PartnersStudio(props: PartnersStudioProps): ReactElement {
       data-sfp-detail-open={detailPartnerId !== null ? "true" : "false"}
       data-testid="partners-studio"
     >
-      <header className="sfp-pagehead">
-        <div className="sfp-pagehead-title">
-          <h1 className="sfp-page-title">伙伴</h1>
-          <span className="sfp-count" data-testid="partners-count">
-            {loading
-              ? "正在读取伙伴与职能…"
-              : `${partners.length + (props.flagshipPartner ? 1 : 0)} 位伙伴 · ${functions.length} 项职能 · ${publishedCount} 项已发布`}
-          </span>
-        </div>
-        <nav className="sfp-lens-tabs" role="tablist" aria-label="伙伴与职能">
-          {LENS_ITEMS.map((item) => {
-            const active = section === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                role="tab"
-                aria-selected={active}
-                data-active={active ? "true" : "false"}
-                className="sfp-lens-tab"
-                data-testid={`lens-${item.id}`}
-                onClick={() => selectLens(item.id)}
-              >
-                {item.label}
-              </button>
-            );
-          })}
-        </nav>
-        <div className="sfp-pagehead-right">
-          <span className="sfp-preview-dot" aria-hidden="true" />
-          <span>本机实时数据 · 保存与发布以服务端返回为准</span>
-        </div>
-      </header>
-
       {navNotice && !showDetailNoticeInDialog ? (
         <div className="sfp-ws-feedback sfp-nav-notice" role="status" data-testid="nav-notice">
           <SfAlertIcon size={15} strokeWidth={1.6} />
@@ -1066,10 +1050,8 @@ export function PartnersStudio(props: PartnersStudioProps): ReactElement {
       {disconnected ? (
         <div className="sfp-loading-wrap" data-testid="partners-disconnected">
           <div>
-            <SfLoading label="正在等待真实数据通道…" delayMs={120} />
-            <p className="sfp-muted-hint">
-              伙伴数据由本机服务实时提供；请通过 LivePartnersPage 挂载本页，或传入实时读取的伙伴与职能数据。
-            </p>
+            <SfLoading label="正在读取伙伴数据…" delayMs={120} />
+            <p className="sfp-muted-hint">伙伴数据未连接，请重试</p>
           </div>
         </div>
       ) : loading ? (
@@ -1096,7 +1078,6 @@ export function PartnersStudio(props: PartnersStudioProps): ReactElement {
           layoutKind="workspace"
           width={1080}
           title={`${detailPartner.name} · 伙伴详情`}
-          subtitle="人设、记忆与权限摘要；职能的挂载与卸载由这里承担"
           data-testid="partner-detail-dialog"
           className={`sfp-scope sfp-partner-dialog-root sfp-part-${detailPartner.id}`}
           panelClassName="sfp-partner-dialog-panel"

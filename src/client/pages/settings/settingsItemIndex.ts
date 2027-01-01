@@ -3,7 +3,7 @@
  *
  * 每条记录的标题与关键词都来自真实设置组件里已有的文案；anchor 对应页面里通过
  * `data-setting-anchor` 标注的设置卡片/行。它只是页面内定位标记，不是 `data-sf-cap`。
- * group 使用设置页的 12 个原始分区 key（不改 key、不破坏旧深链）。
+ * group 使用设置页当前开放的分区 key（不改保留 key；已下线分区不保留索引）。
  */
 
 export type SettingGovTab = "capability" | "tiers" | "truth" | "patrol";
@@ -12,7 +12,7 @@ export type SettingTierTab = "L0" | "L1" | "L2";
 export interface SettingSearchItem {
   /** 索引内部唯一 id（不是 DOM id，更不是 data-sf-cap）。 */
   readonly id: string;
-  /** 所属设置分区：SettingsModuleId 的 12 个原始 key 之一。 */
+  /** 所属设置分区：必须是 SETTING_GROUP_LABEL 的合法键之一。 */
   readonly group: string;
   /** 界面展示的真实设置项名称。 */
   readonly title: string;
@@ -33,7 +33,6 @@ export const SETTING_GROUP_LABEL: Readonly<Record<string, string>> = {
   prefs: "交互偏好",
   about: "关于",
   self: "超级肥鱼",
-  w3probe: "设备与 Agent",
   executors: "连接与外发",
   models: "模型路由与预算",
   w3cap: "能力开关",
@@ -44,14 +43,13 @@ export const SETTING_GROUP_LABEL: Readonly<Record<string, string>> = {
   health: "健康检查与备份",
 };
 
-/** 6 大语义组标题（用于搜索结果的「所属组」副行）。 */
+/** 语义组标题（用于搜索结果的「所属组」副行）。 */
 export const SETTING_GROUP_SECTION_LABEL: Readonly<Record<string, string>> = {
   prefs: "通用与外观",
   about: "通用与外观",
   self: "超级肥鱼与伙伴",
-  w3probe: "模型与设备",
-  executors: "模型与设备",
-  models: "模型与设备",
+  executors: "模型",
+  models: "模型",
   w3cap: "能力与权限",
   security: "能力与权限",
   storage: "资料与存储",
@@ -79,18 +77,13 @@ export const SETTING_SEARCH_ITEMS: readonly SettingSearchItem[] = [
   { id: "self-wake", group: "self", title: "与超级肥鱼对话（唤醒）", keywords: "超级肥鱼 唤醒 本体 主页 对话 鲸鱼 标志", anchor: "self-wake" },
   { id: "self-batch-auth", group: "self", title: "批量授权（L0 / L1）", keywords: "批量授权 一键授权 l0 l1 只读开关 关闭只读 全能力授权", anchor: "self-batch-auth" },
   { id: "self-more", group: "self", title: "更多设置", keywords: "更多设置 存储与语料 存储 语料", anchor: "self-more" },
-  // ── 模型与设备 · executors ──
+  // ── 模型 · executors ──
   { id: "exec-preset", group: "executors", title: "推荐默认预设", keywords: "默认预设 预设 超级肥鱼 总控职能 预置执行器 外发通道", anchor: "exec-preset" },
   { id: "exec-list", group: "executors", title: "执行器列表与新增执行器", keywords: "执行器 codex claude kimi 命令行 新增执行器 预设 本地命令", anchor: "exec-list" },
   { id: "exec-permission", group: "executors", title: "执行器连接测试与权限模拟", keywords: "外发 审批 权限模拟 测试连接 派发 只读 模拟测试", anchor: "exec-permission" },
-  { id: "station-remote", group: "executors", title: "远程驻点与新增驻点", keywords: "远程驻点 驻点 ssh 主机 工作目录 tailscale 新增驻点 远程电脑", anchor: "station-remote" },
-  { id: "avatar-remote", group: "executors", title: "远端执行（远端驻点岗位）", keywords: "远端执行 远端分身 远程执行 远端岗位 持续对话 桥接问题 远端驻点", anchor: "avatar-remote" },
-  // ── 模型与设备 · models ──
+  // ── 模型 · models ──
   { id: "model-budget", group: "models", title: "后台并发上限", keywords: "并发 上限 后台任务 排队 预算 同时运行", anchor: "model-budget" },
   { id: "model-routing", group: "models", title: "按任务选择模型", keywords: "模型 路由 默认模型 模型档位 知识库分析 语料筛选 复盘 任务模型", anchor: "model-routing" },
-  // ── 模型与设备 · w3probe ──
-  { id: "probe-runtime", group: "w3probe", title: "本机工具链探测结果", keywords: "探测 运行时 node python git 本机环境 工具链 npm", anchor: "probe-runtime" },
-  { id: "probe-agents", group: "w3probe", title: "设备和执行器", keywords: "探测 设备 节点 执行器 可用状态 在线 运行节点", anchor: "probe-agents" },
   // ── 能力与权限 · w3cap ──
   { id: "cap-l0", group: "w3cap", title: "L0 只读快速开关", keywords: "l0 只读 快速开关 全开 全关 只读能力", anchor: "cap-l0", tierTab: "L0" },
   { id: "cap-l1", group: "w3cap", title: "L1 可写能力 AI 帮配", keywords: "l1 可写 ai帮配 策略效果 优先级 作用域 三层开关", anchor: "cap-l1", tierTab: "L1" },
@@ -153,7 +146,7 @@ export function findSettingItemByAnchor(anchor: string): SettingSearchItem | und
   return SETTING_SEARCH_ITEMS.find((item) => item.anchor === anchor);
 }
 
-/** 常见但不在设置里的词（立绘/头像）需要诚实引导，不能错误映射到「远端执行」。 */
+/** 常见但不在设置里的词（立绘/头像）需要诚实引导到伙伴详情，不能误导到其它面板。 */
 export const SETTING_PARTNER_GUIDE_RE = /立绘|头像|伙伴形象|肖像/;
 
 export function isPartnerGuideQuery(query: string): boolean {

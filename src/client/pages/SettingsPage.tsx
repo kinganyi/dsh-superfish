@@ -18,19 +18,16 @@ import { StatusDot, type Tone } from "../components/Primitives.tsx";
 import { useSwrSuperfish } from "../hooks/useSwrSuperfish.ts";
 import type { ThemeMode } from "../theme.ts";
 import { AboutSection } from "./settings/AboutSection.tsx";
-import { AvatarSection } from "./settings/AvatarSection.tsx";
 import { AuditsSection } from "./settings/AuditsSection.tsx";
 import { ExecutorsSection } from "./settings/ExecutorsSection.tsx";
 import { HealthBackupSection } from "./settings/HealthBackupSection.tsx";
 import { ModelsBudgetSection } from "./settings/ModelsBudgetSection.tsx";
 import { PoliciesSection } from "./settings/PoliciesSection.tsx";
 import { PrefsSection } from "./settings/PrefsSection.tsx";
-import { StationsSection } from "./settings/StationsSection.tsx";
 import { StorageCorpusSection } from "./settings/StorageCorpusSection.tsx";
 import { GovernanceSection, type GovTabId } from "./settings/w24-governance/GovernanceSection.tsx";
 import { StorageCenterSection } from "./settings/w3-storage/StorageCenterSection.tsx";
 import { CapabilityTierPanel, type TierKey } from "./settings/w3-storage/CapabilityTierPanel.tsx";
-import { DeviceAgentBoard } from "../agent-link/DeviceAgentBoard.tsx";
 import {
   SETTING_GROUP_LABEL,
   SETTING_GROUP_SECTION_LABEL,
@@ -48,7 +45,7 @@ import { useTypographySize } from "../typography-tokens.ts";
 
 export type SettingsGroupId = import("../cache.ts").SettingsGroupMemory;
 /** Page-local module ids: includes the W24 M2 "协作规则与巡检" group without widening the persisted union. */
-export type SettingsModuleId = SettingsGroupId | "w24gov" | "w3center" | "w3cap" | "w3probe" | "self";
+export type SettingsModuleId = SettingsGroupId | "w24gov" | "w3center" | "w3cap" | "self";
 
 interface SettingsModuleMeta {
   readonly id: SettingsModuleId;
@@ -56,12 +53,12 @@ interface SettingsModuleMeta {
   readonly duty: string;
 }
 
-/** 设置分区：外发通道、路由预算、存储、权限、偏好、健康检查与关于。12 个 key 保持不变。 */
+/** 设置分区：外发通道、路由预算、存储、权限、偏好、健康检查与关于。 */
 const MODULES: readonly SettingsModuleMeta[] = [
   {
     id: "executors",
     label: "连接与外发",
-    duty: "管理执行器、远程驻点，测试连接与派发权限。外发需审批。",
+    duty: "管理本地执行器与外发通道，测试连接与派发权限。外发需审批。",
   },
   {
     id: "models",
@@ -89,11 +86,6 @@ const MODULES: readonly SettingsModuleMeta[] = [
     duty: "L0 只读快速开关、L1 可写 AI 帮配、L2 危险/外部执行人工确认矩阵（与「协作与存储治理 → 三层开关」同源）。",
   },
   {
-    id: "w3probe",
-    label: "设备与 Agent",
-    duty: "按设备探测并查看 Agent 接入状态、复制接入提示词，或配置连接新设备。",
-  },
-  {
     id: "security",
     label: "权限与审计",
     duty: "模拟测试权限、管理授权规则并查看安全审计日志。",
@@ -118,11 +110,11 @@ const MODULES: readonly SettingsModuleMeta[] = [
 
 type SettingsGroupKey = "group-general" | "group-companion" | "group-devices" | "group-access" | "group-data" | "group-backup";
 
-/** 左侧导航的 6 大语义组（只影响视觉归类；组内仍是原有 12 个分区 key，深链与持久化不变）。 */
+/** 左侧导航的语义组（只影响视觉归类；组内仍是原有分区 key，有效深链与持久化不变）。 */
 const GROUPS: readonly { readonly key: SettingsGroupKey; readonly title: string; readonly ids: readonly SettingsModuleId[] }[] = [
   { key: "group-general", title: "通用与外观", ids: ["prefs", "about"] },
   { key: "group-companion", title: "超级肥鱼与伙伴", ids: ["self"] },
-  { key: "group-devices", title: "模型与设备", ids: ["w3probe", "models"] },
+  { key: "group-devices", title: "模型", ids: ["models"] },
   { key: "group-access", title: "能力与权限", ids: ["w3cap", "security"] },
   { key: "group-data", title: "资料与存储", ids: ["storage", "w3center", "w24gov"] },
   { key: "group-backup", title: "备份与健康", ids: ["health"] },
@@ -143,7 +135,6 @@ function moduleHaystack(m: SettingsModuleMeta): string {
     m.label,
     m.duty,
     m.id,
-    m.id === "w3probe" ? "自动探测 连接 环境 运行时 节点 帮配" : "",
     m.id === "self" ? "桌宠 主页 唤醒 批量授权" : "",
     m.id === "prefs" ? "浅色 深色 跟随 DSH 主题 字号 字体 大小 舒适 大号 特大" : "",
   ].join(" ").toLowerCase();
@@ -188,7 +179,9 @@ export function SettingsPage(props: {
     if (!props.companion) return found.ids.find((id) => id !== "self") ?? null;
     return found.ids[0] ?? null;
   };
-  const initialGroup: SettingsModuleId = resolveModuleId(requestedGroup) ?? uiMemory.lastSettingsGroup;
+  // Whitelist fallback: stale deep-links (e.g. removed modules) or invalid remembered group fall back safely.
+  const initialGroup: SettingsModuleId =
+    resolveModuleId(requestedGroup) ?? resolveModuleId(uiMemory.lastSettingsGroup) ?? MODULES[0]!.id;
 
   const [group, setGroup] = useState<SettingsModuleId>(initialGroup);
   const [visitedGroups, setVisitedGroups] = useState<ReadonlySet<SettingsModuleId>>(
@@ -240,7 +233,7 @@ export function SettingsPage(props: {
 
   // Lazy-mount once, then keep alive so returning to a group is instant.
   useEffect(() => {
-    if (group !== "w24gov" && group !== "w3center" && group !== "w3cap" && group !== "w3probe" && group !== "self") {
+    if (group !== "w24gov" && group !== "w3center" && group !== "w3cap" && group !== "self") {
       uiMemory.lastSettingsGroup = group;
     }
     setVisitedGroups((prev) => (prev.has(group) ? prev : new Set<SettingsModuleId>([...prev, group])));
@@ -323,8 +316,6 @@ export function SettingsPage(props: {
         return "占用 · 三判据备份";
       case "w3cap":
         return "L0 · L1 · L2 三层";
-      case "w3probe":
-        return "K9 探测";
       case "security":
         return (
           <>
@@ -363,7 +354,7 @@ export function SettingsPage(props: {
 
   const groupIcon: Readonly<Record<SettingsModuleId, Parameters<typeof Glyph>[0]["name"]>> = {
     self: "pulse", executors: "executors", models: "branch", storage: "storage", w24gov: "book",
-    w3center: "folder", w3cap: "target", w3probe: "link", security: "security", prefs: "prefs",
+    w3center: "folder", w3cap: "target", security: "security", prefs: "prefs",
     health: "pulse", about: "about",
   };
 
@@ -631,7 +622,7 @@ export function SettingsPage(props: {
         </aside>
         <section className="sf-sys-panel" aria-label={activeModule.label}>
           <header>
-            <div><h2>{activeModule.label} <small>{group === "about" ? headerVersion : group === "w3probe" || group === "w3center" ? null : telemetry(group)}</small></h2><p>{activeModule.duty}</p></div>
+            <div><h2>{activeModule.label} <small>{group === "about" ? headerVersion : group === "w3center" ? null : telemetry(group)}</small></h2><p>{activeModule.duty}</p></div>
           </header>
           {bannerError && (
             <Feedback
@@ -661,18 +652,6 @@ export function SettingsPage(props: {
                 <ExecutorsSection
                   executors={data?.executors ?? []}
                   onReload={handleReload}
-                  onOverviewChanged={onOverviewChanged}
-                  onError={setError}
-                  onNotice={setNotice}
-                />
-                <StationsSection
-                  isActive={isActive && group === "executors"}
-                  onOverviewChanged={onOverviewChanged}
-                  onError={setError}
-                  onNotice={setNotice}
-                />
-                <AvatarSection
-                  isActive={isActive && group === "executors"}
                   onOverviewChanged={onOverviewChanged}
                   onError={setError}
                   onNotice={setNotice}
@@ -741,12 +720,6 @@ export function SettingsPage(props: {
                   requestedTier={reqTier}
                   onRequestedTierHandled={() => setReqTier(null)}
                 />
-              </div>
-            )}
-
-            {visitedGroups.has("w3probe") && (
-              <div style={groupStyle("w3probe")} hidden={group !== "w3probe"} data-group-slot="w3probe">
-                <DeviceAgentBoard isActive={isActive && group === "w3probe"} onOpenSecurity={() => setGroup("security")} />
               </div>
             )}
 

@@ -19,7 +19,6 @@ import { ensureSelectionForwardHostMounted } from "../forward/ForwardDialogHost.
 import { setForwardHostSessionContext } from "../forward/hostSessionSnapshot.ts";
 import { registerOnboardingEntries } from "../onboarding/registerOnboarding.ts";
 import { registerSfInitCommand } from "../onboarding/registerSfInitCommand.ts";
-import { registerSessionModeMenu } from "../session-mode/index.ts";
 
 export const NATIVE_CONTEXT_CARD_ID = "superfish-session-context-card";
 export const NATIVE_SELECTION_FORWARD_ID = "superfish-selection-forward";
@@ -204,7 +203,6 @@ export function registerNativeSlots(ctx: unknown, options: RegisterNativeSlotsOp
 
   // 6. /sf-init command + its commandview key sf-init + wizard host.
   attemptSub((subCtx) => registerSfInitCommand(subCtx as never, { apiBase: options.apiBase }));
-  attemptSub((subCtx) => registerSessionModeMenu(subCtx as never));
 
   let disposed = false;
   const dispose: Disposer = () => {

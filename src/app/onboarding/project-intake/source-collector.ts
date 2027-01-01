@@ -94,6 +94,14 @@ export function toSessionView(session: HostSessionRecord): IntakeSessionView {
   };
 }
 
+export interface CollectProgressEvent {
+  /** Number of selected sessions whose read attempt has finished (success or failure). */
+  readonly completed: number;
+  readonly total: number;
+  readonly sessionId?: string;
+  readonly title?: string;
+}
+
 export interface CollectInput {
   readonly host: HostServices;
   readonly library: LibraryReadLike | null;
@@ -105,6 +113,8 @@ export interface CollectInput {
   readonly maxSessions?: number;
   /** Optional SuperFish ledger title lookup (fallback when the host has no title projection). */
   readonly ledgerTitleOf?: (hostSessionId: string) => string | null;
+  /** Real per-session completion milestone callback; never timer-driven. */
+  readonly onProgress?: (event: CollectProgressEvent) => void | Promise<void>;
 }
 
 export interface SessionSelectionResult {
@@ -245,6 +255,9 @@ export async function collectSources(input: CollectInput): Promise<CollectedSour
   const selection = await resolveSelection(input);
   const warnings = [...selection.warnings];
   const collected: CollectedSession[] = [];
+  const total = selection.sessions.length;
+  let completed = 0;
+  if (input.onProgress) await input.onProgress({ completed: 0, total });
   for (const session of selection.sessions) {
     let observed: { eventCount: number; text: string; readFailed?: boolean };
     try {
@@ -252,15 +265,19 @@ export async function collectSources(input: CollectInput): Promise<CollectedSour
     } catch {
       observed = { eventCount: 0, text: "", readFailed: true };
     }
+    completed += 1;
     if (observed.readFailed) {
       warnings.push(`会话「${session.title}」读取失败，未纳入本次归纳。`);
-      continue;
+    } else {
+      collected.push({
+        info: session,
+        text: observed.text,
+        eventCount: observed.eventCount || session.eventCount,
+      });
     }
-    collected.push({
-      info: session,
-      text: observed.text,
-      eventCount: observed.eventCount || session.eventCount,
-    });
+    if (input.onProgress) {
+      await input.onProgress({ completed, total, sessionId: session.id, title: session.title });
+    }
   }
   const workspacePaths = selection.workspaces.map((w) => w.path).filter(Boolean);
   const materials = collectLibraryEvidence(input.library, workspacePaths, warnings);

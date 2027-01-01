@@ -250,7 +250,6 @@ function BatchRecord({ batch: b, busyId, onAbort, onPull, pullBlocked }: Pick<La
             <Glyph name="caret" size={13} />
             <span className="ev-clip">{b.currentLabel || phaseLabel}</span>
           </summary>
-          <p>{b.currentLabel || phaseLabel}</p>
           <p>批次 <code>{b.batchId}</code>{b.modelUsed && ` · ${b.modelUsed}`}</p>
           <p>保留 {b.keptCount} · 丢弃 {b.junkCount} · 产出提案 {b.proposalsCreated}</p>
           <p>开始 {formatIso(b.startedAt)}　结束 {formatIso(b.finishedAt)}</p>

@@ -9,6 +9,7 @@ import { createSidebarRailStore } from "./store.ts";
 import type { SidebarRailStore } from "./store-types.ts";
 import { ensureSidebarRailStyle } from "./styles.ts";
 import { SidebarRailView } from "./view.tsx";
+import { flushRailUiMemory } from "./ui-memory.ts";
 
 /** Guide 条目小鲸鱼图标：接受宿主 IconProps 的 {size, className}。 */
 function RailGuideIcon({ size = 22, className }: { size?: number; className?: string }): ReactNode {
@@ -131,6 +132,18 @@ export function applySidebarRail(ctx: SidebarRailContext, options: SidebarRailOp
 
   remember(ensureSidebarRailStyle());
   try {
+    if (typeof window !== "undefined") {
+      const onFlush = (): void => { flushRailUiMemory(); };
+      window.addEventListener("pagehide", onFlush);
+      if (typeof document !== "undefined") document.addEventListener("visibilitychange", onFlush);
+      remember(() => {
+        window.removeEventListener("pagehide", onFlush);
+        if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onFlush);
+        flushRailUiMemory();
+      });
+    }
+  } catch { /* lifecycle flush is best-effort */ }
+  try {
     const locale = ctx.get?.("locale") as { register?: (ns: string, dict: Record<string, string>) => () => void } | undefined;
     remember(locale?.register?.(LOCALE_NS, { title: "SuperFish 项目助手" }));
   } catch { /* locale is optional */ }
@@ -182,6 +195,8 @@ export type { RailClient, RailClientOptions, RailArtifactAnnotation, RailArtifac
 export { createSidebarRailStore } from "./store.ts";
 export type { SidebarRailStore, SidebarRailStoreOptions } from "./store-types.ts";
 export { createInitialRailState } from "./state.ts";
-export type { SidebarRailState, RailViewTab, RailBasketItem, RailMaterialsState, RailOutcomesState, RailNotesState, RailBasketState, RailSnapshotState } from "./state.ts";
+export type { SidebarRailState, RailViewTab, PaneProps, RailBasketItem, RailMaterialsState, RailOutcomesState, RailNotesState, RailBasketState, RailSnapshotState } from "./state.ts";
+export { RAIL_UI_MEMORY_KEY, clearRailUiMemory, flushRailUiMemory, patchRailUiProject, patchRailUiSession, readRailUiLastView, readRailUiMemory, readRailUiProject, readRailUiSession } from "./ui-memory.ts";
+export type { RailUiLastView, RailUiMemoryV1, SessionRailUiMemory, ProjectRailUiMemory, RailUiTab } from "./ui-memory.ts";
 export { SidebarRailView } from "./view.tsx";
 export { sidebarRailCss, ensureSidebarRailStyle } from "./styles.ts";

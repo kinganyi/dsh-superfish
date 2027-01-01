@@ -2,7 +2,7 @@
  * m6 · 右侧栏「项目成果 → 提出成果需求」统一弹窗（IN-010 #11 / task-54）。
  *
  * 复用 commission/CommissionDialog 统一内核：受控草稿 + 统一字段 + 真实创建 + 统一回执 + `/ask` 重推。
- * 只替换右栏自己的传输/装载层，不再包一层 SfDialog（避免叠弹窗），也不再引用旧 RequirementForm。
+ * 只替换右栏自己的传输/装载层：表单态直接用 CommissionDialog，装载/异常态共用一个 SfDialog，不叠弹窗。
  *
  * 与右栏父组件（tabs-outcomes）的约定：`onSaved(result)` 会立刻关闭本弹窗并刷新列表/给出提示。
  * 因此：
@@ -41,12 +41,7 @@ interface PendingCreate {
   readonly sessions: readonly N1SessionBinding[];
 }
 
-const alertBox = {
-  display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' as const,
-  padding: '10px 12px', borderRadius: 8, fontSize: 15,
-  border: '1px solid var(--sf-danger-border)', background: 'var(--sf-danger-soft)',
-  color: 'var(--sf-danger)',
-};
+const EMPTY_SESSIONS: readonly N1SessionBinding[] = [];
 
 /**
  * 构造交给父层 onSaved 的「最终结果」：
@@ -212,18 +207,24 @@ export function OutcomeRequestDialog({ projectId, onClose, onSaved }: {
   }
 
   const current = projectId && data && data.project.id === projectId ? data : null;
+  const errorForCurrent = !!projectId && loadError && loadError.projectId === projectId ? loadError.message : '';
 
-  if (current && projectId) {
+  if (projectId) {
+    // 装载、读取失败与表单态复用同一个 CommissionDialog/SfDialog：加载与错误都在统一 SfDialog 内
+    // 渲染、可 Esc 关闭、面板节点不闪换；不再手写 fixed 加载层，也不叠第二层弹窗。
     return (
       <CommissionDialog
         key={projectId}
         open
+        loading={!current && !errorForCurrent}
+        loadError={!current ? errorForCurrent : null}
+        onRetryLoad={() => { setLoadError(null); setAttempt(value => value + 1); }}
         projectId={projectId}
         title="提出成果需求"
-        subtitle={`${current.project.name} · 提交即创建成果需求记录；选择承接会话会立即投递，投递结果逐项如实回执，投递失败可单独重试推送（不会新建第二条记录）。`}
+        projectName={current?.project.name}
         draft={draft}
         onDraftChange={setDraft}
-        sessions={current.sessions}
+        sessions={current ? current.sessions : EMPTY_SESSIONS}
         adapter={adapter}
         onSessionsChange={patchSessions}
         onSaved={handleCreated}
@@ -237,20 +238,6 @@ export function OutcomeRequestDialog({ projectId, onClose, onSaved }: {
     );
   }
 
-  const errorForCurrent = !!projectId && loadError && loadError.projectId === projectId ? loadError.message : '';
-
-  // 读取项目期间的轻量加载提示：不提前占用角色 dialog —— 数据到达后由统一的 CommissionDialog
-  // 接管（同一个弹窗内核，不与外层 SfDialog 叠层）。读取失败/未关联项目仍由下方 SfDialog 承载。
-  if (projectId && !current && !errorForCurrent) {
-    return (
-      <div data-testid="outcome-request-loading" aria-busy="true"
-        style={{ position: 'fixed', left: '50%', top: '38%', transform: 'translate(-50%, -50%)', zIndex: 1205, minWidth: 280, maxWidth: 'calc(100vw - 32px)', boxSizing: 'border-box', padding: '16px 20px', borderRadius: 14, border: '1px solid var(--sf-border)', background: 'var(--sf-surface)', color: 'var(--sf-ink)', boxShadow: 'var(--sf-shadow-md)', fontSize: 15 }}>
-        <strong style={{ display: 'block', fontSize: 17, marginBottom: 6 }}>提出成果需求</strong>
-        <SfLoading label="正在读取项目信息…" variant="inline" />
-      </div>
-    );
-  }
-
   return (
     <SfDialog open layoutKind="editor" title="提出成果需求" width={680}
       panelClassName="pf-root pf-pop pf-outcome-request" panelStyle={{ maxHeight: 'min(860px, 88vh)' }}
@@ -258,15 +245,7 @@ export function OutcomeRequestDialog({ projectId, onClose, onSaved }: {
       onRequestClose={() => true}
       onClose={() => onClose()}>
       <div className="pf-dialog-body">
-        {!projectId ? (
-          <p className="pf-hint" role="status" style={{ fontSize: 15 }}>当前会话尚未关联项目，关联项目后即可提出成果需求。</p>
-        ) : errorForCurrent ? (
-          <div role="alert" style={alertBox}>
-            <span style={{ fontSize: 15 }}>{errorForCurrent}</span>
-            <button type="button" className="sf-btn sf-btn-sm" style={{ fontSize: 15 }}
-              onClick={() => { setLoadError(null); setAttempt(value => value + 1); }}>重试</button>
-          </div>
-        ) : null}
+        <p className="pf-hint" role="status" style={{ fontSize: 15, margin: 0, color: 'var(--sf-ink-2)' }}>当前会话尚未关联项目，关联项目后即可提出成果需求。</p>
       </div>
     </SfDialog>
   );

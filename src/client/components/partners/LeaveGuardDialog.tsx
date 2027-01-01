@@ -77,7 +77,7 @@ export function LeaveGuardDialog(props: LeaveGuardDialogProps): ReactElement {
         <p>当前草稿有未保存的修改，直接离开会丢失这些改动。</p>
         <p className="sfp-muted-hint">
           {props.hint ??
-            "「保存草稿并离开」会先把当前草稿保存到真实职能修订（草稿，不影响线上），保存成功后才离开；「放弃修改并离开」会回到最近一次已保存草稿的状态。"}
+            "保存成功后才离开；放弃修改会恢复最近保存内容。"}
         </p>
         {props.error ? (
           <p className="sfp-inline-error" role="alert" data-testid="leave-guard-error">

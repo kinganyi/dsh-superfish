@@ -107,9 +107,10 @@ const DIALOG_CSS = `
   min-height: 0;
   display: flex;
   flex-direction: column;
-  background: var(--sf-surface, #ffffff);
-  color: var(--sf-ink, #101b33);
-  border: 1px solid var(--sf-border);
+  background-color: var(--sf-dialog-surface, var(--sf-surface, #ffffff));
+  background-image: var(--folio-fibre, none);
+  color: var(--sf-dialog-ink, var(--sf-ink, #101b33));
+  border: 1px solid var(--sf-dialog-border, var(--sf-border));
   border-radius: var(--sf-r-panel, 12px);
   box-shadow: var(--sf-shadow-md);
   outline: none;
@@ -127,7 +128,8 @@ const DIALOG_CSS = `
   gap: 10px;
   flex: none;
   padding: 13px 16px;
-  border-bottom: 1px solid var(--sf-hairline);
+  background-color: var(--sf-dialog-head-bg, var(--sf-bg, #f6f1e7));
+  border-bottom: 1px solid var(--sf-dialog-hairline, var(--sf-hairline));
 }
 .sf-dialog-head h2 {
   margin: 0;
@@ -135,7 +137,7 @@ const DIALOG_CSS = `
   font-weight: 600;
   line-height: var(--sf-leading-title, 24px);
   font-family: var(--sf-font-sans, var(--dsw-font-family, system-ui, sans-serif));
-  color: var(--sf-ink);
+  color: var(--sf-dialog-ink, var(--sf-ink));
   overflow-wrap: anywhere;
 }
 .sf-dialog-head-text {
@@ -171,8 +173,8 @@ const DIALOG_CSS = `
   cursor: pointer;
 }
 .sf-dialog-close:hover {
-  color: var(--sf-ink);
-  background: var(--dsw-alias-interactive-bg-hover, var(--sf-surface-hover));
+  color: var(--sf-dialog-ink, var(--sf-ink));
+  background: var(--sf-dialog-surface-hover, var(--dsw-alias-interactive-bg-hover, var(--sf-surface-hover)));
 }
 .sf-dialog-body {
   flex: 1 1 auto;
@@ -183,7 +185,7 @@ const DIALOG_CSS = `
   display: flex;
   flex-direction: column;
   gap: 12px;
-  color: var(--sf-ink);
+  color: var(--sf-dialog-ink, var(--sf-ink));
 }
 .sf-dialog-foot {
   flex: none;
@@ -193,8 +195,8 @@ const DIALOG_CSS = `
   gap: 8px;
   flex-wrap: wrap;
   padding: 11px 16px;
-  border-top: 1px solid var(--sf-hairline);
-  background: var(--sf-surface-subtle);
+  border-top: 1px solid var(--sf-dialog-hairline, var(--sf-hairline));
+  background-color: var(--sf-dialog-foot-bg, var(--sf-surface-subtle, #f6f1e7));
 }
 /* Compact controls and metadata retain their own colours and weight, not the rail's small type. */
 .sf-dialog-portal-root .sf-dialog-panel :is(button, input, textarea, select, option, small, label, time, code, kbd, .sf-coord, .sf-muted, .sf-badge, .sf-dl-root, .sf-dl-badge, .sf-dl-muted, .sf-dl-md, .sf-dl-md table, .sf-dl-table, .sf-dl-tree-item, .sf-dl-notice-ok, .sf-dl-notice-err) {

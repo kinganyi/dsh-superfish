@@ -5,7 +5,7 @@
  * before/after turns, derived memories (two-hop) and an honest excerpt-to-proposal action.
  */
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactElement, type ReactNode } from "react";
-import { SfArrowRightIcon, SfButton, SfInput, SfSearchIcon } from "../ui/index.ts";
+import { SfArrowRightIcon, SfButton, SfInput } from "../ui/index.ts";
 import { InspectionPanel } from "../scenes/index.ts";
 import { UI_RESHAPE_ART_URLS } from "../../agent/home/portrait/assets/manifest.ts";
 import { ArtFrame } from "./ArtFrame.tsx";
@@ -312,14 +312,14 @@ export function CorpusLens(props: CorpusLensProps): ReactElement {
       });
       if (!mountedRef.current) return;
       setExcerptProposalId(res.memoryId);
-      setExcerptNotice("已摘录为待确认的记忆提案（还没有收进正式记忆），请到「记忆」里确认收下。");
-      onStatus("已摘录为待确认的记忆提案");
+      setExcerptNotice("已摘录为待确认提案，请到「系统进化」确认。");
+      onStatus("已摘录为待确认提案");
     } catch (cause) {
       if (mountedRef.current) {
         const message = errorMessageOf(cause);
         setExcerptError(
           message.includes("摘录必须来自选中的原话")
-            ? `${message}：原话里可能有已打码的敏感片段，请关闭后重新打开这段原话，再用脱敏后的整段文本摘录。`
+            ? `${message}：原话含已打码片段，请重新打开后摘录整段脱敏文本。`
             : message,
         );
       }
@@ -374,10 +374,10 @@ export function CorpusLens(props: CorpusLensProps): ReactElement {
         </div>
         <span className="mem-corpus-hitcount" data-testid="corpus-hit-count">
           {loading
-            ? "正在检索…"
+            ? "检索中…"
             : searchedQuery
-              ? `显示 ${groups.length} 组结果 · 命中 ${totalHits} 段`
-              : "输入关键词后开始检索"}
+              ? `命中 ${totalHits} 段`
+              : ""}
         </span>
       </div>
 
@@ -397,9 +397,7 @@ export function CorpusLens(props: CorpusLensProps): ReactElement {
             eager
           />
           <div className="mem-empty-copy">
-            <span className="mem-category-chip"><SfSearchIcon size={16} />原话检索</span>
-            <h3>输入一个关键词，找回当时的原话</h3>
-            <p>检索会按会话分组展示命中的原话切片；点开任意一段，可以查看前后对话和它后来沉淀成了什么。</p>
+            <h3>输入关键词，找回当时的原话</h3>
           </div>
         </div>
       ) : error ? (
@@ -423,9 +421,7 @@ export function CorpusLens(props: CorpusLensProps): ReactElement {
             eager
           />
           <div className="mem-empty-copy">
-            <span className="mem-category-chip"><SfSearchIcon size={16} />原话检索</span>
-            <h3>这段范围内没找到相关原话</h3>
-            <p>换一个词试试，或者清空关键词与来源筛选，重新检索全部原话切片。</p>
+            <h3>没有找到相关原话</h3>
             <div>
               <SfButton
                 variant="primary"
@@ -464,8 +460,9 @@ export function CorpusLens(props: CorpusLensProps): ReactElement {
                     <strong>{group.title}</strong>
                   </div>
                   <span className="mem-corpus-group-meta">
-                    命中 {group.hitCount} 段 · 本次显示最近 {group.hits.length} 条
-                    {group.lastEventAt ? ` · 最近 ${group.lastEventAt}` : ""}
+                    {group.hitCount > group.hits.length
+                      ? `${group.hits.length} / ${group.hitCount} 段`
+                      : `${group.hitCount} 段`}
                   </span>
                 </header>
                 {group.hits.map((hit: CorpusHit) => {
@@ -533,7 +530,7 @@ export function CorpusLens(props: CorpusLensProps): ReactElement {
         footer={
           contextOpen && selectedId !== null ? (
             <div className="mem-corpus-sediment" data-testid="corpus-sediment-block">
-              <div className="mem-panel-subhead">这段原话后来沉淀成了什么</div>
+              <div className="mem-panel-subhead">关联记忆</div>
               {contextLoading ? (
                 <div className="mem-origin-card" role="status">
                   正在读取关联记忆…
@@ -554,7 +551,7 @@ export function CorpusLens(props: CorpusLensProps): ReactElement {
                     }}
                   >
                     <span className="mem-sediment-text">
-                      <span className="mem-sediment-kind">关联记忆 · 点按跳回记忆</span>
+                      <span className="mem-sediment-kind">查看这条记忆</span>
                       <span className="mem-sediment-title">{m.title}</span>
                     </span>
                     <SfArrowRightIcon size={18} />
@@ -562,7 +559,7 @@ export function CorpusLens(props: CorpusLensProps): ReactElement {
                 ))
               ) : (
                 <div className="mem-origin-card" data-testid="corpus-no-related-memory">
-                  暂未找到由此段原话沉淀的记忆。
+                  暂未找到关联记忆
                 </div>
               )}
               {contextData && !contextLoading ? (
@@ -586,7 +583,7 @@ export function CorpusLens(props: CorpusLensProps): ReactElement {
                         onRevealProposal(excerptProposalId);
                       }}
                     >
-                      去确认收进
+                      去系统进化确认
                     </SfButton>
                   ) : null}
                 </div>

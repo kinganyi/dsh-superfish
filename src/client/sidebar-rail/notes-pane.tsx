@@ -8,8 +8,8 @@ import { SfTextarea } from "../components/ui/SfTextarea.tsx";
 import { Feedback, FeedbackLayer } from "../components/Feedback.tsx";
 import type { RailNoteColor, RailNoteDto, RailNotePatch } from "../../shared/sidebar-rail-contract.ts";
 import type { SidebarRailStore } from "./store-types.ts";
-import type { SidebarRailState } from "./state.ts";
-import type { PaneProps } from "./tabs-inbox-materials.tsx";
+import type { PaneProps, SidebarRailState } from "./state.ts";
+import { patchRailUiSession, readRailUiSession } from "./ui-memory.ts";
 import { SessionForwardDialog } from "../forward/SessionForwardDialog.tsx";
 import { getActiveHostDraftWriter } from "../forward/hostDraftWriter.ts";
 import { formatLocalTime as formatTime } from "../utils/format.ts";
@@ -94,7 +94,7 @@ export const NOTES_COMPOSER_CSS = `
 .sfr-root.sfr-jot .sfr-note-actions button.sfr-note-insert:hover:not(:disabled) { border-color:var(--sf-accent); background:var(--sfr-soft,var(--sf-bg)); color:var(--sf-accent); }
 .sfr-root.sfr-jot .sfr-note-actions button.sfr-note-insert:disabled { opacity:0.6; cursor:default; }
 .sfr-root.sfr-jot .sfr-note-actions button.sfr-note-insert:focus-visible { outline:2px solid var(--sf-focus-ring,var(--sf-accent)); outline-offset:1px; }
-/* 追加反馈由共享 Feedback 经 portal 渲染到独立 .sf-feedback-stack，不在便签卡片文档流内；复制兜底按钮随失败提示同层，字号 >=15px。 */
+/* Portal feedback layer; copy fallback button stays with its message. */
 .sfr-root .sf-feedback .sfr-note-insert-copy { flex:none; display:inline-flex; align-items:center; justify-content:center; min-height:32px; padding:2px 10px; border:1px solid var(--sf-hairline,var(--sf-border)); border-radius:8px; background:var(--sf-surface); color:var(--sf-accent); font-size:var(--sf-font-meta,15px); line-height:var(--sf-leading-meta,22px); box-shadow:none; cursor:pointer; }
 .sfr-root .sf-feedback .sfr-note-insert-copy:hover { border-color:var(--sf-accent); background:var(--sfr-soft,var(--sf-bg)); }
 .sfr-root.sfr-jot .sfr-note-summary-row { display:flex; align-items:flex-start; gap:8px; min-width:0; }
@@ -226,9 +226,25 @@ export function NotesPane({ store, state, quick, setQuick }: PaneProps & {
       showInsertFeedback(target.noteId, false, "复制未成功，请手动选中便签内容复制", target.copyText, uid);
     }
   };
-  const [grouped, setGrouped] = useState(false);
-  const [filter, setFilter] = useState("");
+  const [grouped, setGroupedState] = useState<boolean>(() => (sessionUid ? readRailUiSession(sessionUid)?.notes?.grouped ?? false : false));
+  const [filter, setFilterState] = useState<string>(() => (sessionUid ? readRailUiSession(sessionUid)?.notes?.tag ?? "" : ""));
   const [search, setSearch] = useState("");
+  const filterSessionRef = useRef(sessionUid);
+  useEffect(() => {
+    if (filterSessionRef.current === sessionUid) return;
+    filterSessionRef.current = sessionUid;
+    const saved = sessionUid ? readRailUiSession(sessionUid)?.notes : undefined;
+    setFilterState(saved?.tag ?? "");
+    setGroupedState(saved?.grouped ?? false);
+  }, [sessionUid]);
+  const setFilter = (next: string): void => {
+    setFilterState(next);
+    patchRailUiSession(sessionUid, { notes: { tag: next } }, { immediate: true });
+  };
+  const setGrouped = (next: boolean): void => {
+    setGroupedState(next);
+    patchRailUiSession(sessionUid, { notes: { grouped: next } }, { immediate: true });
+  };
   const tags = Array.from(new Set(notes.items.flatMap(note => note.tags ?? []))).sort((a, b) => a.localeCompare(b, "zh"));
   const activeTag = tags.includes(filter) ? filter : "";
   const noteFilterCount = (notes.showDeleted ? 1 : 0) + (activeTag ? 1 : 0);
@@ -471,7 +487,7 @@ export function NotesPane({ store, state, quick, setQuick }: PaneProps & {
         }}>
           <label className="sfr-note-quick-title">
             <span>标题（可选）</span>
-            <input ref={titleInputRef} aria-label="新便签标题（可选）" placeholder="标题（可选），不填沿用正文首行" value={meta.title}
+            <input ref={titleInputRef} aria-label="新便签标题（可选）" placeholder="不填沿用正文首行" value={meta.title}
               onChange={event => applyComposerChange({ title: event.target.value })}
               onCompositionStart={beginComposition} onCompositionEnd={endComposition}
               onKeyDown={event => {
@@ -492,7 +508,7 @@ export function NotesPane({ store, state, quick, setQuick }: PaneProps & {
           </div>
           <div className="sfr-note-quick-tools">
             <details className="sfr-note-meta"><summary>标签与可见范围{meta.across ? " · 跨项目可见" : ""}</summary>
-              <input aria-label="新便签标签" placeholder="输入用途，多个标签用逗号分开" value={meta.tagText}
+              <input aria-label="新便签标签" placeholder="多个标签用逗号分隔" value={meta.tagText}
                 onChange={e => applyComposerChange({ tagText: e.target.value })}
                 onCompositionStart={beginComposition} onCompositionEnd={endComposition} />
               {state.context?.projectId && <div className="sfr-note-check">
@@ -826,7 +842,7 @@ function NoteEditor({ note, store, state, sameSession, foreign, onToggle, select
             <span>其他项目也可见</span>
           </label>
         )}
-        <label className="sfr-note-check-inline" title={sameSession ? "允许本会话伙伴参考：自动带入本会话伙伴的上下文，标记完成后不再带入。" : "允许来源会话伙伴参考：只带入该便签来源会话伙伴的上下文，不带入当前查看会话；标记完成后不再带入。"}>
+        <label className="sfr-note-check-inline" title={sameSession ? "允许本会话伙伴参考：自动带入本会话伙伴的上下文，标记完成后不再带入。" : "允许来源会话伙伴参考：只带入该便签来源会话伙伴的上下文，" + "不带入当前查看会话；标记完成后不再带入。"}>
           <input type="checkbox" checked={share} disabled={conflict}
             onChange={() => toggle({ shareWithBot: !share })} />
           <span>{sameSession ? "允许伙伴参考" : "允许来源会话伙伴参考"}</span>

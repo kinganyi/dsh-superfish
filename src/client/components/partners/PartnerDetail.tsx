@@ -72,7 +72,7 @@ export interface PartnerDetailProps {
   readonly onGuardStateChange?: (guard: DetailDraftGuard | null) => void;
   readonly importRaw?: string;
   readonly onImportRawChange?: (value: string) => void;
-  readonly onOpenProjectField?: (projectKey: string, view?: "settings" | "materials") => void;
+  readonly onOpenProjectField?: (projectKey: string, view?: "settings" | "materials" | "sessions") => void;
   readonly onOpenBackdrop?: (partner: PartnerDef) => void;
   /** Optional read-only real membership tags (project name + role label). */
   readonly positions?: readonly PartnerPositionView[];
@@ -399,7 +399,7 @@ export function PartnerDetail(props: PartnerDetailProps): ReactElement {
       return;
     }
     if (!summary) {
-      setCreateError("请填写一句职能说明。");
+      setCreateError("请填写职能说明。");
       return;
     }
     setCreateBusy(true);
@@ -423,7 +423,7 @@ export function PartnerDetail(props: PartnerDetailProps): ReactElement {
     const reader = new FileReader();
     reader.onload = () => {
       setImportRaw(typeof reader.result === "string" ? reader.result : "");
-      setImportNotice(`已读取文件「${file.name}」，点「确认导入」提交到后端校验。`);
+      setImportNotice(`已读取文件「${file.name}」`);
       setImportError(null);
     };
     reader.onerror = () => setImportError("读取所选文件失败，请重试或直接粘贴 JSON。");
@@ -447,7 +447,7 @@ export function PartnerDetail(props: PartnerDetailProps): ReactElement {
           `已导入「${imported.name}」（${FUNCTION_STATUS_LABEL[imported.status]} v${imported.draftVersion}，尚未发布生效）`,
         );
       } else {
-        setImportNotice("导入请求已被后端接受；职能列表已刷新。");
+        setImportNotice("导入完成");
       }
       setImportRaw("");
     } catch (error) {
@@ -560,11 +560,6 @@ export function PartnerDetail(props: PartnerDetailProps): ReactElement {
     );
     return () => notify(null);
   }, [ltDirty, props.onGuardStateChange]);
-  const activeStatus = useMemo(() => {
-    const rep = partnerFunctions.find((item) => item.status === "published") ?? partnerFunctions[0];
-    return rep ? FUNCTION_STATUS_LABEL[rep.status] : "";
-  }, [partnerFunctions]);
-
   return (
     <div className={`sfp-detail-scroll${props.inDialog ? " is-dialog" : ""}`} data-testid="lens-detail-view">
       <div className="sfp-detail-inner">
@@ -595,7 +590,7 @@ export function PartnerDetail(props: PartnerDetailProps): ReactElement {
                   </span>
                 ))
               ) : (
-                <span className="sfp-muted-hint">还没有挂载职能（{activeStatus || "草稿可新建"}）</span>
+                <span className="sfp-muted-hint">还没有挂载职能</span>
               )}
             </div>
             {props.positions && props.positions.length > 0 ? (
@@ -611,9 +606,9 @@ export function PartnerDetail(props: PartnerDetailProps): ReactElement {
                     size="sm"
                     variant="ghost"
                     data-testid="go-field-roster-btn"
-                    onClick={() => props.onOpenProjectField?.(props.positions![0]!.projectKey, "settings")}
+                    onClick={() => props.onOpenProjectField?.(props.positions![0]!.projectKey, "sessions")}
                   >
-                    去现场花名册看岗位
+                    去会话归属看岗位
                   </SfButton>
                 ) : null}
               </div>
@@ -634,11 +629,11 @@ export function PartnerDetail(props: PartnerDetailProps): ReactElement {
               size="sm"
               variant="secondary"
               data-testid="edit-partner-btn"
+              data-sf-cap="bot.profile.edit"
               onClick={() => props.onEditPartner(partner)}
             >
               编辑资料
             </SfButton>
-            <span className="sfp-muted-hint">名称、简介与角色契约三项</span>
           </div>
         </section>
 
@@ -696,13 +691,16 @@ export function PartnerDetail(props: PartnerDetailProps): ReactElement {
                   size="sm"
                   variant="secondary"
                   data-testid="mount-open-btn"
+                  aria-haspopup="dialog"
                   aria-expanded={mountOpen}
                   onClick={() => {
-                    setMountOpen((prev) => !prev);
+                    setImportOpen(false);
+                    setMountOpen(true);
                     setMountError(null);
+                    setMountNotice(null);
                   }}
                 >
-                  {mountOpen ? "收起挂载" : "挂载职能"}
+                  挂载职能
                 </SfButton>
                 <SfButton
                   size="sm"
@@ -723,145 +721,21 @@ export function PartnerDetail(props: PartnerDetailProps): ReactElement {
                   size="sm"
                   variant="ghost"
                   data-testid="import-function-btn"
+                  aria-haspopup="dialog"
                   onClick={() => {
-                    setImportOpen((prev) => !prev);
+                    setMountOpen(false);
+                    setImportNotice(null);
                     setImportError(null);
+                    setImportOpen(true);
                   }}
                 >
                   导入职能
                 </SfButton>
               </div>
             </div>
-            {mountNotice ? (
+            {mountNotice && !mountOpen ? (
               <div className="sfp-inline-notice" role="status" data-testid="mount-notice">
                 {mountNotice}
-              </div>
-            ) : null}
-            {mountOpen ? (
-              <div className="sfp-mount-panel" data-testid="mount-picker" role="region" aria-label="可挂载职能">
-                <div className="sfp-mount-panel-head">
-                  <SfInput
-                    className="sfp-mount-search"
-                    data-testid="mount-search-input"
-                    aria-label="搜索可挂载职能"
-                    placeholder="搜索名称、说明或标识"
-                    value={mountQuery}
-                    onChange={(event) => setMountQuery(event.target.value)}
-                  />
-                  <span className="sfp-muted-hint">
-                    未挂载到本伙伴 {mountCandidates.length} 条
-                  </span>
-                </div>
-                {shownCandidates.length === 0 ? (
-                  <div className="sfp-empty sfp-empty-compact" data-testid="mount-empty">
-                    {mountCandidates.length === 0 ? "全部职能都已挂载到这位伙伴。" : "没有符合条件的可挂载职能。"}
-                  </div>
-                ) : (
-                  <div className="sfp-mount-list">
-                    {shownCandidates.map((item) => {
-                      const backend = item.backendStatus ?? item.status;
-                      const mountable = backend === "published";
-                      return (
-                        <article
-                          key={item.id}
-                          className="sfp-mount-row"
-                          data-testid={`mount-candidate-${item.id}`}
-                          data-mountable={mountable ? "true" : "false"}
-                        >
-                          <div className="sfp-mount-row-text">
-                            <div className="sfp-mount-row-title">
-                              <strong>{item.name}</strong>
-                              <span className="sfp-status-tag" data-status={item.status}>
-                                {BACKEND_FUNCTION_STATUS_LABEL[backend] ?? backend}
-                              </span>
-                              <span className="sfp-muted-hint">未挂载</span>
-                            </div>
-                            {item.summary ? <p className="sfp-mount-row-summary">{item.summary}</p> : null}
-                            {!mountable ? (
-                              <span className="sfp-mount-hint" data-testid={`mount-hint-${item.id}`}>
-                                正式发布后才能挂载
-                              </span>
-                            ) : null}
-                          </div>
-                          <SfButton
-                            size="sm"
-                            variant="secondary"
-                            data-testid={`mount-btn-${item.id}`}
-                            data-sf-cap="fn.mount"
-                            disabled={!mountable || mountBusy}
-                            onClick={() => {
-                              setMountError(null);
-                              setMountNotice(null);
-                              setMountTarget({ kind: "mount", item });
-                            }}
-                          >
-                            挂载
-                          </SfButton>
-                        </article>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-            ) : null}
-            {importOpen ? (
-              <div className="sfp-import-panel" data-testid="import-panel">
-                <label className="sfp-file-label">
-                  <input
-                    type="file"
-                    accept=".json,.md,.markdown,application/json,text/markdown"
-                    className="sfp-file-input"
-                    data-testid="import-file-input"
-                    onChange={handleImportFile}
-                  />
-                  <span>选择文件（可选）</span>
-                </label>
-                <SfTextarea
-                  className="sfp-import-raw"
-                  data-testid="import-raw-input"
-                  aria-label="职能导入内容"
-                  value={importRaw}
-                  rows={4}
-                  maxAutoHeight={140}
-                  disabled={importBusy}
-                  placeholder="粘贴职能导出 JSON（sffunction@1）或 SKILL.md / Markdown 正文"
-                  onChange={(event) => setImportRaw(event.target.value)}
-                />
-                <div className="sfp-draft-actions-row">
-                  <SfButton
-                    size="sm"
-                    variant="primary"
-                    disabled={importBusy}
-                    data-testid="import-submit-btn"
-                    onClick={() => {
-                      void submitImport();
-                    }}
-                  >
-                    {importBusy ? "正在导入…" : "确认导入"}
-                  </SfButton>
-                  <SfButton
-                    size="sm"
-                    variant="ghost"
-                    disabled={importBusy}
-                    onClick={() => {
-                      setImportOpen(false);
-                      setImportNotice(null);
-                      setImportError(null);
-                    }}
-                  >
-                    收起
-                  </SfButton>
-                </div>
-                {importNotice ? (
-                  <div className="sfp-inline-notice" role="status" data-testid="import-notice">
-                    {importNotice}
-                  </div>
-                ) : null}
-                {importError ? (
-                  <div className="sfp-inline-error" role="alert" data-testid="import-error">
-                    {importError}
-                  </div>
-                ) : null}
               </div>
             ) : null}
             {filtered.length > 0 ? (
@@ -945,8 +819,8 @@ export function PartnerDetail(props: PartnerDetailProps): ReactElement {
             ) : (
               <div className="sfp-empty" data-testid="fn-empty">
                 {partnerFunctions.length === 0
-                  ? "这位伙伴还没有挂载职能。点「新建职能」起草一条，发布后可挂载到伙伴。"
-                  : "这个筛选下还没有职能。切回「全部」看看其他状态，或新建一条。"}
+                  ? "还没有挂载职能"
+                  : "没有符合筛选的职能"}
               </div>
             )}
           </section>
@@ -969,7 +843,7 @@ export function PartnerDetail(props: PartnerDetailProps): ReactElement {
                   <div className="sfp-card-heading">
                     <h3 className="sfp-section-title">长期设定</h3>
                     <span className="sfp-section-note">
-                      {ltMemoryId ? "来自伙伴长期记忆 · 保存会生成新版本" : "尚未创建长期记忆 · 保存后新建"}
+                      {ltMemoryId ? "已保存" : "未创建"}
                     </span>
                   </div>
                   {ltEntries.length > 1 ? (
@@ -1036,7 +910,7 @@ export function PartnerDetail(props: PartnerDetailProps): ReactElement {
                         rows={5}
                         maxAutoHeight={188}
                         disabled={ltSaving}
-                        placeholder="写下这位伙伴长期遵守的工作原则；保存后会写入长期记忆（每次保存生成新版本）"
+                        placeholder="写下长期遵守的工作原则"
                         onChange={(event) => {
                           setLtBody(event.target.value);
                           setLtNotice(null);
@@ -1065,9 +939,9 @@ export function PartnerDetail(props: PartnerDetailProps): ReactElement {
                         {ltError}
                       </span>
                     ) : ltDirty ? (
-                      <span className="sfp-muted-hint">有未保存的设定修改 · 保存成功后写入长期记忆</span>
+                      <span className="sfp-muted-hint">未保存</span>
                     ) : (
-                      <span className="sfp-muted-hint">修改后点「保存设定」，保存到真实长期记忆</span>
+                      <span className="sfp-muted-hint">{ltMemoryId ? "已保存" : "未创建"}</span>
                     )}
                   </div>
                   <div className="sfp-bucket-row">
@@ -1143,7 +1017,7 @@ export function PartnerDetail(props: PartnerDetailProps): ReactElement {
                     })}
                     {shownMemoryItems.length === 0 ? (
                       <div className="sfp-empty sfp-empty-compact" data-testid="memory-empty">
-                        这位伙伴还没有记忆条目；在左侧保存长期设定或使用记忆页沉淀后会出现在这里。
+                        还没有记忆条目
                       </div>
                     ) : null}
                   </div>
@@ -1165,12 +1039,8 @@ export function PartnerDetail(props: PartnerDetailProps): ReactElement {
           <section className="sfp-detail-body sfp-perm-lens" data-testid="detail-lens-perm">
             <div className="sfp-paper-card sfp-perm-card">
               <div className="sfp-card-heading">
-                <h3 className="sfp-section-title">这位伙伴的权限范围</h3>
-                <span className="sfp-section-note">只读摘要 · 完整策略表在设置中统一维护</span>
+                <h3 className="sfp-section-title">权限范围</h3>
               </div>
-              <p className="sfp-muted-hint">
-                伙伴详情只展示与这位伙伴直接相关的策略条目，不在本页内嵌可写的完整策略表，避免与全局设置重复维护。
-              </p>
               {policiesLoading ? (
                 <p className="sfp-muted-hint">正在读取权限策略…</p>
               ) : policiesError ? (
@@ -1179,7 +1049,7 @@ export function PartnerDetail(props: PartnerDetailProps): ReactElement {
                 </div>
               ) : policies.length === 0 ? (
                 <div className="sfp-empty sfp-empty-compact" data-testid="perm-empty">
-                  这位伙伴还没有单独的权限策略记录；默认拒绝，需要授权时在设置里配置。
+                  暂无单独策略，默认拒绝
                 </div>
               ) : (
                 <div className="sfp-perm-list">
@@ -1204,9 +1074,6 @@ export function PartnerDetail(props: PartnerDetailProps): ReactElement {
                 </div>
               )}
               <div className="sfp-perm-foot">
-                <span className="sfp-perm-foot-text">
-                  完整的权限策略表在「设置 → 权限与审计」里统一修改
-                </span>
                 <SfButton
                   size="sm"
                   variant="secondary"
@@ -1236,13 +1103,179 @@ export function PartnerDetail(props: PartnerDetailProps): ReactElement {
 
       {avatarOpen ? <PartnerAvatarEditor partner={partner} onClose={() => setAvatarOpen(false)} /> : null}
 
+      <SfDialog
+        open={mountOpen}
+        layoutKind="picker"
+        width={680}
+        title="挂载职能"
+        subtitle={partner.name}
+        data-testid="mount-picker"
+        className="sfp-scope"
+        onClose={() => {
+          if (!mountBusy) setMountOpen(false);
+        }}
+        footer={
+          <SfButton size="sm" variant="secondary" data-testid="mount-picker-done-btn" onClick={() => setMountOpen(false)}>
+            完成
+          </SfButton>
+        }
+      >
+        <div className="sfp-mount-panel">
+          <div className="sfp-mount-panel-head">
+            <SfInput
+              className="sfp-mount-search"
+              data-testid="mount-search-input"
+              aria-label="搜索可挂载职能"
+              placeholder="搜索职能"
+              value={mountQuery}
+              onChange={(event) => setMountQuery(event.target.value)}
+            />
+            <span className="sfp-muted-hint">可挂载 {mountCandidates.length} 项</span>
+          </div>
+          {mountNotice ? (
+            <div className="sfp-inline-notice" role="status" data-testid="mount-notice">
+              {mountNotice}
+            </div>
+          ) : null}
+          {shownCandidates.length === 0 ? (
+            <div className="sfp-empty sfp-empty-compact" data-testid="mount-empty">
+              {mountCandidates.length === 0 ? "全部职能已挂载" : "没有符合条件的职能"}
+            </div>
+          ) : (
+            <div className="sfp-mount-list">
+              {shownCandidates.map((item) => {
+                const backend = item.backendStatus ?? item.status;
+                const mountable = backend === "published";
+                return (
+                  <article
+                    key={item.id}
+                    className="sfp-mount-row"
+                    data-testid={`mount-candidate-${item.id}`}
+                    data-mountable={mountable ? "true" : "false"}
+                  >
+                    <div className="sfp-mount-row-text">
+                      <div className="sfp-mount-row-title">
+                        <strong>{item.name}</strong>
+                        <span className="sfp-status-tag" data-status={item.status}>
+                          {BACKEND_FUNCTION_STATUS_LABEL[backend] ?? backend}
+                        </span>
+                      </div>
+                      {item.summary ? <p className="sfp-mount-row-summary">{item.summary}</p> : null}
+                      {!mountable ? (
+                        <span className="sfp-mount-hint" data-testid={`mount-hint-${item.id}`}>
+                          正式发布后才能挂载
+                        </span>
+                      ) : null}
+                    </div>
+                    <SfButton
+                      size="sm"
+                      variant="secondary"
+                      data-testid={`mount-btn-${item.id}`}
+                      data-sf-cap="fn.mount"
+                      disabled={!mountable || mountBusy}
+                      onClick={() => {
+                        setMountError(null);
+                        setMountNotice(null);
+                        setMountTarget({ kind: "mount", item });
+                      }}
+                    >
+                      挂载
+                    </SfButton>
+                  </article>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </SfDialog>
+
+      <SfDialog
+        open={importOpen}
+        layoutKind="editor"
+        width={620}
+        title="导入职能"
+        subtitle={partner.name}
+        data-testid="import-panel"
+        className="sfp-scope"
+        onClose={() => {
+          if (!importBusy) {
+            setImportOpen(false);
+            setImportNotice(null);
+            setImportError(null);
+          }
+        }}
+        footer={
+          <>
+            <SfButton
+              size="sm"
+              variant="primary"
+              disabled={importBusy}
+              data-testid="import-submit-btn"
+              onClick={() => {
+                void submitImport();
+              }}
+            >
+              {importBusy ? "正在导入…" : "确认导入"}
+            </SfButton>
+            <SfButton
+              size="sm"
+              variant="secondary"
+              disabled={importBusy}
+              data-testid="import-cancel-btn"
+              onClick={() => {
+                setImportOpen(false);
+                setImportNotice(null);
+                setImportError(null);
+              }}
+            >
+              取消
+            </SfButton>
+          </>
+        }
+      >
+        <div className="sfp-import-dialog-form">
+          <label className="sfp-file-label">
+            <input
+              type="file"
+              accept=".json,.md,.markdown,application/json,text/markdown"
+              className="sfp-file-input"
+              data-testid="import-file-input"
+              onChange={handleImportFile}
+            />
+            <span>选择文件</span>
+          </label>
+          <SfTextarea
+            className="sfp-import-raw"
+            data-testid="import-raw-input"
+            aria-label="职能导入内容"
+            value={importRaw}
+            rows={6}
+            maxAutoHeight={240}
+            disabled={importBusy}
+            placeholder="粘贴职能 JSON 或 Markdown 正文"
+            onChange={(event) => setImportRaw(event.target.value)}
+          />
+          {importNotice ? (
+            <div className="sfp-inline-notice" role="status" data-testid="import-notice">
+              {importNotice}
+            </div>
+          ) : null}
+          {importError ? (
+            <div className="sfp-inline-error" role="alert" data-testid="import-error">
+              {importError}
+            </div>
+          ) : null}
+        </div>
+      </SfDialog>
+
       {createOpen ? (
         <SfDialog
           open
           title={`新建职能 · ${partner.name}`}
-          subtitle="先创建职能草稿与首个修订，再进入修订台补充步骤与发布标准；不会自动发布或挂载"
+          subtitle="创建草稿与首个修订"
           width={620}
           data-testid="new-function-dialog"
+          className="sfp-scope"
           onClose={() => {
             if (!createBusy) setCreateOpen(false);
           }}
@@ -1284,7 +1317,7 @@ export function PartnerDetail(props: PartnerDetailProps): ReactElement {
               onChange={(event) => setNewName(event.target.value)}
             />
             <label className="sfp-field-label" htmlFor="sfp-new-fn-summary">
-              一句职能说明
+              职能说明
             </label>
             <SfInput
               id="sfp-new-fn-summary"
@@ -1295,7 +1328,7 @@ export function PartnerDetail(props: PartnerDetailProps): ReactElement {
               onChange={(event) => setNewSummary(event.target.value)}
             />
             <label className="sfp-field-label" htmlFor="sfp-new-fn-step">
-              首个步骤要点（选填，会写入首个修订）
+              首步要点（选填）
             </label>
             <SfTextarea
               id="sfp-new-fn-step"
@@ -1323,6 +1356,7 @@ export function PartnerDetail(props: PartnerDetailProps): ReactElement {
           width={480}
           title={mountTarget.kind === "mount" ? "确认挂载职能" : "确认卸载职能"}
           data-testid="mount-confirm-dialog"
+          className="sfp-scope"
           onClose={() => {
             if (mountBusy) return;
             setMountTarget(null);
@@ -1371,8 +1405,8 @@ export function PartnerDetail(props: PartnerDetailProps): ReactElement {
             </p>
             <p className="sfp-muted-hint">
               {mountTarget.kind === "mount"
-                ? "挂载后，这位伙伴的会话即可使用该已发布职能。"
-                : "卸载只解除当前挂载，历史记录不会删除；之后可以重新挂载。"}
+                ? "挂载后会话即可使用该职能。"
+                : "仅解除挂载，记录保留。"}
             </p>
             {mountError ? (
               <div className="sfp-inline-error" role="alert" data-testid="mount-error">
@@ -1390,14 +1424,13 @@ export function PartnerDetail(props: PartnerDetailProps): ReactElement {
         open={receiptsOpen}
         layoutKind="reader"
         width={640}
-        title="注入回执"
+        title="注入记录"
         subtitle={partner.name}
         data-testid="partner-receipts-dialog"
+        className="sfp-scope"
         onClose={() => setReceiptsOpen(false)}
         footer={
-          <span className="sfp-panel-foot-note">
-            来自伙伴注入回执接口 · 按会话批次分页的记忆注入流水
-          </span>
+          <span className="sfp-panel-foot-note">记忆注入记录</span>
         }
       >
         {receiptsLoading ? (

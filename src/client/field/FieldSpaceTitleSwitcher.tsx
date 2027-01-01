@@ -18,7 +18,7 @@ import {
   type ReactElement,
 } from "react";
 import { createPortal } from "react-dom";
-import { SfButton, SfInput } from "../components/ui/index.ts";
+import { SfButton, SfDialog, SfInput } from "../components/ui/index.ts";
 import {
   SfCheckIcon,
   SfChevronDownIcon,
@@ -113,10 +113,6 @@ export function FieldSpaceTitleSwitcher(props: FieldSpaceTitleSwitcherProps): Re
         setEditError(null);
         return;
       }
-      if (confirm) {
-        setConfirm(null);
-        return;
-      }
       close();
       triggerRef.current?.focus();
       return;
@@ -150,8 +146,6 @@ export function FieldSpaceTitleSwitcher(props: FieldSpaceTitleSwitcherProps): Re
         if (editing) {
           setEditing(null);
           setEditError(null);
-        } else if (confirm) {
-          setConfirm(null);
         } else {
           close();
           triggerRef.current?.focus();
@@ -325,9 +319,7 @@ export function FieldSpaceTitleSwitcher(props: FieldSpaceTitleSwitcherProps): Re
                   matches.map((p) => {
                     const isCurrent = p.id === current?.id;
                     const isEditing = editing?.id === p.id;
-                    const confirming = confirm?.id === p.id;
                     const rowBusy = rowBusyId === p.id;
-                    const failure = rowError?.id === p.id ? rowError.message : "";
                     return (
                       <div
                         key={p.id}
@@ -410,11 +402,12 @@ export function FieldSpaceTitleSwitcher(props: FieldSpaceTitleSwitcherProps): Re
                                 type="button"
                                 className="sf-field-space-rowbtn"
                                 disabled={rowBusy}
-                                aria-expanded={confirming}
+                                aria-haspopup="dialog"
                                 onClick={() => {
-                                  setConfirm(confirming ? null : { id: p.id, archived: !p.archived });
+                                  setConfirm({ id: p.id, archived: !p.archived });
                                   setRowError(null);
                                   setEditing(null);
+                                  close();
                                 }}
                               >
                                 {p.archived ? "恢复" : "归档"}
@@ -422,34 +415,6 @@ export function FieldSpaceTitleSwitcher(props: FieldSpaceTitleSwitcherProps): Re
                             </span>
                           </>
                         )}
-                        {confirming ? (
-                          <div className="sf-field-space-confirm">
-                            <span>
-                              {confirm.archived
-                                ? `确认归档「${p.name}」？归档后仍可在「已归档」里找到并恢复。`
-                                : `确认恢复「${p.name}」到进行中？`}
-                            </span>
-                            {failure ? (
-                              <span className="sf-field-space-error" role="alert" data-testid="field-space-archive-error">
-                                {failure}
-                              </span>
-                            ) : null}
-                            <div className="sf-field-row">
-                              <SfButton
-                                size="sm"
-                                variant={confirm.archived ? "secondary" : "primary"}
-                                loading={rowBusy}
-                                disabled={rowBusy}
-                                onClick={runArchive}
-                              >
-                                {confirm.archived ? "确认归档" : "确认恢复"}
-                              </SfButton>
-                              <SfButton size="sm" variant="ghost" disabled={rowBusy} onClick={() => setConfirm(null)}>
-                                取消
-                              </SfButton>
-                            </div>
-                          </div>
-                        ) : null}
                       </div>
                     );
                   })
@@ -459,6 +424,7 @@ export function FieldSpaceTitleSwitcher(props: FieldSpaceTitleSwitcherProps): Re
               <div className="sf-field-space-foot">
                 <SfButton
                   id="field-space-new"
+                  data-sf-cap="proj.create"
                   type="button"
                   size="sm"
                   variant="primary"
@@ -486,6 +452,47 @@ export function FieldSpaceTitleSwitcher(props: FieldSpaceTitleSwitcherProps): Re
             document.body,
           )
         : null}
+
+      <SfDialog
+        open={confirm !== null}
+        layoutKind="confirm"
+        kind="confirm"
+        title={confirm?.archived ? "归档现场" : "恢复现场"}
+        width={460}
+        panelClassName="sf-field-dialog-panel"
+        dismissOnBackdrop={false}
+        onRequestClose={() => rowBusyId === null}
+        onClose={() => {
+          if (rowBusyId !== null) return;
+          setConfirm(null);
+          setRowError(null);
+        }}
+        footer={
+          <>
+            <SfButton size="sm" variant="ghost" disabled={rowBusyId !== null} onClick={() => setConfirm(null)}>
+              取消
+            </SfButton>
+            <SfButton
+              size="sm"
+              variant={confirm?.archived ? "danger" : "primary"}
+              loading={rowBusyId !== null}
+              disabled={rowBusyId !== null}
+              onClick={runArchive}
+            >
+              {confirm?.archived ? "确认归档" : "确认恢复"}
+            </SfButton>
+          </>
+        }
+      >
+        <div className="sf-field-dialog-note">
+          <p>{confirm ? (confirm.archived ? "归档后仍可在「已归档」里找到并恢复。" : "确认恢复这个现场到进行中？") : ""}</p>
+          {confirm && rowError?.id === confirm.id ? (
+            <div className="sf-field-alert" role="alert" data-testid="field-space-archive-error">
+              {rowError.message}
+            </div>
+          ) : null}
+        </div>
+      </SfDialog>
     </span>
   );
 }

@@ -1,15 +1,13 @@
 /**
- * Lens ④「关系图谱」— the dual star-cluster map (gold knowledge / cyan AI memory).
+ * Lens ④「关系图谱」— 2.X deep-sea dual star map (cyan knowledge / violet AI memory & functions).
  *
- * Reuses the existing production constellation implementation instead of a second graph engine:
- *   - `stage-n1/knowledge/Graph.tsx` → exported `GraphCanvas` (two independent panes, each with its
- *     own `arrange()` layout, pan, zoom, focus, labels, glow and pointer/keyboard handling)
- *   - `stage-n1/knowledge/GraphExtras.tsx` → `GRAPH_THEME_CSS`, `ThemeContours`, `graphThemeStyle`
- *   - `stage-n1/knowledge/Currents.tsx` → ambient current canvas
- *   - `pages/memory/graph/constellation.ts` → the layout/label engine used inside `GraphCanvas`
+ * Self-contained visual layer: styles come exclusively from `./graphStyles.ts`
+ * (`RELATION_GRAPH_STYLES` + `RELATION_GRAPH_VARS`) and default to deep-sea `abyss` regardless
+ * of host light/dark mode. No ambient warm currents, no fixed side rail, no API-cap diagnostics.
  *
- * Data always comes from the live `GET /n1/knowledge/graph` v3 endpoint. Service `side` and
- * `meta.truncated / total* / shown*` are preserved; totals are never faked from array lengths.
+ * Rendering still reuses the production constellation engine (`GraphCanvas`) and live
+ * `GET /n1/knowledge/graph` v3 data. Node jumps stay wired to `onOpenMemory` / `onOpenDoc` /
+ * `onOpenProposal` and `onStatus`.
  */
 import {
   useCallback,
@@ -20,10 +18,7 @@ import {
   type CSSProperties,
   type ReactElement,
 } from "react";
-import { SfButton, SfPlusIcon, SfSearchIcon } from "../ui/index.ts";
-import { SfLoading } from "../SfLoading.tsx";
-import { UI_RESHAPE_ART_URLS } from "../../agent/home/portrait/assets/manifest.ts";
-import { ArtFrame } from "./ArtFrame.tsx";
+import { SfCloseIcon, SfPlusIcon, SfSearchIcon } from "../ui/icons.ts";
 import { errorMessageOf, getKnowledgeGraph } from "./liveMemoryApi.ts";
 import {
   GRAPH_KIND_LABEL,
@@ -33,27 +28,23 @@ import {
   toKnowledgeGraphNodeV3,
   type GraphView,
 } from "./memoryLiveMappers.ts";
-import type { GraphRelationFilter, GraphSide } from "./types.ts";
-import {
-  GRAPH_THEME_CSS,
-  graphThemeStyle,
-  type GraphTheme,
-} from "../../stage-n1/knowledge/GraphExtras.tsx";
-import { Currents } from "../../stage-n1/knowledge/Currents.tsx";
+import type { GraphNodeSpec, GraphRelationFilter, GraphSide } from "./types.ts";
+import type { GraphTheme } from "../../stage-n1/knowledge/GraphExtras.tsx";
 import { GraphCanvas } from "../../stage-n1/knowledge/Graph.tsx";
+import { RELATION_GRAPH_STYLES, RELATION_GRAPH_VARS } from "./graphStyles.ts";
 import {
   GRAPH_BUDGET_STEP,
   GRAPH_CORE_BUDGET,
   GRAPH_MAX_PER_SIDE,
   GRAPH_SIDES,
   GRAPH_SIDE_NAME,
-  filterCounts,
-  graphSideTotals,
   matchesGraphFilter,
+  searchGraphNodes,
   selectPaneEdges,
   selectPaneNodes,
   sideOfNode,
   verifiedGraphEdges,
+  type GraphPaneLayoutMode,
 } from "./graphViewModel.ts";
 
 export interface RelationGraphLensProps {
@@ -64,10 +55,23 @@ export interface RelationGraphLensProps {
   readonly themeMode?: "light" | "dark";
 }
 
-const FILTERS: readonly { readonly id: GraphRelationFilter; readonly label: string }[] = Object.freeze([
-  { id: "all", label: "全部关系" },
-  { id: "memory-doc", label: "记忆与文档" },
-  { id: "skill", label: "只看职能关联" },
+interface FilterOption {
+  readonly id: GraphRelationFilter;
+  readonly label: string;
+  readonly title: string;
+  readonly testId: string;
+}
+
+const FILTERS: readonly FilterOption[] = Object.freeze([
+  { id: "all", label: "全部", title: "全部关系", testId: "graph-filter-all" },
+  { id: "memory-doc", label: "文档与记忆", title: "记忆与文档", testId: "graph-filter-memory" },
+  { id: "skill", label: "职能", title: "只看职能关联", testId: "graph-filter-skill" },
+]);
+
+const NARROW_OPTIONS: readonly { readonly id: GraphPaneLayoutMode; readonly label: string }[] = Object.freeze([
+  { id: "knowledge", label: "知识文档" },
+  { id: "memory", label: "AI 记忆与职能" },
+  { id: "both", label: "双栏" },
 ]);
 
 const ZOOM_MIN = 60;
@@ -106,34 +110,48 @@ function clampZoom(value: number): number {
   return Math.max(ZOOM_MIN, Math.min(ZOOM_MAX, Math.round(value)));
 }
 
-/** Existing `Currents` requires ResizeObserver; render it only where the browser provides it. */
-function AmbientCurrents({ theme }: { readonly theme: GraphTheme }): ReactElement | null {
-  if (typeof ResizeObserver === "undefined") return null;
-  return <Currents theme={theme} />;
-}
-
 function MinusGlyph(): ReactElement {
   return (
-    <svg
-      width="16"
-      height="16"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="2"
-      strokeLinecap="round"
-      aria-hidden="true"
-      focusable="false"
-      style={{ display: "block", flex: "none" }}
-    >
+    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true" focusable="false">
       <line x1="5" y1="12" x2="19" y2="12" />
     </svg>
   );
 }
 
+function ResetGlyph(): ReactElement {
+  return (
+    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
+      <path d="M3.5 12a8.5 8.5 0 1 0 2.6-6.1" />
+      <path d="M3.5 4.5v5h5" />
+    </svg>
+  );
+}
+
+function RefreshGlyph({ spinning }: { readonly spinning: boolean }): ReactElement {
+  return (
+    <svg className={spinning ? "rg-spin" : undefined} width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
+      <path d="M20 11a8 8 0 1 0-2.3 5.7" />
+      <path d="M20 4v7h-7" />
+    </svg>
+  );
+}
+
+function ThemeGlyph({ theme }: { readonly theme: GraphTheme }): ReactElement {
+  return theme === "abyss" ? (
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
+      <path d="M20 14.2A8.2 8.2 0 0 1 9.8 4 8.2 8.2 0 1 0 20 14.2Z" />
+    </svg>
+  ) : (
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" aria-hidden="true" focusable="false">
+      <circle cx="12" cy="12" r="4" />
+      <path d="M12 2v2M12 20v2M2 12h2M20 12h2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M19.1 4.9l-1.4 1.4M6.3 17.7l-1.4 1.4" />
+    </svg>
+  );
+}
+
 export function RelationGraphLens(props: RelationGraphLensProps): ReactElement {
-  const { onOpenMemory, onOpenDoc, onOpenProposal, onStatus, themeMode } = props;
-  const graphTheme: GraphTheme = themeMode === "dark" ? "abyss" : "paper";
+  const { onOpenMemory, onOpenDoc, onOpenProposal, onStatus } = props;
+  const [palette, setPalette] = useState<GraphTheme>("abyss");
   const [graph, setGraph] = useState<GraphView>(() => emptyGraph());
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -141,7 +159,9 @@ export function RelationGraphLens(props: RelationGraphLensProps): ReactElement {
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [originOpen, setOriginOpen] = useState(false);
   const [jumpError, setJumpError] = useState<string | null>(null);
-  const [mobileSide, setMobileSide] = useState<GraphSide>("knowledge");
+  const [query, setQuery] = useState("");
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [narrowMode, setNarrowMode] = useState<GraphPaneLayoutMode>("knowledge");
   const [sideView, setSideView] = useState<Record<GraphSide, SideView>>(() => ({
     knowledge: defaultSideView(),
     memory: defaultSideView(),
@@ -159,8 +179,6 @@ export function RelationGraphLens(props: RelationGraphLensProps): ReactElement {
     setLoading(true);
     setError(null);
     try {
-      // Ask for the contract's real per-side maximum (800) so the knowledge cluster is complete
-      // and only genuinely oversized memory clusters remain capped — and say so honestly.
       const dto = await getKnowledgeGraph({ maxPerSide: GRAPH_MAX_PER_SIDE });
       if (!mountedRef.current) return;
       setGraph(mapKnowledgeGraph(dto));
@@ -176,8 +194,6 @@ export function RelationGraphLens(props: RelationGraphLensProps): ReactElement {
   }, [loadGraph]);
 
   const nodeById = useMemo(() => new Map(graph.nodes.map((n) => [n.id, n] as const)), [graph.nodes]);
-  const totals = useMemo(() => graphSideTotals(graph), [graph]);
-  const counts = useMemo(() => filterCounts(graph, filter), [graph, filter]);
   const verifiedEdges = useMemo(() => verifiedGraphEdges(graph.nodes, graph.edges), [graph]);
 
   const paneKnowledgeNodes = useMemo(
@@ -199,7 +215,6 @@ export function RelationGraphLens(props: RelationGraphLensProps): ReactElement {
     [graph.nodes, verifiedEdges, paneMemoryIds],
   );
 
-  // The shared pane canvas consumes the v3 contract shape; mapping is pure and keeps `side`.
   const knowledgeV3Nodes = useMemo(() => paneKnowledgeNodes.map(toKnowledgeGraphNodeV3), [paneKnowledgeNodes]);
   const memoryV3Nodes = useMemo(() => paneMemoryNodes.map(toKnowledgeGraphNodeV3), [paneMemoryNodes]);
   const knowledgeV3Edges = useMemo(
@@ -216,37 +231,33 @@ export function RelationGraphLens(props: RelationGraphLensProps): ReactElement {
     () => (selectedNode ? graphNeighbors(graph.nodes, verifiedEdges, selectedNode.id) : []),
     [graph.nodes, verifiedEdges, selectedNode],
   );
-  const hiddenNeighborCount = useMemo(
-    () =>
-      neighbors.filter((n) => {
-        const side = n.side ?? "memory";
-        return !(side === "knowledge" ? paneKnowledgeIds : paneMemoryIds).has(n.id);
-      }).length,
-    [neighbors, paneKnowledgeIds, paneMemoryIds],
-  );
   const degree = selectedNode ? Math.max(selectedNode.degree ?? 0, neighbors.length) : 0;
-  const originText =
-    selectedNode && selectedNode.sourceRefs && selectedNode.sourceRefs.length > 0
+  const originText = selectedNode
+    ? selectedNode.sourceRefs && selectedNode.sourceRefs.length > 0
       ? `来源引用：${selectedNode.sourceRefs.join("、")}`
-      : selectedNode?.subtitle || selectedNode?.preview || "暂无更多来源信息";
+      : selectedNode.subtitle || selectedNode.preview || "暂无更多来源信息"
+    : "";
+  const searchHits = useMemo(() => searchGraphNodes(graph.nodes, query, 10), [graph.nodes, query]);
+  const showHits = searchOpen && query.trim().length > 0;
 
-  const selectNode = (id: string): void => {
-    const node = nodeById.get(id);
-    if (!node) return;
-    const side = sideOfNode(node);
-    setSelectedNodeId(id);
-    setMobileSide(side);
-    setOriginOpen(false);
-    setJumpError(null);
-    onStatus(`已选中${GRAPH_KIND_LABEL[node.kind]}节点「${node.fullLabel}」`);
-  };
+  const selectNode = useCallback(
+    (id: string): void => {
+      const node = nodeById.get(id);
+      if (!node) return;
+      const side = sideOfNode(node);
+      setSelectedNodeId(id);
+      setNarrowMode((prev) => (prev === "both" ? "both" : side));
+      setOriginOpen(false);
+      setJumpError(null);
+      onStatus(`已选中${GRAPH_KIND_LABEL[node.kind]}节点`);
+    },
+    [nodeById, onStatus],
+  );
 
   const handleFilter = (next: GraphRelationFilter): void => {
     setFilter(next);
     setOriginOpen(false);
     setJumpError(null);
-    // Filtering over the full returned set resets the core budget; a focused/selected node that
-    // does not match the new filter is cleared instead of being kept as a ghost selection.
     setSideView((prev) => ({
       knowledge: { ...prev.knowledge, budget: GRAPH_CORE_BUDGET, focusId: null },
       memory: { ...prev.memory, budget: GRAPH_CORE_BUDGET, focusId: null },
@@ -255,7 +266,8 @@ export function RelationGraphLens(props: RelationGraphLensProps): ReactElement {
       const full = nodeById.get(selectedNodeId);
       if (!full || !matchesGraphFilter(full, next)) setSelectedNodeId(null);
     }
-    onStatus(`关系筛选已切换为「${FILTERS.find((f) => f.id === next)?.label}」`);
+    const label = FILTERS.find((f) => f.id === next)?.label ?? next;
+    onStatus(`筛选已切换：${label}`);
   };
 
   const updateSide = (side: GraphSide, patch: Partial<SideView>): void => {
@@ -263,19 +275,18 @@ export function RelationGraphLens(props: RelationGraphLensProps): ReactElement {
   };
 
   const resetView = (side: GraphSide): void => {
-    updateSide(side, { zoomPct: 100, pan: { x: 0, y: 0 } });
-    onStatus(`${GRAPH_SIDE_NAME[side]}画布已复位到 100%`);
+    updateSide(side, { zoomPct: 100, pan: { x: 0, y: 0 }, focusId: null });
   };
 
-  const focusSelected = (side: GraphSide): void => {
-    if (!selectedNode || sideOfNode(selectedNode) !== side) return;
-    updateSide(side, { zoomPct: 130, pan: { x: 0, y: 0 }, focusId: selectedNode.id });
-    onStatus(`已把「${selectedNode.fullLabel}」设为${GRAPH_SIDE_NAME[side]}的聚焦中心`);
-  };
-
-  const clearFocus = (side: GraphSide): void => {
-    updateSide(side, { focusId: null });
-    onStatus(`已清除${GRAPH_SIDE_NAME[side]}的聚焦`);
+  const focusNodeOnSide = (side: GraphSide, nodeId: string): void => {
+    const isSameFocus = sideView[side].focusId === nodeId;
+    if (isSameFocus) {
+      updateSide(side, { focusId: null, zoomPct: 100, pan: { x: 0, y: 0 } });
+      onStatus("已取消聚焦");
+    } else {
+      updateSide(side, { zoomPct: 130, pan: { x: 0, y: 0 }, focusId: nodeId });
+      onStatus("已聚焦选中节点");
+    }
   };
 
   const showMore = (side: GraphSide): void => {
@@ -285,136 +296,270 @@ export function RelationGraphLens(props: RelationGraphLensProps): ReactElement {
     }));
   };
 
-  const styleVars = { ...graphThemeStyle(graphTheme) } as CSSProperties;
-  const rootClass = `mem-section-card mem-graph-card mem-cgraph n1k-graph ${graphTheme === "abyss" ? "n1k-abyss" : "n1k-paper"}`;
-  const renderedNodeTotal = paneKnowledgeNodes.length + paneMemoryNodes.length;
-  const renderedEdgeTotal = paneKnowledgeEdges.length + paneMemoryEdges.length;
-  const truncatedNote = totals.remainingAll > 0 || graph.meta.truncated;
-  const returnedSkills = graph.nodes.filter((n) => n.kind === "skill").length;
-  const reportedSkills = graph.counts.memory?.skills;
-  const missingSkills =
-    typeof reportedSkills === "number" ? Math.max(0, reportedSkills - returnedSkills) : 0;
+  const openTarget = (action: () => void | Promise<unknown>, failLabel: string): void => {
+    setJumpError(null);
+    void Promise.resolve()
+      .then(action)
+      .catch((cause: unknown) => {
+        const message = `${failLabel}：${errorMessageOf(cause)}`;
+        setJumpError(message);
+        onStatus(message);
+      });
+  };
+
+  const pickSearchHit = (node: GraphNodeSpec): void => {
+    if (!matchesGraphFilter(node, filter)) setFilter("all");
+    selectNode(node.id);
+    const side = sideOfNode(node);
+    updateSide(side, { focusId: node.id, zoomPct: 120, pan: { x: 0, y: 0 } });
+    setQuery("");
+    setSearchOpen(false);
+  };
+
+  const closeDetail = useCallback((): void => {
+    setSelectedNodeId(null);
+    setOriginOpen(false);
+    setJumpError(null);
+  }, []);
+
+  const styleVars = RELATION_GRAPH_VARS[palette] as CSSProperties;
+  const rootClass = `mem-cgraph mem-graph-card rg-root ${palette === "abyss" ? "n1k-abyss" : "n1k-paper"}`;
+  const selSide: GraphSide | null = selectedNode ? sideOfNode(selectedNode) : null;
+
+  const renderDetailCard = (side: GraphSide, node: GraphNodeSpec): ReactElement => {
+    const sv = sideView[side];
+    const summary = node.preview || node.subtitle || node.originSnippet || "暂无更多摘要";
+    const tags = (node.tags ?? []).slice(0, 4);
+    let openButton: ReactElement | null = null;
+    if (node.kind === "pending" && node.proposalId && onOpenProposal) {
+      openButton = (
+        <button
+          type="button"
+          className="rg-btn rg-btn-primary"
+          data-testid="graph-card-open-proposal"
+          title="去确认这条提案"
+          onClick={() => openTarget(() => onOpenProposal(node.proposalId!), "打开提案失败")}
+        >
+          去确认
+        </button>
+      );
+    } else if (node.kind === "memory" && node.memoryId) {
+      openButton = (
+        <button
+          type="button"
+          className="rg-btn rg-btn-primary"
+          data-testid="graph-card-open-memory"
+          title="打开这条记忆"
+          onClick={() => openTarget(() => onOpenMemory(node.memoryId!), "打开记忆失败")}
+        >
+          打开
+        </button>
+      );
+    } else if (node.kind === "doc" && node.docId) {
+      openButton = (
+        <button
+          type="button"
+          className="rg-btn rg-btn-primary"
+          data-testid="graph-card-open-doc"
+          title="打开这篇文档"
+          onClick={() => openTarget(() => onOpenDoc(node.docId!), "打开文档失败")}
+        >
+          打开
+        </button>
+      );
+    }
+
+    return (
+      <aside
+        className="rg-detail"
+        data-testid="graph-node-card"
+        data-node-id={node.id}
+        data-node-kind={node.kind}
+        data-node-side={side}
+        aria-label="节点详情"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="rg-detail-top">
+          <span className="rg-detail-kind">
+            <i className="rg-detail-dot" aria-hidden="true" />
+            {GRAPH_KIND_LABEL[node.kind]}
+          </span>
+          <button
+            type="button"
+            className="rg-detail-close"
+            data-testid="graph-card-close"
+            aria-label="关闭节点详情"
+            title="关闭"
+            onClick={closeDetail}
+          >
+            <SfCloseIcon size={15} />
+          </button>
+        </div>
+        <h3 className="rg-detail-title" data-testid="graph-card-title">{node.fullLabel}</h3>
+        <div className="rg-detail-meta">
+          <span data-testid="graph-card-degree">关联 {degree} 条</span>
+          <span className="rg-detail-sep" aria-hidden="true">·</span>
+          <span data-testid="graph-card-meta">{GRAPH_SIDE_NAME[side]} · 第 {node.layer ?? 1} 层</span>
+        </div>
+        <p className="rg-detail-summary" data-testid="graph-card-summary">{summary}</p>
+        {tags.length > 0 ? (
+          <div className="rg-detail-tags">
+            {tags.map((tag) => (
+              <span key={tag} className="rg-tag">{tag}</span>
+            ))}
+          </div>
+        ) : null}
+        {jumpError ? <div className="rg-detail-note" role="status" data-testid="graph-jump-error">{jumpError}</div> : null}
+
+        <div className="rg-detail-actions">
+          {openButton}
+          <button
+            type="button"
+            className="rg-btn rg-btn-focus"
+            data-testid={`graph-focus-${side}`}
+            aria-pressed={sv.focusId === node.id}
+            title="聚焦选中"
+            onClick={() => focusNodeOnSide(side, node.id)}
+          >
+            聚焦
+          </button>
+        </div>
+
+        <div className="rg-detail-subactions">
+          <button
+            type="button"
+            className="rg-link-btn"
+            data-testid="graph-card-origin-btn"
+            aria-expanded={originOpen}
+            onClick={() => setOriginOpen((v) => !v)}
+          >
+            原地看来路
+          </button>
+        </div>
+        {originOpen ? (
+          <div className="rg-detail-origin" data-testid="graph-card-origin">{originText}</div>
+        ) : null}
+
+        {neighbors.length > 0 ? (
+          <div className="rg-detail-neighbors" data-testid="graph-card-neighbors">
+            <div className="rg-neighbors-head">直接相邻 · {neighbors.length}</div>
+            <div className="rg-neighbor-list">
+              {neighbors.map((n) => {
+                const nSide = n.side ?? "memory";
+                const shown = (nSide === "knowledge" ? paneKnowledgeIds : paneMemoryIds).has(n.id);
+                return (
+                  <button
+                    key={`${n.id}:${n.rel}`}
+                    type="button"
+                    className="rg-neighbor"
+                    data-testid={`graph-neighbor-${n.id}`}
+                    data-neighbor-side={nSide}
+                    data-neighbor-shown={shown ? "true" : "false"}
+                    title={`${n.label} · ${n.rel}`}
+                    onClick={() => selectNode(n.id)}
+                  >
+                    <span className="rg-neighbor-rel">{n.rel}</span>
+                    <span className="rg-neighbor-label">{n.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        ) : null}
+      </aside>
+    );
+  };
 
   const renderPane = (side: GraphSide): ReactElement => {
     const paneNodes = side === "knowledge" ? paneKnowledgeNodes : paneMemoryNodes;
-    const paneEdges = side === "knowledge" ? paneKnowledgeEdges : paneMemoryEdges;
     const v3Nodes = side === "knowledge" ? knowledgeV3Nodes : memoryV3Nodes;
     const v3Edges = side === "knowledge" ? knowledgeV3Edges : memoryV3Edges;
+    const matched = graph.nodes.filter((n) => sideOfNode(n) === side && matchesGraphFilter(n, filter)).length;
     const sv = sideView[side];
-    const sideTotal = totals[side].total;
-    const matched = counts[side];
-    const sideHasAnyReturned = totals[side].returned > 0;
-    const filteredEmpty = matched === 0;
-    const hiddenNeighbors =
-      neighbors.filter((n) => {
-        const ns = n.side ?? "memory";
-        return ns === side && !(side === "knowledge" ? paneKnowledgeIds : paneMemoryIds).has(n.id);
-      }).length;
-    const emptyCopy = filteredEmpty
-      ? filter !== "all"
-        ? "当前筛选条件下暂无显示条目（并非空库）"
-        : sideHasAnyReturned
-          ? "当前核心视图内暂无该侧节点"
-          : side === "knowledge"
-            ? "这一侧暂时没有知识库节点"
-            : "这一侧暂时没有记忆或职能节点"
-      : "";
+    const activeOnSide = selectedNode && selSide === side ? selectedNode.id : undefined;
+
     return (
       <section
         key={side}
-        className="n1k-g2pane mem-g2pane"
+        className="rg-pane"
         data-side={side}
         data-testid={`graph-pane-${side}`}
         aria-label={`${GRAPH_SIDE_NAME[side]}图谱区`}
       >
-        <div className="n1k-g2head mem-g2head">
-          <div className="mem-g2-title">
-            <strong className="mem-g2-name" data-testid={`graph-side-title-${side}`}>
+        <div className="rg-pane-head">
+          <div className="rg-pane-heading">
+            <strong className="rg-pane-title" data-testid={`graph-side-title-${side}`}>
               {GRAPH_SIDE_NAME[side]}
             </strong>
-            <span className="mem-g2-count" data-testid={`graph-side-count-${side}`}>
-              显示 {paneNodes.length} / 共 {sideTotal} 个节点
-              {filter !== "all" ? ` · 筛选命中 ${matched} 个已返回节点` : ""}
+            <span className="rg-pane-count" data-testid={`graph-side-count-${side}`}>
+              {paneNodes.length} 个节点
             </span>
           </div>
-          <div className="mem-g2-tools" role="group" aria-label={`${GRAPH_SIDE_NAME[side]}缩放与聚焦`}>
-            <SfButton
-              variant="secondary"
-              size="sm"
+          <div className="rg-zoom" role="group" aria-label={`${GRAPH_SIDE_NAME[side]}缩放`}>
+            <button
+              type="button"
+              className="rg-zoom-btn"
               data-testid={`graph-zoom-out-${side}`}
               aria-label={`${GRAPH_SIDE_NAME[side]}缩小`}
-              icon={<MinusGlyph />}
+              title="缩小"
               disabled={sv.zoomPct <= ZOOM_MIN}
               onClick={() => updateSide(side, { zoomPct: clampZoom(sv.zoomPct - ZOOM_STEP) })}
-            />
-            <span className="mem-g2-zoom" data-testid={`graph-zoom-label-${side}`}>
+            >
+              <MinusGlyph />
+            </button>
+            <span className="rg-zoom-val" data-testid={`graph-zoom-label-${side}`}>
               {sv.zoomPct}%
             </span>
-            <SfButton
-              variant="secondary"
-              size="sm"
+            <button
+              type="button"
+              className="rg-zoom-btn"
               data-testid={`graph-zoom-in-${side}`}
               aria-label={`${GRAPH_SIDE_NAME[side]}放大`}
-              icon={<SfPlusIcon size={16} style={{ display: "block", flex: "none" }} />}
+              title="放大"
               disabled={sv.zoomPct >= ZOOM_MAX}
               onClick={() => updateSide(side, { zoomPct: clampZoom(sv.zoomPct + ZOOM_STEP) })}
-            />
-            <SfButton
-              variant="secondary"
-              size="sm"
+            >
+              <SfPlusIcon size={15} style={{ display: "block", flex: "none" }} />
+            </button>
+            <button
+              type="button"
+              className="rg-zoom-btn"
               data-testid={`graph-zoom-reset-${side}`}
+              aria-label={`复位${GRAPH_SIDE_NAME[side]}`}
+              title="复位"
               onClick={() => resetView(side)}
             >
-              复位
-            </SfButton>
-            <SfButton
-              variant="secondary"
-              size="sm"
-              data-testid={`graph-focus-${side}`}
-              disabled={!selectedNode || sideOfNode(selectedNode) !== side}
-              icon={<SfSearchIcon size={16} />}
-              onClick={() => focusSelected(side)}
-            >
-              聚焦选中
-            </SfButton>
+              <ResetGlyph />
+            </button>
             {sv.focusId ? (
-              <SfButton
-                variant="ghost"
-                size="sm"
+              <button
+                type="button"
+                className="rg-zoom-btn"
                 data-testid={`graph-clear-focus-${side}`}
-                onClick={() => clearFocus(side)}
+                aria-label={`清除${GRAPH_SIDE_NAME[side]}聚焦`}
+                title="清除聚焦"
+                onClick={() => updateSide(side, { focusId: null, pan: { x: 0, y: 0 } })}
               >
-                清除聚焦
-              </SfButton>
+                <SfCloseIcon size={14} />
+              </button>
             ) : null}
           </div>
-          {sv.focusId ? (
-            <span className="mem-g2-focus-note" data-testid={`graph-focus-note-${side}`}>
-              正在聚焦：{nodeById.get(sv.focusId)?.fullLabel ?? sv.focusId}
-              {hiddenNeighbors > 0 ? ` · 直接相邻里还有 ${hiddenNeighbors} 个在此侧未显示` : ""}
-            </span>
-          ) : null}
         </div>
 
-        <div className="n1k-gviewport mem-g2-viewport">
+        <div className="rg-viewport" data-side={side}>
           {paneNodes.length === 0 ? (
-            <div className="n1k-empty-guide mem-g2-empty" data-testid={`graph-pane-empty-${side}`} data-filtered-empty={side}>
-              <span>{emptyCopy}</span>
-              <div className="n1k-empty-actions mem-g2-empty-actions">
-                {filter !== "all" ? (
-                  <button
-                    type="button"
-                    data-testid={`graph-empty-reset-${side}`}
-                    onClick={() => handleFilter("all")}
-                  >
-                    查看全部关系
-                  </button>
-                ) : (
-                  <button type="button" data-testid={`graph-empty-retry-${side}`} onClick={() => void loadGraph()}>
-                    重新读取
-                  </button>
-                )}
-              </div>
+            <div className="rg-pane-empty" data-testid={`graph-pane-empty-${side}`} data-filtered-empty={side}>
+              <span>{filter !== "all" ? "当前筛选下暂无节点" : "暂无关系节点"}</span>
+              {filter !== "all" ? (
+                <button
+                  type="button"
+                  className="rg-btn-ghost"
+                  data-testid={`graph-empty-reset-${side}`}
+                  onClick={() => handleFilter("all")}
+                >
+                  查看全部
+                </button>
+              ) : null}
             </div>
           ) : (
             <GraphCanvas
@@ -424,38 +569,30 @@ export function RelationGraphLens(props: RelationGraphLensProps): ReactElement {
               focusId={sv.focusId}
               zoomPct={sv.zoomPct}
               pan={sv.pan}
-              activeId={selectedNode && sideOfNode(selectedNode) === side ? selectedNode.id : undefined}
-              pressedIds={new Set(selectedNode && sideOfNode(selectedNode) === side ? [selectedNode.id] : [])}
+              activeId={activeOnSide}
+              pressedIds={activeOnSide ? new Set([activeOnSide]) : undefined}
               labels
-              onSelect={(node) => selectNode(node.id)}
+              onSelect={(n) => selectNode(n.id)}
               onZoom={(pct) => updateSide(side, { zoomPct: clampZoom(pct) })}
               onPan={(pan) => updateSide(side, { pan })}
-              theme={graphTheme}
-              onClear={() => setSelectedNodeId(null)}
+              theme={palette}
+              onClear={closeDetail}
             />
           )}
-        </div>
 
-        <div className="n1k-g2foot mem-g2-foot">
-          <span className="n1k-g2count" data-testid={`graph-side-foot-${side}`}>
-            {paneNodes.length} 个节点 · {paneEdges.length} 条关联
-          </span>
           {matched > paneNodes.length ? (
-            <SfButton
-              variant="secondary"
-              size="sm"
+            <button
+              type="button"
+              className="rg-load-more"
               data-testid={`graph-show-more-${side}`}
+              title={`还有 ${matched - paneNodes.length} 个节点可显示`}
               onClick={() => showMore(side)}
             >
-              显示更多（还有 {matched - paneNodes.length} 个）
-            </SfButton>
-          ) : totals[side].remaining > 0 ? (
-            <span className="mem-g2-limit" data-testid={`graph-side-limit-${side}`}>
-              接口上限外尚有 {totals[side].remaining} 个未返回
-            </span>
-          ) : (
-            <span className="mem-g2-limit">已显示当前筛选下的全部已返回节点</span>
-          )}
+              加载更多
+            </button>
+          ) : null}
+
+          {selectedNode && selSide === side ? renderDetailCard(side, selectedNode) : null}
         </div>
       </section>
     );
@@ -465,315 +602,186 @@ export function RelationGraphLens(props: RelationGraphLensProps): ReactElement {
     <div
       className={rootClass}
       data-testid="graph-lens"
-      data-cgraph-theme={graphTheme}
-      data-theme={graphTheme}
+      data-cgraph-theme={palette}
+      data-theme={palette}
       data-graph-engine="constellation"
-      data-mobile={mobileSide}
+      data-mobile={narrowMode}
+      data-narrow={narrowMode}
+      aria-busy={loading || undefined}
       style={styleVars}
+      onKeyDown={(e) => {
+        if (e.key !== "Escape" || e.nativeEvent.isComposing) return;
+        if (e.target instanceof HTMLInputElement) return;
+        if (selectedNodeId) {
+          e.stopPropagation();
+          closeDetail();
+        }
+      }}
     >
-      <style>{GRAPH_THEME_CSS}</style>
-      <div className="mem-cgraph-ambient" data-testid="graph-ambient" aria-hidden="true">
-        <AmbientCurrents theme={graphTheme} />
+      <style>{RELATION_GRAPH_STYLES}</style>
+
+      <div className="rg-toolbar">
+        <div className="rg-filters" role="group" aria-label="关系筛选">
+          {FILTERS.map((f) => (
+            <button
+              key={f.id}
+              type="button"
+              className="rg-filter-btn"
+              aria-pressed={filter === f.id}
+              data-active={filter === f.id ? "true" : "false"}
+              data-testid={f.testId}
+              title={f.title}
+              onClick={() => handleFilter(f.id)}
+            >
+              {f.label}
+            </button>
+          ))}
+        </div>
+
+        <div className="rg-search">
+          <span className="rg-search-icon" aria-hidden="true">
+            <SfSearchIcon size={15} />
+          </span>
+          <input
+            type="search"
+            className="rg-search-input"
+            value={query}
+            placeholder="搜索定位节点"
+            aria-label="搜索定位节点"
+            data-testid="graph-search-input"
+            onChange={(e) => {
+              setQuery(e.target.value);
+              setSearchOpen(true);
+            }}
+            onFocus={() => setSearchOpen(true)}
+            onBlur={() => setSearchOpen(false)}
+            onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing) return;
+              if (e.key === "Escape") {
+                e.stopPropagation();
+                setQuery("");
+                setSearchOpen(false);
+              } else if (e.key === "Enter" && searchHits[0]) {
+                e.preventDefault();
+                pickSearchHit(searchHits[0]);
+              }
+            }}
+          />
+          {showHits ? (
+            <div
+              className="rg-hits"
+              role="group"
+              aria-label="匹配节点"
+              onMouseDown={(e) => e.preventDefault()}
+            >
+              {searchHits.length > 0 ? (
+                searchHits.map((node) => (
+                  <button
+                    key={node.id}
+                    type="button"
+                    className="rg-hit"
+                    data-testid={`graph-search-hit-${node.id}`}
+                    onClick={() => pickSearchHit(node)}
+                  >
+                    <span className="rg-hit-dot" data-side={sideOfNode(node)} aria-hidden="true" />
+                    <span className="rg-hit-label">{node.fullLabel}</span>
+                    <span className="rg-hit-kind">{GRAPH_KIND_LABEL[node.kind]}</span>
+                  </button>
+                ))
+              ) : (
+                <div className="rg-hit-empty">未找到匹配节点</div>
+              )}
+            </div>
+          ) : null}
+        </div>
+
+        <div className="rg-toolbar-actions">
+          <button
+            type="button"
+            className="rg-tool-btn"
+            data-testid="graph-refresh"
+            aria-label="刷新图谱"
+            title="刷新图谱"
+            disabled={loading}
+            onClick={() => void loadGraph()}
+          >
+            <RefreshGlyph spinning={loading} />
+            <span>刷新</span>
+          </button>
+          <button
+            type="button"
+            className="rg-icon-btn"
+            data-testid="graph-theme-toggle"
+            aria-label={palette === "abyss" ? "切换浅海亮色" : "切换深海暗色"}
+            title={palette === "abyss" ? "切换浅海亮色" : "切换深海暗色"}
+            onClick={() => setPalette((prev) => (prev === "abyss" ? "paper" : "abyss"))}
+          >
+            <ThemeGlyph theme={palette} />
+          </button>
+        </div>
       </div>
 
-      <div className="mem-graph-toolbar mem-cgraph-toolbar">
-        <div className="mem-chip-row" role="group" aria-label="按关系类型筛选星图">
-          {FILTERS.map((f) => {
-            const active = filter === f.id;
-            return (
-              <button
-                key={f.id}
-                type="button"
-                className="mem-chip"
-                aria-pressed={active}
-                data-active={active ? "true" : "false"}
-                data-testid={`graph-filter-${f.id === "all" ? "all" : f.id === "memory-doc" ? "memory" : "skill"}`}
-                onClick={() => handleFilter(f.id)}
-              >
-                {f.label}
-              </button>
-            );
-          })}
+      {loading && graph.nodes.length === 0 ? (
+        <div className="rg-state" role="status" data-testid="graph-loading">
+          <span className="rg-spinner" aria-hidden="true" />
+          <span>正在加载关系图谱…</span>
         </div>
-        <span className="mem-tag-meta mem-cgraph-hint">金色知识团 · 青色记忆团，两侧独立排布与缩放</span>
-      </div>
-
-      {loading ? (
-        <div className="mem-origin-card mem-cgraph-state" data-testid="graph-loading">
-          <SfLoading scene="memory" variant="block" label="正在整理关系星图…" delayMs={120} testId="graph-loading-view" />
-        </div>
-      ) : error ? (
-        <div className="mem-inline-error" role="alert" data-testid="graph-error">
-          <span>关系图谱读取失败：{error}</span>
-          <SfButton variant="secondary" size="sm" data-testid="graph-retry" onClick={() => void loadGraph()}>
-            重试
-          </SfButton>
+      ) : error && graph.nodes.length === 0 ? (
+        <div className="rg-error-wrap">
+          <div className="rg-error" role="alert" data-testid="graph-error">
+            <span className="rg-error-text">关系图谱加载失败：{error}</span>
+            <button type="button" className="rg-btn-ghost" data-testid="graph-retry" onClick={() => void loadGraph()}>
+              重试
+            </button>
+          </div>
         </div>
       ) : graph.nodes.length === 0 ? (
-        <div className="mem-corpus-empty" data-testid="graph-empty">
-          <ArtFrame
-            src={UI_RESHAPE_ART_URLS.stillLife}
-            alt="画本与植物静物水彩插画"
-            className="mem-corpus-empty-frame"
-            position="center 62%"
-            eager
-          />
-          <div className="mem-empty-copy">
-            <h3>还没有连成星图</h3>
-            <p>当记忆、文档、目录与职能之间有了出处或引用关联，这里会亮起第一张关系星图。</p>
-          </div>
+        <div className="rg-empty" data-testid="graph-empty">
+          <span>暂无关系节点</span>
         </div>
       ) : (
-        <>
-          <div className="mem-cgraph-count-row">
-            <div className="mem-graph-count mem-cgraph-count" data-testid="graph-count">
-              显示 {renderedNodeTotal} / 共 {totals.totalAll} 个关系节点 · {renderedEdgeTotal} 条关系
-              {filter !== "all" ? (
-                <span data-testid="graph-filter-count">（当前筛选在已返回节点中命中 {counts.total} 个）</span>
-              ) : null}
+        <div className="rg-stage">
+          {error ? (
+            <div className="rg-error" role="alert" data-testid="graph-error">
+              <span className="rg-error-text">关系图谱加载失败：{error}</span>
+              <button type="button" className="rg-btn-ghost" data-testid="graph-retry" onClick={() => void loadGraph()}>
+                重试
+              </button>
             </div>
-            {truncatedNote ? (
-              <div className="mem-cgraph-cap" data-testid="graph-api-cap">
-                接口每侧上限 {GRAPH_MAX_PER_SIDE}：知识已返回 {totals.knowledge.returned} / 共{" "}
-                {totals.knowledge.total}，记忆已返回 {totals.memory.returned} / 共 {totals.memory.total}
-                {totals.remainingAll > 0 ? `；尚有 ${totals.remainingAll} 个节点未返回，以上计数不把它们算作已显示` : ""}
-              </div>
-            ) : null}
-            {filter === "skill" ? (
-              <div className="mem-cgraph-cap" data-testid="graph-skill-cap">
-                职能：本次接口返回 {returnedSkills} 项
-                {typeof reportedSkills === "number"
-                  ? ` / 全图 ${reportedSkills} 项${missingSkills > 0 ? `，尚有 ${missingSkills} 项未随接口返回（可用显示更多或聚焦具体职能查看已返回项）` : ""}`
-                  : "（全图职能数未提供）"}
-              </div>
-            ) : null}
-          </div>
-
-          <div className="n1k-mobileSwitch mem-cgraph-mobile" role="group" aria-label="切换图谱侧">
-            {GRAPH_SIDES.map((side) => (
+          ) : null}
+          <div className="rg-narrow-bar" role="group" aria-label="切换图谱侧">
+            {NARROW_OPTIONS.map((opt) => (
               <button
-                key={side}
+                key={opt.id}
                 type="button"
-                data-testid={`graph-mobile-${side}`}
-                aria-pressed={mobileSide === side}
-                onClick={() => setMobileSide(side)}
+                className="rg-narrow-btn"
+                data-testid={`graph-mobile-${opt.id}`}
+                aria-pressed={narrowMode === opt.id}
+                onClick={() => setNarrowMode(opt.id)}
               >
-                {GRAPH_SIDE_NAME[side]}
+                {opt.label}
               </button>
             ))}
           </div>
 
-          <div className="mem-graph-stage mem-cgraph-stage">
-            <section className="n1k-sea mem-cgraph-sea" aria-label="双图谱">
-              <div className="n1k-g2grid mem-g2grid">{GRAPH_SIDES.map((side) => renderPane(side))}</div>
-            </section>
-
-            {selectedNode ? (
-              <aside
-                className="mem-graph-info mem-cgraph-info"
-                data-testid="graph-node-card"
-                data-node-id={selectedNode.id}
-                data-node-kind={selectedNode.kind}
-                data-node-side={sideOfNode(selectedNode)}
-                aria-label="选中节点信息"
-              >
-                <div className="mem-graph-info-head">
-                  <span className="mem-category-chip">
-                    {GRAPH_KIND_LABEL[selectedNode.kind]}
-                    {selectedNode.pendingCheck ? " · 待核对" : ""}
-                  </span>
-                  <SfButton
-                    variant="ghost"
-                    size="sm"
-                    data-testid="graph-card-close"
-                    onClick={() => setSelectedNodeId(null)}
-                  >
-                    收起
-                  </SfButton>
-                </div>
-                <h3 className="mem-graph-info-title" data-testid="graph-card-title">
-                  {selectedNode.fullLabel}
-                </h3>
-                <div className="mem-graph-degree" data-testid="graph-card-degree">
-                  关联 {degree} 条
-                </div>
-                <div className="mem-graph-degree" data-testid="graph-card-meta">
-                  {GRAPH_SIDE_NAME[sideOfNode(selectedNode)]} · 第 {selectedNode.layer ?? 1} 层
-                  {selectedNode.pendingCheck ? " · 待核对" : ""}
-                </div>
-
-                <div className="mem-origin-card" data-testid="graph-card-summary">
-                  {selectedNode.preview || selectedNode.subtitle || "这个节点暂时没有更多摘要。"}
-                </div>
-                {selectedNode.tags && selectedNode.tags.length > 0 ? (
-                  <div className="mem-tag-badges">
-                    {selectedNode.tags.map((t) => (
-                      <span key={t} className="mem-tag-pill">
-                        {t}
-                      </span>
-                    ))}
-                  </div>
-                ) : null}
-                {jumpError ? (
-                  <div className="mem-inline-error" role="alert">
-                    {jumpError}
-                  </div>
-                ) : null}
-
-                <div className="mem-graph-info-actions">
-                  <SfButton
-                    variant="secondary"
-                    size="sm"
-                    data-testid="graph-card-origin-btn"
-                    aria-expanded={originOpen}
-                    onClick={() => setOriginOpen((v) => !v)}
-                  >
-                    原地看来路
-                  </SfButton>
-                  {selectedNode.kind === "pending" && selectedNode.proposalId && onOpenProposal ? (
-                    <SfButton
-                      variant="primary"
-                      data-testid="graph-card-open-proposal"
-                      onClick={() => {
-                        setJumpError(null);
-                        try {
-                          onOpenProposal(selectedNode.proposalId!);
-                        } catch (cause) {
-                          setJumpError(`打开提案失败：${errorMessageOf(cause)}`);
-                        }
-                      }}
-                    >
-                      去确认这条提案
-                    </SfButton>
-                  ) : null}
-                  {selectedNode.kind === "memory" && selectedNode.memoryId ? (
-                    <SfButton
-                      variant="primary"
-                      data-testid="graph-card-open-memory"
-                      onClick={() => {
-                        setJumpError(null);
-                        void Promise.resolve(onOpenMemory(selectedNode.memoryId!)).catch((cause) => {
-                          setJumpError(`打开记忆失败：${errorMessageOf(cause)}`);
-                        });
-                      }}
-                    >
-                      打开这条记忆
-                    </SfButton>
-                  ) : null}
-                  {selectedNode.kind === "doc" && selectedNode.docId ? (
-                    <SfButton
-                      variant="primary"
-                      data-testid="graph-card-open-doc"
-                      onClick={() => {
-                        setJumpError(null);
-                        void Promise.resolve(onOpenDoc(selectedNode.docId!)).catch((cause) => {
-                          setJumpError(`打开文档失败：${errorMessageOf(cause)}`);
-                        });
-                      }}
-                    >
-                      打开这篇文档
-                    </SfButton>
-                  ) : null}
-                </div>
-
-                {originOpen ? (
-                  <div className="mem-origin-card" data-testid="graph-card-origin">
-                    {originText}
-                  </div>
-                ) : null}
-
-                {neighbors.length > 0 ? (
-                  <div className="mem-neighbor-block" data-testid="graph-card-neighbors">
-                    <div className="mem-field-label">
-                      直接相邻（{neighbors.length} 条真实关系
-                      {hiddenNeighborCount > 0 ? ` · ${hiddenNeighborCount} 个当前未显示` : ""}）
-                    </div>
-                    <div className="mem-neighbor-chips">
-                      {neighbors.map((n) => {
-                        const nSide = n.side ?? "memory";
-                        const shown = (nSide === "knowledge" ? paneKnowledgeIds : paneMemoryIds).has(n.id);
-                        return (
-                          <button
-                            key={`${n.id}:${n.rel}`}
-                            type="button"
-                            className="mem-neighbor-chip"
-                            data-testid={`graph-neighbor-${n.id}`}
-                            data-neighbor-side={nSide}
-                            data-neighbor-shown={shown ? "true" : "false"}
-                            onClick={() => selectNode(n.id)}
-                          >
-                            <span className="mem-neighbor-kind">
-                              {GRAPH_KIND_LABEL[n.kind]} · {n.rel}
-                            </span>
-                            {n.label}
-                            {!shown ? (
-                              <span className="mem-neighbor-hidden" data-testid={`graph-neighbor-hidden-${n.id}`}>
-                                未显示
-                              </span>
-                            ) : null}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-                ) : null}
-              </aside>
-            ) : null}
+          <div className="rg-brains" data-narrow={narrowMode}>
+            {GRAPH_SIDES.map((side) => renderPane(side))}
           </div>
-        </>
+        </div>
       )}
 
-      <div className="mem-graph-legend mem-cgraph-legend" data-testid="graph-legend" aria-label="图例">
-        <span className="mem-legend-group" data-legend-group="knowledge">
-          <strong style={{ color: "var(--n1k-g-knowledge)" }}>我的知识库</strong>
-          <span className="mem-legend-item" data-legend-kind="doc">
-            <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true">
-              <circle cx="12" cy="12" r="6.5" fill="var(--n1k-g-knowledge)" stroke="var(--n1k-g-label-bg)" strokeWidth="1.8" />
-            </svg>
-            文档
-          </span>
-          <span className="mem-legend-item" data-legend-kind="folder">
-            <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true">
-              <rect x="6" y="6" width="12" height="12" rx="1.6" transform="rotate(45 12 12)" fill="var(--n1k-g-folder)" stroke="var(--n1k-g-knowledge)" strokeWidth="1.8" />
-            </svg>
-            目录
-          </span>
+      <div className="rg-legend" data-testid="graph-legend" aria-label="图例">
+        <span className="rg-legend-item">
+          <span className="rg-legend-glyph" aria-hidden="true">●</span>文档/记忆
         </span>
-        <span className="mem-legend-group" data-legend-group="memory">
-          <strong style={{ color: "var(--n1k-g-memory)" }}>AI 记忆与职能</strong>
-          <span className="mem-legend-item" data-legend-kind="memory">
-            <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true">
-              <circle cx="12" cy="12" r="6.5" fill="var(--n1k-g-memory)" stroke="var(--n1k-g-label-bg)" strokeWidth="1.8" />
-            </svg>
-            记忆
-          </span>
-          <span className="mem-legend-item" data-legend-kind="skill">
-            <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true">
-              <rect x="6" y="6" width="12" height="12" rx="1.6" transform="rotate(45 12 12)" fill="var(--n1k-g-folder)" stroke="var(--n1k-g-memory)" strokeWidth="1.8" />
-            </svg>
-            职能
-          </span>
-          <span className="mem-legend-item" data-legend-kind="pending">
-            <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true">
-              <circle cx="12" cy="12" r="5.4" fill="var(--n1k-g-memory)" stroke="var(--n1k-g-label-bg)" strokeWidth="1.4" />
-              <circle cx="12" cy="12" r="8" fill="none" stroke="var(--n1k-g-memory)" strokeWidth="1.2" strokeDasharray="3 3" />
-            </svg>
-            待核对提案
-          </span>
+        <span className="rg-legend-item">
+          <span className="rg-legend-glyph rg-legend-violet" aria-hidden="true">◇</span>职能
         </span>
-        <span className="mem-legend-item" data-legend-edge="direct">
-          <svg width="28" height="12" viewBox="0 0 28 12" aria-hidden="true">
-            {/* Same gold as Graph.tsx knowledge edges (currentColor per side), readable on both themes. */}
-            <line x1="1" y1="6" x2="27" y2="6" stroke="var(--n1k-g-knowledge)" strokeWidth="1.6" />
-          </svg>
-          直接关系
+        <span className="rg-legend-item">
+          <i className="rg-legend-line" aria-hidden="true" />实线直接关联
         </span>
-        <span className="mem-legend-item" data-legend-edge="weak">
-          <svg width="28" height="12" viewBox="0 0 28 12" aria-hidden="true">
-            {/* Same cyan as Graph.tsx memory edges (currentColor per side); dashed = weak/contains. */}
-            <line x1="1" y1="6" x2="27" y2="6" stroke="var(--n1k-g-memory)" strokeWidth="1.6" strokeDasharray="4 3" />
-          </svg>
-          目录包含 / 弱关联
+        <span className="rg-legend-item">
+          <i className="rg-legend-line rg-legend-dashed" aria-hidden="true" />虚线间接关联
         </span>
       </div>
     </div>

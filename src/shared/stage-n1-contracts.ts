@@ -1,4 +1,4 @@
-import type { ComponentType, ReactNode } from 'react';
+import type { ReactNode } from 'react';
 import type { ProjectRole } from './project-role.ts';
 import { PROJECT_ROLE_LABELS } from './project-role.ts';
 
@@ -525,7 +525,7 @@ export interface StageN1ProjectApiClient {
   renameProject(projectId: string, name: string): Promise<N1ProjectDetail>;
   archiveProject(projectId: string, archived: boolean): Promise<void>;
   deleteProject(projectId: string): Promise<void>;
-  createProject(input: { name: string; goal?: string }): Promise<N1ProjectDetail>;
+  createProject(input: { name: string; goal?: string; rootPath?: string | null }): Promise<N1ProjectDetail>;
   saveProjectGoal(projectId: string, content: string): Promise<{ version: number | null }>;
   listProjectResources(projectId: string): Promise<N1ProjectResourceItem[]>;
 
@@ -552,35 +552,8 @@ export interface StageN1ProjectApiClient {
 }
 
 // ---------------------------------------------------------------------------
-// 三页根组件统一 Props 契约（壳通过依赖注入挂载三页，互不硬 import）
+// 知识记忆页 Props 契约（供保留的知识库能力锚点宿主使用）
 // ---------------------------------------------------------------------------
-
-/**
- * 壳层下发的项目跳转意图；同一目标连续点击时 seq 递增，项目域用 effect 响应而不是靠 key 重挂载。
- * `key` 接受项目 `project_id` 或业务 `sf_projects.key`（下游 `project-follow` 双匹配：
- * 先匹配列表 `p.id`/`p.key`，未命中再通过经典 `/projects` 的 `key ↔ projectId` 映射解析为 `project_id`）。
- * 特殊意图：`key === ""` 且 `view === "sessions"` 且携带 `botId` 时表示「在当前项目会话面板中为该伙伴分配/绑定会话」，
- * 下游保持在当前选中项目并打开项目会话面板、透传 `botId` 作为绑定预填。
- */
-export interface StageN1ProjectNavTarget {
-  readonly key: string;
-  readonly view?: "results" | "workstreams" | "materials" | "sessions" | "goal" | "settings";
-  readonly botId?: string;
-  readonly krId?: string;
-  /** 调用方原始传入的业务 key 备份（当下游把 `key` 归一为 project_id 时仍保留原始 key 供核对）。 */
-  readonly projectKey?: string;
-  readonly seq: number;
-}
-
-export interface StageN1ProjectPageProps {
-  client: StageN1ProjectApiClient;
-  initialProjectId?: string;
-  /** S01 跨页导航：由 StageN1Shell 注入，仅含跳转意图（不改变 `initialProjectId` 的原有语义）。 */
-  navTarget?: StageN1ProjectNavTarget;
-  /** 一次性导航意图被消费（或因用户取消切换而终止）后回调；壳据此清空 `navTarget`，防止陈旧 `botId`/面板常驻重放。 */
-  onNavTargetHandled?: (seq: number) => void;
-  openSession?: (hostSessionId: string) => void;
-}
 
 export interface StageN1KnowledgePageProps {
   client: KnowledgeApiClient;
@@ -595,23 +568,7 @@ export interface StageN1KnowledgePageProps {
   };
 }
 
-export interface StageN1BotPageProps {
-  client: BotPageApiClient;
-  openSession: (hostSessionId: string) => void;
-}
-
-export interface StageN1PagesBundle {
-  ProjectPage: ComponentType<StageN1ProjectPageProps>;
-  KnowledgePage: ComponentType<StageN1KnowledgePageProps>;
-  BotPage: ComponentType<StageN1BotPageProps>;
-}
-
 export interface StageN1ShellProps {
-  /** Legacy dependency-injected pages (Phase 2 soul shell mounts S1–S5 soul pages directly; kept optional for compatibility). */
-  pages?: StageN1PagesBundle;
-  projectClient?: StageN1ProjectApiClient;
-  knowledgeClient?: KnowledgeApiClient;
-  botClient?: BotPageApiClient;
   openSession?: (hostSessionId: string) => void;
   initialTab?: 'project' | 'works' | 'knowledge' | 'bot' | 'evolution' | 'settings';
   /** Legacy evolution node override (Phase 2 soul shell renders SheHomePage directly). */

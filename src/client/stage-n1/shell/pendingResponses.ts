@@ -2,7 +2,7 @@
  * Real pending-response summary for the shell's 「超级肥鱼」 corner badge.
  *
  * The badge describes exactly the queue the user lands on when clicking it
- * (`她的进化` default 待拍板 bucket: ready proposals + high-risk approvals). It
+ * (`系统进化` default 待拍板 bucket: ready proposals + high-risk approvals). It
  * deliberately does NOT read `overview.counts.pendingDecisions` (which also
  * counts brewing / snoozed / rate-limited / unrelated approvals) and never
  * counts brewing rows. Entries already handled or repeated are ignored too.
@@ -10,7 +10,7 @@
  * Backend windows (storage/m4-decision-evolution-store.ts: ready LIMIT 60,
  * pending high-risk approvals LIMIT 30) mean a full window is only a lower
  * bound. When either window is full the badge shows the visible deduped count
- * with a "+" and the accessible name/title say "当前列出 N 条待回应，可能更多",
+ * with a "+" and the accessible name/title say "N 条待回应，可能更多" / "N+ 条",
  * matching the evolution page's 60+ / 30+ semantics. Below both caps the count
  * is exact. The 99+ visual cap stays for compatibility.
  *
@@ -125,23 +125,23 @@ export function pendingBadgeAriaLabel(count: number, truncated = false): string 
   if (!Number.isFinite(count) || count <= 0) return "";
   const whole = Math.floor(count);
   return truncated
-    ? `她的进化，当前列出 ${whole} 条待回应，可能更多`
-    : `她的进化，${whole} 条待回应`;
+    ? `系统进化，当前列出 ${whole} 条待回应，可能更多`
+    : `系统进化，${whole} 条待回应`;
 }
 
-/** Pure: hover title; explains the windowed list instead of claiming an exact total. */
+/** Pure: hover title; concise target hint, using "N+" when a window was hit. */
 export function pendingBadgeTitle(count: number, truncated = false): string {
   if (!Number.isFinite(count) || count <= 0) return "";
   const whole = Math.floor(count);
   return truncated
-    ? `当前列出 ${whole} 条待回应，可能更多（待拍板最多列出 ${READY_WINDOW_LIMIT} 条，高风险审批最多列出 ${APPROVAL_WINDOW_LIMIT} 条）；去她的进化处理`
-    : `去她的进化处理 ${whole} 条待回应`;
+    ? `去系统进化处理 ${whole}+ 条待回应`
+    : `去系统进化处理 ${whole} 条待回应`;
 }
 
 /**
  * Shared-cache inbox summary. No timer: mutations invalidate the shared
  * `/evolution/inbox` entry, focus/visibility revalidates it, and the shell
- * refreshes when leaving 「她的进化」 after handling rows.
+ * refreshes when leaving 「系统进化」 after handling rows.
  */
 export function usePendingResponseSummary(enabled = true): PendingResponseSummary & { readonly refresh: () => Promise<void> } {
   const query = useSwrSuperfish<EvolutionInboxDto>("/evolution/inbox", {

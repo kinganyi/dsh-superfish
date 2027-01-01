@@ -118,7 +118,10 @@ export const ORB_OVERLAY_CSS = `
   border: 1px solid var(--sf-hairline, var(--sf-border));
   box-shadow: 0 20px 52px rgba(0, 0, 0, 0.14), 0 4px 12px rgba(0, 0, 0, 0.06);
   transform-origin: bottom right;
-  max-width: calc(100vw - 32px);
+  width: min(360px, calc(100vw - 16px));
+  max-width: calc(100vw - 16px);
+  height: min(480px, calc(100dvh - 16px));
+  max-height: calc(100dvh - 16px);
   animation: sf-orb-bubble-in 185ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 @keyframes sf-orb-bubble-in {
@@ -141,8 +144,6 @@ export const ORB_OVERLAY_CSS = `
   display: block; font-size: 16px; font-weight: 600; color: var(--sf-ink); line-height: 1.25;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
-.sf-orb-sub { font-size: 15px; color: var(--sf-ink-3); display: flex; align-items: center; gap: 5px; line-height: 1.3; white-space: nowrap; }
-.sf-orb-live-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--sf-ok); flex: none; }
 .sf-orb-head-btns { display: flex; align-items: center; gap: 2px; flex: none; }
 .sf-orb-layer .sf-orb-bubble-head button.sf-orb-icon-btn {
   width: 34px; min-width: 34px; height: 34px; min-height: 34px; padding: 0;
@@ -191,10 +192,11 @@ ${ORB_CHAT_BUBBLE_RULES}
 .sf-orb-history-role { font-size: 15px; color: var(--sf-ink-3); font-weight: 500; }
 .sf-orb-history-text { font-size: 15px; color: var(--sf-ink); line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
 .sf-orb-history-settings { display: flex; flex-direction: column; gap: 10px; padding: 10px 12px; border-radius: 10px; background: var(--sf-surface); border: 1px solid var(--sf-hairline); }
+.sf-orb-setting-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .sf-portable-history-body label.sf-orb-switch-row {
-  display: flex; align-items: flex-start; gap: 8px; font-size: 15px; line-height: 1.5; color: var(--sf-ink); cursor: pointer;
+  flex: 1 1 auto; min-width: 0; display: flex; align-items: center; gap: 8px; font-size: 15px; line-height: 1.5; color: var(--sf-ink); cursor: pointer;
 }
-.sf-orb-switch-row input[type="checkbox"] { width: 16px; height: 16px; margin: 2px 0 0; accent-color: var(--sf-accent); flex: none; }
+.sf-orb-switch-row input[type="checkbox"] { width: 16px; height: 16px; margin: 0; accent-color: var(--sf-accent); flex: none; }
 .sf-orb-history-footer { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; width: 100%; }
 .sf-orb-history-footer button.sf-orb-merge-btn {
   height: 38px; min-height: 38px; padding: 0 15px; border-radius: 10px; border: 0;
@@ -225,7 +227,6 @@ export const SELF_SIDE_TAB_CSS = `
   display: flex; align-items: center; justify-content: center; flex: none;
 }
 .sf-self-tab-name { font-size: 16px; font-weight: 600; color: var(--sf-ink); line-height: 1.3; }
-.sf-self-tab-sub { font-size: 15px; color: var(--sf-ink-3); line-height: 1.35; margin-top: 2px; }
 .sf-self-tab-head button.sf-self-tab-home {
   flex: none; min-height: 32px; height: 32px; padding: 0 10px; border-radius: 8px;
   border: 1px solid var(--sf-hairline); background: var(--sf-surface); color: var(--sf-accent);

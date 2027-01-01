@@ -6,7 +6,7 @@
  * R4-8：名录/职能名/状态全部来自契约 13 的真实伙伴与绑定职能，不再出现虚构称谓。
  * 「她」只以 52px 圆角金瞳小头像出现在顶部本体总控带，旗舰职能显示「总控统筹与交付」。
  */
-import type { CSSProperties, ReactElement } from "react";
+import type { CSSProperties, ReactElement, ReactNode } from "react";
 import { SfButton, SfEditIcon, SfPlusIcon } from "../ui/index.ts";
 import { CraftArt } from "./CraftArt.tsx";
 import {
@@ -36,6 +36,8 @@ export interface PartnerGalleryProps {
   readonly onOpenSheHome: () => void;
   readonly onCreatePartner?: () => void;
   readonly onOpenBackdrop?: (partner: PartnerDef) => void;
+  /** Section switch placed in this toolbar's leading slot (replaces the old title). */
+  readonly lensTabs?: ReactNode;
 }
 
 /** 9 位真实非旗舰伙伴排成 3×3 清爽网格（12 栏栅格每张占 4 栏）。 */
@@ -105,9 +107,7 @@ function SheControlBand(props: {
             {functionsLineLabel(functionLine, flagshipName)}
           </span>
         </div>
-        <p className="sfp-she-band-sub">
-          协调全部现场与伙伴 · 名字、头像与职能状态来自本机实时数据
-        </p>
+        <p className="sfp-she-band-sub">协调全部现场与伙伴</p>
       </div>
       <SfButton
         className="sfp-she-band-cta"
@@ -116,7 +116,7 @@ function SheControlBand(props: {
         data-testid="she-home-link"
         onClick={props.onOpenSheHome}
       >
-        去她的主场看看 →
+        进入主场
       </SfButton>
     </section>
   );
@@ -141,23 +141,25 @@ export function PartnerGallery(props: PartnerGalleryProps): ReactElement {
           }
           mountsByPartner={props.mountsByPartner}
         />
-        {props.onCreatePartner ? (
+        {props.lensTabs || props.onCreatePartner ? (
           <div className="sfp-gallery-toolbar">
-            <span className="sfp-gallery-toolbar-title">当前活跃伙伴</span>
-            <SfButton
-              size="sm"
-              variant="secondary"
-              icon={<SfPlusIcon size={15} strokeWidth={1.7} />}
-              data-testid="new-partner-btn"
-              onClick={props.onCreatePartner}
-            >
-              新建伙伴
-            </SfButton>
+            {props.lensTabs ?? <span />}
+            {props.onCreatePartner ? (
+              <SfButton
+                size="sm"
+                variant="secondary"
+                icon={<SfPlusIcon size={15} strokeWidth={1.7} />}
+                data-testid="new-partner-btn"
+                onClick={props.onCreatePartner}
+              >
+                新建伙伴
+              </SfButton>
+            ) : null}
           </div>
         ) : null}
         {props.partners.length === 0 ? (
           <div className="sfp-empty sfp-empty-page" data-testid="gallery-empty">
-            当前还没有活跃伙伴。点「新建伙伴」建立第一位伙伴，再为他新建并发布职能。
+            还没有伙伴
           </div>
         ) : (
         <div
@@ -200,20 +202,6 @@ export function PartnerGallery(props: PartnerGalleryProps): ReactElement {
                     </span>
                   </span>
                 </button>
-                {props.onOpenBackdrop ? (
-                  <button
-                    type="button"
-                    className="sfp-card-bg-btn sfp-gallery-backdrop-btn"
-                    aria-label={`给${partner.name}换背景`}
-                    data-testid={`partner-bg-open-${partner.botId}`}
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      props.onOpenBackdrop?.(partner);
-                    }}
-                  >
-                    换背景
-                  </button>
-                ) : null}
                 <div className="sfp-card-actions">
                   <SfButton
                     variant="secondary"
@@ -223,6 +211,21 @@ export function PartnerGallery(props: PartnerGalleryProps): ReactElement {
                   >
                     查看伙伴
                   </SfButton>
+                  {props.onOpenBackdrop ? (
+                    <SfButton
+                      variant="ghost"
+                      size="sm"
+                      className="sfp-card-bg-inline-btn"
+                      aria-label={`给${partner.name}换背景`}
+                      data-testid={`partner-bg-open-${partner.botId}`}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        props.onOpenBackdrop?.(partner);
+                      }}
+                    >
+                      换背景
+                    </SfButton>
+                  ) : null}
                   <SfButton
                     variant="ghost"
                     size="sm"

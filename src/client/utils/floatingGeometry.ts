@@ -14,6 +14,7 @@ export interface FloatingPopoverCoords {
 
 export interface FloatingPopoverGeometry {
   readonly minWidth?: number;
+  readonly maxWidth?: number;
   readonly clampWidthToViewport?: boolean;
   readonly flipThreshold?: number;
   readonly minHeight?: number;
@@ -29,7 +30,11 @@ export function computeFloatingCoords(
   const vh = typeof window !== "undefined" ? window.innerHeight : 800;
   const baseMinWidth = geometry.minWidth ?? 132;
   const rawWidth = Math.max(rect.width, baseMinWidth);
-  const width = geometry.clampWidthToViewport ? Math.min(vw - 16, rawWidth) : rawWidth;
+  const cappedWidth =
+    geometry.maxWidth !== undefined && Number.isFinite(geometry.maxWidth) && geometry.maxWidth > 0
+      ? Math.min(rawWidth, geometry.maxWidth)
+      : rawWidth;
+  const width = geometry.clampWidthToViewport ? Math.min(vw - 16, cappedWidth) : cappedWidth;
   const left = Math.max(8, Math.min(rect.left, vw - width - 8));
   const spaceBelow = vh - rect.bottom - 12;
   const spaceAbove = rect.top - 12;

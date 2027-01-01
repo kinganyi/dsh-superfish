@@ -5,8 +5,12 @@ import type {
   RailNoteSendReceipt, RailOutcomeFilter, RailOutcomeItem, RailReferenceBasketResult,
 } from "../../shared/sidebar-rail-contract.ts";
 import type { RailArtifactSnapshotView, RailSeatOption } from "./client.ts";
+import type { SidebarRailStore } from "./store-types.ts";
+import { clearRailUiMemory } from "./ui-memory.ts";
 
-export type RailViewTab = "inbox" | "materials" | "outcomes" | "notes";
+export type RailViewTab = "materials" | "outcomes" | "notes";
+
+export interface PaneProps { store: SidebarRailStore; state: SidebarRailState }
 
 export interface RailBasketItem {
   readonly key: string;
@@ -87,11 +91,11 @@ export interface SidebarRailState {
   readonly inboxLoading: boolean;
   readonly inboxError: string | null;
   readonly inboxScope: RailNoteScope;
-  /** Project-wide inbox summary used for the 4th tab badge (independent of the current list filter). */
+  /** Project-wide inbox summary (independent of the current list filter). */
   readonly inboxProject: RailInboxResult | null;
   readonly inboxProjectLoading: boolean;
   readonly inboxProjectError: string | null;
-  /** New-inbox hint count: shown on non-inbox tabs, click to jump (never auto-switches). */
+  /** New-inbox hint count (never auto-switches the active tab). */
   readonly inboxHint: number | null;
   readonly busyActionId: string | null;
   readonly actionMessage: string | null;
@@ -151,4 +155,4 @@ export function rememberViewTab(sessionUid: string | null, tab: RailViewTab): vo
   if (sessionUid) rememberedViewTabs.set(sessionUid, tab);
 }
 
-export function clearRememberedViewTabs(): void { rememberedViewTabs.clear(); }
+export function clearRememberedViewTabs(): void { rememberedViewTabs.clear(); clearRailUiMemory(); }

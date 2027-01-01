@@ -1,25 +1,24 @@
 /**
  * 「超级肥鱼」一级入口页（`src/client/home/SheHomePage.tsx`）。
  *
- * 三枚平级页签（owner IN-2026-12-31-010 §7）：
- * - 「日常总控」（默认）：真实对话主区 + 等比同框、无跳变的立绘视频舞台；不再放审批列表；
- * - 「她的进化」：分诊布局为主合并成长舞台与经验分诊的唯一审批台；
- * - 「经验学习」：原「后台批次」升级为平级页签，含子功能「学习批次 / 成长记录」。
+ * 三枚平级页签顺序与默认页：
+ * - 「经验学习」（默认）：含子功能「学习批次 / 成长记录」；
+ * - 「系统进化」：经验分诊与提案确认台（深链跳提案自动落此页）；
+ * - 「日常总控」：`/v3/home/chat` 独立连续对话主区 + 固定待机立绘视频。
  *
  * 深链兼容：
- * - 旧 `requestedProposalId` + `proposalNavSeq` → 「她的进化」并精确选中该提案；
+ * - 旧 `requestedProposalId` + `proposalNavSeq` → 「系统进化」并精确选中该提案；
  * - `navTarget.proposalId` / 空 proposalId 同上（空串不报未找到）；
  * - `navTarget.groupKind` / `growthView:"batches"` / `learningView:"batches"` / 旧 `analysisNav`
  *   → 「经验学习 → 学习批次」定位分组；
  * - `growthView:"records"` / `learningView:"records"` → 「经验学习 → 成长记录」；
  * - `navTarget.subTab:"home"` + `focus:"chat"` → 日常并聚焦输入框（原深链保留）；
- * - 旧 `focus:"inbox"`（日常待办高亮）已无待办卡 → 重定向到「她的进化」默认队列，并回报已处理；
+ * - 旧 `focus:"inbox"` → 重定向到「系统进化」默认队列，并回报已处理；
  * - 同 seq 只消费一次；清空 / 同 seq 重渲染不把用户从已选页签弹回。
  */
 import {
   useCallback,
   useEffect,
-  useMemo,
   useRef,
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
@@ -39,7 +38,7 @@ export type SheHomeTab = "home" | "evolution" | "learning";
 export interface HomeNavTarget {
   /** `growth` 为旧页签名，仍兼容；新代码请用 `evolution` / `learning`。 */
   readonly subTab?: "home" | "growth" | "evolution" | "learning";
-  /** @deprecated 旧四子签；stage/triage → 她的进化，batches/records → 经验学习对应子功能。 */
+  /** @deprecated 旧四子签；stage/triage → 系统进化，batches/records → 经验学习对应子功能。 */
   readonly growthView?: "stage" | "triage" | "batches" | "records";
   /** 经验学习内部子功能。 */
   readonly learningView?: "batches" | "records";
@@ -53,10 +52,10 @@ export interface HomeNavTarget {
 export interface SheHomePageProps {
   /** 壳保持挂载时传 false：暂停视频播放、后台轮询与深链外的请求。 */
   readonly isActive?: boolean;
-  /** 打开真实会话（参数可为 sessionUid 或宿主 sessionId；Promise 时等待 resolve 才显示已打开）。 */
+  /** 旧调用方兼容字段；日常总控不再借用或打开宿主会话。 */
   readonly openSession?: (sessionIdOrUid?: string) => void | Promise<unknown>;
-  /** 旧命名兼容。 */
-  readonly onOpenSession?: (sessionUid?: string) => void | Promise<unknown>;
+  /** 旧调用方兼容字段，不再透传给日常总控。 */
+  readonly onOpenSession?: (id?: string) => void | Promise<unknown>;
   readonly onOpenSettings?: () => void;
   /** 旧 P0 深链：提案 id + 递增序号。 */
   readonly requestedProposalId?: string | null;
@@ -79,13 +78,13 @@ interface HomeFocusRequest {
   readonly seq: number;
 }
 
-const TAB_ORDER: readonly SheHomeTab[] = ["home", "evolution", "learning"];
+const TAB_ORDER: readonly SheHomeTab[] = ["learning", "evolution", "home"];
 
 export function SheHomePage(props: SheHomePageProps): ReactElement {
   const pageActive: boolean = props.isActive !== false;
   const requestedProposalId = (props.requestedProposalId ?? "").trim();
 
-  const [tab, setTab] = useState<SheHomeTab>(() => (requestedProposalId ? "evolution" : "home"));
+  const [tab, setTab] = useState<SheHomeTab>(() => (requestedProposalId ? "evolution" : "learning"));
   const [learningView, setLearningView] = useState<LearningView>("batches");
   const [focusProposal, setFocusProposal] = useState<ProposalFocusRequest | null>(null);
   const [homeFocus, setHomeFocus] = useState<HomeFocusRequest | null>(null);
@@ -102,13 +101,6 @@ export function SheHomePage(props: SheHomePageProps): ReactElement {
   const legacyAppliedKeyRef = useRef<string | null>(null);
   const lastNavSeqRef = useRef<number | null>(null);
   const lastAnalysisSeqRef = useRef<number | null>(null);
-
-  const openSessionFn = useMemo(() => {
-    if (typeof props.openSession === "function") return props.openSession;
-    const legacy = props.onOpenSession;
-    if (typeof legacy === "function") return (id?: string) => legacy(id);
-    return undefined;
-  }, [props.openSession, props.onOpenSession]);
 
   /** 旧 P0 深链（requestedProposalId + proposalNavSeq）：只消费一次；清空只复位消费标记。 */
   useEffect(() => {
@@ -151,7 +143,7 @@ export function SheHomePage(props: SheHomePageProps): ReactElement {
       handled();
       return;
     }
-    // 空 proposalId（或完全没有任何目标字段）→ 她的进化默认队列：不设 focus、不报「未找到」。
+    // 空 proposalId（或完全没有任何目标字段）→ 系统进化默认队列：不设 focus、不报「未找到」。
     if (rawProposalId === "" || ((rawProposalId === undefined || rawProposalId === null) && !hasExplicitView)) {
       setTab("evolution");
       handled();
@@ -173,13 +165,13 @@ export function SheHomePage(props: SheHomePageProps): ReactElement {
       handled();
       return;
     }
-    // 旧成长舞台 / 经验分诊两个名字已合并为「她的进化」。
+    // 旧成长舞台 / 经验分诊两个名字已合并为「系统进化」。
     if (nav.growthView === "stage" || nav.growthView === "triage") {
       setTab("evolution");
       handled();
       return;
     }
-    // 日常已移除审批列表：旧「待办高亮」深链改落「她的进化」，不报未找到。
+    // 日常已移除审批列表：旧「待办高亮」深链改落「系统进化」，不报未找到。
     if (nav.focus === "inbox") {
       setTab("evolution");
       handled();
@@ -244,10 +236,10 @@ export function SheHomePage(props: SheHomePageProps): ReactElement {
     const current = TAB_ORDER.indexOf(tab);
     const next: SheHomeTab =
       event.key === "Home"
-        ? "home"
+        ? TAB_ORDER[0]!
         : event.key === "End"
-          ? "learning"
-          : TAB_ORDER[(Math.max(0, current) + (event.key === "ArrowLeft" ? 2 : 1)) % TAB_ORDER.length]!;
+          ? TAB_ORDER[TAB_ORDER.length - 1]!
+          : TAB_ORDER[(Math.max(0, current) + (event.key === "ArrowLeft" ? -1 : 1) + TAB_ORDER.length) % TAB_ORDER.length]!;
     selectTab(next);
     const container = event.currentTarget;
     const targetId = next === "home" ? "she-tab-home" : next === "evolution" ? "she-tab-growth" : "she-tab-learning";
@@ -264,17 +256,17 @@ export function SheHomePage(props: SheHomePageProps): ReactElement {
           <button
             type="button"
             role="tab"
-            id="she-tab-home"
+            id="she-tab-learning"
             className="she-tab"
-            aria-selected={tab === "home"}
-            aria-controls="she-panel-home"
-            tabIndex={tab === "home" ? 0 : -1}
-            data-testid="she-tab-home"
-            data-she-tab-id="home"
-            onClick={() => selectTab("home")}
+            aria-selected={tab === "learning"}
+            aria-controls="she-panel-learning"
+            tabIndex={tab === "learning" ? 0 : -1}
+            data-testid="she-tab-learning"
+            data-she-tab-id="learning"
+            onClick={() => selectTab("learning")}
           >
-            <HomeTabIcon size={18} />
-            {HOME_COPY.homeTab}
+            <LearningTabIcon size={18} />
+            {HOME_COPY.learningTab}
           </button>
           <button
             type="button"
@@ -294,20 +286,19 @@ export function SheHomePage(props: SheHomePageProps): ReactElement {
           <button
             type="button"
             role="tab"
-            id="she-tab-learning"
+            id="she-tab-home"
             className="she-tab"
-            aria-selected={tab === "learning"}
-            aria-controls="she-panel-learning"
-            tabIndex={tab === "learning" ? 0 : -1}
-            data-testid="she-tab-learning"
-            data-she-tab-id="learning"
-            onClick={() => selectTab("learning")}
+            aria-selected={tab === "home"}
+            aria-controls="she-panel-home"
+            tabIndex={tab === "home" ? 0 : -1}
+            data-testid="she-tab-home"
+            data-she-tab-id="home"
+            onClick={() => selectTab("home")}
           >
-            <LearningTabIcon size={18} />
-            {HOME_COPY.learningTab}
+            <HomeTabIcon size={18} />
+            {HOME_COPY.homeTab}
           </button>
         </div>
-        <span className="she-head-note">{HOME_COPY.headNote}</span>
       </div>
 
       <div
@@ -320,7 +311,7 @@ export function SheHomePage(props: SheHomePageProps): ReactElement {
       >
         <DailyHome
           isActive={pageActive && tab === "home"}
-          openSession={openSessionFn}
+          onOpenSettings={props.onOpenSettings}
           focusSignal={homeFocus}
         />
       </div>

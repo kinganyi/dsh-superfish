@@ -9,11 +9,14 @@
  */
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type { N1OutcomeItem, N1SessionBinding } from '../../shared/stage-n1-contracts.ts';
+import { SfLoading } from '../components/SfLoading.tsx';
 import { SfButton } from '../components/ui/SfButton.tsx';
 import { SfDialog } from '../components/ui/SfDialog.tsx';
 import { CommissionFields } from './CommissionFields.tsx';
 import { CommissionReceiptPanel } from './CommissionReceipt.tsx';
-import { buildCommissionInput, createCommissionDraft, validateCommissionDraft } from './draft.ts';
+import {
+  buildCommissionInput, createCommissionDraft, resolveCommissionTeam, validateCommissionDraft,
+} from './draft.ts';
 import { describeInitialReceipt } from './receipt.ts';
 import { commissionStyles } from './styles.ts';
 import type {
@@ -52,6 +55,11 @@ export interface CommissionDialogProps {
   readonly title?: string;
   readonly subtitle?: string;
   readonly width?: number;
+  /** 外层数据装载期在同一 SfDialog 内展示加载态（不改变内部 phase/竞态状态机）。 */
+  readonly loading?: boolean;
+  /** 外层项目数据读取失败时的可见错误与重试入口（与装载/表单共用同一 SfDialog 面板）。 */
+  readonly loadError?: string | null;
+  readonly onRetryLoad?: () => void;
   readonly idPrefix?: string;
   readonly submitLabel?: string;
   readonly emptyHint?: ReactNode;
@@ -66,7 +74,8 @@ export function CommissionDialog(props: CommissionDialogProps) {
   const {
     open, projectId, projectName, draft, onDraftChange, sessions, adapter,
     onSessionsChange, onNewSession, onSaved, onDone, onClose,
-    title = '提出成果需求', width = 780, idPrefix = 'sf-commission-dialog', submitLabel = '创建需求', emptyHint,
+    title = '提出成果需求', width = 780, loading = false, loadError = null, onRetryLoad,
+    idPrefix = 'sf-commission-dialog', submitLabel = '创建需求', emptyHint,
   } = props;
   const [phase, setPhase] = useState<'form' | 'receipt'>('form');
   const [outcome, setOutcome] = useState<N1OutcomeItem | null>(null);
@@ -191,15 +200,14 @@ export function CommissionDialog(props: CommissionDialogProps) {
       }
     : undefined;
 
-  const subtitle = props.subtitle ?? (projectName
-    ? `现场：${projectName} · 提交即创建成果需求记录；选择承接会话会立即投递，投递结果逐项如实回执。`
-    : '提交即创建成果需求记录；选择承接会话会立即投递，投递结果逐项如实回执。');
+  const subtitle = props.subtitle ?? projectName;
+  const deliverTargetCount = resolveCommissionTeam(draft.teamSessionUids, sessions).selected.length;
 
   const footer = phase === 'form' ? (
     <>
       <SfButton variant="secondary" disabled={locked} onClick={dismiss}>取消</SfButton>
       <SfButton variant="primary" loading={submitting} disabled={locked} onClick={() => { void submit(); }}>
-        {submitting ? '正在提交…' : submitLabel}
+        {submitting ? '正在提交…' : (deliverTargetCount > 0 ? '提交并投递' : submitLabel)}
       </SfButton>
     </>
   ) : (
@@ -222,11 +230,22 @@ export function CommissionDialog(props: CommissionDialogProps) {
         onClose();
       }}
       onRequestClose={() => !isLocked()}
-      footer={footer}
+      footer={loading ? undefined : loadError ? (
+        <SfButton variant="secondary" disabled={locked} onClick={dismiss}>取消</SfButton>
+      ) : footer}
     >
       <div className="sf-commission">
         <style>{commissionStyles}</style>
-        {phase === 'form' || !model ? (
+        {loading ? (
+          <div data-testid="outcome-request-loading" aria-busy="true" style={{ padding: '8px 0' }}>
+            <SfLoading label="正在读取项目信息…" variant="inline" />
+          </div>
+        ) : loadError ? (
+          <div className="sf-commission-alert" role="alert">
+            <span className="sf-commission-grow">{loadError}</span>
+            <SfButton variant="secondary" size="sm" onClick={() => onRetryLoad?.()}>重试</SfButton>
+          </div>
+        ) : phase === 'form' || !model ? (
           <>
             <CommissionFields
               draft={draft}
@@ -242,9 +261,6 @@ export function CommissionDialog(props: CommissionDialogProps) {
               emptyHint={emptyHint}
             />
             {error && <div className="sf-commission-alert" role="alert">{error}</div>}
-            <p className="sf-commission-footnote">
-              {outcome ? '' : '没有选择承接会话时只保存需求记录，不会投递；创建失败会保留草稿并显示真实原因。'}
-            </p>
           </>
         ) : (
           <CommissionReceiptPanel

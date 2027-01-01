@@ -7,8 +7,16 @@ export const BYTES_PER_MB = 1024 * 1024;
 
 export type IsoFormatStyle = "datetime" | "minute" | "short" | "date" | "time";
 
+const TZ_SUFFIX_RE = /(?:[zZ]|[+-]\d{2}:?\d{2})$/;
+
+function pad2(value: number): string {
+  return String(value).padStart(2, "0");
+}
+
 /**
  * Format an ISO-8601 timestamp string into a compact local-readable display string.
+ * Strings carrying timezone info (`Z` or `±HH:MM` / `±HHMM` offset) are parsed to a real
+ * instant and formatted with the operator's local getters; naive strings keep slicing.
  *  - `datetime`: `YYYY-MM-DD HH:MM:SS`
  *  - `minute`:   `YYYY-MM-DD HH:MM`
  *  - `short`:    `MM-DD HH:MM`
@@ -23,6 +31,26 @@ export function formatIso(
   if (!iso) return fallback;
   const raw = iso.trim();
   if (!raw) return fallback;
+
+  if (TZ_SUFFIX_RE.test(raw)) {
+    const ms = Date.parse(raw);
+    if (!Number.isFinite(ms)) return fallback;
+    const d = new Date(ms);
+    const datePart = `${String(d.getFullYear()).padStart(4, "0")}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+    const timePart = `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+    switch (style) {
+      case "datetime":
+        return `${datePart} ${timePart}`;
+      case "minute":
+        return `${datePart} ${timePart.slice(0, 5)}`;
+      case "short":
+        return `${datePart.slice(5)} ${timePart.slice(0, 5)}`;
+      case "date":
+        return datePart;
+      case "time":
+        return timePart;
+    }
+  }
 
   switch (style) {
     case "datetime":

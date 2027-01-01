@@ -235,13 +235,16 @@ export class N1ProjectFollowService {
     return { ...summary, rootPaths, goalVersion, goalContent, streams, ...(pendingGoalProposals ? {pendingGoalProposals} : {}) };
   }
 
-  async createProject(input: { name: string; goal?: string }) {
+  async createProject(input: { name: string; goal?: string; rootPath?: string | null }) {
     const name = text(input.name, 200);
     const goal = input.goal === undefined || input.goal === '' ? null : text(input.goal);
+    const rootPath = input.rootPath === undefined || input.rootPath === null || input.rootPath === ''
+      ? null
+      : text(input.rootPath, 4096);
     const auth = this.owner();
     const effects: Effect[] = [];
     const pid = this.store.tx(() => {
-      const project = domain(this.ports.engine.createProject({ name, type: 'mixed' }, 'owner', auth), effects);
+      const project = domain(this.ports.engine.createProject({ name, type: 'mixed', ...(rootPath ? { rootPath } : {}) }, 'owner', auth), effects);
       if (goal) this.saveGoal(project.projectId, goal, effects);
       return project.projectId;
     });
@@ -826,7 +829,7 @@ export class N1ProjectFollowService {
       if (!this.ports.executionBridge) this.store.state(item.id, 'running', Math.max(item.nudgeCount, count + 1), null, item.progressNote);
       else this.store.state(item.id, item.status, Math.max(item.nudgeCount, count + 1), null, item.progressNote);
     }
-    const task = this.commission(item.id, [author], { kind: 'nudge', text: '请提交交付物、具体进展或受阻原因。已有交付只需指出位置。未完成时说明最近验证的结果、下一步或所缺条件，勿重复开工。', source });
+    const task = this.commission(item.id, [author], { kind: 'nudge', text: '请提交交付物、具体进展或受阻原因。已有交付只需指出位置。' + '未完成时说明最近验证的结果、下一步或所缺条件，勿重复开工。', source });
     return { item, task, cursor };
   }
 

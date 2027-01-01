@@ -21,7 +21,7 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
   type ReactElement,
 } from "react";
-import { SfButton, SfInput, SfTextarea } from "../components/ui/index.ts";
+import { SfButton, SfDialog, SfInput, SfTextarea } from "../components/ui/index.ts";
 import {
   SfPlusIcon,
   SfRefreshIcon,
@@ -77,6 +77,7 @@ import { FieldReviewLens } from "./FieldReviewLens.tsx";
 import { FieldWorksLens } from "./FieldWorksLens.tsx";
 import { FieldLibraryLens } from "./FieldLibraryLens.tsx";
 import { FieldSettingsLens } from "./FieldSettingsLens.tsx";
+import { FieldSessionsPanel } from "./FieldSessionsPanel.tsx";
 import { FieldSpaceTitleSwitcher } from "./FieldSpaceTitleSwitcher.tsx";
 import { QuickSessionDialog } from "../stage-n1/project-follow/quick-session.tsx";
 import {
@@ -523,6 +524,7 @@ export function FieldSpacePage(props: FieldSpacePageProps): ReactElement {
   const [quickSessionFromCommission, setQuickSessionFromCommission] = useState(false);
   const [spaceDialogOpen, setSpaceDialogOpen] = useState(false);
   const [newProjectOpen, setNewProjectOpen] = useState(false);
+  const [goalDialogOpen, setGoalDialogOpen] = useState(false);
   type LeaveIntent =
     | { readonly kind: "internal"; readonly run: () => void }
     | { readonly kind: "external"; readonly proceed: () => void; readonly reason?: string }
@@ -538,12 +540,17 @@ export function FieldSpacePage(props: FieldSpacePageProps): ReactElement {
   const closeTransientDialogs = useCallback((): void => {
     setNewProjectOpen(false);
     setSpaceDialogOpen(false);
+    setGoalDialogOpen(false);
     setQuickSessionOpen(false);
     setQuickSessionFromCommission(false);
     commissionOpenRef.current = false;
     setCommissionOpen(false);
     commissionSavedNameRef.current = null;
   }, []);
+
+  useEffect(() => {
+    setGoalDialogOpen(false);
+  }, [activeSpaceId]);
 
   const runInternalNavigation = useCallback(
     (run: () => void): void => {
@@ -578,7 +585,7 @@ export function FieldSpacePage(props: FieldSpacePageProps): ReactElement {
     commissionSavedNameRef.current = null;
     setQuickSessionOpen(false);
     setQuickSessionFromCommission(false);
-    setGoalExpanded(false);
+    setGoalDialogOpen(false);
   }, []);
 
   const requestSwitchSpace = useCallback(
@@ -631,6 +638,13 @@ export function FieldSpacePage(props: FieldSpacePageProps): ReactElement {
     if (scrollRef.current) scrollRef.current.scrollTop = 0;
   }, [activeSpaceId, activeLocal.sceneTab, activeLocal.settingsAnchor]);
 
+  useEffect(() => {
+    if (activeLocal.sceneTab !== "settings") return;
+    if (activeLocal.settingsAnchor !== "sessions" && activeLocal.settingsAnchor !== "roster") return;
+    if (!activeSpaceId) return;
+    patchSpaceLocal(activeSpaceId, { sceneTab: "sessions", settingsAnchor: null });
+  }, [activeSpaceId, activeLocal.sceneTab, activeLocal.settingsAnchor, patchSpaceLocal]);
+
   // ── tabs ──────────────────────────────────────────────────────────────────
   const switchTab = useCallback((id: FieldSceneTabId): void => {
     const sid = activeSpaceIdRef.current;
@@ -671,13 +685,14 @@ export function FieldSpacePage(props: FieldSpacePageProps): ReactElement {
       const key = (target.key ?? "").trim();
       const view = target.view;
       let wantTab: FieldSceneTabId =
-        view === "materials"
-          ? "files"
-          : view === "settings" || view === "sessions" || view === "goal" || view === "workstreams"
-            ? "settings"
-            : "active";
-      let anchor: string =
-        view === "sessions" ? "sessions" : view === "goal" ? "goal" : view === "workstreams" ? "roster" : "params";
+        view === "sessions" || view === "workstreams"
+          ? "sessions"
+          : view === "materials"
+            ? "files"
+            : view === "settings" || view === "goal"
+              ? "settings"
+              : "active";
+      const anchor: string = view === "goal" ? "goal" : "params";
       let spaceId: string | null = activeSpaceIdRef.current;
       if (key) {
         let found = await resolveProjectByKey(key, list);
@@ -701,8 +716,7 @@ export function FieldSpacePage(props: FieldSpacePageProps): ReactElement {
         spaceId = fallback.id;
       }
       if (!key && target.botId) {
-        wantTab = "settings";
-        anchor = "sessions";
+        wantTab = "sessions";
       }
       const hasWorkTarget = Boolean(target.workId || target.versionId);
       if (hasWorkTarget) wantTab = "active";
@@ -710,7 +724,9 @@ export function FieldSpacePage(props: FieldSpacePageProps): ReactElement {
       const selection: MutableLocalPatch = { sceneTab: wantTab };
       if (wantTab === "settings") {
         selection.settingsAnchor = anchor;
-        if (target.botId) selection.prefillBotId = target.botId;
+      } else if (wantTab === "sessions") {
+        selection.settingsAnchor = null;
+        selection.prefillBotId = target.botId ?? null;
       }
       if (hasWorkTarget) {
         // Never fall back to another outcome/version: resolve the exact target once the space data is loaded.
@@ -927,7 +943,6 @@ export function FieldSpacePage(props: FieldSpacePageProps): ReactElement {
   }, [setNotice]);
 
   // ── dialogs & commission ─────────────────────────────────────────────────
-  const [goalExpanded, setGoalExpanded] = useState(false);
   const [firstRunName, setFirstRunName] = useState("");
   const [firstRunGoal, setFirstRunGoal] = useState("");
   const [firstRunBusy, setFirstRunBusy] = useState(false);
@@ -1083,8 +1098,8 @@ export function FieldSpacePage(props: FieldSpacePageProps): ReactElement {
             reason = `回执计数未确认全部开跑（已确认开跑 ${running}/${lines.length} 个${extra}）`;
           }
           const recovery = finalModel && finalModel.retrySessionUids.length > 0
-            ? "可在现场打开该成果的「重新投递原需求」，只向未确认会话重投原需求（走 /ask，不重复建单、不改稿）；「给伙伴留言」只用于改稿或追问；投递回执可在「伙伴的来话」查看。"
-            : "记录已保留在现场，投递回执可在「伙伴的来话」查看；「给伙伴留言」只用于改稿或追问。";
+            ? "可在「重新投递原需求」重投未确认会话，回执见「伙伴的来话」。"
+            : "记录已保留在现场，投递回执见「伙伴的来话」。";
           setNotice(
             "warn",
             `已创建成果需求「${name}」，记录已创建，但投递未确认：${reason}，不能视为投递成功。${recovery}`,
@@ -1364,7 +1379,7 @@ export function FieldSpacePage(props: FieldSpacePageProps): ReactElement {
               </div>
               <h1 className="sf-field-firstrun-title">从一句话，做出第一件作品</h1>
               <p className="sf-field-firstrun-sub">
-                先给现场起个名字，写下大概的目标。像交代一位懂你的伙伴那样说就行，拆解与推进交给她。
+                起个名字、写下目标，剩下的拆解与推进交给伙伴。
               </p>
               <div className="sf-field-step">
                 <span className="sf-field-step-num" aria-hidden="true">
@@ -1485,10 +1500,10 @@ export function FieldSpacePage(props: FieldSpacePageProps): ReactElement {
                 <button
                   type="button"
                   className="sf-field-ghostbtn"
-                  aria-expanded={goalExpanded}
-                  onClick={() => setGoalExpanded((value) => !value)}
+                  aria-haspopup="dialog"
+                  onClick={() => setGoalDialogOpen(true)}
                 >
-                  {goalExpanded ? "收起目标" : "展开目标"}
+                  目标
                 </button>
               ) : null}
             </div>
@@ -1515,15 +1530,13 @@ export function FieldSpacePage(props: FieldSpacePageProps): ReactElement {
           </div>
         </header>
 
-        {goalExpanded && goalText.trim() ? <div className="sf-field-goal-detail">{goalText}</div> : null}
-
         <div className="sf-field-lensbar">
           <div className="sf-field-tabs-wrap">
             <div
               className="sf-field-tabs"
               role="tablist"
               aria-label="现场内部视图"
-              style={{ "--field-tab-index": activeTabIndex } as CSSProperties}
+              style={{ "--field-tab-index": activeTabIndex, "--field-tab-count": FIELD_SCENE_TABS.length } as CSSProperties}
               onKeyDown={handleTabKeyDown}
             >
               <span className="sf-field-tab-slider" aria-hidden="true" />
@@ -1656,27 +1669,35 @@ export function FieldSpacePage(props: FieldSpacePageProps): ReactElement {
                   focusItemTitle={activeLocal.libraryFocusItemTitle ?? null}
                 />
               ) : null}
+              {activeLocal.sceneTab === "sessions" ? (
+                <FieldSessionsPanel
+                  project={spaceData!.detail}
+                  sessions={spaceData!.sessions}
+                  bots={spaceData!.bots}
+                  initialBotId={activeLocal.prefillBotId}
+                  openSession={props.openSession}
+                  onPatchData={(patch) => {
+                    setSpaceData((prev) => (prev ? { ...prev, ...patch } : prev));
+                  }}
+                  actions={actions}
+                />
+              ) : null}
               {activeLocal.sceneTab === "settings" ? (
                 <FieldSettingsLens
                   project={currentProject}
                   detail={spaceData!.detail}
                   sessions={spaceData!.sessions}
                   settings={spaceData!.settings}
-                  outcomes={spaceData!.outcomes}
                   keyResults={spaceData!.classic?.keyResults ?? []}
                   classicError={spaceData!.classicError ?? null}
-                  bots={spaceData!.bots}
                   localGoalDraft={activeLocal.goalDraft}
                   localSettingsDraft={activeLocal.settingsDraft}
                   localAnchor={activeLocal.settingsAnchor}
                   anchorSeq={settingsAnchorSeq}
-                  localPrefillBotId={activeLocal.prefillBotId}
                   actions={actions}
                   onPatchData={(patch) => {
                     setSpaceData((prev) => (prev ? { ...prev, ...patch } : prev));
                   }}
-                  isActive={active}
-                  openSession={props.openSession}
                 />
               ) : null}
             </div>
@@ -1705,9 +1726,40 @@ export function FieldSpacePage(props: FieldSpacePageProps): ReactElement {
           title="提出成果需求"
           width={780}
           idPrefix="field-commission"
-          emptyHint="本现场还没有绑定会话：这次只保存需求记录，不会投递；可在下方绑定现有会话或新建会话。"
+          emptyHint="暂未绑定会话，本次只保存需求记录。"
         />
       ) : null}
+
+      <SfDialog
+        open={goalDialogOpen && dataReady}
+        title="现场目标"
+        subtitle={currentProject?.name}
+        layoutKind="reader"
+        width={680}
+        panelClassName="sf-field-dialog-panel"
+        onClose={() => setGoalDialogOpen(false)}
+        footer={
+          <>
+            <SfButton size="sm" variant="ghost" onClick={() => setGoalDialogOpen(false)}>
+              关闭
+            </SfButton>
+            <SfButton
+              size="sm"
+              variant="secondary"
+              onClick={() => {
+                setGoalDialogOpen(false);
+                actions.guardedPatchLocal({ sceneTab: "settings", settingsAnchor: "goal", goalDraft: goalText });
+              }}
+            >
+              去编辑目标
+            </SfButton>
+          </>
+        }
+      >
+        <div className="sf-field-goal-dialog-text" data-testid="field-goal-dialog-content">
+          {goalText.trim() || "尚未填写目标。"}
+        </div>
+      </SfDialog>
 
       {quickSessionOpen && dataReady ? (
         <QuickSessionDialog

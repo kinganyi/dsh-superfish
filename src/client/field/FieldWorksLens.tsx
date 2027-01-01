@@ -69,7 +69,6 @@ interface WorkCardProps {
   readonly project: FieldProject;
   readonly outcome: N1OutcomeItem;
   readonly w3: W3OutcomeVersions | null;
-  readonly index: number;
   readonly registry: FieldArtifactRegistry;
   readonly actions: FieldSpaceActions;
   readonly isActive: boolean;
@@ -78,7 +77,7 @@ interface WorkCardProps {
 }
 
 function FieldWorkCard(props: WorkCardProps): ReactElement {
-  const { project, outcome, w3, index, registry, actions, isActive } = props;
+  const { project, outcome, w3, registry, actions, isActive } = props;
   const coverId = defaultVersionId(outcome, w3);
   const cover = outcome.versions.find((v) => v.id === coverId) ?? null;
   const coverIndex = cover ? outcome.versions.findIndex((v) => v.id === cover.id) : 0;
@@ -96,7 +95,6 @@ function FieldWorkCard(props: WorkCardProps): ReactElement {
       className="sf-field-work"
       data-work-id={outcome.id}
       data-outcome-id={outcome.id}
-      style={{ marginTop: index % 2 === 1 ? 20 : 0 }}
     >
       <div className={`sf-field-work-mat${imageUrl ? "" : " is-paper"}`} aria-hidden="true">
         {imageUrl ? (
@@ -201,21 +199,23 @@ export function FieldWorksLens(props: FieldWorksLensProps): ReactElement {
 
   return (
     <section aria-label="本现场全部作品" data-allworks-space={project.id}>
-      <div className="sf-field-gallery-head">
-        <div className="sf-field-lib-title-row">
-          <h2 className="sf-field-gallery-title">本现场全部作品</h2>
-          <span className="sf-field-gallery-sub">
-            {outcomes.length} 件成果 · 全部诞生自「{project.name}」
-          </span>
-        </div>
-        <span className="sf-field-gallery-sub">只陈列本现场成果，不含参考资料</span>
+      <div className="sf-field-gallery-bar">
+        <span className="sf-field-gallery-sub">共 {outcomes.length} 件成果</span>
+        <button
+          type="button"
+          id="field-to-library"
+          className="sf-field-more-btn"
+          onClick={() => props.onGoWorks?.()}
+        >
+          去作品库 →
+        </button>
       </div>
 
       {outcomes.length === 0 ? (
         <div className="sf-field-empty-card">
           <span className="sf-field-art-icon">{kindIcon("file")}</span>
           <strong>这个现场还没有成果</strong>
-          <span>到「正在推进」提出第一条成果需求，伙伴交付后会在这里装裱成画面的。</span>
+          <span>去「正在推进」提出成果需求，交付后会收在这里。</span>
           <SfButton
             size="sm"
             variant="secondary"
@@ -226,13 +226,12 @@ export function FieldWorksLens(props: FieldWorksLensProps): ReactElement {
         </div>
       ) : (
         <div className="sf-field-gallery">
-          {outcomes.map((outcome, index) => (
+          {outcomes.map((outcome) => (
             <FieldWorkCard
               key={outcome.id}
               project={project}
               outcome={outcome}
               w3={findW3Outcome(artifacts, outcome.id)}
-              index={index}
               registry={registry}
               actions={actions}
               isActive={isActive}
@@ -245,17 +244,6 @@ export function FieldWorksLens(props: FieldWorksLensProps): ReactElement {
           ))}
         </div>
       )}
-
-      <div className="sf-field-gallery-foot">
-        <button
-          type="button"
-          id="field-to-library"
-          className="sf-field-more-btn"
-          onClick={() => props.onGoWorks?.()}
-        >
-          去作品库看全部现场的作品 →
-        </button>
-      </div>
 
       <InspectionPanel
         open={originOutcome !== null}

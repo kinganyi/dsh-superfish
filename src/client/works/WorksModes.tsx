@@ -34,6 +34,7 @@ import {
   SfRefreshIcon,
 } from '../components/ui/icons.ts';
 import { SfMediaLoading } from '../components/SfMediaLoading.tsx';
+import { SfDialog } from '../components/ui/SfDialog.tsx';
 import { WorksButton, ICON_PROPS, ICON_STYLE } from './worksUi.tsx';
 import {
   formatBytes,
@@ -1149,11 +1150,12 @@ export function OfficeBody(props: { readonly view: WorkOfficePresentation }): Re
 
 export function PdfBody(props: { readonly view: WorkPdfPresentation }): ReactElement {
   const { view } = props;
-  const [expanded, setExpanded] = useState(false);
+  const [previewOpen, setPreviewOpen] = useState(false);
   useEffect(() => {
-    setExpanded(false);
+    setPreviewOpen(false);
   }, [view.url]);
   const pages = view.pageCount !== null ? `共 ${view.pageCount} 页` : '页数未知';
+  const canPreview = Boolean(view.url && view.sameOrigin);
   return (
     <div className="sfw-stage-body">
       <div className="sfw-pdf-card">
@@ -1181,36 +1183,61 @@ export function PdfBody(props: { readonly view: WorkPdfPresentation }): ReactEle
               <span className="sfw-btn-label">在新窗口打开 PDF</span>
             </a>
           ) : null}
-          {view.url && view.sameOrigin ? (
+          {canPreview ? (
             <WorksButton
               variant="secondary"
               icon={<SfFileIcon {...ICON_PROPS} />}
-              onClick={() => setExpanded((value) => !value)}
+              onClick={() => setPreviewOpen((value) => !value)}
               testId="sfw-pdf-toggle"
             >
-              {expanded ? '收起同源预览' : '展开同源预览'}
+              {previewOpen ? '关闭预览' : '预览 PDF'}
             </WorksButton>
           ) : null}
         </div>
         {!view.url ? (
           <div className="sfw-missing" data-testid="sfw-pdf-missing">
-            当前版本没有提供 PDF 文件地址，无法打开预览。
+            当前版本没有 PDF 文件地址，无法预览。
           </div>
         ) : null}
         {view.url && !view.sameOrigin ? (
           <p className="sfw-meta-muted" data-testid="sfw-pdf-external-note">
-            外部地址不内嵌预览，请在浏览器新窗口打开。
+            外部地址不内嵌预览，请在新窗口打开。
           </p>
         ) : null}
-        {expanded && view.url && view.sameOrigin ? (
+      </div>
+      {previewOpen && view.url && view.sameOrigin ? (
+        <SfDialog
+          open
+          modal={false}
+          layoutKind="workspace"
+          width={1060}
+          panelStyle={{ height: 'min(780px, 82vh)' }}
+          title={view.docTitle || view.title || 'PDF 预览'}
+          subtitle={pages}
+          onClose={() => setPreviewOpen(false)}
+          className="sfw-dialog-scope"
+          panelClassName="sfw-pdf-dialog"
+          data-testid="sfw-pdf-dialog"
+          actions={
+            <a
+              className="sfw-btn sfw-btn-secondary sfw-btn-sm"
+              href={view.url}
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              <SfExternalLinkIcon {...ICON_PROPS} />
+              <span className="sfw-btn-label">新窗口打开</span>
+            </a>
+          }
+        >
           <iframe
             className="sfw-pdf-frame"
             title="PDF 预览"
             src={view.url}
             data-testid="sfw-pdf-frame"
           />
-        ) : null}
-      </div>
+        </SfDialog>
+      ) : null}
     </div>
   );
 }

@@ -33,19 +33,18 @@ export const PROJECT_INTAKE_CSS = `
 .sf-pi-lead { color: var(--sfpi-muted); }
 .sf-pi-muted { color: var(--sfpi-muted); }
 .sf-pi-note { color: var(--sfpi-muted); }
-.sf-pi-stages { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-.sf-pi-stage {
-  display: inline-flex; align-items: center; gap: 6px; min-height: 30px; padding: 4px 12px;
-  border: 1px solid var(--sfpi-line); border-radius: 999px; background: var(--sfpi-layer);
-  color: var(--sfpi-muted); font-size: 15px; line-height: 22px; white-space: nowrap;
+.sf-pi-picker-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; min-width: 0; }
+.sf-pi-selected-box {
+  display: flex; flex-direction: column; gap: 8px; min-width: 0; padding: 12px;
+  border: 1px solid var(--sfpi-brand); border-radius: 10px; background: var(--sfpi-soft);
 }
-.sf-pi-stage[data-state="running"] { border-color: var(--sfpi-brand); color: var(--sfpi-ink); background: var(--sfpi-soft); font-weight: 600; }
-.sf-pi-stage[data-state="done"] { border-color: var(--sfpi-brand); color: var(--sfpi-ink); }
-.sf-pi-stage[data-state="failed"] { border-color: var(--sfpi-error); color: var(--sfpi-error); }
-.sf-pi-stage-num {
-  display: inline-flex; align-items: center; justify-content: center; width: 20px; height: 20px;
-  border-radius: 999px; background: var(--sfpi-soft); color: var(--sfpi-ink); font-size: 15px; font-weight: 600;
-}
+.sf-pi-selected-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
+.sf-pi-directory-title { font-size: 16px; line-height: 24px; font-weight: 650; color: var(--sfpi-ink); overflow-wrap: anywhere; }
+.sf-pi-details { border-top: 1px solid var(--sfpi-line); padding-top: 8px; font-size: 15px; line-height: 22px; }
+.sf-pi-details summary { cursor: pointer; font-size: 15px; line-height: 22px; font-weight: 600; color: var(--sfpi-ink); }
+.sf-pi-divider-label { display: flex; align-items: center; gap: 10px; color: var(--sfpi-muted); font-size: 15px; line-height: 22px; }
+.sf-pi-loading-block { padding: 8px 0; }
+.sf-pi-root .sf-select-trigger { font-size: 15px; line-height: 22px; }
 .sf-pi-section {
   display: flex; flex-direction: column; gap: 12px; min-width: 0; padding: 16px;
   border: 1px solid var(--sfpi-line); border-radius: 12px; background: var(--sfpi-layer);
@@ -53,6 +52,7 @@ export const PROJECT_INTAKE_CSS = `
 .sf-pi-section-soft { background: var(--sfpi-soft); }
 .sf-pi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; min-width: 0; }
 .sf-pi-choice-list { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.sf-pi-session-list { margin: 8px 0 0; padding-left: 20px; display: flex; flex-direction: column; gap: 4px; }
 .sf-pi-choice {
   display: flex; align-items: flex-start; gap: 10px; min-width: 0; padding: 10px 12px;
   border: 1px solid var(--sfpi-line); border-radius: 10px; background: var(--sfpi-layer); cursor: pointer;

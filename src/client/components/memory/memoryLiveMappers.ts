@@ -9,8 +9,6 @@ import type {
   BrokenLinkDto,
   CorpusGroupDto,
   CorpusSearchDto,
-  DecisionProposalDto,
-  EvolutionInboxDto,
   GraphEdgeDto,
   GraphNodeDto,
   KnowledgeGraphDto,
@@ -33,8 +31,7 @@ import type {
   GraphSide,
   KnowledgeDoc,
   MemoryItem,
-  MemoryProposal,
-  VaultFolder,
+  VaultFolderNode,
 } from "./types.ts";
 
 const KIND_SHORT: Readonly<Record<string, string>> = {
@@ -61,21 +58,9 @@ export function memoryKindLabel(kind: string | undefined): string {
   return MEMORY_KIND_LONG_ZH[kind] ?? KIND_SHORT[kind] ?? kind;
 }
 
-export function memoryCategorySlug(label: string): string {
-  if (label === "全部") return "all";
-  for (const [kind, zh] of Object.entries(MEMORY_KIND_LONG_ZH)) {
-    if (zh === label) return kind;
-  }
-  for (const [kind, zh] of Object.entries(KIND_SHORT)) {
-    if (zh === label) return kind;
-  }
-  const ascii = label.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
-  return ascii || "other";
-}
-
-export function catalogKindSlug(kind: string): string {
-  const label = memoryKindLabel(kind);
-  return memoryCategorySlug(label);
+export function memoryScopeLabel(scopeKind: string | undefined): string {
+  if (!scopeKind) return "记忆范围";
+  return SCOPE_LABEL[scopeKind] ?? scopeKind;
 }
 
 /** ISO timestamp → short readable label. Returns "" for missing/invalid input. */
@@ -146,93 +131,6 @@ export function mapMemoryList(list: readonly MemoryEntryDto[] | null | undefined
   return (list ?? []).map(mapMemoryDto);
 }
 
-/* ----------------------------- proposals ------------------------------ */
-
-function proposalSnapshotBase(dto: DecisionProposalDto): {
-  id: string;
-  title: string;
-  summary: string;
-  kindLabel: string;
-} {
-  const title = (dto.storyCard?.proposedTitle ?? dto.title ?? "").trim() || "待确认的记忆";
-  const summary = (dto.storyCard?.proposedBody ?? dto.body ?? "").trim();
-  return { id: dto.proposalId, title, summary, kindLabel: memoryKindLabel(dto.kind) };
-}
-
-export function mapProposalDto(dto: DecisionProposalDto, bucket: "ready" | "brewing"): MemoryProposal {
-  const { id, title, summary, kindLabel } = proposalSnapshotBase(dto);
-  const snoozed = dto.preflight?.snoozed === true;
-  const status = bucket === "ready" ? "pending" : "deferred";
-  const linkedFunction = dto.storyCard?.provenanceKind === "function";
-  return {
-    id,
-    title,
-    summary,
-    kind: dto.kind,
-    proposedBy: dto.proposedBy,
-    // `/evolution/inbox` only reads mem_admissions (all memory admission proposals);
-    // provenanceKind === "function" merely marks a linked function, never a non-memory proposal.
-    // Compact queue meta only: the section title already says these are proposals to confirm.
-    sourceLabel: `${kindLabel}${linkedFunction ? " · 关联职能" : ""}${dto.scopeId ? ` · ${dto.scopeId}` : ""}`,
-    evidenceQuotes: [],
-    status,
-    edited: false,
-    snoozed,
-    blockingReason: dto.preflight?.blockingReason ?? undefined,
-    linkedFunction,
-  };
-}
-
-export interface ProposalBuckets {
-  readonly pending: readonly MemoryProposal[];
-  readonly deferred: readonly MemoryProposal[];
-}
-
-export function mapInbox(dto: EvolutionInboxDto | null | undefined): ProposalBuckets {
-  const ready = (dto?.ready ?? []).map((p) => mapProposalDto(p, "ready"));
-  const brewing = (dto?.brewing ?? []).map((p) => mapProposalDto(p, "brewing"));
-  return { pending: ready, deferred: brewing };
-}
-
-export function extractAdmissionEvidence(dto: ProvenanceGraphDto | null | undefined): { quotes: string[]; count: number } {
-  const edges = [...(dto?.hop1 ?? []), ...(dto?.hop2 ?? [])];
-  const seen = new Set<string>();
-  const quotes: string[] = [];
-  for (const edge of edges) {
-    const node = edge.node;
-    if (!node) continue;
-    const isCorpus = node.kind === "corpus_segment";
-    if (!isCorpus) continue;
-    const key = node.id ?? node.excerpt ?? "";
-    if (seen.has(key)) continue;
-    seen.add(key);
-    const text = (node.excerpt ?? "").trim();
-    if (!text) continue;
-    const stamp = formatDateTime(node.timestamp);
-    quotes.push(stamp ? `「${text}」（${stamp}）` : `「${text}」`);
-  }
-  return { quotes, count: seen.size || quotes.length };
-}
-
-/**
- * Default card face excerpt for a proposal. `/evolution/inbox` `summary` is the FULL proposed
- * body; the compact queue must never dump that body into the list. Truncation is display-only —
- * editing, expanding and adopting always use the complete `summary`.
- */
-export function proposalExcerpt(text: string, maxChars = 84): string {
-  const clean = text.replace(/\s+/g, " ").trim();
-  const chars = Array.from(clean);
-  if (chars.length <= maxChars) return clean;
-  const head = chars.slice(0, maxChars).join("");
-  let cut = -1;
-  for (const mark of ["。", "；", "！", "？", "”", ".", ";", "!", "?"]) {
-    const idx = head.lastIndexOf(mark);
-    if (idx > cut) cut = idx;
-  }
-  if (cut >= Math.floor(maxChars * 0.55)) return `${head.slice(0, cut + 1)}…`;
-  return `${head}…`;
-}
-
 /* ------------------------- memory source context ---------------------- */
 
 function toSnippet(raw: unknown, fallbackText = ""): ContextSnippet | null {
@@ -258,77 +156,6 @@ function snippetList(value: unknown): ContextSnippet[] {
     .map((entry) => toSnippet(entry))
     .filter((s): s is ContextSnippet => s !== null)
     .slice(0, 2);
-}
-
-export interface MemoryContextView {
-  readonly quotes: readonly ContextSnippet[];
-  readonly before: readonly ContextSnippet[];
-  readonly after: readonly ContextSnippet[];
-  readonly sessionName: string;
-  readonly sessionId: string;
-  readonly host: string;
-  readonly originLabel: string;
-}
-
-export function mapMemoryProvenance(dto: ProvenanceGraphDto | null | undefined): MemoryContextView {
-  const root = dto?.root;
-  const hop1 = dto?.hop1 ?? [];
-  const quotes: ContextSnippet[] = [];
-  let before: ContextSnippet[] = [];
-  let after: ContextSnippet[] = [];
-  let sessionName = "";
-  let sessionId = "";
-  let host = "";
-  const seen = new Set<string>();
-  // A memory version inherits the predecessor's real sourceRefs (origin label + source_ref_edges
-  // come straight from `sourceRefs_json` on the new row), so its corpus_segment provenance nodes
-  // are direct hop1 edges. Do not depend on hop2 / supersedes hop-count tricks for edited memories.
-  for (const edge of hop1) {
-    const node = edge.node;
-    if (!node) continue;
-    if (node.kind !== "corpus_segment") continue;
-    const key = node.id ?? node.excerpt ?? "";
-    if (seen.has(key)) continue;
-    seen.add(key);
-    const meta = (node.meta ?? {}) as Record<string, unknown>;
-    const text = (typeof meta.fullText === "string" && meta.fullText.trim()) || (node.excerpt ?? "").trim();
-    if (text) {
-      quotes.push({
-        speaker: typeof meta.role === "string" ? corpusRoleLabel(meta.role) : "当时的原话",
-        time: formatDateTime(node.timestamp ?? (typeof meta.occurredAt === "string" ? meta.occurredAt : "")),
-        text,
-      });
-    }
-    if (!before.length) before = snippetList(meta.contextBefore);
-    if (!after.length) after = snippetList(meta.contextAfter);
-    if (!sessionName) {
-      sessionName = typeof meta.title === "string" ? meta.title : "";
-      sessionId = typeof meta.sessionId === "string" ? meta.sessionId : "";
-      host = typeof meta.host === "string" ? meta.host : "";
-    }
-  }
-  // The real backend memory node meta only carries { scope, kind, aiVisible } (no sourceRefs).
-  // Derive the count from the real direct hop1 `source_ref` edges instead of fabricating a
-  // root.meta.sourceRefs field, so contextData.originLabel is truthful on real data too.
-  const directSourceRefCount = hop1.reduce(
-    (count, edge) => count + (edge.rel === "source_ref" && edge.node ? 1 : 0),
-    0,
-  );
-  const labelParts: string[] = [`来源引用 ${directSourceRefCount} 条`];
-  if (quotes.length > 0) {
-    labelParts.push(`来自「${sessionName || root?.title || "来源记录"}」`);
-  } else {
-    labelParts.push("未检索到逐字原话记录");
-  }
-  return {
-    quotes,
-    before,
-    after,
-    sessionName: sessionName || "来源会话",
-    sessionId,
-    host,
-    originLabel: labelParts.join(" · "),
-  };
 }
 
 /* -------------------------------- vault ------------------------------- */
@@ -414,15 +241,191 @@ export function applyReaderItemToDoc(doc: KnowledgeDoc, item: ReaderItemDto): Kn
   };
 }
 
-export function deriveFolders(docs: readonly KnowledgeDoc[]): VaultFolder[] {
-  const map = new Map<string, VaultFolder>();
-  const ensure = (dir: string): void => {
-    const id = folderIdFromDir(dir);
-    if (!map.has(id)) map.set(id, { id, name: dir === "" ? "根目录" : dir, path: dir });
+const ZH_COLLATOR = new Intl.Collator("zh-Hans-CN", { numeric: true });
+
+/**
+ * Multi-level directory tree over `relPath` (ported from 2.X `MemoryVaultPage.tsx`):
+ * every intermediate ancestor directory is materialized even when it holds no direct file,
+ * and each folder node's `name` is ONLY its own last segment (never the whole `a/b/c` path).
+ */
+export function buildVaultTree(docs: readonly KnowledgeDoc[]): VaultFolderNode {
+  const root: VaultFolderNode = { path: "", name: "全部文档", folders: [], docs: [], totalDocs: 0 };
+  const folderMap = new Map<string, VaultFolderNode>([["", root]]);
+
+  const getOrCreateFolder = (dirPath: string): VaultFolderNode => {
+    const existing = folderMap.get(dirPath);
+    if (existing) return existing;
+    const parts = dirPath.split("/");
+    const name = parts[parts.length - 1] ?? dirPath;
+    const parentPath = parts.slice(0, -1).join("/");
+    const parent = getOrCreateFolder(parentPath);
+    const created: VaultFolderNode = { path: dirPath, name, folders: [], docs: [], totalDocs: 0 };
+    parent.folders.push(created);
+    folderMap.set(dirPath, created);
+    return created;
   };
-  for (const doc of docs) ensure(dirnameOfRelPath(doc.relPath ?? doc.sourceLink ?? ""));
-  ensure("");
-  return Array.from(map.values()).sort((a, b) => a.path.localeCompare(b.path));
+
+  for (const doc of docs) {
+    const cleanRel = (doc.relPath ?? doc.sourceLink ?? "").replace(/\\/g, "/").replace(/^\/+/, "");
+    const parts = cleanRel.split("/").filter(Boolean);
+    const dirPath = parts.length > 1 ? parts.slice(0, -1).join("/") : "";
+    getOrCreateFolder(dirPath).docs.push(doc);
+  }
+
+  const sortAndCount = (node: VaultFolderNode): number => {
+    node.folders.sort((a, b) => ZH_COLLATOR.compare(a.name, b.name));
+    node.docs.sort((a, b) => ZH_COLLATOR.compare(a.title, b.title));
+    let count = node.docs.length;
+    for (const child of node.folders) {
+      count += sortAndCount(child);
+    }
+    node.totalDocs = count;
+    return count;
+  };
+  sortAndCount(root);
+  return root;
+}
+
+/** Every ancestor folder of one document, top-down (`a`, `a/b`, `a/b/c`). */
+export function ancestorFolderPaths(relPath: string): string[] {
+  const parts = (relPath ?? "")
+    .replace(/\\/g, "/")
+    .replace(/^\/+/, "")
+    .split("/")
+    .filter(Boolean);
+  const res: string[] = [];
+  for (let i = 0; i < parts.length - 1; i += 1) {
+    res.push(parts.slice(0, i + 1).join("/"));
+  }
+  return res;
+}
+
+/** Flatten all non-root folder nodes (used to keep the flat `folders` summary field accurate). */
+export function flattenVaultFolders(root: VaultFolderNode): Array<{ id: string; name: string; path: string }> {
+  const out: Array<{ id: string; name: string; path: string }> = [];
+  const walk = (node: VaultFolderNode): void => {
+    for (const child of node.folders) {
+      out.push({ id: folderIdFromDir(child.path), name: child.name, path: child.path });
+      walk(child);
+    }
+  };
+  walk(root);
+  return out;
+}
+
+export interface VaultTreeFilterResult {
+  readonly tree: VaultFolderNode;
+  readonly totalDocs: number;
+  /** Folder paths present in the filtered tree — every one is an ancestor chain of a real match. */
+  readonly expandedFolderPaths: string[];
+}
+
+/** Recursively keep folders that contain matching descendants (or own matching docs). */
+export function filterVaultTree(root: VaultFolderNode, query: string): VaultTreeFilterResult {
+  const q = query.trim().toLowerCase();
+  const collectPaths = (node: VaultFolderNode, into: string[]): void => {
+    if (node.path) into.push(node.path);
+    for (const child of node.folders) collectPaths(child, into);
+  };
+  if (!q) {
+    const expandedFolderPaths: string[] = [];
+    collectPaths(root, expandedFolderPaths);
+    return { tree: root, totalDocs: root.totalDocs, expandedFolderPaths };
+  }
+  const visit = (node: VaultFolderNode): VaultFolderNode | null => {
+    const docs = node.docs.filter((d) => {
+      const hay = `${d.title} ${d.relPath ?? d.sourceLink ?? ""}`.toLowerCase();
+      return hay.includes(q);
+    });
+    const folders: VaultFolderNode[] = [];
+    for (const child of node.folders) {
+      const filtered = visit(child);
+      if (filtered) folders.push(filtered);
+    }
+    const totalDocs = docs.length + folders.reduce((sum, f) => sum + f.totalDocs, 0);
+    if (node.path !== "" && totalDocs === 0) return null;
+    return { path: node.path, name: node.name, folders, docs, totalDocs };
+  };
+  const tree = visit(root) ?? { path: root.path, name: root.name, folders: [], docs: [], totalDocs: 0 };
+  const expandedFolderPaths: string[] = [];
+  collectPaths(tree, expandedFolderPaths);
+  return { tree, totalDocs: tree.totalDocs, expandedFolderPaths };
+}
+
+/* ------------------------- Markdown reading aids ---------------------- */
+
+export interface FrontmatterField {
+  readonly key: string;
+  readonly value: string;
+}
+
+/** Extract leading `--- ... ---` frontmatter into tidy key/value rows and return body without it. */
+export function parseFrontmatterBlock(raw: string): { fields: FrontmatterField[]; body: string } {
+  const norm = (raw ?? "").replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
+  const match = /^---[ \t]*\n([\s\S]*?)\n---[ \t]*(?:\n|$)/.exec(norm);
+  if (!match) return { fields: [], body: norm };
+  let rows: FrontmatterField[] = [];
+  let lastKey = "";
+  let lastKeyStart = -1;
+  for (const line of (match[1] ?? "").split("\n")) {
+    const kv = /^\s*([A-Za-z0-9_\-一-龥]+)\s*:\s*(.*)$/.exec(line);
+    if (kv) {
+      lastKey = kv[1] ?? "";
+      let value = (kv[2] ?? "").trim().replace(/^(['"])([\s\S]*)\1$/, "$2");
+      if (value.length > 160) value = `${value.slice(0, 160)}…`;
+      lastKeyStart = rows.length;
+      if (rows.length >= 12) continue;
+      rows.push({ key: lastKey, value });
+      continue;
+    }
+    const listItem = /^\s+-\s+(.+)$/.exec(line);
+    if (listItem && lastKey && lastKeyStart >= 0 && lastKeyStart < rows.length) {
+      const item = (listItem[1] ?? "").trim().replace(/^(['"])|(['"])$/g, "");
+      if (item) {
+        const prev = rows[lastKeyStart]!;
+        const nextValue = prev.value ? `${prev.value}、${item}` : item;
+        rows[lastKeyStart] = {
+          key: prev.key,
+          value: nextValue.length > 160 ? `${nextValue.slice(0, 160)}…` : nextValue,
+        };
+      }
+    }
+  }
+  rows = rows.filter((f) => f.value.trim() !== "");
+  return { fields: rows, body: norm.slice(match[0].length) };
+}
+
+/**
+ * Render `[[target]]` / `[[target|label]]` as clean inline chips (`<code>` pill in the reader)
+ * outside code fences and inline code spans. Using a chip rather than a relative `<a href>`
+ * prevents a wikilink click from navigating the host webview away from SuperFish.
+ */
+export function formatWikilinksForReader(markdown: string): string {
+  const lines = (markdown ?? "").replace(/\r\n?/g, "\n").split("\n");
+  let inFence = false;
+  return lines
+    .map((line) => {
+      if (/^\s*(```|~~~)/.test(line)) {
+        inFence = !inFence;
+        return line;
+      }
+      if (inFence) return line;
+      return line
+        .split(/(`[^`\n]*`)/g)
+        .map((part, idx) => {
+          if (idx % 2 === 1) return part;
+          return part.replace(
+            /\[\[([^\]\n|]+)(?:\|([^\]\n]+))?\]\]/g,
+            (_all, rawTarget: string, rawLabel: string | undefined) => {
+              const label = (rawLabel ?? rawTarget).trim() || rawTarget.trim();
+              const safeLabel = label.replace(/`/g, "'").trim();
+              return safeLabel ? `\`${safeLabel}\`` : "";
+            },
+          );
+        })
+        .join("");
+    })
+    .join("\n");
 }
 
 export function mapVersionItem(item: VaultVersionItemDto, currentVersion: number): DocVersionEntry {

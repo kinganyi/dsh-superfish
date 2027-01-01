@@ -12,14 +12,12 @@ import { getLibraryStore } from "../library-core/store.ts";
 import { useLibraryCoreState } from "../library-core/react.ts";
 import { categories, isSessionNote, matchesLibraryItem, stateCounts, stateLabels } from "../library-core/view.ts";
 import { getActiveHostDraftWriter } from "../forward/hostDraftWriter.ts";
-import type { SidebarRailStore } from "./store-types.ts";
-import type { SidebarRailState } from "./state.ts";
+import type { PaneProps, SidebarRailState } from "./state.ts";
+import { isRailUiStorageFromCurrentPage, patchRailUiProject, readRailUiLastView, readRailUiProject, type RailUiMaterialsStatus } from "./ui-memory.ts";
 import { LibraryManagerModal } from "../library-core/LibraryManagerModal.tsx";
 import { buildMaterialsGuidePrompt } from "./materialsGuide.ts";
 
-export interface MaterialsPaneProps {
-  store: SidebarRailStore;
-  state: SidebarRailState;
+export interface MaterialsPaneProps extends PaneProps {
   /** True while the rail shows another session than the main window's current chat (viewing-other banner). */
   viewingOther?: boolean;
 }
@@ -104,11 +102,51 @@ function GroupHeader({ label, count, accentDot }: { label: string; count: number
   );
 }
 
-export function MaterialsPane({ state, viewingOther }: MaterialsPaneProps) {
+interface ProjectMaterialsFilter {
+  status: StatusFilter;
+  kind: LibraryKind | "all";
+}
+
+/** Live per-store per-project filter cache: survives tab switches and sidebar close/reopen on the same rail store. */
+const liveProjectFilters = new WeakMap<object, Map<string, ProjectMaterialsFilter>>();
+
+function toKindFilter(raw: string | undefined): LibraryKind | "all" {
+  return raw && (raw === "all" || (KINDS as readonly string[]).includes(raw)) ? (raw as LibraryKind | "all") : "all";
+}
+
+function rememberLiveProjectFilter(store: object, projectId: string | null, filter: ProjectMaterialsFilter): void {
+  if (!projectId) return;
+  let map = liveProjectFilters.get(store);
+  if (!map) { map = new Map(); liveProjectFilters.set(store, map); }
+  map.set(projectId, filter);
+}
+
+function readInitialProjectFilter(store: object, projectId: string | null): ProjectMaterialsFilter {
+  if (!projectId) {
+    const last = readRailUiLastView();
+    return {
+      status: last.materialsStatus ?? DEFAULT_MATERIALS_STATUS_FILTER,
+      kind: toKindFilter(last.materialsKind),
+    };
+  }
+  const live = liveProjectFilters.get(store)?.get(projectId);
+  if (live) return live;
+  // Fresh page load / refresh hydrates from persisted project memory; a brand-new store in the same
+  // live page starts from project defaults (materials filters belong to their project and live store).
+  const saved = isRailUiStorageFromCurrentPage() ? undefined : readRailUiProject(projectId)?.materials;
+  const initial: ProjectMaterialsFilter = {
+    status: saved?.status ?? DEFAULT_MATERIALS_STATUS_FILTER,
+    kind: toKindFilter(saved?.kind),
+  };
+  rememberLiveProjectFilter(store, projectId, initial);
+  return initial;
+}
+
+export function MaterialsPane({ store, state, viewingOther }: MaterialsPaneProps) {
   const projectId = state.context?.projectId ?? null;
   const libState = useLibraryCoreState(projectId);
-  const [statusFilter, setStatusFilter] = useState<StatusFilter>(DEFAULT_MATERIALS_STATUS_FILTER);
-  const [kind, setKind] = useState<LibraryKind | "all">("all");
+  const [statusFilter, setStatusFilterState] = useState<StatusFilter>(() => readInitialProjectFilter(store, projectId).status);
+  const [kind, setKindState] = useState<LibraryKind | "all">(() => readInitialProjectFilter(store, projectId).kind);
   const [query, setQuery] = useState("");
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [hideContent, setHideContent] = useState<boolean>(() => readHidden());
@@ -153,6 +191,18 @@ export function MaterialsPane({ state, viewingOther }: MaterialsPaneProps) {
   const otherItems = useMemo(() => ordered.filter(item => item.state !== "pending"), [ordered]);
   const activeMatFilterCount = (statusFilter !== "all" ? 1 : 0) + (kind !== "all" ? 1 : 0);
   const defaultFilterOnly = statusFilter === DEFAULT_MATERIALS_STATUS_FILTER && kind === "all" && query.trim().length === 0;
+
+  function setStatusFilter(next: StatusFilter): void {
+    setStatusFilterState(next);
+    rememberLiveProjectFilter(store, projectId, { status: next, kind });
+    patchRailUiProject(projectId, { materials: { status: next as RailUiMaterialsStatus } });
+  }
+
+  function setKind(next: LibraryKind | "all"): void {
+    setKindState(next);
+    rememberLiveProjectFilter(store, projectId, { status: statusFilter, kind: next });
+    patchRailUiProject(projectId, { materials: { kind: next } });
+  }
 
   /** 重置恢复默认：状态在用、类别全部；搜索词是输入框内容，不随筛选重置清空。 */
   function resetFilters(): void {
@@ -503,13 +553,13 @@ function MaterialRow({ item, projectId, expanded, hideContent, libState, libStor
           {item.note && (
             <p className="sfr-muted" data-testid={`material-note-${item.id}`} style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{item.note}</p>
           )}
-          {!item.location && !item.note && <p className="sfr-muted">这条提议没有补充路径或说明，可直接在上方收录或忽略。</p>}
+          {!item.location && !item.note && <p className="sfr-muted">无路径或说明，可直接收录或忽略。</p>}
         </div>
       ))}
       {expanded && !pending && credential && <div className="sfr-card sfr-material-detail">
         {credentialShared ? (
           <p className="sfr-muted" data-testid={`material-credential-shared-${item.id}`}>
-            凭据仅显示元信息。访问范围：项目共享（本项目全体成员会话可读，无需逐个授权）。
+            凭据仅显示元信息。访问范围：项目共享，全体成员会话可用。
           </p>
         ) : (
           <>
@@ -533,7 +583,7 @@ function MaterialRow({ item, projectId, expanded, hideContent, libState, libStor
         {source?.loading && <p className="sfr-state"><SfLoading label="正在读取正文…" variant="inline" /></p>}
         {source?.error && <p className="sfr-error" role="status">正文读取失败：{source.error}</p>}
         {source && !source.loading && !source.error && <p className="sfr-preview">{source.text || item.note || "（没有正文）"}</p>}
-        {source?.truncated && <p className="sfr-muted">内容已截断，仅展示预览。</p>}
+        {source?.truncated && <p className="sfr-muted">内容已截断</p>}
         {!source && item.note && <p className="sfr-preview">{item.note}</p>}
         {item.location && <div className="sfr-actions">
           <SfButton variant="secondary" size="sm" className="sf-btn" data-testid={`material-copy-path-${item.id}`} onClick={() => void copyLocation()}>

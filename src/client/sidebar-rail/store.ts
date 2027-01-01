@@ -6,6 +6,7 @@ import type { SidebarRailStore, SidebarRailStoreOptions } from "./store-types.ts
 import { createNotesActions } from "./store-notes.ts";
 import { codeOf, createEpochKeeper, EMPTY_SNAPSHOT, messageOf, statusOf } from "./store-utils.ts";
 import { getLibraryStore } from "../library-core/store.ts";
+import { patchRailUiSession, readRailUiLastView, readRailUiSession } from "./ui-memory.ts";
 
 export function createSidebarRailStore(client: RailClient, options: SidebarRailStoreOptions = {}): SidebarRailStore {
   let state = createInitialRailState();
@@ -55,7 +56,7 @@ export function createSidebarRailStore(client: RailClient, options: SidebarRailS
       const context = state.context ? { ...state.context, pendingCount: inbox.pendingCount } : state.context;
       const previous = state.inbox?.pendingCount ?? 0;
       set({ inbox, inboxLoading: false, inboxError: null, context,
-        ...(state.viewTab !== "inbox" && inbox.pendingCount > previous ? { inboxHint: inbox.pendingCount } : {}) });
+        ...(inbox.pendingCount > previous ? { inboxHint: inbox.pendingCount } : {}) });
     } catch (error) { if (epochs.alive("inbox", t)) set({ inboxLoading: false, inboxError: messageOf(error) }); }
     void loadInboxProject();
   }
@@ -109,18 +110,34 @@ export function createSidebarRailStore(client: RailClient, options: SidebarRailS
     const trimmed = typeof next === "string" ? next.trim() : "";
     epochs.bumpSession();
     if (!trimmed) { state = createInitialRailState(); notify(); return; }
-    state = { ...createInitialRailState(), viewTab: rememberedViewTab(trimmed), sessionUid: trimmed };
+    const sessionMem = readRailUiSession(trimmed);
+    const last = readRailUiLastView();
+    const base = createInitialRailState();
+    state = {
+      ...base,
+      sessionUid: trimmed,
+      viewTab: sessionMem?.tab ?? rememberedViewTab(trimmed),
+      notes: {
+        ...base.notes,
+        scope: sessionMem?.notes?.scope ?? last.notesScope ?? base.notes.scope,
+        showDeleted: sessionMem?.notes?.showDeleted ?? last.notesShowDeleted ?? base.notes.showDeleted,
+      },
+      outcomes: {
+        ...base.outcomes,
+        filter: sessionMem?.outcomes?.filter ?? last.outcomesFilter ?? base.outcomes.filter,
+      },
+    };
     notify();
     await refreshAll(setOptions?.autoCandidate === true);
   }
 
   function setViewTab(tab: SidebarRailState["viewTab"]): void {
     rememberViewTab(state.sessionUid, tab);
-    set({ viewTab: tab, ...(tab === "inbox" ? { inboxHint: null } : {}) });
+    set({ viewTab: tab });
+    patchRailUiSession(state.sessionUid, { tab });
     if (tab === "materials" && state.context?.projectId) void getLibraryStore(state.context.projectId).ensureLoaded();
     if (tab === "outcomes" && state.outcomes.items.length === 0 && !state.outcomes.loading) void loadOutcomes();
     if (tab === "notes" && state.notes.items.length === 0 && !state.notes.loading) void notesActions.loadNotes();
-    if (tab === "inbox" && state.inbox === null && !state.inboxLoading) void loadInbox();
   }
 
   async function loadContextReceipt(): Promise<void> {
@@ -232,6 +249,7 @@ export function createSidebarRailStore(client: RailClient, options: SidebarRailS
 
   async function setOutcomeFilter(filter: RailOutcomeFilter): Promise<void> {
     set({ outcomes: { ...state.outcomes, filter } });
+    patchRailUiSession(state.sessionUid, { outcomes: { filter } });
     await loadOutcomes();
   }
 

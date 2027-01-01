@@ -2,9 +2,9 @@
  * `SfLoading` — unified loading presentation (`src/client/components/SfLoading.tsx`).
  *
  * - `block`: centered gold whale stage (floating whale + expanding water ripples + soft halo),
- *   loading label, and one optional secondary tip line. The tip label is screen-reader-only
- *   and the tip itself is a single-line, borderless, transparent full-width secondary text
- *   (never a pill or a card); the loading label stays the primary status.
+ *   loading label, and one optional secondary tip. The tip label is screen-reader-only
+ *   and the tip itself is borderless, transparent secondary text that wraps naturally
+ *   onto multiple lines so the full sentence is always visible (never a pill or a card).
  * - `inline` / `compact`: render as a `<span>` so they are safe inside `<p>`, `<span>`,
  *   table cells, and button labels. `inline` can show the tip after the label when
  *   `showTip` is explicitly `true`; `compact` never shows a tip.
@@ -13,9 +13,9 @@
  * - First mount injects styles once and asks the tip store to hydrate (`GET /loading-tips`);
  *   that request is silent on failure and the built-in tips keep working.
  * - Tips: `tip` prop wins (verbatim, for editor previews/tests); otherwise every scene —
- *   including `general` and `boot` — picks from a display pool filtered to 2–20 visible
- *   characters (`countTipVisibleChars`). Legacy stored >20 char rows are never shown; when
- *   the user list holds no displayable sentence the built-in short tips are used as fallback.
+ *   including `general` and `boot` — picks from the non-blank display pool
+ *   (`isDisplayableLoadingTip`). Stored long sentences are never filtered out by length;
+ *   only when the list holds no non-blank sentence do built-in tips serve as fallback.
  *   One tip is picked at mount and kept stable, then re-picked only when the pool no longer
  *   contains it.
  * - Optional scene enhancements (all default to legacy behavior when omitted):
@@ -32,6 +32,7 @@ import {
   pickTipFromPool,
   sceneDefaultLabel,
   sceneIllustrationUrl,
+  sceneIllustrationSize,
   sceneTipPool,
   type SfLoadingScene,
 } from "./loading-scenes.ts";
@@ -39,9 +40,9 @@ import { BUILTIN_LOADING_TIPS } from "../../shared/loading-tips.ts";
 
 /**
  * Build the pool `SfLoading` may display for a scene: scene pool merged with the
- * user's stored list (pure `sceneTipPool` semantics unchanged), then filtered to
- * displayable 2–20 visible-char sentences. If nothing displayable remains (e.g. the
- * stored custom list only holds legacy >20 char rows), use the built-in short tips.
+ * user's stored list (pure `sceneTipPool` semantics unchanged), keeping every non-blank
+ * tip (including long ones, which wrap in full). Built-in tips are only a fallback when
+ * nothing non-blank remains.
  */
 function displayTipPool(scene: SfLoadingScene, userTips: readonly string[]): readonly string[] {
   const visible = sceneTipPool(scene, userTips).filter(isDisplayableLoadingTip);
@@ -84,8 +85,8 @@ export function SfLoading(props: SfLoadingProps): ReactNode {
   const label = props.label ?? (scene !== "general" ? sceneDefaultLabel(scene) : "正在加载…");
   const tips = useLoadingTips();
   const pool = useMemo(() => displayTipPool(scene, tips), [scene, tips]);
-  // Every scene (including general/boot) picks from the already-filtered display pool,
-  // so a legacy stored long sentence can never bypass the 20-visible-char rule.
+  // Every scene (including general/boot) picks from the non-blank display pool, so a
+  // stored long sentence is rendered in full and wraps naturally rather than dropped.
   const [mountTip, setMountTip] = useState<string>(() => pickTipFromPool(pool));
   const mountTipValid = pool.includes(mountTip);
 
@@ -212,6 +213,7 @@ export function SfLoading(props: SfLoadingProps): ReactNode {
 
   const illusUrl = scene !== "general" ? sceneIllustrationUrl(scene) : null;
   if (illusUrl !== null) {
+    const illusSize = sceneIllustrationSize(scene);
     const sceneClassName = [
       "sf-loading",
       "sf-loading--scene",
@@ -234,8 +236,8 @@ export function SfLoading(props: SfLoadingProps): ReactNode {
             className="sf-loading-illus"
             src={illusUrl}
             alt=""
-            width={200}
-            height={136}
+            width={illusSize.width}
+            height={illusSize.height}
             draggable={false}
             loading="eager"
           />

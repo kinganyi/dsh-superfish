@@ -1,16 +1,18 @@
 /**
- * Shared types for the「记忆与原话」scene components.
- * Five lens labels: 记忆 / 知识库 / 语料 / 关系图谱 / 密码与凭证.
+ * Shared types for the「记忆」scene components.
+ * Four lens labels: 知识记忆 / 语料 / 关系图谱 / 密码与凭证.
  */
 import type { ThemeMode } from "../../theme.ts";
 
 export type { ThemeMode };
 
-export type MemoryLensId = "memory" | "knowledge" | "corpus" | "graph" | "credentials";
+export type MemoryLensId = "knowledge" | "corpus" | "graph" | "credentials";
 
 /** Shell deep-link target for the memory workspace (contract 17 §4.3 / §5.3). */
 export interface MemoryNavTarget {
   readonly lens: MemoryLensId;
+  readonly library?: "docs" | "memories";
+  readonly memoryId?: string;
   readonly docId?: string;
   readonly entryId?: string;
   readonly version?: number;
@@ -25,8 +27,7 @@ export interface MemoryLensTab {
 }
 
 export const MEMORY_LENS_TABS: readonly MemoryLensTab[] = Object.freeze([
-  { id: "memory", label: "记忆" },
-  { id: "knowledge", label: "知识库" },
+  { id: "knowledge", label: "知识记忆" },
   { id: "corpus", label: "语料" },
   { id: "graph", label: "关系图谱" },
   { id: "credentials", label: "密码与凭证" },
@@ -75,28 +76,6 @@ export interface MemoryItem {
   readonly sourceRefs?: readonly MemorySourceRef[];
 }
 
-export type ProposalStatus = "pending" | "accepted" | "deferred";
-
-export interface MemoryProposal {
-  readonly id: string;
-  readonly title: string;
-  readonly sourceLabel: string;
-  readonly summary: string;
-  readonly evidenceQuotes: readonly string[];
-  readonly status: ProposalStatus;
-  readonly edited: boolean;
-  readonly acceptedMemoryId?: string;
-  readonly kind?: string;
-  readonly proposedBy?: string;
-  readonly evidenceLoaded?: boolean;
-  readonly evidenceLoading?: boolean;
-  readonly evidenceError?: string;
-  readonly evidenceCount?: number;
-  readonly snoozed?: boolean;
-  readonly blockingReason?: string;
-  readonly linkedFunction?: boolean;
-}
-
 export interface DocVersionEntry {
   readonly version: number;
   readonly timeLabel: string;
@@ -136,6 +115,15 @@ export interface VaultFolder {
   readonly id: string;
   readonly name: string;
   readonly path: string;
+}
+
+/** Multi-level directory node: `name` is only this level's folder name, `path` is the full relative dir. */
+export interface VaultFolderNode {
+  readonly path: string;
+  readonly name: string;
+  readonly folders: VaultFolderNode[];
+  readonly docs: KnowledgeDoc[];
+  totalDocs: number;
 }
 
 /** Real corpus source is a host string; displayed through a friendly Chinese label. */

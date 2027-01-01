@@ -14,12 +14,10 @@ export interface ReceiptListProps {
 export function ReceiptList(props: ReceiptListProps): ReactElement {
   return (
     <div className="sfp-receipt-list" data-testid="receipt-list">
-      <p className="sfp-panel-note">
-        以下是这位伙伴最近的真实记忆注入流水；接口只覆盖记忆条目的注入记录，不含逐轮模型调用快照。
-      </p>
+      <p className="sfp-panel-note">记忆条目注入记录</p>
       {props.receipts.length === 0 ? (
         <div className="sfp-empty sfp-empty-compact" data-testid="receipts-empty">
-          还没有注入回执记录：当这位伙伴的会话读取了绑定的记忆条目后，这里会出现真实流水。
+          还没有注入记录
         </div>
       ) : (
         props.receipts.map((receipt) => (

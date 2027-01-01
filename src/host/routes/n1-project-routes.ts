@@ -99,7 +99,11 @@ function resourceOptions(sp: URLSearchParams): { includeArchived?: boolean; stat
 type Route = (service: N1ProjectFollowService, id: string, uid: string, body: Obj, sp: URLSearchParams) => unknown;
 const routes: Record<string, Route> = {
   'GET /n1/projects': s => s.listProjects(),
-  'POST /n1/projects': (s, _id, _uid, b) => s.createProject(b as { name: string; goal?: string }),
+  'POST /n1/projects': (s, _id, _uid, b) => s.createProject({
+    name: b.name as string,
+    ...(b.goal !== undefined ? { goal: b.goal as string } : {}),
+    ...(b.rootPath !== undefined ? { rootPath: b.rootPath as string | null } : {}),
+  }),
   'GET /n1/projects/:id': (s, id) => s.getProject(id),
   'PATCH /n1/projects/:id': (s, id, _, b) => s.renameProject(id, b.name as string),
   'POST /n1/projects/:id/archive': (s, id, _, b) => s.archiveProject(id, b.archived as boolean),

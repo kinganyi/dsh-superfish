@@ -235,7 +235,7 @@ export function LibraryBrowser({ projectId, projectName, itemId, initialItemId, 
     <style>{libraryStyles}</style>
     {notice && <Feedback key={notice.id} tone="ok" message={notice.message} onDismiss={() => setNotice(null)} />}
     {!editor && !!data && alert}
-    <section className="sf-library" hidden={!!editor && !!data} data-global={global} aria-label={global ? "凭据库" : "项目资料目录"}>
+    <section className="sf-library" hidden={Boolean(dialog && editor && data)} data-global={global} aria-label={global ? "凭据库" : "项目资料目录"}>
       {!data ? <div className="sfl-empty">
         {error ? <ErrorBanner inline {...error} onRetry={() => void load(itemId)} /> : <SfLoading label="正在读取…" variant="block" />}
       </div> : <div className="sfl-body" data-detail={selection.detail && !!current}>
@@ -340,13 +340,31 @@ export function LibraryBrowser({ projectId, projectName, itemId, initialItemId, 
           </div>}
       </div>}
     </section>
-    {editor && data && <div className="sfl-editor-view">
+    {editor && data && dialog && <div className="sfl-editor-view">
       <LibraryEditor mode={editor} projectId={projectId} projectName={projectName} data={data}
         busy={busy} error={alert} cancel={cancelEditor} submit={submit}
         onChromeChange={setEditorChrome} handleRef={editorHandle}
-        inlineFooter={!dialog} showBackToList={!!dialog}
-        onDiscardClose={dialog ? () => dialog.onClose() : undefined} />
+        inlineFooter={false} showBackToList
+        onDiscardClose={() => dialog.onClose()} />
     </div>}
+    {editor && data && !dialog && <SfDialog layoutKind="compose" open
+      title={editorChrome?.title ?? dialogTitleFor(editor, "凭据编辑")}
+      width={640}
+      dismissOnBackdrop={false}
+      className="mem-cred-editor-dialog-host"
+      panelClassName="mem-cred-editor-dialog"
+      onRequestClose={requestDialogClose}
+      onClose={cancelEditor}
+      footer={editorChrome?.footer}
+    >
+      <div className="sfl-editor-view">
+        <LibraryEditor mode={editor} projectId={projectId} projectName={projectName} data={data}
+          busy={busy} error={alert} cancel={cancelEditor} submit={submit}
+          onChromeChange={setEditorChrome} handleRef={editorHandle}
+          inlineFooter={false} showBackToList={false}
+          onDiscardClose={cancelEditor} />
+      </div>
+    </SfDialog>}
   </>;
 
   if (!dialog) return section;

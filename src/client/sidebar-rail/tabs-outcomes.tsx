@@ -12,8 +12,7 @@ import type { N1OutcomeItem, N1PushReceipt } from "../../shared/stage-n1-contrac
 import { buildSnapshotStreamUrl } from "./client.ts";
 import { OutcomeRequestDialog } from "./OutcomeRequestDialog.tsx";
 import type { SidebarRailStore } from "./store-types.ts";
-import type { SidebarRailState } from "./state.ts";
-import type { PaneProps } from "./tabs-inbox-materials.tsx";
+import type { PaneProps, SidebarRailState } from "./state.ts";
 
 export const DRIFT_LABEL: Record<string, string> = { current: "与原件一致", changed: "原件已被修改", missing: "原件已缺失" };
 export const VERDICT_LABEL: Record<string, string> = {
@@ -134,7 +133,7 @@ function OutcomeVersion({ version, store, state }: { version: RailOutcomeVersion
       )}
       {version.previewKind === "image" && imageFailed && (
         <div className="sfr-outcome-preview-fallback">
-          <p className="sfr-warn">预览暂不可用，可打开原文件或生成快照</p>
+          <p className="sfr-warn">预览暂不可用</p>
           <SfButton variant="secondary" size="sm" className="sf-btn" onClick={() => void store.captureSnapshot(version.deliveryId)}>生成快照</SfButton>
         </div>
       )}
@@ -165,7 +164,7 @@ function OutcomeVersion({ version, store, state }: { version: RailOutcomeVersion
       {snapshot?.loading && <p className="sfr-state"><SfLoading label="正在读取快照与批注…" variant="inline" /></p>}
       {snapshot?.notReady && (
         <div className="sfr-warn">
-          <p>快照批注服务正在初始化或该版本暂无快照，可先查看原件</p>
+          <p>暂无快照，可先查看原件</p>
           <SfButton variant="secondary" size="sm" className="sf-btn" onClick={() => void store.captureSnapshot(version.deliveryId)}>生成快照</SfButton>
         </div>
       )}

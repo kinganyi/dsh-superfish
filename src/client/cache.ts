@@ -109,8 +109,6 @@ const cacheListeners = new Map<string, Set<() => void>>();
 // Light UI position memory
 // ──────────────────────────────────────────────────────────────────────────────
 
-export type ConsoleTabMemory = import("./navigation.ts").ConsoleTabId;
-
 export type SettingsGroupMemory =
   | "models"
   | "executors"
@@ -122,16 +120,14 @@ export type SettingsGroupMemory =
 
 /**
  * The last UI coordinates the human was looking at. Kept in module scope so a
- * panel remount lands back on the same tab / settings group / project instead of
- * resetting to the first tab.
+ * panel remount lands back on the same settings group / project instead of
+ * resetting to defaults.
  */
 export const uiMemory: {
-  lastActiveTab: ConsoleTabMemory;
   lastSettingsGroup: SettingsGroupMemory;
   lastProjectKey: string;
   compact: boolean;
 } = {
-  lastActiveTab: "home",
   lastSettingsGroup: "executors",
   lastProjectKey: "",
   compact: false,

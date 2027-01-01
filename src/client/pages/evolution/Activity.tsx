@@ -1,9 +1,10 @@
 import { BusyLabel } from "../../components/BusyLabel.tsx";
 import { SfLoading } from "../../components/SfLoading.tsx";
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { fetchSuperfish, type DecisionProposalDto, type EvolutionInboxDto, type EvolutionSignalsPageDto, type HumanSignalDto } from "../../api.ts";
 import { Badge, ErrorBanner } from "../../components/Primitives.tsx";
 import { SfDialog } from "../../components/ui/SfDialog.tsx";
+import { SfTextarea } from "../../components/ui/index.ts";
 import { MEMORY_KIND_LONG_ZH, RISK_META, SIGNAL_KIND_LABELS, labelScopeShort } from "../../i18n-labels.ts";
 import { formatIso } from "../../utils/format.ts";
 import { Evidence, Glyph, QuietWater, riskTierLabel, type GlyphName } from "./Shared.tsx";
@@ -17,6 +18,9 @@ import {
 
 type ProposalKind = DecisionProposalDto["kind"];
 const kinds: ProposalKind[] = ["rule", "lesson", "procedure", "preference"];
+
+/** Panel-only surface alias; --ev-surface is defined on the .sf-evolution panel itself (opaque). */
+const DIALOG_SURFACE_VAR = { "--sf-surface": "var(--ev-surface)" } as CSSProperties;
 
 function signalKindLabel(kind: string): string {
   if (kind === "snooze") return "暂缓提醒";
@@ -50,13 +54,13 @@ export function Composer(props: {
   onSubmit: () => void;
 }): ReactNode {
   return (
-    <SfDialog layoutKind="editor" open={props.open} title="新建经验" width={600}
-      description="提交后将自动检查，通过后需你确认。"
-      panelStyle={EVOLUTION_SF_BRIDGE_VARS}
+    <SfDialog layoutKind="editor" open={props.open} title="新建经验" width={660}
+      panelClassName="sf-evolution sf-exp-compose-panel"
+      panelStyle={DIALOG_SURFACE_VAR}
       onClose={() => { if (!props.busy) props.onClose(); }}
       footer={
-        <div className="ev-row">
-          <button type="button" className="sf-btn sf-btn-ghost ev-end" disabled={props.busy}
+        <div className="sf-exp-compose-foot">
+          <button type="button" className="sf-btn sf-btn-ghost" disabled={props.busy}
             onClick={props.onClose}>取消</button>
           <button type="button" className="sf-btn sf-btn-primary"
             disabled={!props.title.trim() || !props.body.trim() || props.busy} onClick={props.onSubmit}>
@@ -64,29 +68,40 @@ export function Composer(props: {
           </button>
         </div>
       }>
-      <div className="ev-stack ev-form">
-        <strong>经验类型</strong>
-        <div className="ev-kinds" role="group" aria-label="经验类型">
-          {kinds.map(kind => (
-            <button type="button" key={kind} aria-pressed={props.kind === kind} disabled={props.busy}
-              onClick={() => props.setKind(kind)}>
-              <Glyph name={kind} size={18} />{MEMORY_KIND_LONG_ZH[kind]}
-            </button>
-          ))}
+      <div className="sf-evolution">
+        <div className="sf-exp-compose ev-form" style={EVOLUTION_SF_BRIDGE_VARS}>
+          <div className="sf-exp-compose-group">
+            <span className="sf-exp-compose-label">经验类型</span>
+            <div className="ev-kinds sf-exp-compose-kinds" role="group" aria-label="经验类型">
+              {kinds.map(kind => (
+                <button type="button" key={kind} className="sf-exp-compose-kind"
+                  aria-pressed={props.kind === kind} disabled={props.busy}
+                  onClick={() => props.setKind(kind)}>
+                  <Glyph name={kind} size={18} />{MEMORY_KIND_LONG_ZH[kind]}
+                </button>
+              ))}
+            </div>
+          </div>
+          <div className="sf-exp-compose-group">
+            <label className="sf-exp-compose-label" htmlFor="evo-new-scope">适用领域（选填）</label>
+            <input id="evo-new-scope" className="sf-input" disabled={props.busy}
+              value={props.scope} onChange={event => props.setScope(event.target.value)}
+              placeholder="不填则归入通用经验" />
+          </div>
+          <div className="sf-exp-compose-group">
+            <label className="sf-exp-compose-label" htmlFor="evo-new-title">标题</label>
+            <input id="evo-new-title" className="sf-input" required data-dialog-focus disabled={props.busy}
+              value={props.title} onChange={event => props.setTitle(event.target.value)}
+              placeholder="用一句话概括这条经验" />
+          </div>
+          <div className="sf-exp-compose-group">
+            <label className="sf-exp-compose-label" htmlFor="evo-new-body">正文</label>
+            <SfTextarea id="evo-new-body" className="sf-textarea" rows={8} maxAutoHeight={360} required disabled={props.busy}
+              value={props.body} onChange={event => props.setBody(event.target.value)}
+              placeholder="写清适用场景、判断依据与边界。" />
+          </div>
+          {props.error}
         </div>
-        <label htmlFor="evo-new-scope">适用领域 <span className="ev-muted">选填</span></label>
-        <input id="evo-new-scope" className="sf-input" disabled={props.busy}
-          value={props.scope} onChange={event => props.setScope(event.target.value)}
-          placeholder="不填则归入通用经验" />
-        <label htmlFor="evo-new-title">标题</label>
-        <input id="evo-new-title" className="sf-input" required data-dialog-focus disabled={props.busy}
-          value={props.title} onChange={event => props.setTitle(event.target.value)}
-          placeholder="用一句话概括经验" />
-        <label htmlFor="evo-new-body">正文</label>
-        <textarea id="evo-new-body" className="sf-textarea" rows={6} required disabled={props.busy}
-          value={props.body} onChange={event => props.setBody(event.target.value)}
-          placeholder="写清适用场景、判断依据与边界。" />
-        {props.error}
       </div>
     </SfDialog>
   );
@@ -114,7 +129,7 @@ export function Brewing(props: {
     <section className="ev-panel">
       <div className="ev-toolbar ev-row">
         <strong>酝酿与暂缓</strong>
-        <span className="ev-muted">每个领域最多同时展示 {props.inbox.maxReadyPerScope} 条待拍板提案。</span>
+        <span className="ev-muted">每个领域最多展示 {props.inbox.maxReadyPerScope} 条待拍板提案</span>
         {pending.length > 0 && (
           <button type="button" className="sf-chip ev-end" aria-pressed={snoozedOnly}
             data-active={snoozedOnly} onClick={() => setSnoozedOnly(!snoozedOnly)}>只看暂缓 · {pending.length}</button>
@@ -497,7 +512,7 @@ export function Signals(props: {
         </ol>
         </>
       ) : mode === "all" && items.length === 0 ? (
-        <QuietWater title="暂无反馈记录">采纳、修订、拒绝或暂缓提案后，记录会显示在这里。</QuietWater>
+        <QuietWater title="暂无反馈记录" />
       ) : mode === "all" ? (
         <QuietWater title="当前筛选暂无记录">
           {hasMore
@@ -507,7 +522,7 @@ export function Signals(props: {
       ) : current !== "all" ? (
         <QuietWater title="近期暂无该类型记录">可切换其他类型，或查看全部记录。</QuietWater>
       ) : (
-        <QuietWater title="暂无反馈记录">采纳、修订、拒绝或暂缓提案后，这里会记录相应的反馈。</QuietWater>
+        <QuietWater title="暂无反馈记录" />
       )}
       {mode === "all" && items.length > 0 && !loading && (
         <div className="ev-signal-pager">

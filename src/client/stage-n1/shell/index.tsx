@@ -41,7 +41,6 @@ import {
   pendingBadgeTitle,
   usePendingResponseSummary,
 } from "./pendingResponses.ts";
-import { pickDefaultSelfSession } from "./sessionTarget.ts";
 import {
   ALL_TABS,
   PROPOSAL_NOT_FOUND_MESSAGE,
@@ -145,14 +144,6 @@ export function StageN1Shell(props: StageN1ShellProps & { selfHome?: ReactNode }
   const [active, setActive] = useState<SoulTabId>(initialTab);
   const [visited, setVisited] = useState<ReadonlySet<SoulTabId>>(() => new Set<SoulTabId>([initialTab]));
   const [fieldNav, setFieldNav] = useState<FieldNavTarget | null>(null);
-  /**
-   * 现场 tab 内的两个真实视图：
-   *  - field：FieldSpacePage（现场空间与成果推进）；
-   *  - follow：由壳注入的 pages.ProjectPage（项目跟进 / 成果需求第三入口，真实挂载 RequirementForm）。
-   * 未注入 ProjectPage 或 projectClient 的环境（单测替身、旧装配）不出现切换条，保持原现场 DOM。
-   */
-  const [projectSurface, setProjectSurface] = useState<"field" | "follow">("field");
-  const [projectFollowVisited, setProjectFollowVisited] = useState(false);
   const [worksNav, setWorksNav] = useState<WorksNavTarget | null>(null);
   const [memoryNav, setMemoryNav] = useState<MemoryNavTarget | null>(null);
   const [partnersNav, setPartnersNav] = useState<PartnersNavState | null>(null);
@@ -322,49 +313,9 @@ export function StageN1Shell(props: StageN1ShellProps & { selfHome?: ReactNode }
     })();
   }, [props.openSession]);
 
-  /** S5 SheHomePage openSession: rejects on any failure so DailyHome never shows a fake success. */
-  const openSessionForShe = useCallback(async (id?: string): Promise<void> => {
-    const trimmed = typeof id === "string" ? id.trim() : "";
-    try {
-      if (!props.openSession) throw new Error("当前环境不支持打开会话");
-      let hostId = "";
-      const sessRes = await fetchSuperfish<readonly SessionDto[]>("/sessions");
-      const sessions = sessRes.ok && Array.isArray(sessRes.data) ? sessRes.data : null;
-      if (trimmed) {
-        const matched = sessions
-          ? (sessions.find((s) => s && s.sessionId === trimmed) ?? sessions.find((s) => s && s.sessionUid === trimmed))
-          : undefined;
-        hostId = matched && matched.sessionId && matched.sessionId.trim() ? matched.sessionId : trimmed;
-      } else {
-        if (!sessRes.ok || !sessions) throw new Error("未能读取会话列表，请从左侧会话列表打开超级肥鱼");
-        const botsRes = await fetchSuperfish<readonly { botId?: string; isFlagship?: boolean; status?: string }[]>("/bots");
-        const flagship = botsRes.ok && Array.isArray(botsRes.data)
-          ? botsRes.data.find((b) => b && b.isFlagship === true && b.status === "active")
-          : undefined;
-        const flagshipBotId = flagship?.botId;
-        if (!flagshipBotId) throw new Error("未能自动定位她的会话，请从左侧会话列表打开超级肥鱼");
-        // Never default into the newest project-bound session: pick only her unbound
-        // daily conversation, and fail honestly when none exists.
-        const picked = pickDefaultSelfSession(sessions, flagshipBotId);
-        if (!picked) throw new Error("未能自动定位她的会话，请从左侧会话列表打开超级肥鱼");
-        hostId = picked;
-      }
-      await Promise.resolve(props.openSession(hostId));
-    } catch (err) {
-      const reason = err instanceof Error && err.message ? err.message : "";
-      const message = /[一-鿿]/.test(reason) ? reason : `未能打开会话：${reason || "会话不存在或已关闭"}`;
-      // Keep the failure in the persistent alert layer (never tone="ok") and clear any notice.
-      setShellNotice(undefined);
-      setShellAlert(message);
-      throw new Error(message);
-    }
-  }, [props.openSession]);
-
   const applyNavDispatch = useCallback((dispatch: SoulNavDispatch): void => {
     const commitState = (): void => {
       if ("fieldNav" in dispatch) setFieldNav(dispatch.fieldNav ?? null);
-      // 项目深链（新建项目/成果目标/资料等）永远落回现场视图，不能停在项目页而看不见目标。
-      if ("fieldNav" in dispatch && dispatch.fieldNav) setProjectSurface("field");
       if ("worksNav" in dispatch) setWorksNav(dispatch.worksNav ?? null);
       if ("memoryNav" in dispatch) setMemoryNav(dispatch.memoryNav ?? null);
       if ("partnersNav" in dispatch) setPartnersNav(dispatch.partnersNav ?? null);
@@ -643,62 +594,7 @@ export function StageN1Shell(props: StageN1ShellProps & { selfHome?: ReactNode }
               registerLeaveGuard={registerGuardFor.project}
             />
           );
-          const ProjectPage = props.pages?.ProjectPage;
-          const projectClient = props.projectClient;
-          if (!ProjectPage || !projectClient) return <>{fieldPage}</>;
-          const surfaceButton = (selected: boolean) => ({
-            minHeight: 30,
-            padding: "3px 12px",
-            borderRadius: 999,
-            border: "1px solid var(--sf-border, currentColor)",
-            background: selected ? "var(--sf-accent-soft, var(--sf-zone-soft))" : "transparent",
-            color: selected ? "var(--sf-accent)" : "var(--sf-ink-2, currentColor)",
-            fontSize: "var(--sf-font-body, 15px)",
-            fontWeight: 600,
-            cursor: "pointer",
-          });
-          return (
-            <>
-              <style>{`.sf-shell-project-pane > .sf-field-root { flex: 1 1 0; height: auto; min-height: 0; }
-.sf-shell-project-pane > .pf-root { flex: 1 1 0; height: auto; min-height: 0; min-width: 0; }`}</style>
-              <div
-                role="group"
-                aria-label="项目工作区视图"
-                data-testid="sf-project-view-switch"
-                style={{
-                  display: "flex", alignItems: "center", gap: 8, flex: "none",
-                  padding: "6px 14px", borderBottom: "1px solid var(--sf-border, rgba(0,0,0,.08))",
-                  background: "var(--sf-surface, transparent)", minHeight: 40, boxSizing: "border-box",
-                }}
-              >
-                <button type="button" aria-pressed={projectSurface === "field"} style={surfaceButton(projectSurface === "field")}
-                  onClick={() => setProjectSurface("field")}>现场</button>
-                <button type="button" aria-pressed={projectSurface === "follow"} style={surfaceButton(projectSurface === "follow")}
-                  onClick={() => { setProjectFollowVisited(true); setProjectSurface("follow"); }}>项目页</button>
-                <span style={{ fontSize: "var(--sf-font-body, 15px)", color: "var(--sf-ink-2, currentColor)" }}>项目跟进 · 成果需求与投递回执</span>
-              </div>
-              <div
-                className="sf-shell-project-surface"
-                style={{ flex: "1 1 0", minHeight: 0, minWidth: 0, display: "flex", flexDirection: "column" }}
-              >
-                <div
-                  className="sf-shell-project-pane"
-                  style={{ display: projectSurface === "field" ? "flex" : "none", flexDirection: "column", flex: "1 1 0", minHeight: 0, minWidth: 0 }}
-                >
-                  {fieldPage}
-                </div>
-                {projectFollowVisited ? (
-                  <div
-                    className="sf-shell-project-pane"
-                    data-surface="project-follow"
-                    style={{ display: projectSurface === "follow" ? "flex" : "none", flexDirection: "column", flex: "1 1 0", minHeight: 0, minWidth: 0 }}
-                  >
-                    <ProjectPage client={projectClient} openSession={handleOpenAnySession} />
-                  </div>
-                ) : null}
-              </div>
-            </>
-          );
+          return <>{fieldPage}</>;
         }
       case "works":
         return (
@@ -765,7 +661,6 @@ export function StageN1Shell(props: StageN1ShellProps & { selfHome?: ReactNode }
         return (
           <SheHomePage
             isActive={active === "evolution"}
-            openSession={openSessionForShe}
             onOpenSettings={() => handleNavigate({ type: "settings", section: "prefs" })}
             navTarget={homeNav}
             onNavTargetHandled={handleHomeNavHandled}
@@ -823,6 +718,22 @@ export function StageN1Shell(props: StageN1ShellProps & { selfHome?: ReactNode }
             />
             <StarEntry />
             {renderTabButton("settings", "设置")}
+            <a
+              className="sf-soul-search-btn"
+              href="https://larkcommunity.feishu.cn/wiki/space/7725455007465606451?ccm_open_type=lark_wiki_spaceLink&open_tab_from=wiki_home"
+              target="_blank"
+              rel="noopener noreferrer"
+              aria-label="帮助文档"
+              title="打开帮助文档"
+              data-testid="shell-help-doc-link"
+              style={{ textDecoration: "none", display: "inline-flex", alignItems: "center", justifyContent: "center" }}
+            >
+              <svg width={16} height={16} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.5} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="9" />
+                <path d="M9.5 9a2.5 2.5 0 0 1 4.8 1c0 1.8-2.3 2.2-2.3 3.5" />
+                <path d="M12 17h.01" />
+              </svg>
+            </a>
           </div>
         </header>
         {shellAlert && (

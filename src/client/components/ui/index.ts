@@ -37,6 +37,7 @@ export {
 } from "./SfButton.tsx";
 export { SfSwitch, type SfSwitchProps } from "./SfSwitch.tsx";
 export { SfTabs, type SfTabsProps, type SfTabItem } from "./SfTabs.tsx";
+export { HelpTip, type HelpTipProps } from "./HelpTip.tsx";
 export {
   SfPresence,
   SfFocusCorners,

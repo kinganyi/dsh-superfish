@@ -24,9 +24,11 @@ import {
 } from "./liveMemoryApi.ts";
 import {
   applyReaderItemToDoc,
+  ancestorFolderPaths,
+  buildVaultTree,
   buildUniqueRelPath,
-  deriveFolders,
   dirnameOfRelPath,
+  flattenVaultFolders,
   folderIdFromDir,
   mapVaultSummaryList,
   mapVersionItem,
@@ -37,6 +39,7 @@ import type {
   MemoryLensId,
   MemoryNavTarget,
   VaultFolder,
+  VaultFolderNode,
 } from "./types.ts";
 
 export type PendingKnowledgeAction =
@@ -78,6 +81,7 @@ export interface KnowledgeVaultOptions {
 export interface KnowledgeVault {
   readonly docs: readonly KnowledgeDoc[];
   readonly folders: readonly VaultFolder[];
+  readonly folderTree: VaultFolderNode;
   readonly currentDoc: KnowledgeDoc | null;
   readonly selectedDocId: string;
   readonly mode: "read" | "edit";
@@ -147,6 +151,31 @@ function editTextOf(doc: KnowledgeDoc): string {
   return doc.editContent ?? doc.content;
 }
 
+/** Every non-root folder path from top level down to `dir` (`a/b` -> `["a", "a/b"]`). */
+function folderChainForDir(dir: string): string[] {
+  const clean = (dir || "").replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+  if (!clean) return [];
+  const parts = clean.split("/").filter(Boolean);
+  const out: string[] = [];
+  for (let i = 0; i < parts.length; i += 1) {
+    out.push(parts.slice(0, i + 1).join("/"));
+  }
+  return out;
+}
+
+function mergeExpanded(prev: readonly string[], add: readonly string[]): string[] {
+  if (add.length === 0) return [...prev];
+  const set = new Set(prev);
+  let changed = false;
+  for (const p of add) {
+    if (p && !set.has(p)) {
+      set.add(p);
+      changed = true;
+    }
+  }
+  return changed ? Array.from(set) : [...prev];
+}
+
 export function useKnowledgeVault(options: KnowledgeVaultOptions): KnowledgeVault {
   const [docs, setDocs] = useState<KnowledgeDoc[]>([]);
   const [selectedDocId, setSelectedDocId] = useState<string>("");
@@ -203,7 +232,8 @@ export function useKnowledgeVault(options: KnowledgeVaultOptions): KnowledgeVaul
   );
   const currentDocRef = useRef(currentDoc);
   currentDocRef.current = currentDoc;
-  const folders = useMemo(() => deriveFolders(docs), [docs]);
+  const folderTree = useMemo(() => buildVaultTree(docs), [docs]);
+  const folders = useMemo(() => flattenVaultFolders(folderTree), [folderTree]);
 
   const setDrafts = useCallback((title: string, body: string): void => {
     draftsRef.current = { draftTitle: title, draftBody: body };
@@ -290,8 +320,17 @@ export function useKnowledgeVault(options: KnowledgeVaultOptions): KnowledgeVaul
       );
       setDocs([...merged, ...draftsLocal]);
       setLoadError(null);
-      const firstFolder = list[0]?.folderId ?? "root";
-      setExpandedFolders((prevExpanded) => (prevExpanded.length > 0 ? prevExpanded : [firstFolder]));
+      setExpandedFolders((prevExpanded) => {
+        if (prevExpanded.length > 0) return prevExpanded;
+        const topDirs: string[] = [];
+        for (const item of list) {
+          const dir = dirnameOfRelPath(item.relPath ?? item.sourceLink ?? "");
+          const top = dir.split("/")[0] ?? "";
+          if (top && !topDirs.includes(top)) topDirs.push(top);
+        }
+        const firstChain = ancestorFolderPaths(list[0]?.relPath ?? "");
+        return Array.from(new Set([...topDirs, ...firstChain]));
+      });
       setSelectedDocId((current) => {
         if (preferDocId && !dirtyForCurrent && (list.some((d) => d.id === preferDocId) || draftsLocal.some((d) => d.id === preferDocId))) {
           return preferDocId;
@@ -365,7 +404,7 @@ export function useKnowledgeVault(options: KnowledgeVaultOptions): KnowledgeVaul
       setSaveError(null);
       setSaveErrorCode(null);
       setPendingAction(null);
-      setExpandedFolders((prev) => (prev.includes(target.folderId) ? prev : [...prev, target.folderId]));
+      setExpandedFolders((prev) => mergeExpanded(prev, folderChainForDir(target.folderId === "root" ? "" : target.folderId)));
       const body = target.loaded || target.unsavedNew ? editTextOf(target) : "";
       const title = target.title;
       setDrafts(title, body);
@@ -388,7 +427,7 @@ export function useKnowledgeVault(options: KnowledgeVaultOptions): KnowledgeVaul
     const id = `doc-draft-${seq}`;
     const base = currentDocRef.current;
     returnDocIdRef.current = base?.id ?? "";
-    const dir = base ? dirnameOfRelPath(base.relPath ?? base.sourceLink ?? "") : folders[0]?.path ?? "";
+    const dir = base ? dirnameOfRelPath(base.relPath ?? base.sourceLink ?? "") : "";
     draftDirRef.current = dir;
     const fresh: KnowledgeDoc = {
       id,
@@ -409,7 +448,7 @@ export function useKnowledgeVault(options: KnowledgeVaultOptions): KnowledgeVaul
       const cleaned = prev.filter((d) => !(d.unsavedNew && d.id === base?.id));
       return [fresh, ...cleaned];
     });
-    setExpandedFolders((prev) => (prev.includes(fresh.folderId) ? prev : [...prev, fresh.folderId]));
+    setExpandedFolders((prev) => mergeExpanded(prev, folderChainForDir(dir)));
     setSelectedDocId(id);
     setDrafts("未命名文档", "");
     setBaseline({ docId: id, title: "未命名文档", body: "" });
@@ -420,7 +459,7 @@ export function useKnowledgeVault(options: KnowledgeVaultOptions): KnowledgeVaul
     setSaveErrorCode(null);
     setPendingAction(null);
     notify("已新建一篇临时草稿（尚未保存，取消修改会自动移除）");
-  }, [folders, notify, setDrafts, setBaseline]);
+  }, [notify, setDrafts, setBaseline]);
 
   const saveCurrentDoc = useCallback(async (): Promise<boolean> => {
     const doc = currentDocRef.current;
@@ -463,10 +502,10 @@ export function useKnowledgeVault(options: KnowledgeVaultOptions): KnowledgeVaul
         setDrafts(savedTitle, editText);
         setBaseline({ docId: newId, title: savedTitle, body: editText });
         isDirtyRef.current = false;
-        setExpandedFolders((prev) => (prev.includes(saved.folderId) ? prev : [...prev, saved.folderId]));
+        setExpandedFolders((prev) => mergeExpanded(prev, folderChainForDir(dirnameOfRelPath(relPath))));
         setJustSaved(true);
         setExternalUpdate(null);
-        notify("已保存到知识库");
+        notify("已保存到知识记忆");
         return true;
       }
       const item = await updateReaderItem(doc.id, {
@@ -494,7 +533,7 @@ export function useKnowledgeVault(options: KnowledgeVaultOptions): KnowledgeVaul
       isDirtyRef.current = false;
       setJustSaved(true);
       setExternalUpdate((prevNotice) => (prevNotice && prevNotice.docId === doc.id ? null : prevNotice));
-      notify("已保存到知识库");
+      notify("已保存到知识记忆");
       return true;
     } catch (cause) {
       const message = errorMessageOf(cause);
@@ -831,7 +870,7 @@ export function useKnowledgeVault(options: KnowledgeVaultOptions): KnowledgeVaul
       setDraftBodyState(text);
       setMode("edit");
       setJustSaved(false);
-      notify("已填入编辑器草稿，点「保存」后才会写入知识库");
+      notify("已填入编辑器草稿，点「保存」后才会写入知识记忆");
     },
     [createNewDocNow, notify],
   );
@@ -866,7 +905,7 @@ export function useKnowledgeVault(options: KnowledgeVaultOptions): KnowledgeVaul
         setSaveError(null);
         setSaveErrorCode(null);
         setPendingAction(null);
-        setExpandedFolders((prev) => (prev.includes(found.folderId) ? prev : [...prev, found.folderId]));
+        setExpandedFolders((prev) => mergeExpanded(prev, folderChainForDir(found.folderId === "root" ? "" : found.folderId)));
         const title = found.title;
         const body = found.loaded ? editTextOf(found) : "";
         setDrafts(title, body);
@@ -942,6 +981,7 @@ export function useKnowledgeVault(options: KnowledgeVaultOptions): KnowledgeVaul
   return {
     docs,
     folders,
+    folderTree,
     currentDoc,
     selectedDocId,
     mode,

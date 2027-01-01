@@ -28,9 +28,9 @@ export interface LearningHomeProps {
   readonly onOpenEvolution?: () => void;
 }
 
-const LEARNING_TABS: readonly { readonly id: LearningView; readonly label: string; readonly hint: string }[] = [
-  { id: "batches", label: "学习批次", hint: "语料初筛、精练与记忆整理的真实批次" },
-  { id: "records", label: "成长记录", hint: "已采纳、修订、反例与反馈溯源" },
+const LEARNING_TABS: readonly { readonly id: LearningView; readonly label: string }[] = [
+  { id: "batches", label: "学习批次" },
+  { id: "records", label: "成长记录" },
 ];
 
 export function LearningHome(props: LearningHomeProps): ReactElement {
@@ -82,13 +82,11 @@ export function LearningHome(props: LearningHomeProps): ReactElement {
             aria-controls={`sf-growth-panel-${tab.id}`}
             tabIndex={view === tab.id ? 0 : -1}
             data-testid={`sf-growth-tab-${tab.id}`}
-            title={tab.hint}
             onClick={() => onViewChange(tab.id)}
           >
             {tab.label}
           </button>
         ))}
-        <span className="she-learning-note">批次与记录都来自她的真实运行数据</span>
       </div>
 
       {view === "batches" ? (

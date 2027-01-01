@@ -1,6 +1,6 @@
 {
   "name": "dsh-superfish",
-  "version": "3.0.0-beta.4",
+  "version": "3.0.0-beta.5",
   "type": "module",
   "description": "SuperFish: a second brain and project-governance plugin for DeepSeek Harness — persistent memory, BOT x Function evolution with human gates, and a live steering console.",
   "main": "./lib/index.js",

@@ -535,20 +535,6 @@ ${railPrint}
 .sfr-desk .sfr-results .sfr-annotation p { margin:0; font-size:var(--sf-font-body, 15px); }
 .sfr-desk .sfr-results .sfr-verdict { color:var(--sf-accent); font-weight:600; font-size:var(--sf-font-body, 15px); }
 
-/* 会话模式外壳与未就绪三态 */
-.sfr-root.sfr-desk > .sfr-mode-body {
-  flex:1 1 auto; min-height:0; height:auto; overflow-y:auto; overflow-x:hidden;
-  padding:4px 12px 16px; background:var(--sf-surface); color:var(--sf-ink); color-scheme:inherit;
-  background-image:var(--folio-fibre, linear-gradient(0deg, transparent, transparent));
-}
-.sfr-desk .sfr-mode-guide-bar { display:flex; justify-content:flex-end; align-items:center; padding:4px 0 6px; }
-.sfr-desk button.sfr-mode-guide-toggle {
-  display:inline-flex; align-items:center; gap:4px; min-height:30px; padding:2px 9px;
-  border:1px solid var(--sf-hairline); border-radius:7px; background:var(--sf-bg); color:var(--sf-ink-2);
-  font-size:var(--sf-font-meta, 15px); line-height:1.4; box-shadow:none;
-}
-.sfr-desk button.sfr-mode-guide-toggle:hover { background:var(--sfr-soft); color:var(--sf-accent); border-color:var(--sf-hairline); }
-.sfr-desk .sfr-mode-body .sfal-card { border-color:var(--sf-hairline); border-radius:10px; }
 
 .sfr-desk .sfr-session-loading { align-items:center; justify-content:center; text-align:center; gap:12px; margin:auto 0; padding:28px 16px; border:0; background:transparent; min-height:300px; box-shadow:none; }
 .sfr-desk .sfr-session-error-card {

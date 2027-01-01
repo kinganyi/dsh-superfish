@@ -14,9 +14,27 @@ export const GRAPH_CORE_BUDGET = 120;
 export const GRAPH_BUDGET_STEP = 120;
 export const GRAPH_SIDES: readonly GraphSide[] = Object.freeze(["knowledge", "memory"] as const);
 export const GRAPH_SIDE_NAME: Readonly<Record<GraphSide, string>> = Object.freeze({
-  knowledge: "我的知识库",
+  knowledge: "知识文档",
   memory: "AI 记忆与职能",
 });
+
+/** Narrow-screen pane layout choice (single side or stacked pair). */
+export type GraphPaneLayoutMode = "knowledge" | "memory" | "both";
+
+/** Case-insensitive quick locate over full title, short label and tags, ranked by real degree. */
+export function searchGraphNodes(
+  nodes: readonly GraphNodeSpec[],
+  query: string,
+  limit = 10,
+): GraphNodeSpec[] {
+  const q = query.trim().toLowerCase();
+  if (!q) return [];
+  const matched = nodes.filter((node) => {
+    if (node.fullLabel.toLowerCase().includes(q) || node.label.toLowerCase().includes(q)) return true;
+    return (node.tags ?? []).some((tag) => tag.toLowerCase().includes(q));
+  });
+  return sortGraphNodes(matched).slice(0, Math.max(1, Math.trunc(limit)));
+}
 
 export function sideOfNode(node: Pick<GraphNodeSpec, "side" | "kind">): GraphSide {
   if (node.side === "knowledge" || node.side === "memory") return node.side;

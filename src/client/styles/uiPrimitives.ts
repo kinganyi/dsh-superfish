@@ -494,14 +494,49 @@ export const UI_PRIMITIVES_CSS = `
   padding-inline-start: 0;
 }
 .sf-dialog-panel[data-sf-archetype] .sf-dialog-head {
-  background: var(--sf-surface);
+  background: var(--sf-dialog-head-bg, var(--sf-surface));
   box-shadow: none;
-  border-bottom: 1px solid var(--sf-hairline);
+  border-bottom: 1px solid var(--sf-dialog-hairline, var(--sf-hairline));
   min-height: 0;
 }
 .sf-dialog-panel[data-sf-archetype] .sf-dialog-foot {
-  background: var(--sf-surface);
-  border-top: 1px solid var(--sf-hairline);
+  background: var(--sf-dialog-foot-bg, var(--sf-surface));
+  border-top: 1px solid var(--sf-dialog-hairline, var(--sf-hairline));
+}
+
+/* --- HelpTip (shared atelier/hints runtime via data-sf-tip; colours & type via --sf-*). --- */
+.sf-help-tip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  box-sizing: border-box;
+  width: 22px;
+  height: 22px;
+  min-width: 22px;
+  min-height: 22px;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--sf-border);
+  border-radius: 999px;
+  background: var(--sf-surface-subtle);
+  color: var(--sf-ink-2);
+  font-family: var(--sf-font-sans);
+  font-size: 15px;
+  line-height: 1;
+  font-weight: 600;
+  vertical-align: middle;
+  cursor: help;
+}
+.sf-help-tip:hover {
+  background: var(--sf-surface-hover);
+  color: var(--sf-accent);
+  border-color: var(--sf-accent);
+}
+.sf-help-tip:focus-visible {
+  outline: 2px solid var(--sf-focus-ring, var(--sf-accent));
+  outline-offset: 2px;
+  border-color: var(--sf-focus-ring, var(--sf-accent));
 }
 `;
 

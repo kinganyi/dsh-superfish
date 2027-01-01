@@ -9,8 +9,8 @@
  * - Every visible text size consumes the shared typography role variables
  *   (`--sf-font-{meta,body,title,heading}` / `--sf-leading-{meta,body,title,heading}`)
  *   with standard-tier fallbacks of 15/15/18/22px and 22/22/24/30px, so all sizes stay
- *   ≥ 15px and grow with the user's typography tier. Fixed text-row heights use the
- *   matching leading variable, keeping the layout stable within a tier.
+ *   ≥ 15px and grow with the user's typography tier. Line heights use the matching
+ *   leading variable and tip rows grow with wrapped lines via min-height.
  * - `prefers-reduced-motion: reduce` stops the whale/wave/entrance animations and shows
  *   the tip immediately.
  */
@@ -118,19 +118,18 @@ export const loadingCss = `
   color: var(--sf-load-ink);
   letter-spacing: 0.01em;
 }
-/* Secondary tip: one borderless, transparent, single-line row under the primary label.
+/* Secondary tip: borderless, transparent, full-width wrapping text under the label.
    The "小提示" label stays in the DOM (and the accessibility tree) as screen-reader-only
    text with zero visual footprint, so there is no pill, no reserved left column and no
-   blank area below it. The row height, its line-height and the text all use the body
-   role: the row grows in lockstep with the typography tier and stays fixed within a
-   tier, so rotation / long custom text never changes the layout height. */
+   blank area below it. Height is auto with a body-leading min-height, and text wraps
+   naturally with no ellipsis so long tips always render in full. */
 .sf-loading-tip {
   position: relative;
   display: block;
   flex: none;
   width: 100%;
-  max-width: min(360px, 100%);
-  height: var(--sf-leading-body, 22px);
+  max-width: min(480px, 100%);
+  height: auto;
   min-height: var(--sf-leading-body, 22px);
   margin: 0;
   padding: 0;
@@ -143,6 +142,7 @@ export const loadingCss = `
   font-weight: 400;
   color: var(--sf-load-muted);
   text-align: center;
+  white-space: normal;
   animation: sf-load-tip-in 0.45s ease both;
   animation-delay: 0.18s;
 }
@@ -174,10 +174,11 @@ export const loadingCss = `
   line-height: var(--sf-leading-body, 22px);
   color: var(--sf-load-muted);
   text-align: center;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  overflow-wrap: normal;
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  overflow-wrap: anywhere;
+  text-wrap: pretty;
 }
 
 /* ── inline / compact: safe inside <p>, <span> and button labels ────────── */
@@ -270,37 +271,48 @@ export const loadingCss = `
   padding: 22px 18px 20px;
 }
 .sf-loading--scene .sf-loading-tip {
-  max-width: min(360px, 100%);
+  max-width: min(480px, 100%);
 }
 .sf-loading-illus-stage {
+  box-sizing: border-box;
   position: relative;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 210px;
-  height: 146px;
+  display: block;
+  width: min(256px, 100%);
+  aspect-ratio: 16 / 9;
+  height: auto;
   flex: none;
-  padding: 4px;
+  padding: 0;
+  overflow: hidden;
   border-radius: 14px;
   background: light-dark(#FFFFFF, #0F1930);
   border: 1px solid light-dark(#DCE8FB, #2D4370);
   box-shadow: 0 10px 26px rgba(11, 52, 120, 0.10), 0 2px 6px rgba(11, 52, 120, 0.06), 0 0 0 3px rgba(255, 201, 5, 0.10);
 }
+.sf-loading--scene-memory .sf-loading-illus-stage {
+  aspect-ratio: 1 / 1;
+  width: min(200px, 100%);
+}
+.sf-loading--scene-ingest .sf-loading-illus-stage {
+  aspect-ratio: 1 / 1;
+  width: min(200px, 100%);
+}
 .sf-loading-illus {
   display: block;
-  width: 200px;
-  height: 136px;
+  width: 100%;
+  height: 100%;
   flex: none;
   max-width: 100%;
   border-radius: 12px;
-  object-fit: contain;
+  object-fit: cover;
+  object-position: center center;
+  margin: 0;
   background: transparent;
   user-select: none;
   -webkit-user-drag: none;
 }
 .sf-loading-sheen {
   position: absolute;
-  inset: 5px;
+  inset: 0;
   border-radius: 12px;
   overflow: hidden;
   pointer-events: none;
@@ -320,8 +332,8 @@ export const loadingCss = `
 }
 .sf-loading-mini-whale {
   position: absolute;
-  right: -4px;
-  bottom: -4px;
+  right: 8px;
+  bottom: 8px;
   z-index: 2;
   display: inline-flex;
   align-items: center;

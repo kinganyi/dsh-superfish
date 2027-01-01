@@ -1,10 +1,8 @@
 /**
  * Credential-lens skin for the memory workspace (p1-cred-memory@v1).
  *
- * Every rule is scoped under `.mem-workspace .mem-cred`, so the shared `.sf-library` /
- * `.sfl-*` views (and the sibling `.sfl-editor-view` form) inherit the memory workspace's
- * bright-sea tokens without changing ProjectLibrary.tsx, libraryStyles.ts or any other lens.
- * Paper-white rounded surfaces, hairline rules, gold accent line and >=15px type only.
+ * In-lens rules are scoped under `.mem-workspace .mem-cred`; the editor dialog rules are
+ * scoped under `.mem-cred-editor-dialog` so they also apply inside the body-portaled SfDialog.
  */
 export const CREDENTIAL_STYLES_CSS = `
 .mem-workspace .mem-cred {
@@ -13,84 +11,7 @@ export const CREDENTIAL_STYLES_CSS = `
   min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 12px;
-}
-.mem-workspace .mem-cred .mem-cred-head {
-  flex: none;
-  display: flex;
-  align-items: flex-end;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 8px 20px;
-  min-width: 0;
-  padding: 0 4px;
-}
-.mem-workspace .mem-cred .mem-cred-head-main {
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-.mem-workspace .mem-cred .mem-cred-kicker {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  color: var(--sf-accent);
-  font-size: 15px;
-  line-height: 22px;
-  font-weight: 600;
-  letter-spacing: 0.04em;
-}
-.mem-workspace .mem-cred .mem-cred-kicker svg {
-  display: block;
-  color: var(--mem-gold);
-  flex: none;
-}
-.mem-workspace .mem-cred .mem-cred-title {
-  margin: 0;
-  color: var(--sf-ink);
-  font-family: var(--sf-font-sans);
-  font-size: 22px;
-  line-height: 30px;
-  font-weight: 650;
-  letter-spacing: 0.01em;
-}
-.mem-workspace .mem-cred .mem-cred-desc {
-  margin: 0;
-  color: var(--sf-ink-2);
-  font-size: 15px;
-  line-height: 22px;
-  overflow-wrap: anywhere;
-}
-.mem-workspace .mem-cred .mem-cred-notes {
-  flex: none;
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-  min-width: 0;
-}
-.mem-workspace .mem-cred .mem-cred-note {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  min-height: 28px;
-  padding: 3px 11px;
-  border: 1px solid var(--sf-hairline);
-  border-radius: 999px;
-  background: var(--mem-paper);
-  color: var(--sf-ink-2);
-  font-size: 15px;
-  line-height: 20px;
-  white-space: nowrap;
-}
-.mem-workspace .mem-cred .mem-cred-note::before {
-  content: "";
-  flex: none;
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--mem-gold);
+  gap: 0;
 }
 .mem-workspace .mem-cred .mem-cred-surface {
   position: relative;
@@ -104,18 +25,6 @@ export const CREDENTIAL_STYLES_CSS = `
   background: var(--mem-paper);
   box-shadow: var(--sf-shadow-sm);
   overflow: hidden;
-}
-.mem-workspace .mem-cred .mem-cred-surface::before {
-  content: "";
-  position: absolute;
-  top: 0;
-  left: 22px;
-  right: 22px;
-  height: 2px;
-  border-radius: 2px;
-  background: var(--mem-gold-line);
-  pointer-events: none;
-  z-index: 2;
 }
 
 /* Real global CredentialLibrary: paper surface inside the memory workspace card. */
@@ -157,8 +66,9 @@ export const CREDENTIAL_STYLES_CSS = `
 }
 .mem-workspace .mem-cred .sf-library .sfl-lock .folio-object {
   flex: none;
-  width: 52px !important;
-  height: 52px !important;
+  width: 84px !important;
+  height: auto !important;
+  aspect-ratio: 3 / 2;
 }
 .mem-workspace .mem-cred .sf-library .sfl-lock > div {
   min-width: 0;
@@ -537,117 +447,98 @@ export const CREDENTIAL_STYLES_CSS = `
   color: var(--sf-ink);
 }
 
-/* Sibling editor view: shown in place of the list when 新增凭据 / 编辑 opens. */
-.mem-workspace .mem-cred .sfl-editor-view {
-  flex: 1 1 auto;
+
+/* Credential editor dialog: portaled by SfDialog, so scope directly under its panel class. */
+.mem-cred-editor-dialog .sfl-editor-view {
   width: 100%;
-  max-width: none;
+  max-width: 100%;
   min-width: 0;
-  min-height: 0;
-  padding: 20px 24px 24px;
-  gap: 14px;
-  overflow-x: hidden;
-  overflow-y: auto;
-  background: transparent;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
   color: var(--sf-ink);
+  font-size: 15px;
 }
-.mem-workspace .mem-cred .sfl-editor-view .sfl-stack {
+.mem-cred-editor-dialog .sfl-editor-view .sfl-stack {
   width: 100%;
-  max-width: 860px;
+  max-width: 100%;
   min-width: 0;
-  gap: 14px;
+  gap: 12px;
 }
-.mem-workspace .mem-cred .sfl-editor-view .sfl-fields {
+.mem-cred-editor-dialog .sfl-editor-view .sfl-fields {
   min-width: 0;
   gap: 12px 14px;
 }
-.mem-workspace .mem-cred .sfl-editor-view .sfl-field {
+.mem-cred-editor-dialog .sfl-editor-view .sfl-field {
   min-width: 0;
   gap: 6px;
   color: var(--sf-ink-2);
   font-size: 15px;
   line-height: 22px;
 }
-.mem-workspace .mem-cred .sfl-editor-view .sfl-label-row {
+.mem-cred-editor-dialog .sfl-editor-view .sfl-label-row {
   min-width: 0;
   gap: 8px;
 }
-.mem-workspace .mem-cred .sfl-editor-view .sfl-label-row label {
+.mem-cred-editor-dialog .sfl-editor-view .sfl-label-row label {
   color: var(--sf-ink);
   font-size: 15px;
   font-weight: 600;
 }
-.mem-workspace .mem-cred .sfl-editor-view .sfl-field :is(.sf-input, .sf-textarea) {
+.mem-cred-editor-dialog .sfl-editor-view .sfl-field :is(.sf-input, .sf-textarea) {
   width: 100%;
   min-width: 0;
   border: 1px solid var(--sf-border);
-  border-radius: 10px;
-  background: var(--mem-paper);
+  border-radius: 8px;
+  background: var(--sf-surface);
   color: var(--sf-ink);
   font-size: 15px;
   line-height: 22px;
 }
-.mem-workspace .mem-cred .sfl-editor-view .sfl-field :is(.sf-input, .sf-textarea):focus {
+.mem-cred-editor-dialog .sfl-editor-view .sfl-field :is(.sf-input, .sf-textarea):focus {
   border-color: var(--sf-accent);
   outline: none;
   box-shadow: 0 0 0 3px var(--sf-focus-halo);
 }
-.mem-workspace .mem-cred .sfl-editor-view .sfl-field .sf-input[readonly] {
-  background: var(--mem-paper-warm);
+.mem-cred-editor-dialog .sfl-editor-view .sfl-field .sf-input[readonly] {
+  background: var(--sf-surface-subtle);
   color: var(--sf-ink-2);
 }
-.mem-workspace .mem-cred .sfl-editor-view .sfl-field .sfl-secret {
+.mem-cred-editor-dialog .sfl-editor-view .sfl-field .sfl-secret {
   -webkit-text-security: disc;
   field-sizing: fixed;
   overflow-wrap: anywhere;
   font-family: var(--sf-font-mono);
   font-size: 15px;
 }
-.mem-workspace .mem-cred .sfl-editor-view .sfl-hint {
+.mem-cred-editor-dialog .sfl-editor-view .sfl-hint,
+.mem-cred-editor-dialog .sfl-editor-view small {
   color: var(--sf-ink-2);
   font-size: 15px;
   line-height: 22px;
 }
-.mem-workspace .mem-cred .sfl-editor-view .sfl-back-list {
-  align-self: flex-start;
-  margin-bottom: 0;
-}
-.mem-workspace .mem-cred .sfl-editor-view .sfl-editor-actions {
-  margin-top: 0;
-  padding-top: 14px;
-  gap: 10px;
-  flex-wrap: wrap;
-  border-top: 1px solid var(--sf-hairline);
-}
-.mem-workspace .mem-cred .sfl-editor-view .sfl-permission {
+.mem-cred-editor-dialog .sfl-editor-view .sfl-permission {
   min-width: 0;
   align-items: flex-start;
   gap: 8px;
-  color: var(--sf-ink-2);
+  color: var(--sf-ink);
   font-size: 15px;
   line-height: 22px;
 }
-.mem-workspace .mem-cred .sfl-editor-view .sfl-permission input {
+.mem-cred-editor-dialog .sfl-editor-view .sfl-permission input {
   flex: none;
   margin-top: 4px;
   accent-color: var(--sf-accent);
 }
-.mem-workspace .mem-cred .sfl-editor-view .sfl-picker {
-  border: 1px solid var(--sf-hairline);
-  border-radius: 12px;
-  background: var(--mem-paper-warm);
-  color: var(--sf-ink);
+.mem-cred-editor-dialog .sfl-editor-view .sf-select-trigger {
+  font-size: 15px;
 }
-.mem-workspace .mem-cred .sfl-editor-view .sfl-link-form {
-  max-width: min(100%, 480px);
-  justify-self: start;
+.mem-cred-editor-dialog .sfl-permission small {
+  font-size: 15px;
 }
 
-/* Narrow widths: keep the header stacked, the index readable and both panes inside 1024. */
+/* Narrow widths: keep the index readable and both panes inside 1024. */
 @media (max-width: 1120px) {
-  .mem-workspace .mem-cred .mem-cred-head {
-    align-items: flex-start;
-  }
   .mem-workspace .mem-cred .sf-library .sfl-body {
     grid-template-columns: clamp(228px, 32%, 300px) minmax(0, 1fr);
   }
@@ -658,20 +549,9 @@ export const CREDENTIAL_STYLES_CSS = `
     font-size: 20px;
     line-height: 28px;
   }
-  .mem-workspace .mem-cred .sfl-editor-view {
-    padding: 16px 18px 20px;
-  }
 }
 @media (max-width: 900px) {
-  .mem-workspace .mem-cred .mem-cred-head {
-    flex-direction: column;
-    align-items: flex-start;
-    gap: 8px;
-  }
-  .mem-workspace .mem-cred .mem-cred-notes {
-    width: 100%;
-  }
-  .mem-workspace .mem-cred .sfl-editor-view .sfl-fields {
+  .mem-cred-editor-dialog .sfl-editor-view .sfl-fields {
     grid-template-columns: minmax(0, 1fr);
   }
 }

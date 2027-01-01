@@ -1,5 +1,5 @@
 /**
- * 「她的进化」合并审批台（`src/client/pages/evolution/EvolutionTriageDesk.tsx`）。
+ * 「系统进化」合并审批台（`src/client/pages/evolution/EvolutionTriageDesk.tsx`）。
  *
  * 以原「经验分诊」的 `.ev-desk` 布局为唯一骨架，吸收原「成长舞台」的互补能力：
  * - 三个真实队列：待拍板（高风险审批 + 已就绪提案）、暂缓与核对中（brewing）、高风险审批；
@@ -53,6 +53,8 @@ export interface EvolutionTriageDeskProps {
   readonly proposalNavSeq?: number;
   readonly onProposalNavResult?: (seq: number, found: boolean) => void;
   readonly onOpenLearning?: (target: "batches" | "records", signalId?: string) => void;
+  readonly onNewExperience?: () => void;
+  readonly createNotice?: string | null;
 }
 
 function isTypingTarget(target: EventTarget | null): boolean {
@@ -752,7 +754,7 @@ export function EvolutionTriageDesk(props: EvolutionTriageDeskProps): ReactEleme
         />
       )}
 
-      <section className="ev-view" role="region" aria-label="她的进化">
+      <section className="ev-view" role="region" aria-label="系统进化">
         {!inbox && !inboxError && (
           <div className="ev-panel ev-loading" role="status">
             <Glyph name="signals" size={22} /> 正在整理提案与审批…
@@ -793,6 +795,21 @@ export function EvolutionTriageDesk(props: EvolutionTriageDeskProps): ReactEleme
                 >
                   成长记录
                 </button>
+                {props.createNotice ? (
+                  <span className="ev-muted" role="status" data-testid="sf-growth-create-notice">
+                    {props.createNotice}
+                  </span>
+                ) : null}
+                {props.onNewExperience ? (
+                  <button
+                    type="button"
+                    className="she-btn she-btn-sm she-btn-primary"
+                    data-testid="sf-growth-new-experience"
+                    onClick={() => props.onNewExperience?.()}
+                  >
+                    新建经验
+                  </button>
+                ) : null}
               </div>
             </div>
 

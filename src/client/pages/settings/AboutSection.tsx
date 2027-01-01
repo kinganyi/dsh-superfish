@@ -8,7 +8,7 @@ import type { ReactNode } from "react";
 import type { DoctorDto, HealthDto } from "../../api.ts";
 import { CoordTag, StatusDot } from "../../components/Primitives.tsx";
 import { SfLoading } from "../../components/SfLoading.tsx";
-import { formatBuildTimeUtc, gitDirtyLabel, shortGitCommit } from "../../utils/build-info.ts";
+import { PLUGIN_RELEASE_LABEL, formatBuildTimeUtc, gitDirtyLabel, shortGitCommit } from "../../utils/build-info.ts";
 
 const DB_ROWS = [
   ["control", "配置与权限"],
@@ -74,9 +74,28 @@ export function AboutSection(props: {
             </span>
             <span style={{ fontSize: "var(--sf-font-body, 15px)", fontWeight: 500, color: "var(--sf-ink-2)" }}>dsh-superfish</span>
           </div>
-          <span style={{ fontSize: "var(--sf-font-body, 15px)", color: "var(--sf-ink-2)", lineHeight: "var(--sf-leading-body, 22px)" }}>
-            本地知识记忆与 AI 协作插件。
-          </span>
+          <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+            <span
+              data-testid="about-release-codename"
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                padding: "2px 10px",
+                borderRadius: 999,
+                border: "1px solid var(--sf-accent)",
+                background: "var(--sf-accent-soft, rgba(29, 111, 214, 0.10))",
+                color: "var(--sf-accent)",
+                fontSize: "var(--sf-font-body, 15px)",
+                lineHeight: "var(--sf-leading-body, 22px)",
+                fontWeight: 600,
+              }}
+            >
+              {PLUGIN_RELEASE_LABEL}
+            </span>
+            <span style={{ fontSize: "var(--sf-font-body, 15px)", color: "var(--sf-ink-2)", lineHeight: "var(--sf-leading-body, 22px)" }}>
+              本地知识记忆与 AI 协作插件
+            </span>
+          </div>
         </div>
         <div style={{ marginLeft: "auto", display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
           <StatusDot tone={health === null ? "neutral" : health.ok ? "ok" : "danger"} />
@@ -92,6 +111,7 @@ export function AboutSection(props: {
 
       {/* 运行时坐标 */}
       <section data-setting-anchor="about-version" style={{ padding: "0 16px 12px", border: "1px solid var(--sf-hairline)", borderRadius: 8 }}>
+        <Row label="版本名称">{PLUGIN_RELEASE_LABEL}</Row>
         <Row label="插件版本">
           {health === null ? "—" : pluginVersion ? `v${pluginVersion}` : "未提供"}
         </Row>

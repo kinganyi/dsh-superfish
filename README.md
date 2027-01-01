@@ -8,6 +8,8 @@ SuperFish 是运行在 [DeepSeek Harness](https://github.com/deepseek-ai/deepsee
 [![license](https://img.shields.io/badge/license-MIT-blue)](./LICENSE)
 [![dsh](https://img.shields.io/badge/DSH-%3E%3D0.3.0--rc.2-6d28d9)](https://github.com/deepseek-ai/deepseek-harness)
 
+**当前内测版本：3.0 Beta · 潮汐来信**（npm `3.0.0-beta.5`，`beta` 标签）
+
 ---
 
 ## 介绍视频
@@ -138,9 +140,25 @@ flowchart TB
 4. **客户端与宿主物理绝缘**：`src/client/**` 不 import 任何宿主或服务端模块；所有 `/superfish/api/*` 返回统一的单层 `ApiEnvelope`。
 5. **单进程三库**：`control.sqlite`（治理、项目、职能、审计）、`memory.sqlite`（记忆、知识库、认知图谱）、`corpus.sqlite`（语料，独立 Worker 单写）——三库分离、严禁跨库 `ATTACH`。
 
-**数据与一致性**：33 份 SQL 迁移（control 20 / memory 9 / corpus 4）；`sf_events` 事件哈希链；SQLite 约束与触发器兜底；中文 bigram FTS5；乐观锁以原始字节 SHA-256 判定；所有写操作可回溯、可备份。
+**数据与一致性**：99 份 SQL 迁移（control 83 / memory 11 / corpus 5，三库 schema 版本 `83/11/6`）；`sf_events` 事件哈希链；SQLite 约束与触发器兜底；中文 bigram FTS5；乐观锁以原始字节 SHA-256 判定；所有写操作可回溯、可备份。
 
-更细的分层、每层职责、各能力的模块与数据表对照、权限模型见 [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md)。
+更细的分层、每层职责、各能力的模块与数据表对照、权限模型见 `docs/ARCHITECTURE.md`。
+
+---
+
+## 3.0 Beta · 潮汐来信（3.0.0-beta.5，2027-01-01）
+
+- **全新体验骨架**：现场、作品、记忆、伙伴与超级肥鱼五大主区重构；弹窗统一底座、字号与双域明暗契约、加载动画与全局搜索升级。
+- **现场与项目协作**：项目一级页签收敛为「正在推进 / 全部作品 / 项目资料 / 会话归属 / 项目设置」；项目设置弹窗化；会话归属独立管理与添加会话。
+- **作品多格式原生预览与审片**：支持水彩海报图片、图表 PNG、PDF、Markdown 多版本、HTML、WAV、XLSX、CSV/JSON/TXT/ZIP 等格式原生预览与多版本切换。
+- **首装预装内容**：全新安装自动预置「空项目」与演示项目「潮汐来信」（含 16 件多格式作品、3 个岗位与首装预置提示词便签；已有数据的老库不自动补种）。
+- **伙伴职能与系统进化**：伙伴页与职能工作台重构；记忆双库与暗色关系图谱焕新；超级肥鱼内置对话支持经验学习、系统进化与日常总控。
+- **跨端设置首版收敛**：首版暂不开放跨端设置入口（界面入口已移除，底层数据不动）。
+- **安装内测版**：使用官方插件命令安装 beta 版本：
+
+  `dsh plugin --profile <profile> add dsh-superfish@beta`
+
+  从 npm `beta` 通道安装的插件，可在官方插件管理页「版本信息 → 重新检查」检查后续版本更新。npm 正式稳定通道 `latest` 与 `beta` 内测通道分开，版本以 [npm 包页](https://www.npmjs.com/package/dsh-superfish) 为准。
 
 ---
 
@@ -161,31 +179,44 @@ flowchart TB
 - 在「知识记忆 → 密码与凭证」保存单份凭据。按项目关联，指定允许访问的成员会话，或选择整个项目共享。密码和密钥由 Windows 当前用户加密保护，账号和说明属于可检索元数据。
 - 绑定项目的会话可收录明确且可复用的位置与凭据，AI 提交的建议和有歧义的内容进入待确认。获授权会话能读取单条明文，内容可能进入模型及 DSH 历史。
 - 远程驻点（**旧驻点 · 一次性远程执行，不是远端持久分身**）：在「设置 → 执行器与外发」新增 Windows 远端驻点，到对应项目的「项目管理 → 运行位置」把某个项目成员会话（membership）的运行位置切到远端后，定向给该成员会话的推进组房间消息由本地调度器直接派成远端任务（`sf_station_tasks`），交给远端 DSH 在专用工作区执行，答复与文件产物回到原线程；同一 BOT 在其他项目或席位的运行位置互不影响。**这条链路不唤醒本地成员会话、不迁移它**：远端 worker 对每条任务新起一个 DSH headless 会话（不传 `--session-id`），不保留远端持久会话、跨任务上下文或回调桥。离线期间任务照常完成、本机恢复后只回传一次。远端使用自己设备的模型凭据，不安装第二套 SuperFish；首批仅支持 Windows 远端与推进组房间消息，不做桌面 GUI。**workspace 只放任务文件，不要放大仓库克隆或依赖目录**：产物快照最多计入 2000 个普通文件，超限时任务仍执行、答复仍回传，但会跳过产物清单并在任务/回执/正文明确告警（可选 `snapshotIgnoredDirs` 追加忽略目录，默认集不变）；worker v1.1.0 在设置页提供工作区摘要与超限提示，并显示 worker 版本、心跳与状态快照时间，快照过期会明确标记，旧 worker 无摘要时照常可用。
-- **远端持久分身（Phase1A+1B，本地集成；`avatarEnabled` 默认关闭，生产未启用）**：`superfish_remote_avatar` 支持同远端会话派发/续聊、只读上下文桥、待本地协作回答→唯一续聊任务、收件箱汇报/验收；设置「执行器与外发」页只读显示空闲/运行中/等待本地/离线/错误与待汇报，并提供所有者暂停/恢复/退役、回答与显式重试入口。薄 MCP 工具 `ask_local` 只记录请求后立即返回 deferred；Worker v2.1 据结构化请求文件结束为 `needs_local`，Relay 独立 lane 幂等摄入/签名 ACK/清单截止收敛；每次 DSH 子进程确认退出后 worker 以真实 ACL probe 校验四个受保护根，发现临时沙箱 ACE 即按精确 allowlist 修复并复测（结果记 `workspaceAclRepair`，修复失败则 job `failed/STATION_ACL_UNSAFE` 且 daemon 丢弃 preflight 缓存）；worker 在后续 `runWorkerJob`（或 `verify-acks` CLI）真实读取并校验 pinned trust 的 ACK 后才清理配对请求文件（thin bridge 保持 deferred-only、不读 ACK）；回答由所有者确认后以 Ed25519 签名并续跑同一远端会话，不自动重试或伪造人类授权。**当前限制（N5）**：尚无已绑定远端 session 的首轮新会话中 `bridge-context.json.remoteSessionId=null`，模型调用 `ask_local` 会得到 `BRIDGE_SESSION_UNAVAILABLE`，需先有 seed/已建立 session 的 job；finalizing 期间取消仅在控制面确认 final 已收且无 active lease/执行后收敛 `cancelled`，否则保持 cancelling。详见 [`docs/AVATAR-PHASE1A-CONTRACT.md`](./docs/AVATAR-PHASE1A-CONTRACT.md) §10–§11；架构的完整控制台、Broker inline、自动通知与生产驻点启用仍是后续范围。旧驻点一次性远程任务 v1 不受影响。
+- **远端持久分身（Phase1A+1B，本地集成；`avatarEnabled` 默认关闭，生产未启用）**：`superfish_remote_avatar` 支持同远端会话派发/续聊、只读上下文桥、待本地协作回答→唯一续聊任务、收件箱汇报/验收；设置「执行器与外发」页只读显示空闲/运行中/等待本地/离线/错误与待汇报，并提供所有者暂停/恢复/退役、回答与显式重试入口。薄 MCP 工具 `ask_local` 只记录请求后立即返回 deferred；Worker v2.1 据结构化请求文件结束为 `needs_local`，Relay 独立 lane 幂等摄入/签名 ACK/清单截止收敛；每次 DSH 子进程确认退出后 worker 以真实 ACL probe 校验四个受保护根，发现临时沙箱 ACE 即按精确 allowlist 修复并复测（结果记 `workspaceAclRepair`，修复失败则 job `failed/STATION_ACL_UNSAFE` 且 daemon 丢弃 preflight 缓存）；worker 在后续 `runWorkerJob`（或 `verify-acks` CLI）真实读取并校验 pinned trust 的 ACK 后才清理配对请求文件（thin bridge 保持 deferred-only、不读 ACK）；回答由所有者确认后以 Ed25519 签名并续跑同一远端会话，不自动重试或伪造人类授权。**当前限制（N5）**：尚无已绑定远端 session 的首轮新会话中 `bridge-context.json.remoteSessionId=null`，模型调用 `ask_local` 会得到 `BRIDGE_SESSION_UNAVAILABLE`，需先有 seed/已建立 session 的 job；finalizing 期间取消仅在控制面确认 final 已收且无 active lease/执行后收敛 `cancelled`，否则保持 cancelling。详见 `docs/AVATAR-PHASE1A-CONTRACT.md` §10–§11；架构的完整控制台、Broker inline、自动通知与生产驻点启用仍是后续范围。旧驻点一次性远程任务 v1 不受影响。
 - 全站界面与后端提示文案完成去工程话整改，统一使用直白产品用语；新增静态文案门禁防止回潮。
 
-详见[项目资料与密码凭证使用、合入和回退说明](./docs/PROJECT-LIBRARY.md)。
+详见项目资料与密码凭证使用、合入和回退说明。
 
 ## 安装与上手
 
-**前置**：DeepSeek Harness（DSH）`>=0.3.0-rc.2 <0.5.0-0`（`0.3.0-rc.4` 为稳定基线；`0.4.0-alpha.1` 已做兼容验证）。
+**前置**：DeepSeek Harness（DSH）在 `engines.dsh` 范围内（`>=0.3.0-rc.2 <0.5.0-0`，当前验证基线为 `0.4.1-alpha.1`）；Node `>=24.22.3`。本插件**只支持安装预构建的 `.tgz` 安装包**：安装时不需要编译器、构建步骤或安装期脚本。
+
+### 从 npm 安装
+
+用官方插件 CLI 把已发布的精确版本装进指定 profile（版本号以 [npm 包页](https://www.npmjs.com/package/dsh-superfish) 为准）：
 
 ```sh
-dsh plugin --profile desktop add dsh-superfish
+dsh plugin --profile <profile> add dsh-superfish@<version>
 ```
 
-（把 `desktop` 换成你正在用的 profile；桌面端也可以在「插件 → 添加插件」里操作。）装完后**正常关闭并重启 DSH**。
+### 从 GitHub Release 安装
 
-**首次启动自动预置**：全新空库首次启动会自动建好 9 个 BOT——旗舰主脑「超级肥鱼」+ 8 个软件团队岗位（产品经理、架构师、工程师、QA 工程师、评审官、安全官、发布工程师、复盘官）——并挂载各自职能；同时预置 4 个执行器入口、8 个模型决策器（走 DSH 默认模型）和 20 个单位的后台任务预算。其中 6 份职能立即可用（Super Agent PM + 5 项岗位职能），安全审计 / 发布与金丝雀 / 交付复盘 为未发布草稿，等完善后由你再发布。已有数据的库不受影响。
-
-从源码安装：
+GitHub Releases 的每个版本只提供一个预构建附件 `dsh-superfish-<version>.tgz` 及对应 `.sha256` 校验文件。把附件下载到本地后，同样用官方插件 CLI 安装这个本地 tarball：
 
 ```sh
-git clone https://github.com/kinganyi/dsh-superfish.git
-cd dsh-superfish
-node scripts/build.mjs        # 产出 lib/
-dsh plugin --profile desktop add ./dsh-superfish
+dsh plugin --profile <profile> add <本地tgz路径>
 ```
+
+npm 上的包与 GitHub Release 附件是**同一次打包产出的同一个 `.tgz`**，SHA-256 完全一致；下载后可用 `sha256sum <本地tgz路径>`（Windows 可用 `certutil -hashfile <本地tgz路径> SHA256`）核对。
+
+**明确不支持的安装方式**：
+
+- 裸 Git 仓库地址（例如 `dsh plugin ... add git+https://...`），或克隆仓库后直接安装目录；
+- GitHub Release 页面自动生成的 `Source code (zip)` / `Source code (tar.gz)`（不含 `lib/` 构建产物）；
+- 依赖安装期 `prepare` 脚本或 `allowBuilds` 放行的构建。
+
+也**不要**在 profile 目录里运行 `pnpm install`：安装、升级、卸载一律走官方 `dsh plugin --profile <profile> ...` CLI（桌面端也可以在「插件 → 添加插件」操作）。把 `<profile>` 换成你正在用的 profile；装完后**正常关闭并重启 DSH**。
+
+**首次启动自动预置** 在全新空库首次启动时创建「超级肥鱼」和 9 位专业伙伴，分别为产品经理、体验设计师、系统架构师、软件工程师、质量工程师、独立评审员、安全工程师、发布工程师和复盘分析师。10 份职能已挂载，其中 7 份已发布，安全与隐私审查待审，发布验证与恢复、交付复盘与经验提炼为草稿。另有 4 个执行器入口、8 个跟随 DSH 默认模型的决策器和 20 个单位的后台任务预算。已有伙伴或职能的库不会被自动重置。
+
+根会话默认收到简短的协作原则。设置插件配置 `mainBrainGuidance: false` 可单独关闭。此项不会为会话分配项目岗位、改动 BOT 身份或开启共享记忆。
 
 **第一次用**：
 
@@ -202,7 +233,7 @@ dsh plugin --profile desktop add ./dsh-superfish
 - **数据在你自己机器上**：默认位于 DSH 数据目录旁的 `.dsh-data/superfish/`（`control.sqlite` / `memory.sqlite` / `corpus.sqlite`）；可在「设置 → 存储」查看并整体迁移。插件不向云端上传你的数据。
 - **采集默认全开，供给按级过滤**：语料与记忆默认记录；注入上下文、响应检索、把语料供出时按可见范围过滤，并逐笔写入访问日志。
 - **诚实的安全边界**：六层权限是协议内的治理边界，用于防止遵守工具约定的 AI 越界；它不替代操作系统账户隔离或全盘加密。
-- **受控自进化（ADR-4 Wave-3）**：KR 验收/退回与委托结算后由系统静默写入 `sf_function_outcome_samples`（固定枚举 note + 幂等 execution_id + 项目名册隔离 + `outcome_sampling` 上限设置）；普通项目/成员绑定会话不能拉取分析批次或被标 `is_analyst`，`dsh-adapter` 过滤 `[SuperFish`/`sf-*`/`msg_sf_*` 自指消息；`AnalysisRunner` 遵守 `sf_ai_budget`。详见 [`docs/RSI-SILENT-SAMPLING.md`](./docs/RSI-SILENT-SAMPLING.md)。
+- **受控自进化（ADR-4 Wave-3）**：KR 验收/退回与委托结算后由系统静默写入 `sf_function_outcome_samples`（固定枚举 note + 幂等 execution_id + 项目名册隔离 + `outcome_sampling` 上限设置）；普通项目/成员绑定会话不能拉取分析批次或被标 `is_analyst`，`dsh-adapter` 过滤 `SuperFish`/`sf-*`/`msg_sf_*` 自指消息；`AnalysisRunner` 遵守 `sf_ai_budget`。详见 [`docs/RSI-SILENT-SAMPLING.md`。
 
 ---
 
@@ -213,6 +244,8 @@ dsh plugin --profile desktop add ./dsh-superfish
 - 验证套件只读构建产物：主机能力从 `lib/index.js` 导入，纯客户端视图辅助及 worker/子进程用的存储原语从**不发布**的 `lib/test-exports.js` 导入（不在 `package.json#files`）；构建后产物由 `build-artifact-check` 校验指纹。
 - 静态文案门禁 `copy-lint.mjs`：扫描 `src/client` 与后端直吐文案源，硬禁词、幽灵入口、`您` / `Owner` 违规即失败，长括号与超长句只打印告警；`node scripts/copy-lint.mjs --self-test` 可自证词法提取与变异会失败。
 - 公共仓隐私与可发布性门禁 `privacy-check.mjs`：拦截文档/发布源码里的机器绝对路径、生产形态记录 ID、迁移脚本硬编码会话 UUID，以及发布包混入生成的 `tsconfig.build.json` / `.map`；`--self-test` 以变异夹具自证会失败。
+- 发布打包：在干净提交上执行 `node scripts/build.mjs`，再执行 `node scripts/onboarding-release/release.mjs pack`。工具会调用 `npm pack --ignore-scripts`，解包核对 host / client / `.d.ts`、全部 worker 与 host 资产、全部 `portrait-assets`（含 WebP 与 MP4）、全部 SQL 迁移、`host/assets`、locale、icon、`build-stamp.json`、`package.json` 等发布面，输出供 npm 与 GitHub Release 共用的 tarball 与 SHA-256；任何缺失或不一致都会退出 1，且工具本身不上传、不发布。
+- 隔离安装验收：`node scripts/onboarding-release/verify-install.mjs --tarball <tgz>` 只在本机临时目录新建隔离的 `DSH_HOME` 与 profile，调用官方 `dsh plugin --profile <profile> add <tgz>`，核对依赖声明、`pnpm-lock.yaml` 的 specifier / version / integrity、`node_modules/dsh-superfish` 真实路径、安装后的 `lib/build-stamp.json` 四一致；随后启动隔离宿主探测 `/superfish/api/health` 与全部 `portrait-assets` 路由，结束时按自己记录的 PID 停掉宿主并清理临时目录（`desktop` profile 会被拒绝）。
 - 静态架构边界检查 `boundary-check.mjs`；`typecheck`（tsc 6，0 错误）；`build` + 产物指纹对齐 `build-artifact-check`（防「跑旧码假绿」）。
 - 测试要求「可失败」：先注入坏输入证明判据会变红，再看未变异时全绿；所有测试在临时目录隔离运行，不碰生产库。
 
@@ -238,14 +271,14 @@ node scripts/verify-all.mjs --list
 
 ## 项目状态与路线
 
-- 当前版本 **2.11.2**（DSH `0.4.0-alpha.1` 兼容性更新，已同步 GitHub 与 [npm](https://www.npmjs.com/package/dsh-superfish)，MIT）；npm 可用版本以包页显示为准。
+- 当前版本 **3.0 Beta · 潮汐来信**（`3.0.0-beta.5`，npm `beta` 内测通道，已同步 GitHub `main` 与 [npm](https://www.npmjs.com/package/dsh-superfish)，MIT）；`latest` 正式稳定版与 `beta` 内测版以包页显示为准。
 - 2.10.0 新增：全新空库首次启动自动出厂预置——9 个 BOT（超级肥鱼 + 8 个岗位）、9 份职能、4 个执行器入口、8 个模型决策器与后台任务预算 20，开箱即可使用。
 - 活跃开发中，功能集沿用 v3.1。
 - 规划中：开箱即用的演示数据与新手上手指引。
 
 ## 参与贡献与反馈
 
-欢迎提交 issue（[GitHub Issues](https://github.com/kinganyi/dsh-superfish/issues)）。贡献前请读 [`CONTRIBUTING.md`](./CONTRIBUTING.md)；安全问题请按 [`SECURITY.md`](./SECURITY.md) 私下报告。
+欢迎提交 issue（[GitHub Issues](https://github.com/kinganyi/dsh-superfish/issues)）。贡献前请读 `CONTRIBUTING.md`；安全问题请按 `SECURITY.md` 私下报告。
 
 ## 许可
 

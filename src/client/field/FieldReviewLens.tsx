@@ -491,7 +491,7 @@ export function FieldReviewLens(props: FieldReviewLensProps): ReactElement {
   };
 
   const handleOpenSessions = (): void => {
-    actions.guardedPatchLocal({ sceneTab: "settings", settingsAnchor: "sessions" });
+    actions.guardedPatchLocal({ sceneTab: "sessions" });
   };
 
   // 打开目标进度抽屉时向真实 API 静默刷新一次；正文与抽屉在刷新前后始终读同一次 render 的 progress。
@@ -647,7 +647,7 @@ export function FieldReviewLens(props: FieldReviewLensProps): ReactElement {
             <span className="sf-field-empty-eyebrow">这个现场还没有成果需求</span>
             <h2 className="sf-field-empty-title">从一句话，交给伙伴做出第一件成果</h2>
             <p className="sf-field-empty-sub">
-              像交代一位懂你的伙伴那样说清楚想要什么。提出后，需求会记录在本现场，并按你选择的承接会话投递。
+              写清楚想要什么，提出后会投递给你选择的会话。
             </p>
             <div>
               <SfButton
@@ -707,7 +707,7 @@ export function FieldReviewLens(props: FieldReviewLensProps): ReactElement {
               ) : (
                 <div className="sf-field-empty-main" style={{ alignItems: "center", textAlign: "center", flex: "0 1 420px" }}>
                   <span className="sf-field-gallery-sub">
-                    伙伴还没有交来这一版的成果内容。你可以在右下角的「说说怎么改」里给伙伴留一句话，或稍后再来看。
+                    伙伴还没有交付这一版内容。
                   </span>
                 </div>
               )}
@@ -938,7 +938,7 @@ export function FieldReviewLens(props: FieldReviewLensProps): ReactElement {
                     {redeliverBusy ? "正在重新投递…" : "重新投递原需求"}
                   </SfButton>
                   <span className="sf-field-hint">
-                    只向未确认的 {redeliveryTargets.length} 位伙伴重投原需求：走 /ask，不新建成果，不改稿；可能重复提醒已收到的会话。
+                    只向 {redeliveryTargets.length} 个未确认会话重投原需求，不新建成果。
                   </span>
                 </div>
                 {redeliverError ? (
@@ -977,10 +977,10 @@ export function FieldReviewLens(props: FieldReviewLensProps): ReactElement {
               {sessions.length === 0 ? (
                 <div className="sf-field-alert" role="status">
                   <span>
-                    本现场还没有绑定的会话，暂时不能把想法发给伙伴。请先在「{FIELD_SCENE_TAB_LABELS.settings} → 会话归属」绑定会话。
+                    还没有绑定会话，请先在「{FIELD_SCENE_TAB_LABELS.sessions}」里添加。
                   </span>
                   <SfButton size="sm" variant="secondary" onClick={handleOpenSessions}>
-                    去「会话归属」
+                    去「{FIELD_SCENE_TAB_LABELS.sessions}」
                   </SfButton>
                 </div>
               ) : (
@@ -1031,8 +1031,8 @@ export function FieldReviewLens(props: FieldReviewLensProps): ReactElement {
                   />
                   <span className="sf-field-hint">
                     {noteMode === "revise"
-                      ? "提交后会请伙伴按这条意见交一版新的；投递结果会如实显示在下方回执里。"
-                      : "只把这个想法发给伙伴参考，不会要求重做这一版；投递结果会如实显示在下方回执里。"}
+                      ? "按这条意见交新一版，回执见下方。"
+                      : "仅供伙伴参考，不要求重做。"}
                   </span>
                   {askError ? (
                     <div className="sf-field-alert" role="alert" data-testid="field-ask-error">
@@ -1105,7 +1105,7 @@ export function FieldReviewLens(props: FieldReviewLensProps): ReactElement {
         <div className="sf-field-panel">
           {focusedKrId && !keyResults.some((kr) => kr.krId === focusedKrId) ? (
             <div className="sf-field-alert" role="status" data-testid="field-kr-focus-missing">
-              没有在关键成果里找到指定的目标（{focusedKrId}），下面列出本现场全部关键成果。
+              未找到目标 {focusedKrId}，已列出全部关键成果。
             </div>
           ) : null}
           <div className="sf-field-panel-section" data-testid="field-progress-drawer">
@@ -1162,7 +1162,7 @@ export function FieldReviewLens(props: FieldReviewLensProps): ReactElement {
               <p className="sf-field-panel-text" data-testid="field-kr-empty">
                 当前没有有效关键成果
                 {retiredKrs.length + legacyKrs.length > 0
-                  ? `（已退役 ${retiredKrs.length} 条${legacyKrs.length > 0 ? `、历史未评审 ${legacyKrs.length} 条` : ""}，可在下方展开回看）`
+                  ? "，历史记录见下方"
                   : "。"}
               </p>
             )}
@@ -1212,7 +1212,7 @@ export function FieldReviewLens(props: FieldReviewLensProps): ReactElement {
 
           {retiredKrs.length + legacyKrs.length > 0 ? (
             <p className="sf-field-muted" data-testid="field-kr-history-hint">
-              已退役与历史未评审的关键成果仅作历史回看；认可、重新开启或修订请到「项目设置 · 项目治理」。
+              认可、重开或修订请到「项目设置 · 项目治理」。
             </p>
           ) : null}
           {keyResults.length === 0 ? (

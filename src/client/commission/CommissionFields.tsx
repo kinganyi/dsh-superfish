@@ -1,16 +1,19 @@
 /**
- * m6 · 成果需求受控字段内核（无宿主依赖，可嵌在项目页、右侧栏或现场 SfDialog 中）。
+ * m6 · 成果需求受控字段内核（主聚焦字段 + 紧凑规格/参考 + 负责会话卡片与独立挑选/绑定弹窗）。
  *
- * 完全受控：draft/onChange 由调用方持有；唯一的内部状态是“绑定现有会话”的瞬时面板状态
- * 与会话搜索词。提交、回执、清草稿由外层（RequirementForm / CommissionDialog）负责。
+ * 完全受控：draft/onChange 由调用方持有；内部只维护会话挑选/绑定二级弹窗的瞬时状态与搜索词。
+ * 提交、回执、清草稿由外层（CommissionDialog / RequirementForm）负责。
  */
 import { useEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import type { N1CandidateSession, N1SessionBinding } from '../../shared/stage-n1-contracts.ts';
 import { SfLoading } from '../components/SfLoading.tsx';
 import { SfButton } from '../components/ui/SfButton.tsx';
+import { SfDialog } from '../components/ui/SfDialog.tsx';
 import { SfInput } from '../components/ui/SfInput.tsx';
 import { SfTextarea } from '../components/ui/SfTextarea.tsx';
-import { SfPlusIcon } from '../components/ui/icons.ts';
+import {
+  SfChevronDownIcon, SfCloseIcon, SfLinkIcon, SfPlusIcon, SfUsersIcon,
+} from '../components/ui/icons.ts';
 import { commissionStyles } from './styles.ts';
 import {
   COMMISSION_RATIO_OPTIONS, createCommissionDraft, resolveCommissionTeam, sessionDeliverable,
@@ -25,13 +28,13 @@ export interface CommissionFieldsProps {
   readonly disabled?: boolean;
   readonly errors?: CommissionFieldErrors;
   readonly idPrefix?: string;
-  /** 提供后显示「绑定现有会话」内联面板（候选、绑定、刷新都走真实接口回调）。 */
+  /** 提供后显示「绑定已有会话」入口，在独立二级弹窗中挑选候选并绑定。 */
   readonly adapter?: CommissionBindingAdapter;
   /** 绑定/刷新后把合并后的真实会话列表交还调用方（用于更新项目 store）。 */
   readonly onSessionsChange?: (sessions: N1SessionBinding[]) => void;
   /** 绑定在途状态上抛，供外层禁用提交与关闭。 */
   readonly onBindingChange?: (pending: boolean) => void;
-  /** 外部「新建会话」入口（例如项目跟进的 QuickSessionDialog）；不传则隐藏按钮。 */
+  /** 外部「新建会话」入口；不传则隐藏按钮。 */
   readonly onNewSession?: () => void;
   readonly newSessionDisabled?: boolean;
   /** 由调用方（新建会话刷新失败等）给出的可见状态文案。 */
@@ -42,19 +45,18 @@ export interface CommissionFieldsProps {
   readonly hideExtras?: boolean;
 }
 
-const PLUS = { display: 'block', flex: 'none' } as const;
+type SubDialogMode = 'pick' | 'bind' | null;
 
 export function CommissionFields(props: CommissionFieldsProps) {
   const {
     draft, onChange, sessions, disabled = false, errors, adapter, onSessionsChange,
     onBindingChange, onNewSession, newSessionDisabled, note, onRetryRefresh,
-    emptyHint, renderSessionAvatar, hideExtras = false,
+    renderSessionAvatar, hideExtras = false,
   } = props;
   const autoId = useId().replace(/:/g, '');
   const idPrefix = props.idPrefix ?? `sf-commission-${autoId}`;
 
-  // —— 内联绑定现有会话（真实候选/绑定/刷新；与旧 RequirementForm 行为逐字兼容） ——
-  const [picking, setPicking] = useState(false);
+  const [dialogMode, setDialogMode] = useState<SubDialogMode>(null);
   const [candidates, setCandidates] = useState<N1CandidateSession[] | null>(null);
   const [candidateQuery, setCandidateQuery] = useState('');
   const [candidateIds, setCandidateIds] = useState<string[]>([]);
@@ -107,22 +109,41 @@ export function CommissionFields(props: CommissionFieldsProps) {
     }
   }
 
-  function togglePicker() {
+  function openPickDialog() {
+    if (disabled || binding) return;
+    setLocalNote('');
+    setSessionQuery('');
+    setDialogMode('pick');
+  }
+
+  function openBindDialog() {
     if (disabled || binding || !adapter) return;
     setBindError('');
     setLocalNote('');
     setNeedsRefresh(false);
-    if (picking) {
-      candidateSeq.current += 1;
-      setPicking(false);
-      setCandidateLoading(false);
-      return;
-    }
-    setPicking(true);
+    setDialogMode('bind');
     setCandidates(null);
     setCandidateQuery('');
     setCandidateIds([]);
     void loadCandidates();
+  }
+
+  function closeSubDialog() {
+    if (binding) return;
+    candidateSeq.current += 1;
+    setDialogMode(null);
+    setCandidateLoading(false);
+    setCandidateQuery('');
+  }
+
+  function handleNewSession() {
+    if (locked || newSessionDisabled || !onNewSession) return;
+    if (dialogMode !== null) {
+      candidateSeq.current += 1;
+      setDialogMode(null);
+      setCandidateLoading(false);
+    }
+    onNewSession();
   }
 
   async function bindChosen() {
@@ -140,21 +161,20 @@ export function CommissionFields(props: CommissionFieldsProps) {
       const nextSessions = [...merged.values()];
       onSessionsChange?.(nextSessions);
       const boundUids = (bound ?? []).map(s => s.sessionUid).filter(Boolean);
+      setDialogMode(null);
+      setCandidateIds([]);
+      setCandidateQuery('');
       if (fresh) {
         const addedUids = nextSessions.map(s => s.sessionUid).filter(id => !before.has(id));
         const chosen = Array.from(new Set([...boundUids, ...addedUids])).filter(id => merged.has(id));
         if (chosen.length) addTeam(chosen);
-        setPicking(false);
-        setCandidateIds([]);
-        setCandidateQuery('');
         setNeedsRefresh(false);
-        setLocalNote(chosen.length ? `已绑定并勾选 ${chosen.length} 个负责会话。` : '已绑定会话。');
+        setLocalNote(chosen.length ? `已绑定并勾选 ${chosen.length} 个会话` : '已绑定会话');
       } else {
         // 绑定已提交成功，但刷新会话列表失败：如实说明并保留重试刷新入口，不假装全部完成。
         if (boundUids.length) addTeam(boundUids);
-        setCandidateIds([]);
         setNeedsRefresh(true);
-        setLocalNote('绑定已提交，但刷新会话列表失败，请重试刷新。');
+        setLocalNote('已绑定，但会话列表刷新失败');
       }
     } catch {
       if (mounted.current) setBindError('绑定会话失败，请重试。');
@@ -171,34 +191,18 @@ export function CommissionFields(props: CommissionFieldsProps) {
       let fresh: N1SessionBinding[] | null = null;
       try { fresh = await adapter.listProjectSessions(); } catch { fresh = null; }
       if (!mounted.current) return;
-      if (!fresh) { setLocalNote('负责会话列表刷新失败，请稍后重试。'); return; }
+      if (!fresh) { setLocalNote('负责会话列表刷新失败，请重试'); return; }
       const merged = new Map([...sessions, ...fresh].map(s => [s.sessionUid, s] as const));
       const nextSessions = [...merged.values()];
       onSessionsChange?.(nextSessions);
       const added = nextSessions.filter(s => !before.has(s.sessionUid));
       if (added.length) addTeam(added.map(s => s.sessionUid));
       setNeedsRefresh(false);
-      setLocalNote(added.length ? `已刷新并自动勾选 ${added.length} 个新增的负责会话。` : '已刷新负责会话列表。');
+      setLocalNote(added.length ? `已刷新并勾选 ${added.length} 个新会话` : '已刷新负责会话列表');
     } finally {
       if (mounted.current) markBinding(false);
     }
   }
-
-  const resolution = resolveCommissionTeam(draft.teamSessionUids, sessions);
-  const selectedUsable = new Set(resolution.selected);
-  const staleUids = [...resolution.missing, ...resolution.unavailable];
-  const staleText = staleUids.map(uid => {
-    const session = sessions.find(candidate => candidate.sessionUid === uid);
-    if (!session) return `${uid}（已解绑）`;
-    const reason = sessionUnavailableReason(session) || '当前不可投递';
-    return `${sessionDisplayLabel(session)}（${reason.replace('，不会投递', '')}）`;
-  }).join('、');
-  const sortedSessions = sortCommissionSessions(sessions);
-  const usableSessions = sortedSessions.filter(sessionDeliverable);
-  const allSelected = usableSessions.length > 0 && usableSessions.every(s => selectedUsable.has(s.sessionUid));
-  const sessionTerm = sessionQuery.trim().toLowerCase();
-  const visibleSessions = sortedSessions.filter(session =>
-    !sessionTerm || `${sessionDisplayLabel(session)} ${sessionRoleText(session)} ${session.streamName ?? ''}`.toLowerCase().includes(sessionTerm));
 
   function toggleSession(session: N1SessionBinding, checked: boolean) {
     if (checked) update({ teamSessionUids: Array.from(new Set([...draft.teamSessionUids, session.sessionUid])) });
@@ -220,60 +224,113 @@ export function CommissionFields(props: CommissionFieldsProps) {
     next.focus();
   }
 
+  function avatarNode(session: N1SessionBinding, customClass = ''): ReactNode {
+    const custom = renderSessionAvatar ? renderSessionAvatar(session) : null;
+    const cls = custom != null
+      ? `sf-commission-avatar sf-commission-avatar-custom ${customClass}`.trim()
+      : `sf-commission-avatar ${customClass}`.trim();
+    return (
+      <span className={cls} aria-hidden="true">
+        {custom != null ? custom : Array.from(session.botName || session.name || '伙')[0]}
+      </span>
+    );
+  }
+
+  const resolution = resolveCommissionTeam(draft.teamSessionUids, sessions);
+  const selectedUsable = new Set(resolution.selected);
+  const sortedSessions = sortCommissionSessions(sessions);
+  const selectedSessions = sortedSessions.filter(session => selectedUsable.has(session.sessionUid));
+  const staleUids = [...resolution.missing, ...resolution.unavailable];
+  const staleText = staleUids.map(uid => {
+    const session = sessions.find(candidate => candidate.sessionUid === uid);
+    if (!session) return `${uid}（已解绑）`;
+    const reason = sessionUnavailableReason(session) || '当前不可投递';
+    return `${sessionDisplayLabel(session)}（${reason.replace('，不会投递', '')}）`;
+  }).join('、');
+
+  const usableSessions = sortedSessions.filter(sessionDeliverable);
+  const allSelected = usableSessions.length > 0 && usableSessions.every(s => selectedUsable.has(s.sessionUid));
+  const sessionTerm = sessionQuery.trim().toLowerCase();
+  const visibleSessions = sortedSessions.filter(session =>
+    !sessionTerm || `${sessionDisplayLabel(session)} ${sessionRoleText(session)} ${session.streamName ?? ''}`.toLowerCase().includes(sessionTerm));
+
   const candidateTerm = candidateQuery.trim().toLowerCase();
   const filteredCandidates = (candidates ?? []).filter(c => `${c.title} ${c.cwd}`.toLowerCase().includes(candidateTerm));
+  const candidateAllSelected = filteredCandidates.length > 0
+    && filteredCandidates.every(candidate => candidateIds.includes(candidate.hostSessionId));
+
   const shownNote = note || localNote;
   const showRetry = needsRefresh || !!onRetryRefresh;
   const nameError = errors?.name;
   const specError = errors?.spec;
   const locked = disabled || binding;
+  const showQuickCapsules = sortedSessions.length > 0 && sortedSessions.length <= 4;
+
+  const subFooter = dialogMode === 'bind' ? (
+    <>
+      <SfButton variant="secondary" disabled={binding} onClick={closeSubDialog}>取消</SfButton>
+      <SfButton
+        variant="primary"
+        loading={binding}
+        disabled={disabled || binding || candidateLoading || candidateIds.length === 0}
+        onClick={() => { void bindChosen(); }}
+      >
+        {binding ? '正在绑定…' : '绑定并选用'}
+      </SfButton>
+    </>
+  ) : (
+    <SfButton variant="primary" onClick={closeSubDialog}>完成</SfButton>
+  );
 
   return (
     <div className="sf-commission">
       <style>{commissionStyles}</style>
       <div className="sf-commission-fields">
-        <div className="sf-commission-field">
-          <label className="sf-commission-label" htmlFor={`${idPrefix}-name`}>成果名称</label>
-          <SfInput
-            id={`${idPrefix}-name`}
-            className="sf-commission-input"
-            autoFocus
-            value={draft.name}
-            maxLength={200}
-            disabled={disabled}
-            required
-            placeholder="希望收到什么？"
-            aria-invalid={nameError ? true : undefined}
-            aria-describedby={nameError ? `${idPrefix}-name-error` : undefined}
-            onChange={event => update({ name: event.target.value })}
-          />
-          {nameError && <p className="sf-commission-error" id={`${idPrefix}-name-error`} role="alert">{nameError}</p>}
-        </div>
+        <section className="sf-commission-hero" aria-label="成果核心要求">
+          <div className="sf-commission-field">
+            <label className="sf-commission-label" htmlFor={`${idPrefix}-name`}>成果名称</label>
+            <SfInput
+              id={`${idPrefix}-name`}
+              className="sf-commission-input"
+              autoFocus
+              value={draft.name}
+              maxLength={200}
+              disabled={locked}
+              required
+              placeholder="希望收到什么成果"
+              aria-invalid={nameError ? true : undefined}
+              aria-describedby={nameError ? `${idPrefix}-name-error` : undefined}
+              onChange={event => update({ name: event.target.value })}
+            />
+            {nameError && <p className="sf-commission-error" id={`${idPrefix}-name-error`} role="alert">{nameError}</p>}
+          </div>
 
-        <div className="sf-commission-field">
-          <label className="sf-commission-label" htmlFor={`${idPrefix}-spec`}>交付要求与验收约定</label>
-          <SfTextarea
-            id={`${idPrefix}-spec`}
-            className="sf-commission-input"
-            value={draft.spec}
-            rows={4}
-            maxAutoHeight={200}
-            disabled={disabled}
-            required
-            placeholder="想要什么、什么样算做好？写下格式、用途，或你特别在意的细节…"
-            aria-invalid={specError ? true : undefined}
-            aria-describedby={specError ? `${idPrefix}-spec-error` : undefined}
-            onChange={event => update({ spec: event.target.value })}
-          />
-          {specError && <p className="sf-commission-error" id={`${idPrefix}-spec-error`} role="alert">{specError}</p>}
-        </div>
+          <div className="sf-commission-field">
+            <label className="sf-commission-label" htmlFor={`${idPrefix}-spec`}>交付要求与验收约定</label>
+            <SfTextarea
+              id={`${idPrefix}-spec`}
+              className="sf-commission-input"
+              value={draft.spec}
+              rows={4}
+              maxAutoHeight={260}
+              disabled={locked}
+              required
+              placeholder="写清交付内容、格式与验收标准"
+              aria-invalid={specError ? true : undefined}
+              aria-describedby={specError ? `${idPrefix}-spec-error` : undefined}
+              onChange={event => update({ spec: event.target.value })}
+            />
+            {specError && <p className="sf-commission-error" id={`${idPrefix}-spec-error`} role="alert">{specError}</p>}
+          </div>
+        </section>
 
         {!hideExtras && (
-          <div className="sf-commission-section">
-            <div className="sf-commission-field">
-              <span className="sf-commission-label" id={`${idPrefix}-ratio-label`}>
-                画幅 / 规格参考 <span className="sf-commission-optional">（可选）</span>
-              </span>
+          <section className="sf-commission-panel" aria-label="规格与参考">
+            <div className="sf-commission-ratio-line">
+              <div className="sf-commission-ratio-label">
+                <span className="sf-commission-label" id={`${idPrefix}-ratio-label`}>画幅 / 规格</span>
+                <span className="sf-commission-tag">可选</span>
+              </div>
               <div className="sf-commission-ratio-row" role="radiogroup" aria-labelledby={`${idPrefix}-ratio-label`} onKeyDown={handleRatioKeys}>
                 {COMMISSION_RATIO_OPTIONS.map(option => (
                   <button
@@ -283,7 +340,7 @@ export function CommissionFields(props: CommissionFieldsProps) {
                     aria-checked={draft.ratio === option.value}
                     tabIndex={draft.ratio === option.value ? 0 : -1}
                     className="sf-commission-ratio"
-                    disabled={disabled}
+                    disabled={locked}
                     onClick={() => update({ ratio: option.value })}
                   >
                     <span className="sf-commission-ratio-shape" data-shape={option.shape} aria-hidden="true" />
@@ -291,94 +348,234 @@ export function CommissionFields(props: CommissionFieldsProps) {
                   </button>
                 ))}
               </div>
-              <p className="sf-commission-hint">默认不限定，适合代码、方案和文档；只在选中时写入需求说明。</p>
             </div>
-            <div className="sf-commission-field">
+
+            <div className="sf-commission-ref">
               <button
                 type="button"
                 className="sf-commission-disclosure"
                 aria-expanded={draft.refOpen}
                 aria-controls={`${idPrefix}-ref-panel`}
-                disabled={disabled}
+                disabled={locked}
                 onClick={() => update({ refOpen: !draft.refOpen })}
               >
-                参考说明 / 参考链接 <span className="sf-commission-optional">（可选）</span>
+                <span className="sf-commission-disclosure-left">
+                  <span>参考说明 / 参考链接</span>
+                  <span className="sf-commission-tag">可选</span>
+                </span>
+                <SfChevronDownIcon size={16} className="sf-commission-chevron" />
               </button>
               {draft.refOpen && (
-                <div className="sf-commission-field" id={`${idPrefix}-ref-panel`}>
-                  <label className="sf-commission-label" htmlFor={`${idPrefix}-ref`}>参考说明（可选）</label>
+                <div className="sf-commission-refbody" id={`${idPrefix}-ref-panel`}>
+                  <label className="sf-commission-ref-label" htmlFor={`${idPrefix}-ref`}>参考说明（可选）</label>
                   <SfInput
                     id={`${idPrefix}-ref`}
                     className="sf-commission-input"
                     value={draft.refNote}
-                    disabled={disabled}
-                    placeholder="比如想参考的一句话、一个链接或一种感觉"
+                    disabled={locked}
+                    placeholder="链接或一句话参考"
                     onChange={event => update({ refNote: event.target.value })}
                   />
-                  <p className="sf-commission-hint">收起后不会写入需求说明。</p>
                 </div>
               )}
             </div>
-          </div>
+          </section>
         )}
 
-        <div className="sf-commission-field">
-          <span className="sf-commission-label">
-            负责会话 <span className="sf-commission-optional">（可多选；不选只保存记录，不投递）</span>
-          </span>
-          {sessions.length === 0 ? (
-            <p className="sf-commission-hint">{emptyHint ?? '暂未指定负责会话，可在下方绑定现有会话或新建会话。'}</p>
-          ) : (
+        <section className="sf-commission-panel" aria-label="负责会话">
+          <div className="sf-commission-panel-head">
+            <span className="sf-commission-label">负责会话</span>
+            {selectedSessions.length > 0 && <span className="sf-commission-count">已选 {selectedSessions.length} 个</span>}
+          </div>
+
+          <div className="sf-commission-chips">
+            {selectedSessions.length === 0 ? (
+              <span className="sf-commission-unassigned">未指派（仅保存记录）</span>
+            ) : (
+              selectedSessions.map(session => {
+                const label = sessionDisplayLabel(session);
+                return (
+                  <span key={session.sessionUid} className="sf-commission-chip">
+                    <span className="sf-commission-chip-label">{label}</span>
+                    <button
+                      type="button"
+                      className="sf-commission-chip-remove"
+                      aria-label={`移除 ${label}`}
+                      title={`移除 ${label}`}
+                      disabled={locked}
+                      onClick={() => update({ teamSessionUids: draft.teamSessionUids.filter(uid => uid !== session.sessionUid) })}
+                    >
+                      <SfCloseIcon size={14} />
+                    </button>
+                  </span>
+                );
+              })
+            )}
+          </div>
+
+          {showQuickCapsules && (
+            <div className="sf-commission-capsules" role="group" aria-label="负责会话列表">
+              {sortedSessions.map(session => {
+                const usable = sessionDeliverable(session);
+                const checked = draft.teamSessionUids.includes(session.sessionUid);
+                const reason = sessionUnavailableReason(session);
+                return (
+                  <label
+                    key={session.sessionUid}
+                    className="sf-commission-capsule"
+                    data-checked={checked}
+                    data-disabled={!usable || locked}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      disabled={locked || !usable}
+                      onChange={event => toggleSession(session, event.target.checked)}
+                    />
+                    <span className="sf-commission-capsule-name">{sessionDisplayLabel(session)}</span>
+                    <span className="sf-commission-role">{sessionRoleText(session)}</span>
+                    {session.streamName && <span className="sf-commission-stream">{session.streamName}</span>}
+                    {reason && <span className="sf-commission-session-unavailable">{reason}</span>}
+                  </label>
+                );
+              })}
+            </div>
+          )}
+
+          {staleUids.length > 0 && (
+            <div className="sf-commission-warn" role="status" data-testid="commission-stale-team">
+              <span>已选的 {staleUids.length} 个会话已解绑或不可用：{staleText}</span>
+              <SfButton
+                variant="secondary"
+                size="sm"
+                disabled={locked}
+                onClick={() => update({ teamSessionUids: draft.teamSessionUids.filter(uid => !staleUids.includes(uid)) })}
+              >
+                移除不可用选择
+              </SfButton>
+            </div>
+          )}
+
+          <div className="sf-commission-actions" role="group" aria-label="负责会话操作">
+            <SfButton
+              variant="secondary"
+              size="sm"
+              icon={<SfUsersIcon size={16} />}
+              disabled={locked}
+              aria-haspopup="dialog"
+              onClick={openPickDialog}
+            >
+              选择会话
+            </SfButton>
+            {adapter && (
+              <SfButton
+                variant="secondary"
+                size="sm"
+                icon={<SfLinkIcon size={16} />}
+                disabled={locked}
+                aria-haspopup="dialog"
+                onClick={openBindDialog}
+              >
+                绑定已有会话
+              </SfButton>
+            )}
+            {onNewSession && (
+              <SfButton
+                variant="secondary"
+                size="sm"
+                icon={<SfPlusIcon size={16} />}
+                disabled={locked || newSessionDisabled}
+                onClick={handleNewSession}
+              >
+                新建会话
+              </SfButton>
+            )}
+            {showRetry && (
+              <SfButton
+                variant="ghost"
+                size="sm"
+                disabled={locked}
+                onClick={() => {
+                  if (needsRefresh) void retryRefreshSessions();
+                  onRetryRefresh?.();
+                }}
+              >
+                重试刷新
+              </SfButton>
+            )}
+          </div>
+          {shownNote && <span className="sf-commission-note" role="status">{shownNote}</span>}
+        </section>
+      </div>
+
+      <SfDialog
+        open={dialogMode !== null}
+        title={dialogMode === 'bind' ? '绑定已有会话' : '选择负责会话'}
+        width={640}
+        layoutKind="picker"
+        panelClassName="sf-commission-subdialog"
+        panelStyle={{ maxHeight: 'min(860px, 88vh)' }}
+        dismissOnBackdrop={false}
+        onRequestClose={() => !binding}
+        onClose={() => closeSubDialog()}
+        footer={subFooter}
+      >
+        <div className="sf-commission sf-commission-subbody">
+          <style>{commissionStyles}</style>
+          {dialogMode === 'pick' ? (
             <>
-              <div className="sf-commission-session-tools">
+              <div className="sf-commission-subtools">
                 <SfInput
-                  className="sf-commission-input sf-commission-search"
+                  className="sf-commission-input"
                   type="search"
                   aria-label="搜索负责会话"
                   placeholder="搜索会话名称、岗位或分组"
                   value={sessionQuery}
-                  disabled={disabled}
+                  disabled={locked}
+                  onKeyDown={event => { if (event.key === 'Enter') event.preventDefault(); }}
                   onChange={event => setSessionQuery(event.target.value)}
                 />
-                <SfButton
-                  variant="ghost"
-                  size="sm"
-                  disabled={locked || usableSessions.length === 0}
-                  onClick={() => update({ teamSessionUids: allSelected ? [] : Array.from(new Set([...draft.teamSessionUids, ...usableSessions.map(s => s.sessionUid)])) })}
-                >
-                  {allSelected ? '清空' : '全选'}
-                </SfButton>
+                <div className="sf-commission-subbar">
+                  <span className="sf-commission-note">已选 {resolution.selected.length} 个</span>
+                  <SfButton
+                    variant="secondary"
+                    size="sm"
+                    disabled={locked || usableSessions.length === 0}
+                    onClick={() => update({
+                      teamSessionUids: allSelected
+                        ? []
+                        : Array.from(new Set([...draft.teamSessionUids, ...usableSessions.map(s => s.sessionUid)])),
+                    })}
+                  >
+                    {allSelected ? '清空' : '全选'}
+                  </SfButton>
+                </div>
               </div>
-              <div className="sf-commission-session-list" role="group" aria-label="负责会话列表">
+              <div className="sf-commission-option-list" role="group" aria-label="挑选负责会话列表">
                 {visibleSessions.map(session => {
                   const usable = sessionDeliverable(session);
                   const checked = draft.teamSessionUids.includes(session.sessionUid);
                   const reason = sessionUnavailableReason(session);
-                  const avatar = renderSessionAvatar?.(session);
                   return (
                     <label
                       key={session.sessionUid}
-                      className="sf-commission-session"
+                      className="sf-commission-option"
                       data-checked={checked}
-                      data-disabled={!usable}
+                      data-disabled={!usable || locked}
                     >
                       <input
                         type="checkbox"
                         checked={checked}
-                        disabled={disabled || !usable}
+                        disabled={locked || !usable}
                         onChange={event => toggleSession(session, event.target.checked)}
                       />
-                      {avatar ? (
-                        <span className="sf-commission-avatar sf-commission-avatar-custom" aria-hidden="true">{avatar}</span>
-                      ) : (
-                        <span className="sf-commission-avatar" aria-hidden="true">
-                          {Array.from(session.botName || session.name || '伙')[0]}
-                        </span>
-                      )}
-                      <span className="sf-commission-session-main">
-                        <span className="sf-commission-session-name">{sessionDisplayLabel(session)}</span>
-                        <span className="sf-commission-session-meta">
+                      {avatarNode(session)}
+                      <span className="sf-commission-option-main">
+                        <span className="sf-commission-option-head">
+                          <span className="sf-commission-option-name">{sessionDisplayLabel(session)}</span>
                           <span className="sf-commission-role">{sessionRoleText(session)}</span>
+                        </span>
+                        <span className="sf-commission-option-meta">
                           {session.streamName && <span>{session.streamName}</span>}
                           {reason && <span className="sf-commission-session-unavailable">{reason}</span>}
                         </span>
@@ -386,103 +583,78 @@ export function CommissionFields(props: CommissionFieldsProps) {
                     </label>
                   );
                 })}
-                {visibleSessions.length === 0 && <p className="sf-commission-hint">没有匹配的会话。</p>}
+                {visibleSessions.length === 0 && (
+                  <div className="sf-commission-empty">
+                    <p className="sf-commission-hint">{sortedSessions.length === 0 ? '暂无可选负责会话' : '没有匹配的会话。'}</p>
+                  </div>
+                )}
               </div>
             </>
-          )}
-          {staleUids.length > 0 && (
-            <div className="sf-commission-warn" role="status" data-testid="commission-stale-team">
-              <span>草稿中已选的 {staleUids.length} 个会话已解绑或不可用，本次不会投递：{staleText}</span>
-              <button
-                type="button"
-                className="sf-commission-linkbtn"
-                disabled={disabled}
-                onClick={() => update({ teamSessionUids: draft.teamSessionUids.filter(uid => !staleUids.includes(uid)) })}
-              >
-                移除不可用选择
-              </button>
-            </div>
-          )}
-          {(adapter || onNewSession) && (
-            <div className="sf-commission-actions" role="group" aria-label="绑定负责会话">
-              {adapter && (
-                <SfButton
-                  variant="secondary"
-                  size="sm"
-                  icon={<SfPlusIcon size={16} style={PLUS} />}
-                  disabled={locked}
-                  aria-expanded={picking}
-                  onClick={togglePicker}
-                >
-                  绑定现有会话
-                </SfButton>
-              )}
-              {onNewSession && (
-                <SfButton
-                  variant="secondary"
-                  size="sm"
-                  icon={<SfPlusIcon size={16} style={PLUS} />}
-                  disabled={locked || newSessionDisabled}
-                  onClick={onNewSession}
-                >
-                  新建会话
-                </SfButton>
-              )}
-              {shownNote && <span className="sf-commission-note" role="status">{shownNote}</span>}
-              {showRetry && (
-                <SfButton
-                  variant="ghost"
-                  size="sm"
-                  disabled={locked}
-                  onClick={() => {
-                    if (needsRefresh) void retryRefreshSessions();
-                    onRetryRefresh?.();
-                  }}
-                >
-                  重试刷新
-                </SfButton>
-              )}
-            </div>
-          )}
-          {(shownNote || showRetry) && !(adapter || onNewSession) && (
-            <div className="sf-commission-actions">
-              {shownNote && <span className="sf-commission-note" role="status">{shownNote}</span>}
-              {showRetry && (
-                <SfButton variant="ghost" size="sm" disabled={locked} onClick={() => { if (needsRefresh) void retryRefreshSessions(); onRetryRefresh?.(); }}>
-                  重试刷新
-                </SfButton>
-              )}
-            </div>
-          )}
-          {picking && adapter && (
-            <section className="sf-commission-bindpanel" aria-label="绑定现有会话">
+          ) : (
+            <>
               {candidateLoading ? (
-                <p className="sf-commission-hint" role="status"><SfLoading variant="inline" label="正在读取可绑定的会话…" /></p>
+                <div className="sf-commission-loading">
+                  <SfLoading variant="inline" label="正在读取可绑定的会话…" />
+                </div>
               ) : candidateError ? (
-                <div className="sf-commission-actions" role="alert">
-                  <span className="sf-commission-error">{candidateError}</span>
+                <div className="sf-commission-alert" role="alert">
+                  <span className="sf-commission-grow">{candidateError}</span>
                   <SfButton variant="secondary" size="sm" onClick={() => { void loadCandidates(); }}>重试</SfButton>
-                  <SfButton variant="ghost" size="sm" onClick={() => setPicking(false)}>收起</SfButton>
                 </div>
               ) : !candidates?.length ? (
-                <div className="sf-commission-actions">
-                  <p className="sf-commission-hint sf-commission-grow">目前没有可绑定的会话，可以点「新建会话」创建一个。</p>
-                  <SfButton variant="ghost" size="sm" onClick={() => setPicking(false)}>收起</SfButton>
+                <div className="sf-commission-empty">
+                  <p className="sf-commission-hint">暂无可绑定的会话</p>
+                  {onNewSession && (
+                    <SfButton
+                      variant="secondary"
+                      size="sm"
+                      icon={<SfPlusIcon size={16} />}
+                      disabled={locked || newSessionDisabled}
+                      onClick={handleNewSession}
+                    >
+                      新建会话
+                    </SfButton>
+                  )}
                 </div>
               ) : (
                 <>
-                  <SfInput
-                    className="sf-commission-input"
-                    type="search"
-                    aria-label="搜索可绑定会话"
-                    placeholder="搜索会话名称或目录"
-                    value={candidateQuery}
-                    onKeyDown={event => { if (event.key === 'Enter') event.preventDefault(); }}
-                    onChange={event => setCandidateQuery(event.target.value)}
-                  />
-                  <div className="sf-commission-candidate-list" role="group" aria-label="可绑定会话列表">
+                  <div className="sf-commission-subtools">
+                    <SfInput
+                      className="sf-commission-input"
+                      type="search"
+                      aria-label="搜索可绑定会话"
+                      placeholder="搜索会话名称或目录"
+                      value={candidateQuery}
+                      disabled={binding}
+                      onKeyDown={event => { if (event.key === 'Enter') event.preventDefault(); }}
+                      onChange={event => setCandidateQuery(event.target.value)}
+                    />
+                    <div className="sf-commission-subbar">
+                      <span className="sf-commission-note">已选 {candidateIds.length} 个</span>
+                      <SfButton
+                        variant="secondary"
+                        size="sm"
+                        disabled={binding || filteredCandidates.length === 0}
+                        onClick={() => {
+                          if (candidateAllSelected) {
+                            const visibleIds = new Set(filteredCandidates.map(c => c.hostSessionId));
+                            setCandidateIds(candidateIds.filter(id => !visibleIds.has(id)));
+                          } else {
+                            setCandidateIds(Array.from(new Set([...candidateIds, ...filteredCandidates.map(c => c.hostSessionId)])));
+                          }
+                        }}
+                      >
+                        {candidateAllSelected ? '清空' : '全选'}
+                      </SfButton>
+                    </div>
+                  </div>
+                  <div className="sf-commission-option-list" role="group" aria-label="可绑定会话列表">
                     {filteredCandidates.map(candidate => (
-                      <label key={candidate.hostSessionId} className="sf-commission-candidate">
+                      <label
+                        key={candidate.hostSessionId}
+                        className="sf-commission-option sf-commission-candidate"
+                        data-checked={candidateIds.includes(candidate.hostSessionId)}
+                      >
                         <input
                           type="checkbox"
                           disabled={binding}
@@ -491,33 +663,25 @@ export function CommissionFields(props: CommissionFieldsProps) {
                             ? [...candidateIds, candidate.hostSessionId]
                             : candidateIds.filter(id => id !== candidate.hostSessionId))}
                         />
-                        <span className="sf-commission-candidate-main">
-                          <span>{candidate.title}</span>
-                          <span className="sf-commission-candidate-cwd">{candidate.cwd}</span>
+                        <span className="sf-commission-option-main">
+                          <span className="sf-commission-option-name">{candidate.title}</span>
+                          {candidate.cwd && <span className="sf-commission-candidate-cwd">{candidate.cwd}</span>}
                         </span>
                       </label>
                     ))}
-                    {filteredCandidates.length === 0 && <p className="sf-commission-hint">没有匹配的会话。</p>}
-                  </div>
-                  <div className="sf-commission-actions">
-                    <SfButton
-                      variant="secondary"
-                      size="sm"
-                      loading={binding}
-                      disabled={disabled || binding || !candidateIds.length}
-                      onClick={() => { void bindChosen(); }}
-                    >
-                      {binding ? '正在绑定…' : '绑定并选用'}
-                    </SfButton>
-                    <SfButton variant="ghost" size="sm" disabled={binding} onClick={() => { setPicking(false); setBindError(''); }}>收起</SfButton>
-                    {bindError && <span className="sf-commission-error" role="alert">{bindError}</span>}
+                    {filteredCandidates.length === 0 && (
+                      <div className="sf-commission-empty">
+                        <p className="sf-commission-hint">没有匹配的会话。</p>
+                      </div>
+                    )}
                   </div>
                 </>
               )}
-            </section>
+              {bindError && <div className="sf-commission-alert" role="alert">{bindError}</div>}
+            </>
           )}
         </div>
-      </div>
+      </SfDialog>
     </div>
   );
 }

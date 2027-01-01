@@ -4,6 +4,7 @@ import type { RailClient } from "./client.ts";
 import type { SidebarRailState } from "./state.ts";
 import type { SidebarRailStore } from "./store-types.ts";
 import { messageOf, statusOf, without, type EpochKeeper } from "./store-utils.ts";
+import { patchRailUiSession } from "./ui-memory.ts";
 
 export interface NotesActionDeps {
   client: RailClient;
@@ -209,10 +210,12 @@ export function createNotesActions(deps: NotesActionDeps): SidebarRailNotesActio
 
   async function setNotesScope(scope: RailNoteScope): Promise<void> {
     set({ notes: { ...state().notes, scope } });
+    patchRailUiSession(state().sessionUid, { notes: { scope } });
     await loadNotes();
   }
   async function setNotesShowDeleted(show: boolean): Promise<void> {
     set({ notes: { ...state().notes, showDeleted: show } });
+    patchRailUiSession(state().sessionUid, { notes: { showDeleted: show } });
     await loadNotes();
   }
 

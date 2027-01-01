@@ -68,7 +68,7 @@ export const shellStyles = `
 /* Reserve the corner-badge space on the evolution tab at every count, so showing
    or updating the badge never reflows the navigation. */
 .sf-soul-shell .sf-soul-tab-slot > .sf-soul-tab {
-  padding-right: calc(var(--sf-font-meta, 15px) * 1.9 + 12px);
+  padding-right: 46px;
 }
 
 .sf-soul-shell .sf-soul-tab {
@@ -124,8 +124,9 @@ export const shellStyles = `
 
 .sf-soul-shell .sf-soul-evolution-badge {
   position: absolute;
-  top: 2px;
-  right: -4px;
+  top: 50%;
+  right: 8px;
+  transform: translateY(-50%);
   z-index: 1;
   box-sizing: border-box;
   min-width: 20px;

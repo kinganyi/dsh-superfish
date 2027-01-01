@@ -638,12 +638,9 @@ export function FieldLibraryLens(props: FieldLibraryLensProps): ReactElement {
   return (
     <section className="sf-field-lib" aria-label="项目资料" data-files-space={projectId}>
       <div className="sf-field-lib-top">
-        <div className="sf-field-lib-title-row">
-          <h2 className="sf-field-gallery-title">项目资料</h2>
-          <span className="sf-field-gallery-sub">
-            {snapshot ? `${items.length} 份资料` : "正在读取资料"} · 只属于「{projectName}」现场 · 与成果作品分开存放
-          </span>
-        </div>
+        <span className="sf-field-gallery-sub">
+          {snapshot ? `共 ${items.length} 份资料` : "正在读取资料"}
+        </span>
         <div className="sf-field-lib-actions">
           <SfButton
             id="field-lib-link-btn"
@@ -651,6 +648,7 @@ export function FieldLibraryLens(props: FieldLibraryLensProps): ReactElement {
             variant="secondary"
             icon={<SfLockIcon size={15} strokeWidth={1.5} />}
             disabled={loading}
+            data-sf-tip="只登记全局凭据引用，本体在「记忆 · 密码与凭证」管理"
             onClick={() => setLinkOpen(true)}
           >
             关联已有凭据
@@ -675,21 +673,6 @@ export function FieldLibraryLens(props: FieldLibraryLensProps): ReactElement {
           >
             刷新
           </SfButton>
-        </div>
-      </div>
-
-      <div className="sf-field-cred-callout" role="note" aria-label="凭据与项目资料关系" data-testid="field-cred-relation">
-        <span className="sf-field-cred-callout-icon" aria-hidden="true">
-          <SfLockIcon size={17} strokeWidth={1.5} />
-        </span>
-        <div className="sf-field-cred-callout-main">
-          <div className="sf-field-cred-callout-head">
-            <strong className="sf-field-cred-callout-title">凭据与项目资料关系</strong>
-            <span className="sf-field-cred-badge">全局凭据 · 仅引用</span>
-          </div>
-          <p className="sf-field-cred-callout-text">
-            现场「项目资料」只登记凭据引用、按会话保存读取授权并记录读取审计；凭据本身保存在全局凭据库，修改、更换或查看明文请到顶部「记忆」→「密码与凭证」。明文不会进入现场资料，也不会写入页面缓存。
-          </p>
         </div>
       </div>
 
@@ -756,7 +739,7 @@ export function FieldLibraryLens(props: FieldLibraryLensProps): ReactElement {
           {!snapshot.supported ? (
             <div className="sf-field-art-notice" role="status">
               <span>
-                当前设备暂不支持本机凭据加密保护：凭据只能查看名称与元信息，新建或更换凭据请到顶部「记忆 → 密码与凭证」。
+                当前设备不支持凭据加密保护，请到密码与凭证管理。
               </span>
             </div>
           ) : null}
@@ -798,7 +781,7 @@ export function FieldLibraryLens(props: FieldLibraryLensProps): ReactElement {
                   <strong>{items.length === 0 ? "这个现场还没有资料" : "没有符合条件的资料"}</strong>
                   <span>
                     {items.length === 0
-                      ? "可以新增一份资料，或者把已有的凭据关联进来。项目资料只属于本现场，不会混进作品库。"
+                      ? "可新增资料或关联已有凭据。"
                       : "换个分类或搜索词再看看。"}
                   </span>
                   {items.length === 0 ? (
@@ -946,7 +929,7 @@ export function FieldLibraryLens(props: FieldLibraryLensProps): ReactElement {
                       </span>
                     </div>
                     <p className="sf-field-panel-text">
-                      这是凭据类资料：只显示名称与元信息，不显示明文，也不会把明文写进现场资料或页面缓存。凭据本身保存在全局凭据库，本现场只登记引用、按会话授权并记录读取审计；需要修改、更换或查看明文，请到顶部「记忆」→「密码与凭证」。
+                      只保存凭据引用与授权记录，不保存明文。明文请在密码与凭证查看。
                     </p>
                     <div className="sf-field-panel-foot">
                       <SfButton
@@ -1019,7 +1002,7 @@ export function FieldLibraryLens(props: FieldLibraryLensProps): ReactElement {
                     <>
                       <p className="sf-field-panel-text">
                         {projectLink?.shared === true
-                          ? "当前为全员可读：项目内全部成员会话可读取明文。如需改为仅指定会话，请取消勾选不需要的会话后再保存授权。"
+                          ? "全员可读：本现场成员会话均可读取。取消多余勾选并保存可改为指定会话。"
                           : projectLink?.readers && projectLink.readers.length > 0
                             ? `已授权给：${projectLink.readers.map((reader) => memberName(reader)).join("、")}`
                             : "还没有授权给任何会话。"}
@@ -1031,13 +1014,18 @@ export function FieldLibraryLens(props: FieldLibraryLensProps): ReactElement {
                       ) : null}
                       {selectedItem.state === "active" ? (
                         members.length === 0 ? (
-                          <span className="sf-field-muted">本现场还没有可授权的会话，请先到「项目设置 → 会话归属」绑定会话。</span>
+                          <div className="sf-field-row">
+                            <span className="sf-field-muted">还没有可授权的会话，请先到「会话归属」添加。</span>
+                            <SfButton size="sm" variant="secondary" onClick={() => actions.guardedPatchLocal({ sceneTab: "sessions" })}>
+                              去「会话归属」
+                            </SfButton>
+                          </div>
                         ) : (
                           <>
                             <span className="sf-field-label">
                               {projectLink?.shared === true
-                                ? "勾选允许使用这份凭据的会话（保存后改为仅指定会话，全员可读随之取消）"
-                                : "勾选允许使用这份凭据的会话（保存后覆盖当前名单）"}
+                                ? "允许读取的会话（保存后改为指定会话）"
+                                : "允许读取的会话（保存后覆盖名单）"}
                             </span>
                             <div className="sf-field-chip-row" role="group" aria-label="选择可读取凭据的会话">
                               {members.map((member) => {

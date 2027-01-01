@@ -110,6 +110,22 @@ function archetypeSafePanelStyle(style: CSSProperties | undefined): CSSPropertie
   return next as CSSProperties;
 }
 
+/**
+ * Strip caller `--sf-*` custom properties from `panelStyle` so page-local palette bridges
+ * (e.g. `--sf-surface: var(--ev-surface)`) can never poison the body-portal panel surface.
+ * SfDialog writes its own `--sf-dialog-w` after this filter.
+ */
+function withoutSharedThemeOverrides(style: CSSProperties | undefined): CSSProperties {
+  if (!style) return {};
+  const next: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(style)) {
+    if (value === undefined) continue;
+    if (key.startsWith("--sf-")) continue;
+    next[key] = value;
+  }
+  return next as CSSProperties;
+}
+
 export interface SfDialogProps {
   readonly open: boolean;
   readonly title: ReactNode;
@@ -144,6 +160,7 @@ export interface SfDialogProps {
   readonly formDensity?: SfDialogFormDensity;
   readonly panelClassName?: string;
   readonly className?: string;
+  /** Layout / non-`--sf-*` inline styles only; `--sf-*` custom properties are stripped (owned by the portal root). */
   readonly panelStyle?: CSSProperties;
   readonly style?: CSSProperties;
   readonly theme?: "light" | "dark";
@@ -462,18 +479,27 @@ export function SfDialog(props: SfDialogProps): ReactElement | null {
     "--sf-dialog-w": width,
     zIndex,
     ...(props.style ?? {}),
+    // Dedicated dialog chrome tokens from concrete palette values, placed after `props.style`
+    // so neither caller root style nor `panelStyle` can substitute page-local variables.
+    "--sf-dialog-surface": palette.surface,
+    "--sf-dialog-ink": palette.ink,
+    "--sf-dialog-border": palette.border,
+    "--sf-dialog-hairline": palette.hairline,
+    "--sf-dialog-head-bg": palette.bg,
+    "--sf-dialog-foot-bg": palette.surfaceSubtle,
+    "--sf-dialog-surface-hover": palette.surfaceHover,
     ...dialogSafeInsetVars(safeInsets),
     // `light-dark()` resolves against this element's color-scheme: the body portal must carry it
     // explicitly so dark dialogs never fall back to the light system preference.
     colorScheme: resolvedTheme,
   } as CSSProperties;
 
-  const panelBaseStyle: CSSProperties = archetype
-    ? archetypeSafePanelStyle(props.panelStyle)
-    : (props.panelStyle ?? {});
+  const panelBaseStyle: CSSProperties = withoutSharedThemeOverrides(
+    archetype ? archetypeSafePanelStyle(props.panelStyle) : props.panelStyle,
+  );
   const panelStyle = {
-    "--sf-dialog-w": width,
     ...panelBaseStyle,
+    "--sf-dialog-w": width,
     // Never let a caller's inline maxHeight exceed the safe positioner (footer stays visible).
     maxHeight: clampDialogPanelMaxHeight(panelBaseStyle.maxHeight),
   } as CSSProperties;

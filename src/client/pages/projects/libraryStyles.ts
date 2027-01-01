@@ -111,11 +111,10 @@ export const libraryStyles = `
 .sfl-history b { color:var(--sf-zone-accent) }
 .sfl-history p,.sfl-history small,.sfl-link small,.sfl-permission small { display:block; margin-top:4px }
 .sfl-links { gap:12px; border-top:1px solid var(--sf-hairline); padding-top:12px }
-.sfl-link-form { width:100%; max-width:420px; box-sizing:border-box; justify-self:start }
-.sfl-link-form .sf-select-wrap, .sfl-link-form .sf-select-trigger { width:100%; max-width:100%; min-width:0 }
-.sfl-link-form > button { justify-self:start; width:auto; max-width:100% }
-.sfl-link-form button { font-size:15px }
-.sfl-link-form small { font-size:15px; line-height:22px }
+.sfl-link-dialog-body { width:100%; max-width:100%; min-width:0; gap:14px; font-size:15px }
+.sfl-link-dialog-body .sfl-field > span { font-size:15px; color:var(--sf-ink-2) }
+.sfl-link-dialog-body .sf-select-wrap, .sfl-link-dialog-body .sf-select-trigger { width:100%; max-width:100%; min-width:0 }
+.sfl-link-dialog-body small { font-size:15px; line-height:22px }
 .sfl-link > div:first-child { min-width:0; flex:1 1 120px }
 .sfl-link .sfl-row { gap:8px }
 .sfl-field { gap:4px; font-size:15px; color:var(--sf-ink-2) }

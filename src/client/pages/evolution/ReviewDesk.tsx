@@ -1,5 +1,5 @@
 import { BusyLabel } from "../../components/BusyLabel.tsx";
-import { useEffect, useRef, type ReactNode } from "react";
+import { useEffect, useRef, type CSSProperties, type ReactNode } from "react";
 import type { DecisionProposalDto, PendingApprovalCardDto } from "../../api.ts";
 import { Badge, SfConfirmAction } from "../../components/Primitives.tsx";
 import { SfDialog } from "../../components/ui/SfDialog.tsx";
@@ -9,6 +9,9 @@ import { createEnterHandler } from "../../utils/keyboard.ts";
 import { Glyph, Evidence, riskTierLabel } from "./Shared.tsx";
 import { EVOLUTION_SF_BRIDGE_VARS } from "./styles.ts";
 import { LinkedFunctionToolkit, ProposalCompare, linkedFunctionIdOf } from "./ProposalExtras.tsx";
+
+/** Panel-only surface alias: --ev-surface is defined on .sf-evolution panel itself (opaque). */
+const DIALOG_SURFACE_VAR = { "--sf-surface": "var(--ev-surface)" } as CSSProperties;
 
 const APPROVAL_SUBJECT_LABELS: Readonly<Record<string, string>> = {
   executor_outbound: "外发操作",
@@ -175,7 +178,7 @@ export function Approval(props: {
           </dl>
           <div className="ev-warning" data-risk="high" role="alert">
             <Glyph name="approval" />
-            <span>高风险操作需人工逐条确认，AI 无法代为批准。</span>
+            <span>高风险操作需本人确认</span>
           </div>
           <details className="ev-expand">
             <summary><Glyph name="caret" size={13} />技术详情</summary>
@@ -239,12 +242,12 @@ export function Proposal(props: {
           {failed && (
             <div className="ev-warning" role="alert">
               <Glyph name="approval" />
-              <span>AI 判断失败{delegation.error ? `（${delegation.error}）` : ""}。你可以重新授权，或自行采纳、拒绝。</span>
+              <span>AI 判断失败{delegation.error ? `：${delegation.error}` : ""}，可重新授权或自行处理</span>
             </div>
           )}
           {pending && (
             <div className="ev-judging ev-row" role="status">
-              <Glyph name="signals" />AI 判断中… 完成后会自动采纳或拒绝。
+              <Glyph name="signals" />AI 判断中，完成后自动处理
               <code>授权号 {delegation.authorizationId}</code>
             </div>
           )}
@@ -349,27 +352,30 @@ export function DelegateForm(props: {
 }): ReactNode {
   return (
     <SfDialog layoutKind="confirm" open title="授权 AI 判断" width={520}
-      panelStyle={EVOLUTION_SF_BRIDGE_VARS}
+      panelClassName="sf-evolution"
+      panelStyle={DIALOG_SURFACE_VAR}
       onClose={() => { if (!props.busy) props.onCancel(); }}
       footer={
-        <div className="ev-row">
-          <button type="button" className="sf-btn ev-end" data-dialog-focus disabled={props.busy}
+        <div className="ev-row" style={{ width: "100%", justifyContent: "flex-end" }}>
+          <button type="button" className="sf-btn" data-dialog-focus disabled={props.busy}
             onClick={props.onCancel}>取消</button>
           <button type="button" className="sf-btn sf-btn-primary" disabled={props.busy}
             onClick={props.onConfirm}><BusyLabel busy={props.busy} pending="授权中…">确认授权</BusyLabel></button>
         </div>
       }>
-      <div className="ev-stack ev-form ev-delegation">
-        <div className="ev-item-kind"><Glyph name={props.proposal.kind} />
-          {MEMORY_KIND_LONG_ZH[props.proposal.kind]} · {labelScopeShort(props.proposal.scopeId)}
+      <div className="sf-evolution">
+        <div className="ev-stack ev-form ev-delegation" style={EVOLUTION_SF_BRIDGE_VARS}>
+          <div className="ev-item-kind"><Glyph name={props.proposal.kind} />
+            {MEMORY_KIND_LONG_ZH[props.proposal.kind]} · {labelScopeShort(props.proposal.scopeId)}
+          </div>
+          <h3>{props.proposal.storyCard.proposedTitle}</h3>
+          <div className="ev-warning" title="授权后由 AI 自动判断并执行采纳或拒绝，结果不可撤回">
+            <Glyph name="approval" />
+            <span>AI 将自动采纳或拒绝，结果不可撤回</span>
+          </div>
+          {props.hasNote && <p className="ev-muted">补充说明不传给 AI</p>}
+          {props.error}
         </div>
-        <h3>{props.proposal.storyCard.proposedTitle}</h3>
-        <div className="ev-warning">
-          <Glyph name="approval" />
-          <span>授权后，AI 将自动判断并执行采纳或拒绝，结果不可撤回。</span>
-        </div>
-        {props.hasNote && <p>补充说明不会提交给 AI。</p>}
-        {props.error}
       </div>
     </SfDialog>
   );
@@ -385,34 +391,37 @@ export function RejectForm(props: {
   error: ReactNode;
 }): ReactNode {
   return (
-    <SfDialog layoutKind="confirm" open title="拒绝提案" width={520} description="原因会用于调整同类提醒。"
-      panelStyle={EVOLUTION_SF_BRIDGE_VARS}
+    <SfDialog layoutKind="confirm" open title="拒绝提案" width={520}
+      panelClassName="sf-evolution"
+      panelStyle={DIALOG_SURFACE_VAR}
       onClose={() => { if (!props.busy) props.onCancel(); }}
       footer={
-        <div className="ev-row">
+        <div className="ev-row" style={{ width: "100%", justifyContent: "flex-end" }}>
           <button className="sf-btn ev-end" type="button" disabled={props.busy} onClick={props.onCancel}>取消</button>
           <button className="sf-btn sf-btn-danger" type="button" onClick={props.onSubmit}
             disabled={props.busy || !props.reason.trim()}><BusyLabel busy={props.busy} pending="提交中…">确认拒绝</BusyLabel></button>
         </div>
       }>
-      <div className="ev-stack ev-form">
-        <strong>{props.proposal.title}</strong>
-        <div className="ev-row" role="group" aria-label="常用理由">
-          {REJECT_PRESETS.map(reason => (
-            <button key={reason} className="sf-chip" type="button" data-active={reason === props.reason}
-              aria-pressed={reason === props.reason} disabled={props.busy} onClick={() => props.setReason(reason)}>
-              {reason}
-            </button>
-          ))}
+      <div className="sf-evolution">
+        <div className="ev-stack ev-form" style={EVOLUTION_SF_BRIDGE_VARS}>
+          <strong>{props.proposal.title}</strong>
+          <div className="ev-row" role="group" aria-label="常用理由">
+            {REJECT_PRESETS.map(reason => (
+              <button key={reason} className="sf-chip" type="button" data-active={reason === props.reason}
+                aria-pressed={reason === props.reason} disabled={props.busy} onClick={() => props.setReason(reason)}>
+                {reason}
+              </button>
+            ))}
+          </div>
+          <label htmlFor="evo-reject">拒绝理由</label>
+          <input className="sf-input" id="evo-reject" data-dialog-focus value={props.reason} disabled={props.busy}
+            onChange={event => props.setReason(event.target.value)} placeholder="选择上方理由，或填写拒绝原因"
+            onKeyDown={createEnterHandler(event => {
+              if (event.metaKey || event.ctrlKey || !props.reason.trim()) return;
+              props.onSubmit();
+            })} />
+          {props.error}
         </div>
-        <label htmlFor="evo-reject">拒绝理由</label>
-        <input className="sf-input" id="evo-reject" data-dialog-focus value={props.reason} disabled={props.busy}
-          onChange={event => props.setReason(event.target.value)} placeholder="选择上方理由，或写下自己的判断"
-          onKeyDown={createEnterHandler(event => {
-            if (event.metaKey || event.ctrlKey || !props.reason.trim()) return;
-            props.onSubmit();
-          })} />
-        {props.error}
       </div>
     </SfDialog>
   );

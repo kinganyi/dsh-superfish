@@ -6,9 +6,9 @@
  * - Reads/writes go through the existing `fetchSuperfish` transport (`/loading-tips`).
  * - All failures are silent for reads (the loading UI must keep working offline or when
  *   the route is unavailable); writes return the transport's message verbatim to the UI.
- * - Stored lists are read tolerantly (`sanitizeStoredLoadingTips`) so legacy >20 char
- *   rows survive for the settings editor to slim, while every displayed tip is filtered
- *   by `countTipVisibleChars` to 2–20 visible characters.
+ * - Stored lists are read tolerantly (`sanitizeStoredLoadingTips`) so saved long rows
+ *   survive intact, and every non-blank stored tip is eligible for display: `SfLoading`
+ *   renders the full text and lets CSS wrap it naturally (no 20-char display filter).
  *
  * The future settings editor can subscribe with `useLoadingTips()` and call
  * `saveLoadingTips()` / `resetLoadingTips()`; `getLoadingTipsDefaults()` exposes the
@@ -22,8 +22,7 @@ import {
 } from "../api.ts";
 import {
   BUILTIN_LOADING_TIPS,
-  LOADING_TIPS_MAX_LENGTH,
-  LOADING_TIPS_MIN_LENGTH,
+  LOADING_TIPS_STORED_ITEM_MAX_LENGTH,
   countTipVisibleChars,
   normalizeLoadingTips,
   sanitizeStoredLoadingTips,
@@ -77,17 +76,21 @@ export function useLoadingTips(): readonly string[] {
   return useSyncExternalStore(subscribeLoadingTips, getLoadingTipsSnapshot, getLoadingTipsSnapshot);
 }
 
-/** True when `tip` is a string whose visible length fits the 2–20 character display rule. */
+/**
+ * True when `tip` is a non-blank string (at least 1 visible character after stripping
+ * whitespace/invisible format chars) within the stored code-point safety cap.
+ * Length alone never disqualifies a tip: long sentences wrap onto multiple lines.
+ */
 export function isDisplayableLoadingTip(tip: unknown): tip is string {
   if (typeof tip !== "string") return false;
-  const length = countTipVisibleChars(tip);
-  return length >= LOADING_TIPS_MIN_LENGTH && length <= LOADING_TIPS_MAX_LENGTH;
+  if (countTipVisibleChars(tip) < 1) return false;
+  return Array.from(tip).length <= LOADING_TIPS_STORED_ITEM_MAX_LENGTH;
 }
 
 /**
- * The pool loading UIs may render: every entry passes `isDisplayableLoadingTip`.
- * Legacy stored rows (21–80 chars) stay in the snapshot for the settings editor but
- * are never picked for display; if nothing displayable exists, built-in short tips win.
+ * The pool loading UIs may render: every non-blank entry in `current` passes
+ * `isDisplayableLoadingTip` (including 20+ character tips, which wrap in full).
+ * Only when the store holds nothing non-blank do built-in tips win.
  */
 export function getDisplayableLoadingTips(): readonly string[] {
   const visible = current.filter(isDisplayableLoadingTip);
@@ -98,7 +101,7 @@ export function getDisplayableLoadingTips(): readonly string[] {
 
 /**
  * Pick a tip at random, optionally avoiding `exclude`.
- * Only 2–20 visible-character tips are eligible (legacy stored long rows are skipped);
+ * Every non-blank displayable tip is eligible (long tips are never skipped);
  * when the list is empty or only holds the excluded tip, falls back gracefully.
  */
 export function pickLoadingTip(exclude?: string, rand: () => number = Math.random): string {
@@ -137,8 +140,8 @@ export function ensureLoadingTipsLoaded(force = false): Promise<void> {
     try {
       const res = await fetchSuperfish<LoadingTipsPayload>("/loading-tips");
       if (!res.ok || !res.data) return;
-      // Tolerant read: keep legacy >20 char rows in the snapshot (the settings editor
-      // can still show and slim them) instead of rejecting the whole custom list.
+      // Tolerant read: keep stored rows (including long sentences) in the snapshot
+      // so both SfLoading and the settings editor show them in full.
       const sanitized = sanitizeStoredLoadingTips(res.data.tips);
       if (!sanitized.ok) return;
       if (generation !== startedAt) return; // a save/reset finished while this GET was in flight

@@ -196,18 +196,18 @@ export function mapSoulNavTarget(target: SfNavTarget, seq: number): SoulNavDispa
       };
 
     case "memory":
-      // Never attach `query` (even undefined) here: MemoryWorkspace checks query !== undefined first.
+      // Memory entries live in 「知识记忆」→「AI 记忆」; never attach `query` here.
       return {
         tab: "knowledge",
-        memoryNav: { lens: "memory", entryId: target.entryId, seq },
+        memoryNav: { lens: "knowledge", library: "memories", memoryId: target.entryId, seq },
       };
 
     case "library-shelf":
       return {
         tab: "knowledge",
         memoryNav: target.segment === "docs"
-          ? { lens: "knowledge", query: target.q ?? "", seq }
-          : { lens: "memory", query: target.q ?? "", seq },
+          ? { lens: "knowledge", library: "docs", query: target.q ?? "", seq }
+          : { lens: "knowledge", library: "memories", query: target.q ?? "", seq },
       };
 
     case "bot": {

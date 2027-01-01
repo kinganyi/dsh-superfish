@@ -90,8 +90,8 @@ export function PartnerEditorDialog(props: PartnerEditorDialogProps): ReactEleme
       title={editing ? `编辑伙伴 · ${partner?.name ?? ""}` : "新建伙伴"}
       subtitle={
         editing
-          ? "名称与简介写入伙伴资料；角色契约三项写入伙伴版本（每次保存生成新版本）"
-          : "创建后会一并写入角色契约三项；伙伴名称全局唯一"
+          ? "角色契约变更保存后生成新版本"
+          : "伙伴名称全局唯一"
       }
       width={640}
       data-testid="partner-editor-dialog"
@@ -142,7 +142,7 @@ export function PartnerEditorDialog(props: PartnerEditorDialogProps): ReactEleme
           rows={3}
           maxAutoHeight={120}
           disabled={busy}
-          placeholder="用一句大白话说明这位伙伴负责什么"
+          placeholder="这位伙伴负责什么"
           onChange={(event) => setBio(event.target.value)}
         />
 
@@ -154,7 +154,6 @@ export function PartnerEditorDialog(props: PartnerEditorDialogProps): ReactEleme
         >
           <summary className="sfp-step-advanced-summary">
             <span>角色契约（高级）</span>
-            <span className="sfp-step-advanced-peek">什么时候找我 · 期望怎么做 · 底线避免的</span>
           </summary>
           <div className="sfp-step-advanced-body">
             <label className="sfp-field-label" htmlFor="sfp-when-text-input">
@@ -199,7 +198,7 @@ export function PartnerEditorDialog(props: PartnerEditorDialogProps): ReactEleme
             />
             {frozen ? (
               <p className="sfp-inline-warn" data-testid="avoid-frozen-note">
-                这条边界底线已锁定，需走正式修订确认才能改。
+                底线已锁定，需修订后修改
               </p>
             ) : null}
           </div>

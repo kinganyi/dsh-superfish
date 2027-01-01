@@ -1,28 +1,47 @@
 /**
- * Lens ②「知识库」— controlled view over live `KnowledgeVault` (state lifted to MemoryWorkspace).
- * Real tree from `/vault/docs`, reader/editor via `/n1/knowledge/items/doc:<id>` with sha256 lock,
- * real version history + restore, real reconcile, and one-layer tools dialog.
+ * Lens「知识记忆」— 双库切换：「知识文档」（vault_doc，左目录右阅读/编辑）与「AI 记忆」（mem_entries）。
+ * - 知识文档：多层真目录树（buildVaultTree + filterVaultTree），舒适 Markdown 阅读（SafeMarkdownReader
+ *   + frontmatter 折叠 + wikilink 芯片化），保留编辑、版本、断链/导入工具与回收站入口。
+ * - AI 记忆：/memories 列表（类型分组 + 范围筛选 + 搜索）、/n1/knowledge/items/mem:<id> 阅读正文、
+ *   可见性开关与 POST /memories 新建/取代编辑；两库共用同一 Markdown 阅读器。
  */
-import { useEffect, useMemo, useRef, useState, type ReactElement } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactElement, type ReactNode } from "react";
 import {
   SfButton,
   SfChevronDownIcon,
   SfChevronRightIcon,
+  SfEditIcon,
   SfFileIcon,
   SfFolderIcon,
   SfInput,
   SfLinkIcon,
   SfPlusIcon,
+  SfRefreshIcon,
+  SfSelect,
+  SfSwitch,
   SfTabs,
   SfTextarea,
 } from "../ui/index.ts";
 import { FocusCorners, InspectionPanel } from "../scenes/index.ts";
 import { SfLoading } from "../SfLoading.tsx";
+import { SafeMarkdownReader } from "../../delivery/SafeMarkdownReader.tsx";
 import { UI_RESHAPE_ART_URLS } from "../../agent/home/portrait/assets/manifest.ts";
 import { ArtFrame } from "./ArtFrame.tsx";
 import type { KnowledgeVault } from "./useKnowledgeVault.ts";
+import type { MemoryCollection } from "./useMemoryCollection.ts";
 import { KnowledgeToolsDialog, type ToolsImportKind } from "./KnowledgeToolsDialog.tsx";
-import { formatDateTime } from "./memoryLiveMappers.ts";
+import {
+  filterVaultTree,
+  folderIdFromDir,
+  formatDateTime,
+  formatWikilinksForReader,
+  memoryKindLabel,
+  memoryScopeLabel,
+  parseFrontmatterBlock,
+} from "./memoryLiveMappers.ts";
+import type { KnowledgeDoc, MemoryItem, VaultFolderNode } from "./types.ts";
+
+export type KnowledgeLibraryKind = "docs" | "memories";
 
 export interface KnowledgeLensProps {
   readonly vault: KnowledgeVault;
@@ -30,7 +49,12 @@ export interface KnowledgeLensProps {
   readonly hideSidePanels: boolean;
   readonly onSidePanelChange: (open: boolean) => void;
   readonly onStatus: (message: string) => void;
+  readonly library?: KnowledgeLibraryKind;
+  readonly onLibraryChange?: (next: KnowledgeLibraryKind) => void;
+  readonly memoryCollection?: MemoryCollection;
 }
+
+const MEMORY_KIND_ORDER = ["fact", "rule", "lesson", "procedure", "preference"] as const;
 
 function blockIndexForLine(content: string, line: number): number {
   const blocks = content.split(/\n\n+/);
@@ -43,8 +67,108 @@ function blockIndexForLine(content: string, line: number): number {
   return Math.max(0, blocks.length - 1);
 }
 
+function ComfortableMarkdown(props: { readonly markdown: string }): ReactElement {
+  const parsed = useMemo(() => {
+    const { fields, body } = parseFrontmatterBlock(props.markdown);
+    return { fields, body: formatWikilinksForReader(body) };
+  }, [props.markdown]);
+
+  return (
+    <div className="mem-markdown-doc">
+      {parsed.fields.length > 0 ? (
+        <details className="mem-reader-frontmatter" data-testid="kb-frontmatter">
+          <summary>文档属性 · {parsed.fields.length} 项</summary>
+          <dl className="mem-reader-fm-list">
+            {parsed.fields.map((f, i) => (
+              <div key={`${f.key}-${i}`} className="mem-reader-fm-row">
+                <dt>{f.key}</dt>
+                <dd>{f.value}</dd>
+              </div>
+            ))}
+          </dl>
+        </details>
+      ) : null}
+      <SafeMarkdownReader markdownText={parsed.body} compact />
+    </div>
+  );
+}
+
+interface DocTreeRenderCtx {
+  readonly currentDocId: string;
+  readonly isDirty: boolean;
+  readonly mode: "read" | "edit";
+  readonly draftTitle: string;
+  readonly expandedPaths: ReadonlySet<string>;
+  readonly forceExpanded: boolean;
+  readonly onToggleFolder: (path: string) => void;
+  readonly onSelectDoc: (docId: string) => void;
+}
+
+function renderTreeDoc(doc: KnowledgeDoc, depth: number, ctx: DocTreeRenderCtx): ReactNode {
+  const active = doc.id === ctx.currentDocId;
+  const shownTitle =
+    active && ctx.isDirty && ctx.mode === "edit" ? ctx.draftTitle || "未命名文档" : doc.title;
+  return (
+    <button
+      key={doc.id}
+      type="button"
+      role="treeitem"
+      className="mem-tree-doc"
+      data-active={active ? "true" : "false"}
+      aria-selected={active}
+      aria-level={depth + 1}
+      data-unsaved={doc.unsavedNew ? "true" : "false"}
+      data-testid={`kb-doc-${doc.id}`}
+      title={doc.relPath || doc.title}
+      style={{ paddingLeft: `${depth === 0 ? 26 : 32 + (depth - 1) * 14}px` }}
+      onClick={() => ctx.onSelectDoc(doc.id)}
+    >
+      <SfFileIcon size={16} />
+      <span className="mem-tree-label">{shownTitle}</span>
+      {doc.unsavedNew ? <span className="mem-tree-draft-tag">草稿</span> : null}
+    </button>
+  );
+}
+
+function renderTreeFolder(node: VaultFolderNode, depth: number, ctx: DocTreeRenderCtx): ReactNode {
+  const expanded = ctx.forceExpanded || ctx.expandedPaths.has(node.path);
+  return (
+    <div key={node.path} role="none" className="mem-tree-branch">
+      <button
+        type="button"
+        role="treeitem"
+        className="mem-tree-folder"
+        aria-expanded={expanded}
+        aria-level={depth + 1}
+        data-testid={`kb-folder-${folderIdFromDir(node.path)}`}
+        data-folder-path={node.path}
+        title={node.path}
+        style={{ paddingLeft: `${8 + depth * 14}px` }}
+        onClick={() => ctx.onToggleFolder(node.path)}
+      >
+        {expanded ? <SfChevronDownIcon size={16} /> : <SfChevronRightIcon size={16} />}
+        <SfFolderIcon size={16} />
+        <span className="mem-tree-label">{node.name}</span>
+        <span className="mem-tree-count">{node.totalDocs}</span>
+      </button>
+      {expanded ? (
+        <div className="mem-tree-children" role="group">
+          {node.folders.map((child) => renderTreeFolder(child, depth + 1, ctx))}
+          {node.docs.map((doc) => renderTreeDoc(doc, depth + 1, ctx))}
+          {node.folders.length === 0 && node.docs.length === 0 ? (
+            <div className="mem-kb-note mem-kb-folder-empty">空目录</div>
+          ) : null}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 export function KnowledgeLens(props: KnowledgeLensProps): ReactElement {
   const { vault, onSidePanelChange, onStatus, themeMode, hideSidePanels } = props;
+  const library: KnowledgeLibraryKind = props.library ?? "docs";
+  const memLib = props.memoryCollection;
+  const onLibraryChange = props.onLibraryChange;
   const currentDoc = vault.currentDoc;
   const mode = vault.mode;
   const isDirty = vault.isDirty;
@@ -63,17 +187,19 @@ export function KnowledgeLens(props: KnowledgeLensProps): ReactElement {
   const [toolsMenuOpen, setToolsMenuOpen] = useState(false);
   const [reloadConfirm, setReloadConfirm] = useState(false);
   const [highlightBlock, setHighlightBlock] = useState<number | null>(null);
+  const [aiPendingIntent, setAiPendingIntent] = useState<
+    { readonly kind: "select"; readonly id: string } | { readonly kind: "new" } | null
+  >(null);
   const importAnchorRef = useRef<HTMLDivElement | null>(null);
   const toolsMenuRef = useRef<HTMLDivElement | null>(null);
   const readerColRef = useRef<HTMLDivElement | null>(null);
+  const aiListRef = useRef<HTMLDivElement | null>(null);
   const lastRevealNonceRef = useRef(0);
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const sidePanelShown = versionOpen && !hideSidePanels && !toolsOpen;
+  const sidePanelShown = library === "docs" && versionOpen && !hideSidePanels && !toolsOpen;
   const guardDialogOpen = vault.guardPresentation === "dialog";
 
-  // Keep at most one modal: when an external leave/new-doc triggers the top-level guard,
-  // collapse the one-layer tools dialog underneath it.
   useEffect(() => {
     if (guardDialogOpen && toolsOpen) setToolsOpen(false);
   }, [guardDialogOpen, toolsOpen]);
@@ -154,22 +280,97 @@ export function KnowledgeLens(props: KnowledgeLensProps): ReactElement {
       const idx = blockIndexForLine(currentDoc.content, signal.line);
       setHighlightBlock(idx);
       if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
-      highlightTimerRef.current = setTimeout(() => setHighlightBlock(null), 2600);
+      highlightTimerRef.current = setTimeout(() => setHighlightBlock(null), 3200);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [vault.revealSignal?.nonce, currentDoc?.id]);
+
+  useEffect(() => {
+    if (highlightBlock === null || library !== "docs") return undefined;
+    const root = readerColRef.current;
+    if (!root) return undefined;
+    const blocks = root.querySelectorAll<HTMLElement>(".sf-dl-md > *");
+    if (blocks.length === 0) return undefined;
+    const idx = Math.min(Math.max(0, highlightBlock), blocks.length - 1);
+    const el = blocks[idx]!;
+    el.classList.add("mem-reveal-hit");
+    try {
+      if (typeof el.scrollIntoView === "function") el.scrollIntoView({ block: "center" });
+    } catch {
+      /* jsdom */
+    }
+    return () => el.classList.remove("mem-reveal-hit");
+  }, [highlightBlock, library, currentDoc?.id, currentDoc?.loaded, currentDoc?.content]);
+
+  useEffect(() => {
+    if (library === "memories" && memLib?.selectedId && aiListRef.current) {
       try {
-        const el = readerColRef.current?.querySelector<HTMLElement>(`[data-block-index="${idx}"]`);
-        if (el && typeof el.scrollIntoView === "function") el.scrollIntoView({ block: "center" });
+        const activeEl = aiListRef.current.querySelector<HTMLElement>('.mem-aimem-item[data-active="true"]');
+        if (activeEl && typeof activeEl.scrollIntoView === "function") {
+          activeEl.scrollIntoView({ block: "nearest" });
+        }
       } catch {
         /* jsdom */
       }
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [vault.revealSignal?.nonce, currentDoc?.id]);
+  }, [library, memLib?.selectedId]);
 
   useEffect(() => {
     return () => {
       if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
     };
   }, []);
+
+  const q = vault.knowledgeQuery.trim();
+  const treeFilter = useMemo(
+    () => filterVaultTree(vault.folderTree, vault.knowledgeQuery),
+    [vault.folderTree, vault.knowledgeQuery],
+  );
+  const visibleDocCount = treeFilter.totalDocs;
+  const expandedSet = useMemo(() => new Set(vault.expandedFolders), [vault.expandedFolders]);
+
+  const historyVersions = useMemo(() => {
+    if (!currentDoc) return [];
+    return [...vault.versions].sort((a, b) => b.version - a.version);
+  }, [vault.versions, currentDoc]);
+
+  const aiCategoryOptions = useMemo(() => {
+    const cats = memLib?.categories ?? ["全部"];
+    return cats.map((c) => ({ value: c, label: c === "全部" ? "全部类型" : c }));
+  }, [memLib?.categories]);
+
+  const aiKindOptions = useMemo(() => {
+    const kinds: string[] = [...MEMORY_KIND_ORDER];
+    if (memLib?.draftKind && !kinds.includes(memLib.draftKind)) kinds.push(memLib.draftKind);
+    return kinds.map((k) => ({ value: k, label: memoryKindLabel(k) }));
+  }, [memLib?.draftKind]);
+
+  const aiScopeFilterOptions = useMemo(
+    () => [
+      { value: "all", label: "全部范围" },
+      { value: "project", label: memoryScopeLabel("project") },
+      { value: "bot", label: memoryScopeLabel("bot") },
+      { value: "role", label: memoryScopeLabel("role") },
+      { value: "session", label: memoryScopeLabel("session") },
+    ],
+    [],
+  );
+
+  const aiScopeDraftOptions = useMemo(
+    () => aiScopeFilterOptions.filter((o) => o.value !== "all"),
+    [aiScopeFilterOptions],
+  );
+
+  const aiGroups = useMemo(() => {
+    const list = memLib?.filteredMemories ?? [];
+    const map = new Map<string, MemoryItem[]>();
+    for (const m of list) {
+      const arr = map.get(m.category);
+      if (arr) arr.push(m);
+      else map.set(m.category, [m]);
+    }
+    return Array.from(map.entries()).map(([label, items]) => ({ label, items }));
+  }, [memLib?.filteredMemories]);
 
   const openTools = (tab: string, kind?: ToolsImportKind): void => {
     setImportOpen(false);
@@ -197,32 +398,36 @@ export function KnowledgeLens(props: KnowledgeLensProps): ReactElement {
     }
   };
 
-  const q = vault.knowledgeQuery.trim().toLowerCase();
-  const folderGroups = useMemo(() => {
-    return vault.folders
-      .map((folder) => {
-        const docs = vault.docs.filter((d) => {
-          if (d.folderId !== folder.id) return false;
-          if (!q) return true;
-          const hay = `${d.title} ${d.relPath ?? d.sourceLink ?? ""}`.toLowerCase();
-          return hay.includes(q);
-        });
-        return { folder, docs };
-      })
-      .filter((g) => (q ? g.docs.length > 0 : true));
-  }, [vault.folders, vault.docs, q]);
+  const librarySwitch = (
+    <div className="mem-lib-switch" data-testid="kb-library-tabs">
+      <SfTabs
+        tabs={[
+          { id: "docs", label: "知识文档" },
+          { id: "memories", label: "AI 记忆" },
+        ]}
+        activeId={library}
+        onChange={(id) => onLibraryChange?.(id === "memories" ? "memories" : "docs")}
+        ariaLabel="切换知识文档与 AI 记忆"
+        variant="pill"
+      />
+    </div>
+  );
 
-  const visibleDocCount = folderGroups.reduce((sum, g) => sum + g.docs.length, 0);
+  const treeCtx: DocTreeRenderCtx = {
+    currentDocId: currentDoc?.id ?? "",
+    isDirty,
+    mode,
+    draftTitle: vault.draftTitle,
+    expandedPaths: expandedSet,
+    forceExpanded: q.length > 0,
+    onToggleFolder: (path) => vault.toggleFolder(path),
+    onSelectDoc: (docId) => vault.requestKnowledgeAction({ kind: "select-doc", docId }),
+  };
 
-  const historyVersions = useMemo(() => {
-    if (!currentDoc) return [];
-    return [...vault.versions].sort((a, b) => b.version - a.version);
-  }, [vault.versions, currentDoc]);
+  /* ------------------------------ 知识文档 rail & main ------------------------------ */
 
-  /* ----------------------------- empty / loading ----------------------------- */
-
-  const rail = (
-    <aside className="mem-section-card mem-kb-rail" aria-label="书架目录轨">
+  const docRail = (
+    <>
       <div className="mem-kb-rail-actions">
         <SfButton
           variant="secondary"
@@ -280,78 +485,33 @@ export function KnowledgeLens(props: KnowledgeLensProps): ReactElement {
 
       <div className="mem-kb-rail-search">
         <SfInput
-          className="mem-cluster-search"
+          className="mem-kb-search-input"
           data-testid="kb-doc-search"
-          aria-label="搜索知识库文档"
+          aria-label="搜索知识文档"
           placeholder="搜索文档标题或路径"
           value={vault.knowledgeQuery}
           onChange={(e) => vault.setKnowledgeQuery(e.target.value)}
         />
       </div>
 
-      <div className="mem-kb-tree" data-testid="kb-tree" role="tree" aria-label="知识库文档树">
+      <div className="mem-kb-tree" data-testid="kb-tree" role="tree" aria-label="知识文档树">
         {vault.loading && vault.docs.length === 0 ? (
           <div className="mem-kb-note" role="status">
-            正在读取书架…
+            正在读取目录…
           </div>
         ) : vault.docs.length === 0 ? (
           <div className="mem-kb-note" data-testid="kb-tree-empty" role="status">
-            {q ? "没有匹配的文档" : "书架还是空的，点「新建文档」写下第一篇。"}
+            {q ? "没有匹配的文档" : "还没有文档，点「新建文档」开始。"}
           </div>
         ) : visibleDocCount === 0 ? (
           <div className="mem-kb-note" data-testid="kb-tree-empty" role="status">
             没有匹配「{vault.knowledgeQuery.trim()}」的文档
           </div>
         ) : (
-          folderGroups.map(({ folder, docs }) => {
-            const expanded = vault.expandedFolders.includes(folder.id) || q.length > 0;
-            return (
-              <div key={folder.id} role="none">
-                <button
-                  type="button"
-                  className="mem-tree-folder"
-                  role="treeitem"
-                  aria-expanded={expanded}
-                  data-testid={`kb-folder-${folder.id}`}
-                  onClick={() => vault.toggleFolder(folder.id)}
-                >
-                  {expanded ? <SfChevronDownIcon size={16} /> : <SfChevronRightIcon size={16} />}
-                  <SfFolderIcon size={16} />
-                  <span>{folder.name}</span>
-                </button>
-                {expanded ? (
-                  <div className="mem-tree-children" role="group">
-                    {docs.length === 0 ? (
-                      <div className="mem-kb-note mem-kb-folder-empty">这个目录还没有文档</div>
-                    ) : (
-                      docs.map((doc) => {
-                        const active = doc.id === currentDoc?.id;
-                        const shownTitle =
-                          active && isDirty && mode === "edit" ? vault.draftTitle || "未命名文档" : doc.title;
-                        return (
-                          <button
-                            key={doc.id}
-                            type="button"
-                            role="treeitem"
-                            className="mem-tree-doc"
-                            data-active={active ? "true" : "false"}
-                            aria-selected={active}
-                            data-unsaved={doc.unsavedNew ? "true" : "false"}
-                            data-testid={`kb-doc-${doc.id}`}
-                            onClick={() => vault.requestKnowledgeAction({ kind: "select-doc", docId: doc.id })}
-                          >
-                            <SfFileIcon size={16} />
-                            <span>{shownTitle}</span>
-                            {doc.unsavedNew ? <span className="mem-tree-draft-tag">草稿</span> : null}
-                          </button>
-                        );
-                      })
-                    )}
-                  </div>
-                ) : null}
-              </div>
-            );
-          })
+          <>
+            {treeFilter.tree.folders.map((folder) => renderTreeFolder(folder, 0, treeCtx))}
+            {treeFilter.tree.docs.map((doc) => renderTreeDoc(doc, 0, treeCtx))}
+          </>
         )}
       </div>
 
@@ -376,127 +536,109 @@ export function KnowledgeLens(props: KnowledgeLensProps): ReactElement {
           {reconcileBusy ? "检查中…" : "检查本地文件"}
         </SfButton>
       </div>
-    </aside>
+    </>
   );
 
-  if (!currentDoc) {
-    return (
-      <div className="mem-kb-layout" data-testid="knowledge-lens" data-dirty="false">
-        {rail}
-        {vault.loading ? (
-          <section className="mem-section-card mem-kb-doc-card" data-testid="kb-loading">
-            <SfLoading scene="memory" variant="block" label="正在翻开书架…" delayMs={120} testId="kb-loading-view" />
-          </section>
-        ) : vault.loadError ? (
-          <section className="mem-section-card mem-kb-doc-card" role="alert" data-testid="kb-load-error">
-            <h2 className="mem-kb-title">书架暂时没有读出来</h2>
-            <p className="mem-kb-edit-hint">{vault.loadError}</p>
-            <div className="mem-proposal-actions">
-              <SfButton variant="primary" data-testid="kb-retry" onClick={() => void vault.refreshDocs()}>
-                重试
-              </SfButton>
-            </div>
-          </section>
-        ) : (
-          <section className="mem-section-card mem-kb-doc-card mem-kb-empty" data-testid="kb-empty-state">
-            <FocusCorners active inset={-4} />
-            <ArtFrame
-              src={UI_RESHAPE_ART_URLS.stillLife}
-              alt="画本与植物静物水彩插画"
-              className="mem-kb-empty-art"
-              position="center 60%"
-              eager
-            />
-            <div className="mem-empty-copy">
-              <h2 className="mem-kb-title">书架上还没有文档</h2>
-              <p className="mem-kb-edit-hint">新建第一篇文档，或者导入整理好的 Markdown 手记与规范，按自己的节奏慢慢写。</p>
+  const renderDocMain = (): ReactNode => {
+    if (!currentDoc) {
+      return (
+        <>
+          {vault.loading ? (
+            <section className="mem-section-card mem-kb-doc-card" data-testid="kb-loading">
+              <SfLoading scene="memory" variant="block" label="正在翻开书架…" delayMs={120} testId="kb-loading-view" />
+            </section>
+          ) : vault.loadError ? (
+            <section className="mem-section-card mem-kb-doc-card" role="alert" data-testid="kb-load-error">
+              <h2 className="mem-kb-title">目录暂时没有读出来</h2>
+              <p className="mem-kb-edit-hint">{vault.loadError}</p>
               <div className="mem-proposal-actions">
-                <SfButton
-                  variant="primary"
-                  data-testid="kb-new-doc-empty"
-                  icon={<SfPlusIcon size={16} />}
-                  onClick={() => vault.requestKnowledgeAction({ kind: "new-doc" })}
-                >
-                  新建第一篇文档
-                </SfButton>
-                <SfButton variant="secondary" data-testid="kb-tools-empty" onClick={() => openTools("import")}>
-                  导入与来源
+                <SfButton variant="primary" data-testid="kb-retry" onClick={() => void vault.refreshDocs()}>
+                  重试
                 </SfButton>
               </div>
-            </div>
-          </section>
-        )}
-        <KnowledgeToolsDialog
-          open={toolsOpen && !guardDialogOpen}
-          onClose={() => setToolsOpen(false)}
-          vault={vault}
-          themeMode={themeMode}
-          initialTab={toolsTab}
-          initialImportKind={toolsKind}
+            </section>
+          ) : (
+            <section className="mem-section-card mem-kb-doc-card mem-kb-empty" data-testid="kb-empty-state">
+              <FocusCorners active inset={-4} />
+              <ArtFrame
+                src={UI_RESHAPE_ART_URLS.stillLife}
+                alt="画本与植物静物水彩插画"
+                className="mem-kb-empty-art"
+                position="center 60%"
+                eager
+              />
+              <div className="mem-empty-copy">
+                <h2 className="mem-kb-title">还没有知识文档</h2>
+                <div className="mem-proposal-actions">
+                  <SfButton
+                    variant="primary"
+                    data-testid="kb-new-doc-empty"
+                    icon={<SfPlusIcon size={16} />}
+                    onClick={() => vault.requestKnowledgeAction({ kind: "new-doc" })}
+                  >
+                    新建第一篇文档
+                  </SfButton>
+                  <SfButton variant="secondary" data-testid="kb-tools-empty" onClick={() => openTools("import")}>
+                    导入与来源
+                  </SfButton>
+                </div>
+              </div>
+            </section>
+          )}
+        </>
+      );
+    }
+
+    const figureAsset =
+      currentDoc.figureAsset === "artworkV1" || currentDoc.figureAsset === "artworkV2"
+        ? currentDoc.figureAsset
+        : undefined;
+    const figureCaption = currentDoc.figureCaption?.trim() ? currentDoc.figureCaption.trim() : undefined;
+    const docFigure = figureAsset ? (
+      <figure className="mem-doc-figure" data-testid="kb-doc-figure" data-figure-asset={figureAsset}>
+        <ArtFrame
+          src={figureAsset === "artworkV2" ? UI_RESHAPE_ART_URLS.artworkV2 : UI_RESHAPE_ART_URLS.artworkV1}
+          alt={figureCaption ?? "海雾主题水彩配图"}
+          className="mem-doc-figure-frame"
+          fit="contain"
+          position="center 56%"
+          eager
         />
+        {figureCaption ? <figcaption className="mem-doc-caption">{figureCaption}</figcaption> : null}
+      </figure>
+    ) : null;
+    const saveStatusText = vault.saveStatusText;
+    const isConflict = vault.saveErrorCode === "VAULT_CONFLICT";
+    const isMasked = vault.saveErrorCode === "MASKED_DOCUMENT_BODY";
+    const isNewDraft = currentDoc.unsavedNew === true;
+    const reloadConfirmRow = (
+      <div className="mem-kb-confirm-row" data-testid="kb-reload-confirm-row">
+        <span>加载最新会覆盖当前未保存的草稿，确认继续？</span>
+        <SfButton
+          variant="primary"
+          size="sm"
+          data-testid="kb-reload-confirm"
+          disabled={vault.saving}
+          onClick={() => {
+            void vault.reloadCurrentDocFromServer().then((ok) => {
+              if (ok) setReloadConfirm(false);
+            });
+          }}
+        >
+          确认加载最新
+        </SfButton>
+        <SfButton
+          variant="secondary"
+          size="sm"
+          data-testid="kb-reload-cancel"
+          onClick={() => setReloadConfirm(false)}
+        >
+          暂不加载
+        </SfButton>
       </div>
     );
-  }
 
-  const blocks = currentDoc.content.split(/\n\n+/);
-  // 正文配图只认内置枚举 artworkV1 / artworkV2（白名单），与正文分段数量/位置解耦：
-  // 仅一段、标题+单段、空正文以及多段文档都按有效 figureAsset 展示配图；图注为空/缺省时不渲染 figcaption。
-  const figureAsset =
-    currentDoc.figureAsset === "artworkV1" || currentDoc.figureAsset === "artworkV2"
-      ? currentDoc.figureAsset
-      : undefined;
-  const figureCaption = currentDoc.figureCaption?.trim() ? currentDoc.figureCaption.trim() : undefined;
-  // 多段文档仍保留“第二段之后”的既有配图位置；单段文档落在唯一段落之后；空正文落在空态提示之后。
-  const figureBlockIndex = blocks.length > 1 ? 1 : 0;
-  const docFigure = figureAsset ? (
-    <figure className="mem-doc-figure" data-testid="kb-doc-figure" data-figure-asset={figureAsset}>
-      <ArtFrame
-        src={figureAsset === "artworkV2" ? UI_RESHAPE_ART_URLS.artworkV2 : UI_RESHAPE_ART_URLS.artworkV1}
-        alt={figureCaption ?? "海雾主题水彩配图"}
-        className="mem-doc-figure-frame"
-        fit="contain"
-        position="center 56%"
-        eager
-      />
-      {figureCaption ? <figcaption className="mem-doc-caption">{figureCaption}</figcaption> : null}
-    </figure>
-  ) : null;
-  const saveStatusText = vault.saveStatusText;
-  const isConflict = vault.saveErrorCode === "VAULT_CONFLICT";
-  const isMasked = vault.saveErrorCode === "MASKED_DOCUMENT_BODY";
-  const isNewDraft = currentDoc.unsavedNew === true;
-  const reloadConfirmRow = (
-    <div className="mem-kb-confirm-row" data-testid="kb-reload-confirm-row">
-      <span>加载最新会覆盖当前未保存的草稿，确认继续？</span>
-      <SfButton
-        variant="primary"
-        size="sm"
-        data-testid="kb-reload-confirm"
-        disabled={vault.saving}
-        onClick={() => {
-          void vault.reloadCurrentDocFromServer().then((ok) => {
-            if (ok) setReloadConfirm(false);
-          });
-        }}
-      >
-        确认加载最新
-      </SfButton>
-      <SfButton
-        variant="secondary"
-        size="sm"
-        data-testid="kb-reload-cancel"
-        onClick={() => setReloadConfirm(false)}
-      >
-        暂不加载
-      </SfButton>
-    </div>
-  );
-
-  return (
-    <div className="mem-kb-layout" data-testid="knowledge-lens" data-dirty={isDirty ? "true" : "false"}>
-      {rail}
-
-      {/* Main reader / editor paper */}
+    return (
       <section className="mem-section-card mem-kb-doc-card" aria-label="文档阅读与编辑纸面">
         <FocusCorners active={sidePanelShown} inset={-4} />
         <header className="mem-kb-doc-head">
@@ -644,7 +786,7 @@ export function KnowledgeLens(props: KnowledgeLensProps): ReactElement {
             <div className="mem-kb-error-body">
               <div>
                 <strong>这篇文档在外部有更新。</strong>
-                <span>当前草稿已保留；如果直接保存会走版本冲突提示，也可以加载最新内容覆盖当前草稿。</span>
+                <span>当前草稿已保留，加载最新会覆盖草稿。</span>
               </div>
               {reloadConfirm ? (
                 reloadConfirmRow
@@ -678,7 +820,7 @@ export function KnowledgeLens(props: KnowledgeLensProps): ReactElement {
               <div className="mem-kb-error-body">
                 <div>
                   <strong>这篇文档刚在别处更新过。</strong>
-                  <span>你的修改还保留在编辑框里；可以先复制草稿，再加载最新内容。</span>
+                  <span>你的修改还在编辑框里，可先复制再加载最新。</span>
                 </div>
                 {reloadConfirm ? (
                   reloadConfirmRow
@@ -706,8 +848,8 @@ export function KnowledgeLens(props: KnowledgeLensProps): ReactElement {
             ) : isMasked ? (
               <div className="mem-kb-error-body" data-testid="kb-masked-error">
                 <div>
-                  <strong>当前编辑器里是脱敏后的查阅文本。</strong>
-                  <span>请重新加载原文底稿后再编辑保存，避免把带星号的脱敏稿写回文档。</span>
+                  <strong>当前是脱敏后的查阅文本。</strong>
+                  <span>请加载原文底稿后再编辑保存。</span>
                 </div>
                 {reloadConfirm ? (
                   reloadConfirmRow
@@ -758,7 +900,7 @@ export function KnowledgeLens(props: KnowledgeLensProps): ReactElement {
                     data-testid="kb-save-error-dismiss"
                     onClick={vault.clearSaveError}
                   >
-                    知道了
+                    关闭提示
                   </SfButton>
                 </div>
               </div>
@@ -798,30 +940,14 @@ export function KnowledgeLens(props: KnowledgeLensProps): ReactElement {
               >
                 {currentDoc.content.trim() === "" ? (
                   <>
-                    <p>这篇文档还没有正文，切到「编辑」写下第一段吧。</p>
+                    <p className="mem-kb-edit-hint">这篇文档还没有正文，点「编辑」开始书写。</p>
                     {docFigure}
                   </>
                 ) : (
-                  blocks.map((block, idx) => {
-                    const trimmed = block.trim();
-                    const node = trimmed.startsWith("## ") ? (
-                      <h2>{trimmed.slice(3)}</h2>
-                    ) : trimmed.startsWith("> ") ? (
-                      <blockquote>{trimmed.slice(2)}</blockquote>
-                    ) : (
-                      <p>{trimmed}</p>
-                    );
-                    return (
-                      <div
-                        key={`blk-${idx}`}
-                        data-block-index={idx}
-                        className={highlightBlock === idx ? "mem-kb-block mem-reveal-hit" : "mem-kb-block"}
-                      >
-                        {node}
-                        {idx === figureBlockIndex ? docFigure : null}
-                      </div>
-                    );
-                  })
+                  <>
+                    <ComfortableMarkdown markdown={currentDoc.content} />
+                    {docFigure}
+                  </>
                 )}
               </div>
             )}
@@ -834,7 +960,7 @@ export function KnowledgeLens(props: KnowledgeLensProps): ReactElement {
                 data-testid="kb-body-textarea"
                 aria-label="文档正文编辑"
                 value={vault.draftBody}
-                placeholder="在这里写下正文，段落之间空一行；「## 」开头会成为小标题。"
+                placeholder="支持 Markdown 标题、列表、表格、代码块与引用。"
                 onChange={(e) => vault.setDraftBody(e.target.value)}
                 rows={10}
                 maxAutoHeight={460}
@@ -847,8 +973,8 @@ export function KnowledgeLens(props: KnowledgeLensProps): ReactElement {
           <div className="mem-kb-edit-bar">
             <span className="mem-kb-edit-hint">
               {isNewDraft
-                ? "临时草稿尚未保存，点「取消修改」会自动移出目录；点「保存」才会写进知识库。"
-                : "正文编辑会保留原标题与属性；点「保存」才会写入知识库。"}
+                ? "临时草稿尚未保存，点「取消」会自动移除。"
+                : "修改未保存，点「保存」后写入知识记忆。"}
             </span>
             <div className="mem-kb-edit-actions">
               <SfButton
@@ -876,167 +1002,564 @@ export function KnowledgeLens(props: KnowledgeLensProps): ReactElement {
             <span>来源：{currentDoc.relPath || currentDoc.sourceLink || "尚未记录路径"}</span>
             <span>更新于 {currentDoc.updatedLabel || "未知"}</span>
             {currentDoc.loaded && currentDoc.canEdit === false ? (
-              <span data-testid="kb-readonly-note">这篇文档的磁盘文件缺失或正在变化，暂时只能阅读，无法编辑正文。</span>
+              <span data-testid="kb-readonly-note">磁盘文件缺失或正在变化，暂时只能阅读。</span>
             ) : null}
           </div>
         )}
       </section>
+    );
+  };
 
-      {sidePanelShown ? (
-        <InspectionPanel
-          open={sidePanelShown}
-          onClose={() => setVersionOpen(false)}
-          title="版本与来源"
-          subtitle={`${currentDoc.title} · 当前 ${vault.versionChipText}`}
-          tabs={[
-            { id: "versions", label: "版本历史" },
-            { id: "source", label: "来源与核对" },
-          ]}
-          activeTab={versionTab}
-          onTabChange={(id) => setVersionTab(id === "source" ? "source" : "versions")}
-        >
-          {versionTab === "versions" ? (
-            <div className="mem-timeline" data-testid="kb-version-list">
-              {isNewDraft ? (
-                <div className="mem-origin-card">这篇文档还没有保存过，保存后才会产生第一个版本。</div>
-              ) : vault.versionsLoading ? (
-                <div className="mem-origin-card" role="status" data-testid="kb-versions-loading">
-                  正在读取版本历史…
-                </div>
-              ) : vault.versionsError ? (
-                <div className="mem-inline-error" role="alert" data-testid="kb-versions-error">
-                  <span>{vault.versionsError}</span>
-                  <SfButton variant="secondary" size="sm" onClick={() => void vault.loadVersions()}>
-                    重试
-                  </SfButton>
-                </div>
-              ) : historyVersions.length === 0 ? (
-                <div className="mem-origin-card" data-testid="kb-versions-empty">
-                  还没有读到版本记录。
-                </div>
-              ) : (
-                historyVersions.map((v) => {
-                  const isCurrent = v.version === currentDoc.version;
-                  const contentState = vault.versionContents[v.version];
-                  const open = previewVer === v.version;
-                  const confirming = restoreConfirmVer === v.version;
-                  return (
-                    <div
-                      key={v.version}
-                      className="mem-ver-item"
-                      data-testid={`kb-version-item-${v.version}`}
-                      data-current={isCurrent ? "true" : "false"}
-                    >
-                      <div className="mem-ver-top">
-                        <span className="mem-ver-label">{isCurrent ? `v${v.version}（当前）` : `v${v.version}`}</span>
-                        <span className="mem-timeline-time">{v.timeLabel}</span>
+  const renderDocSidePanel = (): ReactNode => {
+    if (!sidePanelShown || !currentDoc) return null;
+    const isNewDraft = currentDoc.unsavedNew === true;
+    return (
+      <InspectionPanel
+        open={sidePanelShown}
+        onClose={() => setVersionOpen(false)}
+        title="版本与来源"
+        subtitle={`${currentDoc.title} · 当前 ${vault.versionChipText}`}
+        tabs={[
+          { id: "versions", label: "版本历史" },
+          { id: "source", label: "来源与核对" },
+        ]}
+        activeTab={versionTab}
+        onTabChange={(id) => setVersionTab(id === "source" ? "source" : "versions")}
+      >
+        {versionTab === "versions" ? (
+          <div className="mem-timeline" data-testid="kb-version-list">
+            {isNewDraft ? (
+              <div className="mem-origin-card">这篇文档还没有保存过。</div>
+            ) : vault.versionsLoading ? (
+              <div className="mem-origin-card" role="status" data-testid="kb-versions-loading">
+                正在读取版本历史…
+              </div>
+            ) : vault.versionsError ? (
+              <div className="mem-inline-error" role="alert" data-testid="kb-versions-error">
+                <span>{vault.versionsError}</span>
+                <SfButton variant="secondary" size="sm" onClick={() => void vault.loadVersions()}>
+                  重试
+                </SfButton>
+              </div>
+            ) : historyVersions.length === 0 ? (
+              <div className="mem-origin-card" data-testid="kb-versions-empty">
+                还没有读到版本记录。
+              </div>
+            ) : (
+              historyVersions.map((v) => {
+                const isCurrent = v.version === currentDoc.version;
+                const contentState = vault.versionContents[v.version];
+                const open = previewVer === v.version;
+                const confirming = restoreConfirmVer === v.version;
+                return (
+                  <div
+                    key={v.version}
+                    className="mem-ver-item"
+                    data-testid={`kb-version-item-${v.version}`}
+                    data-current={isCurrent ? "true" : "false"}
+                  >
+                    <div className="mem-ver-top">
+                      <span className="mem-ver-label">{isCurrent ? `v${v.version}（当前）` : `v${v.version}`}</span>
+                      <span className="mem-timeline-time">{v.timeLabel}</span>
+                    </div>
+                    <div className="mem-ver-note">{v.note}</div>
+                    {!isCurrent ? (
+                      <div className="mem-proposal-actions">
+                        <SfButton
+                          variant="ghost"
+                          size="sm"
+                          data-testid={`kb-preview-ver-${v.version}`}
+                          onClick={() => {
+                            if (open) {
+                              setPreviewVer(null);
+                            } else {
+                              setPreviewVer(v.version);
+                              if (!contentState?.content && !contentState?.loading) {
+                                void vault.loadVersionContent(v.version);
+                              }
+                            }
+                          }}
+                        >
+                          {open ? "收起内容" : "查看内容"}
+                        </SfButton>
+                        <SfButton
+                          variant="secondary"
+                          size="sm"
+                          data-testid={`kb-restore-ver-${v.version}`}
+                          disabled={vault.restoringVersion !== null}
+                          onClick={() => setRestoreConfirmVer(confirming ? null : v.version)}
+                        >
+                          恢复此版本
+                        </SfButton>
                       </div>
-                      <div className="mem-ver-note">{v.note}</div>
-                      {!isCurrent ? (
+                    ) : null}
+                    {confirming ? (
+                      <div className="mem-kb-confirm-row" data-testid={`kb-restore-confirm-row-${v.version}`}>
+                        <span>
+                          恢复 v{v.version} 会生成新版本，当前版本内容不丢失。
+                          {vault.isDirty ? "当前未保存草稿将被覆盖。" : ""}
+                        </span>
                         <div className="mem-proposal-actions">
+                          <SfButton
+                            variant="primary"
+                            size="sm"
+                            data-testid={`kb-restore-confirm-${v.version}`}
+                            disabled={vault.restoringVersion !== null}
+                            onClick={() => {
+                              void vault.restoreVersion(v.version).then((ok) => {
+                                if (ok) {
+                                  setRestoreConfirmVer(null);
+                                  setPreviewVer(null);
+                                }
+                              });
+                            }}
+                          >
+                            {vault.restoringVersion === v.version ? "恢复中…" : "确认恢复"}
+                          </SfButton>
                           <SfButton
                             variant="ghost"
                             size="sm"
-                            data-testid={`kb-preview-ver-${v.version}`}
-                            onClick={() => {
-                              if (open) {
-                                setPreviewVer(null);
-                              } else {
-                                setPreviewVer(v.version);
-                                if (!contentState?.content && !contentState?.loading) {
-                                  void vault.loadVersionContent(v.version);
-                                }
-                              }
-                            }}
-                          >
-                            {open ? "收起内容" : "查看内容"}
-                          </SfButton>
-                          <SfButton
-                            variant="secondary"
-                            size="sm"
-                            data-testid={`kb-restore-ver-${v.version}`}
+                            data-testid={`kb-restore-cancel-${v.version}`}
                             disabled={vault.restoringVersion !== null}
-                            onClick={() => setRestoreConfirmVer(confirming ? null : v.version)}
+                            onClick={() => setRestoreConfirmVer(null)}
                           >
-                            恢复此版本
+                            取消
                           </SfButton>
                         </div>
-                      ) : null}
-                      {confirming ? (
-                        <div className="mem-kb-confirm-row" data-testid={`kb-restore-confirm-row-${v.version}`}>
-                          <span>
-                            恢复 v{v.version} 会以旧内容生成一个新版本，当前版本内容不会丢失。
-                            {vault.isDirty ? "当前有未保存的草稿，恢复后将覆盖当前未保存的修改。" : ""}
-                          </span>
-                          <div className="mem-proposal-actions">
-                            <SfButton
-                              variant="primary"
-                              size="sm"
-                              data-testid={`kb-restore-confirm-${v.version}`}
-                              disabled={vault.restoringVersion !== null}
-                              onClick={() => {
-                                void vault.restoreVersion(v.version).then((ok) => {
-                                  if (ok) {
-                                    setRestoreConfirmVer(null);
-                                    setPreviewVer(null);
-                                  }
-                                });
-                              }}
-                            >
-                              {vault.restoringVersion === v.version ? "恢复中…" : "确认恢复"}
-                            </SfButton>
-                            <SfButton
-                              variant="ghost"
-                              size="sm"
-                              data-testid={`kb-restore-cancel-${v.version}`}
-                              disabled={vault.restoringVersion !== null}
-                              onClick={() => setRestoreConfirmVer(null)}
-                            >
-                              取消
-                            </SfButton>
-                          </div>
-                        </div>
-                      ) : null}
-                      {!isCurrent && open ? (
-                        <div className="mem-origin-card mem-version-preview" data-testid={`kb-version-preview-${v.version}`}>
-                          {contentState?.loading
-                            ? "正在读取这个版本的内容…"
-                            : contentState?.error
-                              ? `读取失败：${contentState.error}`
-                              : contentState?.content ?? ""}
-                        </div>
-                      ) : null}
-                    </div>
-                  );
-                })
-              )}
+                      </div>
+                    ) : null}
+                    {!isCurrent && open ? (
+                      <div className="mem-origin-card mem-version-preview mem-reader-col" data-testid={`kb-version-preview-${v.version}`}>
+                        {contentState?.loading
+                          ? "正在读取这个版本的内容…"
+                          : contentState?.error
+                            ? `读取失败：${contentState.error}`
+                            : <ComfortableMarkdown markdown={contentState?.content ?? ""} />}
+                      </div>
+                    ) : null}
+                  </div>
+                );
+              })
+            )}
+          </div>
+        ) : (
+          <>
+            <div className="mem-field-label">来源与更新核对</div>
+            <div className="mem-ctx-session" data-testid="kb-current-source">
+              当前路径：{currentDoc.relPath || currentDoc.sourceLink || "尚未记录路径"}
+              <br />
+              更新时间：{formatDateTime(currentDoc.updatedAt ?? currentDoc.createdAt) || currentDoc.updatedLabel || "未知"}
             </div>
-          ) : (
-            <>
-              <div className="mem-field-label">来源与更新核对</div>
-              <div className="mem-ctx-session" data-testid="kb-current-source">
-                当前路径：{currentDoc.relPath || currentDoc.sourceLink || "尚未记录路径"}
-                <br />
-                更新时间：{formatDateTime(currentDoc.updatedAt ?? currentDoc.createdAt) || currentDoc.updatedLabel || "未知"}
+            <div className="mem-proposal-actions">
+              <SfButton
+                variant="secondary"
+                size="sm"
+                data-testid="kb-open-relink-tool"
+                onClick={() => openTools("relink")}
+              >
+                去修复断链
+              </SfButton>
+            </div>
+          </>
+        )}
+      </InspectionPanel>
+    );
+  };
+
+  /* ------------------------------ AI 记忆 rail & main ------------------------------- */
+
+  const runAiIntent = (intent: { readonly kind: "select"; readonly id: string } | { readonly kind: "new" }): void => {
+    if (!memLib) return;
+    if (intent.kind === "new") memLib.beginCreate();
+    else memLib.selectMemory(intent.id);
+  };
+
+  const requestAiIntent = (intent: { readonly kind: "select"; readonly id: string } | { readonly kind: "new" }): void => {
+    if (!memLib) return;
+    if (memLib.hasDirtyDrafts) {
+      setAiPendingIntent(intent);
+      return;
+    }
+    runAiIntent(intent);
+  };
+
+  const renderAiRail = (): ReactNode => (
+    <>
+      <div className="mem-kb-rail-actions">
+        <SfButton
+          variant="secondary"
+          size="sm"
+          data-testid="aimem-new-btn"
+          icon={<SfPlusIcon size={16} />}
+          onClick={() => requestAiIntent({ kind: "new" })}
+        >
+          新建记忆
+        </SfButton>
+        <SfButton
+          variant="ghost"
+          size="sm"
+          data-testid="aimem-refresh-btn"
+          aria-label="刷新记忆列表"
+          icon={<SfRefreshIcon size={16} />}
+          disabled={memLib?.memoriesLoading === true}
+          onClick={() => void memLib?.refresh()}
+        >
+          刷新
+        </SfButton>
+      </div>
+      <div className="mem-kb-rail-search">
+        <SfInput
+          className="mem-kb-search-input"
+          data-testid="aimem-search"
+          aria-label="搜索 AI 记忆"
+          placeholder="搜索标题、正文或标签"
+          value={memLib?.query ?? ""}
+          onChange={(e) => memLib?.setQuery(e.target.value)}
+        />
+      </div>
+      <div className="mem-aimem-filters">
+        <SfSelect
+          ariaLabel="按类型筛选记忆"
+          value={memLib?.category ?? "全部"}
+          options={aiCategoryOptions}
+          onChange={(v) => memLib?.setCategory(v)}
+        />
+        <SfSelect
+          ariaLabel="按范围筛选记忆"
+          value={memLib?.scopeKind ?? "all"}
+          options={aiScopeFilterOptions}
+          onChange={(v) => memLib?.setScopeKind(v)}
+        />
+      </div>
+      <div className="mem-aimem-list" ref={aiListRef} data-testid="aimem-list">
+        {memLib?.memoriesError ? (
+          <div className="mem-inline-error" role="alert" data-testid="aimem-list-error">
+            <span>{memLib.memoriesError}</span>
+            <SfButton variant="secondary" size="sm" onClick={() => void memLib.refresh()}>
+              重试
+            </SfButton>
+          </div>
+        ) : memLib?.memoriesLoading && memLib.memories.length === 0 ? (
+          <div className="mem-kb-note" role="status">正在读取记忆…</div>
+        ) : aiGroups.length === 0 ? (
+          <div className="mem-kb-note" data-testid="aimem-list-empty" role="status">
+            没有匹配的记忆
+          </div>
+        ) : (
+          aiGroups.map((group) => (
+            <section key={group.label} className="mem-aimem-group">
+              <div className="mem-aimem-group-head">
+                <span>{group.label}</span>
+                <span className="mem-tree-count">{group.items.length}</span>
               </div>
-              <div className="mem-origin-card">
-                当前版本不提供独立的在线来源链接字段；如果文档之间存在断链，可以在「整理与治理」里查看断链清单并修复。
+              {group.items.map((m) => {
+                const active = m.id === memLib?.selectedId && memLib.mode !== "new";
+                return (
+                  <button
+                    key={m.id}
+                    type="button"
+                    className="mem-aimem-item"
+                    data-active={active ? "true" : "false"}
+                    data-ai-visible={m.aiVisible ? "true" : "false"}
+                    data-testid={`aimem-item-${m.id}`}
+                    aria-pressed={active}
+                    onClick={() => requestAiIntent({ kind: "select", id: m.id })}
+                  >
+                    <span className="mem-aimem-item-title">{m.title}</span>
+                    <span className="mem-aimem-item-sub">{m.aiVisible ? "AI 可见" : "对 AI 隐藏"}</span>
+                  </button>
+                );
+              })}
+            </section>
+          ))
+        )}
+      </div>
+      <div className="mem-kb-rail-foot">
+        {memLib?.memoriesTruncated ? <span className="mem-aimem-foot-note">显示最近 200 条，可搜索定位</span> : null}
+      </div>
+    </>
+  );
+
+  const renderAiMain = (): ReactNode => {
+    if (!memLib) {
+      return (
+        <section className="mem-section-card mem-kb-doc-card mem-kb-empty" data-testid="aimem-empty-state">
+          <p className="mem-kb-edit-hint">记忆数据尚未就绪。</p>
+        </section>
+      );
+    }
+    const isEditorMode = memLib.mode === "new" || memLib.mode === "edit";
+    const targetMemory = memLib.selectedMemory;
+
+    return (
+      <section className="mem-section-card mem-kb-doc-card" aria-label="AI 记忆阅读与编辑">
+        <FocusCorners active={false} inset={-4} />
+
+        {aiPendingIntent && memLib.hasDirtyDrafts ? (
+          <div className="mem-guard-bar" data-testid="aimem-guard-bar" role="status">
+            <div className="mem-guard-text">这条记忆有未保存的修改</div>
+            <div className="mem-guard-actions">
+              <SfButton
+                variant="secondary"
+                size="sm"
+                data-testid="aimem-guard-discard"
+                disabled={memLib.saving}
+                onClick={() => {
+                  const intent = aiPendingIntent;
+                  memLib.discardAllDrafts();
+                  setAiPendingIntent(null);
+                  runAiIntent(intent);
+                }}
+              >
+                放弃并继续
+              </SfButton>
+              <SfButton
+                variant="primary"
+                size="sm"
+                data-testid="aimem-guard-save"
+                disabled={memLib.saving}
+                onClick={() => {
+                  const intent = aiPendingIntent;
+                  void memLib.saveDraft().then((ok) => {
+                    if (ok) {
+                      setAiPendingIntent(null);
+                      runAiIntent(intent);
+                    }
+                  });
+                }}
+              >
+                {memLib.saving ? "保存中…" : "保存并继续"}
+              </SfButton>
+              <SfButton
+                variant="ghost"
+                size="sm"
+                data-testid="aimem-guard-stay"
+                onClick={() => setAiPendingIntent(null)}
+              >
+                继续编辑
+              </SfButton>
+            </div>
+          </div>
+        ) : null}
+
+        {memLib.actionError ? (
+          <div className="mem-alert mem-kb-save-error" role="alert" data-testid="aimem-action-error">
+            <span>{memLib.actionError}</span>
+            <SfButton variant="secondary" size="sm" onClick={memLib.clearActionError}>
+              关闭提示
+            </SfButton>
+          </div>
+        ) : null}
+
+        {isEditorMode ? (
+          <>
+            <header className="mem-kb-doc-head">
+              <div className="mem-kb-title-group">
+                <SfInput
+                  className="mem-kb-title-input"
+                  data-testid="aimem-title-input"
+                  aria-label="记忆标题"
+                  placeholder="记忆标题"
+                  value={memLib.draftTitle}
+                  onChange={(e) => memLib.setDraftTitle(e.target.value)}
+                />
+                <span className="mem-ver-chip">
+                  {memLib.mode === "new" ? "未保存草稿" : "编辑中"}
+                </span>
               </div>
-              <div className="mem-proposal-actions">
+            </header>
+            <div className="mem-aimem-form-meta">
+              <div className="mem-aimem-form-field" data-testid="aimem-kind-select">
+                <span className="mem-aimem-form-label">类型</span>
+                <SfSelect
+                  ariaLabel="记忆类型"
+                  value={memLib.draftKind}
+                  options={aiKindOptions}
+                  onChange={(v) => memLib.setDraftKind(v)}
+                />
+              </div>
+              <div className="mem-aimem-form-field" data-testid="aimem-scope-select">
+                <span className="mem-aimem-form-label">范围</span>
+                <SfSelect
+                  ariaLabel="记忆范围"
+                  value={memLib.draftScopeKind}
+                  options={aiScopeDraftOptions}
+                  onChange={(v) => memLib.setDraftScopeKind(v)}
+                />
+              </div>
+              <div className="mem-aimem-form-field mem-aimem-tags-field">
+                <SfInput
+                  className="mem-kb-search-input"
+                  data-testid="aimem-tags-input"
+                  aria-label="记忆标签"
+                  placeholder="标签，逗号分隔"
+                  value={memLib.draftTags}
+                  onChange={(e) => memLib.setDraftTags(e.target.value)}
+                />
+              </div>
+            </div>
+            <div className="mem-kb-scroll">
+              <div className="mem-kb-edit-wrap">
+                <SfTextarea
+                  className="mem-kb-body-textarea"
+                  data-testid="aimem-body-textarea"
+                  aria-label="记忆正文编辑"
+                  value={memLib.draftBody}
+                  placeholder="支持 Markdown 标题、列表、表格与代码块。"
+                  onChange={(e) => memLib.setDraftBody(e.target.value)}
+                  rows={12}
+                  maxAutoHeight={460}
+                />
+              </div>
+            </div>
+            <div className="mem-kb-edit-bar">
+              <span className="mem-kb-edit-hint">
+                {memLib.mode === "new" ? "保存后写入记忆文档。" : "保存后生成新版本并取代当前条目。"}
+              </span>
+              <div className="mem-kb-edit-actions">
                 <SfButton
                   variant="secondary"
                   size="sm"
-                  data-testid="kb-open-relink-tool"
-                  onClick={() => openTools("relink")}
+                  data-testid="aimem-cancel-btn"
+                  disabled={memLib.saving}
+                  onClick={() => memLib.cancelEdit()}
                 >
-                  去修复断链
+                  取消
+                </SfButton>
+                <SfButton
+                  variant="primary"
+                  size="sm"
+                  data-testid="aimem-save-btn"
+                  disabled={memLib.saving}
+                  onClick={() => void memLib.saveDraft()}
+                >
+                  {memLib.saving ? "保存中…" : "保存"}
                 </SfButton>
               </div>
-            </>
-          )}
-        </InspectionPanel>
-      ) : null}
+            </div>
+          </>
+        ) : targetMemory ? (
+          <>
+            <header className="mem-kb-doc-head">
+              <div className="mem-kb-title-group">
+                <h2 className="mem-kb-title" data-testid="aimem-title">
+                  {targetMemory.title}
+                </h2>
+                <span className="mem-tag-pill">{targetMemory.category}</span>
+              </div>
+              <div className="mem-kb-head-actions">
+                <div className="mem-aimem-switch-wrap" data-testid="aimem-ai-switch">
+                  <SfSwitch
+                    checked={targetMemory.aiVisible}
+                    label="对 AI 可见"
+                    loading={memLib.memoryBusyId === targetMemory.id}
+                    disabled={memLib.memoryBusyId === targetMemory.id}
+                    onChange={() => void memLib.toggleAiVisible(targetMemory.id)}
+                  />
+                </div>
+                <SfButton
+                  variant="secondary"
+                  size="sm"
+                  data-testid="aimem-edit-btn"
+                  icon={<SfEditIcon size={16} />}
+                  onClick={() => memLib.beginEdit(targetMemory.id)}
+                >
+                  编辑
+                </SfButton>
+              </div>
+            </header>
+            <div className="mem-aimem-meta">
+              <span>范围：{memoryScopeLabel(targetMemory.scopeKind)}</span>
+              <span>更新于 {formatDateTime(targetMemory.updatedAt ?? targetMemory.createdAt) || "未知"}</span>
+              {targetMemory.tags.length > 0 ? (
+                <span className="mem-tag-badges">
+                  {targetMemory.tags.slice(0, 4).map((t) => (
+                    <span key={t} className="mem-tag-pill">{t}</span>
+                  ))}
+                </span>
+              ) : null}
+            </div>
+            <div className="mem-kb-scroll" data-testid="aimem-reader-scroll">
+              <div className="mem-reader-col" data-testid="aimem-reader-body" data-memory-id={targetMemory.id}>
+                {memLib.readerError ? (
+                  <div className="mem-inline-error" role="alert" data-testid="aimem-reader-error">
+                    <span>正文读取失败：{memLib.readerError}</span>
+                    <SfButton variant="secondary" size="sm" onClick={() => void memLib.reloadReader()}>
+                      重试
+                    </SfButton>
+                  </div>
+                ) : memLib.readerLoading && !memLib.readerBody ? (
+                  <div className="mem-origin-card" role="status" data-testid="aimem-reader-loading">
+                    正在读取正文…
+                  </div>
+                ) : (memLib.readerBody || targetMemory.body).trim() === "" ? (
+                  <p>这条记忆还没有正文，点「编辑」补充内容。</p>
+                ) : (
+                  <ComfortableMarkdown markdown={memLib.readerBody || targetMemory.body} />
+                )}
+              </div>
+            </div>
+            <div className="mem-kb-read-foot">
+              <span>类型：{targetMemory.category}</span>
+              <span>来源：{targetMemory.sessionName || memoryScopeLabel(targetMemory.scopeKind)}</span>
+            </div>
+          </>
+        ) : (
+          <div className="mem-aimem-empty-inner" data-testid="aimem-empty-state">
+            <FocusCorners active inset={-4} />
+            <div className="mem-empty-copy">
+              <h2 className="mem-kb-title">
+                {memLib.memoriesLoading ? "正在读取记忆…" : "还没有 AI 记忆"}
+              </h2>
+              {!memLib.memoriesLoading ? (
+                <div className="mem-proposal-actions">
+                  <SfButton
+                    variant="primary"
+                    data-testid="aimem-new-empty-btn"
+                    icon={<SfPlusIcon size={16} />}
+                    onClick={() => requestAiIntent({ kind: "new" })}
+                  >
+                    新建记忆
+                  </SfButton>
+                </div>
+              ) : null}
+            </div>
+          </div>
+        )}
+      </section>
+    );
+  };
 
+  if (library === "memories") {
+    return (
+      <div
+        className="mem-kb-layout"
+        data-testid="knowledge-lens"
+        data-library="memories"
+        data-dirty={memLib?.isDirty ? "true" : "false"}
+      >
+        <aside className="mem-section-card mem-kb-rail" aria-label="AI 记忆目录">
+          {librarySwitch}
+          {renderAiRail()}
+        </aside>
+        {renderAiMain()}
+      </div>
+    );
+  }
+
+  return (
+    <div
+      className="mem-kb-layout"
+      data-testid="knowledge-lens"
+      data-library="docs"
+      data-dirty={isDirty ? "true" : "false"}
+    >
+      <aside className="mem-section-card mem-kb-rail" aria-label="知识文档目录">
+        {librarySwitch}
+        {docRail}
+      </aside>
+      {renderDocMain()}
+      {renderDocSidePanel()}
       <KnowledgeToolsDialog
         open={toolsOpen && !guardDialogOpen}
         onClose={() => setToolsOpen(false)}

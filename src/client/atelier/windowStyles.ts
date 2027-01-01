@@ -21,7 +21,7 @@ export const windowStyles = `
    these are only usage-site fallbacks for surfaces without an inline theme root. */
 .sf-dialog-portal-root .sf-dialog-panel,.sf-dialog-panel,.sf-modal-backdrop .sf-modal-panel,.sf-modal-panel,.sf-drawer,.sf-select-popover {
   --sf-r-panel:12px;--sf-r-ctrl:8px;
-  background:var(--folio-fibre),var(--sf-surface);color:var(--sf-ink);border:1px solid var(--sf-border);
+  background-color:var(--sf-dialog-surface,var(--sf-surface,#ffffff));background-image:var(--folio-fibre,none);color:var(--sf-dialog-ink,var(--sf-ink));border:1px solid var(--sf-dialog-border,var(--sf-border));
   box-shadow:var(--sf-shadow-md);border-radius:var(--sf-r-panel,12px);
   font-family:var(--sf-font-sans,var(--dsw-font-family,system-ui,sans-serif));
 }
@@ -31,24 +31,26 @@ export const windowStyles = `
 .sf-dialog-panel .sf-dialog-head,
 .sf-modal-backdrop .sf-modal-panel .sf-modal-head,
 .sf-modal-panel .sf-modal-head{
-  padding:16px var(--inset,24px);min-height:56px;background:var(--folio-fibre),var(--sf-bg);
-  border-bottom:1px solid var(--sf-border);box-shadow:inset 0 -3px var(--sf-surface);
+  padding:16px var(--inset,24px);min-height:56px;
+  background-color:var(--sf-dialog-head-bg,var(--sf-bg,#f6f1e7));background-image:var(--folio-fibre,none);
+  border-bottom:1px solid var(--sf-dialog-hairline,var(--sf-border));box-shadow:inset 0 -3px var(--sf-dialog-surface,var(--sf-surface));
 }
 .sf-dialog-panel .sf-dialog-head-text{border-inline-start:3px solid var(--brass);padding-inline-start:12px}
 .sf-dialog-panel .sf-dialog-head h2,
 .sf-modal-panel .sf-modal-head h2,
 .sf-modal-panel .sf-modal-head strong{
-  color:var(--sf-ink);
+  color:var(--sf-dialog-ink,var(--sf-ink));
   font-family:var(--sf-font-sans,var(--dsw-font-family,system-ui,sans-serif));
   font-size:var(--sf-font-title,18px);font-weight:600;line-height:var(--sf-leading-title,24px);letter-spacing:0;
 }
 .sf-dialog-panel .sf-dialog-head .sf-dialog-subtitle{font-size:var(--sf-font-meta,15px);line-height:var(--sf-leading-meta,22px);color:var(--sf-ink-2)}
+.sf-dialog-portal-root .sf-dialog-panel .sf-dialog-foot,
 .sf-dialog-panel .sf-dialog-foot,
-.sf-modal-panel .sf-modal-foot{background:var(--folio-fibre),var(--sf-surface);border-color:var(--sf-border);padding:12px var(--inset,24px);gap:8px;flex-wrap:wrap;flex:none}
+.sf-modal-panel .sf-modal-foot{background-color:var(--sf-dialog-foot-bg,var(--sf-surface));background-image:var(--folio-fibre,none);border-color:var(--sf-dialog-hairline,var(--sf-border));padding:12px var(--inset,24px);gap:8px;flex-wrap:wrap;flex:none}
 .sf-dialog-panel .sf-dialog-close,
 .sf-modal-panel .sf-modal-close{color:var(--sf-ink);background:transparent;border:0;border-radius:var(--sf-r-ctrl,8px);width:30px;height:30px;min-width:30px;min-height:30px;padding:0}
 .sf-dialog-panel .sf-dialog-close:hover,
-.sf-modal-panel .sf-modal-close:hover{background:var(--sf-surface-hover,var(--dsw-alias-interactive-bg-hover,rgba(0,0,0,.06)));color:var(--sf-ink)}
+.sf-modal-panel .sf-modal-close:hover{background:var(--sf-dialog-surface-hover,var(--sf-surface-hover,var(--dsw-alias-interactive-bg-hover,rgba(0,0,0,.06))));color:var(--sf-dialog-ink,var(--sf-ink))}
 :is(.sf-dialog-panel,.sf-modal-panel) :where(input:not([type=checkbox],[type=radio],[type=file],[type=range],[type=color]):not(.sf-input),select:not(.sf-select-trigger),textarea:not(.sf-textarea)),
 :is(.sf-dialog-panel,.sf-modal-panel) :where(button:not([class])) {
   font:inherit;min-width:0;max-width:100%;box-sizing:border-box;min-height:36px;padding:7px 11px;
@@ -106,7 +108,8 @@ export const windowStyles = `
 .sf-dialog-panel :where(label:not([class]):has(>input:not([type=radio],[type=checkbox]),>textarea,>select)){display:flex;flex-direction:column;gap:6px;align-items:stretch}
 .sf-dialog-panel label:not([class])> :is(input:not([type=checkbox],[type=radio]),textarea,select){width:100%;min-width:0}
 .sf-dialog-panel :where(button,summary){line-height:1.45;overflow-wrap:anywhere}
-/* Legacy modal panel classes keep the same flex/scroll contract without a .sf-root ancestor. */
+/* Legacy .sf-modal-panel: zero component output in src/, retained only because styles/controls.ts,
+   pages/evolution/styles.ts and tests/v3-s0a-foundation-contract.test.tsx still reference it. */
 .sf-modal-panel{display:flex;flex-direction:column;max-height:min(860px,88vh);max-width:calc(100vw - 32px);min-height:0;overflow:hidden}
 .sf-modal-backdrop .sf-modal-panel{display:flex;flex-direction:column;max-height:min(860px,88vh);max-width:calc(100vw - 32px);min-height:0;overflow:hidden}
 .sf-modal-backdrop .sf-modal-panel :is(.sf-modal-head,.sf-modal-foot){padding:16px var(--inset,24px);display:flex;align-items:center;gap:12px;flex:none;flex-wrap:wrap}

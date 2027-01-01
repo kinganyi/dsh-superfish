@@ -5,10 +5,11 @@
  * `rctx.requireOwner()` first and passes the verified principal down here). All state is
  * stored in the durable `sf_os_*` sqlite tables created by `ensureSelfAndOnboardingSchema`.
  *
- * No code path in this module creates a host session record: there is no session dependency
- * at all, which is exactly why the left sidebar never shows a temporary "home assistant"
- * conversation. The `temp_session_created` counter is initialised to 0 at schema time and
- * is never incremented; tests assert it stays 0 after three inline chat rounds.
+ * Inline tool execution in production runs through the bound `toolExecutePort` built on the
+ * host `tools.execute` batch API (single call, without `agent` or `log`), so executing an
+ * approved card creates no temporary Agent and no host Session record or JSONL session log.
+ * The legacy `temp_session_created` column remains initialised to 0 for schema/test
+ * compatibility and is never incremented; it is a stored column, not a host-session counter.
  */
 import { randomUUID } from "node:crypto";
 import { redactCorpusText } from "../../domain/redact.ts";
@@ -162,7 +163,22 @@ export class OneSelfService {
   postChat(input: Parameters<HomeTurns["post"]>[0]) { return this.turns.post(input); }
   getInlineCard(id: string) { return this.turns.tools.card(id); }
   decideInlineCard(id: string, action: string, actor: OwnerAttribution) { return this.turns.decide(id, action, actor); }
-  executeInlineCard(id: string, actor: OwnerAttribution) { return this.turns.tools.run(id, actor); }
+  async executeInlineCard(id: string, actor: OwnerAttribution) {
+    const execResult = await this.turns.tools.run(id, actor);
+    const outcome = await this.turns.appendToolOutcomeReply(execResult.turnId, {
+      ok: execResult.status === "executed",
+      ...(execResult.outputText !== undefined ? { outputText: execResult.outputText } : {}),
+      statusLabel: execResult.statusLabel,
+      unconfirmed: execResult.status === "interrupted",
+    });
+    const view = this.getChat(execResult.turnId);
+    return {
+      ...execResult,
+      ...(outcome.replyText ? { replyText: outcome.replyText } : {}),
+      messages: view.messages,
+      turns: view.turns,
+    };
+  }
   getProposal(id: string) { return this.turns.growth.get(id); }
   listProposals() { return this.turns.growth.list(); }
   reflect(input: Parameters<HomeTurns["growth"]["reflect"]>[0]) { return this.turns.growth.reflect(input); }

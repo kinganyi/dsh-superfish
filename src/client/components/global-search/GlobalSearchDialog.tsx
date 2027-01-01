@@ -66,9 +66,6 @@ export function GlobalSearchDialog(props: GlobalSearchDialogProps): ReactElement
     setQuery,
     groups,
     flatEntries,
-    projectCount,
-    botCount,
-    functionCount,
     searching,
     preloading,
     errorText,
@@ -252,7 +249,6 @@ export function GlobalSearchDialog(props: GlobalSearchDialogProps): ReactElement
         <kbd className="sf-gsearch-kbd">Esc</kbd>
         关闭
       </span>
-      <span className="sf-gsearch-foot-item sf-gsearch-foot-tail">Ctrl / Cmd + K 唤起</span>
     </div>
   );
 
@@ -282,7 +278,7 @@ export function GlobalSearchDialog(props: GlobalSearchDialogProps): ReactElement
               setQuery(event.target.value);
             }}
             onKeyDown={onInputKeyDown}
-            placeholder="搜索现场、伙伴、职能、记忆、文档与项目资料…"
+            placeholder="搜索…"
             aria-label="全局搜索"
             role="combobox"
             aria-expanded={flatEntries.length > 0}
@@ -327,19 +323,7 @@ export function GlobalSearchDialog(props: GlobalSearchDialogProps): ReactElement
         )}
 
         <div className="sf-gsearch-results" id="sf-gsearch-listbox" role="listbox" aria-label="搜索结果">
-          {!trimmedQuery ? (
-            <div className="sf-gsearch-hint" role="note">
-              <p className="sf-gsearch-hint-title">输入关键词开始搜索</p>
-              <p>支持搜索现场、伙伴、职能、记忆、文档、原话语料与项目资料。</p>
-              {preloading ? (
-                <p className="sf-gsearch-hint-stats" role="status">正在读取可搜索范围…</p>
-              ) : !errorText ? (
-                <p className="sf-gsearch-hint-stats">
-                  已就绪：{projectCount} 个现场 · {botCount} 位伙伴 · {functionCount} 项职能
-                </p>
-              ) : null}
-            </div>
-          ) : (
+          {trimmedQuery ? (
             <>
               {busy && (
                 <div className="sf-gsearch-status" role="status">正在检索…</div>
@@ -357,7 +341,6 @@ export function GlobalSearchDialog(props: GlobalSearchDialogProps): ReactElement
                     role="presentation"
                   >
                     <span>{group.title}</span>
-                    <span className="sf-gsearch-group-count">{group.entries.length} 条</span>
                   </div>
                   {group.entries.map((entry) => {
                     const index = indexByKey.get(entry.key) ?? 0;
@@ -379,11 +362,13 @@ export function GlobalSearchDialog(props: GlobalSearchDialogProps): ReactElement
                       >
                         <span className="sf-gsearch-option-top">
                           <span className="sf-gsearch-option-title">{entry.title}</span>
-                          <span className="sf-gsearch-badges">
-                            {entry.badges.map((badge) => (
-                              <Badge key={badge.label} tone={badge.tone}>{badge.label}</Badge>
-                            ))}
-                          </span>
+                          {entry.badges.length > 0 ? (
+                            <span className="sf-gsearch-badges">
+                              {entry.badges.map((badge) => (
+                                <Badge key={badge.label} tone={badge.tone}>{badge.label}</Badge>
+                              ))}
+                            </span>
+                          ) : null}
                         </span>
                         {(entry.context || entry.meta) && (
                           <span className="sf-gsearch-option-sub">
@@ -400,11 +385,11 @@ export function GlobalSearchDialog(props: GlobalSearchDialogProps): ReactElement
               ))}
               {showEmpty && (
                 <div className="sf-gsearch-status" role="status">
-                  没有找到与「{trimmedQuery}」相关的内容
+                  无匹配结果
                 </div>
               )}
             </>
-          )}
+          ) : null}
         </div>
       </div>
     </SfDialog>

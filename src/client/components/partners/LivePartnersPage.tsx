@@ -85,7 +85,7 @@ export interface LivePartnersPageProps {
   readonly onNavTargetHandled?: (seq: number) => void;
   readonly onOpenSheHome: () => void;
   readonly onOpenSettings?: (section?: string, anchor?: string) => void;
-  readonly onOpenProjectField?: (projectKey: string, view?: "settings" | "materials") => void;
+  readonly onOpenProjectField?: (projectKey: string, view?: "settings" | "materials" | "sessions") => void;
   readonly registerLeaveGuard?: (guard: (proceed: () => void, reason?: string) => void) => () => void;
   /** Optional deep-entry props for embedded/controlled use (the shell always mounts at「全部伙伴」). */
   readonly initialLens?: "all" | "detail" | "revision" | "functions";
@@ -887,7 +887,7 @@ export function LivePartnersPage(props: LivePartnersPageProps): ReactElement {
   );
 
   const handleOpenProjectField = useCallback(
-    (projectKey: string, view?: "settings" | "materials"): void => {
+    (projectKey: string, view?: "settings" | "materials" | "sessions"): void => {
       if (props.onOpenProjectField) {
         props.onOpenProjectField(projectKey, view);
         return;

@@ -6,10 +6,10 @@
  *   同时强制刷新全局 store，让预览与全站 `SfLoading` 用同一份生效文案。
  * - 「换一句」优先从当前草稿里的其它有效文案里随机换一条，草稿没有可选值时退回
  *   `pickLoadingTip(previewTip)`（全局 store）——所以未保存的修改也能先在预览里看到。
- * - 保存前先在本地逐条校验（空条目 / 2–20 个可见字、不计空白 / 重复 / 最多 60 条），再把最终写入交给
+ * - 保存前先在本地逐条校验（空条目 / 2–80 个可见字、不计空白 / 重复 / 最多 60 条），再把最终写入交给
  *   `saveLoadingTips()`（它负责归一化、POST 并更新全局 store）；成功后用返回的归一化文案
  *   回填草稿并提示。失败时把真实的后端 / 校验 message 显示在卡片内（role="alert"）。
- * - 读取走宽松清洗（旧的长句原样展示并标红，绝不静默覆盖用户草稿）；保存走严格校验。
+ * - 读取走宽松清洗（已保存的长句原样展示、预览自动换行，绝不静默覆盖用户草稿）；保存校验可见字数。
  * - 「恢复默认文案」二段确认（同一 SfButton 体系），成功后草稿回到返回的默认列表。
  */
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react";
@@ -163,7 +163,7 @@ export function LoadingTipsSection(props: LoadingTipsSectionProps): ReactNode {
       });
       return;
     }
-    // 读宽：旧版本可能保存过 21–80 字的长句，必须原样展示让用户自行精简，绝不静默替换。
+    // 读宽：已保存的长句原样展示并支持自动换行预览，绝不静默替换用户草稿。
     const stored = sanitizeStoredLoadingTips(rawTips);
     if (!stored.ok) {
       // An empty / invalid saved list is never shown as a successful empty editor.
@@ -351,7 +351,7 @@ export function LoadingTipsSection(props: LoadingTipsSectionProps): ReactNode {
           加载提示文案
         </strong>
         <p style={{ margin: 0, fontSize: "var(--sf-font-body, 15px)", lineHeight: "var(--sf-leading-body, 22px)", color: "var(--sf-ink-2)" }}>
-          应用内加载时会随机展示其中一句；每条最多 {MAX_LENGTH} 个可见字（不计空格），保存后生效。
+          应用内加载时会随机展示其中一句；每条最多 {MAX_LENGTH} 字，超出时自动换行显示。
         </p>
       </div>
 
@@ -482,7 +482,7 @@ export function LoadingTipsSection(props: LoadingTipsSectionProps): ReactNode {
             <span style={{ fontSize: "var(--sf-font-meta, 15px)", lineHeight: "var(--sf-leading-meta, 22px)", color: atLimit ? "var(--sf-warn)" : "var(--sf-ink-3)" }}>
               {atLimit
                 ? `已达到 ${LOADING_TIPS_MAX_ITEMS} 条上限，可先删除不用的文案再添加。`
-                : `共 ${rows.length} 条文案 · 每条 ${LOADING_TIPS_MIN_LENGTH}–${MAX_LENGTH} 个可见字（不计空格），最多 ${LOADING_TIPS_MAX_ITEMS} 条`}
+                : `共 ${rows.length} 条文案 · 最多 ${LOADING_TIPS_MAX_ITEMS} 条`}
             </span>
           </div>
 

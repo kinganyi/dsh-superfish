@@ -1,21 +1,12 @@
 /**
- * FunctionWorkshop — lens ③「职能修订」: the three-column revision workbench.
+ * FunctionWorkshop — full-width revision workbench (W6 rebuild).
  *
- * Left: step rail (add / reorder / remove with LIFO undo stack, never empty).
- * Middle: 3 first-level material tabs inside the canvas —
- *   步骤画布 (step name/type/prompt/per-step criteria/evidenceRequired)
- *   职能正文与边界 (body / covers / doesNotCover)
- *   理由与预期 (whyChange / prediction / function-level total criteria / source memory / revision history)
- * Right: saved test records, scorecard reconciliation, live version diff (computed by
- *   `computeDraftDiff` with stable step ids) and real scorecard reconciliation.
- * Toolbar: 新建修订 / AI 起草 / 合并职能 / 查看修订证据.
- * Bottom: fixed decision dock with inline gate (focus-trapped), rollback & discard confirmations.
- *
- * H1: switching to「线上」renders the immutable publishedSnapshot only, never the live draft.
- * H2: controlled mode receives draft/savedDraft from PartnersStudio and awaits real async
- *     commands (save / submit / publish / rollback / outcome / case / AI / merge). Success is
- *     only shown after the backend accepts; failures stay visible with backend wording.
- * Step payloads only send the five fields the backend persists.
+ * Single main tab row (步骤与正文 / 测试与记录 / 发布检查); inside「步骤与正文」
+ * the step prompt canvas leads, followed by 正文与边界 and 理由与预期 sections
+ * in one continuous scroll (section jump links only — never a second tablist).
+ * Step rail is 220px on wide viewports and collapsible; narrow viewports use a
+ * compact step dropdown bar above the canvas. Secondary forms and confirmations
+ * (step templates, outcome, case, rollback, publish gate, discard) use SfDialog.
  */
 import {
   useCallback,
@@ -25,6 +16,7 @@ import {
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
   type ReactElement,
+  type ReactNode,
 } from "react";
 import { FocusCorners, InspectionPanel } from "../scenes/index.ts";
 import {
@@ -32,20 +24,28 @@ import {
   SfArrowLeftIcon,
   SfBookIcon,
   SfButton,
+  SfChevronDownIcon,
+  SfChevronLeftIcon,
   SfChevronRightIcon,
+  SfChevronUpIcon,
   SfCloseIcon,
+  SfDialog,
   SfInfoIcon,
   SfInput,
   SfLockIcon,
+  SfMenuIcon,
+  SfMoreIcon,
   SfPlayIcon,
   SfPlusIcon,
   SfRefreshIcon,
+  SfSelect,
+  SfSettingsIcon,
   SfTextarea,
 } from "../ui/index.ts";
 import { DraftToolsDialog, type DraftToolsTab } from "./DraftToolsDialog.tsx";
-import { trapTabKey } from "./focusUtils.ts";
 import { LeaveGuardDialog } from "./LeaveGuardDialog.tsx";
 import {
+  BACKEND_FUNCTION_STATUS_LABEL,
   cloneDraftState,
   cloneStep,
   computeCriteriaChanges,
@@ -88,6 +88,8 @@ export interface FunctionWorkshopProps {
   readonly onBack: () => void;
   /** Short label for the context/back chip; defaults to「伙伴详情」. */
   readonly backLabel?: string;
+  readonly lensTabs?: ReactNode;
+  readonly onManageMount?: () => void;
   readonly onPublishApproved: (approval: PublishApproval) => Promise<void> | void;
   // ---- Controlled mode (PartnersStudio); all optional for backwards compatibility ----
   readonly draft?: FunctionDraftState;
@@ -122,7 +124,6 @@ const MAIN_TAB_ORDER: readonly MainTab[] = ["content", "tests", "review"];
 type RightView = "tests" | "diff";
 type TestSet = "golden" | "negative";
 type VersionView = "draft" | "online";
-type DockStrip = "rollback" | "discard" | null;
 type EvidenceTab = "records" | "signoff";
 type TestDetailTab = "input" | "output";
 
@@ -171,7 +172,6 @@ function errorText(error: unknown): { readonly code: string; readonly message: s
 
 interface StatusView {
   readonly workshop: string;
-  readonly dock: string;
   readonly tone: "warn" | "ok" | "readonly";
 }
 
@@ -192,57 +192,45 @@ function deriveStatus(args: {
     if (args.historicalVersion !== null) {
       return {
         workshop: `正在查看历史版本 v${args.historicalVersion}（只读对照）`,
-        dock: `正在查看历史版本 v${args.historicalVersion}，切回草稿可继续修改`,
         tone: "readonly",
       };
     }
     return {
       workshop: `正在查看已发布版本 v${args.publishedVersion}（只读对照）`,
-      dock: `正在查看已发布版本，切回草稿可继续修改`,
       tone: "readonly",
     };
   }
   if (args.lockedProposed) {
-    return {
-      workshop: "审阅中 · 只读",
-      dock: "审阅中修订只读，可基于此新建草稿",
-      tone: "warn",
-    };
+    return { workshop: "审阅中 · 只读", tone: "warn" };
   }
   if (args.isDirty) {
-    return {
-      workshop: "有修改尚未保存到草稿",
-      dock: "有修改尚未保存到草稿 · 仅你本人能签字发布",
-      tone: "warn",
-    };
+    return { workshop: "有修改尚未保存到草稿", tone: "warn" };
   }
   if (args.notice) {
-    return { workshop: args.notice, dock: args.notice, tone: "ok" };
+    return { workshop: args.notice, tone: "ok" };
   }
   if (args.status === "review") {
-    const text = `修订 v${args.draftLabelVersion} 已提交审阅（尚未发布）`;
-    return { workshop: text, dock: text, tone: "warn" };
-  }
-  if (args.hasDraftRevision && args.hasPublished && args.draftMatchesPublished) {
-    return {
-      workshop: `草稿 v${args.draftLabelVersion} 已保存 · 尚未发布生效`,
-      dock: `草稿 v${args.draftLabelVersion} 已保存 · 尚未发布生效`,
-      tone: "ok",
-    };
+    return { workshop: `修订 v${args.draftLabelVersion} 已提交审阅（尚未发布）`, tone: "warn" };
   }
   if (args.hasDraftRevision) {
-    const text = `草稿 v${args.draftLabelVersion} 已保存 · 尚未发布生效`;
-    return { workshop: text, dock: text, tone: "ok" };
+    return { workshop: `草稿 v${args.draftLabelVersion} 已保存 · 尚未发布生效`, tone: "ok" };
   }
   if (args.hasPublished && args.draftMatchesPublished) {
-    const text = `当前线上 v${args.publishedVersion} 已生效`;
-    return { workshop: text, dock: `当前线上 v${args.publishedVersion} 已生效 · 仅你本人能签字发布`, tone: "ok" };
+    return { workshop: `当前线上 v${args.publishedVersion} 已生效`, tone: "ok" };
   }
   return {
-    workshop: args.hasPublished ? "草稿待保存 · 改动还未发布生效" : "草稿待保存 · 尚未发布生效",
-    dock: "草稿待保存 · 仅你本人能签字发布",
+    workshop: args.hasPublished ? "草稿待保存 · 尚未发布" : "草稿待保存",
     tone: "warn",
   };
+}
+
+function readWideViewport(): boolean {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") return true;
+  try {
+    return window.matchMedia("(min-width: 1280px)").matches;
+  } catch {
+    return true;
+  }
 }
 
 interface StepSelectionSignature {
@@ -339,7 +327,8 @@ export function FunctionWorkshop(props: FunctionWorkshopProps): ReactElement {
   const [removedStack, setRemovedStack] = useState<RemovedStep[]>([]);
   const [removeHint, setRemoveHint] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [dockStrip, setDockStrip] = useState<DockStrip>(null);
+  const [discardOpen, setDiscardOpen] = useState(false);
+  const [stepSettingsOpen, setStepSettingsOpen] = useState(false);
   const [gateOpen, setGateOpen] = useState(false);
   const [sweep, setSweep] = useState(0);
   const [promptFocused, setPromptFocused] = useState(false);
@@ -358,17 +347,21 @@ export function FunctionWorkshop(props: FunctionWorkshopProps): ReactElement {
   } | null>(null);
   const [locateNonce, setLocateNonce] = useState(0);
   const [focusPredictionNonce, setFocusPredictionNonce] = useState(0);
-  const [infoOpen, setInfoOpen] = useState(false);
-  const infoWrapRef = useRef<HTMLDivElement | null>(null);
+  const [moreOpen, setMoreOpen] = useState(false);
+  const [railCollapsed, setRailCollapsed] = useState(false);
+  const [isWideViewport, setIsWideViewport] = useState<boolean>(readWideViewport);
+  const [versionHistoryNonce, setVersionHistoryNonce] = useState(0);
+  const moreMenuRef = useRef<HTMLDivElement | null>(null);
+  const gateEditRef = useRef<HTMLButtonElement | null>(null);
+  const stepsSectionRef = useRef<HTMLElement | null>(null);
+  const bodySectionRef = useRef<HTMLElement | null>(null);
+  const reasonsSectionRef = useRef<HTMLElement | null>(null);
+  const versionHistoryRef = useRef<HTMLDivElement | null>(null);
   const predictionInputRef = useRef<HTMLInputElement | null>(null);
   const stepSeqRef = useRef(0);
   const pendingLocateRef = useRef<string | null>(null);
   const workshopRef = useRef<HTMLDivElement | null>(null);
-  const gateRef = useRef<HTMLElement | null>(null);
-  const gateEditRef = useRef<HTMLButtonElement | null>(null);
-  const submitPublishRef = useRef<HTMLButtonElement | null>(null);
   const versionDraftRef = useRef<HTMLButtonElement | null>(null);
-  const restoreFocusAfterGateRef = useRef(false);
   const canvasScrollRef = useRef<HTMLDivElement | null>(null);
   const criteriaBlockRef = useRef<HTMLDivElement | null>(null);
   const evScrollRef = useRef<HTMLDivElement | null>(null);
@@ -490,13 +483,7 @@ export function FunctionWorkshop(props: FunctionWorkshopProps): ReactElement {
         ? `草稿 v${editingVersion}（编辑中）`
         : `草稿 v${editingVersion}（已保存）`;
   const onlineTabLabel = hasPublished ? `线上 v${publishedVersion}（已发布对照）` : "线上版（尚未发布）";
-  const publishLabel = gateOpen
-    ? busy === "publish"
-      ? "正在发布…"
-      : "确认签字发布"
-    : busy === "publish"
-      ? "正在发布…"
-      : "提交发布申请";
+  const publishLabel = busy === "publish" ? "正在发布…" : "发布";
 
   const viewTests: readonly FunctionTest[] =
     !selectedHistory && readOnly && publishedSnapshot ? publishedSnapshot.tests : draft.tests;
@@ -572,9 +559,8 @@ export function FunctionWorkshop(props: FunctionWorkshopProps): ReactElement {
 
   const markEdited = useCallback((): void => {
     setNotice(null);
-    restoreFocusAfterGateRef.current = false;
     setGateOpen(false);
-    setDockStrip(null);
+    setDiscardOpen(false);
   }, []);
 
   const updateActive = useCallback(
@@ -676,20 +662,18 @@ export function FunctionWorkshop(props: FunctionWorkshopProps): ReactElement {
   const switchVersion = (next: VersionView): void => {
     if (next === "online" && !hasPublished) return;
     if (next === versionView && selectedHistory === null) return;
-    restoreFocusAfterGateRef.current = false;
     setHistoryRevisionId(null);
     setVersionView(next);
     setGateOpen(false);
-    setDockStrip(null);
+    setDiscardOpen(false);
   };
 
   const selectHistoryRevision = (revisionId: string): void => {
     const target = (func.revisions ?? []).find((rev) => rev.revisionId === revisionId);
     if (!target) return;
-    restoreFocusAfterGateRef.current = false;
     setHistoryRevisionId(revisionId);
     setGateOpen(false);
-    setDockStrip(null);
+    setDiscardOpen(false);
   };
 
   const saveDraft = async (): Promise<void> => {
@@ -704,9 +688,8 @@ export function FunctionWorkshop(props: FunctionWorkshopProps): ReactElement {
         setLocalDraft(cloneDraftState(copy));
         setLocalSavedDraft(cloneDraftState(copy));
       }
-      restoreFocusAfterGateRef.current = false;
       setGateOpen(false);
-      setDockStrip(null);
+      setDiscardOpen(false);
       const message = "草稿已保存（尚未发布，不影响线上）";
       setNotice(message);
       props.onReceipt?.(message);
@@ -720,16 +703,15 @@ export function FunctionWorkshop(props: FunctionWorkshopProps): ReactElement {
 
   const handleDiscardClick = (): void => {
     if (inputsLocked || busy) return;
-    restoreFocusAfterGateRef.current = false;
     setGateOpen(false);
     if (!isDirty) {
-      setDockStrip(null);
+      setDiscardOpen(false);
       const message = "当前没有未保存的修改";
       setNotice(message);
       props.onReceipt?.(message);
       return;
     }
-    setDockStrip("discard");
+    setDiscardOpen(true);
   };
 
   const confirmDiscard = (): void => {
@@ -737,8 +719,7 @@ export function FunctionWorkshop(props: FunctionWorkshopProps): ReactElement {
     applyDraft(base);
     setRemovedStack([]);
     setRemoveHint(null);
-    setDockStrip(null);
-    restoreFocusAfterGateRef.current = false;
+    setDiscardOpen(false);
     setGateOpen(false);
     if (!base.steps.some((step) => step.id === selectedId)) {
       const fallback = base.steps[Math.min(1, base.steps.length - 1)] ?? base.steps[0];
@@ -761,9 +742,8 @@ export function FunctionWorkshop(props: FunctionWorkshopProps): ReactElement {
       await props.onRollback(target.revisionId, reason);
       setRemovedStack([]);
       setRemoveHint(null);
-      setDockStrip(null);
+      setDiscardOpen(false);
       setRollbackTarget(null);
-      restoreFocusAfterGateRef.current = false;
       setGateOpen(false);
       setVersionView("draft");
       setHistoryRevisionId(null);
@@ -801,8 +781,7 @@ export function FunctionWorkshop(props: FunctionWorkshopProps): ReactElement {
       await props.onNewRevision(cloneDraftState(draftOverride ?? draft));
       setRemovedStack([]);
       setRemoveHint(null);
-      setDockStrip(null);
-      restoreFocusAfterGateRef.current = false;
+      setDiscardOpen(false);
       setGateOpen(false);
       setVersionView("draft");
       setMiddleTab("steps");
@@ -862,9 +841,8 @@ export function FunctionWorkshop(props: FunctionWorkshopProps): ReactElement {
         setLocalSavedDraft(cloneDraftState(copy));
         setLocalStatus("review");
       }
-      restoreFocusAfterGateRef.current = false;
       setGateOpen(false);
-      setDockStrip(null);
+      setDiscardOpen(false);
       const message = "已提交审阅（等待审阅结果，尚未发布生效）";
       setNotice(message);
       props.onReceipt?.(message);
@@ -905,11 +883,10 @@ export function FunctionWorkshop(props: FunctionWorkshopProps): ReactElement {
       setRemovedStack([]);
       setRemoveHint(null);
       setGateOpen(false);
-      setDockStrip(null);
+      setDiscardOpen(false);
       setNotice(null);
       setSweep((prev) => prev + 1);
       setVersionView("draft");
-      restoreFocusAfterGateRef.current = false;
       const message = `已发布 v${version}`;
       setNotice(message);
       props.onReceipt?.(message);
@@ -923,56 +900,33 @@ export function FunctionWorkshop(props: FunctionWorkshopProps): ReactElement {
 
   const handlePublishClick = (): void => {
     if (readOnly || lockedProposed || busy) return;
-    if (gateOpen) {
-      void confirmApprove();
-      return;
-    }
     setGateError(null);
-    setDockStrip(null);
+    setDiscardOpen(false);
     setGateOpen(true);
   };
 
-  const closeGateWithFocus = (): void => {
-    restoreFocusAfterGateRef.current = true;
+  const closeGate = (): void => {
     setGateError(null);
     setGateOpen(false);
   };
 
+  const wasGateOpenRef = useRef(false);
   useEffect(() => {
     if (gateOpen) {
-      gateEditRef.current?.focus();
+      wasGateOpenRef.current = true;
+      queueMicrotask(() => {
+        gateEditRef.current?.focus();
+      });
       return;
     }
-    if (restoreFocusAfterGateRef.current) {
-      restoreFocusAfterGateRef.current = false;
-      submitPublishRef.current?.focus();
-    }
+    if (!wasGateOpenRef.current) return;
+    wasGateOpenRef.current = false;
+    queueMicrotask(() => {
+      if (!document.activeElement || document.activeElement === document.body) {
+        document.querySelector<HTMLButtonElement>('[data-testid="submit-publish-btn"]:not([disabled])')?.focus();
+      }
+    });
   }, [gateOpen]);
-
-  // M4: keep InspectionPanel above the inline gate while both are open.
-  useEffect(() => {
-    const root = workshopRef.current;
-    if (!gateOpen || !root) return undefined;
-    const panel = gateRef.current;
-    const update = (): void => {
-      const vh = typeof window !== "undefined" && window.innerHeight > 0 ? window.innerHeight : 900;
-      const top = panel ? panel.getBoundingClientRect().top : vh - 250;
-      const offset = Math.max(0, Math.round(vh - top + 12 - 104));
-      root.style.setProperty("--sfp-gate-panel-offset", `${offset}px`);
-    };
-    update();
-    let observer: ResizeObserver | null = null;
-    if (typeof ResizeObserver !== "undefined" && panel) {
-      observer = new ResizeObserver(update);
-      observer.observe(panel);
-    }
-    window.addEventListener("resize", update);
-    return () => {
-      if (observer) observer.disconnect();
-      window.removeEventListener("resize", update);
-      root.style.removeProperty("--sfp-gate-panel-offset");
-    };
-  }, [gateOpen, diffItems.length, criteriaChanges.length, hasRegression, middleTab, editingVersion, readOnly]);
 
   // M5: ensure the active step's criteria block stays fully visible inside the canvas viewport.
   const ensureCriteriaVisible = useCallback((): void => {
@@ -989,15 +943,14 @@ export function FunctionWorkshop(props: FunctionWorkshopProps): ReactElement {
     }
   }, []);
 
-  // Never auto-scroll on mount / step switch: always start a function or step
-  // from the top so the name, prompt and criteria are all reachable in order.
+  // Reset to the top on mount or when the active step changes.
   useEffect(() => {
-    if (mainTab !== "content" || middleTab !== "steps") return;
+    if (mainTab !== "content") return;
     const scroller = canvasScrollRef.current;
     if (!scroller) return;
     if (typeof scroller.scrollTo === "function") scroller.scrollTo({ top: 0 });
     else scroller.scrollTop = 0;
-  }, [func.id, mainTab, middleTab, activeStep.id]);
+  }, [func.id, mainTab, activeStep.id]);
 
   // When a real regression row exists under an open gate, scroll evidence so it is reachable.
   useEffect(() => {
@@ -1025,15 +978,13 @@ export function FunctionWorkshop(props: FunctionWorkshopProps): ReactElement {
     if (!pending) return;
     if (activeStep.id !== pending) return;
     pendingLocateRef.current = null;
-    // The step editor head is now a fixed header above the scroll area, so it is
-    // always visible; locating a step only needs to reset the scroll to the top.
     const scroller = canvasScrollRef.current;
     if (scroller) {
       if (typeof scroller.scrollTo === "function") scroller.scrollTo({ top: 0 });
       else scroller.scrollTop = 0;
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps -- run when a locate request lands
-  }, [locateNonce, activeStep.id, middleTab]);
+  }, [locateNonce, activeStep.id]);
 
   const openEvidence = (): void => {
     setSelectedTestId(null);
@@ -1054,37 +1005,6 @@ export function FunctionWorkshop(props: FunctionWorkshopProps): ReactElement {
     setSelectedTestId(null);
     setEvidenceOpen(false);
     setMemoryOpen(true);
-  };
-
-  const onGateKeyDown = (event: ReactKeyboardEvent<HTMLElement>): void => {
-    if (event.key !== "Tab") return;
-    // Query live controls instead of hard-coding refs: PREDICTION_REQUIRED
-    // adds the visible "去填写预期效果" recovery button inside the gate.
-    const gateButtons = gateRef.current
-      ? [...gateRef.current.querySelectorAll<HTMLButtonElement>('button:not([disabled])')].filter((button) => {
-          if (button.hidden || button.getAttribute("aria-hidden") === "true" || button.closest("[hidden]")) return false;
-          if (typeof window !== "undefined") {
-            const style = window.getComputedStyle(button);
-            if (style.display === "none" || style.visibility === "hidden") return false;
-          }
-          return true;
-        })
-      : [];
-    const dockConfirm = submitPublishRef.current;
-    const focusables: HTMLButtonElement[] = [
-      ...gateButtons,
-      ...(dockConfirm && !dockConfirm.disabled && !dockConfirm.hidden ? [dockConfirm] : []),
-    ];
-    if (focusables.length === 0) return;
-    const active = document.activeElement as HTMLElement | null;
-    const index = active ? focusables.indexOf(active as HTMLButtonElement) : -1;
-    event.preventDefault();
-    if (index < 0) {
-      focusables[event.shiftKey ? focusables.length - 1 : 0]!.focus();
-      return;
-    }
-    const next = event.shiftKey ? (index - 1 + focusables.length) % focusables.length : (index + 1) % focusables.length;
-    focusables[next]!.focus();
   };
 
   const onMainTabKeyDown = (event: ReactKeyboardEvent<HTMLButtonElement>, current: MainTab): void => {
@@ -1113,22 +1033,40 @@ export function FunctionWorkshop(props: FunctionWorkshopProps): ReactElement {
   };
 
   useEffect(() => {
-    if (focusPredictionNonce === 0) return;
-    if (mainTab === "content" && middleTab === "reasons") {
-      predictionInputRef.current?.focus();
+    if (focusPredictionNonce === 0 || mainTab !== "content") return;
+    const sectionEl = reasonsSectionRef.current;
+    if (sectionEl && typeof sectionEl.scrollIntoView === "function") {
+      sectionEl.scrollIntoView({ block: "start" });
     }
-  }, [focusPredictionNonce, mainTab, middleTab]);
+    predictionInputRef.current?.focus();
+  }, [focusPredictionNonce, mainTab]);
 
-  // The compact「工具与任务说明」popover closes on outside pointerdown or Escape.
   useEffect(() => {
-    if (!infoOpen) return undefined;
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return undefined;
+    let mql: MediaQueryList;
+    try {
+      mql = window.matchMedia("(min-width: 1280px)");
+    } catch {
+      return undefined;
+    }
+    setIsWideViewport(mql.matches);
+    const onChange = (event: MediaQueryListEvent): void => setIsWideViewport(event.matches);
+    if (typeof mql.addEventListener === "function") {
+      mql.addEventListener("change", onChange);
+      return () => mql.removeEventListener("change", onChange);
+    }
+    return undefined;
+  }, []);
+
+  useEffect(() => {
+    if (!moreOpen) return undefined;
     const onDown = (event: Event): void => {
-      const wrap = infoWrapRef.current;
+      const wrap = moreMenuRef.current;
       const target = event.target instanceof Node ? event.target : null;
-      if (wrap && target && !wrap.contains(target)) setInfoOpen(false);
+      if (wrap && target && !wrap.contains(target)) setMoreOpen(false);
     };
     const onKey = (event: KeyboardEvent): void => {
-      if (event.key === "Escape") setInfoOpen(false);
+      if (event.key === "Escape") setMoreOpen(false);
     };
     document.addEventListener("pointerdown", onDown, true);
     document.addEventListener("mousedown", onDown, true);
@@ -1138,7 +1076,13 @@ export function FunctionWorkshop(props: FunctionWorkshopProps): ReactElement {
       document.removeEventListener("mousedown", onDown, true);
       document.removeEventListener("keydown", onKey, true);
     };
-  }, [infoOpen]);
+  }, [moreOpen]);
+
+  useEffect(() => {
+    if (versionHistoryNonce === 0 || mainTab !== "tests") return;
+    const el = versionHistoryRef.current;
+    if (el && typeof el.scrollIntoView === "function") el.scrollIntoView({ block: "start" });
+  }, [versionHistoryNonce, mainTab]);
 
   const submitOutcome = async (): Promise<void> => {
     if (busy) return;
@@ -1206,6 +1150,60 @@ export function FunctionWorkshop(props: FunctionWorkshopProps): ReactElement {
       : criteriaChanges;
   }, [criteriaChanges]);
 
+  const showRail = isWideViewport && !railCollapsed;
+  const stepOptions = viewDraft.steps.map((step, index) => ({
+    value: step.id,
+    label: `${String(index + 1).padStart(2, "0")} · ${step.name}`,
+  }));
+  const fnBackendStatus = func.backendStatus ?? func.status;
+  const functionStatusLabel = BACKEND_FUNCTION_STATUS_LABEL[fnBackendStatus] ?? fnBackendStatus;
+
+  const selectStepById = (stepId: string): void => {
+    if (!stepId) return;
+    setSelectedId(stepId);
+    setMiddleTab("steps");
+  };
+
+  const jumpToSection = (section: MiddleTab): void => {
+    setMiddleTab(section);
+    const target =
+      section === "steps"
+        ? stepsSectionRef.current
+        : section === "body"
+          ? bodySectionRef.current
+          : reasonsSectionRef.current;
+    if (target && typeof target.scrollIntoView === "function") {
+      target.scrollIntoView({ block: "start", behavior: "smooth" });
+    }
+  };
+
+  const goVersionHistory = (): void => {
+    setMoreOpen(false);
+    setMainTab("tests");
+    setVersionHistoryNonce((prev) => prev + 1);
+  };
+
+  const insertPromptTemplate = (suffix: string): void => {
+    if (inputsLocked) return;
+    updateActive({ prompt: `${activeStep.prompt.trimEnd()}\n\n${suffix}`.trim() });
+    setStepSettingsOpen(false);
+    const message = "已插入写法提示";
+    setNotice(message);
+    props.onReceipt?.(message);
+  };
+
+  const renderActionError = (): ReactElement | null =>
+    actionError ? (
+      <div className="sfp-inline-error" role="alert" data-testid="workshop-error">
+        <SfAlertIcon size={15} strokeWidth={1.7} />
+        <span>
+          {actionError.code}：{actionError.message}
+        </span>
+      </div>
+    ) : null;
+
+  const formErrorInDialog = outcomeOpen || caseOpen || rollbackTarget !== null;
+
   return (
     <div
       ref={workshopRef}
@@ -1227,14 +1225,19 @@ export function FunctionWorkshop(props: FunctionWorkshopProps): ReactElement {
             data-testid="back-to-detail"
             onClick={handleBackClick}
           >
-            {props.backLabel ?? "伙伴详情"}
+            {props.backLabel ?? "返回职能"}
           </SfButton>
+          {props.lensTabs ? <div className="sfp-ws-lens-slot">{props.lensTabs}</div> : null}
           <span className="sfp-ws-context-name">{partner.name}</span>
           <span className="sfp-crumb-sep" aria-hidden="true">
             /
           </span>
           <span className="sfp-crumb-current">{func.name}</span>
+          <span className="sfp-status-tag" data-status={func.status} data-testid="function-detail-status">
+            {functionStatusLabel}
+          </span>
         </div>
+
         <div className="sfp-version-tabs" role="tablist" aria-label="版本切换">
           <button
             key={`draft-${sweep}`}
@@ -1262,10 +1265,12 @@ export function FunctionWorkshop(props: FunctionWorkshopProps): ReactElement {
             {onlineTabLabel}
           </button>
         </div>
+
         <span className="sfp-ws-status" data-state={statusView.tone} data-testid="workshop-status">
           <span className="sfp-status-dot" aria-hidden="true" />
           <span>{statusView.workshop}</span>
         </span>
+
         {lockedProposed ? (
           <div className="sfp-ws-inline-chip" role="status" data-testid="proposed-banner">
             <span>正在审阅中</span>
@@ -1276,10 +1281,11 @@ export function FunctionWorkshop(props: FunctionWorkshopProps): ReactElement {
               data-testid="proposed-new-draft-btn"
               onClick={handleNewRevisionClick}
             >
-              基于此新建草稿
+              新建草稿
             </SfButton>
           </div>
         ) : null}
+
         {selectedHistory ? (
           <div className="sfp-ws-inline-chip" role="status" data-testid="history-view-banner">
             <span>正在查看历史版本 v{selectedHistory.revision}（只读对照）</span>
@@ -1296,64 +1302,152 @@ export function FunctionWorkshop(props: FunctionWorkshopProps): ReactElement {
             </SfButton>
           </div>
         ) : null}
-        <div className="sfp-ws-tools" role="group" aria-label="修订工具">
+
+        <div className="sfp-ws-primary-actions" role="group" aria-label="草稿操作">
           <SfButton
             size="sm"
-            variant="ghost"
-            className={lockedProposed ? "sfp-sr-only" : undefined}
-            data-testid="new-revision-btn"
-            disabled={readOnly || busy !== null}
-            onClick={handleNewRevisionClick}
+            variant="secondary"
+            disabled={inputsLocked || busy !== null}
+            data-testid="save-draft-btn"
+            data-sf-cap="fn.revision.edit"
+            onClick={() => {
+              void saveDraft();
+            }}
           >
-            新建修订
+            {busy === "save" ? "正在保存…" : "保存草稿"}
           </SfButton>
-          <SfButton
-            size="sm"
-            variant="ghost"
-            data-testid="ai-draft-btn"
-            disabled={readOnly || lockedProposed || busy !== null}
-            onClick={() => openDraftDialog("ai")}
-          >
-            AI 起草
-          </SfButton>
-          <SfButton
-            size="sm"
-            variant="ghost"
-            data-testid="merge-fn-btn"
-            disabled={readOnly || lockedProposed || busy !== null}
-            onClick={() => openDraftDialog("merge")}
-          >
-            合并职能
-          </SfButton>
-          <div className="sfp-ws-info-wrap" ref={infoWrapRef}>
-            <button
-              type="button"
-              className="sfp-ws-info-btn"
-              aria-label="工具与任务说明"
-              aria-expanded={infoOpen}
-              data-testid="ws-info-btn"
-              onClick={() => setInfoOpen((prev) => !prev)}
+          {canSubmitReview ? (
+            <SfButton
+              size="sm"
+              variant="secondary"
+              disabled={busy !== null || gateOpen}
+              data-testid="submit-review-btn"
+              onClick={() => {
+                void handleSubmitReview();
+              }}
             >
-              i
-            </button>
-            <div className={`sfp-ws-info-popover${infoOpen ? "" : " is-hidden"}`} role="note">
-              <span className="sfp-ws-tools-note" data-testid="ai-honest-note">
-                AI 起草为真实后台任务 · 合并结果停在审阅中修订，均不自动发布
-              </span>
-              <span className="sfp-ws-tools-note" data-testid="regression-mode-note">
-                退化警示来自真实记分卡对比
-              </span>
-            </div>
+              {busy === "submit-review" ? "正在提交…" : "提交审阅"}
+            </SfButton>
+          ) : null}
+          <SfButton
+            size="sm"
+            variant="primary"
+            disabled={readOnly || lockedProposed || busy !== null || gateOpen}
+            data-testid="submit-publish-btn"
+            data-sf-cap="fn.publish"
+            onClick={handlePublishClick}
+          >
+            {publishLabel}
+          </SfButton>
+        </div>
+
+        <div className="sfp-ws-more" ref={moreMenuRef}>
+          <SfButton
+            size="sm"
+            variant="ghost"
+            icon={<SfMoreIcon size={15} strokeWidth={1.8} />}
+            aria-haspopup="menu"
+            aria-expanded={moreOpen}
+            data-testid="ws-more-btn"
+            onClick={() => setMoreOpen((prev) => !prev)}
+          >
+            更多
+          </SfButton>
+          <div className="sfp-ws-more-menu" role="menu" aria-label="更多修订操作" hidden={!moreOpen}>
+            {!lockedProposed ? (
+              <SfButton
+                size="sm"
+                variant="ghost"
+                className="sfp-ws-menu-item"
+                role="menuitem"
+                data-testid="new-revision-btn"
+                disabled={readOnly || busy !== null}
+                onClick={() => {
+                  setMoreOpen(false);
+                  handleNewRevisionClick();
+                }}
+              >
+                新建修订
+              </SfButton>
+            ) : null}
+            <SfButton
+              size="sm"
+              variant="ghost"
+              className="sfp-ws-menu-item"
+              role="menuitem"
+              data-testid="ai-draft-btn"
+              disabled={readOnly || lockedProposed || busy !== null}
+              onClick={() => {
+                setMoreOpen(false);
+                openDraftDialog("ai");
+              }}
+            >
+              AI 起草
+            </SfButton>
+            <SfButton
+              size="sm"
+              variant="ghost"
+              className="sfp-ws-menu-item"
+              role="menuitem"
+              data-testid="merge-fn-btn"
+              disabled={readOnly || lockedProposed || busy !== null}
+              onClick={() => {
+                setMoreOpen(false);
+                openDraftDialog("merge");
+              }}
+            >
+              合并职能
+            </SfButton>
+            <SfButton
+              size="sm"
+              variant="ghost"
+              className="sfp-ws-menu-item"
+              role="menuitem"
+              data-testid="version-history-menu-btn"
+              onClick={goVersionHistory}
+            >
+              版本历史
+            </SfButton>
+            {props.onManageMount ? (
+              <SfButton
+                size="sm"
+                variant="ghost"
+                className="sfp-ws-menu-item"
+                role="menuitem"
+                data-testid="fn-manage-mount-btn"
+                onClick={() => {
+                  setMoreOpen(false);
+                  props.onManageMount?.();
+                }}
+              >
+                去伙伴详情管理挂载
+              </SfButton>
+            ) : null}
+            <SfButton
+              size="sm"
+              variant="ghost"
+              className="sfp-ws-menu-item"
+              role="menuitem"
+              data-testid="discard-btn"
+              disabled={inputsLocked || busy !== null}
+              onClick={() => {
+                setMoreOpen(false);
+                handleDiscardClick();
+              }}
+            >
+              放弃草稿修改
+            </SfButton>
           </div>
         </div>
       </div>
+
       {notice ? (
         <div className="sfp-ws-feedback sfp-ws-toast" role="status" data-testid="workshop-feedback">
           <SfInfoIcon size={15} strokeWidth={1.6} />
           <span>{notice}</span>
         </div>
       ) : null}
-      {actionError ? (
+      {actionError && !formErrorInDialog ? (
         <div className="sfp-inline-error sfp-ws-toast sfp-ws-toast-error" role="alert" data-testid="workshop-error">
           <SfAlertIcon size={15} strokeWidth={1.7} />
           <span>
@@ -1376,7 +1470,7 @@ export function FunctionWorkshop(props: FunctionWorkshopProps): ReactElement {
           onClick={() => setMainTab("content")}
           onKeyDown={(event) => onMainTabKeyDown(event, "content")}
         >
-          步骤与内容
+          步骤与正文
         </button>
         <button
           type="button"
@@ -1391,8 +1485,8 @@ export function FunctionWorkshop(props: FunctionWorkshopProps): ReactElement {
           onClick={() => setMainTab("tests")}
           onKeyDown={(event) => onMainTabKeyDown(event, "tests")}
         >
-          测试与差异
-          <span className="sfp-ws-tab-count" aria-label={`${diffItems.length} 项实际差异`}>
+          测试与记录
+          <span className="sfp-ws-tab-count" aria-label={`${diffItems.length} 项差异`}>
             {diffItems.length}
           </span>
         </button>
@@ -1409,9 +1503,9 @@ export function FunctionWorkshop(props: FunctionWorkshopProps): ReactElement {
           onClick={() => setMainTab("review")}
           onKeyDown={(event) => onMainTabKeyDown(event, "review")}
         >
-          发布前检查
+          发布检查
           {criteriaChanges.length > 0 ? (
-            <span className="sfp-ws-tab-alert" aria-label={`${criteriaChanges.length} 处验收标准变更需要确认`}>
+            <span className="sfp-ws-tab-alert" aria-label={`${criteriaChanges.length} 处标准变更`}>
               {criteriaChanges.length}
             </span>
           ) : null}
@@ -1420,173 +1514,259 @@ export function FunctionWorkshop(props: FunctionWorkshopProps): ReactElement {
 
       {mainTab === "content" ? (
         <div
-          className="sfp-ws-body sfp-ws-body-content"
+          className={`sfp-ws-body sfp-ws-body-content${showRail ? " sfp-ws-has-rail" : ""}`}
           data-mode="content"
           id="sfp-main-panel-content"
           role="tabpanel"
           aria-labelledby="sfp-main-tab-content"
         >
-          <aside className={`sfp-ws-rail sfp-panel sfp-part-${partner.id}`} data-testid="steps-rail" aria-label="执行步骤轨道">
-            <div className="sfp-rail-head">
-              <div className="sfp-rail-title-wrap">
-                <span className="sfp-rail-title">执行步骤</span>
-                <span className="sfp-rail-count" data-testid="steps-count">
-                  共 {viewDraft.steps.length} 步
-                </span>
-              </div>
-              <SfButton
-                size="sm"
-                variant="ghost"
-                icon={<SfPlusIcon size={15} strokeWidth={1.7} />}
-                disabled={inputsLocked}
-                data-testid="step-add"
-                onClick={addStep}
-              >
-                加一步
-              </SfButton>
-            </div>
-            <div className="sfp-step-list" role="list" aria-label="执行步骤">
-              {viewDraft.steps.map((step, index) => {
-                const isActive = step.id === activeStep.id;
-                return (
-                  <div
-                    key={step.id}
-                    role="listitem"
-                    className={`sfp-step${isActive ? " is-active" : ""}`}
-                    data-active={isActive ? "true" : "false"}
-                    data-step-id={step.id}
-                    data-testid={`step-row-${index}`}
-                  >
-                    <button
-                      type="button"
-                      className="sfp-step-hit"
-                      data-testid={`step-select-${index}`}
-                      aria-current={isActive ? "true" : undefined}
-                      onClick={() => {
-                        setSelectedId(step.id);
-                        setMiddleTab("steps");
-                      }}
-                    >
-                      <span className="sfp-step-dot" aria-hidden="true">
-                        {String(index + 1).padStart(2, "0")}
-                      </span>
-                      <span className="sfp-step-text" data-testid={`step-title-${index}`}>
-                        {step.name}
-                      </span>
-                    </button>
-                    <div className="sfp-step-actions">
-                      <button
-                        type="button"
-                        className="sfp-icon-btn"
-                        aria-label={`上移 ${step.name}`}
-                        title="上移"
-                        data-testid={`step-up-${index}`}
-            disabled={inputsLocked || busy !== null || index === 0}
-                        onClick={() => moveStep(index, -1)}
-                      >
-                        ↑
-                      </button>
-                      <button
-                        type="button"
-                        className="sfp-icon-btn"
-                        aria-label={`下移 ${step.name}`}
-                        title="下移"
-                        data-testid={`step-down-${index}`}
-            disabled={inputsLocked || busy !== null || index === viewDraft.steps.length - 1}
-                        onClick={() => moveStep(index, 1)}
-                      >
-                        ↓
-                      </button>
-                      <button
-                        type="button"
-                        className="sfp-icon-btn"
-                        aria-label={`移除 ${step.name}`}
-                        title="移除"
-                        data-testid={`step-remove-${index}`}
-                        disabled={inputsLocked}
-                        onClick={() => removeStep(step.id)}
-                      >
-                        <SfCloseIcon size={13} strokeWidth={1.9} />
-                      </button>
-                    </div>
+          {showRail ? (
+            <aside className={`sfp-ws-rail sfp-panel sfp-part-${partner.id}`} data-testid="steps-rail" aria-label="执行步骤轨道">
+              <div className="sfp-rail-head">
+                <div className="sfp-rail-head-top">
+                  <div className="sfp-rail-title-wrap">
+                    <span className="sfp-rail-title">执行步骤</span>
+                    <span className="sfp-rail-count" data-testid="steps-count">
+                      共 {viewDraft.steps.length} 步
+                    </span>
                   </div>
-                );
-              })}
-            </div>
-            {removeHint ? (
-              <div className="sfp-undo-bar is-hint" role="status" data-testid="remove-hint">
-                <SfAlertIcon size={15} strokeWidth={1.7} />
-                <span>{removeHint}</span>
+                  <button
+                    type="button"
+                    className="sfp-icon-btn"
+                    aria-label="收起步骤栏"
+                    title="收起步骤栏"
+                    data-testid="rail-collapse-btn"
+                    onClick={() => setRailCollapsed(true)}
+                  >
+                    <SfChevronLeftIcon size={15} strokeWidth={1.8} />
+                  </button>
+                </div>
+                <SfButton
+                  size="sm"
+                  variant="secondary"
+                  className="sfp-rail-add-btn"
+                  icon={<SfPlusIcon size={15} strokeWidth={1.7} />}
+                  disabled={inputsLocked}
+                  data-testid="step-add"
+                  onClick={addStep}
+                >
+                  加一步
+                </SfButton>
               </div>
-            ) : null}
-            {removedStack.length > 0 && !readOnly ? (
-              <div className="sfp-undo-bar" role="status" data-testid="undo-bar">
-                <span className="sfp-undo-text">
-                  {removedStack.length === 1
-                    ? `已移除「${removedStack[removedStack.length - 1]!.step.name}」`
-                    : `已移除 ${removedStack.length} 步 · 最近「${removedStack[removedStack.length - 1]!.step.name}」`}
-                </span>
+              <div className="sfp-step-list" role="list" aria-label="执行步骤">
+                {viewDraft.steps.map((step, index) => {
+                  const isActive = step.id === activeStep.id;
+                  return (
+                    <div
+                      key={step.id}
+                      role="listitem"
+                      className={`sfp-step${isActive ? " is-active" : ""}`}
+                      data-active={isActive ? "true" : "false"}
+                      data-step-id={step.id}
+                      data-testid={`step-row-${index}`}
+                    >
+                      <button
+                        type="button"
+                        className="sfp-step-hit"
+                        data-testid={`step-select-${index}`}
+                        aria-current={isActive ? "true" : undefined}
+                        onClick={() => selectStepById(step.id)}
+                      >
+                        <span className="sfp-step-dot" aria-hidden="true">
+                          {String(index + 1).padStart(2, "0")}
+                        </span>
+                        <span className="sfp-step-text" data-testid={`step-title-${index}`}>
+                          {step.name}
+                        </span>
+                      </button>
+                      <div className="sfp-step-actions">
+                        <button
+                          type="button"
+                          className="sfp-icon-btn"
+                          aria-label={`上移 ${step.name}`}
+                          title="上移"
+                          data-testid={`step-up-${index}`}
+                          disabled={inputsLocked || busy !== null || index === 0}
+                          onClick={() => moveStep(index, -1)}
+                        >
+                          <SfChevronUpIcon size={13} strokeWidth={2} />
+                        </button>
+                        <button
+                          type="button"
+                          className="sfp-icon-btn"
+                          aria-label={`下移 ${step.name}`}
+                          title="下移"
+                          data-testid={`step-down-${index}`}
+                          disabled={inputsLocked || busy !== null || index === viewDraft.steps.length - 1}
+                          onClick={() => moveStep(index, 1)}
+                        >
+                          <SfChevronDownIcon size={13} strokeWidth={2} />
+                        </button>
+                        <button
+                          type="button"
+                          className="sfp-icon-btn"
+                          aria-label={`移除 ${step.name}`}
+                          title="移除"
+                          data-testid={`step-remove-${index}`}
+                          disabled={inputsLocked}
+                          onClick={() => removeStep(step.id)}
+                        >
+                          <SfCloseIcon size={13} strokeWidth={1.9} />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </aside>
+          ) : (
+            <div className="sfp-step-bar" role="region" aria-label="步骤选择">
+              <div className="sfp-step-bar-select">
+                <SfSelect
+                  id="sfp-step-select"
+                  ariaLabel="选择步骤"
+                  value={activeStep.id}
+                  options={stepOptions}
+                  onChange={(nextId) => selectStepById(nextId)}
+                />
+              </div>
+              <span className="sfp-rail-count" data-testid="steps-count">
+                共 {viewDraft.steps.length} 步
+              </span>
+              <div className="sfp-step-bar-actions">
+                {isWideViewport ? (
+                  <button
+                    type="button"
+                    className="sfp-icon-btn"
+                    aria-label="展开步骤栏"
+                    title="展开步骤栏"
+                    data-testid="rail-expand-btn"
+                    onClick={() => setRailCollapsed(false)}
+                  >
+                    <SfMenuIcon size={15} strokeWidth={1.8} />
+                  </button>
+                ) : null}
+                <SfButton
+                  size="sm"
+                  variant="secondary"
+                  icon={<SfPlusIcon size={15} strokeWidth={1.7} />}
+                  disabled={inputsLocked}
+                  data-testid="step-add"
+                  onClick={addStep}
+                >
+                  加一步
+                </SfButton>
                 <button
                   type="button"
-                  className="sfp-link-btn"
-                  data-testid="undo-remove-btn"
-                  disabled={inputsLocked}
-                  onClick={undoRemove}
+                  className="sfp-icon-btn"
+                  aria-label="上移当前步骤"
+                  title="上移"
+                  data-testid={`step-up-${activeIndexInView}`}
+                  disabled={inputsLocked || busy !== null || activeIndexInView <= 0}
+                  onClick={() => moveStep(activeIndexInView, -1)}
                 >
-                  撤销
+                  <SfChevronUpIcon size={15} strokeWidth={1.9} />
+                </button>
+                <button
+                  type="button"
+                  className="sfp-icon-btn"
+                  aria-label="下移当前步骤"
+                  title="下移"
+                  data-testid={`step-down-${activeIndexInView}`}
+                  disabled={inputsLocked || busy !== null || activeIndexInView >= viewDraft.steps.length - 1}
+                  onClick={() => moveStep(activeIndexInView, 1)}
+                >
+                  <SfChevronDownIcon size={15} strokeWidth={1.9} />
+                </button>
+                <button
+                  type="button"
+                  className="sfp-icon-btn"
+                  aria-label="移除当前步骤"
+                  title="移除"
+                  data-testid={`step-remove-${activeIndexInView}`}
+                  disabled={inputsLocked}
+                  onClick={() => removeStep(activeStep.id)}
+                >
+                  <SfCloseIcon size={15} strokeWidth={1.8} />
                 </button>
               </div>
-            ) : null}
-          </aside>
+            </div>
+          )}
 
           <section
             className={`sfp-ws-canvas sfp-panel sfp-part-${partner.id}`}
             data-testid="edit-canvas"
-            aria-label="当前步骤编辑画布"
+            aria-label="职能正文编辑画布"
           >
-            <div className="sfp-canvas-tabs" role="tablist" aria-label="职能内容">
-              <button
-                type="button"
-                role="tab"
-                aria-selected={middleTab === "steps"}
-                className="sfp-canvas-tab"
-                data-active={middleTab === "steps" ? "true" : "false"}
-                data-testid="mid-tab-steps"
-                onClick={() => setMiddleTab("steps")}
-              >
-                步骤与内容
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={middleTab === "body"}
-                className="sfp-canvas-tab"
-                data-active={middleTab === "body" ? "true" : "false"}
-                data-testid="mid-tab-body"
-                onClick={() => setMiddleTab("body")}
-              >
-                职能正文与边界
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={middleTab === "reasons"}
-                className="sfp-canvas-tab"
-                data-active={middleTab === "reasons" ? "true" : "false"}
-                data-testid="mid-tab-reasons"
-                onClick={() => setMiddleTab("reasons")}
-              >
-                理由与预期
-              </button>
+            {removeHint || (removedStack.length > 0 && !readOnly) ? (
+              <div className="sfp-step-alerts">
+                {removeHint ? (
+                  <div className="sfp-undo-bar is-hint" role="status" data-testid="remove-hint">
+                    <SfAlertIcon size={15} strokeWidth={1.7} />
+                    <span>{removeHint}</span>
+                  </div>
+                ) : null}
+                {removedStack.length > 0 && !readOnly ? (
+                  <div className="sfp-undo-bar" role="status" data-testid="undo-bar">
+                    <span className="sfp-undo-text">
+                      {removedStack.length === 1
+                        ? `已移除「${removedStack[removedStack.length - 1]!.step.name}」`
+                        : `已移除 ${removedStack.length} 步`}
+                    </span>
+                    <button
+                      type="button"
+                      className="sfp-link-btn"
+                      data-testid="undo-remove-btn"
+                      disabled={inputsLocked}
+                      onClick={undoRemove}
+                    >
+                      撤销
+                    </button>
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+
+            <div className="sfp-canvas-jumpbar">
+              <div className="sfp-section-jumps" role="group" aria-label="正文分段定位">
+                <button
+                  type="button"
+                  className="sfp-section-jump"
+                  data-active={middleTab === "steps" ? "true" : "false"}
+                  aria-pressed={middleTab === "steps"}
+                  data-testid="mid-tab-steps"
+                  onClick={() => jumpToSection("steps")}
+                >
+                  当前步骤
+                </button>
+                <button
+                  type="button"
+                  className="sfp-section-jump"
+                  data-active={middleTab === "body" ? "true" : "false"}
+                  aria-pressed={middleTab === "body"}
+                  data-testid="mid-tab-body"
+                  onClick={() => jumpToSection("body")}
+                >
+                  正文与边界
+                </button>
+                <button
+                  type="button"
+                  className="sfp-section-jump"
+                  data-active={middleTab === "reasons" ? "true" : "false"}
+                  aria-pressed={middleTab === "reasons"}
+                  data-testid="mid-tab-reasons"
+                  onClick={() => jumpToSection("reasons")}
+                >
+                  理由与预期
+                </button>
+              </div>
             </div>
-            {middleTab === "steps" ? (
-              <>
+
+            <div ref={canvasScrollRef} className="sfp-canvas-scroll" data-testid="canvas-scroll">
+              <section ref={stepsSectionRef} className="sfp-canvas-section" data-section="steps" aria-label="当前步骤指令">
                 <div className="sfp-step-editor-head">
                   <span className="sfp-step-no" data-testid="active-step-no">
                     {String(activeIndexInView + 1).padStart(2, "0")}
-                  </span>
-                  <span className="sfp-sep-dot" aria-hidden="true">
-                    ·
                   </span>
                   <SfInput
                     className="sfp-step-name-input"
@@ -1596,19 +1776,34 @@ export function FunctionWorkshop(props: FunctionWorkshopProps): ReactElement {
                     disabled={inputsLocked}
                     onChange={(event) => updateActive({ name: event.target.value })}
                   />
+                  <label className="sfp-evidence-check">
+                    <input
+                      type="checkbox"
+                      data-testid="evidence-required-checkbox"
+                      checked={activeStep.evidenceRequired}
+                      disabled={inputsLocked}
+                      onChange={(event) => updateActive({ evidenceRequired: event.target.checked })}
+                    />
+                    <span>需保留记录</span>
+                  </label>
+                  <SfButton
+                    size="sm"
+                    variant="ghost"
+                    icon={<SfSettingsIcon size={15} strokeWidth={1.7} />}
+                    data-testid="step-settings-btn"
+                    onClick={() => setStepSettingsOpen(true)}
+                  >
+                    步骤设置
+                  </SfButton>
                 </div>
-                <div ref={canvasScrollRef} className="sfp-canvas-scroll" data-testid="canvas-scroll">
+
                 <div className="sfp-field-block">
                   <div className="sfp-field-label-row">
                     <label className="sfp-field-label" htmlFor="sfp-prompt-input">
                       指令与提示词
                     </label>
                     <span className="sfp-field-hint">
-                      {lockedProposed
-                        ? "审阅中只读 · 新建草稿后可修改"
-                        : readOnly
-                          ? `线上 v${publishedVersion} · 只读对照`
-                          : "草稿内容 · 修改后需保存草稿"}
+                      {lockedProposed ? "审阅中只读" : readOnly ? "线上只读对照" : isDirty ? "未保存" : "已保存"}
                     </span>
                   </div>
                   <div className={`sfp-prompt-canvas${promptFocused ? " is-focused" : ""}`}>
@@ -1620,7 +1815,8 @@ export function FunctionWorkshop(props: FunctionWorkshopProps): ReactElement {
                       value={activeStep.prompt}
                       disabled={inputsLocked}
                       rows={8}
-                      maxAutoHeight={196}
+                      maxAutoHeight={360}
+                      placeholder="写下这一步的执行指令与边界…"
                       onChange={(event) => updateActive({ prompt: event.target.value })}
                       onFocus={() => setPromptFocused(true)}
                       onBlur={() => setPromptFocused(false)}
@@ -1632,7 +1828,7 @@ export function FunctionWorkshop(props: FunctionWorkshopProps): ReactElement {
                 <div ref={criteriaBlockRef} className="sfp-criteria-block">
                   <div className="sfp-criteria-head">
                     <label className="sfp-field-label" htmlFor="sfp-criteria-input">
-                      本步完成标准（验收 criteria）
+                      本步完成标准
                     </label>
                     {activeStepCriteriaChanged ? (
                       <span className="sfp-gate-badge" role="status" data-testid="criteria-gate-badge">
@@ -1641,11 +1837,7 @@ export function FunctionWorkshop(props: FunctionWorkshopProps): ReactElement {
                       </span>
                     ) : (
                       <span className="sfp-criteria-same" data-testid="criteria-same-hint">
-                        {lockedProposed
-                          ? "审阅中修订只读"
-                          : readOnly
-                            ? "线上版本只读"
-                            : "本步标准与基线一致"}
+                        {lockedProposed ? "审阅中只读" : readOnly ? "线上只读" : "与基线一致"}
                       </span>
                     )}
                   </div>
@@ -1653,11 +1845,11 @@ export function FunctionWorkshop(props: FunctionWorkshopProps): ReactElement {
                     id="sfp-criteria-input"
                     className="sfp-criteria-input"
                     data-testid="criteria-input"
-                    aria-label="本步完成标准（验收 criteria）"
+                    aria-label="本步完成标准"
                     value={activeStep.criteria}
                     disabled={inputsLocked}
                     rows={2}
-                    maxAutoHeight={86}
+                    maxAutoHeight={140}
                     onFocus={() => {
                       if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
                         window.requestAnimationFrame(() => ensureCriteriaVisible());
@@ -1674,98 +1866,24 @@ export function FunctionWorkshop(props: FunctionWorkshopProps): ReactElement {
                     }}
                   />
                 </div>
+              </section>
 
-                <details className="sfp-step-advanced" data-testid="step-advanced">
-                  <summary className="sfp-step-advanced-summary">
-                    <span>步骤设置（记录与写法提示）</span>
-                    <span className="sfp-step-advanced-peek">
-                      {activeStep.evidenceRequired ? "需保留记录" : "不强制记录"} · 可插入写法提示（写入指令正文）
-                    </span>
-                  </summary>
-                  <div className="sfp-step-advanced-body">
-                    <div className="sfp-type-row">
-                      <label className="sfp-evidence-check">
-                        <input
-                          type="checkbox"
-                          data-testid="evidence-required-checkbox"
-                          checked={activeStep.evidenceRequired}
-                          disabled={inputsLocked}
-                          onChange={(event) => updateActive({ evidenceRequired: event.target.checked })}
-                        />
-                        <span>需保留记录</span>
-                      </label>
-                    </div>
-
-                    <div className="sfp-constraints">
-                      <div className="sfp-constraints-title">
-                        <span>插入写法提示（直接写进指令正文，保存后可读回）</span>
-                        <span className="sfp-constraints-hint">
-                          第 {String(activeIndexInView + 1).padStart(2, "0")} 步
-                        </span>
-                      </div>
-                      <div className="sfp-ref-row">
-                        <div className="sfp-ref-chips">
-                          <button
-                            type="button"
-                            className="sfp-mat-chip"
-                            disabled={inputsLocked}
-                            data-testid="template-understand"
-                            onClick={() =>
-                              updateActive({
-                                prompt: `${activeStep.prompt.trimEnd()}\n\n写法提示（理解提炼）：先复述原话里的目标、交付对象与硬约束，再列出明确不做什么。`.trim(),
-                              })
-                            }
-                          >
-                            插入理解提炼提示
-                          </button>
-                          <button
-                            type="button"
-                            className="sfp-mat-chip"
-                            disabled={inputsLocked}
-                            data-testid="template-generate"
-                            onClick={() =>
-                              updateActive({
-                                prompt: `${activeStep.prompt.trimEnd()}\n\n写法提示（生成执行）：按输入、处理、产出分点写清每一步做什么、依据什么、遇到边界怎么处理。`.trim(),
-                              })
-                            }
-                          >
-                            插入生成执行提示
-                          </button>
-                          <button
-                            type="button"
-                            className="sfp-mat-chip"
-                            disabled={inputsLocked}
-                            data-testid="template-check"
-                            onClick={() =>
-                              updateActive({
-                                prompt: `${activeStep.prompt.trimEnd()}\n\n写法提示（检查修正）：列出自检清单，逐项对照本步完成标准，发现偏差先修正再输出。`.trim(),
-                              })
-                            }
-                          >
-                            插入检查修正提示
-                          </button>
-                        </div>
-                      </div>
-                      <p className="sfp-muted-hint">
-                        后端步骤只保存标题、指令、完成标准与是否保留记录；这里只把写法提示写入指令正文，不会产生无法保存的假字段。
-                      </p>
-                    </div>
-                  </div>
-                </details>
+              <section
+                ref={bodySectionRef}
+                className="sfp-canvas-section"
+                data-testid="body-panel"
+                data-section="body"
+                aria-label="职能正文与边界"
+              >
+                <div className="sfp-section-title-row">
+                  <h3 className="sfp-section-heading">职能正文与边界</h3>
                 </div>
-              </>
-            ) : null}
-
-            {middleTab === "body" ? (
-              <div className="sfp-canvas-scroll sfp-body-panel" data-testid="body-panel">
                 <div className="sfp-field-block">
                   <div className="sfp-field-label-row">
                     <label className="sfp-field-label" htmlFor="sfp-body-input">
                       职能正文（Markdown）
                     </label>
-                    <span className="sfp-field-hint">
-                      {readOnly ? `线上 v${publishedVersion} · 只读对照` : "草稿内容 · 修改即标记未保存"}
-                    </span>
+                    <span className="sfp-field-hint">{readOnly ? "只读对照" : isDirty ? "未保存" : "已保存"}</span>
                   </div>
                   <SfTextarea
                     id="sfp-body-input"
@@ -1775,8 +1893,8 @@ export function FunctionWorkshop(props: FunctionWorkshopProps): ReactElement {
                     value={viewDraft.body}
                     disabled={inputsLocked}
                     rows={6}
-                    maxAutoHeight={168}
-                    placeholder="填写职能说明、关键约束与执行要求…"
+                    maxAutoHeight={280}
+                    placeholder="填写职能说明与执行要求…"
                     onChange={(event) => updateDraftField({ body: event.target.value })}
                   />
                 </div>
@@ -1793,7 +1911,7 @@ export function FunctionWorkshop(props: FunctionWorkshopProps): ReactElement {
                       value={viewDraft.covers.join("\n")}
                       disabled={inputsLocked}
                       rows={4}
-                      maxAutoHeight={116}
+                      maxAutoHeight={180}
                       placeholder={"每行一个，例如：\n项目需求拆解\n架构边界评审"}
                       onChange={(event) => updateDraftField({ covers: event.target.value.split("\n") })}
                     />
@@ -1810,20 +1928,24 @@ export function FunctionWorkshop(props: FunctionWorkshopProps): ReactElement {
                       value={viewDraft.doesNotCover.join("\n")}
                       disabled={inputsLocked}
                       rows={4}
-                      maxAutoHeight={116}
+                      maxAutoHeight={180}
                       placeholder={"每行一个，例如：\n跳过人工确认直接外发\n修改生产库历史数据"}
                       onChange={(event) => updateDraftField({ doesNotCover: event.target.value.split("\n") })}
                     />
                   </div>
                 </div>
-                <p className="sfp-muted-hint">
-                  小提示：边界条目在对照与发布摘要里会按行归一化（去空白、去重）后计算真实差异。
-                </p>
-              </div>
-            ) : null}
+              </section>
 
-            {middleTab === "reasons" ? (
-              <div className="sfp-canvas-scroll sfp-reasons-panel" data-testid="reasons-panel">
+              <section
+                ref={reasonsSectionRef}
+                className="sfp-canvas-section"
+                data-testid="reasons-panel"
+                data-section="reasons"
+                aria-label="理由与预期"
+              >
+                <div className="sfp-section-title-row">
+                  <h3 className="sfp-section-heading">理由与预期</h3>
+                </div>
                 <div className="sfp-boundary-grid">
                   <div className="sfp-field-block">
                     <label className="sfp-field-label" htmlFor="sfp-why-change-input">
@@ -1835,7 +1957,7 @@ export function FunctionWorkshop(props: FunctionWorkshopProps): ReactElement {
                       aria-label="变更理由"
                       value={viewDraft.whyChange}
                       disabled={inputsLocked}
-                      placeholder="说明本版修订的原因与目标…"
+                      placeholder="本次修订的原因与目标"
                       onChange={(event) => updateDraftField({ whyChange: event.target.value })}
                     />
                   </div>
@@ -1850,7 +1972,7 @@ export function FunctionWorkshop(props: FunctionWorkshopProps): ReactElement {
                       aria-label="预期效果"
                       value={viewDraft.prediction}
                       disabled={inputsLocked}
-                      placeholder="如：交付返工率降到 0，消除边界遗漏"
+                      placeholder="如：返工率降到 5%"
                       onChange={(event) => updateDraftField({ prediction: event.target.value })}
                     />
                   </div>
@@ -1859,7 +1981,7 @@ export function FunctionWorkshop(props: FunctionWorkshopProps): ReactElement {
                 <div className="sfp-field-block">
                   <div className="sfp-criteria-head">
                     <label className="sfp-field-label" htmlFor="sfp-function-criteria-input">
-                      本职能总体发布验收标准（验收 criteria）
+                      职能总体标准（与步骤标准独立）
                     </label>
                     {functionCriteriaChanged ? (
                       <span className="sfp-gate-badge" role="status" data-testid="function-criteria-gate-badge">
@@ -1867,23 +1989,22 @@ export function FunctionWorkshop(props: FunctionWorkshopProps): ReactElement {
                         验收标准变更需你签字确认
                       </span>
                     ) : (
-                      <span className="sfp-criteria-same">与线上 {hasPublished ? `v${publishedVersion}` : "基线"} 一致</span>
+                      <span className="sfp-criteria-same">
+                        与{hasPublished ? `线上 v${publishedVersion}` : "基线"}一致
+                      </span>
                     )}
                   </div>
                   <SfTextarea
                     id="sfp-function-criteria-input"
                     className="sfp-criteria-input"
                     data-testid="function-criteria-input"
-                    aria-label="本职能总体发布验收标准（验收 criteria）"
+                    aria-label="职能总体发布验收标准"
                     value={viewDraft.criteria}
                     disabled={inputsLocked}
                     rows={2}
-                    maxAutoHeight={98}
+                    maxAutoHeight={140}
                     onChange={(event) => updateDraftField({ criteria: event.target.value })}
                   />
-                  <span className="sfp-muted-hint">
-                    这是全职能总体的发布验收标准；每一步自己的完成标准在「步骤与内容」里单独编辑，两者互不覆盖。
-                  </span>
                 </div>
 
                 <div className="sfp-reasons-tools">
@@ -1897,31 +2018,25 @@ export function FunctionWorkshop(props: FunctionWorkshopProps): ReactElement {
                   >
                     查看来源记忆
                   </SfButton>
-                  {hasSourceMemory ? (
-                    <span className="sfp-muted-hint">来源记忆：{func.sourceMemory?.title}</span>
-                  ) : (
-                    <span className="sfp-muted-hint">该职能暂无来源记忆指针。</span>
-                  )}
+                  <span className="sfp-muted-hint">
+                    {hasSourceMemory ? func.sourceMemory?.title : "暂无来源记忆"}
+                  </span>
                 </div>
 
                 <div className="sfp-revision-history" data-testid="revision-history" aria-label="修订历史版本选择">
                   <span className="sfp-revision-history-label">修订历史</span>
                   {revisionHistory.map((item) => {
                     const active =
-                      (item.clickable === "history" && selectedHistory?.revisionId === item.revisionId) ||
-                      (!selectedHistory && item.clickable === "draft" && versionView === "draft") ||
-                      (!selectedHistory && item.clickable === "published" && versionView === "online");
+                      (item.clickable === "history" && selectedHistory?.revisionId === item.revisionId)
+                      || (!selectedHistory && item.clickable === "draft" && versionView === "draft")
+                      || (!selectedHistory && item.clickable === "published" && versionView === "online");
                     return (
                       <button
                         key={item.id}
                         type="button"
                         className="sfp-history-chip"
                         data-active={active ? "true" : "false"}
-                        data-testid={
-                          item.clickable === "history"
-                            ? `revision-history-${item.id}`
-                            : `revision-history-${item.id}`
-                        }
+                        data-testid={`revision-history-${item.id}`}
                         disabled={item.id === "published" && !hasPublished}
                         data-revision-id={item.revisionId}
                         onClick={() => {
@@ -1936,8 +2051,8 @@ export function FunctionWorkshop(props: FunctionWorkshopProps): ReactElement {
                     );
                   })}
                 </div>
-              </div>
-            ) : null}
+              </section>
+            </div>
           </section>
         </div>
       ) : null}
@@ -1953,16 +2068,15 @@ export function FunctionWorkshop(props: FunctionWorkshopProps): ReactElement {
           <section
             className={`sfp-ws-evidence sfp-panel sfp-part-${partner.id}`}
             data-testid="evidence-column"
-            aria-label="测试证据与版本差异舱"
+            aria-label="测试记录与版本差异"
           >
             <div className="sfp-ev-head">
-              <div className="sfp-right-tabs" role="tablist" aria-label="测试证据与版本差异">
+              <div className="sfp-right-tabs" role="group" aria-label="测试与差异切换">
                 <button
                   type="button"
-                  role="tab"
-                  aria-selected={rightView === "tests"}
                   className="sfp-right-tab"
                   data-active={rightView === "tests" ? "true" : "false"}
+                  aria-pressed={rightView === "tests"}
                   data-testid="right-tab-tests"
                   onClick={() => setRightView("tests")}
                 >
@@ -1970,26 +2084,56 @@ export function FunctionWorkshop(props: FunctionWorkshopProps): ReactElement {
                 </button>
                 <button
                   type="button"
-                  role="tab"
-                  aria-selected={rightView === "diff"}
                   className="sfp-right-tab"
                   data-active={rightView === "diff" ? "true" : "false"}
+                  aria-pressed={rightView === "diff"}
                   data-testid="right-tab-diff"
                   onClick={() => setRightView("diff")}
                 >
                   版本差异（{diffItems.length}）
                 </button>
               </div>
-              <SfButton
-                size="sm"
-                variant="secondary"
-                icon={<SfBookIcon size={15} strokeWidth={1.6} />}
-                data-testid="open-evidence-btn"
-                onClick={openEvidence}
-              >
-                查看修订证据
-              </SfButton>
+              <div className="sfp-ev-head-actions">
+                <SfButton
+                  size="sm"
+                  variant="secondary"
+                  icon={<SfBookIcon size={15} strokeWidth={1.6} />}
+                  data-testid="open-evidence-btn"
+                  onClick={openEvidence}
+                >
+                  查看修订证据
+                </SfButton>
+                <SfButton
+                  size="sm"
+                  variant="secondary"
+                  icon={<SfPlayIcon size={15} strokeWidth={1.7} />}
+                  disabled={readOnly || busy !== null}
+                  data-testid="submit-test-btn"
+                  onClick={() => {
+                    setOutcomeOpen(true);
+                    setCaseOpen(false);
+                    setActionError(null);
+                  }}
+                >
+                  登记试用结果
+                </SfButton>
+                <SfButton
+                  size="sm"
+                  variant="ghost"
+                  icon={<SfPlusIcon size={15} strokeWidth={1.7} />}
+                  disabled={readOnly || busy !== null}
+                  data-testid="add-case-btn"
+                  onClick={() => {
+                    setCaseOpen(true);
+                    setOutcomeOpen(false);
+                    setActionError(null);
+                  }}
+                >
+                  添加测试题
+                </SfButton>
+              </div>
             </div>
+
             {hasRegression && !readOnly ? (
               <div className="sfp-regression-warn" role="status" data-testid="regression-warn">
                 <SfAlertIcon size={15} strokeWidth={1.8} />
@@ -1999,6 +2143,7 @@ export function FunctionWorkshop(props: FunctionWorkshopProps): ReactElement {
                 </span>
               </div>
             ) : null}
+
             <div ref={evScrollRef} className="sfp-ev-scroll">
               {orderChanged && rightView === "tests" ? (
                 <div className="sfp-order-note" role="status" data-testid="order-changed-note">
@@ -2006,215 +2151,39 @@ export function FunctionWorkshop(props: FunctionWorkshopProps): ReactElement {
                   <span>步骤顺序已调整</span>
                 </div>
               ) : null}
+
               {rightView === "tests" ? (
                 <>
-                  <div className="sfp-test-set" role="group" aria-label="测试集切换">
-                    <button
-                      type="button"
-                      className="sfp-mat-chip"
-                      data-active={testSet === "golden" ? "true" : "false"}
-                      aria-pressed={testSet === "golden"}
-                      data-testid="test-set-golden"
-                      onClick={() => setTestSet("golden")}
-                    >
-                      查看正例测试
-                    </button>
-                    <button
-                      type="button"
-                      className="sfp-mat-chip"
-                      data-active={testSet === "negative" ? "true" : "false"}
-                      aria-pressed={testSet === "negative"}
-                      data-testid="test-set-negative"
-                      onClick={() => setTestSet("negative")}
-                    >
-                      查看反例测试
-                    </button>
-                  </div>
                   <div className="sfp-test-submit-row">
-                    <SfButton
-                      size="sm"
-                      variant="secondary"
-                      icon={<SfPlayIcon size={14} strokeWidth={1.7} />}
-                      disabled={readOnly || busy !== null}
-                      data-testid="submit-test-btn"
-                      onClick={() => {
-                        setOutcomeOpen((prev) => !prev);
-                        setCaseOpen(false);
-                        setActionError(null);
-                      }}
-                    >
-                      登记试用结果
-                    </SfButton>
-                    <SfButton
-                      size="sm"
-                      variant="ghost"
-                      icon={<SfPlusIcon size={14} strokeWidth={1.7} />}
-                      disabled={readOnly || busy !== null}
-                      data-testid="add-case-btn"
-                      onClick={() => {
-                        setCaseOpen((prev) => !prev);
-                        setOutcomeOpen(false);
-                        setActionError(null);
-                      }}
-                    >
-                      添加测试题
-                    </SfButton>
+                    <div className="sfp-test-set" role="group" aria-label="测试集切换">
+                      <button
+                        type="button"
+                        className="sfp-mat-chip"
+                        data-active={testSet === "golden" ? "true" : "false"}
+                        aria-pressed={testSet === "golden"}
+                        data-testid="test-set-golden"
+                        onClick={() => setTestSet("golden")}
+                      >
+                        正例测试
+                      </button>
+                      <button
+                        type="button"
+                        className="sfp-mat-chip"
+                        data-active={testSet === "negative" ? "true" : "false"}
+                        aria-pressed={testSet === "negative"}
+                        data-testid="test-set-negative"
+                        onClick={() => setTestSet("negative")}
+                      >
+                        反例测试
+                      </button>
+                    </div>
                     <span className="sfp-test-count">
-                      {testSet === "golden" ? "正例" : "反例"} · {readOnly ? "线上已保存" : "已保存"}{" "}
-                      {filteredTests.length} 条
+                      {testSet === "golden" ? "正例" : "反例"} · {filteredTests.length} 条
                     </span>
                   </div>
-                  {outcomeOpen && !readOnly ? (
-                    <div className="sfp-outcome-form" data-testid="outcome-form" role="group" aria-label="登记试用结果">
-                      <div className="sfp-outcome-kinds" role="radiogroup" aria-label="试用表现">
-                        <button
-                          type="button"
-                          role="radio"
-                          aria-checked={outcomeSuccess}
-                          className="sfp-mat-chip"
-                          data-active={outcomeSuccess ? "true" : "false"}
-                          data-testid="outcome-success"
-                          onClick={() => setOutcomeSuccess(true)}
-                        >
-                          表现符合预期
-                        </button>
-                        <button
-                          type="button"
-                          role="radio"
-                          aria-checked={!outcomeSuccess}
-                          className="sfp-mat-chip"
-                          data-active={!outcomeSuccess ? "true" : "false"}
-                          data-testid="outcome-fail"
-                          onClick={() => setOutcomeSuccess(false)}
-                        >
-                          不符合预期
-                        </button>
-                      </div>
-                      <SfTextarea
-                        className="sfp-outcome-note"
-                        data-testid="outcome-note-input"
-                        aria-label="这次试用的情况说明"
-                        value={outcomeNote}
-                        rows={2}
-                        maxAutoHeight={88}
-                        placeholder="用一句话说明这次试用发生了什么（选填，最多 200 字）"
-                        onChange={(event) => setOutcomeNote(event.target.value)}
-                      />
-                      <div className="sfp-draft-actions-row">
-                        <SfButton
-                          size="sm"
-                          variant="primary"
-                          disabled={busy !== null}
-                          data-testid="outcome-submit-btn"
-                          onClick={() => {
-                            void submitOutcome();
-                          }}
-                        >
-                          {busy === "outcome" ? "正在登记…" : "登记这次试用结果"}
-                        </SfButton>
-                        <SfButton
-                          size="sm"
-                          variant="ghost"
-                          disabled={busy !== null}
-                          data-testid="outcome-cancel-btn"
-                          onClick={() => setOutcomeOpen(false)}
-                        >
-                          取消
-                        </SfButton>
-                      </div>
-                    </div>
-                  ) : null}
-                  {caseOpen && !readOnly ? (
-                    <div className="sfp-outcome-form" data-testid="add-case-form" role="group" aria-label="添加测试题">
-                      <div className="sfp-outcome-kinds" role="radiogroup" aria-label="测试题类型">
-                        <button
-                          type="button"
-                          role="radio"
-                          aria-checked={caseKind === "golden"}
-                          className="sfp-mat-chip"
-                          data-active={caseKind === "golden" ? "true" : "false"}
-                          data-testid="case-kind-golden"
-                          onClick={() => setCaseKind("golden")}
-                        >
-                          正例
-                        </button>
-                        <button
-                          type="button"
-                          role="radio"
-                          aria-checked={caseKind === "negative"}
-                          className="sfp-mat-chip"
-                          data-active={caseKind === "negative" ? "true" : "false"}
-                          data-testid="case-kind-negative"
-                          onClick={() => setCaseKind("negative")}
-                        >
-                          反例
-                        </button>
-                      </div>
-                      <SfInput
-                        data-testid="case-title-input"
-                        aria-label="测试题标题"
-                        value={caseTitle}
-                        placeholder="测试题标题（必填）"
-                        onChange={(event) => setCaseTitle(event.target.value)}
-                      />
-                      <SfTextarea
-                        data-testid="case-input-input"
-                        aria-label="测试输入"
-                        value={caseInput}
-                        rows={2}
-                        maxAutoHeight={88}
-                        placeholder="测试输入：这道题给她的实际题目 / 输入文本（当前后端 /cases 接口尚未保存 input，保存后详情会如实提示未落库）"
-                        onChange={(event) => setCaseInput(event.target.value)}
-                      />
-                      <SfTextarea
-                        data-testid="case-expected-input"
-                        aria-label="期望表现"
-                        value={caseExpected}
-                        rows={2}
-                        maxAutoHeight={88}
-                        placeholder="期望表现（正例靠它做文本契约匹配）"
-                        onChange={(event) => setCaseExpected(event.target.value)}
-                      />
-                      <SfTextarea
-                        data-testid="case-avoid-input"
-                        aria-label="要避免的行为"
-                        value={caseAvoid}
-                        rows={2}
-                        maxAutoHeight={88}
-                        placeholder="要避免的行为（反例命中会被回放门拦下）"
-                        onChange={(event) => setCaseAvoid(event.target.value)}
-                      />
-                      <div className="sfp-draft-actions-row">
-                        <SfButton
-                          size="sm"
-                          variant="primary"
-                          disabled={busy !== null}
-                          data-testid="case-submit-btn"
-                          onClick={() => {
-                            void submitCase();
-                          }}
-                        >
-                          {busy === "case" ? "正在保存…" : "保存测试题"}
-                        </SfButton>
-                        <SfButton
-                          size="sm"
-                          variant="ghost"
-                          disabled={busy !== null}
-                          data-testid="case-cancel-btn"
-                          onClick={() => setCaseOpen(false)}
-                        >
-                          取消
-                        </SfButton>
-                      </div>
-                    </div>
-                  ) : null}
                   <p className="sfp-honest-line" data-testid="honest-line">
                     <SfInfoIcon size={15} strokeWidth={1.6} />
-                    <span>
-                      {readOnly
-                        ? `线上 v${publishedVersion} 的职能用例库 · 试用记录只按手动登记展示`
-                        : "题目来自职能用例库；试用结果由你手动登记（不触发自动模型评分）"}
-                    </span>
+                    <span>{readOnly ? `线上 v${publishedVersion} · 手动登记记录` : "手动登记试用结果，不自动跑分"}</span>
                   </p>
                   <div className="sfp-test-list">
                     {filteredTests.map((test) => {
@@ -2238,28 +2207,25 @@ export function FunctionWorkshop(props: FunctionWorkshopProps): ReactElement {
                     })}
                     {filteredTests.length === 0 ? (
                       <div className="sfp-empty sfp-empty-compact" data-testid="test-empty">
-                        职能用例库还没有{testSet === "golden" ? "正例" : "反例"}测试题，可点「添加测试题」补一条。
+                        {testSet === "golden" ? "还没有正例测试题" : "还没有反例测试题"}
                       </div>
                     ) : null}
                   </div>
+
                   {readOnly ? (
                     <div className="sfp-scorecard" data-testid="scorecard" data-snapshot="true">
                       <div className="sfp-score-head">
                         <span className="sfp-score-title">线上 v{publishedVersion} 存档记分卡</span>
-                        <span className="sfp-score-sub">已发布快照</span>
                       </div>
                       {snapshotScoreRows.length > 0 ? (
                         snapshotScoreRows.map((row) => (
                           <div key={row.label} className="sfp-score-row" data-trend="snapshot" data-testid={`score-row-${row.label}`}>
                             <span className="sfp-score-label">{row.label}</span>
-                            <span className="sfp-score-values">
-                              <span className="sfp-score-before">存档值</span>
-                            </span>
                             <span className="sfp-score-after">{row.before}</span>
                           </div>
                         ))
                       ) : (
-                          <p className="sfp-muted-hint">线上版本暂无记分卡指标数据。</p>
+                        <p className="sfp-muted-hint">暂无记分卡数据</p>
                       )}
                     </div>
                   ) : (
@@ -2285,7 +2251,7 @@ export function FunctionWorkshop(props: FunctionWorkshopProps): ReactElement {
                           </div>
                         ))
                       ) : (
-                        <p className="sfp-muted-hint">暂无版本指标对账数据（需线上与候选各有真实登记样本后对比）。</p>
+                        <p className="sfp-muted-hint">暂无记分卡数据</p>
                       )}
                     </div>
                   )}
@@ -2294,7 +2260,7 @@ export function FunctionWorkshop(props: FunctionWorkshopProps): ReactElement {
                 <div className="sfp-diff-list" data-testid="diff-list">
                   {diffItems.length === 0 ? (
                     <div className="sfp-diff-empty" data-testid="diff-empty">
-                      当前草稿与基线相比无差异（若批准将原样发布）。
+                      当前草稿与基线无差异
                     </div>
                   ) : (
                     diffItems.map((item, index) => {
@@ -2312,7 +2278,7 @@ export function FunctionWorkshop(props: FunctionWorkshopProps): ReactElement {
                               data-testid={`diff-locate-${index}`}
                               onClick={() => locateStepById(item.targetStepId)}
                             >
-                              {canLocate ? "定位到该步" : "该步骤已移除"}
+                              {canLocate ? "定位到该步" : "步骤已移除"}
                             </SfButton>
                           ) : null}
                         </article>
@@ -2320,37 +2286,37 @@ export function FunctionWorkshop(props: FunctionWorkshopProps): ReactElement {
                     })
                   )}
                   <div className="sfp-diff-summary">
-                    较线上 {hasPublished ? `v${publishedVersion}` : "基线"}：{improvedCount} 项变好 ·{" "}
-                    {regressionRows.length} 项退化 · 共 {diffItems.length} 项实际差异
+                    较线上 {hasPublished ? `v${publishedVersion}` : "基线"}：{improvedCount} 项变好 · {regressionRows.length} 项退化 ·{" "}
+                    {diffItems.length} 项差异
                   </div>
                 </div>
               )}
             </div>
-            <div className="sfp-ws-version-history" data-testid="version-history" aria-label="线上版本历史与回滚">
+
+            <div
+              ref={versionHistoryRef}
+              className="sfp-ws-version-history"
+              data-testid="version-history"
+              aria-label="线上版本历史与回滚"
+            >
               <div className="sfp-version-history-head">
                 <strong>版本历史</strong>
-                <span className="sfp-muted-hint">
-                  回滚会调用真实回滚接口：只切换线上生效版本，不修改库中已保存的草稿修订
-                </span>
+                <span className="sfp-muted-hint">仅切换线上版本，不改草稿</span>
               </div>
               {(func.revisions ?? []).length === 0 ? (
-                <p className="sfp-muted-hint">暂无修订历史记录。</p>
+                <p className="sfp-muted-hint">暂无修订历史</p>
               ) : (
                 <div className="sfp-version-history-list">
                   {(func.revisions ?? []).map((rev) => {
                     const eligible = rev.canRollback && !rev.isCurrentLive;
                     return (
-                      <div
-                        key={rev.revisionId}
-                        className="sfp-version-history-row"
-                        data-testid={`version-row-${rev.revisionId}`}
-                      >
+                      <div key={rev.revisionId} className="sfp-version-history-row" data-testid={`version-row-${rev.revisionId}`}>
                         <span className="sfp-version-history-version">
                           v{rev.revision} · {rev.status === "superseded" ? "历史线上版" : revisionStatusLabel(rev.status)}
                           {rev.isCurrentLive ? "（当前生效）" : ""}
                         </span>
                         <span className="sfp-muted-hint">
-                          {rev.publishedAt ? `发布于 ${rev.publishedAt.slice(0, 16).replace("T", " ")}` : rev.whyChange || "—"}
+                          {rev.publishedAt ? rev.publishedAt.slice(0, 16).replace("T", " ") : rev.whyChange || "—"}
                         </span>
                         {eligible ? (
                           <SfButton
@@ -2362,12 +2328,10 @@ export function FunctionWorkshop(props: FunctionWorkshopProps): ReactElement {
                               rollbackCandidates[0]?.revisionId === rev.revisionId ? "" : `-${rev.revisionId}`
                             }`}
                             onClick={() => {
-                              restoreFocusAfterGateRef.current = false;
                               setGateOpen(false);
                               setActionError(null);
                               setRollbackTarget(rev);
                               setRollbackReason(`回滚线上到 v${rev.revision}`);
-                              setDockStrip("rollback");
                             }}
                           >
                             回滚线上到 v{rev.revision}
@@ -2378,53 +2342,6 @@ export function FunctionWorkshop(props: FunctionWorkshopProps): ReactElement {
                   })}
                 </div>
               )}
-              {dockStrip === "rollback" && rollbackTarget ? (
-                <div className="sfp-dock-strip" data-testid="rollback-strip" role="status">
-                  <span>
-                    确认将线上职能回退到 v{rollbackTarget.revision}？需要一次有效授权；回滚只切换线上生效版本，不会修改库中已保存的草稿修订。
-                    {isDirty
-                      ? "当前有未保存的编辑：确认后会先走离开确认，保存或放弃未保存改动后再回滚。"
-                      : ""}
-                  </span>
-                  <SfInput
-                    className="sfp-rollback-reason"
-                    data-testid="rollback-reason-input"
-                    aria-label="回滚理由"
-                    value={rollbackReason}
-                    maxLength={500}
-                    disabled={busy !== null}
-                    placeholder="填写回滚理由（必填，最多 500 字）"
-                    onChange={(event) => setRollbackReason(event.target.value)}
-                  />
-                  <div className="sfp-dock-strip-actions">
-                    <SfButton
-                      size="sm"
-                      variant="secondary"
-                      disabled={busy !== null}
-                      data-testid="rollback-cancel"
-                      onClick={() => {
-                        setDockStrip(null);
-                        setRollbackTarget(null);
-                        setActionError(null);
-                      }}
-                    >
-                      取消
-                    </SfButton>
-                    <SfButton
-                      size="sm"
-                      variant="primary"
-                      disabled={busy !== null || !rollbackReason.trim()}
-                      data-testid="rollback-confirm"
-                      data-sf-cap="fn.rollback"
-                      onClick={() => {
-                        void confirmRollback();
-                      }}
-                    >
-                      {busy === "rollback" ? "正在回滚…" : "确认回滚"}
-                    </SfButton>
-                  </div>
-                </div>
-              ) : null}
             </div>
           </section>
         </div>
@@ -2441,13 +2358,13 @@ export function FunctionWorkshop(props: FunctionWorkshopProps): ReactElement {
           <section
             className={`sfp-ws-review sfp-panel sfp-part-${partner.id}`}
             data-testid="preflight-panel"
-            aria-label="发布前检查"
+            aria-label="发布检查"
           >
             <div className="sfp-review-head">
               <div>
-                <h3 className="sfp-review-title">发布前检查 · {func.name}</h3>
+                <h3 className="sfp-review-title">发布检查</h3>
                 <p className="sfp-muted-hint">
-                  草稿 v{editingVersion} 对照线上 {hasPublished ? `v${publishedVersion}` : "（尚未发布）"} · 提交后由后端校验四门并记录签署
+                  草稿 v{editingVersion} 对照线上 {hasPublished ? `v${publishedVersion}` : "（尚未发布）"}
                 </p>
               </div>
               <span
@@ -2455,9 +2372,7 @@ export function FunctionWorkshop(props: FunctionWorkshopProps): ReactElement {
                 data-state={criteriaChanges.length > 0 ? "warn" : "ok"}
                 data-testid="preflight-state"
               >
-                {criteriaChanges.length > 0
-                  ? `验收标准变更 ${criteriaChanges.length} 处 · 需你签字确认`
-                  : "验收标准与基线一致"}
+                {criteriaChanges.length > 0 ? `验收标准变更 ${criteriaChanges.length} 处` : "验收标准与基线一致"}
               </span>
             </div>
 
@@ -2471,7 +2386,7 @@ export function FunctionWorkshop(props: FunctionWorkshopProps): ReactElement {
                 <strong>{draft.body.trim().length} 字</strong>
               </div>
               <div className="sfp-review-metric">
-                <span>验收标准变更</span>
+                <span>标准变更</span>
                 <strong>{criteriaChanges.length} 处</strong>
               </div>
               <div className="sfp-review-metric">
@@ -2485,10 +2400,10 @@ export function FunctionWorkshop(props: FunctionWorkshopProps): ReactElement {
             </div>
 
             <div className="sfp-review-block">
-              <h4 className="sfp-review-subtitle">验收标准旧 → 新全文对照</h4>
+              <h4 className="sfp-review-subtitle">验收标准对照</h4>
               {criteriaChangesForGate.length === 0 ? (
                 <p className="sfp-review-same" data-testid="preflight-criteria-same">
-                  验收标准：与线上 {hasPublished ? `v${publishedVersion}` : "基线"} 保持一致，未发生变更。
+                  验收标准未变更
                 </p>
               ) : (
                 <div className="sfp-review-criteria-list" data-testid="preflight-criteria-list">
@@ -2514,9 +2429,9 @@ export function FunctionWorkshop(props: FunctionWorkshopProps): ReactElement {
             </div>
 
             <div className="sfp-review-block">
-              <h4 className="sfp-review-subtitle">变更摘要（{diffItems.length} 项实际差异）</h4>
+              <h4 className="sfp-review-subtitle">变更摘要（{diffItems.length} 项）</h4>
               {diffItems.length === 0 ? (
-                <p className="sfp-muted-hint">当前草稿与基线相比无差异（若批准将原样发布）。</p>
+                <p className="sfp-muted-hint">当前草稿与基线无差异</p>
               ) : (
                 <ul className="sfp-review-diff-list" data-testid="preflight-diff-summary">
                   {diffItems.map((item) => (
@@ -2527,65 +2442,70 @@ export function FunctionWorkshop(props: FunctionWorkshopProps): ReactElement {
             </div>
 
             <div className="sfp-review-block">
-              <h4 className="sfp-review-subtitle">风险与未测试提示</h4>
+              <h4 className="sfp-review-subtitle">风险与测试</h4>
               <ul className="sfp-review-hints" data-testid="preflight-hints">
                 {hasRegression ? (
                   <li className="is-warn">
-                    有 {regressionRows.length} 项退化：
-                    {regressionRows.map((row) => `${row.label} ${row.before} → ${row.after}`).join("；")}，不建议直接发布。
+                    {regressionRows.length} 项退化：
+                    {regressionRows.map((row) => `${row.label} ${row.before}→${row.after}`).join("；")}
                   </li>
                 ) : (
-                  <li>记分卡对比未发现退化项（样本不足时后端不判为通过，需要先登记试用结果）。</li>
+                  <li>未发现退化项；样本不足时仍需登记试用。</li>
                 )}
                 <li>
                   {draft.tests.length === 0
-                    ? "职能用例库还没有测试题，发布前请先补充正例与反例。"
-                    : `职能用例库有 ${draft.tests.length} 条测试题；试用结果需手动登记（不触发自动模型评分）。`}
+                    ? "还没有测试题，发布前请先补充。"
+                    : `已有 ${draft.tests.length} 条测试题，结果手动登记。`}
                 </li>
-                {isDirty ? (
-                  <li>有未保存的修改：提交审阅或发布申请前会先保存当前修改。</li>
-                ) : (
-                  <li>当前修改已保存。</li>
-                )}
-            {!draft.body.trim() ? (
-                  <li className="is-warn">
-                    职能正文为空：保存与发布时会用线上正文兜底（无线上正文则用「# 名称 + 一句说明」生成）；如不想兜底，请先填写正文。
-                  </li>
-                ) : null}
+                <li>{isDirty ? "有未保存修改，发布前将先保存草稿。" : "当前修改已保存。"}</li>
+                {!draft.body.trim() ? <li className="is-warn">职能正文为空：保存与发布时会用线上正文兜底。</li> : null}
               </ul>
             </div>
           </section>
         </div>
       ) : null}
 
-      {gateOpen ? (
-        <section
-          ref={gateRef}
-          className="sfp-gate-panel"
-          data-testid="publish-gate"
-          role="region"
-          aria-label="发布确认"
-          onKeyDown={onGateKeyDown}
-        >
-          <div className="sfp-gate-head">
-            <span className="sfp-gate-title">确认发布 · {func.name}</span>
-            <span className="sfp-gate-version">版本 v{editingVersion}（草稿）</span>
-            <span className="sfp-gate-preview">后端人门 · AI 不能代你签字</span>
-            <div className="sfp-gate-actions">
-              <SfButton
-                ref={gateEditRef}
-                size="sm"
-                variant="secondary"
-                data-testid="gate-edit-more"
-                onClick={() => {
-                  setNotice(null);
-                  closeGateWithFocus();
-                }}
-              >
-                再改改
-              </SfButton>
-            </div>
-          </div>
+      <SfDialog
+        open={gateOpen}
+        layoutKind="editor"
+        width={680}
+        title={`确认发布 v${editingVersion}`}
+        data-testid="publish-gate"
+        className="sfp-scope"
+        onClose={() => {
+          if (busy !== "publish") closeGate();
+        }}
+        footer={
+          <>
+            <SfButton
+              ref={gateEditRef}
+              size="sm"
+              variant="secondary"
+              disabled={busy === "publish"}
+              data-testid="gate-edit-more"
+              onClick={() => {
+                setNotice(null);
+                closeGate();
+              }}
+            >
+              再改改
+            </SfButton>
+            <SfButton
+              size="sm"
+              variant="primary"
+              disabled={busy === "publish"}
+              data-testid="gate-approve"
+              data-sf-cap="fn.publish"
+              onClick={() => {
+                void confirmApprove();
+              }}
+            >
+              {busy === "publish" ? "正在发布…" : "确认签字发布"}
+            </SfButton>
+          </>
+        }
+      >
+        <div className="sfp-dialog-stack">
           {gateError ? (
             <div className="sfp-inline-error sfp-gate-error" role="alert" data-testid="publish-error">
               <SfAlertIcon size={15} strokeWidth={1.7} />
@@ -2606,160 +2526,440 @@ export function FunctionWorkshop(props: FunctionWorkshopProps): ReactElement {
                 ) : null}
                 {gateError.code === "ADMISSION_GATE_FAILED" ? (
                   <p className="sfp-gate-error-hint" data-testid="publish-error-hint">
-                    发布门槛未通过，详情见上方后端说明；可在「测试与证据」查看已登记的测试记录。
+                    发布检查未通过，请查看上方错误信息。
                   </p>
                 ) : null}
               </div>
             </div>
           ) : null}
-          <div className="sfp-gate-body">
-            <div className="sfp-gate-summary-wrap">
-              <span className="sfp-gate-summary-title">
-                变更摘要（{diffItems.length} 项）
-              </span>
-              {diffItems.length === 0 ? (
-                <p className="sfp-gate-summary" data-testid="gate-summary">
-                  当前草稿与基准相比无差异（若批准将原样发布）。
-                </p>
-              ) : (
-                <ul className="sfp-gate-diff-list" data-testid="gate-summary">
-                  {diffItems.map((item) => (
-                    <li key={item.id}>{item.title}</li>
-                  ))}
-                </ul>
-              )}
-            </div>
-            {gateHasCriteriaChanges && criteriaChangesForGate.length > 0 ? (
-              <div
-                className={`sfp-criteria-compare${criteriaChangesForGate.length > 1 ? " is-multi" : ""}`}
-                data-testid="criteria-compare"
-              >
-                <div className="sfp-criteria-compare-title">
-                  <SfAlertIcon size={15} strokeWidth={1.8} />
-                  验收标准变更 · 需你签字确认
-                </div>
-                <div className="sfp-criteria-lines-scroll" data-testid="criteria-lines">
-                  {criteriaChangesForGate.map((change, index) => {
-                    const isFirst = index === 0;
-                    return (
-                      <div
-                        key={change.id}
-                        className={`sfp-criteria-line${isFirst ? "" : " is-extra"}`}
-                        data-testid={isFirst ? "criteria-line" : `criteria-line-extra-${index}`}
-                      >
-                        <span className="sfp-criteria-scope">{change.scope}</span>
-                        <span className="sfp-criteria-label">旧标准</span>
-                        <span
-                          className="sfp-criteria-old"
-                          data-testid={isFirst ? "criteria-old" : `criteria-old-extra-${index}`}
-                        >
-                          {change.oldValue}
-                        </span>
-                        <span className="sfp-criteria-arrow" aria-hidden="true">
-                          →
-                        </span>
-                        <span className="sfp-criteria-label is-new">新标准</span>
-                        <span
-                          className="sfp-criteria-new"
-                          data-testid={isFirst ? "criteria-new" : `criteria-new-extra-${index}`}
-                        >
-                          {change.newValue}
-                        </span>
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
-            ) : (
-              <p className="sfp-gate-criteria-same">
-                验收标准：与线上 {hasPublished ? `v${publishedVersion}` : "基线"} 保持一致，未发生变更。
+
+          <div className="sfp-gate-summary-wrap">
+            <span className="sfp-gate-summary-title">变更摘要（{diffItems.length} 项）</span>
+            {diffItems.length === 0 ? (
+              <p className="sfp-gate-summary" data-testid="gate-summary">
+                当前草稿与基线无差异
               </p>
+            ) : (
+              <ul className="sfp-gate-diff-list" data-testid="gate-summary">
+                {diffItems.map((item) => (
+                  <li key={item.id}>{item.title}</li>
+                ))}
+              </ul>
             )}
           </div>
-          <div className="sfp-gate-foot">
-            <span className="sfp-gate-note">
-              {hasPublished
-                ? `批准后会由后端记录本次签署并覆盖线上 v${publishedVersion}；AI 不能代你签字。`
-                : "批准后会由后端记录本次签署并作为首个已发布版本；AI 不能代你签字。"}
-            </span>
-            {hasRegression ? (
-              <span className="sfp-gate-warn">
-                注意：当前草稿对比有 {regressionRows.length} 项退化，仍会按你的决定提交发布。
-              </span>
-            ) : null}
-          </div>
-        </section>
-      ) : null}
 
-      {dockStrip === "discard" ? (
-        <div className="sfp-dock-strip" data-testid="discard-strip" role="status">
-          <span>放弃未保存的修改？</span>
-          <div className="sfp-dock-strip-actions">
-            <SfButton size="sm" variant="secondary" data-testid="discard-cancel" onClick={() => setDockStrip(null)}>
+          {gateHasCriteriaChanges && criteriaChangesForGate.length > 0 ? (
+            <div className={`sfp-criteria-compare${criteriaChangesForGate.length > 1 ? " is-multi" : ""}`} data-testid="criteria-compare">
+              <div className="sfp-criteria-compare-title">
+                <SfAlertIcon size={15} strokeWidth={1.8} />
+                验收标准变更 · 需你签字确认
+              </div>
+              <div className="sfp-criteria-lines-scroll" data-testid="criteria-lines">
+                {criteriaChangesForGate.map((change, index) => {
+                  const isFirst = index === 0;
+                  return (
+                    <div
+                      key={change.id}
+                      className={`sfp-criteria-line${isFirst ? "" : " is-extra"}`}
+                      data-testid={isFirst ? "criteria-line" : `criteria-line-extra-${index}`}
+                    >
+                      <span className="sfp-criteria-scope">{change.scope}</span>
+                      <span className="sfp-criteria-label">旧标准</span>
+                      <span className="sfp-criteria-old" data-testid={isFirst ? "criteria-old" : `criteria-old-extra-${index}`}>
+                        {change.oldValue}
+                      </span>
+                      <span className="sfp-criteria-arrow" aria-hidden="true">
+                        →
+                      </span>
+                      <span className="sfp-criteria-label is-new">新标准</span>
+                      <span className="sfp-criteria-new" data-testid={isFirst ? "criteria-new" : `criteria-new-extra-${index}`}>
+                        {change.newValue}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          ) : (
+            <p className="sfp-gate-criteria-same">验收标准未变更</p>
+          )}
+
+          <p className="sfp-gate-note">发布后覆盖线上版本，需你本人签字（AI 不能代你签字）。</p>
+          {hasRegression ? (
+            <p className="sfp-gate-warn">当前草稿有 {regressionRows.length} 项退化，请确认后再发布。</p>
+          ) : null}
+        </div>
+      </SfDialog>
+
+      <SfDialog
+        open={rollbackTarget !== null}
+        layoutKind="confirm"
+        width={520}
+        title={rollbackTarget ? `回滚线上到 v${rollbackTarget.revision}` : "回滚线上版本"}
+        data-testid="rollback-dialog"
+        className="sfp-scope"
+        onClose={() => {
+          if (busy !== null) return;
+          setRollbackTarget(null);
+          setActionError(null);
+        }}
+        footer={
+          rollbackTarget ? (
+            <>
+              <SfButton
+                size="sm"
+                variant="secondary"
+                disabled={busy !== null}
+                data-testid="rollback-cancel"
+                onClick={() => {
+                  setRollbackTarget(null);
+                  setActionError(null);
+                }}
+              >
+                取消
+              </SfButton>
+              <SfButton
+                size="sm"
+                variant="primary"
+                disabled={busy !== null || !rollbackReason.trim()}
+                data-testid="rollback-confirm"
+                data-sf-cap="fn.rollback"
+                onClick={() => {
+                  void confirmRollback();
+                }}
+              >
+                {busy === "rollback" ? "正在回滚…" : "确认回滚"}
+              </SfButton>
+            </>
+          ) : null
+        }
+      >
+        {rollbackTarget ? (
+          <div className="sfp-dialog-stack" data-testid="rollback-strip">
+            <p className="sfp-mount-confirm-line">确认将线上职能回退到 v{rollbackTarget.revision}？</p>
+            <p className="sfp-muted-hint">回滚只切换线上生效版本，不修改草稿。</p>
+            {isDirty ? <p className="sfp-muted-hint">当前有未保存的编辑，确认后会先请你处理。</p> : null}
+            <SfInput
+              className="sfp-rollback-reason"
+              data-testid="rollback-reason-input"
+              aria-label="回滚理由"
+              value={rollbackReason}
+              maxLength={500}
+              disabled={busy !== null}
+              placeholder="回滚理由（必填）"
+              onChange={(event) => setRollbackReason(event.target.value)}
+            />
+            {rollbackTarget ? renderActionError() : null}
+          </div>
+        ) : null}
+      </SfDialog>
+
+      <SfDialog
+        open={discardOpen}
+        layoutKind="confirm"
+        width={460}
+        title="放弃未保存的修改？"
+        data-testid="discard-dialog"
+        className="sfp-scope"
+        onClose={() => setDiscardOpen(false)}
+        footer={
+          <>
+            <SfButton size="sm" variant="secondary" data-testid="discard-cancel" onClick={() => setDiscardOpen(false)}>
               继续编辑
             </SfButton>
             <SfButton size="sm" variant="danger" data-testid="discard-confirm" onClick={confirmDiscard}>
-              放弃
+              放弃修改
             </SfButton>
-          </div>
-        </div>
-      ) : null}
-
-      <footer
-        className="sfp-ws-dock"
-        data-testid="workshop-dock"
-        onKeyDown={(event) => {
-          if (gateOpen) onGateKeyDown(event);
-        }}
+          </>
+        }
       >
-        <div className="sfp-dock-left">
-          <div className="sfp-dock-status" data-testid="dock-status">
-            <SfLockIcon size={15} strokeWidth={1.6} />
-            <span>{statusView.dock}</span>
-          </div>
-          <SfButton size="sm" variant="ghost" disabled={inputsLocked} data-testid="discard-btn" onClick={handleDiscardClick}>
-            放弃草稿修改
-          </SfButton>
+        <div className="sfp-dialog-stack" data-testid="discard-strip">
+          <p className="sfp-mount-confirm-line">放弃未保存的修改？</p>
+          <p className="sfp-muted-hint">将恢复到最近保存的草稿内容。</p>
         </div>
-        <div className="sfp-dock-actions">
-          <SfButton
-            size="sm"
-            variant="secondary"
-            className="sfp-btn-outline"
-            disabled={inputsLocked || busy !== null}
-            data-testid="save-draft-btn"
-            data-sf-cap="fn.revision.edit"
-            onClick={() => {
-              void saveDraft();
-            }}
-          >
-            {busy === "save" ? "正在保存…" : "保存草稿"}
-          </SfButton>
-          {canSubmitReview ? (
+      </SfDialog>
+
+      <SfDialog
+        open={outcomeOpen && !readOnly}
+        layoutKind="editor"
+        width={560}
+        title="登记试用结果"
+        data-testid="outcome-dialog"
+        className="sfp-scope"
+        onClose={() => {
+          if (busy === "outcome") return;
+          setOutcomeOpen(false);
+          setActionError(null);
+        }}
+        footer={
+          <>
+            <SfButton
+              size="sm"
+              variant="primary"
+              disabled={busy !== null}
+              data-testid="outcome-submit-btn"
+              onClick={() => {
+                void submitOutcome();
+              }}
+            >
+              {busy === "outcome" ? "正在登记…" : "登记结果"}
+            </SfButton>
             <SfButton
               size="sm"
               variant="secondary"
-              disabled={busy !== null || gateOpen}
-              data-testid="submit-review-btn"
+              disabled={busy !== null}
+              data-testid="outcome-cancel-btn"
               onClick={() => {
-                void handleSubmitReview();
+                setOutcomeOpen(false);
+                setActionError(null);
               }}
             >
-              {busy === "submit-review" ? "正在提交…" : "提交审阅"}
+              取消
             </SfButton>
-          ) : null}
-          <SfButton
-            ref={submitPublishRef}
-            size="sm"
-            variant="primary"
-            disabled={readOnly || lockedProposed || busy !== null}
-            data-testid={gateOpen ? "gate-approve" : "submit-publish-btn"}
-            onClick={handlePublishClick}
-          >
-            {publishLabel}
-          </SfButton>
+          </>
+        }
+      >
+        <div className="sfp-outcome-form" data-testid="outcome-form">
+          <div className="sfp-outcome-kinds" role="radiogroup" aria-label="试用表现">
+            <button
+              type="button"
+              role="radio"
+              aria-checked={outcomeSuccess}
+              className="sfp-mat-chip"
+              data-active={outcomeSuccess ? "true" : "false"}
+              data-testid="outcome-success"
+              onClick={() => setOutcomeSuccess(true)}
+            >
+              表现符合预期
+            </button>
+            <button
+              type="button"
+              role="radio"
+              aria-checked={!outcomeSuccess}
+              className="sfp-mat-chip"
+              data-active={!outcomeSuccess ? "true" : "false"}
+              data-testid="outcome-fail"
+              onClick={() => setOutcomeSuccess(false)}
+            >
+              不符合预期
+            </button>
+          </div>
+          <div className="sfp-form-field">
+            <label className="sfp-field-label" htmlFor="sfp-outcome-note-input">
+              情况说明（选填）
+            </label>
+            <SfTextarea
+              id="sfp-outcome-note-input"
+              className="sfp-outcome-note"
+              data-testid="outcome-note-input"
+              aria-label="这次试用的情况说明"
+              value={outcomeNote}
+              rows={3}
+              maxAutoHeight={140}
+              maxLength={200}
+              placeholder="这次试用发生了什么"
+              onChange={(event) => setOutcomeNote(event.target.value)}
+            />
+          </div>
+          {!rollbackTarget && outcomeOpen ? renderActionError() : null}
         </div>
-      </footer>
+      </SfDialog>
+
+      <SfDialog
+        open={caseOpen && !readOnly}
+        layoutKind="editor"
+        width={600}
+        title="添加测试题"
+        data-testid="case-dialog"
+        className="sfp-scope"
+        onClose={() => {
+          if (busy === "case") return;
+          setCaseOpen(false);
+          setActionError(null);
+        }}
+        footer={
+          <>
+            <SfButton
+              size="sm"
+              variant="primary"
+              disabled={busy !== null}
+              data-testid="case-submit-btn"
+              onClick={() => {
+                void submitCase();
+              }}
+            >
+              {busy === "case" ? "正在保存…" : "保存测试题"}
+            </SfButton>
+            <SfButton
+              size="sm"
+              variant="secondary"
+              disabled={busy !== null}
+              data-testid="case-cancel-btn"
+              onClick={() => {
+                setCaseOpen(false);
+                setActionError(null);
+              }}
+            >
+              取消
+            </SfButton>
+          </>
+        }
+      >
+        <div className="sfp-outcome-form" data-testid="add-case-form">
+          <div className="sfp-outcome-kinds" role="radiogroup" aria-label="测试题类型">
+            <button
+              type="button"
+              role="radio"
+              aria-checked={caseKind === "golden"}
+              className="sfp-mat-chip"
+              data-active={caseKind === "golden" ? "true" : "false"}
+              data-testid="case-kind-golden"
+              onClick={() => setCaseKind("golden")}
+            >
+              正例
+            </button>
+            <button
+              type="button"
+              role="radio"
+              aria-checked={caseKind === "negative"}
+              className="sfp-mat-chip"
+              data-active={caseKind === "negative" ? "true" : "false"}
+              data-testid="case-kind-negative"
+              onClick={() => setCaseKind("negative")}
+            >
+              反例
+            </button>
+          </div>
+          <div className="sfp-form-field">
+            <label className="sfp-field-label" htmlFor="sfp-case-title-input">
+              测试题标题
+            </label>
+            <SfInput
+              id="sfp-case-title-input"
+              data-testid="case-title-input"
+              aria-label="测试题标题"
+              value={caseTitle}
+              placeholder="测试题标题（必填）"
+              onChange={(event) => setCaseTitle(event.target.value)}
+            />
+          </div>
+          <div className="sfp-form-field">
+            <label className="sfp-field-label" htmlFor="sfp-case-input-input">
+              测试输入
+            </label>
+            <SfTextarea
+              id="sfp-case-input-input"
+              data-testid="case-input-input"
+              aria-label="测试输入"
+              value={caseInput}
+              rows={2}
+              maxAutoHeight={120}
+              placeholder="这道题给伙伴的实际输入"
+              onChange={(event) => setCaseInput(event.target.value)}
+            />
+          </div>
+          <div className="sfp-form-field">
+            <label className="sfp-field-label" htmlFor="sfp-case-expected-input">
+              期望表现
+            </label>
+            <SfTextarea
+              id="sfp-case-expected-input"
+              data-testid="case-expected-input"
+              aria-label="期望表现"
+              value={caseExpected}
+              rows={2}
+              maxAutoHeight={120}
+              placeholder="期望伙伴做到的表现"
+              onChange={(event) => setCaseExpected(event.target.value)}
+            />
+          </div>
+          <div className="sfp-form-field">
+            <label className="sfp-field-label" htmlFor="sfp-case-avoid-input">
+              要避免的行为
+            </label>
+            <SfTextarea
+              id="sfp-case-avoid-input"
+              data-testid="case-avoid-input"
+              aria-label="要避免的行为"
+              value={caseAvoid}
+              rows={2}
+              maxAutoHeight={120}
+              placeholder="要避免的行为"
+              onChange={(event) => setCaseAvoid(event.target.value)}
+            />
+          </div>
+          {!rollbackTarget && !outcomeOpen && caseOpen ? renderActionError() : null}
+        </div>
+      </SfDialog>
+
+      <SfDialog
+        open={stepSettingsOpen}
+        layoutKind="editor"
+        width={560}
+        title={`步骤设置 · 第 ${activeIndexInView + 1} 步`}
+        data-testid="step-settings-dialog"
+        className="sfp-scope"
+        onClose={() => setStepSettingsOpen(false)}
+        footer={
+          <SfButton size="sm" variant="secondary" data-testid="step-settings-close-btn" onClick={() => setStepSettingsOpen(false)}>
+            完成
+          </SfButton>
+        }
+      >
+        <div className="sfp-step-settings-body">
+          <div className="sfp-field-label-row">
+            <span className="sfp-field-label">写法模板</span>
+            <span className="sfp-field-hint">追加到本步指令末尾</span>
+          </div>
+          <div className="sfp-template-list">
+            <button
+              type="button"
+              className="sfp-template-card"
+              disabled={inputsLocked}
+              data-testid="template-understand"
+              onClick={() =>
+                insertPromptTemplate(
+                  "写法提示（理解提炼）：先复述原话里的目标、交付对象与硬约束，" +
+                    "再列出明确不做什么。",
+                )
+              }
+            >
+              <span className="sfp-template-title">理解提炼模板</span>
+              <span className="sfp-template-desc">先抓目标、对象与硬约束，再列明确不做什么</span>
+            </button>
+            <button
+              type="button"
+              className="sfp-template-card"
+              disabled={inputsLocked}
+              data-testid="template-generate"
+              onClick={() =>
+                insertPromptTemplate(
+                  "写法提示（生成执行）：按输入、处理、产出分点写清做什么、" +
+                    "依据什么与边界处理。",
+                )
+              }
+            >
+              <span className="sfp-template-title">生成执行模板</span>
+              <span className="sfp-template-desc">按输入、处理与产出分点写清执行步骤</span>
+            </button>
+            <button
+              type="button"
+              className="sfp-template-card"
+              disabled={inputsLocked}
+              data-testid="template-check"
+              onClick={() =>
+                insertPromptTemplate(
+                  "写法提示（检查修正）：列出自检清单，对照本步完成标准检查，" +
+                    "发现偏差先修正再输出。",
+                )
+              }
+            >
+              <span className="sfp-template-title">检查修正模板</span>
+              <span className="sfp-template-desc">对照完成标准逐项自检并修正偏差</span>
+            </button>
+          </div>
+        </div>
+      </SfDialog>
 
       <DraftToolsDialog
         open={draftDialog.open}
@@ -2801,12 +3001,7 @@ export function FunctionWorkshop(props: FunctionWorkshopProps): ReactElement {
         ]}
         activeTab={testTab}
         onTabChange={(id) => setTestTab(id === "output" ? "output" : "input")}
-        footer={
-          <span className="sfp-panel-foot-note">
-            <SfInfoIcon size={15} strokeWidth={1.6} />
-            来自职能用例库的真实测试题 · 不触发实时模型重跑
-          </span>
-        }
+        footer={<span className="sfp-panel-foot-note">来自职能用例库</span>}
       >
         {selectedTest ? (
           <div className="sfp-test-detail" data-testid="test-detail">
@@ -2814,9 +3009,7 @@ export function FunctionWorkshop(props: FunctionWorkshopProps): ReactElement {
               <span className="sfp-result-tag" data-result={resultFor(selectedTest)}>
                 {resultLabel(resultFor(selectedTest))}
               </span>
-              <span className="sfp-test-detail-kind">
-                {selectedTest.kind === "golden" ? "正例测试" : "反例测试"}
-              </span>
+              <span className="sfp-test-detail-kind">{selectedTest.kind === "golden" ? "正例测试" : "反例测试"}</span>
             </div>
             {testTab === "input" ? (
               <>
@@ -2825,13 +3018,13 @@ export function FunctionWorkshop(props: FunctionWorkshopProps): ReactElement {
                   <p className="sfp-detail-text">{selectedTest.input}</p>
                 ) : (
                   <p className="sfp-muted-hint" data-testid="test-input-empty-hint">
-                    该用例未保存输入文本（当前后端 /cases 接口未落 input 字段）。
+                    该测试题未保存输入文本
                   </p>
                 )}
               </>
             ) : (
               <>
-                <h4 className="sfp-detail-h4">期望表现 / 要避免的行为</h4>
+                <h4 className="sfp-detail-h4">期望表现</h4>
                 <p className="sfp-detail-text">{selectedTest.output}</p>
               </>
             )}
@@ -2850,18 +3043,12 @@ export function FunctionWorkshop(props: FunctionWorkshopProps): ReactElement {
         ]}
         activeTab={evidenceTab}
         onTabChange={(id) => setEvidenceTab(id === "signoff" ? "signoff" : "records")}
-        footer={
-          <span className="sfp-panel-foot-note">
-            <SfInfoIcon size={15} strokeWidth={1.6} />
-            来自该职能真实修订记录（签发人、时间与四门快照）
-          </span>
-        }
+        footer={<span className="sfp-panel-foot-note">修订签署与四门记录</span>}
       >
         {evidenceTab === "records" ? (
           <div className="sfp-evidence-list" data-testid="evidence-records">
             <p className="sfp-panel-note">
-              测试记录样本 {viewTests.length} 条 · 当前对照：
-              {readOnly ? `线上 v${publishedVersion}` : `草稿 v${editingVersion}`}
+              共 {viewTests.length} 条 · {readOnly ? `线上 v${publishedVersion}` : `草稿 v${editingVersion}`}
             </p>
             {viewTests.map((test) => {
               const result = resultFor(test);
@@ -2884,13 +3071,12 @@ export function FunctionWorkshop(props: FunctionWorkshopProps): ReactElement {
                 </article>
               );
             })}
-            {viewTests.length === 0 ? <p className="sfp-muted-hint">暂无已保存的测试记录。</p> : null}
+            {viewTests.length === 0 ? <p className="sfp-muted-hint">暂无测试记录</p> : null}
           </div>
         ) : (
           <div className="sfp-evidence-list" data-testid="evidence-signoff">
-            <p className="sfp-panel-note">真实修订记录 · 签署人 / 时间 / 四门快照</p>
             {(func.revisions ?? []).length === 0 ? (
-              <p className="sfp-muted-hint">暂无修订记录。</p>
+              <p className="sfp-muted-hint">暂无修订记录</p>
             ) : (
               (func.revisions ?? []).map((rev) => (
                 <article key={rev.revisionId} className="sfp-signoff-row">
@@ -2902,7 +3088,7 @@ export function FunctionWorkshop(props: FunctionWorkshopProps): ReactElement {
                       {rev.publishedAt ? rev.publishedAt.slice(0, 16).replace("T", " ") : rev.decidedAt ?? "—"}
                     </span>
                   </div>
-                  <div className="sfp-signoff-signer">签发 / 决定人：{rev.decidedBy ?? "尚未签署"}</div>
+                  <div className="sfp-signoff-signer">签署人：{rev.decidedBy ?? "尚未签署"}</div>
                   <p className="sfp-signoff-note">
                     {rev.whyChange || "（未填写变更理由）"}
                     {rev.approvalId ? ` · 审批单：${rev.approvalId}` : ""}
@@ -2925,10 +3111,6 @@ export function FunctionWorkshop(props: FunctionWorkshopProps): ReactElement {
                 </p>
               </article>
             ))}
-            <div className="sfp-signoff-empty">
-              <SfAlertIcon size={15} strokeWidth={1.7} />
-              <span>点「确认由我批准发布」后，由后端人门记录真实签署与四门结果；AI 不能代签。</span>
-            </div>
           </div>
         )}
       </InspectionPanel>
@@ -2941,12 +3123,6 @@ export function FunctionWorkshop(props: FunctionWorkshopProps): ReactElement {
         tabs={[{ id: "memory", label: "记忆摘要" }]}
         activeTab="memory"
         onTabChange={() => undefined}
-        footer={
-          <span className="sfp-panel-foot-note">
-            <SfInfoIcon size={15} strokeWidth={1.6} />
-            来自职能修订记录里的来源记忆指针
-          </span>
-        }
       >
         {func.sourceMemory ? (
           <div className="sfp-test-detail" data-testid="source-memory-detail">
@@ -2955,7 +3131,7 @@ export function FunctionWorkshop(props: FunctionWorkshopProps): ReactElement {
             <p className="sfp-panel-note">来源记忆指针（memEntryId）：{func.sourceMemory.id}</p>
           </div>
         ) : (
-          <p className="sfp-muted-hint">该职能暂无来源记忆指针。</p>
+          <p className="sfp-muted-hint">暂无来源记忆</p>
         )}
       </InspectionPanel>
 

@@ -106,7 +106,7 @@ export interface FieldSpacePageProps {
 }
 
 /** In-space lens tabs — the four original names frozen by contract 08 Q1 (array `.map` driven). */
-export type FieldSceneTabId = "active" | "works" | "files" | "settings";
+export type FieldSceneTabId = "active" | "works" | "files" | "sessions" | "settings";
 
 /** A real project space merged from `GET /n1/projects` + classic `GET /projects` enrichment. */
 export interface FieldProject {

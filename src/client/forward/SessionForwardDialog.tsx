@@ -61,7 +61,6 @@ import {
 } from "../../shared/agent-link-failure-reason.ts";
 
 const NATIVE_FORWARD_MODAL_CSS = [
-  ".sf-native-fwd-modal .sf-dialog-body{overflow:visible;}",
   ".sf-native-fwd-body{font-family:var(--sf-font-sans, system-ui, sans-serif);color:var(--sf-ink);}",
   ".sf-native-fwd-body input.sf-native-fwd-input{box-sizing:border-box;width:100%;height:42px;padding:0 12px;border:1px solid var(--sf-border);border-radius:10px;background:var(--sf-surface);box-shadow:none;color:var(--sf-ink);font-size:15px;line-height:22px;font-family:inherit;outline:none;transition:border-color 120ms ease,box-shadow 120ms ease;}",
   ".sf-native-fwd-body input.sf-native-fwd-input:focus{border-color:var(--sf-btn-primary-bg);box-shadow:0 0 0 3px var(--sf-accent-soft);}",
@@ -251,7 +250,7 @@ function directSuccessMessage(status: "completed" | "accepted"): string {
 }
 
 const DIRECT_UNCERTAIN_MESSAGE =
-  "发送结果无法确认（连接中断或回执不明）。为避免重复发送，未自动重试；请先到目标确认，再决定是否继续。";
+  "发送结果未确认，未自动重试；请先到目标会话核对后再继续。";
 
 /** True when any error/receipt shape carries the canonical quota code or explicit quota wording. */
 function quotaFailureIn(payload: unknown): boolean {

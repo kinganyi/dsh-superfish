@@ -125,7 +125,7 @@ export function DraftToolsDialog(props: DraftToolsDialogProps): ReactElement {
       if (aiPollStartedAt !== null && Date.now() - aiPollStartedAt > 5 * 60 * 1000) {
         if (!cancelled) {
           setAiPollTimedOut(true);
-          setAiError("暂时查不到任务状态（任务可能已掉出最近任务列表），可稍后手动刷新职能详情确认结果。");
+          setAiError("暂时查不到任务状态，请稍后手动刷新职能详情确认结果。");
         }
         return;
       }
@@ -256,7 +256,7 @@ export function DraftToolsDialog(props: DraftToolsDialogProps): ReactElement {
     <SfDialog
       open={props.open}
       title="起草与合并"
-      subtitle={`${props.func.name} · 单层弹窗 · AI 与合并结果都停在修订审阅，不会自动发布`}
+      subtitle={`${props.func.name} · 结果停在审阅，不自动发布`}
       width={880}
       layoutKind="compose"
       data-testid="draft-tools-dialog"
@@ -353,7 +353,7 @@ export function DraftToolsDialog(props: DraftToolsDialogProps): ReactElement {
                   </div>
                 )}
                 <span className="sfp-muted-hint">
-                  合并提案会把这些来源职能的标识传给 AI 任务；生成的修订同样停在审阅中，不自动发布。
+                  生成的修订停在审阅中，不自动发布。
                 </span>
               </div>
             ) : null}
@@ -389,7 +389,7 @@ export function DraftToolsDialog(props: DraftToolsDialogProps): ReactElement {
                 {aiBusy ? "正在提交起草任务…" : "开始起草"}
               </SfButton>
               <span className="sfp-muted-hint">
-                提交到后台 AI 任务（队列状态来自真实任务接口）；完成后的修订停在「审阅中」，仍需你签字发布。
+                后台任务完成后停在「审阅中」，需你签字发布。
               </span>
             </div>
             {aiError ? (
@@ -441,7 +441,7 @@ export function DraftToolsDialog(props: DraftToolsDialogProps): ReactElement {
                       void reloadAfterAi();
                     }}
                   >
-                    {aiReloadBusy ? "正在刷新…" : "刷新并查看审阅修订（仍需你签字发布）"}
+                    {aiReloadBusy ? "正在刷新…" : "刷新并查看修订"}
                   </SfButton>
                   <SfButton
                     variant="secondary"
@@ -463,13 +463,13 @@ export function DraftToolsDialog(props: DraftToolsDialogProps): ReactElement {
             <div className="sfp-merge-intro">
               <strong>合并其他职能到「{props.func.name}」</strong>
               <p>
-                合并会调用真实合并事务：把所选职能的步骤与用例完整复制到「{props.func.name}」的新修订，并把来源职能标记为已弃用。
+                将所选职能的步骤与用例复制到「{props.func.name}」的新修订。
               </p>
               <p className="sfp-merge-status-note" data-testid="merge-status-note">
-                合并结果一律停在「待审阅」修订，不会自动发布；之后仍需你可在底坞提交审阅或提交发布申请并亲自签字。
+                合并结果一律停在「待审阅」修订，不会自动发布。
               </p>
               <p className="sfp-merge-preview-tag" data-testid="merge-deprecate-preview">
-                注意：来源职能在合并成功后会立即标记为已弃用（由后端事务处理）。
+                注意：来源职能在合并成功后会立即标记为已弃用。
               </p>
             </div>
             {candidates.length === 0 ? (

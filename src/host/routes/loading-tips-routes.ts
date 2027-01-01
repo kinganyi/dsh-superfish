@@ -7,9 +7,8 @@
  *
  * - GET  /loading-tips        (same as /settings/overview: no owner gate). Reads the
  *                              stored custom list tolerantly (`sanitizeStoredLoadingTips`)
- *                              so legacy >20 char rows are still returned for the settings
- *                              editor to slim; display code filters them out.
- * - POST /loading-tips        (owner only) strict validate (2–20 visible chars) + normalize
+ *                              so saved long rows are returned intact and shown in full.
+ * - POST /loading-tips        (owner only) strict validate (2–80 visible chars) + normalize
  *                              + persist custom list; invalid input never writes.
  * - POST /loading-tips/reset  (owner only) switch back to the built-in short list
  */
@@ -53,11 +52,10 @@ export async function tryHandleLoadingTipsRoutes(rctx: RouteContext): Promise<bo
         updatedAt = data.updatedAt;
       }
       if (data.custom === true) {
-        // Tolerant read: a stored custom list that still contains legacy >20 char
-        // sentences (or an old 1-char row) is returned as-is so the settings editor
-        // can show and slim it instead of silently falling back to defaults and
-        // overwriting the user's data on the next save. Over-long rows are never
-        // displayed by loading UIs (the browser store and SfLoading filter them).
+        // Tolerant read: a stored custom list containing long sentences (or an old
+        // 1-char row) is returned as-is instead of silently falling back to defaults
+        // and overwriting the user's data on the next save. Loading UIs render them
+        // in full with natural line wrapping.
         const sanitized = sanitizeStoredLoadingTips(data.tips);
         if (sanitized.ok) {
           tips = sanitized.tips;

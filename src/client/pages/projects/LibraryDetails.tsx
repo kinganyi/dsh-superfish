@@ -212,7 +212,6 @@ function ReaderPicker({ item, link, members, busy, submit, goProjectSessions }: 
   const [open, setOpen] = useState(false);
   const options = members.filter(m => m.projectId === link.projectId);
   const [ids, setIds] = useState<string[]>([]);
-  const credential = item.kind === "credential";
   const shared = link.shared === true;
   // 与现场 FieldLibraryLens 同一授权基线：shared=true 的真实语义是「项目内全部成员会话可读」，
   // 后端 share 只保留 author 的 readers 行，不能据此把初始集合缩成作者或空名单。
@@ -223,8 +222,7 @@ function ReaderPicker({ item, link, members, busy, submit, goProjectSessions }: 
   const dirty = !sameMembershipSet(ids, baselineIds);
   const selected = options.filter(m => ids.includes(m.membershipId));
   return <>
-    <button data-sf-cap="library.m34.credential-grants" type="button" className="sf-btn sf-btn-sm" disabled={busy} onClick={() => {
-      setIds(baselineIds); setOpen(true);
+    <button data-sf-cap="library.m34.credential-grants" type="button" className="sf-btn sf-btn-sm" disabled={busy} onClick={() => {      setIds(baselineIds); setOpen(true);
     }}>指定会话</button>
     {open && <SfDialog layoutKind="picker" open title="指定可访问的会话" subtitle={link.name + " · " + item.title}
       width={560} dismissOnBackdrop={false}
@@ -243,19 +241,17 @@ function ReaderPicker({ item, link, members, busy, submit, goProjectSessions }: 
       <div className="sfl-stack">
         <div className="sfl-callout"><Glyph name="security" size={21} /><div>
           <strong>{shared ? (dirty ? "保存后改为仅指定会话可访问" : "当前为全员可读") : "仅你和所选会话可访问"}</strong>
-          <p>{credential ? "被授权的会话可直接读取明文，内容可能进入模型和对话历史。" : "来源对 AI 隐藏时仍无法读取。"}</p>
           {shared ? (
             <p data-testid="reader-picker-shared-impact">
               {dirty
-                ? "保存后将取消全员共享；未勾选的会话不能再读取这份凭据。"
-                : "全体项目成员默认勾选；取消勾选不需要的会话并保存后，才会改为仅指定会话可访问，未勾选的会话将失去读取权限。未改动直接关闭不会改变现有权限。"}
+                ? "保存后取消全员共享，未勾选会话不可读取。"
+                : "取消勾选并保存后，未勾选会话不可读取。"}
             </p>
           ) : (
             <p data-testid="reader-picker-restricted-impact">
-              保存后按本次勾选更新授权名单；取消勾选的会话将不能再读取这份凭据。未改动直接关闭不会改变现有权限。
+              保存后按本次勾选更新可读取名单。
             </p>
           )}
-          <p>成员或会话变更后需重新指定。</p>
         </div></div>
         {!options.length && <div className="sfl-empty">
           <p>暂无可选会话，请先为项目成员绑定会话。</p>
@@ -295,18 +291,37 @@ function ProjectLinks({ item, members, projects, projectId, busy, submit, goProj
     <div className="sfl-row">
       <strong>{projectId ? "项目访问权限" : "引用项目"}</strong>
       {!projectId && active && available.length > 0 &&
-        <button type="button" className="sf-btn sf-btn-sm" aria-expanded={adding} disabled={busy}
-          onClick={() => setAdding(!adding)}><Glyph name={adding ? "close" : "plus"} size={14}/>{adding ? "取消" : "关联项目"}</button>}
+        <button type="button" className="sf-btn sf-btn-sm" aria-haspopup="dialog" disabled={busy}
+          onClick={() => { setTarget(""); setShared(false); setAdding(true); }}>
+          <Glyph name="plus" size={14}/>关联项目
+        </button>}
     </div>
-    {adding && <div className="sfl-stack sf-well sfl-link-form" style={{ padding: 12 }}>
-      <SfSelect ariaLabel="选择引用项目" value={target} placeholder="选择项目"
-        options={available.map(project => ({ value: project.projectId, label: project.name }))}
-        onChange={id => { setTarget(id); setShared(false); }} />
-      <SharingChoice checked={shared} onChange={setShared} />
-      <button type="button" className="sf-btn sf-btn-primary sf-btn-sm" disabled={busy || !target}
-        onClick={() => submit({ action: "link", ...identity, projectId: target, shared })}>确认关联</button>
-    </div>}
-    {!links.length && !adding && <small>尚未关联项目</small>}
+    <SfDialog layoutKind="compose" open={adding} width={420} title="关联项目"
+      dismissOnBackdrop={false} onRequestClose={() => !busy}
+      onClose={() => { setAdding(false); setTarget(""); setShared(false); }}
+      footer={<>
+        <button type="button" className="sf-btn" disabled={busy}
+          onClick={() => { setAdding(false); setTarget(""); setShared(false); }}>取消</button>
+        <button type="button" className="sf-btn sf-btn-primary" disabled={busy || !target}
+          onClick={() => {
+            if (busy || !target) return;
+            submit({ action: "link", ...identity, projectId: target, shared });
+            setAdding(false);
+            setTarget("");
+            setShared(false);
+          }}>确认关联</button>
+      </>}>
+      <div className="sfl-stack sfl-link-dialog-body">
+        <div className="sfl-field">
+          <span>选择项目</span>
+          <SfSelect ariaLabel="选择引用项目" menuMaxWidth={320} value={target} placeholder="选择项目"
+            options={available.map(project => ({ value: project.projectId, label: project.name }))}
+            onChange={id => { setTarget(id); setShared(false); }} />
+        </div>
+        <SharingChoice checked={shared} onChange={setShared} />
+      </div>
+    </SfDialog>
+    {!links.length && <small>尚未关联项目</small>}
     {links.map(link => <div key={link.projectId} className="sfl-link">
       <div>
         {!projectId && <strong>{link.name}</strong>}
@@ -334,7 +349,6 @@ function ProjectLinks({ item, members, projects, projectId, busy, submit, goProj
       : <small>尚未设为全员可查阅；设置后项目内全员可查阅。</small>)}
     {credential && links.length > 0 && <>
       <small>获授权的会话可直接读取明文，内容可能进入模型和对话历史。</small>
-      <small>解除引用后不再允许读取。</small>
     </>}
   </section>;
 }
@@ -351,7 +365,6 @@ export function LibraryDetails(props: DetailProps) {
   const action = (action: LibraryMutation["action"]) => submit({ action, projectId, id: item.id, version: item.version });
   const category = categories[item.kind];
   const displayNote = dedupeNoteForDisplay(item.title, item.note);
-  const noteMerged = !!item.note.trim() && displayNote === "";
   // S16: a session-note location is an internal id (or a real .md file) — show a friendly source name,
   // keep the full raw value copyable and visible in an expandable details block.
   const noteLocation = sessionNote && item.location
@@ -394,7 +407,6 @@ export function LibraryDetails(props: DetailProps) {
         {item.sessionId && props.openSession && command("来源会话", () => props.openSession!(item.sessionId!))}
       </div>
       {displayNote && <p>{displayNote}</p>}
-      {noteMerged && <small className="sfl-hint">（正文与标题内容相同，已合并显示）</small>}
     </header>
     <div className="sfl-row">
       {pending && <>
