@@ -189,4 +189,4 @@ dsh plugin --profile <profile> add <本地tgz路径>
 
 **哪一步还需要你反复交代？** 欢迎在 [Issues](https://github.com/kinganyi/dsh-superfish/issues) 里讲一个具体场景。遇到故障时，请附上 DSH 和插件版本，隐去私密对话、凭据和本机路径。
 
-<p align="center"><a href="https://www.npmjs.com/package/dsh-superfish">npm</a>　·　<a href="https://github.com/kinganyi/dsh-superfish/tree/showcase">项目图集</a>　·　<a href="./LICENSE">MIT License</a>　·　<a href="#desk">回到开头 ↑</a></p>
+<p align="center"><a href="https://www.npmjs.com/package/dsh-superfish">npm</a>　·　<a href="https://github.com/kinganyi/dsh-superfish/tree/showcase">项目图集</a>　·　<a href="https://github.com/kinganyi/dsh-superfish/blob/showcase/compatibility.md">版本适配</a>　·　<a href="./LICENSE">MIT License</a>　·　<a href="#desk">回到开头 ↑</a></p>
