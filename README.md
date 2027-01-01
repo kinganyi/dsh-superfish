@@ -8,7 +8,7 @@ SuperFish 是运行在 [DeepSeek Harness](https://github.com/deepseek-ai/deepsee
 [![license](https://img.shields.io/badge/license-MIT-blue)](./LICENSE)
 [![dsh](https://img.shields.io/badge/DSH-%3E%3D0.3.0--rc.2-6d28d9)](https://github.com/deepseek-ai/deepseek-harness)
 
-**当前内测版本：3.0 Beta · 潮汐来信**（npm `3.0.0-beta.5`，`beta` 标签）
+**当前内测版本：3.0 Beta · 潮汐来信**（npm `3.0.0-beta.6`，`beta` 标签）
 
 ---
 
@@ -146,7 +146,9 @@ flowchart TB
 
 ---
 
-## 3.0 Beta · 潮汐来信（3.0.0-beta.5，2027-01-01）
+## 3.0 Beta · 潮汐来信（3.0.0-beta.6，2027-01-02）
+
+> 本内测修正版说明：公开安装包的 `src/` 源码与 m7 封版逐字节同源一致（清理了此前公开旧基线残留的 55 个已退役旧源码文件），`engines.dsh` 收窄为 `>=0.4.1-alpha.1 <0.5.0-0`（真机已验证基线为 `0.4.1-alpha.1`）。数据库结构与上一内测版相同（`83/11/6`），GitHub Releases 提供离线安装包与校验清单。
 
 - **全新体验骨架**：现场、作品、记忆、伙伴与超级肥鱼五大主区重构；弹窗统一底座、字号与双域明暗契约、加载动画与全局搜索升级。
 - **现场与项目协作**：项目一级页签收敛为「正在推进 / 全部作品 / 项目资料 / 会话归属 / 项目设置」；项目设置弹窗化；会话归属独立管理与添加会话。
@@ -170,7 +172,7 @@ flowchart TB
 
 - 适配 DSH `0.4.0-alpha.1`：实机验证加载、健康端点、已有会话/工具、三库、`workspace.json` v3 零丢失迁移与语料实时摄取；新事件 `environment/change` 与压缩检查点 `<compacted-summary>`/`<recent-messages>` 不会被误当人类对话写入语料/记忆。
 - 修复远端驻点/分身节点探测只接受 DSH `0.3.0-rc.4` 的问题：现在同时接受 `0.3.0-rc.4` 与 `0.4.0-alpha.1`，0.4 节点不再被误判为 `DSH_VERSION_MISMATCH`。
-- `engines.dsh` 调整为 `>=0.3.0-rc.2 <0.5.0-0`；SuperFish 配置键无需改名或增删。
+- `engines.dsh` 收窄为 `>=0.4.1-alpha.1 <0.5.0-0`；SuperFish 配置键无需改名或增删。
 - 本版与 `2.11.2` 产品功能相同；npm 安装与可用版本以 [npm 包页](https://www.npmjs.com/package/dsh-superfish) 为准。已知未实跑项：DSH 0.4 下的新建根会话实际拉起、`/compact` 实际触发与远端分身全链路；`0.3.0-rc.4` 仍是稳定基线。
 
 ## 2.11.0 新增功能（本地集成，尚未发布 npm）
@@ -186,7 +188,7 @@ flowchart TB
 
 ## 安装与上手
 
-**前置**：DeepSeek Harness（DSH）在 `engines.dsh` 范围内（`>=0.3.0-rc.2 <0.5.0-0`，当前验证基线为 `0.4.1-alpha.1`）；Node `>=24.22.3`。本插件**只支持安装预构建的 `.tgz` 安装包**：安装时不需要编译器、构建步骤或安装期脚本。
+**前置**：DeepSeek Harness（DSH）在 `engines.dsh` 范围内（`>=0.4.1-alpha.1 <0.5.0-0`，当前验证基线为 `0.4.1-alpha.1`）；Node `>=24.22.3`。本插件**只支持安装预构建的 `.tgz` 安装包**：安装时不需要编译器、构建步骤或安装期脚本。
 
 ### 从 npm 安装
 
@@ -271,7 +273,7 @@ node scripts/verify-all.mjs --list
 
 ## 项目状态与路线
 
-- 当前版本 **3.0 Beta · 潮汐来信**（`3.0.0-beta.5`，npm `beta` 内测通道，已同步 GitHub `main` 与 [npm](https://www.npmjs.com/package/dsh-superfish)，MIT）；`latest` 正式稳定版与 `beta` 内测版以包页显示为准。
+- 当前版本 **3.0 Beta · 潮汐来信**（`3.0.0-beta.6`，npm `beta` 内测通道，已同步 GitHub `main` 与 [npm](https://www.npmjs.com/package/dsh-superfish)，MIT）；`latest` 正式稳定版与 `beta` 内测版以包页显示为准。
 - 2.10.0 新增：全新空库首次启动自动出厂预置——9 个 BOT（超级肥鱼 + 8 个岗位）、9 份职能、4 个执行器入口、8 个模型决策器与后台任务预算 20，开箱即可使用。
 - 活跃开发中，功能集沿用 v3.1。
 - 规划中：开箱即用的演示数据与新手上手指引。
