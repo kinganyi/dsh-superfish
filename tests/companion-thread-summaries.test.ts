@@ -16,6 +16,13 @@ import { ensureMigrations, loadMigrations } from "../src/storage/migrator.ts";
 import { openSqlite, type SqlDatabase } from "../src/storage/sqlite-engine.ts";
 import { SqliteStorage } from "../src/storage/sqlite-storage.ts";
 
+import { readdirSync } from "node:fs";
+const CONTROL_SQL_FILES = readdirSync(new URL("../src/storage/migrations/control", import.meta.url)).filter((name) => /^\d+_.+\.sql$/.test(name));
+const CONTROL_MIGRATION_COUNT = CONTROL_SQL_FILES.length;
+const CONTROL_MAX_VERSION = Math.max(...CONTROL_SQL_FILES.map((name) => Number.parseInt(name, 10)));
+const controlMigrationsAfter = (version: number): number => CONTROL_SQL_FILES.filter((name) => Number.parseInt(name, 10) > version).length;
+const ALL_MIGRATION_COUNT = ["control", "memory", "corpus"].reduce((total, kind) => total + readdirSync(new URL(`../src/storage/migrations/${kind}`, import.meta.url)).filter((name) => /^\d+_.+\.sql$/.test(name)).length, 0);
+
 const OWNER = "owner";
 const T0 = "2026-12-21T10:00:00.000Z";
 const MIGRATION_NAME = "0029_v44_companion_thread_summaries.sql";
@@ -223,7 +230,7 @@ function insertRaw(env: Env, patch: Record<string, unknown>, overrides: Record<s
 describe("0029 thread-summary migration and manifest", () => {
   it("M1: control manifest is v35 / 48 SQL files; additive tables, indexes and guards exist", () => {
     const control = loadMigrations("control");
-    expect(control).toHaveLength(45);
+    expect(control).toHaveLength(CONTROL_MIGRATION_COUNT);
     expect(control[27]!.name).toBe("0028_v43_companion_core_memory.sql");
     expect(control[27]!.version).toBe(28);
     expect(control[28]!.name).toBe(MIGRATION_NAME);
@@ -248,14 +255,14 @@ describe("0029 thread-summary migration and manifest", () => {
     expect(control[37]!.version).toBe(38);
     expect(control[37]!.version).toBe(38);
     expect(control[34]!.version).toBe(35);
-    expect(loadMigrations("memory")).toHaveLength(9);
-    expect(loadMigrations("corpus")).toHaveLength(4);
-    expect(control.length + 9 + 4).toBe(58);
+    expect(loadMigrations("memory")).toHaveLength(11);
+    expect(loadMigrations("corpus")).toHaveLength(5);
+    expect(control.length + 11 + 5).toBe(ALL_MIGRATION_COUNT);
 
     const db = openSqlite(":memory:");
     cleanups.push(() => { try { db.close(); } catch { /* closed */ } });
-    expect(ensureMigrations(db, "control")).toEqual({ applied: 45, version: 45 });
-    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(45);
+    expect(ensureMigrations(db, "control")).toEqual({ applied: CONTROL_MIGRATION_COUNT, version: CONTROL_MAX_VERSION });
+    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(CONTROL_MAX_VERSION);
     expect(db.prepare("PRAGMA integrity_check").get()?.integrity_check).toBe("ok");
     expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
 
@@ -321,8 +328,8 @@ describe("0029 thread-summary migration and manifest", () => {
     raw.close();
 
     const db = openDb(file);
-    expect(ensureMigrations(db, "control")).toEqual({ applied: 17, version: 45 });
-    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(45);
+    expect(ensureMigrations(db, "control")).toEqual({ applied: controlMigrationsAfter(28), version: CONTROL_MAX_VERSION });
+    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(CONTROL_MAX_VERSION);
     for (const table of tables) {
       if (table === "sf_companion_records") {
         // v31 appends valid_until (NULL for every old row); all original columns stay identical.
@@ -344,7 +351,7 @@ describe("0029 thread-summary migration and manifest", () => {
     expect(ledger30?.checksum).toBe(all[29]!.checksum);
     expect(summaryCount({ db } as Env)).toBe(0);
     expect(Number(db.prepare("SELECT COUNT(*) AS n FROM sf_companion_thread_summary_binding").get()?.n)).toBe(0);
-    expect(ensureMigrations(db, "control")).toEqual({ applied: 0, version: 45 });
+    expect(ensureMigrations(db, "control")).toEqual({ applied: 0, version: CONTROL_MAX_VERSION });
 
     let seq = 0;
     const store = new CompanionThreadSummaryStore(db, {

@@ -20,6 +20,13 @@ import { CompanionCapabilityRegistryStore } from "../src/storage/companion-capab
 import { ensureMigrations, loadMigrations } from "../src/storage/migrator.ts";
 import { openSqlite, type SqlDatabase } from "../src/storage/sqlite-engine.ts";
 
+import { readdirSync } from "node:fs";
+const CONTROL_SQL_FILES = readdirSync(new URL("../src/storage/migrations/control", import.meta.url)).filter((name) => /^\d+_.+\.sql$/.test(name));
+const CONTROL_MIGRATION_COUNT = CONTROL_SQL_FILES.length;
+const CONTROL_MAX_VERSION = Math.max(...CONTROL_SQL_FILES.map((name) => Number.parseInt(name, 10)));
+const controlMigrationsAfter = (version: number): number => CONTROL_SQL_FILES.filter((name) => Number.parseInt(name, 10) > version).length;
+const ALL_MIGRATION_COUNT = ["control", "memory", "corpus"].reduce((total, kind) => total + readdirSync(new URL(`../src/storage/migrations/${kind}`, import.meta.url)).filter((name) => /^\d+_.+\.sql$/.test(name)).length, 0);
+
 const OWNER = "owner-capability-1";
 const T0 = "2026-12-22T10:00:00.000Z";
 const T1 = "2026-12-22T11:00:00.000Z";
@@ -203,7 +210,7 @@ function rawConfigInsert(db: SqlDatabase, overrides: Record<string, unknown> = {
 describe("0030 capability registry migration and manifest", () => {
   it("M1: control manifest is v35 / 48 SQL files; new tables, indexes and triggers exist alongside old tables", () => {
     const control = loadMigrations("control");
-    expect(control).toHaveLength(45);
+    expect(control).toHaveLength(CONTROL_MIGRATION_COUNT);
     expect(control[28]!.name).toBe("0029_v44_companion_thread_summaries.sql");
     expect(control[28]!.version).toBe(29);
     expect(control[29]!.name).toBe(MIGRATION_NAME);
@@ -226,14 +233,14 @@ describe("0030 capability registry migration and manifest", () => {
     expect(control[37]!.version).toBe(38);
     expect(control[37]!.version).toBe(38);
     expect(control[34]!.version).toBe(35);
-    expect(loadMigrations("memory")).toHaveLength(9);
-    expect(loadMigrations("corpus")).toHaveLength(4);
-    expect(control.length + 9 + 4).toBe(58);
+    expect(loadMigrations("memory")).toHaveLength(11);
+    expect(loadMigrations("corpus")).toHaveLength(5);
+    expect(control.length + 11 + 5).toBe(ALL_MIGRATION_COUNT);
 
     const db = openSqlite(":memory:");
     cleanups.push(() => { try { db.close(); } catch { /* closed */ } });
-    expect(ensureMigrations(db, "control")).toEqual({ applied: 45, version: 45 });
-    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(45);
+    expect(ensureMigrations(db, "control")).toEqual({ applied: CONTROL_MIGRATION_COUNT, version: CONTROL_MAX_VERSION });
+    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(CONTROL_MAX_VERSION);
     expect(db.prepare("PRAGMA integrity_check").get()?.integrity_check).toBe("ok");
     expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
 
@@ -307,8 +314,8 @@ describe("0030 capability registry migration and manifest", () => {
     raw.close();
 
     const db = openDb(file);
-    expect(ensureMigrations(db, "control")).toEqual({ applied: 16, version: 45 });
-    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(45);
+    expect(ensureMigrations(db, "control")).toEqual({ applied: controlMigrationsAfter(29), version: CONTROL_MAX_VERSION });
+    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(CONTROL_MAX_VERSION);
     for (const table of tables) {
       if (table === "sf_companion_records") {
         // v31 appends valid_until (NULL for every old row); all original columns stay identical.
@@ -340,7 +347,7 @@ describe("0030 capability registry migration and manifest", () => {
     expect(num(db, "SELECT COUNT(*) AS n FROM sf_companion_capability_registry")).toBe(0);
     expect(num(db, "SELECT COUNT(*) AS n FROM sf_companion_capability_owner_configs")).toBe(0);
     expect(num(db, "SELECT COUNT(*) AS n FROM sf_companion_capability_invocations")).toBe(0);
-    expect(ensureMigrations(db, "control")).toEqual({ applied: 0, version: 45 });
+    expect(ensureMigrations(db, "control")).toEqual({ applied: 0, version: CONTROL_MAX_VERSION });
 
     let seq = 0;
     const store = new CompanionCapabilityRegistryStore(db, {

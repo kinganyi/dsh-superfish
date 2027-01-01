@@ -8,6 +8,7 @@
  * owner at construction (all reads are owner-scoped) and exposes no delete API: the only
  * deletion is the internal per-owner retention cap applied inside record().
  */
+import { isPlainRecord, DB_TIMESTAMP_RE, canonicalIdText } from "./companion-validation.ts";
 import {
   COMPANION_MODEL_CALL_AUDIT_ID_PREFIX,
   COMPANION_MODEL_CALL_AUDIT_MAX_ROWS_PER_OWNER,
@@ -58,33 +59,19 @@ const SOURCE_KINDS = new Set<string>(COMPANION_MODEL_CALL_SOURCE_KINDS);
 const OUTCOMES = new Set<string>(COMPANION_MODEL_CALL_OUTCOMES);
 const FINISH_KINDS = new Set<string>(COMPANION_MODEL_CALL_FINISH_KINDS);
 const ERROR_CODES = new Set<string>(COMPANION_MODEL_CALL_ERROR_CODES);
-const ISO_UTC = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
-
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
-  const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
-}
 
 function invalid(message: string): never {
   throw new CompanionModelCallAuditError("COMPANION_MODEL_CALL_AUDIT_INVALID", message);
 }
 
 function canonicalId(value: unknown, field: string): string {
-  if (
-    typeof value !== "string"
-    || value.length < 1
-    || value.length > 128
-    || value !== value.trim()
-    || value.includes("\u0000")
-  ) {
-    invalid(`invalid ${field}`);
-  }
-  return value;
+  // Model/provider labels historically permit internal spaces and only reject NUL among controls.
+  return canonicalIdText(value, { max: 128, unsafe: /\u0000/u, allowInternalWhitespace: true, allowMalformedUtf16: true })
+    ?? invalid(`invalid ${field}`);
 }
 
 function canonicalTimestamp(value: unknown, field: string): string {
-  if (typeof value !== "string" || !ISO_UTC.test(value) || new Date(Date.parse(value)).toISOString() !== value) {
+  if (typeof value !== "string" || !DB_TIMESTAMP_RE.test(value) || new Date(Date.parse(value)).toISOString() !== value) {
     invalid(`invalid ${field}`);
   }
   return value;

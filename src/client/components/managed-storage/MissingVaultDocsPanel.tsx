@@ -66,9 +66,9 @@ export function MissingVaultDocsPanel(props: MissingVaultDocsPanelProps): ReactN
   const rowBorder = isWarnTone ? "var(--sf-warn-border)" : "var(--sf-border)";
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+    <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
       {props.heading && (
-        <strong style={{ fontSize: 13, color: "var(--sf-warn)" }}>
+        <strong style={{ fontSize: 16, fontWeight: 600, color: "var(--sf-warn)" }}>
           {props.heading}
         </strong>
       )}
@@ -77,7 +77,7 @@ export function MissingVaultDocsPanel(props: MissingVaultDocsPanelProps): ReactN
         style={{
           display: "flex",
           flexDirection: "column",
-          gap: 6,
+          gap: 8,
           ...(props.maxHeight ? { maxHeight: props.maxHeight } : {}),
         }}
       >
@@ -89,20 +89,20 @@ export function MissingVaultDocsPanel(props: MissingVaultDocsPanelProps): ReactN
             <div
               key={doc.docId}
               style={{
-                padding: "8px 11px",
+                padding: "8px 12px",
                 borderRadius: 8,
                 background: rowBg,
                 border: `1px solid ${rowBorder}`,
                 display: "flex",
                 justifyContent: "space-between",
                 alignItems: "center",
-                gap: 10,
+                gap: 8,
                 flexWrap: "wrap",
               }}
             >
-              <div style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0, flex: 1 }}>
-                <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                  <strong style={{ fontSize: 13 }}>{doc.title}</strong>
+              <div style={{ display: "flex", flexDirection: "column", gap: 4, minWidth: 0, flex: 1 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                  <strong style={{ fontSize: 15, fontWeight: 600 }}>{doc.title}</strong>
                   <Badge tone="neutral">v{doc.currentVersion}</Badge>
                   <Badge tone={doc.hasSnapshot ? "ok" : "warn"}>
                     {doc.hasSnapshot ? "可从快照还原" : "无快照"}
@@ -110,7 +110,7 @@ export function MissingVaultDocsPanel(props: MissingVaultDocsPanelProps): ReactN
                 </div>
                 <div
                   className="sf-mono"
-                  style={{ fontSize: 13, color: "var(--sf-ink-3)", wordBreak: "break-all" }}
+                  style={{ fontSize: 15, color: "var(--sf-ink-2, var(--dsw-alias-label-secondary, #40515d))", wordBreak: "break-all" }}
                 >
                   {doc.relPath}
                   {doc.missingSince
@@ -119,11 +119,10 @@ export function MissingVaultDocsPanel(props: MissingVaultDocsPanelProps): ReactN
                 </div>
               </div>
 
-              <div style={{ display: "flex", gap: 6, flexWrap: "wrap", flexShrink: 0 }}>
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap", flexShrink: 0 }}>
                 <button
                   type="button"
-                  className="sf-btn sf-btn-primary"
-                  style={{ fontSize: 13 }}
+                  className="sf-btn sf-btn-sm"
                   disabled={!doc.hasSnapshot || isRestoring || isDeleting}
                   onClick={() => void handleRestore(doc)}
                 >
@@ -138,7 +137,7 @@ export function MissingVaultDocsPanel(props: MissingVaultDocsPanelProps): ReactN
                   confirming={isConfirming}
                   onConfirmingChange={(next) => setConfirmDeleteDocId(next ? doc.docId : null)}
                   onConfirm={() => handleConfirmDelete(doc)}
-                  buttonStyle={{ fontSize: 13 }}
+                  buttonStyle={{ fontSize: 15 }}
                 />
               </div>
             </div>

@@ -17,6 +17,7 @@ import {
   type StorageReconcileOverviewDto,
 } from "../../api.ts";
 import { usePolling } from "../../hooks/usePolling.ts";
+import { SfTabs } from "../../components/ui/SfTabs.tsx";
 import { CorpusAdaptersCard } from "./corpus-storage/CorpusAdaptersCard.tsx";
 import { CorpusTokensAuditCard } from "./corpus-storage/CorpusTokensAuditCard.tsx";
 import { StorageRelocationCard } from "./corpus-storage/StorageRelocationCard.tsx";
@@ -25,6 +26,9 @@ import { StorageTieringCard } from "./corpus-storage/StorageTieringCard.tsx";
 export interface StorageCorpusSectionProps {
   /** Keep-Alive gate: a hidden settings group must not keep polling relocation jobs. */
   readonly isActive?: boolean;
+  /** 受控的二级页签请求（0 目录与迁移 / 1 存储分层 / 2 接入来源 / 3 令牌与日志）。 */
+  readonly requestedSection?: number | null;
+  readonly onRequestedSectionHandled?: () => void;
   readonly onOverviewChanged?: () => void;
   readonly onError: (err: { readonly code: string; readonly message: string } | null) => void;
   readonly onNotice: (msg: string | null) => void;
@@ -108,12 +112,22 @@ export function StorageCorpusSection(props: StorageCorpusSectionProps): ReactNod
   );
 
   const [section,setSection] = useState(0);
+  const { onRequestedSectionHandled, requestedSection } = props;
+  useEffect(() => {
+    if (typeof requestedSection !== "number") return;
+    if (requestedSection < 0 || requestedSection > 3) return;
+    setSection(requestedSection);
+    onRequestedSectionHandled?.();
+  }, [onRequestedSectionHandled, requestedSection]);
   return (
     <>
-      <div className="sf-tabs" role="group" aria-label="存储选项">
-        {["目录与迁移","存储分层","接入来源","令牌与日志"].map((title,i)=>
-          <button key={title} className="sf-tab" aria-pressed={section===i} onClick={()=>setSection(i)}>{title}</button>)}
-      </div>
+      <SfTabs
+        ariaLabel="存储选项"
+        variant="pill"
+        activeId={String(section)}
+        onChange={(id) => setSection(Number(id))}
+        tabs={["目录与迁移", "存储分层", "接入来源", "令牌与日志"].map((title, i) => ({ id: String(i), label: title }))}
+      />
       <div hidden={section!==0}>
       <StorageRelocationCard
         storageInfo={storageInfo}

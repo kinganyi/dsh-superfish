@@ -13,6 +13,12 @@ import { CompanionModelCallAuditStore } from "../src/storage/companion-model-cal
 import { ensureMigrations, loadMigrations } from "../src/storage/migrator.ts";
 import { openSqlite, type SqlDatabase } from "../src/storage/sqlite-engine.ts";
 
+import { readdirSync } from "node:fs";
+const CONTROL_SQL_FILES = readdirSync(new URL("../src/storage/migrations/control", import.meta.url)).filter((name) => /^\d+_.+\.sql$/.test(name));
+const CONTROL_MIGRATION_COUNT = CONTROL_SQL_FILES.length;
+const CONTROL_MAX_VERSION = Math.max(...CONTROL_SQL_FILES.map((name) => Number.parseInt(name, 10)));
+const controlMigrationsAfter = (version: number): number => CONTROL_SQL_FILES.filter((name) => Number.parseInt(name, 10) > version).length;
+
 const T0 = "2026-12-22T10:00:00.000Z";
 const T1 = "2026-12-22T10:00:01.000Z";
 const MIGRATION_NAME = "0041_v56_companion_model_call_audit.sql";
@@ -36,7 +42,7 @@ function freshDb(): SqlDatabase {
   const db = openSqlite(":memory:");
   cleanups.push(() => { try { db.close(); } catch { /* best effort */ } });
   const res = ensureMigrations(db, "control");
-  expect(res.version).toBe(45);
+  expect(res.version).toBe(CONTROL_MAX_VERSION);
   return db;
 }
 
@@ -113,11 +119,11 @@ function countOf(db: SqlDatabase): number {
 describe("T01–T11 — sf_companion_model_call_audit schema and store", () => {
   it("T01: fresh control DB reaches v56; old v55-shaped DB upgrades additively; ledger checksum recorded", () => {
     const all = loadMigrations("control");
-    expect(all).toHaveLength(45);
+    expect(all).toHaveLength(CONTROL_MIGRATION_COUNT);
     expect(all[40]!.name).toBe(MIGRATION_NAME);
     expect(all[40]!.version).toBe(41);
     const db = freshDb();
-    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(45);
+    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(CONTROL_MAX_VERSION);
     expect(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='sf_companion_model_call_audit'").get()).toBeDefined();
     expect(countOf(db)).toBe(0);
     expect(db.prepare("PRAGMA integrity_check").get()?.integrity_check).toBe("ok");
@@ -138,11 +144,11 @@ describe("T01–T11 — sf_companion_model_call_audit schema and store", () => {
     old.prepare("INSERT INTO sf_companion_threads(id,title,created_at,updated_at) VALUES ('ct_v55_old','旧线程',?,?)").run(T0, T0);
     const before = old.prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").all().map((r) => String(r.name));
     const up = ensureMigrations(old, "control");
-    expect(up).toEqual({ applied: 5, version: 45 });
-    expect(Number(old.prepare("PRAGMA user_version").get()?.user_version)).toBe(45);
+    expect(up).toEqual({ applied: controlMigrationsAfter(40), version: CONTROL_MAX_VERSION });
+    expect(Number(old.prepare("PRAGMA user_version").get()?.user_version)).toBe(CONTROL_MAX_VERSION);
     expect(old.prepare("SELECT id FROM sf_companion_threads WHERE id='ct_v55_old'").get()).toBeDefined();
     for (const name of before) expect(old.prepare("SELECT name FROM sqlite_master WHERE name=?").get(name)).toBeDefined();
-    expect(ensureMigrations(old, "control")).toEqual({ applied: 0, version: 45 });
+    expect(ensureMigrations(old, "control")).toEqual({ applied: 0, version: CONTROL_MAX_VERSION });
   });
 
   it("T02: PRAGMA table_info is exactly the ids/enums/counts/time whitelist — no prompt/text/reasoning columns", () => {
@@ -214,16 +220,19 @@ describe("T01–T11 — sf_companion_model_call_audit schema and store", () => {
     const first = store.record(validEntry());
     const again = store.record(validEntry());
     expect(first.ok).toBe(true);
-    expect(again.ok).toBe(false);
+    expect(again).toMatchObject({ ok: false, code: "COMPANION_MODEL_CALL_AUDIT_FAILED" });
     if (first.ok) expect(first.data.callId).toBe("mca_custom_1");
     expect(countOf(db)).toBe(1);
 
     for (const bad of ["", " ", "x".repeat(129), " mca_space"]) {
       const badStore = makeStore(db, { newId: () => bad });
-      expect(badStore.record(validEntry()).ok).toBe(false);
+      expect(badStore.record(validEntry())).toMatchObject({
+        ok: false, code: "COMPANION_MODEL_CALL_AUDIT_INVALID", message: "invalid callId",
+      });
     }
-    expect(() => insertRaw(db, { call_id: "mca_custom_1" })).toThrow();
-    expect(() => insertRaw(db, { call_id: "  " })).toThrow();
+    expect(() => insertRaw(db, { call_id: "mca_custom_1" })).toThrow(/UNIQUE constraint failed: sf_companion_model_call_audit\.call_id\b/);
+    expect(() => insertRaw(db, { call_id: "  " })).toThrow(/CHECK constraint failed:[\s\S]*\bcall_id = trim\(call_id\)/);
+    expect(countOf(db)).toBe(1);
 
     const auto = new CompanionModelCallAuditStore(db, { ownerId: "owner-a" });
     const r1 = auto.record(validEntry({ threadId: "ct_t7_a" }));

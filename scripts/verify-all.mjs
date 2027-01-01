@@ -123,12 +123,27 @@ export const SUITES = [
   "verify-w2-storage",
   "verify-delegations",
   "verify-property-matrix",
+  "verify-3.0-p0-security",
+  "verify-3.0-p0-redaction",
+  "verify-3.0-lease-fence",
+  "verify-3.0-delivery-idempotency",
+  "verify-3.0-bot-provisioning",
+  "verify-3.0-revocation",
+  "verify-3.0-migration-45-77",
+  "verify-3.0-storage-backup",
+  "verify-3.0-truth",
+  "verify-3.0-ui-capabilities",
 ];
 
 // Explicitly optional suites: not part of the offline deterministic gate below because they
 // require locally installed external browser tooling (Playwright + Edge). Keep every other
 // `scripts/verify-*.mjs` either in SUITES or in this list; the drift guard fails closed.
-export const OPTIONAL_SUITES = ["verify-library-browser"];
+export const OPTIONAL_SUITES = [
+  "verify-library-browser",
+  // W4 Q7 concurrency benchmark launches an isolated host plus worker_threads load workers and
+  // measures load-dependent throughput/p50/p95/p99; run explicitly on demand, never in default offline gates.
+  "verify-3.0-q7-concurrency",
+];
 // `verify-vitest` and `verify-all-selftest` are helpers invoked by gates, not standalone suites.
 export const VERIFY_HELPERS = ["verify-all", "verify-vitest", "verify-all-selftest"];
 
@@ -181,7 +196,7 @@ export function buildCatalog() {
         id: `${spec.base}@${runtime}`,
         base: spec.base,
         aliases: spec.aliases,
-        name: spec.kind === "vitest" ? `vitest tests/*.test.ts (${label})` : `${spec.base} (${label})`,
+        name: spec.kind === "vitest" ? `vitest tests/**/*.test.{ts,tsx} (${label})` : `${spec.base} (${label})`,
         kind: spec.kind,
         runtime,
         script: spec.script,

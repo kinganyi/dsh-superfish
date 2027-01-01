@@ -6,10 +6,9 @@
  *   fake LLM / DSH AgentLoop + Tools
  *     -> tools/pre-execute policy gate
  *     -> approval/request bridge
- *     -> CompanionCapabilityGrantRequestService.submit (pending request only)
- *     -> owner decision (CompanionCapabilityGrantRequestService.decideAsOwner('allow'))
- *     -> CompanionCapabilityGrantStore single-use grant
- *     -> CompanionCapabilityGateway.executeWithOwnerGrant()
+ *     -> CompanionCapabilityGrantRequestService.submit (pending ticket only)
+ *     -> HTTP-only verified owner proof decision -> atomic consume + command enqueue
+ *     -> controlled execution pump (or legacy single-use grant redeem on legacy-only DBs)
  *     -> tool result -> next model step -> final text
  *
  * Phase II P3 接续 (Host wiring): `src/host/index.ts` constructs this loop only when the optional
@@ -41,21 +40,21 @@
  *    invocation store is supplied) refuses exhausted calls before the owner is asked.
  *  - `onApprovalRequest` records EXACTLY ONCE pending request via the existing
  *    CompanionCapabilityGrantRequestService.submit() using the DSH agent id / session id /
- *    callId as the binding. It never issues a grant itself: only the real owner route's
- *    `decideAsOwner(requestId, "allow")` can mint the single-use grant (grant store issue path).
- *    Outcomes: allowed -> "allowed-once", denied -> "rejected", expired/aborted/timeout ->
- *    "cancelled"; no answerer -> "unavailable". A repeat callId is rejected as replayed.
- *  - `tool.execute` only redeems the exact pending/allowed request (`redeemForToolCall` ->
- *    `Gateway.executeWithOwnerGrant`). It never calls executeOwnerConfirmed and never fabricates
- *    `ownerConfirmed: true`. A callId executes at most once; a grant is single-use inside the
- *    Gateway.
+ *    callId as the binding. It never issues a grant itself: only the verified HTTP owner route
+ *    can authorize a ticket. Outcomes: allowed -> "allowed-once", denied -> "rejected",
+ *    expired/aborted/timeout -> "cancelled"; no answerer -> "unavailable".
+ *  - `tool.execute` only runs an already-authorized ticket/grant (command execution result on
+ *    ticket-backed stores, `redeemForToolCall` on legacy-only stores). It never self-approves,
+ *    never bridges a missed approval via submit, and delegates any policy auto execution to the
+ *    gateway PDP entry `gateway.authorizeAndExecute`.
  *  - Gateway still enforces the shared sliding-window budget (same audit table). When its
  *    returns CAPABILITY_BUDGET_EXCEEDED the tool result is isError and no handler runs.
  */
-import type {
-  CompanionCapabilityGateway,
-  CompanionCapabilityGatewayExecuted,
-  CompanionCapabilityGatewayOutput,
+import {
+  evaluateToolPolicy,
+  type CompanionCapabilityGateway,
+  type CompanionCapabilityGatewayExecuted,
+  type CompanionCapabilityGatewayOutput,
 } from "./companion-capability-gateway.ts";
 import type {
   CompanionCapabilityGrantRequestBinding,
@@ -63,9 +62,8 @@ import type {
 } from "./companion-capability-grant-request-service.ts";
 import type { CompanionCapabilityRegistryStore } from "../storage/companion-capability-registry-store.ts";
 import type { CompanionCapabilityInvocationStore } from "../storage/companion-capability-invocation-store.ts";
+import { DEFAULT_APPROVAL_WAIT_TTL_MS, MAX_APPROVAL_WAIT_TTL_MS } from "../storage/approval-ticket-store.ts";
 import { COMPANION_BUILTIN_SYSTEM_STATUS_STABLE_KEY } from "./companion-capability-builtin.ts";
-import { existsSync } from "node:fs";
-import { join } from "node:path";
 
 /** The only model-facing tool name in this loop. Never derived from a manifest or model input. */
 export const COMPANION_TOOL_LOOP_TOOL_NAME = "superfish_system_status" as const;
@@ -73,7 +71,7 @@ export const COMPANION_TOOL_LOOP_TOOL_NAME = "superfish_system_status" as const;
 /** The only exact scope this loop ever passes to the policy resolver and the Gateway. */
 export const COMPANION_TOOL_LOOP_SCOPE = "global:read" as const;
 
-export const COMPANION_TOOL_LOOP_DEFAULT_REQUEST_TTL_MS = 60_000;
+export const COMPANION_TOOL_LOOP_DEFAULT_REQUEST_TTL_MS = DEFAULT_APPROVAL_WAIT_TTL_MS;
 export const COMPANION_TOOL_LOOP_DEFAULT_APPROVAL_TIMEOUT_MS = 55_000;
 export const COMPANION_TOOL_LOOP_DEFAULT_POLL_INTERVAL_MS = 20;
 export const COMPANION_TOOL_LOOP_TOOL_DESCRIPTION =
@@ -108,7 +106,13 @@ export interface CompanionToolLoopToolExecContext {
 }
 
 export type CompanionToolLoopPreToolDecision =
-  | { readonly kind: "allow" }
+  | {
+    readonly kind: "allow";
+    /** True only when the unified PDP `evaluateToolPolicy` returned allow_policy for a safe read-only manifest. */
+    readonly allowPolicy?: true;
+    readonly policyId?: string;
+    readonly policyVersion?: number;
+  }
   | { readonly kind: "deny"; readonly reason: string }
   | { readonly kind: "ask"; readonly reason?: string }
   | { readonly kind: "cancel" };
@@ -126,6 +130,8 @@ export interface CompanionToolLoopApprovalRequest {
   readonly reason?: string;
   readonly displayReason?: string;
   readonly signal?: AbortSignal;
+  /** Optional: the exact arguments of the tool call this approval request is about. */
+  readonly arguments?: unknown;
 }
 
 /** Value returned by `tool.execute`; also the JSON text the model sees as the tool result. */
@@ -284,6 +290,8 @@ export class CompanionToolLoop {
   private readonly callRecords = new Map<string, LoopCallRecord>();
   /** callKeys whose preExecute already returned owner_confirm/ask (DSH runs execute only after an allow). */
   private readonly askedCallKeys = new Set<string>();
+  private readonly askedCallArguments = new Map<string, unknown>();
+  private readonly cancelledCallKeys = new Set<string>();
   private readonly executedCallKeys = new Set<string>();
   private readonly pendingApprovals = new Map<string, CompanionToolLoopPendingApproval>();
   private readonly pendingSettlers = new Map<string, (outcome: CompanionToolLoopApprovalOutcome) => void>();
@@ -343,7 +351,7 @@ export class CompanionToolLoop {
     this.capabilityId = capabilityId;
     this.now = options.now ?? (() => new Date().toISOString());
     this.requestTtlMs = checkNonNegativeInteger(
-      options.requestTtlMs, COMPANION_TOOL_LOOP_DEFAULT_REQUEST_TTL_MS, 1, 120_000, "requestTtlMs",
+      options.requestTtlMs, COMPANION_TOOL_LOOP_DEFAULT_REQUEST_TTL_MS, 1, MAX_APPROVAL_WAIT_TTL_MS, "requestTtlMs",
     );
     this.approvalTimeoutMs = checkNonNegativeInteger(
       options.approvalTimeoutMs, COMPANION_TOOL_LOOP_DEFAULT_APPROVAL_TIMEOUT_MS, 1, 120_000, "approvalTimeoutMs",
@@ -461,17 +469,34 @@ export class CompanionToolLoop {
     if (decision.outcome === "deny") {
       return { kind: "deny", reason: `CAPABILITY_POLICY_DENIED:${decision.reasonCode}` };
     }
-    if (decision.outcome === "auto_allowed" && decision.autoAllowed === true) {
+    const manifest = this.registryStore.getCapability(this.capabilityId);
+    const pdpDecision = evaluateToolPolicy(manifest ?? null, {
+      policyDecision: decision,
+      scope: COMPANION_TOOL_LOOP_SCOPE,
+    });
+    if (pdpDecision.kind === "deny") {
+      return { kind: "deny", reason: `CAPABILITY_POLICY_DENIED:${pdpDecision.reasonCode}` };
+    }
+    if (pdpDecision.kind === "allow_policy") {
       return this.budgetExhausted(decision.budget)
         ? { kind: "deny", reason: COMPANION_TOOL_LOOP_ERROR_CODES.CAPABILITY_BUDGET_EXCEEDED }
-        : { kind: "allow" };
+        : {
+          kind: "allow",
+          allowPolicy: true,
+          policyId: pdpDecision.policyId,
+          policyVersion: pdpDecision.policyVersion,
+        };
     }
-    if (decision.outcome === "owner_confirm") {
+    if (pdpDecision.kind === "ask_owner") {
       if (this.budgetExhausted(decision.budget)) {
         return { kind: "deny", reason: COMPANION_TOOL_LOOP_ERROR_CODES.CAPABILITY_BUDGET_EXCEEDED };
       }
       const callId = typeof exec.callId === "string" ? exec.callId : "";
-      if (callId.length > 0) this.askedCallKeys.add(callKeyOf(identity.sessionId, callId));
+      if (callId.length > 0) {
+        const askKey = callKeyOf(identity.sessionId, callId);
+        this.askedCallKeys.add(askKey);
+        this.askedCallArguments.set(askKey, exec.arguments === undefined ? {} : exec.arguments);
+      }
       return { kind: "ask", reason: COMPANION_TOOL_LOOP_ASK_REASON };
     }
     return { kind: "deny", reason: "CAPABILITY_POLICY_UNSUPPORTED" };
@@ -492,8 +517,7 @@ export class CompanionToolLoop {
 
   /**
    * DSH `approval/request` waterfall handler. This is the only bridge which asks the existing
-   * CompanionCapabilityGrantRequestService for a pending owner decision. It never issues a grant:
-   * only the owner route's decideAsOwner('allow') can.
+   * CompanionCapabilityGrantRequestService for a pending owner decision. It never issues a grant.
    */
   readonly onApprovalRequest = async (
     req: CompanionToolLoopApprovalRequest,
@@ -520,8 +544,10 @@ export class CompanionToolLoop {
       sessionId: identity.sessionId,
     };
     let view;
+    const argsSnapshot = this.askedCallArguments.get(key)
+      ?? (isPlainRecord(req.arguments) ? req.arguments : {});
     try {
-      const submitted = this.grantRequestService.submit({ ...binding, ttlMs: this.requestTtlMs });
+      const submitted = this.grantRequestService.submit({ ...binding, ttlMs: this.requestTtlMs, args: argsSnapshot });
       if (!submitted.ok) {
         if (submitted.code === "GRANT_REQUEST_POLICY_DENIED"
           || submitted.code === "GRANT_REQUEST_NOT_FOUND"
@@ -544,15 +570,9 @@ export class CompanionToolLoop {
       expiresAt: view.expiresAt,
     }));
     try {
-      // Local-owner test gate: only when this explicit flag file exists in the DSH cwd do we
-      // answer the request in THIS service instance (same in-memory vault as redeem). Default
-      // off: no flag -> normal wait for the owner UI / decision.
-      if (existsSync(join(process.cwd(), "superfish-owner-auto-allow.flag"))) {
-        this.grantRequestService.decideAsOwner(view.requestId, "allow");
-      }
-    } catch { /* fail closed: waitForApproval still polls the request */ }
-    try {
-      return await this.waitForApproval(view.requestId, binding, req.signal);
+      const outcome = await this.waitForApproval(view.requestId, binding, req.signal);
+      if (outcome === "cancelled") this.cancelledCallKeys.add(key);
+      return outcome;
     } finally {
       this.pendingApprovals.delete(view.requestId);
       this.pendingSettlers.delete(view.requestId);
@@ -592,18 +612,30 @@ export class CompanionToolLoop {
         let view: ReturnType<CompanionCapabilityGrantRequestService["get"]> = null;
         try { view = this.grantRequestService.get(requestId); } catch { finish("unavailable"); return; }
         if (view === null) { finish("unavailable"); return; }
+        const ticketMode = typeof this.grantRequestService.usesApprovalTickets === "function"
+          && this.grantRequestService.usesApprovalTickets();
         if (view.state === "allowed") { finish("allowed-once"); return; }
         if (view.state === "denied") { finish("rejected"); return; }
         if (view.state === "cancelled") { finish("cancelled"); return; }
         if (view.state === "expired") { this.diagnostics.approvalTimeouts += 1; finish("cancelled"); return; }
-        if (view.state === "consumed") { finish("cancelled"); return; }
+        if (view.state === "consumed") { finish(ticketMode ? "allowed-once" : "cancelled"); return; }
         // pending: read-time expiry is the authority; the service's expireDue is idempotent.
         const nowMs = Date.parse(this.now());
         const expiresMs = Date.parse(view.expiresAt);
         if (Number.isFinite(nowMs) && Number.isFinite(expiresMs) && nowMs >= expiresMs) {
           try { this.grantRequestService.expireDue(this.now()); } catch { /* next check re-reads */ }
         } else if (Date.now() - startedEpochMs >= this.approvalTimeoutMs) {
-          try { this.grantRequestService.cancel(requestId, binding); } catch { /* fail closed */ }
+          // Local wait window ended: the model is told "cancelled" now, so the still-pending
+          // ticket MUST be closed in the same place — no zombie pending window a late owner
+          // click could still approve. Runtime close (APPROVAL_TIMEOUT), never owner-labelled.
+          try { this.grantRequestService.expireDue(this.now()); } catch { /* fail closed */ }
+          try {
+            if (typeof this.grantRequestService.closePendingTicketOnWaitTimeout === "function") {
+              this.grantRequestService.closePendingTicketOnWaitTimeout(requestId);
+            } else {
+              this.grantRequestService.cancel(requestId, binding);
+            }
+          } catch { /* fail closed */ }
           this.diagnostics.approvalTimeouts += 1;
           finish("cancelled");
           return;
@@ -632,6 +664,9 @@ export class CompanionToolLoop {
     if (identity === null || callId.length === 0) throw new Error(COMPANION_TOOL_LOOP_ERROR_CODES.NO_AGENT);
     const key = callKeyOf(identity.sessionId, callId);
     if (this.executedCallKeys.has(key)) throw new Error(COMPANION_TOOL_LOOP_ERROR_CODES.CALL_ID_REPLAYED);
+    // O2: this call's approval wait was already reported to the model as `cancelled`/timeout.
+    // A late execution result must never be returned as ok:true.
+    if (this.cancelledCallKeys.has(key)) throw new Error(COMPANION_TOOL_LOOP_ERROR_CODES.CAPABILITY_APPROVAL_REQUIRED);
 
     let decision: ReturnType<CompanionCapabilityRegistryStore["resolveCapabilityPolicy"]>;
     try {
@@ -644,35 +679,54 @@ export class CompanionToolLoop {
     }
     if (decision.outcome === "deny") throw new Error(`CAPABILITY_POLICY_DENIED:${decision.reasonCode}`);
 
-    if (decision.outcome === "auto_allowed" && decision.autoAllowed === true) {
+    const manifest = this.registryStore.getCapability(this.capabilityId);
+    const pdpDecision = evaluateToolPolicy(manifest ?? null, {
+      policyDecision: decision,
+      scope: COMPANION_TOOL_LOOP_SCOPE,
+    });
+    if (pdpDecision.kind === "deny") {
+      throw new Error(`CAPABILITY_POLICY_DENIED:${pdpDecision.reasonCode}`);
+    }
+    if (pdpDecision.kind === "allow_policy") {
+      // Policy-approved execution goes through the single gateway PDP entry, never a private branch.
       this.executedCallKeys.add(key);
-      const autoResult = await this.gateway.execute(this.capabilityId, { scope: COMPANION_TOOL_LOOP_SCOPE });
-      if (!autoResult.ok) throw new Error(autoResult.code);
-      if (autoResult.data.outcome !== "executed") throw new Error(COMPANION_TOOL_LOOP_ERROR_CODES.CAPABILITY_APPROVAL_REQUIRED);
-      return toToolValue(autoResult.data);
+      const allowedResult = await this.gateway.authorizeAndExecute(this.capabilityId, { scope: COMPANION_TOOL_LOOP_SCOPE });
+      if (!allowedResult.ok) throw new Error(allowedResult.code);
+      if (allowedResult.data.outcome !== "executed") throw new Error(COMPANION_TOOL_LOOP_ERROR_CODES.CAPABILITY_APPROVAL_REQUIRED);
+      return toToolValue(allowedResult.data);
     }
 
-    let record = this.callRecords.get(key);
+    const record = this.callRecords.get(key);
     if (!record && this.askedCallKeys.has(key)) {
-      // The host's own approval prompt returned allowed-once for a call whose preExecute said
-      // ask. Our onApprovalRequest bridge did not run in that path (the native answerer wins),
-      // so complete the same single-use grant-request ledger here from that owner decision.
-      const binding = {
-        capabilityId: this.capabilityId,
-        scope: COMPANION_TOOL_LOOP_SCOPE,
-        callId,
-        agentId: identity.agentId,
-        sessionId: identity.sessionId,
-      };
+      // Single approval ownership: a host approval result that missed our bridge is never
+      // converted into a self-minted grant. Refuse safely; caller may start a fresh attempt.
       this.askedCallKeys.delete(key);
-      const submitted = this.grantRequestService.submit({ ...binding, ttlMs: this.requestTtlMs });
-      if (!submitted.ok) throw new Error(submitted.code);
-      const decided = this.grantRequestService.decideAsOwner(submitted.data.requestId, "allow");
-      if (!decided.ok) throw new Error(decided.code);
-      record = { requestId: submitted.data.requestId, binding };
-      this.callRecords.set(key, record);
+      throw new Error("APPROVAL_BRIDGE_MISS");
     }
     if (!record) throw new Error(COMPANION_TOOL_LOOP_ERROR_CODES.OWNER_GRANT_REQUEST_MISSING);
+    if (typeof this.grantRequestService.usesApprovalTickets === "function"
+      && this.grantRequestService.usesApprovalTickets()) {
+      // Ticket-backed flow: execution was enqueued atomically with owner approval and performed
+      // once by the execution pump. Read back the persisted result; never execute a second time.
+      this.executedCallKeys.add(key);
+      const execInfo = this.grantRequestService.getTicketExecutionResult(record.requestId);
+      if (!execInfo || execInfo.ticketStatus !== "consumed") {
+        throw new Error(COMPANION_TOOL_LOOP_ERROR_CODES.CAPABILITY_APPROVAL_REQUIRED);
+      }
+      if (execInfo.commandState === "failed") {
+        throw new Error(execInfo.errorCode ?? "HANDLER_EXECUTION_FAILED");
+      }
+      if (execInfo.commandState !== "succeeded" || !isPlainRecord(execInfo.result)) {
+        throw new Error("OWNER_EXECUTION_PENDING");
+      }
+      return toToolValue({
+        outcome: "executed",
+        output: execInfo.result as unknown as CompanionCapabilityGatewayOutput,
+        auditId: record.requestId,
+        durationMs: 0,
+        executedVia: "owner_grant",
+      });
+    }
     this.executedCallKeys.add(key);
     const redeemed = await this.grantRequestService.redeemForToolCall(record.requestId, record.binding);
     if (!redeemed.ok) throw new Error(redeemed.code);

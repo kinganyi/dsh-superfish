@@ -27,6 +27,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
+import { stat as statAsync } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import {
   DEFAULT_CORPUS_TIERING_CONFIG,
@@ -53,7 +54,13 @@ import {
 } from "../domain/corpus-v3.ts";
 import { sha256Hex } from "../domain/hashing.ts";
 import { nextId, nowIso } from "../domain/ids.ts";
-import { redactCorpusText, redactMetaString } from "../domain/redact.ts";
+import {
+  DEFAULT_MAX_CORPUS_CHARS,
+  readCorpusTextSafe,
+  redactCorpusText,
+  redactMetaString,
+} from "../domain/redact.ts";
+import { makeSnippetCodePointSafe, sliceCodePoints, truncateCodePoints } from "../domain/text-codepoint.ts";
 import {
   buildMatchPlan,
   ftsTerms,
@@ -71,7 +78,6 @@ import {
 import {
   escapeLikePattern,
   fileSizeOrZero,
-  makeSnippet,
   numOrNull,
   sha256FileSync,
   strOrNull,
@@ -117,6 +123,204 @@ export type CorpusIngestBatchInput =
 
 export interface CorpusIngestOptions {
   readonly analystSessionIds?: ReadonlySet<string>;
+}
+
+// ── Volume Availability (short-lived shared cache) ───────────────────────────
+
+export type CorpusVolumeAvailability = "available" | "unavailable" | "unknown";
+export type CorpusVolumeWithAvailability = CorpusVolumeView & {
+  readonly availability: CorpusVolumeAvailability;
+};
+
+/** Shared TTL for volume file availability; a stale answer must never be presented as fresh. */
+export const CORPUS_VOLUME_AVAILABILITY_TTL_MS = 30_000;
+const VOLUME_AVAILABILITY_CONCURRENCY = 3;
+const volumeAvailabilityCache = new Map<string, { readonly state: CorpusVolumeAvailability; readonly at: number }>();
+const volumeAvailabilityInFlight = new Map<string, Promise<void>>();
+
+// W4 复审 O6: ONE module-level gate every refresh caller shares, so the concurrency cap holds
+// across concurrent requests too (the old per-call worker arrays let two requests run 3+3).
+let volumeAvailabilityActiveProbes = 0;
+const volumeAvailabilityProbeWaiters: Array<() => void> = [];
+
+/** Test/diagnostic counters for the G3-Y1 probe path (no behavioural effect). */
+export const corpusVolumeProbeStats = {
+  syncProbeCalls: 0,
+  asyncProbeCalls: 0,
+  asyncInFlight: 0,
+  asyncMaxInFlight: 0,
+};
+
+export type CorpusVolumeAvailabilityProbe = (absPath: string) => Promise<{ readonly isFile: () => boolean }>;
+
+function acquireVolumeAvailabilitySlot(): Promise<void> {
+  if (volumeAvailabilityActiveProbes < VOLUME_AVAILABILITY_CONCURRENCY) {
+    volumeAvailabilityActiveProbes += 1;
+    return Promise.resolve();
+  }
+  return new Promise<void>((resolve) => {
+    volumeAvailabilityProbeWaiters.push(resolve);
+  });
+}
+
+function releaseVolumeAvailabilitySlot(): void {
+  const next = volumeAvailabilityProbeWaiters.shift();
+  if (next) {
+    next();
+    return;
+  }
+  volumeAvailabilityActiveProbes = Math.max(0, volumeAvailabilityActiveProbes - 1);
+}
+
+async function runVolumeAvailabilityProbe(
+  key: string,
+  absPath: string,
+  probe: CorpusVolumeAvailabilityProbe,
+): Promise<void> {
+  corpusVolumeProbeStats.asyncProbeCalls += 1;
+  corpusVolumeProbeStats.asyncInFlight += 1;
+  if (corpusVolumeProbeStats.asyncInFlight > corpusVolumeProbeStats.asyncMaxInFlight) {
+    corpusVolumeProbeStats.asyncMaxInFlight = corpusVolumeProbeStats.asyncInFlight;
+  }
+  try {
+    const st = await probe(absPath);
+    volumeAvailabilityCache.set(key, { state: st.isFile() ? "available" : "unavailable", at: Date.now() });
+  } catch {
+    volumeAvailabilityCache.set(key, { state: "unavailable", at: Date.now() });
+  } finally {
+    corpusVolumeProbeStats.asyncInFlight -= 1;
+  }
+}
+
+function availabilityKey(corpusRoot: string, volumeId: string): string {
+  return `${corpusRoot}\u0000${volumeId}`;
+}
+
+export function peekVolumeAvailability(corpusRoot: string, volumeId: string): CorpusVolumeAvailability {
+  const rec = volumeAvailabilityCache.get(availabilityKey(corpusRoot, volumeId));
+  if (!rec || Date.now() - rec.at >= CORPUS_VOLUME_AVAILABILITY_TTL_MS) return "unknown";
+  return rec.state;
+}
+
+export function rememberVolumeAvailability(
+  corpusRoot: string,
+  volumeId: string,
+  state: CorpusVolumeAvailability,
+): void {
+  volumeAvailabilityCache.set(availabilityKey(corpusRoot, volumeId), { state, at: Date.now() });
+}
+
+export function clearVolumeAvailabilityCache(): void {
+  volumeAvailabilityCache.clear();
+  volumeAvailabilityInFlight.clear();
+}
+
+/**
+ * Bounded-concurrency async refresh: at most 3 probes in flight ACROSS ALL CALLERS (module-level
+ * shared gate), in-flight entries per (corpusRoot, volumeId) are reused, and a queued task
+ * re-checks the cache once it gets a slot (another request may have just probed the same volume).
+ * The in-flight map entry is deleted only when it still belongs to this exact promise.
+ */
+export async function refreshVolumeAvailability(
+  corpusRoot: string,
+  volumes: readonly { readonly volumeId: string; readonly absPath: string }[],
+  probe: CorpusVolumeAvailabilityProbe = statAsync,
+): Promise<void> {
+  const waits: Promise<void>[] = [];
+  for (const v of volumes) {
+    const key = availabilityKey(corpusRoot, v.volumeId);
+    const rec = volumeAvailabilityCache.get(key);
+    if (rec !== undefined && Date.now() - rec.at < CORPUS_VOLUME_AVAILABILITY_TTL_MS) continue;
+    const pending = volumeAvailabilityInFlight.get(key);
+    if (pending) {
+      waits.push(pending);
+      continue;
+    }
+    let settle!: () => void;
+    const promise = new Promise<void>((resolve) => {
+      settle = resolve;
+    });
+    volumeAvailabilityInFlight.set(key, promise);
+    waits.push(promise);
+    void (async () => {
+      await acquireVolumeAvailabilitySlot();
+      try {
+        const again = volumeAvailabilityCache.get(key);
+        if (again === undefined || Date.now() - again.at >= CORPUS_VOLUME_AVAILABILITY_TTL_MS) {
+          await runVolumeAvailabilityProbe(key, v.absPath, probe);
+        }
+      } finally {
+        if (volumeAvailabilityInFlight.get(key) === promise) volumeAvailabilityInFlight.delete(key);
+        releaseVolumeAvailabilitySlot();
+        settle();
+      }
+    })();
+  }
+  await Promise.all(waits);
+}
+
+const CORPUS_TIME_INPUT_RE =
+  /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?(?:(Z)|([+-])(\d{2}):?(\d{2}))?)?$/;
+
+function daysInCorpusMonth(year: number, month: number): number {
+  if (month === 2) return year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0) ? 29 : 28;
+  return [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1] ?? 0;
+}
+
+/**
+ * G3-Y3 + W4 O5: normalize any legal time string to the fixed 24-char UTC millisecond ISO form
+ * (`YYYY-MM-DDTHH:mm:ss.sssZ`). Returns null for malformed / non-string input so callers can
+ * reject or ignore it explicitly instead of persisting a dirty text.
+ *
+ * Zone-less date-times are interpreted explicitly as UTC (never host-local), matching SQLite's
+ * strftime used by migration 0006. Calendar-invalid input (2026-02-30, month 13, hour 25) is
+ * rejected by numeric range validation instead of being silently rolled over by Date.parse.
+ */
+export function normalizeCorpusTimestamp(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  const m = CORPUS_TIME_INPUT_RE.exec(trimmed);
+  if (!m) return null;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  if (month < 1 || month > 12) return null;
+  if (day < 1 || day > daysInCorpusMonth(year, month)) return null;
+  const hasTime = m[4] !== undefined;
+  if (hasTime) {
+    const hour = Number(m[4]);
+    const minute = Number(m[5]);
+    const second = m[6] === undefined ? 0 : Number(m[6]);
+    if (hour > 23 || minute > 59 || second > 59) return null;
+    if (m[9] !== undefined) {
+      const offsetHour = Number(m[10]);
+      const offsetMinute = Number(m[11]);
+      if (offsetHour > 14 || offsetMinute > 59) return null;
+    }
+  }
+  let isoInput: string;
+  if (!hasTime) {
+    isoInput = `${m[1]}-${m[2]}-${m[3]}`;
+  } else {
+    const seconds = m[6] ?? "00";
+    const fraction = m[7] ? `.${m[7]}` : "";
+    const zone = m[8] === "Z" ? "Z" : m[9] ? `${m[9]}${m[10]}:${m[11]}` : "Z";
+    isoInput = `${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${seconds}${fraction}${zone}`;
+  }
+  const ms = Date.parse(isoInput);
+  if (!Number.isFinite(ms)) return null;
+  const iso = new Date(ms).toISOString();
+  return iso.length === 24 ? iso : null;
+}
+
+/**
+ * W4 Y3: redact metadata first, then truncate on a Unicode code point boundary.
+ * `redactMetaString(raw, max)` slices UTF-16 code units directly and can cut a surrogate pair;
+ * passing 0 disables its slice and we apply truncateCodePoints (never produces a lone surrogate).
+ */
+function redactMetaSafe(raw: string | null | undefined, maxChars: number = 1_024): string {
+  if (raw == null) return "";
+  return truncateCodePoints(redactMetaString(raw, 0), maxChars);
 }
 
 export interface CorpusBlobPutResult {
@@ -317,13 +521,16 @@ function mapSearchHit(
   const sessionId = String(row.session_id ?? "");
   const loc = String(row.loc ?? "");
   const part = Number(row.part ?? 0);
-  const text = String(row.text ?? "");
+  // A cold hit reaches federated search as just a snippet. Clean the full historical
+  // text here, before the first cut; never rewrite the stored evidence.
+  const text = readCorpusTextSafe(String(row.text ?? ""));
+  const title = strOrNull(row.session_title);
   return {
     volumeId,
     segmentId: Number(row.id ?? 0),
     host,
     sessionId,
-    sessionTitle: strOrNull(row.session_title),
+    sessionTitle: title === null ? null : readCorpusTextSafe(title),
     loc,
     part,
     pointer: formatCorpusPointer(host, sessionId, loc, part),
@@ -331,7 +538,7 @@ function mapSearchHit(
     recordKind: normalizeRecordKind(row.record_kind),
     occurredAt: String(row.occurred_at ?? ""),
     text,
-    snippet: makeSnippet(text, 200),
+    snippet: makeSnippetCodePointSafe(text, 200),
     chars: Number(row.chars ?? text.length),
     score: source === "fts" ? bm25ToScore(row.rank_score) : 0.4,
     projectId: strOrNull(row.project_id),
@@ -510,13 +717,11 @@ export class CorpusV3Store {
 
   private upsertDegradedRow(entry: CorpusDegradedInput, fallbackNow: string): void {
     const host = entry.host.trim();
-    const path = redactMetaString(entry.path.trim(), 1024);
+    const path = redactMetaSafe(entry.path.trim(), 1024);
     const reasonCode = entry.reasonCode.trim();
     if (!host || !path || !reasonCode) return;
-    const detail = redactMetaString(entry.detail ?? "", 2000);
-    const occurredAt = entry.occurredAt && entry.occurredAt.trim().length > 0
-      ? entry.occurredAt.trim()
-      : fallbackNow;
+    const detail = redactMetaSafe(entry.detail ?? "", 2000);
+    const occurredAt = normalizeCorpusTimestamp(entry.occurredAt) ?? fallbackNow;
     this.db
       .prepare(
         `INSERT INTO corpus_degraded (host, path, reason_code, detail, occurred_at)
@@ -572,7 +777,44 @@ export class CorpusV3Store {
     let redactedSegments = 0;
     let tombstonedSkipped = 0;
     let sessionsUpserted = 0;
+    let received = 0;
+    let rejectedCount = 0;
     const errors: string[] = [];
+    type SessionStat = {
+      host: string;
+      sessionId: string;
+      received: number;
+      accepted: number;
+      inserted: number;
+      updated: number;
+      deduplicated: number;
+      redactedSegments: number;
+      tombstonedSkipped: number;
+      rejectedCount: number;
+      errors: string[];
+    };
+    const sessionStats = new Map<string, SessionStat>();
+    const sessionStat = (host: string, sessionId: string): SessionStat => {
+      const key = `${host}\u0000${sessionId}`;
+      let stat = sessionStats.get(key);
+      if (!stat) {
+        stat = {
+          host,
+          sessionId,
+          received: 0,
+          accepted: 0,
+          inserted: 0,
+          updated: 0,
+          deduplicated: 0,
+          redactedSegments: 0,
+          tombstonedSkipped: 0,
+          rejectedCount: 0,
+          errors: [],
+        };
+        sessionStats.set(key, stat);
+      }
+      return stat;
+    };
 
     const now = nowIso();
 
@@ -640,7 +882,8 @@ export class CorpusV3Store {
 
       const stmtFindExistingSeg = this.db.prepare(
         `SELECT id, role, stored_sha256, shadowed, record_kind, fts_tokens,
-                tool_name, tool_status, speaker_id, speaker_name, occurred_at
+                tool_name, tool_status, speaker_id, speaker_name, occurred_at,
+                source_truncated, source_original_chars
          FROM corpus_segment
          WHERE host = ? AND session_id = ? AND loc = ? AND part = ?
          LIMIT 1`,
@@ -651,12 +894,13 @@ export class CorpusV3Store {
            host, session_id, loc, part, role, msg_id, turn, step,
            occurred_at, text, chars, redacted_count, raw_sha256, stored_sha256,
            byte_from, byte_to, offset_space, shadowed, ingested_at, fts_tokens,
-           record_kind, source_kind, speaker_id, speaker_name, tool_name, tool_status, ingest_mode
+           record_kind, source_kind, speaker_id, speaker_name, tool_name, tool_status, ingest_mode,
+           source_truncated, source_original_chars
          ) VALUES (
            ?, ?, ?, ?, ?, ?, ?, ?,
            ?, ?, ?, ?, ?, ?,
            ?, ?, ?, ?, ?, ?,
-           ?, ?, ?, ?, ?, ?, ?
+           ?, ?, ?, ?, ?, ?, ?, ?, ?
          )
          ON CONFLICT(host, session_id, loc, part) DO UPDATE SET
            role = excluded.role,
@@ -681,7 +925,9 @@ export class CorpusV3Store {
            speaker_name = excluded.speaker_name,
            tool_name = excluded.tool_name,
            tool_status = excluded.tool_status,
-           ingest_mode = excluded.ingest_mode`,
+           ingest_mode = excluded.ingest_mode,
+           source_truncated = excluded.source_truncated,
+           source_original_chars = excluded.source_original_chars`,
       );
 
       const stmtSessionAgg = this.db.prepare(
@@ -735,18 +981,26 @@ export class CorpusV3Store {
            degraded_reason = excluded.degraded_reason`,
       );
 
-      for (const turn of turns) {
+      for (let turnIndex = 0; turnIndex < turns.length; turnIndex += 1) {
+        const turn = turns[turnIndex]!;
         const s = turn.session;
         const host = typeof s?.host === "string" ? s.host.trim() : "";
         const sessionId = typeof s?.sessionId === "string" ? s.sessionId.trim() : "";
         if (!host || !sessionId) {
-          errors.push("INVALID_TURN: missing host or sessionId");
+          const turnSegments = Array.isArray(turn.segments) ? turn.segments.length : 0;
+          received += turnSegments;
+          rejectedCount += turnSegments;
+          errors.push(`INVALID_TURN: turn #${String(turnIndex)} missing host or sessionId`);
           continue;
         }
+        const stat = sessionStat(host, sessionId);
+        const turnSegments = Array.isArray(turn.segments) ? turn.segments : [];
+        const rejectedBeforeThisTurn = stat.rejectedCount;
 
         // Guard 1: Tombstone check (never resurrect owner-deleted sessions)
         if (this.isTombstoned(host, sessionId)) {
-          tombstonedSkipped += Math.max(1, turn.segments.length);
+          tombstonedSkipped += Math.max(1, turnSegments.length);
+          stat.tombstonedSkipped += Math.max(1, turnSegments.length);
           continue;
         }
 
@@ -763,12 +1017,15 @@ export class CorpusV3Store {
           continue;
         }
 
+        received += turnSegments.length;
+        stat.received += turnSegments.length;
+
         // Upsert corpus_session with redacted metadata
         const sid8 = s.sid8 && s.sid8.trim().length > 0 ? s.sid8.trim().slice(0, 16) : sessionId.slice(0, 8);
-        const title = s.title != null ? redactMetaString(s.title) : null;
-        const cwd = s.cwd != null ? redactMetaString(s.cwd) : null;
-        const workspace = s.workspace ? redactMetaString(s.workspace, 512) : "";
-        const project = s.project ? redactMetaString(s.project, 256) : "";
+        const title = s.title != null ? redactMetaSafe(s.title) : null;
+        const cwd = s.cwd != null ? redactMetaSafe(s.cwd) : null;
+        const workspace = s.workspace ? redactMetaSafe(s.workspace, 512) : "";
+        const project = s.project ? redactMetaSafe(s.project, 256) : "";
         const projectSource = s.projectSource ? s.projectSource.trim() : "";
         const citizenId = s.citizenId ?? null;
         const origin = s.origin && s.origin.trim().length > 0 ? s.origin.trim() : "main";
@@ -779,8 +1036,20 @@ export class CorpusV3Store {
             : 0;
         const conversationType =
           s.conversationType && s.conversationType.trim().length > 0 ? s.conversationType.trim() : "unknown";
-        const startedAt = s.startedAt ?? null;
-        const lastEventAt = s.lastEventAt ?? null;
+        const startedAtRaw = s.startedAt ?? null;
+        const lastEventAtRaw = s.lastEventAt ?? null;
+        const startedAt = startedAtRaw === null ? null : normalizeCorpusTimestamp(startedAtRaw);
+        const lastEventAt = lastEventAtRaw === null ? null : normalizeCorpusTimestamp(lastEventAtRaw);
+        if (startedAtRaw !== null && startedAt === null) {
+          const message = `INVALID_SESSION_TIME: turn #${String(turnIndex)} has invalid startedAt format`;
+          errors.push(message);
+          stat.errors.push(message);
+        }
+        if (lastEventAtRaw !== null && lastEventAt === null) {
+          const message = `INVALID_SESSION_TIME: turn #${String(turnIndex)} has invalid lastEventAt format`;
+          errors.push(message);
+          stat.errors.push(message);
+        }
         const extraJson = s.extra != null ? JSON.stringify(s.extra) : null;
         const projectId = s.projectId ?? null;
         const botId = s.botId ?? null;
@@ -818,29 +1087,39 @@ export class CorpusV3Store {
         sessionsUpserted += 1;
 
         // Upsert segments
-        for (const seg of turn.segments) {
-          accepted += 1;
+        for (let segIndex = 0; segIndex < turnSegments.length; segIndex += 1) {
+          const seg = turnSegments[segIndex]!;
           const segHost = typeof seg.host === "string" && seg.host.trim().length > 0 ? seg.host.trim() : host;
           const segSessionId =
             typeof seg.sessionId === "string" && seg.sessionId.trim().length > 0
               ? seg.sessionId.trim()
               : sessionId;
           if (segHost !== host || segSessionId !== sessionId) {
-            errors.push(
-              `SEGMENT_SESSION_MISMATCH: segment (${segHost}:${segSessionId}) does not match turn session (${host}:${sessionId})`,
-            );
+            const message = `SEGMENT_SESSION_MISMATCH: segment #${String(segIndex)} in turn #${String(turnIndex)} does not match the turn session`;
+            errors.push(message);
+            stat.errors.push(message);
+            rejectedCount += 1;
+            stat.rejectedCount += 1;
             continue;
           }
 
           const loc = typeof seg.loc === "string" ? seg.loc.trim() : "";
           if (!loc) {
-            errors.push(`INVALID_SEGMENT: empty loc for ${host}:${sessionId}`);
+            const message = `INVALID_SEGMENT: segment #${String(segIndex)} in turn #${String(turnIndex)} has an empty loc`;
+            errors.push(message);
+            stat.errors.push(message);
+            rejectedCount += 1;
+            stat.rejectedCount += 1;
             continue;
           }
 
           const role = normalizeRole(seg.role);
           if (!role) {
-            errors.push(`INVALID_SEGMENT_ROLE: unsupported role ${String(seg.role)} at ${host}:${sessionId}#${loc}`);
+            const message = `INVALID_SEGMENT_ROLE: segment #${String(segIndex)} in turn #${String(turnIndex)} has an unsupported role`;
+            errors.push(message);
+            stat.errors.push(message);
+            rejectedCount += 1;
+            stat.rejectedCount += 1;
             continue;
           }
 
@@ -848,22 +1127,40 @@ export class CorpusV3Store {
             typeof seg.part === "number" && Number.isInteger(seg.part) && seg.part >= 0
               ? seg.part
               : 0;
-          const occurredAt =
+          const occurredAtInput =
             typeof seg.occurredAt === "string" && seg.occurredAt.trim().length > 0
               ? seg.occurredAt.trim()
-              : now;
+              : null;
+          const occurredAt = occurredAtInput === null ? now : normalizeCorpusTimestamp(occurredAtInput);
+          if (occurredAt === null) {
+            const message = `INVALID_OCCURRED_AT: segment #${String(segIndex)} in turn #${String(turnIndex)} has invalid occurredAt format`;
+            errors.push(message);
+            stat.errors.push(message);
+            rejectedCount += 1;
+            stat.rejectedCount += 1;
+            continue;
+          }
           const rawText = typeof seg.text === "string" ? seg.text : "";
-          const redacted = redactCorpusText(rawText);
+          // G3-Y2: keep the truncation fact and pre-truncation length on the row itself;
+          // slice on a Unicode code point boundary so a surrogate pair is never split.
+          const redacted = redactCorpusText(rawText, Number.MAX_SAFE_INTEGER);
+          const sourceOriginalChars = redacted.chars;
+          const sourceTruncated = sourceOriginalChars > DEFAULT_MAX_CORPUS_CHARS;
+          const storedText = sourceTruncated
+            ? truncateCodePoints(redacted.storedText, DEFAULT_MAX_CORPUS_CHARS)
+            : redacted.storedText;
+          const storedSha256 = sourceTruncated ? sha256Hex(storedText) : redacted.storedSha256;
           if (redacted.redactedCount > 0) {
             redactedSegments += 1;
+            stat.redactedSegments += 1;
           }
-          if (redacted.truncated) {
+          if (sourceTruncated) {
             this.upsertDegradedRow(
               {
                 host,
                 path: turn.source?.path ?? formatCorpusPointer(host, sessionId, loc, part),
                 reasonCode: "segment_truncated",
-                detail: `Segment ${loc}#${String(part)} truncated from ${String(rawText.length)} to ${String(redacted.chars)} chars`,
+                detail: `Segment ${loc}#${String(part)} truncated from ${String(sourceOriginalChars)} to ${String(storedText.length)} chars`,
                 occurredAt: now,
               },
               now,
@@ -875,16 +1172,16 @@ export class CorpusV3Store {
           // `tool_summary` and `reasoning` always write `""`.
           const ftsTokens =
             recordKind === "dialogue"
-              ? ftsTerms(tokenize(redacted.storedText)).join(" ")
+              ? ftsTerms(tokenize(storedText)).join(" ")
               : "";
 
           const shadowed = seg.shadowed === true ? 1 : 0;
           const ingestMode = normalizeIngestMode(seg.ingestMode ?? turn.ingestMode);
           const sourceKind = seg.sourceKind ? seg.sourceKind.trim() : "";
           const speakerId = seg.speakerId ?? null;
-          const speakerName = seg.speakerName != null ? redactMetaString(seg.speakerName, 128) : null;
-          const toolName = seg.toolName != null ? redactMetaString(seg.toolName, 128) : null;
-          const toolStatus = seg.toolStatus != null ? redactMetaString(seg.toolStatus, 64) : null;
+          const speakerName = seg.speakerName != null ? redactMetaSafe(seg.speakerName, 128) : null;
+          const toolName = seg.toolName != null ? redactMetaSafe(seg.toolName, 128) : null;
+          const toolStatus = seg.toolStatus != null ? redactMetaSafe(seg.toolStatus, 64) : null;
           const byteFrom =
             typeof seg.byteFrom === "number" && Number.isFinite(seg.byteFrom) && seg.byteFrom >= 0
               ? Math.trunc(seg.byteFrom)
@@ -898,7 +1195,7 @@ export class CorpusV3Store {
           const existing = stmtFindExistingSeg.get(host, sessionId, loc, part);
           if (existing !== undefined) {
             const unchanged =
-              String(existing.stored_sha256 ?? "") === redacted.storedSha256
+              String(existing.stored_sha256 ?? "") === storedSha256
               && Number(existing.shadowed ?? 0) === shadowed
               && String(existing.record_kind ?? "dialogue") === recordKind
               && String(existing.role ?? "") === role
@@ -907,9 +1204,14 @@ export class CorpusV3Store {
               && strOrNull(existing.tool_status) === toolStatus
               && strOrNull(existing.speaker_id) === speakerId
               && strOrNull(existing.speaker_name) === speakerName
-              && String(existing.occurred_at ?? "") === occurredAt;
+              && String(existing.occurred_at ?? "") === occurredAt
+              && Number(existing.source_truncated ?? -1) === (sourceTruncated ? 1 : 0)
+              && Number(existing.source_original_chars ?? -1) === sourceOriginalChars;
             if (unchanged) {
               deduplicated += 1;
+              accepted += 1;
+              stat.accepted += 1;
+              stat.deduplicated += 1;
               continue;
             }
           }
@@ -924,11 +1226,11 @@ export class CorpusV3Store {
             seg.turn ?? null,
             seg.step ?? null,
             occurredAt,
-            redacted.storedText,
-            redacted.chars,
+            storedText,
+            storedText.length,
             redacted.redactedCount,
             redacted.rawSha256,
-            redacted.storedSha256,
+            storedSha256,
             byteFrom,
             byteTo,
             offsetSpace,
@@ -942,13 +1244,19 @@ export class CorpusV3Store {
             toolName,
             toolStatus,
             ingestMode,
+            sourceTruncated ? 1 : 0,
+            sourceOriginalChars,
           );
 
           if (existing !== undefined) {
             updated += 1;
+            stat.updated += 1;
           } else {
             inserted += 1;
+            stat.inserted += 1;
           }
+          accepted += 1;
+          stat.accepted += 1;
         }
 
         // Sync corpus_session segment count & timestamp bounds
@@ -973,7 +1281,7 @@ export class CorpusV3Store {
         // Sync corpus_source watermark if provided
         if (turn.source) {
           const src = turn.source;
-          const srcPath = redactMetaString(src.path.trim(), 1024);
+          const srcPath = redactMetaSafe(src.path.trim(), 1024);
           const srcFormat = src.format.trim() || "unknown";
           const bytesTotal =
             typeof src.bytesTotal === "number" && Number.isFinite(src.bytesTotal) && src.bytesTotal >= 0
@@ -986,11 +1294,14 @@ export class CorpusV3Store {
               : segCount;
           const status = src.status && src.status.trim().length > 0 ? src.status.trim() : "ok";
           const sourceKey = src.sourceKey ? src.sourceKey.trim() : "";
-          const lastSeqSeen = src.lastSeqSeen ?? null;
-          const lastLineSeen = src.lastLineSeen ?? null;
+          // W4 O7: a batch with rejected rows must not advance the source checkpoint past
+          // the unpersisted bad row. Null falls back to the existing value via COALESCE.
+          const turnHadRejection = stat.rejectedCount > rejectedBeforeThisTurn;
+          const lastSeqSeen = turnHadRejection ? null : (src.lastSeqSeen ?? null);
+          const lastLineSeen = turnHadRejection ? null : (src.lastLineSeen ?? null);
           const lastStepIdx = src.lastStepIdx ?? null;
           const revisionToken = src.revisionToken ? src.revisionToken.trim() : "";
-          const degradedReason = src.degradedReason ? redactMetaString(src.degradedReason, 512) : "";
+          const degradedReason = src.degradedReason ? redactMetaSafe(src.degradedReason, 512) : "";
 
           stmtUpsertSource.run(
             host,
@@ -1027,6 +1338,7 @@ export class CorpusV3Store {
       }
     });
 
+    const perSession = [...sessionStats.values()].map((s) => ({ ...s, errors: [...s.errors] }));
     return {
       accepted,
       inserted,
@@ -1035,6 +1347,9 @@ export class CorpusV3Store {
       redactedSegments,
       tombstonedSkipped,
       sessionsUpserted,
+      received,
+      rejectedCount,
+      perSession,
       errors,
     };
   }
@@ -1110,8 +1425,8 @@ export class CorpusV3Store {
 
     const tombstoneId = nextId("tombstone");
     const deletedAt = nowIso();
-    const safeReason = redactMetaString(reason, 512);
-    const safeDeletedBy = redactMetaString(deletedBy || "owner", 128) || "owner";
+    const safeReason = redactMetaSafe(reason, 512);
+    const safeDeletedBy = redactMetaSafe(deletedBy || "owner", 128) || "owner";
 
     return inImmediateTx(this.db, () => {
       // Delete segments first (FK on corpus_session; triggers automatically remove FTS5 rows)
@@ -1595,12 +1910,13 @@ export class CorpusV3Store {
              id, host, session_id, loc, part, role, msg_id, turn, step,
              occurred_at, text, chars, redacted_count, raw_sha256, stored_sha256,
              byte_from, byte_to, offset_space, shadowed, ingested_at, fts_tokens,
-             record_kind, source_kind, speaker_id, speaker_name, tool_name, tool_status, ingest_mode
+             record_kind, source_kind, speaker_id, speaker_name, tool_name, tool_status, ingest_mode,
+             source_truncated, source_original_chars
            ) VALUES (
              ?, ?, ?, ?, ?, ?, ?, ?, ?,
              ?, ?, ?, ?, ?, ?,
              ?, ?, ?, ?, ?, ?,
-             ?, ?, ?, ?, ?, ?, ?
+             ?, ?, ?, ?, ?, ?, ?, ?, ?
            )`,
         );
         const insSource = cold.prepare(
@@ -1653,6 +1969,8 @@ export class CorpusV3Store {
                 strOrNull(seg.tool_name),
                 strOrNull(seg.tool_status),
                 String(seg.ingest_mode ?? "file_scan"),
+                seg.source_truncated == null ? null : Number(seg.source_truncated),
+                seg.source_original_chars == null ? null : Number(seg.source_original_chars),
               );
             }
           }
@@ -1876,6 +2194,72 @@ export class CorpusV3Store {
   }
 
   // ── L1 + L2 Volume Disk Check, Cascade Search, Read & Doctor ───────────────
+
+  private volumeViewFromRow(row: Record<string, unknown>): CorpusVolumeView {
+    const volumeId = String(row.volume_id ?? "");
+    const fileName = String(row.file_name ?? "");
+    return {
+      volumeId,
+      label: String(row.label ?? fileName),
+      fileName,
+      absPath: join(this.archiveDir, fileName),
+      status: normalizeVolumeStatus(row.status),
+      minOccurredAt: strOrNull(row.min_occurred_at),
+      maxOccurredAt: strOrNull(row.max_occurred_at),
+      sessionCount: Number(row.session_count ?? 0),
+      segmentCount: Number(row.segment_count ?? 0),
+      sizeBytes: Number(row.size_bytes ?? 0),
+      sha256: String(row.sha256 ?? ""),
+      sealedAt: String(row.sealed_at ?? ""),
+      checkedAt: String(row.checked_at ?? ""),
+    };
+  }
+
+  /**
+   * G3-Y1: directory metadata without any filesystem probe. One indexed SELECT over the
+   * corpus_volumes ledger; availability is layered separately (shared TTL cache + bounded
+   * concurrency), never a serial existsSync/statSync sweep of every cold volume.
+   */
+  listVolumesMetadata(): CorpusVolumeView[] {
+    const rows = this.db
+      .prepare(
+        `SELECT volume_id, label, file_name, status, min_occurred_at, max_occurred_at,
+                session_count, segment_count, size_bytes, sha256, sealed_at, checked_at
+         FROM corpus_volumes
+         ORDER BY sealed_at DESC, volume_id DESC`,
+      )
+      .all();
+    return rows.map((row) => this.volumeViewFromRow(row));
+  }
+
+  /** G3-Y1: exact single-volume metadata row lookup (never scans the whole volume ledger). */
+  getVolumeMetadata(volumeId: string): CorpusVolumeView | null {
+    const row = this.db
+      .prepare(
+        `SELECT volume_id, label, file_name, status, min_occurred_at, max_occurred_at,
+                session_count, segment_count, size_bytes, sha256, sealed_at, checked_at
+         FROM corpus_volumes WHERE volume_id = ? LIMIT 1`,
+      )
+      .get(volumeId);
+    return row ? this.volumeViewFromRow(row) : null;
+  }
+
+  /** G3-Y1: metadata list + availability from the short-lived shared cache (async, ≤3 stat in flight). */
+  async listVolumesWithAvailability(): Promise<CorpusVolumeWithAvailability[]> {
+    const volumes = this.listVolumesMetadata();
+    await refreshVolumeAvailability(
+      this.corpusRoot,
+      volumes.map((v) => ({ volumeId: v.volumeId, absPath: v.absPath })),
+    );
+    return volumes.map((v) => ({
+      ...v,
+      availability: peekVolumeAvailability(this.corpusRoot, v.volumeId),
+    }));
+  }
+
+  getVolumeAvailability(volumeId: string): CorpusVolumeAvailability {
+    return peekVolumeAvailability(this.corpusRoot, volumeId);
+  }
 
   /**
    * Lists all registered L2 cold volumes and verifies each file on disk.
@@ -2659,4 +3043,172 @@ export class CorpusV3Store {
       lastIngestedAt: String(r.last_ingested_at ?? ""),
     }));
   }
+}
+
+/** 面板读模型：主线程只读句柄；会话走时间索引，搜索沿倒排表行号向前走。
+ * 每卷只取一页与一条哨兵，不改变旧的跨卷相关度检索、写入线程或上下文读取行为。
+ * control 为只读关联的控制库；冷卷另以 hot 只读关联热卷以尊重删除记录。 */
+export interface CorpusExploreFilter {
+  host?: string; projectId?: string; botId?: string; from?: string; to?: string;
+  includeAnalyst?: boolean; includeSubagents?: boolean;
+  verdict?: 'all' | 'high_value' | 'distilled' | 'undistilled';
+}
+export type CorpusSessionKey = [time: string | null, host: string, id: string, volume: string];
+export type CorpusHitKey = [id: number, volume: string];
+
+const exploreColumns = `ses.host,ses.session_id,ses.session_uid,ses.title,ses.workspace,ses.project_id,
+  ses.bot_id,ses.last_event_at,ses.segments,
+  (SELECT name FROM control.sf_bots WHERE bot_id=ses.bot_id) AS bot_name`;
+
+function notDeleted(volume: string) {
+  return `NOT EXISTS (SELECT 1 FROM ${volume === 'hot' ? 'main' : 'hot'}.corpus_tombstones t
+    WHERE t.host=ses.host AND t.session_id=ses.session_id)`;
+}
+
+/**
+ * W4 O4: a legacy cold volume (pre-0006, times not normalized) is read through a read-only
+ * normalized expression; the hot path MUST stay on the bare column so ix_cses_last_event_at
+ * remains usable.
+ */
+function exploreTimeColumn(legacyTime: boolean): string {
+  return legacyTime
+    ? "COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', ses.last_event_at), ses.last_event_at)"
+    : 'ses.last_event_at';
+}
+
+function exploreConditions(volume: string, f: CorpusExploreFilter, hit = false, legacyTime = false) {
+  const conditions = [notDeleted(volume)], values: unknown[] = [];
+  // 同一分析、子代理排除策略。搜索还会把宿主限定推到分段索引。
+  appendSearchFilters(conditions, values, { query: '', excludeAnalyst: !f.includeAnalyst,
+    includeSubagents: f.includeSubagents, host: hit ? f.host : undefined, botId: f.botId });
+  if (f.host) { conditions.push("ses.host=?"); values.push(f.host); }
+  if (f.projectId) { conditions.push("(ses.project_id=? OR ses.project=?)"); values.push(f.projectId, f.projectId); }
+  const timeCol = exploreTimeColumn(legacyTime);
+  if (f.from) { conditions.push(`${timeCol}>=?`); values.push(f.from); }
+  if (f.to) { conditions.push(`${timeCol}<?`); values.push(f.to); }
+  if (f.verdict && f.verdict !== 'all') {
+    const condition = f.verdict === 'high_value' ? "tr.verdict='high_value'" : 'tr.distilled_at IS NOT NULL';
+    conditions.push(`${f.verdict === 'undistilled' ? 'NOT ' : ''}EXISTS (
+      SELECT 1 FROM corpus_segment cs CROSS JOIN control.sf_corpus_triage tr ON tr.segment_id=cs.id
+      WHERE cs.host=ses.host AND cs.session_id=ses.session_id AND cs.shadowed=0 AND ${condition})`);
+  }
+  return { conditions, values };
+}
+
+export function corpusHostCounts(db: SqlDatabase, volume: string, filter: CorpusExploreFilter,
+  legacyTime = false) {
+  const { conditions, values } = exploreConditions(volume, filter, false, legacyTime);
+  return db.prepare(`SELECT ses.host,count(1) AS n FROM corpus_session ses
+    WHERE ${conditions.join(' AND ')} GROUP BY ses.host`).all(...values);
+}
+
+export function corpusSessionById(db: SqlDatabase, volume: string, host: string, sessionId: string) {
+  return db.prepare(`SELECT ${exploreColumns} FROM corpus_session ses
+    WHERE ses.host=? AND ses.session_id=? AND ${notDeleted(volume)}`).get(host, sessionId);
+}
+
+export function corpusSessionPage(db: SqlDatabase, volume: string, filter: CorpusExploreFilter,
+  key: CorpusSessionKey | null, limit: number, legacyTime = false) {
+  const { conditions, values } = exploreConditions(volume, filter, false, legacyTime);
+  const rows: Record<string, unknown>[] = [];
+  const timeCol = exploreTimeColumn(legacyTime);
+  // 空时间另走索引等值查找，不用函数包裹排序列。时间相同时补齐跨宿主、跨卷平局。
+  for (const missing of [false, true]) {
+    if (rows.length >= limit || (!missing && key?.[0] === null) || (missing && (filter.from || filter.to))) continue;
+    const where = [...conditions, `ses.last_event_at IS ${missing ? '' : 'NOT '}NULL`], args = [...values];
+    if (key && missing === (key[0] === null)) {
+      const tie = '(ses.host,ses.session_id,?) > (?,?,?)';
+      if (missing) where.push(tie);
+      else {
+        where.push(`${timeCol}<=? AND (${timeCol}<? OR (${timeCol}=? AND ${tie}))`);
+        args.push(key[0], key[0], key[0]);
+      }
+      args.push(volume, key[1], key[2], key[3]);
+    }
+    rows.push(...db.prepare(`SELECT ${exploreColumns} FROM corpus_session ses WHERE ${where.join(' AND ')}
+      ORDER BY ${timeCol} DESC,ses.host,ses.session_id LIMIT ?`).all(...args, limit - rows.length));
+  }
+  return rows;
+}
+
+/** 一组的排序键是最新合格命中的 (id DESC, volume ASC)，不是本页最后一个预览段。
+ * 只流式枚举倒排命中的键，不对所有正文做排序/分组；窗口外的会话不取正文。 */
+export class CorpusSearchScanLimitError extends Error {
+  readonly code = 'CORPUS_SEARCH_SCAN_LIMIT';
+  readonly scanned: number;
+  readonly maxScan: number;
+  constructor(scanned: number, maxScan: number) {
+    super(`语料搜索候选扫描量超过安全上限 ${maxScan}，请缩小搜索词或增加筛选条件后重试`);
+    this.scanned = scanned;
+    this.maxScan = maxScan;
+    this.name = 'CorpusSearchScanLimitError';
+  }
+}
+export const CORPUS_SEARCH_SCAN_MAX = 50_000;
+
+export async function searchCascadePage(db: SqlDatabase, volume: string, filter: CorpusExploreFilter,
+  query: string, key: CorpusHitKey | null, limit: number, scanBudget: { maxScan?: number } = {},
+  legacyTime = false) {
+  const plan = buildMatchPlan(query);
+  if (!plan.ok || plan.empty || !plan.matchExpr) return [];
+  const { conditions, values } = exploreConditions(volume, filter, true, legacyTime);
+  conditions.push("s.record_kind='dialogue'", 's.shadowed=0', 'corpus_segment_fts MATCH ?');
+  values.push(plan.matchExpr);
+  const inclusive = key && Buffer.compare(Buffer.from(volume), Buffer.from(key[1])) > 0;
+  if (key) { conditions.push(`corpus_segment_fts.rowid ${inclusive ? '<=' : '<'} ?`); values.push(key[0]); }
+  const terms = plan.isShort ? 'NULL' : 's.fts_tokens';
+  const qualifies = (row: Record<string, unknown>) => plan.isShort
+    || passesCoverageFilter(String(row.terms), plan.coverageTerms, plan.minMatches);
+  // 同一会话的段可能交错写入。仅对本页首次遇到的会话探测游标前的命中，
+  // 利用 (host,session_id,rowid) 范围，不能把非命中或覆盖率不足的段当成历史命中。
+  const prior = key && db.prepare(`SELECT ${terms} AS terms FROM corpus_segment s
+    CROSS JOIN corpus_segment_fts ON corpus_segment_fts.rowid=s.id
+    WHERE s.host=? AND s.session_id=? AND s.record_kind='dialogue' AND s.shadowed=0
+      AND s.id ${inclusive ? '>' : '>='} ? AND corpus_segment_fts MATCH ?`);
+  const oldest = db.prepare(`SELECT id FROM corpus_segment WHERE host=? AND session_id=?
+    AND record_kind='dialogue' AND shadowed=0 ORDER BY id LIMIT 1`);
+  const preview = db.prepare('SELECT id,loc,role,occurred_at,text FROM corpus_segment WHERE id=?');
+  const matches = db.prepare(`SELECT s.id,s.host,s.session_id,${terms} AS terms
+    FROM corpus_segment_fts CROSS JOIN corpus_segment s ON s.id=corpus_segment_fts.rowid
+    CROSS JOIN corpus_session ses ON ses.host=s.host AND ses.session_id=s.session_id
+    WHERE ${conditions.join(' AND ')} ORDER BY corpus_segment_fts.rowid DESC`).iterate(...values);
+  type Row = Record<string, unknown>;
+  const groups = new Map<string, { meta: Row; hitCount: number; hits: Row[] }>();
+  const excluded = new Set<string>();
+  let seen = 0, floor = Infinity;
+  const maxScan = Number.isFinite(scanBudget.maxScan) && (scanBudget.maxScan as number) > 0
+    ? Math.floor(scanBudget.maxScan as number) : Math.max(CORPUS_SEARCH_SCAN_MAX, limit * 200);
+  const charge = async () => {
+    seen += 1;
+    if (seen > maxScan) throw new CorpusSearchScanLimitError(seen, maxScan);
+    if (seen % 128 === 0) await new Promise<void>(done => setImmediate(done));
+  };
+  for (const row of matches) {
+    if (groups.size >= limit && Number(row.id) < floor) break;
+    await charge();
+    const id = JSON.stringify([row.host, row.session_id]);
+    let group = groups.get(id);
+    if ((!group && groups.size >= limit) || excluded.has(id) || !qualifies(row)) continue;
+    if (!group) {
+      if (prior && key) {
+        for (const newer of prior.iterate(row.host, row.session_id, key[0], plan.matchExpr)) {
+          await charge();
+          if (qualifies(newer)) { excluded.add(id); break; }
+        }
+        if (excluded.has(id)) continue;
+      }
+      const meta = corpusSessionById(db, volume, String(row.host), String(row.session_id));
+      if (!meta) continue;
+      group = { meta, hitCount: 0, hits: [] };
+      groups.set(id, group);
+      floor = Math.min(floor, Number(oldest.get(row.host, row.session_id)?.id ?? 0));
+    }
+    group.hitCount++;
+    if (group.hits.length >= 3) continue;
+    const { text: raw, ...hit } = preview.get(row.id)!;
+    // 历史原文先完整脱敏再截断，避免恰好切掉凭证前缀。
+    const text = readCorpusTextSafe(String(raw)), pos = Math.max(0, text.toLowerCase().indexOf(query.toLowerCase()) - 80);
+    group.hits.push({ ...hit, snippet: sliceCodePoints(text, pos, pos + 240).replaceAll('<', '＜').replaceAll('>', '＞') });
+  }
+  return [...groups.values()];
 }

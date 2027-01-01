@@ -8,6 +8,10 @@
  * All state changes are conditional single-row UPDATEs (`WHERE id = ? AND state = ?`) and rely on
  * the migration's CHECK constraints and insert / update / no-delete triggers as the final guard.
  */
+import {
+  CAPABILITY_ID_RE, SCOPE_TOKEN_RE, UNSAFE_CONTROL_RE, canonicalIdText, isDbTimestamp,
+  isPlainRecord,
+} from "./companion-validation.ts";
 import { randomBytes } from "node:crypto";
 import {
   COMPANION_CAPABILITY_GRANT_REQUEST_LIMITS as LIMITS,
@@ -26,32 +30,18 @@ import { registerStoreDatabase } from "./store-database.ts";
 type Row = Record<string, unknown>;
 
 const REQUEST_ID_RE = /^crq_[A-Za-z0-9_-]{1,124}$/;
-const CAPABILITY_ID_RE = /^cp_[A-Za-z0-9_-]{1,125}$/;
-const SCOPE_TOKEN_RE = /^[A-Za-z0-9][A-Za-z0-9_.:@/-]{0,127}$/;
-const ISO_UTC_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
-const UNSAFE_CONTROL_RE = /[\u0000-\u001F\u007F-\u009F\u2028\u2029]/u;
 const LIST_KEYS = new Set(["state", "limit", "offset"]);
 const INSERT_KEYS = new Set([
   "capabilityId", "scope", "callId", "agentId", "sessionId", "requestedAt", "expiresAt",
 ]);
-
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
-  const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
-}
 
 function invalid(message: string): never {
   throw new Error(`GRANT_REQUEST_INVALID:${message}`);
 }
 
 function parseBinding(value: unknown, field: string): string {
-  if (typeof value !== "string" || value.length === 0 || value.length > LIMITS.bindingMaxChars
-    || value !== value.trim() || !value.isWellFormed() || UNSAFE_CONTROL_RE.test(value)
-    || /\s/u.test(value)) {
-    invalid(`${field} is invalid`);
-  }
-  return value;
+  return canonicalIdText(value, { max: LIMITS.bindingMaxChars, unsafe: UNSAFE_CONTROL_RE })
+    ?? invalid(`${field} is invalid`);
 }
 
 function parseRequestId(value: unknown): string | null {
@@ -65,8 +55,7 @@ function parseState(value: unknown): CompanionCapabilityGrantRequestState {
 }
 
 function parseIso(value: unknown, field: string): string {
-  if (typeof value !== "string" || value.length !== 24 || value !== value.trim()
-    || !ISO_UTC_RE.test(value) || !Number.isFinite(Date.parse(value))) {
+  if (!isDbTimestamp(value)) {
     invalid(`${field} is invalid`);
   }
   return value;

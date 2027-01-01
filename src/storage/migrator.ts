@@ -19,6 +19,7 @@ import {
   readPragmaString,
   type SqlDatabase,
 } from "./sqlite-engine.ts";
+import { tableColumnNames, tableExists } from "./store-helpers.ts";
 
 export type DbKind = "control" | "memory" | "corpus";
 
@@ -106,6 +107,169 @@ function hasDisableForeignKeysDirective(sql: string): boolean {
   return false;
 }
 
+/**
+ * P0-09 0055 startup fix: `ALTER TABLE ... ADD COLUMN` has no SQLite IF NOT EXISTS. A database
+ * that already got the column from a runtime auto-add (`ensureBindingEpochColumn`,
+ * `ensureLeaseFenceSchema`) but has no ledger row for the migration would otherwise fail with
+ * `duplicate column name: binding_epoch` when the formal 0055 migration runs.
+ *
+ * This narrowly recognises ONE single-statement `ALTER TABLE <table> ADD COLUMN <column> ...`
+ * migration (after stripping comments) and reports whether the column already exists. When
+ * true the caller skips `db.exec(mig.sql)` but still records the original checksum in the
+ * ledger and advances user_version exactly like a normal apply. Anything else returns false.
+ */
+function isIdempotentAddColumnNoop(db: SqlDatabase, sql: string): boolean {
+  const body = sql
+    .split(/\r?\n/)
+    .filter((line) => !line.trim().startsWith("--"))
+    .join("\n")
+    .trim()
+    .replace(/;+\s*$/, "");
+  if (body.length === 0 || body.includes(";")) return false;
+  const match = /^ALTER\s+TABLE\s+(?:"([^"]+)"|\[([^\]]+)\]|`([^`]+)`|([A-Za-z_][A-Za-z0-9_]*))\s+ADD\s+COLUMN\s+(?:"([^"]+)"|\[([^\]]+)\]|`([^`]+)`|([A-Za-z_][A-Za-z0-9_]*))[\s\S]*$/i.exec(body);
+  if (!match) return false;
+  const table = match[1] ?? match[2] ?? match[3] ?? match[4] ?? "";
+  const column = match[5] ?? match[6] ?? match[7] ?? match[8] ?? "";
+  if (table.length === 0 || column.length === 0) return false;
+  try {
+    return [...tableColumnNames(db, table)].some(name => name.toLowerCase() === column.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+// One lexical pass: comments are trivia, quoted tokens (including doubled delimiters) are
+// indivisible. Keep offsets so we execute the original SQL, not a re-serialized token stream.
+function* sqlTokens(sql: string) {
+  const token = /--[^\n]*|\/\*[\s\S]*?(?:\*\/|$)|'(?:''|[^'])*'|"(?:""|[^"])*"|`(?:``|[^`])*`|\[[^\]]*\]|[\w$\u0080-\uffff]+|\S/g;
+  for (const match of sql.matchAll(token)) {
+    const text = match[0];
+    if (text.startsWith("--") || text.startsWith("/*")) continue;
+    yield { text, index: match.index };
+  }
+}
+
+/** @internal SQLite triggers end at the token sequence `; END ;`, never at `CASE ... END ;`. */
+export function splitSqlStatements(sql: string): string[] {
+  const result: string[] = [];
+  let start = -1;
+  let head = "";
+  let trigger = false;
+  let previous = "";
+  let last = "";
+  for (const { text, index } of sqlTokens(sql)) {
+    if (text === ";" && (!trigger || (previous === ";" && last === "END"))) {
+      if (start !== -1) result.push(sql.slice(start, index).trimEnd());
+      start = -1;
+      head = "";
+      trigger = false;
+      continue;
+    }
+    if (start === -1) start = index;
+    const word = text.toUpperCase();
+    if (head === "" || head === "CREATE" || head === "CREATE TEMP" || head === "CREATE TEMPORARY") {
+      head = head ? `${head} ${word}` : word;
+      trigger = /^CREATE (?:TEMP(?:ORARY)? )?TRIGGER$/.test(head);
+    }
+    previous = last;
+    last = word;
+  }
+  if (start !== -1) result.push(sql.slice(start).trimEnd());
+  return result;
+}
+
+function identifier(text: string): string {
+  if (text.startsWith("[")) return text.slice(1, -1);
+  if (text.startsWith('"')) return text.slice(1, -1).replaceAll('""', '"');
+  if (text.startsWith("`")) return text.slice(1, -1).replaceAll("``", "`");
+  return text;
+}
+
+interface AddColumn {
+  table: string;
+  column: string;
+  def: string[];
+}
+
+function parseAddColumn(stmt: string): AddColumn | undefined {
+  if (!/^ALTER\b/i.test(stmt)) return undefined;
+  const [alter, tableKeyword, table, add, columnKeyword, column, ...def] = Array.from(sqlTokens(stmt), (t) => t.text);
+  if (!table || !column || [alter, tableKeyword, add, columnKeyword].join(" ").toUpperCase() !== "ALTER TABLE ADD COLUMN") {
+    return undefined;
+  }
+  return { table: identifier(table), column: identifier(column), def };
+}
+
+function existingColumn(db: SqlDatabase, add: AddColumn) {
+  return db.prepare('SELECT type, "notnull", dflt_value FROM pragma_table_info(?) WHERE name = ? COLLATE NOCASE')
+    .get(add.table, add.column);
+}
+
+function migrationHasPreexistingAddColumn(db: SqlDatabase, statements: string[]): boolean {
+  return statements.some((stmt) => {
+    const add = parseAddColumn(stmt);
+    return add !== undefined && existingColumn(db, add) !== undefined;
+  });
+}
+
+// Compare the entire column declaration, not a substring of the table DDL: CHECK text inside
+// comments, literals or a different column cannot stand in for a missing constraint. This is
+// intentionally conservative: accept formatting differences, not arbitrary SQL rewrites.
+function isExistingColumnEquivalentToAddDef(db: SqlDatabase, add: AddColumn, info: Record<string, unknown>): boolean {
+  const { table, column, def } = add;
+  const canonical = (text: string) => {
+    if (text.startsWith("'")) return text;
+    if (identifier(text).toLowerCase() === column.toLowerCase()) return column.toUpperCase();
+    return text.toUpperCase();
+  };
+  const expected = def.map(canonical);
+  // Shipped prealters use a single-word type and, if present, NOT NULL and a literal DEFAULT.
+  const notNull = expected[1] === "NOT" && expected[2] === "NULL";
+  const defaultAt = expected.indexOf("DEFAULT");
+  const fallback = defaultAt === -1 ? null : expected[defaultAt + 1];
+  if (String(info.type).toUpperCase() !== expected[0] || Number(info.notnull) !== Number(notNull)
+      || (info.dflt_value === null ? null : canonical(String(info.dflt_value))) !== fallback) return false;
+
+  const ddl = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ? COLLATE NOCASE").get(table)?.sql;
+  if (typeof ddl !== "string") return false;
+  const tokens = Array.from(sqlTokens(ddl), (t) => t.text);
+  let start = tokens.indexOf("(") + 1;
+  let depth = 0;
+  for (let i = start; i < tokens.length; i++) {
+    const token = tokens[i];
+    if (depth === 0 && (token === "," || token === ")")) {
+      if (identifier(tokens[start]!).toLowerCase() === column.toLowerCase()) {
+        return i - start - 1 === expected.length && expected.every((word, j) => word === canonical(tokens[start + 1 + j]!));
+      }
+      start = i + 1;
+    } else if (token === "(") depth++;
+    else if (token === ")") depth--;
+  }
+  return false;
+}
+
+function execMigrationBody(db: SqlDatabase, mig: MigrationFile): void {
+  // Preserve the original single-ADD contract (0055) and the whole-file fast path.
+  if (isIdempotentAddColumnNoop(db, mig.sql)) return;
+  const statements = /\bALTER\b/i.test(mig.sql) ? splitSqlStatements(mig.sql) : [];
+  if (!migrationHasPreexistingAddColumn(db, statements)) {
+    db.exec(mig.sql);
+    return;
+  }
+  for (const stmt of statements) {
+    const add = parseAddColumn(stmt);
+    const info = add && existingColumn(db, add);
+    if (!add || !info) {
+      db.exec(stmt);
+    } else if (!isExistingColumnEquivalentToAddDef(db, add, info)) {
+      const code = "MIGRATION_PREALTER_MISMATCH";
+      const { table, column } = add;
+      const message = `${code}: v${mig.version} ${table}.${column} 预补列定义与正式迁移不一致，缺少约束或类型不符`;
+      throw Object.assign(new Error(message), { code, version: mig.version, table, column });
+    }
+  }
+}
+
 export function loadMigrations(kind: DbKind): MigrationFile[] {
   const cached = migrationFileCache.get(kind);
   if (cached) return cached;
@@ -137,19 +301,12 @@ export function clearMigrationFileCache(kind?: DbKind): void {
   migrationFileCache.delete(kind);
 }
 
-function tableExists(db: SqlDatabase, tableName: string): boolean {
-  const row = db
-    .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name=?")
-    .get(tableName);
-  return row !== undefined;
-}
-
 function readExistingMigrations(
   db: SqlDatabase,
   table: string,
 ): Map<number, { readonly name: string; readonly checksum: string }> {
   const existing = new Map<number, { readonly name: string; readonly checksum: string }>();
-  if (tableExists(db, table)) {
+  if (tableExists(db, table, "strict")) {
     const rows = db.prepare(`SELECT version, name, checksum FROM ${table} ORDER BY version ASC`).all();
     for (const r of rows) {
       existing.set(Number(r.version), { name: String(r.name), checksum: String(r.checksum) });
@@ -201,7 +358,7 @@ function readForeignKeyViolations(db: SqlDatabase): MigrationForeignKeyViolation
 export function hasPendingMigrations(db: SqlDatabase, kind: DbKind): boolean {
   const table = MIGRATION_TABLE[kind];
   const migrations = loadMigrations(kind);
-  if (!tableExists(db, table)) return migrations.length > 0;
+  if (!tableExists(db, table, "strict")) return migrations.length > 0;
   const existing = readExistingMigrations(db, table);
   const isLegacyCorpusBaseline = detectLegacyCorpusBaseline(kind, existing);
 
@@ -253,7 +410,7 @@ export function ensureMigrations(db: SqlDatabase, kind: DbKind): {
       continue;
     }
     const applyInTx = (): void => {
-      db.exec(mig.sql);
+      execMigrationBody(db, mig);
       if (hasDisableForeignKeysDirective(mig.sql)) {
         const violations = readForeignKeyViolations(db);
         if (violations.length > 0) {
@@ -315,7 +472,7 @@ export function verifyMigrations(
   const foreignKeys = readPragmaInt(db, "foreign_keys") === 1;
   const userVersion = readPragmaInt(db, "user_version");
 
-  if (!tableExists(db, table)) {
+  if (!tableExists(db, table, "strict")) {
     return {
       db: kind,
       ok: false,

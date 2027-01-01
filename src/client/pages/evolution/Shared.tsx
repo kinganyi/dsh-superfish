@@ -3,54 +3,30 @@ import type { DecisionProposalDto } from "../../api.ts";
 import { Badge } from "../../components/Primitives.tsx";
 import { ChevronRightIcon } from "../../components/Icons.tsx";
 
-const ANALYSIS_GROUP_LABELS: Readonly<Record<string, string>> = {
-  vault_analysis: "知识库分析",
-  corpus_triage: "对话初筛",
-  corpus_distill: "对话深度提炼",
-  memory_consolidate: "记忆与职能整理",
-};
+import {
+  EVOLUTION_ANALYSIS_GROUP_ZH,
+  EVOLUTION_ANALYSIS_PHASE_ZH,
+  EVOLUTION_PARK_REASON_ZH,
+  RISK_META,
+} from "../../i18n-labels.ts";
 
 export function analysisGroupLabel(kind: string): string {
-  return ANALYSIS_GROUP_LABELS[kind] ?? "分析任务";
+  return Object.hasOwn(EVOLUTION_ANALYSIS_GROUP_ZH, kind) ? EVOLUTION_ANALYSIS_GROUP_ZH[kind]! : "分析任务";
 }
 
 export function riskTierLabel(tier: string): string {
-  if (tier === "low") return "低风险";
-  if (tier === "medium") return "中风险";
-  if (tier === "high") return "高风险";
-  return "待评估";
+  return RISK_META[tier]?.label ?? "待评估";
 }
-
-const ANALYSIS_PHASE_LABELS: Readonly<Record<string, string>> = {
-  queued: "已排队",
-  running_llm: "模型分析中",
-  reporting: "汇总中",
-  done: "已完成",
-  failed: "执行失败",
-  aborted: "已中止",
-};
 
 export function analysisPhaseLabel(phase: string): string {
-  return ANALYSIS_PHASE_LABELS[phase] ?? "处理中";
+  return Object.hasOwn(EVOLUTION_ANALYSIS_PHASE_ZH, phase) ? EVOLUTION_ANALYSIS_PHASE_ZH[phase]! : "处理中";
 }
-
-const PARK_REASON_LABELS: Readonly<Record<string, string>> = {
-  llm_service_unavailable: "模型服务暂不可用",
-  llm_route_unavailable: "暂无可用的模型",
-  budget_exhausted: "后台任务已满，稍后继续",
-  llm_timeout: "模型响应超时，稍后继续",
-  timeout: "任务超时，稍后继续",
-  rate_limited: "请求较多，稍后继续",
-  worker_disposed: "后台任务已停止",
-  no_model_configured: "未配置可用模型",
-  stream_error: "模型响应中断",
-};
 
 export function parkReasonLabel(reason: string | null | undefined): string {
   if (!reason) return "";
   const trimmed = reason.trim();
-  if (trimmed in PARK_REASON_LABELS) return PARK_REASON_LABELS[trimmed]!;
-  for (const [key, label] of Object.entries(PARK_REASON_LABELS)) {
+  if (Object.hasOwn(EVOLUTION_PARK_REASON_ZH, trimmed)) return EVOLUTION_PARK_REASON_ZH[trimmed]!;
+  for (const [key, label] of Object.entries(EVOLUTION_PARK_REASON_ZH)) {
     if (trimmed.startsWith(`${key}:`)) return label;
   }
   return "任务已暂停，稍后继续";

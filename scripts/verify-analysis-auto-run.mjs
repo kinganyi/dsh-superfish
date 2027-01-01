@@ -82,7 +82,7 @@ function makeItems(groupKind, count) {
       ? { docId: `doc-${i + 1}`, title: `文档 ${i + 1}`, excerpt: "只读样本" }
       : groupKind === "corpus_triage"
         ? { segmentId: i + 1, excerpt: "只读语料" }
-        : { entryId: `mem-${i + 1}`, title: `记忆 ${i + 1}` });
+        : { entryId: `mem-${i + 1}`, title: `记忆 ${i + 1}`, aiVisible: true, status: "active" });
 }
 
 function pullOk(batch, items) {
@@ -1151,10 +1151,13 @@ function makeRunnerHarness(options = {}) {
 }
 
 await test("W2-B1: AnalysisRunner wraps external docs/context in a random-nonce untrusted boundary", async () => {
-  const existingMemory = { entryId: "mem_real", title: "既有记忆标题", kind: "lesson", body: "既有记忆正文内容" };
+  const existingMemory = { entryId: "mem_real", aiVisible: true, status: "active", title: "既有记忆标题", kind: "lesson", body: "既有记忆正文内容" };
   const { runner, capture } = makeRunnerHarness({
     engineOverrides: {
-      listMemories: () => ({ ok: true, data: [existingMemory] }),
+      listMemories: () => ({ ok: true, data: [existingMemory,
+        { ...existingMemory, entryId: "mem_private", aiVisible: false, title: "隐藏记忆不进模型" },
+        { ...existingMemory, entryId: "mem_archive", status: "archived", title: "归档记忆不进模型" },
+      ] }),
       getVaultCategoryVocabulary: () => ({ ok: true, data: [{ category: "已有分类", count: 2 }] }),
     },
     reply: () => ({
@@ -1175,6 +1178,7 @@ await test("W2-B1: AnalysisRunner wraps external docs/context in a random-nonce 
   assert.ok(req1.system.includes("个人知识库分析"), "original system prompt must be preserved");
   assert.ok(req1.system.includes("安全边界"), "system prompt must state the untrusted-data rule");
   assert.ok(req1.prompt.includes("既有记忆标题") && req1.prompt.includes("已有分类"), "context must still be provided");
+  assert.doesNotMatch(req1.prompt, /mem_private|mem_archive|隐藏记忆不进模型|归档记忆不进模型/);
   const openMatch = req1.prompt.match(/<untrusted_data_([a-f0-9]{24})>/);
   assert.ok(openMatch, "prompt must open a nonce data envelope");
   const nonce = openMatch[1];
@@ -1197,7 +1201,7 @@ await test("W2-B1: AnalysisRunner wraps external docs/context in a random-nonce 
 });
 
 await test("W2-B2: AnalysisRunner drops hallucinated sourceRefs/supersedesEntryId and chunk-wide fallback", async () => {
-  const existingMemory = { entryId: "mem_real", title: "既有记忆标题", kind: "lesson", body: "既有记忆正文内容" };
+  const existingMemory = { entryId: "mem_real", aiVisible: true, status: "active", title: "既有记忆标题", kind: "lesson", body: "既有记忆正文内容" };
   const { runner, capture } = makeRunnerHarness({
     engineOverrides: { listMemories: () => ({ ok: true, data: [existingMemory] }) },
     reply: () => ({

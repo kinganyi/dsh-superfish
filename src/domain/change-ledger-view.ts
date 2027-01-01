@@ -11,6 +11,7 @@
  * `openIntent` is carried only as an inert whitelisted value for callers that may need it later;
  * the Home attention center never activates, navigates to or executes it.
  */
+import { truncateCodePointsWithEllipsis } from "./text-codepoint.ts";
 
 export const COMPANION_CHANGE_VIEW_SOURCES = Object.freeze([
   "memory_suggestion",
@@ -92,13 +93,6 @@ function cleanDisplayText(value: string): string {
   return wellFormed.replace(UNSAFE_DISPLAY_CHARS, " ").replace(/\s+/g, " ").trim();
 }
 
-/** Cap by Unicode code points; truncation appends one ellipsis and never splits a pair. */
-function truncateCodePoints(value: string, maxChars: number): string {
-  const chars = Array.from(value);
-  if (chars.length <= maxChars) return value;
-  return `${chars.slice(0, Math.max(0, maxChars - 1)).join("")}…`;
-}
-
 function normalizeIsoTime(value: unknown): string | undefined {
   if (typeof value !== "string" || value.trim().length === 0) return undefined;
   const ms = Date.parse(value);
@@ -168,14 +162,14 @@ function normalizeOneChange(raw: unknown): CompanionChangeView | undefined {
 
   const rawTitle = readField(raw, "title");
   if (typeof rawTitle !== "string") return undefined;
-  const title = truncateCodePoints(cleanDisplayText(rawTitle), COMPANION_CHANGE_VIEW_TITLE_MAX_CHARS);
+  const title = truncateCodePointsWithEllipsis(cleanDisplayText(rawTitle), COMPANION_CHANGE_VIEW_TITLE_MAX_CHARS);
   if (title.length === 0) return undefined;
 
   let summary: string | undefined;
   const rawSummary = readField(raw, "summary");
   if (rawSummary !== undefined && rawSummary !== null) {
     if (typeof rawSummary !== "string") return undefined;
-    const cleaned = truncateCodePoints(
+    const cleaned = truncateCodePointsWithEllipsis(
       cleanDisplayText(rawSummary),
       COMPANION_CHANGE_VIEW_SUMMARY_MAX_CHARS,
     );

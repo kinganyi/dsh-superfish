@@ -1,10 +1,13 @@
 import { BusyLabel } from "../../components/BusyLabel.tsx";
+import { SfLoading } from "../../components/SfLoading.tsx";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { fetchSuperfish, type DecisionProposalDto, type EvolutionInboxDto, type EvolutionSignalsPageDto, type HumanSignalDto } from "../../api.ts";
-import { Badge, ErrorBanner, SfGlassModal } from "../../components/Primitives.tsx";
+import { Badge, ErrorBanner } from "../../components/Primitives.tsx";
+import { SfDialog } from "../../components/ui/SfDialog.tsx";
 import { MEMORY_KIND_LONG_ZH, RISK_META, SIGNAL_KIND_LABELS, labelScopeShort } from "../../i18n-labels.ts";
 import { formatIso } from "../../utils/format.ts";
 import { Evidence, Glyph, QuietWater, riskTierLabel, type GlyphName } from "./Shared.tsx";
+import { EVOLUTION_SF_BRIDGE_VARS } from "./styles.ts";
 import {
   SIGNALS_FILTER_DRAIN_MAX_PAGES,
   SIGNALS_PAGE_LIMIT,
@@ -47,8 +50,9 @@ export function Composer(props: {
   onSubmit: () => void;
 }): ReactNode {
   return (
-    <SfGlassModal open={props.open} title="新建经验" width={600}
-      subtitle="提交后将自动检查，通过后需你确认。"
+    <SfDialog layoutKind="editor" open={props.open} title="新建经验" width={600}
+      description="提交后将自动检查，通过后需你确认。"
+      panelStyle={EVOLUTION_SF_BRIDGE_VARS}
       onClose={() => { if (!props.busy) props.onClose(); }}
       footer={
         <div className="ev-row">
@@ -84,7 +88,7 @@ export function Composer(props: {
           placeholder="写清适用场景、判断依据与边界。" />
         {props.error}
       </div>
-    </SfGlassModal>
+    </SfDialog>
   );
 }
 
@@ -193,6 +197,7 @@ function mergeSignals(
 }
 
 export function Signals(props: {
+  bookmark?: string;
   inbox: EvolutionInboxDto;
   /** Bumped by EvolutionPage after every mutation/manual refresh; reloads the paged view. */
   refreshSeq?: number;
@@ -394,6 +399,17 @@ export function Signals(props: {
     setMode("recent");
   };
 
+  const bookmarkRef = useRef<HTMLLIElement>(null);
+  useEffect(() => {
+    if (!props.bookmark || !active) return;
+    const entry = bookmarkRef.current;
+    if (!entry) return;
+    const details = entry.querySelector("details");
+    if (details) details.open = true;
+    // Let the host place initial focus inside the dialog before positioning the log.
+    const frame = requestAnimationFrame(() => entry.scrollIntoView?.({block: "center"}));
+    return () => cancelAnimationFrame(frame);
+  }, [props.bookmark, active]);
   const recent = inbox.recentSignals ?? [];
   const baseList = mode === "all" ? items : recent;
   const sources = collectSignalFilterKinds(baseList);
@@ -408,7 +424,7 @@ export function Signals(props: {
         <span className="ev-muted">
           共 {displayTotal} 条 · 有效案例 {inbox.metrics.activeCases} 条
           {mode === "all" && items.length > 0 ? ` · 已加载 ${items.length} 条` : ""}
-          {mode === "all" && current !== "all" && drainingAll ? " · 正在加载其余记录…" : ""}
+          {mode === "all" && current !== "all" && drainingAll ? <>{" · "}<SfLoading variant="compact" label="正在加载其余记录…"/></> : ""}
           {mode === "all" && current !== "all" && !drainingAll && hasMore && drainStopped
             ? " · 还有未加载的记录"
             : ""}
@@ -441,22 +457,23 @@ export function Signals(props: {
       )}
       {mode === "all" && loading ? (
         <div className="ev-loading" role="status">
-          <Glyph name="signals" size={22} />正在读取反馈记录…
+          <SfLoading variant="block" label="正在读取反馈记录…"/>
         </div>
       ) : mode === "all" && drainingAll && signals.length === 0 ? (
         <div className="ev-loading" role="status">
-          <Glyph name="signals" size={22} />正在加载全部 {displayTotal} 条记录（已加载 {items.length} 条）…
+          <SfLoading variant="block" label={`正在加载全部 ${displayTotal} 条记录（已加载 ${items.length} 条）…`}/>
         </div>
       ) : signals.length ? (
         <>
         {mode === "all" && drainingAll && (
           <div className="ev-loading" role="status">
-            <Glyph name="signals" size={22} />正在加载其余记录（已加载 {items.length} / 共 {displayTotal} 条）…
+            <SfLoading variant="inline" label={`正在加载其余记录（已加载 ${items.length} / 共 ${displayTotal} 条）…`}/>
           </div>
         )}
         <ol className="ev-log">
           {signals.map(signal => (
-            <li key={signal.signalId}>
+            <li key={signal.signalId} ref={props.bookmark === signal.signalId ? bookmarkRef : undefined}
+              aria-current={props.bookmark === signal.signalId ? "true" : undefined}>
               <time dateTime={signal.createdAt} title={formatIso(signal.createdAt, "datetime")}>
                 {formatIso(signal.createdAt, "short")}
               </time>

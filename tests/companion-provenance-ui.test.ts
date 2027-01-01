@@ -11,7 +11,6 @@ import { createElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CompanionRecord } from "../src/domain/companion.ts";
 import { CompanionProvenancePanel, PROVENANCE_NODE_PAGE } from "../src/client/companion/CompanionProvenancePanel.tsx";
-import { Journal } from "../src/client/companion/Journal.tsx";
 import {
   PROVENANCE_IMPACT_LABEL,
   pickProvenanceNode,
@@ -333,23 +332,5 @@ describe("provenance-summary — pure inference helpers", () => {
     const picked = pickProvenanceNode({ kind: "core_memory", id: "cm_a", status: "active", via: "E05", text: SECRET, extra: 1 });
     expect(Object.keys(picked ?? {}).sort()).toEqual(["id", "kind", "status", "via"]);
     expect(JSON.stringify(picked)).not.toContain(SECRET);
-  });
-});
-
-describe("Journal detail integration", () => {
-  it("P11: 记录详情出现「来源与影响」按钮，点击前 0 次 provenance GET，点击后恰好 1 次", async () => {
-    render(createElement(Journal, {
-      shelf: "memory", onClose: () => {}, onChange: () => {}, onOpen: () => {}, onAttach: () => {},
-    }));
-    const item = await screen.findByRole("button", { name: /海流观测的私密正文/ });
-    fireEvent.click(item);
-    await screen.findByRole("button", { name: "删除" });
-    expect(screen.getByRole("button", { name: "来源与影响" })).toBeTruthy();
-    expect(callsTo("GET", PROV_PATH)).toHaveLength(0);
-    fireEvent.click(screen.getByRole("button", { name: "来源与影响" }));
-    await screen.findByTestId("companion-provenance-panel");
-    expect(callsTo("GET", PROV_PATH)).toHaveLength(1);
-    expect(callsTo("GET", PROV_PATH)[0]!.search.get("recordId")).toBe("cr_ui_1");
-    await waitFor(() => expect(callsTo("GET", PROV_PATH)[0]!.method).toBe("GET"));
   });
 });

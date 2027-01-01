@@ -3,7 +3,7 @@
  * 「工具能力」页「SuperFish 运行配置」区 (jsdom): mounts the real section / CapabilityCenter and
  * fakes only globalThis.fetch so the real client, URLs and JSON bodies are exercised.
  */
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { createElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
@@ -161,6 +161,69 @@ async function loaded(): Promise<void> {
   await waitFor(() => expect(screen.getByTestId("runtime-config-state").textContent).not.toBe("正在读取…"));
 }
 
+// Formal mount chain: CapabilityCenter (non-embedded) hosts both config sections inside SfDialog
+// (CapabilityCenter.tsx:713-770) with onNotice wired to the center's single Feedback card; SfDialog
+// itself supplies the inner FeedbackLayer (SfDialog.tsx:539) inside the dialog DOM. Section errors
+// still render the section's own <Feedback tone="danger"> into that same dialog-owned layer.
+async function renderCenter(): Promise<HTMLElement> {
+  render(createElement(CapabilityCenter, { onClose: () => {} }));
+  const dialog = await screen.findByRole("dialog", { name: "工具能力" });
+  await within(dialog).findByTestId("runtime-config-section");
+  return dialog;
+}
+
+function blockedAncestor(node: HTMLElement): string | null {
+  for (let cur: Element | null = node; cur && cur !== document.documentElement; cur = cur.parentElement) {
+    if (cur.hasAttribute("inert")) return `[inert] on <${cur.tagName.toLowerCase()}>`;
+    if (cur.getAttribute("aria-hidden") === "true") return `[aria-hidden=true] on <${cur.tagName.toLowerCase()}>`;
+    if (cur.hasAttribute("hidden")) return `[hidden] on <${cur.tagName.toLowerCase()}>`;
+    if (cur instanceof HTMLElement && (cur.style.display === "none" || cur.style.visibility === "hidden")) {
+      return `inline hidden style on <${cur.tagName.toLowerCase()}>`;
+    }
+  }
+  return null;
+}
+
+function feedbackCards(): HTMLElement[] {
+  return Array.from(document.querySelectorAll<HTMLElement>(".sf-feedback-stack .sf-feedback"));
+}
+
+async function findFloatingCard(text: string, tone: "ok" | "danger"): Promise<HTMLElement> {
+  let found: HTMLElement | undefined;
+  await waitFor(() => {
+    found = feedbackCards().find((card) =>
+      card.getAttribute("data-tone") === tone && (card.textContent ?? "").includes(text));
+    expect(found, `floating ${tone} feedback card containing「${text}」`).toBeTruthy();
+  });
+  expect(blockedAncestor(found!)).toBeNull();
+  return found!;
+}
+
+function assertDialogCardReachable(dialog: HTMLElement, card: HTMLElement): void {
+  expect(document.body.getAttribute("data-sf-modal-open")).toBe("true");
+  const portalRoot = card.closest("[data-sf-portal-root]");
+  expect(portalRoot).toBeTruthy();
+  const backgroundLocked = Array.from(document.body.children).some(
+    (el) => el !== portalRoot && el.hasAttribute("inert") && el.getAttribute("aria-hidden") === "true",
+  );
+  expect(backgroundLocked, "modal background must remain inert + aria-hidden").toBe(true);
+  expect(dialog.contains(card)).toBe(true);
+  const stack = card.closest(".sf-feedback-stack");
+  expect(stack).toBeTruthy();
+  expect(stack!.closest('[role="dialog"]')).toBe(dialog);
+  expect(blockedAncestor(card)).toBeNull();
+}
+
+function assertDialogControlReachable(dialog: HTMLElement, control: HTMLButtonElement): void {
+  expect(dialog.contains(control)).toBe(true);
+  expect(blockedAncestor(control)).toBeNull();
+  expect(control.tagName).toBe("BUTTON");
+  expect(control.disabled).toBe(false);
+  expect(control.tabIndex).toBeGreaterThanOrEqual(0);
+  control.focus();
+  expect(document.activeElement).toBe(control);
+}
+
 beforeEach(() => {
   installFetch();
   window.requestAnimationFrame = ((cb: FrameRequestCallback) => { cb(0); return 1; }) as typeof window.requestAnimationFrame;
@@ -273,13 +336,13 @@ describe("SuperFish 运行配置区 — 二次确认与保存", () => {
       { reloadRequired: true, enabled: true, attempt: true, toolLoopEnabled: true },
       { inputWindowTokens: 8192, stream: true, windowSource: "ui:confirmed-window" },
     ));
-    renderSection();
+    const dialog = await renderCenter();
     await loaded();
     setValue("runtime-config-input-window", "8192");
     fireEvent.click(input("runtime-config-stream"));
     setValue("runtime-config-window-source", "  ui:confirmed-window  ");
     fireEvent.click(screen.getByTestId("runtime-config-save"));
-    fireEvent.click(screen.getByRole("button", { name: "确认保存运行配置" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "确认保存运行配置" }));
     await waitFor(() => expect(posts()).toHaveLength(1));
     expect(posts()[0]!.body).toEqual({
       enabled: true,
@@ -294,20 +357,24 @@ describe("SuperFish 运行配置区 — 二次确认与保存", () => {
       },
       confirm: true,
     });
-    await waitFor(() => expect(screen.getByTestId("runtime-config-notice").textContent).toContain("已保存"));
+    const card = await findFloatingCard("SuperFish 运行配置已保存", "ok");
+    expect(card.querySelector('[role="status"]')?.textContent).toContain("已保存");
+    assertDialogCardReachable(dialog, card);
+    expect(document.querySelector('[data-testid="runtime-config-notice"]')).toBeNull();
     expect(screen.getByTestId("runtime-config-reload").textContent).toContain("重新加载 SuperFish 宿主后生效");
     expect(input("runtime-config-input-window").value).toBe("8192");
     expect(screen.getByTestId("runtime-config-state").textContent).toBe("已启用");
+    expect(posts()).toHaveLength(1);
   });
 
   it("RUI08: enabling a disabled config shows the enable-specific confirmation naming Companion V2, then POSTs enabled:true + confirm:true", async () => {
     env.get = () => okReply(makeSnap({ state: "disabled", enabled: false, attempt: false, toolLoopEnabled: false }));
     env.post = () => okReply(makeSnap({ enabled: true, reloadRequired: true }));
-    renderSection();
+    const dialog = await renderCenter();
     await loaded();
     fireEvent.click(input("runtime-config-enabled"));
     fireEvent.click(screen.getByTestId("runtime-config-save"));
-    const group = screen.getByRole("group", { name: "确认保存 SuperFish 运行配置" });
+    const group = within(dialog).getByRole("group", { name: "确认保存 SuperFish 运行配置" });
     expect(group.textContent).toContain(RUNTIME_CONFIG_ENABLE_CONFIRM_TEXT);
     expect(group.textContent).toContain("启用 Companion V2");
     expect(posts()).toHaveLength(0);
@@ -315,37 +382,62 @@ describe("SuperFish 运行配置区 — 二次确认与保存", () => {
     await waitFor(() => expect(posts()).toHaveLength(1));
     expect(posts()[0]!.body).toMatchObject({ enabled: true, confirm: true, attempt: false });
     await waitFor(() => expect(screen.getByTestId("runtime-config-state").textContent).toBe("已启用"));
-    expect(screen.getByTestId("runtime-config-notice").textContent).toContain("重新加载 SuperFish 宿主后生效");
+    const card = await findFloatingCard("SuperFish 运行配置已保存", "ok");
+    expect(card.textContent).toContain("重新加载 SuperFish 宿主后生效");
+    expect(card.querySelector('[role="status"]')).toBeTruthy();
+    assertDialogCardReachable(dialog, card);
+    expect(document.querySelector('[data-testid="runtime-config-notice"]')).toBeNull();
+    expect(screen.getByTestId("runtime-config-reload").textContent).toContain("重新加载 SuperFish 宿主后生效");
   });
 
   it("RUI09: a failed POST shows fixed safe error copy (never the raw server message) and keeps the saved state", async () => {
     env.post = () => failReply(409, "RUNTIME_CONFIG_UNAVAILABLE", "<script>window.__runtimePwned=1</script>");
-    renderSection();
+    const dialog = await renderCenter();
     await loaded();
     setValue("runtime-config-output-reserve", "256");
     fireEvent.click(screen.getByTestId("runtime-config-save"));
-    fireEvent.click(screen.getByRole("button", { name: "确认保存运行配置" }));
-    await waitFor(() => expect(screen.getByTestId("runtime-config-error").textContent).toContain("fail-closed"));
-    expect(screen.getByTestId("runtime-config-error").textContent).not.toContain("__runtimePwned");
-    expect(screen.getByTestId("runtime-config-error").textContent).not.toContain("raw-provider-error-secret");
-    expect(screen.getByTestId("runtime-config-state").textContent).toBe("已启用");
-    expect(input("runtime-config-output-reserve").value).toBe("256");
+    fireEvent.click(within(dialog).getByRole("button", { name: "确认保存运行配置" }));
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const card = await findFloatingCard("fail-closed", "danger");
+      expect(card.querySelector('[role="alert"]')?.textContent).toContain("fail-closed");
+      expect(card.textContent).not.toContain("__runtimePwned");
+      expect(card.textContent).not.toContain("raw-provider-error-secret");
+      expect(card.querySelector("script")).toBeNull();
+      assertDialogCardReachable(dialog, card);
+      expect(screen.queryByTestId("runtime-config-error")).toBeNull();
+      expect(screen.getByTestId("runtime-config-state").textContent).toBe("已启用");
+      expect(input("runtime-config-output-reserve").value).toBe("256");
+      await act(async () => { await vi.advanceTimersByTimeAsync(12_100); });
+      expect(card.isConnected).toBe(true);
+      expect(posts()).toHaveLength(1);
+      const closeBtn = within(card).getByRole("button", { name: "关闭提示" }) as HTMLButtonElement;
+      assertDialogControlReachable(dialog, closeBtn);
+      fireEvent.click(closeBtn);
+      expect(card.isConnected).toBe(false);
+      expect(posts()).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("RUI10: double-clicking the confirm button while busy sends at most one POST", async () => {
     let release: ((value: FakeResult) => void) | null = null;
     env.post = () => new Promise<FakeResult>((resolve) => { release = resolve; });
-    renderSection();
+    const dialog = await renderCenter();
     await loaded();
     setValue("runtime-config-output-reserve", "256");
     fireEvent.click(screen.getByTestId("runtime-config-save"));
-    const confirm = screen.getByRole("button", { name: "确认保存运行配置" });
+    const confirm = within(dialog).getByRole("button", { name: "确认保存运行配置" });
     fireEvent.click(confirm);
     fireEvent.click(confirm);
     await waitFor(() => expect(release).not.toBeNull());
     expect(posts()).toHaveLength(1);
+    expect(document.querySelector('.sf-feedback[data-tone="ok"]')).toBeNull();
     release!(okReply(makeSnap({ enabled: true, reloadRequired: true })));
-    await waitFor(() => expect(screen.getByTestId("runtime-config-notice").textContent).toContain("已保存"));
+    const card = await findFloatingCard("SuperFish 运行配置已保存", "ok");
+    expect(card.querySelector('[role="status"]')?.textContent).toContain("已保存");
+    assertDialogCardReachable(dialog, card);
     expect(posts()).toHaveLength(1);
   });
 
@@ -393,11 +485,19 @@ describe("SuperFish 运行配置区 — 二次确认与保存", () => {
       attempts += 1;
       return attempts === 1 ? failReply(500, "RUNTIME_CONFIG_WRITE_FAILED") : okReply(DEFAULT_SNAPSHOT);
     };
-    renderSection();
-    await waitFor(() => expect(screen.getByTestId("runtime-config-error").textContent).toContain("运行配置没有保存"));
-    fireEvent.click(screen.getByRole("button", { name: "重试读取运行配置" }));
+    const dialog = await renderCenter();
+    const card = await findFloatingCard("运行配置没有保存", "danger");
+    expect(card.getAttribute("data-tone")).toBe("danger");
+    expect(card.querySelector('[role="alert"]')?.textContent).toContain("运行配置没有保存");
+    assertDialogCardReachable(dialog, card);
+    expect(screen.queryByTestId("runtime-config-error")).toBeNull();
+    expect(runtimeGets()).toHaveLength(1);
+    const retryBtn = within(dialog).getByRole("button", { name: "重试读取运行配置" }) as HTMLButtonElement;
+    assertDialogControlReachable(dialog, retryBtn);
+    fireEvent.click(retryBtn);
     await waitFor(() => expect(screen.getByTestId("runtime-config-state").textContent).toBe("已启用"));
     expect(runtimeGets()).toHaveLength(2);
+    await waitFor(() => expect(document.querySelectorAll('.sf-feedback[data-tone="danger"]')).toHaveLength(0));
     expect(screen.queryByTestId("runtime-config-error")).toBeNull();
   });
 

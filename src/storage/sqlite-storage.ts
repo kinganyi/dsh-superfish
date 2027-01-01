@@ -6,15 +6,8 @@
 import { existsSync, mkdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { formatCorpusPointer } from "../domain/corpus-v3.ts";
-import {
-  canonicalJson,
-  computeEventHash,
-  EVENT_SCHEMA,
-  GENESIS_HASH,
-  type StoredEventRow,
-} from "../domain/events-hashchain.ts";
-import { redactSecrets } from "../domain/governance-kernel.ts";
-import { nextId, nowIso } from "../domain/ids.ts";
+import type { StoredEventRow } from "../domain/events-hashchain.ts";
+import { nowIso } from "../domain/ids.ts";
 import type { ProjectDetailView } from "../domain/projects.ts";
 import type { FederatedSearchHit } from "../domain/search-provenance.ts";
 import type { ManagedStorageKind } from "../domain/storage-location.ts";
@@ -56,7 +49,8 @@ import {
   wrapMutationTrackingDatabase,
   type SqlDatabase,
 } from "./sqlite-engine.ts";
-import { parseJsonSafe } from "./store-helpers.ts";
+import { appendChainedEventRow, insertAuditRow } from "./ledger-writers.ts";
+import { loadAnalystSessionIds, parseJsonSafe } from "./store-helpers.ts";
 import { ToolCarrierStore } from "./tool-carrier-store.ts";
 import {
   loadStorageLocations,
@@ -595,66 +589,8 @@ export class SqliteStorage {
     if (!params.refs || params.refs.length === 0) {
       throw new Error("appendEvent: refs must contain at least 1 reference");
     }
-    const appended = inImmediateTx(this.controlDb, () => {
-      const last = this.controlDb
-        .prepare("SELECT hash FROM sf_events ORDER BY seq DESC LIMIT 1")
-        .get();
-      const prevHash = last ? String(last.hash) : GENESIS_HASH;
-      const eventId = nextId("event");
-      const ts = nowIso();
-      const sanitizedPayload = redactSecrets(params.payload);
-      const sanitizedTrace = redactSecrets({ trace_id: params.traceId });
-      const sanitizedRefs = redactSecrets(params.refs);
-
-      const payloadJson = canonicalJson(sanitizedPayload);
-      const traceJson = canonicalJson(sanitizedTrace);
-      const refsJson = canonicalJson(sanitizedRefs);
-      const actorJson = canonicalJson(params.actor);
-      const subjectJson = canonicalJson(params.subject);
-
-      const hash = computeEventHash({
-        event_id: eventId,
-        ts,
-        type: params.type,
-        actor: JSON.parse(actorJson),
-        subject: JSON.parse(subjectJson),
-        payload: JSON.parse(payloadJson),
-        cause_event_id: params.causeEventId ?? null,
-        refs: JSON.parse(refsJson),
-        schema: EVENT_SCHEMA,
-        trace: JSON.parse(traceJson),
-        prev_hash: prevHash,
-      });
-
-      const res = this.controlDb
-        .prepare(
-          `INSERT INTO sf_events (event_id, ts, type, payload, cause_event_id, refs, schema, trace, prev_hash, hash, actor, subject)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        )
-        .run(
-          eventId,
-          ts,
-          params.type,
-          payloadJson,
-          params.causeEventId ?? null,
-          refsJson,
-          EVENT_SCHEMA,
-          traceJson,
-          prevHash,
-          hash,
-          actorJson,
-          subjectJson,
-        );
-
-      const seq = Number(res.lastInsertRowid);
-      const refStmt = this.controlDb.prepare(
-        "INSERT OR IGNORE INTO sf_event_refs (event_seq, ref_kind, ref_id) VALUES (?, ?, ?)",
-      );
-      for (const ref of sanitizedRefs) {
-        refStmt.run(seq, ref.kind, ref.id);
-      }
-      return { seq, eventId, hash };
-    });
+    const appended = inImmediateTx(this.controlDb, () =>
+      appendChainedEventRow(this.controlDb, params, { redact: true }));
     for (const listener of this.eventAppendedListeners) {
       try {
         listener({ seq: appended.seq, eventId: appended.eventId, type: params.type });
@@ -666,32 +602,7 @@ export class SqliteStorage {
   }
 
   appendAudit(params: AppendAuditParams): { readonly auditId: string } {
-    const auditId = nextId("audit");
-    const recordedBy = params.recordedBy && params.recordedBy.trim().length > 0 ? params.recordedBy.trim() : "dsh-superfish";
-    this.controlDb
-      .prepare(
-        `INSERT INTO sf_audit
-         (audit_id, ts, actor_kind, actor_id, action, target_kind, target_id, decision, reason, trace_id, event_id,
-          on_behalf_of, recorded_by, delegation_ref)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        auditId,
-        nowIso(),
-        params.actorKind,
-        params.actorId,
-        params.action,
-        params.targetKind,
-        params.targetId,
-        params.decision,
-        params.reason,
-        params.traceId,
-        params.eventId ?? null,
-        params.onBehalfOf ?? null,
-        recordedBy,
-        params.delegationRef ?? null,
-      );
-    return { auditId };
+    return insertAuditRow(this.controlDb, { ...params, recordedBy: params.recordedBy?.trim() || "dsh-superfish" });
   }
 
   getSetting(key: string): Record<string, unknown> | null {
@@ -878,17 +789,12 @@ export class SqliteStorage {
     const cached = this.analystKeyCache;
     if (cached && cached.key === cacheKey) return cached.keys;
 
-    const keys = new Set<string>();
+    let keys: Set<string>;
     try {
-      const rows = this.controlDb
-        .prepare("SELECT session_id, session_uid FROM sf_sessions WHERE is_analyst = 1")
-        .all();
-      for (const row of rows) {
-        if (row.session_id !== null && row.session_id !== undefined) keys.add(String(row.session_id));
-        if (row.session_uid !== null && row.session_uid !== undefined) keys.add(String(row.session_uid));
-      }
+      keys = loadAnalystSessionIds(this.controlDb, { includeSessionUids: true });
     } catch {
-      // ignore: legacy control schema without is_analyst
+      // Legacy control schema without is_analyst. Still consult the corpus.
+      keys = new Set<string>();
     }
     try {
       const rows = this._corpusDb
@@ -1074,7 +980,10 @@ const SAME_NAME_FORWARDS = {
     "updateBotVersion", "renameBot", "freezeBotAvoid",
     "setFlagshipBot", "acquireBotWriter", "transferBotWriter",
     "takeoverBotWriter", "releaseBotWriter", "mountBotFunction",
-    "unmountBotFunction", "listFunctions", "getFunctionDetail",
+    "unmountBotFunction", "mountBotFunctionForNativePreset", "retireBot", "reactivateBot",
+    "replaceFunctionForNativePreset", "beginPersonaWritesTracking", "takePersonaWritesTracking",
+    "deleteFunctionsForNativePreset",
+    "cleanupOrphanedPersonaWrites", "listFunctions", "getFunctionDetail",
     "listPublishedFunctionsDetailed", "createFunction", "importFunctionPackage",
     "getFunctionRevision", "findFunctionsReferencingMemory", "createFunctionRevisionDraft",
     "updateFunctionRevisionDraft", "submitFunctionRevisionProposal", "publishFunctionRevision",
@@ -1102,7 +1011,7 @@ const SAME_NAME_FORWARDS = {
     "searchFederated", "resolveProvenance2Hop", "listVaultDocs",
     "getVaultDocDetail", "setVaultDocAiVisible", "listVaultBrokenLinks",
     "ingestVaultBatch", "listVaultImportBatches", "rollbackVaultImportBatch",
-    "createVaultDoc", "updateVaultDocContent", "trashVaultDoc",
+    "createVaultDoc", "updateVaultDocContent", "moveVaultDoc", "trashVaultDoc",
     "listVaultTrash", "restoreVaultTrash", "purgeVaultTrash",
     "listVaultTags", "backfillVaultTags", "linkMemories",
     "buildMemoryLinksBatch", "getDualBrainGraph", "assembleInjectContext",

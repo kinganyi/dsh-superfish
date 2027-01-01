@@ -7,49 +7,36 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   PLUGIN_DIR,
+  resolveCompilerOverlay,
   resolveReactTypePaths,
   resolveTsc,
   resolveTypeRoots,
 } from "./toolchain.mjs";
 
 const tsc = resolveTsc();
-const typeRoots = resolveTypeRoots();
-if (!tsc || typeRoots.length === 0) {
+const overlay = resolveCompilerOverlay({
+  typeRoots: resolveTypeRoots(),
+  reactTypes: resolveReactTypePaths(),
+});
+if (!tsc || !overlay.ok) {
+  const issue = overlay.issues[0];
   console.error(
     JSON.stringify({
       status: "FAIL",
-      reason: !tsc ? "typescript_not_found" : "type_roots_not_found",
+      reason: !tsc ? "typescript_not_found" : issue.code,
       note: "Cannot verify types without tsc and @types (unknown is NOT pass).",
+      ...(issue ? { detail: issue.message } : {}),
     }),
   );
   process.exit(1);
 }
 
-const reactTypes = resolveReactTypePaths();
 const tmpDir = join(PLUGIN_DIR, ".tmp");
 mkdirSync(tmpDir, { recursive: true });
 const checkTsconfig = join(tmpDir, "tsconfig.typecheck.json");
-const compilerOptions = {
-  typeRoots,
-  types: ["node"],
-};
-if (reactTypes) {
-  compilerOptions.paths = {
-    react: [reactTypes.react],
-    "react/jsx-runtime": [reactTypes.jsxRuntime],
-  };
-}
 writeFileSync(
   checkTsconfig,
-  `${JSON.stringify(
-    {
-      extends: "../tsconfig.json",
-      compilerOptions,
-      include: ["../src/**/*.ts", "../src/**/*.tsx"],
-    },
-    null,
-    2,
-  )}\n`,
+  `${JSON.stringify(overlay.config, null, 2)}\n`,
   "utf8",
 );
 

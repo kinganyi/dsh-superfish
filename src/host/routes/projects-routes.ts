@@ -2,21 +2,7 @@
  * Projects, Streams, Key Results, Questions & Docs HTTP Routes (`src/host/routes/projects-routes.ts`).
  */
 import { SAFE_ID_RE, type RouteContext } from "../route-helpers.ts";
-
-function projectProvisionStatus(code: string): number {
-  if (code === "SESSION_CONTROLLER_UNAVAILABLE" || code === "DISPATCHER_UNAVAILABLE") return 503;
-  if (code === "SESSION_ALREADY_BOUND" || code === "ROLE_SLOT_CONFLICT") return 409;
-  if (
-    code === "BOT_NOT_FOUND" ||
-    code === "SESSION_NOT_FOUND" ||
-    code === "STREAM_NOT_FOUND" ||
-    code === "PROJECT_NOT_FOUND"
-  ) {
-    return 404;
-  }
-  if (code === "SESSION_CREATE_FAILED" || code === "ROLE_ASSIGN_FAILED") return 502;
-  return 400;
-}
+import { projectProvisionStatus } from "./provision-status.ts";
 
 export async function tryHandleProjectsRoutes(rctx: RouteContext): Promise<boolean> {
   const { method, subpath, seg, sp, isOwner, deps } = rctx;

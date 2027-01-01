@@ -14,6 +14,7 @@ import type { LlmModelsCatalogDto } from "../api.ts";
 import { useFloatingPopover } from "../hooks/useFloatingPopover.ts";
 import { createEnterHandler, isImeComposing } from "../utils/keyboard.ts";
 import { CheckMarkIcon, ChevronDownIcon } from "./Icons.tsx";
+import { SfLoading } from "./SfLoading.tsx";
 
 export interface ResolvedModelDisplay {
   readonly label: string;
@@ -220,7 +221,7 @@ export function ModelPicker(props: {
           style={{
             display: "inline-flex",
             alignItems: "center",
-            gap: 6,
+            gap: 8,
             minWidth: 0,
             overflow: "hidden",
           }}
@@ -228,13 +229,14 @@ export function ModelPicker(props: {
           {currentInfo.providerBadge && (
             <span
               style={{
-                fontSize: 13,
+                fontSize: 15,
                 fontWeight: 500,
-                padding: "1px 6px",
-                borderRadius: 5,
-                background: "var(--sf-accent-soft)",
-                border: "1px solid var(--sf-accent-border)",
-                color: "var(--sf-accent)",
+                padding: "0 8px",
+                lineHeight: "22px",
+                borderRadius: 8,
+                background: "var(--sf-zone-soft, var(--sf-surface-well))",
+                border: "1px solid var(--sf-border)",
+                color: "var(--sf-ink-2)",
                 whiteSpace: "nowrap",
                 flexShrink: 0,
               }}
@@ -262,7 +264,7 @@ export function ModelPicker(props: {
             ...(coords.top !== undefined ? { top: coords.top } : {}),
             ...(coords.bottom !== undefined ? { bottom: coords.bottom } : {}),
             padding: 8,
-            gap: 6,
+            gap: 8,
             overflow: "hidden",
             display: "flex",
             flexDirection: "column",
@@ -272,7 +274,7 @@ export function ModelPicker(props: {
           <input
             ref={searchInputRef}
             className="sf-input"
-            style={{ width: "100%", fontSize: 13, padding: "5px 9px" }}
+            style={{ width: "100%", fontSize: 15, outline: "none" }}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={(e) => {
@@ -293,15 +295,15 @@ export function ModelPicker(props: {
             style={{
               display: "flex",
               flexDirection: "column",
-              gap: 3,
+              gap: 4,
               flex: 1,
               minHeight: 0,
-              paddingRight: 2,
+              paddingRight: 4,
             }}
           >
             {showQuickPresets && (
-              <div style={{ display: "flex", flexDirection: "column", gap: 2, paddingBottom: 4, borderBottom: "1px solid var(--sf-border)" }}>
-                <div style={{ fontSize: 13, fontWeight: 600, color: "var(--sf-ink-3)", padding: "2px 8px" }}>
+              <div style={{ display: "flex", flexDirection: "column", gap: 4, paddingBottom: 8, borderBottom: "1px solid var(--sf-border)" }}>
+                <div style={{ fontSize: 15, fontWeight: 600, color: "var(--sf-ink-2)", padding: "4px 8px" }}>
                   快捷预设
                 </div>
                 <button
@@ -312,11 +314,11 @@ export function ModelPicker(props: {
                   data-selected={defaultSelected ? "true" : "false"}
                   onClick={() => pickValue("model:dsh-default")}
                 >
-                  <div style={{ display: "flex", flexDirection: "column", gap: 1, minWidth: 0 }}>
-                    <span style={{ fontWeight: defaultSelected ? 600 : 500, fontSize: 13 }}>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 4, minWidth: 0 }}>
+                    <span style={{ fontWeight: defaultSelected ? 600 : 500, fontSize: 15 }}>
                       跟随 DSH 默认模型
                     </span>
-                    <span style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>{defSelectionText}</span>
+                    <span style={{ fontSize: 15, color: "var(--sf-ink-2, var(--dsw-alias-label-secondary, #40515d))" }}>{defSelectionText}</span>
                   </div>
                   {defaultSelected && <CheckMarkIcon />}
                 </button>
@@ -328,8 +330,8 @@ export function ModelPicker(props: {
                   data-selected={builtinSelected ? "true" : "false"}
                   onClick={() => pickValue("impl:builtin")}
                 >
-                  <div style={{ display: "flex", flexDirection: "column", gap: 1, minWidth: 0 }}>
-                    <span style={{ fontWeight: builtinSelected ? 600 : 500, fontSize: 13 }}>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 4, minWidth: 0 }}>
+                    <span style={{ fontWeight: builtinSelected ? 600 : 500, fontSize: 15 }}>
                       本地规则（不使用模型）
                     </span>
                   </div>
@@ -339,31 +341,31 @@ export function ModelPicker(props: {
             )}
 
             {props.loading ? (
-              <div style={{ padding: "12px 8px", fontSize: 13, color: "var(--sf-ink-3)", textAlign: "center" }}>
-                正在加载模型列表…
+              <div style={{ padding: "12px 8px", fontSize: 15, color: "var(--sf-ink-2, var(--dsw-alias-label-secondary, #40515d))", textAlign: "center" }}>
+                <SfLoading label="正在加载模型列表…" variant="block" />
               </div>
             ) : filteredProviders.length === 0 ? (
-              <div style={{ padding: "12px 8px", fontSize: 13, color: "var(--sf-ink-3)", textAlign: "center" }}>
+              <div style={{ padding: "12px 8px", fontSize: 15, color: "var(--sf-ink-2, var(--dsw-alias-label-secondary, #40515d))", textAlign: "center" }}>
                 {query.trim()
                   ? `未找到匹配「${query.trim()}」的模型`
                   : "未检测到可用模型，可使用默认模型或在下方手动填写。"}
               </div>
             ) : (
               filteredProviders.map((prov) => (
-                <div key={prov.id} style={{ display: "flex", flexDirection: "column", gap: 2, paddingTop: 4 }}>
+                <div key={prov.id} style={{ display: "flex", flexDirection: "column", gap: 4, paddingTop: 8 }}>
                   <div
                     style={{
                       display: "flex",
                       justifyContent: "space-between",
                       alignItems: "center",
-                      fontSize: 13,
+                      fontSize: 15,
                       fontWeight: 600,
-                      color: "var(--sf-ink-3)",
-                      padding: "2px 8px",
+                      color: "var(--sf-ink-2)",
+                      padding: "4px 8px",
                     }}
                   >
                     <span>{prov.name}</span>
-                    <span className="sf-mono" style={{ fontSize: 13 }}>{prov.models.length}</span>
+                    <span className="sf-mono" style={{ fontSize: 15 }}>{prov.models.length}</span>
                   </div>
                   {prov.models.map((m) => {
                     const isSelected = props.value === m.ref || props.value === `${prov.id}/${m.id}`;
@@ -377,11 +379,11 @@ export function ModelPicker(props: {
                         data-selected={isSelected ? "true" : "false"}
                         onClick={() => pickValue(m.ref)}
                       >
-                        <div style={{ display: "flex", flexDirection: "column", gap: 1, minWidth: 0, flex: 1 }}>
+                        <div style={{ display: "flex", flexDirection: "column", gap: 4, minWidth: 0, flex: 1 }}>
                           <span
                             style={{
-                              fontWeight: isSelected ? 600 : 450,
-                              fontSize: 13,
+                              fontWeight: isSelected ? 600 : 500,
+                              fontSize: 15,
                               overflow: "hidden",
                               textOverflow: "ellipsis",
                               whiteSpace: "nowrap",
@@ -392,8 +394,8 @@ export function ModelPicker(props: {
                           <span
                             className="sf-mono"
                             style={{
-                              fontSize: 13,
-                              color: "var(--sf-ink-3)",
+                              fontSize: 15,
+                              color: "var(--sf-ink-2, var(--dsw-alias-label-secondary, #40515d))",
                               overflow: "hidden",
                               textOverflow: "ellipsis",
                               whiteSpace: "nowrap",
@@ -412,28 +414,23 @@ export function ModelPicker(props: {
           </div>
 
           {/* Collapsible Manual Custom Input Fallback */}
-          <div style={{ borderTop: "1px solid var(--sf-border)", paddingTop: 6, display: "flex", flexDirection: "column", gap: 6 }}>
+          <div style={{ borderTop: "1px solid var(--sf-border)", paddingTop: 8, display: "flex", flexDirection: "column", gap: 8 }}>
             <button
               type="button"
+              className="sf-btn sf-btn-ghost sf-btn-sm"
               onClick={() => setShowCustom((v) => !v)}
               style={{
-                appearance: "none",
-                border: "none",
-                background: "transparent",
-                color: "var(--sf-ink-3)",
-                fontSize: 13,
-                cursor: "pointer",
-                textAlign: "left",
-                padding: "2px 4px",
+                alignSelf: "flex-start",
+                justifyContent: "flex-start",
               }}
             >
               {showCustom ? "▾ 收起自定义模型" : "▸ 手动填写模型"}
             </button>
             {showCustom && (
-              <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+              <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
                 <input
                   className="sf-input sf-mono"
-                  style={{ flex: 1, fontSize: 13, padding: "4px 8px" }}
+                  style={{ flex: 1, fontSize: 15, outline: "none" }}
                   value={customDraft}
                   onChange={(e) => setCustomDraft(e.target.value)}
                   onKeyDown={createEnterHandler(
@@ -445,7 +442,6 @@ export function ModelPicker(props: {
                 <button
                   type="button"
                   className="sf-btn sf-btn-primary"
-                  style={{ padding: "4px 9px", fontSize: 13 }}
                   disabled={!customDraft.trim()}
                   onClick={() => pickValue(customDraft.trim())}
                 >

@@ -200,12 +200,43 @@ class DpapiPipe {
 
 export function createProjectSecretCodec(options: ProjectSecretCodecOptions = {}) {
   const pipe = new DpapiPipe(options);
+  // Single-flight warm-up: concurrent calls share one harmless protect operation, and a
+  // settled (including failed) warm-up is never remembered, so the next call can retry.
+  let warming: Promise<void> | null = null;
+  const warm = (): Promise<void> => {
+    if (warming) return warming;
+    const task = warmProjectSecret(pipe).finally(() => {
+      if (warming === task) warming = null;
+    });
+    warming = task;
+    return task;
+  };
   return {
     supported: projectSecretSupported,
     seal: sealProjectSecret.bind(null, pipe),
     open: openProjectSecret.bind(null, pipe),
-    dispose: () => pipe.dispose(),
+    warm,
+    dispose: () => {
+      warming = null;
+      pipe.dispose();
+    },
   };
+}
+
+// 32-byte fixed entropy + 1-byte dummy payload = 33 bytes, the minimum frame the helper
+// script accepts in its protect branch. It carries no credential material: the op only
+// forces PowerShell + Add-Type to start; the produced blob is discarded and buffers are zeroed.
+const WARM_FRAME_BYTES = 33;
+
+async function warmProjectSecret(pipe: DpapiPipe): Promise<void> {
+  const input = Buffer.alloc(WARM_FRAME_BYTES);
+  let output: Buffer | undefined;
+  try {
+    output = await pipe.run(true, input);
+  } finally {
+    input.fill(0);
+    output?.fill(0);
+  }
 }
 
 async function sealProjectSecret(pipe: DpapiPipe, scope: string, itemId: string, plaintext: string): Promise<string> {

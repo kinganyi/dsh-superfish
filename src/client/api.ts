@@ -20,6 +20,9 @@ import {
   trackSuperfishInflight,
   writeSuperfishCache,
 } from "./cache.ts";
+import type { ThemePalettePref, ThemeTokens } from "../shared/theme-colors.ts";
+import type { ProjectMemberRole } from "../shared/project-role.ts";
+export type { ProjectMemberRole } from "../shared/project-role.ts";
 
 export interface ApiEnvelope<T> {
   readonly ok: boolean;
@@ -197,7 +200,6 @@ export type ScopeOverlapDto = import("../domain/projects.ts").ScopeOverlapWarnin
 
 export type RoomDto = import("../domain/projects.ts").RoomView;
 
-export type ProjectMemberRole = "pm" | "leader" | "worker";
 export type ProjectMemberStatus = "active" | "inactive";
 
 export interface ProjectMembershipDto {
@@ -1392,11 +1394,31 @@ export interface AnalysisAutoRunStopRequestDto {
   readonly groupKind: AnalysisAutoRunGroupKindDto;
 }
 
+export interface ThemeColorsEffectiveDto {
+  readonly light: ThemeTokens;
+  readonly dark: ThemeTokens;
+}
+
+export interface ThemeColorsSummaryDto {
+  readonly pref: ThemePalettePref;
+  readonly effective: ThemeColorsEffectiveDto;
+  readonly source: "saved" | "default" | "unavailable";
+}
+
+export interface ThemeColorsResponseDto {
+  readonly saved?: boolean;
+  readonly source?: "saved" | "default";
+  readonly pref: ThemePalettePref;
+  readonly effective: ThemeColorsEffectiveDto;
+  readonly updatedAt?: string | null;
+}
+
 export interface SettingsOverviewDto {
   readonly prefs: {
     readonly quietMode: boolean;
     readonly autoAnswerQuestions: boolean;
     readonly themeMode: "auto" | "light" | "dark";
+    readonly themeColors?: ThemeColorsSummaryDto;
   };
   readonly budgets: readonly AiBudgetDto[];
   readonly deciders: readonly DeciderDto[];
@@ -1509,6 +1531,264 @@ export interface FetchSuperfishInit extends RequestInit {
   readonly timeoutMs?: number;
 }
 
+/** Request options for the shared low-level JSON transport (`requestSuperfishJson`). */
+export interface SuperfishJsonRequestInit extends RequestInit {
+  /** URL base prepended to the request path; defaults to `/superfish/api`. */
+  readonly baseUrl?: string;
+  /** Injectable fetch implementation; defaults to the global `fetch` at call time. */
+  readonly fetchImpl?: typeof fetch;
+  /** `null` disables the client-side timeout; omitted uses the shared timeout policy. */
+  readonly timeoutMs?: number | null;
+  /** Add the default `accept: application/json` header (default true). */
+  readonly acceptJson?: boolean;
+}
+
+/**
+ * Structured outcome of the low-level JSON transport. Transport/protocol failures are returned
+ * (never thrown) so higher layers can keep their own public error shapes and messages.
+ */
+export type SuperfishJsonResult<T> =
+  | {
+      readonly ok: true;
+      readonly status: number;
+      readonly data: T;
+      readonly durationMs: number;
+      readonly ts: string;
+    }
+  | {
+      readonly ok: false;
+      readonly kind: "timeout";
+      readonly code: "TIMEOUT";
+      readonly message: string;
+      readonly cause?: unknown;
+    }
+  | {
+      readonly ok: false;
+      readonly kind: "aborted";
+      readonly code: "ABORTED";
+      readonly message: string;
+      readonly cause?: unknown;
+    }
+  | {
+      readonly ok: false;
+      readonly kind: "network";
+      readonly code: "NETWORK_UNREACHABLE";
+      readonly message: string;
+      readonly cause?: unknown;
+    }
+  | {
+      readonly ok: false;
+      readonly kind: "invalid_json";
+      readonly code: string;
+      readonly message: string;
+      readonly status: number;
+      readonly cause?: unknown;
+    }
+  | {
+      readonly ok: false;
+      readonly kind: "envelope";
+      readonly code: string;
+      readonly message: string;
+      readonly status: number;
+      /** Normalized envelope error code/message for adapters with their own wording. */
+      readonly envelopeCode?: string;
+      readonly envelopeMessage?: string;
+      /** True when the body was an `ok: true` envelope whose `data` field is absent. */
+      readonly missingData: boolean;
+      readonly detailData?: unknown;
+    };
+
+function isJsonRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function normalizeRequestHeaders(input: HeadersInit | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!input) return out;
+  if (typeof Headers !== "undefined" && input instanceof Headers) {
+    input.forEach((value, key) => {
+      out[key] = value;
+    });
+    return out;
+  }
+  if (Array.isArray(input)) {
+    for (const pair of input) {
+      if (typeof pair[0] === "string" && typeof pair[1] === "string") out[pair[0]] = pair[1];
+    }
+    return out;
+  }
+  for (const [key, value] of Object.entries(input)) {
+    if (typeof value === "string") out[key] = value;
+  }
+  return out;
+}
+
+function transportFailure(
+  controller: AbortController | null,
+  timedOut: boolean,
+  cause: unknown,
+): SuperfishJsonResult<never> {
+  if (timedOut) {
+    return { ok: false, kind: "timeout", code: "TIMEOUT", message: "请求超时，请稍后重试", cause };
+  }
+  if (controller?.signal.aborted) {
+    return { ok: false, kind: "aborted", code: "ABORTED", message: "请求已取消", cause };
+  }
+  return {
+    ok: false,
+    kind: "network",
+    code: "NETWORK_UNREACHABLE",
+    message: "无法连接本地服务，请确认 DSH 正在运行",
+    cause,
+  };
+}
+
+/**
+ * Low-level unified JSON transport shared by every `/superfish/api` client:
+ * URL build, a single `fetch`, the shared timeout policy, external abort, safe JSON/envelope
+ * parsing and normalized failure results. It deliberately knows nothing about SWR caching,
+ * single-flight, tag caches or automatic retries — those stay with each caller.
+ */
+export async function requestSuperfishJson<T>(
+  path: string,
+  init: SuperfishJsonRequestInit = {},
+): Promise<SuperfishJsonResult<T>> {
+  const {
+    baseUrl = "/superfish/api",
+    fetchImpl,
+    timeoutMs: explicitTimeoutMs,
+    acceptJson = true,
+    ...requestInit
+  } = init;
+  const externalSignal = requestInit.signal ?? null;
+  const base = baseUrl.replace(/\/+$/, "");
+  const isAbsoluteUrl = /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(path) || path.startsWith("//");
+  const normalizedPath = isAbsoluteUrl ? path : path.startsWith("/") ? path : `/${path}`;
+  const url = isAbsoluteUrl ? normalizedPath : `${base}${normalizedPath}`;
+  const timeoutMs = explicitTimeoutMs === null
+    ? null
+    : typeof explicitTimeoutMs === "number" && Number.isFinite(explicitTimeoutMs) && explicitTimeoutMs > 0
+      ? Math.trunc(explicitTimeoutMs)
+      : resolveSuperfishTimeoutMs(normalizedPath, undefined);
+
+  const controller = typeof AbortController === "function" ? new AbortController() : null;
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  if (controller && timeoutMs !== null) {
+    timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
+  }
+  const onExternalAbort = (): void => {
+    controller?.abort();
+  };
+  if (externalSignal && controller) {
+    if (externalSignal.aborted) controller.abort();
+    else externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+  }
+
+  try {
+    const callerHeaders = normalizeRequestHeaders(requestInit.headers);
+    const headers: Record<string, string> = acceptJson
+      ? { accept: "application/json", ...callerHeaders }
+      : callerHeaders;
+    const fetchInit: RequestInit = {
+      ...requestInit,
+      cache: "no-store",
+      headers,
+      signal: controller ? controller.signal : externalSignal,
+    };
+    const doFetch: typeof fetch = fetchImpl ?? fetch;
+    let response: Response;
+    try {
+      response = await doFetch(url, fetchInit);
+    } catch (cause) {
+      return transportFailure(controller, timedOut, cause);
+    }
+    let parsed: unknown;
+    const invalidJson = (cause: unknown): SuperfishJsonResult<T> => ({
+      ok: false,
+      kind: "invalid_json",
+      code: `HTTP_${response.status}`,
+      message: `服务返回格式异常（HTTP ${response.status}）`,
+      status: response.status,
+      ...(cause !== undefined ? { cause } : {}),
+    });
+    if (typeof response.text === "function") {
+      let text: string;
+      try {
+        text = await response.text();
+      } catch (cause) {
+        return transportFailure(controller, timedOut, cause);
+      }
+      try {
+        parsed = JSON.parse(text);
+      } catch (cause) {
+        return invalidJson(cause);
+      }
+    } else if (typeof (response as { json?: unknown }).json === "function") {
+      // Legacy Response-like test doubles only implement `json()`; keep parsing them safely.
+      try {
+        parsed = await (response as { json: () => Promise<unknown> }).json();
+      } catch (cause) {
+        if (timedOut || controller?.signal.aborted) return transportFailure(controller, timedOut, cause);
+        return invalidJson(cause);
+      }
+    } else {
+      return invalidJson(undefined);
+    }
+    const record = isJsonRecord(parsed) ? parsed : null;
+    const envelopeOk = record?.ok === true;
+    const data = record ? record.data : undefined;
+    if (response.ok && envelopeOk && data !== undefined) {
+      const meta = record && isJsonRecord(record.meta) ? record.meta : null;
+      const durationMs = meta && typeof meta.durationMs === "number" && Number.isFinite(meta.durationMs)
+        ? meta.durationMs
+        : 0;
+      const ts = meta && typeof meta.ts === "string" ? meta.ts : "";
+      return { ok: true, status: response.status, data: data as T, durationMs, ts };
+    }
+    const errorRecord = record && isJsonRecord(record.error) ? record.error : null;
+    const rawCode = errorRecord?.code;
+    const rawMessage = errorRecord?.message;
+    const envelopeCode = typeof rawCode === "string" && rawCode.trim() ? rawCode : undefined;
+    const envelopeMessage = typeof rawMessage === "string" ? rawMessage : undefined;
+    return {
+      ok: false,
+      kind: "envelope",
+      code: envelopeCode ?? `HTTP_${response.status}`,
+      message: envelopeMessage ?? `请求失败（HTTP ${response.status}）`,
+      status: response.status,
+      ...(envelopeCode !== undefined ? { envelopeCode } : {}),
+      ...(envelopeMessage !== undefined ? { envelopeMessage } : {}),
+      missingData: envelopeOk && record !== null && !("data" in record),
+      ...(record && record.data !== null && record.data !== undefined ? { detailData: record.data } : {}),
+    };
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    if (externalSignal && controller) externalSignal.removeEventListener("abort", onExternalAbort);
+  }
+}
+
+function fetchResultFromTransport<T>(result: SuperfishJsonResult<T>): FetchResult<T> {
+  if (result.ok) {
+    return { ok: true, data: result.data, durationMs: result.durationMs, ts: result.ts };
+  }
+  if (result.kind === "timeout") return { ok: false, code: "TIMEOUT", message: "请求超时，请稍后重试" };
+  if (result.kind === "aborted") return { ok: false, code: "ABORTED", message: "请求已取消" };
+  if (result.kind === "network") {
+    return { ok: false, code: "NETWORK_UNREACHABLE", message: "无法连接本地服务，请确认 DSH 正在运行" };
+  }
+  if (result.kind === "invalid_json") return { ok: false, code: result.code, message: result.message };
+  return {
+    ok: false,
+    code: result.code,
+    message: result.message,
+    ...(result.detailData !== undefined ? { detailData: result.detailData } : {}),
+  };
+}
+
 export async function fetchSuperfish<T>(
   path: string,
   init?: FetchSuperfishInit,
@@ -1563,78 +1843,20 @@ export async function fetchSuperfish<T>(
   }
 }
 
-async function executeSuperfishRequest<T>(
+/**
+ * `FetchResult` adapter over `requestSuperfishJson` (the pre-existing public request core).
+ * Keeps the exact `FetchResult` shape and `TIMEOUT`/`ABORTED`/`NETWORK_UNREACHABLE` codes.
+ */
+export async function executeSuperfishRequest<T>(
   path: string,
-  requestInit: RequestInit,
+  requestInit: RequestInit = {},
   explicitTimeoutMs?: number,
 ): Promise<FetchResult<T>> {
-  const timeoutMs = resolveSuperfishTimeoutMs(path, explicitTimeoutMs);
-  const externalSignal = requestInit.signal ?? null;
-  const controller = new AbortController();
-  let timedOut = false;
-
-  const timer = setTimeout(() => {
-    timedOut = true;
-    controller.abort();
-  }, timeoutMs);
-
-  const onExternalAbort = (): void => controller.abort();
-  if (externalSignal) {
-    if (externalSignal.aborted) controller.abort();
-    else externalSignal.addEventListener("abort", onExternalAbort, { once: true });
-  }
-
-  try {
-    const res = await fetch(`/superfish/api${path}`, {
-      ...requestInit,
-      cache: "no-store",
-      signal: controller.signal,
-      headers: {
-        accept: "application/json",
-        ...(requestInit.headers ?? {}),
-      },
-    });
-    const text = await res.text();
-    let parsed: ApiEnvelope<T>;
-    try {
-      parsed = JSON.parse(text) as ApiEnvelope<T>;
-    } catch {
-      return {
-        ok: false,
-        code: `HTTP_${res.status}`,
-        message: `服务返回格式异常（HTTP ${res.status}）`,
-      };
-    }
-    if (!res.ok || !parsed.ok || parsed.data === undefined) {
-      return {
-        ok: false,
-        code: parsed.error?.code ?? `HTTP_${res.status}`,
-        message: parsed.error?.message ?? `请求失败（HTTP ${res.status}）`,
-        ...(parsed.data !== null && parsed.data !== undefined ? { detailData: parsed.data } : {}),
-      };
-    }
-    return {
-      ok: true,
-      data: parsed.data as T,
-      durationMs: parsed.meta?.durationMs ?? 0,
-      ts: parsed.meta?.ts ?? "",
-    };
-  } catch {
-    if (timedOut) {
-      return { ok: false, code: "TIMEOUT", message: "请求超时，请稍后重试" };
-    }
-    if (controller.signal.aborted) {
-      return { ok: false, code: "ABORTED", message: "请求已取消" };
-    }
-    return {
-      ok: false,
-      code: "NETWORK_UNREACHABLE",
-      message: "无法连接本地服务，请确认 DSH 正在运行",
-    };
-  } finally {
-    clearTimeout(timer);
-    if (externalSignal) externalSignal.removeEventListener("abort", onExternalAbort);
-  }
+  const result = await requestSuperfishJson<T>(path, {
+    ...requestInit,
+    ...(explicitTimeoutMs !== undefined ? { timeoutMs: explicitTimeoutMs } : {}),
+  });
+  return fetchResultFromTransport(result);
 }
 
 type SuperfishFetcher = <T>(path: string, init?: FetchSuperfishInit) => Promise<FetchResult<T>>;

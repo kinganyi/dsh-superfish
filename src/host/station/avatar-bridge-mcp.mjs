@@ -117,7 +117,7 @@ export const ASK_LOCAL_INPUT_SCHEMA = Object.freeze({
 export const ASK_LOCAL_TOOL_DESCRIPTION = [
   "Ask the local SuperFish supervisor for information that is missing on this remote machine.",
   "DEFERRED-ONLY: this tool durably records a request and immediately returns {status:\"deferred\",bridgeRequestId,requestHash,bridgeManifestHash}.",
-  "It never waits for or returns a local answer. The worker ends this turn as needs_local when valid request files exist; do not fabricate an answer.",
+  "It never waits for or returns a local answer. The worker ends this turn as needs_local when valid request files exist; do not fabricate an answer. Ask only for missing facts needed for this task. Never request secrets, writes or extra permissions. Do not poll or resubmit a pending question.",
 ].join(" ");
 
 export function normalizeToolArguments(args, { now = Date.now(), defaultExpiresMs = DEFAULT_EXPIRES_MS, maxExpiresMs = MAX_EXPIRES_MS } = {}) {
@@ -432,7 +432,7 @@ export function runBridgeServer(options = {}) {
             protocolVersion: requested,
             capabilities: { tools: { listChanged: false } },
             serverInfo: { name: "avatar-ask-local-bridge", version: AVATAR_BRIDGE_MCP_VERSION },
-            instructions: "ask_local is deferred-only: it records a durable request and immediately returns status=deferred. It never returns or waits for a local answer. When you receive deferred, stop this turn with a short needs_local summary; do not fabricate an answer.",
+            instructions: "ask_local is deferred-only: it records a durable request and immediately returns status=deferred. It never returns or waits for a local answer. When you receive deferred, stop this turn with a short needs_local summary; do not fabricate an answer. Ask only for missing facts needed for this task. Never request secrets, writes or extra permissions. Do not poll or resubmit a pending question.",
           },
         };
       }

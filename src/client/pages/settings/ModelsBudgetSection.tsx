@@ -1,4 +1,3 @@
-import { BusyLabel } from "../../components/BusyLabel.tsx";
 /**
  * Settings Group 1: Models & Concurrency Budget (`src/client/pages/settings/ModelsBudgetSection.tsx`).
  *
@@ -20,7 +19,10 @@ import {
 } from "../../api.ts";
 import { ModelPicker, resolveModelDisplayInfo } from "../../components/ModelPicker.tsx";
 import { Badge, InlineConfirmButton } from "../../components/Primitives.tsx";
-import { SfSelect, type SfSelectOption } from "../../components/SfSelect.tsx";
+import { SfLoading } from "../../components/SfLoading.tsx";
+import { SfSelect, type SfSelectOption } from "../../components/ui/SfSelect.tsx";
+import { SfButton } from "../../components/ui/SfButton.tsx";
+import { SfInput } from "../../components/ui/SfInput.tsx";
 import { AI_TASK_KIND_ZH, labelScopeShort, TIER_ZH } from "../../i18n-labels.ts";
 
 /** Must stay byte-identical to the backend `DECIDER_KINDS` (8 controlled purposes). */
@@ -157,35 +159,33 @@ export function ModelsBudgetSection(props: ModelsBudgetSectionProps): ReactNode 
 
   return (
     <>
-      <div className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-        <strong style={{ fontSize: 15 }}>后台并发上限</strong>
-        <div style={{ fontSize: 13, color: "var(--sf-ink-2)" }}>
+      <div data-setting-anchor="model-budget" className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+        <strong style={{ fontSize: "var(--sf-font-title, 18px)" }}>后台并发上限</strong>
+        <div style={{ fontSize: "var(--sf-font-body, 15px)", lineHeight: "var(--sf-leading-body, 22px)", color: "var(--sf-ink-2)" }}>
           设置后台同时运行的任务数上限，满额后自动排队。
         </div>
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
-          <input
-            className="sf-input"
+          <SfInput
             style={{ width: 195 }}
             value={budgetScope}
             onChange={(e) => setBudgetScope(e.target.value)}
             placeholder="作用范围，留空为全局"
           />
-          <input
-            className="sf-input sf-num"
+          <SfInput
             type="number"
             min={0}
             style={{ width: 120 }}
             aria-label="后台并发上限" value={budgetLimit}
             onChange={(e) => setBudgetLimit(e.target.value)}
           />
-          <button
-            type="button"
-            className="sf-btn sf-btn-primary"
+          <SfButton data-sf-cap="settings.model.budget"
+            variant="primary"
+            loading={busyKey === "budget"}
             disabled={busyKey === "budget"}
             onClick={() => void saveBudget()}
           >
             保存上限
-          </button>
+          </SfButton>
         </div>
         <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
           {props.budgets.map((b) => (
@@ -196,11 +196,11 @@ export function ModelsBudgetSection(props: ModelsBudgetSectionProps): ReactNode 
         </div>
       </div>
 
-      <div className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+      <div data-setting-anchor="model-routing" className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
         <div>
           <div className="sf-routing-title">
             <strong>{isEditing ? "编辑模型路由" : "按任务选择模型"}</strong>
-            <span role="status">{props.loadingModels && !props.llmCatalog ? "模型目录加载中…" : ""}</span>
+            <span role="status">{props.loadingModels && !props.llmCatalog ? <SfLoading variant="compact" label="模型目录加载中…" /> : ""}</span>
           </div>
           <p>为知识库分析、语料筛选与复盘任务指定模型。</p>
         </div>
@@ -227,22 +227,22 @@ export function ModelsBudgetSection(props: ModelsBudgetSectionProps): ReactNode 
             onChange={setDecRef}
             style={{ flex: 1, minWidth: "min(230px, 100%)" }}
           />
-          <button
-            type="button"
-            className="sf-btn sf-btn-primary"
+          <SfButton
+            variant="primary"
+            loading={busyKey === "decider"}
             disabled={busyKey === "decider"}
             onClick={() => void saveDecider()}
           >
-            <BusyLabel busy={busyKey === "decider"} pending="保存中…">{isEditing ? "保存更新" : "添加路由"}</BusyLabel>
-          </button>
+            {busyKey === "decider" ? "保存中…" : isEditing ? "保存更新" : "添加路由"}
+          </SfButton>
         </div>
 
         {props.deciders.length === 0 ? (
-          <div style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
+          <div style={{ fontSize: "var(--sf-font-body, 15px)", lineHeight: "var(--sf-leading-body, 22px)", color: "var(--sf-ink-2)" }}>
             尚未指定模型，默认使用 DSH 模型。
           </div>
         ) : (
-          <div className="sf-pane-scroll" style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: 260 }}>
+          <div className="sf-pane-scroll" style={{ display: "flex", flexDirection: "column", gap: 8, maxHeight: 260 }}>
             {props.deciders.map((d) => {
               const disp = resolveModelDisplayInfo(d.targetRef, props.llmCatalog);
               const rowEditing = editingDeciderId === d.deciderId;
@@ -254,36 +254,34 @@ export function ModelsBudgetSection(props: ModelsBudgetSectionProps): ReactNode 
                     display: "flex",
                     justifyContent: "space-between",
                     alignItems: "center",
-                    gap: 10,
-                    padding: "8px 10px",
+                    gap: 12,
+                    padding: "8px 12px",
                     borderRadius: 8,
                     background: rowEditing ? "var(--sf-accent-soft)" : "var(--sf-surface-subtle)",
                     border: `1px solid ${rowEditing ? "var(--sf-accent)" : "var(--sf-border)"}`,
-                    fontSize: 13,
+                    fontSize: "var(--sf-font-body, 15px)",
                   }}
                 >
-                  <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", minWidth: 0, flex: 1 }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", minWidth: 0, flex: 1 }}>
                     <strong>{AI_TASK_KIND_ZH[d.kind] ?? d.kind}</strong>
-                    <span style={{ color: "var(--sf-ink-3)" }}>· {TIER_ZH[d.tierTag] ?? d.tierTag} →</span>
+                    <span style={{ color: "var(--sf-ink-2)" }}>· {TIER_ZH[d.tierTag] ?? d.tierTag} →</span>
                     {disp.providerBadge && <Badge tone="accent">{disp.providerBadge}</Badge>}
                     <span style={{ fontWeight: 500 }}>{disp.label}</span>
                     {disp.subLabel && (
-                      <span className="sf-mono" style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
+                      <span className="sf-mono" style={{ fontSize: "var(--sf-font-body, 15px)", color: "var(--sf-ink-2)" }}>
                         ({disp.subLabel})
                       </span>
                     )}
                   </div>
-                  <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
-                    <button
-                      type="button"
-                      className="sf-btn"
-                      style={{ padding: "3px 8px", fontSize: 13 }}
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
+                    <SfButton
+                      size="sm"
                       disabled={deleting || busyKey === "decider"}
                       title={rowEditing ? "取消编辑" : "编辑路由"}
                       onClick={() => rowEditing ? resetDeciderForm() : startEditDecider(d)}
                     >
                       {rowEditing ? "取消" : "编辑"}
-                    </button>
+                    </SfButton>
                     <InlineConfirmButton
                       label="删除"
                       confirmLabel="确认删除"
@@ -295,7 +293,7 @@ export function ModelsBudgetSection(props: ModelsBudgetSectionProps): ReactNode 
                         setConfirmDeleteId(next ? d.deciderId : null)
                       }
                       onConfirm={() => deleteDecider(d)}
-                      buttonStyle={{ padding: "3px 8px", fontSize: 13 }}
+                      buttonStyle={{ fontSize: "var(--sf-font-body, 15px)" }}
                     />
                   </div>
                 </div>

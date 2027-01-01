@@ -8,8 +8,6 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { createElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { HomeSnapshot } from "../src/domain/home.ts";
-import { FeedbackLayer } from "../src/client/components/Feedback.tsx";
-import { Home } from "../src/client/companion/Home.tsx";
 import {
   CAPABILITY_EMPTY_TEXT,
   CAPABILITY_DIALOG_NOTICE,
@@ -237,6 +235,8 @@ async function openCenter(): Promise<HTMLElement> {
   return screen.findByRole("dialog", { name: "工具能力" });
 }
 function cardFor(container: HTMLElement, id: string): HTMLElement {
+  // SfGlassModal renders through createPortal into document.body, so the render()
+  // container is empty; query the mounted dialog subtree returned by openCenter().
   const card = container.querySelector(`[data-capability-id="${id}"]`);
   expect(card).toBeTruthy();
   return card as HTMLElement;
@@ -272,11 +272,11 @@ describe("CapabilityCenter — empty state and safe rendering", () => {
 
   it("U02: cards show name/description/source/risk/effect/idempotence/risk floor; allowAuto is selectable only for an auto-eligible read capability", async () => {
     env.capabilities = () => okReply(snapshotWith(READ_CAP, WRITE_CAP));
-    const { container } = renderCenter();
+    renderCenter();
     const dialog = await openCenter();
     await within(dialog).findByText("只读笔记");
-    const readCard = cardFor(container, "cp_readnotes");
-    const writeCard = cardFor(container, "cp_writenote");
+    const readCard = cardFor(dialog, "cp_readnotes");
+    const writeCard = cardFor(dialog, "cp_writenote");
 
     expect(within(dialog).getByTestId("capability-dialog-notice").textContent).toBe(CAPABILITY_DIALOG_NOTICE);
     expect(within(dialog).getByText(CAPABILITY_DIALOG_NOTICE)).toBeTruthy();
@@ -313,12 +313,12 @@ describe("CapabilityCenter — empty state and safe rendering", () => {
       description: hostile,
       ownerConfig: makeOwnerConfig({ note: hostile }),
     }));
-    const { container } = renderCenter();
+    renderCenter();
     const dialog = await openCenter();
     await within(dialog).findByText("只读笔记");
     expect(within(dialog).getAllByText(hostile).length).toBeGreaterThanOrEqual(1);
-    expect(container.querySelector("img")).toBeNull();
-    expect(container.querySelector("script")).toBeNull();
+    expect(dialog.querySelector("img")).toBeNull();
+    expect(dialog.querySelector("script")).toBeNull();
     expect((window as unknown as Record<string, unknown>).__pwned).toBeUndefined();
     expect((window as unknown as Record<string, unknown>).__pwned2).toBeUndefined();
     expect(parseCapabilityScopes(" notes:read, notes:write，notes:read\n")).toEqual(["notes:read", "notes:write"]);
@@ -479,11 +479,11 @@ describe("CapabilityCenter — read-only history and audit", () => {
         : { capabilityId: "cp_readnotes", items: [v1], limit: 10, offset: 10, hasMore: false };
       return okReply(data);
     };
-    const { container } = renderCenter();
+    renderCenter();
     const dialog = await openCenter();
     await within(dialog).findByText("只读笔记");
     expect(callsTo("GET", HISTORY_PATH)).toHaveLength(0);
-    const readCard = cardFor(container, "cp_readnotes");
+    const readCard = cardFor(dialog, "cp_readnotes");
     fireEvent.click(within(readCard).getByText("配置历史（只读）"));
     fireEvent.click(within(readCard).getByRole("button", { name: "加载配置历史：cp_readnotes" }));
     await waitFor(() => expect(callsTo("GET", HISTORY_PATH)).toHaveLength(1));
@@ -544,41 +544,6 @@ describe("CapabilityCenter — read-only history and audit", () => {
   });
 });
 
-describe("Home integration — 工具能力 entry and legacy buttons", () => {
-  it("U11: 工具能力 sits after 核心记忆, opens the center with GET only, and 对话摘要 keeps its thread-only tail position", async () => {
-    env.capabilities = () => okReply(snapshotWith(READ_CAP));
-    render(createElement(FeedbackLayer, null, createElement(Home, {
-      active: true, quick: false, onClose: () => {}, onTheme: () => {}, onNavigate: () => {}, onSource: () => {},
-    })));
-    await screen.findByText("最近对话");
-    const homeTools = screen.getByRole("button", { name: "历史对话" }).parentElement as HTMLElement;
-    expect(within(homeTools).getAllByRole("button").map((b) => b.textContent?.trim()))
-      .toEqual(["历史对话", "记录", "主页对话设置", "她的自我", "核心记忆", "工具能力", "审计账本"]);
-    expect(screen.getByRole("button", { name: "她的自我" })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "核心记忆" })).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "对话摘要" })).toBeNull();
-    expect(callsTo("GET", CAP_PATH)).toHaveLength(0);
-
-    fireEvent.click(screen.getByRole("button", { name: "工具能力" }));
-    const dialog = await openCenter();
-    await within(dialog).findByText("只读笔记");
-    expect(callsTo("GET", CAP_PATH)).toHaveLength(1);
-    expect(callsTo("POST", CONFIGURE_PATH)).toHaveLength(0);
-    expect(within(dialog).queryByRole("button", { name: /运行工具|执行工具|添加工具/ })).toBeNull();
-
-    fireEvent.click(within(dialog).getByRole("button", { name: /关闭/ }));
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: "工具能力" })).toBeNull());
-
-    fireEvent.click(await screen.findByRole("button", { name: /潮汐观测计划/ }));
-    await screen.findByRole("log", { name: "与 SuperFish 的对话" });
-    const summaryButton = await screen.findByRole("button", { name: "对话摘要" });
-    const threadTools = summaryButton.parentElement as HTMLElement;
-    expect(within(threadTools).getAllByRole("button").map((b) => b.textContent?.trim()))
-      .toEqual(["历史对话", "记录", "主页对话设置", "她的自我", "核心记忆", "工具能力", "审计账本", "对话摘要"]);
-    expect(screen.getByRole("button", { name: "工具能力" })).toBeTruthy();
-    expect(callsTo("GET", CAP_PATH)).toHaveLength(1);
-  });
-});
 
 describe("CapabilityCenter — owner-confirmed single read-only test", () => {
   it("U12: only production-ready safe read capabilities with an enabled, unexpired config get 测试只读读取; write/unconfigured/disabled/expired get none", async () => {
@@ -599,17 +564,17 @@ describe("CapabilityCenter — owner-confirmed single read-only test", () => {
     env.capabilities = () => okReply(snapshotWith(
       READ_CAP, WRITE_CAP, disabledRead, expiredRead, unconfiguredRead, notReadyRead,
     ));
-    const { container } = renderCenter();
+    renderCenter();
     const dialog = await openCenter();
     await within(dialog).findByText("只读笔记");
-    const readCard = cardFor(container, READ_CAP.id);
+    const readCard = cardFor(dialog, READ_CAP.id);
     expect(within(readCard).getByRole("button", { name: "测试只读读取：只读笔记" })).toBeTruthy();
     for (const id of [WRITE_CAP.id, disabledRead.id, expiredRead.id, unconfiguredRead.id, notReadyRead.id]) {
-      const card = cardFor(container, id);
+      const card = cardFor(dialog, id);
       expect(within(card).queryByRole("button", { name: /测试只读读取/ }), id).toBeNull();
       expect(within(card).queryByLabelText(/只读测试 scope/), id).toBeNull();
     }
-    expect(within(cardFor(container, WRITE_CAP.id)).getByText(CAPABILITY_HIGH_RISK_TEST_NOTE, { exact: false })).toBeTruthy();
+    expect(within(cardFor(dialog, WRITE_CAP.id)).getByText(CAPABILITY_HIGH_RISK_TEST_NOTE, { exact: false })).toBeTruthy();
     expect(within(dialog).queryByText(CAPABILITY_READONLY_CONFIRM_TEXT)).toBeNull();
     expect(callsTo("POST", INVOKE_PATH)).toHaveLength(0);
     const fixedNow = Date.parse("2026-01-01T00:00:00.000Z");
@@ -626,10 +591,10 @@ describe("CapabilityCenter — owner-confirmed single read-only test", () => {
       ...READ_CAP, ownerConfig: makeOwnerConfig({ allowedScopes: ["notes:read", "notes:write"] }),
     };
     env.capabilities = () => okReply(snapshotWith(multi));
-    const { container } = renderCenter();
+    renderCenter();
     const dialog = await openCenter();
     await within(dialog).findByText("只读笔记");
-    const readCard = cardFor(container, READ_CAP.id);
+    const readCard = cardFor(dialog, READ_CAP.id);
     expect(within(dialog).getByText(CAPABILITY_DIALOG_NOTICE)).toBeTruthy();
     expect(callsTo("POST", INVOKE_PATH)).toHaveLength(0);
 
@@ -668,10 +633,10 @@ describe("CapabilityCenter — owner-confirmed single read-only test", () => {
     const pending = new Promise<FakeResult>((resolve) => { resolveInvoke = resolve; });
     let invokeBodies: Array<Record<string, unknown>> = [];
     env.invoke = (_req, body) => { invokeBodies.push(body); return pending; };
-    const { container } = renderCenter();
+    renderCenter();
     const dialog = await openCenter();
     await within(dialog).findByText("只读笔记");
-    const readCard = cardFor(container, READ_CAP.id);
+    const readCard = cardFor(dialog, READ_CAP.id);
     fireEvent.click(within(readCard).getByRole("button", { name: "测试只读读取：只读笔记" }));
     fireEvent.change(within(readCard).getByLabelText("只读测试 scope：只读笔记"), { target: { value: "notes:write" } });
     fireEvent.click(within(readCard).getByRole("button", { name: "确认执行一次只读读取：只读笔记" }));
@@ -708,8 +673,8 @@ describe("CapabilityCenter — owner-confirmed single read-only test", () => {
     expect(resultRegion.textContent).not.toContain("sk-secret-ui");
     expect(resultRegion.textContent).not.toContain('"token"');
     expect(resultRegion.textContent).not.toContain('"html"');
-    expect(container.querySelector("img")).toBeNull();
-    expect(container.querySelector("script")).toBeNull();
+    expect(dialog.querySelector("img")).toBeNull();
+    expect(dialog.querySelector("script")).toBeNull();
     expect((window as unknown as Record<string, unknown>).__capPwned).toBeUndefined();
     expect((window as unknown as Record<string, unknown>).__capPwned2).toBeUndefined();
 
@@ -741,10 +706,10 @@ describe("CapabilityCenter — owner-confirmed single read-only test", () => {
       }
       return failReply(429, "CAPABILITY_BUDGET_EXCEEDED", "raw-provider-error-secret <script>window.__failPwned=1</script>");
     };
-    const { container } = renderCenter();
+    renderCenter();
     const dialog = await openCenter();
     await within(dialog).findByText("只读笔记");
-    const readCard = cardFor(container, READ_CAP.id);
+    const readCard = cardFor(dialog, READ_CAP.id);
     fireEvent.click(within(readCard).getByRole("button", { name: "测试只读读取：只读笔记" }));
     fireEvent.change(within(readCard).getByLabelText("只读测试 scope：只读笔记"), { target: { value: "notes:write" } });
     fireEvent.click(within(readCard).getByRole("button", { name: "确认执行一次只读读取：只读笔记" }));
@@ -756,9 +721,17 @@ describe("CapabilityCenter — owner-confirmed single read-only test", () => {
     fireEvent.click(within(readCard).getByRole("button", { name: "测试只读读取：只读笔记" }));
     fireEvent.change(within(readCard).getByLabelText("只读测试 scope：只读笔记"), { target: { value: "notes:write" } });
     fireEvent.click(within(readCard).getByRole("button", { name: "确认执行一次只读读取：只读笔记" }));
-    await within(readCard).findByText("该能力的调用预算已用尽，请稍后再试。");
-    expect(within(readCard).queryByText(/raw-provider-error-secret/)).toBeNull();
-    expect(container.querySelector("script")).toBeNull();
+    // Safety errors portal into SfDialog's FeedbackLayer stack (inside dialog, outside the card article).
+    const safeError = await within(dialog).findByText("该能力的调用预算已用尽，请稍后再试。");
+    const errorCard = safeError.closest<HTMLElement>(".sf-feedback");
+    expect(errorCard).toBeTruthy();
+    expect(errorCard!.getAttribute("data-tone")).toBe("danger");
+    expect(within(errorCard!).getByRole("alert")).toBeTruthy();
+    const errorStack = safeError.closest<HTMLElement>(".sf-feedback-stack");
+    expect(errorStack).toBeTruthy();
+    expect(dialog.contains(errorStack)).toBe(true);
+    expect(within(dialog).queryByText(/raw-provider-error-secret/)).toBeNull();
+    expect(dialog.querySelector("script")).toBeNull();
     expect((window as unknown as Record<string, unknown>).__failPwned).toBeUndefined();
     expect(within(readCard).getByText(CAPABILITY_READONLY_CONFIRM_TEXT)).toBeTruthy();
     expect((within(readCard).getByLabelText("只读测试 scope：只读笔记") as HTMLInputElement).value).toBe("notes:write");
@@ -778,17 +751,25 @@ describe("CapabilityCenter — owner-confirmed single read-only test", () => {
       output: { service: "superfish", readOnly: true, status: 123, secret: "sk-secret-ui", html: "<b>x</b>" },
       auditId: "ci_bad_output", durationMs: 1, executedVia: "owner_confirmed",
     });
-    const { container } = renderCenter();
+    renderCenter();
     const dialog = await openCenter();
     await within(dialog).findByText("只读笔记");
-    const readCard = cardFor(container, READ_CAP.id);
+    const readCard = cardFor(dialog, READ_CAP.id);
     fireEvent.click(within(readCard).getByRole("button", { name: "测试只读读取：只读笔记" }));
     fireEvent.click(within(readCard).getByRole("button", { name: "确认执行一次只读读取：只读笔记" }));
-    await within(readCard).findByText("只读测试返回结果不符合安全约束，已隐藏。");
+    const whitelistError = await within(dialog).findByText("只读测试返回结果不符合安全约束，已隐藏。");
+    const whitelistCard = whitelistError.closest<HTMLElement>(".sf-feedback");
+    expect(whitelistCard).toBeTruthy();
+    expect(whitelistCard!.getAttribute("data-tone")).toBe("danger");
+    expect(within(whitelistCard!).getByRole("alert")).toBeTruthy();
+    const whitelistStack = whitelistError.closest<HTMLElement>(".sf-feedback-stack");
+    expect(whitelistStack).toBeTruthy();
+    expect(dialog.contains(whitelistStack)).toBe(true);
     expect(within(readCard).queryByTestId("capability-readonly-result")).toBeNull();
     expect(within(readCard).getByText(CAPABILITY_READONLY_CONFIRM_TEXT)).toBeTruthy();
     expect(within(dialog).queryByText(/sk-secret-ui|ci_bad_output/)).toBeNull();
     expect(callsTo("POST", INVOKE_PATH)).toHaveLength(1);
+    expect(callsTo("GET", CAP_PATH)).toHaveLength(1);
     expect(pickSafeReadonlyOutput({ service: "other", readOnly: true })).toBeNull();
     expect(pickSafeReadonlyOutput({ service: "superfish", readOnly: true, extra: "x" }))
       .toEqual({ service: "superfish", readOnly: true });

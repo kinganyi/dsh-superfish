@@ -114,6 +114,11 @@ export interface HumanGateSpec {
   readonly legacyAttributionSlots?: boolean;
   /** Legacy compatibility for gates that historically checked actorKind only; never use for new gates. */
   readonly legacyKindOnly?: boolean;
+  /**
+   * P0-08 O7 hard guard for new gates: even a stray `legacyKindOnly: true` may not weaken this
+   * gate — NON_HUMAN_ACTOR_ID_RE and the recordedBy tool-channel check always apply.
+   */
+  readonly forbidLegacyKindOnly?: boolean;
   /** Return the deny decision without writing an audit row, e.g. before a caller's fallback decision. */
   readonly skipDenyAudit?: boolean;
 }
@@ -155,6 +160,7 @@ export function assertHumanGate(
     requireAllFourSlots: gate.legacyAttributionSlots !== true,
   });
   const humanVerified = params.humanApprovalVerified === true;
+  const legacyKindBypass = gate.legacyKindOnly === true && gate.forbidLegacyKindOnly !== true;
   const denyCode = gate.denyCode ?? "HUMAN_GATE_REQUIRED";
   const deny = (code: string, message: string, auditReason: string): HumanGateDecision => {
     if (gate.skipDenyAudit !== true) {
@@ -171,7 +177,7 @@ export function assertHumanGate(
     attr.actorKind !== "human"
     || humanVerified !== true
     || rawActorId.length === 0
-    || (gate.legacyKindOnly !== true
+    || (!legacyKindBypass
       && (attr.recordedBy.startsWith("tool:") || NON_HUMAN_ACTOR_ID_RE.test(attr.actorId)))
   ) {
     return deny(denyCode, gate.denyMessage, gate.denyReason ?? gate.denyMessage);

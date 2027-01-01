@@ -36,7 +36,7 @@ const VALID_CORPUS_ACTIONS = new Set<CorpusAccessAction>([
 ]);
 
 export async function tryHandleCorpusStorageRoutes(rctx: RouteContext): Promise<boolean> {
-  const { req, method, subpath, seg, sp, isOwner, deps } = rctx;
+  const { method, subpath, seg, sp, isOwner, deps } = rctx;
 
   // ── v2.5 Corpus v3 Governance, Tiering, Backfill, Tokens & Audit API ──
   if (method === "GET" && subpath === "/corpus/overview") {
@@ -324,10 +324,11 @@ export async function tryHandleCorpusStorageRoutes(rctx: RouteContext): Promise<
       rctx.sendJson(503, false, null, { code: "CORPUS_INGEST_UNAVAILABLE", message: "实时语料写入管线未挂载" });
       return true;
     }
-    const bodyRes = await rctx.readJsonBody(req);
-    const actor = bodyRes.ok ? rctx.actorFromBody(bodyRes.body, isOwner) : "owner";
+    const bodyRes = await rctx.readJsonBodyOrReply();
+    if (!bodyRes) return true;
+    const actor = rctx.actorFromBody(bodyRes.body, isOwner);
     const reason =
-      bodyRes.ok && typeof bodyRes.body.reason === "string" && bodyRes.body.reason.trim()
+      typeof bodyRes.body.reason === "string" && bodyRes.body.reason.trim()
         ? bodyRes.body.reason.trim()
         : "owner_deleted";
     const deleted = await deps.corpusIngestClient.deleteSessionWithTombstone(
@@ -445,8 +446,9 @@ export async function tryHandleCorpusStorageRoutes(rctx: RouteContext): Promise<
     && SAFE_ID_RE.test(seg[3]!)
   ) {
     if (!rctx.requireOwner()) return true;
-    const bodyRes = await rctx.readJsonBody(req);
-    const actor = bodyRes.ok ? rctx.actorFromBody(bodyRes.body, isOwner) : "owner";
+    const bodyRes = await rctx.readJsonBodyOrReply();
+    if (!bodyRes) return true;
+    const actor = rctx.actorFromBody(bodyRes.body, isOwner);
     await rctx.respondDomain(
       deps.engine.restoreMissingVaultDoc(seg[3]!, actor, rctx.panelAttribution(isOwner, actor)),
     );
@@ -463,10 +465,11 @@ export async function tryHandleCorpusStorageRoutes(rctx: RouteContext): Promise<
     && SAFE_ID_RE.test(seg[3]!)
   ) {
     if (!rctx.requireOwner()) return true;
-    const bodyRes = await rctx.readJsonBody(req);
-    const actor = bodyRes.ok ? rctx.actorFromBody(bodyRes.body, isOwner) : "owner";
+    const bodyRes = await rctx.readJsonBodyOrReply();
+    if (!bodyRes) return true;
+    const actor = rctx.actorFromBody(bodyRes.body, isOwner);
     const reason =
-      bodyRes.ok && typeof bodyRes.body.reason === "string" && bodyRes.body.reason.trim()
+      typeof bodyRes.body.reason === "string" && bodyRes.body.reason.trim()
         ? bodyRes.body.reason.trim()
         : "user_confirmed_delete";
     await rctx.respondDomain(

@@ -12,6 +12,7 @@
  * are additionally checked against it. `routeMeta` and model-run fields are bounded metadata;
  * callers must never pass prompts, completions, reasoning text, tool arguments or keys here.
  */
+import { isPlainRecord, UNSAFE_TEXT_BASIC_RE, DB_TIMESTAMP_RE, parseIsoInstant } from "./companion-validation.ts";
 import {
   COMPANION_ATTEMPT_DELIVERIES,
   COMPANION_ATTEMPT_FINISH_KINDS,
@@ -69,9 +70,6 @@ interface ParsedIso {
   readonly ms: number;
 }
 
-const UNSAFE_TEXT = /[\u0000-\u001F\u007F-\u009F\u061C\u202A-\u202E\u2066-\u2069]/u;
-const ISO_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
-const DB_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 const DIGEST = /^[0-9a-f]{64}$/;
 const TOKEN_FIELDS = [
   "inputTokens",
@@ -108,12 +106,6 @@ function conflict(message: string): never {
   throw new CompanionAttemptError("ATTEMPT_CONFLICT", message);
 }
 
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
-  const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
-}
-
 function exactKeys(value: Record<string, unknown>, allowed: readonly string[], label: string): void {
   for (const key of Object.keys(value)) {
     if (!allowed.includes(key)) invalid(`${label} 含不允许的字段`, { field: label, key: String(key).slice(0, 64) });
@@ -123,7 +115,7 @@ function exactKeys(value: Record<string, unknown>, allowed: readonly string[], l
 function textValue(value: unknown, max: number, field: string, canonical = true): string {
   if (typeof value !== "string") invalid(`${field} 必须为字符串`, { field });
   if (!value.isWellFormed()) invalid(`${field} 包含非法 UTF-16`, { field });
-  if (UNSAFE_TEXT.test(value)) invalid(`${field} 包含控制字符或方向覆盖字符`, { field });
+  if (UNSAFE_TEXT_BASIC_RE.test(value)) invalid(`${field} 包含控制字符或方向覆盖字符`, { field });
   const normalized = canonical ? value : value.trim();
   if (normalized.trim().length === 0) invalid(`${field} 不能为空`, { field });
   if (normalized.length > max) invalid(`${field} 长度不能超过 ${max} 字符`, { field, max });
@@ -139,21 +131,10 @@ function canonicalId(value: unknown, max: number, field: string): string {
 
 function parseIso(value: unknown, field: string): ParsedIso {
   if (typeof value !== "string") invalid(`${field} 必须为 ISO 时间字符串`, { field });
-  const trimmed = value.trim();
-  if (
-    trimmed.length === 0
-    || trimmed.length > 64
-    || !trimmed.isWellFormed()
-    || UNSAFE_TEXT.test(trimmed)
-    || !ISO_TIMESTAMP.test(trimmed)
-  ) {
-    invalid(`${field} 必须为合法 ISO 时间字符串`, { field });
-  }
-  const ms = Date.parse(trimmed);
-  if (!Number.isFinite(ms)) invalid(`${field} 必须为合法 ISO 时间字符串`, { field });
-  const iso = new Date(ms).toISOString();
-  if (!DB_TIMESTAMP.test(iso)) invalid(`${field} 超出可表示时间范围`, { field });
-  return { iso, ms };
+  const instant = parseIsoInstant(value.trim());
+  if (!instant) invalid(`${field} 必须为合法 ISO 时间字符串`, { field });
+  if (!DB_TIMESTAMP_RE.test(instant.iso)) invalid(`${field} 超出可表示时间范围`, { field });
+  return instant;
 }
 
 function parseFinishKind(value: unknown): CompanionAttemptFinishKind {
@@ -528,7 +509,7 @@ export class CompanionAttemptStore {
         }
         this.ensureNonDecreasingNow(now, row);
         const leaseExpiresAt = new Date(now.ms + leaseMs).toISOString();
-        if (!DB_TIMESTAMP.test(leaseExpiresAt)) invalid("leaseMs 超出可表示时间范围");
+        if (!DB_TIMESTAMP_RE.test(leaseExpiresAt)) invalid("leaseMs 超出可表示时间范围");
         const result = this.db.prepare(
           `UPDATE sf_companion_attempts
               SET state='sent', sent_at=?, updated_at=?, lease_expires_at=?,

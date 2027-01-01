@@ -11,6 +11,9 @@ import { CompanionCapabilityGateway, type CompanionCapabilityHandler } from "../
 import { CompanionCapabilityGrantRequestService } from "../src/app/companion-capability-grant-request-service.ts";
 import { registerCompanionBuiltinCapabilities, COMPANION_BUILTIN_SYSTEM_STATUS_STABLE_KEY } from "../src/app/companion-capability-builtin.ts";
 import type { DomainResult } from "../src/domain/types.ts";
+import { ensureMigrations } from "../src/storage/migrator.ts";
+import * as routeHelpers from "../src/host/route-helpers.ts";
+import { applyHandoffDrafts, openOwnerRouteLoopback } from "../scripts/verify-3.0-p0-security.mjs";
 
 const OWNER = "owner-approval-test";
 const T0 = "2026-12-22T10:00:00.000Z";
@@ -42,6 +45,8 @@ interface Env {
 function makeEnv(opts: { handler?: CompanionCapabilityHandler; configure?: boolean } = {}): Env {
   const db = openSqlite(":memory:");
   cleanups.push(() => { try { db.close(); } catch { /* closed */ } });
+  ensureMigrations(db, "control");
+  applyHandoffDrafts(db);
   const clock = makeClock();
   const registry = new CompanionCapabilityRegistryStore(db, { ownerId: OWNER, now: clock.now });
   if (!registerCompanionBuiltinCapabilities(registry).ok) throw new Error("builtin registration failed");
@@ -66,6 +71,39 @@ function makeEnv(opts: { handler?: CompanionCapabilityHandler; configure?: boole
   });
   const service = new CompanionCapabilityGrantRequestService({ requestStore, grantStore: grants, registryStore: registry, gateway, now: clock.now });
   return { db, clock, registry, invocations, grants, requestStore, service, gateway, handler, builtinId };
+}
+
+/**
+ * R1: real loopback HTTP owner route (a pure-JS createRouteContext literal is no longer
+ * branded into the WeakMap human-gate registry). One throwaway server per decision.
+ */
+async function ownerDecisionViaLoopback(
+  env: Env,
+  decision: "allow" | "deny" | "cancel",
+  id: string,
+): Promise<DomainResult<import("../src/domain/companion-capability-grant-request.ts").CompanionCapabilityGrantRequestView>> {
+  const loop = await openOwnerRouteLoopback(routeHelpers, { principalId: "human-owner-p0-service" });
+  try {
+    return await loop.call((rctx: any) => {
+      if (decision === "allow") return env.service.decideFromAuthenticatedOwnerRoute(rctx, id, "allow");
+      if (decision === "deny") return env.service.decideFromAuthenticatedOwnerRoute(rctx, id, "deny");
+      return env.service.cancelFromAuthenticatedOwnerRoute(rctx, id);
+    });
+  } finally {
+    await loop.close();
+  }
+}
+
+function allowViaOwner(env: Env, id: string) {
+  return ownerDecisionViaLoopback(env, "allow", id);
+}
+
+function denyViaOwner(env: Env, id: string) {
+  return ownerDecisionViaLoopback(env, "deny", id);
+}
+
+function cancelViaOwner(env: Env, id: string) {
+  return ownerDecisionViaLoopback(env, "cancel", id);
 }
 
 const BINDING = (env: Env) => ({ capabilityId: env.builtinId, scope: "global:read", callId: "call-1", agentId: "agent-1", sessionId: "sess-1" });
@@ -100,7 +138,7 @@ describe("CompanionCapabilityGrantRequestService — owner approval flow (T09–
     const v = expectOk(r);
     expect(v.state).toBe("pending");
     expect(v.requestedAt).toBe(T0);
-    expect(v.expiresAt).toBe("2026-12-22T10:01:00.000Z");
+    expect(v.expiresAt).toBe("2026-12-23T10:00:00.000Z");
     expect(v.requestId).toMatch(/^crq_[A-Za-z0-9_-]{1,124}$/);
     expect(env.service.listPending().ok && env.service.listPending().data!.pendingCount).toBe(1);
     expect(count(env, "sf_companion_capability_grants")).toBe(0);
@@ -112,7 +150,7 @@ describe("CompanionCapabilityGrantRequestService — owner approval flow (T09–
     const env = makeEnv();
     for (const bad of [
       { note: "x" }, { ownerId: "x" }, { reason: "x" }, { actor: "x" }, { now: T0 }, { allowAuto: true },
-      { callId: "" }, { callId: "has space" }, { scope: "global:*" }, { capabilityId: "bad" }, { ttlMs: 0 }, { ttlMs: 120001 },
+      { callId: "" }, { callId: "has space" }, { scope: "global:*" }, { capabilityId: "bad" }, { ttlMs: 0 }, { ttlMs: 7 * 24 * 60 * 60 * 1000 + 1 },
       { ttlMs: 1.5 }, { callId: "a".repeat(129) },
     ]) expectCode(submit(env, bad), "GRANT_REQUEST_INVALID");
     expect(count(env, "sf_companion_capability_grant_requests")).toBe(0);
@@ -120,7 +158,7 @@ describe("CompanionCapabilityGrantRequestService — owner approval flow (T09–
     expect(expectOk(submit(env, { ttlMs: 120000, callId: "call-b", sessionId: "sess-b" })).expiresAt).toBe("2026-12-22T10:02:00.000Z");
   });
 
-  it("T11: submit gates — unknown not found, policy deny, auto_allowed not required, unsafe manifest unsupported", () => {
+  it("T11: submit gates — unknown not found, policy deny, auto_allowed not required, unsafe write manifest cannot execute", async () => {
     const env = makeEnv({ configure: false });
     expectCode(submit(env, { capabilityId: "cp_missing" }), "GRANT_REQUEST_NOT_FOUND");
     expectCode(submit(env), "GRANT_REQUEST_POLICY_DENIED");
@@ -135,20 +173,31 @@ describe("CompanionCapabilityGrantRequestService — owner approval flow (T09–
     });
     if (!reg.ok) throw new Error(reg.code);
     env2.registry.configureCapabilityOwner({ capabilityId: reg.data.id, enabled: true, allowAuto: false, allowedScopes: ["global:read"], now: env2.clock.now() });
-    expectCode(submit(env2, { capabilityId: reg.data.id, callId: "call-write" }), "GRANT_REQUEST_UNSUPPORTED");
+    const writeSubmit = submit(env2, { capabilityId: reg.data.id, callId: "call-write" });
+    expect(writeSubmit.ok).toBe(true);
+    if (writeSubmit.ok) {
+      const writeLoop = await openOwnerRouteLoopback(routeHelpers, { principalId: "human-owner-p0-service" });
+      const writeAllow = await writeLoop.call((rctx: any) =>
+        env2.service.decideFromAuthenticatedOwnerRoute(rctx, writeSubmit.data.requestId, "allow"));
+      await writeLoop.close();
+      expect(writeAllow.ok).toBe(true);
+      const writeExec = await env2.gateway.executeTicketAuthorized(reg.data.id, { scope: "global:read", args: {} });
+      expect(writeExec.ok).toBe(false);
+    }
+    expect(env2.handler).not.toHaveBeenCalled();
   });
 
   it("T12: submit idempotent on same (owner,session,call), conflict on changed values, and pending limits", () => {
     const env = makeEnv();
     const a = expectOk(submit(env));
     expect(expectOk(submit(env)).requestId).toBe(a.requestId);
-    expect(count(env, "sf_companion_capability_grant_requests")).toBe(1);
+    expect(count(env, "sf_capability_approval_tickets")).toBe(1);
     expectCode(submit(env, { agentId: "agent-other" }), "GRANT_REQUEST_CONFLICT");
     expectCode(submit(env, { callId: "call-2" }), "GRANT_REQUEST_LIMIT_EXCEEDED");
     const env2 = makeEnv();
     for (let i = 0; i < 20; i += 1) expectOk(submit(env2, { sessionId: `s-${i}`, callId: `c-${i}` }));
     expectCode(submit(env2, { sessionId: "s-20", callId: "c-20" }), "GRANT_REQUEST_LIMIT_EXCEEDED");
-    expect(count(env2, "sf_companion_capability_grant_requests")).toBe(20);
+    expect(count(env2, "sf_capability_approval_tickets")).toBe(20);
   });
 
   it("T13: no automatic grant — submit leaves grant ledger/vault/handler untouched and allowAuto cannot slip in", () => {
@@ -202,159 +251,171 @@ describe("CompanionCapabilityGrantRequestService — owner approval flow (T09–
     expect(text).not.toMatch(/grt_|[0-9a-f]{64}/);
   });
 
-  it("T17: decideAsOwner allow mints exactly one bound grant; state allowed, decidedAt now, no grantId in view", () => {
+  // P0 安全语义升级：原 decideAsOwner/grant 代批路径已废除，以下改为走真实认证 owner 路由 +
+  // 新审批票据（sf_capability_approval_tickets）契约。
+  it("T17: authenticated owner allow consumes the ticket and enqueues exactly one command (no grant minted)", async () => {
     const env = makeEnv();
     const id = accepted(env);
-    const v = expectOk(env.service.decideAsOwner(id, "allow"));
-    expect(v.state).toBe("allowed");
+    const v = expectOk(await allowViaOwner(env, id));
+    expect(v.state).toBe("consumed");
     expect(v.decidedAt).toBe(T0);
-    expect(v.grantExpiresAt).toBe("2026-12-22T10:00:30.000Z");
+    expect(v.grantExpiresAt).toBeNull();
     expect("grantId" in v).toBe(false);
-    const row = env.requestStore.get(id)!;
-    expect(row.grantRef).toBeTruthy();
-    const grant = env.grants.peek(row.grantRef!)!;
-    expect(grant.capabilityId).toBe(env.builtinId);
-    expect(grant.scope).toBe("global:read");
-    expect(grant.callId).toBe("call-1");
-    expect(grant.agentId).toBe("agent-1");
-    expect(grant.sessionId).toBe("sess-1");
-    expect(grant.issuedAt).toBe(v.decidedAt);
-    expect(grant.expiresAt).toBe(v.grantExpiresAt);
-    expect(grant.outcome).toBe("issued");
-    expect(count(env, "sf_companion_capability_grants")).toBe(1);
-  });
-
-  it("T18: plaintext token is only in the in-memory vault; a fresh service gets GRANT_REQUEST_TOKEN_UNAVAILABLE", async () => {
-    const env = makeEnv();
-    const id = accepted(env);
-    expectOk(env.service.decideAsOwner(id, "allow"));
-    expect(env.service.vaultSize()).toBe(1);
-    const fresh = new CompanionCapabilityGrantRequestService({
-      requestStore: env.requestStore, grantStore: env.grants, registryStore: env.registry, gateway: env.gateway, now: env.clock.now,
-    });
-    expectCode(await fresh.redeemForToolCall(id, BINDING(env)), "GRANT_REQUEST_TOKEN_UNAVAILABLE");
+    const ticket = env.service.getTicket(id)!;
+    expect(ticket.status).toBe("consumed");
+    expect(ticket.humanActorId).toBe("human-owner-p0-service");
+    expect(ticket.decision).toBe("allow");
+    expect(count(env, "sf_companion_capability_grants")).toBe(0);
+    expect(count(env, "sf_capability_execution_commands")).toBe(1);
     expect(env.handler).not.toHaveBeenCalled();
   });
 
-  it("T19: two concurrent allow attempts have exactly one winner and one grant", async () => {
+  it("T18: ticket mode has no in-memory vault; a fresh service still sees the consumed ticket (redeemForToolCall is unsupported)", async () => {
     const env = makeEnv();
     const id = accepted(env);
-    const rs = await Promise.all([Promise.resolve().then(() => env.service.decideAsOwner(id, "allow")), Promise.resolve().then(() => env.service.decideAsOwner(id, "allow"))]);
-    expect(rs.filter((r) => r.ok)).toHaveLength(1);
-    expect(rs.filter((r) => !r.ok).map((r) => (r as { code: string }).code)).toEqual(["GRANT_REQUEST_NOT_PENDING"]);
-    expect(count(env, "sf_companion_capability_grants")).toBe(1);
-    expect(env.service.vaultSize()).toBe(1);
+    expectOk(await allowViaOwner(env, id));
+    expect(env.service.vaultSize()).toBe(0);
+    const fresh = new CompanionCapabilityGrantRequestService({
+      requestStore: env.requestStore, grantStore: env.grants, registryStore: env.registry, gateway: env.gateway, now: env.clock.now,
+    });
+    expect(fresh.usesApprovalTickets()).toBe(true);
+    expect(fresh.get(id)!.state).toBe("consumed");
+    expectCode(await fresh.redeemForToolCall(id, BINDING(env)), "GRANT_REQUEST_UNSUPPORTED");
+    expect(env.handler).not.toHaveBeenCalled();
   });
 
-  it("T20: allow on allowed/denied/cancelled is NOT_PENDING; unknown is NOT_FOUND; at expiry returns EXPIRED with zero grant", () => {
+  it("T19: two concurrent authenticated owner allow attempts have exactly one winner and one command", async () => {
     const env = makeEnv();
     const id = accepted(env);
-    expectOk(env.service.decideAsOwner(id, "allow"));
-    expectCode(env.service.decideAsOwner(id, "allow"), "GRANT_REQUEST_NOT_PENDING");
-    expect(count(env, "sf_companion_capability_grants")).toBe(1);
-    expectCode(env.service.decideAsOwner("crq_unknown", "allow"), "GRANT_REQUEST_NOT_FOUND");
+    const ownerLoop19 = await openOwnerRouteLoopback(routeHelpers, { principalId: "human-owner-p0-service" });
+    const rs = await Promise.all([
+      ownerLoop19.call((rctx: any) => env.service.decideFromAuthenticatedOwnerRoute(rctx, id, "allow")),
+      ownerLoop19.call((rctx: any) => env.service.decideFromAuthenticatedOwnerRoute(rctx, id, "allow")),
+    ]);
+    await ownerLoop19.close();
+    expect(rs.filter((r) => r.ok)).toHaveLength(1);
+    expect(rs.filter((r) => !r.ok).map((r) => (r as { code: string }).code)).toEqual(["TICKET_ALREADY_SETTLED"]);
+    expect(count(env, "sf_capability_execution_commands")).toBe(1);
+    expect(count(env, "sf_companion_capability_grants")).toBe(0);
+    expect(env.service.vaultSize()).toBe(0);
+  });
+
+  it("T20: settled / unknown tickets and expired boundaries are refused with zero execution", async () => {
+    const env = makeEnv();
+    const id = accepted(env);
+    expectOk(await allowViaOwner(env, id));
+    expectCode(await allowViaOwner(env, id), "TICKET_ALREADY_SETTLED");
+    expect(count(env, "sf_capability_execution_commands")).toBe(1);
+    expectCode(await allowViaOwner(env, "crq_unknown"), "GRANT_REQUEST_NOT_FOUND");
     const env2 = makeEnv(); const id2 = accepted(env2, { ttlMs: 1000 }); env2.clock.advance(1000);
-    expectCode(env2.service.decideAsOwner(id2, "allow"), "GRANT_REQUEST_EXPIRED");
-    expect(env2.requestStore.get(id2)!.state).toBe("expired");
+    expect((await allowViaOwner(env2, id2)).ok).toBe(false);
+    expect(env2.service.expireDue().expiredPending).toBe(1);
+    expect(env2.service.getTicket(id2)!.status).toBe("expired");
+    expect(env2.service.expireDue().expiredPending).toBe(0);
+    expect(count(env2, "sf_capability_execution_commands")).toBe(0);
     expect(count(env2, "sf_companion_capability_grants")).toBe(0);
   });
 
-  it("T21: deny → OWNER_DENIED, no grant/vault/invocation/handler; later allow → NOT_PENDING", () => {
+  it("T21: owner deny → denied / OWNER_DENIED, zero grant/invocation/handler; later allow refused", async () => {
     const env = makeEnv();
     const id = accepted(env);
-    const v = expectOk(env.service.decideAsOwner(id, "deny"));
+    const v = expectOk(await denyViaOwner(env, id));
     expect(v.state).toBe("denied");
     expect(v.decidedAt).toBe(T0);
-    expect(env.requestStore.get(id)!.closeReason).toBe("OWNER_DENIED");
+    const ticket = env.service.getTicket(id)!;
+    expect(ticket.closeReason).toBe("OWNER_DENIED");
+    expect(ticket.closedByKind).toBe("human");
     expect(count(env, "sf_companion_capability_grants")).toBe(0);
     expect(env.service.vaultSize()).toBe(0);
     expect(count(env, "sf_companion_capability_invocations")).toBe(0);
     expect(env.handler).not.toHaveBeenCalled();
-    expectCode(env.service.decideAsOwner(id, "allow"), "GRANT_REQUEST_NOT_PENDING");
+    expect((await allowViaOwner(env, id)).ok).toBe(false);
   });
 
-  it("T22: requester cancel and owner cancel both pending→cancelled (OWNER_CANCELLED); wrong binding rejected; allowed has no cancel", () => {
+  it("T22: requester cancel → REQUEST_ABORTED; owner cancel → OWNER_CANCELLED; wrong binding rejected; a consumed ticket has no cancel", async () => {
     const env = makeEnv();
     const id = accepted(env);
     expectCode(env.service.cancel(id, { ...BINDING(env), callId: "wrong" }), "GRANT_REQUEST_BINDING_MISMATCH");
     const v = expectOk(env.service.cancel(id, BINDING(env)));
     expect(v.state).toBe("cancelled");
-    expect(env.requestStore.get(id)!.closeReason).toBe("OWNER_CANCELLED");
+    expect(env.service.getTicket(id)!.closeReason).toBe("REQUEST_ABORTED");
     expect(count(env, "sf_companion_capability_grants")).toBe(0);
-    expectCode(env.service.decideAsOwner(id, "allow"), "GRANT_REQUEST_NOT_PENDING");
-    const env2 = makeEnv(); const id2 = accepted(env2); expectOk(env2.service.decideAsOwner(id2, "allow"));
-    expectCode(env2.service.cancelAsOwner(id2), "GRANT_REQUEST_NOT_PENDING");
+    expect((await allowViaOwner(env, id)).ok).toBe(false);
+    const env2 = makeEnv(); const id2 = accepted(env2);
+    const ownerCancelled = expectOk(await cancelViaOwner(env2, id2));
+    expect(ownerCancelled.state).toBe("cancelled");
+    expect(env2.service.getTicket(id2)!.closeReason).toBe("OWNER_CANCELLED");
+    const env3 = makeEnv(); const id3 = accepted(env3); expectOk(await allowViaOwner(env3, id3));
+    expectCode(env3.service.cancel(id3, BINDING(env3)), "GRANT_REQUEST_NOT_PENDING");
   });
 
-  it("T23: timeout boundary now<expiresAt allows; now==expiresAt expires with 0 grant; sweep idempotent; allowed grant expiry → GRANT_EXPIRED_UNUSED", async () => {
+  it("T23: ticket timeout boundary: now<expiresAt allows; now==expiresAt refused; sweep idempotent; consumed ticket is durable", async () => {
     const env = makeEnv(); const id = accepted(env, { ttlMs: 1000 }); env.clock.advance(999);
-    expect(expectOk(env.service.decideAsOwner(id, "allow")).state).toBe("allowed");
+    expect(expectOk(await allowViaOwner(env, id)).state).toBe("consumed");
     const env2 = makeEnv(); const id2 = accepted(env2, { ttlMs: 1000 }); env2.clock.advance(1000);
-    expectCode(env2.service.decideAsOwner(id2, "allow"), "GRANT_REQUEST_EXPIRED");
-    expect(env2.requestStore.get(id2)!.state).toBe("expired");
+    expect((await allowViaOwner(env2, id2)).ok).toBe(false);
+    expect(env2.service.expireDue().expiredPending).toBe(1);
+    expect(env2.service.getTicket(id2)!.status).toBe("expired");
+    expect(env2.service.expireDue()).toEqual({ expiredPending: 0, expiredAllowed: 0 });
+    expect(count(env2, "sf_capability_execution_commands")).toBe(0);
     expect(count(env2, "sf_companion_capability_grants")).toBe(0);
-    env2.clock.advance(30000);
-    const idle = env2.service.expireDue();
-    expect(idle).toEqual({ expiredPending: 0, expiredAllowed: 0 });
     env.clock.advance(30000);
-    expect(env.service.expireDue().expiredAllowed).toBe(1);
-    expect(env.requestStore.get(id)!.state).toBe("expired");
-    expectCode(await env.service.redeemForToolCall(id, BINDING(env)), "GRANT_REQUEST_EXPIRED");
+    expect(env.service.expireDue().expiredPending).toBe(0);
+    expect(env.service.getTicket(id)!.status).toBe("consumed");
   });
 
-  it("T24: redeemForToolCall executes the real gateway with owner_grant and marks consumed", async () => {
-    const env = makeEnv(); const id = accepted(env); expectOk(env.service.decideAsOwner(id, "allow"));
-    const result = await env.service.redeemForToolCall(id, BINDING(env));
-    const data = expectOk(result);
+  it("T24: ticket-authorized gateway channel executes the real handler once with OWNER_GRANT audit; ticket-mode redeemForToolCall is unsupported", async () => {
+    const env = makeEnv(); const id = accepted(env); expectOk(await allowViaOwner(env, id));
+    expectCode(await env.service.redeemForToolCall(id, BINDING(env)), "GRANT_REQUEST_UNSUPPORTED");
+    const ex = await env.gateway.executeTicketAuthorized(env.builtinId, { scope: "global:read", args: {} });
+    const data = expectOk(ex);
     expect(data.outcome).toBe("executed");
     expect(data.executedVia).toBe("owner_grant");
     expect(env.handler).toHaveBeenCalledTimes(1);
-    const row = env.requestStore.get(id)!;
-    expect(row.state).toBe("consumed");
-    const grant = env.grants.peek(row.grantRef!)!;
-    expect(grant.outcome).toBe("consumed");
-    expect(row.consumedAt).toBe(grant.consumedAt);
-    expect(row.lastAuditId).toBe(data.auditId);
     const inv = env.db.prepare("SELECT outcome, reason_code, attempt_id FROM sf_companion_capability_invocations ORDER BY seq").all() as Array<Record<string, unknown>>;
     expect(inv.map((x) => x.outcome)).toEqual(["started", "executed"]);
     expect(inv.every((x) => x.reason_code === "OWNER_GRANT")).toBe(true);
     expect(inv[0]!.attempt_id).toBe(inv[1]!.attempt_id);
   });
 
-  it("T25: redeem binding mismatch on each field → GRANT_REQUEST_BINDING_MISMATCH, grant untouched; unknown → NOT_FOUND", async () => {
-    const env = makeEnv(); const id = accepted(env); expectOk(env.service.decideAsOwner(id, "allow"));
+  it("T25: ticket-mode redeemForToolCall refuses unconditionally; cancel binding mismatch rejected; unknown not found", async () => {
+    const env = makeEnv(); const id = accepted(env);
+    expectCode(await env.service.redeemForToolCall(id, BINDING(env)), "GRANT_REQUEST_UNSUPPORTED");
     for (const wrong of [{ callId: "other" }, { agentId: "other" }, { sessionId: "other" }, { scope: "other:read" }, { capabilityId: "cp_other" }]) {
-      expectCode(await env.service.redeemForToolCall(id, { ...BINDING(env), ...wrong }), "GRANT_REQUEST_BINDING_MISMATCH");
+      expectCode(env.service.cancel(id, { ...BINDING(env), ...wrong }), "GRANT_REQUEST_BINDING_MISMATCH");
     }
+    expect(env.service.getTicket(id)!.status).toBe("pending");
     expect(env.handler).not.toHaveBeenCalled();
-    expect(env.grants.peek(env.requestStore.get(id)!.grantRef!)!.outcome).toBe("issued");
-    expectCode(await env.service.redeemForToolCall("crq_unknown", BINDING(env)), "GRANT_REQUEST_NOT_FOUND");
+    expectCode(env.service.cancel("crq_unknown", BINDING(env)), "GRANT_REQUEST_NOT_FOUND");
   });
 
-  it("T26: once-only consumption, concurrent one winner, gateway pre-deny leaves allowed, handler error still consumed", async () => {
-    const env = makeEnv(); const id = accepted(env); expectOk(env.service.decideAsOwner(id, "allow"));
-    expectOk(await env.service.redeemForToolCall(id, BINDING(env)));
-    const again = await env.service.redeemForToolCall(id, BINDING(env));
-    expectCode(again, "GRANT_REQUEST_NOT_PENDING");
-    expect(env.handler).toHaveBeenCalledTimes(1);
-    expect(env.requestStore.get(id)!.state).toBe("consumed");
+  it("T26: ticket single-use; concurrent one winner; live policy denial stops execution; handler error leaves ticket consumed", async () => {
+    const env = makeEnv(); const id = accepted(env); expectOk(await allowViaOwner(env, id));
+    expectCode(await allowViaOwner(env, id), "TICKET_ALREADY_SETTLED");
+    expect(count(env, "sf_capability_execution_commands")).toBe(1);
+    expect(env.handler).not.toHaveBeenCalled();
 
-    const env2 = makeEnv(); const id2 = accepted(env2); expectOk(env2.service.decideAsOwner(id2, "allow"));
-    const both = await Promise.all([env2.service.redeemForToolCall(id2, BINDING(env2)), env2.service.redeemForToolCall(id2, BINDING(env2))]);
+    const env2 = makeEnv(); const id2 = accepted(env2);
+    const ownerLoop26 = await openOwnerRouteLoopback(routeHelpers, { principalId: "human-owner-p0-service" });
+    const both = await Promise.all([
+      ownerLoop26.call((rctx: any) => env2.service.decideFromAuthenticatedOwnerRoute(rctx, id2, "allow")),
+      ownerLoop26.call((rctx: any) => env2.service.decideFromAuthenticatedOwnerRoute(rctx, id2, "allow")),
+    ]);
+    await ownerLoop26.close();
     expect(both.filter((x) => x.ok)).toHaveLength(1);
-    expect(env2.handler).toHaveBeenCalledTimes(1);
+    expect(count(env2, "sf_capability_execution_commands")).toBe(1);
 
-    const env3 = makeEnv(); const id3 = accepted(env3); expectOk(env3.service.decideAsOwner(id3, "allow"));
+    const env3 = makeEnv(); const id3 = accepted(env3); expectOk(await allowViaOwner(env3, id3));
     env3.registry.configureCapabilityOwner({ capabilityId: env3.builtinId, enabled: false, allowAuto: false, allowedScopes: ["global:read"], now: env3.clock.now() });
-    expectCode(await env3.service.redeemForToolCall(id3, BINDING(env3)), "CAPABILITY_DENIED");
-    expect(env3.requestStore.get(id3)!.state).toBe("allowed");
-    expect(env3.grants.peek(env3.requestStore.get(id3)!.grantRef!)!.outcome).toBe("issued");
+    const denied = await env3.gateway.executeTicketAuthorized(env3.builtinId, { scope: "global:read", args: {} });
+    expect(denied.ok).toBe(false);
+    expect(env3.handler).not.toHaveBeenCalled();
 
     const throwing = vi.fn(() => { throw new Error("boom"); });
-    const env4 = makeEnv({ handler: throwing }); const id4 = accepted(env4); expectOk(env4.service.decideAsOwner(id4, "allow"));
-    expectCode(await env4.service.redeemForToolCall(id4, BINDING(env4)), "CAPABILITY_EXECUTION_FAILED");
-    expect(env4.requestStore.get(id4)!.state).toBe("consumed");
-    expect(env4.grants.peek(env4.requestStore.get(id4)!.grantRef!)!.outcome).toBe("consumed");
+    const env4 = makeEnv({ handler: throwing }); const id4 = accepted(env4); expectOk(await allowViaOwner(env4, id4));
+    const failed = await env4.gateway.executeTicketAuthorized(env4.builtinId, { scope: "global:read", args: {} });
+    expect(failed.ok).toBe(false);
     expect(throwing).toHaveBeenCalledTimes(1);
+    expect(env4.service.getTicket(id4)!.status).toBe("consumed");
   });
 });

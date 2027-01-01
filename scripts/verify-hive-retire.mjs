@@ -1480,7 +1480,42 @@ await test("T7. K2 superfish_notify 6-layer policy, Layer 5 human gate, secret r
     assert.equal(rAuthReplay.delivered, false);
     assert.equal(fetchCalls.length, 1, "Authorized DEDUPLICATED replay must NOT re-call mock fetchImpl");
 
-    // 7d. style="direct" uses concise direct template (distinct from notify template)
+    // 7d-1. [P0-07 one-time consumption] rNoHuman.approvalId was already consumed by rNotify in 7c:
+    //       replaying the same approvalId on a non-deduplicated direct send MUST be rejected with 0 extra fetch.
+    const rConsumedReplay = await notifyTool.execute(
+      {
+        channel: "feishu",
+        style: "direct",
+        title: "直发播报",
+        content: "构建与门禁全部通过",
+        topicKey: "t7-direct-style-replay",
+        humanApprovalId: rNoHuman.approvalId,
+      },
+      execCtx,
+    );
+    assert.equal(rConsumedReplay.ok, false);
+    assert.equal(rConsumedReplay.code, "OUTBOUND_APPROVAL_INVALID_OR_CONSUMED");
+    assert.equal(rConsumedReplay.delivered, false);
+    assert.equal(fetchCalls.length, 1, "Consumed approvalId replay MUST NOT reach mock fetchImpl");
+
+    // 7d-2. A fresh one-time approval first sends style="direct" (concise direct template, distinct from
+    //       notify template), and a second non-deduplicated send reusing that approvalId is rejected.
+    const rDirectReq = await notifyTool.execute(
+      {
+        channel: "feishu",
+        style: "direct",
+        title: "直发播报",
+        content: "构建与门禁全部通过",
+        topicKey: "t7-direct-style",
+      },
+      execCtx,
+    );
+    assert.equal(rDirectReq.ok, false);
+    assert.equal(rDirectReq.error, "HUMAN_APPROVAL_REQUIRED");
+    assert.ok(typeof rDirectReq.approvalId === "string" && rDirectReq.approvalId.startsWith("apr_"));
+    assert.equal(fetchCalls.length, 1);
+    assert.equal(engine.approveOutboundRequest(rDirectReq.approvalId, "owner", { humanApprovalVerified: true }).ok, true);
+
     const rDirect = await notifyTool.execute(
       {
         channel: "feishu",
@@ -1488,7 +1523,7 @@ await test("T7. K2 superfish_notify 6-layer policy, Layer 5 human gate, secret r
         title: "直发播报",
         content: "构建与门禁全部通过",
         topicKey: "t7-direct-style",
-        humanApprovalId: rNoHuman.approvalId,
+        humanApprovalId: rDirectReq.approvalId,
       },
       execCtx,
     );
@@ -1499,6 +1534,22 @@ await test("T7. K2 superfish_notify 6-layer policy, Layer 5 human gate, secret r
     assert.equal(directText, "直发播报\n\n构建与门禁全部通过");
     assert.equal(directText.includes("主题："), false);
     assert.notEqual(notifyText, directText);
+
+    const rDirectSecond = await notifyTool.execute(
+      {
+        channel: "feishu",
+        style: "direct",
+        title: "直发播报第二次",
+        content: "复用同一批准单号不得再次外发",
+        topicKey: "t7-direct-style-replay-2",
+        humanApprovalId: rDirectReq.approvalId,
+      },
+      execCtx,
+    );
+    assert.equal(rDirectSecond.ok, false);
+    assert.equal(rDirectSecond.code, "OUTBOUND_APPROVAL_INVALID_OR_CONSUMED");
+    assert.equal(rDirectSecond.delivered, false);
+    assert.equal(fetchCalls.length, 2, "Second send with consumed direct approvalId MUST trigger 0 extra fetch");
 
     // 7e. channel="web" goes directly to in-app queue without public HTTP fetch
     const rWeb = await notifyTool.execute(

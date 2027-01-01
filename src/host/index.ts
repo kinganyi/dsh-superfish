@@ -46,7 +46,7 @@ import {
 import { CompanionAutonomyStore } from "../storage/companion-autonomy-store.ts";
 import { CompanionAutonomyPulseScheduler, COMPANION_AUTONOMY_POLL_INTERVAL_MS } from "../app/companion-autonomy-pulse-scheduler.ts";
 import { CompanionAutonomyProposalInboxService } from "../app/companion-autonomy-proposal-inbox.ts";
-import { createCompanionAutonomyNoopPlanner } from "../app/companion-autonomy-planner.ts";
+import { createCompanionTastePlanner } from "../app/companion-autonomy-planner.ts";
 import { CompanionForgetService } from "../app/companion-forget-service.ts";
 import { CompanionForgetAuditStore } from "../storage/companion-forget-audit-store.ts";
 import { CompanionModelCallAuditStore } from "../storage/companion-model-call-audit-store.ts";
@@ -55,6 +55,7 @@ import { CompanionChangeLedgerService } from "../app/companion-change-ledger-ser
 import { CompanionCapabilityRegistryStore } from "../storage/companion-capability-registry-store.ts";
 import { CompanionToolCapabilitiesService } from "../app/companion-tool-capabilities-service.ts";
 import { CompanionCapabilityGateway } from "../app/companion-capability-gateway.ts";
+import { BudgetReservationLedger } from "../app/capabilities/budget-reservation.ts";
 import { CompanionCapabilityGrantStore } from "../storage/companion-capability-grant-store.ts";
 import { CompanionCapabilityGrantRequestStore } from "../storage/companion-capability-grant-request-store.ts";
 import { CompanionCapabilityGrantRequestService } from "../app/companion-capability-grant-request-service.ts";
@@ -93,10 +94,18 @@ import {
 } from "../app/adapters/index.ts";
 import { CorpusBackfillScheduler } from "../app/corpus-backfill-scheduler.ts";
 import { CorpusTieringScheduler } from "../app/corpus-tiering-scheduler.ts";
+import { createAgentLinkMirror } from "../app/adapters/agent-link-mirror.ts";
+import { createAgentLinkHostAssembly, type AcpClientPoolLike } from "./agent-link-host.ts";
+import { createWorkBuddyLocalPort } from "./adapters/agent-link-workbuddy-local.ts";
+import { createZCodeLocalPort } from "./adapters/agent-link-zcode-local.ts";
+import type { AgentLinkSelections } from "./agent-link-runtime.ts";
+import type { LinkDiscovery } from "../shared/agent-link.ts";
+import type { AgentLinkLocalConnectorsConfig } from "./adapters/agent-link-local-connectors.ts";
 // Local import (the `export { … } from` block below only re-exports; it does not bind locally).
 import { DEFAULT_CORPUS_TIERING_CONFIG } from "../domain/corpus-v3.ts";
 import { CorpusIngestClient } from "../app/corpus-ingest-client.ts";
 import { EffectsOutbox } from "../app/effects-outbox.ts";
+import { createEngineAutoBrewingRunner } from "../app/evolution/auto-brewing.ts";
 import { reconcilePendingRoomMessages } from "../app/outbox-reconcile.ts";
 import { DelegationCoordinator } from "../app/delegation-coordinator.ts";
 import { M1DelegationsStore } from "../storage/m1-delegations-store.ts";
@@ -141,6 +150,13 @@ import { isRoleRetirementCloseReason } from "../domain/role-retirement.ts";
 import { sampleSilentOutcomes } from "../domain/outcome-sampling.ts";
 import { DirLockError } from "../storage/dir-lock.ts";
 import { SqliteStorage, type MemoryAccessRetentionOptions } from "../storage/sqlite-storage.ts";
+import type { SqlDatabase } from "../storage/sqlite-engine.ts";
+import {
+  ApprovalTicketStore,
+  CapabilityExecutionPump,
+  DEFAULT_STALE_RUNNING_MS,
+  type CapabilityCommandHandlerExecutor,
+} from "../storage/approval-ticket-store.ts";
 import { installAgentScopeGuards } from "./agent-scope-guard.ts";
 import { ChannelNotifier } from "./channel-notifier.ts";
 import {
@@ -150,7 +166,7 @@ import {
 import { installL1ActionCards, installProposalReadyDispatch } from "./l1-action-cards.ts";
 import { createOpenSshTransport } from "./station-ssh.ts";
 import { createOpenSshAvatarTransport } from "./avatar-ssh.ts";
-import { installProjectRoleContext } from "./project-role-context.ts";
+import { installSessionGuidance, installProjectRoleContext } from "./project-role-context.ts";
 import { installQuestionWaterfall, type QuestionRouterController } from "./question-waterfall.ts";
 import {
   installSharedMemoryContext,
@@ -184,6 +200,26 @@ import {
   installPanelRoutes,
   type PanelRequestHandler,
 } from "./panel-routes.ts";
+import { createN1ExecutionObserver, createN1TurnObserver } from "./routes/n1-project-routes.ts";
+import {
+  createN1ExecutionDueTicker,
+  createWave2ExecutionPorts,
+  createWave2Sample3Ports,
+} from "./adapters/wave2-production-ports.ts";
+import { getCachedSampleV3Runtime } from "./routes/sample-v3-dispatch.ts";
+import { createDirectoryGrants } from "../app/onboarding/ingest-directory.ts";
+import { disposeOnboardingPhase1MemoryServices } from "./routes/onboarding-phase1-memory.ts";
+import {
+  FIRST_RUN_GATE_EXPLICIT_TRIGGERS,
+  FirstRunGateError,
+  allowFirstRunBackground,
+  readFirstRunGatePending,
+  type FirstRunGateRecord,
+} from "../app/onboarding/first-run-gate/index.ts";
+import { createFormalIngestPorts } from "../app/ingest-batch/formal-ports.ts";
+import { createEvolutionPort, createGrowthSourcePorts } from "../app/one-self/growth.ts";
+import { createGrowthSourceSelection } from "../app/one-self/growth-source-selection.ts";
+import type { TrustedExecutionEvent } from "../app/orchestration/n1-execution-bridge.ts";
 import { installSuperfishTools } from "./tool-registry.ts";
 import { readPluginBuildInfo } from "./build-info.ts";
 
@@ -291,6 +327,11 @@ export {
 } from "./project-role-context.ts";
 export {
   SteeringDispatcher,
+  DELIVERY_STAGE_HINTS,
+  resolveHonestDeliveryStage,
+  buildRoomDeliveryClaimKey,
+  describeWakeBlockReason,
+  InMemoryDeliveryClaims,
   truncateUtf8Bytes,
   presetExistsOnDisk,
   resolveAgentPresetsDir,
@@ -309,6 +350,9 @@ export {
   type PromptSessionParams,
   type PromptSessionResult,
   type DispatchSteeringResult,
+  type DeliveryStage,
+  type HonestTargetDispatchReceipt,
+  type SteeringDeliveryClaimsPort,
   type NotifyEscalatedTicketResult,
   type ProvisionProjectRoleParams,
   type ProvisionProjectRoleResult,
@@ -472,6 +516,7 @@ export {
 } from "./external-executor-runner.ts";
 export { evaluateSixLayerPolicy, validateExecutorCommand, HUMAN_GATED_CAPABILITIES } from "../domain/executors-policy.ts";
 export { FLAGSHIP_PM_FUNCTION_PACKAGE, DEFAULT_EXECUTOR_SEEDS } from "../domain/flagship-preset.ts";
+export { FACTORY_ROLE_FUNCTIONS } from "../domain/factory-preset.ts";
 export { SqliteStorage } from "../storage/sqlite-storage.ts";
 export { DirLock, DirLockError } from "../storage/dir-lock.ts";
 export { verifyEventChain, computeEventHash, canonicalJson, GENESIS_HASH } from "../domain/events-hashchain.ts";
@@ -479,6 +524,12 @@ export { contentHash, bodyHash, normalizeText, verifyHashCaliber } from "../doma
 export { parseSafeSubpath, createPanelRequestHandler, isVerifiedHumanOwner } from "./panel-routes.ts";
 export { panelAttribution } from "./route-helpers.ts";
 export { listToolsSafe, hasToolSafe } from "./tool-presence.ts";
+// Gate-Sample 3.0: seed helpers re-exported for scripts/seed-3.0-preview.mjs (all idempotent).
+export { ensureArtifactSampleSchema } from "../storage/artifact-store.ts";
+export { seedSample1Preview } from "../app/artifacts/seed-sample1.ts";
+export { ensureSample2Schema, seedSample2Preview } from "../storage/placement-store.ts";
+export { ensureSelfAndOnboardingSchema } from "../storage/onboarding-store.ts";
+export { seedSample3Preview } from "./routes/one-self-routes.ts";
 export {
   DEFAULT_CORPUS_TIERING_CONFIG,
   formatToolSummaryText,
@@ -1223,6 +1274,8 @@ export interface SuperfishPluginConfig {
   readonly sessionBatchDelayMs?: number;
   readonly pendingQuestionTimeoutMs?: number;
   readonly allowUnauthenticatedLocalOwner?: boolean;
+  /** Static guidance for root conversations. Independent of project membership and memory access. */
+  readonly mainBrainGuidance?: boolean;
   readonly sharedMemoryInjection?: SharedMemoryInjectionMode;
   readonly sharedMemoryMaxItems?: number;
   /** Whether to schedule startup gap backfill + periodic watch (default true in production, false in `applyForTest`). */
@@ -1233,7 +1286,7 @@ export interface SuperfishPluginConfig {
   readonly corpusPreferDirect?: boolean;
   /** Strictly require >= 1 registered project root for `cwd_policy=project_root` executors (default true in production, false in `applyForTest`). */
   readonly strictExecutorProjectRoots?: boolean;
-  /** Seed the factory preset (9 BOTs / functions / executors / deciders / budget) on a brand-new empty data dir (default true in production, false in `applyForTest`). */
+  /** Seed the factory preset (10 BOTs / functions / executors / deciders / budget) on a brand-new empty data dir (default true in production, false in `applyForTest`). */
   readonly factoryPresetOnBoot?: boolean;
   /** v3.1: max bytes for one artifacts-area KR delivery file (default 100 MiB; env SUPERFISH_KR_ARTIFACT_MAX_BYTES). */
   readonly krArtifactMaxBytes?: number;
@@ -1268,6 +1321,19 @@ export interface SuperfishPluginConfig {
   readonly delegationCoordinatorOnBoot?: boolean;
   /** ADR-2: safety-net pump interval in ms (default 2000; 0 disables the timer only). */
   readonly delegationTickIntervalMs?: number;
+  /** Wave 2 W1-C: host-owned ACP launch config. Absent = the acp port honestly fails, never a fake success. */
+  readonly acpLaunch?: import("./acp-prototype/PersistentAcpClientPool.ts").AcpLaunch;
+  /**
+   * Host-trusted registry of explicitly installed local background connectors
+   * (WorkBuddy / ZCode only). Default absent = unconfigured and never started. Commands,
+   * arguments, scripts, environment variables and trust claims are never accepted from HTTP,
+   * messages or frontend candidates.
+   */
+  readonly agentLinkLocalConnectors?: AgentLinkLocalConnectorsConfig;
+  /** Wave 2 W1-C: start the N1 execution due-collection timer on boot (default true; false in applyForTest). */
+  readonly n1ExecutionOnBoot?: boolean;
+  /** Wave 2 W1-C: N1 execution due-collection interval in ms (default 5000; 0 disables). */
+  readonly n1ExecutionTickIntervalMs?: number;
 }
 
 export interface SuperfishRuntimeHandle {
@@ -1334,6 +1400,8 @@ export interface SuperfishRuntimeHandle {
   readonly companionCapabilityGateway?: CompanionCapabilityGateway;
   /** Owner-approval request service (pending capability grant requests); present only when Companion V2 is enabled. */
   readonly companionCapabilityGrantRequestService?: CompanionCapabilityGrantRequestService;
+  /** 3.0 P0-06 persistent ticket execution pump runtime; present only when the ticket tables exist. */
+  readonly companionCapabilityTicketRuntime?: CompanionCapabilityTicketExecutionRuntime;
   /** Companion read-only tool loop; present only when Companion V2 and companion-v2.json toolLoop.enabled are both true. */
   readonly companionToolLoop?: CompanionToolLoop;
   /** Companion tool-loop host runner (real DSH AgentLoop); present only with the loop, same switch. */
@@ -1698,6 +1766,8 @@ interface CompanionV2HostRuntime {
   readonly capabilityGrantRequestStore: CompanionCapabilityGrantRequestStore;
   /** Owner-approval request service; the only submit/decide/redeem orchestrator for grant requests. */
   readonly capabilityGrantRequestService: CompanionCapabilityGrantRequestService;
+  /** 3.0 P0-06 persistent ticket execution pump runtime over the same control DB. */
+  readonly capabilityTicketRuntime?: CompanionCapabilityTicketExecutionRuntime;
   /** Optional read-only tool loop; constructed only when companion-v2.json sets toolLoop.enabled:true. */
   readonly companionToolLoop?: CompanionToolLoop;
   /** Optional host runner paired with the tool loop; constructed only together with it. */
@@ -1712,10 +1782,157 @@ interface CompanionV2HostRuntime {
   };
 }
 
+/**
+ * 3.0 P0-06 — host-side assembly for the persistent capability execution pump.
+ *
+ * `CompanionCapabilityGrantRequestService` only enqueues a durable
+ * `sf_capability_execution_commands` row when an owner-approved ticket is consumed; the command
+ * is executed exactly once by this pump. The handler executor is a controlled PEP:
+ * `gateway.executeTicketAuthorized` re-checks the live manifest/policy and the shared budget
+ * before calling the capability handler with the ticket's persisted arguments.
+ */
+export interface CompanionCapabilityTicketExecutionRuntimeOptions {
+  readonly db: SqlDatabase;
+  readonly registryStore: CompanionCapabilityRegistryStore;
+  readonly gateway: CompanionCapabilityGateway;
+  readonly now?: () => string;
+}
+
+export interface CompanionCapabilityTicketExecutionRuntime {
+  readonly ticketStore: ApprovalTicketStore;
+  readonly pump: CapabilityExecutionPump;
+  runOnce(): Promise<{ claimed: number; succeeded: number; failed: number }>;
+  tick(): Promise<{ claimed: number; succeeded: number; failed: number }>;
+  startup(): Promise<void>;
+  kick(): void;
+  dispose(): void;
+  isDisposed(): boolean;
+}
+
+export function createCompanionCapabilityTicketExecutionRuntime(
+  options: CompanionCapabilityTicketExecutionRuntimeOptions,
+): CompanionCapabilityTicketExecutionRuntime {
+  const now = options.now ?? (() => new Date().toISOString());
+  const ticketStore = new ApprovalTicketStore(options.db, { now });
+  let disposed = false;
+  // C1 (N-01/N-02): `legacyRunningAtBoot` is a small per-runtime snapshot, captured synchronously
+  // at the top of startup() before this runtime's pump can claim anything. The 2s tick may only
+  // converge rows in this set (single-row targeted UPDATE) — never a whole-table age scan, so a
+  // command this runtime claimed and is still running can never be aged out mid-flight.
+  const legacyRunningAtBoot = new Map<string, number>();
+  let legacyRunningBootCaptured = false;
+  const captureLegacyRunningAtBoot = (): void => {
+    if (legacyRunningBootCaptured) return;
+    legacyRunningBootCaptured = true;
+    try {
+      for (const snapshot of ticketStore.listRunningCommandSnapshots()) {
+        legacyRunningAtBoot.set(snapshot.commandId, snapshot.updatedAtMs);
+      }
+    } catch { /* snapshot best-effort; startup's reconcile call still runs */ }
+  };
+  const sweepLegacyRunningAtBoot = (): void => {
+    if (legacyRunningAtBoot.size === 0) return;
+    const nowMs = Date.parse(now());
+    if (!Number.isFinite(nowMs)) return;
+    for (const [commandId, updatedAtMs] of Array.from(legacyRunningAtBoot.entries())) {
+      const current = ticketStore.getCommand(commandId);
+      if (!current || current.state !== "running") {
+        legacyRunningAtBoot.delete(commandId);
+        continue;
+      }
+      if (nowMs - updatedAtMs < DEFAULT_STALE_RUNNING_MS) continue;
+      let changed = 0;
+      try {
+        changed = ticketStore.reconcileLegacyRunningCommand(commandId, now(), DEFAULT_STALE_RUNNING_MS);
+      } catch { continue; /* next tick retries */ }
+      if (changed > 0) legacyRunningAtBoot.delete(commandId);
+    }
+  };
+  const handlerExecutor: CapabilityCommandHandlerExecutor = async (args, context) => {
+    const result = await options.gateway.executeTicketAuthorized(context.capabilityId, {
+      scope: context.scope ?? "",
+      args,
+      now: now(),
+    });
+    if (!result.ok) {
+      const error = new Error(result.code) as Error & { code: string };
+      error.code = result.code;
+      throw error;
+    }
+    if (result.data.outcome !== "executed") {
+      const error = new Error("CAPABILITY_UNSUPPORTED") as Error & { code: string };
+      error.code = "CAPABILITY_UNSUPPORTED";
+      throw error;
+    }
+    return result.data.output;
+  };
+  const pump = new CapabilityExecutionPump({ store: ticketStore, handlerExecutor, now, shouldStop: () => disposed });
+
+  // Y1: single in-flight Promise mutex — the 2s timer, kick() and startup() all go through
+  // runOnce(); a tick that arrives while a pass is running joins that same Promise (never a
+  // second concurrent pump.runOnce over the same store).
+  let inFlight: Promise<{ claimed: number; succeeded: number; failed: number }> | null = null;
+  const runOnce = (): Promise<{ claimed: number; succeeded: number; failed: number }> => {
+    if (disposed) return Promise.resolve({ claimed: 0, succeeded: 0, failed: 0 });
+    if (inFlight !== null) return inFlight;
+    let current: Promise<{ claimed: number; succeeded: number; failed: number }> | null = null;
+    current = (async () => {
+      try {
+        return await pump.runOnce();
+      } finally {
+        if (inFlight === current) inFlight = null;
+      }
+    })();
+    inFlight = current;
+    return current;
+  };
+  const tick = async (): Promise<{ claimed: number; succeeded: number; failed: number }> => {
+    if (disposed) return { claimed: 0, succeeded: 0, failed: 0 };
+    try { sweepLegacyRunningAtBoot(); } catch { /* next tick retries */ }
+    try { ticketStore.sweepExpiredTickets(now()); } catch { /* next tick retries */ }
+    return await runOnce();
+  };
+  let startupJob: Promise<void> | null = null;
+  const startup = (): Promise<void> => {
+    if (disposed) return Promise.resolve();
+    // C1: synchronous and before any claim this runtime could start — every running row seen
+    // here belongs to the previous (exited) runtime and enters the bounded legacy set only.
+    captureLegacyRunningAtBoot();
+    if (startupJob === null) {
+      startupJob = (async () => {
+        if (disposed) return;
+        ticketStore.reconcileStaleRunningCommands(now());
+        ticketStore.sweepExpiredTickets(now());
+        ticketStore.cleanupLegacyOpenGrants(now());
+        await runOnce();
+      })();
+    }
+    return startupJob;
+  };
+  const kick = (): void => {
+    if (disposed) return;
+    queueMicrotask(() => {
+      if (disposed) return;
+      void runOnce().catch(() => { /* surfaced by next tick */ });
+    });
+  };
+  const dispose = (): void => { disposed = true; };
+  return { ticketStore, pump, runOnce, tick, startup, kick, dispose, isDisposed: () => disposed };
+}
+
+/** Synthetic side-effect-free seams accepted only by `applyForTest` (never by plugin config). */
+export interface AgentLinkHostTestSeams {
+  readonly acpPool?: AcpClientPoolLike;
+  readonly discoverMetadata?: (
+    selections: AgentLinkSelections,
+  ) => Promise<readonly LinkDiscovery[]> | readonly LinkDiscovery[];
+}
+
 function bootRuntime(
   ctx: HostContextLike,
   config: SuperfishPluginConfig = {},
   defaultAllowLocalOwner: boolean = false,
+  testSeams?: AgentLinkHostTestSeams,
 ): SuperfishRuntimeHandle {
   const dataDir = resolveDefaultDataDir(config.dataDir);
   // Default OFF: a missing / disabled / invalid local file leaves the legacy runtime byte-code
@@ -1812,23 +2029,52 @@ function bootRuntime(
     retireHostSession: archiveHostSessionForRoleRetirement,
   });
 
-  // First-run factory preset: on a brand-new empty data directory, seed the 9 BOTs,
+  // First-run factory preset: on a brand-new empty data directory, seed the 10 BOTs,
   // their functions, executor seeds, deciders and budget once. Existing databases are untouched.
+  // Process-level fail-closed bit for THIS boot: set only when the fresh-DB seed attempt fails
+  // (or its fresh-DB probe could not complete). Legacy databases (`already_applied` /
+  // `non_empty_db`) never set it. An explicit allow clears it and resumes background once.
+  let firstRunGateFailedClosed = false;
+  const isFirstRunGateBlocked = (): boolean => firstRunGateFailedClosed || readFirstRunGatePending(storage);
+  const safeSeedErrorCode = (value: unknown): string => {
+    const raw = typeof value === "string" ? value.trim() : "";
+    return /^[A-Z][A-Z0-9_]{1,63}$/.test(raw) ? raw : "FACTORY_PRESET_FAILED";
+  };
   if (config.factoryPresetOnBoot !== false) {
     try {
       const seeded = engine.applyFactoryPresetOnFirstRun();
-      if (seeded.ok && seeded.data.applied) {
+      if (!seeded.ok) {
+        firstRunGateFailedClosed = true;
+        ctx.logger?.warn?.(
+          `[dsh-superfish] first-run factory seed failed code=${safeSeedErrorCode(seeded.code)}`,
+        );
+      } else if (seeded.data.reason === "probe_failed") {
+        firstRunGateFailedClosed = true;
+        ctx.logger?.warn?.(
+          "[dsh-superfish] first-run factory seed failed code=FACTORY_PRESET_PROBE_FAILED",
+        );
+      } else if (seeded.data.applied) {
         ctx.logger?.info?.(
           `[dsh-superfish] 出厂预置已应用：${String(seeded.data.bots)} 个 BOT、${String(seeded.data.functionsPublished)} 项已发布职能、${String(seeded.data.functionsDraft)} 项未发布职能、${String(seeded.data.executorsSeeded)} 个执行器、${String(seeded.data.decidersSeeded)} 个决策器`,
         );
       }
     } catch (err) {
+      firstRunGateFailedClosed = true;
+      const code = safeSeedErrorCode(
+        err !== null && typeof err === "object" ? (err as { readonly code?: unknown }).code : undefined,
+      );
       ctx.logger?.warn?.(
-        `[dsh-superfish] 出厂预置失败（不影响手动使用）：${err instanceof Error ? err.message : String(err)}`,
+        `[dsh-superfish] first-run factory seed failed code=${code}`,
       );
     }
   }
   const outbox = new EffectsOutbox();
+  // IN-010: background auto-preflight for brewing proposals so mature proposals flow into triage automatically.
+  const autoBrewingRunner = createEngineAutoBrewingRunner(engine, { flushEffects: (effects) => outbox.flush(effects) });
+  if (typeof ctx.effect === "function") {
+    // First-run gate: read live (never a boot snapshot) so an explicit allow resumes without restart.
+    ctx.effect(() => { if (!isFirstRunGateBlocked()) autoBrewingRunner.start(); return () => autoBrewingRunner.stop(); }, "dsh-superfish:evolution-auto-brewing");
+  }
   const panelEngine: EngineForPanel = engine;
   const runtimeEngine: EngineForRuntime = engine;
   const workerEngine: EngineForWorker = engine;
@@ -1962,10 +2208,12 @@ function bootRuntime(
     }
   }
 
+  const agentLinkMirror = createAgentLinkMirror(storage.controlDb);
   const defaultHostAdapters = createDefaultHostAdapters({
     dsh: {
       sessionPersistence: dynamicSessionPersistence,
       sessionQuery: dynamicSessionQuery,
+      agentLinkMirror,
     },
   });
   const initialEnabledAdapters = defaultHostAdapters
@@ -2115,6 +2363,7 @@ function bootRuntime(
         toolCallCache,
         toolResultSeqs,
         dialogueSeqs,
+        agentLinkMirror,
       });
       if (extracted.shadowLocs.length > 0) {
         void corpusIngestClient.markSessionShadowed("dsh", sid, extracted.shadowLocs).catch((err) => {
@@ -2251,6 +2500,48 @@ function bootRuntime(
     liveSessionController ?? safeService<DshSessionControllerFullLike>(ctx, "sessionController");
   const getWorkspaceRegistry = (): DshWorkspaceRegistryFullLike | null =>
     liveWorkspaceRegistry ?? safeService<DshWorkspaceRegistryFullLike>(ctx, "workspaceRegistry");
+  // Agent Link host assembly: one construction per boot; mirrors/relay/command/runtime share
+  // the same control DB and the same mirror instance used by corpus extraction/backfill.
+  const agentLinkHost = createAgentLinkHostAssembly({
+    ctx,
+    controlDb: storage.controlDb,
+    engine,
+    getSessionController,
+    getWorkspaceRegistry,
+    remoteAccessAllows: (sessionId) => {
+      const remoteAccess = safeService<{ allows?: (query: { kind: "session"; id: string }) => boolean }>(ctx, "remoteAccess");
+      return remoteAccess !== null && typeof remoteAccess.allows === "function"
+        ? remoteAccess.allows({ kind: "session", id: sessionId }) === true
+        : true;
+    },
+    mirror: agentLinkMirror,
+    ...(config.agentLinkLocalConnectors !== undefined
+      ? { localConnectors: config.agentLinkLocalConnectors }
+      : {}),
+    // Production wiring only: test seams keep the legacy connector tests untouched. The ports
+    // are inert until an explicit owner probe/pairing; nothing is created at boot.
+    ...(testSeams === undefined
+      ? {
+          localPorts: {
+            workbuddy: createWorkBuddyLocalPort({ root: join(dataDir, "agent-link", "workbuddy") }),
+            zcode: createZCodeLocalPort({ root: join(dataDir, "agent-link", "zcode") }),
+          },
+        }
+      : {}),
+    ...(testSeams !== undefined && (testSeams.acpPool !== undefined || testSeams.discoverMetadata !== undefined)
+      ? {
+          drivers: {
+            ...(testSeams.acpPool !== undefined ? { acpPool: testSeams.acpPool } : {}),
+            ...(testSeams.discoverMetadata !== undefined
+              ? {
+                  discoverMetadata: async (selections: AgentLinkSelections) =>
+                    await testSeams.discoverMetadata!(selections),
+                }
+              : {}),
+          },
+        }
+      : {}),
+  });
   const getAgentPresets = (): DshAgentPresetsLike | null =>
     liveAgentPresets ?? safeService<DshAgentPresetsLike>(ctx, "agentPresets");
   const getAgents = (): DshAgentsRuntimeLike | null =>
@@ -2340,6 +2631,8 @@ function bootRuntime(
     // Fire-and-record only; recipient resolution / hop limit / permissions are unchanged.
     delegationIntake: delegationCoordinator,
     getAvatarEndpointRoute: (membershipId) => avatarService.getEndpointRoutingSnapshot(membershipId),
+    // P0-13 wiring: SQLite-backed atomic delivery claims (M1DelegationsStore implements the port).
+    deliveryClaims: delegationStore,
   });
 
   const collectAllowedProjectRoots = (): readonly string[] => {
@@ -2544,17 +2837,21 @@ function bootRuntime(
     mode: config.sharedMemoryInjection ?? "off",
     maxMemories: config.sharedMemoryMaxItems,
     logger: ctx.logger,
+    controlDb: storage.controlDb,
   });
+  const disposeSessionGuidance = config.mainBrainGuidance === false ? undefined : installSessionGuidance(ctx);
   const disposeProjectRoleContext = installProjectRoleContext({
     ctx,
     library,
     engine: runtimeEngine,
+    // P0-13 wiring: fold room bodies already delivered via promptSession to this target session.
+    deliveryClaims: delegationStore,
     logger: ctx.logger,
   });
 
   // Immediate wake-up on `schedule_ai_task` (e.g. `taste_distill` queued by edit-adopt)
   const disposeScheduleAiTask = outbox.on("schedule_ai_task", () => {
-    if (disposed || config.aiWorkerEnabled === false) return;
+    if (disposed || config.aiWorkerEnabled === false || isFirstRunGateBlocked()) return;
     void aiWorker.tick().catch(() => {});
   });
   const disposeDispatchSteering = outbox.on("dispatch_steering_message", async (eff) => {
@@ -2647,8 +2944,17 @@ function bootRuntime(
   // A damaged optional journal must not take down project and memory management.
   let home: HomeService | undefined;
   let companionV2Runtime: CompanionV2HostRuntime | undefined;
+  // W24-W2-B: one ledger shared by the capability gateway and the owner capability governance route.
+  const w24BudgetReservations = new BudgetReservationLedger();
   let companionSummaryAutoTimer: ReturnType<typeof setInterval> | null = null;
   let companionSummaryAutoTickAbort: AbortController | null = null;
+  let companionCapabilityTicketTimer: ReturnType<typeof setInterval> | null = null;
+  const stopCompanionCapabilityTicketTimer = (): void => {
+    if (companionCapabilityTicketTimer) {
+      clearInterval(companionCapabilityTicketTimer);
+      companionCapabilityTicketTimer = null;
+    }
+  };
   try {
     const companionStore = new CompanionStore(storage.controlDb);
     if (companionV2Config.enabled) {
@@ -2786,6 +3092,7 @@ function bootRuntime(
           registryStore: capabilityRegistry,
           grantsStore: capabilityGrantStore,
           invocationsStore: capabilityInvocationsStore,
+          budgetReservations: w24BudgetReservations,
           handlers: {
             [COMPANION_BUILTIN_SYSTEM_STATUS_STABLE_KEY]: readCompanionBuiltinSystemStatus,
           },
@@ -2794,12 +3101,57 @@ function bootRuntime(
         const capabilityGrantRequestStore = new CompanionCapabilityGrantRequestStore(storage.controlDb, {
           ownerId: COMPANION_V2_OWNER_ID,
         });
+        // 3.0 P0-06: only when the approval-ticket tables exist (they are created by the
+        // formal migration) does the ticket-mode service switch on. In a pre-migration DB the
+        // legacy path stays byte-for-byte the same.
+        const capabilityApprovalTicketTablesReady = (() => {
+          try {
+            const row = storage.controlDb.prepare(
+              "SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name IN ('sf_capability_approval_tickets', 'sf_capability_execution_commands')",
+            ).get() as { n?: number } | undefined;
+            return Number(row?.n ?? 0) === 2;
+          } catch {
+            return false;
+          }
+        })();
+        const capabilityTicketRuntime = capabilityApprovalTicketTablesReady
+          ? createCompanionCapabilityTicketExecutionRuntime({
+              db: storage.controlDb,
+              registryStore: capabilityRegistry,
+              gateway: capabilityGateway,
+            })
+          : undefined;
         const capabilityGrantRequestService = new CompanionCapabilityGrantRequestService({
           requestStore: capabilityGrantRequestStore,
           grantStore: capabilityGrantStore,
           registryStore: capabilityRegistry,
           gateway: capabilityGateway,
+          ...(capabilityTicketRuntime
+            ? {
+                approvalTicketStore: capabilityTicketRuntime.ticketStore,
+                onCommandEnqueued: () => { capabilityTicketRuntime.kick(); },
+              }
+            : {}),
         });
+        if (capabilityTicketRuntime) {
+          companionCapabilityTicketTimer = setInterval(() => {
+            if (disposed) return;
+            void capabilityTicketRuntime.tick().catch((err: unknown) => {
+              ctx.logger?.warn?.(
+                `[dsh-superfish] capability ticket pump tick failed: ${err instanceof Error ? err.message : String(err)}`,
+              );
+            });
+          }, 2_000);
+          companionCapabilityTicketTimer.unref?.();
+          queueMicrotask(() => {
+            if (disposed) return;
+            void capabilityTicketRuntime.startup().catch((err: unknown) => {
+              ctx.logger?.warn?.(
+                `[dsh-superfish] capability ticket startup cleanup failed: ${err instanceof Error ? err.message : String(err)}`,
+              );
+            });
+          });
+        }
         // Phase II P3 接续: default-off host wiring for the read-only companion tool loop.
         // The loop is constructed only when the explicit `toolLoop.enabled === true` config switch
         // is present inside an enabled Companion V2 document (absent/false never reaches here).
@@ -2846,7 +3198,13 @@ function bootRuntime(
           ? new CompanionAutonomyPulseScheduler({
             isEnabled: () => companionV2Config.config.autonomy.enabled === true,
             store: companionAutonomyStore,
-            planner: createCompanionAutonomyNoopPlanner(),
+            planner: createCompanionTastePlanner({
+              periodicReview: (messageId: string) => {
+                const runtime = getCachedSampleV3Runtime(storage.controlDb);
+                const p = runtime?.sample3.oneSelf.periodicReview(messageId) ?? null;
+                return p ? { proposalId: p.proposalId, status: p.status, evidenceQuote: p.evidenceQuote } : null;
+              },
+            }),
           })
           : undefined;
         // Phase II P2: forget propagation is wired only inside this explicit opt-in V2 block,
@@ -2899,6 +3257,7 @@ function bootRuntime(
           capabilityGrantStore,
           capabilityGrantRequestStore,
           capabilityGrantRequestService,
+          ...(capabilityTicketRuntime ? { capabilityTicketRuntime } : {}),
           toolCapabilitiesService,
           ...(companionToolLoop ? { companionToolLoop } : {}),
           ...(companionToolLoopRunner ? { companionToolLoopRunner } : {}),
@@ -2940,6 +3299,7 @@ function bootRuntime(
   const companionCapabilityRegistry = companionV2Runtime?.capabilityRegistry;
   const companionCapabilityGateway = companionV2Runtime?.capabilityGateway;
   const companionCapabilityGrantRequestService = companionV2Runtime?.capabilityGrantRequestService;
+  const companionCapabilityTicketRuntime = companionV2Runtime?.capabilityTicketRuntime;
   const companionToolCapabilitiesService = companionV2Runtime?.toolCapabilitiesService;
   const companionToolLoop = companionV2Runtime?.companionToolLoop;
   const companionToolLoopRunner = companionV2Runtime?.companionToolLoopRunner;
@@ -3179,6 +3539,99 @@ function bootRuntime(
   } catch {
     ctx.logger?.warn?.("[dsh-superfish] 工具载体开通入口初始化失败，已保持不可用。");
   }
+  // ── Wave 2 production wiring: real host ports for N1 execution + One Self / onboarding ──
+  // ACP pool is host-owned; an absent launch config or a spawn/connect failure stays an honest
+  // failed result. Trusted execution events only enter via this host-owned callback path.
+  let n1TrustedEventHandler: ((event: TrustedExecutionEvent) => unknown) | undefined;
+  const wave2Execution = createWave2ExecutionPorts({
+    acpLaunch: () => config.acpLaunch,
+    acpCwd: dataDir,
+    reportEvent: (event) => n1TrustedEventHandler?.(event),
+    logger: ctx.logger,
+  });
+  // ── First-run privacy gate: runtime resume after an explicit owner allow ──────────────
+  // Every boot guard reads `readFirstRunGatePending(storage)` live at call time; while pending,
+  // automatic background work stays off. `resumeFirstRunBackground` releases the gate through
+  // the domain service and then starts whichever services the boot configuration would have
+  // started, idempotently (repeated allow calls never create a second timer).
+  let aiWorkerPollingStop: (() => void) | null = null;
+  let backfillTimersStarted = false;
+  const backfillStartupDelayMs =
+    typeof config.corpusBackfillDelayMs === "number" && Number.isFinite(config.corpusBackfillDelayMs)
+      ? Math.max(0, Math.trunc(config.corpusBackfillDelayMs))
+      : DEFAULT_BACKFILL_STARTUP_DELAY_MS;
+  const startAiWorkerPollingIfNeeded = (): void => {
+    if (disposed || config.aiWorkerEnabled === false || liveLlm === null || aiWorkerPollingStop !== null) return;
+    aiWorkerPollingStop = aiWorker.startPolling(15_000);
+  };
+  const startBackfillTimersIfNeeded = (): void => {
+    if (disposed || config.corpusBackfillOnBoot === false || backfillTimersStarted) return;
+    if (isFirstRunGateBlocked()) return;
+    backfillTimersStarted = true;
+    try {
+      backfillScheduler.scheduleStartupBackfill(backfillStartupDelayMs);
+      backfillScheduler.startPeriodicWatch(DEFAULT_BACKFILL_WATCH_INTERVAL_MS);
+    } catch (err) {
+      backfillTimersStarted = false;
+      throw err;
+    }
+  };
+  const resumeFirstRunBackground = async (
+    triggeredBy: string,
+  ): Promise<{ readonly changed: boolean; readonly pending: false; readonly record: FirstRunGateRecord | null }> => {
+    if (
+      triggeredBy !== FIRST_RUN_GATE_EXPLICIT_TRIGGERS.startTask
+      && triggeredBy !== FIRST_RUN_GATE_EXPLICIT_TRIGGERS.allowBackground
+    ) {
+      throw new FirstRunGateError(
+        "FIRST_RUN_GATE_TRIGGER_NOT_ALLOWED",
+        "Only explicit start-task or allow-background actions may release the first-run gate.",
+      );
+    }
+    const released = allowFirstRunBackground(storage, { triggeredBy });
+    // Explicit allow succeeded: clear this boot's in-memory fail-closed bit so the guards below
+    // (and live reads afterwards) are released and background resumes exactly once.
+    firstRunGateFailedClosed = false;
+    if (!disposed) {
+      const failures: string[] = [];
+      try {
+        autoBrewingRunner.start();
+      } catch (err) {
+        failures.push(`auto-brewing: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      try {
+        startAiWorkerPollingIfNeeded();
+      } catch (err) {
+        failures.push(`ai-worker: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      try {
+        startBackfillTimersIfNeeded();
+      } catch (err) {
+        failures.push(`corpus-backfill: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      if (failures.length > 0) {
+        throw new Error(`First-run background resume failed (${failures.join("; ")})`);
+      }
+    }
+    return { changed: released.changed, pending: false, record: released.record };
+  };
+  const directoryGrants = createDirectoryGrants();
+  const growthSourceSelection = createGrowthSourceSelection(storage.controlDb);
+  const wave2Sample3Ports = () => ({
+    ...createWave2Sample3Ports({
+      engine,
+      controlDb: storage.controlDb,
+      llm: dynamicLlm,
+      agentDefaultModel: dynamicDefaultModel,
+      directoryHandles: directoryGrants.handles,
+    }),
+    ingestPorts: createFormalIngestPorts(storage.controlDb, engine, undefined, storage.memoryDb),
+    evolutionPort: createEvolutionPort(engine, undefined, storage.memoryDb),
+    growthSources: {
+      ...createGrowthSourcePorts(engine, growthSourceSelection, storage.controlDb),
+      evidenceProvider: growthSourceSelection.evidenceProvider,
+    },
+  });
   const routeDeps = {
     library,
     home,
@@ -3226,9 +3679,16 @@ function bootRuntime(
     sessionAlerts,
     ...(sessionOpenTickets ? { sessionOpenTickets } : {}),
     steeringDispatcher,
+    agentLinkRoutes: agentLinkHost.routePorts,
+    agentLinkForward: agentLinkHost.agentLinkForward,
     getWorkspaceRegistry,
     corpusIngestClient,
     backfillScheduler,
+    directoryGrants,
+    firstRunGate: {
+      readPending: () => isFirstRunGateBlocked(),
+      allowExplicit: (trigger: string) => resumeFirstRunBackground(trigger),
+    },
     onAnalystSessionMarked,
     // v2.6 UI-priority: every panel HTTP request marks activity so automatic backfill rounds step
     // aside for 5 s, guaranteeing a user click never competes with a background sweep.
@@ -3236,8 +3696,42 @@ function bootRuntime(
       backfillScheduler.markPanelActivity();
     },
     allowUnauthenticatedLocalOwner,
+    controlDb: storage.controlDb,
+    memoryDb: storage.memoryDb,
+    w24BudgetReservations,
+    dataDir,
+    n1Execution: wave2Execution.n1Execution,
+    sample3Ports: wave2Sample3Ports,
   };
   const panelHandler = createPanelRequestHandler(routeDeps);
+  // Stage N1 outcome follow turn-end observer: owned by bootRuntime lifecycle (never a panel-factory side effect).
+  let disposeN1TurnObserver: (() => void) | null = null;
+  try {
+    const ctxOn = (ctx as unknown as { on?: (ev: string, fn: (...args: unknown[]) => unknown) => unknown }).on;
+    if (typeof ctxOn === "function") {
+      const offN1 = ctxOn.call(ctx, "session/event", createN1TurnObserver(routeDeps) as (...args: unknown[]) => unknown);
+      disposeN1TurnObserver = typeof offN1 === "function" ? (offN1 as () => void) : null;
+    }
+  } catch {
+    disposeN1TurnObserver = null;
+  }
+  // Wave 2 W1-C: due K1 steps (nudges/timeouts) need a driving tick. Single-flight, try/catch,
+  // unref'ed; production starts it, applyForTest leaves it to explicit tests.
+  const n1ExecutionObserver = createN1ExecutionObserver(routeDeps);
+  n1TrustedEventHandler = (event) => n1ExecutionObserver.onExecutionEvent(event);
+  const n1ExecutionTicker = createN1ExecutionDueTicker({
+    collectDue: () => n1ExecutionObserver.collectDue(),
+    ...(typeof config.n1ExecutionTickIntervalMs === "number" ? { intervalMs: config.n1ExecutionTickIntervalMs } : {}),
+    logger: ctx.logger,
+  });
+  if (config.n1ExecutionOnBoot !== false) n1ExecutionTicker.start();
+  if (typeof ctx.effect === "function") {
+    ctx.effect(() => () => {
+      try { n1ExecutionTicker.stop(); } catch { /* ignore */ }
+      try { disposeOnboardingPhase1MemoryServices(storage.controlDb, storage.dataDir); } catch { /* ignore */ }
+      try { void wave2Execution.dispose().catch(() => {}); } catch { /* ignore */ }
+    }, "dsh-superfish:n1-execution-wave2");
+  }
 
   // Progressive optional service mounting (eliminates startup ordering races & headless blocks)
   const disposeRoutes = mountOptionalService(
@@ -3249,7 +3743,7 @@ function bootRuntime(
   const disposeSkills = mountOptionalService(
     ctx,
     "skills",
-    (subCtx) => installSuperfishSkillsProvider({ ctx: subCtx, engine: runtimeEngine, outbox }),
+    (subCtx) => installSuperfishSkillsProvider({ ctx: subCtx, engine: runtimeEngine, outbox, controlDb: storage.controlDb }),
     isDisposed,
   );
   const disposeActionCards = mountOptionalService(
@@ -3274,14 +3768,15 @@ function bootRuntime(
     "llm",
     (subCtx) => {
       liveLlm = safeService<DshLlmRuntimeLike>(subCtx, "llm");
-      const stopPoll =
-        config.aiWorkerEnabled !== false && liveLlm
-          ? aiWorker.startPolling(15_000)
-          : () => {};
+      if (config.aiWorkerEnabled !== false && liveLlm && !isFirstRunGateBlocked()) {
+        startAiWorkerPollingIfNeeded();
+      }
       return () => {
         liveLlm = null;
+        const stopPoll = aiWorkerPollingStop;
+        aiWorkerPollingStop = null;
         try {
-          stopPoll();
+          stopPoll?.();
         } catch {
           /* ignore */
         }
@@ -3355,13 +3850,9 @@ function bootRuntime(
   // different contract). IM corpus messages are ingested via official `POST /superfish/api/corpus/im-webhook/:ch`.
 
   // Schedule non-blocking startup gap backfill + low-frequency periodic watch in production mode
-  if (config.corpusBackfillOnBoot !== false) {
-    const delayMs =
-      typeof config.corpusBackfillDelayMs === "number" && Number.isFinite(config.corpusBackfillDelayMs)
-        ? Math.max(0, Math.trunc(config.corpusBackfillDelayMs))
-        : DEFAULT_BACKFILL_STARTUP_DELAY_MS;
-    backfillScheduler.scheduleStartupBackfill(delayMs);
-    backfillScheduler.startPeriodicWatch(DEFAULT_BACKFILL_WATCH_INTERVAL_MS);
+  // (deferred while the first-run privacy gate is pending; resumed by an explicit owner allow).
+  if (config.corpusBackfillOnBoot !== false && !isFirstRunGateBlocked()) {
+    startBackfillTimersIfNeeded();
   }
 
   // v3.2: production boot starts the station relay poller (unref timer; applyForTest defaults off).
@@ -3434,6 +3925,7 @@ function bootRuntime(
   const teardownServicesSync = (): void => {
     stopCompanionSummaryAutoTimer();
     stopCompanionAutonomyTimer();
+    stopCompanionCapabilityTicketTimer();
     if (memoryRetentionTimer) {
       clearInterval(memoryRetentionTimer);
       memoryRetentionTimer = null;
@@ -3443,7 +3935,12 @@ function bootRuntime(
       clearInterval(delegationTickTimer);
       delegationTickTimer = null;
     }
+    try { n1ExecutionTicker.stop(); } catch { /* ignore */ }
+    try { disposeOnboardingPhase1MemoryServices(storage.controlDb, storage.dataDir); } catch { /* ignore */ }
+    try { void wave2Execution.dispose().catch(() => {}); } catch { /* ignore */ }
     try { disposeDelegationEventObserver?.(); } catch { /* ignore */ }
+    try { disposeN1TurnObserver?.(); } catch { /* ignore */ }
+    disposeN1TurnObserver = null;
     disposeDelegationEventObserver = null;
     try { delegationCoordinator.dispose(); } catch { /* ignore */ }
     home?.dispose();
@@ -3452,6 +3949,7 @@ function bootRuntime(
     try { companionV2Runtime?.stream?.broker.sweep(Number.MAX_SAFE_INTEGER); } catch { /* ignore */ }
     try { companionV2Runtime?.companionToolLoopRunner?.dispose(); } catch { /* ignore */ }
     try { companionV2Runtime?.companionToolLoop?.dispose(); } catch { /* ignore */ }
+    try { companionCapabilityTicketRuntime?.dispose(); } catch { /* ignore */ }
     try { sessionSyncAbort.abort(); } catch { /* ignore */ }
     try { disposeRoutes(); } catch { /* ignore */ }
     try { disposeScheduleAiTask(); } catch { /* ignore */ }
@@ -3461,6 +3959,7 @@ function bootRuntime(
     try { stationRelay.dispose(); } catch { /* ignore */ }
     try { avatarRuntimeRunner?.stop(); } catch { /* ignore */ }
     try { steeringDispatcher.dispose(); } catch { /* ignore */ }
+    try { void agentLinkHost.dispose().catch(() => {}); } catch { /* ignore */ }
     try { disposeSessionQueryMount(); } catch { /* ignore */ }
     try { disposeSessionPersistenceMount(); } catch { /* ignore */ }
     try { disposeSessionControllerMount(); } catch { /* ignore */ }
@@ -3478,6 +3977,7 @@ function bootRuntime(
     try { sessionAnswerGate?.clear(); } catch { /* ignore */ }
     try { disposeActionCards(); } catch { /* ignore */ }
     try { disposeSkills(); } catch { /* ignore */ }
+    try { disposeSessionGuidance?.(); } catch { /* ignore */ }
     try { disposeProjectRoleContext(); } catch { /* ignore */ }
     try { disposeSharedMemoryContext(); } catch { /* ignore */ }
     try { disposeAgentGuards(); } catch { /* ignore */ }
@@ -3583,6 +4083,7 @@ function bootRuntime(
     ...(companionCapabilityRegistry ? { companionCapabilityRegistry } : {}),
     ...(companionCapabilityGateway ? { companionCapabilityGateway } : {}),
     ...(companionCapabilityGrantRequestService ? { companionCapabilityGrantRequestService } : {}),
+    ...(companionCapabilityTicketRuntime ? { companionCapabilityTicketRuntime } : {}),
     ...(companionToolLoop ? { companionToolLoop } : {}),
     ...(companionToolLoopRunner ? { companionToolLoopRunner } : {}),
     ...(companionAutonomyStore ? { companionAutonomyStore } : {}),
@@ -3612,6 +4113,7 @@ export function apply(ctx: HostContextLike, config?: SuperfishPluginConfig): voi
 export function applyForTest(
   ctx: HostContextLike,
   config?: SuperfishPluginConfig,
+  testSeams?: AgentLinkHostTestSeams,
 ): SuperfishRuntimeHandle {
   return bootRuntime(
     ctx,
@@ -3623,8 +4125,10 @@ export function applyForTest(
       stationRelayOnBoot: false,
       avatarRunnerOnBoot: false,
       delegationCoordinatorOnBoot: false,
+      n1ExecutionOnBoot: false,
       ...config,
     },
     true,
+    testSeams,
   );
 }

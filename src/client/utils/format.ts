@@ -50,10 +50,19 @@ export function formatLocalTime(iso: string | null | undefined): string {
   }
 }
 
-export function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes < 0) return "0 B";
+export function formatBytes(bytes: number, options?: { mbDecimals?: 1 | 2; fallback?: string }): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return options?.fallback ?? "0 B";
   if (bytes < 1024) return `${Math.round(bytes)} B`;
   if (bytes < BYTES_PER_MB) return `${(bytes / 1024).toFixed(1)} KB`;
-  if (bytes < BYTES_PER_MB * 1024) return `${(bytes / BYTES_PER_MB).toFixed(2)} MB`;
+  if (bytes < BYTES_PER_MB * 1024) return `${(bytes / BYTES_PER_MB).toFixed(options?.mbDecimals ?? 2)} MB`;
   return `${(bytes / (BYTES_PER_MB * 1024)).toFixed(2)} GB`;
+}
+
+/** Compact navigation labels normalize separators. Probe labels retain unshortened commands verbatim. */
+export function tailPath(path: unknown, keep = 2, prefixEllipsis = false): string {
+  if (typeof path !== "string" || !path.trim() || !Number.isInteger(keep) || keep < 1) return "—";
+  const parts = path.split(/[\\/]+/).filter(Boolean);
+  if (prefixEllipsis && parts.length <= keep) return path;
+  if (!parts.length) return "—";
+  return (prefixEllipsis ? "…/" : "") + parts.slice(-keep).join("/");
 }

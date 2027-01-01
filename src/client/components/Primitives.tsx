@@ -1,8 +1,8 @@
-import { Feedback, FeedbackLayer } from "./Feedback.tsx";
+import { Feedback } from "./Feedback.tsx";
 import { ConfirmPopover } from "./ConfirmPopover.tsx";
-import { useDialog } from "../hooks/useDialog.ts";
 import { useEffect, useState, type CSSProperties, type ReactNode } from "react";
 import { isImeComposing } from "../utils/keyboard.ts";
+import { copyText } from "../utils/clipboard.ts";
 
 export type Tone = "neutral" | "accent" | "ok" | "warn" | "danger";
 
@@ -28,7 +28,7 @@ export function Badge(props: {
         gap: 4,
         padding: "1px 6px",
         borderRadius: 4,
-        fontSize: 12,
+        fontSize: 15,
         fontWeight: 600,
         color: s.color,
         background: s.bg,
@@ -134,6 +134,7 @@ export function SfInlineEdit(props: {
   return (
     <input
       className="sf-input"
+      data-sf-local-escape=""
       value={draft}
       autoFocus
       placeholder={props.placeholder}
@@ -147,6 +148,7 @@ export function SfInlineEdit(props: {
           commit();
         } else if (e.key === "Escape") {
           e.preventDefault();
+          e.stopPropagation();
           setDraft(props.value);
           setEditing(false);
         }
@@ -158,6 +160,7 @@ export function SfInlineEdit(props: {
 /** Global unified two-step destructive confirmation (4s auto-revert countdown bar). */
 export function SfConfirmAction(props: {
   readonly label: string;
+  readonly capKind?: "fn.publish" | "bot.writer.takeover";
   readonly confirmLabel?: string;
   readonly cancelLabel?: string;
   readonly busyLabel?: string;
@@ -184,66 +187,6 @@ export function SfConfirmAction(props: {
   );
 }
 
-/** Global unified centered Optical Liquid Glass Modal (no side-sliding drawers). */
-export function SfGlassModal(props: {
-  readonly open: boolean;
-  readonly title: string;
-  readonly coord?: string;
-  readonly subtitle?: string;
-  readonly headerActions?: ReactNode;
-  readonly onClose: () => void;
-  readonly footer?: ReactNode;
-  readonly width?: number;
-  readonly panelStyle?: CSSProperties;
-  readonly children: ReactNode;
-}): ReactNode {
-  const dialog = useDialog(props.open, props.onClose);
-  if (!props.open) return null;
-
-  return (
-    <div
-      ref={dialog}
-      tabIndex={-1}
-      className="sf-modal-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-label={props.title}
-      onClick={(e) => {
-        if (e.target === e.currentTarget) props.onClose();
-      }}
-    >
-      <FeedbackLayer>
-      <div
-        className="sf-modal-panel"
-        style={{ ...(props.width ? { width: props.width } : {}), ...(props.panelStyle ?? {}) }}
-      >
-        <header className="sf-modal-head">
-          <div style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
-              {props.coord && <CoordTag tone="accent">{props.coord}</CoordTag>}
-              <strong style={{ fontSize: 18, fontWeight: 700, color: "var(--sf-ink)" }}>{props.title}</strong>
-            </div>
-            {props.subtitle && (
-              <span style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>{props.subtitle}</span>
-            )}
-          </div>
-          <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
-            {props.headerActions}
-            <button type="button" className="sf-btn sf-btn-ghost sf-btn-sm" onClick={props.onClose}>
-              关闭 <span className="sf-mono" style={{ fontSize: 13, opacity: 0.7 }}>Esc</span>
-            </button>
-          </div>
-        </header>
-        <div className="sf-modal-body sf-pane-scroll">{props.children}</div>
-        {props.footer && <footer className="sf-modal-foot">{props.footer}</footer>}
-      </div>
-      </FeedbackLayer>
-    </div>
-  );
-}
-
-/** Compatibility alias — routes all drawer calls to the centered Optical Glass Modal. */
-export const SfGlassDrawer = SfGlassModal;
 
 export function MetricCard(props: {
   readonly label: string;
@@ -254,7 +197,7 @@ export function MetricCard(props: {
   return (
     <div className="sf-well" style={{ padding: "9px 11px", display: "flex", flexDirection: "column", gap: 3 }}>
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
-        <span style={{ fontSize: 13, color: "var(--sf-ink-3)", fontWeight: 500 }}>{props.label}</span>
+        <span style={{ fontSize: 15, color: "var(--sf-ink-3)", fontWeight: 500 }}>{props.label}</span>
         {props.tone && props.tone !== "neutral" && <StatusDot tone={props.tone} />}
       </div>
       <div
@@ -269,7 +212,7 @@ export function MetricCard(props: {
       >
         {props.value}
       </div>
-      {props.hint && <div style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>{props.hint}</div>}
+      {props.hint && <div style={{ fontSize: 15, color: "var(--sf-ink-3)" }}>{props.hint}</div>}
     </div>
   );
 }
@@ -286,7 +229,7 @@ export function SectionHeader(props: {
           {props.title}
         </h2>
         {props.subtitle && (
-          <p style={{ margin: "2px 0 0", fontSize: 13, color: "var(--sf-ink-3)" }}>{props.subtitle}</p>
+          <p style={{ margin: "2px 0 0", fontSize: 15, color: "var(--sf-ink-3)" }}>{props.subtitle}</p>
         )}
       </div>
       {props.actions && <div style={{ display: "flex", alignItems: "center", gap: 7 }}>{props.actions}</div>}
@@ -357,10 +300,10 @@ export function ErrorBanner(props: {
       }}
     >
       <div>
-        <div style={{ fontWeight: 600, fontSize: 13 }} title={props.code}>
+        <div style={{ fontWeight: 600, fontSize: 15 }} title={props.code}>
           {errorBannerHeading(props.code)}
         </div>
-        <div style={{ fontSize: 13, marginTop: 1 }}>{props.message}</div>
+        <div style={{ fontSize: 15, marginTop: 1 }}>{props.message}</div>
       </div>
       {props.onRetry && (
         <button type="button" className="sf-btn sf-btn-sm" onClick={props.onRetry}>
@@ -412,6 +355,7 @@ export function LinearProgressBar(props: {
 
 export function InlineConfirmButton(props: {
   readonly label: string;
+  readonly capKind?: "fn.publish" | "bot.writer.takeover";
   readonly confirmLabel: string;
   readonly cancelLabel?: string;
   readonly busyLabel?: string;
@@ -454,14 +398,9 @@ export function CopyButton(props: {
   }, [props.text]);
 
   const handleCopy = async (): Promise<void> => {
-    try {
-      if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(props.text);
-        setCopied(true);
-        return;
-      }
-    } catch {
-      // Clipboard API unavailable
+    if (await copyText(props.text, { fallback: "execCommand" })) {
+      setCopied(true);
+      return;
     }
     props.onFallback?.();
   };

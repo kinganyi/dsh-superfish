@@ -1,11 +1,14 @@
-import { useDialog } from "../hooks/useDialog.ts";
 /**
  * Global 2-Hop Provenance Drawer (`src/client/components/ProvenanceDrawer.tsx`).
  * Accessible from ANY console page or a federated-search hit.
  * Supports `admission` provenance nodes, full-text + neighbor context rendering for
  * `corpus_segment` nodes, and 100% natural-Chinese node/edge labeling.
+ *
+ * Rendered through the shared `<SfDialog>` base (single OverlayManager stack: portal markers,
+ * stack z-index, Escape order, background inert, safe-area positioner, backdrop click union).
  */
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { SfDialog } from "./ui/SfDialog.tsx";
 import {
   fetchSuperfish,
   type CorpusNeighborSegmentDto,
@@ -20,8 +23,9 @@ import {
   PROVENANCE_KIND_ZH,
 } from "../i18n-labels.ts";
 import { formatIso } from "../utils/format.ts";
-import { isImeComposing } from "../utils/keyboard.ts";
 import { Badge } from "./Primitives.tsx";
+import { SfCloseIcon } from "./ui/icons.ts";
+import { SfLoading } from "./SfLoading.tsx";
 
 const FULL_TEXT_PREVIEW_CHARS = 420;
 
@@ -73,13 +77,13 @@ function NeighborSegmentButton(props: {
             {direction === "before" ? "上文" : "下文"}
           </Badge>
           <Badge tone="neutral">{CORPUS_ROLE_ZH[seg.role] ?? seg.role}</Badge>
-          <span className="sf-mono" style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>{seg.loc}</span>
+          <span className="sf-mono" style={{ fontSize: 15, color: "var(--sf-ink-3)" }}>{seg.loc}</span>
         </div>
-        <span className="sf-mono" style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
+        <span className="sf-mono" style={{ fontSize: 15, color: "var(--sf-ink-3)" }}>
           {formatIso(seg.occurredAt, "datetime", "")}
         </span>
       </div>
-      <div style={{ fontSize: 13, color: "var(--sf-ink-2)", whiteSpace: "pre-wrap", wordBreak: "break-word" }}>
+      <div style={{ fontSize: 15, color: "var(--sf-ink-2)", whiteSpace: "pre-wrap", wordBreak: "break-word" }}>
         {seg.text.length > 180 ? `${seg.text.slice(0, 180)}…` : seg.text}
       </div>
     </button>
@@ -125,18 +129,19 @@ export function ProvenanceDrawer(props: {
     };
   }, [normalized?.kind, normalized?.id]);
 
-  const dialog = useDialog(Boolean(props.target), props.onClose);
+  const bodyRef = useRef<HTMLDivElement | null>(null);
   const [trail, setTrail] = useState<Array<{kind:string; id:string}>>([]);
   useEffect(() => {
     if (!props.target) setTrail([]);
-    dialog.current?.querySelector(".sf-modal-body")?.scrollTo(0, 0);
-  }, [normalized?.kind, normalized?.id, dialog]);
+    const scroller = bodyRef.current?.closest(".sf-dialog-body");
+    if (scroller && typeof scroller.scrollTo === "function") scroller.scrollTo(0, 0);
+  }, [normalized?.kind, normalized?.id]);
   const follow = (kind:string, id:string): void => {
     if (props.target) setTrail(list => [...list, props.target!]);
     props.onNavigate(kind, id);
   };
 
-  if (!normalized) return null;
+  if (!normalized || typeof document === "undefined") return null;
 
   const isCorpusRoot = graph?.root.kind === "corpus_segment";
   const corpusMeta = isCorpusRoot ? readCorpusMeta(graph.root.meta) : null;
@@ -148,48 +153,63 @@ export function ProvenanceDrawer(props: {
   const contextAfter = readNeighborList(corpusMeta?.contextAfter);
   const totalNeighbors = contextBefore.length + contextAfter.length;
 
+  const title = (
+    <span style={{ display: "inline-flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+      <span>来源与关联</span>
+      <Badge tone="accent">{PROVENANCE_KIND_ZH[normalized.kind] ?? normalized.kind}</Badge>
+    </span>
+  );
+  const headerActions = (
+    <>
+      {trail.length > 0 && (
+        <button
+          className="sf-btn sf-btn-sm"
+          type="button"
+          onClick={() => {
+            const last = trail.at(-1)!;
+            setTrail(list => list.slice(0, -1));
+            props.onNavigate(last.kind, last.id);
+          }}
+        >
+          返回上一级
+        </button>
+      )}
+      <button
+        type="button"
+        className="sf-btn sf-btn-sm"
+        onClick={() => setShowTechId((v) => !v)}
+      >
+        {showTechId ? "隐藏 ID" : "显示 ID"}
+      </button>
+      <button
+        type="button"
+        className="sf-btn sf-btn-ghost sf-btn-sm sf-modal-close"
+        aria-label="关闭"
+        title="关闭（Esc）"
+        onClick={() => props.onClose()}
+        style={{ width: 30, height: 30, minWidth: 30, minHeight: 30, padding: 0, display: "inline-flex", alignItems: "center", justifyContent: "center", fontSize: 15 }}
+      >
+        <SfCloseIcon size={16} />
+      </button>
+    </>
+  );
   return (
-    <div
-      ref={dialog}
-      tabIndex={-1}
-      className="sf-modal-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-label="来源与关联"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) props.onClose();
-      }}
+    <SfDialog
+      open
+      title={title}
+      width={640}
+      dismissOnBackdrop
+      showCloseButton={false}
+      headerActions={headerActions}
+      onClose={() => props.onClose()}
     >
-      <div className="sf-modal-panel" style={{ width: "min(640px, 94vw)" }}>
-        <div className="sf-modal-head">
-          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap:"wrap" }}>
-            {trail.length > 0 && <button className="sf-btn sf-btn-sm" type="button" onClick={()=>{
-              const last = trail.at(-1)!;
-              setTrail(list=>list.slice(0,-1));
-              props.onNavigate(last.kind,last.id);
-            }}>返回上一级</button>}
-            <strong style={{ fontSize: 18 }}>来源与关联</strong>
-            <Badge tone="accent">{PROVENANCE_KIND_ZH[normalized.kind] ?? normalized.kind}</Badge>
-          </div>
-          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-            <button
-              type="button"
-              className="sf-btn sf-btn-sm"
-              onClick={() => setShowTechId((v) => !v)}
-            >
-              {showTechId ? "隐藏 ID" : "显示 ID"}
-            </button>
-            <button type="button" className="sf-btn sf-btn-ghost sf-btn-sm" onClick={props.onClose}>
-              关闭 Esc
-            </button>
-          </div>
-        </div>
-
-        <div className="sf-modal-body sf-pane-scroll">
+      <div ref={bodyRef} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
           {loading ? (
-            <div style={{ color: "var(--sf-ink-3)", fontSize: 13 }}>正在加载关联信息…</div>
+            <div style={{ color: "var(--sf-ink-3)", fontSize: 15 }}>
+              <SfLoading label="正在加载关联信息…" variant="block" />
+            </div>
           ) : err ? (
-            <div role="alert" style={{ color: "var(--sf-danger)", fontSize: 13 }}>
+            <div role="alert" style={{ color: "var(--sf-danger)", fontSize: 15 }}>
               加载失败：{err}
             </div>
           ) : graph ? (
@@ -220,7 +240,7 @@ export function ProvenanceDrawer(props: {
                 </div>
 
                 {showTechId && (
-                  <div className="sf-mono" style={{ color: "var(--sf-ink-3)", fontSize: 13 }}>
+                  <div className="sf-mono" style={{ color: "var(--sf-ink-3)", fontSize: 15 }}>
                     {graph.root.kind}:{graph.root.id}
                   </div>
                 )}
@@ -233,7 +253,7 @@ export function ProvenanceDrawer(props: {
                         display: "flex",
                         flexDirection: "column",
                         gap: 3,
-                        fontSize: 13,
+                        fontSize: 15,
                         color: "var(--sf-ink-2)",
                         padding: "8px 10px",
                         borderRadius: 8,
@@ -262,7 +282,7 @@ export function ProvenanceDrawer(props: {
                         </div>
                       )}
                       {showTechId && (corpusMeta.pointer || corpusMeta.loc) && (
-                        <div className="sf-mono" style={{ fontSize: 13, color: "var(--sf-ink-3)", wordBreak: "break-all" }}>
+                        <div className="sf-mono" style={{ fontSize: 15, color: "var(--sf-ink-3)", wordBreak: "break-all" }}>
                           位置：{corpusMeta.pointer || `${corpusMeta.loc}${corpusMeta.part ? `.${corpusMeta.part}` : ""}`}
                         </div>
                       )}
@@ -271,14 +291,14 @@ export function ProvenanceDrawer(props: {
                     {/* Full Text Viewer */}
                     <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-                        <span style={{ fontSize: 13, fontWeight: 600, color: "var(--sf-ink-2)" }}>
+                        <span style={{ fontSize: 15, fontWeight: 600, color: "var(--sf-ink-2)" }}>
                           对话原文（{fullText.length} 字）
                         </span>
                         {isLongFullText && (
                           <button
                             type="button"
                             className="sf-btn"
-                            style={{ fontSize: 13, padding: "2px 8px" }}
+                            style={{ fontSize: 15, padding: "2px 8px" }}
                             onClick={() => setFullTextExpanded((v) => !v)}
                           >
                             {fullTextExpanded ? "收起全文" : "展开全文"}
@@ -290,7 +310,7 @@ export function ProvenanceDrawer(props: {
                         style={{
                           maxHeight: fullTextExpanded ? 420 : 210,
                           background: "var(--sf-surface)",
-                          fontSize: 13,
+                          fontSize: 15,
                         }}
                       >
                         {displayedFullText || graph.root.excerpt || "（正文为空）"}
@@ -303,7 +323,7 @@ export function ProvenanceDrawer(props: {
                         <button
                           type="button"
                           className="sf-btn"
-                          style={{ alignSelf: "flex-start", fontSize: 13, padding: "3px 9px" }}
+                          style={{ alignSelf: "flex-start", fontSize: 15, padding: "3px 9px" }}
                           onClick={() => setShowNeighbors((v) => !v)}
                         >
                           {showNeighbors
@@ -324,7 +344,7 @@ export function ProvenanceDrawer(props: {
 
                             <div
                               style={{
-                                fontSize: 13,
+                                fontSize: 15,
                                 color: "var(--sf-accent)",
                                 fontWeight: 600,
                                 textAlign: "center",
@@ -348,7 +368,7 @@ export function ProvenanceDrawer(props: {
                     )}
                   </div>
                 ) : (
-                  <div style={{ fontSize: 13, color: "var(--sf-ink-2)" }}>
+                  <div style={{ fontSize: 15, color: "var(--sf-ink-2)" }}>
                     {graph.root.excerpt || "暂无摘要"}
                   </div>
                 )}
@@ -356,11 +376,11 @@ export function ProvenanceDrawer(props: {
 
               {/* Hop 1 */}
               <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                <strong style={{ fontSize: 13, color: "var(--sf-ink-2)" }}>
+                <strong style={{ fontSize: 15, color: "var(--sf-ink-2)" }}>
                   直接关联 ({graph.hop1.length})
                 </strong>
                 {graph.hop1.length === 0 ? (
-                  <div style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>暂无直接关联</div>
+                  <div style={{ fontSize: 15, color: "var(--sf-ink-3)" }}>暂无直接关联</div>
                 ) : (
                   graph.hop1.map((edge, idx) => (
                     <button
@@ -375,14 +395,14 @@ export function ProvenanceDrawer(props: {
                           {edge.direction === "upstream" ? "↑ 来源" : edge.direction === "downstream" ? "↓ 指向" : "↔ 关联"}
                         </Badge>
                         <Badge tone="neutral">{PROVENANCE_KIND_ZH[edge.node.kind] ?? edge.node.kind}</Badge>
-                        <strong style={{ fontSize: 13 }}>{edge.node.title}</strong>
+                        <strong style={{ fontSize: 15 }}>{edge.node.title}</strong>
                       </div>
-                      <div style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
+                      <div style={{ fontSize: 15, color: "var(--sf-ink-3)" }}>
                         {labelProvenanceRel(edge.rel)}
                         {edge.node.excerpt ? ` · ${edge.node.excerpt}` : ""}
                       </div>
                       {showTechId && (
-                        <div className="sf-mono" style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
+                        <div className="sf-mono" style={{ fontSize: 15, color: "var(--sf-ink-3)" }}>
                           {edge.node.kind}:{edge.node.id}
                         </div>
                       )}
@@ -394,7 +414,7 @@ export function ProvenanceDrawer(props: {
               {/* Hop 2 */}
               {graph.hop2.length > 0 && (
                 <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                  <strong style={{ fontSize: 13, color: "var(--sf-ink-2)" }}>
+                  <strong style={{ fontSize: 15, color: "var(--sf-ink-2)" }}>
                     间接关联 ({graph.hop2.length})
                   </strong>
                   {graph.hop2.map((edge, idx) => (
@@ -407,9 +427,9 @@ export function ProvenanceDrawer(props: {
                     >
                       <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                         <Badge tone="neutral">{PROVENANCE_KIND_ZH[edge.node.kind] ?? edge.node.kind}</Badge>
-                        <strong style={{ fontSize: 13 }}>{edge.node.title}</strong>
+                        <strong style={{ fontSize: 15 }}>{edge.node.title}</strong>
                       </div>
-                      <div style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
+                      <div style={{ fontSize: 15, color: "var(--sf-ink-3)" }}>
                         {labelProvenanceRel(edge.rel)}
                         {edge.node.excerpt ? ` · ${edge.node.excerpt}` : ""}
                       </div>
@@ -419,8 +439,7 @@ export function ProvenanceDrawer(props: {
               )}
             </>
           ) : null}
-        </div>
       </div>
-    </div>
+    </SfDialog>
   );
 }

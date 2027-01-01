@@ -10,6 +10,7 @@
  * (version 1) only by an explicit owner configure call; disabling updates `enabled=0` and never
  * deletes the row. No migration seed, no implicit enable and no model call happens here.
  */
+import { isPlainRecord } from "./companion-validation.ts";
 import {
   COMPANION_SUMMARY_AUTO_POLICY_DEFAULTS,
   COMPANION_SUMMARY_AUTO_POLICY_LIMITS,
@@ -43,12 +44,6 @@ export interface CompanionSummaryAutoPolicyConfigureInput {
 const ISO_UTC = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 const UNSAFE_OWNER = /[\u0000-\u0020\u007F-\u009F\u061C\u200B-\u200F\u2028\u2029\u202A-\u202E\u2060\u2066-\u2069\uFEFF]/u;
 const INPUT_KEYS = new Set(["enabled", "minNewMessages", "cooldownSeconds", "expectedVersion"]);
-
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
-  const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
-}
 
 function canonicalOwnerId(value: unknown): string {
   if (typeof value !== "string" || !value.isWellFormed() || UNSAFE_OWNER.test(value)) {

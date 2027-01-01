@@ -2,7 +2,7 @@
  * tsdown dual-bundle configuration for SuperFish v2.3 (`dsh-superfish`).
  *
  * - Host bundle (`lib/index.js` + `lib/index.d.ts`): ESM for Node >= 24.22.3,
- *   never bundles `@deepseek-ai/*` or `node:*` builtins.
+ *   never bundles `@deepseek-ai/*`, `node:*` builtins or `react` (external type-only imports).
  * - Client bundle (`lib/client.js`): CJS factory wrapped for DSH
  *   `window.__ModuleLoader__.load`, externalizing ONLY verified core React
  *   `PLATFORM_MODULES` (never non-module-table UI rows or private primitives).
@@ -38,7 +38,8 @@ const host: UserConfig = {
   sourcemap: true,
   clean: false,
   deps: {
-    neverBundle: [/^@deepseek-ai\//, /^node:/],
+    // React is never bundled into host runtime or .d.ts (type-only imports like ComponentType stay external `react`).
+    neverBundle: [/^@deepseek-ai\//, /^node:/, "react", "react-dom", "react/jsx-runtime", "react/jsx-dev-runtime"],
   },
 };
 

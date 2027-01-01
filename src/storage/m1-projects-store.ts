@@ -41,10 +41,11 @@ import {
   type RoomSteeringHopStats,
 } from "../domain/project-governance.ts";
 import { parseStoredDeliverableSpec, type KrLifecycle } from "../domain/kr-governance.ts";
-import type {
-  CreateProjectInput,
-  PostRoomMessageInput,
-  UpsertSessionInput,
+import {
+  DAILY_FLAGSHIP_SESSION_KEY,
+  type CreateProjectInput,
+  type PostRoomMessageInput,
+  type UpsertSessionInput,
 } from "../domain/storage-port.ts";
 import { aggregateTimelineMeasures, type TimelineMeasure } from "../domain/timeline.ts";
 import { mapGoalProposalRow, mapMembershipRow, mapRoomMessageRow } from "./m1-shared.ts";
@@ -1526,6 +1527,11 @@ export class M1ProjectsStore {
       // Distinguish `undefined` (keep existing) from explicit `null` (clear binding) so PM sessions can detach streamId.
       const hasExplicitProject = input.projectId !== undefined;
       const hasExplicitStream = input.streamId !== undefined;
+      // Persistent session key: undefined keeps the stored value; explicit null clears it.
+      const hasExplicitSessionKey = input.sessionKey !== undefined;
+      const sessionKey: string | null = hasExplicitSessionKey
+        ? (input.sessionKey ?? null)
+        : (existing?.session_key ? String(existing.session_key) : null);
       let projectId: string | null = hasExplicitProject
         ? (input.projectId ?? null)
         : (existing?.project_id ? String(existing.project_id) : null);
@@ -1551,6 +1557,7 @@ export class M1ProjectsStore {
         && !retiredTombstone
         && input.cwd
         && input.host !== "subagent"
+        && sessionKey !== DAILY_FLAGSHIP_SESSION_KEY
       ) {
         const matched = this.resolveProjectByCwd(input.cwd);
         if (matched) {
@@ -1616,6 +1623,7 @@ export class M1ProjectsStore {
                bot_id = ?,
                project_id = ?,
                stream_id = ?,
+               session_key = ?,
                cwd = COALESCE(?, cwd),
                title = COALESCE(?, title),
                status = ?,
@@ -1628,6 +1636,7 @@ export class M1ProjectsStore {
             botId,
             projectId,
             streamId,
+            sessionKey,
             input.cwd ?? null,
             input.title ?? null,
             status,
@@ -1649,13 +1658,14 @@ export class M1ProjectsStore {
       this.db
         .prepare(
           `INSERT INTO sf_sessions
-           (session_uid, host, session_id, bot_id, project_id, stream_id, parent_session_uid, cwd, title, status, opened_at, last_seen_at, closed_at, close_reason)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           (session_uid, host, session_id, session_key, bot_id, project_id, stream_id, parent_session_uid, cwd, title, status, opened_at, last_seen_at, closed_at, close_reason)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           newUid,
           input.host,
           input.sessionId,
+          sessionKey,
           botId,
           projectId,
           streamId ?? null,
@@ -2015,6 +2025,15 @@ export class M1ProjectsStore {
 
       if (sessionUid) {
         this.refreshSessionTimelineSummary(sessionUid, now);
+      }
+      // Timeline progress is project activity: bump the owning project's updated_at inside the
+      // same immediate transaction so progress drawers show the true latest progress time.
+      // Ordinary sessions without a project never write any project row.
+      const projectId = sess?.projectId ?? null;
+      if (projectId) {
+        this.db
+          .prepare("UPDATE sf_projects SET updated_at = ? WHERE project_id = ?")
+          .run(now, projectId);
       }
     });
 

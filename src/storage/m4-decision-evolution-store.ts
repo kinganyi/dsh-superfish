@@ -46,6 +46,7 @@ import { DETERMINISTIC_REPLAY_METHOD, matchCaseContract } from "../domain/functi
 import type { AnalysisBatchReport, AnalysisProgressWrite } from "../domain/storage-port.ts";
 import { contentHash } from "../domain/hashing.ts";
 import { nextId, nowIso } from "../domain/ids.ts";
+import { readCorpusTextSafe, redactMemoryFieldsForPersistence } from "../domain/redact.ts";
 import { inImmediateTx, type SqlDatabase } from "./sqlite-engine.ts";
 import type { M3MemoryVaultStore } from "./m3-memory-vault-store.ts";
 import { M5CorpusGovernanceStore } from "./m5-corpus-governance-store.ts";
@@ -54,8 +55,68 @@ import { loadAnalystSessionIds, parseJsonSafe, strOrNull } from "./store-helpers
 export type { CorpusAdapterStateRow, MarkSessionAnalystResult };
 
 export const DEFAULT_AI_TASK_STALE_LEASE_MS = 180_000;
+/** C2: conflict code for an attempt-fenced AI task write-back that matched no row. */
+export const AI_TASK_CLAIM_STALE_CODE = "AI_TASK_CLAIM_STALE" as const;
+export interface AiTaskAttemptFenceResult {
+  readonly applied: boolean;
+  readonly code: typeof AI_TASK_CLAIM_STALE_CODE | null;
+}
 const ZOMBIE_ANALYSIS_BATCH_MS = 30 * 60_000;
 const EXTERNAL_BOT_STALE_MIN_MS = 60 * 60_000;
+
+/**
+ * C2: attempt-fenced completion for callers that hold only the control DB handle (the AI task
+ * worker's write-back path). Matches 0 rows when the task was re-queued/re-claimed (attempts
+ * advanced) or is no longer running, so a stale slot cannot overwrite the new slot's state.
+ */
+export function completeAiTaskAtAttempt(
+  db: SqlDatabase,
+  taskId: string,
+  actualUnits: number,
+  result: Record<string, unknown>,
+  expectedAttempts: number,
+): AiTaskAttemptFenceResult {
+  const now = nowIso();
+  const res = db
+    .prepare(
+      `UPDATE sf_ai_tasks
+       SET status = 'done', actual_units = ?, finished_at = ?, result_json = ?, updated_at = ?
+       WHERE task_id = ? AND attempts = ? AND status = 'running'`,
+    )
+    .run(Math.max(0, Math.floor(actualUnits)), now, JSON.stringify(result), now, taskId, expectedAttempts);
+  return Number(res.changes ?? 0) === 1
+    ? { applied: true, code: null }
+    : { applied: false, code: AI_TASK_CLAIM_STALE_CODE };
+}
+
+/**
+ * C2: attempt-fenced parking (mirror of `parkAiTask` with `AND attempts = ? AND status =
+ * 'running'`). A stale slot neither parks the new claim nor adds an `sf_ai_pending` diagnostic.
+ */
+export function parkAiTaskAtAttempt(
+  db: SqlDatabase,
+  taskId: string,
+  reasonCode: string,
+  detail: Record<string, unknown>,
+  expectedAttempts: number,
+): AiTaskAttemptFenceResult {
+  const now = nowIso();
+  return inImmediateTx(db, () => {
+    const res = db
+      .prepare(
+        `UPDATE sf_ai_tasks
+         SET status = 'parked', park_reason = ?, parked_at = ?, updated_at = ?
+         WHERE task_id = ? AND attempts = ? AND status = 'running'`,
+      )
+      .run(reasonCode, now, now, taskId, expectedAttempts);
+    if (Number(res.changes ?? 0) !== 1) return { applied: false, code: AI_TASK_CLAIM_STALE_CODE };
+    db.prepare(
+      `INSERT INTO sf_ai_pending (pending_id, task_id, kind, reason_code, detail_json, status, created_at)
+       VALUES (?, ?, 'judge', ?, ?, 'open', ?)`,
+    ).run(nextId("aiPending"), taskId, reasonCode, JSON.stringify(detail), now);
+    return { applied: true, code: null };
+  });
+}
 
 export class AnalysisBatchConflictError extends Error {
   readonly code = "ANALYSIS_BATCH_CONFLICT";
@@ -922,6 +983,7 @@ export class M4DecisionEvolutionStore {
     readonly wasEdited: boolean;
     readonly signalId: string;
     readonly distilledCaseId: string | null;
+    readonly redactedCount?: number;
   } | {
     readonly ok: false;
     readonly code: string;
@@ -951,12 +1013,26 @@ export class M4DecisionEvolutionStore {
 
     const origTitle = String(row.title);
     const origBody = String(row.body);
-    const finalTitle = params.editedTitle !== undefined && params.editedTitle.trim().length > 0 ? params.editedTitle.trim() : origTitle;
+    const admissionTagsRaw = parseJsonSafe<string[]>(row.tags_json, []);
+    const rawFinalTitle = params.editedTitle !== undefined && params.editedTitle.trim().length > 0 ? params.editedTitle.trim() : origTitle;
     const baseBody = params.editedBody !== undefined && params.editedBody.trim().length > 0 ? params.editedBody : origBody;
-    const admissionNote = typeof params.admissionNote === "string" ? params.admissionNote.trim() : "";
-    const finalBody = admissionNote.length > 0 ? `${baseBody}\n\n录入说明：${admissionNote}` : baseBody;
+    const rawAdmissionNote = typeof params.admissionNote === "string" ? params.admissionNote.trim() : "";
+    const rawFinalBody = rawAdmissionNote.length > 0 ? `${baseBody}\n\n录入说明：${rawAdmissionNote}` : baseBody;
+    const wasEdited = rawFinalTitle !== origTitle || rawFinalBody !== origBody;
+    // P0-08 R3: adoptProposal bypasses engine.writeMemory and writes mem_entries directly.
+    // Redact the final title/body (incl. admissionNote) and tags right before the insert so a
+    // historical ready proposal or an edited body / admission note can never leak plaintext.
+    const finalRedacted = redactMemoryFieldsForPersistence({
+      title: rawFinalTitle,
+      body: rawFinalBody,
+      tags: admissionTagsRaw,
+    });
+    const finalTitle = finalRedacted.title;
+    const finalBody = finalRedacted.body;
+    const admissionTags = finalRedacted.tags ?? admissionTagsRaw;
+    const admissionNote = redactMemoryFieldsForPersistence({ body: rawAdmissionNote }).body;
+    const redactedCount = finalRedacted.redactedCount;
     const finalHash = contentHash(finalTitle, finalBody);
-    const wasEdited = finalTitle !== origTitle || finalBody !== origBody;
     const now = nowIso();
     let adoptedEditId: string | null = null;
 
@@ -992,7 +1068,6 @@ export class M4DecisionEvolutionStore {
     const scopeId = String(row.scope_id);
     let scopeKind = this.resolveMemoryScopeKind(scopeId);
     const admissionSourceRefs = parseJsonSafe<unknown[]>(row.source_refs_json, []);
-    const admissionTags = parseJsonSafe<string[]>(row.tags_json, []);
     const admissionSupersedesId = strOrNull(row.supersedes_entry_id);
     if (admissionSupersedesId) {
       const targetRow = this.memoryDb
@@ -1083,6 +1158,7 @@ export class M4DecisionEvolutionStore {
       wasEdited,
       signalId: signalInfo.signalId,
       distilledCaseId: signalInfo.distilledCaseId,
+      redactedCount,
     };
   }
 
@@ -1306,7 +1382,10 @@ export class M4DecisionEvolutionStore {
       result: parseJsonSafe<Record<string, unknown>>(r.result_json, {}),
       createdAt: String(r.created_at),
       updatedAt: String(r.updated_at),
-    };
+      // C2: the claim generation this lease belongs to. The worker passes it back as
+      // `expectedAttempts` so a stale slot's late write-back cannot overwrite a newer claim.
+      attempts: Number(r.attempts ?? 0),
+    } as AiTaskRowView & { readonly attempts: number };
   }
 
   setAdmissionAiDelegation(proposalId: string, delegation: AiDelegationView | null): boolean {
@@ -1379,7 +1458,7 @@ export class M4DecisionEvolutionStore {
    * Stage 1 (sync short tx): first reclaims any expired stale `running` leases (preventing permanent
    * budget deadlock after crash/restart), then leases the next queued task or parks it on budget exhaustion.
    */
-  leaseNextAiTask(options?: { readonly staleLeaseMs?: number }): {
+  leaseNextAiTask(options?: { readonly staleLeaseMs?: number; readonly maxSameScopeConsecutive?: number }): {
     readonly leased: AiTaskRowView | null;
     readonly parkedTaskId?: string;
     readonly reclaimedExpiredCount?: number;
@@ -1403,14 +1482,80 @@ export class M4DecisionEvolutionStore {
         .run(now, now, cutoffIso);
       const reclaimedExpiredCount = Number(reclaimed.changes ?? 0);
 
-      const next = this.controlDb
-        .prepare("SELECT * FROM sf_ai_tasks WHERE status = 'queued' ORDER BY created_at ASC LIMIT 1")
-        .get();
+      const maxSameRaw = options?.maxSameScopeConsecutive;
+      const maxSame =
+        typeof maxSameRaw === "number" && Number.isFinite(maxSameRaw)
+          ? Math.max(0, Math.floor(maxSameRaw))
+          : 3;
+      let next: Record<string, unknown> | undefined;
+      let fairPrevScope: string | null = null;
+      let fairPrevRunLen = 0;
+      if (maxSame <= 0) {
+        // maxSameScopeConsecutive <= 0：严格回退原始 created_at 全序 FIFO（不附加 tie 改写，不读写公平游标）。
+        next = this.controlDb
+          .prepare("SELECT * FROM sf_ai_tasks WHERE status = 'queued' ORDER BY created_at ASC LIMIT 1")
+          .get() as Record<string, unknown> | undefined;
+      } else {
+        // IN-2026-12-28 Q7 方案二（盲审 O-2/Y-1/Y-2 根治版）：按 scope 轮转，同 scope 连续上限 maxSame（默认 3）。
+        // 游标持久化在 sf_settings_kv，与租约/泊车更新同处一个 BEGIN IMMEDIATE 事务内原子提交，跨线程/重启一致，零迁移。
+        // 语义：runLen < maxSame 且 lastScope 仍有排队任务时优先续取 lastScope；达到上限后切到紧接 lastScope 之后的下一个
+        // 有排队任务的 scope；只剩单一 scope 时不排除它，绝不卡死。同 scope 内按 created_at ASC, rowid ASC 保持插入序 FIFO。
+        const scopeRows = this.controlDb
+          .prepare("SELECT scope, MIN(created_at) AS min_created FROM sf_ai_tasks WHERE status = 'queued' GROUP BY scope")
+          .all() as Array<Record<string, unknown>>;
+        if (scopeRows.length === 0) return { leased: null, reclaimedExpiredCount };
+        const ordered = scopeRows
+          .map((r) => ({ scope: String(r.scope), minCreated: String(r.min_created ?? "") }))
+          .sort((a, b) => (a.minCreated !== b.minCreated
+            ? (a.minCreated < b.minCreated ? -1 : 1)
+            : (a.scope < b.scope ? -1 : a.scope > b.scope ? 1 : 0)));
+        const curRow = this.controlDb
+          .prepare("SELECT value_json FROM sf_settings_kv WHERE key = 'ai_task_queue_fair_cursor'")
+          .get() as { value_json?: unknown } | undefined;
+        const parsed = parseJsonSafe<{ lastScope?: unknown; runLen?: unknown }>(curRow?.value_json, {});
+        const lastScope = typeof parsed.lastScope === "string" && parsed.lastScope.length > 0 ? parsed.lastScope : null;
+        const runLen =
+          typeof parsed.runLen === "number" && Number.isFinite(parsed.runLen)
+            ? Math.max(0, Math.floor(parsed.runLen))
+            : 0;
+        fairPrevScope = lastScope;
+        fairPrevRunLen = runLen;
+        const lastIdx = lastScope !== null ? ordered.findIndex((s) => s.scope === lastScope) : -1;
+        // 紧接 lastScope 之后的环形顺序（排除 lastScope 自身）；lastIdx=-1（首次或 lastScope 已无排队任务）时从最早 scope 起。
+        const othersInOrder = ordered
+          .map((s, idx) => ({
+            scope: s.scope,
+            dist: lastIdx === -1 ? idx : (idx - lastIdx - 1 + ordered.length) % ordered.length,
+          }))
+          .filter((s) => s.scope !== lastScope)
+          .sort((a, b) => a.dist - b.dist)
+          .map((s) => s.scope);
+        const chosenScope =
+          lastIdx >= 0 && lastScope !== null && runLen < maxSame
+            ? lastScope
+            : (othersInOrder[0] ?? ordered[0]!.scope);
+        next = this.controlDb
+          .prepare("SELECT * FROM sf_ai_tasks WHERE status = 'queued' AND scope = ? ORDER BY created_at ASC, rowid ASC LIMIT 1")
+          .get(chosenScope) as Record<string, unknown> | undefined;
+      }
       if (!next) return { leased: null, reclaimedExpiredCount };
 
       const taskId = String(next.task_id);
       const scope = String(next.scope);
       const estimate = Number(next.estimate_units);
+      // 游标推进函数：租约成功与预算泊车两条支路统一调用（O-2 根治：被泊车的 scope 同样消耗本轮连续名额，
+      // 防止超预算任务的 scope 在游标不动的情况下连续占位、推迟有预算的其它 scope）。
+      const advanceFairCursor = (): void => {
+        if (maxSame > 0) {
+          const nextRunLen = fairPrevScope === scope ? fairPrevRunLen + 1 : 1;
+          this.controlDb
+            .prepare(
+              `INSERT OR REPLACE INTO sf_settings_kv (key, value_json, updated_at, updated_by)
+               VALUES ('ai_task_queue_fair_cursor', ?, ?, 'leaseNextAiTask')`,
+            )
+            .run(JSON.stringify({ lastScope: scope, runLen: nextRunLen }), now);
+        }
+      };
 
       // Check sf_ai_budget (default limit 8 if not configured)
       const budgetRow =
@@ -1440,6 +1585,7 @@ export class M4DecisionEvolutionStore {
             JSON.stringify({ inFlight, estimate, limitUnits }),
             now,
           );
+        advanceFairCursor();
         return { leased: null, parkedTaskId: taskId, reclaimedExpiredCount };
       }
 
@@ -1453,39 +1599,84 @@ export class M4DecisionEvolutionStore {
         .run(decider.deciderId, decider.targetKind, decider.targetRef, now, now, taskId);
 
       const row = this.controlDb.prepare("SELECT * FROM sf_ai_tasks WHERE task_id = ?").get(taskId)!;
+      advanceFairCursor();
       return { leased: this.mapAiTask(row), reclaimedExpiredCount };
     });
   }
 
-  /** Stage 3a (sync short tx): settles completed task. */
-  completeAiTask(taskId: string, actualUnits: number, result: Record<string, unknown>): void {
+  /**
+   * Stage 3a (sync short tx): settles completed task.
+   * C2: when `expectedAttempts` is given the UPDATE is attempt-fenced (`AND attempts = ? AND
+   * status = 'running'`); a stale/foreign claim matches 0 rows and returns `{ applied: false,
+   * code: 'AI_TASK_CLAIM_STALE' }` without touching the newer claim's row. Omitting it keeps the
+   * original unconditional behavior for legacy callers/tests.
+   */
+  completeAiTask(
+    taskId: string,
+    actualUnits: number,
+    result: Record<string, unknown>,
+    expectedAttempts?: number,
+  ): AiTaskAttemptFenceResult {
     const now = nowIso();
-    this.controlDb
-      .prepare(
-        `UPDATE sf_ai_tasks
-         SET status = 'done', actual_units = ?, finished_at = ?, result_json = ?, updated_at = ?
-         WHERE task_id = ?`,
-      )
-      .run(Math.max(0, Math.floor(actualUnits)), now, JSON.stringify(result), now, taskId);
+    if (expectedAttempts === undefined) {
+      const res = this.controlDb
+        .prepare(
+          `UPDATE sf_ai_tasks
+           SET status = 'done', actual_units = ?, finished_at = ?, result_json = ?, updated_at = ?
+           WHERE task_id = ?`,
+        )
+        .run(Math.max(0, Math.floor(actualUnits)), now, JSON.stringify(result), now, taskId);
+      return Number(res.changes ?? 0) > 0
+        ? { applied: true, code: null }
+        : { applied: false, code: null };
+    }
+    return completeAiTaskAtAttempt(this.controlDb, taskId, actualUnits, result, expectedAttempts);
   }
 
-  /** Stage 3b (sync short tx): fail-closed parking + pending diagnostic record. */
-  parkAiTask(taskId: string, reasonCode: string, detail: Record<string, unknown>): void {
+  /**
+   * Stage 3b (sync short tx): fail-closed parking + pending diagnostic record.
+   * C2: `expectedAttempts` adds the same attempt fence; only an applied UPDATE writes the
+   * `sf_ai_pending` diagnostic row (a stale slot must not add a diagnostic to the new slot's task).
+   */
+  parkAiTask(
+    taskId: string,
+    reasonCode: string,
+    detail: Record<string, unknown>,
+    expectedAttempts?: number,
+  ): AiTaskAttemptFenceResult {
     const now = nowIso();
-    inImmediateTx(this.controlDb, () => {
-      this.controlDb
+    return inImmediateTx(this.controlDb, () => {
+      if (expectedAttempts === undefined) {
+        this.controlDb
+          .prepare(
+            `UPDATE sf_ai_tasks
+             SET status = 'parked', park_reason = ?, parked_at = ?, updated_at = ?
+             WHERE task_id = ?`,
+          )
+          .run(reasonCode, now, now, taskId);
+        this.controlDb
+          .prepare(
+            `INSERT INTO sf_ai_pending (pending_id, task_id, kind, reason_code, detail_json, status, created_at)
+             VALUES (?, ?, 'judge', ?, ?, 'open', ?)`,
+          )
+          .run(nextId("aiPending"), taskId, reasonCode, JSON.stringify(detail), now);
+        return { applied: true, code: null } as AiTaskAttemptFenceResult;
+      }
+      const res = this.controlDb
         .prepare(
           `UPDATE sf_ai_tasks
            SET status = 'parked', park_reason = ?, parked_at = ?, updated_at = ?
-           WHERE task_id = ?`,
+           WHERE task_id = ? AND attempts = ? AND status = 'running'`,
         )
-        .run(reasonCode, now, now, taskId);
+        .run(reasonCode, now, now, taskId, expectedAttempts);
+      if (Number(res.changes ?? 0) !== 1) return { applied: false, code: AI_TASK_CLAIM_STALE_CODE };
       this.controlDb
         .prepare(
           `INSERT INTO sf_ai_pending (pending_id, task_id, kind, reason_code, detail_json, status, created_at)
            VALUES (?, ?, 'judge', ?, ?, 'open', ?)`,
         )
         .run(nextId("aiPending"), taskId, reasonCode, JSON.stringify(detail), now);
+      return { applied: true, code: null };
     });
   }
 
@@ -2184,7 +2375,8 @@ export class M4DecisionEvolutionStore {
               occurredAt: String(r.occurred_at),
               sessionTitle: strOrNull(r.session_title),
               pointer: formatCorpusPointer(host, hostSid, loc, part, "corpus"),
-              excerpt: String(r.text ?? "").slice(0, 500),
+              // P0-08 O4: the batch item excerpt is an exit to the analysis prompt/LLM.
+              excerpt: readCorpusTextSafe(String(r.text ?? "")).slice(0, 500),
             });
             claimedItems.push({ itemKey: `seg:${segId}`, segmentId: segId, docId: null });
             if (items.length >= limit) break;
@@ -2220,7 +2412,7 @@ export class M4DecisionEvolutionStore {
             `SELECT entry_id, scope_kind, scope_id, kind, title, tags_json, content_hash,
                     source_refs_json, decay_class, status, access_count, supersedes_entry_id, updated_at
              FROM mem_entries
-             WHERE status = 'active'
+             WHERE status = 'active' AND ai_visible = 1
              ORDER BY scope_kind ASC, scope_id ASC, kind ASC, updated_at ${orderDir}`,
           )
           .all();
@@ -2249,18 +2441,25 @@ export class M4DecisionEvolutionStore {
           const bodyIds = selectedMemRows.map((row) => String(row.entry_id));
           const bodyPh = bodyIds.map(() => "?").join(", ");
           for (const bodyRow of this.memoryDb
-            .prepare(`SELECT entry_id, body FROM mem_entries WHERE entry_id IN (${bodyPh})`)
+            .prepare(`SELECT entry_id, body FROM mem_entries WHERE status='active' AND ai_visible=1 AND entry_id IN (${bodyPh})`)
             .all(...bodyIds)) {
             bodyByEntryId.set(String(bodyRow.entry_id), String(bodyRow.body ?? ""));
           }
         }
 
+        // Only a live boolean crosses the restricted tools boundary. No raw memory reader is exposed.
+        const visible = this.memoryDb.prepare(`SELECT 1 FROM mem_entries
+          WHERE entry_id=? AND content_hash=? AND status='active' AND ai_visible=1`);
         for (const row of selectedMemRows) {
           const entryId = String(row.entry_id);
           const itemKey = memItemKeyOf(row);
-          const body = bodyByEntryId.get(entryId) ?? "";
+          const body = bodyByEntryId.get(entryId);
+          if (body === undefined) continue;
           items.push({
             entryId,
+            get aiVisible() {
+              try { return !!visible.get(entryId, row.content_hash); } catch { return false; }
+            },
             scopeKind: String(row.scope_kind),
             scopeId: String(row.scope_id),
             kind: String(row.kind),
@@ -2339,7 +2538,7 @@ export class M4DecisionEvolutionStore {
             const host = String(seg.host);
             const loc = String(seg.loc ?? "");
             const part = Number(seg.part ?? 0);
-            const fullText = String(seg.text ?? "");
+            const fullText = readCorpusTextSafe(String(seg.text ?? ""));
             items.push({
               segmentId: segId,
               host,

@@ -7,6 +7,7 @@ import {
 } from "../room-attachment-validation.ts";
 import { SAFE_ID_RE, type RouteContext } from "../route-helpers.ts";
 import { readArchivedSessionSet } from "../host-ctx.ts";
+import { toAgentLinkForwardSummary } from "../../app/forward-service.ts";
 
 export async function tryHandleSessionsRoomsRoutes(rctx: RouteContext): Promise<boolean> {
   const { method, subpath, seg, sp, isOwner, deps } = rctx;
@@ -14,7 +15,24 @@ export async function tryHandleSessionsRoomsRoutes(rctx: RouteContext): Promise<
   if (method === "GET" && subpath === "/sessions") {
     const unassignedOnly = sp.get("unassigned") === "1";
     const projectId = sp.get("projectId");
-    await rctx.respondDomain(deps.engine.listSessions({ projectId, unassignedOnly }));
+    const listed = deps.engine.listSessions({ projectId, unassignedOnly });
+    // 可选绑定摘要只回给本人（owner）且端口存在时；逐 sessionUid 调可信 resolve，并只拷贝
+    // app/mode/generation/title/deviceId 五个白名单字段（路径、原始账号、正文一律不出现）。
+    const port = deps.agentLinkForward;
+    if (listed.ok && isOwner === true && port && typeof port.resolve === "function") {
+      const rows = listed.data.map((row) => {
+        let summary = null;
+        try {
+          summary = toAgentLinkForwardSummary(port.resolve(row.sessionUid));
+        } catch {
+          summary = null;
+        }
+        return summary ? { ...row, agentLink: summary } : row;
+      });
+      await rctx.respondDomain({ ok: true, data: rows, effects: listed.effects });
+      return true;
+    }
+    await rctx.respondDomain(listed);
     return true;
   }
 

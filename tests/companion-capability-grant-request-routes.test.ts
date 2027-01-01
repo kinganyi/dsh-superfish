@@ -2,6 +2,7 @@
  * Phase II P3 owner-approval flow — owner routes (T27) and host wiring/reconcile (T28).
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
+import * as http from "node:http";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -16,7 +17,11 @@ import { CompanionToolCapabilitiesService } from "../src/app/companion-tool-capa
 import { COMPANION_BUILTIN_SYSTEM_STATUS_STABLE_KEY, registerCompanionBuiltinCapabilities } from "../src/app/companion-capability-builtin.ts";
 import { createPanelRequestHandler, DEFAULT_PANEL_API_PREFIX, type PanelRequestHandler } from "../src/host/panel-routes.ts";
 import type { WebServerPeerLike } from "../src/host/route-helpers.ts";
+import * as routeHelpers from "../src/host/route-helpers.ts";
 import { applyForTest } from "../src/host/index.ts";
+import { ensureMigrations } from "../src/storage/migrator.ts";
+import { SqliteStorage } from "../src/storage/sqlite-storage.ts";
+import { applyHandoffDrafts, openOwnerRouteLoopback } from "../scripts/verify-3.0-p0-security.mjs";
 
 const OWNER = "owner";
 const P = "/superfish/api/companion/tool-capabilities";
@@ -37,26 +42,32 @@ function makeClock(start = "2026-12-21T00:00:00.000Z") {
 
 interface PanelResponse { status: number; headers: Record<string, string>; body: any; text: string }
 
+/**
+ * R1: the panel handler is an HTTP boundary — drive it with a REAL node:http loopback server
+ * (real IncomingMessage/ServerResponse), so createRouteContext can obtain the WeakMap brand.
+ * (A plain JS req/res object must never be able to self-sign the human-gate brand.)
+ */
 async function invokePanel(handler: PanelRequestHandler, peer: WebServerPeerLike | undefined, method: string, url: string, body?: unknown): Promise<PanelResponse> {
-  const result: PanelResponse = { status: 0, headers: {}, body: null, text: "" };
-  const req = { method, url, headers: {}, ...(body !== undefined ? { body } : {}) } as never;
-  const res: any = {
-    destroyed: false,
-    writeHead(status: number, headers: Record<string, string> = {}) {
-      result.status = status;
-      result.headers = Object.fromEntries(Object.entries(headers).map(([k, v]) => [k.toLowerCase(), String(v)]));
-      return this;
-    },
-    setHeader(key: string, value: unknown) { result.headers[key.toLowerCase()] = String(value); },
-    end(payload: unknown) {
-      result.text = typeof payload === "string" ? payload : String(payload ?? "");
-      try { result.body = JSON.parse(result.text); } catch { result.body = null; }
-      return this;
-    },
-    on() { return this; }, once() { return this; }, off() { return this; },
-  };
-  await handler(req, res, peer);
-  return result;
+  const server = http.createServer((req, res) => {
+    void Promise.resolve(handler(req, res, peer)).catch(() => { try { res.writeHead(500); res.end("{}"); } catch { /* ignore */ } });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const addr = server.address();
+  const port = addr && typeof addr === "object" ? addr.port : 0;
+  try {
+    const response = await fetch(`http://127.0.0.1:${port}${url}`, {
+      method,
+      ...(body !== undefined ? { headers: { "content-type": "application/json" }, body: JSON.stringify(body) } : {}),
+    });
+    const text = await response.text();
+    let parsed: any = null;
+    try { parsed = JSON.parse(text); } catch { parsed = null; }
+    const headers: Record<string, string> = {};
+    response.headers.forEach((v, k) => { headers[k.toLowerCase()] = v; });
+    return { status: response.status, headers, body: parsed, text };
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
 }
 
 interface Env {
@@ -69,6 +80,8 @@ interface Env {
 function makeEnv(): Env {
   const db = openSqlite(":memory:");
   cleanups.push(() => { try { db.close(); } catch { /* closed */ } });
+  ensureMigrations(db, "control");
+  applyHandoffDrafts(db);
   const clock = makeClock();
   const registry = new CompanionCapabilityRegistryStore(db, { ownerId: OWNER, now: clock.now });
   const reg = registerCompanionBuiltinCapabilities(registry);
@@ -128,7 +141,7 @@ describe("owner request routes — auth / strict body / statuses (T27)", () => {
     expect(detail.status).toBe(200); expectEnvelope(detail);
     const noSubmit = await invokePanel(e.handler, OWNER_PEER, "POST", REQ, { confirm: true });
     expect(noSubmit.status).not.toBe(200);
-    expect(e.requests.get(id)!.state).toBe("pending");
+    expect(e.service.get(id)!.state).toBe("pending");
   });
 
   it("T27b: allow/deny/cancel require POST and body exactly {confirm:true}; unknown fields 400 with zero write", async () => {
@@ -137,13 +150,13 @@ describe("owner request routes — auth / strict body / statuses (T27)", () => {
       const res = await invokePanel(e.handler, OWNER_PEER, "POST", `${REQ}/${id}/allow`, body);
       expect(res.status).toBe(400);
       expect(res.body.error.code).toBe("GRANT_REQUEST_INVALID");
-      expect(e.requests.get(id)!.state).toBe("pending");
+      expect(e.service.get(id)!.state).toBe("pending");
     }
     const getAllow = await invokePanel(e.handler, OWNER_PEER, "GET", `${REQ}/${id}/allow`);
     expect(getAllow.status).not.toBe(200);
     const ok = await invokePanel(e.handler, OWNER_PEER, "POST", `${REQ}/${id}/allow`, { confirm: true });
     expect(ok.status).toBe(200); expectEnvelope(ok);
-    expect(ok.body.data.state).toBe("allowed");
+    expect(ok.body.data.state).toBe("consumed");
     expect(JSON.stringify(ok.body)).not.toMatch(/grantId|grantRef|token/i);
   });
 
@@ -155,26 +168,31 @@ describe("owner request routes — auth / strict body / statuses (T27)", () => {
     expect(unknown.status).toBe(404); expect(unknown.body.error.code).toBe("GRANT_REQUEST_NOT_FOUND");
     await invokePanel(e.handler, OWNER_PEER, "POST", `${REQ}/${id}/deny`, { confirm: true });
     const again = await invokePanel(e.handler, OWNER_PEER, "POST", `${REQ}/${id}/allow`, { confirm: true });
-    expect(again.status).toBe(409); expect(again.body.error.code).toBe("GRANT_REQUEST_NOT_PENDING");
+    expect(again.status).toBe(409); expect(again.body.error.code).toBe("TICKET_ALREADY_SETTLED");
     const e2 = makeEnv(); const id2 = submit(e2, { ttlMs: 1000 }); e2.clock.advance(1000);
     const expired = await invokePanel(e2.handler, OWNER_PEER, "POST", `${REQ}/${id2}/allow`, { confirm: true });
-    expect(expired.status).toBe(410); expect(expired.body.error.code).toBe("GRANT_REQUEST_EXPIRED");
+    expect(expired.status).toBe(409); expect(expired.body.error.code).toBe("TICKET_ALREADY_SETTLED");
     expect(e2.grants.list().length).toBe(0);
+    expect(e2.service.expireDue().expiredPending).toBe(1);
+    expect(e2.service.getTicket(id2)!.status).toBe("expired");
     expectEnvelope(expired);
     const badQuery = await invokePanel(e.handler, OWNER_PEER, "GET", `${REQ}?state=bogus`);
     expect(badQuery.status).toBe(400);
   });
 
-  it("T27d: GET list never mints a grant, and allowed→consumed after owner confirm/redeem (route does not issue twice)", async () => {
+  it("T27d: GET list never mints a grant, and owner confirm consumes ticket → queued command → gateway executes once", async () => {
     const e = makeEnv(); const id = submit(e);
     await invokePanel(e.handler, OWNER_PEER, "GET", REQ);
     expect(e.grants.list().length).toBe(0);
     await invokePanel(e.handler, OWNER_PEER, "POST", `${REQ}/${id}/allow`, { confirm: true });
-    expect(e.grants.list().length).toBe(1);
+    expect(e.grants.list().length).toBe(0);
     const got = await invokePanel(e.handler, OWNER_PEER, "GET", `${REQ}/${id}`);
-    expect(got.body.data.state).toBe("allowed");
-    const redeemed = await e.service.redeemForToolCall(id, BINDING(e));
-    expect(redeemed.ok).toBe(true);
+    expect(got.body.data.state).toBe("consumed");
+    const exec = await e.gateway.executeTicketAuthorized(e.builtinId, { scope: "global:read", args: {} });
+    expect(exec.ok).toBe(true);
+    expect(e.readHandler).toHaveBeenCalledTimes(1);
+    const again = await invokePanel(e.handler, OWNER_PEER, "POST", `${REQ}/${id}/allow`, { confirm: true });
+    expect(again.status).toBe(409);
     expect(e.readHandler).toHaveBeenCalledTimes(1);
   });
 });
@@ -203,6 +221,9 @@ describe("host wiring and reconciliation (T28)", () => {
       context: { inputWindowTokens: 14848, outputReserveTokens: 1024, safetyMarginTokens: 512, toolSchemaReserveTokens: 0, stream: false, windowSource: "host-capability-test-window" },
       attempt: true,
     }), "utf8");
+    const pre = SqliteStorage.open({ dataDir: dir, lock: false, memoryAccessRetention: false });
+    applyHandoffDrafts(pre.controlDb);
+    pre.close();
     const h = applyForTest(hostContext() as never, { dataDir: dir, aiWorkerEnabled: false, corpusBackfillOnBoot: false, stationRelayOnBoot: false });
     try {
       expect(h.companionCapabilityGrantRequestService).toBeDefined();
@@ -219,9 +240,19 @@ describe("host wiring and reconciliation (T28)", () => {
       const sub = s.submit({ capabilityId: builtinId, scope: "global:read", callId: "host-call-1", agentId: "host-a", sessionId: "host-s" });
       expect(sub.ok).toBe(true);
       if (!sub.ok) throw new Error(sub.code);
-      expect(s.decideAsOwner(sub.data.requestId, "allow").ok).toBe(true);
-      const red = await s.redeemForToolCall(sub.data.requestId, { capabilityId: builtinId, scope: "global:read", callId: "host-call-1", agentId: "host-a", sessionId: "host-s" });
-      expect(red.ok).toBe(true);
+      const ownerLoop = await openOwnerRouteLoopback(routeHelpers, { principalId: "human-42" });
+      const decision = await ownerLoop.call((rctx: any) =>
+        s.decideFromAuthenticatedOwnerRoute(rctx, sub.data.requestId, "allow"));
+      await ownerLoop.close();
+      expect(decision.ok).toBe(true);
+      let info: ReturnType<typeof s.getTicketExecutionResult> = null;
+      for (let i = 0; i < 200; i += 1) {
+        info = s.getTicketExecutionResult(sub.data.requestId);
+        if (info?.commandState === "succeeded" || info?.commandState === "failed") break;
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      expect(info?.commandState).toBe("succeeded");
+      expect(info?.ticketStatus).toBe("consumed");
       const rec = s.reconcile();
       expect(rec.linkViolations).toBe(0); expect(rec.fieldViolations).toBe(0); expect(rec.consumptionViolations).toBe(0);
       expect(rec.auditViolations).toBe(0); expect(rec.ghostGrants).toBe(0); expect(rec.pendingOverdue).toBe(0);

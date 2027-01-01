@@ -18,6 +18,7 @@
  * Every write returns the repository's DomainResult envelope; expected validation,
  * authorization, quota, CAS/state and not-found failures never throw. Reads return plain values.
  */
+import { isPlainRecord, UNSAFE_TEXT_BIDI_RE, DB_TIMESTAMP_RE, codePointLength, parseIsoInstant } from "./companion-validation.ts";
 import {
   COMPANION_CORE_MEMORY_LIMITS,
   CompanionCoreMemoryError,
@@ -109,9 +110,6 @@ export interface CompanionCoreMemoryTerminalPage {
 }
 
 const LIMITS = COMPANION_CORE_MEMORY_LIMITS;
-const ISO_UTC = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
-/** C0/C1 controls, NUL, bidi overrides/isolates, zero-width and line/paragraph separators. */
-const UNSAFE_TEXT = /[\u0000-\u001F\u007F-\u009F\u061C\u200B-\u200F\u2028\u2029\u202A-\u202E\u2060\u2066-\u2069\uFEFF]/u;
 const UNICODE_SPACES = /[\u00A0\u1680\u2000-\u200A\u202F\u205F\u3000]+/gu;
 const ACTIVE_ORDER = "category ASC, created_at ASC, id ASC";
 const HISTORY_ORDER = "created_at DESC, id DESC";
@@ -143,12 +141,6 @@ function quotaExceeded(message: string, detail?: Readonly<Record<string, unknown
   throw new CompanionCoreMemoryError("CORE_MEMORY_QUOTA_EXCEEDED", message, detail);
 }
 
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
-  const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
-}
-
 function exactKeys(value: Record<string, unknown>, allowed: readonly string[], label: string): void {
   for (const key of Object.keys(value)) {
     if (!allowed.includes(key)) invalid(`${label} 含未知字段：${key}`, { field: label, key });
@@ -167,16 +159,10 @@ function rejectForgedAuthority(value: Record<string, unknown>, label: string): v
   }
 }
 
-function codePointLength(value: string): number {
-  let count = 0;
-  for (const _ of value) count += 1;
-  return count;
-}
-
 function canonicalId(value: unknown, field: string): string {
   if (typeof value !== "string") invalid(`${field} 必须为字符串`, { field });
   if (!value.isWellFormed()) invalid(`${field} 包含非法 UTF-16`, { field });
-  if (UNSAFE_TEXT.test(value)) invalid(`${field} 包含控制字符或方向覆盖字符`, { field });
+  if (UNSAFE_TEXT_BIDI_RE.test(value)) invalid(`${field} 包含控制字符或方向覆盖字符`, { field });
   if (value.length === 0 || value.length > LIMITS.maxIdChars) {
     invalid(`${field} 长度必须为 1..${LIMITS.maxIdChars}`, { field });
   }
@@ -190,11 +176,10 @@ function optionalId(value: unknown, field: string): string | null {
 }
 
 function canonicalIso(value: unknown, field: string): string {
-  if (typeof value !== "string" || !ISO_UTC.test(value)) {
+  if (typeof value !== "string" || !DB_TIMESTAMP_RE.test(value)) {
     invalid(`${field} 必须为 UTC ISO 时间（YYYY-MM-DDTHH:MM:SS.sssZ）`, { field });
   }
-  const ms = Date.parse(value);
-  if (!Number.isFinite(ms) || new Date(ms).toISOString() !== value) {
+  if (parseIsoInstant(value)?.iso !== value) {
     invalid(`${field} 不是有效的 UTC 时间`, { field });
   }
   return value;
@@ -207,7 +192,7 @@ function canonicalIso(value: unknown, field: string): string {
 function canonicalText(value: unknown, max: number, field: string): string {
   if (typeof value !== "string") invalid(`${field} 必须为字符串`, { field });
   if (!value.isWellFormed()) invalid(`${field} 包含非法 UTF-16`, { field });
-  if (UNSAFE_TEXT.test(value)) invalid(`${field} 包含控制字符、零宽字符或方向覆盖字符`, { field });
+  if (UNSAFE_TEXT_BIDI_RE.test(value)) invalid(`${field} 包含控制字符、零宽字符或方向覆盖字符`, { field });
   const normalized = value.normalize("NFC").replace(UNICODE_SPACES, " ").replace(/ +/g, " ").trim();
   if (normalized.length === 0) invalid(`${field} 不能为空`, { field });
   if (codePointLength(normalized) > max) {
@@ -240,7 +225,7 @@ function validateSourceRefs(value: unknown): string[] {
     const entry: unknown = value[i];
     if (typeof entry !== "string") invalid(`${field} 必须为字符串`, { field });
     if (!entry.isWellFormed()) invalid(`${field} 包含非法 UTF-16`, { field });
-    if (UNSAFE_TEXT.test(entry)) invalid(`${field} 包含控制字符、零宽字符或方向覆盖字符`, { field });
+    if (UNSAFE_TEXT_BIDI_RE.test(entry)) invalid(`${field} 包含控制字符、零宽字符或方向覆盖字符`, { field });
     if (entry.length === 0 || entry !== entry.trim()) invalid(`${field} 不能为空且首尾不能含空白`, { field });
     if (/\s{2,}/u.test(entry)) invalid(`${field} 不能包含连续空白`, { field });
     if (codePointLength(entry) > LIMITS.maxSourceRefChars) {

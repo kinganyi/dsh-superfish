@@ -8,6 +8,8 @@ import { superfishApi, type CorpusStorageOverviewDto } from "../../../api.ts";
 import { Badge, LinearProgressBar } from "../../../components/Primitives.tsx";
 import { CORPUS_VOLUME_STATUS_META } from "../../../i18n-labels.ts";
 import { BYTES_PER_MB, formatBytes, formatIso } from "../../../utils/format.ts";
+import { SfButton } from "../../../components/ui/SfButton.tsx";
+import { SfInput } from "../../../components/ui/SfInput.tsx";
 
 export interface StorageTieringCardProps {
   readonly corpusInfo: CorpusStorageOverviewDto | null;
@@ -85,37 +87,37 @@ export function StorageTieringCard(props: StorageTieringCardProps): ReactNode {
   };
 
   return (
-    <div className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+    <div data-sf-cap="storage.tiering" data-setting-anchor="storage-tiering" className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
         <div>
-          <strong style={{ fontSize: 15 }}>存储分层与容量管理</strong>
-          <div style={{ fontSize: 13, color: "var(--sf-ink-3)", marginTop: 2 }}>
+          <strong style={{ fontSize: "var(--sf-font-body, 15px)" }}>存储分层与容量管理</strong>
+          <div style={{ fontSize: "var(--sf-font-body, 15px)", color: "var(--sf-ink-2)", marginTop: 4 }}>
             近期对话保存在活跃库；超期工具日志自动压缩，历史对话按期限或容量归档。
           </div>
         </div>
-        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-          <button
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+          <SfButton
             type="button"
-            className="sf-btn"
+
             disabled={busyKey === "tiering:fold_tools"}
             onClick={() => void runTieringAction("fold_tools")}
           >
             <BusyLabel busy={busyKey === "tiering:fold_tools"} pending="清理中…">清理超期日志</BusyLabel>
-          </button>
-          <button
+          </SfButton>
+          <SfButton
             type="button"
-            className="sf-btn"
+
             disabled={busyKey === "tiering:roll_volume"}
             onClick={() => void runTieringAction("roll_volume")}
           >
             <BusyLabel busy={busyKey === "tiering:roll_volume"} pending="归档中…">立即归档</BusyLabel>
-          </button>
+          </SfButton>
         </div>
       </div>
 
       {corpusInfo && (
-        <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap", fontSize: 13 }}>
+        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap", fontSize: "var(--sf-font-body, 15px)" }}>
             <span className="sf-num">
               <strong>活跃库占用：</strong>
               {formatBytes(corpusInfo.hotDbBytes)} / {formatBytes(corpusInfo.hotMaxBytes)}（
@@ -142,11 +144,11 @@ export function StorageTieringCard(props: StorageTieringCardProps): ReactNode {
         </div>
       )}
 
-      <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "flex-end" }}>
-        <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 13, color: "var(--sf-ink-2)" }}>
+      <div style={{ display: "flex", gap: 12, flexWrap: "wrap", alignItems: "flex-end" }}>
+        <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: "var(--sf-font-body, 15px)", color: "var(--sf-ink-2)" }}>
           活跃库保留天数
-          <input
-            className="sf-input sf-num"
+          <SfInput
+
             type="number"
             min={7}
             max={3650}
@@ -155,10 +157,10 @@ export function StorageTieringCard(props: StorageTieringCardProps): ReactNode {
             onChange={(e) => setHotRetentionDaysInput(e.target.value)}
           />
         </label>
-        <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 13, color: "var(--sf-ink-2)" }}>
+        <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: "var(--sf-font-body, 15px)", color: "var(--sf-ink-2)" }}>
           活跃库容量上限（MB）
-          <input
-            className="sf-input sf-num"
+          <SfInput
+
             type="number"
             min={16}
             style={{ width: 165 }}
@@ -166,10 +168,10 @@ export function StorageTieringCard(props: StorageTieringCardProps): ReactNode {
             onChange={(e) => setHotMaxMbInput(e.target.value)}
           />
         </label>
-        <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 13, color: "var(--sf-ink-2)" }}>
+        <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: "var(--sf-font-body, 15px)", color: "var(--sf-ink-2)" }}>
           工具日志保留天数
-          <input
-            className="sf-input sf-num"
+          <SfInput
+
             type="number"
             min={1}
             max={3650}
@@ -178,7 +180,7 @@ export function StorageTieringCard(props: StorageTieringCardProps): ReactNode {
             onChange={(e) => setToolRetentionDaysInput(e.target.value)}
           />
         </label>
-        <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 13, color: "var(--sf-ink-2)", paddingBottom: 7, cursor: "pointer" }}>
+        <label style={{ display: "inline-flex", alignItems: "center", gap: 8, fontSize: "var(--sf-font-body, 15px)", color: "var(--sf-ink-2)", paddingBottom: 8, cursor: "pointer" }}>
           <input
             type="checkbox"
             checked={includeReasoningInput}
@@ -186,19 +188,19 @@ export function StorageTieringCard(props: StorageTieringCardProps): ReactNode {
           />
           收录模型思考过程
         </label>
-        <button
+        <SfButton variant="primary"
           type="button"
-          className="sf-btn sf-btn-primary"
+
           disabled={busyKey === "tiering:save"}
           onClick={() => void saveTieringConfig()}
         >
           <BusyLabel busy={busyKey === "tiering:save"} pending="保存中…">保存设置</BusyLabel>
-        </button>
+        </SfButton>
       </div>
 
-      <div style={{ borderTop: "1px solid var(--sf-border)", paddingTop: 10, display: "flex", flexDirection: "column", gap: 6 }}>
+      <div style={{ borderTop: "1px solid var(--sf-border)", paddingTop: 12, display: "flex", flexDirection: "column", gap: 8 }}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-          <strong style={{ fontSize: 13 }}>
+          <strong style={{ fontSize: "var(--sf-font-body, 15px)" }}>
             历史归档分卷（{corpusInfo?.coldVolumes.length ?? 0} 个）
           </strong>
           {(corpusInfo?.missingVolumesCount ?? 0) > 0 && (
@@ -206,36 +208,36 @@ export function StorageTieringCard(props: StorageTieringCardProps): ReactNode {
           )}
         </div>
         {!corpusInfo || corpusInfo.coldVolumes.length === 0 ? (
-          <div style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
+          <div style={{ fontSize: "var(--sf-font-body, 15px)", color: "var(--sf-ink-2)" }}>
             暂无历史归档分卷。
           </div>
         ) : (
-          <div className="sf-pane-scroll" style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: 190 }}>
+          <div className="sf-pane-scroll" style={{ display: "flex", flexDirection: "column", gap: 8, maxHeight: 190 }}>
             {corpusInfo.coldVolumes.map((vol) => {
               const st = CORPUS_VOLUME_STATUS_META[vol.status] ?? { label: vol.status, tone: "neutral" as const };
               return (
                 <div
                   key={vol.volumeId}
                   style={{
-                    padding: "8px 10px",
+                    padding: "8px 12px",
                     borderRadius: 8,
                     background: "var(--sf-surface-subtle)",
                     border: "1px solid var(--sf-border)",
                     display: "flex",
                     justifyContent: "space-between",
                     alignItems: "center",
-                    gap: 10,
+                    gap: 12,
                     flexWrap: "wrap",
-                    fontSize: 13,
+                    fontSize: "var(--sf-font-body, 15px)",
                   }}
                 >
                   <div style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0, flex: 1 }}>
-                    <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                       <strong>{vol.label || vol.fileName}</strong>
                       <Badge tone={st.tone}>{st.label}</Badge>
-                      <span className="sf-mono" style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>{vol.fileName}</span>
+                      <span className="sf-mono" style={{ fontSize: "var(--sf-font-body, 15px)", color: "var(--sf-ink-2)" }}>{vol.fileName}</span>
                     </div>
-                    <div style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
+                    <div style={{ fontSize: "var(--sf-font-body, 15px)", color: "var(--sf-ink-2)" }}>
                       对话时间：{formatIso(vol.minOccurredAt, "date")} ~ {formatIso(vol.maxOccurredAt, "date")}
                       {" · "}归档于 {formatIso(vol.sealedAt, "minute")}
                     </div>

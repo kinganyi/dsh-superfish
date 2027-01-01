@@ -1,12 +1,17 @@
+import { Plate, Stamp } from "../../atelier/Print.tsx";
+import { observatoryStyle } from "./observatoryStyle.ts";
 import { BusyLabel } from "../../components/BusyLabel.tsx";
+import { SfLoading } from "../../components/SfLoading.tsx";
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react";
-import type {
-  AiTaskDto,
-  AnalysisAutoRunGroupKindDto,
-  AnalysisAutoRunStateDto,
-  AnalysisBatchDto,
-  AnalysisGroupKindDto,
-  AnalysisOverviewDto,
+import {
+  fetchSuperfish,
+  jsonRequestInit,
+  type AiTaskDto,
+  type AnalysisAutoRunGroupKindDto,
+  type AnalysisAutoRunStateDto,
+  type AnalysisBatchDto,
+  type AnalysisGroupKindDto,
+  type AnalysisOverviewDto,
 } from "../../api.ts";
 import { Badge, LinearProgressBar, StatusDot } from "../../components/Primitives.tsx";
 import { SfSelect, type SfSelectOption } from "../../components/SfSelect.tsx";
@@ -198,37 +203,29 @@ interface LabProps {
   startingAuto: AnalysisAutoRunGroupKindDto | null;
   onAutoStart: (kind: AnalysisAutoRunGroupKindDto) => void;
   onAutoStop: (kind: AnalysisAutoRunGroupKindDto) => void;
+  /** Optional initial source group (used by the analysis deep link `groupKind`). */
+  readonly initialGroupKind?: string;
+  /** Monotonic deep-link seq: only a new seq with a valid group kind moves the selection. */
+  readonly groupKindSeq?: number;
 }
 
-function Gauge(props: { name: string; current: number; total: number; unit: string; hint: string }): ReactNode {
-  const id = useId();
-  const fraction = props.total > 0 ? Math.min(1, Math.max(0, props.current / props.total)) : 0;
-  const pct = Math.round(fraction * 100);
-  return (
-    <div className="ev-gauge">
-      <svg width="84" height="84" viewBox="0 0 100 100" aria-hidden="true">
-        <defs><clipPath id={id}><circle cx="50" cy="50" r="41" /></clipPath></defs>
-        <circle cx="50" cy="50" r="46" fill="none" stroke="currentColor" opacity=".18" strokeWidth="5" strokeDasharray="1.7 3.12" />
-        <circle cx="50" cy="50" r="46" fill="none" stroke="currentColor" strokeWidth="5"
-          transform="rotate(-90 50 50)" strokeDasharray={`${289 * fraction} 290`} />
-        <g clipPath={`url(#${id})`}>
-          <circle cx="50" cy="50" r="41" fill="currentColor" opacity=".055" />
-          <g transform={`translate(0 ${97 - 94 * fraction})`}>
-            <path className="ev-wave" d="M0 0 Q25 -10 50 0 T100 0 T150 0 T200 0 V100H0Z" opacity=".18" fill="currentColor" />
-            <path className="ev-wave" d="M0 2 Q25 12 50 2 T100 2 T150 2 T200 2 V100H0Z" opacity=".16" fill="currentColor" />
-          </g>
-        </g>
-        <text x="50" y="56" fill="var(--sf-ink)" textAnchor="middle" fontSize="19" fontWeight="700">{pct}%</text>
-      </svg>
-      <div>
-        <strong>{props.name}</strong>
-        <p aria-label={`${props.current} / ${props.total} ${props.unit}，${pct}%`}>
-          <b>{props.current.toLocaleString()}</b> / {props.total.toLocaleString()} {props.unit}
-        </p>
-        <span className="ev-muted">{props.hint}</span>
-      </div>
-    </div>
-  );
+function Reading(props: { name: string; current: number; total: number; unit: string; hint: string }): ReactNode {
+  return <header className="ev-reading">
+    <h2>{props.name}</h2><p>{props.hint}</p>
+    <p><b>{props.current.toLocaleString()}</b> / {props.total.toLocaleString()} {props.unit}</p>
+  </header>;
+}
+
+// Corpus triage ("历史对话初筛") is the first primary group on screen (契约 17 / 16.1).
+const sources = [
+  { kind: "corpus_triage", title: "历史对话", icon: "gramophone", plate: "gramophone" },
+  { kind: "vault_analysis", title: "知识库", icon: "knowledge", plate: "trunk" },
+  { kind: "memory_consolidate", title: "记忆与职能", icon: "evolution", plate: "shell" },
+] as const;
+
+function groupIndexFor(kind: string | undefined): number {
+  if (!kind) return -1;
+  return sources.findIndex((source) => source.kind === kind);
 }
 
 function BatchRecord({ batch: b, busyId, onAbort, onPull, pullBlocked }: Pick<LabProps,"busyId" | "onAbort" | "onPull"> & {
@@ -273,6 +270,94 @@ function BatchRecord({ batch: b, busyId, onAbort, onPull, pullBlocked }: Pick<La
   );
 }
 
+/**
+ * parked 后台任务的人门操作：重新排队（requeue）或处置关闭（dismiss）。
+ * 只对 task.status === "parked" 的任务渲染；成功判据是 HTTP 2xx 且响应 ok === true。
+ * 写后失效由 fetchSuperfish 的 /evolution 域规则通知 useSwrSuperfish 的
+ * `/evolution/tasks` 订阅者自动重新拉取（页面现有 reload 通道）。
+ */
+function TaskUnparkActions({ task }: { task: AiTaskDto }): ReactNode {
+  const [busy, setBusy] = useState<"requeue" | "dismiss" | null>(null);
+  const [confirmDismiss, setConfirmDismiss] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  const run = async (action: "requeue" | "dismiss"): Promise<void> => {
+    if (busy !== null) return;
+    setBusy(action);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await fetchSuperfish<{ readonly taskId: string; readonly status: string }>(
+        `/evolution/tasks/${encodeURIComponent(task.taskId)}/unpark`,
+        jsonRequestInit({ action }),
+      );
+      if (!res.ok) {
+        setError(res.message);
+        return;
+      }
+      setConfirmDismiss(false);
+      setNotice(action === "requeue" ? "已重新排队，等待执行" : "已处置关闭");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 4, marginTop: 4 }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+        <button
+          type="button"
+          className="sf-btn sf-btn-primary sf-btn-sm"
+          style={{ fontSize: 15 }}
+          data-sf-cap="ai.task.unpark"
+          disabled={busy !== null}
+          onClick={() => void run("requeue")}
+        >
+          {busy === "requeue" ? <SfLoading variant="compact" label="处理中…"/> : "重新排队"}
+        </button>
+        {confirmDismiss ? (
+          <>
+            <span style={{ fontSize: 15 }}>确认处置关闭该任务？</span>
+            <button
+              type="button"
+              className="sf-btn sf-btn-danger sf-btn-sm"
+              style={{ fontSize: 15 }}
+              disabled={busy !== null}
+              onClick={() => void run("dismiss")}
+            >
+              {busy === "dismiss" ? <SfLoading variant="compact" label="处理中…"/> : "确认关闭"}
+            </button>
+            <button
+              type="button"
+              className="sf-btn sf-btn-sm"
+              style={{ fontSize: 15 }}
+              disabled={busy !== null}
+              onClick={() => setConfirmDismiss(false)}
+            >
+              取消
+            </button>
+          </>
+        ) : (
+          <button
+            type="button"
+            className="sf-btn sf-btn-sm"
+            style={{ fontSize: 15 }}
+            disabled={busy !== null}
+            onClick={() => setConfirmDismiss(true)}
+          >
+            处置关闭
+          </button>
+        )}
+      </div>
+      {error && <span role="alert" style={{ fontSize: 15, color: "var(--sf-danger)" }}>{error}</span>}
+      {notice && <span role="status" style={{ fontSize: 15, color: "var(--sf-ok)" }}>{notice}</span>}
+    </div>
+  );
+}
+
 function TaskRecord({ task }: { task: AiTaskDto }): ReactNode {
   const meta = AI_TASK_STATUS_META[task.status] ?? { label: task.status, tone: "neutral" as const };
   return (
@@ -287,6 +372,7 @@ function TaskRecord({ task }: { task: AiTaskDto }): ReactNode {
         <time dateTime={task.updatedAt}>{formatIso(task.updatedAt, "minute")}</time>
       </div>
       {task.parkReason && <p className="ev-warning">{parkReasonLabel(task.parkReason)}</p>}
+      {task.status === "parked" && <TaskUnparkActions task={task} />}
     </article>
   );
 }
@@ -296,6 +382,20 @@ export function AnalysisLab(props: LabProps): ReactNode {
   const [showTasks, setShowTasks] = useState(false);
   const batches = a?.recentBatches ?? [];
   const memory = batches.find(batch => batch.groupKind === "memory_consolidate");
+  const initialGroupIndex = groupIndexFor(props.initialGroupKind);
+  const [selected, setSelected] = useState<number | null>(initialGroupIndex >= 0 ? initialGroupIndex : null);
+  const groupSeqRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (props.groupKindSeq === undefined) return;
+    if (groupSeqRef.current === props.groupKindSeq) return;
+    groupSeqRef.current = props.groupKindSeq;
+    const next = groupIndexFor(props.initialGroupKind);
+    if (next >= 0) setSelected(next);
+  }, [props.groupKindSeq, props.initialGroupKind]);
+  const running = (kind: string) => props.autoRuns.some(r=>r.groupKind===kind && isAutoRunActive(r)) ||
+    batches.some(b=>b.groupKind===kind && isBatchLive(b));
+  const index = selected ?? Math.max(0, sources.findIndex(s=>running(s.kind)));
+  const source = sources[index] ?? sources[0];
   const anyAutoActive = props.autoRuns.some(isAutoRunActive);
   const anyBatchLive = batches.some(isBatchLive);
   const manualLocked = anyAutoActive || props.startingAuto !== null;
@@ -333,7 +433,7 @@ export function AnalysisLab(props: LabProps): ReactNode {
         }}>
         {active ? <span className="ev-stop-mark" aria-hidden="true" /> : <Glyph name="play" size={14} />}
         <BusyLabel busy={busy} pending={active ? "停止中…" : "启动中…"}>
-          {active ? "停止自动运行" : "自动运行"}
+          {active ? `停止${title}` : title}
         </BusyLabel>
       </button>
     );
@@ -353,22 +453,31 @@ export function AnalysisLab(props: LabProps): ReactNode {
     );
   };
   return (
-    <>
+    <div className="ev-engine">
       {a && (
-        <section className="ev-panel ev-instruments" aria-label="发起分析">
-          <div>
-            <Gauge name="知识库分析" current={a.vaultAnalyzedDocs} total={a.vaultTotalDocs} unit="篇"
-              hint="从知识库文档中提取候选经验" />
-            <div className="ev-row ev-muted">待分析 {Math.max(0, a.vaultTotalDocs - a.vaultAnalyzedDocs).toLocaleString()} 篇</div>
-            <div className="ev-launch">
-              {launch("vault_analysis", `分析 ${BATCH_SIZE.vault_analysis} 篇`)}
-              {auto("vault_analysis", "自动分析知识库文档")}
-            </div>
-            {autoStatus("vault_analysis")}
-          </div>
-          <div>
-            <Gauge name="历史对话" current={a.corpusTriagedSegments} total={a.corpusTotalSegments} unit="段"
-              hint={`已初筛 · 高价值 ${a.corpusHighValueSegments} 段`} />
+        <section className="ev-workbench" aria-label="发起分析">
+          <style>{observatoryStyle}</style>
+          <nav aria-label="分析对象">
+            {sources.map(({kind,title,icon},i)=><button key={kind} type="button" onClick={()=>setSelected(i)}
+              aria-pressed={index===i}><Stamp name={icon} size={28}/><span>{title}
+              {running(kind) && <span style={{ display: "block", fontSize: 15 }}>运行中</span>}</span></button>)}
+          </nav>
+          <figure key={source.kind} className="ev-specimen" data-live={running(source.kind)} aria-hidden="true">
+            <svg viewBox="-125 -125 250 250">
+              <g fill="none" stroke="currentColor">
+                <circle r="116" strokeWidth=".6"/><circle r="110" strokeDasharray=".6 5.16" strokeWidth="7"/>
+                <circle r="108" strokeDasharray="1 55.55" strokeWidth="15"/>
+                <path d="M-123 0H123M0-123V123" opacity=".5" strokeWidth=".7"/>
+                <circle r="95" strokeWidth=".7"/><circle r="91" strokeWidth=".4"/>
+              </g>
+              <g className="ev-reading-arm" fill="currentColor"><path d="M-4-115L0-124L4-115L0-102Z"/><circle cy="116" r="3"/></g>
+            </svg>
+            <Plate subject={source.plate}/>
+          </figure>
+          {/* Sample panels follow the `sources` order: corpus triage first (契约 16.1 / 17). */}
+          <div className="ev-sample" hidden={index!==0}>
+            <Reading name="历史对话初筛" current={a.corpusTriagedSegments} total={a.corpusTotalSegments} unit="段"
+              hint={`从对话中筛出值得精读的片段 · 已选出 ${a.corpusHighValueSegments} 段`} />
             <div className="ev-row">
               <SfSelect<"newest" | "oldest"> value={props.corpusOrder} options={CORPUS_ORDER_OPTIONS}
                 onChange={props.onCorpusOrder} ariaLabel="排序方式" />
@@ -382,10 +491,20 @@ export function AnalysisLab(props: LabProps): ReactNode {
             </div>
             {autoStatus("corpus_triage")}
           </div>
-          <div>
-            <Gauge name="记忆与职能整理" current={memory?.processedCount ?? 0}
+          <div className="ev-sample" hidden={index!==1}>
+            <Reading name="知识库分析" current={a.vaultAnalyzedDocs} total={a.vaultTotalDocs} unit="篇"
+              hint="从知识库文档中提取候选经验" />
+            <div className="ev-row ev-muted">待分析 {Math.max(0, a.vaultTotalDocs - a.vaultAnalyzedDocs).toLocaleString()} 篇</div>
+            <div className="ev-launch">
+              {launch("vault_analysis", `分析 ${BATCH_SIZE.vault_analysis} 篇`)}
+              {auto("vault_analysis", "自动分析知识库文档")}
+            </div>
+            {autoStatus("vault_analysis")}
+          </div>
+          <div className="ev-sample" hidden={index!==2}>
+            <Reading name="记忆与职能整理" current={memory?.processedCount ?? 0}
               total={memory?.itemCount ?? 0} unit="条"
-              hint={memory ? `最近批次 · ${analysisPhaseLabel(memory.phase)}` : "暂无整理批次"} />
+              hint={memory ? `最近批次 · ${analysisPhaseLabel(memory.phase)}` : "从已有记忆中提炼可复用的做法"} />
             <div className="ev-row">{props.memoryCount != null && <span className="ev-muted">系统记忆 {props.memoryCount} 条</span>}</div>
             <div className="ev-launch">
               {launch("memory_consolidate", `整理 ${BATCH_SIZE.memory_consolidate} 条`)}
@@ -423,12 +542,12 @@ export function AnalysisLab(props: LabProps): ReactNode {
         ) : (
           <>
             {props.taskError}
-            {tasks === null ? !props.taskError && <p className="ev-toolbar">正在读取后台任务…</p> :
+            {tasks === null ? !props.taskError && <p className="ev-toolbar"><SfLoading variant="inline" label="正在读取后台任务…"/></p> :
               tasks.length === 0 ? <QuietWater title="暂无后台任务" /> :
               tasks.map(task => <TaskRecord key={task.taskId} task={task} />)}
           </>
         )}
       </section>
-    </>
+    </div>
   );
 }

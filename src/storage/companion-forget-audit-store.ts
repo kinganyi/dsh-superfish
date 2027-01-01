@@ -6,6 +6,7 @@
  * never reads companion content and has no update/delete API: the schema's triggers reject
  * both. A row survives the record it describes (no foreign key to sf_companion_records).
  */
+import { isPlainRecord } from "./companion-validation.ts";
 import type { CompanionRecord } from "../domain/companion.ts";
 import { generateUlid, nowIso } from "../domain/ids.ts";
 import { errResult, okResult, type DomainResult } from "../domain/types.ts";
@@ -112,12 +113,6 @@ const WARNING_CODES = new Set<string>(COMPANION_FORGET_AUDIT_WARNING_CODES);
 const STAGE_SET = new Set<string>(COMPANION_FORGET_AUDIT_STAGES);
 const ERROR_CODE = /^[A-Z0-9_]{1,64}$/;
 const ISO_UTC = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
-
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
-  const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
-}
 
 function invalid(message: string): never {
   throw new CompanionForgetAuditError("COMPANION_FORGET_AUDIT_INVALID", message);

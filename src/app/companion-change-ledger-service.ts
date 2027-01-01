@@ -42,6 +42,7 @@ import {
 import { sha256Hex } from "../domain/hashing.ts";
 import { redactPresenceText } from "../domain/presence-redact.ts";
 import { isSafeHostSessionId } from "../domain/session-alert-view.ts";
+import { truncateCodePointsWithEllipsis } from "../domain/text-codepoint.ts";
 import type {
   AttentionItemView,
   AttentionKind,
@@ -208,13 +209,6 @@ function cleanDisplayText(value: unknown): string {
   return redactPresenceText(flattened).replace(UNSAFE_DISPLAY_CHARS, " ").replace(/\s+/g, " ").trim();
 }
 
-/** Cap by Unicode code points; truncation appends a single ellipsis and never splits a pair. */
-function truncateCodePoints(value: string, maxChars: number): string {
-  const chars = Array.from(value);
-  if (chars.length <= maxChars) return value;
-  return `${chars.slice(0, Math.max(0, maxChars - 1)).join("")}…`;
-}
-
 function makeChangeId(source: CompanionChangeSource, sourceId: string, revision: string | number): string {
   return `chg_${sha256Hex(`${source}|${sourceId}|${revision}`).slice(0, CHANGE_ID_HEX_CHARS)}`;
 }
@@ -248,9 +242,9 @@ function projectMemorySuggestion(raw: unknown): CompanionChange | undefined {
   const label = MEMORY_PROPOSAL_KINDS[proposalKind];
   const text = cleanDisplayText(textRaw);
   const titleSource = text.length > 0 ? `${label}：${text}` : label;
-  const title = truncateCodePoints(titleSource, COMPANION_CHANGE_LEDGER_MAX_TITLE_CHARS);
+  const title = truncateCodePointsWithEllipsis(titleSource, COMPANION_CHANGE_LEDGER_MAX_TITLE_CHARS);
   const summary = text.length > 0
-    ? truncateCodePoints(text, COMPANION_CHANGE_LEDGER_MAX_SUMMARY_CHARS)
+    ? truncateCodePointsWithEllipsis(text, COMPANION_CHANGE_LEDGER_MAX_SUMMARY_CHARS)
     : undefined;
   const threadId = read(raw, "threadId");
   const openIntent: CompanionChangeOpenIntent = isCompanionThreadId(threadId)
@@ -291,7 +285,7 @@ function projectSessionAlert(raw: unknown): CompanionChange | undefined {
   if (typeof revision !== "number" || !Number.isFinite(revision) || revision < 0) return undefined;
   const rawTitle = read(raw, "title");
   const titleText = cleanDisplayText(rawTitle);
-  const title = truncateCodePoints(
+  const title = truncateCodePointsWithEllipsis(
     titleText.length > 0 ? titleText : `未命名会话 · ${mapping.label}`,
     COMPANION_CHANGE_LEDGER_MAX_TITLE_CHARS,
   );
@@ -344,7 +338,7 @@ function projectAttentionItem(raw: unknown, nowMs: number): CompanionChange | un
   const label = ATTENTION_KINDS[kind];
   const rawReason = read(raw, "reason");
   const reason = cleanDisplayText(rawReason);
-  const title = truncateCodePoints(
+  const title = truncateCodePointsWithEllipsis(
     reason.length > 0 ? reason : `注意力提醒 · ${label}`,
     COMPANION_CHANGE_LEDGER_MAX_TITLE_CHARS,
   );

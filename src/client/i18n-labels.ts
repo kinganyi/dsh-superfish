@@ -13,6 +13,14 @@ export const PROJECT_TYPE_ZH: Readonly<Record<string, string>> = {
   mixed: "综合项目",
 };
 
+/** Project-manage drawer type picker (keeps the pre-dedupe wording; canonical table above unchanged). */
+export const PROJECT_MANAGE_TYPE_ZH: Readonly<Record<string, string>> = {
+  code: "软件研发",
+  content: "内容创作",
+  ops: "运营运维",
+  mixed: "混合协同",
+};
+
 export const PROJECT_STATUS_ZH: Readonly<Record<string, string>> = {
   active: "推进中",
   paused: "已暂停",
@@ -167,6 +175,14 @@ export const ANALYSIS_GROUP_ZH: Readonly<Record<string, string>> = {
   memory_consolidate: "记忆与职能整理",
 };
 
+/** Evolution / AnalysisLab group wording (pre-dedupe copy; canonical table above unchanged). */
+export const EVOLUTION_ANALYSIS_GROUP_ZH: Readonly<Record<string, string>> = {
+  vault_analysis: "知识库分析",
+  corpus_triage: "对话初筛",
+  corpus_distill: "对话深度提炼",
+  memory_consolidate: "记忆与职能整理",
+};
+
 export const ANALYSIS_PHASE_META: Readonly<
   Record<string, { readonly label: string; readonly tone: "neutral" | "accent" | "warn" | "danger" | "ok" }>
 > = {
@@ -176,6 +192,16 @@ export const ANALYSIS_PHASE_META: Readonly<
   done: { label: "已完成", tone: "ok" },
   failed: { label: "执行失败", tone: "danger" },
   aborted: { label: "已中止", tone: "warn" },
+};
+
+/** Evolution / AnalysisLab phase wording (pre-dedupe copy; canonical table above unchanged). */
+export const EVOLUTION_ANALYSIS_PHASE_ZH: Readonly<Record<string, string>> = {
+  queued: "已排队",
+  running_llm: "模型分析中",
+  reporting: "汇总中",
+  done: "已完成",
+  failed: "执行失败",
+  aborted: "已中止",
 };
 
 export const EXECUTOR_KIND_LABEL: Readonly<Record<string, string>> = {
@@ -358,7 +384,7 @@ export const SCOPE_KIND_ZH: Readonly<Record<string, string>> = {
   default: "默认范围",
   project: "指定项目",
   bot: "BOT 共享",
-  stream: "指定工作线",
+  stream: "指定分组",
   repo: "代码仓库",
   worktree: "独立工作树",
   doc: "项目文档",
@@ -398,8 +424,14 @@ export const PROJECT_ROLE_META: Readonly<
   Record<string, { readonly label: string; readonly tone: "accent" | "ok" | "neutral" }>
 > = {
   pm: { label: "项目经理", tone: "accent" },
-  leader: { label: "工作线负责人", tone: "ok" },
+  leader: { label: "负责人", tone: "ok" },
   worker: { label: "执行成员", tone: "neutral" },
+};
+
+/** Patrol panel role wording (pre-dedupe: short 「负责人」 for the leader role). */
+export const PATROL_ROLE_ZH: Readonly<Record<string, string>> = {
+  pm: "项目经理",
+  leader: "负责人",
 };
 
 export const DELIVERY_STATUS_META: Readonly<
@@ -415,6 +447,17 @@ export const DELIVERY_STATUS_META: Readonly<
   unavailable: { label: "未送达", tone: "danger" },
 };
 
+/** Patrol delivery wording (pre-dedupe: keeps 「已跳过」 and leaves unknown codes untouched). */
+export const PATROL_DELIVERY_STATUS_ZH: Readonly<Record<string, string>> = {
+  pending: "发送中",
+  queued: "排队中",
+  delivered: "已送达",
+  partial: "部分送达",
+  recorded: "仅记录",
+  skipped: "已跳过",
+  failed: "发送失败",
+};
+
 export const GOAL_PROPOSAL_STATUS_META: Readonly<
   Record<string, { readonly label: string; readonly tone: "neutral" | "accent" | "ok" | "warn" | "danger" }>
 > = {
@@ -423,6 +466,33 @@ export const GOAL_PROPOSAL_STATUS_META: Readonly<
   rejected: { label: "已退回", tone: "danger" },
   superseded: { label: "已由新草案替代", tone: "neutral" },
   withdrawn: { label: "已撤回", tone: "neutral" },
+};
+
+/** Patrol goal/KR wording (pre-dedupe table; proposal and KR states share one vocabulary). */
+export const PATROL_GOAL_STATUS_ZH: Readonly<Record<string, string>> = {
+  active: "推进中",
+  achieved: "已达成",
+  rework: "需返工",
+  retired: "已归档",
+  legacy_unreviewed: "旧版待确认",
+  pending_acceptance: "待验收",
+  proposed: "草案待认可",
+  approved: "已认可",
+  rejected: "已拒绝",
+  superseded: "已替代",
+  withdrawn: "已撤回",
+};
+
+/** Patrol KR badges/tones/hints (pre-dedupe: active is tone=ok and reads 「关键成果 · 推进中」). */
+export const PATROL_KR_LIFECYCLE_META: Readonly<
+  Record<string, { readonly badge: string; readonly tone: "neutral" | "accent" | "ok" | "warn" | "danger"; readonly hint: string }>
+> = {
+  active: { badge: "关键成果 · 推进中", tone: "ok", hint: "已形成正式关键成果，等待负责人提交交付证据。" },
+  pending_acceptance: { badge: "关键成果 · 待验收", tone: "warn", hint: "已形成正式关键成果，已有交付证据等待你验收。" },
+  achieved: { badge: "关键成果 · 已达成", tone: "ok", hint: "已形成正式关键成果并经验收达成。" },
+  rework: { badge: "关键成果 · 需返工", tone: "danger", hint: "已形成正式关键成果，交付证据被退回，等待返工后重新提交。" },
+  retired: { badge: "关键成果 · 已归档", tone: "neutral", hint: "该关键成果已归档，不计入进度；如需继续可由我重新开启。" },
+  legacy_unreviewed: { badge: "关键成果 · 旧版待确认", tone: "warn", hint: "旧版成果待确认，请前往项目页的「关键成果」处理。" },
 };
 
 export const PRESET_LABEL_ZH: Readonly<Record<string, string>> = {
@@ -472,6 +542,19 @@ export const PARK_REASON_ZH: Readonly<Record<string, string>> = {
   timeout: "执行超时，已暂存",
   rate_limited: "请求过于频繁，稍后自动重试",
   worker_disposed: "后台任务已停止，待下次恢复",
+  no_model_configured: "未配置可用模型",
+  stream_error: "模型响应中断",
+};
+
+/** Evolution suspended-task copy as shipped before dedupe (shorter, user-facing wording). */
+export const EVOLUTION_PARK_REASON_ZH: Readonly<Record<string, string>> = {
+  llm_service_unavailable: "模型服务暂不可用",
+  llm_route_unavailable: "暂无可用的模型",
+  budget_exhausted: "后台任务已满，稍后继续",
+  llm_timeout: "模型响应超时，稍后继续",
+  timeout: "任务超时，稍后继续",
+  rate_limited: "请求较多，稍后继续",
+  worker_disposed: "后台任务已停止",
   no_model_configured: "未配置可用模型",
   stream_error: "模型响应中断",
 };
@@ -573,15 +656,11 @@ export function labelAiTaskKind(kind: string): string {
 }
 
 export function labelParkReason(reason: string | null | undefined): string {
-  if (!reason) return "";
-  const trimmed = reason.trim();
-  if (trimmed in PARK_REASON_ZH) return PARK_REASON_ZH[trimmed]!;
-  for (const [k, v] of Object.entries(PARK_REASON_ZH)) {
-    if (trimmed.startsWith(`${k}:`)) {
-      return `${v}（${trimmed.slice(k.length + 1).trim()}）`;
-    }
-  }
-  return trimmed;
+  const trimmed = reason?.trim();
+  if (!trimmed) return "";
+  // A suffix after the reason code may contain internal diagnostics.
+  const code = trimmed.split(":", 1)[0]!;
+  return Object.hasOwn(PARK_REASON_ZH, code) ? PARK_REASON_ZH[code]! : "任务已暂停，稍后继续";
 }
 
 export function labelProvenanceRel(rel: string): string {

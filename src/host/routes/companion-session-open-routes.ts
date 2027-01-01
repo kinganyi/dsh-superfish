@@ -67,11 +67,8 @@ async function handleNext(ctx: RouteContext): Promise<boolean> {
 
 async function handleResult(ctx: RouteContext): Promise<boolean> {
   const store = ctx.deps.sessionOpenTickets!;
-  const read = await ctx.readJsonBody(ctx.req, MAX_BODY_BYTES);
-  if (!read.ok) {
-    ctx.sendJson(read.status, false, null, { code: read.code, message: read.message });
-    return true;
-  }
+  const read = await ctx.readJsonBodyOrReply(MAX_BODY_BYTES);
+  if (!read) return true;
   const body = read.body;
   const keys = Object.keys(body);
   const allowed = keys.every((key) => key === "requestId" || key === "outcome" || key === "windowId");

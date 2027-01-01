@@ -16,70 +16,24 @@
  *  - POST   /projects/:key/steering/post
  *  - POST   /projects/:key/steering/:messageId/retry
  */
-import type { IncomingMessage, ServerResponse } from "node:http";
-import type { EffectsOutbox } from "../app/effects-outbox.ts";
-import type {
-  DshWorkspaceRegistryFullLike,
-  SteeringDispatcher,
-} from "../app/steering-dispatcher.ts";
-import type { CallAttributionOptions, EngineForPanel } from "../domain/engine.ts";
 import type {
   GoalProposalStatus,
   ProjectMemberRole,
 } from "../domain/project-governance.ts";
-import type { DomainResult } from "../domain/types.ts";
 import { readArchivedSessionSet } from "./host-ctx.ts";
 import {
   ROOM_MESSAGE_ATTACHMENT_MAX_BODY_BYTES,
   validateRoomMessageAttachments,
 } from "./room-attachment-validation.ts";
-import { SAFE_ID_RE } from "./route-helpers.ts";
+import { SAFE_ID_RE, type RouteContext } from "./route-helpers.ts";
+import { governanceProvisionStatus } from "./routes/provision-status.ts";
 import { normalizeSessionTitle } from "../domain/role-provisioning.ts";
 
-function provisionErrorStatus(code: string): number {
-  if (code === "SESSION_CONTROLLER_UNAVAILABLE" || code === "DISPATCHER_UNAVAILABLE") return 503;
-  if (code === "SESSION_ALREADY_BOUND" || code === "ROLE_SLOT_CONFLICT") return 409;
-  if (
-    code === "BOT_NOT_FOUND" ||
-    code === "SESSION_NOT_FOUND" ||
-    code === "STREAM_NOT_FOUND" ||
-    code === "MEMBERSHIP_NOT_FOUND" ||
-    code === "PROJECT_NOT_FOUND"
-  ) {
-    return 404;
-  }
-  if (code === "SESSION_CREATE_FAILED" || code === "ROLE_ASSIGN_FAILED" || code === "BIND_FAILED") return 502;
-  return 400;
-}
-
-export interface GovernanceRouteContext {
-  readonly req: IncomingMessage;
-  readonly res: ServerResponse;
-  readonly method: string;
-  readonly seg: readonly string[];
-  readonly sp: URLSearchParams;
-  readonly isOwner: boolean;
-  readonly engine: EngineForPanel;
-  readonly outbox: EffectsOutbox;
-  readonly steeringDispatcher?: SteeringDispatcher;
-  readonly getWorkspaceRegistry?: () => DshWorkspaceRegistryFullLike | null;
-  readonly readJsonBody: (
-    req: IncomingMessage,
-    maxBytes?: number,
-  ) => Promise<
-    | { readonly ok: true; readonly body: Record<string, unknown> }
-    | { readonly ok: false; readonly status: number; readonly code: string; readonly message: string }
-  >;
-  readonly sendJson: (statusCode: number, ok: boolean, data: unknown, error: { readonly code: string; readonly message: string } | null) => void;
-  readonly denyOwnerRequired: () => void;
-  readonly respondDomain: <T>(result: DomainResult<T>, okStatus?: number) => Promise<void>;
-  readonly actorFromBody: (body: Record<string, unknown>, isOwner: boolean) => string;
-  readonly panelAttribution: (
-    isOwner: boolean,
-    actorId: string,
-    delegationRef?: string | null,
-  ) => CallAttributionOptions;
-}
+export type GovernanceRouteContext = Pick<RouteContext,
+  | "method" | "seg" | "sp" | "isOwner" | "engine" | "outbox"
+  | "steeringDispatcher" | "getWorkspaceRegistry" | "readJsonBodyOrReply"
+  | "sendJson" | "denyOwnerRequired" | "respondDomain" | "actorFromBody" | "panelAttribution"
+>;
 
 const VALID_ROLES: ReadonlySet<string> = new Set(["pm", "leader", "worker"]);
 const VALID_PROPOSAL_STATUSES: ReadonlySet<string> = new Set([
@@ -150,11 +104,8 @@ export async function tryHandleGovernanceRoute(gctx: GovernanceRouteContext): Pr
       gctx.denyOwnerRequired();
       return true;
     }
-    const bodyRes = await gctx.readJsonBody(gctx.req);
-    if (!bodyRes.ok) {
-      gctx.sendJson(bodyRes.status, false, null, { code: bodyRes.code, message: bodyRes.message });
-      return true;
-    }
+    const bodyRes = await gctx.readJsonBodyOrReply();
+    if (!bodyRes) return true;
     const b = bodyRes.body;
     const actor = gctx.actorFromBody(b, isOwner);
     const attr = gctx.panelAttribution(isOwner, actor);
@@ -196,7 +147,7 @@ export async function tryHandleGovernanceRoute(gctx: GovernanceRouteContext): Pr
       attribution: attr.attribution,
     });
     if (!prov.ok) {
-      gctx.sendJson(provisionErrorStatus(prov.code), false, null, { code: prov.code, message: prov.message });
+      gctx.sendJson(governanceProvisionStatus(prov.code), false, null, { code: prov.code, message: prov.message });
       return true;
     }
     const membership = prov.membership;
@@ -247,11 +198,8 @@ export async function tryHandleGovernanceRoute(gctx: GovernanceRouteContext): Pr
       gctx.denyOwnerRequired();
       return true;
     }
-    const bodyRes = await gctx.readJsonBody(gctx.req);
-    if (!bodyRes.ok) {
-      gctx.sendJson(bodyRes.status, false, null, { code: bodyRes.code, message: bodyRes.message });
-      return true;
-    }
+    const bodyRes = await gctx.readJsonBodyOrReply();
+    if (!bodyRes) return true;
     const b = bodyRes.body;
     if (!Object.prototype.hasOwnProperty.call(b, "nodeId")) {
       gctx.sendJson(400, false, null, {
@@ -343,11 +291,8 @@ export async function tryHandleGovernanceRoute(gctx: GovernanceRouteContext): Pr
       });
       return true;
     }
-    const bodyRes = await gctx.readJsonBody(gctx.req);
-    if (!bodyRes.ok) {
-      gctx.sendJson(bodyRes.status, false, null, { code: bodyRes.code, message: bodyRes.message });
-      return true;
-    }
+    const bodyRes = await gctx.readJsonBodyOrReply();
+    if (!bodyRes) return true;
     const b = bodyRes.body;
     const memListRes = engine.listProjectMemberships(projectKey, { includeInactive: false });
     if (!memListRes.ok) {
@@ -389,7 +334,7 @@ export async function tryHandleGovernanceRoute(gctx: GovernanceRouteContext): Pr
       actorId: actor,
     });
     if (!spawned.ok) {
-      const st = provisionErrorStatus(spawned.code);
+      const st = governanceProvisionStatus(spawned.code);
       gctx.sendJson(st, false, null, { code: spawned.code, message: spawned.message });
       return true;
     }
@@ -419,11 +364,8 @@ export async function tryHandleGovernanceRoute(gctx: GovernanceRouteContext): Pr
       });
       return true;
     }
-    const bodyRes = await gctx.readJsonBody(gctx.req);
-    if (!bodyRes.ok) {
-      gctx.sendJson(bodyRes.status, false, null, { code: bodyRes.code, message: bodyRes.message });
-      return true;
-    }
+    const bodyRes = await gctx.readJsonBodyOrReply();
+    if (!bodyRes) return true;
     const b = bodyRes.body;
     const text = String(b.prompt ?? b.text ?? b.message ?? "").trim();
     if (!text) {
@@ -484,11 +426,8 @@ export async function tryHandleGovernanceRoute(gctx: GovernanceRouteContext): Pr
       gctx.denyOwnerRequired();
       return true;
     }
-    const bodyRes = await gctx.readJsonBody(gctx.req);
-    if (!bodyRes.ok) {
-      gctx.sendJson(bodyRes.status, false, null, { code: bodyRes.code, message: bodyRes.message });
-      return true;
-    }
+    const bodyRes = await gctx.readJsonBodyOrReply();
+    if (!bodyRes) return true;
     const b = bodyRes.body;
     const actor = gctx.actorFromBody(b, isOwner);
     const attr = gctx.panelAttribution(isOwner, actor);
@@ -522,11 +461,8 @@ export async function tryHandleGovernanceRoute(gctx: GovernanceRouteContext): Pr
       gctx.denyOwnerRequired();
       return true;
     }
-    const bodyRes = await gctx.readJsonBody(gctx.req);
-    if (!bodyRes.ok) {
-      gctx.sendJson(bodyRes.status, false, null, { code: bodyRes.code, message: bodyRes.message });
-      return true;
-    }
+    const bodyRes = await gctx.readJsonBodyOrReply();
+    if (!bodyRes) return true;
     const b = bodyRes.body;
     const actor = gctx.actorFromBody(b, isOwner);
     const attr = gctx.panelAttribution(isOwner, actor, "human_gate:project.goal.approve");
@@ -555,11 +491,8 @@ export async function tryHandleGovernanceRoute(gctx: GovernanceRouteContext): Pr
       gctx.denyOwnerRequired();
       return true;
     }
-    const bodyRes = await gctx.readJsonBody(gctx.req);
-    if (!bodyRes.ok) {
-      gctx.sendJson(bodyRes.status, false, null, { code: bodyRes.code, message: bodyRes.message });
-      return true;
-    }
+    const bodyRes = await gctx.readJsonBodyOrReply();
+    if (!bodyRes) return true;
     const b = bodyRes.body;
     const actor = gctx.actorFromBody(b, isOwner);
     const attr = gctx.panelAttribution(isOwner, actor, "human_gate:project.goal.reject");
@@ -583,11 +516,8 @@ export async function tryHandleGovernanceRoute(gctx: GovernanceRouteContext): Pr
       return true;
     }
     // Image data URLs may be up to 2,000,000 chars each (×4) — opt into the larger attachment cap.
-    const bodyRes = await gctx.readJsonBody(gctx.req, ROOM_MESSAGE_ATTACHMENT_MAX_BODY_BYTES);
-    if (!bodyRes.ok) {
-      gctx.sendJson(bodyRes.status, false, null, { code: bodyRes.code, message: bodyRes.message });
-      return true;
-    }
+    const bodyRes = await gctx.readJsonBodyOrReply(ROOM_MESSAGE_ATTACHMENT_MAX_BODY_BYTES);
+    if (!bodyRes) return true;
     const detailRes = engine.getProjectDetail(projectKey);
     if (!detailRes.ok) {
       await gctx.respondDomain(detailRes);
@@ -656,9 +586,13 @@ export async function tryHandleGovernanceRoute(gctx: GovernanceRouteContext): Pr
     if (refreshed.ok && refreshed.data) {
       latestMsg = refreshed.data;
     }
-    // Fallback if panelHandler was mounted standalone without outbox listener
+    // Fallback if panelHandler was mounted standalone without outbox listener.
+    // P0-13: this path converges on SteeringDispatcher.claimAndDispatchRoomMessage (atomic
+    // sf_delivery_claims claim); the returned dispatch carries the honest per-target stage
+    // (queued -> host_queued -> processing -> acknowledged) and any wakeBlockReason.
+    let fallbackDispatch: unknown = null;
     if (!recordOnly && latestMsg.deliveryStatus === "pending" && steeringDispatcher) {
-      await steeringDispatcher.dispatchSteeringMessage({
+      fallbackDispatch = await steeringDispatcher.dispatchSteeringMessage({
         roomId: room.roomId,
         messageId: latestMsg.messageId,
         projectId: detailRes.data.project.projectId,
@@ -669,7 +603,16 @@ export async function tryHandleGovernanceRoute(gctx: GovernanceRouteContext): Pr
       }
     }
 
-    gctx.sendJson(201, true, { message: latestMsg, ...latestMsg }, null);
+    gctx.sendJson(
+      201,
+      true,
+      {
+        message: latestMsg,
+        ...latestMsg,
+        ...(fallbackDispatch ? { dispatch: fallbackDispatch } : {}),
+      },
+      null,
+    );
     return true;
   }
 

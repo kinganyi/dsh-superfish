@@ -3,16 +3,13 @@
  * Zero side effects, zero external/node dependencies.
  */
 import type { ProjectSummaryView, RoomMessageView, SessionView, StreamView } from "./projects.ts";
+import type { ProjectMemberRole } from "../shared/project-role.ts";
 
-export type ProjectMemberRole = "pm" | "leader" | "worker";
+export type { ProjectMemberRole, ProjectRole, ProjectRolePreset } from "../shared/project-role.ts";
+export { defaultPresetForProjectRole } from "../shared/project-role.ts";
 export type ProjectMemberStatus = "active" | "inactive";
-export type ProjectRolePreset = "super-agent-pm" | "standard";
 
 export const MAX_STEERING_HOPS = 2;
-
-export function defaultPresetForProjectRole(role: ProjectMemberRole): ProjectRolePreset {
-  return role === "worker" ? "standard" : "super-agent-pm";
-}
 
 export interface ProjectMembershipView {
   readonly membershipId: string;

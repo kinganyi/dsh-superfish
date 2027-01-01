@@ -18,6 +18,10 @@
  *   - `resolveCapabilityPolicy` is pure read-only and writes no audit / no state.
  */
 import {
+  CAPABILITY_ID_RE, SCOPE_TOKEN_RE, UNSAFE_TEXT_BIDI_RE, UNSAFE_TEXT_MULTILINE_RE, codePointLength, parseIsoInstant,
+  isPlainRecord,
+} from "./companion-validation.ts";
+import {
   COMPANION_CAPABILITY_LIMITS as LIMITS,
   CompanionCapabilityRegistryError,
   deriveCompanionCapabilityRiskFloor,
@@ -71,14 +75,8 @@ export interface CompanionCapabilityHistoryOptions {
   readonly offset?: number;
 }
 
-const ISO_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
-/** No raw controls except TAB/LF/CR; no bidi, zero-width/BOM, line/paragraph separators. */
-const UNSAFE_TEXT = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u061C\u200B-\u200F\u2028\u2029\u202A-\u202E\u2060\u2066-\u2069\uFEFF]/u;
-const UNSAFE_ANY_CONTROL = /[\u0000-\u001F\u007F-\u009F\u061C\u200B-\u200F\u2028\u2029\u202A-\u202E\u2060\u2066-\u2069\uFEFF]/u;
 const SOURCE_ID_TOKEN = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
 const TOOL_NAME_TOKEN = /^[A-Za-z0-9][A-Za-z0-9_./-]{0,127}$/;
-const SCOPE_TOKEN = /^[A-Za-z0-9][A-Za-z0-9_.:@/-]{0,127}$/;
-const CAPABILITY_ID_TOKEN = /^cp_[A-Za-z0-9_-]{1,125}$/;
 
 const REGISTER_KEYS = new Set([
   "sourceId", "toolName", "displayName", "description", "source", "sourceRef",
@@ -129,18 +127,6 @@ function storageFailed(message: string, detail?: Readonly<Record<string, unknown
   throw new CompanionCapabilityRegistryError("CAPABILITY_STORAGE_FAILED", message, detail);
 }
 
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
-  const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
-}
-
-function codePointLength(value: string): number {
-  let count = 0;
-  for (const _ of value) count += 1;
-  return count;
-}
-
 function exactKeys(
   value: Record<string, unknown>,
   allowed: ReadonlySet<string>,
@@ -161,7 +147,7 @@ function canonicalId(value: unknown, field: string, max: number = LIMITS.idMaxCh
   if (typeof value !== "string") invalid(`${field} 必须为字符串`, { field });
   if (!value.isWellFormed()) invalid(`${field} 包含非法 UTF-16`, { field });
   if (value.length === 0 || value.length > max) invalid(`${field} 长度必须为 1..${max}`, { field });
-  if (value !== value.trim() || /\s/u.test(value) || UNSAFE_ANY_CONTROL.test(value)) {
+  if (value !== value.trim() || /\s/u.test(value) || UNSAFE_TEXT_BIDI_RE.test(value)) {
     invalid(`${field} 不能包含空白、首尾空格、控制字符或方向覆盖字符`, { field });
   }
   return value;
@@ -171,7 +157,7 @@ function canonicalId(value: unknown, field: string, max: number = LIMITS.idMaxCh
 function lineText(value: unknown, field: string, max: number, options: { readonly allowEmpty?: boolean } = {}): string {
   if (typeof value !== "string") invalid(`${field} 必须为字符串`, { field });
   if (!value.isWellFormed()) invalid(`${field} 包含非法 UTF-16`, { field });
-  if (UNSAFE_TEXT.test(value) || UNSAFE_ANY_CONTROL.test(value)) {
+  if (UNSAFE_TEXT_MULTILINE_RE.test(value) || UNSAFE_TEXT_BIDI_RE.test(value)) {
     invalid(`${field} 不能包含控制字符、零宽字符或方向覆盖字符`, { field });
   }
   const text = value.trim();
@@ -188,20 +174,9 @@ function booleanField(value: unknown, field: string, fallback: boolean): boolean
 
 function parseIso(value: unknown, field: string): { readonly iso: string; readonly ms: number } {
   if (typeof value !== "string") invalid(`${field} 必须为 ISO 时间字符串`, { field });
-  const trimmed = value.trim();
-  if (trimmed.length === 0 || trimmed.length > 64 || !trimmed.isWellFormed() || UNSAFE_ANY_CONTROL.test(trimmed)
-    || !ISO_TIMESTAMP.test(trimmed)) {
-    invalid(`${field} 必须为合法 ISO 时间字符串`, { field });
-  }
-  const ms = Date.parse(trimmed);
-  if (!Number.isFinite(ms)) invalid(`${field} 必须为合法 ISO 时间字符串`, { field });
-  let iso: string;
-  try {
-    iso = new Date(ms).toISOString();
-  } catch {
-    invalid(`${field} 超出可表示时间范围`, { field });
-  }
-  return { iso, ms };
+  const instant = parseIsoInstant(value.trim());
+  if (!instant) invalid(`${field} 必须为合法 ISO 时间字符串`, { field });
+  return instant;
 }
 
 function resolveClock(rawNow: unknown, clockNow: () => string, field = "now"): { readonly iso: string; readonly ms: number } {
@@ -269,7 +244,7 @@ function parseScopes(value: unknown): string[] {
   for (let i = 0; i < value.length; i += 1) {
     const item = value[i];
     if (typeof item !== "string") invalid(`allowedScopes[${i}] 必须为字符串`, { field: `allowedScopes[${i}]` });
-    if (!item.isWellFormed() || UNSAFE_ANY_CONTROL.test(item) || !SCOPE_TOKEN.test(item)) {
+    if (!item.isWellFormed() || UNSAFE_TEXT_BIDI_RE.test(item) || !SCOPE_TOKEN_RE.test(item)) {
       invalid(`allowedScopes[${i}] 不是合法 scope（禁止通配符 * / ?、空白及控制字符）`, {
         field: `allowedScopes[${i}]`,
       });
@@ -601,7 +576,7 @@ export class CompanionCapabilityRegistryStore {
     const now = parseIso(raw.now === undefined ? this.now() : raw.now, "now").iso;
 
     const rawId = this.newId();
-    if (typeof rawId !== "string" || rawId.length > LIMITS.idMaxChars || !CAPABILITY_ID_TOKEN.test(rawId)) {
+    if (typeof rawId !== "string" || rawId.length > LIMITS.idMaxChars || !CAPABILITY_ID_RE.test(rawId)) {
       invalid("生成的 capability id 必须匹配 cp_[A-Za-z0-9_-]{1,125}", { field: "id" });
     }
     if (rawId.length < 4) invalid("生成的 capability id 过短", { field: "id" });

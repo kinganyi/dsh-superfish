@@ -1,4 +1,3 @@
-import { BusyLabel } from "../../components/BusyLabel.tsx";
 /**
  * 设置 · 外部执行器与默认预设（`src/client/pages/settings/ExecutorsSection.tsx`）。
  */
@@ -10,7 +9,9 @@ import {
   type ExecutorDto,
 } from "../../api.ts";
 import { Badge, InlineConfirmButton } from "../../components/Primitives.tsx";
-import { SfSelect, type SfSelectOption } from "../../components/SfSelect.tsx";
+import { SfSelect, type SfSelectOption } from "../../components/ui/SfSelect.tsx";
+import { SfButton } from "../../components/ui/SfButton.tsx";
+import { SfInput } from "../../components/ui/SfInput.tsx";
 import {
   EXECUTOR_CWD_POLICY_ZH,
   EXECUTOR_KIND_LABEL,
@@ -160,29 +161,30 @@ export function ExecutorsSection(props: ExecutorsSectionProps): ReactNode {
 
   return (
     <>
-      <div className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+      <div data-setting-anchor="exec-preset" className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
           <div>
-            <strong style={{ fontSize: 15 }}>推荐默认预设</strong>
-            <div style={{ fontSize: 13, color: "var(--sf-ink-2)", marginTop: 2 }}>
+            <strong style={{ fontSize: "var(--sf-font-body, 15px)" }}>推荐默认预设</strong>
+            <div style={{ fontSize: "var(--sf-font-body, 15px)", lineHeight: "var(--sf-leading-body, 22px)", color: "var(--sf-ink-2)", marginTop: 4 }}>
               为默认 BOT「超级肥鱼」启用总控职能，并预置常用执行器与外发通道。
             </div>
           </div>
-          <button
-            type="button"
-            className="sf-btn sf-btn-primary"
+          <SfButton
+            variant="primary"
+            loading={busyKey === "preset"}
             disabled={busyKey === "preset"}
             onClick={() => void applyFlagshipPreset()}
           >
-            <BusyLabel busy={busyKey === "preset"} pending="应用中…">应用默认预设</BusyLabel>
-          </button>
+            {busyKey === "preset" ? "应用中…" : "应用默认预设"}
+          </SfButton>
         </div>
       </div>
 
-      <div className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-        <strong style={{ fontSize: 15 }}>执行器列表</strong>
+      <div data-setting-anchor="exec-list" className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+        <strong style={{ fontSize: "var(--sf-font-title, 18px)" }}>执行器列表</strong>
+        <div data-setting-anchor="exec-permission" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
         {props.executors.length === 0 ? (
-          <div style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
+          <div style={{ fontSize: "var(--sf-font-body, 15px)", lineHeight: "var(--sf-leading-body, 22px)", color: "var(--sf-ink-2)" }}>
             尚未添加执行器。
           </div>
         ) : (
@@ -194,49 +196,49 @@ export function ExecutorsSection(props: ExecutorsSectionProps): ReactNode {
                 <div
                   key={ex.executorId}
                   style={{
-                    padding: "10px 12px",
-                    borderRadius: 9,
+                    padding: 12,
+                    borderRadius: 8,
                     border: "1px solid var(--sf-border)",
                     background: "var(--sf-surface-subtle)",
                     display: "flex",
                     flexDirection: "column",
-                    gap: 6,
+                    gap: 8,
                   }}
                 >
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
                     <div style={{ display: "flex", flexDirection: "column", gap: 4, minWidth: 0, flex: 1 }}>
-                      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                        <strong style={{ fontSize: 13 }}>{ex.name}</strong>
+                      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                        <strong style={{ fontSize: "var(--sf-font-body, 15px)" }}>{ex.name}</strong>
                         <Badge tone="neutral">{EXECUTOR_KIND_LABEL[ex.kind] ?? ex.kind}</Badge>
                         <Badge tone={probeMeta.tone}>{probeMeta.label}</Badge>
                         {(ex.kind === "channel_webhook" || ex.capabilityTier === "remote") && (
                           <Badge tone="warn">外发需审批</Badge>
                         )}
                       </div>
-                      <div style={{ fontSize: 13, color: "var(--sf-ink-2)" }}>
+                      <div style={{ fontSize: "var(--sf-font-body, 15px)", lineHeight: "var(--sf-leading-body, 22px)", color: "var(--sf-ink-2)" }}>
                         命令：{ex.command || "未配置"} · 工作目录：
                         {EXECUTOR_CWD_POLICY_ZH[ex.cwdPolicy] ?? ex.cwdPolicy}
                       </div>
                     </div>
 
-                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center", flexShrink: 0 }}>
-                      <button
-                        type="button"
-                        className="sf-btn"
+                    <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", flexShrink: 0 }}>
+                      <SfButton
+                        size="sm"
+                        loading={busyKey === `probe:${ex.executorId}`}
                         disabled={busyKey === `probe:${ex.executorId}`}
                         onClick={() => void probeExecutor(ex)}
                       >
-                        <BusyLabel busy={busyKey === `probe:${ex.executorId}`} pending="测试中…">测试连接</BusyLabel>
-                      </button>
-                      <button
-                        type="button"
-                        className="sf-btn"
+                        {busyKey === `probe:${ex.executorId}` ? "测试中…" : "测试连接"}
+                      </SfButton>
+                      <SfButton
+                        size="sm"
+                        loading={busyKey === `dryrun:${ex.executorId}`}
                         disabled={busyKey === `dryrun:${ex.executorId}`}
                         onClick={() => void dryRunExecutor(ex)}
                         title="仅检查权限与审批，不执行命令"
                       >
-                        <BusyLabel busy={busyKey === `dryrun:${ex.executorId}`} pending="测试中…">权限模拟测试</BusyLabel>
-                      </button>
+                        {busyKey === `dryrun:${ex.executorId}` ? "测试中…" : "权限模拟测试"}
+                      </SfButton>
                       <InlineConfirmButton
                         label="删除"
                         confirmLabel="确认删除"
@@ -252,9 +254,10 @@ export function ExecutorsSection(props: ExecutorsSectionProps): ReactNode {
                   {dryRes && (
                     <div
                       style={{
-                        fontSize: 13,
-                        padding: "5px 9px",
-                        borderRadius: 6,
+                        fontSize: "var(--sf-font-body, 15px)",
+                        lineHeight: "var(--sf-leading-body, 22px)",
+                        padding: "8px 12px",
+                        borderRadius: 8,
                         background: dryRes.ok ? "var(--sf-ok-soft)" : "var(--sf-warn-soft)",
                         border: `1px solid ${dryRes.ok ? "var(--sf-ok-border)" : "var(--sf-warn-border)"}`,
                         color: dryRes.ok ? "var(--sf-ok)" : "var(--sf-warn)",
@@ -268,6 +271,7 @@ export function ExecutorsSection(props: ExecutorsSectionProps): ReactNode {
             })}
           </div>
         )}
+        </div>
 
         <details className="sf-config-extra">
           <summary>新增执行器</summary>
@@ -279,28 +283,26 @@ export function ExecutorsSection(props: ExecutorsSectionProps): ReactNode {
               onChange={setExecKind}
               style={{ minWidth: 200 }}
             />
-            <input
-              className="sf-input"
+            <SfInput
               style={{ flex: 1, minWidth: 130 }}
               value={execName}
               onChange={(e) => setExecName(e.target.value)}
               placeholder="执行器名称"
             />
-            <input
-              className="sf-input"
+            <SfInput
               style={{ flex: 1, minWidth: 160 }}
               value={execCmd}
               onChange={(e) => setExecCmd(e.target.value)}
               placeholder={execKind === "channel_webhook" ? "外部 Webhook 地址（https://...）" : "本地可执行文件名（如 codex）"}
             />
-            <button
-              type="button"
-              className="sf-btn sf-btn-primary"
+            <SfButton
+              variant="primary"
+              loading={busyKey === "addExec"}
               disabled={busyKey === "addExec" || !execName.trim()}
               onClick={() => void addExecutor()}
             >
               新增
-            </button>
+            </SfButton>
           </div>
         </details>
       </div>

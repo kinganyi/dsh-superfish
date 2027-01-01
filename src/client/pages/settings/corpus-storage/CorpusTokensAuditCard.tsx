@@ -1,4 +1,5 @@
 import { BusyLabel } from "../../../components/BusyLabel.tsx";
+import { SfLoading } from "../../../components/SfLoading.tsx";
 /**
  * 存储 · 外部接入令牌与访问日志
  * (`src/client/pages/settings/corpus-storage/CorpusTokensAuditCard.tsx`).
@@ -21,6 +22,8 @@ import {
   labelSubject,
 } from "../../../i18n-labels.ts";
 import { formatIso } from "../../../utils/format.ts";
+import { SfButton } from "../../../components/ui/SfButton.tsx";
+import { SfInput } from "../../../components/ui/SfInput.tsx";
 
 const TOKEN_CHANNEL_OPTIONS: readonly SfSelectOption<CorpusIngestTokenChannelKindDto>[] = [
   { value: "protocol_bot", label: "协议接入 BOT", hint: "供外部程序或脚本上报对话" },
@@ -120,17 +123,17 @@ export function CorpusTokensAuditCard(props: CorpusTokensAuditCardProps): ReactN
   };
 
   return (
-    <div className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+    <div className="sf-card" data-setting-anchor="storage-tokens" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
       <div>
-        <strong style={{ fontSize: 15 }}>外部接入令牌与访问日志</strong>
-        <div style={{ fontSize: 13, color: "var(--sf-ink-3)", marginTop: 2 }}>
+        <strong style={{ fontSize: "var(--sf-font-body, 15px)" }}>外部接入令牌与访问日志</strong>
+        <div style={{ fontSize: "var(--sf-font-body, 15px)", color: "var(--sf-ink-2)", marginTop: 4 }}>
           为外部工具或 IM 渠道创建访问令牌，并记录语料读写行为。
         </div>
       </div>
 
       <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
-        <input
-          className="sf-input"
+        <SfInput
+
           style={{ flex: 1, minWidth: 150 }}
           value={tokenName}
           onChange={(e) => setTokenName(e.target.value)}
@@ -143,28 +146,28 @@ export function CorpusTokensAuditCard(props: CorpusTokensAuditCardProps): ReactN
           onChange={setTokenChannelKind}
           style={{ minWidth: 160 }}
         />
-        <input
-          className="sf-input"
+        <SfInput
+
           style={{ width: 150 }}
           value={tokenAllowedHosts}
           onChange={(e) => setTokenAllowedHosts(e.target.value)}
           placeholder="允许来源（* 或 im:feishu）"
         />
-        <input
-          className="sf-input"
+        <SfInput
+
           style={{ width: 135 }}
           value={tokenBotId}
           onChange={(e) => setTokenBotId(e.target.value)}
           placeholder="绑定 BOT ID（选填）"
         />
-        <button
+        <SfButton variant="primary" data-sf-cap="corpus.tokens"
           type="button"
-          className="sf-btn sf-btn-primary"
+
           disabled={busyKey === "token:create" || !tokenName.trim()}
           onClick={() => void handleCreateToken()}
         >
           <BusyLabel busy={busyKey === "token:create"} pending="创建中…">新建接入令牌</BusyLabel>
-        </button>
+        </SfButton>
       </div>
 
       {/* Always mounted so the one-time plaintext can be written straight into the <code> node.
@@ -174,7 +177,7 @@ export function CorpusTokensAuditCard(props: CorpusTokensAuditCardProps): ReactN
         style={{
           display: createdMeta ? "flex" : "none",
           padding: "11px 13px",
-          borderRadius: 9,
+          borderRadius: 8,
           background: "var(--sf-ok-soft)",
           border: "1px solid var(--sf-ok-border)",
           flexDirection: "column",
@@ -182,38 +185,36 @@ export function CorpusTokensAuditCard(props: CorpusTokensAuditCardProps): ReactN
         }}
       >
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-          <strong style={{ fontSize: 13, color: phase === "visible" ? "var(--sf-ok)" : "var(--sf-ink-2)" }}>
+          <strong style={{ fontSize: "var(--sf-font-body, 15px)", color: phase === "visible" ? "var(--sf-ok)" : "var(--sf-ink-2)" }}>
             {phase === "visible" ? "令牌仅显示一次，15 秒后或离开时自动隐藏。" : "令牌已隐藏。如未保存，请吊销后重新创建。"}
           </strong>
-          <div style={{ display: "flex", gap: 6 }}>
+          <div style={{ display: "flex", gap: 8 }}>
             {phase === "visible" && (
-              <button
+              <SfButton variant="primary" size="sm"
                 type="button"
-                className="sf-btn sf-btn-primary"
-                style={{ fontSize: 13, padding: "3px 9px" }}
+
                 onClick={() => void copy((copied) => props.onNotice(copied
                   ? "已复制令牌，请留意剪贴板。"
                   : "无法访问剪贴板，请手动选中令牌并复制。"))}
               >
                 复制令牌
-              </button>
+              </SfButton>
             )}
-            <button
+            <SfButton size="sm"
               type="button"
-              className="sf-btn"
-              style={{ fontSize: 13, padding: "3px 8px" }}
+
               onClick={dismissCreated}
             >
               收起
-            </button>
+            </SfButton>
           </div>
         </div>
         <div
           className="sf-mono"
           style={{
             display: phase === "visible" ? "block" : "none",
-            padding: "7px 10px",
-            borderRadius: 6,
+            padding: "8px 12px",
+            borderRadius: 8,
             background: "var(--sf-surface)",
             border: "1px solid var(--sf-border)",
             wordBreak: "break-all",
@@ -222,27 +223,27 @@ export function CorpusTokensAuditCard(props: CorpusTokensAuditCardProps): ReactN
         >
           <code ref={secretRef} style={{ font: "inherit", color: "inherit" }} />
         </div>
-        <div className="sf-mono" style={{ fontSize: 13, color: "var(--sf-ink-2)", lineHeight: 1.55 }}>
+        <div className="sf-mono" style={{ fontSize: "var(--sf-font-body, 15px)", color: "var(--sf-ink-2)", lineHeight: 1.55 }}>
           <div>协议上报：POST /superfish/api/corpus/ingest · 请求头：Authorization: Bearer &lt;令牌&gt;</div>
           <div>IM 桥接：POST /superfish/api/corpus/im-webhook/feishu · 支持 feishu / wecom / weixin / qq</div>
         </div>
       </div>
 
-      <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-        <strong style={{ fontSize: 13 }}>已创建令牌（{props.tokens.length}）</strong>
+      <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+        <strong style={{ fontSize: "var(--sf-font-body, 15px)" }}>已创建令牌（{props.tokens.length}）</strong>
         {props.tokens.length === 0 ? (
-          <div style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
+          <div style={{ fontSize: "var(--sf-font-body, 15px)", color: "var(--sf-ink-2)" }}>
             尚未创建接入令牌。
           </div>
         ) : (
-          <div className="sf-pane-scroll" style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: 200 }}>
+          <div className="sf-pane-scroll" style={{ display: "flex", flexDirection: "column", gap: 8, maxHeight: 200 }}>
             {props.tokens.map((tok) => {
               const revoked = Boolean(tok.revokedAt) || !tok.enabled;
               return (
                 <div
                   key={tok.tokenId}
                   style={{
-                    padding: "8px 10px",
+                    padding: "8px 12px",
                     borderRadius: 8,
                     background: "var(--sf-surface-subtle)",
                     border: "1px solid var(--sf-border)",
@@ -252,31 +253,31 @@ export function CorpusTokensAuditCard(props: CorpusTokensAuditCardProps): ReactN
                     alignItems: "center",
                     gap: 8,
                     flexWrap: "wrap",
-                    fontSize: 13,
+                    fontSize: "var(--sf-font-body, 15px)",
                   }}
                 >
                   <div style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0, flex: 1 }}>
-                    <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                       <strong>{tok.name}</strong>
                       <Badge tone="neutral">{labelCorpusChannelKind(tok.channelKind)}</Badge>
-                      <span className="sf-mono" style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>{tok.tokenPrefix}…</span>
+                      <span className="sf-mono" style={{ fontSize: "var(--sf-font-body, 15px)", color: "var(--sf-ink-2)" }}>{tok.tokenPrefix}…</span>
                       {revoked ? <Badge tone="danger">已吊销</Badge> : <Badge tone="ok">生效中</Badge>}
                     </div>
-                    <div style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
+                    <div style={{ fontSize: "var(--sf-font-body, 15px)", color: "var(--sf-ink-2)" }}>
                       允许来源：{tok.allowedHosts.join(", ") || "*"}
                       {tok.botId ? ` · 绑定 BOT：${tok.botId}` : ""}
                       {" · "}最近使用：{formatIso(tok.lastUsedAt, "datetime", "尚未使用")}
                     </div>
                   </div>
                   {!revoked && (
-                    <button
+                    <SfButton
                       type="button"
-                      className="sf-btn"
+
                       disabled={busyKey === `token:revoke:${tok.tokenId}`}
                       onClick={() => void handleRevokeToken(tok.tokenId, tok.name)}
                     >
                       <BusyLabel busy={busyKey === `token:revoke:${tok.tokenId}`} pending="吊销中…">吊销</BusyLabel>
-                    </button>
+                    </SfButton>
                   )}
                 </div>
               );
@@ -285,48 +286,47 @@ export function CorpusTokensAuditCard(props: CorpusTokensAuditCardProps): ReactN
         )}
       </div>
 
-      <div style={{ borderTop: "1px solid var(--sf-border)", paddingTop: 10, display: "flex", flexDirection: "column", gap: 8 }}>
+      <div style={{ borderTop: "1px solid var(--sf-border)", paddingTop: 12, display: "flex", flexDirection: "column", gap: 8 }}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-          <strong style={{ fontSize: 13 }}>
+          <strong style={{ fontSize: "var(--sf-font-body, 15px)" }}>
             访问日志（最近 {props.accessLogs.length} 条）
           </strong>
-          <button
+          <SfButton size="sm" data-sf-cap="corpus.access_log"
             type="button"
-            className="sf-btn"
-            style={{ fontSize: 13, padding: "3px 9px" }}
+
             disabled={props.accessLogsLoading}
             onClick={toggleAccessLogs}
           >
             {props.accessLogsLoading
-              ? "读取中…"
+              ? <SfLoading variant="compact" label="读取中…" />
               : showAccessLogs
                 ? "收起"
                 : "展开查看"}
-          </button>
+          </SfButton>
         </div>
         {showAccessLogs && (
           props.accessLogs.length === 0 ? (
-            <div style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
+            <div style={{ fontSize: "var(--sf-font-body, 15px)", color: "var(--sf-ink-2)" }}>
               暂无访问记录。
             </div>
           ) : (
-            <div className="sf-pane-scroll" style={{ display: "flex", flexDirection: "column", gap: 5, maxHeight: 240 }}>
+            <div className="sf-pane-scroll" style={{ display: "flex", flexDirection: "column", gap: 8, maxHeight: 240 }}>
               {props.accessLogs.map((log) => (
                 <div
                   key={log.accessId}
                   style={{
-                    padding: "7px 10px",
-                    borderRadius: 7,
+                    padding: "8px 12px",
+                    borderRadius: 8,
                     background: "var(--sf-surface-subtle)",
                     border: "1px solid var(--sf-border)",
-                    fontSize: 13,
+                    fontSize: "var(--sf-font-body, 15px)",
                     display: "flex",
                     flexDirection: "column",
                     gap: 2,
                   }}
                 >
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                    <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                       <Badge tone={log.decision === "allow" ? "ok" : "danger"}>
                         {DECISION_ZH[log.decision] ?? log.decision}
                       </Badge>
@@ -336,11 +336,11 @@ export function CorpusTokensAuditCard(props: CorpusTokensAuditCardProps): ReactN
                       </Badge>
                       <span>{labelSubject(log.actorKind, log.actorId)}</span>
                     </div>
-                    <span className="sf-mono" style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
+                    <span className="sf-mono" style={{ fontSize: "var(--sf-font-body, 15px)", color: "var(--sf-ink-2)" }}>
                       {formatIso(log.createdAt, "datetime")}
                     </span>
                   </div>
-                  <div style={{ fontSize: 13, color: "var(--sf-ink-3)", wordBreak: "break-all" }}>
+                  <div style={{ fontSize: "var(--sf-font-body, 15px)", color: "var(--sf-ink-2)", wordBreak: "break-all" }}>
                     目标：{log.targetRef}{log.reason ? ` · ${log.reason}` : ""}
                   </div>
                 </div>

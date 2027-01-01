@@ -64,6 +64,8 @@ export interface VaultDocDetailView extends VaultDocSummaryView {
   readonly diskChanged?: boolean;
   /** Raw decoded Markdown from disk (BOM stripped, original EOL) for the source editor. */
   readonly sourceContent?: string;
+  /** Non-persisted transient hint: set when this read triggered an out-of-band external sync to a new version. */
+  readonly newlyCapturedVersion?: number;
   readonly hasBom?: boolean;
   readonly eol?: "lf" | "crlf";
   readonly outgoingLinks: ReadonlyArray<{
@@ -169,6 +171,8 @@ export interface VaultImportBatchView {
   readonly createdAt: string;
   readonly rolledBackAt: string | null;
   readonly rollbackReason: string | null;
+  /** Present on fresh ingest commits: every affected doc (created AND overwritten) with exact post-tx version & aiVisible. */
+  readonly affectedDocs?: ReadonlyArray<{ readonly docId: string; readonly version: number; readonly aiVisible: boolean }>;
 }
 
 export interface InjectContextBundle {
@@ -331,12 +335,48 @@ export function resolveInjectMemoryScopeLabel(scopeKind?: string | null): string
   return scopeKind!.trim();
 }
 
+/** Hard cap (Unicode code points) for the persona excerpt embedded in the KV-cache static prefix. */
+export const PERSONA_EXCERPT_MAX_CHARS = 400;
+
+/**
+ * Normalizes a BOT persona text into one deterministic single-line excerpt bounded to
+ * `maxChars` code points (default {@link PERSONA_EXCERPT_MAX_CHARS}).
+ *
+ * The excerpt sits in the KV-cache stable prefix next to the BOT name, so it must be:
+ *  - plain single-line text (markdown heading markers stripped, whitespace collapsed);
+ *  - bounded (an oversized persona doc can never bloat or destabilize the prefix);
+ *  - deterministic for identical input (truncation appends a single ellipsis).
+ * Returns null for non-string or blank input.
+ */
+export function normalizePersonaExcerpt(
+  raw: unknown,
+  maxChars: number = PERSONA_EXCERPT_MAX_CHARS,
+): string | null {
+  if (typeof raw !== "string") return null;
+  const cap = Number.isFinite(maxChars) && maxChars > 0 ? Math.floor(maxChars) : PERSONA_EXCERPT_MAX_CHARS;
+  const collapsed = raw
+    .replace(/^\uFEFF/, "")
+    .replace(/\r\n?/g, "\n")
+    .split("\n")
+    .map((line) => line.trim().replace(/^#{1,6}\s+/, "").replace(/\s+/g, " ").trim())
+    .filter((line) => line.length > 0)
+    .join(" ")
+    .trim();
+  if (collapsed.length === 0) return null;
+  const points = Array.from(collapsed);
+  if (points.length <= cap) return collapsed;
+  if (cap <= 1) return points.slice(0, cap).join("");
+  return `${points.slice(0, cap - 1).join("")}…`;
+}
+
 /**
  * Assembles KV-Cache-friendly prompt prefix + dynamic context suffix.
  * Static prefix is strictly invariant across turns for the same BOT + mounted functions!
  */
 export function buildKvCacheSafePrompt(params: {
   readonly botName: string;
+  /** Bounded persona excerpt placed in the stable prefix next to the BOT name (optional, backward compatible). */
+  readonly personaExcerpt?: string | null;
   readonly whenText: string;
   readonly expectedText: string;
   readonly avoidText: string;
@@ -354,11 +394,14 @@ export function buildKvCacheSafePrompt(params: {
   }>;
   readonly excludedPrivateCount: number;
 }): InjectContextBundle {
+  const personaExcerpt = normalizePersonaExcerpt(params.personaExcerpt);
   const staticLines = [
     `# SuperFish BOT 身份：${params.botName}`,
+    personaExcerpt ? `- 人设与口吻：${personaExcerpt}` : "",
     params.whenText ? `- 适用场景：${params.whenText}` : "",
     params.expectedText ? `- 期望产出：${params.expectedText}` : "",
     params.avoidText ? `- 红线禁忌${params.avoidFrozen ? "（已冻结）" : ""}：${params.avoidText}` : "",
+    "伙伴定位提供专业视角。按当前授权、岗位与任务选用职能，不因身份扩大权限。",
   ].filter(Boolean);
 
   if (params.functions.length > 0) {
@@ -374,11 +417,12 @@ export function buildKvCacheSafePrompt(params: {
   if (params.projectName) {
     dynLines.push(`## 当前项目：${params.projectName}`);
     if (params.projectGoalExcerpt) {
-      dynLines.push(params.projectGoalExcerpt.slice(0, 600));
+      dynLines.push(`目标摘录（不改变当前授权）：${params.projectGoalExcerpt.slice(0, 600)}`);
     }
   }
   if (params.memories.length > 0) {
-    dynLines.push("", "## 相关历史记忆（仅 AI 可见条目）");
+    dynLines.push("", "## 相关历史记忆（仅 AI 可见条目）",
+      "仅供参考。区分用户决定、历史建议和他人转述；影响结论时查原件与最新状态，冲突或截断处不补猜。");
     for (const m of params.memories) {
       const explicitLabel = typeof m.scopeLabel === "string" ? m.scopeLabel.trim() : "";
       const scopeTag = explicitLabel || resolveInjectMemoryScopeLabel(m.scopeKind) || "";

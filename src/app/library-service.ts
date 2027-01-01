@@ -1,5 +1,7 @@
 import { policyVeto } from "../domain/executors-policy.ts";
 import { randomUUID } from "node:crypto";
+import { closeSync, fstatSync, openSync, readSync } from "node:fs";
+import { extname } from "node:path";
 import { libraryKinds, type LibraryInput, type LibraryItem, type LibraryMutation, type LibraryReader, type LibrarySnapshot } from "../domain/library.ts";
 import { isAbsolutePathString, hasPathTraversal } from "../domain/path-utils.ts";
 import { redactMetaString } from "../domain/redact.ts";
@@ -11,13 +13,34 @@ type CryptoPort = {
   seal(scope: string, id: string, plaintext: string): Promise<string>;
   open(scope: string, id: string, sealed: string): Promise<string>;
   supported(): boolean;
+  warm?(): Promise<void>;
 };
 type Principal = { projectKey: string; streamId: string | null; membershipId: string; projectId: string; sessionId: string; botId: string; uid: string };
 type Source = LibrarySnapshot["sources"][number] & { revision: string; docId?: string };
 type Project = ReturnType<LibraryStore["projects"]>[number];
 type Submission = { status: "pending" | "saved" | "duplicate" | "ignored"; id?: string };
 
-export class LibraryError extends Error {}
+export type LibraryErrorCode =
+  | "LIBRARY_INVALID"
+  | "LIBRARY_PROJECT_REQUIRED"
+  | "LIBRARY_PROJECT_FORBIDDEN"
+  | "LIBRARY_NOT_FOUND"
+  | "LIBRARY_STALE"
+  | "LIBRARY_STATE_CONFLICT"
+  | "LIBRARY_DUPLICATE"
+  | "LIBRARY_SOURCE_INVALID";
+
+/** Service-level error code/status. The route may map them; existing message-only callers stay compatible. */
+export class LibraryError extends Error {
+  readonly code: LibraryErrorCode;
+  readonly status: number;
+  constructor(message: string, code: LibraryErrorCode = "LIBRARY_INVALID", status = 400) {
+    super(message);
+    this.name = "LibraryError";
+    this.code = code;
+    this.status = status;
+  }
+}
 function check(value: unknown, message = "资料不存在或当前无权操作。"): asserts value {
   if (!value) throw new LibraryError(message);
 }
@@ -77,6 +100,16 @@ function sameActor(a: Principal, b: Principal | null) {
 const stale = "资料已更新，请刷新后重试。";
 const duplicate = "已有相同位置、账号和环境的资料，请编辑原记录或更换环境。";
 const guarded = "本机凭据保护不可用，请检查 Windows 账户与运行环境。";
+const projectRequired = "缺少当前项目，请刷新项目资料后重试。";
+const projectForbidden = "这份资料不在当前项目，当前项目无权处理它。";
+const notFound = "这份资料已不存在或已被删除，请刷新资料列表。";
+
+function stateConflictMessage(state: LibraryItem["state"]): string {
+  if (state === "archived") return "该资料已归档，不能直接收录或忽略。";
+  if (state === "active") return "该资料已收录，不能直接忽略。";
+  if (state === "ignored") return "该资料已忽略，如需重新收录请先在资料管理中移回待确认。";
+  return "该资料当前状态不可执行此操作。";
+}
 
 export class LibraryService {
   private readonly store: LibraryStore;
@@ -93,7 +126,13 @@ export class LibraryService {
     return project;
   }
   private sources(p: Project): Source[] {
-    const sources: Source[] = this.store.knowledge(p.projectId, p.key);
+    // knowledge() also returns personal vault rows without a project scope. Only an
+    // existing project document link can authorize resolving such a reference.
+    const linked = new Set(this.store.list(p.projectId).flatMap(({ item }) =>
+      item.kind === "document" && item.state !== "ignored" && item.ref?.kind === "vault"
+        && item.links.some(link => link?.projectId === p.projectId) ? [item.ref.id] : []));
+    const sources: Source[] = this.store.knowledge(p.projectId, p.key)
+      .filter(s => s.kind !== "vault" || linked.has(s.id));
     const roots = this.storage.listProjectRoots(p.projectId);
     for (const root of roots) {
       sources.push({ kind: root.purpose === "artifacts" ? "artifact" : "workspace", id: root.rootId,
@@ -112,6 +151,7 @@ export class LibraryService {
         location: d.absPath || d.targetUrl || d.targetText, revision: JSON.stringify([d.sha256, d.lifecycle, d.evidenceChanged]), visible: true });
     }
     return sources.filter(s => {
+      if (/sfcred:\/\//i.test(`${s.title} ${s.location}`)) return false;
       try { return !!clean(s.title, 120) && !!clean(s.location, 1500); } catch { return false; }
     });
   }
@@ -161,18 +201,128 @@ export class LibraryService {
   }
 
   /** Resolve the current body by trusted source id, never by a client-supplied file path. */
-  sourceText(id: string) {
+  sourceText(id: string, options?: { forBotDelivery?: boolean; targetSessionUid?: string }) {
     const record = this.store.get(id);
+    if (record && !record.item.ref) return this.pathSourceText(record, options);
     check(record?.item.ref && record.item.links.length === 1);
     const ref = record.item.ref;
-    const source = this.sources(this.project(record.item.links[0].projectId))
-      .find(s => s.kind === ref.kind && s.id === ref.id);
-    check(source, "来源已移除，请刷新资料。");
-    const text = ref.kind === "vault" ? this.storage.getVaultDocDetail(ref.id)?.body
-      : ref.kind === "memory" ? this.storage.getMemoryDetail(ref.id)?.body
-      : ref.kind === "project" && source.docId ? this.storage.readDocContent(source.docId)?.content : undefined;
+    const projectId = record.item.links[0].projectId;
+    const delivery = options?.forBotDelivery === true;
+    let who: Principal | null = null;
+    if (delivery) {
+      check(typeof options?.targetSessionUid === "string" && options.targetSessionUid.length > 0, "缺少目标会话。");
+      const session = this.storage.getSessionByUid(options.targetSessionUid);
+      who = session ? this.forSession(session.sessionId) : null;
+      check(who && who.projectId === projectId && who.uid === options.targetSessionUid, "目标会话没有该项目的有效成员身份。");
+      check(this.allowed(record, who) && !this.blocked(who, "read", record.item.kind === "credential"), "该会话无权读取这份资料。");
+    }
+    const resolveSource = () => {
+      const found = this.sources(this.project(projectId)).find(s => s.kind === ref.kind && s.id === ref.id);
+      if (delivery) {
+        check(found && found.visible === true, "资料来源已对 AI 隐藏，不能投递给会话。");
+        check(record.stamp !== null && record.stamp === stamp(found), "资料来源已变更，请刷新后重试。");
+      }
+      return found;
+    };
+    let source = resolveSource();
+    if (!source) throw new LibraryError("来源已移除，请刷新资料。", "LIBRARY_SOURCE_INVALID", 409);
+    let text: string | undefined;
+    try {
+      text = ref.kind === "vault" ? this.storage.getVaultDocDetail(ref.id)?.body
+        : ref.kind === "memory" ? this.storage.getMemoryDetail(ref.id)?.body
+        : ref.kind === "project" && source.docId ? this.storage.readDocContent(source.docId)?.content : undefined;
+    } catch { text = undefined; }
     check(text !== undefined, "无法读取来源。");
+    if (delivery) {
+      const fresh = this.store.get(id);
+      check(fresh && fresh.item.version === record.item.version && fresh.stamp === record.stamp
+        && fresh.item.ref?.kind === ref.kind && fresh.item.ref?.id === ref.id, "资料来源已变更，请刷新后重试。");
+      const again = resolveSource();
+      check(again && again.visible === true && record.stamp === stamp(again), "资料来源已变更，请刷新后重试。");
+      source = again;
+    }
     return { title: source.title, text: text.slice(0, 64000), truncated: text.length > 64000 };
+  }
+
+  /**
+   * 纯路径登记型资料（无内部 ref）在 active 状态下仅允许安全预览本地文本文件头；
+   * 凭据与 forBotDelivery 自动投递不走本地文件读取。
+   */
+  private pathSourceText(record: LibraryRecord, options?: { forBotDelivery?: boolean }) {
+    const item = record.item;
+    if (options?.forBotDelivery === true) {
+      throw new LibraryError("该资料仅登记了文件路径，不支持正文自动投递，请按路径查看。");
+    }
+    check(item.state === "active", "该资料当前不可预览正文。");
+    check(item.kind !== "credential", "凭据资料仅展示元信息，不支持正文预览。");
+    check(item.links.length >= 1, "该资料尚未关联项目，暂不能预览正文。");
+    const loc = typeof item.location === "string" ? item.location.trim() : "";
+    const notLocal = "该资料登记的位置不是本地文件路径，暂不支持正文预览，可复制上方路径查看。";
+    check(isAbsolutePathString(loc), notLocal);
+    check(!/^(?:\\\\|\/\/)/.test(loc), "不支持预览网络共享路径，可复制上方路径查看。");
+    check(/^[A-Za-z]:[\\/]/.test(loc) || !/^[a-z][a-z0-9+.-]*:\/\//i.test(loc), notLocal);
+    check(!hasPathTraversal(loc), "文件路径无效（包含上级目录跳转），不能预览正文。");
+    const previewable = new Set([
+      ".md", ".markdown", ".txt", ".text", ".json", ".jsonl", ".csv", ".tsv", ".log",
+      ".yaml", ".yml", ".xml", ".html", ".htm", ".css", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx",
+      ".py", ".sql", ".kml",
+    ]);
+    check(previewable.has(extname(loc).toLowerCase()), "该文件类型暂不支持正文预览，可复制上方路径查看。");
+    const maxBytes = 256 * 1024;
+    let fd: number;
+    try { fd = openSync(loc, "r"); } catch { throw new LibraryError("文件不存在或当前无法读取，请确认路径仍可访问。"); }
+    let text = "";
+    let truncated = false;
+    try {
+      const stat = fstatSync(fd);
+      check(stat.isFile(), "路径不是可读取的文件。");
+      const buf = Buffer.alloc(maxBytes);
+      const bytesRead = readSync(fd, buf, 0, buf.length, 0);
+      check(!buf.subarray(0, Math.min(bytesRead, 8192)).includes(0), "二进制文件不支持正文预览，可复制上方路径查看。");
+      let raw = buf.subarray(0, bytesRead).toString("utf-8");
+      if (raw.endsWith("\uFFFD")) raw = raw.slice(0, -1);
+      text = raw.slice(0, 64000);
+      truncated = bytesRead >= maxBytes || raw.length > 64000 || stat.size > maxBytes;
+    } catch (error) {
+      if (error instanceof LibraryError) throw error;
+      throw new LibraryError("文件不存在或当前无法读取，请确认路径仍可访问。");
+    } finally {
+      closeSync(fd);
+    }
+    return { title: item.title, text, truncated };
+  }
+
+  /**
+   * Append one valid member to the credential readers without rebuilding the list.
+   * Existing readers (including offline members and author marks) stay byte-identical, and a
+   * project-shared link is never narrowed back to a reader list.
+   */
+  async grantForSessionAdditive(projectId: string, id: string, version: number,
+    member: { sessionUid: string; botId: string; membershipId: string }): Promise<{ saved: true; id: string }> {
+    check(typeof projectId === "string" && !!projectId && typeof id === "string" && !!id);
+    check(Number.isInteger(version) && version >= 1, stale);
+    check(member && typeof member === "object" && typeof member.sessionUid === "string" && !!member.sessionUid
+      && typeof member.botId === "string" && !!member.botId && typeof member.membershipId === "string" && !!member.membershipId);
+    return this.store.transaction(() => {
+      const record = this.store.get(id);
+      check(record && record.item.version === version, stale);
+      const p = this.project(projectId);
+      const link = record.item.links.find(l => l.projectId === p.projectId);
+      check(link && record.item.state === "active", "该资料当前不可授权。");
+      check(record.item.kind === "credential", "只有凭据可以指定可访问的会话。");
+      const session = this.storage.getSessionByUid(member.sessionUid);
+      const active = session ? this.forSession(session.sessionId) : null;
+      check(active && active.projectId === p.projectId && active.uid === member.sessionUid
+        && active.botId === member.botId && active.membershipId === member.membershipId,
+        "成员或会话已变更，请刷新后重新选择。");
+      check(!this.blocked(active, "read", true), "拒绝策略拦截了该会话读取此凭据。");
+      if (link.shared === true || link.readers.some(r => sameReader(r, member))) return { saved: true as const, id };
+      link.readers = [...link.readers, { sessionUid: member.sessionUid, botId: member.botId, membershipId: member.membershipId }];
+      record.item.version++;
+      record.item.updatedAt = new Date().toISOString();
+      this.store.save(record, "grant", "owner");
+      return { saved: true as const, id };
+    });
   }
 
   pending(projectId: string) {
@@ -244,6 +394,11 @@ export class LibraryService {
     check(this.crypto.supported(), guarded);
     try { return await this.crypto.seal("library", id, value); } catch { throw new LibraryError(guarded); }
   }
+  /** Start the platform helper without touching any credential; internal errors stay inside the guarded message. */
+  async warmOwner(): Promise<void> {
+    check(this.crypto.supported(), guarded);
+    try { await this.crypto.warm?.(); } catch { throw new LibraryError(guarded); }
+  }
   recentReads(id: string) {
     check(this.store.get(id)?.item.kind === "credential");
     return this.store.recentReads(id).map(({ actor, at }) => {
@@ -282,9 +437,10 @@ export class LibraryService {
     return this.reveal(id, r.item.version, who);
   }
 
-  async propose(sid: string, input: LibraryInput, fromUser: boolean): Promise<Submission> {
+  async propose(sid: string, input: LibraryInput, fromUser: boolean, sourceProjectId?: string): Promise<Submission> {
     const who = this.forSession(sid);
     check(who);
+    if (sourceProjectId !== undefined) check(who.projectId === sourceProjectId, "来源项目与当前会话不一致。");
     const data = fields(input);
     const credential = data.kind === "credential";
     check(!this.blocked(who, "write", credential) && !this.blocked(who, "read", credential));
@@ -323,6 +479,7 @@ export class LibraryService {
       const active = this.forSession(sid);
       check(active && sameActor(who, active) && !this.blocked(active, "write", credential)
         && !this.blocked(active, "read", credential));
+      check(sourceProjectId === undefined || active.projectId === sourceProjectId, "来源项目已变更，请刷新后重试。");
       const all = this.store.list(p.projectId);
       if (matched && !all.some(r => r.item.id === matched.item.id && r.item.version === matched.item.version)) return { status: "ignored" };
       if (all.some(r => r.identity === identity && r.item.id !== matched?.item.id)
@@ -347,14 +504,20 @@ export class LibraryService {
   /** A new value observed for a known account is never silently applied to other projects. */
   private async rotate(m: LibraryMutation) {
     const checkPair = () => {
-      check(typeof m.id === "string" && typeof m.targetId === "string");
+      if (typeof m.id !== "string" || typeof m.targetId !== "string") {
+        throw new LibraryError("凭据更新参数不完整，请刷新后重试。");
+      }
       const candidate = this.store.get(m.id);
       const target = this.store.get(m.targetId);
-      check(candidate && target && candidate.item.version === m.version && target.item.version === m.targetVersion, stale);
-      check(candidate.item.kind === "credential" && candidate.item.state === "pending" && candidate.sealed
+      if (!candidate || !target) throw new LibraryError(notFound, "LIBRARY_NOT_FOUND", 404);
+      if (candidate.item.version !== m.version || target.item.version !== m.targetVersion) {
+        throw new LibraryError(stale, "LIBRARY_STALE", 409);
+      }
+      const eligible = candidate.item.kind === "credential" && candidate.item.state === "pending" && candidate.sealed
         && candidate.item.links.length === 1 && candidate.identity === target.identity
         && target.item.kind === "credential" && target.item.state === "active"
-        && target.item.links.some(l => l.projectId === candidate.item.links[0].projectId));
+        && target.item.links.some(l => l.projectId === candidate.item.links[0].projectId);
+      if (!eligible) throw new LibraryError("凭据更新已失效或目标已变更，请刷新后重试。", "LIBRARY_STATE_CONFLICT", 409);
       return { candidate, target };
     };
     const { candidate, target } = checkPair();
@@ -381,20 +544,52 @@ export class LibraryService {
   }
 
   async mutate(m: LibraryMutation) {
-    check(m && typeof m === "object" && (m.shared === undefined || typeof m.shared === "boolean"));
+    if (!m || typeof m !== "object" || (m.shared !== undefined && typeof m.shared !== "boolean")) {
+      throw new LibraryError("资料操作参数无效，请刷新后重试。");
+    }
     if (m.action === "rotate") return this.rotate(m);
     const create = m.action === "save" && m.id === undefined;
     const id = create ? randomUUID() : m.id;
-    check(typeof id === "string" && !!id);
-    if (m.projectId !== undefined) check(typeof m.projectId === "string" && !!m.projectId);
+    if (typeof id !== "string" || !id) throw new LibraryError("缺少资料标识，请刷新后重试。");
+    if (m.projectId !== undefined && (typeof m.projectId !== "string" || !m.projectId)) {
+      throw new LibraryError(projectRequired, "LIBRARY_PROJECT_REQUIRED", 400);
+    }
     const data = m.action === "save" && m.input ? fields(m.input) : null;
     const replacement = data?.kind === "credential" && m.input?.secret ? await this.seal(id, m.input.secret) : null;
     return this.store.transaction(() => {
       const old = this.store.get(id);
-      check(create ? !old : old && old.item.version === m.version, stale);
+      const intake = m.action === "accept" || m.action === "ignore";
+      if (create) {
+        if (old) throw new LibraryError(stale, "LIBRARY_STALE", 409);
+      } else if (!old) {
+        throw new LibraryError(notFound, "LIBRARY_NOT_FOUND", 404);
+      } else if (!intake && old.item.version !== m.version) {
+        throw new LibraryError(stale, "LIBRARY_STALE", 409);
+      }
       const p = m.projectId ? this.project(m.projectId) : null;
       const link = old?.item.links.find(l => l.projectId === p?.projectId);
-      if (old && p && m.action !== "link") check(link);
+      const oldCredential = old?.item.kind === "credential";
+      if (old && m.action !== "link") {
+        if (!oldCredential) {
+          if (!p) throw new LibraryError(projectRequired, "LIBRARY_PROJECT_REQUIRED", 400);
+          if (!link) throw new LibraryError(projectForbidden, "LIBRARY_PROJECT_FORBIDDEN", 403);
+        } else if (p && !link) {
+          // Credentials are global, but a caller that names a project still needs that project's link.
+          throw new LibraryError(projectForbidden, "LIBRARY_PROJECT_FORBIDDEN", 403);
+        }
+      }
+      if (intake) {
+        if (!old) throw new LibraryError(notFound, "LIBRARY_NOT_FOUND", 404);
+        const desired = m.action === "accept" ? "active" : "ignored";
+        if (old.item.state === desired) {
+          // Lost responses and double clicks converge on the same state without another version/event.
+          return { saved: true as const, id, state: desired, idempotent: true };
+        }
+        if (old.item.state !== "pending") {
+          throw new LibraryError(stateConflictMessage(old.item.state), "LIBRARY_STATE_CONFLICT", 409);
+        }
+        if (old.item.version !== m.version) throw new LibraryError(stale, "LIBRARY_STALE", 409);
+      }
       const record: LibraryRecord = old ?? {
         item: { id, version: 0, state: "active", source: "owner", sessionId: null, botId: null,
           updatedAt: "", links: [], kind: "note", title: "", environment: "", location: "", note: "", account: "" },
@@ -402,11 +597,14 @@ export class LibraryService {
       };
       const item = record.item;
       const credential = item.kind === "credential";
-      if (old && !credential) check(p);
       switch (m.action) {
         case "save": {
-          check(data && item.state === "active" && (!old || item.kind === data.kind));
-          check(p || data.kind === "credential");
+          if (!data) throw new LibraryError("请填写完整的资料内容。");
+          if (item.state !== "active") {
+            throw new LibraryError("该资料当前状态不可编辑，请刷新后重试。", "LIBRARY_STATE_CONFLICT", 409);
+          }
+          if (old && item.kind !== data.kind) throw new LibraryError("资料类型不能修改。");
+          if (!p && data.kind !== "credential") throw new LibraryError(projectRequired, "LIBRARY_PROJECT_REQUIRED", 400);
           if (create && p) {
             check(data.kind === "credential" || m.shared !== false, "普通资料对项目内全部成员可查阅，不能取消共享。");
             item.links.push({ projectId: p.projectId, name: p.name, readers: [],
@@ -425,9 +623,11 @@ export class LibraryService {
           }
           if (m.input?.ref || item.ref) {
             const ref = m.input?.ref;
-            check(p && ref && (!item.ref || (item.ref.kind === ref.kind && item.ref.id === ref.id)));
+            if (!p || !ref || (item.ref && (item.ref.kind !== ref.kind || item.ref.id !== ref.id))) {
+              throw new LibraryError("资料引用无效，请刷新后重试。");
+            }
             const source = this.sources(p).find(s => s.kind === ref.kind && s.id === ref.id);
-            check(source, "来源不存在，请刷新或归档该引用。");
+            if (!source) throw new LibraryError("来源不存在，请刷新或归档该引用。", "LIBRARY_SOURCE_INVALID", 409);
             check(data.kind === (source.kind === "vault" || source.kind === "memory" || source.kind === "project" ? "document" : source.kind));
             check(data.location === source.location, "请先换用来源的最新位置。");
             item.ref = { kind: source.kind, id: source.id };
@@ -440,46 +640,72 @@ export class LibraryService {
         }
         case "accept":
         case "ignore":
-          check(item.state === "pending");
+          // State and version were validated above; only a real pending -> desired transition reaches here.
           item.state = m.action === "accept" ? "active" : "ignored";
           break;
         case "archive":
-          check(item.state === "active");
+          if (item.state !== "active") {
+            throw new LibraryError("只有在用资料可以归档。", "LIBRARY_STATE_CONFLICT", 409);
+          }
           item.state = "archived";
           break;
         case "restore":
-          check(item.state === "archived" || item.state === "ignored");
+          if (item.state !== "archived" && item.state !== "ignored") {
+            throw new LibraryError("只有已归档或已忽略的资料可以恢复。", "LIBRARY_STATE_CONFLICT", 409);
+          }
           item.state = item.state === "ignored" ? "pending" : "active";
           break;
         case "share":
-          check(link && item.state === "active" && typeof m.shared === "boolean");
+          if (!link) throw new LibraryError(projectForbidden, "LIBRARY_PROJECT_FORBIDDEN", 403);
+          if (item.state !== "active") {
+            throw new LibraryError("只有在用资料可以设置共享。", "LIBRARY_STATE_CONFLICT", 409);
+          }
+          if (typeof m.shared !== "boolean") throw new LibraryError("请选择是否允许项目内其他会话查阅。");
           check(credential || m.shared, "普通资料对项目内全部成员可查阅，不能取消共享。");
           link.shared = m.shared;
           link.readers = link.readers.filter(r => r.author);
           break;
         case "grant": {
-          check(p && link && item.state === "active" && Array.isArray(m.readers));
+          if (!p) throw new LibraryError(projectRequired, "LIBRARY_PROJECT_REQUIRED", 400);
+          if (!link) throw new LibraryError(projectForbidden, "LIBRARY_PROJECT_FORBIDDEN", 403);
+          if (item.state !== "active") {
+            throw new LibraryError("该资料当前状态不可授权。", "LIBRARY_STATE_CONFLICT", 409);
+          }
+          if (!Array.isArray(m.readers)) throw new LibraryError("请选择可访问的成员。");
           check(credential, "只有凭据可以指定可访问的会话。");
           const members = this.members(p.projectId);
-          check(m.readers.length <= members.length);
+          if (m.readers.length > members.length) throw new LibraryError("成员列表无效，请刷新后重新选择。");
+          const priorReaders = link.readers;
           link.readers = m.readers.map(reader => {
             const member = reader && members.find(x => sameReader(reader, x));
             check(member, "成员或会话已变更，请刷新后重新选择。");
-            return { sessionUid: member.sessionUid, membershipId: member.membershipId, botId: member.botId };
+            // The server-stored author mark is the only source of authorship: a client-supplied
+            // `author` field is never trusted, and the marker survives a rebuild by full identity.
+            const storedAuthor = priorReaders.some(r => r.author === true && sameReader(r, member));
+            return { sessionUid: member.sessionUid, membershipId: member.membershipId, botId: member.botId,
+              ...(storedAuthor ? { author: true } : {}) };
           });
           link.shared = false;
           break;
         }
         case "link":
-          check(credential && p && !link && item.state === "active");
+          if (!credential) throw new LibraryError("只有凭据可以关联多个项目。");
+          if (!p) throw new LibraryError(projectRequired, "LIBRARY_PROJECT_REQUIRED", 400);
+          if (link) throw new LibraryError("该凭据已关联当前项目。", "LIBRARY_STATE_CONFLICT", 409);
+          if (item.state !== "active") {
+            throw new LibraryError("只有在用凭据可以关联项目。", "LIBRARY_STATE_CONFLICT", 409);
+          }
           item.links.push({ projectId: p.projectId, name: p.name, readers: [], shared: m.shared ?? false });
           break;
         case "unlink":
-          check(credential && p && link);
+          if (!credential) throw new LibraryError("只有凭据可以解除项目关联。");
+          if (!p) throw new LibraryError(projectRequired, "LIBRARY_PROJECT_REQUIRED", 400);
+          if (!link) throw new LibraryError(projectForbidden, "LIBRARY_PROJECT_FORBIDDEN", 403);
           item.links = item.links.filter(l => l !== link);
           break;
         case "delete":
-          check(credential && !item.links.length, "请先解除全部项目引用。");
+          if (!credential) throw new LibraryError("只有凭据可以单独删除。");
+          if (item.links.length) throw new LibraryError("请先解除全部项目引用。");
           this.store.remove(id);
           return { saved: true, id };
         default: throw new LibraryError("未知资料操作。");
@@ -487,14 +713,19 @@ export class LibraryService {
       if (item.state === "active" && ["save", "accept", "restore", "link"].includes(m.action)) {
         const scope = item.links.length ? item.links.map(l => l.projectId) : [undefined];
         for (const project of scope) {
-          check(!this.store.list(project).some(r => r.item.state === "active" && r.item.id !== id
-            && (r.identity === record.identity || (item.ref && item.ref.id === r.item.ref?.id && item.ref.kind === r.item.ref?.kind))), duplicate);
+          if (this.store.list(project).some(r => r.item.state === "active" && r.item.id !== id
+            && (r.identity === record.identity || (item.ref && item.ref.id === r.item.ref?.id && item.ref.kind === r.item.ref?.kind)))) {
+            throw new LibraryError(duplicate, "LIBRARY_DUPLICATE", 409);
+          }
         }
       }
       item.version++;
       item.updatedAt = new Date().toISOString();
       this.store.save(record, m.action, "owner");
-      return { saved: true, id };
+      if (m.action === "accept" || m.action === "ignore") {
+        return { saved: true as const, id, state: item.state, idempotent: false };
+      }
+      return { saved: true as const, id };
     });
   }
 }

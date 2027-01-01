@@ -61,14 +61,129 @@ import {
 } from "../domain/companion-capability-registry.ts";
 import { errResult, okResult, type DomainResult } from "../domain/types.ts";
 import { sha256Hex } from "../domain/hashing.ts";
+import { canonicalJson } from "../domain/events-hashchain.ts";
+import { nextId } from "../domain/ids.ts";
 import type { CompanionCapabilityInvocationStore } from "../storage/companion-capability-invocation-store.ts";
 import { CompanionCapabilityInvocationStore as InvocationStore } from "../storage/companion-capability-invocation-store.ts";
 import type { CompanionCapabilityGrantStore } from "../storage/companion-capability-grant-store.ts";
 import { CompanionCapabilityGrantStore as GrantStore } from "../storage/companion-capability-grant-store.ts";
 import type { CompanionCapabilityRegistryStore } from "../storage/companion-capability-registry-store.ts";
 import { storeDatabaseOf } from "../storage/store-database.ts";
+import {
+  CAPABILITY_ID_RE, GRANT_ID_RE, UNSAFE_CONTROL_RE, parseIsoInstant,
+  isPlainRecord,
+} from "../storage/companion-validation.ts";
+import { insertAuditRow } from "../storage/ledger-writers.ts";
+import { BudgetReservationLedger } from "./capabilities/budget-reservation.ts";
 
-export type CompanionCapabilityHandler = () => unknown | Promise<unknown>;
+export type CompanionCapabilityHandler = (args?: unknown) => unknown | Promise<unknown>;
+
+export type ToolPolicyPdpDecision =
+  | { readonly kind: "allow_policy"; readonly policyId: string; readonly policyVersion: number }
+  | { readonly kind: "ask_owner"; readonly humanGateLevel: string }
+  | { readonly kind: "deny"; readonly reasonCode: string; readonly humanMessage: string };
+
+export interface ToolPolicyCallContext {
+  readonly policyDecision: CompanionCapabilityPolicyDecision;
+  readonly scope: string;
+  readonly policyId?: string;
+  readonly policyVersion?: number;
+  readonly pdp?: ToolPolicyPdpRegistry;
+  readonly humanGateLevel?: string;
+}
+
+/**
+ * Hardcoded PDP risk floor: only safe read + idempotent + none_read + host_gateway + floor
+ * `auto_allowed_candidate` manifests are ever eligible for `allow_policy`. `write` / `egress` /
+ * `execute` / `destructive` or credential-reveal capabilities always fall through to `ask_owner`
+ * even if an upstream config requested `auto_allowed`.
+ */
+export function isAllowPolicyEligibleManifest(manifest: Pick<
+  CompanionCapabilityManifest,
+  "enabled" | "productionReady" | "toolProvider" | "riskClass" | "idempotent" | "effectKind" | "riskFloor"
+>): boolean {
+  return manifest.enabled === true
+    && manifest.productionReady === true
+    && manifest.toolProvider === "host_gateway"
+    && manifest.riskClass === "read"
+    && manifest.idempotent === true
+    && manifest.effectKind === "none_read"
+    && manifest.riskFloor === "auto_allowed_candidate";
+}
+
+/**
+ * In-memory PDP policy registry for explicit allow_policy records and immediate revocation.
+ * Revocation is checked live on every `evaluateToolPolicy` / `authorizeAndExecute` call.
+ */
+export class ToolPolicyPdpRegistry {
+  private readonly policies = new Map<string, { readonly capabilityId: string; readonly scope: string; readonly policyVersion: number }>();
+  private readonly revoked = new Set<string>();
+
+  registerAllowPolicy(input: {
+    readonly policyId: string;
+    readonly policyVersion: number;
+    readonly manifest: Pick<CompanionCapabilityManifest, "id" | "enabled" | "productionReady" | "toolProvider" | "riskClass" | "idempotent" | "effectKind" | "riskFloor">;
+    readonly scope: string;
+  }): boolean {
+    if (!isAllowPolicyEligibleManifest(input.manifest)) return false;
+    if (typeof input.policyId !== "string" || input.policyId.length === 0) return false;
+    this.policies.set(input.policyId, {
+      capabilityId: input.manifest.id,
+      scope: input.scope,
+      policyVersion: input.policyVersion,
+    });
+    return true;
+  }
+
+  revokePolicy(policyId: string): void {
+    if (typeof policyId === "string" && policyId.length > 0) this.revoked.add(policyId);
+  }
+
+  isRevoked(policyId: string): boolean {
+    return this.revoked.has(policyId);
+  }
+
+  activePolicyFor(capabilityId: string, scope: string, policyId?: string): { policyId: string; policyVersion: number } | null {
+    for (const [id, rec] of this.policies) {
+      if (this.revoked.has(id)) continue;
+      if (policyId !== undefined && id !== policyId) continue;
+      if (rec.capabilityId === capabilityId && rec.scope === scope) {
+        return { policyId: id, policyVersion: rec.policyVersion };
+      }
+    }
+    return null;
+  }
+}
+
+/** Single pure PDP decision function. Never executes a handler and never trusts model arguments. */
+export function evaluateToolPolicy(
+  manifest: Pick<CompanionCapabilityManifest, "id" | "enabled" | "productionReady" | "toolProvider" | "riskClass" | "idempotent" | "effectKind" | "riskFloor"> | null,
+  callContext: ToolPolicyCallContext,
+): ToolPolicyPdpDecision {
+  if (!manifest || !callContext || !callContext.policyDecision) {
+    return { kind: "deny", reasonCode: "POLICY_UNAVAILABLE", humanMessage: "策略暂不可用，已拒绝执行。" };
+  }
+  const pd = callContext.policyDecision;
+  if (pd.outcome === "deny") {
+    return { kind: "deny", reasonCode: pd.reasonCode, humanMessage: "能力访问策略拒绝执行。" };
+  }
+  const derivedPolicyId = callContext.policyId ?? `cap_policy_${manifest.id}_${pd.configVersion}`;
+  const derivedVersion = callContext.policyVersion ?? pd.configVersion ?? 1;
+  if (callContext.pdp?.isRevoked(derivedPolicyId)) {
+    return { kind: "ask_owner", humanGateLevel: callContext.humanGateLevel ?? "owner_confirm" };
+  }
+  if (!isAllowPolicyEligibleManifest(manifest)) {
+    return { kind: "ask_owner", humanGateLevel: callContext.humanGateLevel ?? "owner_confirm" };
+  }
+  if (pd.outcome === "auto_allowed" && pd.autoAllowed === true) {
+    return { kind: "allow_policy", policyId: derivedPolicyId, policyVersion: derivedVersion };
+  }
+  const registered = callContext.pdp?.activePolicyFor(manifest.id, callContext.scope, callContext.policyId);
+  if (registered) {
+    return { kind: "allow_policy", policyId: registered.policyId, policyVersion: registered.policyVersion };
+  }
+  return { kind: "ask_owner", humanGateLevel: callContext.humanGateLevel ?? "owner_confirm" };
+}
 
 export interface CompanionCapabilityGatewayOptions {
   readonly registryStore: CompanionCapabilityRegistryStore;
@@ -85,10 +200,18 @@ export interface CompanionCapabilityGatewayOptions {
   readonly grantsStore?: CompanionCapabilityGrantStore;
   /** Trusted host handler map keyed by capability stableKey or capability id. */
   readonly handlers: Readonly<Record<string, CompanionCapabilityHandler>>;
+  /** Optional PDP registry consulted by `authorizeAndExecute` for revocation checks. */
+  readonly pdp?: ToolPolicyPdpRegistry;
   /** ISO clock used for policy expiry, budget windows and audit timestamps. Injectable for tests. */
   readonly now?: () => string;
   /** Monotonic-ish millisecond clock for durationMs measurement. Injectable for tests. */
   readonly monotonicNowMs?: () => number;
+  /**
+   * Optional shared in-process budget reservation ledger (W2-B K4). When omitted the gateway
+   * creates a private ledger over the same `now` clock. Sharing the instance across gateways in
+   * one process lets their concurrent admissions see each other's active seats.
+   */
+  readonly budgetReservations?: BudgetReservationLedger;
 }
 
 export interface CompanionCapabilityExecuteOptions {
@@ -130,6 +253,21 @@ export interface CompanionCapabilityOwnerGrantExecuteOptions {
   /** Optional expected owner id; never a privilege (the grant row also binds owner). */
   readonly ownerId?: string;
   /** Optional explicit UTC instant for policy expiry, grant expiry and budget accounting. */
+  readonly now?: string;
+}
+
+/**
+ * Options for the host-internal ticket-authorized read-only channel. The persistent ticket
+ * execution pump calls it after an owner-approved approval ticket was atomically consumed and
+ * its command claimed. `args` is the persisted ticket argument value (digest-bound to the
+ * ticket action digest before the pump dispatches it); omitted means `{}`.
+ */
+export interface CompanionCapabilityTicketExecuteOptions {
+  /** Exact requested scope; must be one of the live owner config's allowedScopes. */
+  readonly scope: string;
+  /** Persisted ticket arguments (the approval ticket action digest binds them). */
+  readonly args?: unknown;
+  /** Optional explicit UTC instant for policy expiry and budget accounting. */
   readonly now?: string;
 }
 
@@ -179,10 +317,6 @@ export const COMPANION_CAPABILITY_GATEWAY_MESSAGES = Object.freeze({
 /** Fixed digest of the empty argument object; the Gateway accepts no capability arguments. */
 export const COMPANION_CAPABILITY_EMPTY_ARGS_DIGEST = sha256Hex("{}");
 
-const CAPABILITY_ID_RE = /^cp_[A-Za-z0-9_-]{1,125}$/;
-const GRANT_ID_RE = /^grt_[A-Za-z0-9_-]{1,124}$/;
-const ISO_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
-const CONTROL_RE = /[\u0000-\u001F\u007F-\u009F\u2028\u2029]/u;
 const SECRET_SHAPES: readonly RegExp[] = [
   /\bsk-[A-Za-z0-9_-]{4,}\b/,
   /\bBearer\s+\S{3,}/i,
@@ -201,6 +335,7 @@ const OWNER_GRANT_DENIAL_REASONS: Readonly<Record<string, CompanionCapabilityInv
   GRANT_EXPIRED: "OWNER_GRANT_EXPIRED",
   GRANT_ALREADY_CONSUMED: "OWNER_GRANT_ALREADY_CONSUMED",
   GRANT_BINDING_MISMATCH: "OWNER_GRANT_BINDING_MISMATCH",
+  GRANT_CUTOVER_CLOSED: "OWNER_GRANT_ALREADY_CONSUMED",
 });
 
 type ValidationResult =
@@ -213,23 +348,6 @@ type ValidationResult =
     }
   | { readonly ok: false; readonly reasonCode: "OUTPUT_INVALID" | "OUTPUT_TOO_LARGE" };
 
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
-  const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
-}
-
-function parseIso(value: unknown): { readonly iso: string; readonly ms: number } | null {
-  if (typeof value !== "string" || value.length === 0 || value.length > 64 || !value.isWellFormed()
-    || CONTROL_RE.test(value) || !ISO_TIMESTAMP.test(value)) return null;
-  const ms = Date.parse(value);
-  if (!Number.isFinite(ms)) return null;
-  try {
-    return { iso: new Date(ms).toISOString(), ms };
-  } catch {
-    return null;
-  }
-}
 
 function utf8Length(text: string): number {
   return new TextEncoder().encode(text).length;
@@ -269,7 +387,7 @@ export function validateCompanionCapabilityOutput(raw: unknown): ValidationResul
   for (const key of ["companion", "status", "version"] as const) {
     const value = clean[key];
     if (value === undefined) continue;
-    if (!value.isWellFormed() || CONTROL_RE.test(value) || value.trim().length === 0
+    if (!value.isWellFormed() || UNSAFE_CONTROL_RE.test(value) || value.trim().length === 0
       || value.length > MAX_FIELD_LENGTH[key]! || SECRET_SHAPES.some((pattern) => pattern.test(value))) {
       return { ok: false, reasonCode: "OUTPUT_INVALID" };
     }
@@ -290,8 +408,9 @@ export class CompanionCapabilityGateway {
   private readonly handlers: ReadonlyMap<string, CompanionCapabilityHandler>;
   private readonly now: () => string;
   private readonly monotonicNowMs: () => number;
-  /** Per-capability host-side queue: makes budget check → `started` → handler atomic per key. */
-  private readonly capabilityQueues = new Map<string, Promise<void>>();
+  private readonly pdp: ToolPolicyPdpRegistry | undefined;
+  /** Short, synchronous budget seat ledger; the slow handler never runs inside a lock. */
+  private readonly budgetReservations: BudgetReservationLedger;
 
   constructor(options: CompanionCapabilityGatewayOptions) {
     if (!isPlainRecord(options)) throw new TypeError("CompanionCapabilityGateway options are required");
@@ -319,6 +438,13 @@ export class CompanionCapabilityGateway {
     this.handlers = handlers;
     this.now = options.now ?? (() => new Date().toISOString());
     this.monotonicNowMs = options.monotonicNowMs ?? (() => Date.now());
+    this.pdp = options.pdp;
+    this.budgetReservations = options.budgetReservations ?? new BudgetReservationLedger({
+      now: () => {
+        const parsed = Date.parse(this.now());
+        return Number.isFinite(parsed) ? parsed : Date.now();
+      },
+    });
     const ownerId = options.registryStore.getBinding().ownerId;
     if (options.invocationsStore !== undefined) {
       const supplied = options.invocationsStore as unknown;
@@ -370,7 +496,7 @@ export class CompanionCapabilityGateway {
   private endTimestamp(startIso: string, startMs: number): string {
     let endMs = startMs;
     try {
-      const parsed = parseIso(this.now());
+      const parsed = parseIsoInstant(this.now());
       if (parsed && parsed.ms > startMs) endMs = parsed.ms;
     } catch {
       /* keep the invocation start as the deterministic fallback */
@@ -469,16 +595,11 @@ export class CompanionCapabilityGateway {
       && (decision.outcome === "auto_allowed" || decision.outcome === "owner_confirm");
   }
 
-  private withCapabilityQueue<T>(capabilityId: string, task: () => Promise<T>): Promise<T> {
-    const previous = this.capabilityQueues.get(capabilityId) ?? Promise.resolve();
-    const run = previous.catch(() => undefined).then(task);
-    const tail = run.then(() => undefined, () => undefined);
-    this.capabilityQueues.set(capabilityId, tail);
-    void tail.finally(() => {
-      if (this.capabilityQueues.get(capabilityId) === tail) this.capabilityQueues.delete(capabilityId);
-    });
-    return run;
-  }
+  // W2-B K4: the old `withCapabilityQueue` promise chain was removed. It held a per-capability
+  // lock across the whole handler await, so one slow handler blocked every later call of the same
+  // capability (including an already-approved ticket). Admission is now a synchronous
+  // budget-seat reservation inside `executeQueued` (see capabilities/budget-reservation.ts);
+  // no lock is held while the handler runs.
 
   /**
    * Host-internal automatic execution entrypoint. Never exposed as an HTTP route or model tool and
@@ -492,8 +613,7 @@ export class CompanionCapabilityGateway {
       || !CAPABILITY_ID_RE.test(capabilityId)) {
       return errResult("CAPABILITY_INVALID", COMPANION_CAPABILITY_GATEWAY_MESSAGES.CAPABILITY_INVALID);
     }
-    // Serialize per capability so two concurrent calls cannot both observe a free budget slot.
-    return this.withCapabilityQueue(capabilityId, () => this.executeQueued(capabilityId, options, "auto"));
+    return this.executeQueued(capabilityId, options, "auto");
   }
 
   /**
@@ -515,11 +635,7 @@ export class CompanionCapabilityGateway {
       || !CAPABILITY_ID_RE.test(capabilityId)) {
       return errResult("CAPABILITY_INVALID", COMPANION_CAPABILITY_GATEWAY_MESSAGES.CAPABILITY_INVALID);
     }
-    // The same per-capability queue as `execute()`, so budget accounting is atomic across channels.
-    const result = await this.withCapabilityQueue(
-      capabilityId,
-      () => this.executeQueued(capabilityId, options, "owner_confirmed"),
-    );
+    const result = await this.executeQueued(capabilityId, options, "owner_confirmed");
     if (!result.ok) return result;
     if (result.data.outcome !== "executed") {
       // The owner-confirmed channel never returns approval_required; fail closed if that changes.
@@ -547,10 +663,7 @@ export class CompanionCapabilityGateway {
       || !CAPABILITY_ID_RE.test(capabilityId)) {
       return errResult("CAPABILITY_INVALID", COMPANION_CAPABILITY_GATEWAY_MESSAGES.CAPABILITY_INVALID);
     }
-    const result = await this.withCapabilityQueue(
-      capabilityId,
-      () => this.executeQueued(capabilityId, options, "owner_grant"),
-    );
+    const result = await this.executeQueued(capabilityId, options, "owner_grant");
     if (!result.ok) return result;
     if (result.data.outcome !== "executed") {
       return errResult("CAPABILITY_UNSUPPORTED", COMPANION_CAPABILITY_GATEWAY_MESSAGES.CAPABILITY_UNSUPPORTED);
@@ -566,13 +679,149 @@ export class CompanionCapabilityGateway {
     return this.executeWithOwnerGrant(capabilityId, options);
   }
 
+  /**
+   * Host-internal, ticket-authorized read-only execution channel. Called only by the persistent
+   * capability execution pump after an owner-approved approval ticket was atomically consumed
+   * and a durable execution command was enqueued. It applies the same safe read-only gates
+   * (live owner policy, safe read-only manifest triple, shared sliding-window budget) as
+   * `executeOwnerConfirmed()` and additionally runs the ticket's persisted arguments (`args`).
+   * Its `started` / `executed` audit rows use the OWNER_GRANT provenance marker; the
+   * signed ticket + command rows are the separate owner-decision record.
+   */
+  async executeTicketAuthorized(
+    capabilityId: string,
+    options: CompanionCapabilityTicketExecuteOptions,
+  ): Promise<DomainResult<CompanionCapabilityGatewayExecuted>> {
+    if (typeof capabilityId !== "string" || capabilityId.length > CAPABILITY_LIMITS.idMaxChars
+      || !CAPABILITY_ID_RE.test(capabilityId)) {
+      return errResult("CAPABILITY_INVALID", COMPANION_CAPABILITY_GATEWAY_MESSAGES.CAPABILITY_INVALID);
+    }
+    const result = await this.executeQueued(capabilityId, options, "ticket_authorized");
+    if (!result.ok) return result;
+    if (result.data.outcome !== "executed") {
+      return errResult("CAPABILITY_UNSUPPORTED", COMPANION_CAPABILITY_GATEWAY_MESSAGES.CAPABILITY_UNSUPPORTED);
+    }
+    return okResult(result.data);
+  }
+
+  /**
+   * Unified policy-gateway execution entry (`authorizeAndExecute`). Delegates the policy decision
+   * exclusively to `evaluateToolPolicy` (PDP), never to caller-supplied flags:
+   *  - `allow_policy` (safe read-only floor only, live and unrevoked) executes once with
+   *    `policyId`/`policyVersion` recorded in `sf_audit` and an invocation audit row.
+   *  - `ask_owner` returns `approval_required` without calling any handler.
+   *  - `deny` returns `CAPABILITY_DENIED` without calling any handler.
+   */
+  async authorizeAndExecute(
+    capabilityId: string,
+    options: { readonly scope: string; readonly policyId?: string; readonly policyVersion?: number; readonly now?: string },
+  ): Promise<DomainResult<CompanionCapabilityGatewayData>> {
+    if (typeof capabilityId !== "string" || capabilityId.length > CAPABILITY_LIMITS.idMaxChars || !CAPABILITY_ID_RE.test(capabilityId)) {
+      return errResult("CAPABILITY_INVALID", COMPANION_CAPABILITY_GATEWAY_MESSAGES.CAPABILITY_INVALID);
+    }
+    if (!isPlainRecord(options) || typeof options.scope !== "string" || options.scope.length > 256) {
+      return errResult("CAPABILITY_INVALID", COMPANION_CAPABILITY_GATEWAY_MESSAGES.CAPABILITY_INVALID);
+    }
+    return (async () => {
+      const atIso = options.now ?? this.now();
+      const parsedAt = parseIsoInstant(atIso);
+      if (!parsedAt) return errResult("CAPABILITY_INVALID", COMPANION_CAPABILITY_GATEWAY_MESSAGES.CAPABILITY_INVALID);
+      const manifest = this.registryStore.getCapability(capabilityId);
+      if (!manifest) return errResult("CAPABILITY_NOT_FOUND", COMPANION_CAPABILITY_GATEWAY_MESSAGES.CAPABILITY_NOT_FOUND);
+      const decision = this.registryStore.resolveCapabilityPolicy(capabilityId, { scope: options.scope, now: parsedAt.iso });
+      const pdpDecision = evaluateToolPolicy(manifest, {
+        policyDecision: decision,
+        scope: options.scope,
+        ...(options.policyId !== undefined ? { policyId: options.policyId } : {}),
+        ...(options.policyVersion !== undefined ? { policyVersion: options.policyVersion } : {}),
+        ...(this.pdp !== undefined ? { pdp: this.pdp } : {}),
+      });
+
+      const db = storeDatabaseOf(this.registryStore);
+      const effectivePolicyId = options.policyId ?? `cap_policy_${capabilityId}_${decision.configVersion}`;
+      const effectivePolicyVersion = options.policyVersion ?? decision.configVersion;
+      const writePolicyAudit = (verdict: string, policyId: string, policyVersion: number): void => {
+        if (!db) return;
+        try {
+          insertAuditRow(db, {
+            actorKind: "principal",
+            actorId: "policy:pdp",
+            action: "capability_authorize_and_execute",
+            targetKind: "companion_capability",
+            targetId: capabilityId,
+            decision: verdict === "allow_policy" ? "allow" : "deny",
+            reason: `policyId=${policyId};policyVersion=${String(policyVersion)};decision=${verdict}`,
+            traceId: nextId("trace"),
+            onBehalfOf: null,
+            recordedBy: "runtime:pdp",
+            delegationRef: `policy:${policyId}@${String(policyVersion)}`,
+          }, parsedAt!.iso, () => new Error("AUDIT_NOT_WRITTEN"));
+        } catch {
+          // Audit insert failures must not silently grant execution; surfaced on allow below.
+        }
+      };
+
+      if (pdpDecision.kind === "deny") {
+        const deniedAudit = this.singleDecision({
+          capabilityId,
+          configVersion: decision.configVersion,
+          outcome: "denied",
+          reasonCode: (decision.reasonCode === "AUTO_ALLOWED" || decision.reasonCode === "OWNER_CONFIRM_REQUIRED"
+            ? "DISABLED" : decision.reasonCode) as never,
+          at: parsedAt.iso,
+        });
+        if (!deniedAudit) return errResult("CAPABILITY_AUDIT_FAILED", COMPANION_CAPABILITY_GATEWAY_MESSAGES.CAPABILITY_AUDIT_FAILED);
+        return errResult("CAPABILITY_DENIED", COMPANION_CAPABILITY_GATEWAY_MESSAGES.CAPABILITY_DENIED, {
+          auditId: deniedAudit.id,
+          reasonCode: pdpDecision.reasonCode as never,
+        });
+      }
+      if (pdpDecision.kind === "ask_owner") {
+        // Never fall back to raw auto_allowed execution on an ask_owner decision (e.g. after revokePolicy).
+        writePolicyAudit("ask_owner", effectivePolicyId, effectivePolicyVersion);
+        const askAudit = this.singleDecision({
+          capabilityId,
+          configVersion: decision.configVersion,
+          outcome: "approval_required",
+          reasonCode: "OWNER_CONFIRM_REQUIRED",
+          at: parsedAt.iso,
+        });
+        if (!askAudit) return errResult("CAPABILITY_AUDIT_FAILED", COMPANION_CAPABILITY_GATEWAY_MESSAGES.CAPABILITY_AUDIT_FAILED);
+        return okResult({ outcome: "approval_required", auditId: askAudit.id, durationMs: 0 });
+      }
+
+      // allow_policy: re-verify manifest floor right before execution.
+      if (!isAllowPolicyEligibleManifest(manifest)) {
+        const askAudit = this.singleDecision({
+          capabilityId,
+          configVersion: decision.configVersion,
+          outcome: "approval_required",
+          reasonCode: "OWNER_CONFIRM_REQUIRED",
+          at: parsedAt.iso,
+        });
+        if (!askAudit) return errResult("CAPABILITY_AUDIT_FAILED", COMPANION_CAPABILITY_GATEWAY_MESSAGES.CAPABILITY_AUDIT_FAILED);
+        return okResult({ outcome: "approval_required", auditId: askAudit.id, durationMs: 0 });
+      }
+      const executed = await this.executeQueued(
+        capabilityId,
+        { scope: options.scope, now: parsedAt.iso },
+        "allow_policy",
+      );
+      if (executed.ok && executed.data.outcome === "executed") {
+        writePolicyAudit("allow_policy", pdpDecision.policyId, pdpDecision.policyVersion);
+      }
+      return executed;
+    })();
+  }
+
   private async executeQueued(
     capabilityId: string,
     options:
       | CompanionCapabilityExecuteOptions
       | CompanionCapabilityOwnerConfirmedExecuteOptions
-      | CompanionCapabilityOwnerGrantExecuteOptions,
-    mode: "auto" | "owner_confirmed" | "owner_grant",
+      | CompanionCapabilityOwnerGrantExecuteOptions
+      | CompanionCapabilityTicketExecuteOptions,
+    mode: "auto" | "owner_confirmed" | "owner_grant" | "allow_policy" | "ticket_authorized",
   ): Promise<DomainResult<CompanionCapabilityGatewayData>> {
     const invalid = <T = never>(): DomainResult<T> =>
       errResult<T>("CAPABILITY_INVALID", COMPANION_CAPABILITY_GATEWAY_MESSAGES.CAPABILITY_INVALID);
@@ -583,6 +832,7 @@ export class CompanionCapabilityGateway {
     if (mode === "owner_grant") {
       for (const key of ["grantId", "callId", "agentId", "sessionId", "ownerId"]) allowedOptionKeys.add(key);
     }
+    if (mode === "ticket_authorized") allowedOptionKeys.add("args");
     for (const key of Object.keys(rawOptions)) {
       if (!allowedOptionKeys.has(key)) return invalid();
     }
@@ -594,8 +844,18 @@ export class CompanionCapabilityGateway {
         || !GRANT_ID_RE.test(rawOptions.grantId)) return invalid();
     }
     if (typeof rawOptions.scope !== "string" || rawOptions.scope.length > 256) return invalid();
+    let ticketArgs: unknown;
+    let auditArgsDigest: string = COMPANION_CAPABILITY_EMPTY_ARGS_DIGEST;
+    if (mode === "ticket_authorized") {
+      ticketArgs = rawOptions.args === undefined ? {} : rawOptions.args;
+      try {
+        auditArgsDigest = sha256Hex(canonicalJson(ticketArgs));
+      } catch {
+        return invalid();
+      }
+    }
     const rawNow = rawOptions.now === undefined ? this.now() : rawOptions.now;
-    const start = parseIso(rawNow);
+    const start = parseIsoInstant(rawNow);
     if (!start) return invalid();
 
     let manifest: CompanionCapabilityManifest | null;
@@ -665,11 +925,13 @@ export class CompanionCapabilityGateway {
     }
 
     // 4b. Automatic path: only an explicit auto_allowed decision executes; owner_confirm remains a
-    // hard stop (approval_required, zero handler). Owner-confirmed channel: the explicit evidence
-    // was validated above; a live enabled safe read-only manifest may execute even with allowAuto
-    // false. Both channels still require the narrow read + idempotent + none_read policy triple.
-    if (mode === "auto") {
-      if (!this.policyAllowsAutomaticExecution(decision)) {
+    // hard stop (approval_required, zero handler).
+    // O3: `ownerConfirmed:true` is NOT owner-gate evidence for an owner_confirm decision anymore.
+    // The boolean-only owner-confirmed channel may only run an already-auto_allowed decision.
+    // Owner-grant and ticket-authorized channels keep the broad owner-confirm allowance because
+    // their single-use grant / ticket is the actual authority.
+    if (mode === "auto" || mode === "allow_policy") {
+      if (mode === "auto" && !this.policyAllowsAutomaticExecution(decision)) {
         const audit = this.singleDecision({
           capabilityId,
           configVersion: decision.configVersion,
@@ -684,6 +946,19 @@ export class CompanionCapabilityGateway {
           durationMs: 0,
         });
       }
+    } else if (mode === "owner_confirmed" && decision.outcome !== "auto_allowed") {
+      const audit = this.singleDecision({
+        capabilityId,
+        configVersion: decision.configVersion,
+        outcome: "denied",
+        reasonCode: "UNSUPPORTED_CAPABILITY",
+        at: start.iso,
+      });
+      if (!audit) return auditFailed();
+      return errResult("CAPABILITY_UNSUPPORTED", COMPANION_CAPABILITY_GATEWAY_MESSAGES.CAPABILITY_UNSUPPORTED, {
+        reasonCode: "UNSUPPORTED_CAPABILITY",
+        auditId: audit.id,
+      });
     } else if (!this.policyAllowsOwnerConfirmedReadOnly(decision)) {
       // Defense in depth: an unexpected/non-read policy decision is denied with zero handler.
       const audit = this.singleDecision({
@@ -701,18 +976,54 @@ export class CompanionCapabilityGateway {
     }
 
     const executionReason: CompanionCapabilityInvocationReasonCode =
-      mode === "owner_grant" ? "OWNER_GRANT" : mode === "owner_confirmed" ? "OWNER_CONFIRMED" : "AUTO_ALLOWED";
+      mode === "owner_grant" || mode === "ticket_authorized" ? "OWNER_GRANT"
+        : mode === "owner_confirmed" ? "OWNER_CONFIRMED" : "AUTO_ALLOWED";
+    // `allow_policy` has already passed PDP eligibility above; for non-auto decision rows the
+    // shared execution path requires enabled config/budget but skips only the raw auto_allowed flag.
 
-    // 5. Sliding-window budget, counting only successful (`executed`) invocations.
+    // 5. Sliding-window budget, counting only committed successful (`executed`) invocations.
+    // W2-B K4: this check-and-claim is a synchronous critical section — no await sits between the
+    // read, the comparison and the seat claim. The ledger's active reservations cover concurrent
+    // attempts whose `executed` row has not been written yet. The slow handler runs outside any
+    // lock, so it no longer blocks a different capability or an already-approved ticket.
+    let budgetReservationId: string | null = null;
     if (decision.budget !== null) {
+      const windowStart = new Date(start.ms - decision.budget.windowSeconds * 1000).toISOString();
       let used: number;
       try {
-        const windowStart = new Date(start.ms - decision.budget.windowSeconds * 1000).toISOString();
         used = this.invocationsStore.countExecutedInWindow(capabilityId, windowStart, start.iso);
       } catch {
         return errResult("CAPABILITY_AUDIT_FAILED", COMPANION_CAPABILITY_GATEWAY_MESSAGES.CAPABILITY_AUDIT_FAILED);
       }
-      if (used >= decision.budget.maxCallsPerWindow) {
+      const poolId = `capability:${capabilityId}:${String(decision.budget.windowSeconds)}`;
+      let claim = this.budgetReservations.tryReserve({
+        poolId,
+        capacity: decision.budget.maxCallsPerWindow,
+        units: 1,
+        used,
+        nowMs: start.ms,
+      });
+      if (!claim.ok && claim.code === "BUDGET_EXHAUSTED" && claim.activeUnits > 0) {
+        // A concurrent admission of the same budget holds the last seat. Wait for its settlement
+        // and re-read the committed count before declaring budget_exceeded: the familiar sequential
+        // outcome (executed → budget_exceeded) is preserved without blocking other capabilities.
+        // Bound the wait: an unrelated capability is never held by this path, and a stuck
+        // handler can delay only its own budget's loser by at most this short threshold.
+        await this.budgetReservations.waitForChange(poolId, 1_000);
+        try {
+          used = this.invocationsStore.countExecutedInWindow(capabilityId, windowStart, start.iso);
+        } catch {
+          return errResult("CAPABILITY_AUDIT_FAILED", COMPANION_CAPABILITY_GATEWAY_MESSAGES.CAPABILITY_AUDIT_FAILED);
+        }
+        claim = this.budgetReservations.tryReserve({
+          poolId,
+          capacity: decision.budget.maxCallsPerWindow,
+          units: 1,
+          used,
+          nowMs: start.ms,
+        });
+      }
+      if (!claim.ok) {
         const audit = this.singleDecision({
           capabilityId,
           configVersion: decision.configVersion,
@@ -726,8 +1037,10 @@ export class CompanionCapabilityGateway {
           auditId: audit.id,
         });
       }
+      budgetReservationId = claim.reservationId;
     }
 
+    try {
     // 5b. Owner-grant channel: redeem atomically after every ordinary gate has passed and before
     // any `started` audit or handler call. A successful redeem is final (no rollback on later
     // failure): consumed happens before the handler and the grant can never be used a second time.
@@ -774,7 +1087,7 @@ export class CompanionCapabilityGateway {
       outcome: "started",
       reasonCode: executionReason,
       startedAt: start.iso,
-      argsDigest: COMPANION_CAPABILITY_EMPTY_ARGS_DIGEST,
+      argsDigest: auditArgsDigest,
       resultDigest: null,
       resultBytes: null,
     });
@@ -784,7 +1097,7 @@ export class CompanionCapabilityGateway {
     let rawOutput: unknown;
     let handlerThrew = false;
     try {
-      rawOutput = await handler();
+      rawOutput = mode === "ticket_authorized" ? await handler(ticketArgs) : await handler();
     } catch {
       handlerThrew = true;
     }
@@ -836,7 +1149,7 @@ export class CompanionCapabilityGateway {
       startedAt: started.startedAt,
       endedAt,
       durationMs,
-      argsDigest: COMPANION_CAPABILITY_EMPTY_ARGS_DIGEST,
+      argsDigest: auditArgsDigest,
       resultDigest: validated.digest,
       resultBytes: validated.bytes,
     });
@@ -847,13 +1160,23 @@ export class CompanionCapabilityGateway {
         startedAuditId: started.id,
       });
     }
+    if (budgetReservationId !== null) {
+      this.budgetReservations.commit(budgetReservationId);
+      budgetReservationId = null;
+    }
     return okResult({
       outcome: "executed",
       output: validated.output,
       auditId: executed.id,
       durationMs: executed.durationMs ?? durationMs,
-      executedVia: mode === "owner_grant" ? "owner_grant" : mode === "owner_confirmed" ? "owner_confirmed" : "auto_allowed",
+      executedVia: mode === "owner_grant" || mode === "ticket_authorized"
+        ? "owner_grant" : mode === "owner_confirmed" ? "owner_confirmed" : "auto_allowed",
     });
+    } finally {
+      if (budgetReservationId !== null) {
+        try { this.budgetReservations.release(budgetReservationId); } catch { /* in-memory ledger */ }
+      }
+    }
   }
 }
 

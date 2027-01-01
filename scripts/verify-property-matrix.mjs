@@ -53,6 +53,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { isMainModule, parseCliArgs } from "./lib/cli.mjs";
 import { PLUGIN_DIR } from "./toolchain.mjs";
 
 const GROUPS = ["policy", "path", "delegation", "kr", "memory", "adapter"];
@@ -72,34 +73,40 @@ function usage() {
   ].join("\n");
 }
 
+const CLI_SPEC = {
+  groups: { type: "string" },
+  "no-self-proof": { type: "boolean" },
+  "self-proof": { type: "boolean" },
+  help: { type: "boolean", alias: "-h" },
+};
+
 function parseArgs(argv) {
-  const opts = { groups: null, selfProof: null, help: false };
-  for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i];
-    if (arg === "--help" || arg === "-h") { opts.help = true; continue; }
-    if (arg === "--no-self-proof") { opts.selfProof = false; continue; }
-    if (arg === "--self-proof") { opts.selfProof = true; continue; }
-    if (arg === "--groups" || arg.startsWith("--groups=")) {
-      let value = arg.startsWith("--groups=") ? arg.slice("--groups=".length) : undefined;
-      if (value === undefined) {
-        value = argv[i + 1];
-        i += 1;
-      }
-      if (value === undefined || !value.trim() || value.startsWith("--")) {
-        console.error("verify-property-matrix: --groups needs a non-empty comma list");
-        process.exit(2);
-      }
-      const names = value.split(",").map((s) => s.trim()).filter(Boolean);
-      const unknown = names.filter((n) => !GROUPS.includes(n));
-      if (unknown.length > 0 || names.length === 0) {
-        console.error(`verify-property-matrix: unknown/empty group(s): ${unknown.join(", ") || "(none)"}; valid: ${GROUPS.join(", ")}`);
-        process.exit(2);
-      }
-      opts.groups = [...new Set(names)];
-      continue;
-    }
-    console.error(`verify-property-matrix: unknown argument: ${arg}`);
+  const parsed = parseCliArgs(argv, CLI_SPEC);
+  if (!parsed.ok) {
+    console.error(`verify-property-matrix: ${parsed.error.message}`);
     process.exit(2);
+  }
+  const values = parsed.values;
+  if (values["self-proof"] && values["no-self-proof"]) {
+    console.error("verify-property-matrix: --self-proof cannot be combined with --no-self-proof");
+    process.exit(2);
+  }
+  const opts = { groups: null, selfProof: null, help: values.help };
+  if (values["self-proof"]) opts.selfProof = true;
+  else if (values["no-self-proof"]) opts.selfProof = false;
+  if (parsed.provided.includes("groups")) {
+    const value = values.groups;
+    if (typeof value !== "string" || !value.trim()) {
+      console.error("verify-property-matrix: --groups needs a non-empty comma list");
+      process.exit(2);
+    }
+    const names = value.split(",").map((s) => s.trim()).filter(Boolean);
+    const unknown = names.filter((n) => !GROUPS.includes(n));
+    if (unknown.length > 0 || names.length === 0) {
+      console.error(`verify-property-matrix: unknown/empty group(s): ${unknown.join(", ") || "(none)"}; valid: ${GROUPS.join(", ")}`);
+      process.exit(2);
+    }
+    opts.groups = [...new Set(names)];
   }
   return opts;
 }
@@ -1511,6 +1518,8 @@ function copyTreeForMutation(dest) {
   });
   copyFileSync(join(PLUGIN_DIR, "package.json"), join(dest, "package.json"));
   copyFileSync(join(PLUGIN_DIR, "scripts", "toolchain.mjs"), join(dest, "scripts", "toolchain.mjs"));
+  mkdirSync(join(dest, "scripts", "lib"), { recursive: true });
+  copyFileSync(join(PLUGIN_DIR, "scripts", "lib", "cli.mjs"), join(dest, "scripts", "lib", "cli.mjs"));
   copyFileSync(SELF, join(dest, "scripts", "verify-property-matrix.mjs"));
 }
 
@@ -1620,4 +1629,6 @@ async function main() {
   return 0;
 }
 
-process.exitCode = await main();
+if (isMainModule(import.meta.url)) {
+  process.exitCode = await main();
+}

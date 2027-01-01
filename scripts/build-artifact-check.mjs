@@ -55,6 +55,9 @@ const avatarWorkerPath = join(LIB, "avatar-worker-v2.mjs");
 const avatarBridgePath = join(LIB, "avatar-bridge-mcp.mjs");
 const avatarCanaryPath = join(LIB, "avatar-canary-adapter.mjs");
 const avatarAclProbePath = join(LIB, "avatar-acl-probe.ps1");
+const onboardingScannerPath = join(LIB, "host", "assets", "onboarding-scanner.mjs");
+const workbuddyLinkPath = join(LIB, "host", "assets", "workbuddy-link.mjs");
+const agentSessionBridgePath = join(LIB, "host", "assets", "agent-session-bridge.mjs");
 const testExportsPath = join(LIB, "test-exports.js");
 
 check("lib/index.js exists & non-empty", sizeOf(hostPath) > 0, `size=${sizeOf(hostPath)}`);
@@ -66,9 +69,12 @@ check("lib/avatar-worker-v2.mjs exists & non-empty", sizeOf(avatarWorkerPath) > 
 check("lib/avatar-bridge-mcp.mjs exists & non-empty", sizeOf(avatarBridgePath) > 0, `size=${sizeOf(avatarBridgePath)}`);
 check("lib/avatar-canary-adapter.mjs exists & non-empty", sizeOf(avatarCanaryPath) > 0, `size=${sizeOf(avatarCanaryPath)}`);
 check("lib/avatar-acl-probe.ps1 exists & non-empty", sizeOf(avatarAclProbePath) > 0, `size=${sizeOf(avatarAclProbePath)}`);
+check("lib/host/assets/onboarding-scanner.mjs exists & non-empty", sizeOf(onboardingScannerPath) > 0, `size=${sizeOf(onboardingScannerPath)}`);
+check("lib/host/assets/workbuddy-link.mjs exists & non-empty", sizeOf(workbuddyLinkPath) > 0, `size=${sizeOf(workbuddyLinkPath)}`);
+check("lib/host/assets/agent-session-bridge.mjs exists & non-empty", sizeOf(agentSessionBridgePath) > 0, `size=${sizeOf(agentSessionBridgePath)}`);
 check("lib/test-exports.js (non-shipped test artifact) exists & non-empty", sizeOf(testExportsPath) > 0, `size=${sizeOf(testExportsPath)}`);
 
-// The full shipped migration set (58 SQL files / 3 databases: control 45, memory 9, corpus 4). Every one of these MUST be present
+// The full shipped migration set (99 SQL files / 3 databases: control 83, memory 11, corpus 5). Every one of these MUST be present
 // in `lib/migrations/` — a missing file silently degrades a fresh install to an older schema, so
 // this list is part of the artifact fingerprint contract, not a convenience.
 const requiredMigrations = [
@@ -117,6 +123,44 @@ const requiredMigrations = [
   "migrations/control/0043_v58_companion_capability_grant_requests.sql",
   "migrations/control/0044_v59_companion_purge.sql",
   "migrations/control/0045_v60_companion_autonomy.sql",
+  "migrations/control/0046_v61_capability_approval_tickets.sql",
+  "migrations/control/0047_v62_delivery_claims.sql",
+  "migrations/control/0048_v63_lease_fencing_epoch.sql",
+  "migrations/control/0049_v64_ai_tasks_attempts_lease.sql",
+  "migrations/control/0050_v65_outbound_consume_and_revoke.sql",
+  "migrations/control/0051_v66_legacy_open_grant_cutover.sql",
+  "migrations/control/0052_v67_sample1_artifact_tables.sql",
+  "migrations/control/0053_v68_sample2_forward_provisioning_tables.sql",
+  "migrations/control/0054_v69_one_self_onboarding_tables.sql",
+  "migrations/control/0055_v70_binding_epoch.sql",
+  "migrations/control/0056_v71_session_ledger.sql",
+  "migrations/control/0057_v72_orchestration_kernel.sql",
+  "migrations/control/0058_v73_supervisor_units.sql",
+  "migrations/control/0059_v74_supervisor_events.sql",
+  "migrations/control/0060_v75_backup_catalog.sql",
+  "migrations/control/0061_v76_external_path_registry.sql",
+  "migrations/control/0062_v77_capability_catalog.sql",
+  "migrations/control/0063_v78_capability_policy_audit.sql",
+  "migrations/control/0064_v79_truth_provenance_tombstones.sql",
+  "migrations/control/0065_v80_vault_study.sql",
+  "migrations/control/0066_v81_partner_onboarding_saga.sql",
+  "migrations/control/0067_v82_placement_preview_ledger.sql",
+  "migrations/control/0068_v83_handoff_receipts.sql",
+  "migrations/control/0069_v84_loop_guard_budget.sql",
+  "migrations/control/0070_v85_ingest_batch_runs.sql",
+  "migrations/control/0071_v86_ingest_batch_candidates.sql",
+  "migrations/control/0072_v87_runtime_node_catalog.sql",
+  "migrations/control/0073_v88_runtime_probe_log.sql",
+  "migrations/control/0074_v89_self_focus_and_promises.sql",
+  "migrations/control/0075_v90_self_attention_budget.sql",
+  "migrations/control/0076_v91_n1_outcome_follow.sql",
+  "migrations/control/0077_v92_n1_session_slot_guard.sql",
+  "migrations/control/0078_v93_n1_execution_links.sql",
+  "migrations/control/0079_v94_artifact_ledger.sql",
+  "migrations/control/0080_v95_sidebar_session_notes.sql",
+  "migrations/control/0081_v96_w24_path_roots.sql",
+  "migrations/control/0082_v97_prompt_catalog.sql",
+  "migrations/control/0083_v98_agent_links.sql",
   "migrations/memory/0001_v21_memory.sql",
   "migrations/memory/0002_v23_memory_hardening.sql",
   "migrations/memory/0003_v24_memory_sharing.sql",
@@ -126,13 +170,16 @@ const requiredMigrations = [
   "migrations/memory/0007_v29_admission_note_and_ai_delegation.sql",
   "migrations/memory/0008_v31_vault_trash.sql",
   "migrations/memory/0009_v35_mem_access_retention.sql",
+  "migrations/memory/0010_v36_w24_truth_projection.sql",
+  "migrations/memory/0011_v37_w3_partner_personal_memory.sql",
   "migrations/corpus/0001_v21_corpus.sql",
   "migrations/corpus/0003_v3_corpus_realtime_tiered.sql",
   "migrations/corpus/0004_v26_perf_indexes.sql",
   "migrations/corpus/0005_v35_tool_stats_json_guard.sql",
+  "migrations/corpus/0006_v36_corpus_source_truncation_time_norm.sql",
 ];
-// The build-artifact contract is exactly: 10 build outputs (9 shipped runtime + 1 non-shipped
-// test-exports artifact) + 58 SQL migrations = 68 files.
+// The build-artifact contract is exactly: 34 build outputs (33 shipped runtime + 1 non-shipped
+// test-exports artifact) + 99 SQL migrations = 133 files.
 // `lib/build-stamp.json` (the manifest) and source maps are build metadata rather than independently
 // shipped runtime artifacts, so they stay outside this set. The generated tsconfig lives in the
 // git-ignored `.tmp/` directory (it embeds machine-specific absolute `typeRoots`), never in `lib/`.
@@ -146,22 +193,53 @@ const requiredBuildArtifacts = [
   "avatar-bridge-mcp.mjs",
   "avatar-canary-adapter.mjs",
   "avatar-acl-probe.ps1",
+  "host/assets/onboarding-scanner.mjs",
+  "host/assets/workbuddy-link.mjs",
+  "host/assets/agent-session-bridge.mjs",
   "test-exports.js",
+  "portrait-assets/m1-full-calm.webp",
+  "portrait-assets/m1-chibi-calm.webp",
+  "portrait-assets/m3-home-bg.webp",
+  "portrait-assets/m4-onboarding.webp",
+  "portrait-assets/logo-golden-whale.svg",
+  "portrait-assets/r2-she-golden-master.webp",
+  "portrait-assets/r2-she-golden-smile.webp",
+  "portrait-assets/r2-she-golden-cutout.webp",
+  "portrait-assets/r2-studio-seaside-bg.webp",
+  "portrait-assets/r2-artwork-whale-v1.webp",
+  "portrait-assets/r2-artwork-whale-v2.webp",
+  "portrait-assets/r2-still-life-artbook.webp",
+  "portrait-assets/c4-watercolor-lighthouse.webp",
+  "portrait-assets/c4-watercolor-workshop.webp",
+  "portrait-assets/c4-watercolor-window-tea.webp",
+  "portrait-assets/c4-watercolor-sailboat.webp",
+  "portrait-assets/c4-watercolor-field-notes.webp",
+  "portrait-assets/c4-watercolor-arched-bridge.webp",
+  "portrait-assets/she-loop-5s-seedance25-v1.mp4",
+  "portrait-assets/she-react-smile-v1.mp4",
+  "portrait-assets/she-react-listen-v1.mp4",
 ];
 const requiredArtifacts = [...requiredBuildArtifacts, ...requiredMigrations];
 check(
-  "build-artifact manifest is complete (68 files: 10 build outputs + 58 SQL migrations)",
-  requiredArtifacts.length === 68 && new Set(requiredArtifacts).size === 68,
+  "build-artifact manifest is complete (133 files: 34 build outputs + 99 SQL migrations)",
+  requiredArtifacts.length === 133 && new Set(requiredArtifacts).size === 133,
   `manifest lists ${String(requiredArtifacts.length)} entries / ${String(new Set(requiredArtifacts).size)} unique`,
 );
 check(
-  "shipped migration manifest is complete (58 SQL files)",
-  requiredMigrations.length === 58,
-  `expected 58 migrations, manifest lists ${String(requiredMigrations.length)}`,
+  "shipped migration manifest is complete (99 SQL files)",
+  requiredMigrations.length === 99,
+  `expected 99 migrations, manifest lists ${String(requiredMigrations.length)}`,
 );
 for (const m of requiredMigrations) {
   check(`lib/${m} exists & non-empty`, sizeOf(join(LIB, m)) > 0);
 }
+for (const rel of requiredBuildArtifacts.filter((name) => name.startsWith("portrait-assets/"))) {
+  check(`lib/${rel} exists & non-empty`, sizeOf(join(LIB, rel)) > 0);
+}
+check(
+  "lib/portrait-assets/manifest.ts is not shipped as a static asset",
+  !existsSync(join(LIB, "portrait-assets", "manifest.ts")),
+);
 
 // Guard against the opposite failure: a migration file that exists on disk but is missing from
 // the manifest above (i.e. shipped without being fingerprint-checked).
@@ -197,6 +275,9 @@ const avatarBridgeText = existsSync(avatarBridgePath) ? readFileSync(avatarBridg
 const avatarCanaryText = existsSync(avatarCanaryPath) ? readFileSync(avatarCanaryPath, "utf8") : "";
 const avatarAclProbeBuf = existsSync(avatarAclProbePath) ? readFileSync(avatarAclProbePath) : Buffer.alloc(0);
 const avatarAclProbeText = avatarAclProbeBuf.toString("utf8");
+const onboardingScannerText = existsSync(onboardingScannerPath) ? readFileSync(onboardingScannerPath, "utf8") : "";
+const workbuddyLinkText = existsSync(workbuddyLinkPath) ? readFileSync(workbuddyLinkPath, "utf8") : "";
+const agentSessionBridgeText = existsSync(agentSessionBridgePath) ? readFileSync(agentSessionBridgePath, "utf8") : "";
 const testExportsText = existsSync(testExportsPath) ? readFileSync(testExportsPath, "utf8") : "";
 const dtsText = existsSync(dtsPath) ? readFileSync(dtsPath, "utf8") : "";
 
@@ -276,6 +357,31 @@ check(
   && !avatarWorkerText.includes("from \"../")
   && !avatarWorkerText.includes("from '../"),
 );
+check(
+  "onboarding-scanner asset is standalone worker ESM exporting scanOnboardingSessions",
+  /\bexport\b/.test(onboardingScannerText)
+  && onboardingScannerText.includes("scanOnboardingSessions")
+  && onboardingScannerText.includes("worker_threads"),
+);
+check(
+  "workbuddy-link asset is standalone MCP stdio server exporting the four connector tools",
+  workbuddyLinkText.includes("workbuddy_pair")
+  && workbuddyLinkText.includes("workbuddy_claim")
+  && workbuddyLinkText.includes("workbuddy_reply")
+  && workbuddyLinkText.includes("workbuddy_status")
+  && !/from\s+["']\.\.?\//.test(workbuddyLinkText),
+);
+check(
+  "agent-session-bridge asset is standalone MCP stdio server exporting the four bridge tools for antigravity/zcode",
+  agentSessionBridgeText.includes("bridge_pair")
+  && agentSessionBridgeText.includes("bridge_claim")
+  && agentSessionBridgeText.includes("bridge_reply")
+  && agentSessionBridgeText.includes("bridge_status")
+  && agentSessionBridgeText.includes("--app")
+  && agentSessionBridgeText.includes("antigravity")
+  && agentSessionBridgeText.includes("zcode")
+  && !/from\s+["']\.\.?\//.test(agentSessionBridgeText),
+);
 
 check(
   "lib/tsconfig.build.json is not generated (machine-specific paths stay in git-ignored .tmp/)",
@@ -308,6 +414,8 @@ check(
     ["lib/avatar-bridge-mcp.mjs", avatarBridgeText],
     ["lib/avatar-canary-adapter.mjs", avatarCanaryText],
     ["lib/avatar-acl-probe.ps1", avatarAclProbeText],
+    ["lib/host/assets/workbuddy-link.mjs", workbuddyLinkText],
+    ["lib/host/assets/agent-session-bridge.mjs", agentSessionBridgeText],
     ["lib/test-exports.js", testExportsText],
   ];
   const leaked = shipped
@@ -360,7 +468,7 @@ if (!existsSync(STAMP_PATH)) {
   );
   const unexpectedArtifacts = stampedKeys.filter((name) => !expectedSet.has(name)).sort();
   check(
-  "build-stamp artifact manifest equals the full 68-file build-artifact set",
+    `build-stamp artifact manifest equals the full ${requiredArtifacts.length}-file build-artifact set`,
     missingArtifacts.length === 0 && unexpectedArtifacts.length === 0 && stampedKeys.length === requiredArtifacts.length,
     `missing=[${missingArtifacts.join(", ")}] unexpected=[${unexpectedArtifacts.join(", ")}] stamped=${String(stampedKeys.length)}`,
   );

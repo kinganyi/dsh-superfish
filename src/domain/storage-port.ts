@@ -109,6 +109,49 @@ export interface AnalysisProgressWrite extends AnalysisBatchProgressPatch {
 
 export type FunctionOutcomeSource = "tool" | "api" | "manual" | "trial" | "legacy";
 
+/**
+ * Server-internal seed for the owner-confirmed native preset replacement
+ * (`SuperfishEngine.replaceNativePreset`). Never parsed from an HTTP request body: only the engine's
+ * replacement transaction builds these from `FLAGSHIP_PM_FUNCTION_PACKAGE` / `FACTORY_ROLE_FUNCTIONS`.
+ *
+ * `status` is the target lifecycle: `published` seeds go live through the trusted replacement
+ * publish path (cold-start tolerance for prediction/samples, structure/size still block); `review`
+ * and `draft` seeds stay unpublished and are never auto-published.
+ */
+export interface NativePresetFunctionSeed {
+  readonly slug: string;
+  readonly name: string;
+  readonly summary: string;
+  readonly level: FunctionLevel;
+  readonly status: "published" | "review" | "draft";
+  readonly covers: readonly string[];
+  readonly doesNotCover: readonly string[];
+  readonly body: string;
+  readonly steps: readonly FunctionStepDraft[];
+  /** Owner BOT used only when the function is created by this replacement; existing rows keep theirs. */
+  readonly ownerBotId?: string | null;
+}
+
+export interface NativePresetFunctionResult {
+  readonly detail: FunctionDetailView;
+  readonly action: "created" | "replaced" | "unchanged";
+  readonly revisionId: string | null;
+}
+
+/** P2-3: one persona file written while a native preset replacement transaction runs. */
+export interface PersonaWriteRecord {
+  /** Repo/data-dir relative path, e.g. `docs/bots/<botId>/prompt.v2.md`. */
+  readonly relPath: string;
+  readonly botId: string;
+  /** False when the exact path already existed before this write (never cleaned on rollback). */
+  readonly created: boolean;
+}
+
+export interface PersonaWriteCleanupResult {
+  readonly removed: readonly string[];
+  readonly failed: readonly string[];
+}
+
 export interface FunctionOutcomeRecordOptions {
   readonly revisionId?: string;
   readonly executionId?: string;
@@ -262,6 +305,14 @@ export interface CreateProjectInput {
   readonly defaultBotId?: string | null;
 }
 
+/**
+ * Explicit persistent non-project marker for the flagship daily-control session.
+ * A session carrying this key must never be auto-attached to a project by cwd (ordinary
+ * sessions keep their original cwd auto-match behavior). The value is persisted in
+ * `sf_sessions.session_key`; omitting `sessionKey` on a later upsert keeps the stored value.
+ */
+export const DAILY_FLAGSHIP_SESSION_KEY = "daily:flagship";
+
 export interface UpsertSessionInput {
   readonly host: string;
   readonly sessionId: string;
@@ -274,6 +325,8 @@ export interface UpsertSessionInput {
   readonly status?: "opening" | "active" | "idle" | "closed" | "lost";
   readonly closeReason?: string | null;
   readonly skipAutoMatch?: boolean;
+  /** Optional persistent session key; undefined keeps the stored value, null clears it. */
+  readonly sessionKey?: string | null;
 }
 
 export interface PostRoomMessageInput {
@@ -305,6 +358,13 @@ export interface AssignProjectRoleInput {
   readonly presetId?: string | null;
   readonly title?: string;
   readonly assignedBy: string;
+  /**
+   * Internal orchestration intent (never accepted from HTTP/UI input).
+   * `"new-seat"` lets the quick-new-session path give a freshly spawned worker its own active
+   * seat even when the same partner already has active worker seats in this project/stream.
+   * Omitted or `"reuse-slot"` keeps the legacy slot-rebind semantics; PM/leader are unaffected.
+   */
+  readonly seatIntent?: "reuse-slot" | "new-seat";
 }
 
 export interface CreateGoalProposalInput {
@@ -822,6 +882,8 @@ export interface StoragePort {
   updateBotVersion(
     botId: string,
     input: {
+      /** Omitted inherits the current profile; an empty string explicitly clears it. */
+      readonly profileBio?: string;
       readonly whenText?: string;
       readonly expectedText?: string;
       readonly avoidText?: string;
@@ -848,6 +910,41 @@ export interface StoragePort {
     | { readonly ok: false; readonly code: string; readonly message: string };
   mountBotFunction(botId: string, functionId: string, note: string, actorId: string): boolean;
   unmountBotFunction(botId: string, functionId: string, actorId: string): boolean;
+  /**
+   * Server-internal native preset replacement ONLY: mounts even when the function is `review` /
+   * `draft` (mirrors the first-run factory preset contract that mounts unpublished role functions).
+   * Never reachable from HTTP — the public `mountBotFunction` keeps its FUNCTION_NOT_PUBLISHED guard.
+   */
+  mountBotFunctionForNativePreset(botId: string, functionId: string, note: string, actorId: string): boolean;
+  /** Owner-confirmed native preset replacement ONLY: soft-retire one BOT (row kept for session FKs). */
+  retireBot(botId: string, actorId: string, reason?: string): BotDetailView | null;
+  /** Owner-confirmed native preset replacement ONLY: re-activate a paused (never retired) BOT. */
+  reactivateBot(botId: string, actorId: string): BotDetailView | null;
+  /**
+   * Owner-confirmed native preset replacement ONLY: create or replace one target Function with the
+   * new seed body/steps/boundary/metadata. Published seeds publish through the trusted cold-start
+   * replacement path; review/draft seeds stay unpublished. Server-internal: no HTTP route exists.
+   */
+  replaceFunctionForNativePreset(seed: NativePresetFunctionSeed, actorId: string): NativePresetFunctionResult;
+  /**
+   * Owner-confirmed native preset replacement ONLY (explicit `removeNonTargetFunctions: true`):
+   * physically deletes the given non-target `sf_functions` rows inside the caller's control
+   * transaction. Every child table references `sf_functions` with `ON DELETE CASCADE`
+   * (revisions -> steps, ops, relations, cases, scope aliases, outcome samples, mount history).
+   * Refuses when the connection does not enforce foreign keys, when any target id still has an
+   * active mount, or when `PRAGMA foreign_key_check` is non-empty after the delete. Server-internal:
+   * no HTTP route and no tools/panel surface reaches this method.
+   */
+  deleteFunctionsForNativePreset(functionIds: readonly string[]): number;
+  /**
+   * P2-3: persona-file write journal for the owner-confirmed replacement transaction. The engine
+   * begins tracking before the control-DB transaction, takes the records in `finally`, and on
+   * rollback deletes only files that were newly created by this transaction and are unreferenced
+   * by `sf_docs` afterwards (pre-existing/referenced files are never touched).
+   */
+  beginPersonaWritesTracking(): void;
+  takePersonaWritesTracking(): readonly PersonaWriteRecord[];
+  cleanupOrphanedPersonaWrites(records: readonly PersonaWriteRecord[]): PersonaWriteCleanupResult;
 
   listFunctions(filter?: { readonly status?: FunctionStatus }): readonly FunctionBriefView[];
   getFunctionDetail(functionIdOrSlug: string): FunctionDetailView | null;
@@ -1044,6 +1141,13 @@ export interface StoragePort {
     readonly mode: "source" | "body";
     readonly actorId: string;
   }): VaultDocEditResult;
+  moveVaultDoc(params: {
+    readonly docId: string;
+    readonly relPath: string;
+    readonly expectedRelPath?: string;
+    readonly baseVersion?: number;
+    readonly actorId: string;
+  }): VaultDocCreateResult;
   trashVaultDoc(params: {
     readonly docId: string;
     readonly baseSha256?: string;
@@ -1159,7 +1263,11 @@ export interface StoragePort {
     readonly estimateUnits?: number;
   }): AiTaskRowView;
   listAiTasks(limit?: number): ReadonlyArray<AiTaskRowView>;
-  leaseNextAiTask(options?: { readonly staleLeaseMs?: number }): {
+  leaseNextAiTask(options?: {
+    readonly staleLeaseMs?: number;
+    /** Max consecutive picks allowed for the same scope while other scopes have queued tasks (default 3; 1 = strict round-robin; 0 = legacy created_at FIFO). */
+    readonly maxSameScopeConsecutive?: number;
+  }): {
     readonly leased: AiTaskRowView | null;
     readonly parkedTaskId?: string;
     readonly reclaimedExpiredCount?: number;

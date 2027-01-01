@@ -12,6 +12,7 @@ export function ConfirmPopover(props: {
   readonly disabled?: boolean;
   readonly timeoutMs?: number;
   readonly buttonStyle?: CSSProperties;
+  readonly capKind?: "fn.publish" | "bot.writer.takeover";
   readonly open: boolean;
   readonly onOpenChange: (next: boolean) => void;
   readonly onConfirm: () => Promise<void> | void;
@@ -90,16 +91,31 @@ export function ConfirmPopover(props: {
     };
   }, [props.open]);
 
+  const sharedTrigger = {
+    type: "button" as const,
+    ref: triggerRef,
+    className: "sf-btn sf-btn-sm sf-confirm-trigger",
+    "aria-haspopup": "dialog" as const,
+    "aria-expanded": props.open,
+    "aria-controls": props.open ? id : undefined,
+    style: props.buttonStyle,
+    disabled: props.busy || props.disabled,
+    // While the confirmation panel is open, Escape belongs to the popover (not the parent dialog).
+    // Closed trigger keeps no marker so Escape on it still closes the parent dialog normally.
+    "data-sf-local-escape": props.open ? "" : undefined,
+    onClick: () => props.onOpenChange(!props.open),
+  };
   return (
     <>
-      <button type="button" ref={triggerRef} className="sf-btn sf-btn-sm sf-confirm-trigger"
-        aria-haspopup="dialog" aria-expanded={props.open} aria-controls={props.open ? id : undefined}
-        style={props.buttonStyle} disabled={props.busy || props.disabled}
-        onClick={() => props.onOpenChange(!props.open)}>
-        {props.label}
-      </button>
+      {props.capKind === "fn.publish" ? (
+        <button {...sharedTrigger} data-sf-cap="fn.publish">{props.label}</button>
+      ) : props.capKind === "bot.writer.takeover" ? (
+        <button {...sharedTrigger} data-sf-cap="bot.writer.takeover">{props.label}</button>
+      ) : (
+        <button {...sharedTrigger}>{props.label}</button>
+      )}
       {props.open && (
-        <span ref={panelRef} id={id} role="dialog" aria-label={props.label} popover="manual"
+        <span ref={panelRef} id={id} role="dialog" aria-label={props.label} popover="manual" data-sf-local-escape=""
           className="sf-confirm-wrap">
           <button type="button" className="sf-btn sf-btn-sm" style={props.buttonStyle}
             disabled={props.busy} onClick={() => props.onOpenChange(false)}>

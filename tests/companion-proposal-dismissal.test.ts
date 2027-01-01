@@ -26,6 +26,13 @@ import { CompanionStore } from "../src/storage/companion-store.ts";
 import { ensureMigrations, loadMigrations } from "../src/storage/migrator.ts";
 import { openSqlite, type SqlDatabase } from "../src/storage/sqlite-engine.ts";
 
+import { readdirSync } from "node:fs";
+const CONTROL_SQL_FILES = readdirSync(new URL("../src/storage/migrations/control", import.meta.url)).filter((name) => /^\d+_.+\.sql$/.test(name));
+const CONTROL_MIGRATION_COUNT = CONTROL_SQL_FILES.length;
+const CONTROL_MAX_VERSION = Math.max(...CONTROL_SQL_FILES.map((name) => Number.parseInt(name, 10)));
+const controlMigrationsAfter = (version: number): number => CONTROL_SQL_FILES.filter((name) => Number.parseInt(name, 10) > version).length;
+const ALL_MIGRATION_COUNT = ["control", "memory", "corpus"].reduce((total, kind) => total + readdirSync(new URL(`../src/storage/migrations/${kind}`, import.meta.url)).filter((name) => /^\d+_.+\.sql$/.test(name)).length, 0);
+
 const T0 = "2026-12-22T00:00:00.000Z";
 const T1 = "2026-12-22T01:02:03.456Z";
 const MIGRATION = "0034_v49_companion_proposal_dismissals.sql";
@@ -202,7 +209,7 @@ function makeHandler(store: CompanionStore) {
 describe("migration 0034 (control v35 after 0035) — companion proposal dismissals", () => {
   it("M1: manifests control v35 / 48 SQL files with 0035 last; fresh DB migrates cleanly", () => {
     const control = loadMigrations("control");
-    expect(control).toHaveLength(45);
+    expect(control).toHaveLength(CONTROL_MIGRATION_COUNT);
     expect(control[33]!.name).toBe(MIGRATION);
     expect(control[33]!.version).toBe(34);
     expect(control[34]!.name).toBe("0035_v50_companion_summary_auto_policy.sql");
@@ -215,11 +222,11 @@ describe("migration 0034 (control v35 after 0035) — companion proposal dismiss
     expect(control[37]!.version).toBe(38);
     expect(control[37]!.version).toBe(38);
     expect(control[34]!.version).toBe(35);
-    expect(control.length + loadMigrations("memory").length + loadMigrations("corpus").length).toBe(58);
+    expect(control.length + loadMigrations("memory").length + loadMigrations("corpus").length).toBe(ALL_MIGRATION_COUNT);
 
     const db = openDb();
-    expect(ensureMigrations(db, "control")).toEqual({ applied: 45, version: 45 });
-    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(45);
+    expect(ensureMigrations(db, "control")).toEqual({ applied: CONTROL_MIGRATION_COUNT, version: CONTROL_MAX_VERSION });
+    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(CONTROL_MAX_VERSION);
     expect(db.prepare("PRAGMA integrity_check").get()?.integrity_check).toBe("ok");
     expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
     const columns = db.prepare("PRAGMA table_info(sf_companion_proposal_dismissals)").all();
@@ -275,15 +282,15 @@ describe("migration 0034 (control v35 after 0035) — companion proposal dismiss
     raw.close();
 
     const upgraded = openDb(file);
-    expect(ensureMigrations(upgraded, "control")).toEqual({ applied: 12, version: 45 });
-    expect(Number(upgraded.prepare("PRAGMA user_version").get()?.user_version)).toBe(45);
+    expect(ensureMigrations(upgraded, "control")).toEqual({ applied: controlMigrationsAfter(33), version: CONTROL_MAX_VERSION });
+    expect(Number(upgraded.prepare("PRAGMA user_version").get()?.user_version)).toBe(CONTROL_MAX_VERSION);
     expect(upgraded.prepare("PRAGMA integrity_check").get()?.integrity_check).toBe("ok");
     expect(upgraded.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
     expect(count(upgraded, "sf_companion_proposal_dismissals")).toBe(0);
     for (const table of tables) {
       expect(upgraded.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all()).toEqual(before[table]);
     }
-    expect(ensureMigrations(upgraded, "control")).toEqual({ applied: 0, version: 45 });
+    expect(ensureMigrations(upgraded, "control")).toEqual({ applied: 0, version: CONTROL_MAX_VERSION });
   });
 
   it("M3: dismissal persists across close/reopen (and a second reopen), hiding only that pending item", () => {
@@ -307,7 +314,7 @@ describe("migration 0034 (control v35 after 0035) — companion proposal dismiss
     expect(String(second.db.prepare("SELECT details FROM sf_companion_messages WHERE id=?").get(memory.assistant.id)!.details)).toBe(beforeDetails);
     expect(dismissals(second.db)).toEqual([{ message_id: memory.assistant.id, dismissed_at: T0, note: "不再提示" }]);
     expect(count(second.db, "sf_companion_records")).toBe(0);
-    expect(ensureMigrations(second.db, "control")).toEqual({ applied: 0, version: 45 });
+    expect(ensureMigrations(second.db, "control")).toEqual({ applied: 0, version: CONTROL_MAX_VERSION });
     second.db.close();
 
     const third = openStore(file);

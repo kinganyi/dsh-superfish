@@ -11,7 +11,10 @@
  *  - Unified envelope & domain response helper (`sendJson`, `createEnvelope`, `respondDomain`)
  */
 import { createHmac, timingSafeEqual } from "node:crypto";
+import * as nodeHttp from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import * as nodeNet from "node:net";
+import { NON_HUMAN_ACTOR_ID_RE } from "../domain/governance-kernel.ts";
 import type { AnalysisRunner } from "../app/analysis-runner.ts";
 import type { CorpusBackfillScheduler } from "../app/corpus-backfill-scheduler.ts";
 import type { CorpusIngestClient } from "../app/corpus-ingest-client.ts";
@@ -26,6 +29,11 @@ import type {
   DshWorkspaceRegistryFullLike,
   SteeringDispatcher,
 } from "../app/steering-dispatcher.ts";
+import type {
+  AgentLinkForwardPort,
+  AgentLinkForwardSendInput,
+  AgentLinkForwardSummary,
+} from "../app/forward-service.ts";
 import type { CallAttributionOptions, EngineForPanel } from "../domain/engine.ts";
 import type { ActorKind } from "../domain/executors-policy.ts";
 import { nowIso } from "../domain/ids.ts";
@@ -35,10 +43,14 @@ import type { SessionAlert } from "./dsh-session-alerts.ts";
 import type { ExternalExecutorRunner } from "./external-executor-runner.ts";
 import type { HostContextLike } from "./host-ctx.ts";
 import type { QuestionRouterController } from "./question-waterfall.ts";
+import type { SqlDatabase } from "../storage/sqlite-engine.ts";
 
 export const DEFAULT_PANEL_API_PREFIX = "/superfish/api";
 export const MAX_JSON_BODY_BYTES = 1024 * 1024;
 export const SAFE_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
+
+/** Re-exported strong types for the host assembly (resolve/send ports live in the app service). */
+export type { AgentLinkForwardPort, AgentLinkForwardSendInput, AgentLinkForwardSummary };
 
 export interface WebServerPeerLike {
   readonly id?: string;
@@ -182,6 +194,13 @@ export interface PanelRouteDeps {
   readonly channelNotifier?: ChannelNotifier;
   readonly questionRouter?: QuestionRouterController;
   readonly steeringDispatcher?: SteeringDispatcher;
+  /**
+   * 会话绑定直传端口（框选转发与新绑定联动）。由宿主总装配注入；路由/服务绝不从请求体读取
+   * 可信身份或能力证据。未注入时保持旧未绑定/指挥模式语义不变。
+   */
+  readonly agentLinkForward?: AgentLinkForwardPort;
+  /** 智能体接入 owner-only 路由端口（`/agent-links/*`）；由宿主总装注入。 */
+  readonly agentLinkRoutes?: import("./routes/agent-link-routes.ts").AgentLinkRoutePorts;
   readonly getWorkspaceRegistry?: () => DshWorkspaceRegistryFullLike | null;
   readonly corpusIngestClient?: CorpusIngestClient;
   readonly backfillScheduler?: CorpusBackfillScheduler;
@@ -191,11 +210,47 @@ export interface PanelRouteDeps {
     readonly sessionUid: string | null;
   }) => void;
   /**
+   * First-run privacy gate ports wired by the host runtime. `readPending` reads the live
+   * settings KV on every call (never a boot snapshot); `allowExplicit` accepts only explicit
+   * user-action triggers, releases the gate, and resumes background services skipped at boot.
+   */
+  readonly firstRunGate?: {
+    readonly readPending: () => boolean;
+    readonly allowExplicit: (
+      trigger: string,
+    ) =>
+      | Promise<{ readonly changed: boolean; readonly pending: false }>
+      | { readonly changed: boolean; readonly pending: false };
+  };
+  /**
+   * Host-owned native directory grants (opaque handle → resolved local root). Injected so
+   * onboarding/memory/project routes reuse the single existing host grant table.
+   */
+  readonly directoryGrants?: {
+    readonly handles: ReadonlyMap<string, string>;
+    readonly grant: (selectedPath: string) => string;
+    readonly revoke?: (name: string) => void;
+    readonly clear?: () => void;
+  };
+  /**
    * v2.6 UI-priority signal: called on every panel HTTP request so the background corpus backfill
    * scheduler can step aside (`backfillScheduler.markPanelActivity()`).
    */
   readonly onPanelActivity?: () => void;
   readonly allowUnauthenticatedLocalOwner?: boolean;
+  /** Gate-Sample unified `/superfish/api/v3` dispatcher: control DB handle and preview data dir. */
+  readonly controlDb?: SqlDatabase;
+  readonly dataDir?: string;
+  /** W24-W2C: memory DB handle for the unified truth projection service (truth_objects lives in memory.sqlite). */
+  readonly memoryDb?: SqlDatabase;
+  /** W24-W2-B: one shared budget reservation ledger (capability gateway + capability governance route). */
+  readonly w24BudgetReservations?: import("../app/capabilities/budget-reservation.ts").BudgetReservationLedger;
+  /** Wave 2 W1-C: host-wired N1 execution bridge ports (ACP adapter). Never sourced from an HTTP body. */
+  readonly n1Execution?: import("../app/orchestration/n1-execution-bridge.ts").N1ExecutionBridgePorts;
+  /** Wave 2 W1-D: host-wired sample-3 production ports (evaluated per /v3 request; never an HTTP body). */
+  readonly sample3Ports?:
+    | import("./adapters/wave2-production-ports.ts").Wave2Sample3Ports
+    | (() => import("./adapters/wave2-production-ports.ts").Wave2Sample3Ports);
 }
 
 export interface RouteContext {
@@ -505,6 +560,111 @@ export function requireOwner(
   return true;
 }
 
+export interface VerifiedOwnerContextRecord {
+  readonly principalId: string;
+  readonly authSource: string;
+}
+
+/**
+ * Module-private brand registry of HTTP requests that passed `rctx.requireOwner()` with a real
+ * non-empty, non-bot `peer.principal.id`. The WeakMap and its writer are never exported.
+ * Keyed by the exact per-request `RouteContext` object reference created once by `createRouteContext`.
+ */
+const VERIFIED_OWNER_CTX = new WeakMap<object, Readonly<VerifiedOwnerContextRecord>>();
+
+/**
+ * R1: true only for a genuine Node HTTP request/response pair. `createRouteContext` is a module
+ * export any in-process caller can invoke; without this check a pure-JS caller could pass literal
+ * `isOwner: true` / `peer` objects and mint itself into `VERIFIED_OWNER_CTX`.
+ *
+ * REV-FIX-A1: `instanceof` alone is only a prototype-label check — `Object.create(IncomingMessage
+ * .prototype)` / `Object.create(ServerResponse.prototype)` (or a Proxy getPrototypeOf trap) passes
+ * it without any real transport. A genuine Node server exchange always carries the same live
+ * net.Socket on both the request and response side, in an open, connected state with a numeric
+ * remote port. Verify those real transport characteristics too.
+ */
+function isRealHttpExchange(req: unknown, res: unknown): boolean {
+  if (!(req instanceof nodeHttp.IncomingMessage) || !(res instanceof nodeHttp.ServerResponse)) return false;
+  const reqSocket = (req as { readonly socket?: unknown }).socket;
+  const resSocket = (res as { readonly socket?: unknown }).socket;
+  if (!(reqSocket instanceof nodeNet.Socket) || resSocket !== reqSocket) return false;
+  if (reqSocket.connecting !== false || reqSocket.readyState !== "open") return false;
+  if (typeof reqSocket.remotePort !== "number") return false;
+  return true;
+}
+
+/**
+ * Read-only check that a RouteContext carries a human-gate brand AND is backed by a real Node
+ * HTTP exchange. Human-gate protected services call this after `rctx.requireOwner()` returns true.
+ */
+export function isVerifiedOwnerHttpContext(rctx: unknown): boolean {
+  if ((typeof rctx !== "object" && typeof rctx !== "function") || rctx === null) return false;
+  const rec = rctx as { readonly req?: unknown; readonly res?: unknown };
+  return isRealHttpExchange(rec.req, rec.res) && VERIFIED_OWNER_CTX.has(rctx as object);
+}
+
+/**
+ * Read-only lookup for proof issuance. Cannot register or mutate entries; returns undefined when
+ * `rctx` is not an object reference registered by a successful `requireOwner()`.
+ */
+export function readVerifiedOwnerContext(rctx: unknown): Readonly<VerifiedOwnerContextRecord> | undefined {
+  if ((typeof rctx !== "object" && typeof rctx !== "function") || rctx === null) return undefined;
+  return VERIFIED_OWNER_CTX.get(rctx as object);
+}
+
+/**
+ * Resolve the authenticated human principal id from a peer that passed the isOwner gate.
+ *
+ * DSH 0.4.0-alpha.1's built-in owner principal has NO `id` field: `PrincipalMap.owner`
+ * in packages/typert/protocol/src/types.ts:455-458 is exactly `{ readonly kind: 'owner' }`
+ * and the real browser owner peer is created as
+ * `new Peer(ctx, { principal: { kind: 'owner' } })` in
+ * packages/client/connection/src/rpc-host.ts:81. For that standard owner principal the
+ * canonical human principal id is the protocol-conventional literal "owner".
+ *
+ * If a caller-supplied string `principal.id` does exist, trim/non-empty/NON_HUMAN_ACTOR_ID_RE
+ * still apply; empty, non-string or bot-like ids fail closed.
+ */
+function verifiedPrincipalIdFromPeer(peer: WebServerPeerLike | undefined, isOwner: boolean): string | null {
+  if (!isOwner || peer === undefined) return null;
+  if (peer.principal?.kind !== "owner") return null;
+  const raw = peer.principal.id;
+  if (raw === undefined) return "owner";
+  if (typeof raw !== "string") return null;
+  const principalId = raw.trim();
+  if (principalId.length === 0 || NON_HUMAN_ACTOR_ID_RE.test(principalId)) return null;
+  return principalId;
+}
+
+const DOMAIN_FORBIDDEN = new Set([
+  "POLICY_DENIED", "HUMAN_GATE_REQUIRED", "HUMAN_GATE_VIOLATION", "ROLE_PERMISSION_DENIED",
+  "OWNER_REQUIRED", "FOLLOWUP_ASSIGNEE_MISMATCH",
+]);
+const DOMAIN_CONFLICT = new Set([
+  "PUBLISHED_REVISION_IMMUTABLE", "DECIDER_IN_USE", "BOT_NAME_CONFLICT", "SESSION_ALREADY_BOUND",
+  "ROLE_SLOT_CONFLICT", "VAULT_DOC_NOT_MISSING", "VAULT_DOC_EXISTS", "VAULT_CONFLICT",
+  "KR_VERSION_CONFLICT", "PROPOSAL_NOT_PENDING", "GOAL_PROPOSAL_STALE", "KR_STATE_CONFLICT",
+  "KR_ACHIEVED_REOPEN_REQUIRED", "KR_DELIVERY_NOT_PENDING", "DELIVERY_NOT_PENDING", "DELIVERY_INVALID",
+  "REMINDER_STALE", "FOLLOWUP_CLOSED", "FOLLOWUP_STATE_CONFLICT", "KR_NOT_NUDGEABLE",
+  "NUDGE_RECIPIENT_UNAVAILABLE", "NO_ASSIGNEE",
+]);
+const PATROL_RATE_LIMITED = new Set(["URGE_COOLDOWN", "URGE_LIMIT"]);
+const KR_UNPROCESSABLE = new Set([
+  "ARTIFACT_AREA_NOT_BOUND", "OUTSIDE_ARTIFACT_AREA", "NOT_A_FILE", "EMPTY_FILE", "TOO_LARGE",
+  "HASH_FAILED", "INVALID_LINK_TARGET", "INVALID_ARTIFACT_PATH", "KR_EVIDENCE_CHANGED",
+  "ARTIFACT_ROOT_NOT_FOUND", "ARTIFACT_ROOT_NOT_DIRECTORY",
+]);
+
+function domainErrorStatus(code: string): number {
+  // The suffix takes precedence even for ARTIFACT_ROOT_NOT_FOUND.
+  if (code.endsWith("NOT_FOUND")) return 404;
+  if (DOMAIN_FORBIDDEN.has(code)) return 403;
+  if (DOMAIN_CONFLICT.has(code)) return 409;
+  if (PATROL_RATE_LIMITED.has(code)) return 429;
+  if (KR_UNPROCESSABLE.has(code)) return 422;
+  return 400;
+}
+
 export async function respondDomain<T>(
   res: ServerResponse,
   outbox: EffectsOutbox,
@@ -513,60 +673,7 @@ export async function respondDomain<T>(
   okStatus: number = 200,
 ): Promise<void> {
   if (!result.ok) {
-    const krUnprocessable = new Set([
-      "ARTIFACT_AREA_NOT_BOUND",
-      "OUTSIDE_ARTIFACT_AREA",
-      "NOT_A_FILE",
-      "EMPTY_FILE",
-      "TOO_LARGE",
-      "HASH_FAILED",
-      "INVALID_LINK_TARGET",
-      "INVALID_ARTIFACT_PATH",
-      "KR_EVIDENCE_CHANGED",
-      "ARTIFACT_ROOT_NOT_FOUND",
-      "ARTIFACT_ROOT_NOT_DIRECTORY",
-    ]);
-    const krConflict = new Set([
-      "KR_VERSION_CONFLICT",
-      "PROPOSAL_NOT_PENDING",
-      "KR_STATE_CONFLICT",
-      "KR_ACHIEVED_REOPEN_REQUIRED",
-      "KR_DELIVERY_NOT_PENDING",
-      "DELIVERY_NOT_PENDING",
-      "DELIVERY_INVALID",
-    ]);
-    const patrolConflict = new Set([
-      "REMINDER_STALE",
-      "FOLLOWUP_CLOSED",
-      "FOLLOWUP_STATE_CONFLICT",
-      "KR_NOT_NUDGEABLE",
-      "NUDGE_RECIPIENT_UNAVAILABLE",
-      "NO_ASSIGNEE",
-    ]);
-    const patrolRateLimited = new Set(["URGE_COOLDOWN", "URGE_LIMIT"]);
-    const codeStatus =
-      result.code.endsWith("NOT_FOUND")
-        ? 404
-        : result.code === "POLICY_DENIED" || result.code === "HUMAN_GATE_REQUIRED" || result.code === "HUMAN_GATE_VIOLATION"
-            || result.code === "ROLE_PERMISSION_DENIED" || result.code === "OWNER_REQUIRED"
-            || result.code === "FOLLOWUP_ASSIGNEE_MISMATCH"
-          ? 403
-          // v2.6: `DECIDER_IN_USE` (a `running` AI task still references the decider) is a state
-          // conflict, exactly like an immutable published revision — 409, never 400.
-          : result.code === "PUBLISHED_REVISION_IMMUTABLE"
-            || result.code === "DECIDER_IN_USE"
-            || result.code === "BOT_NAME_CONFLICT"
-            || result.code === "SESSION_ALREADY_BOUND"
-            || result.code === "ROLE_SLOT_CONFLICT"
-            || result.code === "VAULT_DOC_NOT_MISSING"
-            || krConflict.has(result.code)
-            || patrolConflict.has(result.code)
-            ? 409
-          : patrolRateLimited.has(result.code)
-            ? 429
-          : krUnprocessable.has(result.code)
-            ? 422
-          : 400;
+    const codeStatus = domainErrorStatus(result.code);
     sendJson(res, codeStatus, envelope(startedMs, false, null, { code: result.code, message: result.message }));
     return;
   }
@@ -611,7 +718,7 @@ export function createRouteContext(params: {
     });
   };
 
-  return {
+  const rctx: RouteContext = {
     req,
     res,
     peer,
@@ -630,10 +737,30 @@ export function createRouteContext(params: {
     envelope: makeEnvelope,
     sendJson: sendReply,
     denyOwnerRequired,
-    requireOwner: () => requireOwner(isOwner, denyOwnerRequired),
+    requireOwner: () => {
+      const principalId = verifiedPrincipalIdFromPeer(peer, isOwner);
+      // Fail closed when a supplied peer claims owner without a valid human principal id.
+      if (isOwner && peer !== undefined && principalId === null) {
+        denyOwnerRequired();
+        return false;
+      }
+      const ok = requireOwner(isOwner, denyOwnerRequired);
+      if (!ok) return false;
+      // R1: the human-gate brand is written ONLY for a genuine Node HTTP exchange. A pure-JS
+      // caller building literal objects can still get plain RouteContext semantics but never
+      // the WeakMap brand human-gate services require.
+      if (principalId !== null && isRealHttpExchange(req, res)) {
+        VERIFIED_OWNER_CTX.set(rctx, Object.freeze({
+          principalId,
+          authSource: "http.requireOwner",
+        }));
+      }
+      return true;
+    },
     respondDomain: <T>(result: DomainResult<T>, okStatus = 200) =>
       respondDomain(res, deps.outbox, startedMs, result, okStatus),
     actorFromBody,
     panelAttribution,
   };
+  return rctx;
 }

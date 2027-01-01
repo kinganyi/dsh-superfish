@@ -128,6 +128,39 @@ describe("build identity helpers", () => {
     const dirtyStamp = validStamp({ gitDirty: true, buildId: `${PKG_VERSION}+aaaaaaa+dirty` });
     expect(validateStampMetadata(dirtyStamp, { ...context, gitDirty: true })).toEqual([]);
     expect(validateStampMetadata(dirtyStamp, { ...context, gitDirty: true, requireCleanGit: true }).join(" ")).toMatch(/require-clean-git/);
+
+    // --require-clean-git strict mode also requires live git facts (never an empty issue list
+    // when git is unavailable, HEAD is unknown, status fails, or the worktree is dirty).
+    const strict = { ...context, requireCleanGit: true };
+    expect(validateStampMetadata(validStamp(), strict)).toEqual([]);
+    const noGit = { packageVersion: PKG_VERSION, requireCleanGit: true };
+    expect(validateStampMetadata(validStamp(), noGit).join(" ")).toMatch(/require-clean-git: current git HEAD is required/);
+    expect(validateStampMetadata(validStamp(), noGit).join(" ")).toMatch(/current worktree must be clean/);
+    expect(validateStampMetadata(validStamp(), { ...noGit, gitHead: null, gitDirty: null }).join(" ")).toMatch(/require-clean-git/);
+    // HEAD resolves but `git status` failed (dirty is unknown/null): strict mode must reject.
+    expect(validateStampMetadata(validStamp(), { ...noGit, gitHead: "a".repeat(40), gitDirty: null }).join(" ")).toMatch(/current worktree must be clean \(got gitDirty=null\)/);
+    // Dirty live worktree with a matching dirty stamp: strict mode rejects both the stamp and live facts.
+    const strictDirtyIssues = validateStampMetadata(dirtyStamp, { ...strict, gitDirty: true }).join(" ");
+    expect(strictDirtyIssues).toMatch(/stamp must record gitDirty=false/);
+    expect(strictDirtyIssues).toMatch(/current worktree must be clean \(got gitDirty=true\)/);
+    // Dirty live worktree with a clean stamp: the mismatch and live dirty fact are both reported.
+    const strictMismatchIssues = validateStampMetadata(validStamp(), { ...strict, gitDirty: true }).join(" ");
+    expect(strictMismatchIssues).toMatch(/gitDirty false != current worktree dirty=true/);
+    expect(strictMismatchIssues).toMatch(/current worktree must be clean/);
+    // Unknown/legacy stamp recording "unknown" cannot pass strict mode either.
+    const unknownStamp = validStamp({ gitCommit: "unknown", gitDirty: null, buildId: `${PKG_VERSION}+unknown` });
+    expect(validateStampMetadata(unknownStamp, strict).join(" ")).toMatch(/require-clean-git/);
+    expect(validateStampMetadata(unknownStamp, strict).join(" ")).toMatch(/!= current HEAD/);
+    // Old commit still fails alignment in strict mode, with no spurious clean-git issues.
+    const oldCommitIssues = validateStampMetadata(
+      validStamp({ gitCommit: "b".repeat(40), buildId: `${PKG_VERSION}+bbbbbbb` }),
+      strict,
+    );
+    expect(oldCommitIssues).toHaveLength(1);
+    expect(oldCommitIssues[0]).toMatch(/!= current HEAD/);
+    // Non-strict mode keeps no-git / tarball compatibility (including a status-only failure).
+    expect(validateStampMetadata(validStamp(), { packageVersion: PKG_VERSION })).toEqual([]);
+    expect(validateStampMetadata(validStamp(), { packageVersion: PKG_VERSION, gitHead: "a".repeat(40), gitDirty: null })).toEqual([]);
   });
 
   it("parsePluginBuildInfo degrades legacy/corrupt/missing stamps to unknown without throwing", () => {

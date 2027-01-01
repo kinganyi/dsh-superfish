@@ -16,24 +16,16 @@ import {
 } from "../../domain/companion-self-suggestion.ts";
 import type { CompanionSelfSuggestionService } from "../../app/companion-self-suggestion-service.ts";
 import type { DomainResult } from "../../domain/types.ts";
-import type { RouteContext } from "../route-helpers.ts";
+import { SAFE_ID_RE, type RouteContext } from "../route-helpers.ts";
+import { isPlainRecord, openRequestAbortScope, parsePageInteger } from "./companion-request.ts";
 
 const SELF_SUGGESTION_ROUTE_PREFIX = "/companion/self/suggestions";
 const SELF_SUGGESTION_EXTRACT_ROUTE = `${SELF_SUGGESTION_ROUTE_PREFIX}/extract`;
 const SELF_SUGGESTION_REVIEW_ROUTE = `${SELF_SUGGESTION_ROUTE_PREFIX}/review`;
 const MAX_SELF_SUGGESTION_BODY_BYTES = 4 * 1024;
-const THREAD_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
-const SUGGESTION_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
-const DEDICATED_INTEGER = /^(?:0|[1-9]\d{0,6})$/;
 const MAX_SUGGESTION_LIMIT = 50;
 const EXTRACT_BODY_KEYS = new Set(["threadId"]);
 const REVIEW_BODY_KEYS = new Set(["suggestionId", "decision"]);
-
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
-  const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
-}
 
 function suggestionInvalid(ctx: RouteContext): true {
   ctx.sendJson(400, false, null, {
@@ -56,25 +48,6 @@ function sendSuggestionResult<T>(ctx: RouteContext, result: DomainResult<T>, rev
     message: companionSelfSuggestionErrorMessage(result.code),
   });
   return true;
-}
-
-function attach(target: unknown, event: string, listener: () => void): () => void {
-  if (typeof target !== "object" || target === null) return () => {};
-  const record = target as Record<string, unknown>;
-  if (typeof record.on !== "function") return () => {};
-  try {
-    record.on.call(target, event, listener);
-  } catch {
-    return () => {};
-  }
-  return () => {
-    try {
-      const off = (target as Record<string, unknown>).off;
-      if (typeof off === "function") off.call(target, event, listener);
-    } catch {
-      /* detaching a listener is best effort */
-    }
-  };
 }
 
 export async function tryHandleCompanionSelfSuggestionRoutes(ctx: RouteContext): Promise<boolean> {
@@ -100,9 +73,8 @@ export async function tryHandleCompanionSelfSuggestionRoutes(ctx: RouteContext):
         if (key !== "limit") return suggestionInvalid(ctx);
         if (ctx.sp.getAll(key).length !== 1) return suggestionInvalid(ctx);
         const raw = ctx.sp.get(key) ?? "";
-        if (!DEDICATED_INTEGER.test(raw)) return suggestionInvalid(ctx);
-        const value = Number(raw);
-        if (!Number.isSafeInteger(value) || value < 1 || value > MAX_SUGGESTION_LIMIT) return suggestionInvalid(ctx);
+        const value = parsePageInteger(raw);
+        if (value === null || value < 1 || value > MAX_SUGGESTION_LIMIT) return suggestionInvalid(ctx);
         limit = value;
       }
       return sendSuggestionResult(ctx, service.listSuggestions(limit === undefined ? {} : { limit }));
@@ -118,25 +90,15 @@ export async function tryHandleCompanionSelfSuggestionRoutes(ctx: RouteContext):
         if (!EXTRACT_BODY_KEYS.has(key)) return suggestionInvalid(ctx);
       }
       const threadId = parsed.body.threadId;
-      if (typeof threadId !== "string" || !THREAD_ID_RE.test(threadId)) return suggestionInvalid(ctx);
+      if (typeof threadId !== "string" || !SAFE_ID_RE.test(threadId)) return suggestionInvalid(ctx);
 
-      const controller = new AbortController();
-      if (res.destroyed || (res as { readonly writableEnded?: boolean }).writableEnded === true) {
-        controller.abort();
-      }
-      const onAborted = () => controller.abort();
-      const onClose = () => {
-        if ((res as { readonly writableEnded?: boolean }).writableEnded !== true) controller.abort();
-      };
-      const detachReq = attach(ctx.req, "aborted", onAborted);
-      const detachRes = attach(res, "close", onClose);
+      const { signal, cleanup } = openRequestAbortScope(ctx.req, res);
       try {
-        const result = await service.extract(threadId, { signal: controller.signal });
-        if (controller.signal.aborted || res.destroyed) return true;
+        const result = await service.extract(threadId, { signal });
+        if (signal.aborted || res.destroyed) return true;
         return sendSuggestionResult(ctx, result);
       } finally {
-        detachReq();
-        detachRes();
+        cleanup();
       }
     }
 
@@ -149,7 +111,7 @@ export async function tryHandleCompanionSelfSuggestionRoutes(ctx: RouteContext):
       }
       const suggestionId = parsed.body.suggestionId;
       const decision = parsed.body.decision;
-      if (typeof suggestionId !== "string" || !SUGGESTION_ID_RE.test(suggestionId)) return suggestionInvalid(ctx);
+      if (typeof suggestionId !== "string" || !SAFE_ID_RE.test(suggestionId)) return suggestionInvalid(ctx);
       if (decision !== "accept" && decision !== "dismiss") return suggestionInvalid(ctx);
       return sendSuggestionResult(ctx, service.review(suggestionId, decision), true);
     }

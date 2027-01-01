@@ -108,10 +108,11 @@ try {
     await save({ kind: "workspace", title: "项目文档源文件", location: "D:\\Example\\documents", environment: "本机" });
     await link(sources.find(s => s.kind === "memory"), "用于核对测试服务器地址与端口规范。");
     await link(sources.find(s => s.kind === "project"), "引用项目目标，更新后在这里核对。");
-    const doc = sources.find(s => s.kind === "vault" && s.location.endsWith("回归清单.md"));
-    const entry = await link(doc, "项目文档发布前逐项核对。");
-    await save({ kind: "document", title: "试读版验收清单", location: doc.location,
-      note: "发布前请核对页面标注、深色模式体验与离线数据。", ref: { kind: doc.kind, id: doc.id } }, { id: entry.id, version: 1 });
+    // A personal vault row is not a project reference until the owner links it.
+    const checklist = { kind: "document", title: "回归清单", location: "项目文档/回归清单.md" };
+    const entry = await save({ ...checklist, note: "项目文档发布前逐项核对。" });
+    await save({ ...checklist, title: "试读版验收清单", note: "发布前请核对页面标注、深色模式体验与离线数据。" },
+      { id: entry.id, version: 1 });
     // O-01 browser fixture: a legacy ordinary resource saved before 2922e2a (shared=false).
     const legacy = await save({ kind: "machine", title: "历史单独授权资料", location: "legacy.example.invalid", environment: "测试",
       note: "仅用于核对历史未共享普通资料的显示与恢复。" });

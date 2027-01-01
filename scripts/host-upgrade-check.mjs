@@ -9,6 +9,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isMainModule, parseCliArgs } from "./lib/cli.mjs";
 import { resolveDshSourceRoot } from "./toolchain.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -294,15 +295,28 @@ function runSelfTest(contract, root) {
 }
 
 // CLI entry
-const isMain = process.argv[1] && fileURLToPath(import.meta.url).toLowerCase() === process.argv[1].toLowerCase();
-if (isMain) {
-  const args = process.argv.slice(2);
-  const rootFlagIdx = args.indexOf("--root");
-  const explicitRoot = rootFlagIdx >= 0 ? args[rootFlagIdx + 1] : undefined;
+const CLI_SPEC = {
+  root: { type: "string" },
+  "self-test": { type: "boolean" },
+  json: { type: "boolean" },
+};
+
+if (isMainModule(import.meta.url)) {
+  const parsed = parseCliArgs(process.argv.slice(2), CLI_SPEC);
+  if (!parsed.ok) {
+    console.error(`host-upgrade-check: ${parsed.error.message}`);
+    process.exit(1);
+  }
+  const explicitRoot = parsed.values.root;
   const resolved = resolveDshSourceRoot(explicitRoot);
   const contract = loadContract();
 
-  if (args.includes("--self-test")) {
+  if (typeof explicitRoot === "string" && !resolved) {
+    console.error(`host-upgrade-check: --root path not found: ${explicitRoot}`);
+    process.exit(1);
+  }
+
+  if (parsed.values["self-test"]) {
     if (!resolved) {
       console.error("host-upgrade-check --self-test: DSH source root not found");
       process.exit(1);
@@ -314,7 +328,7 @@ if (isMain) {
   const results = contract.entries.map((e) => evaluate(e, read));
   const decision = decide(results);
 
-  if (args.includes("--json")) {
+  if (parsed.values.json) {
     console.log(JSON.stringify({ root: resolved, hostChecked: contract.hostChecked, results, decision }, null, 2));
   } else {
     console.log(`[host-upgrade-check] target=${contract.hostChecked} root=${resolved ? `${resolved.root} (${resolved.how})` : "NOT FOUND"}`);

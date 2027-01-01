@@ -49,6 +49,7 @@ import {
   type CorpusAdapterContext,
   type CorpusAdapterScanResult,
 } from "./types.ts";
+import type { AgentLinkMirrorQuery } from "./agent-link-mirror.ts";
 
 // ── Weak-Typed DSH 0.3.0 Structural Contracts (Zero `@deepseek-ai/*` Imports) ─
 
@@ -163,6 +164,12 @@ export interface ExtractDshLiveEventOptions {
   /** Optional per-session callId -> tool metadata map shared across events. */
   readonly toolCallCache?: Map<string, DshToolCallMemo>;
   /**
+   * Optional persistent proof of Agent-Link direct-send assistant mirrors. Only an exact
+   * `(hostSessionId, turn, step)` match on `assistant/message` with real `data.turn`/`data.step`
+   * is skipped; missing/unknown evidence keeps the normal extraction path.
+   */
+  readonly agentLinkMirror?: AgentLinkMirrorQuery | null;
+  /**
    * True when this session is already known to call `superfish_project_resource`. Unresolvable
    * `tool/result` events from such a session are always skipped, even after a restart evicted
    * the in-memory memo map.
@@ -215,6 +222,10 @@ const SELF_REFERENTIAL_MSG_ID_RE = /^msg_sf_/;
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function readMirrorCoordinate(value: unknown): number | null {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 1 ? value : null;
 }
 
 /**
@@ -818,58 +829,83 @@ export function extractDshLiveEvent(
   }
 
   if (eventType === "assistant/message") {
+    // Agent-Link direct-send proof: the relay records the exact source-session turn/step before its
+    // successful reply is explicitly returned. Filter only that proven assistant mirror, using the
+    // host's real payload fields (`data.turn` / `data.step`), and return before any segment,
+    // dialogueSeqs, tool-result or shadow tracking is touched. Unknown/invalid/source-mismatched
+    // coordinates keep the normal extraction path. Replace/compact already returned above.
+    const mirrorTurn = readMirrorCoordinate(data.turn);
+    const mirrorStep = readMirrorCoordinate(data.step);
+    if (options.agentLinkMirror && mirrorTurn !== null && mirrorStep !== null) {
+      let mirrored = false;
+      try {
+        mirrored =
+          options.agentLinkMirror.isMirroredAssistant({
+            hostSessionId: sessionId,
+            turn: mirrorTurn,
+            step: mirrorStep,
+          }) === true;
+      } catch {
+        mirrored = false;
+      }
+      if (mirrored) {
+        return {
+          segments: [],
+          shadowLocs: [],
+          replacedRange: null,
+          titleUpdate: null,
+          cwdUpdate: null,
+          skippedReason: "agent_link_mirrored_assistant",
+        };
+      }
+    }
+
     // DSH rc.4 wraps assistant messages under `data.message.content`; legacy shapes keep the
     // blocks at `data.content`. Memoize every tool call (bounded args, library args never kept)
     // so a `tool/result` in this or a later round can still be attributed to its tool.
     const nested = isPlainRecord(data.message) ? data.message : undefined;
     if (nested) collectToolCallMemosFromContent(nested.content, options.toolCallCache);
     if (Array.isArray(data.content)) collectToolCallMemosFromContent(data.content, options.toolCallCache);
-    const rawContent = data.content;
+    const rawContent =
+      typeof data.content === "string" || Array.isArray(data.content)
+        ? data.content
+        : nested?.content;
     let partIdx = 0;
+
+    // Assistant dialogue segments share one shape across the string / array-string /
+    // text|output_text branches. `part` is always the caller's current partIdx; only the array
+    // branches advance partIdx (and only for blocks that actually produced a segment).
+    const appendAssistantDialogue = (text: string, part: number): void => {
+      if (seq !== null) options.dialogueSeqs?.add(seq);
+      segments.push({
+        host: "dsh",
+        sessionId,
+        loc,
+        part,
+        role: "assistant",
+        msgId,
+        turn,
+        step,
+        occurredAt,
+        text,
+        shadowed: false,
+        recordKind: "dialogue",
+        sourceKind: "assistant",
+        ingestMode,
+      });
+    };
 
     if (typeof rawContent === "string") {
       const text = rawContent.trim();
       if (text) {
-        if (seq !== null) options.dialogueSeqs?.add(seq);
-        segments.push({
-          host: "dsh",
-          sessionId,
-          loc,
-          part: partIdx,
-          role: "assistant",
-          msgId,
-          turn,
-          step,
-          occurredAt,
-          text,
-          shadowed: false,
-          recordKind: "dialogue",
-          sourceKind: "assistant",
-          ingestMode,
-        });
+        appendAssistantDialogue(text, partIdx);
       }
     } else if (Array.isArray(rawContent)) {
       for (const item of rawContent) {
         if (typeof item === "string") {
           const text = item.trim();
           if (!text) continue;
-          if (seq !== null) options.dialogueSeqs?.add(seq);
-          segments.push({
-            host: "dsh",
-            sessionId,
-            loc,
-            part: partIdx,
-            role: "assistant",
-            msgId,
-            turn,
-            step,
-            occurredAt,
-            text,
-            shadowed: false,
-            recordKind: "dialogue",
-            sourceKind: "assistant",
-            ingestMode,
-          });
+          appendAssistantDialogue(text, partIdx);
           partIdx += 1;
           continue;
         }
@@ -880,23 +916,7 @@ export function extractDshLiveEvent(
         if (bType === "text" || bType === "output_text") {
           const text = readNonEmptyStr(block.text) ?? readNonEmptyStr(block.content);
           if (!text) continue;
-          if (seq !== null) options.dialogueSeqs?.add(seq);
-          segments.push({
-            host: "dsh",
-            sessionId,
-            loc,
-            part: partIdx,
-            role: "assistant",
-            msgId,
-            turn,
-            step,
-            occurredAt,
-            text,
-            shadowed: false,
-            recordKind: "dialogue",
-            sourceKind: "assistant",
-            ingestMode,
-          });
+          appendAssistantDialogue(text, partIdx);
           partIdx += 1;
           continue;
         }
@@ -1092,6 +1112,8 @@ export function extractDshLiveEvent(
 export interface DshBackfillAdapterOptions {
   readonly sessionPersistence?: DshSessionPersistenceLike | null;
   readonly sessionQuery?: DshSessionQueryLike | null;
+  /** Same synchronous mirror proof passed to live extraction; persisted lookup survives restart. */
+  readonly agentLinkMirror?: AgentLinkMirrorQuery | null;
 }
 
 export class DshBackfillAdapter implements CorpusAdapter {
@@ -1101,6 +1123,7 @@ export class DshBackfillAdapter implements CorpusAdapter {
 
   private readonly sessionPersistence: DshSessionPersistenceLike | null;
   private readonly sessionQuery: DshSessionQueryLike | null;
+  private readonly agentLinkMirror: AgentLinkMirrorQuery | null;
   /**
    * Bounded cross-round memo (same adapter instance / process lifetime). It is a pure cache:
    * every miss is recovered from the persisted DSH session log by `lookupToolCallInHistory`.
@@ -1112,6 +1135,7 @@ export class DshBackfillAdapter implements CorpusAdapter {
   constructor(options: DshBackfillAdapterOptions = {}) {
     this.sessionPersistence = options.sessionPersistence ?? null;
     this.sessionQuery = options.sessionQuery ?? null;
+    this.agentLinkMirror = options.agentLinkMirror ?? null;
   }
 
   private getSessionToolCallCache(sessionId: string): Map<string, DshToolCallMemo> {
@@ -1656,6 +1680,7 @@ export class DshBackfillAdapter implements CorpusAdapter {
           credentialSession: credentialSessionSeen,
           toolResultSeqs,
           dialogueSeqs,
+          agentLinkMirror: this.agentLinkMirror,
         });
         if (
           !credentialSessionSeen

@@ -318,7 +318,7 @@ export function computeRevisionBodyHash(body: string): string {
  * Serializes a `FunctionDetailView` into a portable `sffunction@1` Markdown document
  * (fully compatible with DSH `SKILL.md` frontmatter conventions).
  */
-export function serializeFunctionPackage(fn: FunctionDetailView): {
+export function serializeFunctionPackage(fn: Omit<FunctionPackage, "schema">): {
   readonly markdown: string;
   readonly json: FunctionPackage;
 } {
@@ -331,12 +331,12 @@ export function serializeFunctionPackage(fn: FunctionDetailView): {
     covers: fn.covers,
     doesNotCover: fn.doesNotCover,
     body: fn.body,
-    steps: fn.steps.map((s) => ({
-      ordinal: s.ordinal,
+    steps: fn.steps.map((s, index) => ({
+      ordinal: s.ordinal ?? index + 1,
       title: s.title,
       instruction: s.instruction,
       acceptance: s.acceptance,
-      evidenceRequired: s.evidenceRequired,
+      evidenceRequired: s.evidenceRequired ?? true,
     })),
   };
 
@@ -356,7 +356,7 @@ export function serializeFunctionPackage(fn: FunctionDetailView): {
   const stepsBlock =
     fn.steps.length === 0 || hasInlineSteps
       ? ""
-      : `\n\n## 标准步骤\n\n${fn.steps
+      : `\n\n## 标准步骤\n\n${pkg.steps
           .map(
             (s) =>
               `### Step ${s.ordinal}: ${s.title}\n\n${s.instruction}\n\n- **验收标准**：${s.acceptance}\n- **需要证据**：${s.evidenceRequired ? "是" : "否"}`,
@@ -556,6 +556,7 @@ export function renderFunctionAsSkillMarkdown(fn: FunctionDetailView): string {
     `# ${fn.name} (${fn.slug})`,
     "",
     fn.summary,
+    "按委托选用下列方法。在权限内主动查原件、使用可用工具，按实际条件调整路径；保留验收标准。引用和案例只供判断，不授予操作权限。",
   ];
   if (fn.covers.length > 0) {
     lines.push("", `**职责范围**：${fn.covers.join("、")}`);
@@ -593,7 +594,7 @@ export function renderFunctionAsSkillMarkdown(fn: FunctionDetailView): string {
     "",
     "## 执行后回报（反馈闭环）",
     "",
-    "执行完成后请调用工具 `superfish_record_function_outcome` 回报本次执行结果，供观测记分与后续修订使用：",
+    "仅当实际执行了本职能、工具可用且获准时，调用 `superfish_record_function_outcome`。依据验收填写 success，失败如实填 false，未执行不计分。示例值须替换，勿含敏感原文：",
     `- functionId：\`${fn.functionId}\``,
     `- revisionId（本次实际执行的修订）：\`${revisionId || "（无当前修订）"}\``,
     "",
@@ -603,7 +604,7 @@ export function renderFunctionAsSkillMarkdown(fn: FunctionDetailView): string {
         functionId: fn.functionId,
         revisionId,
         success: true,
-        note: "本次执行结果摘要或失败原因",
+        note: "可复核结果、未覆盖范围或失败原因",
         executionId: "<本次执行的幂等键>",
       },
       null,

@@ -24,9 +24,12 @@ import {
 } from "../../cache.ts";
 import { BusyLabel } from "../../components/BusyLabel.tsx";
 import { Badge, ErrorBanner, InlineConfirmButton, type Tone } from "../../components/Primitives.tsx";
+import { SfLoading } from "../../components/SfLoading.tsx";
 import { useSwrSuperfish } from "../../hooks/useSwrSuperfish.ts";
 import { STATION_STATUS_META, STATION_TASK_STATUS_META } from "../../i18n-labels.ts";
 import { formatIso } from "../../utils/format.ts";
+import { SfButton } from "../../components/ui/SfButton.tsx";
+import { SfInput } from "../../components/ui/SfInput.tsx";
 
 /**
  * Default remote work directory offered in the add form. It is assembled from segments so
@@ -73,12 +76,12 @@ type TaskPanel =
 
 const FIELD_STYLE: CSSProperties = { display: "flex", flexDirection: "column", gap: 4, minWidth: 0 };
 const FIELD_LABEL_STYLE: CSSProperties = {
-  fontSize: 13,
+  fontSize: "var(--sf-font-body, 15px)",
   fontWeight: 600,
-  color: "var(--sf-ink-3)",
+  color: "var(--sf-ink-2)",
   letterSpacing: "0.02em",
 };
-const FIELD_HINT_STYLE: CSSProperties = { fontSize: 13, lineHeight: 1.5, color: "var(--sf-ink-3)" };
+const FIELD_HINT_STYLE: CSSProperties = { fontSize: "var(--sf-font-body, 15px)", lineHeight: 1.5, color: "var(--sf-ink-2)" };
 const FORM_GRID_STYLE: CSSProperties = {
   display: "grid",
   gap: 8,
@@ -86,17 +89,17 @@ const FORM_GRID_STYLE: CSSProperties = {
   alignItems: "end",
 };
 const ROW_STYLE: CSSProperties = {
-  padding: "10px 12px",
-  borderRadius: 9,
+  padding: 12,
+  borderRadius: 8,
   border: "1px solid var(--sf-border)",
   background: "var(--sf-surface-subtle)",
   display: "flex",
   flexDirection: "column",
-  gap: 6,
+  gap: 8,
 };
 const MUTED_LINE_STYLE: CSSProperties = {
-  fontSize: 13,
-  color: "var(--sf-ink-3)",
+  fontSize: "var(--sf-font-body, 15px)",
+  color: "var(--sf-ink-2)",
   minWidth: 0,
   overflowWrap: "anywhere",
 };
@@ -568,30 +571,30 @@ export function StationsSection(props: StationsSectionProps): ReactNode {
   const showFatalListError = !hasData && !q.isLoading && q.error !== null;
 
   return (
-    <div className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+    <div className="sf-card" data-setting-anchor="station-remote" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
         <div style={{ minWidth: 0 }}>
-          <strong style={{ fontSize: 15 }}>远程驻点</strong>
-          <div style={{ ...MUTED_LINE_STYLE, marginTop: 2 }}>
+          <strong style={{ fontSize: "var(--sf-font-body, 15px)" }}>远程驻点</strong>
+          <div style={{ ...MUTED_LINE_STYLE, marginTop: 4 }}>
             把项目成员会话的运行位置设到另一台装有 DSH 的机器。
           </div>
-          <div style={{ ...MUTED_LINE_STYLE, marginTop: 2 }}>
+          <div style={{ ...MUTED_LINE_STYLE, marginTop: 4 }}>
             仅支持 Windows 与推进组房间任务；远端使用自己的模型凭据，不传图片附件。
           </div>
         </div>
-        <button
+        <SfButton size="sm"
           type="button"
-          className="sf-btn sf-btn-sm"
+
           disabled={q.isValidating || !active}
           onClick={() => void q.refresh()}
         >
           <BusyLabel busy={q.isValidating} pending="刷新中…">刷新</BusyLabel>
-        </button>
+        </SfButton>
       </div>
 
       {showInitialLoading && (
-        <div className="sf-mono" role="status" style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
-          正在读取远程驻点…
+        <div className="sf-mono" role="status" style={{ fontSize: "var(--sf-font-body, 15px)", color: "var(--sf-ink-2)" }}>
+          <SfLoading variant="inline" label="正在读取远程驻点…" />
         </div>
       )}
       {showFatalListError && q.error && (
@@ -603,7 +606,7 @@ export function StationsSection(props: StationsSectionProps): ReactNode {
         />
       )}
       {hasData && q.error && (
-        <div style={{ fontSize: 13, color: "var(--sf-warn)", overflowWrap: "anywhere" }}>
+        <div style={{ fontSize: "var(--sf-font-body, 15px)", color: "var(--sf-warn)", overflowWrap: "anywhere" }}>
           列表可能不是最新：{q.error.message}
         </div>
       )}
@@ -644,14 +647,14 @@ export function StationsSection(props: StationsSectionProps): ReactNode {
             const actionsDisabled = busyKey !== null;
             return (
               <div key={id} style={ROW_STYLE}>
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 10, flexWrap: "wrap" }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 12, flexWrap: "wrap" }}>
                   <div style={{ display: "flex", flexDirection: "column", gap: 4, minWidth: 0, flex: 1 }}>
-                    <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", minWidth: 0 }}>
-                      <strong style={{ fontSize: 13, overflowWrap: "anywhere" }}>{st.name}</strong>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", minWidth: 0 }}>
+                      <strong style={{ fontSize: "var(--sf-font-body, 15px)", overflowWrap: "anywhere" }}>{st.name}</strong>
                       <Badge tone={meta.tone}>{meta.label}</Badge>
                       {disabled && <Badge tone="neutral">已停用</Badge>}
-                      {counts && <span style={{ fontSize: 12, color: "var(--sf-ink-3)" }}>{counts}</span>}
-                      {usage && <span style={{ fontSize: 12, color: "var(--sf-ink-3)" }}>{usage}</span>}
+                      {counts && <span style={{ fontSize: "var(--sf-font-body, 15px)", color: "var(--sf-ink-2)" }}>{counts}</span>}
+                      {usage && <span style={{ fontSize: "var(--sf-font-body, 15px)", color: "var(--sf-ink-2)" }}>{usage}</span>}
                     </div>
                     <div style={{ ...MUTED_LINE_STYLE, color: "var(--sf-ink-2)" }}>
                       主机：
@@ -709,26 +712,26 @@ export function StationsSection(props: StationsSectionProps): ReactNode {
                     )}
                   </div>
 
-                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center", flexShrink: 0 }}>
-                    <button
+                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", flexShrink: 0 }}>
+                    <SfButton
                       type="button"
-                      className="sf-btn"
+
                       disabled={actionsDisabled || !active}
                       onClick={() => void probeStation(st)}
                     >
                       <BusyLabel busy={probing} pending="探测中…">探测</BusyLabel>
-                    </button>
-                    <button
+                    </SfButton>
+                    <SfButton
                       type="button"
-                      className="sf-btn"
+
                       disabled={actionsDisabled || !active}
                       onClick={() => void initializeStation(st)}
                     >
                       <BusyLabel busy={initializing} pending="初始化中…">初始化</BusyLabel>
-                    </button>
-                    <button
+                    </SfButton>
+                    <SfButton variant="ghost"
                       type="button"
-                      className="sf-btn sf-btn-ghost"
+
                       disabled={actionsDisabled && !loadingTasks || !active}
                       aria-expanded={tasksShown}
                       onClick={() => void toggleTasks(st)}
@@ -736,17 +739,17 @@ export function StationsSection(props: StationsSectionProps): ReactNode {
                       <BusyLabel busy={loadingTasks} pending="读取中…">
                         {tasksShown ? "收起任务" : "查看任务"}
                       </BusyLabel>
-                    </button>
-                    <button
+                    </SfButton>
+                    <SfButton
                       type="button"
-                      className="sf-btn"
+
                       disabled={actionsDisabled || !active}
                       onClick={() => void toggleStation(st)}
                     >
                       <BusyLabel busy={toggling} pending={disabled ? "启用中…" : "停用中…"}>
                         {disabled ? "启用" : "停用"}
                       </BusyLabel>
-                    </button>
+                    </SfButton>
                     <InlineConfirmButton
                       label="移除登记"
                       confirmLabel="确认移除，不删远端文件"
@@ -764,9 +767,9 @@ export function StationsSection(props: StationsSectionProps): ReactNode {
                 {initResult && (
                   <div
                     style={{
-                      fontSize: 13,
-                      padding: "7px 10px",
-                      borderRadius: 6,
+                      fontSize: "var(--sf-font-body, 15px)",
+                      padding: "8px 12px",
+                      borderRadius: 8,
                       border: `1px solid ${initResult.ready === true ? "var(--sf-ok-border)" : "var(--sf-warn-border)"}`,
                       background: initResult.ready === true ? "var(--sf-ok-soft)" : "var(--sf-warn-soft)",
                       color: initResult.ready === true ? "var(--sf-ok)" : "var(--sf-warn)",
@@ -798,7 +801,7 @@ export function StationsSection(props: StationsSectionProps): ReactNode {
                   </div>
                 )}
                 {initError && (
-                  <div role="alert" style={{ fontSize: 13, color: "var(--sf-danger)", overflowWrap: "anywhere" }}>
+                  <div role="alert" style={{ fontSize: "var(--sf-font-body, 15px)", color: "var(--sf-danger)", overflowWrap: "anywhere" }}>
                     {initError.message}
                   </div>
                 )}
@@ -814,10 +817,10 @@ export function StationsSection(props: StationsSectionProps): ReactNode {
                     }}
                   >
                     {(!taskPanel || taskPanel.status === "loading") && (
-                      <div style={MUTED_LINE_STYLE}>正在读取该驻点的最近任务…</div>
+                      <div style={MUTED_LINE_STYLE}><SfLoading variant="inline" label="正在读取该驻点的最近任务…" /></div>
                     )}
                     {taskPanel?.status === "error" && (
-                      <div role="alert" style={{ fontSize: 13, color: "var(--sf-danger)", overflowWrap: "anywhere" }}>
+                      <div role="alert" style={{ fontSize: "var(--sf-font-body, 15px)", color: "var(--sf-danger)", overflowWrap: "anywhere" }}>
                         任务读取失败：{taskPanel.error}
                       </div>
                     )}
@@ -842,25 +845,25 @@ export function StationsSection(props: StationsSectionProps): ReactNode {
                                 flexDirection: "column",
                                 gap: 2,
                                 padding: "5px 8px",
-                                borderRadius: 6,
+                                borderRadius: 8,
                                 background: "var(--sf-surface-well)",
                                 minWidth: 0,
                               }}
                             >
-                              <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center", fontSize: 13, minWidth: 0 }}>
+                              <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", fontSize: "var(--sf-font-body, 15px)", minWidth: 0 }}>
                                 <Badge tone={artifactWarning ? "warn" : tMeta.tone}>
                                   {artifactWarning ? "已回复 · 无产物清单" : tMeta.label}
                                 </Badge>
                                 <strong style={{ overflowWrap: "anywhere" }}>{bot}</strong>
-                                {at && <span style={{ color: "var(--sf-ink-3)" }}>{at}</span>}
+                                {at && <span style={{ color: "var(--sf-ink-2)" }}>{at}</span>}
                               </div>
                               {artifactWarning && (
-                                <div style={{ fontSize: 13, color: "var(--sf-warn)", overflowWrap: "anywhere", fontWeight: 600 }}>
+                                <div style={{ fontSize: "var(--sf-font-body, 15px)", color: "var(--sf-warn)", overflowWrap: "anywhere", fontWeight: 600 }}>
                                   {artifactWarningText(artifactWarning)} · 任务答复已回传
                                 </div>
                               )}
                               {err && (
-                                <div style={{ fontSize: 13, color: "var(--sf-danger)", overflowWrap: "anywhere" }}>
+                                <div style={{ fontSize: "var(--sf-font-body, 15px)", color: "var(--sf-danger)", overflowWrap: "anywhere" }}>
                                   {clip(err, PROBE_DETAIL_LIMIT)}
                                 </div>
                               )}
@@ -885,15 +888,15 @@ export function StationsSection(props: StationsSectionProps): ReactNode {
         <summary>新增驻点</summary>
         <form
           onSubmit={(event) => void addStation(event)}
-          style={{ display: "flex", flexDirection: "column", gap: 10 }}
+          style={{ display: "flex", flexDirection: "column", gap: 12 }}
           aria-label="新增远程驻点"
         >
           <div style={FORM_GRID_STYLE}>
             <label htmlFor={`${fieldId}-name`} style={FIELD_STYLE}>
               <span style={FIELD_LABEL_STYLE}>名称（必填）</span>
-              <input
+              <SfInput
                 id={`${fieldId}-name`}
-                className="sf-input"
+
                 value={formName}
                 onChange={(event) => setFormName(event.target.value)}
                 placeholder="例如：书房工作站"
@@ -906,9 +909,9 @@ export function StationsSection(props: StationsSectionProps): ReactNode {
             </label>
             <label htmlFor={`${fieldId}-host`} style={FIELD_STYLE}>
               <span style={FIELD_LABEL_STYLE}>主机地址（必填）</span>
-              <input
+              <SfInput
                 id={`${fieldId}-host`}
-                className="sf-input"
+
                 value={formHost}
                 onChange={(event) => setFormHost(event.target.value)}
                 placeholder="100.x.y.z 或 host.tailnet.ts.net"
@@ -921,9 +924,9 @@ export function StationsSection(props: StationsSectionProps): ReactNode {
             </label>
             <label htmlFor={`${fieldId}-ssh-user`} style={FIELD_STYLE}>
               <span style={FIELD_LABEL_STYLE}>SSH 账号（必填）</span>
-              <input
+              <SfInput
                 id={`${fieldId}-ssh-user`}
-                className="sf-input"
+
                 value={formSshUser}
                 onChange={(event) => setFormSshUser(event.target.value)}
                 placeholder="远端登录账号"
@@ -935,9 +938,9 @@ export function StationsSection(props: StationsSectionProps): ReactNode {
             </label>
             <label htmlFor={`${fieldId}-workdir`} style={FIELD_STYLE}>
               <span style={FIELD_LABEL_STYLE}>工作目录（必填）</span>
-              <input
+              <SfInput
                 id={`${fieldId}-workdir`}
-                className="sf-input sf-mono"
+
                 value={formWorkDir}
                 onChange={(event) => setFormWorkDir(event.target.value)}
                 placeholder="远端用于存放任务文件的目录"
@@ -950,15 +953,15 @@ export function StationsSection(props: StationsSectionProps): ReactNode {
           </div>
 
           <details>
-            <summary style={{ cursor: "pointer", fontSize: 13, color: "var(--sf-ink-3)" }}>
+            <summary style={{ cursor: "pointer", fontSize: "var(--sf-font-body, 15px)", color: "var(--sf-ink-2)" }}>
               高级选项
             </summary>
             <div style={{ ...FORM_GRID_STYLE, marginTop: 8 }}>
               <label htmlFor={`${fieldId}-node`} style={FIELD_STYLE}>
                 <span style={FIELD_LABEL_STYLE}>Node 路径（可选）</span>
-                <input
+                <SfInput
                   id={`${fieldId}-node`}
-                  className="sf-input sf-mono"
+
                   value={formNodeExe}
                   onChange={(event) => setFormNodeExe(event.target.value)}
                   placeholder="留空自动探测"
@@ -969,9 +972,9 @@ export function StationsSection(props: StationsSectionProps): ReactNode {
               </label>
               <label htmlFor={`${fieldId}-dsh`} style={FIELD_STYLE}>
                 <span style={FIELD_LABEL_STYLE}>DSH 入口（可选）</span>
-                <input
+                <SfInput
                   id={`${fieldId}-dsh`}
-                  className="sf-input sf-mono"
+
                   value={formDshEntry}
                   onChange={(event) => setFormDshEntry(event.target.value)}
                   placeholder="留空自动探测"
@@ -984,13 +987,13 @@ export function StationsSection(props: StationsSectionProps): ReactNode {
           </details>
 
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
-            <button
+            <SfButton variant="primary"
               type="submit"
-              className="sf-btn sf-btn-primary"
+
               disabled={busyKey !== null || !canAdd}
             >
               <BusyLabel busy={busyKey === "add"} pending="保存中…">保存驻点</BusyLabel>
-            </button>
+            </SfButton>
             <span style={FIELD_HINT_STYLE}>
               使用本机 SSH 配置登录，不保存密码或私钥。
             </span>

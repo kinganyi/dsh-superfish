@@ -3,7 +3,7 @@
  * 「工具能力」页「对话工具循环（实验）」配置区 (jsdom): mounts the real section/CapabilityCenter
  * and fakes only globalThis.fetch so the real client, URLs and JSON bodies are exercised.
  */
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { createElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
@@ -111,6 +111,68 @@ function toolLoopGets(): CapturedRequest[] {
   return env.calls.filter((call) => call.method === "GET" && new URL(call.url, "http://x").pathname === TOOL_LOOP_PATH);
 }
 
+// Formal mount chain: CapabilityCenter (non-embedded) renders inside SfDialog "工具能力" and passes
+// onNotice to CompanionToolLoopConfigSection (CapabilityCenter.tsx:717-718); SfDialog supplies the
+// inner FeedbackLayer inside the dialog DOM (SfDialog.tsx:539).
+async function renderCenter(): Promise<{ dialog: HTMLElement; section: HTMLElement }> {
+  render(createElement(CapabilityCenter, { onClose: () => {} }));
+  const dialog = await screen.findByRole("dialog", { name: "工具能力" });
+  const section = await within(dialog).findByTestId("tool-loop-config-section");
+  return { dialog, section };
+}
+
+function blockedAncestor(node: HTMLElement): string | null {
+  for (let cur: Element | null = node; cur && cur !== document.documentElement; cur = cur.parentElement) {
+    if (cur.hasAttribute("inert")) return `[inert] on <${cur.tagName.toLowerCase()}>`;
+    if (cur.getAttribute("aria-hidden") === "true") return `[aria-hidden=true] on <${cur.tagName.toLowerCase()}>`;
+    if (cur.hasAttribute("hidden")) return `[hidden] on <${cur.tagName.toLowerCase()}>`;
+    if (cur instanceof HTMLElement && (cur.style.display === "none" || cur.style.visibility === "hidden")) {
+      return `inline hidden style on <${cur.tagName.toLowerCase()}>`;
+    }
+  }
+  return null;
+}
+
+function feedbackCards(): HTMLElement[] {
+  return Array.from(document.querySelectorAll<HTMLElement>(".sf-feedback-stack .sf-feedback"));
+}
+
+async function findFloatingCard(text: string, tone: "ok" | "danger"): Promise<HTMLElement> {
+  let found: HTMLElement | undefined;
+  await waitFor(() => {
+    found = feedbackCards().find((card) =>
+      card.getAttribute("data-tone") === tone && (card.textContent ?? "").includes(text));
+    expect(found, `floating ${tone} feedback card containing「${text}」`).toBeTruthy();
+  });
+  expect(blockedAncestor(found!)).toBeNull();
+  return found!;
+}
+
+function assertDialogCardReachable(dialog: HTMLElement, card: HTMLElement): void {
+  expect(document.body.getAttribute("data-sf-modal-open")).toBe("true");
+  const portalRoot = card.closest("[data-sf-portal-root]");
+  expect(portalRoot).toBeTruthy();
+  const backgroundLocked = Array.from(document.body.children).some(
+    (el) => el !== portalRoot && el.hasAttribute("inert") && el.getAttribute("aria-hidden") === "true",
+  );
+  expect(backgroundLocked, "modal background must remain inert + aria-hidden").toBe(true);
+  expect(dialog.contains(card)).toBe(true);
+  const stack = card.closest(".sf-feedback-stack");
+  expect(stack).toBeTruthy();
+  expect(stack!.closest('[role="dialog"]')).toBe(dialog);
+  expect(blockedAncestor(card)).toBeNull();
+}
+
+function assertDialogControlReachable(dialog: HTMLElement, control: HTMLButtonElement): void {
+  expect(dialog.contains(control)).toBe(true);
+  expect(blockedAncestor(control)).toBeNull();
+  expect(control.tagName).toBe("BUTTON");
+  expect(control.disabled).toBe(false);
+  expect(control.tabIndex).toBeGreaterThanOrEqual(0);
+  control.focus();
+  expect(document.activeElement).toBe(control);
+}
+
 beforeEach(() => {
   installFetch();
   window.requestAnimationFrame = ((cb: FrameRequestCallback) => { cb(0); return 1; }) as typeof window.requestAnimationFrame;
@@ -180,16 +242,43 @@ describe("对话工具循环（实验）配置区 — second confirmation and sa
 
   it("TLU06: confirming sends exactly one POST {enabled:true,confirm:true} and shows the saved state + reload note", async () => {
     env.post = (body) => okReply({ ...DEFAULT_SNAPSHOT, enabled: true, reloadRequired: true });
-    renderSection();
-    await waitFor(() => expect(screen.getByTestId("tool-loop-config-state").textContent).toBe("已关闭（默认）"));
-    fireEvent.click(screen.getByRole("switch", { name: "对话工具循环（实验）开关" }));
-    fireEvent.click(screen.getByRole("button", { name: /确认开启/ }));
-    await waitFor(() => expect(posts()).toHaveLength(1));
-    expect(posts()[0]!.body).toEqual({ enabled: true, confirm: true });
-    await waitFor(() => expect(screen.getByTestId("tool-loop-config-state").textContent).toBe("已开启"));
-    expect(screen.getByTestId("tool-loop-config-reload").textContent).toContain("重新加载 SuperFish 宿主后生效");
-    expect(screen.getByTestId("tool-loop-config-notice").textContent).toContain("已开启");
-    expect(screen.getByRole("switch", { name: "对话工具循环（实验）开关" })).toBeTruthy();
+    const { dialog, section } = await renderCenter();
+    await waitFor(() => expect(within(section).getByTestId("tool-loop-config-state").textContent).toBe("已关闭（默认）"));
+    // The success notice arms its auto-dismiss timer when it mounts. Fake timers must be
+    // installed *before* the confirming click triggers that mount: installing them afterwards
+    // leaves the real timer pending outside the fake clock, so fake time can never dismiss it.
+    vi.useFakeTimers();
+    try {
+      fireEvent.click(within(section).getByRole("switch", { name: "对话工具循环（实验）开关" }));
+      fireEvent.click(within(section).getByRole("button", { name: /确认开启/ }));
+      // Flush the POST response + React commit without moving the clock, so the notice timer
+      // stays armed and all assertions below are driven by exact fake-time advances.
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      expect(posts()).toHaveLength(1);
+      expect(posts()[0]!.body).toEqual({ enabled: true, confirm: true });
+      expect(within(section).getByTestId("tool-loop-config-state").textContent).toBe("已开启");
+      expect(within(section).getByTestId("tool-loop-config-reload").textContent).toContain("重新加载 SuperFish 宿主后生效");
+      const card = feedbackCards().find((candidate) => candidate.getAttribute("data-tone") === "ok"
+        && (candidate.textContent ?? "").includes("对话工具循环（实验）已开启"));
+      expect(card, "floating ok feedback card containing「对话工具循环（实验）已开启」").toBeTruthy();
+      expect(blockedAncestor(card!)).toBeNull();
+      expect(card!.querySelector('[role="status"]')?.textContent).toContain("已开启");
+      assertDialogCardReachable(dialog, card!);
+      expect(document.querySelector('[data-testid="tool-loop-config-notice"]')).toBeNull();
+      expect(within(section).getByRole("switch", { name: "对话工具循环（实验）开关" })).toBeTruthy();
+      // Requirement: a success notice auto-dismisses between 4.2s and 12s (nothing hovers,
+      // focuses or hides the page here, so no legal pause applies).
+      await act(async () => { await vi.advanceTimersByTimeAsync(3_000); });
+      expect(card!.isConnected).toBe(true);
+      await act(async () => { await vi.advanceTimersByTimeAsync(1_199); });
+      expect(card!.isConnected).toBe(true); // 4.199s: below the 4.2s floor, must still be shown
+      await act(async () => { await vi.advanceTimersByTimeAsync(7_801); });
+      expect(card!.isConnected).toBe(false); // 12.0s: at the ceiling it must be gone
+      expect(document.querySelector('.sf-feedback[data-tone="ok"]')).toBeNull();
+      expect(posts()).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("TLU07: cancelling the confirmation closes it without any POST", async () => {
@@ -217,13 +306,20 @@ describe("对话工具循环（实验）配置区 — second confirmation and sa
 
   it("TLU09: a failed POST shows the fixed safe error, not the raw server text, and does not change status", async () => {
     env.post = () => failReply(409, "TOOL_LOOP_CONFIG_UNAVAILABLE", "<script>window.__loopPwned=1</script>");
-    renderSection();
-    await waitFor(() => expect(screen.getByTestId("tool-loop-config-state").textContent).toBe("已关闭（默认）"));
-    fireEvent.click(screen.getByRole("switch", { name: "对话工具循环（实验）开关" }));
-    fireEvent.click(screen.getByRole("button", { name: /确认开启/ }));
-    await waitFor(() => expect(screen.getByRole("alert").textContent).toContain("Companion V2 配置未启用"));
-    expect(screen.getByRole("alert").textContent).not.toContain("__loopPwned");
-    expect(screen.getByTestId("tool-loop-config-state").textContent).toBe("已关闭（默认）");
+    const { dialog, section } = await renderCenter();
+    await waitFor(() => expect(within(section).getByTestId("tool-loop-config-state").textContent).toBe("已关闭（默认）"));
+    fireEvent.click(within(section).getByRole("switch", { name: "对话工具循环（实验）开关" }));
+    fireEvent.click(within(section).getByRole("button", { name: /确认开启/ }));
+    const card = await findFloatingCard("Companion V2 配置未启用", "danger");
+    expect(card.getAttribute("data-tone")).toBe("danger");
+    expect(card.querySelector('[role="alert"]')?.textContent).toContain("Companion V2 配置未启用");
+    expect(card.textContent).not.toContain("__loopPwned");
+    expect(card.textContent).not.toContain("raw-provider-error-secret");
+    expect(card.querySelector("script")).toBeNull();
+    assertDialogCardReachable(dialog, card);
+    expect(within(section).getByTestId("tool-loop-config-state").textContent).toBe("已关闭（默认）");
+    expect((within(section).getByRole("switch", { name: "对话工具循环（实验）开关" }) as HTMLInputElement).checked).toBe(false);
+    expect(posts()).toHaveLength(1);
   });
 
   it("TLU10: double-clicking the confirm button while busy sends at most one POST", async () => {
@@ -244,11 +340,18 @@ describe("对话工具循环（实验）配置区 — second confirmation and sa
       attempts += 1;
       return attempts === 1 ? failReply(500, "TOOL_LOOP_CONFIG_WRITE_FAILED") : okReply(DEFAULT_SNAPSHOT);
     };
-    renderSection();
-    await waitFor(() => expect(screen.getByRole("alert").textContent).toContain("对话工具循环设置没有完成"));
-    fireEvent.click(screen.getByRole("button", { name: "重试读取对话工具循环设置" }));
-    await waitFor(() => expect(screen.getByTestId("tool-loop-config-state").textContent).toBe("已关闭（默认）"));
+    const { dialog, section } = await renderCenter();
+    const card = await findFloatingCard("对话工具循环设置没有完成", "danger");
+    expect(card.getAttribute("data-tone")).toBe("danger");
+    expect(card.querySelector('[role="alert"]')?.textContent).toContain("对话工具循环设置没有完成");
+    assertDialogCardReachable(dialog, card);
+    expect(toolLoopGets()).toHaveLength(1);
+    const retryBtn = within(section).getByRole("button", { name: "重试读取对话工具循环设置" }) as HTMLButtonElement;
+    assertDialogControlReachable(dialog, retryBtn);
+    fireEvent.click(retryBtn);
+    await waitFor(() => expect(within(section).getByTestId("tool-loop-config-state").textContent).toBe("已关闭（默认）"));
     expect(toolLoopGets()).toHaveLength(2);
+    await waitFor(() => expect(document.querySelectorAll('.sf-feedback[data-tone="danger"]')).toHaveLength(0));
   });
 
   it("TLU12: a saved value still differing from the startup value shows the reload-required notice from GET", async () => {

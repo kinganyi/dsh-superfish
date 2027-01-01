@@ -13,6 +13,7 @@ import {
   toolCarrierProvisionErrorText,
 } from "../src/client/companion/ToolCarrierProvisionSection.tsx";
 import { CapabilityCenter } from "../src/client/companion/CapabilityCenter.tsx";
+import { FeedbackLayer } from "../src/client/components/Feedback.tsx";
 import type {
   ToolCarrierProvisionConfirmDto,
   ToolCarrierProvisionPreviewDto,
@@ -116,8 +117,12 @@ function installFetch(): void {
   vi.stubGlobal("fetch", fake);
 }
 
+// Production mounts the section under a root FeedbackLayer (src/client/index.tsx:240) and
+// SfDialog supplies its own layer inside dialogs (SfDialog.tsx:539). FeedbackCard only portals
+// its alert/status card into an existing layer host (Feedback.tsx:147), so wrap the bare
+// section in the real layer — no fake layer, no Feedback mock; TCPUI15 gets the dialog layer.
 function renderSection() {
-  return render(createElement(ToolCarrierProvisionSection));
+  return render(createElement(FeedbackLayer, null, createElement(ToolCarrierProvisionSection)));
 }
 function provisionGets(): CapturedRequest[] {
   return env.calls.filter((call) => call.method === "GET" && new URL(call.url, "http://x").pathname === PROVISION_PATH);

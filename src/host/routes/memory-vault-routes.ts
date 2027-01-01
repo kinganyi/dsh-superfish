@@ -7,6 +7,7 @@ import {
   normalizeBrainGraphDepth,
 } from "../../domain/cognitive-graph.ts";
 import type { MemoryDecayClass } from "../../domain/memory-scope.ts";
+import { validateVaultRelPath } from "../../domain/vault-edit.ts";
 import type { ProvenanceNodeKind } from "../../domain/search-provenance.ts";
 import type { DomainResult } from "../../domain/types.ts";
 import { SAFE_ID_RE, type RouteContext } from "../route-helpers.ts";
@@ -122,6 +123,7 @@ export async function tryHandleMemoryVaultRoutes(rctx: RouteContext): Promise<bo
       typeof b.supersedesEntryId === "string" && b.supersedesEntryId.trim().length > 0
         ? b.supersedesEntryId.trim()
         : undefined;
+    const sourceRefs = Array.isArray(b.sourceRefs) ? b.sourceRefs : undefined;
     const rawDecay = typeof b.decayClass === "string" ? b.decayClass.trim().toLowerCase() : "";
     const decayClass: MemoryDecayClass | undefined =
       rawDecay === "permanent" || rawDecay === "slow" || rawDecay === "fast"
@@ -138,6 +140,7 @@ export async function tryHandleMemoryVaultRoutes(rctx: RouteContext): Promise<bo
         tags: Array.isArray(b.tags) ? b.tags.map(String) : [],
         aiVisible: b.aiVisible !== false,
         ...(supersedesEntryId ? { supersedesEntryId } : {}),
+        ...(sourceRefs !== undefined ? { sourceRefs } : {}),
         ...(decayClass ? { decayClass } : {}),
         createdByKind: isOwner ? "human" : "worker",
         createdById: actor,
@@ -450,15 +453,66 @@ export async function tryHandleMemoryVaultRoutes(rctx: RouteContext): Promise<bo
     const sourceKind = ["feishu", "markdown", "folder", "ai_ingest"].includes(String(b.sourceKind))
       ? (String(b.sourceKind) as "feishu" | "markdown" | "folder" | "ai_ingest")
       : "feishu";
-    const files = Array.isArray(b.files)
-      ? b.files
-          .filter((f): f is Record<string, unknown> => Boolean(f && typeof f === "object"))
-          .map((f) => ({
-            relPath: String(f.relPath ?? ""),
-            content: String(f.content ?? ""),
-            aiVisible: f.aiVisible !== false,
-          }))
-      : [];
+    if (!Array.isArray(b.files) || (b.sourceLabel !== undefined && typeof b.sourceLabel !== 'string')
+      || (b.sourceKind !== undefined && b.sourceKind !== sourceKind)) {
+      rctx.sendJson(400, false, null, { code: 'INVALID_BATCH', message: '请检查导入来源与文件列表' });
+      return true;
+    }
+    const files = [];
+    for (const [index, f] of b.files.entries()) {
+      if (!f || typeof f !== 'object' || Array.isArray(f) || typeof f.relPath !== 'string' || typeof f.content !== 'string'
+        || (f.aiVisible !== undefined && typeof f.aiVisible !== 'boolean')) {
+        rctx.sendJson(400, false, null, { code: 'INVALID_BATCH_FILE', message: `请检查 files[${index}] 的路径、正文和可见性` });
+        return true;
+      }
+      files.push({ relPath: f.relPath, content: f.content, aiVisible: f.aiVisible });
+    }
+    if (b.strictConflictCheck === true && b.overwriteExisting !== true) {
+      // ORANGE-3 修复：先用与存储层完全一致的 validateVaultRelPath 规范化（反斜杠 → /），且 fail-closed 绝不静默放行
+      const memDb = (rctx.deps as { memoryDb?: { prepare: (sql: string) => { get: (...args: unknown[]) => unknown } } }).memoryDb;
+      const conflicts: string[] = [];
+      for (const f of files) {
+        const pathCheck = validateVaultRelPath(f.relPath);
+        if (!pathCheck.ok) {
+          rctx.sendJson(400, false, null, { code: pathCheck.code || 'INVALID_VAULT_PATH', message: pathCheck.message || '导入文件路径不合法' });
+          return true;
+        }
+        const cleanRel = pathCheck.relPath;
+        if (memDb) {
+          try {
+            const row = memDb.prepare("SELECT rel_path FROM vault_doc WHERE lower(rel_path) = lower(?) AND presence = 'present' AND (root_fingerprint IN (SELECT root_fingerprint FROM vault_root WHERE status = 'active') OR NOT EXISTS (SELECT 1 FROM vault_root)) LIMIT 1").get(cleanRel) as { rel_path?: unknown } | undefined;
+            if (row) conflicts.push(String(row.rel_path ?? cleanRel));
+            continue;
+          } catch {
+            rctx.sendJson(503, false, null, { code: 'VAULT_IMPORT_CHECK_UNAVAILABLE', message: '读取知识库路径索引失败，已中止导入以防误覆盖同名文件' });
+            return true;
+          }
+        }
+        // 回退：正确读取 DomainResult.data；查不到可靠列表时 fail-closed
+        try {
+          // N-ORANGE-3 修复：回退查询把 cleanRel 作为 SQL LIKE 预筛下推（避免默认 limit 500 截断导致漏检 fail-open）
+          const listFn = (deps.engine as unknown as { listVaultDocs?: (f?: { query?: string; limit?: number }) => { ok?: boolean; data?: Array<{ relPath?: string; presence?: string }> } }).listVaultDocs;
+          const listed = typeof listFn === 'function' ? listFn.call(deps.engine, { query: cleanRel, limit: 2000 }) : null;
+          if (listed && listed.ok === true && Array.isArray(listed.data) && listed.data.length < 2000) {
+            const hit = listed.data.find(d => String(d?.relPath ?? '').toLowerCase() === cleanRel.toLowerCase() && (d.presence === undefined || d.presence === 'present'));
+            if (hit) conflicts.push(String(hit.relPath));
+            continue;
+          }
+          rctx.sendJson(503, false, null, { code: 'VAULT_IMPORT_CHECK_UNAVAILABLE', message: '无法核实同名冲突（缺少索引查询通道），已中止导入以防误覆盖' });
+          return true;
+        } catch {
+          rctx.sendJson(503, false, null, { code: 'VAULT_IMPORT_CHECK_UNAVAILABLE', message: '冲突检查异常，已中止导入以防误覆盖' });
+          return true;
+        }
+      }
+      if (conflicts.length > 0) {
+        rctx.sendJson(409, false, null, {
+          code: 'VAULT_IMPORT_EXISTS_CONFIRM_REQUIRED',
+          message: `同名文档已存在：${conflicts.join('、')}。覆盖会生成新版本且保留原有 AI 不可见设置，请勾选确认覆盖后重试。`,
+        });
+        return true;
+      }
+    }
     await rctx.respondDomain(
       deps.engine.ingestVaultBatch({
         sourceKind,

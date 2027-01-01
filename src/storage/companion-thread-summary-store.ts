@@ -28,6 +28,10 @@
  * sending or writing that old text.
  */
 import {
+  UNSAFE_TEXT_BIDI_RE, UNSAFE_TEXT_MULTILINE_RE, UNSAFE_ID_RE, DB_TIMESTAMP_RE, codePointLength, parseIsoInstant,
+  isPlainRecord,
+} from "./companion-validation.ts";
+import {
   COMPANION_THREAD_SUMMARY_GENERATION_KIND,
   COMPANION_THREAD_SUMMARY_LIMITS as LIMITS,
   CompanionThreadSummaryError,
@@ -114,13 +118,6 @@ type Freshness =
   | { readonly ok: true }
   | { readonly ok: false; readonly reason: CompanionThreadSummaryStaleReason };
 
-const ISO_UTC = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
-/** No raw controls except TAB/LF/CR; no bidi, zero-width/BOM, line/paragraph separators. */
-const UNSAFE_SUMMARY_TEXT = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u061C\u200B-\u200F\u2028\u2029\u202A-\u202E\u2060\u2066-\u2069\uFEFF]/u;
-/** Single-line identifiers/reasons: no whitespace, no controls/bidi/zero-width. */
-const UNSAFE_ID = /[\u0000-\u0020\u007F-\u009F\u061C\u200B-\u200F\u2028\u2029\u202A-\u202E\u2060\u2066-\u2069\uFEFF]/u;
-/** Single-line prose reason: spaces allowed, other controls/bidi/zero-width rejected. */
-const UNSAFE_LINE = /[\u0000-\u001F\u007F-\u009F\u061C\u200B-\u200F\u2028\u2029\u202A-\u202E\u2060\u2066-\u2069\uFEFF]/u;
 const DEFAULT_STALE_REASON = "invalidated_by_host";
 const RECORD_INPUT_KEYS = new Set([
   "threadId", "text", "sourceMessageIds", "coveredStartSeq", "coveredEndSeq", "modelRunId", "now",
@@ -147,21 +144,9 @@ function conflict(message: string, detail?: Readonly<Record<string, unknown>>): 
   throw new CompanionThreadSummaryError("THREAD_SUMMARY_CONFLICT", message, detail);
 }
 
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
-  const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
-}
-
-function codePointLength(value: string): number {
-  let count = 0;
-  for (const _ of value) count += 1;
-  return count;
-}
-
 function canonicalId(value: unknown, field: string, max: number = LIMITS.idMaxChars): string {
   if (typeof value !== "string") invalid(`${field} 必须为字符串`, { field });
-  if (!value.isWellFormed() || UNSAFE_ID.test(value)) {
+  if (!value.isWellFormed() || UNSAFE_ID_RE.test(value)) {
     invalid(`${field} 不能包含空白、控制字符或方向覆盖字符`, { field });
   }
   if (value.length === 0 || value.length > max) invalid(`${field} 长度必须为 1..${max}`, { field });
@@ -170,11 +155,10 @@ function canonicalId(value: unknown, field: string, max: number = LIMITS.idMaxCh
 }
 
 function canonicalIso(value: unknown, field: string): string {
-  if (typeof value !== "string" || !ISO_UTC.test(value)) {
+  if (typeof value !== "string" || !DB_TIMESTAMP_RE.test(value)) {
     invalid(`${field} 必须为 UTC ISO 时间（YYYY-MM-DDTHH:MM:SS.sssZ）`, { field });
   }
-  const ms = Date.parse(value);
-  if (!Number.isFinite(ms) || new Date(ms).toISOString() !== value) {
+  if (parseIsoInstant(value)?.iso !== value) {
     invalid(`${field} 不是有效的 UTC 时间`, { field });
   }
   return value;
@@ -184,7 +168,7 @@ function canonicalIso(value: unknown, field: string): string {
 function canonicalSummaryText(value: unknown): string {
   if (typeof value !== "string") invalid("text 必须为字符串", { field: "text" });
   if (!value.isWellFormed()) invalid("text 包含非法 UTF-16", { field: "text" });
-  if (UNSAFE_SUMMARY_TEXT.test(value)) {
+  if (UNSAFE_TEXT_MULTILINE_RE.test(value)) {
     invalid("text 包含控制字符、零宽字符、方向覆盖字符或行分隔符", { field: "text" });
   }
   const text = value.trim();
@@ -198,7 +182,7 @@ function canonicalSummaryText(value: unknown): string {
 function canonicalReason(value: unknown): string {
   if (typeof value !== "string") invalid("reason 必须为字符串", { field: "reason" });
   if (!value.isWellFormed()) invalid("reason 包含非法 UTF-16", { field: "reason" });
-  if (UNSAFE_LINE.test(value)) invalid("reason 不能包含控制字符或方向覆盖字符", { field: "reason" });
+  if (UNSAFE_TEXT_BIDI_RE.test(value)) invalid("reason 不能包含控制字符或方向覆盖字符", { field: "reason" });
   const reason = value.trim();
   if (reason.length === 0 || codePointLength(reason) > LIMITS.maxStaleReasonChars) {
     invalid(`reason 长度必须为 1..${LIMITS.maxStaleReasonChars}`, { field: "reason" });

@@ -7,6 +7,7 @@
  * other context are projected. The reply is returned as raw untrusted text — strict JSON
  * validation is done by the service.
  */
+import { effectiveSignal, isAbortSignalLike } from "./companion-generation.ts";
 import { COMPANION_SELF_SUGGESTION_LIMITS } from "../domain/companion-self-suggestion.ts";
 import type { CompanionSelfContent } from "../domain/companion-self.ts";
 import {
@@ -68,6 +69,7 @@ export const COMPANION_SELF_SUGGESTION_SYSTEM_PROMPT = [
   "只可提议自我修订的四个字段：expression（表达方式）、personality（性格倾向）、workPrinciples（做事原则）、relationshipBoundaries（关系边界）；不得输出其它字段或其它对象。不得提出修改宪制、身份、权限、工具授权、模型路由、安全规则、预算、事实记忆，也不得提出删除、遗忘、对外发送、执行操作或任何写入。",
   "候选只是待确认的提议，不是已生效的修订，不是事实，也不是你的断言；不得写「已生效」「已批准」「已记住」；不得提 system prompt、工具名或内部 id。",
   "只能从摘要明确写到的互动与事实提取依据；一次措辞、玩笑或未确认的偏好不能推断稳定性格；没有充分依据就输出空数组 [];不得新增、猜测、推断、编造未出现的数字、日期、身份、承诺、关系。",
+  "先检查当前自我是否已涵盖这条观察。已经涵盖就不提议。确需改变时只改有证据的部分，用下一次交谈中能感知的具体行为描述变化。",
   "每条候选必须给出完整四字段的替换文本（不是 diff）：四字段都非空，未改的字段原样抄当前内容；expression ≤1000、personality ≤1000、workPrinciples ≤2000、relationshipBoundaries ≤1000，四字段总长 ≤4000；不得含换行或控制字符。",
   "reason 用一句话（≤200 字）说明来自摘要的哪段观察；它只是模型给出的理由，不是事实，不得引用摘要外的内容。",
   "每条候选只针对这一版摘要（sourceSummaryId/sourceSummaryVersion 见数据包）与当前对照内容（base）；来源字段由宿主填写，你不要输出来源 id/version。",
@@ -143,23 +145,6 @@ export function buildCompanionSelfSuggestionPrompt(input: CompanionSelfSuggestio
     baseActiveRevisionId: input.baseActiveRevisionId,
     baseActiveRevisionVersion: input.baseActiveRevisionVersion,
   });
-}
-
-function isAbortSignalLike(value: unknown): value is AbortSignal {
-  if (typeof value !== "object" || value === null) return false;
-  const signal = value as Partial<AbortSignal>;
-  return typeof signal.aborted === "boolean"
-    && typeof signal.addEventListener === "function"
-    && typeof signal.removeEventListener === "function";
-}
-
-function effectiveSignal(ambient: AbortSignal | undefined, call: AbortSignal | undefined): AbortSignal {
-  if (ambient && call && ambient !== call) {
-    return typeof AbortSignal.any === "function"
-      ? AbortSignal.any([ambient, call])
-      : ambient.aborted ? ambient : call;
-  }
-  return call ?? ambient ?? new AbortController().signal;
 }
 
 export function createCompanionSelfSuggestionGenerator(

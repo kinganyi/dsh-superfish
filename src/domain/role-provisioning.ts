@@ -5,38 +5,15 @@
  * engine entry that provisions a project role (Bot + session title + role must all be explicit).
  */
 import type { ProjectMemberRole } from "./project-governance.ts";
+import { isProjectRole } from "../shared/project-role.ts";
+import { truncateUtf8ToBytes, utf8ByteLength } from "../shared/text-bytes.ts";
+
+export { truncateUtf8ToBytes, utf8ByteLength } from "../shared/text-bytes.ts";
 
 export const MAX_SESSION_TITLE_UTF8_BYTES = 80;
 export const MAX_BOT_NAME_UTF8_BYTES = 80;
 
 const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f-\u009f]/;
-const VALID_ROLES: readonly ProjectMemberRole[] = ["pm", "leader", "worker"];
-
-/** Counts UTF-8 bytes without relying on Buffer (works in the browser bundle too). */
-export function utf8ByteLength(value: string): number {
-  let bytes = 0;
-  for (const ch of value) {
-    const cp = ch.codePointAt(0) ?? 0;
-    bytes += cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4;
-  }
-  return bytes;
-}
-
-/** Truncates to at most `maxBytes` UTF-8 bytes without splitting a code point. */
-export function truncateUtf8ToBytes(value: string, maxBytes: number): string {
-  if (maxBytes <= 0) return "";
-  if (utf8ByteLength(value) <= maxBytes) return value;
-  let out = "";
-  let used = 0;
-  for (const ch of value) {
-    const cp = ch.codePointAt(0) ?? 0;
-    const size = cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4;
-    if (used + size > maxBytes) break;
-    out += ch;
-    used += size;
-  }
-  return out;
-}
 
 export type SessionTitleValidation =
   | { readonly ok: true; readonly title: string; readonly bytes: number }
@@ -161,14 +138,14 @@ export function validateProjectRoleProvisionDraft(input: {
       message: "岗位角色必填：必须同时提供 Bot、会话名和角色（pm / leader / worker）",
     };
   }
-  if (!VALID_ROLES.includes(roleRaw as ProjectMemberRole)) {
+  if (!isProjectRole(roleRaw)) {
     return {
       ok: false,
       code: "INVALID_ROLE",
       message: `不支持的项目岗位角色：${roleRaw}（仅支持 pm / leader / worker）`,
     };
   }
-  const role = roleRaw as ProjectMemberRole;
+  const role: ProjectMemberRole = roleRaw;
 
   const botId = typeof input.botId === "string" ? input.botId.trim() : "";
   if (!botId) {

@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { SfGlassModal } from "../components/Primitives.tsx";
+import { Feedback } from "../components/Feedback.tsx";
+import { SfDialog } from "../components/ui/SfDialog.tsx";
 import { SfSelect } from "../components/SfSelect.tsx";
+import { SfLoading } from "../components/SfLoading.tsx";
 import { localTime } from "./client.ts";
 import { provenanceStyles } from "./styles.ts";
 import { CompanionProvenancePanel } from "./CompanionProvenancePanel.tsx";
@@ -135,10 +137,17 @@ function ForgetAuditSection(): ReactNode {
     <div className="sf-audit-head"><h3>遗忘审计</h3><span className="sf-audit-hint">只读 · 最新的在前 · 不能修改或删除</span></div>
     <div className="sf-audit-actions">
       <button type="button" className="sf-btn sf-btn-sm" disabled={state.phase === "loading"} onClick={() => void load()}>
-        {state.phase === "loading" ? "正在读取…" : "加载遗忘审计"}
+        {state.phase === "loading" ? <SfLoading label="正在读取…" variant="compact" /> : "加载遗忘审计"}
       </button>
     </div>
-    {state.phase === "error" && <div className="sf-audit-error" role="alert">{state.message}</div>}
+    {state.phase === "error" && (
+      <Feedback
+        tone="danger"
+        code="FORGET_AUDIT_LOAD_FAILED"
+        message={state.message}
+        onDismiss={() => setState((prev) => (prev.phase === "error" ? { ...prev, phase: "idle", message: "" } : prev))}
+      />
+    )}
     {state.phase === "unavailable" && <div className="sf-audit-hint">{state.message}</div>}
     {state.phase === "ready" && <>
       <div className="sf-audit-count">共 {state.count} 条{state.items.length < state.count ? ` · 仅显示最新 ${state.items.length} 条（共 ${state.count} 条）` : ""}</div>
@@ -248,11 +257,18 @@ function ModelCallAuditSection(): ReactNode {
           onChange={(e) => setThreadFilter(e.target.value)} />
       </label>
       <button type="button" className="sf-btn sf-btn-sm" disabled={state.phase === "loading"} onClick={() => void load()}>
-        {state.phase === "loading" ? "正在读取…" : "加载模型调用账本"}
+        {state.phase === "loading" ? <SfLoading label="正在读取…" variant="compact" /> : "加载模型调用账本"}
       </button>
       <button type="button" className="sf-btn sf-btn-sm sf-btn-ghost" onClick={clearFilters}>清筛选</button>
     </div>
-    {state.phase === "error" && <div className="sf-audit-error" role="alert">{state.message}</div>}
+    {state.phase === "error" && (
+      <Feedback
+        tone="danger"
+        code="MODEL_CALL_AUDIT_LOAD_FAILED"
+        message={state.message}
+        onDismiss={() => setState((prev) => (prev.phase === "error" ? { ...prev, phase: "idle", message: "" } : prev))}
+      />
+    )}
     {state.phase === "unavailable" && <div className="sf-audit-hint">{state.message}</div>}
     {state.phase === "ready" && <>
       <div className="sf-audit-count">共 {state.count} 条{state.items.length < state.count ? ` · 仅显示最新 ${state.items.length} 条（共 ${state.count} 条）` : ""}</div>
@@ -265,20 +281,21 @@ function ModelCallAuditSection(): ReactNode {
   </section>;
 }
 
-export function CompanionAuditCenter({ onClose }: { readonly onClose: () => void }): ReactNode {
-  return <SfGlassModal
-    open
-    title="审计账本"
-    subtitle="只读 · 最新的在前 · 不能修改或删除"
-    width={920}
-    onClose={onClose}
-    headerActions={<span className="sf-self-pill">仅主人可见</span>}
-  >
+export function CompanionAuditCenter({ onClose, embedded }: { readonly onClose: () => void; readonly embedded?: boolean }): ReactNode {
+  const body = (<>
     <style>{provenanceStyles}</style>
     <div className="sf-audit" data-testid="companion-audit-center">
       <p className="sf-audit-lead">遗忘审计和模型调用账本都是只读记录。点按钮才会读取，这里没有修改入口。</p>
       <ForgetAuditSection />
       <ModelCallAuditSection />
     </div>
-  </SfGlassModal>;
+  </>);
+  if (embedded) return body;
+  return <SfDialog layoutKind="reader" open
+    title="审计账本"
+    description="只读 · 最新的在前 · 不能修改或删除"
+    width={920}
+    onClose={() => onClose()}
+    headerActions={<span className="sf-self-pill">仅主人可见</span>}
+  >{body}</SfDialog>;
 }

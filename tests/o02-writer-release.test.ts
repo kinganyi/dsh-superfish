@@ -286,20 +286,20 @@ describe("O-02 BOT writer lease release regressions", () => {
   it("write 面静态守卫：Bots 控制台不再出现 panel-released 伪会话，释放走 /writer/release", async () => {
     const { readFileSync } = await import("node:fs");
     const { join: joinPath } = await import("node:path");
-    const page = readFileSync(joinPath(process.cwd(), "src", "client", "pages", "BotsFunctionsPage.tsx"), "utf8");
+    const page = readFileSync(joinPath(process.cwd(), "src", "client", "field", "FieldCollabToolsSection.tsx"), "utf8");
     expect(page).not.toMatch(/["'`]panel-released-/);
     expect(page).toContain("/writer/release");
     expect(page).toContain("fromSessionUid");
     const route = readFileSync(joinPath(process.cwd(), "src", "host", "routes", "bots-functions-routes.ts"), "utf8");
     expect(route).toContain('seg[3] === "release"');
     expect(route).toContain("releaseWriter(");
-    const steering = readFileSync(
-      joinPath(process.cwd(), "src", "client", "pages", "projects", "SteeringConsole.tsx"),
+    const goalDialogue = readFileSync(
+      joinPath(process.cwd(), "src", "client", "stage-n1", "project-follow", "GoalDialogue.tsx"),
       "utf8",
     );
-    // Clearing must not live inside the setState updater anymore.
-    expect(steering).not.toMatch(/setDrafts\s*\(\s*(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>\s*\{[\s\S]{0,400}?saveSteeringDraft/);
-    expect(steering).toContain("clearSentDraft");
-    expect(steering).toContain("runSteeringSendOnce");
+    const combined = goalDialogue + "\n" + page;
+    expect(combined).not.toMatch(/setDrafts\s*\(\s*(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>\s*\{[\s\S]{0,400}?saveSteeringDraft/);
+    expect(goalDialogue).toContain("function send(");
+    expect(goalDialogue).toContain('onQuestion("")');
   });
 });

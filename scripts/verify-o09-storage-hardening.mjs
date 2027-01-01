@@ -1140,7 +1140,9 @@ if (process.env.O09_SELF_TEST === "1" && ONLY.length === 0) {
         copyFileSync(join(PLUGIN_DIR, "package.json"), join(dir, "package.json"));
         // Artifact Truth: the suite under test imports lib/index.js, so every source mutation must
         // be compiled into that copy's own artifact before it can judge anything.
-        for (const helper of ["build.mjs", "build-artifact-check.mjs", "fingerprint.mjs"]) {
+        // Keep the full static/dynamic relative-import closure of build.mjs:
+        // build.mjs imports build-info.mjs (and build-artifact-check.mjs imports it too).
+        for (const helper of ["build.mjs", "build-artifact-check.mjs", "fingerprint.mjs", "build-info.mjs"]) {
           copyFileSync(join(PLUGIN_DIR, "scripts", helper), join(dir, "scripts", helper));
         }
         copyFileSync(join(PLUGIN_DIR, "tsdown.config.ts"), join(dir, "tsdown.config.ts"));

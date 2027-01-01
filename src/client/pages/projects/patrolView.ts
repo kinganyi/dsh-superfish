@@ -15,6 +15,12 @@ import type {
   PatrolGoalRefDto,
   PatrolReminderDto,
 } from "../../api.ts";
+import {
+  PATROL_DELIVERY_STATUS_ZH,
+  PATROL_GOAL_STATUS_ZH,
+  PATROL_KR_LIFECYCLE_META,
+  PATROL_ROLE_ZH,
+} from "../../i18n-labels.ts";
 
 export type PatrolBadgeTone = "neutral" | "accent" | "ok" | "warn" | "danger";
 
@@ -98,24 +104,14 @@ export function defaultCloseReason(status: PatrolFollowupStatusDto | null | unde
 /** UI copy mirroring PATROL_URGE_COOLDOWN_MS / PATROL_URGE_WINDOW_MS / PATROL_URGE_MAX_PER_WINDOW. */
 export const PATROL_URGE_POLICY_TEXT = "30 分钟内不可重复催办，24 小时内最多催办 3 次（含首次）";
 
-const DELIVERY_STATUS_LABELS: Readonly<Record<string, string>> = {
-  pending: "发送中",
-  queued: "排队中",
-  delivered: "已送达",
-  partial: "部分送达",
-  recorded: "仅记录",
-  skipped: "已跳过",
-  failed: "发送失败",
-};
-
 export function deliveryStatusLabel(status: string | null | undefined): string {
   if (!status) return "暂无发送状态";
-  return DELIVERY_STATUS_LABELS[status] ?? status;
+  return Object.hasOwn(PATROL_DELIVERY_STATUS_ZH, status) ? PATROL_DELIVERY_STATUS_ZH[status]! : status;
 }
 
 export function roleLabel(role: PatrolAssigneeRoleDto | null | undefined): string {
-  if (role === "leader") return "负责人";
-  if (role === "pm") return "项目经理";
+  if (role === "leader") return PATROL_ROLE_ZH.leader!;
+  if (role === "pm") return PATROL_ROLE_ZH.pm!;
   return "未指派";
 }
 
@@ -146,23 +142,9 @@ export function shortPatrolText(text: string | null | undefined, max = 48): stri
   return clean.length > max ? `${clean.slice(0, Math.max(1, max - 1))}…` : clean;
 }
 
-const GOAL_STATUS_LABELS: Readonly<Record<string, string>> = {
-  active: "推进中",
-  achieved: "已达成",
-  rework: "需返工",
-  retired: "已归档",
-  legacy_unreviewed: "旧版待确认",
-  pending_acceptance: "待验收",
-  proposed: "草案待认可",
-  approved: "已认可",
-  rejected: "已拒绝",
-  superseded: "已替代",
-  withdrawn: "已撤回",
-};
-
 export function patrolGoalStatusLabel(status: string | null | undefined): string {
   if (!status) return "";
-  return GOAL_STATUS_LABELS[status] ?? status;
+  return Object.hasOwn(PATROL_GOAL_STATUS_ZH, status) ? PATROL_GOAL_STATUS_ZH[status]! : status;
 }
 
 export interface PatrolGoalRefDisplay {
@@ -255,15 +237,9 @@ export function patrolGoalRefDisplay(goalRef: PatrolGoalRefDto | null | undefine
 function krGoalRefDisplay(title: string, lifecycle: string, isProposal: boolean): PatrolGoalRefDisplay {
   const state = patrolGoalStatusLabel(lifecycle);
   const effective = lifecycle === "active" || lifecycle === "pending_acceptance" || lifecycle === "achieved" || lifecycle === "rework";
-  const meta: Readonly<Record<string, { readonly badge: string; readonly tone: PatrolBadgeTone; readonly hint: string }>> = {
-    active: { badge: "关键成果 · 推进中", tone: "ok", hint: "已形成正式关键成果，等待负责人提交交付证据。" },
-    pending_acceptance: { badge: "关键成果 · 待验收", tone: "warn", hint: "已形成正式关键成果，已有交付证据等待你验收。" },
-    achieved: { badge: "关键成果 · 已达成", tone: "ok", hint: "已形成正式关键成果并经验收达成。" },
-    rework: { badge: "关键成果 · 需返工", tone: "danger", hint: "已形成正式关键成果，交付证据被退回，等待返工后重新提交。" },
-    retired: { badge: "关键成果 · 已归档", tone: "neutral", hint: "该关键成果已归档，不计入进度；如需继续可由我重新开启。" },
-    legacy_unreviewed: { badge: "关键成果 · 旧版待确认", tone: "warn", hint: "旧版成果待确认，请前往项目页的「关键成果」处理。" },
-  };
-  const known = meta[lifecycle];
+  const known = Object.hasOwn(PATROL_KR_LIFECYCLE_META, lifecycle)
+    ? PATROL_KR_LIFECYCLE_META[lifecycle]
+    : undefined;
   const voided = lifecycle === "rejected" || lifecycle === "superseded" || lifecycle === "withdrawn";
   const awaiting = lifecycle === "proposed" || lifecycle === "" || lifecycle === "legacy_unreviewed";
   return {

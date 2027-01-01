@@ -13,6 +13,7 @@
  * into error details, views or audit rows. Every capability is consumed at most once by a
  * conditional UPDATE inside BEGIN IMMEDIATE; any failed consume leaves zero state changes.
  */
+import { isPlainRecord, UNSAFE_TEXT_BASIC_RE, DB_TIMESTAMP_RE, parseIsoInstant } from "./companion-validation.ts";
 import {
   COMPANION_ACTION_LIMITS,
   CompanionActionCapabilityError,
@@ -67,9 +68,6 @@ export interface CompanionActionCapabilityAuditEvent {
   readonly at: string;
 }
 
-const UNSAFE_TEXT = /[\u0000-\u001F\u007F-\u009F\u061C\u202A-\u202E\u2066-\u2069]/u;
-const ISO_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
-const DB_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 
 function invalid(message: string, detail?: Readonly<Record<string, unknown>>): never {
   throw new CompanionActionCapabilityError("CAPABILITY_INVALID", message, detail);
@@ -81,12 +79,6 @@ function forbidden(message: string): never {
 
 function conflict(message: string): never {
   throw new CompanionActionCapabilityError("CAPABILITY_CONFLICT", message);
-}
-
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
-  const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
 }
 
 function exactKeys(value: Record<string, unknown>, allowed: readonly string[], label: string): void {
@@ -103,7 +95,7 @@ function text(
 ): string {
   if (typeof value !== "string") invalid(`${field} 必须为字符串`, { field });
   if (!value.isWellFormed()) invalid(`${field} 包含非法 UTF-16`, { field });
-  if (UNSAFE_TEXT.test(value)) invalid(`${field} 包含控制字符或方向覆盖字符`, { field });
+  if (UNSAFE_TEXT_BASIC_RE.test(value)) invalid(`${field} 包含控制字符或方向覆盖字符`, { field });
   if (options.canonical && value !== value.trim()) invalid(`${field} 首尾不能含空白`, { field });
   const normalized = options.canonical ? value : value.trim();
   if (normalized.length === 0) invalid(`${field} 不能为空`, { field });
@@ -165,21 +157,10 @@ function parseOptionalCanonicalId(value: unknown, max: number, field: string): s
 
 function parseIso(value: unknown, field: string): { readonly iso: string; readonly ms: number } {
   if (typeof value !== "string") invalid(`${field} 必须为 ISO 时间字符串`, { field });
-  const trimmed = value.trim();
-  if (
-    trimmed.length === 0
-    || trimmed.length > 64
-    || !trimmed.isWellFormed()
-    || UNSAFE_TEXT.test(trimmed)
-    || !ISO_TIMESTAMP.test(trimmed)
-  ) {
-    invalid(`${field} 必须为合法 ISO 时间字符串`, { field });
-  }
-  const ms = Date.parse(trimmed);
-  if (!Number.isFinite(ms)) invalid(`${field} 必须为合法 ISO 时间字符串`, { field });
-  const iso = new Date(ms).toISOString();
-  if (!DB_TIMESTAMP.test(iso)) invalid(`${field} 超出可表示时间范围`, { field });
-  return { iso, ms };
+  const instant = parseIsoInstant(value.trim());
+  if (!instant) invalid(`${field} 必须为合法 ISO 时间字符串`, { field });
+  if (!DB_TIMESTAMP_RE.test(instant.iso)) invalid(`${field} 超出可表示时间范围`, { field });
+  return instant;
 }
 
 function parseTtl(value: unknown): number {
@@ -211,7 +192,7 @@ function parseToken(value: unknown): string {
   if (value.length === 0 || value.length > COMPANION_ACTION_LIMITS.maxTokenLength) {
     invalid("token 长度无效", { field: "token" });
   }
-  if (UNSAFE_TEXT.test(value) || /\s/u.test(value)) invalid("token 含非法字符", { field: "token" });
+  if (UNSAFE_TEXT_BASIC_RE.test(value) || /\s/u.test(value)) invalid("token 含非法字符", { field: "token" });
   return value;
 }
 
@@ -345,7 +326,7 @@ export class CompanionActionCapabilityStore {
       const nonce = parseOptionalCanonicalId(input.nonce, COMPANION_ACTION_LIMITS.maxNonceLength, "nonce");
       const created = this.clockNow();
       const expiresAt = new Date(created.ms + ttlSeconds * 1000).toISOString();
-      if (!DB_TIMESTAMP.test(expiresAt)) invalid("ttlSeconds 超出可表示时间范围", { field: "ttlSeconds" });
+      if (!DB_TIMESTAMP_RE.test(expiresAt)) invalid("ttlSeconds 超出可表示时间范围", { field: "ttlSeconds" });
       const id = canonicalId(this.newId(), COMPANION_ACTION_LIMITS.maxIdLength, "capabilityId");
       const { token, tokenHash } = createCompanionActionToken();
       return inImmediateTx(this.db, () => {

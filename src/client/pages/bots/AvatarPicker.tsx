@@ -1,12 +1,13 @@
 import { Feedback } from "../../components/Feedback.tsx";
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
-import { SfGlassModal } from "../../components/Primitives.tsx";
-import { readAvatar, saveAvatar, SUIT_NAMES, type AvatarChoice } from "./avatar.ts";
+import { SfDialog } from "../../components/ui/SfDialog.tsx";
+import { SfLoading } from "../../components/SfLoading.tsx";
+import { parseRobotAvatar, readAvatar, saveAvatar, SUIT_NAMES, type AvatarChoice } from "./avatar.ts";
 import { DiverPortrait, Mark, type AvatarBot } from "./Mariners.tsx";
 
 const formats = "image/png,image/jpeg,image/webp";
 
-async function decodeAvatar(file: File): Promise<ImageBitmap> {
+export async function decodeAvatar(file: File): Promise<ImageBitmap> {
   if (file.size > 8 * 1024 * 1024) throw new Error("图片超过 8 MB，请换一张小一些的图片。");
   const header = String.fromCharCode(...new Uint8Array(await file.slice(0, 12).arrayBuffer()));
   const supported = file.type === "image/png" && header.startsWith("\x89PNG\r\n\x1a\n")
@@ -24,7 +25,7 @@ async function decodeAvatar(file: File): Promise<ImageBitmap> {
 
 // Persist only a static, cropped thumbnail. Neither the original image nor
 // metadata such as EXIF coordinates is copied to the preference.
-function cropAvatar(image: ImageBitmap, offset: number): string {
+export function cropAvatar(image: ImageBitmap, offset: number): string {
   const canvas = document.createElement("canvas");
   canvas.width = canvas.height = 192;
   const context = canvas.getContext("2d");
@@ -53,7 +54,10 @@ export function AvatarPicker({ bot, value, onChange, busy, onBusy, disabled, chi
   const [error, setError] = useState<string | null>(null);
   const [dragging, setDragging] = useState(false);
   const locked = disabled || busy;
-  const label = value === null ? "默认头像" : typeof value === "number" ? SUIT_NAMES[value] : "自定义图片";
+  const robot = typeof value === "string" ? parseRobotAvatar(value) : null;
+  const label = value === null ? "默认头像"
+    : typeof value === "number" ? (SUIT_NAMES[value] ?? "默认头像")
+      : robot ? `${SUIT_NAMES[robot.index] ?? "配色"}机器人` : "自定义图片";
   useEffect(() => {
     alive.current = true;
     return () => {
@@ -122,7 +126,7 @@ export function AvatarPicker({ bot, value, onChange, busy, onBusy, disabled, chi
         </div>}
       </div>
       <div className="sf-crew-row sf-crew-apart">
-        <strong role="status">头像 · {busy ? "读取中…" : label}</strong>
+        <strong role="status">头像 · {busy ? <SfLoading variant="compact" label="读取中…"/> : label}</strong>
         <div className="sf-crew-row">
           <button type="button" className="sf-btn sf-btn-sm sf-btn-ghost" disabled={locked || value === null}
             onClick={() => pick(null)}>恢复默认</button>
@@ -149,11 +153,18 @@ export function AvatarPicker({ bot, value, onChange, busy, onBusy, disabled, chi
       </label>}
       <div className="sf-avatar-suits" role="radiogroup" aria-label="内置头像">
         {SUIT_NAMES.map((name, index) => (
-          <label key={name} data-selected={index === value}>
-            <input type="radio" name={id} value={index} checked={index === value}
+          <label key={name} className="sf-avatar-option" data-selected={index === value}>
+            <input type="radio" className="sf-avatar-radio" name={id} value={index} checked={index === value}
               disabled={locked} onChange={() => pick(index)}/>
-            <DiverPortrait bot={bot} avatar={index} size={42}/>{name}
-            {index === value && <span><Mark name="check" size={12}/></span>}
+            <span className="sf-avatar-icon" aria-hidden="true">
+              <DiverPortrait bot={bot} avatar={index} size={40}/>
+            </span>
+            <span className="sf-avatar-name">{name}</span>
+            {index === value && (
+              <span className="sf-avatar-check" aria-hidden="true">
+                <Mark name="check" size={12}/>
+              </span>
+            )}
           </label>
         ))}
       </div>
@@ -171,7 +182,7 @@ export function EditAvatar({ bot, onClose }: {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   return (
-    <SfGlassModal open title="更换头像" width={560} onClose={onClose}
+    <SfDialog layoutKind="picker" open title="更换头像" width={560} onClose={() => onClose()}
       footer={<>
         <button type="button" className="sf-btn sf-btn-sm sf-btn-ghost" onClick={onClose}>取消</button>
         <button type="button" className="sf-btn sf-btn-sm sf-btn-primary" disabled={busy} onClick={() => {
@@ -183,6 +194,6 @@ export function EditAvatar({ bot, onClose }: {
       <AvatarPicker bot={bot} value={choice} onChange={(next) => { setChoice(next); setError(null); }}
         busy={busy} onBusy={setBusy}/>
       {error && <Feedback tone="danger" message={error} onDismiss={() => setError(null)} />}
-    </SfGlassModal>
+    </SfDialog>
   );
 }

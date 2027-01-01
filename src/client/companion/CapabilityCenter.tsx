@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { SfGlassModal } from "../components/Primitives.tsx";
+import { Feedback, useFeedback } from "../components/Feedback.tsx";
+import { SfDialog } from "../components/ui/SfDialog.tsx";
+import { SfLoading } from "../components/SfLoading.tsx";
 import { localTime } from "./client.ts";
 import { CapabilityGrantRequestsSection } from "./CapabilityGrantRequests.tsx";
 import { CompanionRuntimeConfigSection } from "./CompanionRuntimeConfigSection.tsx";
@@ -175,7 +177,7 @@ function HistoryList({ capabilityId }: { readonly capabilityId: string }): React
   const [offset, setOffset] = useState(0);
   const [hasMore, setHasMore] = useState(false);
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState("");
+  const { error, setError } = useFeedback();
 
   useEffect(() => {
     mounted.current = true;
@@ -185,19 +187,19 @@ function HistoryList({ capabilityId }: { readonly capabilityId: string }): React
   const load = async (nextOffset: number): Promise<void> => {
     if (loading) return;
     setLoading(true);
-    setError("");
+    setError(null);
     try {
       const result = await fetchToolCapabilityHistory(capabilityId, { limit: PAGE_SIZE, offset: nextOffset });
       if (!mounted.current) return;
       if (!result.ok) {
-        setError(result.message);
+        setError({ code: result.code || "CAPABILITY_HISTORY_LOAD_FAILED", message: result.message });
         return;
       }
       setItems(result.data.items);
       setOffset(result.data.offset);
       setHasMore(result.data.hasMore);
     } catch {
-      if (mounted.current) setError("暂时无法连接本地服务，请稍后重试。");
+      if (mounted.current) setError({ code: "NETWORK_ERROR", message: "暂时无法连接本地服务，请稍后重试。" });
     } finally {
       if (mounted.current) setLoading(false);
     }
@@ -206,10 +208,18 @@ function HistoryList({ capabilityId }: { readonly capabilityId: string }): React
   return <div className="sf-cap-details-body" aria-busy={loading}>
     <div className="sf-self-actions">
       <button type="button" className="sf-btn sf-btn-sm" disabled={loading} onClick={() => void load(offset)}
-        aria-label={`加载配置历史：${capabilityId}`}>{loading ? "正在读取…" : "加载配置历史"}</button>
+        aria-label={`加载配置历史：${capabilityId}`}>{loading ? <SfLoading label="正在读取…" variant="compact" /> : "加载配置历史"}</button>
       <span className="sf-cap-hint">只读 · 最新版本在前</span>
     </div>
-    {error && <div className="sf-self-error" role="alert">{error}</div>}
+    {error && (
+      <Feedback
+        key={error.code + error.message}
+        tone="danger"
+        code={error.code}
+        message={error.message}
+        onDismiss={() => setError(null)}
+      />
+    )}
     {items !== null && items.length === 0 && <div className="sf-self-empty">暂无配置历史。保存后会生成第一版只读记录。</div>}
     {items !== null && items.length > 0 && <ul className="sf-cap-history-list" aria-label={`配置历史：${capabilityId}`}>
       {items.map((item) => <li key={`${item.capabilityId}-${item.configVersion}`}>
@@ -242,7 +252,7 @@ function AuditList(): ReactNode {
   const [offset, setOffset] = useState(0);
   const [hasMore, setHasMore] = useState(false);
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState("");
+  const { error, setError } = useFeedback();
 
   useEffect(() => {
     mounted.current = true;
@@ -252,19 +262,19 @@ function AuditList(): ReactNode {
   const load = async (nextOffset: number): Promise<void> => {
     if (loading) return;
     setLoading(true);
-    setError("");
+    setError(null);
     try {
       const result = await fetchToolCapabilityAudit({ limit: PAGE_SIZE, offset: nextOffset });
       if (!mounted.current) return;
       if (!result.ok) {
-        setError(result.message);
+        setError({ code: result.code || "CAPABILITY_AUDIT_LOAD_FAILED", message: result.message });
         return;
       }
       setItems(result.data.items);
       setOffset(result.data.offset);
       setHasMore(result.data.hasMore);
     } catch {
-      if (mounted.current) setError("暂时无法连接本地服务，请稍后重试。");
+      if (mounted.current) setError({ code: "NETWORK_ERROR", message: "暂时无法连接本地服务，请稍后重试。" });
     } finally {
       if (mounted.current) setLoading(false);
     }
@@ -273,10 +283,18 @@ function AuditList(): ReactNode {
   return <div className="sf-cap-details-body" aria-busy={loading}>
     <div className="sf-self-actions">
       <button type="button" className="sf-btn sf-btn-sm" disabled={loading} onClick={() => void load(offset)}>
-        {loading ? "正在读取…" : "加载审计记录"}</button>
+        {loading ? <SfLoading label="正在读取…" variant="compact" /> : "加载审计记录"}</button>
       <span className="sf-cap-hint">只读 · 最新的在前 · 不能修改或删除</span>
     </div>
-    {error && <div className="sf-self-error" role="alert">{error}</div>}
+    {error && (
+      <Feedback
+        key={error.code + error.message}
+        tone="danger"
+        code={error.code}
+        message={error.message}
+        onDismiss={() => setError(null)}
+      />
+    )}
     {items !== null && items.length === 0 && <div className="sf-self-empty">暂无审计记录。</div>}
     {items !== null && items.length > 0 && <ul className="sf-cap-history-list" aria-label="审计记录列表">
       {items.map((item) => <li key={item.id}>
@@ -320,12 +338,13 @@ function CapabilityCard({ cap, limits, onSaved, onReload, onNotice }: CardProps)
   const [expiresLocal, setExpiresLocal] = useState(localTime(cfg?.expiresAt ?? null, true));
   const [note, setNote] = useState(cfg?.note ?? "");
   const [saving, setSaving] = useState(false);
-  const [error, setError] = useState("");
+  const [invalid, setInvalid] = useState("");
+  const { error, setError } = useFeedback();
   const [conflict, setConflict] = useState(false);
   const [readConfirmOpen, setReadConfirmOpen] = useState(false);
   const [readScope, setReadScope] = useState(cfg?.allowedScopes[0] ?? "");
   const [readBusy, setReadBusy] = useState(false);
-  const [readError, setReadError] = useState("");
+  const [readInvalid, setReadInvalid] = useState("");
   const [readResult, setReadResult] = useState<ReadonlyTestDisplay | null>(null);
   const readBusyRef = useRef(false);
   const mounted = useRef(true);
@@ -338,12 +357,13 @@ function CapabilityCard({ cap, limits, onSaved, onReload, onNotice }: CardProps)
 
   const submit = async (): Promise<void> => {
     if (saving) return;
-    setError("");
+    setInvalid("");
+    setError(null);
     setConflict(false);
 
     const scopes = parseCapabilityScopes(scopesText);
     if (scopes.length > limits.maxScopes) {
-      setError(`允许的 scope 最多 ${limits.maxScopes} 个。`);
+      setInvalid(`允许的 scope 最多 ${limits.maxScopes} 个。`);
       return;
     }
     let budget: ToolCapabilityBudgetDto | null = null;
@@ -351,17 +371,17 @@ function CapabilityCard({ cap, limits, onSaved, onReload, onNotice }: CardProps)
     const windowRaw = windowSeconds.trim();
     if (maxRaw.length > 0 || windowRaw.length > 0) {
       if (maxRaw.length === 0 || windowRaw.length === 0) {
-        setError("预算需同时填写调用次数上限与窗口秒数，或都留空。");
+        setInvalid("预算需同时填写调用次数上限与窗口秒数，或都留空。");
         return;
       }
       const maxCallsNum = Number(maxRaw);
       const windowNum = Number(windowRaw);
       if (!Number.isSafeInteger(maxCallsNum) || maxCallsNum < 1 || maxCallsNum > limits.maxCallsPerWindow) {
-        setError(`调用次数上限需为 1–${limits.maxCallsPerWindow} 的整数。`);
+        setInvalid(`调用次数上限需为 1–${limits.maxCallsPerWindow} 的整数。`);
         return;
       }
       if (!Number.isSafeInteger(windowNum) || windowNum < 1 || windowNum > limits.windowSecondsMax) {
-        setError(`窗口秒数需为 1–${limits.windowSecondsMax} 的整数。`);
+        setInvalid(`窗口秒数需为 1–${limits.windowSecondsMax} 的整数。`);
         return;
       }
       budget = { maxCallsPerWindow: maxCallsNum, windowSeconds: windowNum };
@@ -370,11 +390,11 @@ function CapabilityCard({ cap, limits, onSaved, onReload, onNotice }: CardProps)
     if (expiresLocal.trim().length > 0) {
       const ms = Date.parse(expiresLocal);
       if (!Number.isFinite(ms)) {
-        setError("到期时间格式无效，请重新选择。");
+        setInvalid("到期时间格式无效，请重新选择。");
         return;
       }
       if (ms <= Date.now()) {
-        setError("到期时间必须晚于当前时间；留空表示长期有效。");
+        setInvalid("到期时间必须晚于当前时间；留空表示长期有效。");
         return;
       }
       expiresAt = new Date(ms).toISOString();
@@ -395,13 +415,13 @@ function CapabilityCard({ cap, limits, onSaved, onReload, onNotice }: CardProps)
       });
       if (!mounted.current) return;
       if (!result.ok) {
-        setError(result.message);
+        setError({ code: result.code || "CAPABILITY_CONFIG_SAVE_FAILED", message: result.message });
         if (result.code === "CAPABILITY_CONFLICT") setConflict(true);
         return;
       }
       await onSaved("已保存工具能力配置。");
     } catch {
-      if (mounted.current) setError("暂时无法连接本地服务，请稍后重试。");
+      if (mounted.current) setError({ code: "NETWORK_ERROR", message: "暂时无法连接本地服务，请稍后重试。" });
     } finally {
       if (mounted.current) setSaving(false);
     }
@@ -409,21 +429,23 @@ function CapabilityCard({ cap, limits, onSaved, onReload, onNotice }: CardProps)
 
   const openReadonlyConfirm = (): void => {
     if (readBusyRef.current) return;
-    setReadError("");
+    setReadInvalid("");
+    setError(null);
     setReadScope(cfg?.allowedScopes[0] ?? "");
     setReadConfirmOpen(true);
   };
 
   const submitReadonlyTest = async (): Promise<void> => {
     if (readBusyRef.current || saving) return;
-    setReadError("");
+    setReadInvalid("");
+    setError(null);
     if (!cfg || !cfg.enabled) {
-      setReadError("当前配置未启用，不能执行只读读取。");
+      setReadInvalid("当前配置未启用，不能执行只读读取。");
       return;
     }
     const scope = readScope.trim();
     if (scope.length === 0 || !cfg.allowedScopes.includes(scope)) {
-      setReadError("只读测试的 scope 必须是当前配置允许的精确值，未发送请求。");
+      setReadInvalid("只读测试的 scope 必须是当前配置允许的精确值，未发送请求。");
       return;
     }
     readBusyRef.current = true;
@@ -434,17 +456,17 @@ function CapabilityCard({ cap, limits, onSaved, onReload, onNotice }: CardProps)
       const result = await invokeToolCapabilityReadonly({ capabilityId: cap.id, scope, confirm: true });
       if (!mounted.current) return;
       if (!result.ok) {
-        setReadError(capabilityReadonlyErrorText(result.code));
+        setError({ code: result.code || "CAPABILITY_READONLY_FAILED", message: capabilityReadonlyErrorText(result.code) });
         return;
       }
       const data = result.data;
       if (!data || data.outcome !== "executed") {
-        setReadError("只读测试返回结果不符合安全约束，已隐藏。");
+        setError({ code: "CAPABILITY_READONLY_BAD_RESULT", message: "只读测试返回结果不符合安全约束，已隐藏。" });
         return;
       }
       const output = pickSafeReadonlyOutput(data.output);
       if (!output) {
-        setReadError("只读测试返回结果不符合安全约束，已隐藏。");
+        setError({ code: "CAPABILITY_READONLY_BAD_RESULT", message: "只读测试返回结果不符合安全约束，已隐藏。" });
         return;
       }
       // Only whitelisted fields from THIS response are copied for display; everything else drops.
@@ -454,11 +476,11 @@ function CapabilityCard({ cap, limits, onSaved, onReload, onNotice }: CardProps)
       const executedVia = data.executedVia === "owner_confirmed" || data.executedVia === "auto_allowed"
         ? data.executedVia : null;
       setReadResult({ output, auditId, durationMs, executedVia });
-      setReadError("");
+      setReadInvalid("");
       setReadConfirmOpen(false);
       onNotice("已由主人确认执行一次只读读取。");
     } catch {
-      if (mounted.current) setReadError("暂时无法连接本地服务，请稍后重试。");
+      if (mounted.current) setError({ code: "NETWORK_ERROR", message: "暂时无法连接本地服务，请稍后重试。" });
     } finally {
       readBusyRef.current = false;
       if (mounted.current) setReadBusy(false);
@@ -551,7 +573,16 @@ function CapabilityCard({ cap, limits, onSaved, onReload, onNotice }: CardProps)
       </label>
     </div>
 
-    {error && <div className="sf-self-error" role="alert">{error}</div>}
+    {invalid && <div className="sf-self-error" role="alert">{invalid}</div>}
+    {error && (
+      <Feedback
+        key={error.code + error.message}
+        tone="danger"
+        code={error.code}
+        message={error.message}
+        onDismiss={() => setError(null)}
+      />
+    )}
     <div className="sf-cap-actions">
       <button type="button" className="sf-btn sf-btn-primary sf-btn-sm" disabled={saving} onClick={() => void submit()}
         aria-label={`保存工具能力配置：${cap.displayName}`}>{saving ? "正在保存…" : "保存配置"}</button>
@@ -575,14 +606,14 @@ function CapabilityCard({ cap, limits, onSaved, onReload, onNotice }: CardProps)
                 aria-label={`只读测试 scope：${cap.displayName}`} autoComplete="off" spellCheck={false}
                 onChange={(event) => setReadScope(event.target.value)} />
             </label>
-            {readError && <div className="sf-self-error" role="alert">{readError}</div>}
+            {readInvalid && <div className="sf-self-error" role="alert">{readInvalid}</div>}
             <div className="sf-cap-actions">
               <button type="button" className="sf-btn sf-btn-primary sf-btn-sm" disabled={readBusy}
                 aria-label={`确认执行一次只读读取：${cap.displayName}`} onClick={() => void submitReadonlyTest()}>
                 {readBusy ? "正在执行只读读取…" : "确认执行一次只读读取"}</button>
               <button type="button" className="sf-btn sf-btn-sm" disabled={readBusy}
                 aria-label={`取消只读读取：${cap.displayName}`}
-                onClick={() => { if (!readBusyRef.current) { setReadConfirmOpen(false); setReadError(""); } }}>取消</button>
+                onClick={() => { if (!readBusyRef.current) { setReadConfirmOpen(false); setReadInvalid(""); setError(null); } }}>取消</button>
             </div>
           </div>
           : <div className="sf-cap-test-row">
@@ -622,12 +653,11 @@ function CapabilityCard({ cap, limits, onSaved, onReload, onNotice }: CardProps)
   </article>;
 }
 
-export function CapabilityCenter({ onClose }: { readonly onClose: () => void }): ReactNode {
+export function CapabilityCenter({ onClose, embedded }: { readonly onClose: () => void; readonly embedded?: boolean }): ReactNode {
   const mounted = useRef(true);
   const [snap, setSnap] = useState<ToolCapabilitiesSnapshotDto | null>(null);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState("");
-  const [notice, setNotice] = useState("");
+  const { error, setError, notice, setNotice } = useFeedback();
   // Bumped after a runtime-config save so the sibling tool-loop switch re-reads its snapshot
   // (the full editor can create/enable companion-v2.json, changing that switch's editability).
   const [toolLoopRevision, setToolLoopRevision] = useState(0);
@@ -638,17 +668,17 @@ export function CapabilityCenter({ onClose }: { readonly onClose: () => void }):
       const result = await fetchToolCapabilities();
       if (!mounted.current) return;
       if (!result.ok) {
-        setError(result.message);
+        setError({ code: result.code || "TOOL_CAPABILITIES_LOAD_FAILED", message: result.message });
         return;
       }
       setSnap(result.data);
-      setError("");
+      setError(null);
     } catch {
-      if (mounted.current) setError("暂时无法连接本地服务，请稍后重试。");
+      if (mounted.current) setError({ code: "NETWORK_ERROR", message: "暂时无法连接本地服务，请稍后重试。" });
     } finally {
       if (mounted.current) setLoading(false);
     }
-  }, []);
+  }, [setError]);
 
   useEffect(() => {
     mounted.current = true;
@@ -658,41 +688,42 @@ export function CapabilityCenter({ onClose }: { readonly onClose: () => void }):
 
   const onSaved = async (message: string): Promise<void> => {
     setNotice(message);
-    setError("");
+    setError(null);
     await load();
   };
 
   const retryLoad = (): void => {
-    setError("");
+    setError(null);
     void load();
   };
 
-  return <SfGlassModal
-    open
-    title="工具能力"
-    subtitle="逐项决定是否允许未来受权调用 · 仅安全只读能力可由你在宿主 Gateway 手动测试一次"
-    width={920}
-    onClose={onClose}
-    headerActions={<span className="sf-self-pill">仅主人可见</span>}
-  >
+  const body = (<>
     <style>{toolCapabilitiesStyles}</style>
     <div className="sf-self sf-cap" aria-busy={loading} data-testid="capability-center">
-      {error && <div className="sf-self-error" role="alert">{error}</div>}
-      {notice && <div className="sf-self-notice" role="status">{notice}</div>}
+      {error && (
+        <Feedback
+          key={`error-${error.code}:${error.message}`}
+          tone="danger"
+          code={error.code}
+          message={error.message}
+          onDismiss={() => setError(null)}
+        />
+      )}
+      {notice && <Feedback key={`notice-${notice.id}`} tone="ok" message={notice.message} onDismiss={() => setNotice(null)} />}
       <CompanionRuntimeConfigSection
-        onNotice={(message: string) => { setNotice(message); setError(""); }}
+        onNotice={(message: string) => { setNotice(message); setError(null); }}
         onSaved={() => { setToolLoopRevision((revision) => revision + 1); }}
       />
-      <CompanionToolLoopConfigSection key={toolLoopRevision}
-        onNotice={(message: string) => { setNotice(message); setError(""); }} />
+      <CompanionToolLoopConfigSection key={`tl-config-${toolLoopRevision}`}
+        onNotice={(message: string) => { setNotice(message); setError(null); }} />
       <ToolCarrierProvisionSection
-        onNotice={(message: string) => { setNotice(message); setError(""); }}
+        onNotice={(message: string) => { setNotice(message); setError(null); }}
       />
       <CapabilityGrantRequestsSection
         capabilities={snap?.capabilities ?? []}
-        onNotice={(message: string) => { setNotice(message); setError(""); }}
+        onNotice={(message: string) => { setNotice(message); setError(null); }}
       />
-      {!snap && loading && <div className="sf-self-loading">正在读取工具能力…</div>}
+      {!snap && loading && <div className="sf-self-loading"><SfLoading label="正在读取工具能力…" variant="block" /></div>}
       {!snap && !loading && <div className="sf-self-actions">
         <button type="button" className="sf-btn sf-btn-sm" onClick={retryLoad}>重试</button>
         <span className="sf-self-muted">尚未启用工具能力配置，或当前无法读取。</span>
@@ -717,7 +748,7 @@ export function CapabilityCenter({ onClose }: { readonly onClose: () => void }):
             limits={snap.limits}
             onSaved={onSaved}
             onReload={load}
-            onNotice={(message: string) => { setNotice(message); setError(""); }}
+            onNotice={(message: string) => { setNotice(message); setError(null); }}
           />)}
         </div>
       </>}
@@ -728,5 +759,13 @@ export function CapabilityCenter({ onClose }: { readonly onClose: () => void }):
         </details>
       </section>}
     </div>
-  </SfGlassModal>;
+  </>);
+  if (embedded) return body;
+  return <SfDialog layoutKind="picker" open
+    title="工具能力"
+    description="逐项决定是否允许未来受权调用 · 仅安全只读能力可由你在宿主 Gateway 手动测试一次"
+    width={920}
+    onClose={() => onClose()}
+    headerActions={<span className="sf-self-pill">仅主人可见</span>}
+  >{body}</SfDialog>;
 }

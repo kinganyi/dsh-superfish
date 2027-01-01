@@ -14,6 +14,10 @@
  *
  * Safe views never include token_hash: the record is built from a column whitelist.
  */
+import {
+  CAPABILITY_ID_RE, GRANT_ID_RE, SCOPE_TOKEN_RE, UNSAFE_CONTROL_RE, canonicalIdText, parseIsoInstant,
+  isPlainRecord,
+} from "./companion-validation.ts";
 import { randomBytes } from "node:crypto";
 import {
   COMPANION_CAPABILITY_GRANT_LIMITS as LIMITS,
@@ -84,12 +88,7 @@ export interface ListCompanionCapabilityGrantsOptions {
   readonly offset?: number;
 }
 
-const ISO_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
-const UNSAFE_CONTROL_RE = /[\u0000-\u001F\u007F-\u009F\u2028\u2029]/u;
-const CAPABILITY_ID_RE = /^cp_[A-Za-z0-9_-]{1,125}$/;
-const GRANT_ID_RE = /^grt_[A-Za-z0-9_-]{1,124}$/;
 const RECORD_ID_RE = /^cg_[A-Za-z0-9_-]{1,125}$/;
-const SCOPE_TOKEN_RE = /^[A-Za-z0-9][A-Za-z0-9_.:@/-]{0,127}$/;
 const HEX64_RE = /^[0-9a-f]{64}$/;
 const ISSUE_KEYS = new Set([
   "capabilityId", "scope", "ownerId", "callId", "agentId", "sessionId", "ttlMs", "now",
@@ -99,32 +98,12 @@ const REDEEM_KEYS = new Set([
 ]);
 const LIST_KEYS = new Set(["capabilityId", "limit", "offset"]);
 
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
-  const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
-}
-
 function invalid(message: string): never {
   throw new CompanionCapabilityGrantStoreError("GRANT_INVALID", message);
 }
 
 function parseIso(value: unknown, field: string): { readonly iso: string; readonly ms: number } {
-  if (typeof value !== "string") invalid(`${field} must be an ISO timestamp`);
-  const text = value;
-  if (text.length === 0 || text.length > 64 || text !== text.trim() || !text.isWellFormed()
-    || UNSAFE_CONTROL_RE.test(text) || !ISO_TIMESTAMP.test(text)) {
-    invalid(`${field} must be an ISO timestamp`);
-  }
-  const ms = Date.parse(text);
-  if (!Number.isFinite(ms)) invalid(`${field} must be an ISO timestamp`);
-  let iso: string;
-  try {
-    iso = new Date(ms).toISOString();
-  } catch {
-    invalid(`${field} is outside the supported timestamp range`);
-  }
-  return { iso, ms };
+  return parseIsoInstant(value) ?? invalid(`${field} must be an ISO timestamp`);
 }
 
 function parseNow(raw: unknown, clock: () => string): { readonly iso: string; readonly ms: number } {
@@ -151,12 +130,8 @@ function parseScope(value: unknown): string {
 
 function parseBinding(value: unknown, field: string): string | null {
   if (value === undefined || value === null) return null;
-  if (typeof value !== "string" || value.length === 0 || value.length > LIMITS.bindingMaxChars
-    || value !== value.trim() || !value.isWellFormed() || UNSAFE_CONTROL_RE.test(value)
-    || /\s/u.test(value)) {
-    invalid(`${field} is invalid`);
-  }
-  return value;
+  return canonicalIdText(value, { max: LIMITS.bindingMaxChars, unsafe: UNSAFE_CONTROL_RE })
+    ?? invalid(`${field} is invalid`);
 }
 
 function parseTtlMs(value: unknown): number {
@@ -366,6 +341,16 @@ export class CompanionCapabilityGrantStore {
         const record = asRecord(raw);
         if (record.consumedAt !== null || record.outcome === "consumed") {
           return errResult("GRANT_ALREADY_CONSUMED", MESSAGES.GRANT_ALREADY_CONSUMED);
+        }
+        // P0-06 legacy open-grant cutover closure: cleanupLegacyOpenGrants() writes one deny
+        // audit row (action P0_CUTOVER_LEGACY_OPEN_GRANT, target_id = this grant id). That row
+        // is the closure record: a grant it names can never be redeemed again. Checked in the
+        // same immediate transaction, before the single-use UPDATE.
+        const cutoverClosed = this.db.prepare(
+          "SELECT 1 AS closed FROM sf_audit WHERE action = 'P0_CUTOVER_LEGACY_OPEN_GRANT' AND target_id = ? LIMIT 1",
+        ).get(record.id);
+        if (cutoverClosed) {
+          return errResult("GRANT_CUTOVER_CLOSED", "该能力授权凭证已在安全切换时关闭。");
         }
         if (now.ms >= Date.parse(record.expiresAt)) {
           return errResult("GRANT_EXPIRED", MESSAGES.GRANT_EXPIRED);

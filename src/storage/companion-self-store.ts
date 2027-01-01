@@ -11,6 +11,7 @@
  * A Companion/model caller may only propose or withdraw its own pending proposal. The owner
  * is the only actor allowed to create owner revisions, activate, approve, reject or roll back.
  */
+import { isPlainRecord } from "./companion-validation.ts";
 import {
   COMPANION_CONSTITUTION,
   COMPANION_CONSTITUTION_VERSION,
@@ -151,12 +152,6 @@ function conflict(message: string, detail?: Readonly<Record<string, unknown>>): 
 
 function forbidden(message: string): never {
   throw new CompanionSelfError("SELF_FORBIDDEN", message);
-}
-
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
-  const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
 }
 
 function exactKeys(value: Record<string, unknown>, allowed: readonly string[], label: string): void {

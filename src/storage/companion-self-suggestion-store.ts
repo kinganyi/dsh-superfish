@@ -7,6 +7,7 @@
  * service's accept transaction, which calls the existing `CompanionSelfStore.createOwnerRevision`
  * with `activate: false` in the same connection.
  */
+import { isPlainRecord, UNSAFE_ID_RE, DB_TIMESTAMP_RE, canonicalIdText, parseIsoInstant } from "./companion-validation.ts";
 import {
   COMPANION_SELF_SUGGESTION_INVALID_REASONS,
   COMPANION_SELF_SUGGESTION_LIMITS as LIMITS,
@@ -53,30 +54,21 @@ export interface InsertSelfSuggestionResult {
   readonly duplicate?: "candidate";
 }
 
-const ISO_UTC = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
-const UNSAFE_ID = /[\u0000-\u0020\u007F-\u009F\u061C\u200B-\u200F\u2028\u2029\u202A-\u202E\u2060\u2066-\u2069\uFEFF]/u;
 const BLOCKING = "('pending','accepted','dismissed')";
 
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
-  const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
-}
-
 function canonicalId(value: unknown, field: string): string {
-  if (typeof value !== "string" || value.length === 0 || value.length > LIMITS.idMaxChars
-    || value.trim() !== value || !value.isWellFormed() || UNSAFE_ID.test(value)) {
+  const id = canonicalIdText(value, { max: LIMITS.idMaxChars, unsafe: UNSAFE_ID_RE, allowInternalWhitespace: true });
+  if (id === null) {
     throw new CompanionSelfSuggestionError("SELF_SUGGESTION_INVALID", `自我修订候选 ${field} 无效`, { field });
   }
-  return value;
+  return id;
 }
 
 function canonicalIso(value: unknown, field: string): string {
-  if (typeof value !== "string" || !ISO_UTC.test(value)) {
+  if (typeof value !== "string" || !DB_TIMESTAMP_RE.test(value)) {
     throw new CompanionSelfSuggestionError("SELF_SUGGESTION_INVALID", `自我修订候选 ${field} 必须为 UTC ISO 时间`, { field });
   }
-  const ms = Date.parse(value);
-  if (!Number.isFinite(ms) || new Date(ms).toISOString() !== value) {
+  if (parseIsoInstant(value)?.iso !== value) {
     throw new CompanionSelfSuggestionError("SELF_SUGGESTION_INVALID", `自我修订候选 ${field} 不是有效时间`, { field });
   }
   return value;

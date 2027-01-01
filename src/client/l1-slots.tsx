@@ -30,14 +30,14 @@ function SlotError({ message, onDismiss }: { message: string; onDismiss: () => v
     <span ref={element => { panel.current = element; anchor.current = element?.parentElement ?? null; }}
       popover="manual" style={{
         position: "fixed", inset: "auto", margin: 0, ...coords, boxSizing: "border-box",
-        font: "inherit", fontSize: 13, lineHeight: 1.55, color: "CanvasText", background: "Canvas",
-        border: "1px solid #df514e80", borderLeft: "3px solid #df514e", borderRadius: 8,
-        padding: "9px 33px 9px 12px", overflowWrap: "anywhere", boxShadow: "0 5px 16px #07101c26",
+        fontFamily: "var(--sf-font-sans, var(--dsw-font-family, system-ui, sans-serif))", fontSize: 15, lineHeight: 1.5, color: "var(--sf-ink, var(--dsw-alias-label-primary, CanvasText))", background: "var(--sf-surface, var(--dsw-alias-bg-layer-2, Canvas))",
+        border: "1px solid var(--sf-danger-border, var(--dsw-alias-border-l2, currentColor))", borderLeft: "3px solid var(--sf-danger, var(--dsw-alias-state-error-primary, #df514e))", borderRadius: 8,
+        padding: "8px 40px 8px 12px", overflowWrap: "anywhere", boxShadow: "var(--sf-shadow-md, 0 5px 16px rgba(7, 16, 28, 0.15))",
       }}>
       <span role="alert">{message}</span>
       <button type="button" aria-label="关闭提示" onClick={onDismiss}
-        style={{ position: "absolute", right: 4, top: 5, border: 0, background: "none", color: "inherit", padding: 5, cursor: "pointer" }}>
-        <Glyph name="close" size={15} />
+        style={{ position: "absolute", right: 4, top: 4, border: 0, background: "none", color: "inherit", padding: 4, fontSize: 15, cursor: "pointer" }}>
+        <Glyph name="close" size={16} />
       </button>
     </span>
   );
@@ -154,17 +154,17 @@ export function SuperfishSessionPanelSection(props: { readonly sessionId?: strin
       style={{
         display: "flex",
         flexDirection: "column",
-        gap: 6,
-        padding: "10px 12px",
-        background:"rgba(105,135,146,.07)",
+        gap: 8,
+        padding: "12px",
+        background:"var(--sf-surface-subtle, var(--dsw-alias-bg-layer-2))",
         borderRadius:8,
-        fontSize:13,
+        fontSize: 15,
         lineHeight: 1.5,
         color: "inherit",
       }}
     >
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-        <span style={{ display:"inline-flex", gap:5, alignItems:"center" }}><SuperfishBrandMark size={19}/> 当前 BOT</span>
+        <span style={{ display:"inline-flex", gap:8, alignItems:"center" }}><SuperfishBrandMark size={20}/> 当前 BOT</span>
         <strong>{session?.botName ?? overview.flagshipBot?.name ?? "超级肥鱼"}</strong>
       </div>
       {session?.projectKey && (
@@ -180,16 +180,16 @@ export function SuperfishSessionPanelSection(props: { readonly sessionId?: strin
       {pendingCount > 0 && (
         <div
           style={{
-            marginTop: 2,
-            padding: "5px 8px",
-            borderRadius: 6,
-            background: "rgba(217, 119, 6, 0.14)",
-            border: "1px solid rgba(217, 119, 6, 0.36)",
+            marginTop: 4,
+            padding: "4px 8px",
+            borderRadius: 8,
+            background: "var(--sf-warn-soft, var(--dsw-alias-state-warn-tertiary, rgba(217, 119, 6, 0.14)))",
+            border: "1px solid var(--sf-warn-border, var(--dsw-alias-border-l2, rgba(217, 119, 6, 0.36)))",
             color: "inherit",
             fontWeight: 500,
             display: "flex",
             alignItems: "center",
-            gap: 6,
+            gap: 8,
           }}
         >
           <span
@@ -198,7 +198,7 @@ export function SuperfishSessionPanelSection(props: { readonly sessionId?: strin
               width: 6.5,
               height: 6.5,
               borderRadius: "50%",
-              background: "#f59e0b",
+              background: "var(--sf-warn, var(--dsw-alias-state-warn-primary, #f59e0b))",
               flexShrink: 0,
             }}
           />
@@ -305,13 +305,13 @@ export function SuperfishAssistantCaseTagger(props: {
     return (
       <span
         style={{
-          fontSize: 13,
-          display:"inline-flex", gap:4, alignItems:"center", borderRadius:5, background:"rgba(7,154,128,.09)",
-          padding: "2px 6px",
+          fontSize: 15,
+          display:"inline-flex", gap:4, alignItems:"center", borderRadius:8, background:"var(--sf-accent-soft, var(--dsw-alias-state-success-tertiary, rgba(7, 154, 128, 0.09)))",
+          padding: "4px 8px",
           color: "inherit",
         }}
       >
-        <Glyph name="evolution" size={14}/>{tagged === "golden" ? "已记为好案例" : "已记为反例"}
+        <Glyph name="evolution" size={16}/>{tagged === "golden" ? "已记为好案例" : "已记为反例"}
       </span>
     );
   }
@@ -323,39 +323,31 @@ export function SuperfishAssistantCaseTagger(props: {
     >
       <button
         type="button"
+        className="sf-btn sf-btn-sm"
         disabled={saving !== null}
         onClick={(e) => void tagMessage("golden", e)}
         title="保存为正例"
         style={{
-          fontSize: 13,
-          padding: "2px 7px", minWidth: 85, justifyContent: "center",
-          borderRadius: 6,
-          border:"1px solid rgba(122,141,150,.25)", display:"inline-flex", alignItems:"center", gap:4,
-          background: "transparent",
-          color: "inherit",
-          opacity: saving === "golden" ? 0.5 : 0.78,
+          fontSize: 15, minWidth: 85,
+          opacity: saving === "golden" ? 0.5 : 1,
           cursor: saving !== null ? "not-allowed" : "pointer",
         }}
       >
-        <Glyph name="evolution" size={13}/>{saving === "golden" ? "记录中…" : "好案例"}
+        <Glyph name="evolution" size={16}/>{saving === "golden" ? "记录中…" : "好案例"}
       </button>
       <button
         type="button"
+        className="sf-btn sf-btn-sm"
         disabled={saving !== null}
         onClick={(e) => void tagMessage("negative", e)}
         title="保存为反例"
         style={{
-          fontSize: 13,
-          padding: "2px 7px", minWidth: 85, justifyContent: "center",
-          borderRadius: 6,
-          border:"1px solid rgba(122,141,150,.25)", display:"inline-flex", alignItems:"center", gap:4,
-          background: "transparent",
-          color: "inherit",
-          opacity: saving === "negative" ? 0.5 : 0.78,
+          fontSize: 15, minWidth: 85,
+          opacity: saving === "negative" ? 0.5 : 1,
           cursor: saving !== null ? "not-allowed" : "pointer",
         }}
       >
-        <Glyph name="branch" size={13}/>{saving === "negative" ? "记录中…" : "反例"}
+        <Glyph name="branch" size={16}/>{saving === "negative" ? "记录中…" : "反例"}
       </button>
       {errMsg && <SlotError message={"标注失败：" + errMsg} onDismiss={() => setErrMsg(null)} />}
     </span>
@@ -395,34 +387,14 @@ function isSuccessfulActionResult(res: ActionCardResultLike | undefined): boolea
 }
 
 const L1_INPUT_STYLE = {
-  padding: "6px 8px",
-  borderRadius: 6,
-  border: "1px solid rgba(128, 128, 128, 0.38)",
+  padding: "6px 12px",
+  borderRadius: 8,
+  border: "1px solid var(--sf-border, var(--dsw-alias-border-l3, rgba(128, 128, 128, 0.38)))",
   background: "transparent",
   color: "inherit",
-  fontSize: 13,
+  fontSize: 15,
+  outline: "none",
   fontFamily:"inherit", minWidth:0,
-} as const;
-
-const L1_BTN_STYLE = {
-  padding: "5px 10px",
-  borderRadius: 6,
-  border: "1px solid rgba(128, 128, 128, 0.35)",
-  background: "rgba(128, 128, 128, 0.12)",
-  color: "inherit",
-  fontSize: 13,
-  cursor: "pointer",
-} as const;
-
-const L1_PRIMARY_BTN_STYLE = {
-  padding: "5px 11px",
-  borderRadius: 6,
-  border: "1px solid #00746e",
-  background: "#00746e",
-  color: "#ffffff",
-  fontSize: 13,
-  fontWeight: 600,
-  cursor: "pointer",
 } as const;
 
 export function SuperfishDecisionCardBody(props: ActionCardBodyProps): ReactNode {
@@ -490,7 +462,7 @@ export function SuperfishDecisionCardBody(props: ActionCardBodyProps): ReactNode
 
   if (terminalLabel !== null) {
     return (
-      <div style={{ display: "flex", flexDirection: "column", gap: 6, padding: "6px 2px", fontSize: 13, color: "inherit" }}>
+      <div style={{ display: "flex", flexDirection: "column", gap: 8, padding: "8px 4px", fontSize: 15, color: "inherit" }}>
         {props.summary && <div>{props.summary}</div>}
         <div role="status" style={{ opacity: 0.85 }}>{terminalLabel}</div>
       </div>
@@ -521,20 +493,20 @@ export function SuperfishDecisionCardBody(props: ActionCardBodyProps): ReactNode
   };
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 8, padding: "6px 2px", fontSize: 13, color: "inherit" }}>
+    <div style={{ display: "flex", flexDirection: "column", gap: 8, padding: "8px 4px", fontSize: 15, color: "inherit" }}>
       {props.summary && <div>{props.summary}</div>}
 
       {live?.storyCard.originStory && (
-        <div style={{ fontSize: 12, opacity: .82, borderLeft:"2px solid #189d97", paddingLeft:9 }}>来源 · {live.storyCard.originStory}</div>
+        <div style={{ fontSize: 15, borderLeft:"2px solid var(--sf-btn-primary-bg, var(--sf-accent, var(--dsw-alias-state-business-primary, #075c63)))", paddingLeft:8 }}>来源 · {live.storyCard.originStory}</div>
       )}
       {live?.storyCard.coldStartNote && (
         <div
           style={{
-            fontSize: 13,
-            padding: "6px 8px",
-            borderRadius: 6,
-            background: "rgba(217, 119, 6, 0.14)",
-            border: "1px solid rgba(217, 119, 6, 0.36)",
+            fontSize: 15,
+            padding: "8px",
+            borderRadius: 8,
+            background: "var(--sf-warn-soft, var(--dsw-alias-state-warn-tertiary, rgba(217, 119, 6, 0.14)))",
+            border: "1px solid var(--sf-warn-border, var(--dsw-alias-border-l2, rgba(217, 119, 6, 0.36)))",
             color: "inherit",
           }}
         >
@@ -545,9 +517,10 @@ export function SuperfishDecisionCardBody(props: ActionCardBodyProps): ReactNode
       {actionError && <SlotError message={"操作未完成：" + actionError} onDismiss={() => setActionError(null)} />}
 
       {editing ? (
-        <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
           <input
             value={title}
+            className="sf-input"
             aria-label="经验标题" onChange={(e) => {dirty.current=true;setTitle(e.target.value);}}
             placeholder="经验标题"
             style={L1_INPUT_STYLE}
@@ -555,22 +528,24 @@ export function SuperfishDecisionCardBody(props: ActionCardBodyProps): ReactNode
           <textarea
             rows={4}
             value={body}
+            className="sf-textarea"
             aria-label="经验正文" onChange={(e) => {dirty.current=true;setBody(e.target.value);}}
             placeholder="经验正文"
             style={L1_INPUT_STYLE}
           />
-          <div style={{ display: "flex", gap: 6 }}>
+          <div style={{ display: "flex", gap: 8 }}>
             <button
               type="button"
+              className="sf-btn sf-btn-sm sf-btn-primary"
               disabled={busy || !title.trim() || !body.trim()}
               onClick={() =>
                 void runVerb("edit_adopt", { title, body }, "已保存修改并采纳。")
               }
-              style={{ ...L1_PRIMARY_BTN_STYLE, opacity: busy ? 0.6 : 1 }}
+              style={{ fontSize: 15 }}
             >
               {busy ? "提交中…" : "保存并采纳"}
             </button>
-            <button type="button" disabled={busy} onClick={() => {setEditing(false);dirty.current=false;setTitle(live?.title??props.proposal.title);setBody(live?.body??props.proposal.brief);}} style={L1_BTN_STYLE}>
+            <button type="button" className="sf-btn sf-btn-sm" disabled={busy} onClick={() => {setEditing(false);dirty.current=false;setTitle(live?.title??props.proposal.title);setBody(live?.body??props.proposal.brief);}} style={{ fontSize: 15 }}>
               取消
             </button>
           </div>
@@ -580,9 +555,10 @@ export function SuperfishDecisionCardBody(props: ActionCardBodyProps): ReactNode
       ) : null}
 
       {rejecting && (
-        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
           <input
             aria-label="拒绝理由"
+            className="sf-input"
             value={reason}
             onChange={(e) => setReason(e.target.value)}
             onKeyDown={createEnterHandler(
@@ -594,55 +570,60 @@ export function SuperfishDecisionCardBody(props: ActionCardBodyProps): ReactNode
           />
           <button
             type="button"
+            className="sf-btn sf-btn-sm sf-btn-danger"
             disabled={busy}
             onClick={() => void runVerb("reject", { reason }, "已拒绝。")}
-            style={{...L1_PRIMARY_BTN_STYLE, background:"#b93931",borderColor:"#b93931"}}
+            style={{ fontSize: 15 }}
           >
             {busy ? "提交中…" : "确认拒绝"}
           </button>
-          <button type="button" disabled={busy} onClick={() => setRejecting(false)} style={L1_BTN_STYLE}>
+          <button type="button" className="sf-btn sf-btn-sm" disabled={busy} onClick={() => setRejecting(false)} style={{ fontSize: 15 }}>
             取消
           </button>
         </div>
       )}
 
       {!editing && !rejecting && (
-        <div style={{ display: "flex", gap: 6, flexWrap: "wrap", paddingTop: 2 }}>
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", paddingTop: 4 }}>
           <button
             type="button"
+            className="sf-btn sf-btn-sm sf-btn-primary"
             disabled={busy}
             onClick={() => void runVerb("adopt", undefined, "已采纳。")}
-            style={{ ...L1_PRIMARY_BTN_STYLE, opacity: busy ? 0.6 : 1 }}
+            style={{ fontSize: 15 }}
           >
             {busy ? "处理中…" : "采纳"}
           </button>
           <button
             type="button"
+            className="sf-btn sf-btn-sm"
             disabled={busy}
             onClick={() => {
               setActionError(null);
               setEditing(true);
             }}
-            style={L1_BTN_STYLE}
+            style={{ fontSize: 15 }}
           >
             修改后采纳
           </button>
           <button
             type="button"
+            className="sf-btn sf-btn-sm"
             disabled={busy}
             onClick={() => void runVerb("snooze", undefined, "已暂缓处理。")}
-            style={L1_BTN_STYLE}
+            style={{ fontSize: 15 }}
           >
             暂缓
           </button>
           <button
             type="button"
+            className="sf-btn sf-btn-sm"
             disabled={busy}
             onClick={() => {
               setActionError(null);
               setRejecting(true);
             }}
-            style={L1_BTN_STYLE}
+            style={{ fontSize: 15 }}
           >
             拒绝
           </button>

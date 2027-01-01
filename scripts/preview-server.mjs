@@ -23,21 +23,31 @@ import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSyn
 import { createServer } from "node:http";
 import { basename, dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { isMainModule, parseCliArgs } from "./lib/cli.mjs";
 import { PLUGIN_DIR, resolveDshSourceRoot } from "./toolchain.mjs";
 
-const PREVIEW_COOKIE = "sf_preview_session";
+// Cookies on loopback share a host even when isolated previews use different ports.
+const PREVIEW_COOKIE_PREFIX = "sf_preview_session_";
 const SYNTHETIC_DIR_RE = /^project-library-[A-Za-z0-9_-]+$/i;
+const PREVIEW_CLI = {
+  port: { type: "string", default: "41973" },
+  "data-dir": { type: "string", default: "" },
+  "allow-live-write": { type: "boolean" },
+};
 
-function parseArgs(argv) {
-  let port = 41973;
-  let dataDir = "";
-  let allowLiveWrite = false;
-  for (let i = 0; i < argv.length; i += 1) {
-    if (argv[i] === "--port" && argv[i + 1]) port = Number(argv[++i]);
-    else if (argv[i] === "--data-dir" && argv[i + 1]) dataDir = resolve(argv[++i]);
-    else if (argv[i] === "--allow-live-write") allowLiveWrite = true;
+function failUsage(message) {
+  console.error(`preview-server: ${message}`);
+  process.exit(2);
+}
+
+function parsePreviewArgs(argv) {
+  const parsed = parseCliArgs(argv, PREVIEW_CLI);
+  if (!parsed.ok) failUsage(parsed.error.message);
+  const port = Number(parsed.values.port);
+  if (!Number.isInteger(port) || port < 0 || port > 65535) {
+    failUsage(`--port must be an integer between 0 and 65535 (got ${JSON.stringify(parsed.values.port)})`);
   }
-  return { port, dataDir, allowLiveWrite };
+  return { port, dataDir: parsed.values["data-dir"], allowLiveWrite: parsed.values["allow-live-write"] };
 }
 
 function stripLongPathPrefix(value) {
@@ -111,14 +121,14 @@ function resolveIsolatedSyntheticDataDir(rawDataDir) {
   return realCandidate;
 }
 
-function hasValidCookie(req, expectedToken) {
+function hasValidCookie(req, expectedToken, cookieName) {
   const header = req.headers.cookie;
   if (typeof header !== "string" || header.length === 0) return false;
   const expected = Buffer.from(expectedToken, "utf8");
   for (const part of header.split(";")) {
     const eq = part.indexOf("=");
     if (eq < 0) continue;
-    if (part.slice(0, eq).trim() !== PREVIEW_COOKIE) continue;
+    if (part.slice(0, eq).trim() !== cookieName) continue;
     const supplied = Buffer.from(part.slice(eq + 1).trim(), "utf8");
     return supplied.length === expected.length && timingSafeEqual(supplied, expected);
   }
@@ -149,7 +159,8 @@ function wrapCjsModule(id, code) {
 }
 
 async function main() {
-  const { port, dataDir, allowLiveWrite } = parseArgs(process.argv.slice(2));
+  const { port, dataDir, allowLiveWrite } = parsePreviewArgs(process.argv.slice(2));
+  const previewCookie = `${PREVIEW_COOKIE_PREFIX}${port}`;
   if (allowLiveWrite) {
     failClosed("--allow-live-write 已移除：预览服务不再允许连接生产数据目录。");
   }
@@ -239,7 +250,17 @@ async function main() {
       if (!mainEntry) throw new Error("SuperFish main slot not registered");
       window.__sfRegisteredSlots = registered.map(function(r) { return r.opts.name; });
       var root = ReactDOMClient.createRoot(document.getElementById("root"));
-      root.render(React.createElement(mainEntry.comp, {}));
+      var surface = new URLSearchParams(location.search).get('surface');
+      var rail = registered.find(function(r) {return r.opts.name === 'sidebar.right.pane.tab' && r.opts.key === 'superfish-rail';});
+      if (rail && (surface === 'rail' || surface === 'split')) {
+        var pane = React.createElement(rail.comp, {});
+        var layout = surface === 'split';
+        root.render(React.createElement('div',{style:{display:'flex',height:'100%',background:'var(--bg,#16313b)'}},
+          layout && React.createElement('div',{style:{flex:1,minWidth:0}},React.createElement(mainEntry.comp, {})),
+          React.createElement('aside',{style:{width:layout?'min(372px,45vw)':'min(406px,100vw)',marginInline:'auto',borderInline:'1px solid #95815a70'}},pane)));
+      } else {
+        root.render(React.createElement(mainEntry.comp, {}));
+      }
     })();
   </script>
 </body>
@@ -262,7 +283,7 @@ async function main() {
     if (isApi) {
       const fetchSite = req.headers["sec-fetch-site"];
       if (
-        !hasValidCookie(req, previewSessionToken)
+        !hasValidCookie(req, previewSessionToken, previewCookie)
         || (typeof fetchSite === "string" && fetchSite !== "same-origin" && fetchSite !== "none")
       ) {
         sendSecurityDeny(res, "PREVIEW_UNAUTHORIZED", "preview-server: 需要本页预览会话", true);
@@ -304,8 +325,8 @@ async function main() {
       res.end(readFileSync(join(PLUGIN_DIR, "lib", "client.js"), "utf8"));
       return;
     }
-    if (!hasValidCookie(req, previewSessionToken)) {
-      res.setHeader("set-cookie", `${PREVIEW_COOKIE}=${previewSessionToken}; Path=/; HttpOnly; SameSite=Strict`);
+    if (!hasValidCookie(req, previewSessionToken, previewCookie)) {
+      res.setHeader("set-cookie", `${previewCookie}=${previewSessionToken}; Path=/; HttpOnly; SameSite=Strict`);
     }
     res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
     res.end(html);
@@ -332,7 +353,9 @@ async function main() {
   process.on("SIGTERM", shutdown);
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+if (isMainModule(import.meta.url)) {
+  main().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}

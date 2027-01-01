@@ -17,6 +17,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PLUGIN_DIR } from "./toolchain.mjs";
 import {
+  SUITES,
   UsageError,
   buildCatalog,
   checkRegistryDrift,
@@ -81,7 +82,8 @@ const collect = () => {
 // ── 2. selection against the real catalog (no runtime resolution / no process spawn) ───────
 {
   const catalog = buildCatalog();
-  check(catalog.length === 110, `catalog must hold 110 gates (10 shared + (49 suites + 1 Vitest) x 2), got ${catalog.length}`);
+  const expectedCatalogSize = 10 + (SUITES.length + 1) * 2;
+  check(catalog.length === expectedCatalogSize, `catalog must hold ${expectedCatalogSize} gates (10 shared + (${SUITES.length} suites + 1 Vitest) x 2), got ${catalog.length}`);
   check(checkRegistryDrift() === null, "suite registry has no drift");
 
   const typecheck = selectEntries(catalog, { only: ["typecheck"] });
@@ -111,7 +113,7 @@ const collect = () => {
 
   const fromM0 = selectEntries(catalog, { from: "verify-m0" });
   check(fromM0[0].id === "verify-m0@system", "--from verify-m0 starts at the system variant");
-  check(fromM0.length === 100, `--from verify-m0 must continue through both runtimes (50 system + 50 electron = 100), got ${fromM0.length}`);
+  check(fromM0.length === (SUITES.length + 1) * 2, `--from verify-m0 must continue through both runtimes (${SUITES.length + 1} per runtime), got ${fromM0.length}`);
   check(fromM0[fromM0.length - 1].id === "verify-vitest@electron", "--from resumes through the last gate");
 
   const combo = selectEntries(catalog, { only: ["typecheck", "copy-lint", "verify-m0"], from: "copy-lint" });
@@ -240,6 +242,31 @@ const collect = () => {
       check(help.status === 0 && help.stdout.includes("--keep-going") && help.stdout.includes("--only"), "CLI --help exits 0 with usage");
       const list = cli(["--only", "typecheck", "--list"]);
       check(list.status === 0 && list.stdout.trim().split(/\r?\n/).length === 1 && list.stdout.includes("typecheck"), "CLI --list prints only the selected gate");
+    }
+    // 3f. Run a real, isolated gate twice. A missing JSX transform or broken launch must
+    // not count as evidence that Vitest executed the intentionally failing TSX assertion.
+    {
+      const { copyFileSync, mkdirSync, writeFileSync } = await import("node:fs");
+      const fixture = join(work, "collector");
+      mkdirSync(join(fixture, "tests", "nested"), { recursive: true });
+      mkdirSync(join(fixture, "scripts"));
+      for (const script of ["verify-vitest.mjs", "toolchain.mjs"]) {
+        copyFileSync(join(PLUGIN_DIR, "scripts", script), join(fixture, "scripts", script));
+      }
+      const runFixture = () => spawnSync(process.execPath, [join(fixture, "scripts", "verify-vitest.mjs")], {
+        cwd: fixture, encoding: "utf8", timeout: 60_000,
+      });
+      const sample = 'import { test, expect } from "vitest"; test("fixture", () => expect(1).toBe(1));';
+      writeFileSync(join(fixture, "tests", "pass.test.ts"), sample);
+      const tsx = join(fixture, "tests", "nested", "probe.test.tsx");
+      writeFileSync(tsx, sample);
+      const green = runFixture();
+      check(green.status === 0 && green.stdout.includes('actual=2 {"missing":[],"unexpected":[]}'),
+        `TS/TSX fixture failed: ${green.error ?? green.stderr.slice(-800)} ${green.stdout.slice(-400)}`);
+      writeFileSync(tsx, 'import { test } from "vitest"; test("probe", () => { throw new Error("SF_TSX_MUTATION"); });');
+      const red = runFixture();
+      check(red.status === 1 && red.stdout.includes('actual=2 {"missing":[],"unexpected":[]}')
+        && (red.stdout + red.stderr).includes("SF_TSX_MUTATION"), "a failing nested TSX must fail the real gate");
     }
   } finally {
     rmSync(work, { recursive: true, force: true, maxRetries: 8, retryDelay: 80 });

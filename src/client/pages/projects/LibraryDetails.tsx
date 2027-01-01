@@ -1,12 +1,15 @@
+import { useStudio } from "../../atelier/studioContext.ts";
 import { useEffect, useState, type ReactNode } from "react";
 import type { LibraryItem, LibraryMutation, LibrarySnapshot } from "../../../domain/library.ts";
 import { fetchSuperfish, jsonRequestInit } from "../../api.ts";
 import { Glyph } from "../../components/Icons.tsx";
-import { Badge, CopyButton, ErrorBanner, SfConfirmAction, SfGlassModal } from "../../components/Primitives.tsx";
+import { Badge, CopyButton, ErrorBanner, SfConfirmAction } from "../../components/Primitives.tsx";
 import { useProtectedValue } from "../../components/ProtectedValue.tsx";
+import { SfLoading } from "../../components/SfLoading.tsx";
 import { SfSelect } from "../../components/SfSelect.tsx";
+import { SfDialog } from "../../components/ui/SfDialog.tsx";
 import { formatLocalTime } from "../../utils/format.ts";
-import { categories, originLabels, sourceLabels, stateLabels } from "./libraryView.ts";
+import { categories, dedupeNoteForDisplay, isSessionNote, originLabels, sourceLabels, stateLabels } from "./libraryView.ts";
 import { SharingChoice } from "./LibraryEditor.tsx";
 
 interface DetailProps {
@@ -18,35 +21,56 @@ interface DetailProps {
   supported: boolean;
   edit: () => void;
   notice: (message: string) => void;
+  /** Operation failures (copy/reveal) go to the shared floating Feedback layer; null clears them. */
+  onError?: (failure: { readonly code: string; readonly message: string } | null) => void;
   onCredential?: (id: string) => void;
   openSession?: (id: string) => void;
+  /** E8: jump straight to the project's session binding panel when no reader can be chosen. */
+  goProjectSessions?: (projectId: string) => void;
   submit: (body: LibraryMutation) => void;
   back: () => void;
 }
 
-function ProtectedValue({ item, supported, notice }: Pick<DetailProps, "item" | "supported" | "notice">) {
+/** Global credential-library only: mounted solely when projectId is omitted (see LibraryDetails). */
+function ProtectedValue({ item, supported, notice, onError }: Pick<DetailProps, "item" | "supported" | "notice" | "onError">) {
+  const studio = useStudio();
+  // A dialog wires onError to its floating Feedback layer; a direct mount keeps the inline alert.
   const [failure, setFailure] = useState("");
-  const { secretRef, areaRef, phase, begin, show, hide, copy } = useProtectedValue();
+  const reportFailure = (next: { readonly code: string; readonly message: string } | null): void => {
+    if (onError) onError(next);
+    else setFailure(next?.message ?? "");
+  };
+  const { secretRef, areaRef, phase, begin, show, hide, copy } = useProtectedValue({
+    active: !studio || studio.tab === "knowledge",
+  });
+
+  // Warm the DPAPI helper as soon as a credential is opened, so the next reveal is fast.
+  // Silent and state-free: a failure is fine and the reveal path still works with its loader.
+  useEffect(() => {
+    if (!supported) return;
+    void fetchSuperfish<{ warmed?: boolean }>("/library/warm", jsonRequestInit({}))
+      .then(() => {}, () => {});
+  }, [supported, item.id]);
 
   const reveal = async () => {
     if (phase === "loading") return;
     const controller = begin();
     if (!controller) return;
-    setFailure("");
+    reportFailure(null);
     const result = await fetchSuperfish<{ secret: string }>("/library/reveal", {
       ...jsonRequestInit({ id: item.id, version: item.version }), timeoutMs: 35000, signal: controller.signal,
     });
     if (controller.signal.aborted) return;
     if (document.hidden) { hide(); return; }
     // Render as inert text only. No secret in React props, copy helpers, toasts, route or SWR.
-    if (!result.ok) { setFailure(result.message); hide(); return; }
+    if (!result.ok) { reportFailure({ code: result.code, message: result.message }); hide(); return; }
     if (!show(result.data.secret)) hide();
   };
 
   const copySecret = async () => {
     await copy((copied) => {
       if (copied) notice("已复制，请留意剪贴板。");
-      else setFailure("无法访问剪贴板，请手动选中复制。");
+      else reportFailure({ code: "CLIPBOARD_UNAVAILABLE", message: "无法访问剪贴板，请手动选中复制。" });
     });
   };
 
@@ -55,28 +79,39 @@ function ProtectedValue({ item, supported, notice }: Pick<DetailProps, "item" | 
       <small>15 秒后或离开时自动隐藏</small>
     </div>
     <div className="sfl-value sfl-protected">
-      {phase !== "visible" && <span aria-label="已隐藏">••••••••</span>}
+      {phase === "hidden" && <span aria-label="已隐藏">••••••••</span>}
+      {phase === "loading" && <SfLoading variant="compact" label="正在解密…" />}
       <code hidden={phase !== "visible"} ref={secretRef} />
       <div className="sfl-row">
-        <button type="button" className="sf-btn sf-btn-sm" disabled={!supported}
+        <button data-sf-cap="library.m33.credential-protection" type="button" className="sf-btn sf-btn-sm" disabled={!supported}
           onClick={() => phase === "hidden" ? void reveal() : hide()}>
           {phase === "visible" ? "隐藏" : phase === "loading" ? "取消查看" : "查看明文"}
         </button>
         {phase === "visible" && <button className="sf-btn sf-btn-sm" type="button" onClick={() => void copySecret()}>复制明文</button>}
       </div>
     </div>
-    {failure && <small className="sfl-warning" role="alert">{failure}</small>}
+    {!onError && failure && <small className="sfl-warning" role="alert">{failure}</small>}
     {!supported && <small className="sfl-warning">此设备暂无法查看凭据。</small>}
   </div>;
 }
 
-function Field({ title, text, notice }: { title: string; text: string; notice: DetailProps["notice"] }) {
+function Field({ title, text, notice, onError, displayText, hintText, detailsLabel, copiedLabel }: {
+  title: string; text: string; notice: DetailProps["notice"]; onError?: DetailProps["onError"];
+  displayText?: string; hintText?: string; detailsLabel?: string; copiedLabel?: string;
+}) {
   if (!text) return null;
   return <div className="sfl-field">{title}
     <div className="sfl-value">
-      <code>{text}</code>
-      <CopyButton text={text} label={"复制" + title} onFallback={() => notice("请选中文本手动复制。")} />
+      {displayText ? <span className="sfl-friendly">{displayText}</span> : <code>{text}</code>}
+      <CopyButton text={text} label={copiedLabel ?? ("复制" + title)}
+        onFallback={() => {
+          const message = displayText ? "无法自动复制，请展开下方完整位置手动复制。" : "请选中文本手动复制。";
+          if (onError) onError({ code: "CLIPBOARD_UNAVAILABLE", message });
+          else notice(message);
+        }} />
     </div>
+    {hintText && <small className="sfl-hint">{hintText}</small>}
+    {detailsLabel && <details className="sfl-ref"><summary>{detailsLabel}</summary><code>{text}</code></details>}
   </div>;
 }
 
@@ -95,7 +130,7 @@ function RecentReads({ id }: { id: string }) {
   }, [id]);
   return <section className="sfl-history">
     <strong>读取记录 · 最近 30 次</strong>
-    {error ? <small role="alert">{error}</small> : !rows ? <small>正在读取…</small> :
+    {error ? <small role="alert">{error}</small> : !rows ? <small><SfLoading variant="inline" label="正在读取…" /></small> :
       rows.length === 0 ? <small>暂无读取记录。</small> :
       rows.map((row, i) => <div className="sfl-row" key={i}>
         <small>{formatLocalTime(row.at)}</small>
@@ -122,7 +157,7 @@ function Versions({ id }: { id: string }) {
   }, [id, attempt]);
 
   if (error) return <ErrorBanner inline {...error} onRetry={() => setAttempt(n => n + 1)} />;
-  if (!records) return <small role="status">正在读取历史…</small>;
+  if (!records) return <small role="status"><SfLoading variant="inline" label="正在读取历史…" /></small>;
   if (!records.length) return <small>没有较早的版本。</small>;
   return <div className="sfl-history">
     {records.map(record => <details key={record.version}>
@@ -156,52 +191,86 @@ function SourcePreview({ item }: { item: LibraryItem }) {
   }, [open, item.id]);
   return <>
     <button type="button" className="sf-btn sf-btn-sm" onClick={() => setOpen(true)}>查看来源</button>
-    {open && <SfGlassModal open title={data?.title || item.title} subtitle="当前来源 · 只读" width={700} onClose={() => setOpen(false)}>
+    {open && <SfDialog layoutKind="reader" open title={data?.title || item.title} subtitle="当前来源 · 只读" width={700} onClose={() => setOpen(false)}>
       {failed ? <p role="alert">{failed}</p> : data ?
-        <><div style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere", lineHeight: 1.8 }}>{data.text || "暂无正文"}</div>
-          {data.truncated && <small>内容较长，仅显示开头部分。</small>}</> : <p role="status">正在读取来源…</p>}
-    </SfGlassModal>}
+        <><div style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere", lineHeight: 1.6 }}>{data.text || "暂无正文"}</div>
+          {data.truncated && <small>内容较长，仅显示开头部分。</small>}</> : <p role="status"><SfLoading variant="inline" label="正在读取来源…" /></p>}
+    </SfDialog>}
   </>;
 }
 
-function ReaderPicker({ item, link, members, busy, submit }: Pick<DetailProps, "item" | "members" | "busy" | "submit"> & {
+/** Set equality over membership ids: order and repeat toggles never count as a permission change. */
+function sameMembershipSet(a: readonly string[], b: readonly string[]): boolean {
+  const left = [...new Set(a)].sort();
+  const right = [...new Set(b)].sort();
+  return left.length === right.length && left.every((value, index) => value === right[index]);
+}
+
+function ReaderPicker({ item, link, members, busy, submit, goProjectSessions }: Pick<DetailProps, "item" | "members" | "busy" | "submit" | "goProjectSessions"> & {
   link: LibraryItem["links"][number];
 }) {
   const [open, setOpen] = useState(false);
   const options = members.filter(m => m.projectId === link.projectId);
-  const allowed = options.filter(m => link.readers.some(r => r.membershipId === m.membershipId
-    && r.sessionUid === m.sessionUid && r.botId === m.botId));
   const [ids, setIds] = useState<string[]>([]);
   const credential = item.kind === "credential";
+  const shared = link.shared === true;
+  // 与现场 FieldLibraryLens 同一授权基线：shared=true 的真实语义是「项目内全部成员会话可读」，
+  // 后端 share 只保留 author 的 readers 行，不能据此把初始集合缩成作者或空名单。
+  const baselineIds = shared
+    ? options.map(m => m.membershipId)
+    : options.filter(m => link.readers.some(r => r.membershipId === m.membershipId
+      && r.sessionUid === m.sessionUid && r.botId === m.botId)).map(m => m.membershipId);
+  const dirty = !sameMembershipSet(ids, baselineIds);
   const selected = options.filter(m => ids.includes(m.membershipId));
   return <>
-    <button type="button" className="sf-btn sf-btn-sm" disabled={busy} onClick={() => {
-      setIds(allowed.map(m => m.membershipId)); setOpen(true);
+    <button data-sf-cap="library.m34.credential-grants" type="button" className="sf-btn sf-btn-sm" disabled={busy} onClick={() => {
+      setIds(baselineIds); setOpen(true);
     }}>指定会话</button>
-    {open && <SfGlassModal open title="指定可访问的会话" subtitle={link.name + " · " + item.title}
-      width={490} onClose={() => { if (!busy) setOpen(false); }}>
+    {open && <SfDialog layoutKind="picker" open title="指定可访问的会话" subtitle={link.name + " · " + item.title}
+      width={560} dismissOnBackdrop={false}
+      onRequestClose={() => !busy} onClose={() => setOpen(false)}
+      footer={<>
+        <button className="sf-btn" type="button" disabled={busy} onClick={() => setOpen(false)}>取消</button>
+        <button className="sf-btn sf-btn-primary" type="button" disabled={busy || !dirty}
+          title={!dirty ? "尚未改动会话勾选；直接关闭不会改变现有权限。" : undefined}
+          onClick={() => {
+          if (busy || !dirty) return;
+          setOpen(false);
+          submit({ action: "grant", id: item.id, projectId: link.projectId, version: item.version,
+            readers: selected.map(({ sessionUid, botId, membershipId }) => ({ sessionUid, botId, membershipId })) });
+        }}>{!dirty ? "尚未更改" : ids.length ? "授权所选会话" : "仅本人可访问"}</button>
+      </>}>
       <div className="sfl-stack">
         <div className="sfl-callout"><Glyph name="security" size={21} /><div>
-          <strong>{link.shared ? "改为仅指定会话可访问" : "仅你和所选会话可访问"}</strong>
+          <strong>{shared ? (dirty ? "保存后改为仅指定会话可访问" : "当前为全员可读") : "仅你和所选会话可访问"}</strong>
           <p>{credential ? "被授权的会话可直接读取明文，内容可能进入模型和对话历史。" : "来源对 AI 隐藏时仍无法读取。"}</p>
+          {shared ? (
+            <p data-testid="reader-picker-shared-impact">
+              {dirty
+                ? "保存后将取消全员共享；未勾选的会话不能再读取这份凭据。"
+                : "全体项目成员默认勾选；取消勾选不需要的会话并保存后，才会改为仅指定会话可访问，未勾选的会话将失去读取权限。未改动直接关闭不会改变现有权限。"}
+            </p>
+          ) : (
+            <p data-testid="reader-picker-restricted-impact">
+              保存后按本次勾选更新授权名单；取消勾选的会话将不能再读取这份凭据。未改动直接关闭不会改变现有权限。
+            </p>
+          )}
           <p>成员或会话变更后需重新指定。</p>
         </div></div>
-        {!options.length && <p>暂无可选会话，请先为项目成员绑定会话。</p>}
+        {!options.length && <div className="sfl-empty">
+          <p>暂无可选会话，请先为项目成员绑定会话。</p>
+          {goProjectSessions && <button type="button" className="sf-btn sf-btn-sm" disabled={busy} onClick={() => {
+            setOpen(false);
+            goProjectSessions(link.projectId);
+          }}>去绑定项目会话</button>}
+        </div>}
         {options.map(member => <label className="sfl-permission" key={member.membershipId}>
           <input type="checkbox" checked={ids.includes(member.membershipId)} onChange={event => {
             setIds(event.currentTarget.checked ? [...ids, member.membershipId] : ids.filter(id => id !== member.membershipId));
           }}/><span>{member.name}</span>
         </label>)}
-        <div className="sfl-row sfl-end">
-          <button className="sf-btn" type="button" disabled={busy} onClick={() => setOpen(false)}>取消</button>
-          <button className="sf-btn sf-btn-primary" type="button" disabled={busy} onClick={() => {
-            setOpen(false);
-            submit({ action: "grant", id: item.id, projectId: link.projectId, version: item.version,
-              readers: selected.map(({ sessionUid, botId, membershipId }) => ({ sessionUid, botId, membershipId })) });
-          }}>{ids.length ? "授权所选会话" : "仅本人可访问"}</button>
-        </div>
       </div>
-    </SfGlassModal>}
+    </SfDialog>}
   </>;
 }
 
@@ -212,7 +281,7 @@ function describeReaders(link: LibraryItem["links"][number], members: DetailProp
   return permitted.length ? "本人和 " + permitted.join("、") : "仅本人";
 }
 
-function ProjectLinks({ item, members, projects, projectId, busy, submit }: DetailProps) {
+function ProjectLinks({ item, members, projects, projectId, busy, submit, goProjectSessions }: DetailProps) {
   const [adding, setAdding] = useState(false);
   const [target, setTarget] = useState("");
   const [shared, setShared] = useState(false);
@@ -229,7 +298,7 @@ function ProjectLinks({ item, members, projects, projectId, busy, submit }: Deta
         <button type="button" className="sf-btn sf-btn-sm" aria-expanded={adding} disabled={busy}
           onClick={() => setAdding(!adding)}><Glyph name={adding ? "close" : "plus"} size={14}/>{adding ? "取消" : "关联项目"}</button>}
     </div>
-    {adding && <div className="sfl-stack sf-well" style={{ padding: 12 }}>
+    {adding && <div className="sfl-stack sf-well sfl-link-form" style={{ padding: 12 }}>
       <SfSelect ariaLabel="选择引用项目" value={target} placeholder="选择项目"
         options={available.map(project => ({ value: project.projectId, label: project.name }))}
         onChange={id => { setTarget(id); setShared(false); }} />
@@ -245,7 +314,7 @@ function ProjectLinks({ item, members, projects, projectId, busy, submit }: Deta
       </div>
       <div className="sfl-row">
         {active && credential && <>
-          <ReaderPicker item={item} link={link} members={members} busy={busy} submit={submit} />
+          <ReaderPicker item={item} link={link} members={members} busy={busy} submit={submit} goProjectSessions={goProjectSessions} />
           {link.shared ?
             <button type="button" className="sf-btn sf-btn-sm" disabled={busy}
               onClick={() => submit({ action: "share", ...identity, projectId: link.projectId, shared: false })}>停止共享</button> :
@@ -275,11 +344,32 @@ export function LibraryDetails(props: DetailProps) {
   const [reads, setReads] = useState(false);
   const [history, setHistory] = useState(false);
   const credential = item.kind === "credential";
+  const sessionNote = isSessionNote(item);
   const projectCredential = !!projectId && credential;
   const active = item.state === "active";
   const pending = item.state === "pending";
   const action = (action: LibraryMutation["action"]) => submit({ action, projectId, id: item.id, version: item.version });
   const category = categories[item.kind];
+  const displayNote = dedupeNoteForDisplay(item.title, item.note);
+  const noteMerged = !!item.note.trim() && displayNote === "";
+  // S16: a session-note location is an internal id (or a real .md file) — show a friendly source name,
+  // keep the full raw value copyable and visible in an expandable details block.
+  const noteLocation = sessionNote && item.location
+    ? /(?:^|[\\/])会话便签[\\/]([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(\.md)?$/i.exec(item.location)
+    : null;
+  const locationProps = noteLocation ? (noteLocation[2] ? {
+    displayText: `会话便签 · 本地文件（编号 ${noteLocation[1]!.slice(0, 8)}）`,
+    hintText: "文件保存在项目的「会话便签」目录中。",
+    detailsLabel: "查看完整路径",
+    copiedLabel: "复制完整位置",
+  } : {
+    displayText: `会话便签 · 同步记录（编号 ${noteLocation[1]!.slice(0, 8)}）`,
+    hintText: item.sessionId && props.openSession
+      ? "内部便签标识，不是磁盘文件路径；打开上方「来源会话」可回到原对话。"
+      : "内部便签标识，不是磁盘文件路径。",
+    detailsLabel: "查看完整位置标识",
+    copiedLabel: "复制完整位置",
+  }) : {};
   const command = (text: string, click: () => void, primary = false): ReactNode =>
     <button className={"sf-btn sf-btn-sm" + (primary ? " sf-btn-primary" : "")} type="button" disabled={busy} onClick={click}>{text}</button>;
 
@@ -287,8 +377,8 @@ export function LibraryDetails(props: DetailProps) {
     <button type="button" className="sf-btn sf-btn-sm sf-btn-ghost sfl-back" onClick={props.back}><Glyph name="back"/>返回列表</button>
     <header>
       <div className="sfl-row">
-        <Badge tone="accent"><Glyph name={category.icon} size={14}/>{category.label}</Badge>
-        {item.environment && <Badge>{item.environment}</Badge>}
+        <Badge tone="accent"><Glyph name={category.icon} size={14}/>{sessionNote ? "会话便签" : category.label}</Badge>
+        {item.environment && !sessionNote && <Badge>{item.environment}</Badge>}
         {!active && <Badge tone={pending ? "warn" : "neutral"}>{stateLabels[item.state]}</Badge>}
       </div>
       <div className="sfl-heading">
@@ -303,7 +393,8 @@ export function LibraryDetails(props: DetailProps) {
         <small>{originLabels[item.source]} · {formatLocalTime(item.updatedAt)}</small>
         {item.sessionId && props.openSession && command("来源会话", () => props.openSession!(item.sessionId!))}
       </div>
-      {item.note && <p>{item.note}</p>}
+      {displayNote && <p>{displayNote}</p>}
+      {noteMerged && <small className="sfl-hint">（正文与标题内容相同，已合并显示）</small>}
     </header>
     <div className="sfl-row">
       {pending && <>
@@ -317,7 +408,11 @@ export function LibraryDetails(props: DetailProps) {
         {command("忽略", () => action("ignore"))}
       </>}
       {projectCredential && props.onCredential && command("管理凭据", () => props.onCredential!(item.id), true)}
-      {credential && <CopyButton text={"sfcred://" + item.id} label="复制引用" onFallback={() => props.notice("请在下方手动复制凭据引用。")} />}
+      {credential && <CopyButton text={"sfcred://" + item.id} label="复制引用" onFallback={() => {
+        const message = "请在下方手动复制凭据引用。";
+        if (props.onError) props.onError({ code: "CLIPBOARD_UNAVAILABLE", message });
+        else props.notice(message);
+      }} />}
       {!projectCredential && active && <>
         {command("编辑", edit, true)}
         <SfConfirmAction label="归档" disabled={busy} confirmLabel={credential && item.links.length ? "归档并暂停访问" : "确认归档"}
@@ -335,7 +430,7 @@ export function LibraryDetails(props: DetailProps) {
     </div>
     {reads && <RecentReads id={item.id} />}
     {history && <Versions id={item.id} />}
-    {projectCredential && !props.onCredential && <small>请在「知识记忆 → 密码与凭证」中编辑或归档凭据。</small>}
+    {projectCredential && !props.onCredential && <small>请在「记忆 → 密码与凭证」中编辑或归档凭据。</small>}
     {item.ref && <div className="sfl-callout">
       <Glyph name="link" />
       <div>
@@ -343,7 +438,10 @@ export function LibraryDetails(props: DetailProps) {
           item.refState === "changed" ? "来源已有更新" : "已引用"}</strong>
         {item.refState !== "missing" && item.sourceHidden && <p className="sfl-warning">来源对 AI 隐藏，项目 BOT 无法读取此引用。</p>}
         {item.refState !== "missing" && item.kind === "document" && <SourcePreview item={item} />}
-        {item.refState === "missing" && <p>来源已移除，上次位置仍然保留。</p>}
+        {item.refState === "missing" && <>
+          <p>来源已移除，上次位置仍然保留。</p>
+          {active && command("编辑资料位置", edit)}
+        </>}
         {item.refState === "changed" && <>
           {item.currentLocation && <p>{item.currentLocation}</p>}
           {active && command("核对更新", edit)}
@@ -351,10 +449,12 @@ export function LibraryDetails(props: DetailProps) {
       </div>
     </div>}
     {(item.location || item.account) && <div className="sfl-pair">
-      <Field title={credential ? "服务" : "位置"} text={item.location} notice={notice} />
-      <Field title="账号" text={item.account} notice={notice} />
+      <Field title={credential ? "服务" : "位置"} text={item.location} notice={notice} onError={props.onError} {...locationProps} />
+      <Field title="账号" text={item.account} notice={notice} onError={props.onError} />
     </div>}
-    {credential && (active || pending) && <ProtectedValue item={item} supported={props.supported} notice={notice} />}
+    {/* Project materials stay metadata-only: reveal/warm live exclusively in the global
+        credential library (projectId omitted). Project-side credentials only offer management. */}
+    {credential && !projectId && (active || pending) && <ProtectedValue item={item} supported={props.supported} notice={notice} onError={props.onError} />}
     {(active || credential) && <ProjectLinks {...props} />}
     {credential && <details className="sfl-ref"><summary>凭据引用</summary><code>sfcred://{item.id}</code></details>}
   </article>;

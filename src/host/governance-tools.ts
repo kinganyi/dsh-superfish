@@ -18,6 +18,7 @@
 import type { EffectsOutbox } from "../app/effects-outbox.ts";
 import type { SteeringDispatcher } from "../app/steering-dispatcher.ts";
 import type { EngineForTools } from "../domain/engine.ts";
+import { isProjectRole, PROJECT_ROLES } from "../shared/project-role.ts";
 import {
   assertRoleCanPerformGovernance,
   resolveCallerProjectRole,
@@ -227,7 +228,7 @@ export function buildGovernanceToolDefinitions(
           botId: { type: "string", description: "被指派的 BOT ID" },
           role: {
             type: "string",
-            enum: ["pm", "leader", "worker"],
+            enum: [...PROJECT_ROLES],
             description: "岗位角色：pm（项目经理）| leader（工作线负责人）| worker（一线执行成员）",
           },
           streamId: { type: "string", description: "工作线 ID（role=leader 时必填，worker 可选）" },
@@ -251,7 +252,7 @@ export function buildGovernanceToolDefinitions(
             recordedBy: "tool:superfish_assign_project_role",
           });
         }
-        if (roleRaw !== "pm" && roleRaw !== "leader" && roleRaw !== "worker") {
+        if (!isProjectRole(roleRaw)) {
           return toLosslessJsonObject({
             ok: false,
             error: "INVALID_ROLE",
@@ -550,7 +551,7 @@ export function buildGovernanceToolDefinitions(
           projectKey: { type: "string", description: "项目标识或项目 ID" },
           role: {
             type: "string",
-            enum: ["pm", "leader", "worker"],
+            enum: [...PROJECT_ROLES],
             description: "岗位角色：pm | leader | worker",
           },
           botId: { type: "string", description: "该会话归属的 BOT ID" },
@@ -574,7 +575,7 @@ export function buildGovernanceToolDefinitions(
             recordedBy: "tool:superfish_spawn_project_session",
           });
         }
-        if (roleRaw !== "pm" && roleRaw !== "leader" && roleRaw !== "worker") {
+        if (!isProjectRole(roleRaw)) {
           return toLosslessJsonObject({
             ok: false,
             error: "INVALID_ROLE",

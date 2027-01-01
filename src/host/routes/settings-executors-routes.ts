@@ -9,11 +9,53 @@ import {
 } from "../../app/llm-runtime-helper.ts";
 import type { ActorKind } from "../../domain/executors-policy.ts";
 import type { Effect } from "../../domain/types.ts";
+import {
+  DEFAULT_THEME_PALETTE,
+  effectiveTheme,
+  resolveThemePalette,
+  type ThemeTokens,
+} from "../../shared/theme-colors.ts";
 import { safeService } from "../host-ctx.ts";
 import { SAFE_ID_RE, type RouteContext } from "../route-helpers.ts";
 
+interface OverviewThemeColors {
+  readonly pref: typeof DEFAULT_THEME_PALETTE;
+  readonly effective: { readonly light: ThemeTokens; readonly dark: ThemeTokens };
+  readonly source: "saved" | "default" | "unavailable";
+}
+
+function defaultThemeColors(): OverviewThemeColors {
+  return {
+    pref: DEFAULT_THEME_PALETTE,
+    effective: {
+      light: effectiveTheme(DEFAULT_THEME_PALETTE, "light").tokens,
+      dark: effectiveTheme(DEFAULT_THEME_PALETTE, "dark").tokens,
+    },
+    source: "default",
+  };
+}
+
+function readOverviewThemeColors(rctx: RouteContext): OverviewThemeColors {
+  try {
+    const stored = rctx.deps.engine.getSetting("theme_colors");
+    if (!stored.ok) return { ...defaultThemeColors(), source: "unavailable" };
+    if (!stored.data) return defaultThemeColors();
+    const pref = resolveThemePalette(stored.data);
+    return {
+      pref,
+      effective: {
+        light: effectiveTheme(pref, "light").tokens,
+        dark: effectiveTheme(pref, "dark").tokens,
+      },
+      source: "saved",
+    };
+  } catch {
+    return { ...defaultThemeColors(), source: "unavailable" };
+  }
+}
+
 export async function tryHandleSettingsExecutorsRoutes(rctx: RouteContext): Promise<boolean> {
-  const { req, method, subpath, seg, isOwner, deps } = rctx;
+  const { method, subpath, seg, isOwner, deps } = rctx;
 
   if (method === "GET" && subpath === "/llm/models") {
     const llmSvc = deps.llm ?? safeService<DshLlmRuntimeLike>(deps.ctx, "llm");
@@ -43,6 +85,7 @@ export async function tryHandleSettingsExecutorsRoutes(rctx: RouteContext): Prom
     const policies = deps.engine.listPolicies();
     const audits = deps.engine.listAudits(50);
     const backups = deps.engine.listBackups();
+    const themeColors = readOverviewThemeColors(rctx);
     rctx.sendJson(200, true, {
       prefs: {
         quietMode: Boolean(quietSetting.ok && quietSetting.data?.enabled === true),
@@ -51,6 +94,7 @@ export async function tryHandleSettingsExecutorsRoutes(rctx: RouteContext): Prom
           themeSetting.ok && typeof themeSetting.data?.mode === "string"
             ? themeSetting.data.mode
             : "auto",
+        themeColors,
       },
       budgets: budgets.ok ? budgets.data : [],
       deciders: deciders.ok ? deciders.data : [],
@@ -354,15 +398,13 @@ export async function tryHandleSettingsExecutorsRoutes(rctx: RouteContext): Prom
 
   if (method === "POST" && subpath === "/backup/run") {
     if (!rctx.requireOwner()) return true;
-    const bodyRes = await rctx.readJsonBody(req);
-    const actor = bodyRes.ok ? rctx.actorFromBody(bodyRes.body, isOwner) : "owner";
-    const includeCorpus =
-      bodyRes.ok && typeof bodyRes.body.includeCorpus === "boolean"
-        ? bodyRes.body.includeCorpus
-        : undefined;
+    const bodyRes = await rctx.readJsonBodyOrReply();
+    if (!bodyRes) return true;
+    const actor = rctx.actorFromBody(bodyRes.body, isOwner);
+    const { includeCorpus } = bodyRes.body;
     const backupRes = await deps.engine.runBackup(actor, {
       ...rctx.panelAttribution(isOwner, actor),
-      ...(includeCorpus !== undefined ? { includeCorpus } : {}),
+      ...(typeof includeCorpus === "boolean" ? { includeCorpus } : {}),
     });
     await rctx.respondDomain(backupRes, 201);
     return true;
@@ -370,8 +412,9 @@ export async function tryHandleSettingsExecutorsRoutes(rctx: RouteContext): Prom
 
   if (method === "POST" && subpath === "/flagship/apply-preset") {
     if (!rctx.requireOwner()) return true;
-    const bodyRes = await rctx.readJsonBody(req);
-    const actor = bodyRes.ok ? rctx.actorFromBody(bodyRes.body, isOwner) : "owner";
+    const bodyRes = await rctx.readJsonBodyOrReply();
+    if (!bodyRes) return true;
+    const actor = rctx.actorFromBody(bodyRes.body, isOwner);
     await rctx.respondDomain(
       deps.engine.applyFlagshipPreset(actor, rctx.panelAttribution(isOwner, actor)),
     );

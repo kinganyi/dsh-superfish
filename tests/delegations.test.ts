@@ -13,6 +13,11 @@ import {
   isIndividualDelegationTargetMatcher,
 } from "../src/domain/delegation-intake.ts";
 
+import { readdirSync } from "node:fs";
+const CONTROL_SQL_FILES = readdirSync(new URL("../src/storage/migrations/control", import.meta.url)).filter((name) => /^\d+_.+\.sql$/.test(name));
+const CONTROL_MIGRATION_COUNT = CONTROL_SQL_FILES.length;
+const CONTROL_MAX_VERSION = Math.max(...CONTROL_SQL_FILES.map((name) => Number.parseInt(name, 10)));
+
 type Listener = (...args: unknown[]) => unknown;
 
 /** Same minimal fake host ctx as the other Vitest suites: no real host session events. */
@@ -248,7 +253,7 @@ describe("ADR-2 thin delegation ledger", () => {
     ]);
     const health = expectOk(rig.handle.engine.getHealth(), "health") as { databases: { control: { ok: boolean; version: number } } };
     expect(health.databases.control.ok).toBe(true);
-  expect(health.databases.control.version).toBe(45);
+  expect(health.databases.control.version).toBe(CONTROL_MAX_VERSION);
     // Fresh DB: the cursor is seeded at 0 (empty event log). The first tick starts consuming.
     expect(rig.store.getEventCursor()).toBe(0);
     await tick(rig);
@@ -283,7 +288,7 @@ describe("ADR-2 thin delegation ledger", () => {
     rig.handle.dispose();
     const reopenedStorage = SqliteStorage.open({ dataDir: dir, memoryAccessRetention: false });
     try {
-  expect(reopenedStorage.getMigrationHealth().control.version).toBe(45);
+  expect(reopenedStorage.getMigrationHealth().control.version).toBe(CONTROL_MAX_VERSION);
       const reopenedStore = new M1DelegationsStore(reopenedStorage.controlDb);
       expect(reopenedStore.getEventCursor()).toBe(maxSeq);
       const applied = reopenedStorage.controlDb.prepare("SELECT COUNT(*) AS n FROM sf_migrations WHERE version = 20").get();

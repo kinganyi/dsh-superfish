@@ -205,6 +205,54 @@ export function resolveReactTypePaths() {
   return null;
 }
 
+/**
+ * Pure compiler overlay shared by the type-check gate (and, in a later phase, the build).
+ *
+ * Accepts already-resolved discovery results so it stays a pure function:
+ *   - typeRoots: string[] from resolveTypeRoots()
+ *   - reactTypes: { react, jsxRuntime } | null from resolveReactTypePaths()
+ * Returns the derived tsconfig document plus diagnostics; never throws and never mutates input.
+ */
+export function resolveCompilerOverlay(input = {}) {
+  const { typeRoots, reactTypes = null } =
+    input && typeof input === "object" && !Array.isArray(input) ? input : {};
+  const issues = [];
+  const roots = Array.isArray(typeRoots)
+    ? typeRoots.filter((root) => typeof root === "string" && root.trim().length > 0)
+    : [];
+  if (!Array.isArray(typeRoots) || roots.length !== typeRoots.length || roots.length === 0) {
+    issues.push({
+      code: "type_roots_not_found",
+      message: "resolveCompilerOverlay: typeRoots must be a non-empty array of directory paths",
+    });
+  }
+  let paths;
+  if (reactTypes !== null && reactTypes !== undefined) {
+    const react = typeof reactTypes.react === "string" && reactTypes.react.length > 0 ? reactTypes.react : null;
+    const jsxRuntime =
+      typeof reactTypes.jsxRuntime === "string" && reactTypes.jsxRuntime.length > 0 ? reactTypes.jsxRuntime : null;
+    if (!react || !jsxRuntime) {
+      issues.push({
+        code: "react_types_invalid",
+        message: "resolveCompilerOverlay: reactTypes must provide non-empty react and jsxRuntime paths",
+      });
+    } else {
+      paths = { react: [react], "react/jsx-runtime": [jsxRuntime] };
+    }
+  }
+  if (issues.length > 0) {
+    return { ok: false, issues, compilerOptions: null, config: null };
+  }
+  const compilerOptions = { typeRoots: [...roots], types: ["node"] };
+  if (paths) compilerOptions.paths = paths;
+  const config = {
+    extends: "../tsconfig.json",
+    compilerOptions,
+    include: ["../src/**/*.ts", "../src/**/*.tsx"],
+  };
+  return { ok: true, issues: [], compilerOptions, config };
+}
+
 export function resolveDshElectronNode() {
   const explicit = process.env.DSH_ELECTRON;
   if (explicit) {

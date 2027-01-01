@@ -24,6 +24,7 @@ import {
 import { dirname, join, relative } from "node:path";
 import {
   PLUGIN_DIR,
+  resolveCompilerOverlay,
   resolveReactTypePaths,
   resolveTsdown,
   resolveTypeRoots,
@@ -36,35 +37,25 @@ const LIB = join(PLUGIN_DIR, "lib");
 const STAMP_PATH = join(LIB, "build-stamp.json");
 
 function writeBuildTsconfig() {
-  const typeRoots = resolveTypeRoots();
-  if (typeRoots.length === 0) {
-    console.error("build: no @types directory found in any DSH source tree.");
+  const overlay = resolveCompilerOverlay({
+    typeRoots: resolveTypeRoots(),
+    reactTypes: resolveReactTypePaths(),
+  });
+  if (!overlay.ok) {
+    const issue = overlay.issues[0];
+    console.error(
+      `build: cannot derive compiler overlay (${issue ? issue.code : "unknown"}): ${issue ? issue.message : "no diagnostics"}`,
+    );
     process.exit(1);
-  }
-  const reactTypes = resolveReactTypePaths();
-  const compilerOptions = {
-    typeRoots,
-    types: ["node"],
-  };
-  if (reactTypes) {
-    compilerOptions.paths = {
-      react: [reactTypes.react],
-      "react/jsx-runtime": [reactTypes.jsxRuntime],
-    };
   }
   // Do not place this file in `lib/`: `package.json#files` whitelists published runtime artifacts
   // and the generated typeRoots/paths embed machine-specific absolute paths. `.tmp/` is git-ignored.
   const file = join(PLUGIN_DIR, ".tmp", "tsconfig.build.json");
   const legacyFile = join(LIB, "tsconfig.build.json");
   if (existsSync(legacyFile)) rmSync(legacyFile, { force: true });
-  const config = {
-    extends: "../tsconfig.json",
-    compilerOptions,
-    include: ["../src/**/*.ts", "../src/**/*.tsx"],
-  };
   mkdirSync(dirname(file), { recursive: true });
   mkdirSync(LIB, { recursive: true });
-  writeFileSync(file, `${JSON.stringify(config, null, 2)}\n`, "utf8");
+  writeFileSync(file, `${JSON.stringify(overlay.config, null, 2)}\n`, "utf8");
   return file;
 }
 
@@ -177,12 +168,95 @@ function copyAvatarAclProbe() {
 const avatarAclProbeArtifact = copyAvatarAclProbe();
 console.log("copied avatar ACL probe into lib/avatar-acl-probe.ps1");
 
+// v3.0 Gate-Sample: cold-start onboarding scanner is a self-contained worker_threads script
+// (not TS-compiled) copied verbatim to lib/host/assets/ — resolveOnboardingScannerPath() looks
+// for lib/host/assets/onboarding-scanner.mjs in the built layout.
+function copyOnboardingScanner() {
+  const src = join(PLUGIN_DIR, "src", "host", "assets", "onboarding-scanner.mjs");
+  const dst = join(LIB, "host", "assets", "onboarding-scanner.mjs");
+  if (!existsSync(src) || statSync(src).size === 0) {
+    throw new Error(`build: onboarding scanner source is missing or empty: ${src}`);
+  }
+  mkdirSync(dirname(dst), { recursive: true });
+  copyFileSync(src, dst);
+  if (statSync(dst).size === 0) throw new Error(`build: copied onboarding scanner is 0 bytes: ${dst}`);
+  return "host/assets/onboarding-scanner.mjs";
+}
+const onboardingScannerArtifact = copyOnboardingScanner();
+console.log("copied onboarding scanner into lib/host/assets/onboarding-scanner.mjs");
+
+// WorkBuddy fourth-tier local connector: the target-side MCP stdio server is a standalone .mjs
+// asset (not TS-compiled) copied verbatim to lib/host/assets/ — resolveWorkBuddyLinkScriptPath()
+// prefers lib/host/assets/workbuddy-link.mjs in the built layout.
+function copyWorkBuddyLink() {
+  const src = join(PLUGIN_DIR, "src", "host", "assets", "workbuddy-link.mjs");
+  const dst = join(LIB, "host", "assets", "workbuddy-link.mjs");
+  if (!existsSync(src) || !statSync(src).isFile() || statSync(src).size === 0) {
+    throw new Error(`build: workbuddy link source is missing, not a file or empty: ${src}`);
+  }
+  mkdirSync(dirname(dst), { recursive: true });
+  copyFileSync(src, dst);
+  if (!existsSync(dst) || !statSync(dst).isFile() || statSync(dst).size === 0) {
+    throw new Error(`build: copied workbuddy link is missing or 0 bytes: ${dst}`);
+  }
+  return "host/assets/workbuddy-link.mjs";
+}
+const workbuddyLinkArtifact = copyWorkBuddyLink();
+console.log("copied workbuddy link into lib/host/assets/workbuddy-link.mjs");
+
+// Opt-in MCP self-config session bridge (Antigravity / ZCode): a standalone stdio MCP asset
+// (not TS-compiled) copied verbatim to lib/host/assets/ — resolveSessionBridgeScriptPath()
+// prefers lib/host/assets/agent-session-bridge.mjs in the built layout.
+function copyAgentSessionBridge() {
+  const src = join(PLUGIN_DIR, "src", "host", "assets", "agent-session-bridge.mjs");
+  const dst = join(LIB, "host", "assets", "agent-session-bridge.mjs");
+  if (!existsSync(src) || !statSync(src).isFile() || statSync(src).size === 0) {
+    throw new Error(`build: agent session bridge source is missing, not a file or empty: ${src}`);
+  }
+  mkdirSync(dirname(dst), { recursive: true });
+  copyFileSync(src, dst);
+  if (!existsSync(dst) || !statSync(dst).isFile() || statSync(dst).size === 0) {
+    throw new Error(`build: copied agent session bridge is missing or 0 bytes: ${dst}`);
+  }
+  return "host/assets/agent-session-bridge.mjs";
+}
+const agentSessionBridgeArtifact = copyAgentSessionBridge();
+console.log("copied agent session bridge into lib/host/assets/agent-session-bridge.mjs");
+
+// Final owner-approved portrait/background/onboarding/logo assets: copy only static WebP/SVG/MP4
+// files (never manifest.ts, which is TypeScript code compiled into the bundles).
+function copyPortraitAssets() {
+  const srcRoot = join(PLUGIN_DIR, "src", "client", "agent", "home", "portrait", "assets");
+  const dstRoot = join(LIB, "portrait-assets");
+  if (existsSync(dstRoot)) rmSync(dstRoot, { recursive: true, force: true });
+  mkdirSync(dstRoot, { recursive: true });
+  const copied = [];
+  for (const name of readdirSync(srcRoot).sort()) {
+    if (!name.endsWith(".webp") && !name.endsWith(".svg") && !name.endsWith(".mp4")) continue;
+    const src = join(srcRoot, name);
+    if (!statSync(src).isFile()) continue;
+    const dst = join(dstRoot, name);
+    copyFileSync(src, dst);
+    if (statSync(dst).size === 0) {
+      throw new Error(`build: copied portrait asset is 0 bytes: ${dst}`);
+    }
+    copied.push(`portrait-assets/${name}`);
+  }
+  return copied.sort();
+}
+const copiedPortraitAssets = copyPortraitAssets();
+console.log(`copied ${copiedPortraitAssets.length} final portrait assets into lib/portrait-assets/`);
+
 // `test-exports.js` is a non-shipped build artifact (pure client helpers for verification
 // suites). It is fingerprinted like every other artifact so a stale test build cannot pass.
 const artifactNames = [
   "index.js", "client.js", "index.d.ts", "corpus-worker.js", "test-exports.js",
   stationWorkerArtifact, avatarWorkerArtifact, avatarBridgeMcpArtifact, avatarCanaryAdapterArtifact,
   avatarAclProbeArtifact,
+  onboardingScannerArtifact,
+  workbuddyLinkArtifact,
+  agentSessionBridgeArtifact,
+  ...copiedPortraitAssets,
   ...copiedMigrations,
 ];
 const sourceFp = sourceTreeFingerprint(PLUGIN_DIR);

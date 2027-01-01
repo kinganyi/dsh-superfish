@@ -11,6 +11,7 @@ import { usePolling } from "../../hooks/usePolling.ts";
 import { labelCorpusAdapter } from "../../i18n-labels.ts";
 import { formatIso } from "../../utils/format.ts";
 import { Badge, LinearProgressBar } from "../Primitives.tsx";
+import { SfLoading } from "../SfLoading.tsx";
 
 export interface CorpusBackfillBannerProps {
   readonly corpusOverview: CorpusStorageOverviewDto;
@@ -49,14 +50,14 @@ export function CorpusBackfillBanner(props: CorpusBackfillBannerProps): ReactNod
     return (
       <div
         style={{
-          padding: "8px 10px",
+          padding: "8px 12px",
           borderRadius: 8,
           background: "var(--sf-surface)",
           border: "1px solid var(--sf-border)",
           display: "flex",
           flexDirection: "column",
-          gap: 6,
-          fontSize: 13,
+          gap: 8,
+          fontSize: 15,
         }}
       >
         <div
@@ -72,17 +73,16 @@ export function CorpusBackfillBanner(props: CorpusBackfillBannerProps): ReactNod
             已收录：对话 <strong>{corpusOverview.dialogueSegments}</strong> 条 · 会话{" "}
             <strong>{corpusOverview.totalSessions}</strong> 个
           </span>
-          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
             <Badge tone={backfill.running ? "accent" : "ok"}>
               {backfill.running
-                ? `同步中 ${backfill.processedFiles}/${backfill.totalFiles}`
+                ? <SfLoading label={`同步中 ${backfill.processedFiles}/${backfill.totalFiles}`} variant="compact" />
                 : "同步正常"}
             </Badge>
             {props.onTriggerBackfill && (
               <button
                 type="button"
-                className="sf-btn"
-                style={{ padding: "2px 8px", fontSize: 13 }}
+                className="sf-btn sf-btn-sm"
                 disabled={props.triggerBusy || backfill.running}
                 onClick={() => void props.onTriggerBackfill?.()}
               >
@@ -93,12 +93,12 @@ export function CorpusBackfillBanner(props: CorpusBackfillBannerProps): ReactNod
         </div>
 
         {backfill.running && backfill.totalFiles > 0 && (
-          <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+          <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
             <LinearProgressBar percent={pct} height={5} tone="accent" />
             <div
               style={{
-                fontSize: 13,
-                color: "var(--sf-ink-3)",
+                fontSize: 15,
+                color: "var(--sf-ink-2, var(--dsw-alias-label-secondary, #40515d))",
                 overflow: "hidden",
                 textOverflow: "ellipsis",
                 whiteSpace: "nowrap",
@@ -116,9 +116,9 @@ export function CorpusBackfillBanner(props: CorpusBackfillBannerProps): ReactNod
             display: "flex",
             justifyContent: "space-between",
             alignItems: "center",
-            gap: 6,
-            fontSize: 13,
-            color: "var(--sf-ink-3)",
+            gap: 8,
+            fontSize: 15,
+            color: "var(--sf-ink-2, var(--dsw-alias-label-secondary, #40515d))",
             flexWrap: "wrap",
           }}
         >
@@ -140,14 +140,14 @@ export function CorpusBackfillBanner(props: CorpusBackfillBannerProps): ReactNod
   return (
     <div
       style={{
-        padding: "9px 12px",
+        padding: "8px 12px",
         borderRadius: 8,
         background: backfill.running ? "var(--sf-accent-soft)" : "var(--sf-surface-subtle)",
         border: `1px solid ${backfill.running ? "var(--sf-accent-border)" : "var(--sf-border)"}`,
         display: "flex",
         flexDirection: "column",
-        gap: 5,
-        fontSize: 13,
+        gap: 8,
+        fontSize: 15,
       }}
     >
       <div
@@ -159,9 +159,9 @@ export function CorpusBackfillBanner(props: CorpusBackfillBannerProps): ReactNod
           flexWrap: "wrap",
         }}
       >
-        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
           <Badge tone={backfill.running ? "accent" : "ok"}>
-            {backfill.running ? `同步中 ${backfill.processedFiles}/${backfill.totalFiles}` : "同步正常"}
+            {backfill.running ? <SfLoading label={`同步中 ${backfill.processedFiles}/${backfill.totalFiles}`} variant="compact" /> : "同步正常"}
           </Badge>
           <span className="sf-num">
             已扫描文件 {backfill.processedFiles} / {backfill.totalFiles} · 本轮新增{" "}
@@ -169,7 +169,7 @@ export function CorpusBackfillBanner(props: CorpusBackfillBannerProps): ReactNod
           </span>
         </div>
         {backfill.lastCompletedAt && (
-          <span style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
+          <span style={{ fontSize: 15, color: "var(--sf-ink-2, var(--dsw-alias-label-secondary, #40515d))" }}>
             上次同步：{formatIso(backfill.lastCompletedAt, "datetime")}
           </span>
         )}
@@ -183,8 +183,8 @@ export function CorpusBackfillBanner(props: CorpusBackfillBannerProps): ReactNod
         <div
           className="sf-mono"
           style={{
-            fontSize: 13,
-            color: "var(--sf-ink-3)",
+            fontSize: 15,
+            color: "var(--sf-ink-2, var(--dsw-alias-label-secondary, #40515d))",
             overflow: "hidden",
             textOverflow: "ellipsis",
             whiteSpace: "nowrap",
@@ -196,7 +196,7 @@ export function CorpusBackfillBanner(props: CorpusBackfillBannerProps): ReactNod
       )}
 
       {backfill.lastError && (
-        <div style={{ fontSize: 13, color: "var(--sf-danger)" }}>
+        <div style={{ fontSize: 15, color: "var(--sf-danger)" }}>
           最近错误：{backfill.lastError}
         </div>
       )}

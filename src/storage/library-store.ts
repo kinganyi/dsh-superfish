@@ -23,6 +23,11 @@ function decode(row: Record<string, unknown>): LibraryRecord | null {
   };
 }
 
+/** SQLite booleans come back as 0/1 (number) or 0n/1n; plain `Boolean("0")` would be wrong. */
+function visibleFlag(value: unknown): boolean {
+  return value === 1 || value === true || value === 1n;
+}
+
 /** Metadata-only revisions. Rotation replaces the sole current envelope. */
 export class LibraryStore {
   private readonly db: SqlDatabase;
@@ -47,7 +52,7 @@ export class LibraryStore {
   // Dedicated projections avoid loading memory bodies, bumping access counters or
   // truncating existing references at the UI list limits.
   knowledge(projectId: string, projectKey: string) {
-    const docs = this.memory.prepare(`SELECT doc_id, title, rel_path, current_version, ai_visible
+    const docs = this.memory.prepare(`SELECT doc_id, title, rel_path, current_version, ai_visible, observed_sha256
       FROM vault_doc WHERE presence='present' ORDER BY updated_at DESC`).all();
     const memories = this.memory.prepare(`SELECT entry_id, title, content_hash, ai_visible, visibility
       FROM mem_entries WHERE status='active' AND scope_kind='project' AND scope_id IN (?,?)
@@ -64,11 +69,13 @@ export class LibraryStore {
       })),
       ...docs.map(row => ({
         kind: "vault" as const, id: String(row.doc_id), title: String(row.title), location: String(row.rel_path),
-        revision: String(row.current_version), visible: Boolean(row.ai_visible),
+        revision: String(row.current_version), visible: visibleFlag(row.ai_visible),
+        byteKey: String(row.observed_sha256 ?? ""),
       })),
       ...memories.map(row => ({
         kind: "memory" as const, id: String(row.entry_id), title: String(row.title), location: "memory://" + row.entry_id,
-        revision: String(row.content_hash), visible: Boolean(row.ai_visible) && (row.visibility === "scope" || row.visibility === "shared"),
+        revision: String(row.content_hash),
+        visible: visibleFlag(row.ai_visible) && (row.visibility === "scope" || row.visibility === "shared"),
       })),
     ];
   }

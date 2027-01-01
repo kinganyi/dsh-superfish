@@ -616,7 +616,7 @@ describe("live engine equivalence after remaining kernel adoption", () => {
     const denied = e.adoptEvolutionProposal({ proposalId: p1.proposalId, actorId: "bot_w3", actorKind: "bot", humanApprovalVerified: true });
     expect(denied).toMatchObject({ ok: false, code: "HUMAN_GATE_REQUIRED" });
     const p2 = proposeReady("w3内核准入乙", "提案乙：先核对官方文档", "原始正文乙：纯技术条目应先核对官方文档与版本边界，确认输入输出约束与异常路径，再决定是否值得作为长期记忆入库。");
-    const adopted = e.adoptEvolutionProposal({ proposalId: p1.proposalId, actorId: "owner" });
+    const adopted = e.adoptEvolutionProposal({ proposalId: p1.proposalId, actorId: "owner", actorKind: "human", humanApprovalVerified: true, attribution: { actorKind: "human", actorId: "owner", onBehalfOf: "human:owner", recordedBy: "panel:evolution", delegationRef: "human_gate:evolution.adopt" } });
     expect(adopted.ok).toBe(true);
     if (!adopted.ok) return;
     const rejected = e.rejectEvolutionProposal({ proposalId: p2.proposalId, reason: "证据不足", actorId: "owner" });
@@ -659,7 +659,7 @@ describe("live engine equivalence after remaining kernel adoption", () => {
       expect(written.event_id).toBe(traceEvents[0].event_id);
       expect(written.on_behalf_of).toBeTruthy();
       expect(written.recorded_by).toBe("panel:evolution");
-      expect(written.delegation_ref).toBeNull();
+      expect(written.delegation_ref).toBe("human_gate:evolution.adopt");
       const rejectAudit = control.audits("evolution.reject", "deny").at(-1)!;
       expectAuditEventTrace(control, rejectAudit, ["evolution.rejected"]);
       expect(rejectAudit.target_id).toBe(p2.proposalId);

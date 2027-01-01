@@ -37,7 +37,15 @@ import {
   type MergeFunctionsResult,
   type UpdateFunctionRevisionDraftPatch,
 } from "../domain/bots-functions.ts";
-import type { FunctionOutcomeSource, FunctionOutcomeRecordOptions, FunctionOutcomeRecordResult } from "../domain/storage-port.ts";
+import type {
+  FunctionOutcomeSource,
+  FunctionOutcomeRecordOptions,
+  FunctionOutcomeRecordResult,
+  NativePresetFunctionResult,
+  NativePresetFunctionSeed,
+  PersonaWriteCleanupResult,
+  PersonaWriteRecord,
+} from "../domain/storage-port.ts";
 import { nextId, nowIso } from "../domain/ids.ts";
 import {
   appendOutcome,
@@ -115,6 +123,50 @@ export class FunctionAdmissionError extends Error {
   }
 }
 
+/**
+ * Machine-readable error code raised when a mount is requested for a Function that is not
+ * effectively published: `sf_functions.status = 'published'` AND the current revision
+ * (`sf_functions.current_revision_id` → `sf_function_revisions.status = 'published'`) are both
+ * required before any NEW active mount row may be created (P0-10 / SEC-T09).
+ */
+export const FUNCTION_NOT_PUBLISHED_CODE = "FUNCTION_NOT_PUBLISHED";
+/** Alias of {@link FUNCTION_NOT_PUBLISHED_CODE} for callers that match the plan wording verbatim. */
+export const FUNCTION_NOT_PUBLISHED = FUNCTION_NOT_PUBLISHED_CODE;
+
+/** Resolved publication state of a Function at mount time. */
+export interface FunctionMountPublishState {
+  readonly functionId: string;
+  readonly functionStatus: string;
+  readonly currentRevisionId: string | null;
+  readonly revisionStatus: string | null;
+  readonly published: boolean;
+}
+
+/**
+ * Raised by `M2BotsFunctionsStore.mountBotFunction` when a new mount targets a Function that is
+ * not effectively published. Carries `code = 'FUNCTION_NOT_PUBLISHED'` so callers/tests can map
+ * it without parsing the message; the transaction rolls back and no mount row is written.
+ */
+export class FunctionNotPublishedError extends Error {
+  readonly code: string = FUNCTION_NOT_PUBLISHED_CODE;
+  readonly functionId: string;
+  readonly functionStatus: string;
+  readonly currentRevisionId: string | null;
+  readonly revisionStatus: string | null;
+
+  constructor(state: FunctionMountPublishState, detail?: string) {
+    super(
+      `${FUNCTION_NOT_PUBLISHED_CODE}: ${detail ?? "Function is not published; only published Functions with a published current revision may be mounted"}`
+        + ` (functionId=${state.functionId}, status=${state.functionStatus}, currentRevisionStatus=${state.revisionStatus ?? "missing"})`,
+    );
+    this.name = "FunctionNotPublishedError";
+    this.functionId = state.functionId;
+    this.functionStatus = state.functionStatus;
+    this.currentRevisionId = state.currentRevisionId;
+    this.revisionStatus = state.revisionStatus;
+  }
+}
+
 /** Same non-empty prediction rule as submit (extracted so publish and submit can never drift). */
 function hasNonEmptyPredictionObject(raw: unknown): boolean {
   if (raw === null || raw === undefined || typeof raw !== "object" || Array.isArray(raw)) return false;
@@ -155,6 +207,7 @@ export interface CreateBotInput {
 }
 
 export interface UpdateBotVersionInput {
+  readonly profileBio?: string;
   readonly whenText?: string;
   readonly expectedText?: string;
   readonly avoidText?: string;
@@ -209,6 +262,49 @@ export class M2BotsFunctionsStore {
   constructor(db: SqlDatabase, files: VersionedFileStore) {
     this.db = db;
     this.files = files;
+  }
+
+  /** P2-3: transient journal of persona files written during a native preset replacement. */
+  private personaWriteJournal: Array<{ readonly relPath: string; readonly botId: string; readonly created: boolean }> | null = null;
+
+  /** P2-3: start recording persona files written by following createBot/updateBotVersion calls. */
+  beginPersonaWritesTracking(): void {
+    this.personaWriteJournal = [];
+  }
+
+  /** P2-3: stop recording and return the records (idempotent; clears the journal). */
+  takePersonaWritesTracking(): readonly PersonaWriteRecord[] {
+    const out = this.personaWriteJournal ?? [];
+    this.personaWriteJournal = null;
+    return out;
+  }
+
+  /**
+   * P2-3: best-effort cleanup of persona files newly created by a replacement transaction that
+   * was rolled back. Only records with `created: true` whose relative path is NOT referenced by any
+   * `sf_docs` row are removed; pre-existing or still-referenced files are never touched. Failures
+   * are reported (not thrown) so the original transaction error is never masked.
+   */
+  cleanupOrphanedPersonaWrites(records: readonly PersonaWriteRecord[]): PersonaWriteCleanupResult {
+    const removed: string[] = [];
+    const failed: string[] = [];
+    const referenced = this.db.prepare("SELECT 1 AS hit FROM sf_docs WHERE path = ? LIMIT 1");
+    for (const rec of records) {
+      if (!rec.created) continue;
+      let isReferenced = false;
+      try {
+        isReferenced = Boolean(referenced.get(rec.relPath));
+      } catch {
+        isReferenced = true; // unknown reference state: keep the file (fail safe)
+      }
+      if (isReferenced) continue;
+      try {
+        if (this.files.exists(rec.relPath) && this.files.remove(rec.relPath)) removed.push(rec.relPath);
+      } catch {
+        failed.push(rec.relPath);
+      }
+    }
+    return { removed, failed };
   }
 
   // ── v2.9 Function publish gates (server-derived evidence only) ─────────────
@@ -278,6 +374,15 @@ export class M2BotsFunctionsStore {
       /** First publish of a brand-new Function: there is no baseline even though the row was
        *  inserted with `current_revision_id` already pointing at the published revision. */
       readonly firstPublish?: boolean;
+      /**
+       * Server-internal native preset replacement ONLY (owner-confirmed full replacement of an
+       * existing database). The replacement of an existing published Function has no prediction,
+       * active cases or observed samples yet, so it gets the same cold-start tolerance as the
+       * first-run factory preset: `replay` not_run with ZERO active cases and `no_regression`
+       * not_run (insufficient samples) do not block. Structure / size and any real `fail` still
+       * block. Never sourced from caller-editable context or an HTTP request body.
+       */
+      readonly internalNativePresetReplacement?: boolean;
     },
   ): {
     readonly evaluation: FunctionRevisionGateEvaluation;
@@ -340,9 +445,10 @@ export class M2BotsFunctionsStore {
       candidateObserved,
       proposalKind: trustedProposalKind,
     });
-    const blocking = candidateIsCurrentLive
+    const internalReplacement = opts?.internalNativePresetReplacement === true;
+    let blocking = candidateIsCurrentLive
       ? evaluation.blocking.filter((name) => name !== "no_regression")
-      : evaluation.blocking;
+      : [...evaluation.blocking];
     const coldStart = {
       replay: evaluation.coldStart.replay,
       noRegression:
@@ -350,6 +456,16 @@ export class M2BotsFunctionsStore {
           ? true
           : evaluation.coldStart.noRegression,
     };
+    if (internalReplacement) {
+      if (evaluation.gates.replay.status === "not_run" && evaluation.activeCaseIds.length === 0) {
+        blocking = blocking.filter((name) => name !== "replay");
+        coldStart.replay = true;
+      }
+      if (evaluation.gates.no_regression.status === "not_run") {
+        blocking = blocking.filter((name) => name !== "no_regression");
+        coldStart.noRegression = true;
+      }
+    }
 
     const evaluatedAt = opts?.evaluatedAt ?? nowIso();
     const gatesJson: Record<string, unknown> = {
@@ -364,6 +480,7 @@ export class M2BotsFunctionsStore {
         evaluatedAt,
         candidateIsCurrentLive,
         trustedProposalKind,
+        ...(internalReplacement ? { internalNativePresetReplacement: true } : {}),
       },
     };
 
@@ -624,7 +741,7 @@ export class M2BotsFunctionsStore {
     };
   }
 
-  private mapBotVersion(r: Record<string, unknown>, docPathById?: Map<string, string>): BotVersionView {
+  private mapBotVersion(r: Record<string, unknown>, docPathById?: Map<string, string>): BotVersionView & { profileBio?: string } {
     const promptDocId = strOrNull(r.prompt_doc_id);
     let promptText = "";
     if (promptDocId) {
@@ -636,14 +753,26 @@ export class M2BotsFunctionsStore {
           })();
       if (path) promptText = this.files.readText(path) ?? "";
     }
+    const spec = parseJsonSafe<{ profileBio?: unknown }>(r.spec_json, {});
+    let expectedText = String(r.expected_text ?? "");
+    let profileBio = typeof spec?.profileBio === "string" ? spec.profileBio : undefined;
+    // Old N1 versions appended this line to the task. Split it only for legacy rows;
+    // the next version will carry the bio separately, even on a preset rewrite.
+    const marker = "\n- 伙伴简介：";
+    const at = expectedText.lastIndexOf(marker);
+    if (profileBio === undefined && at >= 0) {
+      profileBio = expectedText.slice(at + marker.length);
+      expectedText = expectedText.slice(0, at);
+    }
     return {
       versionId: String(r.version_id),
       botId: String(r.bot_id),
       version: Number(r.version),
       promptDocId,
       promptText,
+      ...(profileBio !== undefined ? { profileBio } : {}),
       whenText: String(r.when_text ?? ""),
-      expectedText: String(r.expected_text ?? ""),
+      expectedText,
       avoidText: String(r.avoid_text ?? ""),
       avoidFrozen: Number(r.avoid_frozen) === 1,
       createdBy: String(r.created_by ?? "system"),
@@ -834,7 +963,11 @@ export class M2BotsFunctionsStore {
     inImmediateTx(this.db, () => {
       if (input.promptContent && input.promptContent.trim().length > 0) {
         const relPath = `docs/bots/${botId}/prompt.v1.md`;
+        const existedBefore = this.files.exists(relPath);
         const written = this.files.write(relPath, input.promptContent);
+        if (this.personaWriteJournal) {
+          this.personaWriteJournal.push({ relPath, botId, created: !existedBefore });
+        }
         promptDocId = nextId("doc");
         this.db
           .prepare(
@@ -921,6 +1054,61 @@ export class M2BotsFunctionsStore {
     return ok ? this.getBotDetail(botId) : null;
   }
 
+  /**
+   * Owner-confirmed native preset replacement ONLY: bring a `paused` (never `retired`) BOT back to
+   * `active` so the replacement converges on exactly ten active partners. Idempotent; a retired
+   * row is never resurrected here (returns null).
+   */
+  reactivateBot(botId: string, actorId: string): BotDetailView | null {
+    const row = this.db.prepare("SELECT status FROM sf_bots WHERE bot_id = ?").get(botId);
+    if (!row) return null;
+    if (String(row.status) === "retired") return null;
+    if (String(row.status) !== "active") {
+      inImmediateTx(this.db, () => {
+        this.db
+          .prepare("UPDATE sf_bots SET status = 'active', last_seen_at = COALESCE(last_seen_at, ?) WHERE bot_id = ? AND status <> 'retired'")
+          .run(nowIso(), botId);
+      });
+    }
+    return this.getBotDetail(botId);
+  }
+
+  /**
+   * Soft-retire one BOT (native preset replacement / retirement): the `sf_bots` row is NEVER
+   * deleted so `sf_sessions.bot_id` and every other historical FK stay valid. Sets
+   * `status = 'retired'` + `retired_at`, releases any active single-writer lease, and is
+   * idempotent on an already-retired row. The flagship BOT can never be retired.
+   */
+  retireBot(botId: string, actorId: string, reason: string = "retired"): BotDetailView | null {
+    return inImmediateTx(this.db, () => {
+      const row = this.db.prepare("SELECT status, is_flagship FROM sf_bots WHERE bot_id = ?").get(botId);
+      if (!row) return null;
+      if (Number(row.is_flagship) === 1) {
+        throw Object.assign(new Error("FLAGSHIP_BOT_CANNOT_RETIRE: 旗舰 BOT 不能退役"), {
+          code: "FLAGSHIP_BOT_CANNOT_RETIRE",
+        });
+      }
+      if (String(row.status) === "retired") return this.getBotDetail(botId);
+      const now = nowIso();
+      this.db
+        .prepare("UPDATE sf_bots SET status = 'retired', retired_at = ? WHERE bot_id = ?")
+        .run(now, botId);
+      // Release any active single-writer lease so a retired partner cannot keep editing ownership.
+      try {
+        this.db
+          .prepare(
+            `UPDATE sf_bot_writers
+                SET status = 'transferred_out', released_at = ?, release_reason = ?
+              WHERE bot_id = ? AND status = 'active'`,
+          )
+          .run(now, `bot_retired:${(reason || "retired").slice(0, 120)}:${actorId}`.slice(0, 200), botId);
+      } catch {
+        /* lease table may be absent on very old schemas; retirement must not depend on it */
+      }
+      return this.getBotDetail(botId);
+    });
+  }
+
   updateBotVersion(botId: string, input: UpdateBotVersionInput, actorId: string): BotDetailView | null {
     const existing = this.getBotDetail(botId);
     if (!existing) return null;
@@ -935,9 +1123,18 @@ export class M2BotsFunctionsStore {
     // SQLite trigger `trg_sf_bot_versions_inherit_frozen_avoid` will ALSO hard-abort!
     let promptDocId = cur?.promptDocId ?? null;
     inImmediateTx(this.db, () => {
+      const row = cur ? this.db.prepare("SELECT spec_json FROM sf_bot_versions WHERE version_id = ?").get(cur.versionId) : null;
+      const spec = parseJsonSafe<Record<string, unknown>>(row?.spec_json, {});
+      const inherited = cur && "profileBio" in cur ? cur.profileBio : undefined;
+      const bio = input.profileBio ?? inherited;
+      const specJson = typeof bio === "string" ? JSON.stringify({ ...spec, profileBio: bio }) : String(row?.spec_json ?? "{}");
       if (input.promptContent !== undefined) {
         const relPath = `docs/bots/${botId}/prompt.v${nextVersion}.md`;
+        const existedBefore = this.files.exists(relPath);
         const written = this.files.write(relPath, input.promptContent);
+        if (this.personaWriteJournal) {
+          this.personaWriteJournal.push({ relPath, botId, created: !existedBefore });
+        }
         promptDocId = nextId("doc");
         this.db
           .prepare(
@@ -951,13 +1148,14 @@ export class M2BotsFunctionsStore {
         .prepare(
           `INSERT INTO sf_bot_versions
            (version_id, bot_id, version, prompt_doc_id, spec_json, when_text, expected_text, avoid_text, avoid_frozen, created_by, created_at)
-           VALUES (?, ?, ?, ?, '{}', ?, ?, ?, ?, ?, ?)`,
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           nextId("botVersion"),
           botId,
           nextVersion,
           promptDocId,
+          specJson,
           nextWhen,
           nextExpected,
           nextAvoid,
@@ -1173,21 +1371,98 @@ export class M2BotsFunctionsStore {
 
   // ── Mount / Unmount BOT x Function ────────────────────────────────────────
 
-  mountBotFunction(botId: string, functionId: string, note: string, actorId: string): boolean {
-    const bot = this.db.prepare("SELECT bot_id FROM sf_bots WHERE bot_id = ?").get(botId);
-    const fn = this.db.prepare("SELECT function_id FROM sf_functions WHERE function_id = ?").get(functionId);
-    if (!bot || !fn) return false;
-    const already = this.db
-      .prepare("SELECT bot_id FROM sf_bot_functions WHERE bot_id = ? AND function_id = ? AND unmounted_at IS NULL")
-      .get(botId, functionId);
-    if (already) return true;
-    this.db
+  /** Read the Function + current-revision publication state used by the mount hard guard. */
+  private readFunctionMountPublishState(functionId: string): FunctionMountPublishState | null {
+    const row = this.db
       .prepare(
-        `INSERT INTO sf_bot_functions (bot_id, function_id, mounted_at, mounted_by, note)
-         VALUES (?, ?, ?, ?, ?)`,
+        `SELECT f.function_id, f.status AS function_status, f.current_revision_id, r.status AS revision_status
+           FROM sf_functions f
+           LEFT JOIN sf_function_revisions r ON r.revision_id = f.current_revision_id
+          WHERE f.function_id = ?`,
       )
-      .run(botId, functionId, nowIso(), actorId, note);
-    return true;
+      .get(functionId);
+    if (!row) return null;
+    const functionStatus = String(row.function_status ?? "");
+    const currentRevisionId = strOrNull(row.current_revision_id);
+    const revisionStatus = strOrNull(row.revision_status);
+    return {
+      functionId: String(row.function_id),
+      functionStatus,
+      currentRevisionId,
+      revisionStatus,
+      published:
+        functionStatus === "published"
+        && currentRevisionId !== null
+        && revisionStatus === "published",
+    };
+  }
+
+  /**
+   * Narrow bootstrap exemption for the shipped first-run factory preset ONLY.
+   *
+   * A brand-new empty database is seeded once by `applyFactoryPresetOnFirstRun()` (actor
+   * `"factory-preset"`): it intentionally mounts three NOT-yet-published role functions
+   * (security-audit: review, release-canary: draft, delivery-retro: draft) alongside the six
+   * published ones — that contract is locked by the existing factory-preset verification suite.
+   * Existing databases are never touched by that path (it is a no-op once any bot/function exists
+   * or once the `factory_preset_v1` marker is present).
+   *
+   * The exemption is derived from persisted rows inside the same immediate transaction — not from
+   * the caller-supplied `actorId` alone — so an owner API call passing `actor="factory-preset"`
+   * can never widen it:
+   *   - the `factory_preset_v1` marker is still absent (first-run seeding is in progress);
+   *   - the BOT row was created by `factory-preset`;
+   *   - the Function's `create` op was recorded with actor `factory-preset`;
+   *   - the Function is owned by that very BOT (`owner_bot_id = bot_id`).
+   * After the preset transaction commits the marker exists and every new unpublished mount is
+   * hard-rejected with FUNCTION_NOT_PUBLISHED.
+   */
+  private isFactoryPresetBootstrapMount(botId: string, functionId: string, actorId: string): boolean {
+    if (actorId !== "factory-preset") return false;
+    const marker = this.db
+      .prepare("SELECT 1 AS hit FROM sf_settings_kv WHERE key = 'factory_preset_v1' LIMIT 1")
+      .get();
+    if (marker) return false;
+    const bot = this.db.prepare("SELECT created_by FROM sf_bots WHERE bot_id = ?").get(botId);
+    if (!bot || String(bot.created_by ?? "") !== "factory-preset") return false;
+    const fn = this.db.prepare("SELECT owner_bot_id FROM sf_functions WHERE function_id = ?").get(functionId);
+    if (!fn || String(fn.owner_bot_id ?? "") !== botId) return false;
+    const createOp = this.db
+      .prepare(
+        "SELECT 1 AS hit FROM sf_function_ops WHERE function_id = ? AND op = 'create' AND actor = 'factory-preset' LIMIT 1",
+      )
+      .get(functionId);
+    return Boolean(createOp);
+  }
+
+  mountBotFunction(botId: string, functionId: string, note: string, actorId: string): boolean {
+    return inImmediateTx(this.db, () => {
+      const bot = this.db.prepare("SELECT bot_id FROM sf_bots WHERE bot_id = ?").get(botId);
+      const fn = this.db.prepare("SELECT function_id FROM sf_functions WHERE function_id = ?").get(functionId);
+      if (!bot || !fn) return false;
+      const already = this.db
+        .prepare("SELECT bot_id FROM sf_bot_functions WHERE bot_id = ? AND function_id = ? AND unmounted_at IS NULL")
+        .get(botId, functionId);
+      // An already-active mount is an idempotent no-op: legacy non-published mount rows stay as-is
+      // (never deleted) and this call creates no new mount.
+      if (already) return true;
+
+      // P0-10 hard guard: validate the Function + current-revision publication state inside the
+      // same immediate transaction before inserting any new mount row.
+      const publishState = this.readFunctionMountPublishState(functionId);
+      if (!publishState) return false;
+      if (!publishState.published && !this.isFactoryPresetBootstrapMount(botId, functionId, actorId)) {
+        throw new FunctionNotPublishedError(publishState);
+      }
+
+      this.db
+        .prepare(
+          `INSERT INTO sf_bot_functions (bot_id, function_id, mounted_at, mounted_by, note)
+           VALUES (?, ?, ?, ?, ?)`,
+        )
+        .run(botId, functionId, nowIso(), actorId, note);
+      return true;
+    });
   }
 
   unmountBotFunction(botId: string, functionId: string, actorId: string): boolean {
@@ -1199,6 +1474,35 @@ export class M2BotsFunctionsStore {
       )
       .run(nowIso(), actorId, botId, functionId);
     return Number(res.changes) > 0;
+  }
+
+  /**
+   * Server-internal mount for the owner-confirmed native preset replacement ONLY. The shipped
+   * first-run factory preset intentionally mounts three not-yet-published role functions
+   * (`security-audit`: review, `release-canary`: draft, `delivery-retro`: draft) so each partner
+   * owns exactly one mount; the replacement of an existing database preserves that contract.
+   *
+   * Not reachable from HTTP and never a generic bypass: the public `mountBotFunction` above keeps
+   * its `FUNCTION_NOT_PUBLISHED` hard guard, and no route accepts an exemption flag. Only
+   * `SuperfishEngine.replaceNativePreset` (explicit `{ confirmed: true }` human gate) calls this.
+   */
+  mountBotFunctionForNativePreset(botId: string, functionId: string, note: string, actorId: string): boolean {
+    return inImmediateTx(this.db, () => {
+      const bot = this.db.prepare("SELECT bot_id FROM sf_bots WHERE bot_id = ?").get(botId);
+      const fn = this.db.prepare("SELECT function_id FROM sf_functions WHERE function_id = ?").get(functionId);
+      if (!bot || !fn) return false;
+      const already = this.db
+        .prepare("SELECT bot_id FROM sf_bot_functions WHERE bot_id = ? AND function_id = ? AND unmounted_at IS NULL")
+        .get(botId, functionId);
+      if (already) return true;
+      this.db
+        .prepare(
+          `INSERT INTO sf_bot_functions (bot_id, function_id, mounted_at, mounted_by, note)
+           VALUES (?, ?, ?, ?, ?)`,
+        )
+        .run(botId, functionId, nowIso(), actorId, note);
+      return true;
+    });
   }
 
   // ── Function Queries & Mutations ──────────────────────────────────────────
@@ -1514,7 +1818,15 @@ export class M2BotsFunctionsStore {
 
   createFunction(input: CreateFunctionInput, actorId: string): FunctionDetailView {
     const slug = normalizeSkillSlug(input.slug || input.name);
-    if (!slug) throw new Error("INVALID_FUNCTION_SLUG");
+    if (!slug || !/^[a-z0-9]+(-[a-z0-9]+)*$/.test(slug)) {
+      throw Object.assign(
+        new Error("唯一标识需为 2–64 位小写字母或数字，可用单个短横线分隔（例如 layout-review）"),
+        { code: "INVALID_FUNCTION_SLUG" },
+      );
+    }
+    if (this.db.prepare("SELECT 1 FROM sf_functions WHERE slug = ?").get(slug)) {
+      throw Object.assign(new Error("唯一标识已被其它职能占用，请换一个标识"), { code: "FUNCTION_SLUG_CONFLICT" });
+    }
     const fnId = nextId("func");
     const revId = nextId("funcRevision");
     const now = nowIso();
@@ -1524,7 +1836,8 @@ export class M2BotsFunctionsStore {
     const covers = [...(input.covers ?? [])];
     const doesNotCover = [...(input.doesNotCover ?? [])];
 
-    inImmediateTx(this.db, () => {
+    try {
+      inImmediateTx(this.db, () => {
       this.db
         .prepare(
           `INSERT INTO sf_functions
@@ -1589,7 +1902,14 @@ export class M2BotsFunctionsStore {
            VALUES (?, ?, 'create', ?, 1, ?, ?)`,
         )
         .run(nextId("funcOp"), fnId, actorId, JSON.stringify({ slug, status }), now);
-    });
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (/UNIQUE constraint failed: sf_functions\.slug/i.test(message)) {
+        throw Object.assign(new Error("唯一标识已被其它职能占用，请换一个标识"), { code: "FUNCTION_SLUG_CONFLICT" });
+      }
+      throw error;
+    }
 
     return this.getFunctionDetail(fnId)!;
   }
@@ -2138,6 +2458,288 @@ export class M2BotsFunctionsStore {
       detail: this.getFunctionDetail(fnId)!,
       revision: this.getFunctionRevision(revisionId)!,
     };
+  }
+
+  /**
+   * Owner-confirmed native preset replacement ONLY (server-internal; no HTTP route / no public
+   * engine parameter reaches this method). Replaces ONE target Function with the shipped native
+   * seed:
+   *
+   *  - missing slug            -> created through the normal `createFunction` path (published seeds
+   *                               run the first-publish four gates; review/draft seeds stay so);
+   *  - existing, identical     -> untouched (`unchanged`), which makes a second replacement a no-op;
+   *  - existing, different     -> a NEW revision (`MAX(revision) + 1`) carrying the seed body AND
+   *                               the full `sf_function_steps` rows + `context_json.covers/doesNotCover`.
+   *      * `published` target: published through the trusted internal replacement evaluation
+   *        (`requirePrediction:false` + cold-start tolerance for replay/no_regression when they are
+   *        merely `not_run`; structure/size and any real `fail` still block), old live revision
+   *        superseded, `sf_functions` name/summary/level/covers/doesNotCover updated via
+   *        `applyPublishedRevisionInTx({ updateMetadata })`;
+   *      * `review` / `draft` target: stays UNPUBLISHED (revision `draft`, function status aligned
+   *        to the seed) with old published revisions superseded — never auto-published.
+   *
+   * The whole replacement runs inside the caller's control transaction (`inImmediateTx` nests via
+   * savepoints), so any failure rolls every revision/step back.
+   */
+  replaceFunctionForNativePreset(seed: NativePresetFunctionSeed, actorId: string): NativePresetFunctionResult {
+    const now = nowIso();
+    const name = seed.name.trim().slice(0, 64);
+    const summary = seed.summary.trim();
+    const body = seed.body.trim();
+    const covers = seed.covers.map(String);
+    const doesNotCover = seed.doesNotCover.map(String);
+    const canonicalSteps = (() => {
+      const used = new Set<number>();
+      let nextAuto = 1;
+      const out: Array<{ ordinal: number; title: string; instruction: string; acceptance: string; evidenceRequired: boolean }> = [];
+      for (const s of seed.steps) {
+        let ord = typeof s.ordinal === "number" && Number.isFinite(s.ordinal) && s.ordinal >= 1
+          ? Math.floor(s.ordinal)
+          : nextAuto;
+        while (used.has(ord)) ord += 1;
+        used.add(ord);
+        nextAuto = Math.max(nextAuto, ord + 1);
+        const title = s.title.trim().slice(0, 200) || `Step ${ord}`;
+        const instruction = s.instruction.trim() || title;
+        const acceptance = s.acceptance.trim() || "步骤已完成且有可核查产物";
+        out.push({
+          ordinal: ord,
+          title,
+          instruction,
+          acceptance,
+          evidenceRequired: s.evidenceRequired !== false,
+        });
+      }
+      return out.sort((a, b) => a.ordinal - b.ordinal);
+    })();
+
+    return inImmediateTx(this.db, () => {
+      const existing = this.db.prepare("SELECT * FROM sf_functions WHERE slug = ?").get(seed.slug) as
+        | Record<string, unknown>
+        | undefined;
+      if (!existing) {
+        const created = this.createFunction(
+          {
+            slug: seed.slug,
+            name,
+            summary,
+            level: seed.level,
+            covers,
+            doesNotCover,
+            body,
+            steps: [...seed.steps],
+            status: seed.status,
+            ownerBotId: seed.ownerBotId ?? null,
+          },
+          actorId,
+        );
+        // Keep the revision context uniform with the replaced path: covers/doesNotCover live in
+        // `context_json` as well as in the boundary columns.
+        if (created.currentRevisionId) {
+          this.db
+            .prepare("UPDATE sf_function_revisions SET context_json = ? WHERE revision_id = ? AND function_id = ?")
+            .run(
+              JSON.stringify({
+                covers: [...covers],
+                doesNotCover: [...doesNotCover],
+                proposalKind: "native_preset_replacement",
+                replacement: "native-10-bot-preset",
+              }),
+              created.currentRevisionId,
+              created.functionId,
+            );
+        }
+        return { detail: created, action: "created" as const, revisionId: created.currentRevisionId };
+      }
+
+      const fnId = String(existing.function_id);
+      const currentRevId = strOrNull(existing.current_revision_id);
+      const currentRev = currentRevId
+        ? (this.db
+            .prepare("SELECT * FROM sf_function_revisions WHERE revision_id = ? AND function_id = ?")
+            .get(currentRevId, fnId) as Record<string, unknown> | undefined)
+        : undefined;
+      const currentSteps = currentRevId
+        ? this.loadRevisionSteps(currentRevId).map((s) => ({
+            ordinal: s.ordinal,
+            title: s.title,
+            instruction: s.instruction,
+            acceptance: s.acceptance,
+            evidenceRequired: s.evidenceRequired,
+          }))
+        : null;
+      const sameContent =
+        currentRev !== undefined
+        && currentSteps !== null
+        && String(existing.status) === seed.status
+        && String(existing.name) === name
+        && String(existing.summary) === summary
+        && String(existing.level) === seed.level
+        && JSON.stringify(parseJsonSafe<string[]>(existing.covers_json, [])) === JSON.stringify(covers)
+        && JSON.stringify(parseJsonSafe<string[]>(existing.does_not_cover_json, [])) === JSON.stringify(doesNotCover)
+        && String(currentRev.body ?? "") === body
+        && JSON.stringify(currentSteps) === JSON.stringify(canonicalSteps)
+        && (seed.status === "published"
+          ? String(currentRev.status) === "published"
+          : String(currentRev.status) === "draft");
+      if (sameContent) {
+        return { detail: this.getFunctionDetail(fnId)!, action: "unchanged" as const, revisionId: currentRevId };
+      }
+
+      const maxRevRow = this.db
+        .prepare("SELECT MAX(revision) AS mv FROM sf_function_revisions WHERE function_id = ?")
+        .get(fnId);
+      const nextRev = Math.max(Number(existing.revision ?? 0), Number(maxRevRow?.mv ?? 0)) + 1;
+      const revId = nextId("funcRevision");
+      this.insertRevisionWithSteps({
+        revisionId: revId,
+        functionId: fnId,
+        revision: nextRev,
+        body,
+        steps: [...seed.steps],
+        status: "draft",
+        actorId,
+        now,
+        whyChange: "原生 10 伙伴出厂职能完全替换（owner 确认的受控替换事务）",
+        rootCause: "旧预设正文/步骤/元数据被新版原生预置整体替换",
+        contextJson: {
+          covers: [...covers],
+          doesNotCover: [...doesNotCover],
+          proposalKind: "native_preset_replacement",
+          replacement: "native-10-bot-preset",
+        },
+        coversJson: covers,
+        doesNotCoverJson: doesNotCover,
+        boundarySnapshotAt: now,
+      });
+
+      if (seed.status === "published") {
+        const fnRow = this.db.prepare("SELECT * FROM sf_functions WHERE function_id = ?").get(fnId)!;
+        const revRow = this.db.prepare("SELECT * FROM sf_function_revisions WHERE revision_id = ?").get(revId)!;
+        const ready = this.evaluateRevisionPublishReadiness(fnRow, revRow, {
+          trustedProposalKind: "improve",
+          requirePrediction: false,
+          predictionFirst: false,
+          evaluatedAt: now,
+          internalNativePresetReplacement: true,
+        });
+        this.applyPublishedRevisionInTx({
+          fnRow,
+          revRow,
+          actorId,
+          now,
+          approvalId: null,
+          gatesJson: ready.gatesJson,
+          nextCovers: covers,
+          nextDoesNotCover: doesNotCover,
+          nextFunctionStatus: "published",
+          updateMetadata: { name, summary, level: seed.level },
+          opAction: "revision_published_via_native_preset_replacement",
+          opPayload: { replacement: "native-10-bot-preset", revisionId: revId },
+        });
+      } else {
+        // Never auto-publish review/draft seeds: new revision stays `draft`, old published revisions
+        // are superseded so nothing old remains live, and the function row aligns to the seed.
+        this.db
+          .prepare(
+            "UPDATE sf_function_revisions SET status = 'superseded' WHERE function_id = ? AND status = 'published' AND revision_id <> ?",
+          )
+          .run(fnId, revId);
+        this.db
+          .prepare(
+            `UPDATE sf_functions
+                SET status = ?, name = ?, summary = ?, level = ?, revision = ?, current_revision_id = ?,
+                    covers_json = ?, does_not_cover_json = ?, failure_streak = 0, blocked_reason = NULL, updated_at = ?
+              WHERE function_id = ?`,
+          )
+          .run(
+            seed.status,
+            name,
+            summary,
+            seed.level,
+            nextRev,
+            revId,
+            JSON.stringify(covers),
+            JSON.stringify(doesNotCover),
+            now,
+            fnId,
+          );
+        this.db
+          .prepare(
+            `INSERT INTO sf_function_ops (op_id, function_id, op, actor, revision, payload_json, at)
+             VALUES (?, ?, 'status', ?, ?, ?, ?)`,
+          )
+          .run(
+            nextId("funcOp"),
+            fnId,
+            actorId,
+            nextRev,
+            JSON.stringify({
+              action: "native_preset_replacement",
+              replacement: "native-10-bot-preset",
+              revisionId: revId,
+              revision: nextRev,
+              status: seed.status,
+              published: false,
+            }),
+            now,
+          );
+      }
+
+      return { detail: this.getFunctionDetail(fnId)!, action: "replaced" as const, revisionId: revId };
+    });
+  }
+
+  /**
+   * Owner-confirmed native preset replacement ONLY (explicit `removeNonTargetFunctions: true`;
+   * server-internal, no HTTP route / no public engine parameter reaches this method directly).
+   * Physically deletes the given non-target function rows inside the caller's control transaction:
+   *
+   *  - The RW connection enforces `PRAGMA foreign_keys = ON`; every child table references
+   *    `sf_functions` with `ON DELETE CASCADE` (revisions -> steps, ops, relations, cases, scope
+   *    aliases, outcome samples, mount history), so all dependent rows disappear atomically.
+   *  - Refuses when foreign keys are OFF (would leave orphan revisions/steps), when any target id
+   *    is still actively mounted (caller must unmount through the formal path first), or when
+   *    `PRAGMA foreign_key_check` reports any violation after the deletes.
+   */
+  deleteFunctionsForNativePreset(functionIds: readonly string[]): number {
+    return inImmediateTx(this.db, () => {
+      const ids = [...new Set(functionIds.map((id) => String(id).trim()).filter((id) => id.length > 0))];
+      if (ids.length === 0) return 0;
+      const fkRow = this.db.prepare("PRAGMA foreign_keys").get();
+      const fkOn = fkRow ? Number(Object.values(fkRow)[0] ?? 0) === 1 : false;
+      if (!fkOn) {
+        throw Object.assign(
+          new Error("FOREIGN_KEYS_DISABLED: 拒绝在未开启外键约束的连接上物理删除职能（避免遗留孤儿修订/步骤）"),
+          { code: "FOREIGN_KEYS_DISABLED" },
+        );
+      }
+      const activeMount = this.db.prepare(
+        "SELECT bot_id FROM sf_bot_functions WHERE function_id = ? AND unmounted_at IS NULL LIMIT 1",
+      );
+      for (const id of ids) {
+        if (activeMount.get(id)) {
+          throw Object.assign(
+            new Error(`FUNCTION_STILL_MOUNTED: 职能 ${id} 仍存在活跃挂载，拒绝物理删除`),
+            { code: "FUNCTION_STILL_MOUNTED" },
+          );
+        }
+      }
+      const del = this.db.prepare("DELETE FROM sf_functions WHERE function_id = ?");
+      let deleted = 0;
+      for (const id of ids) {
+        const res = del.run(id);
+        deleted += Number(res.changes ?? 0);
+      }
+      const fkViolations = this.db.prepare("PRAGMA foreign_key_check").all();
+      if (fkViolations.length > 0) {
+        throw Object.assign(
+          new Error(`FOREIGN_KEY_CHECK_FAILED: 物理删除后外键校验未通过（残留 ${fkViolations.length} 行）`),
+          { code: "FOREIGN_KEY_CHECK_FAILED" },
+        );
+      }
+      return deleted;
+    });
   }
 
   /**

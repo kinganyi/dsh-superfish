@@ -6,6 +6,7 @@
  * durable review state. The one path that creates an ordinary record is the service's accept
  * transaction, which calls the existing `CompanionStore.saveRecord` in the same connection.
  */
+import { isPlainRecord, UNSAFE_ID_RE, DB_TIMESTAMP_RE, canonicalIdText, parseIsoInstant } from "./companion-validation.ts";
 import {
   COMPANION_SUMMARY_CANDIDATE_INVALID_REASONS,
   COMPANION_SUMMARY_CANDIDATE_KINDS,
@@ -51,36 +52,21 @@ export interface InsertSummaryCandidateResult {
   readonly duplicate?: "candidate" | "record";
 }
 
-const ISO_UTC = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
-const UNSAFE_ID = /[\u0000-\u0020\u007F-\u009F\u061C\u200B-\u200F\u2028\u2029\u202A-\u202E\u2060\u2066-\u2069\uFEFF]/u;
 const BLOCKING = "('pending','accepted','rejected')";
 
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
-  const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
-}
-
-function codePointLength(value: string): number {
-  let count = 0;
-  for (const _ of value) count += 1;
-  return count;
-}
-
 function canonicalId(value: unknown, field: string): string {
-  if (typeof value !== "string" || value.length === 0 || value.length > LIMITS.idMaxChars
-    || value.trim() !== value || !value.isWellFormed() || UNSAFE_ID.test(value)) {
+  const id = canonicalIdText(value, { max: LIMITS.idMaxChars, unsafe: UNSAFE_ID_RE, allowInternalWhitespace: true });
+  if (id === null) {
     throw new CompanionSummaryCandidateError("CANDIDATE_INVALID", `候选 ${field} 无效`, { field });
   }
-  return value;
+  return id;
 }
 
 function canonicalIso(value: unknown, field: string): string {
-  if (typeof value !== "string" || !ISO_UTC.test(value)) {
+  if (typeof value !== "string" || !DB_TIMESTAMP_RE.test(value)) {
     throw new CompanionSummaryCandidateError("CANDIDATE_INVALID", `候选 ${field} 必须为 UTC ISO 时间`, { field });
   }
-  const ms = Date.parse(value);
-  if (!Number.isFinite(ms) || new Date(ms).toISOString() !== value) {
+  if (parseIsoInstant(value)?.iso !== value) {
     throw new CompanionSummaryCandidateError("CANDIDATE_INVALID", `候选 ${field} 不是有效时间`, { field });
   }
   return value;

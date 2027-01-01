@@ -5,6 +5,8 @@
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { fetchSuperfish, jsonRequestInit } from "../../api.ts";
 import { Badge } from "../../components/Primitives.tsx";
+import { SfButton } from "../../components/ui/SfButton.tsx";
+import { SfTextarea } from "../../components/ui/SfTextarea.tsx";
 
 interface AvatarEndpointDisplayDto {
   readonly projectName: string;
@@ -268,9 +270,9 @@ export function AvatarSection(props: AvatarSectionProps): ReactNode {
 
   if (!data || !data.enabled) {
     return (
-      <div className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-        <strong style={{ fontSize: 15 }}>远端执行</strong>
-        <div style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
+      <div className="sf-card" data-setting-anchor="avatar-remote" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+        <strong style={{ fontSize: "var(--sf-font-body, 15px)" }}>远端执行</strong>
+        <div style={{ fontSize: "var(--sf-font-body, 15px)", color: "var(--sf-ink-2)" }}>
           尚未启用远端持续对话。旧的本地执行器和远程一次性任务照常运行。
         </div>
       </div>
@@ -307,35 +309,35 @@ export function AvatarSection(props: AvatarSectionProps): ReactNode {
   };
 
   return (
-    <div className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+    <div className="sf-card" data-setting-anchor="avatar-remote" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
         <div>
-          <strong style={{ fontSize: 15 }}>远端执行</strong>
-          <div style={{ fontSize: 13, color: "var(--sf-ink-2)", marginTop: 2 }}>
+          <strong style={{ fontSize: "var(--sf-font-body, 15px)" }}>远端执行</strong>
+          <div style={{ fontSize: "var(--sf-font-body, 15px)", color: "var(--sf-ink-2)", marginTop: 4 }}>
             这个岗位在远程电脑上继续干活，会记住之前的对话。需要你提供信息或确认结果时，会出现在下面。
             已启用 {visibleEndpoints.length} 个岗位 · 等你协助 {data.pendingBridges.length} 项 · 待你查看的结果 {data.pendingInboxCount} 项
           </div>
         </div>
-        <button type="button" className="sf-btn" onClick={() => void load()}>刷新状态</button>
+        <SfButton type="button"  onClick={() => void load()}>刷新状态</SfButton>
       </div>
 
-      <div style={{ display: "flex", flexDirection: "column", gap: 8, padding: "10px 12px", borderRadius: 9, border: "1px dashed var(--sf-border)" }}>
+      <div style={{ display: "flex", flexDirection: "column", gap: 8, padding: 12, borderRadius: 8, border: "1px dashed var(--sf-border)" }}>
         <div>
-          <strong style={{ fontSize: 13 }}>设为远端驻点后，会自动沿用这里的对话</strong>
-          <div style={{ fontSize: 12, color: "var(--sf-ink-3)", marginTop: 2 }}>
+          <strong style={{ fontSize: "var(--sf-font-body, 15px)" }}>设为远端驻点后，会自动沿用这里的对话</strong>
+          <div style={{ fontSize: "var(--sf-font-body, 15px)", color: "var(--sf-ink-2)", marginTop: 4 }}>
             你已经把这个岗位的运行位置设为远端驻点，它就会在那台电脑上继续工作并记住之前的上下文，不需要再在这里选择成员、绑定或额外授权。需要你提供信息或确认结果时，会出现在下面。
           </div>
         </div>
         {pendingRemoteMembers.length > 0 ? (
-          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-            <div style={{ fontSize: 12, color: "var(--sf-ink-3)" }}>检测到这些岗位已设为远端驻点，但还没有开启持续对话：</div>
+          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            <div style={{ fontSize: "var(--sf-font-body, 15px)", color: "var(--sf-ink-2)" }}>检测到这些岗位已设为远端驻点，但还没有开启持续对话：</div>
             {pendingRemoteMembers.map((m) => (
-              <div key={m.membershipId} style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap", padding: "8px 10px", borderRadius: 7, background: "var(--sf-surface-subtle)", border: "1px solid var(--sf-border)" }}>
-                <span style={{ fontSize: 13 }}>{m.projectName} · {m.botName}（{m.title || ROLE_LABEL[m.role] || m.role}） · {m.runtimeNodeName || "远程电脑"}</span>
-                <button type="button" className="sf-btn sf-btn-primary" disabled={busyKey !== null}
+              <div key={m.membershipId} style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap", padding: "8px 12px", borderRadius: 8, background: "var(--sf-surface-subtle)", border: "1px solid var(--sf-border)" }}>
+                <span style={{ fontSize: "var(--sf-font-body, 15px)" }}>{m.projectName} · {m.botName}（{m.title || ROLE_LABEL[m.role] || m.role}） · {m.runtimeNodeName || "远程电脑"}</span>
+                <SfButton variant="primary" type="button"  disabled={busyKey !== null}
                   onClick={() => void enablePersistentFor(m.membershipId, m.runtimeNodeId!)}>
                   {busyKey === `persist:${m.membershipId}` ? "正在准备，大约需要半分钟…" : "开启持续对话"}
-                </button>
+                </SfButton>
               </div>
             ))}
           </div>
@@ -343,49 +345,49 @@ export function AvatarSection(props: AvatarSectionProps): ReactNode {
       </div>
 
       {visibleEndpoints.length === 0 && retiredEndpoints.length === 0 ? (
-        <div style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>还没有在远端驻点运行的岗位。把某个岗位的运行位置设为远端驻点后，它会自动出现在这里。</div>
+        <div style={{ fontSize: "var(--sf-font-body, 15px)", color: "var(--sf-ink-2)" }}>还没有在远端驻点运行的岗位。把某个岗位的运行位置设为远端驻点后，它会自动出现在这里。</div>
       ) : visibleEndpoints.length === 0 ? (
-        <div style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>当前没有正在使用的远端执行岗位。已退役的记录收在下面的折叠区里。</div>
+        <div style={{ fontSize: "var(--sf-font-body, 15px)", color: "var(--sf-ink-2)" }}>当前没有正在使用的远端执行岗位。已退役的记录收在下面的折叠区里。</div>
       ) : (
         <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
           {visibleEndpoints.map(({ endpoint: ep, displayState, activeJob, pendingBridgeCount, pendingInboxCount }) => {
             const label = displayForEndpoint(ep);
             const heading = endpointHeading(label);
             return (
-              <div key={ep.endpointId} style={{ padding: "10px 12px", borderRadius: 9, border: "1px solid var(--sf-border)", background: "var(--sf-surface-subtle)", display: "flex", flexDirection: "column", gap: 6 }}>
+              <div key={ep.endpointId} style={{ padding: 12, borderRadius: 8, border: "1px solid var(--sf-border)", background: "var(--sf-surface-subtle)", display: "flex", flexDirection: "column", gap: 8 }}>
                 <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                  <strong style={{ fontSize: 14 }}>{heading}</strong>
+                  <strong style={{ fontSize: "var(--sf-font-body, 15px)" }}>{heading}</strong>
                   <Badge tone={badgeTone(displayState)}>{STATE_LABEL[displayState] ?? "状态未知"}</Badge>
                 </div>
-                <div style={{ fontSize: 12, color: "var(--sf-ink-3)" }}>
+                <div style={{ fontSize: "var(--sf-font-body, 15px)", color: "var(--sf-ink-2)" }}>
                   所在远程电脑：{label.nodeName || "未知远程电脑"}
                   {displayState === "waiting_local" ? " · 有事情等你补充信息" : ""}
                   {pendingBridgeCount > 0 ? ` · 等你回答 ${pendingBridgeCount} 个问题` : ""}
                   {pendingInboxCount > 0 ? ` · 有 ${pendingInboxCount} 条结果待你查看` : ""}
                 </div>
-                <div style={{ fontSize: 13, color: "var(--sf-ink-2)" }}>
+                <div style={{ fontSize: "var(--sf-font-body, 15px)", color: "var(--sf-ink-2)" }}>
                   {activeJob
                     ? `${JOB_STATUS_LABEL[activeJob.status] ?? "正在处理"}：${activeJob.objectivePreview || "（没有任务摘要）"}`
                     : "现在没有在跑的任务，可以随时派活。"}
                 </div>
-                <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
                   {displayState === "paused" || displayState === "disabled" ? (
-                    <button type="button" className="sf-btn sf-btn-primary" disabled={busyKey !== null}
+                    <SfButton variant="primary" type="button"  disabled={busyKey !== null}
                       onClick={() => void call(`enable:${ep.endpointId}`, `/avatars/endpoints/${encodeURIComponent(ep.endpointId)}/enable`, { actor: "owner" }, "检查通过，这个岗位已恢复接活。")}>
                       {busyKey === `enable:${ep.endpointId}` ? "正在检查…" : "恢复接活"}
-                    </button>
+                    </SfButton>
                   ) : null}
                   {!["retired", "paused", "disabled"].includes(displayState) ? (
-                    <button type="button" className="sf-btn" disabled={busyKey !== null}
+                    <SfButton type="button"  disabled={busyKey !== null}
                       onClick={() => void call(`pause:${ep.endpointId}`, `/avatars/endpoints/${encodeURIComponent(ep.endpointId)}/pause`, { actor: "owner" }, "已暂停，暂时不会在远端接新任务。")}>
                       暂停
-                    </button>
+                    </SfButton>
                   ) : null}
                   {displayState !== "retired" ? (
-                    <button type="button" className="sf-btn" disabled={busyKey !== null}
+                    <SfButton type="button"  disabled={busyKey !== null}
                       onClick={() => void call(`retire:${ep.endpointId}`, `/avatars/endpoints/${encodeURIComponent(ep.endpointId)}/retire`, { actor: "owner" }, "已关闭，这个岗位不再使用远端持续对话。")}>
                       退役
-                    </button>
+                    </SfButton>
                   ) : null}
                 </div>
               </div>
@@ -395,15 +397,15 @@ export function AvatarSection(props: AvatarSectionProps): ReactNode {
       )}
 
       {retiredEndpoints.length > 0 ? (
-        <details style={{ padding: "8px 12px", borderRadius: 9, border: "1px solid var(--sf-border)", background: "var(--sf-surface-subtle)" }}>
-          <summary style={{ cursor: "pointer", fontSize: 13, color: "var(--sf-ink-3)" }}>
+        <details style={{ padding: "8px 12px", borderRadius: 8, border: "1px solid var(--sf-border)", background: "var(--sf-surface-subtle)" }}>
+          <summary style={{ cursor: "pointer", fontSize: "var(--sf-font-body, 15px)", color: "var(--sf-ink-2)" }}>
             已退役记录（{retiredEndpoints.length}），点开查看
           </summary>
-          <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 8 }}>
+          <div style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 8 }}>
             {retiredEndpoints.map(({ endpoint: ep }) => {
               const label = displayForEndpoint(ep);
               return (
-                <div key={ep.endpointId} style={{ fontSize: 12, color: "var(--sf-ink-3)", display: "flex", gap: 8, flexWrap: "wrap" }}>
+                <div key={ep.endpointId} style={{ fontSize: "var(--sf-font-body, 15px)", color: "var(--sf-ink-2)", display: "flex", gap: 8, flexWrap: "wrap" }}>
                   <span style={{ color: "var(--sf-ink-2)" }}>{endpointHeading(label)}</span>
                   <span>已退役</span>
                   <span>原所在远程电脑：{label.nodeName || "未知远程电脑"}</span>
@@ -416,21 +418,21 @@ export function AvatarSection(props: AvatarSectionProps): ReactNode {
 
       {data.pendingBridges.length > 0 ? (
         <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-          <strong style={{ fontSize: 13 }}>需要你协助的问题</strong>
+          <strong style={{ fontSize: "var(--sf-font-body, 15px)" }}>需要你协助的问题</strong>
           {data.pendingBridges.map((b) => (
-            <div key={b.bridgeRequestId} style={{ padding: "10px 12px", borderRadius: 9, border: "1px solid var(--sf-border)", display: "flex", flexDirection: "column", gap: 6 }}>
-              <div style={{ fontSize: 12, color: "var(--sf-ink-3)" }}>
+            <div key={b.bridgeRequestId} style={{ padding: 12, borderRadius: 8, border: "1px solid var(--sf-border)", display: "flex", flexDirection: "column", gap: 8 }}>
+              <div style={{ fontSize: "var(--sf-font-body, 15px)", color: "var(--sf-ink-2)" }}>
                 来自：{bridgeSource(b.endpointId)}
                 {b.expiresAt ? ` · 请在 ${formatLocalTime(b.expiresAt)} 前回答` : ""}
               </div>
-              <div style={{ fontSize: 13 }}>{b.questionPreview || "（远端分身提了一个问题）"}</div>
-              <textarea className="sf-input" rows={2} maxLength={4000} placeholder="把你的回答写在这里（不要填写密码等重要凭据）。提交后会接着刚才的进度继续完成。"
+              <div style={{ fontSize: "var(--sf-font-body, 15px)" }}>{b.questionPreview || "（远端分身提了一个问题）"}</div>
+              <SfTextarea minRows={2} maxAutoHeight={220} maxLength={4000} placeholder="把你的回答写在这里（不要填写密码等重要凭据）。提交后会接着刚才的进度继续完成。"
                 value={answerText[b.bridgeRequestId] ?? ""} onChange={(e) => setAnswerText((prev) => ({ ...prev, [b.bridgeRequestId]: e.target.value }))} />
               <div>
-                <button type="button" className="sf-btn sf-btn-primary" disabled={busyKey !== null || !(answerText[b.bridgeRequestId] ?? "").trim()}
+                <SfButton variant="primary" type="button"  disabled={busyKey !== null || !(answerText[b.bridgeRequestId] ?? "").trim()}
                   onClick={() => void answer(b.bridgeRequestId)}>
                   {busyKey === `answer:${b.bridgeRequestId}` ? "正在提交…" : "提交回答并继续"}
-                </button>
+                </SfButton>
               </div>
             </div>
           ))}
@@ -439,33 +441,33 @@ export function AvatarSection(props: AvatarSectionProps): ReactNode {
 
       {retryable.length > 0 ? (
         <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-          <strong style={{ fontSize: 13 }}>已经回答过的问题（可以让你确认后重新发送）</strong>
+          <strong style={{ fontSize: "var(--sf-font-body, 15px)" }}>已经回答过的问题（可以让你确认后重新发送）</strong>
           {retryable.map((b) => {
             const preview = retryPreviews[b.bridgeRequestId];
             return (
-              <div key={b.bridgeRequestId} style={{ padding: "10px 12px", borderRadius: 9, border: "1px solid var(--sf-border)", display: "flex", flexDirection: "column", gap: 6 }}>
-                <div style={{ fontSize: 12, color: "var(--sf-ink-3)" }}>来自：{bridgeSource(b.endpointId)}</div>
-                <div style={{ fontSize: 13, color: "var(--sf-ink-2)" }}>之前的回答：{b.answerPreview || "（空）"}</div>
+              <div key={b.bridgeRequestId} style={{ padding: 12, borderRadius: 8, border: "1px solid var(--sf-border)", display: "flex", flexDirection: "column", gap: 8 }}>
+                <div style={{ fontSize: "var(--sf-font-body, 15px)", color: "var(--sf-ink-2)" }}>来自：{bridgeSource(b.endpointId)}</div>
+                <div style={{ fontSize: "var(--sf-font-body, 15px)", color: "var(--sf-ink-2)" }}>之前的回答：{b.answerPreview || "（空）"}</div>
                 {!preview ? (
                   <div>
-                    <button type="button" className="sf-btn" disabled={busyKey !== null}
+                    <SfButton type="button"  disabled={busyKey !== null}
                       onClick={() => void previewRetry(b.bridgeRequestId)}>
                       {busyKey === `retryPreview:${b.bridgeRequestId}` ? "正在检查…" : "重新发送（先检查是否仍然有效）"}
-                    </button>
+                    </SfButton>
                   </div>
                 ) : (
-                  <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                    <div style={{ fontSize: 12, color: "var(--sf-ink-2)" }}>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                    <div style={{ fontSize: "var(--sf-font-body, 15px)", color: "var(--sf-ink-2)" }}>
                       系统已核对：当前授权和任务仍然有效，可以安全地重新发送。重新发送的回答只代表这次回答的内容，不会被当作新的授权。你可以改写回答；留空则沿用之前的回答。
                     </div>
-                    <textarea className="sf-input" rows={2} maxLength={4000} placeholder="可选：修改回答内容（留空沿用之前的回答）"
+                    <SfTextarea minRows={2} maxAutoHeight={220} maxLength={4000} placeholder="可选：修改回答内容（留空沿用之前的回答）"
                       value={retryAnswer[b.bridgeRequestId] ?? ""} onChange={(e) => setRetryAnswer((prev) => ({ ...prev, [b.bridgeRequestId]: e.target.value }))} />
-                    <div style={{ display: "flex", gap: 6 }}>
-                      <button type="button" className="sf-btn sf-btn-primary" disabled={busyKey !== null}
+                    <div style={{ display: "flex", gap: 8 }}>
+                      <SfButton variant="primary" type="button"  disabled={busyKey !== null}
                         onClick={() => void confirmRetry(b.bridgeRequestId)}>
                         {busyKey === `retry:${b.bridgeRequestId}` ? "正在提交…" : "确认重新发送"}
-                      </button>
-                      <button type="button" className="sf-btn" onClick={() => setRetryPreviews((prev) => { const next = { ...prev }; delete next[b.bridgeRequestId]; return next; })}>取消</button>
+                      </SfButton>
+                      <SfButton type="button"  onClick={() => setRetryPreviews((prev) => { const next = { ...prev }; delete next[b.bridgeRequestId]; return next; })}>取消</SfButton>
                     </div>
                   </div>
                 )}

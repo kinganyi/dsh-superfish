@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { Feedback, useFeedback } from "../components/Feedback.tsx";
+import { SfLoading } from "../components/SfLoading.tsx";
 import { localTime } from "./client.ts";
 import {
   confirmToolCarrierProvision,
@@ -91,8 +93,7 @@ export function ToolCarrierProvisionSection({ onNotice }: ToolCarrierProvisionSe
   const busyRef = useRef(false);
   const [snap, setSnap] = useState<ToolCarrierProvisionPreviewDto | null>(null);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState("");
-  const [notice, setNotice] = useState("");
+  const { notice, setNotice, error, setError } = useFeedback();
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<ToolCarrierProvisionConfirmDto | null>(null);
@@ -103,17 +104,17 @@ export function ToolCarrierProvisionSection({ onNotice }: ToolCarrierProvisionSe
       const res = await fetchToolCarrierProvisionPreview();
       if (!mounted.current) return;
       if (!res.ok) {
-        setError(toolCarrierProvisionErrorText(res.code));
+        setError({ code: res.code || "TOOL_CARRIER_PROVISION_LOAD_FAILED", message: toolCarrierProvisionErrorText(res.code) });
         return;
       }
       setSnap(res.data);
-      setError("");
+      setError(null);
     } catch {
-      if (mounted.current) setError("暂时无法连接本地服务，请稍后重试。");
+      if (mounted.current) setError({ code: "NETWORK_ERROR", message: "暂时无法连接本地服务，请稍后重试。" });
     } finally {
       if (mounted.current) setLoading(false);
     }
-  }, []);
+  }, [setError]);
 
   useEffect(() => {
     mounted.current = true;
@@ -125,20 +126,20 @@ export function ToolCarrierProvisionSection({ onNotice }: ToolCarrierProvisionSe
     if (busyRef.current) return;
     busyRef.current = true;
     setBusy(true);
-    setError("");
-    setNotice("");
+    setError(null);
+    setNotice(null);
     try {
       const res = await confirmToolCarrierProvision();
       if (!mounted.current) return;
       if (!res.ok) {
-        setError(toolCarrierProvisionErrorText(res.code));
+        setError({ code: res.code || "TOOL_CARRIER_PROVISION_FAILED", message: toolCarrierProvisionErrorText(res.code) });
         setConfirming(false);
         return;
       }
       const data = res.data;
       if (!data || typeof data.carrier !== "object" || data.carrier === null
         || typeof data.carrier.botId !== "string") {
-        setError(TOOL_CARRIER_PROVISION_BAD_RESULT_TEXT);
+        setError({ code: "TOOL_CARRIER_PROVISION_BAD_RESULT", message: TOOL_CARRIER_PROVISION_BAD_RESULT_TEXT });
         setConfirming(false);
         return;
       }
@@ -149,8 +150,8 @@ export function ToolCarrierProvisionSection({ onNotice }: ToolCarrierProvisionSe
         : data.granted
           ? "已为只读工具载体补齐预设只读授权。"
           : "只读工具载体已存在，未重复创建。";
-      setNotice(message);
-      onNotice?.(message);
+      if (onNotice) onNotice(message);
+      else setNotice(message);
       setSnap((prev) => prev === null ? prev : {
         ...prev,
         state: "provisioned",
@@ -160,7 +161,7 @@ export function ToolCarrierProvisionSection({ onNotice }: ToolCarrierProvisionSe
         presetGrantActive: prev.presetGrantActive || data.granted || data.grant !== null,
       });
     } catch {
-      if (mounted.current) setError("暂时无法连接本地服务，请稍后重试。");
+      if (mounted.current) setError({ code: "NETWORK_ERROR", message: "暂时无法连接本地服务，请稍后重试。" });
     } finally {
       busyRef.current = false;
       if (mounted.current) setBusy(false);
@@ -170,7 +171,7 @@ export function ToolCarrierProvisionSection({ onNotice }: ToolCarrierProvisionSe
   const cancelConfirm = (): void => {
     if (busyRef.current) return;
     setConfirming(false);
-    setError("");
+    setError(null);
   };
 
   return <section className="sf-cap-carrier" data-testid="tool-carrier-provision-section"
@@ -178,12 +179,12 @@ export function ToolCarrierProvisionSection({ onNotice }: ToolCarrierProvisionSe
     <div className="sf-cap-title-row">
       <h3 className="sf-cap-title">{TOOL_CARRIER_PROVISION_TITLE}</h3>
       <span className="sf-self-pill" data-testid="tool-carrier-provision-state">
-        {loading ? "正在读取…" : snap ? toolCarrierProvisionStateLabel(snap.state) : "未读取"}
+        {loading ? <SfLoading label="正在读取…" variant="compact" /> : snap ? toolCarrierProvisionStateLabel(snap.state) : "未读取"}
       </span>
       <span className="sf-self-pill" data-status="draft">仅主人可确认</span>
     </div>
     <p className="sf-cap-hint">{TOOL_CARRIER_PROVISION_DEFAULT_TEXT}</p>
-    {loading && <p className="sf-cap-hint">正在读取工具载体状态…</p>}
+    {loading && <p className="sf-cap-hint"><SfLoading label="正在读取工具载体状态…" variant="inline" /></p>}
     {!loading && snap && <>
       <dl className="sf-cap-facts" aria-label="工具载体状态详情">
         <div><dt>当前状态</dt><dd data-testid="tool-carrier-provision-state-text">
@@ -218,7 +219,7 @@ export function ToolCarrierProvisionSection({ onNotice }: ToolCarrierProvisionSe
       </p>}
       {snap.canProvision && result === null && !confirming && <div className="sf-cap-actions">
         <button type="button" className="sf-btn sf-btn-primary sf-btn-sm" disabled={busy || loading}
-          aria-label="创建只读工具载体" onClick={() => { setError(""); setConfirming(true); }}>
+          aria-label="创建只读工具载体" onClick={() => { setError(null); setConfirming(true); }}>
           创建只读工具载体
         </button>
         <span className="sf-cap-hint">点击后还要本地二次确认；只发送固定的 {"{confirm:true}"} 请求体，不会自动创建。</span>
@@ -250,8 +251,16 @@ export function ToolCarrierProvisionSection({ onNotice }: ToolCarrierProvisionSe
         {result.auditId !== null && <p>审计编号：{result.auditId}</p>}
       </div>}
     </>}
-    {error && <div className="sf-self-error" role="alert">{error}</div>}
-    {notice && <div className="sf-self-notice" role="status" data-testid="tool-carrier-provision-notice">{notice}</div>}
+    {error && (
+      <Feedback
+        key={error.code + error.message}
+        tone="danger"
+        code={error.code}
+        message={error.message}
+        onDismiss={() => setError(null)}
+      />
+    )}
+    {notice && <Feedback key={notice.id} tone="ok" message={notice.message} onDismiss={() => setNotice(null)} />}
     {!loading && !snap && <div className="sf-self-actions">
       <button type="button" className="sf-btn sf-btn-sm" onClick={() => void load()}>重试读取工具载体状态</button>
     </div>}

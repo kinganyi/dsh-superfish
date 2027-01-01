@@ -37,15 +37,14 @@ import {
   type CompanionSummaryAutoPolicy,
 } from "../../domain/companion-summary-auto-policy.ts";
 import { okResult, type DomainResult } from "../../domain/types.ts";
-import type { RouteContext } from "../route-helpers.ts";
+import { SAFE_ID_RE, type RouteContext } from "../route-helpers.ts";
+import { isPlainRecord, openRequestAbortScope, parsePageInteger } from "./companion-request.ts";
 
 const SUMMARY_ROUTE_PREFIX = "/companion/thread-summary";
 const SUMMARY_REFRESH_ROUTE = `${SUMMARY_ROUTE_PREFIX}/refresh`;
 const SUMMARY_AUTO_POLICY_ROUTE = `${SUMMARY_ROUTE_PREFIX}/auto-policy`;
 const MAX_SUMMARY_BODY_BYTES = 16 * 1024;
 const MAX_AUTO_POLICY_BODY_BYTES = 4 * 1024;
-const THREAD_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
-const DEDICATED_INTEGER = /^(?:0|[1-9]\d{0,6})$/;
 const MAX_HISTORY_LIMIT = 20;
 const AUTO_POLICY_BODY_KEYS = new Set(["enabled", "minNewMessages", "cooldownSeconds", "expectedVersion"]);
 
@@ -69,12 +68,6 @@ function invalid(ctx: RouteContext): true {
     message: companionThreadSummaryErrorMessage("SUMMARY_INVALID"),
   });
   return true;
-}
-
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
-  const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
 }
 
 function autoPolicyInvalid(ctx: RouteContext): true {
@@ -108,26 +101,6 @@ function sendAutoPolicyResult(
     { code: result.code, message: companionSummaryAutoPolicyErrorMessage(result.code) },
   );
   return true;
-}
-
-/** Attach one listener when the target supports it; returns an idempotent detach function. */
-function attach(target: unknown, event: string, listener: () => void): () => void {
-  if (typeof target !== "object" || target === null) return () => {};
-  const record = target as Record<string, unknown>;
-  if (typeof record.on !== "function") return () => {};
-  try {
-    record.on.call(target, event, listener);
-  } catch {
-    return () => {};
-  }
-  return () => {
-    try {
-      const off = (target as Record<string, unknown>).off;
-      if (typeof off === "function") off.call(target, event, listener);
-    } catch {
-      /* detaching a listener is best effort */
-    }
-  };
 }
 
 export async function tryHandleCompanionThreadSummaryRoutes(ctx: RouteContext): Promise<boolean> {
@@ -196,13 +169,12 @@ export async function tryHandleCompanionThreadSummaryRoutes(ctx: RouteContext): 
         if (ctx.sp.getAll(key).length !== 1) return invalid(ctx);
         const raw = ctx.sp.get(key) ?? "";
         if (key === "threadId") {
-          if (!THREAD_ID_RE.test(raw)) return invalid(ctx);
+          if (!SAFE_ID_RE.test(raw)) return invalid(ctx);
           threadId = raw;
           continue;
         }
-        if (!DEDICATED_INTEGER.test(raw)) return invalid(ctx);
-        const value = Number(raw);
-        if (!Number.isSafeInteger(value)) return invalid(ctx);
+        const value = parsePageInteger(raw);
+        if (value === null) return invalid(ctx);
         if (key === "limit") {
           if (value < 1 || value > MAX_HISTORY_LIMIT) return invalid(ctx);
           limit = value;
@@ -225,35 +197,22 @@ export async function tryHandleCompanionThreadSummaryRoutes(ctx: RouteContext): 
     for (const key of Object.keys(body)) {
       if (key !== "threadId" && key !== "force") return invalid(ctx);
     }
-    if (typeof body.threadId !== "string" || !THREAD_ID_RE.test(body.threadId)) return invalid(ctx);
+    if (typeof body.threadId !== "string" || !SAFE_ID_RE.test(body.threadId)) return invalid(ctx);
     if (body.force !== undefined && typeof body.force !== "boolean") return invalid(ctx);
     const force = body.force === true;
     const threadId = body.threadId;
 
-    const controller = new AbortController();
-    // The client may already be gone by the time the body is read: abort before any model call.
-    if (res.destroyed || (res as { readonly writableEnded?: boolean }).writableEnded === true) {
-      controller.abort();
-    }
-    const onAborted = () => controller.abort();
-    const onClose = () => {
-      // A normal `res.end()` happens after the handler returns and listeners are detached; any
-      // close observed here while the response has not ended means the client went away.
-      if ((res as { readonly writableEnded?: boolean }).writableEnded !== true) controller.abort();
-    };
-    const detachReq = attach(ctx.req, "aborted", onAborted);
-    const detachRes = attach(res, "close", onClose);
+    const { signal, cleanup } = openRequestAbortScope(ctx.req, res);
     try {
       const result = await service.summarizeThread(threadId, {
         ...(force ? { force: true } : {}),
-        signal: controller.signal,
+        signal,
       });
       // Never answer a cancelled request as success; a closed response must not be written to.
-      if (controller.signal.aborted || res.destroyed) return true;
+      if (signal.aborted || res.destroyed) return true;
       return sendResult(ctx, result);
     } finally {
-      detachReq();
-      detachRes();
+      cleanup();
     }
   } catch {
     if (!res.destroyed) {

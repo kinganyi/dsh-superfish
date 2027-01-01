@@ -491,20 +491,33 @@ try {
       delegationRef: "call_v29_memory_tool",
     }, "project direct write audit");
 
-    // credential-shaped content -> ADMISSION_STRUCTURE_FAILED, zero rows
+    // P0-08 auto-redaction before gates & persistence: credential-shaped content is redacted
+    // first, then admitted; stored body has no plaintext secret and carries the redaction marker.
+    const credSecret = "sk-" + "Ab3d9E".repeat(4);
+    const redactMarker = "〔已脱敏:";
     const entriesBeforeBad = entryCount();
     const badCred = await rememberTool.execute(
       {
-        title: "V29凭证门拦截探针",
-        body: "这条正文包含服务凭证样式 token sk-ABCDEFGH12345678，必须被结构门拒绝且不落库。",
+        kind: "lesson",
+        title: "V29凭证自动脱敏直写探针",
+        body: `这条正文包含 token ${credSecret} 用于验证写入前先脱敏再落库的新契约。`,
       },
       exec,
     );
-    assert.equal(badCred.ok, false);
-    assert.equal(badCred.error, "ADMISSION_STRUCTURE_FAILED");
-    assert.equal(entryCount(), entriesBeforeBad, "structure failure must write zero memory rows");
+    assert.equal(badCred.ok, true, `auto-redacted direct write must succeed: ${JSON.stringify(badCred)}`);
+    assert.ok(typeof badCred.entryId === "string" && badCred.entryId.length > 0);
+    assert.ok(Number(badCred.redactedCount) > 0, `expected redactedCount > 0, got ${JSON.stringify(badCred)}`);
+    assert.equal(JSON.stringify(badCred).includes(credSecret), false, "tool response must not echo plaintext secret");
+    assert.equal(entryCount(), entriesBeforeBad + 1, "auto-redacted direct write must insert one memory row");
+    const credRow = readMemory((db) =>
+      db.prepare("SELECT body FROM mem_entries WHERE entry_id = ?").get(badCred.entryId),
+    );
+    assert.ok(credRow && typeof credRow.body === "string", "stored mem_entries row must be readable");
+    assert.equal(credRow.body.includes(credSecret), false, "stored mem_entries.body must NOT contain plaintext secret");
+    assert.ok(credRow.body.includes(redactMarker), "stored mem_entries.body must contain redaction marker");
 
-    // oversized body (>16 KiB) -> ADMISSION_SIZE_FAILED, zero rows
+    // oversized body (>16 KiB) -> ADMISSION_SIZE_FAILED, zero new rows (size gate still enforced after redaction)
+    const entriesBeforeSize = entryCount();
     const badSize = await rememberTool.execute(
       {
         title: "V29体量门拦截探针",
@@ -514,22 +527,31 @@ try {
     );
     assert.equal(badSize.ok, false);
     assert.equal(badSize.error, "ADMISSION_SIZE_FAILED");
-    assert.equal(entryCount(), entriesBeforeBad, "size failure must write zero memory rows");
+    assert.equal(entryCount(), entriesBeforeSize, "size failure must write zero new memory rows");
 
-    // role proposals are gated too: credential body must not create a mem_admissions row
+    // role proposals are also auto-redacted first: they still become proposed admissions (never direct active writes)
     const admissionsBeforeBadRole = admissionCount();
     const badRole = await rememberTool.execute(
       {
         scopeKind: "role",
         scopeId: roleFnId,
-        title: "V29 role 凭证门拦截",
-        body: "role 提案同样必须先过结构门：token sk-ABCDEFGH12345678 不得进入共享域。",
+        kind: "lesson",
+        title: "V29 role 凭证自动脱敏提案",
+        body: `role 提案正文携带 token ${credSecret} 同样必须先自动脱敏再进入共享域待拍板提案。`,
       },
       exec,
     );
-    assert.equal(badRole.ok, false);
-    assert.equal(badRole.error, "ADMISSION_STRUCTURE_FAILED");
-    assert.equal(admissionCount(), admissionsBeforeBadRole, "role structure failure must not create an admission row");
+    assert.equal(badRole.ok, true, `auto-redacted role proposal must succeed: ${JSON.stringify(badRole)}`);
+    assert.equal(badRole.status, "proposed", "role proposal must stay proposed for human decision");
+    assert.ok(Number(badRole.redactedCount) > 0, `expected role redactedCount > 0, got ${JSON.stringify(badRole)}`);
+    assert.equal(admissionCount(), admissionsBeforeBadRole + 1, "auto-redacted role proposal must create one mem_admissions row");
+    assert.equal(entryCount(), entriesBeforeSize, "role proposal must still create zero active mem_entries rows");
+    const roleCredRow = readMemory((db) =>
+      db.prepare("SELECT body FROM mem_admissions WHERE proposal_id = ?").get(badRole.proposalId),
+    );
+    assert.ok(roleCredRow && typeof roleCredRow.body === "string", "stored mem_admissions row must be readable");
+    assert.equal(roleCredRow.body.includes(credSecret), false, "mem_admissions.body must NOT contain plaintext secret");
+    assert.ok(roleCredRow.body.includes(redactMarker), "mem_admissions.body must contain redaction marker");
 
     // role proposals only allow rule/lesson/procedure/preference: artifact must be rejected
     // explicitly (never silently re-typed as lesson), with zero memory rows and zero proposals.
@@ -648,7 +670,8 @@ try {
     assert.equal(coldSnap.preflight.passed, true);
     assert.equal(coldSnap.row.ready_state, "ready");
 
-    // credential-shaped content -> structure fail, preflight passed=false, never ready
+    // P0-08 pre-persistence redaction: credential-shaped content is redacted before gates →
+    // the cleaned text reaches preflight and the stored body keeps no plaintext credential.
     const cred = engine.proposeEvolutionItem({
       scopeId: "v29-记忆门凭证拦截域",
       kind: "lesson",
@@ -659,13 +682,16 @@ try {
       autoPreflight: true,
     });
     assert.equal(cred.ok, true);
-    assert.equal(cred.data.readyState, "brewing");
+    assert.equal(cred.data.readyState, "ready");
+    assert.ok(Number(cred.data.redactedCount) > 0, "credential body must be redacted before gates");
     const credSnap = gatesOf(cred.data.proposalId);
-    assert.equal(credSnap.gates.structure.status, "fail");
+    assert.equal(credSnap.gates.structure.status, "pass");
     assert.equal(credSnap.gates.replay.status, "not_run");
-    assert.equal(credSnap.preflight.passed, false);
-    assert.notEqual(credSnap.row.ready_state, "ready");
-    assert.ok(String(credSnap.preflight.blockingReason ?? "").length > 0, "credential structure fail must set blockingReason");
+    assert.equal(credSnap.preflight.passed, true);
+    assert.equal(credSnap.row.ready_state, "ready");
+    const credBody = String(readMemory((db) => db.prepare("SELECT body FROM mem_admissions WHERE proposal_id = ?").get(cred.data.proposalId)?.body ?? ""));
+    assert.equal(credBody.includes("sk-" + "ABCDEFGH"), false, "stored proposal body must not contain plaintext credential");
+    assert.ok(credBody.includes("已脱敏"), "stored proposal body must contain redaction marker");
 
     // Linked-function replay: golden match -> pass; violated negative case -> fail
     const replayFn = engine.createFunction(

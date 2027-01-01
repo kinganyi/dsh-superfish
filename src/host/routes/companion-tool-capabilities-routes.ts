@@ -25,7 +25,7 @@
  *           first; ordered expiresAt ASC, seq ASC; {pendingCount, items: RequestView[]}).
  *   GET  /companion/tool-capabilities/owner/requests/:requestId -> one RequestView.
  *   POST /companion/tool-capabilities/owner/requests/:requestId/{allow,deny,cancel}
- *        body STRICT {confirm:true} -> decideAsOwner / cancelAsOwner. Any unknown body field is a
+ *        body STRICT {confirm:true} -> verified owner proof decision/cancel methods. Unknown fields:
  *           400 GRANT_REQUEST_INVALID before the service. There is NO submit route: a request is
  *           created only by host-trusted service.submit(); requestId is not a credential.
  *   GET  /companion/tool-capabilities/runtime-config
@@ -74,6 +74,7 @@ import {
 } from "../companion-runtime-config.ts";
 import type { DomainResult } from "../../domain/types.ts";
 import type { RouteContext } from "../route-helpers.ts";
+import { isPlainRecord, parsePageInteger } from "./companion-request.ts";
 
 const ROUTE_PREFIX = "/companion/tool-capabilities";
 const TOOL_LOOP_CONFIG_PATH = `${ROUTE_PREFIX}/tool-loop-config`;
@@ -83,7 +84,6 @@ const OWNER_INVOKE_READONLY_PATH = `${ROUTE_PREFIX}/owner/invoke-readonly`;
 const OWNER_REQUESTS_PATH = `${ROUTE_PREFIX}/owner/requests`;
 const MAX_CAPABILITY_BODY_BYTES = 16 * 1024;
 const CAPABILITY_ID_RE = /^cp_[A-Za-z0-9_-]{1,125}$/;
-const NON_NEGATIVE_INTEGER = /^(?:0|[1-9]\d{0,6})$/;
 const SCOPE_TOKEN = /^[A-Za-z0-9][A-Za-z0-9_.:@/-]{0,127}$/;
 const OWNER_INVOKE_KEYS = new Set(["capabilityId", "scope", "confirm"]);
 const GRANT_REQUEST_ID_RE = /^crq_[A-Za-z0-9_-]{1,124}$/;
@@ -124,11 +124,20 @@ function invalid(ctx: RouteContext): true {
 }
 
 function grantRequestMessage(code: string): string {
+  if (code === "TICKET_ALREADY_SETTLED") return "该授权申请已被处理或已关闭。";
+  if (code === "FORGED_OWNER_PEER" || code === "HUMAN_GATE_REQUIRED") return "未通过身份与人门校验，操作已拒绝。";
+  if (code === "GRANT_ARGUMENT_MISMATCH") return "授权参数摘要不一致，已拒绝执行。";
   return COMPANION_CAPABILITY_GRANT_REQUEST_MESSAGES[code] ?? "能力授权申请操作未完成，请稍后重试。";
 }
 
 function grantRequestErrorStatus(code: string): number {
   switch (code) {
+    case "FORGED_OWNER_PEER":
+    case "HUMAN_GATE_REQUIRED":
+    case "POLICY_DENIED":
+      return 403;
+    case "GRANT_ARGUMENT_MISMATCH":
+      return 400;
     case "GRANT_REQUEST_INVALID":
     case "GRANT_REQUEST_NOT_REQUIRED":
     case "GRANT_REQUEST_UNSUPPORTED":
@@ -137,6 +146,7 @@ function grantRequestErrorStatus(code: string): number {
     case "GRANT_REQUEST_NOT_FOUND":
       return 404;
     case "GRANT_REQUEST_NOT_PENDING":
+    case "TICKET_ALREADY_SETTLED":
     case "GRANT_REQUEST_CONFLICT":
     case "GRANT_REQUEST_POLICY_CHANGED":
       return 409;
@@ -216,9 +226,8 @@ function parseGrantRequestListQuery(ctx: RouteContext): ParsedGrantRequestListQu
       state = raw;
       continue;
     }
-    if (!NON_NEGATIVE_INTEGER.test(raw)) return null;
-    const value = Number(raw);
-    if (!Number.isSafeInteger(value)) return null;
+    const value = parsePageInteger(raw);
+    if (value === null) return null;
     if (key === "limit") {
       if (value < 1 || value > COMPANION_CAPABILITY_GRANT_REQUEST_LIMITS.listMaxLimit) return null;
       limit = value;
@@ -264,18 +273,24 @@ async function handleGrantRequestRoute(
   const parsed = await ctx.readJsonBodyOrReply(MAX_CAPABILITY_BODY_BYTES);
   if (!parsed) return true;
   if (!isStrictGrantConfirmBody(parsed.body)) return grantRequestInvalid(ctx);
-  const result = route.action === "allow"
-    ? service.decideAsOwner(route.requestId, "allow")
-    : route.action === "deny"
-      ? service.decideAsOwner(route.requestId, "deny")
-      : service.cancelAsOwner(route.requestId);
-  return sendGrantRequestResult(ctx, result);
-}
-
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
-  const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
+  try {
+    const result = route.action === "allow"
+      ? service.decideFromAuthenticatedOwnerRoute(ctx, route.requestId, "allow")
+      : route.action === "deny"
+        ? service.decideFromAuthenticatedOwnerRoute(ctx, route.requestId, "deny")
+        : service.cancelFromAuthenticatedOwnerRoute(ctx, route.requestId);
+    return sendGrantRequestResult(ctx, result);
+  } catch (error) {
+    const code = (error as { code?: unknown } | null)?.code;
+    if (typeof code === "string" && (code === "FORGED_OWNER_PEER" || code === "HUMAN_GATE_REQUIRED" || code === "POLICY_DENIED")) {
+      ctx.sendJson(grantRequestErrorStatus(code), false, null, {
+        code,
+        message: grantRequestMessage(code),
+      });
+      return true;
+    }
+    throw error;
+  }
 }
 
 export type CompanionToolLoopConfigBodyParse =
@@ -432,9 +447,8 @@ function parsePageQuery(ctx: RouteContext, requireCapabilityId: boolean): Parsed
       capabilityId = raw;
       continue;
     }
-    if (!NON_NEGATIVE_INTEGER.test(raw)) return null;
-    const value = Number(raw);
-    if (!Number.isSafeInteger(value)) return null;
+    const value = parsePageInteger(raw);
+    if (value === null) return null;
     if (key === "limit") {
       if (value < 1 || value > COMPANION_TOOL_CAPABILITIES_PAGE.maxLimit) return null;
       limit = value;

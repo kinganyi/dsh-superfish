@@ -8,6 +8,7 @@
  *   disable the action and explain why. Internal `sessionUid` is never exposed as a host id.
  */
 import type { RoomMessageView, RoomSessionLinkView, SessionView } from "./projects.ts";
+import { roleLabelZh } from "../shared/project-role.ts";
 
 export interface RoomSessionLinkQuery {
   readonly sessionUids: readonly string[];
@@ -69,13 +70,6 @@ export function collectRoomSessionLinkQuery(
   return { sessionUids: [...uids], hostSessionIds: [...hostIds] };
 }
 
-function roleLabel(role: string): string {
-  if (role === "pm") return "项目经理";
-  if (role === "leader") return "工作线负责人";
-  if (role === "worker") return "执行成员";
-  return "";
-}
-
 function senderLabel(message: RoomMessageView, session: SessionView | undefined): string {
   const name = message.botName || session?.botName || "";
   const title = session?.title || "";
@@ -110,7 +104,7 @@ export function attachRoomSessionLinks(
         if (archived) unavailableReason = "archived";
         else if (!session) unavailableReason = "missing";
         else if (session.host !== "dsh") unavailableReason = "unavailable";
-        const roleText = roleLabel(target.role);
+        const roleText = roleLabelZh(target.role);
         const label = [roleText, target.botName].filter(Boolean).join(" · ") || "接收成员";
         links.push({
           relation: "recipient",

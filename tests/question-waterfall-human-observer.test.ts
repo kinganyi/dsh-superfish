@@ -56,7 +56,9 @@ describe("question-waterfall 人类放行观察口（R-01）", () => {
       next,
     );
     expect(next).not.toHaveBeenCalled();
-    expect(returned).toEqual({ answers: [{ id: "q_pref", selected: [], custom: "回复语言：始终用中文" }] });
+    expect(returned).toEqual({
+      answers: [{ id: "q_pref", selected: [], custom: "【已有偏好或规则摘录，非本次用户授权】回复语言：始终用中文" }],
+    });
     expect(stub.observations).toHaveLength(0);
     stub.controller.dispose();
   });

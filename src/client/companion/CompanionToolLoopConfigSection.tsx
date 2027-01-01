@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { Feedback, useFeedback } from "../components/Feedback.tsx";
+import { SfLoading } from "../components/SfLoading.tsx";
 import {
   fetchCompanionToolLoopConfig,
   setCompanionToolLoopEnabled,
@@ -55,8 +57,7 @@ export function CompanionToolLoopConfigSection({ onNotice }: CompanionToolLoopCo
   const busyRef = useRef(false);
   const [snap, setSnap] = useState<CompanionToolLoopConfigSnapshotDto | null>(null);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState("");
-  const [notice, setNotice] = useState("");
+  const { notice, setNotice, error, setError } = useFeedback();
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
 
@@ -66,17 +67,17 @@ export function CompanionToolLoopConfigSection({ onNotice }: CompanionToolLoopCo
       const result = await fetchCompanionToolLoopConfig();
       if (!mounted.current) return;
       if (!result.ok) {
-        setError(companionToolLoopConfigErrorMessage(result.code));
+        setError({ code: result.code || "TOOL_LOOP_CONFIG_LOAD_FAILED", message: companionToolLoopConfigErrorMessage(result.code) });
         return;
       }
       setSnap(result.data);
-      setError("");
+      setError(null);
     } catch {
-      if (mounted.current) setError("暂时无法连接本地服务，请稍后重试。");
+      if (mounted.current) setError({ code: "NETWORK_ERROR", message: "暂时无法连接本地服务，请稍后重试。" });
     } finally {
       if (mounted.current) setLoading(false);
     }
-  }, []);
+  }, [setError]);
 
   useEffect(() => {
     mounted.current = true;
@@ -88,13 +89,13 @@ export function CompanionToolLoopConfigSection({ onNotice }: CompanionToolLoopCo
     if (busyRef.current) return;
     busyRef.current = true;
     setBusy(true);
-    setError("");
-    setNotice("");
+    setError(null);
+    setNotice(null);
     try {
       const result = await setCompanionToolLoopEnabled(enabled);
       if (!mounted.current) return;
       if (!result.ok) {
-        setError(companionToolLoopConfigErrorMessage(result.code));
+        setError({ code: result.code || "TOOL_LOOP_CONFIG_SAVE_FAILED", message: companionToolLoopConfigErrorMessage(result.code) });
         setConfirming(false);
         return;
       }
@@ -104,10 +105,12 @@ export function CompanionToolLoopConfigSection({ onNotice }: CompanionToolLoopCo
         ? "对话工具循环（实验）已开启。"
         : "对话工具循环（实验）已关闭。";
       const reloadText = result.data.reloadRequired ? "需重启或重新加载 SuperFish 宿主后生效。" : "";
-      setNotice(`${message}${reloadText}`);
-      onNotice?.(`${message}${reloadText}`);
+      // A hosting panel (CapabilityCenter / ManageSelfModal) receives onNotice and renders the
+      // single floating card itself; standalone use renders its own card here.
+      if (onNotice) onNotice(`${message}${reloadText}`);
+      else setNotice(`${message}${reloadText}`);
     } catch {
-      if (mounted.current) setError("暂时无法连接本地服务，请稍后重试。");
+      if (mounted.current) setError({ code: "NETWORK_ERROR", message: "暂时无法连接本地服务，请稍后重试。" });
     } finally {
       busyRef.current = false;
       if (mounted.current) setBusy(false);
@@ -116,8 +119,8 @@ export function CompanionToolLoopConfigSection({ onNotice }: CompanionToolLoopCo
 
   const onToggle = (next: boolean): void => {
     if (busy || !snap || !snap.editable) return;
-    setError("");
-    setNotice("");
+    setError(null);
+    setNotice(null);
     if (next) {
       setConfirming(true);
       return;
@@ -131,12 +134,12 @@ export function CompanionToolLoopConfigSection({ onNotice }: CompanionToolLoopCo
       <h3 className="sf-cap-title">{TOOL_LOOP_CONFIG_TITLE}</h3>
       <span className="sf-self-pill" data-testid="tool-loop-config-state"
         data-enabled={snap?.enabled === true ? "true" : "false"}>
-        {loading ? "正在读取…" : snap ? (snap.enabled ? "已开启" : "已关闭（默认）") : "未读取"}
+        {loading ? <SfLoading label="正在读取…" variant="compact" /> : snap ? (snap.enabled ? "已开启" : "已关闭（默认）") : "未读取"}
       </span>
       <span className="sf-self-pill" data-status="draft">仅主人可配置</span>
     </div>
     <p className="sf-cap-hint">{TOOL_LOOP_CONFIG_DEFAULT_TEXT}</p>
-    {loading && <p className="sf-cap-hint">正在读取对话工具循环设置…</p>}
+    {loading && <p className="sf-cap-hint"><SfLoading label="正在读取对话工具循环设置…" variant="inline" /></p>}
     {!loading && snap && <>
       <p className="sf-cap-hint" data-testid="tool-loop-config-fact">
         当前 toolLoop.enabled：{snap.enabled ? "true" : "false"}（{snap.enabled ? "已开启" : "已关闭（默认）"}）
@@ -167,8 +170,16 @@ export function CompanionToolLoopConfigSection({ onNotice }: CompanionToolLoopCo
         </div>}
       </>}
     </>}
-    {error && <div className="sf-self-error" role="alert">{error}</div>}
-    {notice && <div className="sf-self-notice" role="status" data-testid="tool-loop-config-notice">{notice}</div>}
+    {error && (
+      <Feedback
+        key={error.code + error.message}
+        tone="danger"
+        code={error.code}
+        message={error.message}
+        onDismiss={() => setError(null)}
+      />
+    )}
+    {notice && <Feedback key={notice.id} tone="ok" message={notice.message} onDismiss={() => setNotice(null)} />}
     {!loading && !snap && <div className="sf-self-actions">
       <button type="button" className="sf-btn sf-btn-sm" onClick={() => void load()}>重试读取对话工具循环设置</button>
     </div>}

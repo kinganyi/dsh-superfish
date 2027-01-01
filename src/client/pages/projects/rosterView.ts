@@ -5,7 +5,7 @@
  *  - Bot column: `botName` (fallback botId)
  *  - Session column: `sessionTitle`; no native session => 「未拉起会话」; session without title =>
  *    「未命名会话」; status is a secondary small line (archived takes precedence).
- *  - Role column: canonical role label only (项目经理 / 工作线负责人 / 执行成员); stream name is
+ *  - Role column: canonical role label only (项目经理 / 负责人 / 执行成员); stream name is
  *    secondary small text; Agent preset is demoted to a tooltip.
  */
 import { shortHostSessionId } from "../../../domain/session-membership.ts";
@@ -62,7 +62,7 @@ const SESSION_STATUS: Readonly<Record<string, { readonly label: string; readonly
 
 const ROLE_META: Readonly<Record<string, { readonly label: string; readonly tone: "accent" | "ok" | "neutral" }>> = {
   pm: { label: "项目经理", tone: "accent" },
-  leader: { label: "工作线负责人", tone: "ok" },
+  leader: { label: "负责人", tone: "ok" },
   worker: { label: "执行成员", tone: "neutral" },
 };
 
@@ -136,7 +136,7 @@ export interface SessionBindingView {
   readonly role: RosterMembershipLike["role"] | null;
   readonly roleLabel: string | null;
   readonly streamName: string | null;
-  /** `已绑定：工作线负责人 · 研发线` or `普通会话 · 未绑定岗位`. */
+  /** `已绑定：负责人 · 研发线` or `普通会话 · 未绑定岗位`. */
   readonly label: string;
 }
 

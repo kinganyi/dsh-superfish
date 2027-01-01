@@ -79,6 +79,10 @@ export function arrange(nodes: readonly BrainGraphNodeDto[], edges: readonly Bra
 }
 
 type Point = ReturnType<typeof arrange>["positioned"][number];
+function pointLayer(point: Point): number {
+  const layer = point.node.meta.layer;
+  return typeof layer === 'number' ? layer : point.node.hop + 1;
+}
 
 // Reserve room for the most connected labels without covering another hub.
 export function captions(points: Point[], important: string, matches: Set<string> | null) {
@@ -103,6 +107,79 @@ export function captions(points: Point[], important: string, matches: Set<string
     }
     if (best) used.push(best);
     if (used.length === (important ? 1 : 4)) break;
+  }
+  return used;
+}
+
+export type CaptionLayoutOptions = {
+  maxLabels?: number;
+  minSpacing?: number;
+  matches?: ReadonlySet<string> | null;
+};
+
+export type CaptionPlacement = {
+  x: number;
+  y: number;
+  w: number;
+  text: string;
+  p: Point;
+};
+
+/**
+ * Readable labels for the N1 graph polish pass. The legacy `captions` function
+ * remains untouched for 2.11.2 callers; this helper opts into a larger, active
+ * neighbourhood-aware label budget without changing the classic engine.
+ */
+export function layoutLabels(points: readonly Point[], activeId: string | null, options: CaptionLayoutOptions = {}): CaptionPlacement[] {
+  const maxLabels = Math.max(1, options.maxLabels ?? (activeId ? 1 : 4));
+  const minSpacing = options.minSpacing ?? 92;
+  const matches = options.matches ?? null;
+  const activePointExists = activeId ? points.some(point => point.node.id === activeId) : false;
+  const filterMatches = matches && activePointExists ? matches : null;
+  const ordered = points.slice().sort((a, b) =>
+    Number(b.node.id === activeId) - Number(a.node.id === activeId)
+    || Number(filterMatches?.has(b.node.id) ?? false) - Number(filterMatches?.has(a.node.id) ?? false)
+    || b.node.degree - a.node.degree
+    || pointLayer(a) - pointLayer(b)
+    || a.node.label.localeCompare(b.node.label)
+    || a.node.id.localeCompare(b.node.id),
+  );
+  const used: CaptionPlacement[] = [];
+  for (const p of ordered) {
+    if (filterMatches && !filterMatches.has(p.node.id) && p.node.id !== activeId) continue;
+    if (used.some(label => Math.hypot(label.p.x - p.x, label.p.y - p.y) < minSpacing)) continue;
+    const chars = Array.from(p.node.label.trim());
+    const text = chars.length > 12 ? chars.slice(0, 11).join('') + '…' : chars.join('');
+    const textWidth = chars.slice(0, 12).reduce((sum, char) => sum + (char.charCodeAt(0) > 255 ? 15 : 8.5), 0);
+    const halfWidth = Math.max(24, (textWidth + 20) / 2);
+    const offsets = activeId ? [26, 40, 56, 72] : [28, 44, 60];
+    const candidates = [-1, 1].flatMap(dir => [-1, 1].flatMap(up => offsets.map(offset => ({
+      x: Math.min(VIEW_W - halfWidth - 6, Math.max(halfWidth + 6, p.x + dir * (halfWidth + 16))),
+      y: Math.min(VIEW_H - 54, Math.max(54, p.y + up * offset)),
+    }))));
+    let best: CaptionPlacement | undefined;
+    let score = Infinity;
+    for (const candidate of candidates) {
+      const overlapsLabel = used.some(label =>
+        Math.abs(label.x - candidate.x) < label.w + halfWidth + 12
+        && Math.abs(label.y - candidate.y) < 30,
+      );
+      if (overlapsLabel) continue;
+      const pointPenalty = points.reduce((sum, other) => sum + (
+        other !== p
+        && Math.abs(other.x - candidate.x) < halfWidth + other.r + 10
+        && Math.abs(other.y - candidate.y) < 15 + other.r
+          ? 1 + 9 * other.power
+          : 0
+      ), 0);
+      const candidateScore = pointPenalty + Math.abs(candidate.y - p.y) * .05;
+      if (candidateScore < score) {
+        best = { ...candidate, w: halfWidth, text, p };
+        score = candidateScore;
+      }
+    }
+    if (best) used.push(best);
+    if (used.length >= maxLabels) break;
   }
   return used;
 }

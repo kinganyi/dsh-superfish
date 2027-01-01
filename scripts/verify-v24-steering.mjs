@@ -1853,7 +1853,7 @@ await test("T10. Cordis mountOptionalService subCtx.effect & { dispose() } ForkS
     assert.equal(host.serviceActiveCounts.webServer, 1);
     assert.equal(host.serviceActiveCounts.skills, 1);
     assert.equal(host.serviceActiveCounts.actionCards, 1);
-    assert.equal(host.serviceActiveCounts.systemPrompt, 1); // project-role (shared-memory defaults off)
+    assert.equal(host.serviceActiveCounts.systemPrompt, 2); // root guidance + project-role (shared-memory defaults off)
 
     for (const fork of host.forkScopes) {
       assert.equal(fork.disposed, false);
@@ -2043,8 +2043,15 @@ await test("T11. All 11 Governance & Steering HTTP routes end-to-end closed loop
     const failedMsgId = r10.json.data.message.messageId;
     assert.equal(r10.json.data.message.deliveryStatus, "failed");
 
-    // 11. POST /steering/:messageId/retry (unarchive PM -> retry delivers!)
+    // 11. POST /steering/:messageId/retry (unarchive PM -> after anti-storm backoff window, retry delivers!)
     host.state.archivedSessionIds.length = 0;
+    const t11Claim = engine.storage.controlDb
+      .prepare("SELECT lease_expires_at FROM sf_delivery_claims WHERE room_message_id = ?")
+      .get(failedMsgId);
+    if (t11Claim?.lease_expires_at) {
+      const waitMs = new Date(String(t11Claim.lease_expires_at)).getTime() - Date.now() + 80;
+      if (waitMs > 0) await new Promise((resolve) => setTimeout(resolve, Math.min(waitMs, 15_000)));
+    }
     const r11 = await callApi(
       panelHandler,
       "POST",
@@ -3068,7 +3075,14 @@ await test("T20. Honest preflight: no-model / unavailable-model targets return u
     assert.equal(aMsg.deliveryDetail.targets[0].code, "NO_MODEL");
     assert.match(String(aMsg.deliveryDetail.targets[0].reason), /未选择模型|无法回复/);
     assert.match(String(aMsg.deliveryDetail.reason), /未选择模型/);
-    assert.equal(aMsg.deliveryDetail.targets[0].requestId, undefined, "preflight refusal must not mint an admitted request");
+    // P0-13 (727f176) records preflight-refused messages as `failed` (not admitted) with retry backoff, never accepted/delivered.
+    const aClaimRows = engine.storage.controlDb
+      .prepare("SELECT state, already_delivered_via_prompt FROM sf_delivery_claims WHERE room_message_id = ?")
+      .all(aMsg.messageId);
+    assert.ok(
+      aClaimRows.length > 0 && aClaimRows.every((row) => row.state === "failed" && row.already_delivered_via_prompt === 0),
+      `preflight refusal must only record failed (non-admitted) claims: ${JSON.stringify(aClaimRows)}`,
+    );
     assert.equal(host.promptCalls.length, 0, "no prompt may be queued into a no-model session");
     assert.equal(engine.getRoomMessage(aMsg.messageId).data.deliveryStatus, "unavailable", "DB must persist honest unavailable state");
 
@@ -3092,8 +3106,16 @@ await test("T20. Honest preflight: no-model / unavailable-model targets return u
     assert.equal(host.promptCalls.length, 0);
     host.state.modelCatalogError = null;
 
-    // D. Owner/server fixes the model selection -> retrying the SAME failed message succeeds and is confirmed.
+    // D. Owner/server fixes the model selection -> after the anti-storm backoff window elapses, retrying the SAME failed message succeeds.
+    // (Default deliveryRetryBackoffMs is 5000ms; previously passing only by machine slowness made T20 flaky/false-green.)
     host.state.sessionModels.set(fx.leaderASess.sessionId, { provider: "magpie", model: "group/deepseek-v4.1-flash" });
+    const bClaimRow = engine.storage.controlDb
+      .prepare("SELECT lease_expires_at FROM sf_delivery_claims WHERE room_message_id = ?")
+      .get(bMsg.messageId);
+    if (bClaimRow?.lease_expires_at) {
+      const waitMs = new Date(String(bClaimRow.lease_expires_at)).getTime() - Date.now() + 80;
+      if (waitMs > 0) await new Promise((resolve) => setTimeout(resolve, Math.min(waitMs, 15_000)));
+    }
     const d = await callApi(
       panelHandler,
       "POST",
@@ -3102,7 +3124,7 @@ await test("T20. Honest preflight: no-model / unavailable-model targets return u
       OWNER_PEER,
     );
     assert.equal(d.statusCode, 200);
-    assert.equal(d.json.data.message.deliveryStatus, "delivered");
+    assert.equal(d.json.data.message.deliveryStatus, "delivered", JSON.stringify(d.json.data.message.deliveryDetail?.targets));
     assert.equal(d.json.data.message.deliveryDetail.targets[0].status, "delivered");
     assert.ok(d.json.data.message.deliveryDetail.targets[0].confirmedAt, "confirmed delivery must carry confirmedAt");
     assert.equal(host.promptCalls.length, 1);
@@ -3713,7 +3735,10 @@ await test("T25. Static UX guards (+ mutation self-proof): kind selector/Ctrl+K 
     "mutation: an extra kind field in ChatComposer must turn the guard red",
   );
   assert.ok(composerSource.includes("接收对象") && composerSource.includes("SfSelect"), "recipient selector remains");
-  assert.ok(!/\bkind\b/.test(steeringSource), "SteeringConsole must not read/send draft.kind");
+  // The overlay focus guard uses [data-sf-portal-kind='dialog']. Keep checking all other uses.
+  const hasMessageKind = (text) => /\bkind\b/.test(text.replaceAll("[data-sf-portal-kind='dialog']", ""));
+  assert.ok(!hasMessageKind(steeringSource), "SteeringConsole must not read/send draft.kind");
+  assert.ok(hasMessageKind(steeringSource + "\nsend(draft.kind)"), "mutation: a draft.kind read still fails");
   assert.ok(!draftsSource.includes("kind"), "steeringDrafts must ignore legacy kind fields instead of reviving them");
   assert.ok(draftsSource.includes("sessionStorage") && draftsSource.includes("loadSteeringDraft"), "draft persistence remains");
   assert.ok(chatMessageSource.includes("MSG_KIND_LABEL") && chatMessageSource.includes("data-kind={m.kind}"),
@@ -3781,8 +3806,8 @@ await test("T25. Static UX guards (+ mutation self-proof): kind selector/Ctrl+K 
     && clientIndexSource.includes("ws.openSession(sessionId)"),
     "openSession wrapper must return a result instead of swallowing failures");
   assert.ok(clientBundle.includes("前往对话") && clientBundle.includes("sessionLinks"), "built client must include the new link UI");
-  assert.ok(clientBundle.includes("signalsTotalDistilled") && clientBundle.includes("hasMore"),
-    "built client must include the signals-all pagination wiring");
+  assert.ok(!clientBundle.includes("累计沉淀 20 条"),
+    "built client must not advertise the recent-20 window as the cumulative total");
 
   // C. Ctrl/Cmd+K is no longer claimed by SuperFish (button click stays).
   const ctrlKGuard = (text) => {
@@ -3821,7 +3846,9 @@ await test("T25. Static UX guards (+ mutation self-proof): kind selector/Ctrl+K 
   // release tree must not reintroduce it just to satisfy a documentation-text assertion.
   assert.ok(!existsSync(join(PLUGIN_DIR, "docs", "frontend-design.md")),
     "internal frontend design doc must stay deleted in the open-source release tree");
-  assert.ok(!clientBundle.includes("aria-keyshortcuts") && !clientBundle.includes("Control+k Meta+k")
+  // NOTE: aria-keyshortcuts is a generic ARIA attribute; the N1 knowledge search input
+  // legitimately uses aria-keyshortcuts="/". Only the removed Ctrl+K claims are forbidden.
+  assert.ok(!clientBundle.includes("Control+k Meta+k")
     && !clientBundle.includes("<kbd>Ctrl K</kbd>") && !clientBundle.includes("Ctrl K  全局搜索")
     && !clientBundle.includes("Ctrl / ⌘ + K"), "built client must not include the removed Ctrl+K claims");
   assert.ok(evolutionSource.includes('key === "j" || key === "k"') && evolutionSource.includes('(e.metaKey || e.ctrlKey) && e.key === "Enter"'),
@@ -3829,10 +3856,16 @@ await test("T25. Static UX guards (+ mutation self-proof): kind selector/Ctrl+K 
   assert.ok(appSource.includes('"ArrowLeft","ArrowRight","Home","End"') && appSource.includes("isImeComposing(e)"),
     "main-nav arrow shortcuts and IME guard remain");
 
-  // D. Signals count + paged all-list wiring.
-  const signalsCountGuard = (pageText, activityText) => {
-    assert.ok(pageText.includes("distilledSignalsTotal") && pageText.includes("count: signalsTotal"),
-      "evolution tab must use the cumulative distilled total");
+  // D. IN-010: the signals/brewing tabs are hidden from EvolutionPage, while the
+  // backend signal ledger and Activity.tsx's paged signals implementation stay intact.
+  const storeText = src("storage/m4-decision-evolution-store.ts");
+  const signalsCountGuard = (pageText, activityText, storeText) => {
+    assert.ok(!pageText.includes('id: "signals"') && !pageText.includes('id: "brewing"'),
+      "IN-010: the signals/brewing tabs must stay hidden from EvolutionPage");
+    assert.ok(!pageText.includes("count: signalsTotal") && !pageText.includes("distilledSignalsTotal"),
+      "IN-010: hidden tab counters must not remain in EvolutionPage");
+    assert.ok(pageText.includes('id: "triage"') && pageText.includes('id: "engine"'),
+      "IN-010: triage and engine tabs must remain");
     assert.ok(!pageText.includes("count: signals.length"), "tab count must not be the recent-20 length");
     assert.ok(activityText.includes("signalsTotalDistilled") && activityText.includes("metrics?.signalsDistilled"),
       "client must prefer signalsTotalDistilled and fall back to metrics.signalsDistilled");
@@ -3842,13 +3875,23 @@ await test("T25. Static UX guards (+ mutation self-proof): kind selector/Ctrl+K 
       && activityText.includes("signalId"), "paged signals API, hasMore and signalId dedupe must be wired");
     assert.ok(activityText.includes("refreshSeq") && activityText.includes("seqRef.current"),
       "refresh propagation and stale-response sequence guard must stay present");
+    assert.ok(storeText.includes("signalsTotalDistilled"),
+      "IN-010: the backend signals ledger field stays intact");
   };
-  signalsCountGuard(evolutionSource, activitySource);
+  signalsCountGuard(evolutionSource, activitySource, storeText);
   assert.throws(
-    () => signalsCountGuard(evolutionSource.replace("count: signalsTotal", "count: inbox?.recentSignals?.length ?? 0"), activitySource),
-    "mutation: using recent-20 length as the tab count must turn the guard red",
+    () => signalsCountGuard(
+      evolutionSource + '\nconst badTab = { id: "signals", title: "反馈记录", count: signalsTotal };',
+      activitySource,
+      storeText,
+    ),
+    "mutation: re-adding a hidden tab must turn the guard red",
   );
-  assert.ok(clientBundle.includes("signalsTotalDistilled") && !clientBundle.includes("累计沉淀 20 条"),
+  assert.throws(
+    () => signalsCountGuard(evolutionSource, activitySource.replaceAll("/evolution/signals?limit=", ""), storeText),
+    "mutation: dropping the signals paging keep-alive assertion must turn the guard red",
+  );
+  assert.ok(!clientBundle.includes("累计沉淀 20 条"),
     "built client must not advertise the recent-20 window as the cumulative total");
 });
 

@@ -31,6 +31,8 @@ export interface AssignProjectRoleStoreParams {
   readonly presetId?: string | null;
   readonly title?: string;
   readonly assignedBy: string;
+  /** Internal intent: `"new-seat"` inserts/reuses the seat bound to this exact new session. */
+  readonly seatIntent?: "reuse-slot" | "new-seat";
 }
 
 export interface CreateGoalProposalStoreParams {
@@ -306,14 +308,78 @@ export class M1GovernanceStore {
       }
 
       // role === "worker"
-      const existingWorker = this.db
+      // A session already holding an active worker seat hits itself (idempotent re-submit) even
+      // when the same partner staffs several worker seats in this project/stream. The seat-profile
+      // guard is repeated here so direct storage callers cannot bypass the engine validation.
+      const sameSession = cleanSessionUid
+        ? this.db
+          .prepare(
+            `SELECT membership_id, role, bot_id, stream_id
+             FROM sf_project_memberships
+             WHERE project_id = ? AND session_uid = ? AND status = 'active'
+             LIMIT 1`,
+          )
+          .get(proj.projectId, cleanSessionUid)
+        : null;
+      if (sameSession) {
+        if (
+          String(sameSession.role) !== "worker" ||
+          String(sameSession.bot_id) !== params.botId ||
+          (sameSession.stream_id == null ? null : String(sameSession.stream_id)) !== streamId
+        ) {
+          throw new Error(
+            `SESSION_ALREADY_BOUND: 会话 "${cleanSessionUid}" 已绑定到岗位 ${String(sameSession.membership_id)}，请先解除或选择其他会话`,
+          );
+        }
+        const targetId = String(sameSession.membership_id);
+        this.db
+          .prepare(
+            `UPDATE sf_project_memberships
+             SET session_uid = ?, preset_id = ?, title = ?, assigned_by = ?, updated_at = ?
+             WHERE membership_id = ?`,
+          )
+          .run(cleanSessionUid, presetId, title, assignedBy, now, targetId);
+        this.db
+          .prepare("UPDATE sf_sessions SET project_id = ?, stream_id = ?, last_seen_at = ? WHERE session_uid = ?")
+          .run(proj.projectId, streamId, now, cleanSessionUid);
+        return targetId;
+      }
+
+      // Internal quick-new-session intent: a freshly spawned worker session always gets its own
+      // active seat, even when the same partner BOT already staffs workers in this stream (or in
+      // no stream).
+      if (params.seatIntent === "new-seat" && cleanSessionUid) {
+        const targetId = nextId("projectMembership");
+        this.db
+          .prepare(
+            `INSERT INTO sf_project_memberships
+             (membership_id, project_id, stream_id, bot_id, role, session_uid, preset_id, title, status, assigned_by, created_at, updated_at)
+             VALUES (?, ?, ?, ?, 'worker', ?, ?, ?, 'active', ?, ?, ?)`,
+          )
+          .run(targetId, proj.projectId, streamId, params.botId, cleanSessionUid, presetId, title, assignedBy, now, now);
+        this.db
+          .prepare("UPDATE sf_sessions SET project_id = ?, stream_id = ?, last_seen_at = ? WHERE session_uid = ?")
+          .run(proj.projectId, streamId, now, cleanSessionUid);
+        return targetId;
+      }
+
+      // Ordinary worker assignment (legacy single-seat rebind). With more than one active
+      // sibling seat in the same project/partner/stream there is no unique target to rebind:
+      // reject with zero writes instead of picking LIMIT 1 arbitrarily.
+      const existingWorkers = this.db
         .prepare(
           `SELECT membership_id, session_uid
            FROM sf_project_memberships
            WHERE project_id = ? AND bot_id = ? AND role = 'worker' AND COALESCE(stream_id, '') = COALESCE(?, '') AND status = 'active'
-           LIMIT 1`,
+           ORDER BY created_at ASC, membership_id ASC`,
         )
-        .get(proj.projectId, params.botId, streamId);
+        .all(proj.projectId, params.botId, streamId);
+      if (existingWorkers.length > 1) {
+        throw new Error(
+          `ROLE_SLOT_AMBIGUOUS: 同一伙伴在该项目/工作线已有 ${existingWorkers.length} 个执行成员席位，无法唯一确定要改绑的席位，请明确选择具体席位或使用快速新建`,
+        );
+      }
+      const existingWorker = existingWorkers[0];
       if (existingWorker) {
         const targetId = String(existingWorker.membership_id);
         const nextSess =
@@ -619,6 +685,31 @@ export class M1GovernanceStore {
           proposal: this.getGoalProposal(proposalId)!,
           appliedDoc: null,
         };
+      }
+
+      // O-2 stale guard: the owner may only approve a proposal against the exact base goal
+      // version/doc they reviewed. Checked inside the same BEGIN IMMEDIATE transaction as the
+      // write so a concurrent goal update cannot slip between check and apply. Rejection above
+      // stays available for stale proposals; a stale approval leaves status 'proposed' intact.
+      if (row.base_version !== null && row.base_version !== undefined) {
+        const currentGoal = this.db
+          .prepare(
+            `SELECT doc_id, version FROM sf_docs
+             WHERE (project_id = ? OR (scope_kind = 'project' AND scope_id = ?))
+               AND path LIKE 'docs/projects/%/goal.v%.md'
+               AND status = 'active'
+             ORDER BY version DESC LIMIT 1`,
+          )
+          .get(projectId, String(proj.key));
+        const currentVersion = currentGoal ? Number(currentGoal.version ?? 0) : 0;
+        const currentDocId = currentGoal ? String(currentGoal.doc_id) : null;
+        const baseVersion = Number(row.base_version);
+        const baseDocId = row.base_doc_id != null ? String(row.base_doc_id) : null;
+        if (baseVersion !== currentVersion || baseDocId !== currentDocId) {
+          throw new Error(
+            `GOAL_PROPOSAL_STALE: 该提案基于第 ${baseVersion} 版目标，当前目标已更新到第 ${currentVersion} 版，请刷新对照后再决定是否批准`,
+          );
+        }
       }
 
       // Approved: write new versioned goal.vN.md atomically via M1ProjectsStore, supersede peers, log steering decision

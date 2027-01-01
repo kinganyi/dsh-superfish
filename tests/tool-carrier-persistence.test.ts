@@ -23,6 +23,11 @@ import {
   type ToolCarrierAuditInput,
 } from "../src/storage/tool-carrier-store.ts";
 
+import { readdirSync } from "node:fs";
+const CONTROL_SQL_FILES = readdirSync(new URL("../src/storage/migrations/control", import.meta.url)).filter((name) => /^\d+_.+\.sql$/.test(name));
+const CONTROL_MIGRATION_COUNT = CONTROL_SQL_FILES.length;
+const CONTROL_MAX_VERSION = Math.max(...CONTROL_SQL_FILES.map((name) => Number.parseInt(name, 10)));
+
 const BASE = Date.UTC(2026, 0, 15, 12, 0, 0);
 const MANIFEST: readonly ToolManifestEntry[] = TOOL_CARRIER_MANIFEST_V1
   .filter((entry) => entry.name === "project.summary" || entry.name === "system.health")
@@ -168,7 +173,7 @@ describe("tool carrier persistence (0022_v37_tool_carrier_grants_audit.sql)", ()
 
     const clock = makeClock();
     const first = openStorage();
-  expect(first.storage.getMigrationHealth().control.version).toBe(45);
+  expect(first.storage.getMigrationHealth().control.version).toBe(CONTROL_MAX_VERSION);
     const tables = first.storage.controlDb.prepare(
       "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'sf_tool_carrier_%' ORDER BY name",
     ).all().map((row) => String(row.name));

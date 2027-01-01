@@ -224,8 +224,8 @@ Phase II P3 起，enabled 的 Companion V2 会幂等注册一条宿主只读能�
 
 全新空数据目录第一次启动时，`bootRuntime()`（`src/host/index.ts`）在构造引擎后调用 `engine.applyFactoryPresetOnFirstRun()`，把一套开箱即可用的班底一次性写入：
 
-- **9 个 BOT**：旗舰主脑「超级肥鱼」（`flagship-preset.ts` 的 prompt + when/expected/avoid）+ 8 个软件团队岗位 BOT（提示词与边界文案来自出厂数据模块 `src/domain/factory-preset.ts`）；
-- **9 份职能**：`super-agent-pm`（走统一四门首次发布）+ 5 份已发布岗位职能（`prd-writing`、`architecture-design`、`code-implementation`、`test-and-route`、`independent-review`）；`security-audit`（review）、`release-canary`（draft）、`delivery-retro`（draft）按原状态预置但不发布；每份职能挂载到对应 BOT；
+- **10 个 BOT** 包括「超级肥鱼」和 9 位专业伙伴。身份和工作方法分别保存在 BOT 与可挂载职能中，见 `flagship-preset.ts` 和 `factory-preset.ts`。
+- **10 份职能** 中的 `super-agent-pm` 经统一发布流程生效。产品、设计、架构、工程、测试、独立评审各有 1 份已发布职能。新增设计职能的标识为 `experience-design`。`security-audit` 待审，`release-canary` 和 `delivery-retro` 保留草稿，未发布职能不进入宿主技能清单。
 - **4 个执行器种子**：Codex CLI / Claude Code CLI / Kimi CLI（enabled）+ 飞书/Webhook 通道（disabled，等用户配置）；默认执行器清单见 `flagship-preset.ts` 的 `DEFAULT_EXECUTOR_SEEDS`；
 - **8 个模型决策器**：`distill / extract / review / assign / function_candidate / taste_distill / function_draft / memory_consolidate` 全部指向 `model:dsh-default`；
 - **全局后台任务预算**：`global = 20`；并显式写入 `default_bot`、`theme_mode=auto`、`evolution_rate_limit`（每域 3 条）等偏好。

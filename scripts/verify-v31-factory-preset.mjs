@@ -5,9 +5,9 @@
  * Runs strictly in `os.tmpdir()` with a throw-away data directory and cleans up in `finally`.
  *
  * Covers:
- *  1. Fresh empty DB with `factoryPresetOnBoot: true`: 9 BOTs (flagship 超级肥鱼 + 8 role BOTs),
+ *  1. Fresh empty DB with `factoryPresetOnBoot: true`: 10 BOTs (flagship 超级肥鱼 + 9 role BOTs),
  *     each role BOT carries its prompt version, when/expected/avoid texts and one mounted function.
- *  2. 9 functions: super-agent-pm + 5 published role functions (published), security-audit (review),
+ *  2. 10 functions: super-agent-pm + 6 published role functions (published), security-audit (review),
  *     release-canary (draft), delivery-retro (draft). No other function is published.
  *  3. 4 executor seeds (3 CLI enabled + channel_webhook disabled), 8 deciders -> model:dsh-default,
  *     global AI budget 20, explicit settings (default_bot / theme_mode / evolution_rate_limit).
@@ -50,11 +50,11 @@ function safeRm(dir) {
 }
 
 const ROLE_BOTS = [
-  "产品经理", "系统架构师", "开发工程师", "测试工程师",
-  "代码评审", "安全审计", "发布工程师", "项目复盘",
+  "产品经理", "体验设计师", "系统架构师", "软件工程师", "质量工程师",
+  "独立评审员", "安全工程师", "发布工程师", "复盘分析师",
 ];
 const PUBLISHED_ROLE_FUNCTIONS = [
-  "prd-writing", "architecture-design", "code-implementation", "test-and-route", "independent-review",
+  "prd-writing", "experience-design", "architecture-design", "code-implementation", "test-and-route", "independent-review",
 ];
 const UNPUBLISHED_ROLE_FUNCTIONS = { "security-audit": "review", "release-canary": "draft", "delivery-retro": "draft" };
 
@@ -65,14 +65,14 @@ function stubCtx() {
 
 console.log(`[verify-v31-factory-preset] node=${process.version}`);
 
-await test("1. fresh DB boot seeds 9 BOTs with prompts and mounted functions", () => {
+await test("1. fresh DB boot seeds 10 BOTs with prompts and mounted functions", () => {
   const dir = makeTempDir("fresh");
   const handle = applyForTest(stubCtx(), { dataDir: dir, factoryPresetOnBoot: true });
   try {
     const e = handle.engine;
     const bots = e.listBots();
     assert.equal(bots.ok, true);
-    assert.equal(bots.data.length, 9);
+    assert.equal(bots.data.length, 10);
 
     const flagship = bots.data.find((b) => b.isFlagship === true);
     assert.ok(flagship, "flagship bot must exist");
@@ -103,28 +103,28 @@ await test("1. fresh DB boot seeds 9 BOTs with prompts and mounted functions", (
   }
 });
 
-await test("2. exact function statuses: 6 published (incl. super-agent-pm), 3 unpublished", () => {
+await test("2. exact function statuses: 7 published (incl. super-agent-pm), 3 unpublished", () => {
   const dir = makeTempDir("fns");
   const handle = applyForTest(stubCtx(), { dataDir: dir, factoryPresetOnBoot: true });
   try {
     const e = handle.engine;
     const fns = e.listFunctions();
     assert.equal(fns.ok, true);
-    assert.equal(fns.data.length, 9);
+    assert.equal(fns.data.length, 10);
     const bySlug = new Map(fns.data.map((f) => [f.slug, f]));
 
     assert.equal(bySlug.get("super-agent-pm")?.status, "published");
     for (const slug of PUBLISHED_ROLE_FUNCTIONS) assert.equal(bySlug.get(slug)?.status, "published", `${slug} must be published`);
     for (const [slug, status] of Object.entries(UNPUBLISHED_ROLE_FUNCTIONS)) assert.equal(bySlug.get(slug)?.status, status, `${slug} status`);
 
-    assert.equal(fns.data.filter((f) => f.status === "published").length, 6);
+    assert.equal(fns.data.filter((f) => f.status === "published").length, 7);
     assert.equal(fns.data.filter((f) => f.status !== "published").length, 3);
 
     // Every role bot is mounted to its own function, and every function slug appears exactly once as a mount.
     const bots = e.listBots();
     const mountedSlugs = bots.data.flatMap((b) => b.mountedFunctions.map((m) => m.slug)).sort();
     assert.deepEqual(mountedSlugs, [
-      "architecture-design", "code-implementation", "delivery-retro", "independent-review",
+      "architecture-design", "code-implementation", "delivery-retro", "experience-design", "independent-review",
       "prd-writing", "release-canary", "security-audit", "super-agent-pm", "test-and-route",
     ]);
 
@@ -132,6 +132,12 @@ await test("2. exact function statuses: 6 published (incl. super-agent-pm), 3 un
     const pm = e.getFunctionDetail("super-agent-pm");
     assert.equal(pm.ok, true);
     assert.equal(pm.data.status, "published");
+    for (const slug of mountedSlugs) {
+      const detail = e.getFunctionDetail(slug);
+      assert.ok(detail.ok, slug);
+      assert.equal(detail.data.steps.length, slug === "super-agent-pm" ? 4 : 3, slug);
+      for (const step of detail.data.steps) assert.ok(step.acceptance && step.instruction && step.evidenceRequired, slug);
+    }
   } finally {
     handle.dispose();
     safeRm(dir);
@@ -171,9 +177,9 @@ await test("3. executors (4), deciders (8 -> dsh-default), budget (20), settings
 
     const marker = e.getSetting("factory_preset_v1");
     assert.equal(marker.ok, true);
-    assert.equal(marker.data.version, 1);
-    assert.equal(marker.data.bots, 9);
-    assert.equal(marker.data.functionsPublished, 6);
+    assert.equal(marker.data.version, 2);
+    assert.equal(marker.data.bots, 10);
+    assert.equal(marker.data.functionsPublished, 7);
     assert.equal(marker.data.functionsDraft, 3);
     assert.equal(marker.data.budgetUnits, 20);
     assert.equal(e.getSetting("default_bot").data.name, "超级肥鱼");
@@ -223,7 +229,7 @@ await test("5. idempotent: second call reports already_applied and changes nothi
     assert.equal(again.data.applied, false);
     assert.equal(again.data.reason, "already_applied");
     assert.equal(e.listBots().data.length, first);
-    assert.equal(e.listFunctions().data.length, 9);
+    assert.equal(e.listFunctions().data.length, 10);
     assert.equal(e.listDeciders().data.length, 8);
     const audits = e.listAudits(50).data.filter((a) => a.action === "factory.preset.applied");
     assert.equal(audits.length, 1);

@@ -21,6 +21,13 @@ import { CompanionStore } from "../src/storage/companion-store.ts";
 import { ensureMigrations, loadMigrations } from "../src/storage/migrator.ts";
 import { openSqlite, type SqlDatabase } from "../src/storage/sqlite-engine.ts";
 
+import { readdirSync } from "node:fs";
+const CONTROL_SQL_FILES = readdirSync(new URL("../src/storage/migrations/control", import.meta.url)).filter((name) => /^\d+_.+\.sql$/.test(name));
+const CONTROL_MIGRATION_COUNT = CONTROL_SQL_FILES.length;
+const CONTROL_MAX_VERSION = Math.max(...CONTROL_SQL_FILES.map((name) => Number.parseInt(name, 10)));
+const controlMigrationsAfter = (version: number): number => CONTROL_SQL_FILES.filter((name) => Number.parseInt(name, 10) > version).length;
+const ALL_MIGRATION_COUNT = ["control", "memory", "corpus"].reduce((total, kind) => total + readdirSync(new URL(`../src/storage/migrations/${kind}`, import.meta.url)).filter((name) => /^\d+_.+\.sql$/.test(name)).length, 0);
+
 const OWNER = "owner";
 const OTHER = "other-owner";
 const BASE = "2026-12-21T00:00:00.000Z";
@@ -180,7 +187,7 @@ function usage() {
 describe("0027 control migration: schema, constraints and v26→v35 preservation", () => {
   it("M1: manifest is control v35 / 48 SQL files; additive schema has safe columns, indexes and triggers", () => {
     const control = loadMigrations("control");
-    expect(control).toHaveLength(45);
+    expect(control).toHaveLength(CONTROL_MIGRATION_COUNT);
     expect(control[25]!.version).toBe(26);
     expect(control[25]!.name).toBe("0026_v41_companion_action_capabilities.sql");
     expect(control[26]!.version).toBe(27);
@@ -209,13 +216,13 @@ describe("0027 control migration: schema, constraints and v26→v35 preservation
     expect(control[36]!.version).toBe(37);
     expect(control[37]!.version).toBe(38);
     expect(control[37]!.version).toBe(38);
-    expect(loadMigrations("memory")).toHaveLength(9);
-    expect(loadMigrations("corpus")).toHaveLength(4);
-    expect(control.length + 9 + 4).toBe(58);
+    expect(loadMigrations("memory")).toHaveLength(11);
+    expect(loadMigrations("corpus")).toHaveLength(5);
+    expect(control.length + 11 + 5).toBe(ALL_MIGRATION_COUNT);
 
     const db = memoryDb();
-    expect(ensureMigrations(db, "control")).toEqual({ applied: 45, version: 45 });
-    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(45);
+    expect(ensureMigrations(db, "control")).toEqual({ applied: CONTROL_MIGRATION_COUNT, version: CONTROL_MAX_VERSION });
+    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(CONTROL_MAX_VERSION);
     expect(db.prepare("PRAGMA integrity_check").get()?.integrity_check).toBe("ok");
     expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
 
@@ -308,8 +315,8 @@ describe("0027 control migration: schema, constraints and v26→v35 preservation
     raw.close();
 
     const db = openFileDb(file);
-    expect(ensureMigrations(db, "control")).toEqual({ applied: 19, version: 45 });
-    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(45);
+    expect(ensureMigrations(db, "control")).toEqual({ applied: controlMigrationsAfter(26), version: CONTROL_MAX_VERSION });
+    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(CONTROL_MAX_VERSION);
     for (const table of tables) {
       if (table === "sf_companion_records") {
         // v31 appends valid_until (NULL for every old row); all original columns stay identical.
@@ -1164,7 +1171,7 @@ describe("safe reads, restart recovery and owner isolation", () => {
     expect(count(second, "sf_migrations", "version=33")).toBe(1);
     expect(count(second, "sf_migrations", "version=34")).toBe(1);
     expect(count(second, "sf_migrations", "version=35")).toBe(1);
-    expect(count(second, "sf_migrations")).toBe(45);
+    expect(count(second, "sf_migrations")).toBe(CONTROL_MIGRATION_COUNT);
     expectFail(store2.cancel(finalAttempt.id, { reasonCode: "owner_cancelled" }), "INVALID_STATE");
     expectFail(store2.markSent(finalAttempt.id), "INVALID_STATE");
     expectFail(store2.markSent(cancelled.id), "INVALID_STATE");

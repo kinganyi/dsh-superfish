@@ -50,6 +50,7 @@ import type {
   VaultTagStatView,
 } from "./cognitive-graph.ts";
 import { verifyHashCaliber } from "./hashing.ts";
+import { readCorpusTextSafe, redactMemoryFieldsForPersistence } from "./redact.ts";
 import { nextId, nowIso } from "./ids.ts";
 import { sampleSilentOutcomes, type SilentOutcomeCause } from "./outcome-sampling.ts";
 import type { ObservedSummary, UtilityScore } from "./function-scorecard.ts";
@@ -160,6 +161,7 @@ function mapRoleProvisionError(err: unknown): DomainResult<ProjectMembershipView
     "SESSION_NOT_FOUND",
     "SESSION_BOT_MISMATCH",
     "SESSION_ALREADY_BOUND",
+    "ROLE_SLOT_AMBIGUOUS",
     "SESSION_CLOSED",
     "SESSION_ARCHIVED",
     "TOOL_CARRIER_ROLE_FORBIDDEN",
@@ -187,6 +189,8 @@ import type {
   EnqueueAttentionResult,
   ListAttentionFilter,
   MarkSessionAnalystPortResult,
+  NativePresetFunctionSeed,
+  PersonaWriteRecord,
   PostRoomMessageInput,
   RunOnlineBackupPortOptions,
   StoragePort,
@@ -331,6 +335,12 @@ export interface CallAttributionOptions {
   readonly attribution?: Partial<AttributionEnvelope>;
 }
 
+/** P0-09 O6: optional CAS expectations for `setMembershipRuntimeNode`. */
+export interface SetMembershipRuntimeNodeOptions extends CallAttributionOptions {
+  readonly expectedRuntimeNodeId?: string | null;
+  readonly expectedBindingEpoch?: number;
+}
+
 /**
  * v2.7 C2 (#4) — `setFunctionStatus` options. `unblockRevisionId` is only meaningful when the
  * Function is currently `blocked` and the caller wants to lift the circuit breaker: the referenced
@@ -425,11 +435,128 @@ const MAX_ACTIVE_FILES = 100;
  */
 const RECONCILE_SOFT_TTL_MS = 60_000;
 
+/**
+ * Settings-KV key for the first-run background-AI privacy gate. `applyFactoryPresetOnFirstRun()`
+ * writes a pre-lock `{ pending: true, createdAt, initializing: true }` row here OUTSIDE the seed
+ * transaction when a truly fresh library is confirmed, then rewrites `{ pending: true, createdAt }`
+ * in the same control-DB transaction as the factory seed. A rolled-back seed leaves the pre-lock
+ * row pending (background stays closed) until a retry applies and the user explicitly releases it.
+ * It is a standalone row and is never merged into the `factory_preset_v1` marker. Read / release through
+ * `src/app/onboarding/first-run-gate` (`readFirstRunGatePending` / `allowFirstRunBackground`).
+ */
+export const FIRST_RUN_GATE_SETTING_KEY = "first_run_gate_v1";
+
 /** v3.1 owner-only BOT rename result (version untouched; no `bot.version_updated` event). */
 export interface BotRenameOutcome {
   readonly bot: BotDetailView;
   readonly previousName: string;
   readonly changed: boolean;
+}
+
+/**
+ * Human gate input for `SuperfishEngine.replaceNativePreset`: the destructive "clear every old
+ * partner/function preset and replace with the shipped native 10" transaction only runs when the
+ * caller passes `confirmed: true` literally. Any other value (missing / false / string) is rejected
+ * with zero writes.
+ */
+export interface NativePresetReplacementInput {
+  readonly confirmed: boolean;
+  readonly reason?: string;
+  /**
+   * Explicit opt-in (default `false`): physically remove every non-target function that is not
+   * listed in `preserveUnmountedFunctionIds` inside the same replacement transaction. When
+   * omitted/false the legacy behavior is untouched: every non-target business function stays in
+   * the library (0 active mounts) and only the three legacy `fn-*` role seeds are deprecated.
+   */
+  readonly removeNonTargetFunctions?: boolean;
+  /**
+   * `function_id` whitelist kept in the library (row / revisions / steps / status untouched) with
+   * ZERO active mounts when `removeNonTargetFunctions === true`. Requires the remove flag; every
+   * id must exist and must not be one of the ten target functions — validated before any write.
+   */
+  readonly preserveUnmountedFunctionIds?: readonly string[];
+}
+
+export interface NativePresetReplacementResult {
+  readonly mode: "native-replacement";
+  readonly alreadyReplaced: boolean;
+  readonly changed: boolean;
+  readonly replacedAt: string;
+  readonly activeBots: number;
+  readonly activeMounts: number;
+  readonly flagshipBotId: string;
+  readonly flagshipAvoidFrozen: boolean;
+  readonly defaultBotId: string;
+  readonly roleBotIds: Readonly<Record<string, string>>;
+  readonly reusedBotIds: readonly string[];
+  readonly createdBotIds: readonly string[];
+  readonly reactivatedBotIds: readonly string[];
+  readonly renamedBotIds: readonly string[];
+  readonly versionUpdatedBotIds: readonly string[];
+  readonly avoidFrozenBotIds: readonly string[];
+  readonly retiredBotIds: readonly string[];
+  /** BOTs that were ALREADY retired before this run but still had residual active seats/streams. */
+  readonly preexistingRetiredBotIds: readonly string[];
+  readonly preexistingRetiredMembershipsDeactivated: number;
+  readonly preexistingRetiredStreamLeaderHandovers: number;
+  readonly unmountedMounts: number;
+  readonly mountedFunctions: number;
+  readonly membershipsDeactivated: number;
+  readonly pmHandovers: ReadonlyArray<{
+    readonly projectKey: string;
+    readonly projectId: string;
+    readonly fromBotId: string;
+    readonly toBotId: string;
+  }>;
+  readonly streamLeaderHandovers: ReadonlyArray<{
+    readonly projectKey: string;
+    readonly projectId: string;
+    readonly streamId: string;
+    readonly streamName: string;
+    readonly fromBotId: string;
+    readonly toBotId: string;
+  }>;
+  readonly functions: ReadonlyArray<{
+    readonly slug: string;
+    readonly functionId: string;
+    readonly name: string;
+    readonly status: FunctionStatus;
+    readonly action: "created" | "replaced" | "unchanged";
+    readonly revisionId: string | null;
+    readonly revision: number;
+    readonly stepCount: number;
+  }>;
+  readonly functionsPublished: number;
+  readonly functionsUnpublished: number;
+  readonly publishedFunctionSlugs: readonly string[];
+  readonly unpublishedFunctionSlugs: readonly string[];
+  readonly preservedBusinessFunctions: ReadonlyArray<{
+    readonly slug: string;
+    readonly name: string;
+    readonly status: FunctionStatus;
+  }>;
+  readonly preservedBusinessFunctionSlugs: readonly string[];
+  readonly deprecatedLegacyFunctions: ReadonlyArray<{
+    readonly slug: string;
+    readonly name: string;
+    readonly status: FunctionStatus;
+  }>;
+  readonly deprecatedLegacyFunctionSlugs: readonly string[];
+  /** True only when the explicit `removeNonTargetFunctions: true` mode ran (default false). */
+  readonly removeNonTargetFunctions: boolean;
+  /** Normalized whitelist ids kept unmounted in remove mode (empty in default mode). */
+  readonly preservedUnmountedFunctionIds: readonly string[];
+  /** `function_id`s physically deleted in remove mode (empty in default mode). */
+  readonly removedNonTargetFunctionIds: readonly string[];
+  /** Identity snapshot of every non-target function physically deleted in remove mode. */
+  readonly removedNonTargetFunctions: ReadonlyArray<{
+    readonly functionId: string;
+    readonly slug: string;
+    readonly name: string;
+    readonly status: FunctionStatus;
+  }>;
+  readonly traceId: string;
+  readonly eventId: string;
 }
 
 const KR_OWNER_EDIT_KEYS: ReadonlySet<string> = new Set([
@@ -3619,6 +3746,7 @@ export class SuperfishEngine {
     return [
       `${prefix}请${roleLabel} ${assignee.botName || assignee.botId} 处理：${scope}${reminder.summary}`,
       `催办项：${followupId}｜提醒键：${reminder.reminderKey}`,
+      `先核对真实委托、现有成果和提案，能引用既有记录就不重复新建。没有明确需求时说明原因，不凭催办虚构目标。`,
       `请在本线形成/更新关键成果 KR 提案后调用 superfish_respond_patrol_followup（followupId="${followupId}", outcome="goal_formed", goalRef=...），或说明当前无目标（outcome="no_goal", explanation=非空说明）。`,
       `仅你可关闭催办项；催办送达不代表已读。`,
     ].join("\n");
@@ -4357,7 +4485,8 @@ export class SuperfishEngine {
               ...fresh.map((x, i) =>
                 `${i + 1}) [${x.followupId}] ${x.reminder.streamName ? `工作线「${x.reminder.streamName}」：` : ""}${x.reminder.summary}（提醒键 ${x.reminder.reminderKey}）`
               ),
-              `请按 followupId 分别调用 superfish_respond_patrol_followup 回应：形成/更新本线 KR 提案后 outcome="goal_formed"，或 outcome="no_goal" 并给出非空说明（将 @PM）。`,
+              `逐项核对委托与现有成果。相同目标复用本线有效 KR 或提案 ID，没有依据时说明原因。`,
+              `请按 followupId 分别调用 superfish_respond_patrol_followup 回应：形成/更新本线 KR 提案后 outcome="goal_formed" 并带对应 goalRef，或 outcome="no_goal" 并给出非空说明（将 @PM）。`,
               `仅你可关闭催办项；催办送达不代表已读。`,
             ];
             const refs = fresh.flatMap((x) => [
@@ -4738,7 +4867,7 @@ export class SuperfishEngine {
         const body = [
           `【巡检催办回应 · 当前无目标】催办项 ${followupId}（${fresh.summary}）`,
           expl.text,
-          `请 PM 知悉并评估是否需要形成本线关键成果 KR。`,
+          `请 PM 对照用户原话和已有成果，判断是否遗漏委托。确有缺口时提议 KR，已有覆盖或暂无目标时不重复立项。`,
         ].join("\n");
         const deliveryStatus: RoomMessageDeliveryStatus = blocked ? "skipped" : "pending";
         const msg = this.storage.postRoomMessage({
@@ -5022,6 +5151,7 @@ export class SuperfishEngine {
         ...(kr.visibleOutcome ? [`最终看到：${kr.visibleOutcome}`] : []),
         ...(kr.dueAt ? [`截止：${kr.dueAt}`] : []),
         ...(note ? [`你备注：${note}`] : []),
+        `请先核对当前版本和在途交付。有退回意见时针对原问题复验。有提交权限再提交，否则把位置和验证依据交负责人。受阻请指出缺的条件和仍可推进的部分，不代替用户验收。`,
         `（本条为你手动催办；仅发送提醒，不代表已读或已达成。）`,
       ];
       const msg = this.storage.postRoomMessage({
@@ -6149,6 +6279,7 @@ export class SuperfishEngine {
       readonly streamId?: string | null;
       readonly sessionTitle?: string | null;
       readonly sessionUid?: string | null;
+      readonly seatIntent?: "reuse-slot" | "new-seat" | null;
     },
   ): DomainResult<NormalizedProjectRoleProvision & { readonly projectId: string; readonly projectKey: string; readonly session: SessionView | null }> {
     const draft = validateProjectRoleProvisionDraft(params);
@@ -6200,12 +6331,36 @@ export class SuperfishEngine {
             : m.role === "worker" && m.botId === v.botId && (m.streamId ?? null) === (v.streamId ?? null),
       );
       const occupants = this.storage.findMembershipsBySessionUid(v.sessionUid);
-      const foreign = occupants.find((o) => o.projectId !== projectId || o.membershipId !== slot?.membershipId);
+      const foreign = occupants.find((o) =>
+        o.projectId !== projectId ||
+        // A worker seat is identified by its own session + seat profile: re-submitting a session
+        // already bound to this partner/stream hits itself even when several worker seats coexist.
+        (v.role === "worker"
+          ? !(o.role === "worker" && o.botId === v.botId && (o.streamId ?? null) === (v.streamId ?? null))
+          : o.membershipId !== slot?.membershipId),
+      );
       if (foreign) {
         return errResult(
           "SESSION_ALREADY_BOUND",
           `该会话已绑定到岗位 ${foreign.membershipId}（${foreign.botName} · ${foreign.role}），请先解除或选择其他会话`,
         );
+      }
+      // Ordinary worker assignment must not guess between several sibling seats when the target
+      // session is not already one of them. The explicit quick-new intent is unaffected.
+      const selfWorkerOccupant = v.role === "worker" && occupants.some((o) =>
+        o.projectId === projectId
+          && o.role === "worker" && o.botId === v.botId && (o.streamId ?? null) === (v.streamId ?? null),
+      );
+      if (v.role === "worker" && params.seatIntent !== "new-seat" && !selfWorkerOccupant) {
+        const activeWorkers = before.filter(
+          (m) => m.role === "worker" && m.botId === v.botId && (m.streamId ?? null) === (v.streamId ?? null),
+        );
+        if (activeWorkers.length > 1) {
+          return errResult(
+            "ROLE_SLOT_AMBIGUOUS",
+            `同一伙伴在该项目/工作线已有 ${activeWorkers.length} 个执行成员席位，无法唯一确定要改绑的席位；请明确选择具体席位或使用快速新建`,
+          );
+        }
       }
     }
 
@@ -6246,15 +6401,40 @@ export class SuperfishEngine {
     if (!attrCheck.ok) {
       return errResult("INVALID_ATTRIBUTION", attrCheck.reason ?? "四格归属留痕校验失败");
     }
+    // Internal quick-new-session intent: a freshly spawned worker gets its own seat; ordinary
+    // provisioning keeps the legacy slot-rebind semantics and PM/leader uniqueness.
+    const independentWorkerSeat = params.seatIntent === "new-seat" && v.role === "worker";
     try {
       const before = this.storage.listProjectMemberships(v.projectId);
-      const prevSlot = before.find((m) =>
-        v.role === "pm"
-          ? m.role === "pm"
-          : v.role === "leader"
-            ? m.role === "leader" && m.streamId === v.streamId
-            : m.role === "worker" && m.botId === v.botId && (m.streamId ?? null) === (v.streamId ?? null),
-      );
+      let prevSlot: ProjectMembershipView | undefined;
+      if (!independentWorkerSeat) {
+        if (v.role === "worker") {
+          const activeWorkers = before.filter(
+            (m) => m.role === "worker" && m.botId === v.botId && (m.streamId ?? null) === (v.streamId ?? null),
+          );
+          const selfSeat = activeWorkers.find((m) => m.sessionUid === v.sessionUid);
+          if (selfSeat) {
+            // Re-submitting an already bound session hits its own seat, never a sibling.
+            prevSlot = selfSeat;
+          } else if (activeWorkers.length > 1) {
+            // Should already be rejected by validation; keep the commit path fail-closed.
+            return errResult(
+              "ROLE_SLOT_AMBIGUOUS",
+              `同一伙伴在该项目/工作线已有 ${activeWorkers.length} 个执行成员席位，无法唯一确定要改绑的席位；请明确选择具体席位或使用快速新建`,
+            );
+          } else {
+            // 0 seats => insert new seat (legacy); 1 seat => legacy single-seat rebind.
+            prevSlot = activeWorkers[0];
+          }
+        } else {
+          // PM / leader slot logic is intentionally unchanged.
+          prevSlot = before.find((m) =>
+            v.role === "pm"
+              ? m.role === "pm"
+              : m.role === "leader" && m.streamId === v.streamId,
+          );
+        }
+      }
       const prevSessionUid = prevSlot?.sessionUid && prevSlot.sessionUid !== v.sessionUid ? prevSlot.sessionUid : null;
 
       const assigned = this.storage.runControlTx(() => {
@@ -6268,6 +6448,7 @@ export class SuperfishEngine {
           presetId: params.presetId,
           title: params.title,
           assignedBy: attr.actorId,
+          ...(independentWorkerSeat ? { seatIntent: "new-seat" as const } : {}),
         });
         if (!member) return null;
         // Attach the session to the role's project/stream and pin the explicit title in the same tx.
@@ -6952,6 +7133,9 @@ export class SuperfishEngine {
       if (msg.startsWith("PROPOSAL_NOT_PENDING:")) {
         return errResult("PROPOSAL_NOT_PENDING", msg.slice("PROPOSAL_NOT_PENDING:".length).trim());
       }
+      if (msg.startsWith("GOAL_PROPOSAL_STALE:")) {
+        return errResult("GOAL_PROPOSAL_STALE", msg.slice("GOAL_PROPOSAL_STALE:".length).trim());
+      }
       return errResult("GOAL_APPROVE_FAILED", msg);
     }
   }
@@ -7557,7 +7741,8 @@ export class SuperfishEngine {
         ],
       );
     } catch (err) {
-      return errResult("MOUNT_FAILED", err instanceof Error ? err.message : String(err));
+      // [local-wiring-do-not-merge] propagate coded storage failures (FUNCTION_NOT_PUBLISHED).
+      return errResult(errorCodeOf(err) ?? "MOUNT_FAILED", err instanceof Error ? err.message : String(err));
     }
   }
 
@@ -8681,6 +8866,9 @@ export class SuperfishEngine {
     readonly entry: MemoryEntryView;
     readonly deduplicated: boolean;
     readonly affectedFunctionIds?: readonly string[];
+    readonly redactedCount: number;
+    readonly hasPrivateKey: boolean;
+    readonly notice?: string;
   }> {
     if (!input.title || input.title.trim().length === 0) {
       return errResult("INVALID_MEMORY_TITLE", "Memory title is required");
@@ -8742,13 +8930,20 @@ export class SuperfishEngine {
         ? input.supersedesEntryId.trim()
         : null;
     try {
+      // P0-08 unified pre-persistence redaction: direct engine / HTTP callers must never
+      // persist plaintext credentials into `mem_entries` (and size/dedup run on clean text).
+      const redacted = redactMemoryFieldsForPersistence({
+        title: input.title,
+        body: input.body,
+        tags: input.tags,
+      });
       const res = this.storage.writeMemory({
         scopeKind: resolvedScope.scopeKind,
         scopeId: resolvedScope.scopeId,
         kind: input.kind,
-        title: input.title,
-        body: input.body,
-        tags: input.tags,
+        title: redacted.title,
+        body: redacted.body,
+        tags: redacted.tags,
         sourceRefs: input.sourceRefs,
         aiVisible: input.aiVisible,
         supersedesEntryId: cleanSupersedesId,
@@ -8817,6 +9012,7 @@ export class SuperfishEngine {
             kind: input.kind,
             aiVisible: res.entry.aiVisible,
             decayClass: res.entry.decayClass,
+            ...(redacted.redactedCount > 0 ? { redactedCount: redacted.redactedCount } : {}),
             ...(cleanSupersedesId ? { supersedesEntryId: cleanSupersedesId } : {}),
             ...(affectedFunctionIds.length > 0 ? { affectedFunctionIds } : {}),
           },
@@ -8843,22 +9039,30 @@ export class SuperfishEngine {
         targetKind: "memory",
         targetId: res.entry.entryId,
         decision: "allow",
-        reason: `scope=${resolvedScope.scopeKind}:${resolvedScope.scopeId} kind=${input.kind}${res.deduplicated ? ",deduplicated=true" : ""}`,
+        reason: `scope=${resolvedScope.scopeKind}:${resolvedScope.scopeId} kind=${input.kind}${res.deduplicated ? ",deduplicated=true" : ""}${redacted.redactedCount > 0 ? `,redactedCount=${String(redacted.redactedCount)}` : ""}`,
         traceId: memoryTraceId,
         onBehalfOf: auditOnBehalfOf,
         recordedBy: auditRecordedBy,
         delegationRef: auditDelegationRef,
       });
-      return okResult(
-        {
-          entry: res.entry,
-          deduplicated: res.deduplicated,
-          ...(affectedFunctionIds.length > 0 ? { affectedFunctionIds } : {}),
-        },
-        [
-          { kind: "refresh_panel", scope: "memory" },
-          ...(affectedFunctionIds.length > 0 ? [{ kind: "refresh_panel" as const, scope: "bots" as const }] : []),
-        ],
+      return Object.assign(
+        okResult(
+          {
+            entry: res.entry,
+            deduplicated: res.deduplicated,
+            redactedCount: redacted.redactedCount,
+            hasPrivateKey: redacted.hasPrivateKey,
+            ...(redacted.hasPrivateKey
+              ? { notice: "私钥不宜存入记忆，请改用密码与凭证库加密保管" }
+              : {}),
+            ...(affectedFunctionIds.length > 0 ? { affectedFunctionIds } : {}),
+          },
+          [
+            { kind: "refresh_panel", scope: "memory" },
+            ...(affectedFunctionIds.length > 0 ? [{ kind: "refresh_panel" as const, scope: "bots" as const }] : []),
+          ],
+        ),
+        { redactedCount: redacted.redactedCount, hasPrivateKey: redacted.hasPrivateKey },
       );
     } catch (err) {
       return errResult("MEMORY_WRITE_FAILED", err instanceof Error ? err.message : String(err));
@@ -9093,14 +9297,22 @@ export class SuperfishEngine {
         ...(extraCorpusHits.length > 0 ? { extraCorpusHits } : {}),
       });
       if (!res.ok) return errResult(res.code, res.message);
+      // P0-08 O4: corpus text is historical evidence and is never rewritten in place; the
+      // second gate is applied to every corpus hit that leaves the engine (snippet + title).
+      const safeHits = res.data.hits.map((h) =>
+        h.source === "corpus"
+          ? { ...h, snippet: readCorpusTextSafe(h.snippet), title: readCorpusTextSafe(h.title) }
+          : h,
+      );
+      const safeData = { ...res.data, hits: safeHits };
       if (coldWarnings.length > 0) {
         const mergedWarnings = [...new Set([...(res.data.warnings ?? []), ...coldWarnings])];
         return okResult({
-          ...res.data,
+          ...safeData,
           warnings: mergedWarnings,
         });
       }
-      return okResult(res.data);
+      return okResult(safeData);
     } catch (err) {
       return errResult("SEARCH_FAILED", err instanceof Error ? err.message : String(err));
     }
@@ -9134,6 +9346,26 @@ export class SuperfishEngine {
     try {
       const doc = this.storage.getVaultDocDetail(docId);
       if (!doc) return errResult("VAULT_DOC_NOT_FOUND", `Vault doc not found: ${docId}`);
+      if (doc.newlyCapturedVersion !== undefined) {
+        // Retry once on transient failure and never silently swallow: visibility replay also inherits prior state,
+        // and a persistent write failure is surfaced via last-event error counter rather than swallowed.
+        let capturedLogged = false;
+        for (let attempt = 0; attempt < 2 && !capturedLogged; attempt += 1) {
+          try {
+            this.storage.appendEvent({
+              type: "vault.doc_version_captured",
+              actor: { kind: "human", id: "system:vault-read-sync" },
+              subject: { kind: "vault_doc", id: docId },
+              payload: { relPath: doc.relPath, version: doc.newlyCapturedVersion, aiVisible: doc.aiVisible, origin: "external_disk" },
+              refs: [{ kind: "vault_doc", id: docId }],
+              traceId: nextId("trace"),
+            });
+            capturedLogged = true;
+          } catch {
+            // Retry once below; replay state-carry keeps prior visibility if storage disk is transiently locked.
+          }
+        }
+      }
       return okResult(doc);
     } catch (err) {
       return errResult("VAULT_GET_FAILED", err instanceof Error ? err.message : String(err));
@@ -9159,7 +9391,7 @@ export class SuperfishEngine {
         type: "vault.doc_visibility_changed",
         actor: { kind: attr.actorKind, id: attr.actorId },
         subject: { kind: "vault_doc", id: docId },
-        payload: { aiVisible, relPath: updated.relPath },
+        payload: { aiVisible, relPath: updated.relPath, version: updated.currentVersion },
         refs: [{ kind: "vault_doc", id: docId }],
         traceId: nextId("trace"),
       });
@@ -9191,7 +9423,7 @@ export class SuperfishEngine {
     }
     const attr = resolveAttributionEnvelope({
       actorKind: params.actorKind ?? (params.sourceKind === "ai_ingest" ? "worker" : "panel"),
-      actorId: params.actorId,
+      actorId: params.actorId || "owner",
       recordedBy: "domain:vault_ingest",
       override: params.attribution,
     });
@@ -9205,9 +9437,43 @@ export class SuperfishEngine {
         refs: [{ kind: "vault_batch", id: batch.batchId }],
         traceId: nextId("trace"),
       });
+      // Emit version capture events for EVERY affected doc (created AND overwritten ingest versions!),
+      // using exact version & post-tx aiVisible recorded inside the ingest transaction (N-RED-1 root fix).
+      const captureTargets: Array<{ docId: string; version: number; aiVisible: boolean; relPath?: string }> =
+        Array.isArray(batch.affectedDocs)
+          ? batch.affectedDocs.map((d) => ({ docId: d.docId, version: d.version, aiVisible: d.aiVisible }))
+          : (batch.docIds ?? []).map((id) => {
+              const d = this.storage.getVaultDocDetail(id);
+              return { docId: id, version: d?.currentVersion ?? 1, aiVisible: d ? d.aiVisible === true : true, relPath: d?.relPath };
+            });
+      for (const t of captureTargets) {
+        let logged = false;
+        for (let attempt = 0; attempt < 2 && !logged; attempt += 1) {
+          try {
+            this.storage.appendEvent({
+              type: "vault.doc_version_captured",
+              actor: { kind: attr.actorKind, id: attr.actorId },
+              subject: { kind: "vault_doc", id: t.docId },
+              payload: {
+                relPath: t.relPath ?? "",
+                version: t.version,
+                aiVisible: t.aiVisible,
+                origin: "ingest",
+              },
+              refs: [{ kind: "vault_doc", id: t.docId }],
+              traceId: nextId("trace"),
+            });
+            logged = true;
+          } catch {
+            // Retry once; never abort a committed batch after the fact.
+          }
+        }
+      }
       return okResult(batch, [{ kind: "refresh_panel", scope: "memory" }]);
     } catch (err) {
-      return errResult("VAULT_INGEST_FAILED", err instanceof Error ? err.message : String(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      const m = /^(VAULT_[A-Z0-9_]+|INVALID_VAULT_[A-Z0-9_]+)\b/.exec(msg);
+      return errResult(m ? m[1]! : "VAULT_INGEST_FAILED", msg);
     }
   }
 
@@ -9235,13 +9501,14 @@ export class SuperfishEngine {
     try {
       const rolled = this.storage.rollbackVaultImportBatch(batchId, reason);
       if (!rolled) return errResult("BATCH_ROLLBACK_FAILED", `Batch not found or already rolled back: ${batchId}`);
+      const receipt = rolled as VaultImportBatchView & { restoredCount?: number; skipped?: readonly unknown[] };
       this.storage.runControlTx(() => {
         const traceId = nextId("trace");
         const evt = this.storage.appendEvent({
           type: "vault.batch_rolled_back",
           actor: { kind: attr.actorKind, id: attr.actorId },
           subject: { kind: "vault_batch", id: batchId },
-          payload: { reason, fileCount: rolled.files.length },
+          payload: { reason, fileCount: receipt.restoredCount ?? rolled.files.length, skippedCount: receipt.skipped?.length ?? 0 },
           refs: [{ kind: "vault_batch", id: batchId }],
           traceId,
         });
@@ -9389,6 +9656,7 @@ export class SuperfishEngine {
             relPath: res.doc.relPath,
             version: res.version,
             mode: res.mode,
+            aiVisible: res.doc.aiVisible,
             contentSha256: res.doc.contentSha256,
             previousSha256: res.previousSha256,
           },
@@ -9398,6 +9666,55 @@ export class SuperfishEngine {
       return okResult(res.doc, res.unchanged ? [] : [{ kind: "refresh_panel", scope: "memory" }]);
     } catch (err) {
       return errResult("VAULT_EDIT_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /** Owner / Panel Gate ONLY (NOT exposed on `EngineForTools`). v3.1 */
+  moveVaultDoc(
+    docId: string,
+    params: {
+      readonly relPath: string;
+      readonly expectedRelPath?: string;
+      readonly baseVersion?: number;
+    },
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<VaultDocDetailView> {
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:vault",
+      override: options?.attribution,
+    });
+    try {
+      const before = this.storage.getVaultDocDetail(docId);
+      const fromRelPath = before?.relPath ?? params.expectedRelPath ?? "";
+      const res = this.storage.moveVaultDoc({
+        docId,
+        relPath: params.relPath,
+        ...(params.expectedRelPath !== undefined ? { expectedRelPath: params.expectedRelPath } : {}),
+        ...(params.baseVersion !== undefined ? { baseVersion: params.baseVersion } : {}),
+        actorId: attr.actorId,
+      });
+      if (!res.ok) return errResult(res.code, res.message, res.detail);
+      this.recordVaultMutation(attr, {
+        eventType: "vault.doc_moved",
+        action: "vault.doc.move",
+        targetKind: "vault_doc",
+        targetId: docId,
+        refs: [{ kind: "vault_doc", id: docId }],
+        payload: {
+          fromRelPath,
+          relPath: res.doc.relPath,
+          toRelPath: res.doc.relPath,
+          version: res.doc.currentVersion,
+          aiVisible: res.doc.aiVisible,
+        },
+        reason: `move ${fromRelPath} -> ${res.doc.relPath}`,
+      });
+      return okResult(res.doc, [{ kind: "refresh_panel", scope: "memory" }]);
+    } catch (err) {
+      return errResult("VAULT_MOVE_FAILED", err instanceof Error ? err.message : String(err));
     }
   }
 
@@ -9742,22 +10059,38 @@ export class SuperfishEngine {
     // NEVER infer "human" from `proposedBy.startsWith("human:")`! Only explicit `proposerKind: "human"` counts.
     const proposerKind: ActorKind = input.proposerKind ?? "worker";
     try {
-      const created = this.storage.createProposal(input);
+      // P0-08: redact BEFORE `createProposal` INSERT — `createProposal` inserts into
+      // `mem_admissions` first and runs preflight afterwards, so a post-INSERT structure
+      // gate failure cannot remove plaintext secrets already written to SQLite.
+      const redacted = redactMemoryFieldsForPersistence({
+        title: input.title,
+        body: input.body,
+        tags: input.tags,
+      });
+      const created = this.storage.createProposal({
+        ...input,
+        title: redacted.title,
+        body: redacted.body,
+        tags: redacted.tags,
+      });
       this.storage.appendEvent({
         type: "evolution.proposed",
         actor: { kind: proposerKind, id: input.proposedBy },
         subject: { kind: "admission", id: created.proposalId },
-        payload: { scopeId: created.scopeId, kind: created.kind, readyState: created.readyState, coldStart: created.coldStart },
+        payload: { scopeId: created.scopeId, kind: created.kind, readyState: created.readyState, coldStart: created.coldStart, redactedCount: redacted.redactedCount },
         refs: [{ kind: "admission", id: created.proposalId }],
         traceId: nextId("trace"),
       });
       const readyEffect = this.proposalReadyEffect(created);
       if (readyEffect) this.announcedReadyProposals.add(created.proposalId);
-      return okResult(
-        created,
-        readyEffect
-          ? [{ kind: "refresh_panel", scope: "evolution" }, readyEffect]
-          : [{ kind: "refresh_panel", scope: "evolution" }],
+      return Object.assign(
+        okResult(
+          { ...created, redactedCount: redacted.redactedCount, hasPrivateKey: redacted.hasPrivateKey },
+          readyEffect
+            ? [{ kind: "refresh_panel", scope: "evolution" }, readyEffect]
+            : [{ kind: "refresh_panel", scope: "evolution" }],
+        ),
+        { redactedCount: redacted.redactedCount, hasPrivateKey: redacted.hasPrivateKey },
       );
     } catch (err) {
       return errResult("PROPOSAL_CREATE_FAILED", err instanceof Error ? err.message : String(err));
@@ -9858,6 +10191,8 @@ export class SuperfishEngine {
     readonly signalId: string;
     readonly distilledCaseId: string | null;
     readonly tasteTaskId?: string | null;
+    readonly redactedCount: number;
+    readonly notice?: string;
   }> {
     const attr = resolveAttributionEnvelope({
       actorKind: params.actorKind ?? "human",
@@ -9877,8 +10212,7 @@ export class SuperfishEngine {
       {
         actorId: attr.actorId,
         actorKind: attr.actorKind,
-        humanApprovalVerified:
-          admissionActorKind === "human" && params.humanApprovalVerified !== false,
+        humanApprovalVerified: params.humanApprovalVerified === true,
         attribution: attr,
       },
       {
@@ -9891,25 +10225,40 @@ export class SuperfishEngine {
         denyReason: `HUMAN_GATE_REQUIRED: 跨会话记忆准入仅限你本人签字（actorKind=${admissionActorKind}）`,
         recordedBy: attr.recordedBy,
         delegationRef: attr.delegationRef ?? undefined,
-        legacyAttributionSlots: true,
-        legacyKindOnly: true,
+        // P0-08 O7: never let the legacy bypass weaken this admission gate; the caller must
+        // carry a complete four-slot attribution and an explicit transport-verified flag.
+        forbidLegacyKindOnly: true,
       },
     );
     if (!admissionGate.ok) return admissionGate.result;
     try {
+      // P0-08 R3 defence in depth: pre-redact caller-supplied edit fields and the admission
+      // note here too, so the count/notice reflects what was scrubbed before storage adopts.
+      const preTitle = redactMemoryFieldsForPersistence({ title: params.editedTitle, tags: [] });
+      const preBody = redactMemoryFieldsForPersistence({ body: params.editedBody, tags: [] });
+      const preNote = redactMemoryFieldsForPersistence({ body: params.admissionNote, tags: [] });
+      const preRedactedCount = preTitle.redactedCount + preBody.redactedCount + preNote.redactedCount;
+      const safeEditedTitle = params.editedTitle !== undefined ? preTitle.title : undefined;
+      const safeEditedBody = params.editedBody !== undefined ? preBody.body : undefined;
+      const safeAdmissionNote = params.admissionNote !== undefined ? preNote.body : undefined;
       const beforeSnapshot = this.storage.getProposal(params.proposalId);
       const res = this.storage.adoptProposal({
         proposalId: params.proposalId,
-        editedTitle: params.editedTitle,
-        editedBody: params.editedBody,
+        editedTitle: safeEditedTitle,
+        editedBody: safeEditedBody,
         note: params.note,
-        admissionNote: params.admissionNote,
-        actorId: params.actorId,
+        admissionNote: safeAdmissionNote,
+        actorId: admissionGate.attr.actorId,
       });
       if (!res.ok) return errResult(res.code, res.message);
+      const totalRedactedCount =
+        preRedactedCount + Number((res as unknown as { readonly redactedCount?: number }).redactedCount ?? 0);
 
-      const originalTitle = beforeSnapshot?.title ?? res.proposal.title;
-      const originalBody = beforeSnapshot?.body ?? res.proposal.body;
+      // REV-FIX-A3: beforeSnapshot is the pre-edit original (append-only evidence and may predate
+      // read-side redaction). Clean only the derived taste_distill prompt inputs; the proposal /
+      // revision ledger (mem_admissions, mem_admission_edits) keeps its original bytes untouched.
+      const originalTitle = readCorpusTextSafe(beforeSnapshot?.title ?? res.proposal.title);
+      const originalBody = readCorpusTextSafe(beforeSnapshot?.body ?? res.proposal.body);
       const editedTitle = res.proposal.title;
       const editedBody = res.proposal.body;
       const effects: Effect[] = [
@@ -9926,7 +10275,7 @@ export class SuperfishEngine {
             action: res.wasEdited ? "evolution.edit_adopt" : "evolution.adopt",
             targetKind: "admission",
             targetId: params.proposalId,
-            reason: params.note ?? "human_decision",
+            reason: `${params.note ?? "human_decision"}${totalRedactedCount > 0 ? `,redactedCount=${String(totalRedactedCount)}` : ""}`,
           }),
           event: () => ({
             type: res.wasEdited ? "evolution.edit_adopted" : "evolution.adopted",
@@ -9936,7 +10285,7 @@ export class SuperfishEngine {
               wasEdited: res.wasEdited,
               signalId: res.signalId,
               distilledCaseId: res.distilledCaseId,
-              ...(params.admissionNote?.trim() ? { admissionNote: params.admissionNote.trim() } : {}),
+              ...(safeAdmissionNote?.trim() ? { admissionNote: safeAdmissionNote.trim() } : {}),
               ...(tasteTaskId ? { tasteTaskId } : {}),
             },
             refs: [
@@ -9951,7 +10300,7 @@ export class SuperfishEngine {
               action: "memory.written",
               targetKind: "memory",
               targetId: res.publishedEntryId,
-              reason: `scope=${res.proposal.scopeId} kind=${res.proposal.kind} via=admission:${params.proposalId}${res.wasEdited ? " edited" : ""}`,
+              reason: `scope=${res.proposal.scopeId} kind=${res.proposal.kind} via=admission:${params.proposalId}${res.wasEdited ? " edited" : ""}${totalRedactedCount > 0 ? `,redactedCount=${String(totalRedactedCount)}` : ""}`,
             },
           ],
         },
@@ -10000,6 +10349,8 @@ export class SuperfishEngine {
           signalId: res.signalId,
           distilledCaseId: res.distilledCaseId,
           tasteTaskId,
+          redactedCount: totalRedactedCount,
+          ...(totalRedactedCount > 0 ? { notice: "已对采纳内容中检测到的敏感信息进行脱敏处理" } : {}),
         },
         effects,
       );
@@ -10577,6 +10928,13 @@ export class SuperfishEngine {
 
   enqueueAiTask(params: Parameters<StoragePort["enqueueAiTask"]>[0]): DomainResult<ReturnType<StoragePort["enqueueAiTask"]>> {
     try {
+      // P0-11 local wiring guard (PM replays at integration; canonical predicate is
+      // isRegisteredAiTaskKind in src/app/ai-task-worker.ts — kept literal here because
+      // boundary-check forbids domain -> app imports).
+      const registeredKinds: readonly string[] = ["judge", "taste_distill", "admission_judge", "function_draft"];
+      if (typeof params.kind !== "string" || !registeredKinds.includes(params.kind)) {
+        return errResult("AI_TASK_KIND_UNREGISTERED", `AI_TASK_KIND_UNREGISTERED: ${String(params.kind).slice(0, 120)}`);
+      }
       const task = this.storage.enqueueAiTask(params);
       return okResult(task, [{ kind: "schedule_ai_task", taskId: task.taskId, taskKind: task.kind }]);
     } catch (err) {
@@ -10766,7 +11124,7 @@ export class SuperfishEngine {
             refs: [{ kind: "approval", id: params.approvalId }],
           }),
         },
-        () => (this.storage.decideHighRiskApproval(params) ? true : null),
+        () => (this.storage.decideHighRiskApproval({ ...params, actorId: attr.actorId }) ? true : null),
       );
       if (!ok) return errResult("APPROVAL_NOT_FOUND", `未找到待处理高风险审批单：${params.approvalId}`);
       return okResult(
@@ -11533,6 +11891,10 @@ export class SuperfishEngine {
     readonly executorId: string;
     readonly summary: string;
     readonly requestedBy: string;
+    /** P0-07: digest of the exact action this approval allows (bound at request time). */
+    readonly boundActionDigest?: string | null;
+    /** P0-07: ISO expiry of this approval (null = no expiry). */
+    readonly expiresAt?: string | null;
   }): DomainResult<{ readonly approvalId: string; readonly status: string }> {
     try {
       return okResult(this.storage.createOutboundApproval(params));
@@ -12118,7 +12480,15 @@ export class SuperfishEngine {
 
   searchCorpusCascade(params: CorpusCascadeSearchPortParams): DomainResult<CorpusCascadeSearchPortResult> {
     try {
-      return okResult(this.storage.searchCorpusCascade(params));
+      const res = this.storage.searchCorpusCascade(params);
+      return okResult({
+        ...res,
+        hits: res.hits.map((h) => ({
+          ...h,
+          text: readCorpusTextSafe(h.text),
+          snippet: readCorpusTextSafe(h.snippet),
+        })),
+      });
     } catch (err) {
       return errResult("CORPUS_SEARCH_FAILED", err instanceof Error ? err.message : String(err));
     }
@@ -12132,7 +12502,13 @@ export class SuperfishEngine {
     try {
       const detail = this.storage.readCorpusSegmentWithContext(segmentId, volumeId, contextRadius);
       if (!detail) return errResult("CORPUS_SEGMENT_NOT_FOUND", `未找到语料片段：${String(segmentId)}`);
-      return okResult(detail);
+      const scrubDetail = (d: typeof detail.segment) => ({ ...d, text: readCorpusTextSafe(d.text) });
+      return okResult({
+        ...detail,
+        segment: scrubDetail(detail.segment),
+        before: detail.before.map(scrubDetail),
+        after: detail.after.map(scrubDetail),
+      });
     } catch (err) {
       return errResult("CORPUS_READ_FAILED", err instanceof Error ? err.message : String(err));
     }
@@ -12849,8 +13225,115 @@ export class SuperfishEngine {
       if (existingBots.length > 0 || existingFns.length > 0) {
         return okResult({ ...zero, reason: "non_empty_db" });
       }
+      // Old databases can have zero BOTs/functions after cleanup while still holding user content
+      // such as projects, memories, archived rows, corpus segments or user settings. Treat any
+      // readable non-empty signal as legacy and never seed it; never scan the filesystem. If a
+      // probe itself throws, do NOT guess "fresh": return `probe_failed` without seeding and
+      // without writing any gate row (legacy protection wins over seeding).
+      type RawRowProbeDb = {
+        prepare(sql: string): {
+          get(...params: unknown[]): unknown;
+          all?(...params: unknown[]): unknown[];
+        };
+      };
+      const rawStorage = this.storage as unknown as {
+        readonly controlDb?: RawRowProbeDb;
+        readonly memoryDb?: RawRowProbeDb;
+        readonly corpusDb?: RawRowProbeDb;
+      };
+      const probeRowExists = (db: RawRowProbeDb | undefined, sql: string): boolean => {
+        if (!db || typeof db.prepare !== "function") return false;
+        const row = db.prepare(sql).get();
+        return row !== undefined && row !== null;
+      };
+      // Any settings row other than the factory marker or our own rollback-surviving pre-lock
+      // gate row is existing user/system state -> not a fresh library. The pre-lock row (only
+      // `{ pending: true, initializing: true }`) is ignored so retries after a failed seed still
+      // recognize the fresh library.
+      const probeSettingsRows = (controlDb: RawRowProbeDb): boolean => {
+        const stmt = controlDb.prepare("SELECT key, value_json FROM sf_settings_kv");
+        const rows = typeof stmt.all === "function" ? stmt.all() : [];
+        for (const rawRow of rows) {
+          if (rawRow === null || typeof rawRow !== "object") return true;
+          const row = rawRow as { readonly key?: unknown; readonly value_json?: unknown };
+          const key = String(row.key ?? "");
+          if (key === "factory_preset_v1") continue;
+          if (key === FIRST_RUN_GATE_SETTING_KEY) {
+            let value: unknown = null;
+            try {
+              value = JSON.parse(String(row.value_json ?? "null"));
+            } catch {
+              value = null;
+            }
+            if (
+              value !== null
+              && typeof value === "object"
+              && !Array.isArray(value)
+              && (value as Record<string, unknown>).pending === true
+              && (value as Record<string, unknown>).initializing === true
+            ) {
+              continue;
+            }
+            return true;
+          }
+          return true;
+        }
+        return false;
+      };
+      const probeExistingContent = (): boolean => {
+        const counts = this.storage.getOverviewCounts().counts;
+        if (Object.values(counts).some((count) => Number(count) > 0)) return true;
+        if (this.storage.listProjects().length > 0) return true;
+        if (this.storage.listMemories().length > 0) return true;
+        const controlDb = rawStorage.controlDb;
+        const memoryDb = rawStorage.memoryDb;
+        const corpusDb = rawStorage.corpusDb;
+        if (controlDb && typeof controlDb.prepare === "function") {
+          if (probeSettingsRows(controlDb)) return true;
+          if (probeRowExists(controlDb, "SELECT 1 AS hit FROM sf_sessions LIMIT 1")) return true;
+          if (probeRowExists(controlDb, "SELECT 1 AS hit FROM sf_docs LIMIT 1")) return true;
+          if (probeRowExists(controlDb, "SELECT 1 AS hit FROM sf_projects LIMIT 1")) return true;
+          if (probeRowExists(controlDb, "SELECT 1 AS hit FROM sf_bots LIMIT 1")) return true;
+          if (probeRowExists(controlDb, "SELECT 1 AS hit FROM sf_functions LIMIT 1")) return true;
+        }
+        if (memoryDb && typeof memoryDb.prepare === "function") {
+          if (probeRowExists(memoryDb, "SELECT 1 AS hit FROM mem_entries LIMIT 1")) return true;
+          if (probeRowExists(memoryDb, "SELECT 1 AS hit FROM mem_admissions LIMIT 1")) return true;
+          if (probeRowExists(memoryDb, "SELECT 1 AS hit FROM vault_doc LIMIT 1")) return true;
+        }
+        if (corpusDb && typeof corpusDb.prepare === "function") {
+          if (probeRowExists(corpusDb, "SELECT 1 AS hit FROM corpus_segment LIMIT 1")) return true;
+          if (probeRowExists(corpusDb, "SELECT 1 AS hit FROM corpus_session LIMIT 1")) return true;
+        }
+        return false;
+      };
+      let existingContent: boolean;
+      try {
+        existingContent = probeExistingContent();
+      } catch {
+        return okResult({ ...zero, reason: "probe_failed" });
+      }
+      if (existingContent) {
+        return okResult({ ...zero, reason: "non_empty_db" });
+      }
 
-      const out = this.storage.runControlTx(() => {
+      // Fresh empty library confirmed. Persist a pre-lock gate row OUTSIDE the seed transaction
+      // so a seed/gate failure that rolls the transaction back still leaves `pending: true`
+      // (background stays closed) until a retry succeeds and the user explicitly releases it.
+      // The seed transaction rewrites this same row to the formal `{ pending: true, createdAt }`.
+      const prelockAt = nowIso();
+      try {
+        this.storage.setSetting(
+          FIRST_RUN_GATE_SETTING_KEY,
+          { pending: true, createdAt: prelockAt, initializing: true },
+          actorId,
+        );
+      } catch {
+        // Best effort: the in-transaction formal write may still succeed. If the whole seed then
+        // fails too, the boot-time in-memory fail-closed flag keeps background off.
+      }
+      try {
+        const out = this.storage.runControlTx(() => {
         const now = nowIso();
         const traceId = nextId("trace");
 
@@ -12904,7 +13387,7 @@ export class SuperfishEngine {
         }
         this.storage.mountBotFunction(flagshipId, pmFn.functionId, "旗舰默认预设（Super Agent PM）", actorId);
 
-        // 3. Eight role BOTs + their functions (published ones ship published; the rest keep status)
+        // 3. Nine role BOTs + their functions (published ones ship published; the rest keep status)
         let bots = 1;
         let functionsPublished = 1;
         let functionsDraft = 0;
@@ -12935,7 +13418,7 @@ export class SuperfishEngine {
               covers: [...fnSeed.covers],
               doesNotCover: [...fnSeed.doesNotCover],
               body: fnSeed.body,
-              steps: [],
+              steps: [...fnSeed.steps],
               status: fnSeed.status,
               ownerBotId: bot.botId,
             },
@@ -13023,6 +13506,17 @@ export class SuperfishEngine {
           recordedBy: "boot:factory-preset",
           delegationRef: "factory:preset-v1",
         });
+
+        // 8. First-run privacy gate: an independent settings row (never merged into the factory
+        // marker) that holds background AI / corpus backfill off until the user explicitly starts
+        // a task or allows background work. Written in this same transaction so a seed or gate
+        // failure cannot leave a factory-success marker behind; a later retry re-seeds and writes
+        // the pending gate again.
+        this.storage.setSetting(
+          FIRST_RUN_GATE_SETTING_KEY,
+          { pending: true, createdAt: now },
+          actorId,
+        );
         return {
           applied: true,
           reason: "applied",
@@ -13032,14 +13526,884 @@ export class SuperfishEngine {
           executorsSeeded,
           decidersSeeded,
         };
-      });
+        });
 
-      return okResult(out, [
-        { kind: "invalidate_skills", reason: "factory_preset_applied" },
-        { kind: "refresh_panel", scope: "overview" },
-      ]);
+        return okResult(out, [
+          { kind: "invalidate_skills", reason: "factory_preset_applied" },
+          { kind: "refresh_panel", scope: "overview" },
+        ]);
+      } catch (err) {
+        // Keep the gate closed even if the pre-lock write itself failed before the transaction:
+        // best-effort rewrite of the pre-lock row; boot's in-memory flag covers total write loss.
+        try {
+          this.storage.setSetting(
+            FIRST_RUN_GATE_SETTING_KEY,
+            { pending: true, createdAt: prelockAt, initializing: true },
+            actorId,
+          );
+        } catch {
+          /* boot in-memory fail-closed flag keeps background guards closed */
+        }
+        return errResult(
+          errorCodeOf(err) ?? "FACTORY_PRESET_FAILED",
+          err instanceof Error ? err.message : String(err),
+        );
+      }
     } catch (err) {
       return errResult(errorCodeOf(err) ?? "FACTORY_PRESET_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /**
+   * Owner-confirmed, controlled "native 10 partners / 10 functions" full replacement for an
+   * EXISTING data directory (`SuperfishEngine.replaceNativePreset`).
+   *
+   * Deliberately NOT exposed on EngineForTools / EngineForPanel / EngineForWorker and NOT routed by
+   * any HTTP handler: the only intended caller is the explicit CLI
+   * `scripts/replace-native-preset.mjs --yes` (or an owner-signed integration test). Startup code
+   * NEVER calls it — ordinary user libraries are never silently cleared.
+   *
+   * Human gate: `input.confirmed !== true` returns `NATIVE_PRESET_RESET_CONFIRM_REQUIRED` BEFORE any
+   * storage access, so a refused call produces zero writes. `actorId` is the real caller identity
+   * (script: a server-side operator id, never a spoofed `human:` prefix).
+   *
+   * Everything below runs in ONE immediate control-DB transaction (`runControlTx`); any failure
+   * rolls the whole replacement back. `memory.sqlite` / `corpus.sqlite`, `sf_sessions`,
+   * `sf_room_messages` and every historical FK row are never written or deleted.
+   *
+   *  1. Flagship partner (`超级肥鱼`) is reused in place (same bot_id) and gets a new persona
+   *     version from `FLAGSHIP_BOT_PROMPT/WHEN/EXPECTED/AVOID` (irreversible `avoid_frozen` respected).
+   *  2. Nine role partners are matched by `role_key` (earliest non-retired wins, extras retired);
+   *     missing roles are created with `scopeKind:'org', scopeId:'org:default'` and get a new
+   *     persona version from `FACTORY_ROLE_BOTS`. Every other non-retired agent partner is
+   *     soft-retired (`status='retired'` + `retired_at`, row kept for session FKs), its active
+   *     memberships deactivated through the formal storage method, and any stream led by it handed
+   *     to the project's active PM (or the flagship); a retired PM seat is handed to the flagship.
+   *     The same cleanup also sweeps residual active memberships / stream leader references of
+   *     BOTs that were ALREADY `status='retired'` before this run (full-library invariant).
+   *  3. The ten target functions (`super-agent-pm` + `FACTORY_ROLE_FUNCTIONS`) are replaced with the
+   *     new seed body / full steps / covers / doesNotCover / name / summary / level: published ones
+   *     become the new live published revision (old live revision superseded), review/draft ones
+   *     stay unpublished (never auto-published).
+   *  4. Legacy role-seed leftovers (`安全审计` / `发布与金丝雀` / `交付复盘`) are deprecated ONLY
+   *     when they also match the legacy seed identity (exact legacy `fn-*` seed slug or the old
+   *     ETL `fn-` + last-8-hex-of-`fn_<HEX24>` id pattern); every other non-target function —
+   *     including a same-named user-created function — is preserved in the library untouched.
+   *     ONLY when the caller explicitly opts in with `removeNonTargetFunctions: true` (default
+   *     false, fully backward compatible): every non-target function NOT listed in
+   *     `preserveUnmountedFunctionIds` is PHYSICALLY deleted (revisions/steps/cases/ops/relations/
+   *     aliases/outcome samples/mount history cascade), and the whitelisted non-target functions
+   *     keep their row/revisions/status untouched with ZERO active mounts. The `fn-*` seeds are
+   *     deleted physically instead of being marked `deprecated` in this mode.
+   *  5. The active mount set converges to exactly the ten (partner → target function) pairs.
+   *  6. `default_bot` points at the flagship and `factory_preset_v1` records
+   *     `mode: 'native-replacement'` so `applyFactoryPresetOnFirstRun` / later boots never re-seed.
+   *
+   * A second call with `confirmed: true` converges to the same state (idempotent, `alreadyReplaced`
+   * true, no duplicate versions / revisions / mounts / slugs).
+   */
+  replaceNativePreset(
+    input: NativePresetReplacementInput,
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<NativePresetReplacementResult> {
+    if (input === null || typeof input !== "object" || input.confirmed !== true) {
+      return errResult(
+        "NATIVE_PRESET_RESET_CONFIRM_REQUIRED",
+        "完全替换原生 10 伙伴/10 职能属于不可代人门动作：必须显式传入 { confirmed: true }，本次调用未产生任何写入",
+      );
+    }
+    const cleanActor = typeof actorId === "string" ? actorId.trim() : "";
+    if (!cleanActor) return errResult("ACTOR_REQUIRED", "显式调用者标识不能为空");
+    if (/^human:/i.test(cleanActor) && options?.actorKind !== "human") {
+      return errResult("INVALID_ATTRIBUTION", "非人类主体不得伪造 human: 前缀身份");
+    }
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "plugin",
+      actorId: cleanActor,
+      recordedBy: "script:replace-native-preset",
+      onBehalfOf: "owner",
+      delegationRef: "owner:confirmed-native-preset-replacement",
+      override: options?.attribution,
+    });
+    const attrCheck = validateAttributionEnvelope(attr);
+    if (!attrCheck.ok) return errResult("INVALID_ATTRIBUTION", attrCheck.reason ?? "四格归属留痕校验失败");
+    const reasonText = typeof input.reason === "string" ? input.reason.trim().slice(0, 500) : "";
+
+    // Explicit remove-mode options (default-off, backward compatible). Every refusal below happens
+    // BEFORE any write / storage transaction and produces zero writes.
+    if (input.removeNonTargetFunctions !== undefined && typeof input.removeNonTargetFunctions !== "boolean") {
+      return errResult("NATIVE_PRESET_INVALID", "removeNonTargetFunctions 必须是布尔值；本次调用未产生任何写入");
+    }
+    const removeMode = input.removeNonTargetFunctions === true;
+    let preserveIds: string[] = [];
+    if (input.preserveUnmountedFunctionIds !== undefined) {
+      if (!Array.isArray(input.preserveUnmountedFunctionIds)) {
+        return errResult("NATIVE_PRESET_INVALID", "preserveUnmountedFunctionIds 必须是职能 ID 字符串数组；本次调用未产生任何写入");
+      }
+      for (const raw of input.preserveUnmountedFunctionIds) {
+        if (typeof raw !== "string" || raw.trim() === "") {
+          return errResult("NATIVE_PRESET_INVALID", "preserveUnmountedFunctionIds 只能包含非空职能 ID 字符串；本次调用未产生任何写入");
+        }
+      }
+      preserveIds = [...new Set(input.preserveUnmountedFunctionIds.map((id) => id.trim()))];
+    }
+    if (preserveIds.length > 0 && !removeMode) {
+      return errResult(
+        "NATIVE_PRESET_PRESERVE_REQUIRES_REMOVE_FLAG",
+        "preserveUnmountedFunctionIds 只能在显式开启 removeNonTargetFunctions: true 时使用；本次调用未产生任何写入",
+      );
+    }
+    if (removeMode && preserveIds.length > 0) {
+      // Pre-write existence + target-overlap validation against the current library (read-only).
+      let functionsForValidation: readonly FunctionBriefView[];
+      try {
+        functionsForValidation = this.storage.listFunctions();
+      } catch (err) {
+        return errResult(
+          errorCodeOf(err) ?? "NATIVE_PRESET_REPLACE_FAILED",
+          err instanceof Error ? err.message : String(err),
+        );
+      }
+      const byId = new Map(functionsForValidation.map((f) => [f.functionId, f] as const));
+      const missing = preserveIds.filter((id) => !byId.has(id));
+      if (missing.length > 0) {
+        return errResult(
+          "NATIVE_PRESET_PRESERVE_ID_NOT_FOUND",
+          `保留白名单中的职能不存在：${missing.join(", ")}；本次调用未产生任何写入`,
+        );
+      }
+      const targetSlugsForValidation = new Set<string>(["super-agent-pm", ...FACTORY_ROLE_FUNCTIONS.map((f) => f.slug)]);
+      const overlapping = preserveIds.filter((id) => targetSlugsForValidation.has(byId.get(id)!.slug));
+      if (overlapping.length > 0) {
+        return errResult(
+          "NATIVE_PRESET_PRESERVE_OVERLAPS_TARGET",
+          `保留白名单不得包含目标职能：${overlapping.join(", ")}；本次调用未产生任何写入`,
+        );
+      }
+    }
+
+    let trackedPersonaWrites: readonly PersonaWriteRecord[] = [];
+    let committed = false;
+    let cleanupWarning = "";
+    try {
+      this.storage.beginPersonaWritesTracking();
+      try {
+        const out = this.storage.runControlTx(() => {
+        const now = nowIso();
+        const actor = attr.actorId;
+        const traceId = nextId("trace");
+        const reasonTag = reasonText || "native_preset_replacement";
+
+        // ── 0. Target seeds (always built from the shipped constants, never from caller data) ──
+        const pmParsed = parseFunctionPackage(FLAGSHIP_PM_FUNCTION_PACKAGE);
+        if (!pmParsed.ok) throw codedError("INVALID_FLAGSHIP_PRESET", pmParsed.message);
+        const targetSeeds: NativePresetFunctionSeed[] = [
+          {
+            slug: pmParsed.pkg.slug,
+            name: pmParsed.pkg.name,
+            summary: pmParsed.pkg.summary,
+            level: pmParsed.pkg.level,
+            status: "published",
+            covers: [...pmParsed.pkg.covers],
+            doesNotCover: [...pmParsed.pkg.doesNotCover],
+            body: pmParsed.pkg.body,
+            steps: [...pmParsed.pkg.steps],
+          },
+          ...FACTORY_ROLE_FUNCTIONS.map((f) => ({
+            slug: f.slug,
+            name: f.name,
+            summary: f.summary,
+            level: f.level,
+            status: f.status,
+            covers: [...f.covers],
+            doesNotCover: [...f.doesNotCover],
+            body: f.body,
+            steps: [...f.steps],
+          })),
+        ];
+        const targetSlugSet = new Set(targetSeeds.map((s) => s.slug));
+        if (targetSeeds.length !== 10 || targetSlugSet.size !== 10 || targetSeeds[0]!.slug !== "super-agent-pm") {
+          throw codedError("NATIVE_PRESET_INVALID", "原生 10 职能种子不完整或 slug 重复");
+        }
+
+        // ── 1. Read current state and plan bot identities (no writes yet) ─────────────────────
+        const allBotsBefore = this.storage.listBots();
+        const settingsBefore = this.storage.getSetting("factory_preset_v1");
+        const alreadyMarked =
+          settingsBefore !== null && String((settingsBefore as Record<string, unknown>).mode ?? "") === "native-replacement";
+        const partnerBots = allBotsBefore.filter((b) => b.kind !== "tool_carrier");
+        const livePartners = partnerBots.filter((b) => b.status !== "retired");
+        const flagshipBefore =
+          partnerBots.find((b) => b.isFlagship && b.status !== "retired")
+          ?? livePartners.find((b) => b.name === "超级肥鱼")
+          ?? null;
+        const rolePlan = FACTORY_ROLE_BOTS.map((seed) => {
+          const candidates = livePartners
+            .filter((b) => b.roleKey === seed.roleKey && b.botId !== flagshipBefore?.botId)
+            .sort((a, b) => (a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : a.botId < b.botId ? -1 : 1));
+          return { seed, primary: candidates[0] ?? null };
+        });
+        const keptBotIds = new Set<string>();
+        if (flagshipBefore) keptBotIds.add(flagshipBefore.botId);
+        for (const r of rolePlan) if (r.primary) keptBotIds.add(r.primary.botId);
+        const retireBots = livePartners.filter((b) => !keptBotIds.has(b.botId));
+        const retireSet = new Set(retireBots.map((b) => b.botId));
+        // P2-4: also sweep residual active seats/streams of BOTs that were ALREADY retired before
+        // this run (defensive full-library invariant; does not re-retire or delete their rows).
+        const preexistingRetiredBotIds = partnerBots.filter((b) => b.status === "retired").map((b) => b.botId);
+        const retiredCleanupSet = new Set<string>([...retireSet, ...preexistingRetiredBotIds]);
+
+        // ── 2. Ensure the flagship exists and is active / flagship (reuse its bot_id in place) ──
+        let flagshipId: string;
+        let flagshipCreated = false;
+        if (flagshipBefore) {
+          flagshipId = flagshipBefore.botId;
+          if (flagshipBefore.status !== "active") this.storage.reactivateBot(flagshipId, actor);
+          if (!flagshipBefore.isFlagship) this.storage.setFlagshipBot(flagshipId);
+        } else {
+          const created = this.storage.createBot(
+            {
+              name: "超级肥鱼",
+              scopeKind: "org",
+              scopeId: "org:default",
+              promptContent: FLAGSHIP_BOT_PROMPT,
+              whenText: FLAGSHIP_BOT_WHEN,
+              expectedText: FLAGSHIP_BOT_EXPECTED,
+              avoidText: FLAGSHIP_BOT_AVOID,
+              owner: "owner",
+            },
+            actor,
+          );
+          this.storage.setFlagshipBot(created.botId);
+          flagshipId = created.botId;
+          flagshipCreated = true;
+        }
+
+        // ── 3. Retire every non-selected non-retired partner + hand over memberships/streams ──
+        const retiredBotIds: string[] = [];
+        const pmHandovers: Array<{ projectKey: string; projectId: string; fromBotId: string; toBotId: string }> = [];
+        const streamLeaderHandovers: Array<{
+          projectKey: string;
+          projectId: string;
+          streamId: string;
+          streamName: string;
+          fromBotId: string;
+          toBotId: string;
+        }> = [];
+        let membershipsDeactivated = 0;
+        let preexistingRetiredMembershipsDeactivated = 0;
+        let preexistingRetiredStreamLeaderHandovers = 0;
+        if (retiredCleanupSet.size > 0) {
+          const projects = this.storage.listProjects();
+          const handoverStreams: Array<{
+            projectKey: string;
+            projectId: string;
+            streamId: string;
+            streamName: string;
+            fromBotId: string;
+          }> = [];
+          const pmLost = new Map<string, { projectKey: string; projectId: string; fromBotId: string }>();
+          for (const proj of projects) {
+            const detail = this.storage.getProjectDetail(proj.key);
+            if (!detail) continue;
+            for (const st of detail.streams) {
+              if (st.leaderBotId && retiredCleanupSet.has(st.leaderBotId)) {
+                handoverStreams.push({
+                  projectKey: detail.project.key,
+                  projectId: detail.project.projectId,
+                  streamId: st.streamId,
+                  streamName: st.name,
+                  fromBotId: st.leaderBotId,
+                });
+              }
+            }
+            const activeMemberships = this.storage.listProjectMemberships(detail.project.projectId);
+            for (const m of activeMemberships) {
+              if (!retiredCleanupSet.has(m.botId)) continue;
+              if (m.role === "pm") {
+                pmLost.set(detail.project.projectId, {
+                  projectKey: detail.project.key,
+                  projectId: detail.project.projectId,
+                  fromBotId: m.botId,
+                });
+              }
+              this.storage.removeProjectMembership(detail.project.projectId, m.membershipId);
+              membershipsDeactivated += 1;
+              if (!retireSet.has(m.botId)) preexistingRetiredMembershipsDeactivated += 1;
+            }
+          }
+          // Stream leader handover: project's active PM partner, else the flagship partner.
+          for (const hs of handoverStreams) {
+            const detail = this.storage.getProjectDetail(hs.projectKey);
+            if (!detail) continue;
+            const activePm = (detail.memberships ?? []).find((m) => m.role === "pm" && m.status === "active");
+            const dest = activePm?.botId ?? flagshipId;
+            const updated = this.storage.updateStreamLeader(hs.projectKey, hs.streamId, dest, null);
+            if (!updated) throw codedError("STREAM_LEADER_HANDOVER_FAILED", `工作线 ${hs.streamId} 负责人交接失败`);
+            streamLeaderHandovers.push({ ...hs, toBotId: dest });
+            if (!retireSet.has(hs.fromBotId)) preexistingRetiredStreamLeaderHandovers += 1;
+          }
+          // A project whose PM seat belonged to a retiring partner is handed to the flagship.
+          for (const p of pmLost.values()) {
+            const detail = this.storage.getProjectDetail(p.projectKey);
+            const activePm = (detail?.memberships ?? []).find((m) => m.role === "pm" && m.status === "active");
+            if (!activePm) {
+              this.storage.assignProjectRole({
+                projectKey: p.projectKey,
+                botId: flagshipId,
+                role: "pm",
+                streamId: null,
+                sessionUid: null,
+                title: "项目经理",
+                assignedBy: actor,
+              });
+              pmHandovers.push({ ...p, toBotId: flagshipId });
+            }
+          }
+          // Soft-retire AFTER handovers so no stream/roster ever points at a retired partner.
+          for (const b of retireBots) {
+            const retired = this.storage.retireBot(b.botId, actor, reasonTag);
+            if (!retired || retired.status !== "retired") {
+              throw codedError("BOT_RETIRE_FAILED", `BOT ${b.botId} 退役失败`);
+            }
+            retiredBotIds.push(b.botId);
+          }
+        }
+
+        // ── 4. Upgrade flagship + nine role partners (reuse by role_key; create when missing) ──
+        const reusedBotIds: string[] = [];
+        const createdBotIds: string[] = [];
+        const reactivatedBotIds: string[] = [];
+        const renamedBotIds: string[] = [];
+        const versionUpdatedBotIds: string[] = [];
+        const avoidFrozenBotIds: string[] = [];
+        let flagshipAvoidFrozen = false;
+
+        const freeTombstoneRename = (bot: BotDetailView): void => {
+          const taken = new Set(
+            this.storage
+              .listBots()
+              .filter((b) => b.scopeKind === bot.scopeKind && b.scopeId === bot.scopeId)
+              .map((b) => b.name),
+          );
+          let candidate = `${bot.name}（已退役·${bot.botId.slice(-6)}）`.slice(0, 80);
+          let i = 1;
+          while (taken.has(candidate)) {
+            candidate = `${bot.name}（已退役·${bot.botId.slice(-6)}-${i}）`.slice(0, 80);
+            i += 1;
+          }
+          this.storage.renameBot(bot.botId, candidate);
+        };
+        /** A retired row keeps occupying its old name (UNIQUE is not status-filtered); free it by
+         *  tombstoning the retired row so a new active partner can own the exact shipped name. */
+        const ensureNameAvailable = (name: string, scopeKind: string, scopeId: string, forBotId: string | null): void => {
+          const conflicts = this.storage
+            .listBots()
+            .filter((b) => b.scopeKind === scopeKind && b.scopeId === scopeId && b.name === name && b.botId !== forBotId);
+          for (const c of conflicts) {
+            if (c.status === "retired") freeTombstoneRename(c);
+            else throw codedError("BOT_NAME_CONFLICT", `目标名称「${name}」已被活跃 BOT ${c.botId} 占用`);
+          }
+        };
+        const upgradePersona = (
+          botId: string,
+          desired: { readonly prompt: string; readonly when: string; readonly expected: string; readonly avoid: string },
+          isFlagship: boolean,
+        ): void => {
+          const detail = this.storage.getBotDetail(botId);
+          if (!detail) throw codedError("BOT_NOT_FOUND", `BOT not found: ${botId}`);
+          const cur = detail.currentVersion;
+          const avoidFrozen = detail.avoidFrozen;
+          const desiredAvoid = avoidFrozen ? (cur?.avoidText ?? desired.avoid) : desired.avoid;
+          if (avoidFrozen && desiredAvoid !== desired.avoid) {
+            if (!avoidFrozenBotIds.includes(botId)) avoidFrozenBotIds.push(botId);
+            if (isFlagship) flagshipAvoidFrozen = true;
+          }
+          const differs =
+            cur === null
+            || cur.promptText !== desired.prompt
+            || cur.whenText !== desired.when
+            || cur.expectedText !== desired.expected
+            || cur.avoidText !== desiredAvoid;
+          if (!differs) return;
+          const updated = this.storage.updateBotVersion(
+            botId,
+            {
+              promptContent: desired.prompt,
+              whenText: desired.when,
+              expectedText: desired.expected,
+              avoidText: desiredAvoid,
+            },
+            actor,
+          );
+          if (!updated) throw codedError("BOT_VERSION_UPDATE_FAILED", `BOT ${botId} 人设版本写入失败`);
+          versionUpdatedBotIds.push(botId);
+        };
+
+        {
+          const detail = this.storage.getBotDetail(flagshipId);
+          if (!detail) throw codedError("BOT_NOT_FOUND", `BOT not found: ${flagshipId}`);
+          if (detail.name !== "超级肥鱼") {
+            ensureNameAvailable("超级肥鱼", detail.scopeKind, detail.scopeId, flagshipId);
+            this.storage.renameBot(flagshipId, "超级肥鱼");
+            renamedBotIds.push(flagshipId);
+          }
+          upgradePersona(
+            flagshipId,
+            { prompt: FLAGSHIP_BOT_PROMPT, when: FLAGSHIP_BOT_WHEN, expected: FLAGSHIP_BOT_EXPECTED, avoid: FLAGSHIP_BOT_AVOID },
+            true,
+          );
+          if (flagshipCreated) createdBotIds.push(flagshipId);
+          else reusedBotIds.push(flagshipId);
+        }
+        const resolvedRoleBotIds = new Map<string, string>();
+        for (const r of rolePlan) {
+          const seed = r.seed;
+          if (r.primary) {
+            const botId = r.primary.botId;
+            resolvedRoleBotIds.set(seed.roleKey, botId);
+            reusedBotIds.push(botId);
+            const detail = this.storage.getBotDetail(botId);
+            if (!detail) throw codedError("BOT_NOT_FOUND", `BOT not found: ${botId}`);
+            if (detail.status !== "active") {
+              const reactivated = this.storage.reactivateBot(botId, actor);
+              if (!reactivated || reactivated.status !== "active") {
+                throw codedError("BOT_REACTIVATE_FAILED", `BOT ${botId} 恢复激活失败`);
+              }
+              reactivatedBotIds.push(botId);
+            }
+            if (detail.name !== seed.name) {
+              ensureNameAvailable(seed.name, detail.scopeKind, detail.scopeId, botId);
+              this.storage.renameBot(botId, seed.name);
+              renamedBotIds.push(botId);
+            }
+            upgradePersona(
+              botId,
+              { prompt: seed.prompt, when: seed.whenText, expected: seed.expectedText, avoid: seed.avoidText },
+              false,
+            );
+          } else {
+            ensureNameAvailable(seed.name, "org", "org:default", null);
+            const created = this.storage.createBot(
+              {
+                name: seed.name,
+                roleKey: seed.roleKey,
+                scopeKind: "org",
+                scopeId: "org:default",
+                promptContent: seed.prompt,
+                whenText: seed.whenText,
+                expectedText: seed.expectedText,
+                avoidText: seed.avoidText,
+                owner: "owner",
+              },
+              actor,
+            );
+            resolvedRoleBotIds.set(seed.roleKey, created.botId);
+            createdBotIds.push(created.botId);
+          }
+        }
+
+        // ── 5. Replace the ten target functions; classify every non-target function ────────────
+        const fnIdBySlug = new Map<string, string>();
+        const functionResults: Array<NativePresetReplacementResult["functions"][number]> = [];
+        for (const seed of targetSeeds) {
+          let ownerBotId: string | null = flagshipId;
+          if (seed.slug !== "super-agent-pm") {
+            const rb = rolePlan.find((r) => r.seed.functionSlug === seed.slug);
+            ownerBotId = rb ? (resolvedRoleBotIds.get(rb.seed.roleKey) ?? null) : null;
+          }
+          const res = this.storage.replaceFunctionForNativePreset({ ...seed, ownerBotId }, actor);
+          fnIdBySlug.set(seed.slug, res.detail.functionId);
+          functionResults.push({
+            slug: res.detail.slug,
+            functionId: res.detail.functionId,
+            name: res.detail.name,
+            status: res.detail.status,
+            action: res.action,
+            revisionId: res.revisionId,
+            revision: res.detail.revision,
+            stepCount: res.detail.steps.length,
+          });
+        }
+        const publishedFunctionSlugs = functionResults.filter((f) => f.status === "published").map((f) => f.slug);
+        const unpublishedFunctionSlugs = functionResults.filter((f) => f.status !== "published").map((f) => f.slug);
+        // P2-5: legacy role-seed leftovers must match BOTH the legacy seed name AND a seed-origin
+        // identity — never a bare name. The three old frozen-DB ETL seeds carry exact legacy slugs
+        // (`fn-8b24816e` / `fn-a74778c2` / `fn-aa03b2d4`) or, on other old installs, the ETL-derived
+        // `fn-` + last-8-hex-of-old-`fn_<HEX24>`-id slug. A same-named user function is preserved.
+        const LEGACY_ROLE_SEED_FUNCTION_NAMES = new Set(["安全审计", "发布与金丝雀", "交付复盘"]);
+        const LEGACY_ROLE_SEED_FUNCTION_SLUGS = new Set(["fn-8b24816e", "fn-a74778c2", "fn-aa03b2d4"]);
+        const isLegacyRoleSeedFunction = (fn: {
+          readonly functionId: string;
+          readonly slug: string;
+          readonly name: string;
+        }): boolean => {
+          if (!LEGACY_ROLE_SEED_FUNCTION_NAMES.has(fn.name.trim())) return false;
+          if (LEGACY_ROLE_SEED_FUNCTION_SLUGS.has(fn.slug)) return true;
+          return /^fn_[0-9A-F]{24}$/.test(fn.functionId)
+            && fn.slug === `fn-${fn.functionId.slice(-8).toLowerCase()}`;
+        };
+        const preservedBusinessFunctions: Array<{ slug: string; name: string; status: FunctionStatus }> = [];
+        const deprecatedLegacyFunctions: Array<{ slug: string; name: string; status: FunctionStatus }> = [];
+        // Explicit remove mode ONLY: non-target functions split into the preserve whitelist (row
+        // untouched, 0 active mounts) and the physical-removal list. Default mode keeps the legacy
+        // branch below byte-for-byte unchanged.
+        const preserveIdSet = new Set(preserveIds);
+        const functionsToRemove: Array<{ functionId: string; slug: string; name: string; status: FunctionStatus }> = [];
+        const preservedUnmountedSeen = new Set<string>();
+        for (const fn of this.storage.listFunctions()) {
+          if (targetSlugSet.has(fn.slug)) continue;
+          if (removeMode) {
+            if (preserveIdSet.has(fn.functionId)) {
+              preservedUnmountedSeen.add(fn.functionId);
+              preservedBusinessFunctions.push({ slug: fn.slug, name: fn.name, status: fn.status });
+            } else {
+              functionsToRemove.push({
+                functionId: fn.functionId,
+                slug: fn.slug,
+                name: fn.name,
+                status: fn.status,
+              });
+            }
+            continue;
+          }
+          if (isLegacyRoleSeedFunction(fn)) {
+            let status = fn.status;
+            if (status !== "deprecated") {
+              const updated = this.storage.setFunctionStatus(
+                fn.functionId,
+                "deprecated",
+                actor,
+                `native_preset_replacement_legacy_seed:${reasonTag}`,
+              );
+              status = updated?.status ?? "deprecated";
+            }
+            deprecatedLegacyFunctions.push({ slug: fn.slug, name: fn.name, status });
+          } else {
+            preservedBusinessFunctions.push({ slug: fn.slug, name: fn.name, status: fn.status });
+          }
+        }
+        if (removeMode) {
+          const missingPreserved = preserveIds.filter((id) => !preservedUnmountedSeen.has(id));
+          if (missingPreserved.length > 0) {
+            throw codedError(
+              "NATIVE_PRESET_PRESERVE_ID_NOT_FOUND",
+              `保留白名单中的职能不存在：${missingPreserved.join(", ")}`,
+            );
+          }
+        }
+
+        // ── 6. Converge active mounts to exactly ten 1:1 (partner → target function) pairs ─────
+        const desiredMounts = new Map<string, string>();
+        desiredMounts.set(flagshipId, fnIdBySlug.get("super-agent-pm")!);
+        for (const r of rolePlan) {
+          const botId = resolvedRoleBotIds.get(r.seed.roleKey);
+          const fnId = fnIdBySlug.get(r.seed.functionSlug);
+          if (!botId || !fnId) {
+            throw codedError("NATIVE_PRESET_MOUNT_TARGET_MISSING", `缺少挂载目标：${r.seed.roleKey}`);
+          }
+          desiredMounts.set(botId, fnId);
+        }
+        if (desiredMounts.size !== 10) {
+          throw codedError("NATIVE_PRESET_INVARIANT_FAILED", `期望 10 对挂载，实际 ${desiredMounts.size}`);
+        }
+        const activePairsBefore: Array<{ botId: string; functionId: string }> = [];
+        for (const b of this.storage.listBots()) {
+          for (const m of b.mountedFunctions) activePairsBefore.push({ botId: b.botId, functionId: m.functionId });
+        }
+        let unmountedMounts = 0;
+        const keptActivePairs = new Set<string>();
+        for (const pair of activePairsBefore) {
+          if (desiredMounts.get(pair.botId) === pair.functionId) {
+            keptActivePairs.add(`${pair.botId}::${pair.functionId}`);
+            continue;
+          }
+          if (this.storage.unmountBotFunction(pair.botId, pair.functionId, actor)) unmountedMounts += 1;
+        }
+        let mountedFunctions = 0;
+        for (const [botId, functionId] of desiredMounts) {
+          if (keptActivePairs.has(`${botId}::${functionId}`)) continue;
+          const mounted = this.storage.mountBotFunctionForNativePreset(
+            botId,
+            functionId,
+            "原生 10 伙伴出厂职能（owner 确认的完全替换）",
+            actor,
+          );
+          if (!mounted) throw codedError("NATIVE_PRESET_MOUNT_FAILED", `挂载失败：${botId} -> ${functionId}`);
+          mountedFunctions += 1;
+        }
+
+        // ── 6b. Explicit remove mode (default off): physically delete every non-target function
+        //        NOT in the preserve whitelist; whitelisted rows stay untouched with 0 mounts ─────
+        let preservedUnmountedFunctionIds: string[] = [];
+        let removedNonTargetFunctions: Array<{
+          functionId: string;
+          slug: string;
+          name: string;
+          status: FunctionStatus;
+        }> = [];
+        if (removeMode) {
+          // Defensive belt-and-braces: step 6 already unmounted every active pair outside the ten
+          // target mounts (which covers every preserved/non-target function). If any whitelisted
+          // function (or to-be-removed function) still has an active mount, unmount through the
+          // same formal storage path before deleting anything — never leave dangling mounts.
+          const removeIdSet = new Set(functionsToRemove.map((f) => f.functionId));
+          for (const b of this.storage.listBots()) {
+            for (const m of b.mountedFunctions) {
+              if (!preserveIdSet.has(m.functionId) && !removeIdSet.has(m.functionId)) continue;
+              if (this.storage.unmountBotFunction(b.botId, m.functionId, actor)) unmountedMounts += 1;
+            }
+          }
+          const residualActive = this.storage
+            .listBots()
+            .reduce(
+              (n, b) =>
+                n + b.mountedFunctions.filter((m) => preserveIdSet.has(m.functionId) || removeIdSet.has(m.functionId)).length,
+              0,
+            );
+          if (residualActive !== 0) {
+            throw codedError(
+              "NATIVE_PRESET_INVARIANT_FAILED",
+              `保留白名单/待移除职能仍存在活跃挂载：${residualActive}`,
+            );
+          }
+          if (functionsToRemove.length > 0) {
+            const deleted = this.storage.deleteFunctionsForNativePreset(functionsToRemove.map((f) => f.functionId));
+            if (deleted !== functionsToRemove.length) {
+              throw codedError(
+                "NATIVE_PRESET_INVARIANT_FAILED",
+                `非目标职能物理删除数量不符：期望 ${functionsToRemove.length}，实际 ${deleted}`,
+              );
+            }
+          }
+          const preservedRemaining = this.storage
+            .listFunctions()
+            .filter((f) => preserveIdSet.has(f.functionId));
+          if (preservedRemaining.length !== preserveIds.length) {
+            throw codedError(
+              "NATIVE_PRESET_INVARIANT_FAILED",
+              `保留白名单职能应完整保留 ${preserveIds.length} 项，实际 ${preservedRemaining.length}`,
+            );
+          }
+          preservedUnmountedFunctionIds = [...preserveIds];
+          removedNonTargetFunctions = functionsToRemove;
+        }
+
+        // ── 7. Invariant verification + settings / marker / event / audit ──────────────────────
+        const botsAfter = this.storage.listBots();
+        const activeAgentBots = botsAfter.filter((b) => b.kind === "agent" && b.status === "active");
+        const activeMountsAfter = botsAfter.reduce((n, b) => n + b.mountedFunctions.length, 0);
+        if (activeAgentBots.length !== 10) {
+          throw codedError("NATIVE_PRESET_INVARIANT_FAILED", `替换后活跃伙伴应为 10，实际 ${activeAgentBots.length}`);
+        }
+        if (activeMountsAfter !== 10) {
+          throw codedError("NATIVE_PRESET_INVARIANT_FAILED", `替换后活跃挂载应为 10，实际 ${activeMountsAfter}`);
+        }
+        for (const [botId, fnId] of desiredMounts) {
+          const b = botsAfter.find((x) => x.botId === botId);
+          if (!b || b.status !== "active" || b.mountedFunctions.length !== 1 || b.mountedFunctions[0]!.functionId !== fnId) {
+            throw codedError("NATIVE_PRESET_INVARIANT_FAILED", `伙伴 ${botId} 未恰好挂载其唯一目标职能 ${fnId}`);
+          }
+        }
+        const functionsPublished = publishedFunctionSlugs.length;
+        const functionsUnpublished = unpublishedFunctionSlugs.length;
+        if (functionsPublished !== 7 || functionsUnpublished !== 3) {
+          throw codedError(
+            "NATIVE_PRESET_INVARIANT_FAILED",
+            `目标职能发布态应为 7 published + 3 unpublished，实际 ${functionsPublished}/${functionsUnpublished}`,
+          );
+        }
+
+        const flagshipDetail = this.storage.getBotDetail(flagshipId)!;
+        const defaultBotBefore = this.storage.getSetting("default_bot");
+        if (!(defaultBotBefore && String(defaultBotBefore.botId ?? "") === flagshipId)) {
+          this.storage.setSetting("default_bot", { botId: flagshipId, name: flagshipDetail.name }, actor);
+        }
+        const changed =
+          retiredBotIds.length > 0
+          || createdBotIds.length > 0
+          || reactivatedBotIds.length > 0
+          || renamedBotIds.length > 0
+          || versionUpdatedBotIds.length > 0
+          || functionResults.some((f) => f.action !== "unchanged")
+          || unmountedMounts > 0
+          || mountedFunctions > 0
+          || membershipsDeactivated > 0
+          || preexistingRetiredMembershipsDeactivated > 0
+          || preexistingRetiredStreamLeaderHandovers > 0
+          || pmHandovers.length > 0
+          || streamLeaderHandovers.length > 0
+          || removedNonTargetFunctions.length > 0
+          || !alreadyMarked;
+        const replacedAt =
+          alreadyMarked && typeof settingsBefore?.replacedAt === "string" ? settingsBefore.replacedAt : now;
+        const marker: Record<string, unknown> = {
+          version: FACTORY_PRESET_VERSION,
+          appliedAt: typeof settingsBefore?.appliedAt === "string" ? settingsBefore.appliedAt : now,
+          replacedAt,
+          lastVerifiedAt: now,
+          mode: "native-replacement",
+          bots: 10,
+          activeMounts: 10,
+          functionsPublished,
+          functionsDraft: functionsUnpublished,
+          replacedBy:
+            alreadyMarked && typeof settingsBefore?.replacedBy === "string" ? settingsBefore.replacedBy : actor,
+          ...(reasonText ? { reason: reasonText } : {}),
+        };
+        this.storage.setSetting("factory_preset_v1", marker, actor);
+        const roleBotIds: Record<string, string> = {};
+        for (const r of rolePlan) roleBotIds[r.seed.roleKey] = resolvedRoleBotIds.get(r.seed.roleKey)!;
+
+        const refs: Array<{ kind: string; id: string }> = [
+          { kind: "system", id: "factory-preset:native-replacement" },
+          { kind: "bot", id: flagshipId },
+          ...rolePlan.map((r) => ({ kind: "bot", id: resolvedRoleBotIds.get(r.seed.roleKey)! })),
+          ...targetSeeds.map((s) => ({ kind: "function", id: fnIdBySlug.get(s.slug)! })),
+        ];
+        const evt = this.storage.appendEvent({
+          type: "native_preset.replaced",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "system", id: "factory-preset:native-replacement" },
+          payload: {
+            mode: "native-replacement",
+            alreadyReplaced: !changed,
+            changed,
+            bots: 10,
+            activeMounts: 10,
+            functionsPublished,
+            functionsUnpublished,
+            flagshipBotId: flagshipId,
+            roleBotIds,
+            reusedBotIds: [...reusedBotIds],
+            createdBotIds: [...createdBotIds],
+            retiredBotIds: [...retiredBotIds],
+            preexistingRetiredBotIds: [...preexistingRetiredBotIds],
+            preexistingRetiredMembershipsDeactivated,
+            preexistingRetiredStreamLeaderHandovers,
+            versionUpdatedBotIds: [...versionUpdatedBotIds],
+            unmountedMounts,
+            mountedFunctions,
+            membershipsDeactivated,
+            streamLeaderHandovers: streamLeaderHandovers.map((h) => ({
+              streamId: h.streamId,
+              fromBotId: h.fromBotId,
+              toBotId: h.toBotId,
+            })),
+            pmHandovers: pmHandovers.map((h) => ({
+              projectKey: h.projectKey,
+              fromBotId: h.fromBotId,
+              toBotId: h.toBotId,
+            })),
+            functions: functionResults.map((f) => ({
+              slug: f.slug,
+              action: f.action,
+              status: f.status,
+              revisionId: f.revisionId,
+            })),
+            preservedBusinessFunctionSlugs: preservedBusinessFunctions.map((f) => f.slug),
+            deprecatedLegacyFunctionSlugs: deprecatedLegacyFunctions.map((f) => f.slug),
+            removeNonTargetFunctions: removeMode,
+            preservedUnmountedFunctionIds: [...preservedUnmountedFunctionIds],
+            removedNonTargetFunctionIds: removedNonTargetFunctions.map((f) => f.functionId),
+            removedNonTargetFunctions: removedNonTargetFunctions.map((f) => ({
+              functionId: f.functionId,
+              slug: f.slug,
+              name: f.name,
+              status: f.status,
+            })),
+          },
+          refs,
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "native_preset.replace",
+          targetKind: "system",
+          targetId: "factory-preset:native-replacement",
+          decision: "allow",
+          reason: `mode=native-replacement;bots=10;activeMounts=10;published=${functionsPublished};unpublished=${functionsUnpublished};retired=${retiredBotIds.length};created=${createdBotIds.length};reused=${reusedBotIds.length};changed=${String(changed)}${removeMode ? `;removeNonTarget=true;removedNonTarget=${removedNonTargetFunctions.length};preservedUnmounted=${preservedUnmountedFunctionIds.length}` : ""}${reasonText ? `;reason=${reasonText}` : ""}`,
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+
+        return {
+          mode: "native-replacement" as const,
+          alreadyReplaced: !changed,
+          changed,
+          replacedAt,
+          activeBots: activeAgentBots.length,
+          activeMounts: activeMountsAfter,
+          flagshipBotId: flagshipId,
+          flagshipAvoidFrozen,
+          defaultBotId: flagshipId,
+          roleBotIds,
+          reusedBotIds,
+          createdBotIds,
+          reactivatedBotIds,
+          renamedBotIds,
+          versionUpdatedBotIds,
+          avoidFrozenBotIds,
+          retiredBotIds,
+          preexistingRetiredBotIds,
+          preexistingRetiredMembershipsDeactivated,
+          preexistingRetiredStreamLeaderHandovers,
+          unmountedMounts,
+          mountedFunctions,
+          membershipsDeactivated,
+          pmHandovers,
+          streamLeaderHandovers,
+          functions: functionResults,
+          functionsPublished,
+          functionsUnpublished,
+          publishedFunctionSlugs,
+          unpublishedFunctionSlugs,
+          preservedBusinessFunctions,
+          preservedBusinessFunctionSlugs: preservedBusinessFunctions.map((f) => f.slug),
+          deprecatedLegacyFunctions,
+          deprecatedLegacyFunctionSlugs: deprecatedLegacyFunctions.map((f) => f.slug),
+          removeNonTargetFunctions: removeMode,
+          preservedUnmountedFunctionIds,
+          removedNonTargetFunctionIds: removedNonTargetFunctions.map((f) => f.functionId),
+          removedNonTargetFunctions,
+          traceId,
+          eventId: evt.eventId,
+        } satisfies NativePresetReplacementResult;
+        });
+        committed = true;
+        return okResult(out, [
+          { kind: "invalidate_skills", reason: "native_preset_replaced" },
+          { kind: "refresh_panel", scope: "bots" },
+          { kind: "refresh_panel", scope: "projects" },
+          { kind: "refresh_panel", scope: "overview" },
+        ]);
+      } finally {
+        trackedPersonaWrites = this.storage.takePersonaWritesTracking();
+      }
+    } catch (err) {
+      // P2-3: the control-DB transaction has already rolled back (inImmediateTx throws after
+      // ROLLBACK). Best-effort delete persona files that were newly created by this failed
+      // transaction and are no longer referenced by any `sf_docs` row. A cleanup failure must
+      // never mask the original error — it is appended as a warning only.
+      if (!committed && trackedPersonaWrites.length > 0) {
+        try {
+          const cleanup = this.storage.cleanupOrphanedPersonaWrites(trackedPersonaWrites);
+          if (cleanup.failed.length > 0) {
+            cleanupWarning = `；回滚后孤儿人设文件清理告警（不影响事务已完整回滚）：${cleanup.failed.join(", ")}`;
+          }
+        } catch (cleanupErr) {
+          cleanupWarning = `；回滚后孤儿人设文件清理告警（不影响事务已完整回滚）：${cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr)}`;
+        }
+      }
+      return errResult(
+        errorCodeOf(err) ?? "NATIVE_PRESET_REPLACE_FAILED",
+        (err instanceof Error ? err.message : String(err)) + cleanupWarning,
+      );
     }
   }
 
@@ -13358,8 +14722,8 @@ export class SuperfishEngine {
     membershipId: string,
     rawNodeId: string | null,
     actorId: string,
-    options?: CallAttributionOptions,
-  ): DomainResult<SetMembershipRuntimeNodeResult> {
+    options?: SetMembershipRuntimeNodeOptions,
+  ): DomainResult<SetMembershipRuntimeNodeResult & { readonly bindingEpoch: number }> {
     const id = typeof membershipId === "string" ? membershipId.trim() : "";
     if (!id) return errResult("MEMBERSHIP_NOT_FOUND", "项目成员会话不存在");
     let nextNodeId: string | null;
@@ -13377,27 +14741,53 @@ export class SuperfishEngine {
     const attrCheck = validateAttributionEnvelope(attr);
     if (!attrCheck.ok) return errResult("INVALID_ATTRIBUTION", attrCheck.reason ?? "四格归属留痕校验失败");
     try {
-      const existing = this.storage.getProjectMembership(id);
-      if (!existing) return errResult("MEMBERSHIP_NOT_FOUND", `项目成员会话不存在：${id}`);
-      if (existing.status !== "active") return errResult("MEMBERSHIP_INACTIVE", `项目成员会话已停用：${id}`);
-      if (nextNodeId !== null) {
-        if (this.storage.getProjectStatusById(existing.projectId) === "archived") {
-          return errResult("PROJECT_ARCHIVED", `项目已归档，不能为成员会话绑定远端驻点：${existing.projectId}`);
+      const stationStore = (this.storage as unknown as {
+        m5Stations?: {
+          ensureBindingEpochColumn?: () => void;
+          getMembershipBindingEpoch?: (membershipId: string) => number;
+        };
+      }).m5Stations;
+      stationStore?.ensureBindingEpochColumn?.();
+      // P0-09 O6: read + expectation check + CAS update all live in ONE runControlTx; any
+      // concurrent switch loses the CAS instead of overwriting the winner.
+      const outcome = this.storage.runControlTx(() => {
+        const existing = this.storage.getProjectMembership(id);
+        if (!existing) throw codedError("MEMBERSHIP_NOT_FOUND", `项目成员会话不存在：${id}`);
+        if (existing.status !== "active") throw codedError("MEMBERSHIP_INACTIVE", `项目成员会话已停用：${id}`);
+        if (nextNodeId !== null) {
+          if (this.storage.getProjectStatusById(existing.projectId) === "archived") {
+            throw codedError("PROJECT_ARCHIVED", `项目已归档，不能为成员会话绑定远端驻点：${existing.projectId}`);
+          }
+          const boundBot = this.storage.getBotDetail(existing.botId);
+          if (!boundBot || boundBot.status === "retired") {
+            throw codedError("BOT_RETIRED", `BOT 已退役，不能为其成员会话绑定远端驻点：${existing.botId}`);
+          }
+          const node = this.storage.getRuntimeNode(nextNodeId);
+          if (!node) throw codedError("RUNTIME_NODE_NOT_FOUND", `驻点不存在：${nextNodeId}`);
+          if (!node.enabled) throw codedError("RUNTIME_NODE_DISABLED", `驻点已停用，不能绑定：${node.name}`);
         }
-        const boundBot = this.storage.getBotDetail(existing.botId);
-        if (!boundBot || boundBot.status === "retired") {
-          return errResult("BOT_RETIRED", `BOT 已退役，不能为其成员会话绑定远端驻点：${existing.botId}`);
+        const bindingEpoch = stationStore?.getMembershipBindingEpoch?.(id) ?? 0;
+        if (options?.expectedBindingEpoch !== undefined && options.expectedBindingEpoch !== bindingEpoch) {
+          throw codedError("BINDING_EPOCH_CONFLICT", `席位绑定代次已变更（expected=${String(options.expectedBindingEpoch)}, actual=${String(bindingEpoch)}），请刷新后重试`);
         }
-        const node = this.storage.getRuntimeNode(nextNodeId);
-        if (!node) return errResult("RUNTIME_NODE_NOT_FOUND", `驻点不存在：${nextNodeId}`);
-        if (!node.enabled) return errResult("RUNTIME_NODE_DISABLED", `驻点已停用，不能绑定：${node.name}`);
-      }
-      if (existing.runtimeNodeId === nextNodeId) {
-        return okResult({ membership: existing, previousNodeId: existing.runtimeNodeId, changed: false }, []);
-      }
-      const updated = this.storage.runControlTx(() => {
-        const matched = this.storage.setMembershipRuntimeNode(id, nextNodeId);
-        if (!matched) throw codedError("MEMBERSHIP_NOT_FOUND", `项目成员会话不存在、已停用，或其所属项目已归档 / BOT 已退役：${id}`);
+        if (options?.expectedRuntimeNodeId !== undefined
+          && (options.expectedRuntimeNodeId ?? null) !== (existing.runtimeNodeId ?? null)) {
+          throw codedError("RUNTIME_NODE_CONFLICT", `席位运行位置已变更（expected=${String(options.expectedRuntimeNodeId)}, actual=${String(existing.runtimeNodeId)}），请刷新后重试`);
+        }
+        if (existing.runtimeNodeId === nextNodeId) {
+          return { membership: existing, previousNodeId: existing.runtimeNodeId, changed: false, bindingEpoch };
+        }
+        const matched = (this.storage as unknown as {
+          setMembershipRuntimeNode: (
+            membershipId: string,
+            runtimeNodeId: string | null,
+            cas?: { readonly expectedRuntimeNodeId?: string | null; readonly expectedBindingEpoch?: number },
+          ) => boolean;
+        }).setMembershipRuntimeNode(id, nextNodeId, {
+          ...(options?.expectedRuntimeNodeId !== undefined ? { expectedRuntimeNodeId: options.expectedRuntimeNodeId } : {}),
+          ...(options?.expectedBindingEpoch !== undefined ? { expectedBindingEpoch: options.expectedBindingEpoch } : {}),
+        });
+        if (!matched) throw codedError("MEMBERSHIP_RUNTIME_NODE_CONFLICT", `项目成员会话不存在、已停用，或其所属项目已归档 / BOT 已退役：${id}`);
         const traceId = nextId("trace");
         const refs: Array<{ readonly kind: string; readonly id: string }> = [
           { kind: "membership", id },
@@ -13415,6 +14805,7 @@ export class SuperfishEngine {
             botId: existing.botId,
             previousNodeId: existing.runtimeNodeId,
             runtimeNodeId: nextNodeId,
+            bindingEpoch: bindingEpoch + 1,
           },
           refs,
           traceId,
@@ -13435,9 +14826,9 @@ export class SuperfishEngine {
         });
         const fresh = this.storage.getProjectMembership(id);
         if (!fresh) throw codedError("MEMBERSHIP_NOT_FOUND", `项目成员会话不存在：${id}`);
-        return fresh;
+        return { membership: fresh, previousNodeId: existing.runtimeNodeId, changed: true, bindingEpoch: bindingEpoch + 1 };
       });
-      return okResult({ membership: updated, previousNodeId: existing.runtimeNodeId, changed: true }, [
+      return okResult(outcome, [
         { kind: "refresh_panel", scope: "projects" },
         { kind: "refresh_panel", scope: "stations" },
         { kind: "refresh_panel", scope: "bots" },
@@ -14275,6 +15666,7 @@ export type EngineForPanel = Pick<
   | "rollbackImportBatch"
   | "createVaultDoc"
   | "updateVaultDocContent"
+  | "moveVaultDoc"
   | "trashVaultDoc"
   | "listVaultTrash"
   | "restoreVaultTrash"

@@ -10,6 +10,11 @@ import { loadMigrations, ensureMigrations } from "../src/storage/migrator.ts";
 import { openSqlite, type SqlDatabase } from "../src/storage/sqlite-engine.ts";
 import { CompanionCapabilityGrantRequestStore } from "../src/storage/companion-capability-grant-request-store.ts";
 
+import { readdirSync } from "node:fs";
+const CONTROL_SQL_FILES = readdirSync(new URL("../src/storage/migrations/control", import.meta.url)).filter((name) => /^\d+_.+\.sql$/.test(name));
+const CONTROL_MIGRATION_COUNT = CONTROL_SQL_FILES.length;
+const CONTROL_MAX_VERSION = Math.max(...CONTROL_SQL_FILES.map((name) => Number.parseInt(name, 10)));
+
 const OWNER = "owner-grant-request";
 const T0 = "2026-12-22T10:00:00.000Z";
 const T60 = "2026-12-22T10:01:00.000Z";
@@ -69,13 +74,13 @@ function allowRow(db: SqlDatabase, row = rawRequest()): string {
 describe("migration 0043 (control v58) — grant request ledger", () => {
   it("T01: fresh control DB reaches v58; request table exists; 0043 is the last migration; FK clean", () => {
     const all = loadMigrations("control");
-    expect(all).toHaveLength(45);
+    expect(all).toHaveLength(CONTROL_MIGRATION_COUNT);
     expect(all.find((m) => m.version === 43)!.name).toBe(MIGRATION);
     expect(all.find((m) => m.version === 43)!.version).toBe(43);
     const db = openSqlite(":memory:");
     cleanups.push(() => { try { db.close(); } catch { /* closed */ } });
-    expect(ensureMigrations(db, "control")).toEqual({ applied: 45, version: 45 });
-    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(45);
+    expect(ensureMigrations(db, "control")).toEqual({ applied: CONTROL_MIGRATION_COUNT, version: CONTROL_MAX_VERSION });
+    expect(Number(db.prepare("PRAGMA user_version").get()?.user_version)).toBe(CONTROL_MAX_VERSION);
     expect(db.prepare("SELECT name, checksum FROM sf_migrations WHERE version=43").get())
       .toEqual({ name: MIGRATION, checksum: all.find((m) => m.version === 43)!.checksum });
     expect(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='sf_companion_capability_grant_requests'").get()).toBeDefined();

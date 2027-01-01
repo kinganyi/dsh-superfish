@@ -29,6 +29,7 @@ import { truncateUtf8Bytes } from "../app/steering-dispatcher.ts";
 import type { EngineForTools } from "../domain/engine.ts";
 import type { SessionView } from "../domain/projects.ts";
 import { normalizeSessionTitle } from "../domain/role-provisioning.ts";
+import { isProjectRole, PROJECT_ROLES, type ProjectRole } from "../shared/project-role.ts";
 import { checkGovernancePermission } from "./governance-tools.ts";
 import {
   DEFAULT_TOOL_OUTPUT,
@@ -137,7 +138,7 @@ export function buildSessionToolDefinitions(
           },
           role: {
             type: "string",
-            enum: ["pm", "leader", "worker"],
+            enum: [...PROJECT_ROLES],
             description: "带 projectKey 时必填：项目岗位角色（pm | leader | worker）",
           },
           streamId: {
@@ -247,7 +248,7 @@ export function buildSessionToolDefinitions(
               recordedBy: "tool:superfish_session_spawn",
             });
           }
-          if (roleRaw !== "pm" && roleRaw !== "leader" && roleRaw !== "worker") {
+          if (!isProjectRole(roleRaw)) {
             return toLosslessJsonObject({
               ok: false,
               error: "INVALID_ROLE",
@@ -282,7 +283,7 @@ export function buildSessionToolDefinitions(
           }
           const streamIdArg =
             typeof args.streamId === "string" && args.streamId.trim().length > 0 ? args.streamId.trim() : null;
-          const role = roleRaw as "pm" | "leader" | "worker";
+          const role: ProjectRole = roleRaw;
           const requiredAction = role === "worker" ? "spawn_worker" : role === "leader" ? "spawn_leader" : "assign_leader";
           const gate = checkGovernancePermission({
             engine: deps.engine,

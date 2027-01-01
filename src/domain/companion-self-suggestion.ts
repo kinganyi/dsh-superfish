@@ -9,6 +9,7 @@
  */
 import { sha256Hex } from "./hashing.ts";
 import type { CompanionSelfContent } from "./companion-self.ts";
+import { isPlainRecord } from "../shared/guards.ts";
 
 export const COMPANION_SELF_SUGGESTION_REVIEW_STATUSES = Object.freeze([
   "pending",
@@ -157,12 +158,6 @@ export const COMPANION_SELF_SUGGESTION_CONTENT_KEYS = Object.freeze([
   "workPrinciples",
   "relationshipBoundaries",
 ] as const);
-
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
-  const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
-}
 
 function codePointLength(value: string): number {
   let count = 0;

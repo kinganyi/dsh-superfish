@@ -1,11 +1,14 @@
 import { BusyLabel } from "../../components/BusyLabel.tsx";
 import { useEffect, useRef, type ReactNode } from "react";
 import type { DecisionProposalDto, PendingApprovalCardDto } from "../../api.ts";
-import { Badge, SfConfirmAction, SfGlassModal } from "../../components/Primitives.tsx";
+import { Badge, SfConfirmAction } from "../../components/Primitives.tsx";
+import { SfDialog } from "../../components/ui/SfDialog.tsx";
 import { MEMORY_KIND_LONG_ZH, MEMORY_KIND_ZH, labelRequestedBy, labelScopeShort } from "../../i18n-labels.ts";
 import { formatIso } from "../../utils/format.ts";
 import { createEnterHandler } from "../../utils/keyboard.ts";
 import { Glyph, Evidence, riskTierLabel } from "./Shared.tsx";
+import { EVOLUTION_SF_BRIDGE_VARS } from "./styles.ts";
+import { LinkedFunctionToolkit, ProposalCompare, linkedFunctionIdOf } from "./ProposalExtras.tsx";
 
 const APPROVAL_SUBJECT_LABELS: Readonly<Record<string, string>> = {
   executor_outbound: "外发操作",
@@ -63,7 +66,7 @@ function countChangedUnits(base: string, next: string): number {
 }
 
 
-export type RiskFilter = "all" | "medium" | "low";
+export type RiskFilter = "all" | "high" | "medium" | "low";
 
 export function DecisionList(props: {
   items: readonly QueueItem[];
@@ -92,10 +95,10 @@ export function DecisionList(props: {
     <aside className="ev-panel ev-queue" aria-label="待处理队列">
       <div className="ev-row ev-queue-top">
         <div className="ev-filters" role="group" aria-label="风险过滤">
-          {(["all", "medium", "low"] as const).map(filter => (
+          {(["all", "high", "medium", "low"] as const).map(filter => (
             <button type="button" key={filter} disabled={props.disabled}
               aria-pressed={props.riskFilter === filter} onClick={() => props.setRiskFilter(filter)}>
-              {filter === "all" ? "全部" : filter === "medium" ? "中风险" : "低风险"}
+              {filter === "all" ? "全部" : filter === "high" ? "高风险" : filter === "medium" ? "中风险" : "低风险"}
             </button>
           ))}
         </div>
@@ -159,25 +162,27 @@ export function Approval(props: {
   return (
     <article className="ev-panel ev-paper">
       <div className="ev-sheet">
-        <div className="ev-row">
-          <Badge tone="danger"><Glyph name="approval" />高风险 · 需人工确认</Badge>
+        <div className="ev-sheet-body">
+          <div className="ev-row">
+            <Badge tone="danger"><Glyph name="approval" />高风险 · 需人工确认</Badge>
+          </div>
+          <h2>{a.headline}</h2>
+          <p className="ev-body">{a.note}</p>
+          <dl className="ev-facts">
+            <div><dt>请求方</dt><dd>{requesterLabel(a.requestedBy)}</dd></div>
+            <div><dt>请求时间</dt><dd>{formatIso(a.requestedAt, "datetime")}</dd></div>
+            <div><dt>操作类型</dt><dd>{approvalSubjectLabel(a.subjectKind)}</dd></div>
+          </dl>
+          <div className="ev-warning" data-risk="high" role="alert">
+            <Glyph name="approval" />
+            <span>高风险操作需人工逐条确认，AI 无法代为批准。</span>
+          </div>
+          <details className="ev-expand">
+            <summary><Glyph name="caret" size={13} />技术详情</summary>
+            <p>审批编号 {a.approvalId}</p>
+            <p>对象编号 {a.subjectId}</p>
+          </details>
         </div>
-        <h2>{a.headline}</h2>
-        <p className="ev-body">{a.note}</p>
-        <dl className="ev-facts">
-          <div><dt>请求方</dt><dd>{requesterLabel(a.requestedBy)}</dd></div>
-          <div><dt>请求时间</dt><dd>{formatIso(a.requestedAt, "datetime")}</dd></div>
-          <div><dt>操作类型</dt><dd>{approvalSubjectLabel(a.subjectKind)}</dd></div>
-        </dl>
-        <div className="ev-warning" data-risk="high" role="alert">
-          <Glyph name="approval" />
-          <span>高风险操作需人工逐条确认，AI 无法代为批准。</span>
-        </div>
-        <details className="ev-expand">
-          <summary><Glyph name="caret" size={13} />技术详情</summary>
-          <p>审批编号 {a.approvalId}</p>
-          <p>对象编号 {a.subjectId}</p>
-        </details>
       </div>
       <div className="ev-verdict">
         <button className="sf-btn sf-btn-danger" type="button" disabled={props.busy}
@@ -192,6 +197,9 @@ export function Approval(props: {
 export function Proposal(props: {
   proposal: DecisionProposalDto;
   locked: boolean;
+  /** 「暂缓与核对中」桶里的提案：只提供真实恢复预检，不显示采纳/拒绝。 */
+  readonly brewing?: boolean;
+  readonly onPreflight?: () => void;
   onInspect: () => void;
   onAdopt: () => void;
   onDelegate: () => void;
@@ -207,7 +215,7 @@ export function Proposal(props: {
   setEditTitle: (text: string) => void;
   setEditBody: (text: string) => void;
 }): ReactNode {
-  const { proposal: p, editing, locked, editTitle, editBody } = props;
+  const { proposal: p, editing, locked, editTitle, editBody, brewing = false } = props;
   const { proposedTitle, proposedBody } = p.storyCard;
   const delegation = p.aiDelegation;
   const pending = delegation?.status === "pending";
@@ -218,90 +226,113 @@ export function Proposal(props: {
   return (
     <article className="ev-panel ev-paper">
       <div className="ev-sheet">
-        <div className="ev-row ev-byline">
-          <span className="ev-item-kind"><Glyph name={p.kind} />{MEMORY_KIND_LONG_ZH[p.kind] ?? p.kind}</span>
-          <span>{labelScopeShort(p.scopeId)}</span>
-          <time dateTime={p.proposedAt}>{formatIso(p.proposedAt, "minute")}</time>
-          {p.editCount > 0 && <Badge>已修订 {p.editCount} 次</Badge>}
-          <button type="button" className="sf-btn sf-btn-ghost sf-btn-sm ev-end" onClick={props.onInspect}>
-            <Glyph name="source" />查看来源 <kbd>O</kbd>
-          </button>
-        </div>
-        {failed && (
-          <div className="ev-warning" role="alert">
-            <Glyph name="approval" />
-            <span>AI 判断失败{delegation.error ? `（${delegation.error}）` : ""}。你可以重新授权，或自行采纳、拒绝。</span>
+        <div className="ev-sheet-body">
+          <div className="ev-row ev-byline">
+            <span className="ev-item-kind"><Glyph name={p.kind} />{MEMORY_KIND_LONG_ZH[p.kind] ?? p.kind}</span>
+            <span>{labelScopeShort(p.scopeId)}</span>
+            <time dateTime={p.proposedAt}>{formatIso(p.proposedAt, "minute")}</time>
+            {p.editCount > 0 && <Badge>已修订 {p.editCount} 次</Badge>}
+            <button type="button" className="sf-btn sf-btn-ghost sf-btn-sm ev-end" onClick={props.onInspect}>
+              <Glyph name="source" />查看来源 <kbd>O</kbd>
+            </button>
           </div>
-        )}
-        {pending && (
-          <div className="ev-judging ev-row" role="status">
-            <Glyph name="signals" />AI 判断中… 完成后会自动采纳或拒绝。
-            <code>授权号 {delegation.authorizationId}</code>
-          </div>
-        )}
-        {editing ? (
-          <div className="ev-stack ev-edit">
-            <label htmlFor="evo-edit-title">修订标题</label>
-            <input id="evo-edit-title" className="sf-input" value={editTitle} disabled={locked} autoFocus
-              onChange={event => props.setEditTitle(event.target.value)} />
-            <label className="ev-row" htmlFor="evo-edit-body">修订正文
-              <span className="ev-end ev-muted">共改动 {changed} 个字符</span>
-            </label>
-            <textarea id="evo-edit-body" className="sf-textarea" rows={7} value={editBody} disabled={locked}
-              onChange={event => props.setEditBody(event.target.value)} />
-            <details className="ev-expand">
-              <summary><Glyph name="caret" size={14} />对照原稿</summary>
-              <strong>{proposedTitle}</strong>
+          {failed && (
+            <div className="ev-warning" role="alert">
+              <Glyph name="approval" />
+              <span>AI 判断失败{delegation.error ? `（${delegation.error}）` : ""}。你可以重新授权，或自行采纳、拒绝。</span>
+            </div>
+          )}
+          {pending && (
+            <div className="ev-judging ev-row" role="status">
+              <Glyph name="signals" />AI 判断中… 完成后会自动采纳或拒绝。
+              <code>授权号 {delegation.authorizationId}</code>
+            </div>
+          )}
+          {editing ? (
+            <div className="ev-stack ev-edit">
+              <label htmlFor="evo-edit-title">修订标题</label>
+              <input id="evo-edit-title" className="sf-input" value={editTitle} disabled={locked} autoFocus
+                onChange={event => props.setEditTitle(event.target.value)} />
+              <label className="ev-row" htmlFor="evo-edit-body">修订正文
+                <span className="ev-end ev-muted">共改动 {changed} 个字符</span>
+              </label>
+              <textarea id="evo-edit-body" className="sf-textarea" rows={7} value={editBody} disabled={locked}
+                onChange={event => props.setEditBody(event.target.value)} />
+              <details className="ev-expand">
+                <summary><Glyph name="caret" size={14} />对照原稿</summary>
+                <strong>{proposedTitle}</strong>
+                <p className="ev-body">{proposedBody}</p>
+              </details>
+            </div>
+          ) : (
+            <>
+              <h2 data-testid="sf-growth-title">{proposedTitle}</h2>
               <p className="ev-body">{proposedBody}</p>
+            </>
+          )}
+          <ProposalCompare proposal={p} />
+          {!pending && !brewing && (
+            <details className="ev-expand ev-admission" open>
+              <summary>
+                <Glyph name="caret" size={14} />
+                <strong>录入说明</strong>
+                <span>{props.admissionNote.trim() ? "已填写" : "选填"}</span>
+              </summary>
+              <label className="ev-stack" htmlFor="evo-admission-note">
+                <textarea id="evo-admission-note" className="sf-textarea" aria-label="录入说明（选填）"
+                  rows={2} disabled={locked} value={props.admissionNote}
+                  placeholder="补充适用背景、边界或用途" onChange={event => props.setAdmissionNote(event.target.value)} />
+              </label>
             </details>
-          </div>
-        ) : (
-          <>
-            <h2>{proposedTitle}</h2>
-            <p className="ev-body">{proposedBody}</p>
-          </>
-        )}
-        {!pending && (
-          <details className="ev-expand ev-admission" open>
-            <summary>
-              <Glyph name="caret" size={14} />
-              <strong>录入说明</strong>
-              <span>{props.admissionNote.trim() ? "已填写" : "选填"}</span>
-            </summary>
-            <label className="ev-stack" htmlFor="evo-admission-note">
-              <textarea id="evo-admission-note" className="sf-textarea" aria-label="录入说明（选填）"
-                rows={2} disabled={locked} value={props.admissionNote}
-                placeholder="补充适用背景、边界或用途" onChange={event => props.setAdmissionNote(event.target.value)} />
-            </label>
-          </details>
-        )}
-        <Evidence proposal={p} />
+          )}
+          <Evidence proposal={p} />
+          {!brewing && (
+            <LinkedFunctionToolkit
+              functionId={linkedFunctionIdOf(p)}
+              isActive={!locked && !pending}
+            />
+          )}
+        </div>
       </div>
       <div className="ev-verdict ev-proposal-actions">
+        {brewing ? (
+          <button
+            data-testid="sf-growth-restore-preflight"
+            type="button"
+            className="sf-btn sf-btn-primary"
+            disabled={locked}
+            onClick={props.onPreflight}
+          >
+            <Glyph name="refresh" />恢复预检
+          </button>
+        ) : (
+          <>
         {!editing && (
           <>
-            <button className="sf-btn sf-btn-ghost ev-reject" type="button" disabled={locked} onClick={props.onReject}>
+            <button data-sf-cap="evo.reject" data-testid="sf-growth-reject" className="sf-btn sf-btn-ghost ev-reject" type="button" disabled={locked} onClick={props.onReject}>
               <Glyph name="cross" />拒绝 <kbd>R</kbd>
             </button>
-            <button className="sf-btn sf-btn-ghost" type="button" disabled={locked} onClick={props.onSnooze}>
+            <button data-sf-cap="evo.snooze" data-testid="sf-growth-snooze" className="sf-btn sf-btn-ghost" type="button" disabled={locked} onClick={props.onSnooze}>
               <Glyph name="snooze" />暂缓 <kbd>S</kbd>
             </button>
           </>
         )}
-        <button type="button" className="sf-btn ev-end" disabled={locked}
+        <button data-sf-cap="evo.edit_adopt" type="button" className="sf-btn ev-end" disabled={locked}
           onClick={editing ? props.onDiscard : props.onEdit}>
           {editing ? <>放弃修改 <kbd>Esc</kbd></> : <><Glyph name="edit" />修订 <kbd>E</kbd></>}
         </button>
         {!editing && (
-          <button type="button" className="sf-btn sf-btn-soft" disabled={locked} aria-haspopup="dialog"
+          <button data-sf-cap="evo.delegate" type="button" className="sf-btn sf-btn-soft" disabled={locked} aria-haspopup="dialog"
             onClick={props.onDelegate}>
             <Glyph name="signals" />{pending ? "AI 判断中…" : failed ? "重新授权 AI 判断" : "授权 AI 判断"}
           </button>
         )}
-        <button type="button" className="sf-btn sf-btn-primary" title="采纳（Ctrl 或 ⌘ + Enter）"
+        <button data-sf-cap="evo.adopt" data-testid="sf-growth-adopt" type="button" className="sf-btn sf-btn-primary" title="采纳（Ctrl 或 ⌘ + Enter）"
           disabled={locked || (editing && (!editBody.trim() || !editTitle.trim()))} onClick={props.onAdopt}>
           <Glyph name="check" />{editing ? "保存并采纳" : "采纳"} <kbd>Ctrl ↵</kbd>
         </button>
+          </>
+        )}
       </div>
     </article>
   );
@@ -317,7 +348,8 @@ export function DelegateForm(props: {
   onCancel: () => void;
 }): ReactNode {
   return (
-    <SfGlassModal open title="授权 AI 判断" width={520}
+    <SfDialog layoutKind="confirm" open title="授权 AI 判断" width={520}
+      panelStyle={EVOLUTION_SF_BRIDGE_VARS}
       onClose={() => { if (!props.busy) props.onCancel(); }}
       footer={
         <div className="ev-row">
@@ -339,7 +371,7 @@ export function DelegateForm(props: {
         {props.hasNote && <p>补充说明不会提交给 AI。</p>}
         {props.error}
       </div>
-    </SfGlassModal>
+    </SfDialog>
   );
 }
 
@@ -353,7 +385,8 @@ export function RejectForm(props: {
   error: ReactNode;
 }): ReactNode {
   return (
-    <SfGlassModal open title="拒绝提案" width={520} subtitle="原因会用于调整同类提醒。"
+    <SfDialog layoutKind="confirm" open title="拒绝提案" width={520} description="原因会用于调整同类提醒。"
+      panelStyle={EVOLUTION_SF_BRIDGE_VARS}
       onClose={() => { if (!props.busy) props.onCancel(); }}
       footer={
         <div className="ev-row">
@@ -381,6 +414,6 @@ export function RejectForm(props: {
           })} />
         {props.error}
       </div>
-    </SfGlassModal>
+    </SfDialog>
   );
 }

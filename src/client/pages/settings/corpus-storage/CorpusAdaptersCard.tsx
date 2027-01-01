@@ -17,6 +17,7 @@ import {
   labelCorpusChannelKind,
 } from "../../../i18n-labels.ts";
 import { formatIso } from "../../../utils/format.ts";
+import { SfButton } from "../../../components/ui/SfButton.tsx";
 
 export interface CorpusAdaptersCardProps {
   readonly corpusInfo: CorpusStorageOverviewDto | null;
@@ -84,22 +85,22 @@ export function CorpusAdaptersCard(props: CorpusAdaptersCardProps): ReactNode {
   };
 
   return (
-    <div className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+    <div data-sf-cap="corpus.sources" data-setting-anchor="storage-adapters" className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
         <div>
-          <strong style={{ fontSize: 15 }}>语料采集与同步</strong>
-          <div style={{ fontSize: 13, color: "var(--sf-ink-3)", marginTop: 2 }}>
+          <strong style={{ fontSize: "var(--sf-font-body, 15px)" }}>语料采集与同步</strong>
+          <div style={{ fontSize: "var(--sf-font-body, 15px)", color: "var(--sf-ink-2)", marginTop: 4 }}>
             自动采集各工具的历史与实时对话记录。
           </div>
         </div>
-        <button
+        <SfButton variant="primary"
           type="button"
-          className="sf-btn sf-btn-primary"
+
           disabled={busyKey === "backfill:all" || corpusInfo?.backfill.running === true}
           onClick={() => void triggerFullBackfill()}
         >
           <BusyLabel busy={busyKey === "backfill:all" || corpusInfo?.backfill.running} pending="同步中…">立即同步</BusyLabel>
-        </button>
+        </SfButton>
       </div>
 
       {corpusInfo && (
@@ -112,7 +113,7 @@ export function CorpusAdaptersCard(props: CorpusAdaptersCardProps): ReactNode {
       )}
 
       {!corpusInfo || corpusInfo.adapters.length === 0 ? (
-        <div style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
+        <div style={{ fontSize: "var(--sf-font-body, 15px)", color: "var(--sf-ink-2)" }}>
           未检测到可用的采集来源。
         </div>
       ) : (
@@ -124,18 +125,18 @@ export function CorpusAdaptersCard(props: CorpusAdaptersCardProps): ReactNode {
               <div
                 key={a.adapterId}
                 style={{
-                  padding: "10px 12px",
-                  borderRadius: 9,
+                  padding: 12,
+                  borderRadius: 8,
                   background: "var(--sf-surface-subtle)",
                   border: "1px solid var(--sf-border)",
                   display: "flex",
                   flexDirection: "column",
-                  gap: 6,
+                  gap: 8,
                 }}
               >
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                  <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                    <strong style={{ fontSize: 13 }}>{labelCorpusAdapter(a.adapterId)}</strong>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                    <strong style={{ fontSize: "var(--sf-font-body, 15px)" }}>{labelCorpusAdapter(a.adapterId)}</strong>
                     <Badge tone="neutral">{labelCorpusChannelKind(a.channelKind)}</Badge>
                     <Badge tone={a.enabled ? st.tone : "neutral"}>
                       {a.enabled ? st.label : "已停用"}
@@ -144,20 +145,18 @@ export function CorpusAdaptersCard(props: CorpusAdaptersCardProps): ReactNode {
                       <Badge tone="warn">不完整 {a.degradedCount} 条</Badge>
                     )}
                   </div>
-                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                    <button
+                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                    <SfButton size="sm"
                       type="button"
-                      className="sf-btn"
-                      style={{ fontSize: 13, padding: "3px 8px" }}
+
                       disabled={busyKey === `backfill:${a.adapterId}` || corpusInfo.backfill.running}
                       onClick={() => void triggerFullBackfill([a.adapterId])}
                     >
                       单独同步
-                    </button>
-                    <button
+                    </SfButton>
+                    <SfButton size="sm"
                       type="button"
-                      className="sf-btn"
-                      style={{ fontSize: 13, padding: "3px 8px" }}
+
                       onClick={() => {
                         if (isEditingPath) {
                           setEditingAdapterId(null);
@@ -168,37 +167,36 @@ export function CorpusAdaptersCard(props: CorpusAdaptersCardProps): ReactNode {
                       }}
                     >
                       {isEditingPath ? "收起路径配置" : "自定义路径"}
-                    </button>
-                    <button
-                      type="button"
-                      className={`sf-btn ${a.enabled ? "" : "sf-btn-primary"}`}
-                      style={{ fontSize: 13, padding: "3px 8px" }}
+                    </SfButton>
+                    <SfButton
+                      size="sm"
+                      aria-pressed={a.enabled}
                       disabled={busyKey === `adapter:toggle:${a.adapterId}`}
                       onClick={() => void toggleAdapterEnabled(a.adapterId, !a.enabled)}
                     >
                       {a.enabled ? "停用" : "启用"}
-                    </button>
+                    </SfButton>
                   </div>
                 </div>
 
-                <div className="sf-num" style={{ display: "flex", gap: 12, flexWrap: "wrap", fontSize: 13, color: "var(--sf-ink-2)" }}>
+                <div className="sf-num" style={{ display: "flex", gap: 12, flexWrap: "wrap", fontSize: "var(--sf-font-body, 15px)", color: "var(--sf-ink-2)" }}>
                   <span>会话：{a.sessionsTracked}</span>
                   <span>已收录：{a.segmentsIngested} 条</span>
                   <span>最近同步：{formatIso(a.lastSyncAt, "datetime", "尚未同步")}</span>
                 </div>
 
-                <div className="sf-mono" style={{ fontSize: 13, color: "var(--sf-ink-3)", wordBreak: "break-all" }}>
+                <div className="sf-mono" style={{ fontSize: "var(--sf-font-body, 15px)", color: "var(--sf-ink-2)", wordBreak: "break-all" }}>
                   日志目录：{a.detectedPaths.length > 0 ? a.detectedPaths.join("；") : "未找到默认日志目录"}
                 </div>
 
                 {a.lastError && (
-                  <div style={{ fontSize: 13, color: "var(--sf-danger)" }}>
+                  <div style={{ fontSize: "var(--sf-font-body, 15px)", color: "var(--sf-danger)" }}>
                     最近错误：{a.lastError}
                   </div>
                 )}
 
                 {isEditingPath && (
-                  <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 2 }}>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 4 }}>
                     <textarea
                       className="sf-textarea"
                       rows={2}
@@ -206,18 +204,18 @@ export function CorpusAdaptersCard(props: CorpusAdaptersCardProps): ReactNode {
                       onChange={(e) => setAdapterCustomPathsText(e.target.value)}
                       placeholder="多个目录可每行一个，留空自动查找"
                     />
-                    <div style={{ display: "flex", justifyContent: "flex-end", gap: 6 }}>
-                      <button type="button" className="sf-btn" onClick={() => setEditingAdapterId(null)}>
+                    <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+                      <SfButton type="button"  onClick={() => setEditingAdapterId(null)}>
                         取消
-                      </button>
-                      <button
+                      </SfButton>
+                      <SfButton variant="primary"
                         type="button"
-                        className="sf-btn sf-btn-primary"
+
                         disabled={busyKey === `adapter:paths:${a.adapterId}`}
                         onClick={() => void saveAdapterCustomPaths(a.adapterId)}
                       >
                         <BusyLabel busy={busyKey === `adapter:paths:${a.adapterId}`} pending="保存中…">保存</BusyLabel>
-                      </button>
+                      </SfButton>
                     </div>
                   </div>
                 )}

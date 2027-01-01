@@ -5,11 +5,16 @@
  * registration, discovery, grants or execution.
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
+import * as http from "node:http";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CompanionCapabilityRegistryStore } from "../src/storage/companion-capability-registry-store.ts";
 import { CompanionCapabilityInvocationStore } from "../src/storage/companion-capability-invocation-store.ts";
+import { CompanionCapabilityGrantStore } from "../src/storage/companion-capability-grant-store.ts";
+import { CompanionCapabilityGrantRequestStore } from "../src/storage/companion-capability-grant-request-store.ts";
+import { CompanionCapabilityGrantRequestService } from "../src/app/companion-capability-grant-request-service.ts";
+import { ApprovalTicketStore, CapabilityExecutionPump } from "../src/storage/approval-ticket-store.ts";
 import {
   CompanionToolCapabilitiesService,
   companionCapabilityErrorMessage,
@@ -79,6 +84,7 @@ function panelFor(
   service: CompanionToolCapabilitiesService | undefined,
   allowLocal = false,
   gateway?: CompanionCapabilityGateway,
+  grantRequestService?: CompanionCapabilityGrantRequestService,
 ): PanelRequestHandler {
   return createPanelRequestHandler({
     prefix: DEFAULT_PANEL_API_PREFIX,
@@ -86,6 +92,7 @@ function panelFor(
     outbox: {} as never,
     ...(service ? { companionToolCapabilitiesService: service } : {}),
     ...(gateway ? { companionCapabilityGateway: gateway } : {}),
+    ...(grantRequestService ? { companionCapabilityGrantRequestService: grantRequestService } : {}),
     allowUnauthenticatedLocalOwner: allowLocal,
   } as never);
 }
@@ -158,6 +165,40 @@ async function invokePanel(
   return result;
 }
 
+/**
+ * R1: owner-decision routes read the WeakMap human-gate brand which only a genuine Node HTTP
+ * exchange can obtain. Drive the real panel handler through a throwaway node:http loopback
+ * server (127.0.0.1:0) so the route context is built from real IncomingMessage/ServerResponse.
+ */
+async function invokePanelLoopback(
+  handler: PanelRequestHandler,
+  peer: WebServerPeerLike | undefined,
+  method: string,
+  url: string,
+  body?: unknown,
+): Promise<PanelResponse> {
+  const server = http.createServer((req, res) => {
+    void Promise.resolve(handler(req, res, peer)).catch(() => { try { res.writeHead(500); res.end("{}"); } catch { /* ignore */ } });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const addr = server.address();
+  const port = addr && typeof addr === "object" ? addr.port : 0;
+  try {
+    const response = await fetch(`http://127.0.0.1:${port}${url}`, {
+      method,
+      ...(body !== undefined ? { headers: { "content-type": "application/json" }, body: JSON.stringify(body) } : {}),
+    });
+    const text = await response.text();
+    let parsed: any = null;
+    try { parsed = JSON.parse(text); } catch { parsed = null; }
+    const headers: Record<string, string> = {};
+    response.headers.forEach((v, k) => { headers[k.toLowerCase()] = v; });
+    return { status: response.status, headers, body: parsed, text };
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+}
+
 function api(
   f: Fixture,
   method: string,
@@ -218,6 +259,9 @@ interface InvokeFixture extends Fixture {
   readonly invocations: CompanionCapabilityInvocationStore;
   readonly gateway: CompanionCapabilityGateway;
   readonly readHandler: ReturnType<typeof vi.fn>;
+  readonly requestService: CompanionCapabilityGrantRequestService;
+  readonly ticketStore: ApprovalTicketStore;
+  readonly pump: CapabilityExecutionPump;
 }
 
 /** Real built-in manifest + owner auth + host Gateway wired into the real panel handler. */
@@ -242,10 +286,30 @@ function openInvokeFixture(
     monotonicNowMs: clock.nowMs,
   });
   const service = new CompanionToolCapabilitiesService(store);
+  const grants = new CompanionCapabilityGrantStore(db, { ownerId: OWNER, now: clock.now });
+  const requestStore = new CompanionCapabilityGrantRequestStore(db, {
+    ownerId: OWNER, now: clock.now, newId: (() => { let seq = 0; return () => `crq_or_${String(++seq).padStart(4, "0")}`; })(),
+  });
+  const ticketStore = new ApprovalTicketStore(db, { now: clock.now });
+  const requestService = new CompanionCapabilityGrantRequestService({
+    requestStore, grantStore: grants, registryStore: store, gateway,
+    approvalTicketStore: ticketStore, now: clock.now,
+  });
+  const pump = new CapabilityExecutionPump({
+    store: ticketStore,
+    now: clock.now,
+    handlerExecutor: async (args, ctx) => {
+      const r = await gateway.executeTicketAuthorized(ctx.capabilityId, { scope: ctx.scope ?? "", args });
+      if (!r.ok) throw Object.assign(new Error(r.code), { code: r.code });
+      if (r.data.outcome !== "executed") throw Object.assign(new Error("CAPABILITY_UNSUPPORTED"), { code: "CAPABILITY_UNSUPPORTED" });
+      return r.data.output;
+    },
+  });
   return {
     db, clock, store, service,
-    handler: panelFor(service, false, gateway),
+    handler: panelFor(service, false, gateway, requestService),
     builtin: registered.data, invocations, gateway, readHandler,
+    requestService, ticketStore, pump,
   };
 }
 
@@ -721,33 +785,54 @@ function invokeBody(f: InvokeFixture, overrides: Record<string, unknown> = {}): 
   return { capabilityId: f.builtin.id, scope: "global:read", confirm: true, ...overrides };
 }
 
+/** Create a pending approval ticket through the real service (the new legal owner-confirm entry). */
+function submitTicket(f: InvokeFixture, callId: string): string {
+  const submitted = f.requestService.submit({
+    capabilityId: f.builtin.id, scope: "global:read", callId,
+    agentId: "agent-owner-routes", sessionId: "sess-owner-routes",
+  });
+  if (!submitted.ok) throw new Error(`ticket submit failed: ${submitted.code}`);
+  return submitted.data.requestId;
+}
+
+async function allowTicketViaOwnerRoute(f: InvokeFixture, requestId: string): Promise<PanelResponse> {
+  return invokePanelLoopback(f.handler, OWNER_PEER, "POST", `${P}/owner/requests/${requestId}/allow`, { confirm: true });
+}
+
 describe("POST /companion/tool-capabilities/owner/invoke-readonly — explicit owner-confirmed read-only execution", () => {
-  it("I01: allowAuto=false executes the builtin once; safe DTO, no-store/nosniff and OWNER_CONFIRMED audit; allowAuto=true does not change it", async () => {
+  it("I01: O3 — allowAuto=false 的 invoke-readonly 直批被拒（400 CAPABILITY_UNSUPPORTED）；合法 ticket 授权通道执行一次（OWNER_GRANT 审计）；allowAuto=true auto_allowed 仍走 owner_confirmed 通道", async () => {
     const f = openInvokeFixture("i01");
     enableRead(f);
-    const res = await api(f, "POST", "/owner/invoke-readonly", invokeBody(f));
-    expect(res.status).toBe(200);
-    expect(res.body.ok).toBe(true);
-    expect(res.body.data).toMatchObject({
-      outcome: "executed",
-      executedVia: "owner_confirmed",
-      output: { service: "superfish", companion: "online", readOnly: true },
+    // O3 negative lock: the old boolean ownerConfirmed:true direct route is refused for an
+    // owner_confirm decision, writes a denied UNSUPPORTED_CAPABILITY audit row, zero handler.
+    const blocked = await api(f, "POST", "/owner/invoke-readonly", invokeBody(f));
+    expect(blocked.status).toBe(400);
+    expect(blocked.body.ok).toBe(false);
+    expect(blocked.body.error).toEqual({
+      code: "CAPABILITY_UNSUPPORTED",
+      message: companionCapabilityErrorMessage("CAPABILITY_UNSUPPORTED"),
     });
-    expect(typeof res.body.data.auditId).toBe("string");
-    expect(typeof res.body.data.durationMs).toBe("number");
-    expect(res.body.data.output).not.toHaveProperty("token");
-    expect(res.text).not.toMatch(/ownerId|owner_id|"owner"|global:read|token|secret/i);
-    okHeaders(res);
-    expect(f.readHandler).toHaveBeenCalledTimes(1);
-    const firstRows = invocationRows(f);
-    expect(firstRows.map((r) => `${String(r.outcome)}:${String(r.reason_code)}`)).toEqual([
-      "started:OWNER_CONFIRMED", "executed:OWNER_CONFIRMED",
+    okHeaders(blocked);
+    expect(f.readHandler).not.toHaveBeenCalled();
+    expect(invocationRows(f).map((r) => `${String(r.outcome)}:${String(r.reason_code)}`)).toEqual([
+      "denied:UNSUPPORTED_CAPABILITY",
     ]);
-    expect(firstRows[0]!.config_version).toBe(1);
-    expect(firstRows[1]!.id).toBe(res.body.data.auditId);
-    expect(firstRows[1]!.attempt_id).toBe(firstRows[0]!.attempt_id);
 
-    // allowAuto=true does not change the owner-confirmed channel: same marker and channel.
+    // 新合法授权路径：submit 建待批票据 → 真 loopback HTTP 的 owner allow 路由核销 → 泵 executeTicketAuthorized。
+    const ticketId = submitTicket(f, "call-i01-ticket");
+    const allowed = await allowTicketViaOwnerRoute(f, ticketId);
+    expect(allowed.status).toBe(200);
+    expect(allowed.body.ok).toBe(true);
+    await f.pump.runOnce();
+    expect(f.readHandler).toHaveBeenCalledTimes(1);
+    const ticketRows = invocationRows(f).slice(1);
+    expect(ticketRows.map((r) => `${String(r.outcome)}:${String(r.reason_code)}`)).toEqual([
+      "started:OWNER_GRANT", "executed:OWNER_GRANT",
+    ]);
+    expect(ticketRows[1]!.attempt_id).toBe(ticketRows[0]!.attempt_id);
+
+    // allowAuto=true → decision.outcome === auto_allowed → the owner_confirmed boolean channel
+    // is still allowed (its only remaining legal decision class after O3).
     enableRead(f, { allowAuto: true });
     const second = await api(f, "POST", "/owner/invoke-readonly", invokeBody(f));
     expect(second.status).toBe(200);
@@ -755,7 +840,8 @@ describe("POST /companion/tool-capabilities/owner/invoke-readonly — explicit o
     okHeaders(second);
     expect(f.readHandler).toHaveBeenCalledTimes(2);
     expect(invocationRows(f).map((r) => `${String(r.outcome)}:${String(r.reason_code)}`)).toEqual([
-      "started:OWNER_CONFIRMED", "executed:OWNER_CONFIRMED",
+      "denied:UNSUPPORTED_CAPABILITY",
+      "started:OWNER_GRANT", "executed:OWNER_GRANT",
       "started:OWNER_CONFIRMED", "executed:OWNER_CONFIRMED",
     ]);
   });
@@ -881,24 +967,29 @@ describe("POST /companion/tool-capabilities/owner/invoke-readonly — explicit o
     ]);
   });
 
-  it("I06: budget max 1 / 60s — first call 200, second 429 CAPABILITY_BUDGET_EXCEEDED with zero extra handler call", async () => {
+  it("I06: O3 直批被拒；ticket 授权通道 budget max 1 / 60s — 首次执行一次，第二次 CAPABILITY_BUDGET_EXCEEDED with zero extra handler call", async () => {
     const f = openInvokeFixture("i06");
     enableRead(f, { budget: { maxCallsPerWindow: 1, windowSeconds: 60 } });
-    const first = await api(f, "POST", "/owner/invoke-readonly", invokeBody(f));
-    expect(first.status).toBe(200);
-    okHeaders(first);
-    const second = await api(f, "POST", "/owner/invoke-readonly", invokeBody(f));
-    expect(second.status).toBe(429);
-    expect(second.body.error).toEqual({
-      code: "CAPABILITY_BUDGET_EXCEEDED",
-      message: companionCapabilityErrorMessage("CAPABILITY_BUDGET_EXCEEDED"),
-    });
-    expect(second.text).not.toContain('"output"');
-    okHeaders(second);
+    const firstId = submitTicket(f, "call-i06-1");
+    const firstAllowed = await allowTicketViaOwnerRoute(f, firstId);
+    expect(firstAllowed.status).toBe(200);
+    expect(firstAllowed.body.ok).toBe(true);
+    await f.pump.runOnce();
+    expect(f.readHandler).toHaveBeenCalledTimes(1);
+
+    const secondId = submitTicket(f, "call-i06-2");
+    const secondAllowed = await allowTicketViaOwnerRoute(f, secondId);
+    expect(secondAllowed.status).toBe(200);
+    await f.pump.runOnce();
     expect(f.readHandler).toHaveBeenCalledTimes(1);
     expect(invocationRows(f).map((r) => `${String(r.outcome)}:${String(r.reason_code)}`)).toEqual([
-      "started:OWNER_CONFIRMED", "executed:OWNER_CONFIRMED", "budget_exceeded:BUDGET_EXCEEDED",
+      "started:OWNER_GRANT", "executed:OWNER_GRANT", "budget_exceeded:BUDGET_EXCEEDED",
     ]);
+
+    const blocked = await api(f, "POST", "/owner/invoke-readonly", invokeBody(f));
+    expect(blocked.status).toBe(400);
+    expect(blocked.body.error.code).toBe("CAPABILITY_UNSUPPORTED");
+    expect(f.readHandler).toHaveBeenCalledTimes(1);
   });
 
   it("I07: write / egress / execute capabilities are refused with a fixed 400 and zero handler even with owner config and a handler", async () => {
@@ -989,11 +1080,23 @@ describe("POST /companion/tool-capabilities/owner/invoke-readonly — explicit o
     });
   });
 
-  it("I09: handler exception -> fixed 500 with no raw error text/output; audit started(OWNER_CONFIRMED)+error(HANDLER_ERROR)", async () => {
+  it("I09: handler exception — ticket 授权通道 started(OWNER_GRANT)+error(HANDLER_ERROR)；auto_allowed 的 owner_confirmed 通道仍固定 500 不泄漏原始异常", async () => {
     const f = openInvokeFixture("i09", () => {
       throw new Error("RAW_HANDLER_ERROR sk-secret123 Bearer abcdefghijkl");
     });
     enableRead(f);
+    const ticketId = submitTicket(f, "call-i09-ticket");
+    const allowed = await allowTicketViaOwnerRoute(f, ticketId);
+    expect(allowed.status).toBe(200);
+    expect(allowed.body.ok).toBe(true);
+    await f.pump.runOnce();
+    expect(f.readHandler).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(allowed.body)).not.toMatch(/RAW_HANDLER_ERROR|sk-secret123|Bearer|abcdefghijkl/);
+    expect(invocationRows(f).map((r) => `${String(r.outcome)}:${String(r.reason_code)}`)).toEqual([
+      "started:OWNER_GRANT", "error:HANDLER_ERROR",
+    ]);
+
+    enableRead(f, { allowAuto: true });
     const res = await api(f, "POST", "/owner/invoke-readonly", invokeBody(f));
     expect(res.status).toBe(500);
     expect(res.body.data).toBeNull();
@@ -1003,9 +1106,9 @@ describe("POST /companion/tool-capabilities/owner/invoke-readonly — explicit o
     });
     expect(res.text).not.toMatch(/RAW_HANDLER_ERROR|sk-secret123|Bearer|abcdefghijkl|HANDLER_ERROR|"output"/i);
     okHeaders(res);
-    expect(f.readHandler).toHaveBeenCalledTimes(1);
+    expect(f.readHandler).toHaveBeenCalledTimes(2);
     expect(invocationRows(f).map((r) => `${String(r.outcome)}:${String(r.reason_code)}`)).toEqual([
-      "started:OWNER_CONFIRMED", "error:HANDLER_ERROR",
+      "started:OWNER_GRANT", "error:HANDLER_ERROR", "started:OWNER_CONFIRMED", "error:HANDLER_ERROR",
     ]);
   });
 

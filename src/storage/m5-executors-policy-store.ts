@@ -4,6 +4,7 @@
  * Layer 5/6 Outbound Approvals (`sf_approvals`), and 3-DB Online Hot Backup (`backupSqlite`).
  */
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import type {
   AiBudgetView,
@@ -25,6 +26,7 @@ import type {
 } from "../domain/executors-policy.ts";
 import { sha256Hex } from "../domain/hashing.ts";
 import { nextId, nowIso } from "../domain/ids.ts";
+import { canonicalJson } from "../domain/events-hashchain.ts";
 import { backupSqlite, inImmediateTx, openSqlite, type SqlDatabase } from "./sqlite-engine.ts";
 import { parseJsonSafe, sha256FileStream, strOrNull } from "./store-helpers.ts";
 import { atomicWriteFile } from "./versioned-file-store.ts";
@@ -35,11 +37,79 @@ export type {
   TieredBackupManifestView,
 };
 
+// ── P0-07 · Outbound approval one-time consumption & policy epoch helpers ─────
+
+export const OUTBOUND_APPROVAL_INVALID_OR_CONSUMED = "OUTBOUND_APPROVAL_INVALID_OR_CONSUMED" as const;
+/** Default validity window for an outbound approval bound to an action digest (15 minutes). */
+export const OUTBOUND_APPROVAL_TTL_MS = 15 * 60 * 1000;
+
+/** Thrown when a conditional outbound-approval consumption updates zero rows (invalid/expired/used). */
+export class OutboundApprovalConsumeError extends Error {
+  readonly code: typeof OUTBOUND_APPROVAL_INVALID_OR_CONSUMED = OUTBOUND_APPROVAL_INVALID_OR_CONSUMED;
+  constructor(message = "外发审批无效、已过期或已被消费") {
+    super(message);
+    this.name = "OutboundApprovalConsumeError";
+  }
+}
+
+export interface OutboundActionDigestInput {
+  readonly channel: string;
+  readonly target: string;
+  readonly contentSha256: string;
+  readonly attachmentsDigest: string;
+  readonly scheduledWindow: string;
+}
+
+/**
+ * Canonical action digest for an outbound channel approval:
+ *   sha256Hex(canonicalJson({ channel, target, contentSha256, attachmentsDigest, scheduledWindow }))
+ * canonicalJson is the repo-wide sorted-key compact JSON serializer (events-hashchain.ts).
+ * `target` is the logical recipient (channel:feishu default) — not a secret URL.
+ */
+export function computeOutboundActionDigest(input: OutboundActionDigestInput): string {
+  return sha256Hex(canonicalJson({
+    channel: String(input.channel ?? "").trim().toLowerCase(),
+    target: String(input.target ?? "").trim(),
+    contentSha256: String(input.contentSha256 ?? "").trim().toLowerCase(),
+    attachmentsDigest: String(input.attachmentsDigest ?? "").trim().toLowerCase(),
+    scheduledWindow: String(input.scheduledWindow ?? "").trim(),
+  }));
+}
+
+export interface ConsumeOutboundApprovalInput {
+  readonly approvalId: string;
+  readonly actionDigest: string;
+  readonly consumerRef: string;
+  /** Optional executor subject binding: when set the approval must belong to this executor id. */
+  readonly executorId?: string;
+  readonly nowIso?: string;
+}
+
+export interface ConsumeOutboundApprovalResult {
+  readonly approvalId: string;
+  readonly consumedAt: string;
+  readonly consumedByAction: string;
+}
+
+export interface PolicyRevocationCommandView {
+  readonly commandId: string;
+  readonly policyId: string;
+  readonly policyEpoch: number;
+  readonly commandKind: string;
+  readonly targetRef: string;
+  readonly payload: Record<string, unknown>;
+  readonly status: string;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
 export class M5ExecutorsPolicyStore {
   private readonly controlDb: SqlDatabase;
   private readonly memoryDb: SqlDatabase;
   private readonly corpusDb: SqlDatabase;
   private readonly dataDir: string;
+  private outboundSchemaReady = false;
+  private revocationSchemaReady = false;
 
   constructor(deps: {
     readonly controlDb: SqlDatabase;
@@ -51,6 +121,86 @@ export class M5ExecutorsPolicyStore {
     this.memoryDb = deps.memoryDb;
     this.corpusDb = deps.corpusDb;
     this.dataDir = deps.dataDir;
+  }
+
+  // ── P0-07 schema lazily mirrored from migration-handoff/wp3-egress/*.draft ──
+
+  private tableColumns(table: string): Set<string> {
+    return new Set(this.controlDb.prepare(`PRAGMA table_info(${table})`).all().map((r) => String(r.name)));
+  }
+
+  private tableExists(name: string): boolean {
+    return Boolean(this.controlDb.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").get(name));
+  }
+
+  /** Idempotent mirror of the additive sf_approvals columns (safe for pre-draft test DBs). */
+  private ensureOutboundApprovalSchema(): void {
+    if (this.outboundSchemaReady) return;
+    const cols = this.tableColumns("sf_approvals");
+    if (!cols.has("consumed_at")) this.controlDb.exec("ALTER TABLE sf_approvals ADD COLUMN consumed_at TEXT CHECK (consumed_at IS NULL OR length(consumed_at) > 0)");
+    if (!cols.has("consumed_by_action")) this.controlDb.exec("ALTER TABLE sf_approvals ADD COLUMN consumed_by_action TEXT CHECK (consumed_by_action IS NULL OR length(consumed_by_action) > 0)");
+    if (!cols.has("bound_action_digest")) this.controlDb.exec("ALTER TABLE sf_approvals ADD COLUMN bound_action_digest TEXT CHECK (bound_action_digest IS NULL OR (length(bound_action_digest) = 64 AND bound_action_digest NOT GLOB '*[^0-9a-f]*'))");
+    if (!cols.has("expires_at")) this.controlDb.exec("ALTER TABLE sf_approvals ADD COLUMN expires_at TEXT");
+    this.controlDb.exec(
+      "CREATE INDEX IF NOT EXISTS idx_sf_approvals_outbound_bound ON sf_approvals (bound_action_digest) WHERE bound_action_digest IS NOT NULL",
+    );
+    this.outboundSchemaReady = true;
+  }
+
+  /** Idempotent mirror of the revocation ledger + revocation_pending columns (draft applies later). */
+  private ensureRevocationSchema(): void {
+    if (this.revocationSchemaReady) return;
+    if (this.tableExists("sf_avatar_jobs") && !this.tableColumns("sf_avatar_jobs").has("revocation_pending")) {
+      this.controlDb.exec("ALTER TABLE sf_avatar_jobs ADD COLUMN revocation_pending INTEGER NOT NULL DEFAULT 0 CHECK (revocation_pending IN (0, 1))");
+    }
+    if (this.tableExists("sf_avatar_bridge_grants") && !this.tableColumns("sf_avatar_bridge_grants").has("revocation_pending")) {
+      this.controlDb.exec("ALTER TABLE sf_avatar_bridge_grants ADD COLUMN revocation_pending INTEGER NOT NULL DEFAULT 0 CHECK (revocation_pending IN (0, 1))");
+    }
+    if (this.tableExists("sf_avatar_bridge_requests") && !this.tableColumns("sf_avatar_bridge_requests").has("revocation_pending")) {
+      this.controlDb.exec("ALTER TABLE sf_avatar_bridge_requests ADD COLUMN revocation_pending INTEGER NOT NULL DEFAULT 0 CHECK (revocation_pending IN (0, 1))");
+    }
+    this.controlDb.exec(
+      `CREATE TABLE IF NOT EXISTS sf_policy_revocation_commands (
+        command_id    TEXT PRIMARY KEY,
+        policy_id     TEXT NOT NULL,
+        policy_epoch  INTEGER NOT NULL CHECK (typeof(policy_epoch) = 'integer' AND policy_epoch >= 1),
+        command_kind  TEXT NOT NULL CHECK (command_kind IN ('clear_policy_cache', 'cancel_remote_worker', 'recheck_claim')),
+        target_ref    TEXT NOT NULL DEFAULT '',
+        payload_json  TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(payload_json) AND json_type(payload_json) = 'object'),
+        status        TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'claimed', 'done', 'failed', 'cancelled')),
+        created_at    TEXT NOT NULL,
+        updated_at    TEXT NOT NULL
+      )`,
+    );
+    this.controlDb.exec(
+      "CREATE INDEX IF NOT EXISTS idx_policy_revocation_commands_status ON sf_policy_revocation_commands (status, policy_epoch, created_at)",
+    );
+    this.controlDb.exec(
+      "INSERT OR IGNORE INTO sf_meta (key, value, updated_at) VALUES ('policy_epoch', '0', '2026-01-01T00:00:00.000Z')",
+    );
+    this.revocationSchemaReady = true;
+  }
+
+  /** Global policy epoch (0 when the key was never seeded). */
+  getPolicyEpoch(): number {
+    try {
+      const row = this.controlDb.prepare("SELECT value FROM sf_meta WHERE key = 'policy_epoch'").get();
+      const value = Number(row?.value ?? 0);
+      return Number.isFinite(value) && value >= 0 ? Math.trunc(value) : 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  /** Must be called inside an open immediate transaction; returns the new epoch. */
+  private bumpPolicyEpochTx(now: string): number {
+    this.controlDb.prepare(
+      "INSERT OR IGNORE INTO sf_meta (key, value, updated_at) VALUES ('policy_epoch', '0', ?)",
+    ).run(now);
+    this.controlDb.prepare(
+      "UPDATE sf_meta SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT), updated_at = ? WHERE key = 'policy_epoch'",
+    ).run(now);
+    return this.getPolicyEpoch();
   }
 
   // ── External Executors (`sf_executors`) ───────────────────────────────────
@@ -203,37 +353,190 @@ export class M5ExecutorsPolicyStore {
   }): PolicyView {
     const policyId = nextId("policy");
     const now = nowIso();
+    return inImmediateTx(this.controlDb, () => {
+      this.controlDb
+        .prepare(
+          `INSERT INTO sf_policies
+           (policy_id, subject_kind, subject_id, capability, scope_kind, scope_id, effect,
+            constraints_json, granted_by, granted_at, expires_at, reason)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          policyId,
+          input.subjectKind,
+          input.subjectId.trim(),
+          input.capability.trim(),
+          input.scopeKind,
+          (input.scopeId ?? "*").trim() || "*",
+          input.effect,
+          JSON.stringify(input.constraints ?? {}),
+          input.grantedBy,
+          now,
+          input.expiresAt ?? null,
+          input.reason?.trim() ?? "",
+        );
+      // P0-07: any policy mutation advances the global policy epoch so in-process policy caches
+      // carrying an older epoch re-read the DB on the next evaluation.
+      this.bumpPolicyEpochTx(now);
+      return this.listPolicies().find((p) => p.policyId === policyId)!;
+    });
+  }
+
+  /** Insert one row in the persistent policy-revocation command ledger (same tx as revoke). */
+  private insertPolicyRevocationCommandTx(
+    policyId: string,
+    epoch: number,
+    kind: "clear_policy_cache" | "cancel_remote_worker" | "recheck_claim",
+    targetRef: string,
+    payload: Record<string, unknown>,
+    now: string,
+  ): void {
     this.controlDb
       .prepare(
-        `INSERT INTO sf_policies
-         (policy_id, subject_kind, subject_id, capability, scope_kind, scope_id, effect,
-          constraints_json, granted_by, granted_at, expires_at, reason)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO sf_policy_revocation_commands
+         (command_id, policy_id, policy_epoch, command_kind, target_ref, payload_json, status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
       )
-      .run(
-        policyId,
-        input.subjectKind,
-        input.subjectId.trim(),
-        input.capability.trim(),
-        input.scopeKind,
-        (input.scopeId ?? "*").trim() || "*",
-        input.effect,
-        JSON.stringify(input.constraints ?? {}),
-        input.grantedBy,
-        now,
-        input.expiresAt ?? null,
-        input.reason?.trim() ?? "",
-      );
-    return this.listPolicies().find((p) => p.policyId === policyId)!;
+      .run(`prc_${randomUUID()}`, policyId, epoch, kind, targetRef, JSON.stringify(payload), now, now);
+  }
+
+  /**
+   * P0-07 revocation propagation inside revokePolicy's transaction:
+   *   - mark affected active bridge grants / pending bridge requests / queued+dispatched+running
+   *     execution records `revocation_pending = 1`;
+   *   - for in-flight running/finalizing avatar jobs persist the existing cancel signal state
+   *     (`cancel_requested = 1` -> AvatarRuntimeRunner writes cancel.json on its next tick);
+   *   - write the three kinds of persistent revocation commands for post-commit dispatch:
+   *     clear_policy_cache (always), cancel_remote_worker (in-flight jobs), recheck_claim (queued).
+   */
+  private propagatePolicyRevocationTx(policy: PolicyView, epoch: number, now: string): void {
+    const cap = String(policy.capability ?? "").trim().toLowerCase();
+    this.insertPolicyRevocationCommandTx(
+      policy.policyId,
+      epoch,
+      "clear_policy_cache",
+      "global",
+      {
+        policyId: policy.policyId,
+        policyEpoch: epoch,
+        capability: cap,
+        subjectKind: String(policy.subjectKind),
+        subjectId: String(policy.subjectId),
+      },
+      now,
+    );
+    if (cap !== "avatar.use") return;
+    if (String(policy.subjectKind) !== "bot") return;
+
+    const botId = String(policy.subjectId);
+    const scopeKind = String(policy.scopeKind ?? "");
+    const scopeId = String(policy.scopeId ?? "*");
+    const jobs = this.controlDb
+      .prepare(
+        `SELECT job_id, endpoint_id, project_id, status, cancel_requested
+         FROM sf_avatar_jobs
+         WHERE bot_id = ? AND status IN ('queued', 'dispatched', 'running', 'finalizing')`,
+      )
+      .all(botId);
+    for (const row of jobs) {
+      const jobId = String(row.job_id);
+      const jobStatus = String(row.status);
+      if (scopeKind === "project" && scopeId !== "*" && String(row.project_id) !== scopeId) continue;
+      this.controlDb.prepare("UPDATE sf_avatar_jobs SET revocation_pending = 1 WHERE job_id = ?").run(jobId);
+      if (jobStatus === "running" || jobStatus === "finalizing") {
+        if (Number(row.cancel_requested ?? 0) === 0) {
+          this.controlDb
+            .prepare(
+              "UPDATE sf_avatar_jobs SET cancel_requested = 1, cancel_requested_at = ?, cancelled_by = ? WHERE job_id = ?",
+            )
+            .run(now, `policy_revoked:${policy.policyId}`, jobId);
+        }
+        this.controlDb
+          .prepare(
+            "UPDATE sf_avatar_outbox SET state = 'cancelling', updated_at = ? WHERE topic = 'job_dispatch' AND ref_id = ? AND state = 'claimed'",
+          )
+          .run(now, jobId);
+        this.insertPolicyRevocationCommandTx(
+          policy.policyId,
+          epoch,
+          "cancel_remote_worker",
+          jobId,
+          { jobId, endpointId: String(row.endpoint_id), policyId: policy.policyId, policyEpoch: epoch },
+          now,
+        );
+      } else {
+        this.insertPolicyRevocationCommandTx(
+          policy.policyId,
+          epoch,
+          "recheck_claim",
+          jobId,
+          { jobId, endpointId: String(row.endpoint_id), policyId: policy.policyId, policyEpoch: epoch },
+          now,
+        );
+      }
+    }
+    const grants = this.controlDb
+      .prepare(
+        `SELECT g.grant_id, e.project_id
+         FROM sf_avatar_bridge_grants g JOIN sf_avatar_endpoints e ON e.endpoint_id = g.endpoint_id
+         WHERE g.status = 'active' AND e.bot_id = ?`,
+      )
+      .all(botId);
+    for (const g of grants) {
+      if (scopeKind === "project" && scopeId !== "*" && String(g.project_id) !== scopeId) continue;
+      this.controlDb.prepare("UPDATE sf_avatar_bridge_grants SET revocation_pending = 1 WHERE grant_id = ?").run(String(g.grant_id));
+    }
+    const requests = this.controlDb
+      .prepare(
+        `SELECT r.bridge_request_id, j.project_id
+         FROM sf_avatar_bridge_requests r JOIN sf_avatar_jobs j ON j.job_id = r.job_id
+         WHERE r.status = 'pending' AND j.bot_id = ?`,
+      )
+      .all(botId);
+    for (const r of requests) {
+      if (scopeKind === "project" && scopeId !== "*" && String(r.project_id) !== scopeId) continue;
+      this.controlDb.prepare("UPDATE sf_avatar_bridge_requests SET revocation_pending = 1 WHERE bridge_request_id = ?").run(String(r.bridge_request_id));
+    }
   }
 
   revokePolicy(policyId: string, reason?: string): PolicyView | null {
     const now = nowIso();
-    const info = this.controlDb
-      .prepare("UPDATE sf_policies SET revoked_at = ?, reason = COALESCE(NULLIF(?, ''), reason) WHERE policy_id = ? AND revoked_at IS NULL")
-      .run(now, reason ?? "", policyId);
-    if (Number(info.changes ?? 0) === 0) return null;
-    return this.listPolicies().find((p) => p.policyId === policyId) ?? null;
+    this.ensureRevocationSchema();
+    return inImmediateTx(this.controlDb, () => {
+      const info = this.controlDb
+        .prepare("UPDATE sf_policies SET revoked_at = ?, reason = COALESCE(NULLIF(?, ''), reason) WHERE policy_id = ? AND revoked_at IS NULL")
+        .run(now, reason ?? "", policyId);
+      if (Number(info.changes ?? 0) === 0) return null;
+      const revoked = this.listPolicies().find((p) => p.policyId === policyId) ?? null;
+      const epoch = this.bumpPolicyEpochTx(now);
+      if (revoked) this.propagatePolicyRevocationTx(revoked, epoch, now);
+      return revoked;
+    });
+  }
+
+  /** Read the persistent revocation command ledger (for dispatchers and P0-07 tests). */
+  listPolicyRevocationCommands(filter?: {
+    readonly status?: string;
+    readonly policyId?: string;
+    readonly limit?: number;
+  }): readonly PolicyRevocationCommandView[] {
+    if (!this.tableExists("sf_policy_revocation_commands")) return [];
+    const where: string[] = [];
+    const params: unknown[] = [];
+    if (filter?.status) { where.push("status = ?"); params.push(filter.status); }
+    if (filter?.policyId) { where.push("policy_id = ?"); params.push(filter.policyId); }
+    const sql = `SELECT * FROM sf_policy_revocation_commands ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY created_at ASC, rowid ASC LIMIT ?`;
+    return this.controlDb.prepare(sql).all(...params, Math.max(1, Math.min(500, Math.floor(filter?.limit ?? 200)))).map((r) => ({
+      commandId: String(r.command_id),
+      policyId: String(r.policy_id),
+      policyEpoch: Number(r.policy_epoch),
+      commandKind: String(r.command_kind),
+      targetRef: String(r.target_ref ?? ""),
+      payload: parseJsonSafe<Record<string, unknown>>(r.payload_json, {}),
+      status: String(r.status),
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    }));
   }
 
   listAudits(limit: number = 60): readonly AuditRowView[] {
@@ -266,14 +569,20 @@ export class M5ExecutorsPolicyStore {
     readonly executorId: string;
     readonly summary: string;
     readonly requestedBy: string;
+    /** P0-07: digest of the exact action this approval allows (bound at request time). */
+    readonly boundActionDigest?: string | null;
+    /** P0-07: ISO expiry of this approval (null = no expiry, evaluated as expires_at IS NULL). */
+    readonly expiresAt?: string | null;
   }): { readonly approvalId: string; readonly status: string } {
     const approvalId = nextId("approval");
     const now = nowIso();
+    this.ensureOutboundApprovalSchema();
     this.controlDb
       .prepare(
         `INSERT INTO sf_approvals
-         (approval_id, subject_kind, subject_id, requested_by, requested_at, status, ready_state, story_card_json, note)
-         VALUES (?, 'executor_outbound', ?, ?, ?, 'pending', 'ready', ?, ?)`,
+         (approval_id, subject_kind, subject_id, requested_by, requested_at, status, ready_state, story_card_json, note,
+          bound_action_digest, expires_at)
+         VALUES (?, 'executor_outbound', ?, ?, ?, 'pending', 'ready', ?, ?, ?, ?)`,
       )
       .run(
         approvalId,
@@ -282,30 +591,85 @@ export class M5ExecutorsPolicyStore {
         now,
         JSON.stringify({ headline: params.summary, kind: "executor_outbound" }),
         params.summary,
+        params.boundActionDigest ?? null,
+        params.expiresAt ?? null,
       );
     return { approvalId, status: "pending" };
   }
 
-  approveOutboundRequest(approvalId: string, actorId: string): boolean {
+  approveOutboundRequest(
+    approvalId: string,
+    actorId: string,
+    options?: { readonly boundActionDigest?: string | null; readonly expiresAt?: string | null },
+  ): boolean {
     const now = nowIso();
+    this.ensureOutboundApprovalSchema();
     const info = this.controlDb
       .prepare(
         `UPDATE sf_approvals
-         SET status = 'approved', ready_state = 'decided', decided_by = ?, decided_at = ?
+         SET status = 'approved', ready_state = 'decided', decided_by = ?, decided_at = ?,
+             bound_action_digest = COALESCE(?, bound_action_digest),
+             expires_at = COALESCE(?, expires_at)
          WHERE approval_id = ? AND status = 'pending' AND subject_kind = 'executor_outbound'`,
       )
-      .run(actorId, now, approvalId);
+      .run(actorId, now, options?.boundActionDigest ?? null, options?.expiresAt ?? null, approvalId);
     return Number(info.changes ?? 0) > 0;
   }
 
   isOutboundApprovalVerified(approvalId: string, executorId: string): boolean {
+    // P0-07/R2: a consumed or expired approval is NOT valid evidence — otherwise an approval
+    // consumed by ChannelNotifier could be re-used by ExternalExecutorRunner (cross-consumer).
     const row = this.controlDb
       .prepare(
         `SELECT approval_id FROM sf_approvals
-         WHERE approval_id = ? AND subject_kind = 'executor_outbound' AND subject_id = ? AND status = 'approved'`,
+         WHERE approval_id = ? AND subject_kind = 'executor_outbound' AND subject_id = ? AND status = 'approved'
+           AND consumed_at IS NULL AND (expires_at IS NULL OR expires_at > ?)`,
       )
-      .get(approvalId, executorId);
+      .get(approvalId, executorId, nowIso());
     return Boolean(row);
+  }
+
+  /**
+   * P0-07 / SEC-T06: single-use conditional consumption of an outbound approval.
+   *
+   * Pure synchronous short transaction: `inImmediateTx` is a WeakMap depth counter with no
+   * AsyncLocalStorage — callers MUST NOT await anything inside this transaction (HF-TX-1).
+   * The one conditional UPDATE is the whole gate; 0 affected rows means the approval is invalid,
+   * already consumed, expired or bound to a different action → throw and roll back.
+   */
+  consumeOutboundApprovalTx(input: ConsumeOutboundApprovalInput): ConsumeOutboundApprovalResult {
+    const approvalId = typeof input?.approvalId === "string" ? input.approvalId.trim() : "";
+    const actionDigest = typeof input?.actionDigest === "string" ? input.actionDigest.trim().toLowerCase() : "";
+    const consumerRef = typeof input?.consumerRef === "string" ? input.consumerRef.trim() : "";
+    const executorId = typeof input?.executorId === "string" ? input.executorId.trim() : "";
+    const now = typeof input?.nowIso === "string" && input.nowIso.trim().length > 0 ? input.nowIso.trim() : nowIso();
+    if (!approvalId || !actionDigest || !consumerRef) {
+      throw new OutboundApprovalConsumeError("外发审批核销参数缺失（approvalId/actionDigest/consumerRef）");
+    }
+    this.ensureOutboundApprovalSchema();
+    return inImmediateTx(this.controlDb, () => {
+      const sql = `UPDATE sf_approvals
+           SET consumed_at = ?, consumed_by_action = ?
+           WHERE approval_id = ?
+             AND subject_kind = 'executor_outbound'
+             AND status = 'approved'
+             AND consumed_at IS NULL
+             AND bound_action_digest = ?
+             AND (expires_at IS NULL OR expires_at > ?)${executorId ? "\n             AND subject_id = ?" : ""}`;
+      const info = executorId
+        ? this.controlDb.prepare(sql).run(now, consumerRef, approvalId, actionDigest, now, executorId)
+        : this.controlDb.prepare(sql).run(now, consumerRef, approvalId, actionDigest, now);
+      if (Number(info.changes ?? 0) !== 1) {
+        throw new OutboundApprovalConsumeError(`外发审批核销失败：${OUTBOUND_APPROVAL_INVALID_OR_CONSUMED}`);
+      }
+      return { approvalId, consumedAt: now, consumedByAction: consumerRef };
+    });
+  }
+
+  /** True once an outbound approval has been consumed (consumed_at is the one truth). */
+  isOutboundApprovalConsumed(approvalId: string): boolean {
+    const row = this.controlDb.prepare("SELECT consumed_at FROM sf_approvals WHERE approval_id = ?").get(approvalId);
+    return Boolean(row && row.consumed_at !== null && row.consumed_at !== undefined);
   }
 
   // ── Destructive System Intents (`sf_destructive_intents`, v2.7 C2 #7) ────

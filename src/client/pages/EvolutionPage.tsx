@@ -23,19 +23,22 @@ import {
 } from "../api.ts";
 
 import { ErrorBanner } from "../components/Primitives.tsx";
-import { Seascape } from "../components/Seascape.tsx";
+import { SfDialog } from "../components/ui/SfDialog.tsx";
+import { Plate, Stamp } from "../atelier/Print.tsx";
+import { GrowthPlate } from "./evolution/GrowthPlate.tsx";
 import { CorpusBackfillBanner } from "../components/managed-storage/CorpusBackfillBanner.tsx";
 import { usePolling } from "../hooks/usePolling.ts";
 import { useSwrSuperfish } from "../hooks/useSwrSuperfish.ts";
 import { isImeComposing } from "../utils/keyboard.ts";
-import { Composer, Brewing, Signals, distilledSignalsTotal } from "./evolution/Activity.tsx";
+import { Composer, Signals } from "./evolution/Activity.tsx";
 import { AnalysisLab, isBatchLive } from "./evolution/AnalysisLab.tsx";
 import { DecisionList, Approval, Proposal, RejectForm, DelegateForm, type QueueItem, type RiskFilter } from "./evolution/ReviewDesk.tsx";
 import { Glyph, QuietWater, analysisGroupLabel } from "./evolution/Shared.tsx";
-import { EVOLUTION_STYLES } from "./evolution/styles.ts";
+import { EVOLUTION_SF_BRIDGE_VARS, EVOLUTION_STYLES } from "./evolution/styles.ts";
+import { acquireSurfaceStyles, releaseSurfaceStyles } from "../platform/surface-styles.ts";
 
 type ProposalKind = DecisionProposalDto["kind"];
-type EvolutionView = "triage" | "brewing" | "engine" | "signals";
+type EvolutionView = "triage" | "engine";
 
 function isTypingTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
@@ -71,14 +74,43 @@ export function EvolutionPage(props: {
   readonly hasOpenOverlay?: boolean;
   readonly onInspectProvenance: (kind: string, id: string) => void;
   readonly onOverviewChanged?: () => void;
+  /** 壳层进化深链：请求选中的提案 id 与递增序号（受控、只消费一次）。 */
+  readonly requestedProposalId?: string | null;
+  readonly proposalNavSeq?: number;
+  /** 深链消费结果：找到并选中为 true；队列数据就绪后仍未找到为 false。 */
+  readonly onProposalNavResult?: (seq: number, found: boolean) => void;
+  /**
+   * Embedded mode used by 「超级肥鱼 · 她的成长」: hides the legacy two-tab strip and renders one
+   * section (the parent page owns the four named sub-tabs). Default (omitted) keeps the full page.
+   */
+  readonly embeddedSection?: "triage" | "engine" | "records";
+  /** Optional signal bookmark when the embedded records section is opened from a signal. */
+  readonly recordSignalId?: string | null;
+  /** Optional analysis deep-link source group (for example `corpus_triage`). */
+  readonly requestedGroupKind?: string | null;
+  /** Monotonic seq for the analysis deep link: a new seq moves the selected source group once. */
+  readonly groupKindSeq?: number | null;
+  /** Embedded navigation raised from the legacy desk to the parent's four real sub-tabs. */
+  readonly onEmbeddedNavigate?: (target: "triage" | "engine" | "records", signalId?: string) => void;
 }): ReactNode {
   const isActive = props.isActive !== false;
+  const embeddedSection = props.embeddedSection;
+  const isEmbedded = embeddedSection !== undefined;
+  const recordsOnly = embeddedSection === "records";
   // ── Action feedback (remote data itself is owned by the shared SWR cache) ──
   const { notice, setNotice, error, setError } = useFeedback();
   const [resultId, setResultId] = useState<string | null>(null);
 
   // ── Workbench state ───────────────────────────────────────────────────────
+  const [archiveSignal, setArchiveSignal] = useState<string | null>(null);
+  // A blank bookmark opens the whole archive. A specific one locates the source.
+  const archiveOpen = archiveSignal !== null;
   const [view, setView] = useState<EvolutionView>("triage");
+  const activeView: EvolutionView = embeddedSection === "engine"
+    ? "engine"
+    : embeddedSection === "triage" || recordsOnly
+      ? "triage"
+      : view;
   const [riskFilter, setRiskFilter] = useState<RiskFilter>("all");
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [editing, setEditing] = useState(false);
@@ -92,9 +124,10 @@ export function EvolutionPage(props: {
   const [ticking, setTicking] = useState(false);
   const [autoRuns, setAutoRuns] = useState<readonly AnalysisAutoRunStateDto[]>([]);
   const [autoPending, setAutoPending] = useState<AnalysisAutoRunGroupKindDto | null>(null);
-  const [signalsRefreshSeq, setSignalsRefreshSeq] = useState(0);
+  const [resumingSnoozed, setResumingSnoozed] = useState(false);
   const autoSeqRef = useRef(0);
   const mountedRef = useRef(true);
+  const proposalNavAppliedRef = useRef<number | null>(null);
   const hasActiveAutoRun = autoRuns.some(
     (run) => run.status === "running" || run.status === "stopping",
   );
@@ -118,6 +151,14 @@ export function EvolutionPage(props: {
     };
   }, []);
 
+  // Ensure shared primitive base rules (.sf-btn/.sf-input/.sf-tab) exist even when EvolutionPage
+  // is embedded outside .sf-root (e.g. inside SheHomePage 「她的成长」). Local --ev-* rules above
+  // override their visuals with contract-15 vivid dual-theme tokens.
+  useEffect(() => {
+    acquireSurfaceStyles();
+    return () => { releaseSurfaceStyles(); };
+  }, []);
+
   // ── Critical path: ONE request on first paint (`/evolution/inbox`) ──────────
   // Everything else (background tasks, corpus counters, global counts) is moved
   // behind the engine view or a live batch, so a slow corpus scan can never
@@ -138,7 +179,7 @@ export function EvolutionPage(props: {
     [analysis],
   );
   /** Engine view or a live batch = the only reason to read tasks / corpus / system counters. */
-  const analysisEnabled = view === "engine" || hasRunningBatch || hasActiveAutoRun;
+  const analysisEnabled = activeView === "engine" || hasRunningBatch || hasActiveAutoRun;
 
   const tasksQuery = useSwrSuperfish<readonly AiTaskDto[]>("/evolution/tasks", {
     enabled: isActive && analysisEnabled,
@@ -168,8 +209,6 @@ export function EvolutionPage(props: {
   const reloadAfterMutation = useCallback(async (): Promise<void> => {
     const jobs: Array<Promise<unknown>> = [refreshInbox(), refreshOverview()];
     if (analysisEnabled) jobs.push(refreshTasks(), refreshCorpus());
-    // Paged 沉淀列表 stays in step with inbox/after-decision refreshes too.
-    setSignalsRefreshSeq(seq => seq + 1);
     await Promise.all(jobs);
   }, [analysisEnabled, refreshCorpus, refreshInbox, refreshOverview, refreshTasks]);
 
@@ -199,9 +238,11 @@ export function EvolutionPage(props: {
   const highRisk = useMemo(() => inbox?.highRiskApprovals ?? [], [inbox]);
   const readyList = useMemo(() => inbox?.ready ?? [], [inbox]);
   const brewingList = useMemo(() => inbox?.brewing ?? [], [inbox]);
+  const snoozedList = useMemo(
+    () => brewingList.filter((p) => p.preflight?.snoozed === true),
+    [brewingList],
+  );
   const metrics = inbox?.metrics;
-  // Owner口径: cumulative distilled signals (never the raw table count or the recent-20 preview).
-  const signalsTotal = distilledSignalsTotal(inbox);
   const analysisSnapshot = inbox?.analysisOverview ?? null;
   const batches = analysisSnapshot?.recentBatches ?? [];
 
@@ -262,12 +303,12 @@ export function EvolutionPage(props: {
   // Auto-run state is process-memory only. Poll while the engine tab is shown or a run is
   // in flight anywhere on the page; refresh immediately when returning to the engine tab.
   usePolling(refreshAutoRuns, {
-    enabled: isActive && autoPending === null && (view === "engine" || hasActiveAutoRun),
+    enabled: isActive && autoPending === null && (activeView === "engine" || hasActiveAutoRun),
     intervalMs: 1500,
   });
   useEffect(() => {
-    if (isActive && autoPending === null && view === "engine") void refreshAutoRuns();
-  }, [autoPending, isActive, refreshAutoRuns, view]);
+    if (isActive && autoPending === null && activeView === "engine") void refreshAutoRuns();
+  }, [autoPending, isActive, refreshAutoRuns, activeView]);
   usePolling(refreshInbox, { enabled: isActive && pendingDelegations > 0, intervalMs: 2000 });
   const lastPendingCount = useRef(pendingDelegations);
   useEffect(() => {
@@ -283,6 +324,41 @@ export function EvolutionPage(props: {
       return queueItems[0]?.key ?? null;
     });
   }, [queueItems]);
+
+  // ── Shell proposal deep link: select the exact proposal once the inbox is ready ──
+  useEffect(() => {
+    const seq = props.proposalNavSeq;
+    const wanted = (props.requestedProposalId ?? "").trim();
+    if (seq === undefined || !wanted) return;
+    if (proposalNavAppliedRef.current === seq) return;
+    // Wait for the first inbox answer (cached data, fresh response, or a definitive error).
+    if (inboxQuery.isLoading) return;
+    if (!inbox && !inboxError) return;
+    const match = readyList.some((p) => p.proposalId === wanted);
+    // Cached payload without the target while a revalidation is in flight: wait for fresh truth.
+    if (!match && inboxQuery.isValidating && !inboxError) return;
+    proposalNavAppliedRef.current = seq;
+    if (!match) {
+      props.onProposalNavResult?.(seq, false);
+      return;
+    }
+    if (riskFilter !== "all" && !queueItems.some((item) => item.key === `proposal:${wanted}`)) {
+      setRiskFilter("all");
+    }
+    setSelectedKey(`proposal:${wanted}`);
+    props.onProposalNavResult?.(seq, true);
+  }, [
+    props.proposalNavSeq,
+    props.requestedProposalId,
+    props.onProposalNavResult,
+    inboxQuery.isLoading,
+    inboxQuery.isValidating,
+    inbox,
+    inboxError,
+    readyList,
+    riskFilter,
+    queueItems,
+  ]);
 
   // Authorization, notes and revisions belong to exactly one proposal.
   useEffect(() => {
@@ -438,8 +514,8 @@ export function EvolutionPage(props: {
       );
       setNotice(
         res.data.downgradeLevel >= 2
-          ? "已移至「酝酿与暂缓」，并已调低该领域提醒频率。"
-          : "已移至「酝酿与暂缓」。",
+          ? "已暂缓，并已调低该领域提醒频率。"
+          : "已暂缓，系统会在后台自动重新预检。",
       );
       await reloadAfterMutation();
       props.onOverviewChanged?.();
@@ -450,6 +526,48 @@ export function EvolutionPage(props: {
       });
     } finally {
       setBusyId(null);
+    }
+  };
+
+  /** Resume every manually snoozed proposal via its original re-preflight route. */
+  const resumeSnoozedProposals = async (): Promise<void> => {
+    if (resumingSnoozed || busyId !== null || snoozedList.length === 0) return;
+    setResumingSnoozed(true);
+    setError(null);
+    setNotice(null);
+    setResultId(null);
+    let resumed = 0;
+    try {
+      for (const p of snoozedList) {
+        try {
+          const res = await fetchSuperfish<DecisionProposalDto>(
+            `/evolution/proposals/${encodeURIComponent(p.proposalId)}/preflight`,
+            jsonRequestInit({}),
+          );
+          if (!res.ok) {
+            setError({ code: res.code, message: res.message });
+            break;
+          }
+          resumed += 1;
+        } catch (err) {
+          setError({
+            code: "resume_snoozed_failed",
+            message: err instanceof Error ? err.message : "恢复暂缓提案失败，无法连接服务",
+          });
+          break;
+        }
+      }
+      if (resumed > 0) {
+        setNotice(
+          resumed === snoozedList.length
+            ? `已恢复 ${resumed} 条暂缓提案进行预检。`
+            : `已恢复 ${resumed} 条暂缓提案进行预检，其余尚未恢复。`,
+        );
+      }
+      await reloadAfterMutation();
+      props.onOverviewChanged?.();
+    } finally {
+      setResumingSnoozed(false);
     }
   };
 
@@ -522,39 +640,6 @@ export function EvolutionPage(props: {
     }
   };
 
-  const preflightProposal = async (p: DecisionProposalDto): Promise<void> => {
-    if (busyId !== null) return;
-    setBusyId(p.proposalId);
-    setError(null);
-    setNotice(null);
-    setResultId(null);
-    try {
-      const res = await fetchSuperfish<DecisionProposalDto>(
-        `/evolution/proposals/${encodeURIComponent(p.proposalId)}/preflight`,
-        jsonRequestInit({}),
-      );
-      if (!res.ok) {
-        setError({ code: res.code, message: res.message });
-        return;
-      }
-      setResultId(res.data.proposalId);
-      setNotice(
-        res.data.readyState === "ready"
-          ? `「${res.data.title}」已通过预检，进入「待拍板」。`
-          : `「${res.data.title}」已移至「酝酿与暂缓」：${res.data.preflight?.blockingReason ?? "等待整理"}`,
-      );
-      await reloadAfterMutation();
-      props.onOverviewChanged?.();
-    } catch (err) {
-      setError({
-        code: "preflight_failed",
-        message: err instanceof Error ? err.message : "预检失败，无法连接服务",
-      });
-    } finally {
-      setBusyId(null);
-    }
-  };
-
   const submitProposal = async (): Promise<void> => {
     if (!newTitle.trim() || !newBody.trim() || busyId !== null) return;
     setBusyId("__new__");
@@ -580,11 +665,11 @@ export function EvolutionPage(props: {
       setNewTitle("");
       setNewBody("");
       setShowComposer(false);
-      setResultId(res.data.proposalId);
+      setResultId(res.data.readyState === "ready" ? res.data.proposalId : null);
       setNotice(
         res.data.readyState === "ready"
           ? `已提交并通过预检，「${res.data.title}」已进入「待拍板」。`
-          : `已进入「酝酿与暂缓」：${res.data.preflight?.blockingReason ?? "等待预检"}`,
+          : `已提交，系统会在后台自动预检：${res.data.preflight?.blockingReason ?? "等待预检"}`,
       );
       await reloadAfterMutation();
       props.onOverviewChanged?.();
@@ -616,7 +701,7 @@ export function EvolutionPage(props: {
       setNotice(
         res.data.status === "idle"
           ? brewingList.length > 0
-            ? `暂无待复盘任务。可在「酝酿与暂缓」重新预检 ${brewingList.length} 条提案。`
+            ? `暂无待复盘任务。还有 ${brewingList.length} 条提案等待后台自动预检。`
             : "暂无待处理复盘任务。"
           : "已执行一次复盘。",
       );
@@ -817,10 +902,10 @@ export function EvolutionPage(props: {
       // Hard gate: single-letter shortcuts must never fire while this page is
       // kept alive behind another tab (J/K/E/R/S/O would silently adopt/reject).
       if (!isActive) return;
-      if (props.hasOpenOverlay || showComposer || rejecting || confirmingAi || e.defaultPrevented || e.repeat) return;
+      if (archiveOpen || document.querySelector('[role="dialog"][aria-modal="true"]') || props.hasOpenOverlay || showComposer || rejecting || confirmingAi || e.defaultPrevented || e.repeat) return;
       if (isImeComposing(e)) return;
       if (typeof document !== "undefined" && document.querySelector(".sf-select-menu")) return;
-      if (view !== "triage") return;
+      if (activeView !== "triage" || recordsOnly) return;
 
       if (e.key === "Escape") {
         if (editing && busyId === null) {
@@ -877,6 +962,7 @@ export function EvolutionPage(props: {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
+    archiveOpen,
     admissionNote,
     aiPending,
     busyId,
@@ -892,51 +978,77 @@ export function EvolutionPage(props: {
     selected,
     selectedKey,
     showComposer,
-    view,
+    activeView,
+    recordsOnly,
   ]);
 
   const tabs: ReadonlyArray<{ id: EvolutionView; title: string; count: number }> = [
     { id: "triage", title: "待拍板", count: pendingDecisionCount },
-    { id: "brewing", title: "酝酿与暂缓", count: brewingList.length },
     { id: "engine", title: "分析引擎", count: runningBatchCount },
-    { id: "signals", title: "反馈记录", count: signalsTotal },
   ];
   const alert = error && <ErrorBanner {...error} onDismiss={() => setError(null)} />;
-  const resultReady = resultId && readyList.some(p => p.proposalId === resultId);
-  const resultPending = resultId && brewingList.some(p => p.proposalId === resultId);
+  const resultReady = resultId !== null && readyList.some(p => p.proposalId === resultId);
   const openComposer = (): void => {
     setError(null);
     setShowComposer(true);
   };
+  const archiveBody = (bookmark?: string): ReactNode => (
+    <>
+      <p>{metrics && `已采纳 ${metrics.adoptedTotal} 条，其中修订 ${metrics.editAdoptedTotal} 条，保留反例 ${metrics.rejectedTotal} 条。`}</p>
+      {brewingList.length > 0 && <details>
+        <summary>还在核对或已暂缓 · {brewingList.length}</summary>
+        {brewingList.map(p => <div key={p.proposalId} className="ev-row">
+          <strong>{p.storyCard?.proposedTitle || p.title}</strong>
+          <span>{p.preflight?.snoozed ? "已暂缓" : p.preflight?.blockingReason || "等待预检"}</span>
+          <button className="sf-btn ev-end" type="button" onClick={() => {
+            if (!isEmbedded) setArchiveSignal(null);
+            openProvenance(p);
+          }}>查看来源</button>
+        </div>)}
+      </details>}
+      <Signals inbox={inbox!} isActive={isActive} bookmark={bookmark} />
+    </>
+  );
   return (
-    <div className="sf-page sf-evolution">
+    <div className="sf-page sf-evolution" style={EVOLUTION_SF_BRIDGE_VARS}>
       <style>{EVOLUTION_STYLES}</style>
-      <Seascape zone="evolution" title="进化"
-        subtitle={metrics
-          ? `已采纳 ${metrics.adoptedTotal} 条 · 其中修订 ${metrics.editAdoptedTotal} 条 · 反例 ${metrics.rejectedTotal} 条`
-          : inboxError ? "无法读取进化记录" : "正在读取进化记录…"}
-        actions={
-          <button type="button" className="sf-btn sf-btn-sm sf-btn-primary"
-            disabled={busyId !== null} onClick={openComposer}>
-            <Glyph name="plus" />新建经验
-          </button>
-        }
-      />
+
+      {!isEmbedded && (
       <div className="ev-nav ev-row">
-        <div className="sf-tabs" role="tablist" aria-label="进化">
+        <div className="sf-tabs" role="tablist" aria-label="进化" onKeyDown={(event) => {
+          if (isImeComposing(event) || !["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+          const tabEls = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+          const from = tabEls.indexOf(event.target as HTMLButtonElement);
+          if (from < 0) return;
+          const step = event.key === "ArrowLeft" ? -1 : 1;
+          const index = event.key === "Home" ? 0 : event.key === "End" ? tabEls.length - 1
+            : (from + step + tabEls.length) % tabEls.length;
+          event.preventDefault();
+          tabEls[index]?.focus();
+          const nextTab = tabs[index];
+          if (nextTab) setView(nextTab.id);
+        }}>
           {tabs.map(({ id, title, count }) => (
             <button key={id} className="sf-tab" type="button" role="tab" id={`ev-tab-${id}`}
-              aria-controls="ev-view" aria-selected={view === id} onClick={() => setView(id)}>
-              <Glyph name={id} />{title}
+              aria-controls="ev-view" aria-selected={view === id} tabIndex={view === id ? 0 : -1}
+              onClick={() => setView(id)}>
+              <Stamp name={id==="triage" ? "seal" : "engine"} size={20}/>{title}
               <span className="ev-count" title={id === "engine" ? "活跃批次" : undefined}>{inbox ? count : "–"}</span>
             </button>
           ))}
         </div>
-        <button type="button" className="sf-btn sf-btn-ghost sf-btn-sm ev-end"
+        <button type="button" className="sf-btn sf-btn-sm sf-btn-primary" disabled={busyId !== null} onClick={openComposer}>
+          <Stamp name="quill" size={19}/>新建经验
+        </button>
+        <button type="button" className="sf-btn sf-btn-sm" disabled={!inbox} onClick={()=>setArchiveSignal("")}>
+          <Stamp name="journal" size={19}/>进化档案
+        </button>
+        <button type="button" className="sf-btn sf-btn-ghost sf-btn-sm"
           disabled={inboxQuery.isValidating} onClick={() => void reloadAfterMutation()} title="刷新进化数据">
           <Glyph name="refresh" size={14} /><BusyLabel busy={inboxQuery.isValidating} pending="刷新中…">刷新</BusyLabel>
         </button>
       </div>
+      )}
 
       {inboxError && (
         <ErrorBanner inline={!inbox} code={inboxError.code} message={`待拍板读取失败，请稍后重试。${inboxError.message}`}
@@ -945,40 +1057,68 @@ export function EvolutionPage(props: {
       {!showComposer && !rejecting && !confirmingAi && alert}
       {notice && (
         <Feedback key={notice.id} tone="ok" message={notice.message} persistent={!!resultId} onDismiss={() => setNotice(null)}>
-          {(resultReady || resultPending) && (
+          {resultReady && (
             <button type="button" className="sf-btn sf-btn-sm" disabled={editing} onClick={() => {
-              if (resultReady) {
-                setRiskFilter("all");
-                setSelectedKey(`proposal:${resultId}`);
-              }
-              setView(resultReady ? "triage" : "brewing");
+              setRiskFilter("all");
+              setSelectedKey(`proposal:${resultId}`);
+              if (isEmbedded) props.onEmbeddedNavigate?.("triage");
+              else setView("triage");
               setNotice(null);
-            }}>{resultReady ? "查看提案" : "前往酝酿与暂缓"}</button>
+            }}>查看提案</button>
           )}
         </Feedback>
       )}
 
-      <section id="ev-view" role="tabpanel" aria-labelledby={`ev-tab-${view}`} className="ev-view">
+      <section
+        id={isEmbedded ? undefined : "ev-view"}
+        role={isEmbedded ? "region" : "tabpanel"}
+        aria-label={isEmbedded ? (recordsOnly ? "成长记录" : embeddedSection === "engine" ? "后台批次" : "经验分诊") : undefined}
+        aria-labelledby={isEmbedded ? undefined : `ev-tab-${view}`}
+        className="ev-view"
+      >
         {!inbox && !inboxError && (
           <div className="ev-panel ev-loading" role="status">
             <Glyph name="signals" size={22} /> 正在整理提案与审批…
             <button type="button" className="sf-btn sf-btn-sm" onClick={() => void refreshInbox()}>重新读取</button>
           </div>
         )}
-        {inbox && view === "triage" && (
+        {recordsOnly && inbox && (
+          <div className="sf-evolution ev-archive ev-archive-inline" data-testid="ev-records-inline" style={EVOLUTION_SF_BRIDGE_VARS}>
+            {archiveBody(props.recordSignalId || undefined)}
+          </div>
+        )}
+        {inbox && activeView === "triage" && !recordsOnly && snoozedList.length > 0 && (
+          <section className="ev-panel ev-snoozed-hint" aria-label="已暂缓提案">
+            <p style={{ fontSize: 15 }}>你有 {snoozedList.length} 条已暂缓的提案尚未恢复。</p>
+            <button type="button" className="sf-btn sf-btn-sm" style={{ fontSize: 15 }}
+              disabled={busyId !== null || resumingSnoozed}
+              onClick={() => void resumeSnoozedProposals()}>
+              <BusyLabel busy={resumingSnoozed} pending="恢复中…">恢复暂缓提案进行预检</BusyLabel>
+            </button>
+          </section>
+        )}
+        {inbox && activeView === "triage" && !recordsOnly && (
           triageCount === 0 ? (
-            <section className="ev-panel">
-              <QuietWater title="待办已清空" actions={
-                <button className="sf-btn" type="button" onClick={() => setView(brewingList.length ? "brewing" : "engine")}>
-                  {brewingList.length ? `查看 ${brewingList.length} 条提案` : "前往分析引擎"}
-                  <Glyph name="caret" />
-                </button>
-              } />
-            </section>
+            <GrowthPlate inbox={inbox} inspect={id=>{
+              if (isEmbedded) props.onEmbeddedNavigate?.("records", id ?? undefined);
+              else setArchiveSignal(id ?? "");
+            }} analyze={()=>{
+              if (isEmbedded) props.onEmbeddedNavigate?.("engine");
+              else setView("engine");
+            }}/>
           ) : (
             <div className="ev-desk">
+              <div className="ev-pending">
+                <button type="button" className="ev-fossil" onClick={()=>{
+                  if (isEmbedded) props.onEmbeddedNavigate?.("records");
+                  else setArchiveSignal("");
+                }}>
+                  <Plate subject="shell" size={136}/>
+                  <span>回看判断 ↗</span>
+                </button>
               <DecisionList items={queueItems} selectedKey={selectedKey} onSelect={setSelectedKey}
                 riskFilter={riskFilter} setRiskFilter={setRiskFilter} disabled={editing || busyId !== null} />
+              </div>
               {focusedApproval ? (
                 <Approval key={selectedKey} approval={focusedApproval} onDecision={decideHighRisk} busy={busyId !== null} />
               ) : focusedProposal ? (
@@ -1003,15 +1143,10 @@ export function EvolutionPage(props: {
             </div>
           )
         )}
-        {inbox && view === "brewing" && (
-          <Brewing inbox={inbox} busyId={busyId} onInspect={openProvenance}
-            onPreflight={p => void preflightProposal(p)} onAnalyze={() => setView("engine")} />
-        )}
-        {inbox && view === "signals" && (
-          <Signals inbox={inbox} refreshSeq={signalsRefreshSeq} isActive={isActive} />
-        )}
-        {view === "engine" && (
+        {activeView === "engine" && (
           <AnalysisLab analysis={analysisSnapshot} tasks={tasksQuery.data} memoryCount={systemOverview?.counts.memories}
+            initialGroupKind={props.requestedGroupKind ?? undefined}
+            groupKindSeq={props.groupKindSeq ?? undefined}
             busyId={busyId} ticking={ticking} onTick={() => void runWorkerTick()}
             isPolling={hasRunningBatch || hasActiveAutoRun || isBackfillRunning}
             onAbort={id => void abortBatch(id)} onPull={(kind, size) => void pullBatch(kind, size)}
@@ -1036,6 +1171,13 @@ export function EvolutionPage(props: {
         )}
       </section>
 
+      {archiveOpen && inbox && isActive && (
+        <SfDialog layoutKind="reader" open width={860} title="进化档案" closeLabel="关闭档案" onClose={()=>setArchiveSignal(null)} dismissOnBackdrop>
+          <div className="sf-evolution ev-archive" style={EVOLUTION_SF_BRIDGE_VARS}>
+            {archiveBody(archiveSignal || undefined)}
+          </div>
+        </SfDialog>
+      )}
       {focusedProposal && confirmingAi && isActive && (
         <DelegateForm key={focusedProposal.proposalId} proposal={focusedProposal}
           busy={busyId !== null} hasNote={!!admissionNote.trim()} error={alert}

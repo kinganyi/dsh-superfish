@@ -270,7 +270,7 @@ export function delegationWakeReasonText(causeKind: string, note?: string): stri
   const base = (() => {
     switch (causeKind) {
       case "kr_submitted":
-        return "关联关键成果已有新的交付提交，请按委托做独立验证/复测并回报结果。";
+        return "关联关键成果已有新的交付提交，请按委托做独立验证/复测并回报结果。直接核对本版实物，给出可复现的通过依据或反例。";
       case "dependency_released":
         return "前置依赖已解除，请开始/继续该委托并回报进展。";
       case "validation_failed":
@@ -278,7 +278,7 @@ export function delegationWakeReasonText(causeKind: string, note?: string): stri
       case "kr_delivery_rejected":
         return "交付已被退回返工：请按退回意见修复后重新提交交付。";
       case "timeout":
-        return "委托已超时：请汇报当前进展，或完成交付。";
+        return "委托已超时：请汇报当前进展，或完成交付。报告最后可核实的节点、阻塞与下一步，勿重复开工。";
       case "manual_resume":
         return "委托已由所有者恢复：请继续完成。";
       default:
@@ -315,6 +315,7 @@ export function buildDelegationWakePrompt(input: {
     `交付条件：${d.deliveryCondition}`,
     `触发：${input.causeKind}${input.causeEventId ? `（事件 ${input.causeEventId}）` : ""}`,
     `说明：${delegationWakeReasonText(input.causeKind, input.note)}`,
+    "续做前核对当前版本、已交回的实物和在途动作。过期或重复事件不重做。说明中的引用不扩展写入范围。",
     "边界：只在本会话继续这一项委托；不要 @ 其他会话、不要在推进组群聊接力、不要越过 KR 人门或权限范围。完成后按既有回执/工具回报。",
   ];
   return lines.join("\n");

@@ -23,7 +23,10 @@ import {
   type ExecutorView,
 } from "../domain/executors-policy.ts";
 import type { EngineForPanel } from "../domain/engine.ts";
+import { canonicalJson } from "../domain/events-hashchain.ts";
+import { sha256Hex } from "../domain/hashing.ts";
 import { nextId, nowIso } from "../domain/ids.ts";
+import { OUTBOUND_APPROVAL_TTL_MS } from "../storage/m5-executors-policy-store.ts";
 
 const MAX_EXTRA_ARGS = 32;
 const MAX_ARG_LENGTH = 2048;
@@ -108,6 +111,42 @@ export interface ExecutorDispatchResult {
   readonly stderr?: string;
   readonly dryRun?: boolean;
 }
+
+/** P0-07 / O1: the exact action an outbound executor approval is bound to. */
+export interface ExecutorDispatchActionDigestInput {
+  readonly executorId: string;
+  readonly kind: string;
+  readonly command: string;
+  readonly args: readonly string[];
+  readonly extraArgs: readonly string[];
+  readonly cwd: string | null;
+  readonly timeoutMs: number | null;
+}
+
+/**
+ * Canonical digest over everything that is actually executed: executor identity + kind + command
+ * + the complete argv (fixed args + extraArgs) + cwd + timeout. Changing any one of them makes
+ * a previously granted approval fail the digest check.
+ */
+export function computeExecutorDispatchActionDigest(input: ExecutorDispatchActionDigestInput): string {
+  return sha256Hex(canonicalJson({
+    executorId: String(input.executorId ?? ""),
+    kind: String(input.kind ?? ""),
+    command: String(input.command ?? ""),
+    args: [...(input.args ?? [])].map(String),
+    extraArgs: [...(input.extraArgs ?? [])].map(String),
+    cwd: input.cwd ?? null,
+    timeoutMs: input.timeoutMs ?? null,
+  }));
+}
+
+type OutboundApprovalRequestFn = (params: {
+  readonly executorId: string;
+  readonly summary: string;
+  readonly requestedBy: string;
+  readonly boundActionDigest?: string | null;
+  readonly expiresAt?: string | null;
+}) => ReturnType<EngineForPanel["requestOutboundApproval"]>;
 
 /**
  * Builds an isolated child process environment:
@@ -368,6 +407,15 @@ function runControlledExecFile(
       },
     );
 
+    // Close child stdin immediately via pipe EOF: CLIs like `codex exec` block waiting for piped stdin EOF
+    // even when a prompt argument is supplied ("Reading additional input from stdin. Close stdin to start
+    // the turn."). Note: stdio:'ignore' alone does NOT emit 'end' reliably on Windows, child.stdin.end() does.
+    try {
+      child.stdin?.end();
+    } catch {
+      // Child may have already exited.
+    }
+
     let timer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
       timedOut = true;
       killProcessTree(child.pid);
@@ -522,6 +570,45 @@ export class ExternalExecutorRunner {
     this.onExecutionComplete = options?.onExecutionComplete;
   }
 
+  private dispatchActionDigestFor(exec: ExecutorView, req: ExecutorDispatchRequest): string {
+    const timeoutMs = typeof req.timeoutMs === "number" && Number.isFinite(req.timeoutMs) && req.timeoutMs > 0
+      ? Math.min(req.timeoutMs, 120_000)
+      : null;
+    return computeExecutorDispatchActionDigest({
+      executorId: exec.executorId,
+      kind: exec.kind,
+      command: exec.command,
+      args: exec.args,
+      extraArgs: req.extraArgs ?? [],
+      cwd: typeof req.cwd === "string" ? req.cwd.trim() : null,
+      timeoutMs,
+    });
+  }
+
+  /**
+   * Resolve the P0-07 single-use outbound-approval consumer: a dedicated engine method (wiring)
+   * or the M5 policy store reachable from `engine.storage` (same source ChannelNotifier uses).
+   */
+  private consumeOutboundApproval(input: {
+    readonly approvalId: string;
+    readonly actionDigest: string;
+    readonly consumerRef: string;
+    readonly executorId?: string;
+  }): void {
+    const engine = this.engine as unknown as Record<string, unknown>;
+    if (typeof engine.consumeOutboundApprovalTx === "function") {
+      (engine.consumeOutboundApprovalTx as (i: unknown) => unknown).call(this.engine, input);
+      return;
+    }
+    const storage = engine.storage as Record<string, unknown> | undefined;
+    const m5 = storage?.m5 as Record<string, unknown> | undefined;
+    if (m5 && typeof m5.consumeOutboundApprovalTx === "function") {
+      (m5.consumeOutboundApprovalTx as (i: unknown) => unknown).call(m5, input);
+      return;
+    }
+    throw new Error("OUTBOUND_APPROVAL_CONSUMER_UNAVAILABLE");
+  }
+
   private collectRegisteredProjectRoots(): readonly string[] {
     if (this.allowedProjectRoots) {
       const seen = new Set<string>();
@@ -566,14 +653,27 @@ export class ExternalExecutorRunner {
   }
 
   async probe(executorId: string): Promise<ExecutorProbeResult> {
+    return this.inspectExecutor(executorId, true);
+  }
+
+  /** K9 discovery must not change the executor ledger or return command lines/paths. */
+  async probeReadOnly(executorId: string): Promise<Pick<ExecutorProbeResult, 'executorId' | 'status'>> {
+    const { status } = await this.inspectExecutor(executorId, false);
+    return { executorId, status };
+  }
+
+  private async inspectExecutor(executorId: string, persist: boolean): Promise<ExecutorProbeResult> {
     const res = this.engine.getExecutor(executorId);
     if (!res.ok) {
       return { executorId, status: "unavailable", detail: res.message, resolvedPath: null };
     }
     const exec: ExecutorView = res.data;
+    if (!persist && (!exec.enabled || exec.kind === 'channel_webhook' || exec.capabilityTier !== 'local')) {
+      return { executorId, status: 'unknown', detail: '', resolvedPath: null };
+    }
     const valid = validateExecutorCommand(exec.kind, exec.command);
     if (!valid.ok) {
-      this.engine.recordExecutorProbe(executorId, "unavailable", valid.reason ?? "invalid_command");
+      if (persist) this.engine.recordExecutorProbe(executorId, "unavailable", valid.reason ?? "invalid_command");
       return { executorId, status: "unavailable", detail: valid.reason ?? "invalid_command", resolvedPath: null };
     }
 
@@ -591,7 +691,7 @@ export class ExternalExecutorRunner {
     // CLI executor probe
     const located = resolveExecutableInPath(exec.command);
     if (!located.found) {
-      this.engine.recordExecutorProbe(executorId, "unavailable", located.detail);
+      if (persist) this.engine.recordExecutorProbe(executorId, "unavailable", located.detail);
       return { executorId, status: "unavailable", detail: located.detail, resolvedPath: null };
     }
 
@@ -608,7 +708,7 @@ export class ExternalExecutorRunner {
       // Binary exists even if `--version` returns non-zero
     }
     const detail = versionText ? `${located.detail} (${versionText})` : located.detail;
-    this.engine.recordExecutorProbe(executorId, "ready", detail);
+    if (persist) this.engine.recordExecutorProbe(executorId, "ready", detail);
     return { executorId, status: "ready", detail, resolvedPath: located.path };
   }
 
@@ -648,14 +748,11 @@ export class ExternalExecutorRunner {
     const isOutbound = exec.kind === "channel_webhook" || exec.capabilityTier === "remote";
     const capability = isOutbound ? "executor.outbound" : "executor.dispatch";
 
-    // Check explicit Layer 5/6 approval record or verified owner confirmation
-    // Strict fail-closed: NEVER treat omitted `verifiedHumanOwner` as verified!
-    const verifiedHuman = req.verifiedHumanOwner === true;
+    // P0-07 R2/O1: only a real Layer 5/6 approval record can verify an outbound dispatch.
+    // The old humanConfirmed:true boolean bypass is removed: no approval id -> human gate.
     let humanApprovalVerified = false;
     if (isOutbound) {
       if (req.humanApprovalId && this.engine.verifyOutboundApproval(req.humanApprovalId, exec.executorId)) {
-        humanApprovalVerified = true;
-      } else if (req.actorKind === "human" && req.humanConfirmed === true && verifiedHuman) {
         humanApprovalVerified = true;
       }
     }
@@ -693,10 +790,24 @@ export class ExternalExecutorRunner {
     if (!policyRes.ok || !policyRes.data.allowed) {
       const verdict = policyRes.ok ? policyRes.data : null;
       if (verdict?.requiresHumanGate) {
-        const created = this.engine.requestOutboundApproval({
+        const suppliedApprovalId = typeof req.humanApprovalId === "string" ? req.humanApprovalId.trim() : "";
+        if (isOutbound && suppliedApprovalId.length > 0) {
+          // A supplied but non-verifiable approval (consumed / expired / cross-consumer) is a
+          // typed refusal, not a reason to mint a fresh approval.
+          return {
+            ok: false,
+            code: "OUTBOUND_APPROVAL_INVALID_OR_CONSUMED",
+            message: "外发审批无效、已过期或已被消费，已拦截本次执行",
+          };
+        }
+        const boundActionDigest = this.dispatchActionDigestFor(exec, req);
+        const requestOutboundApproval = this.engine.requestOutboundApproval as unknown as OutboundApprovalRequestFn;
+        const created = requestOutboundApproval.call(this.engine, {
           executorId: exec.executorId,
           summary: req.summary ?? `请求通过「${exec.name}」执行外发动作`,
           requestedBy: `${req.actorKind}:${req.actorId}`,
+          boundActionDigest,
+          expiresAt: new Date(Date.now() + OUTBOUND_APPROVAL_TTL_MS).toISOString(),
         });
         return {
           ok: false,
@@ -766,6 +877,32 @@ export class ExternalExecutorRunner {
             : `已通过 6 层策略校验（预演模式，命令：${exec.command}，cwdPolicy=${exec.cwdPolicy}）`,
         dryRun: true,
       };
+    }
+
+    // P0-07 R2/O1: single-use atomic consumption immediately before a real spawn — the same
+    // gate ChannelNotifier uses. 0 changed rows (used / expired / digest mismatch / wrong
+    // executor) blocks the spawn with a typed refusal. dryRun never burns an approval.
+    if (isOutbound) {
+      const suppliedApprovalId = typeof req.humanApprovalId === "string" ? req.humanApprovalId.trim() : "";
+      if (suppliedApprovalId.length === 0) {
+        return { ok: false, code: "HUMAN_GATE_REQUIRED", message: "外发操作需要有效的外发审批" };
+      }
+      const actionDigest = this.dispatchActionDigestFor(exec, req);
+      try {
+        this.consumeOutboundApproval({
+          approvalId: suppliedApprovalId,
+          actionDigest,
+          consumerRef: `external-executor-runner:${exec.executorId}`,
+          executorId: exec.executorId,
+        });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        return {
+          ok: false,
+          code: "OUTBOUND_APPROVAL_INVALID_OR_CONSUMED",
+          message: `外发审批无效、已过期或已被消费，已拦截本次执行：${message}`,
+        };
+      }
     }
 
     // Controlled CLI execution (`execFile`, sanitized env, Windows .cmd support, bounded args & process-tree kill on timeout)

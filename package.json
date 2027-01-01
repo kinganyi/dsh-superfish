@@ -1,6 +1,6 @@
 {
   "name": "dsh-superfish",
-  "version": "2.11.2",
+  "version": "3.0.0-beta.4",
   "type": "module",
   "description": "SuperFish: a second brain and project-governance plugin for DeepSeek Harness — persistent memory, BOT x Function evolution with human gates, and a live steering console.",
   "main": "./lib/index.js",
@@ -11,23 +11,31 @@
       "default": "./lib/index.js"
     },
     "./client": "./lib/client.js",
-    "./package.json": "./package.json"
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json"
   },
   "files": [
     "lib/index.js",
     "lib/index.d.ts",
     "lib/client.js",
     "lib/corpus-worker.js",
+    "lib/host/assets/onboarding-scanner.mjs",
+    "lib/host/assets/workbuddy-link.mjs",
+    "lib/host/assets/agent-session-bridge.mjs",
     "lib/station-worker.mjs",
     "lib/avatar-worker-v2.mjs",
     "lib/avatar-bridge-mcp.mjs",
     "lib/avatar-canary-adapter.mjs",
     "lib/avatar-acl-probe.ps1",
+    "lib/portrait-assets",
     "lib/build-stamp.json",
     "lib/migrations",
     "src",
     "cordis.patch.yml",
-    "package.json"
+    "package.json",
+    "icon.svg",
+    "locale/*.json",
+    "README.md"
   ],
   "dsh": {
     "bundle": {
@@ -41,7 +49,8 @@
         "@deepseek-ai/dsh-client-ui-conversation",
         "@deepseek-ai/dsh-client-ui-session-panel",
         "@deepseek-ai/dsh-client-ui-action-cards",
-        "@deepseek-ai/dsh-client-ui-workspace"
+        "@deepseek-ai/dsh-client-ui-workspace",
+        "@deepseek-ai/dsh-client-ui-context-menu"
       ]
     }
   },
@@ -85,5 +94,6 @@
     "human-in-the-loop",
     "sqlite",
     "typescript"
-  ]
+  ],
+  "icon": "icon.svg"
 }

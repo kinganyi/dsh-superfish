@@ -4,7 +4,9 @@ import type {
   CompanionSelfRevision,
   CompanionSelfRevisionStatus,
 } from "../../domain/companion-self.ts";
-import { SfGlassModal } from "../components/Primitives.tsx";
+import { SfDialog } from "../components/ui/SfDialog.tsx";
+import { Feedback, useFeedback } from "../components/Feedback.tsx";
+import { SfLoading } from "../components/SfLoading.tsx";
 import { localTime } from "./client.ts";
 import {
   actCompanionSelfCapability,
@@ -123,7 +125,12 @@ function validSuggestionItems(data: unknown): CompanionSelfSuggestionViewDto[] {
  * returned binding, and then reloads the snapshot. The plaintext token exists only in local
  * variables inside runConfirm; it is never rendered, stored in state/localStorage, or logged.
  */
-export function CompanionSelf({ onClose }: { readonly onClose: () => void }): ReactNode {
+export function CompanionSelf({ onClose, embedded, section }: {
+  readonly onClose: () => void;
+  readonly embedded?: boolean;
+  /** 内嵌入口定位：自我修订 / 品味与偏好（同一份自我档案，用真实站位说明避免误导）。 */
+  readonly section?: "revision" | "taste";
+}): ReactNode {
   const mounted = useRef(true);
   const [snap, setSnap] = useState<CompanionSelfSnapshotDto | null>(null);
   const [form, setForm] = useState<CompanionSelfContent>({
@@ -131,16 +138,15 @@ export function CompanionSelf({ onClose }: { readonly onClose: () => void }): Re
   });
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  const [notice, setNotice] = useState("");
+  const [invalid, setInvalid] = useState("");
+  const { error, setError, notice, setNotice } = useFeedback();
   const [confirm, setConfirm] = useState<PendingConfirm | null>(null);
   const [suggestions, setSuggestions] = useState<readonly CompanionSelfSuggestionViewDto[]>([]);
   const [suggestionCount, setSuggestionCount] = useState(0);
   const [suggestionLoading, setSuggestionLoading] = useState(true);
   const [suggestionUnavailable, setSuggestionUnavailable] = useState(false);
   const [suggestionBusyId, setSuggestionBusyId] = useState<string | null>(null);
-  const [suggestionError, setSuggestionError] = useState("");
-  const [suggestionNotice, setSuggestionNotice] = useState("");
+  const { error: suggestionError, setError: setSuggestionError, notice: suggestionNotice, setNotice: setSuggestionNotice } = useFeedback();
   const [suggestionConfirm, setSuggestionConfirm] = useState<CompanionSelfSuggestionViewDto | null>(null);
   const suggestionLoadAbort = useRef<AbortController | null>(null);
   const suggestionReviewAbort = useRef<AbortController | null>(null);
@@ -151,12 +157,13 @@ export function CompanionSelf({ onClose }: { readonly onClose: () => void }): Re
     if (!mounted.current) return;
     setLoading(false);
     if (!result.ok) {
-      setError(result.message);
+      setError({ code: result.code || "SELF_LOAD_FAILED", message: result.message });
       return;
     }
+    setError(null);
     setSnap(result.data);
     if (resetForm) setForm({ ...result.data.effective.content });
-  }, []);
+  }, [setError]);
 
   const loadSuggestions = useCallback(async (): Promise<void> => {
     suggestionLoadAbort.current?.abort();
@@ -194,19 +201,20 @@ export function CompanionSelf({ onClose }: { readonly onClose: () => void }): Re
   }, [load, loadSuggestions]);
 
   const retryLoad = (): void => {
-    setError("");
+    setError(null);
     void load(true);
   };
 
   const saveDraft = async (): Promise<void> => {
     if (!snap || busy || loading) return;
     if (FIELDS.some((field) => form[field.key].trim().length === 0)) {
-      setError("四个字段都需要填写。");
+      setInvalid("四个字段都需要填写。");
       return;
     }
     setBusy(true);
-    setError("");
-    setNotice("");
+    setInvalid("");
+    setError(null);
+    setNotice(null);
     try {
       const result = await createCompanionSelfDraft({
         content: form,
@@ -214,7 +222,7 @@ export function CompanionSelf({ onClose }: { readonly onClose: () => void }): Re
       });
       if (!mounted.current) return;
       if (!result.ok) {
-        setError(result.message);
+        setError({ code: result.code || "SELF_DRAFT_SAVE_FAILED", message: result.message });
         return;
       }
       setNotice(`已保存为第 ${result.data.revision} 版草稿（尚未生效）。请在下方核对并确认启用。`);
@@ -225,7 +233,7 @@ export function CompanionSelf({ onClose }: { readonly onClose: () => void }): Re
       });
       await load(false);
     } catch {
-      if (mounted.current) setError("暂时无法连接本地服务，请稍后重试。");
+      if (mounted.current) setError({ code: "NETWORK_ERROR", message: "暂时无法连接本地服务，请稍后重试。" });
     } finally {
       if (mounted.current) setBusy(false);
     }
@@ -261,13 +269,14 @@ export function CompanionSelf({ onClose }: { readonly onClose: () => void }): Re
     }
     if (!target) {
       setConfirm(null);
-      setError("版本或状态已变化，请刷新后重新确认。");
+      setError({ code: "SELF_REVISION_STALE", message: "版本或状态已变化，请刷新后重新确认。" });
       await load(false);
       return;
     }
     setBusy(true);
-    setError("");
-    setNotice("");
+    setInvalid("");
+    setError(null);
+    setNotice(null);
     try {
       const issued = await issueCompanionSelfCapability({
         action,
@@ -277,7 +286,7 @@ export function CompanionSelf({ onClose }: { readonly onClose: () => void }): Re
       if (!mounted.current) return;
       if (!issued.ok) {
         setConfirm(null);
-        setError(issued.message);
+        setError({ code: issued.code || "SELF_CAPABILITY_ISSUE_FAILED", message: issued.message });
         await load(false);
         return;
       }
@@ -290,7 +299,7 @@ export function CompanionSelf({ onClose }: { readonly onClose: () => void }): Re
       if (!mounted.current) return;
       if (!acted.ok) {
         setConfirm(null);
-        setError(acted.message);
+        setError({ code: acted.code || "SELF_REVISION_ACT_FAILED", message: acted.message });
         await load(false);
         return;
       }
@@ -300,7 +309,7 @@ export function CompanionSelf({ onClose }: { readonly onClose: () => void }): Re
     } catch {
       if (mounted.current) {
         setConfirm(null);
-        setError("暂时无法连接本地服务，请稍后重试。");
+        setError({ code: "NETWORK_ERROR", message: "暂时无法连接本地服务，请稍后重试。" });
       }
     } finally {
       if (mounted.current) setBusy(false);
@@ -313,15 +322,20 @@ export function CompanionSelf({ onClose }: { readonly onClose: () => void }): Re
   ): Promise<void> => {
     if (!snap || suggestionBusyId !== null) return;
     setSuggestionBusyId(item.id);
-    setSuggestionError("");
-    setSuggestionNotice("");
+    setSuggestionError(null);
+    setSuggestionNotice(null);
     const controller = new AbortController();
     suggestionReviewAbort.current = controller;
     try {
       const result = await reviewCompanionSelfSuggestion(item.id, decision, controller.signal);
       if (!mounted.current) return;
       if (!result.ok) {
-        if (result.code !== "ABORTED") setSuggestionError(companionSelfSuggestionErrorMessage(result.code));
+        if (result.code !== "ABORTED") {
+          setSuggestionError({
+            code: result.code || "SELF_SUGGESTION_REVIEW_FAILED",
+            message: companionSelfSuggestionErrorMessage(result.code),
+          });
+        }
         return;
       }
       setSuggestionConfirm(null);
@@ -334,7 +348,9 @@ export function CompanionSelf({ onClose }: { readonly onClose: () => void }): Re
         setSuggestionNotice("已忽略，不再提示。");
       }
     } catch {
-      if (mounted.current) setSuggestionError(companionSelfSuggestionErrorMessage(""));
+      if (mounted.current) {
+        setSuggestionError({ code: "NETWORK_ERROR", message: companionSelfSuggestionErrorMessage("") });
+      }
     } finally {
       suggestionReviewAbort.current = null;
       if (mounted.current) setSuggestionBusyId(null);
@@ -344,19 +360,21 @@ export function CompanionSelf({ onClose }: { readonly onClose: () => void }): Re
   const active = snap?.activeRevision ?? null;
   const disabled = busy || loading;
 
-  return <SfGlassModal
-    open
-    title="她的自我档案"
-    subtitle="宪制只读 · 自我修订须由主人再次确认后才生效"
-    width={880}
-    onClose={onClose}
-    headerActions={<span className="sf-self-pill">仅主人可见</span>}
-  >
+  const body = (<>
     <style>{selfStyles}</style>
     <div className="sf-self" aria-busy={busy || loading}>
-      {error && <div className="sf-self-error" role="alert">{error}</div>}
-      {notice && <div className="sf-self-notice" role="status">{notice}</div>}
-      {!snap && loading && <div className="sf-self-loading">正在读取她的自我档案…</div>}
+      {invalid && <div className="sf-self-error" role="alert">{invalid}</div>}
+      {error && (
+        <Feedback
+          key={error.code + error.message}
+          tone="danger"
+          code={error.code}
+          message={error.message}
+          onDismiss={() => setError(null)}
+        />
+      )}
+      {notice && <Feedback key={notice.id} tone="ok" message={notice.message} onDismiss={() => setNotice(null)} />}
+      {!snap && loading && <div className="sf-self-loading"><SfLoading label="正在读取她的自我档案…" variant="block" /></div>}
       {!snap && !loading && <div className="sf-self-actions">
         <button type="button" className="sf-btn sf-btn-sm" onClick={retryLoad}>重试</button>
         <span className="sf-self-muted">未启用 Companion V2，或当前无法打开自我档案。</span>
@@ -386,7 +404,7 @@ export function CompanionSelf({ onClose }: { readonly onClose: () => void }): Re
             <span className="sf-self-muted">待你确认</span>
           </div>
           <p className="sf-self-muted">从对话摘要提出的待确认提议，不是生效修订；采纳只会生成草稿，仍要你另行确认启用。</p>
-          {suggestionLoading && <div className="sf-self-loading" role="status">正在读取自我修订候选…</div>}
+          {suggestionLoading && <div className="sf-self-loading" role="status"><SfLoading label="正在读取自我修订候选…" variant="inline" /></div>}
           {!suggestionLoading && suggestionUnavailable && <div className="sf-self-error" role="alert">
             <span>自我修订候选暂时不可用。</span>
             <button type="button" className="sf-btn sf-btn-sm" onClick={() => void loadSuggestions()}>重试读取自我修订候选</button>
@@ -419,8 +437,23 @@ export function CompanionSelf({ onClose }: { readonly onClose: () => void }): Re
               </div>}
             </li>)}
           </ul>}
-          {suggestionError && <div className="sf-self-error" role="alert">{suggestionError}</div>}
-          {suggestionNotice && <div className="sf-self-notice" role="status">{suggestionNotice}</div>}
+          {suggestionError && (
+            <Feedback
+              key={suggestionError.code + suggestionError.message}
+              tone="danger"
+              code={suggestionError.code}
+              message={suggestionError.message}
+              onDismiss={() => setSuggestionError(null)}
+            />
+          )}
+          {suggestionNotice && (
+            <Feedback
+              key={suggestionNotice.id}
+              tone="ok"
+              message={suggestionNotice.message}
+              onDismiss={() => setSuggestionNotice(null)}
+            />
+          )}
         </section>
 
         <section className="sf-self-section">
@@ -470,7 +503,7 @@ export function CompanionSelf({ onClose }: { readonly onClose: () => void }): Re
               保存为草稿
             </button>
             <button type="button" className="sf-btn sf-btn-sm sf-btn-ghost" disabled={disabled}
-              onClick={() => { setForm({ ...snap.effective.content }); setNotice(""); setError(""); }}>
+                onClick={() => { setForm({ ...snap.effective.content }); setInvalid(""); setNotice(null); setError(null); }}>
               恢复为当前生效内容
             </button>
             <span className="sf-self-muted">保存草稿不会生效；启用前还会请你确认一次。草稿不会改动宪制或任何权限。</span>
@@ -594,5 +627,20 @@ export function CompanionSelf({ onClose }: { readonly onClose: () => void }): Re
         </p>
       </>}
     </div>
-  </SfGlassModal>;
+  </>);
+  if (embedded) return section ? <div data-testid={`companion-self-section-${section}`} data-section={section}>
+    <div className="sf-self-notice" role="note" style={{ marginBottom: 8 }}>
+      {section === "revision"
+        ? "当前定位：自我修订 · 与「品味与偏好」共用同一份自我档案，修订与启发式候选都在这里统一维护。"
+        : "当前定位：品味与偏好 · 与「自我修订」共用同一份自我档案；你的表达方式、性格倾向与关系边界都在下方「主人编辑」里调整。"}
+    </div>
+    {body}
+  </div> : body;
+  return <SfDialog layoutKind="review" open
+    title="她的自我档案"
+    description="宪制只读 · 自我修订须由主人再次确认后才生效"
+    width={880}
+    onClose={() => onClose()}
+    headerActions={<span className="sf-self-pill">仅主人可见</span>}
+  >{body}</SfDialog>;
 }

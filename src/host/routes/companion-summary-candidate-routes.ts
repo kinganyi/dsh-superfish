@@ -16,24 +16,16 @@ import {
 } from "../../domain/companion-summary-candidate.ts";
 import type { CompanionSummaryCandidateService } from "../../app/companion-summary-candidate-service.ts";
 import type { DomainResult } from "../../domain/types.ts";
-import type { RouteContext } from "../route-helpers.ts";
+import { SAFE_ID_RE, type RouteContext } from "../route-helpers.ts";
+import { isPlainRecord, openRequestAbortScope, parsePageInteger } from "./companion-request.ts";
 
 const CANDIDATE_ROUTE_PREFIX = "/companion/thread-summary/candidates";
 const CANDIDATE_EXTRACT_ROUTE = `${CANDIDATE_ROUTE_PREFIX}/extract`;
 const CANDIDATE_REVIEW_ROUTE = `${CANDIDATE_ROUTE_PREFIX}/review`;
 const MAX_CANDIDATE_BODY_BYTES = 4 * 1024;
-const THREAD_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
-const CANDIDATE_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
-const DEDICATED_INTEGER = /^(?:0|[1-9]\d{0,6})$/;
 const MAX_CANDIDATE_LIMIT = 50;
 const EXTRACT_BODY_KEYS = new Set(["threadId"]);
 const REVIEW_BODY_KEYS = new Set(["candidateId", "decision"]);
-
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
-  const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
-}
 
 function candidateInvalid(ctx: RouteContext): true {
   ctx.sendJson(400, false, null, {
@@ -56,25 +48,6 @@ function sendCandidateResult<T>(ctx: RouteContext, result: DomainResult<T>, revi
     message: companionSummaryCandidateErrorMessage(result.code),
   });
   return true;
-}
-
-function attach(target: unknown, event: string, listener: () => void): () => void {
-  if (typeof target !== "object" || target === null) return () => {};
-  const record = target as Record<string, unknown>;
-  if (typeof record.on !== "function") return () => {};
-  try {
-    record.on.call(target, event, listener);
-  } catch {
-    return () => {};
-  }
-  return () => {
-    try {
-      const off = (target as Record<string, unknown>).off;
-      if (typeof off === "function") off.call(target, event, listener);
-    } catch {
-      /* detaching a listener is best effort */
-    }
-  };
 }
 
 export async function tryHandleCompanionSummaryCandidateRoutes(ctx: RouteContext): Promise<boolean> {
@@ -102,13 +75,12 @@ export async function tryHandleCompanionSummaryCandidateRoutes(ctx: RouteContext
         if (ctx.sp.getAll(key).length !== 1) return candidateInvalid(ctx);
         const raw = ctx.sp.get(key) ?? "";
         if (key === "threadId") {
-          if (!THREAD_ID_RE.test(raw)) return candidateInvalid(ctx);
+          if (!SAFE_ID_RE.test(raw)) return candidateInvalid(ctx);
           threadId = raw;
           continue;
         }
-        if (!DEDICATED_INTEGER.test(raw)) return candidateInvalid(ctx);
-        const value = Number(raw);
-        if (!Number.isSafeInteger(value) || value < 1 || value > MAX_CANDIDATE_LIMIT) return candidateInvalid(ctx);
+        const value = parsePageInteger(raw);
+        if (value === null || value < 1 || value > MAX_CANDIDATE_LIMIT) return candidateInvalid(ctx);
         limit = value;
       }
       if (threadId === undefined) return candidateInvalid(ctx);
@@ -125,25 +97,15 @@ export async function tryHandleCompanionSummaryCandidateRoutes(ctx: RouteContext
         if (!EXTRACT_BODY_KEYS.has(key)) return candidateInvalid(ctx);
       }
       const threadId = parsed.body.threadId;
-      if (typeof threadId !== "string" || !THREAD_ID_RE.test(threadId)) return candidateInvalid(ctx);
+      if (typeof threadId !== "string" || !SAFE_ID_RE.test(threadId)) return candidateInvalid(ctx);
 
-      const controller = new AbortController();
-      if (res.destroyed || (res as { readonly writableEnded?: boolean }).writableEnded === true) {
-        controller.abort();
-      }
-      const onAborted = () => controller.abort();
-      const onClose = () => {
-        if ((res as { readonly writableEnded?: boolean }).writableEnded !== true) controller.abort();
-      };
-      const detachReq = attach(ctx.req, "aborted", onAborted);
-      const detachRes = attach(res, "close", onClose);
+      const { signal, cleanup } = openRequestAbortScope(ctx.req, res);
       try {
-        const result = await service.extract(threadId, { signal: controller.signal });
-        if (controller.signal.aborted || res.destroyed) return true;
+        const result = await service.extract(threadId, { signal });
+        if (signal.aborted || res.destroyed) return true;
         return sendCandidateResult(ctx, result);
       } finally {
-        detachReq();
-        detachRes();
+        cleanup();
       }
     }
 
@@ -156,7 +118,7 @@ export async function tryHandleCompanionSummaryCandidateRoutes(ctx: RouteContext
       }
       const candidateId = parsed.body.candidateId;
       const decision = parsed.body.decision;
-      if (typeof candidateId !== "string" || !CANDIDATE_ID_RE.test(candidateId)) return candidateInvalid(ctx);
+      if (typeof candidateId !== "string" || !SAFE_ID_RE.test(candidateId)) return candidateInvalid(ctx);
       if (decision !== "accept" && decision !== "reject") return candidateInvalid(ctx);
       return sendCandidateResult(ctx, service.review(candidateId, decision), true);
     }

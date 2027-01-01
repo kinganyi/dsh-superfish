@@ -75,8 +75,10 @@ export function readGitInfo(pluginDir) {
 /**
  * Pure validator for the identity fields of a build stamp. Returns human-readable issues.
  * `context.gitHead` / `context.gitDirty` are the *current* checkout facts (null when git is
- * unavailable at check time). Missing git at check time never rejects a stamp that recorded a
- * commit at build time; a resolvable checkout must agree with the stamp.
+ * unavailable at check time). In the default (non-strict) mode missing git at check time never
+ * rejects a stamp that recorded a commit at build time; a resolvable checkout must agree with
+ * the stamp. In `requireCleanGit` strict mode the live facts are mandatory: a missing/invalid
+ * current HEAD or an unknown/dirty worktree is an explicit issue, never a silent pass.
  */
 export function validateStampMetadata(stamp, context) {
   const issues = [];
@@ -125,8 +127,18 @@ export function validateStampMetadata(stamp, context) {
       issues.push(`gitDirty ${JSON.stringify(stamp.gitDirty)} != current worktree dirty=${String(gitDirty)}`);
     }
   }
-  if (requireCleanGit && stamp.gitDirty !== false) {
-    issues.push("--require-clean-git: stamp must record gitDirty=false");
+  if (requireCleanGit) {
+    if (stamp.gitDirty !== false) {
+      issues.push("--require-clean-git: stamp must record gitDirty=false");
+    }
+    if (typeof gitHead !== "string" || !COMMIT_RE.test(gitHead)) {
+      issues.push("--require-clean-git: current git HEAD is required (git unavailable or unknown)");
+    }
+    if (gitDirty !== false) {
+      issues.push(
+        `--require-clean-git: current worktree must be clean (got gitDirty=${JSON.stringify(gitDirty)})`,
+      );
+    }
   }
   return issues;
 }

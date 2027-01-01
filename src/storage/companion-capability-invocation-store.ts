@@ -5,6 +5,7 @@
  * never returns output bodies and never stores raw arguments, scope, tokens or error text.
  * The bound owner comes from the singleton capability owner binding created by the registry store.
  */
+import { isPlainRecord } from "./companion-validation.ts";
 import {
   COMPANION_CAPABILITY_INVOCATION_LIMITS as LIMITS,
   isCompanionCapabilityInvocationOutcome,
@@ -63,12 +64,6 @@ const APPEND_KEYS = new Set([
   "endedAt", "durationMs", "argsDigest", "resultDigest", "resultBytes",
 ]);
 const LIST_KEYS = new Set(["capabilityId", "outcome", "limit", "offset"]);
-
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
-  const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
-}
 
 function invalid(message: string): never {
   throw new CompanionCapabilityInvocationStoreError("INVOCATION_INVALID", message);

@@ -22,39 +22,40 @@ export interface AuditsSectionProps {
 
 export function AuditsSection(props: AuditsSectionProps): ReactNode {
   return (
-    <div className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-      <strong style={{ fontSize: 15 }}>
+    <div data-sf-cap="audits.view" data-setting-anchor="sec-audits" className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+      <strong style={{ fontSize: "var(--sf-font-title, 18px)" }}>
         安全审计日志（{props.audits.length} 条）
       </strong>
-      <div className="sf-pane-scroll" style={{ display: "flex", flexDirection: "column", gap: 5, maxHeight: 260 }}>
+      <div className="sf-pane-scroll" style={{ display: "flex", flexDirection: "column", gap: 8, maxHeight: 260 }}>
         {props.audits.slice(0, 30).map((a) => (
           <div
             key={a.auditId}
             style={{
               display: "flex",
               flexDirection: "column",
-              gap: 3,
-              fontSize: 13,
-              padding: "7px 10px",
-              borderRadius: 6,
+              gap: 4,
+              fontSize: "var(--sf-font-body, 15px)",
+              lineHeight: "var(--sf-leading-body, 22px)",
+              padding: "8px 12px",
+              borderRadius: 8,
               background: "var(--sf-surface-subtle)",
             }}
           >
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-              <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", minWidth: 0, flex: 1 }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", minWidth: 0, flex: 1 }}>
                 <Badge tone={a.decision === "allow" ? "ok" : "danger"}>
                   {DECISION_ZH[a.decision] ?? a.decision}
                 </Badge>
                 <span>执行者：{labelSubject(a.actorKind, a.actorId)}</span>
                 <strong>{labelCapability(a.action)}</strong>
-                <span style={{ color: "var(--sf-ink-3)" }}>· {labelAuditReason(a.reason)}</span>
+                <span style={{ color: "var(--sf-ink-2)" }}>· {labelAuditReason(a.reason)}</span>
               </div>
-              <span className="sf-mono" style={{ fontSize: 13, color: "var(--sf-ink-3)", whiteSpace: "nowrap", flexShrink: 0 }}>
+              <span className="sf-mono" style={{ fontSize: "var(--sf-font-body, 15px)", color: "var(--sf-ink-2)", whiteSpace: "nowrap", flexShrink: 0 }}>
                 {formatIso(a.ts, "datetime")}
               </span>
             </div>
             {(a.onBehalfOf || a.recordedBy || a.delegationRef || props.showTechIds) && (
-              <div style={{ display: "flex", gap: 10, flexWrap: "wrap", fontSize: 13, color: "var(--sf-ink-3)" }}>
+              <div style={{ display: "flex", gap: 12, flexWrap: "wrap", fontSize: "var(--sf-font-body, 15px)", lineHeight: "var(--sf-leading-body, 22px)", color: "var(--sf-ink-2)" }}>
                 {a.onBehalfOf && <span>授权自：{labelRequestedBy(a.onBehalfOf)}</span>}
                 {a.recordedBy && <span>记录来源：{labelRecordedBy(a.recordedBy)}</span>}
                 {a.delegationRef && <span>授权编号：{a.delegationRef}</span>}

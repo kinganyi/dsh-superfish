@@ -407,6 +407,10 @@ export interface HonestProgress {
   readonly doneLeaves: number;
   readonly activeLeaves: number;
   readonly blockedLeaves: number;
+  /** Additive (IN-2026-12-31-026): weight-normalized progress of started active streams only; null when none or on fallback. */
+  readonly startedFraction?: number | null;
+  /** Additive (IN-2026-12-31-026): active streams with state="not_started" or fraction===null (archived excluded). */
+  readonly unstartedCount?: number;
 }
 
 export interface ProjectSummaryView {
@@ -513,7 +517,10 @@ export function matchProjectByCwd(
 
 /**
  * Honest project progress aggregation:
- * When zero timeline leaves exist, returns `not_started` (`"— 尚未启动"`) — NEVER a misleading `0%`.
+ * - Zero timeline leaves → `not_started` (`"— 尚未启动"`), never a misleading `0%`.
+ * - Leaves exist but none is done and none is active (e.g. an all-pending tree) → also
+ *   `not_started` with `fraction: null`; those leaves stay in the secondary leaf counts but
+ *   never enter the started-only main percentage denominator.
  */
 export function computeHonestProgress(
   timelines: ReadonlyArray<{ readonly metrics: TimelineMeasure | null }>,
@@ -540,15 +547,15 @@ export function computeHonestProgress(
     treeCount += 1;
   }
 
-  if (totalLeaves === 0 || treeCount === 0) {
+  if (totalLeaves === 0 || treeCount === 0 || (doneLeaves === 0 && activeLeaves === 0)) {
     return {
       state: "not_started",
       label: "— 尚未启动",
       fraction: null,
-      totalLeaves: 0,
-      doneLeaves: 0,
-      activeLeaves: 0,
-      blockedLeaves: 0,
+      totalLeaves,
+      doneLeaves,
+      activeLeaves,
+      blockedLeaves,
     };
   }
 
@@ -647,9 +654,12 @@ export function computeWeightedStreamProgress(
 ): HonestProgress {
   const activeStreams = streams.filter((s) => s.status === "active");
   const startedStreams = activeStreams.filter((s) => s.progress.state !== "not_started" && s.progress.fraction !== null);
+  const unstartedCount = activeStreams.filter(
+    (s) => s.progress.state === "not_started" || s.progress.fraction === null,
+  ).length;
 
   if (startedStreams.length === 0) {
-    return computeHonestProgress(fallbackTimelines);
+    return { ...computeHonestProgress(fallbackTimelines), startedFraction: null, unstartedCount };
   }
 
   let totalWeight = 0;
@@ -669,10 +679,20 @@ export function computeWeightedStreamProgress(
     blockedLeaves += s.progress.blockedLeaves;
   }
 
-  if (totalLeaves === 0 || totalWeight <= 0) {
-    return computeHonestProgress(fallbackTimelines);
+  let startedWeight = 0;
+  let startedWeightedFraction = 0;
+  for (const s of startedStreams) {
+    const w = s.progressWeight !== null && s.progressWeight > 0 ? s.progressWeight : 1;
+    startedWeight += w;
+    startedWeightedFraction += w * (s.progress.fraction ?? 0);
   }
 
+  if (totalLeaves === 0 || totalWeight <= 0) {
+    return { ...computeHonestProgress(fallbackTimelines), startedFraction: null, unstartedCount };
+  }
+
+  const startedFraction =
+    startedWeight > 0 ? Math.max(0, Math.min(1, startedWeightedFraction / startedWeight)) : null;
   const fraction = Math.max(0, Math.min(1, weightedFraction / totalWeight));
   const pct = Math.round(fraction * 100);
   if (doneLeaves === totalLeaves && activeStreams.every((s) => s.progress.state === "done")) {
@@ -684,6 +704,8 @@ export function computeWeightedStreamProgress(
       doneLeaves,
       activeLeaves,
       blockedLeaves,
+      startedFraction,
+      unstartedCount,
     };
   }
   return {
@@ -694,6 +716,8 @@ export function computeWeightedStreamProgress(
     doneLeaves,
     activeLeaves,
     blockedLeaves,
+    startedFraction,
+    unstartedCount,
   };
 }
 

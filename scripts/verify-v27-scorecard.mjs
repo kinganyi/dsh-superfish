@@ -508,7 +508,7 @@ async function main() {
       .listAttentionItems({ targetKind: "human" })
       .data.filter((a) => a.kind === "ready" && a.sourceId === b1Degraded.data.proposalId);
     assert.equal(degradedRows.length, 1, "B1: without a live agent the 熟件 MUST land in sf_attention");
-    assert.equal(degradedRows[0].dedupKey, `ready:${b1Degraded.data.proposalId}`);
+    assert.equal(degradedRows[0].dedupKey, `proposal-ready:${b1Degraded.data.proposalId}`);
     assert.equal(degradedRows[0].sourceKind, "admission");
     assert.equal(degradedRows[0].topicKey, "scope:b1-degraded-scope");
     assert.equal(recordedCards.length, 0, "B1: no live agent means no L1 card may be forced");

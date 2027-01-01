@@ -28,6 +28,11 @@ import { parseCompanionV2ConfigText } from "../src/host/companion-v2-config.ts";
 import { ensureMigrations } from "../src/storage/migrator.ts";
 import { openSqlite, type SqlDatabase } from "../src/storage/sqlite-engine.ts";
 
+import { readdirSync } from "node:fs";
+const CONTROL_SQL_FILES = readdirSync(new URL("../src/storage/migrations/control", import.meta.url)).filter((name) => /^\d+_.+\.sql$/.test(name));
+const CONTROL_MIGRATION_COUNT = CONTROL_SQL_FILES.length;
+const CONTROL_MAX_VERSION = Math.max(...CONTROL_SQL_FILES.map((name) => Number.parseInt(name, 10)));
+
 const T0 = Date.parse("2026-12-23T02:00:00.000Z"); // 10:00 Asia/Shanghai
 const HOUR = 60 * 60 * 1000;
 const cleanups: Array<() => void> = [];
@@ -144,7 +149,7 @@ describe("P5-A-0 companion autonomy — config default-off, migration and zero s
   it("A02: migration 0045 v60 creates five shadow tables and no run/budget-ledger table", () => {
     const db = freshDb();
     const version = ensureMigrations(db, "control").version;
-    expect(version).toBe(45);
+    expect(version).toBe(CONTROL_MAX_VERSION);
     const tables = (db.prepare(
       "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'sf_autonomy%' ORDER BY name",
     ).all() as Array<{ name: string }>).map((r) => r.name);

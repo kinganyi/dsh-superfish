@@ -5,7 +5,9 @@
 import { useState, type ReactNode } from "react";
 import { fetchSuperfish, jsonRequestInit, type PolicyDto } from "../../api.ts";
 import { Badge } from "../../components/Primitives.tsx";
-import { SfSelect, type SfSelectOption } from "../../components/SfSelect.tsx";
+import { SfSelect, type SfSelectOption } from "../../components/ui/SfSelect.tsx";
+import { SfButton } from "../../components/ui/SfButton.tsx";
+import { SfInput } from "../../components/ui/SfInput.tsx";
 import {
   CAPABILITY_ZH,
   EFFECT_ZH,
@@ -31,7 +33,7 @@ const EFFECT_OPTIONS: readonly SfSelectOption<"allow" | "deny">[] = [
 ];
 
 const CAPABILITY_OPTIONS: readonly SfSelectOption[] = [
-  { value: "project.root.bind", label: CAPABILITY_ZH["project.root.bind"]!, hint: "允许项目经理或工作线负责人自动绑定项目目录" },
+  { value: "project.root.bind", label: CAPABILITY_ZH["project.root.bind"]!, hint: "允许项目经理或负责人自动绑定项目目录" },
   { value: "project.write", label: CAPABILITY_ZH["project.write"]! },
   { value: "project.read", label: CAPABILITY_ZH["project.read"]! },
   { value: "executor.dispatch", label: CAPABILITY_ZH["executor.dispatch"]! },
@@ -140,15 +142,15 @@ export function PoliciesSection(props: PoliciesSectionProps): ReactNode {
 
   return (
     <>
-      <div className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+      <div data-setting-anchor="sec-simulate" className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
           <div>
-            <strong style={{ fontSize: 15 }}>权限模拟测试</strong>
-            <div style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
+            <strong style={{ fontSize: "var(--sf-font-title, 18px)" }}>权限模拟测试</strong>
+            <div style={{ fontSize: "var(--sf-font-body, 15px)", lineHeight: "var(--sf-leading-body, 22px)", color: "var(--sf-ink-2)" }}>
               模拟指定对象执行某项操作时，当前规则是否放行。
             </div>
           </div>
-          <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 13, color: "var(--sf-ink-2)", cursor: "pointer" }}>
+          <label style={{ display: "inline-flex", alignItems: "center", gap: 8, fontSize: "var(--sf-font-body, 15px)", color: "var(--sf-ink-2)", cursor: "pointer" }}>
             <input
               type="checkbox"
               checked={props.showTechIds}
@@ -158,7 +160,7 @@ export function PoliciesSection(props: PoliciesSectionProps): ReactNode {
           </label>
         </div>
 
-        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+        <div style={{ display: "flex", gap: 12, flexWrap: "wrap", alignItems: "center" }}>
           <SfSelect
             ariaLabel="发起方身份类型"
             value={testActorKind}
@@ -166,8 +168,7 @@ export function PoliciesSection(props: PoliciesSectionProps): ReactNode {
             onChange={setTestActorKind}
             style={{ minWidth: 145 }}
           />
-          <input
-            className="sf-input"
+          <SfInput
             style={{ width: 150 }}
             value={testActorId}
             onChange={(e) => setTestActorId(e.target.value)}
@@ -180,14 +181,14 @@ export function PoliciesSection(props: PoliciesSectionProps): ReactNode {
             onChange={setTestCap}
             style={{ flex: 1, minWidth: 210 }}
           />
-          <button
-            type="button"
-            className="sf-btn sf-btn-primary"
+          <SfButton
+            variant="primary"
+            loading={busyKey === "evalPol"}
             disabled={busyKey === "evalPol"}
             onClick={() => void evaluatePolicyTest()}
           >
             开始测试
-          </button>
+          </SfButton>
         </div>
         {testResult && (
           <div
@@ -196,7 +197,8 @@ export function PoliciesSection(props: PoliciesSectionProps): ReactNode {
               borderRadius: 8,
               background: testResult.allowed ? "var(--sf-ok-soft)" : "var(--sf-danger-soft)",
               border: `1px solid ${testResult.allowed ? "var(--sf-ok-border)" : "var(--sf-danger-border)"}`,
-              fontSize: 13,
+              fontSize: "var(--sf-font-body, 15px)",
+              lineHeight: "var(--sf-leading-body, 22px)",
             }}
           >
             <strong>{testResult.allowed ? "允许" : "拒绝"}</strong> ·{" "}
@@ -205,9 +207,9 @@ export function PoliciesSection(props: PoliciesSectionProps): ReactNode {
         )}
       </div>
 
-      <div className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-        <strong style={{ fontSize: 15 }}>授权规则（{props.policies.length} 条）</strong>
-        <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+      <div data-sf-cap="bot.policy.edit" data-setting-anchor="sec-policies" className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+        <strong style={{ fontSize: "var(--sf-font-title, 18px)" }}>授权规则（{props.policies.length} 条）</strong>
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
           <SfSelect
             ariaLabel="授权对象类型"
             value={polSubjectKind}
@@ -218,8 +220,7 @@ export function PoliciesSection(props: PoliciesSectionProps): ReactNode {
             }}
             style={{ minWidth: 138 }}
           />
-          <input
-            className="sf-input"
+          <SfInput
             style={{ width: 115 }}
             value={polSubjectId}
             onChange={(e) => setPolSubjectId(e.target.value)}
@@ -239,25 +240,24 @@ export function PoliciesSection(props: PoliciesSectionProps): ReactNode {
             onChange={setPolEffect}
             style={{ minWidth: 110 }}
           />
-          <input
-            className="sf-input"
+          <SfInput
             style={{ flex: 1, minWidth: 120 }}
             value={polReason}
             onChange={(e) => setPolReason(e.target.value)}
             placeholder="备注原因（选填）"
           />
-          <button
-            type="button"
-            className="sf-btn sf-btn-primary"
+          <SfButton data-sf-cap="policies.manage"
+            variant="primary"
+            loading={busyKey === "addPol"}
             disabled={busyKey === "addPol"}
             onClick={() => void addPolicy()}
           >
             添加规则
-          </button>
+          </SfButton>
         </div>
 
         {libraryRule && <p>拒绝规则优先于项目授权；指定会话或共享请在项目资料中设置。</p>}
-        <div className="sf-pane-scroll" style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: 240 }}>
+        <div className="sf-pane-scroll" style={{ display: "flex", flexDirection: "column", gap: 8, maxHeight: 240 }}>
           {props.policies.map((p) => (
             <div
               key={p.policyId}
@@ -266,29 +266,30 @@ export function PoliciesSection(props: PoliciesSectionProps): ReactNode {
                 justifyContent: "space-between",
                 alignItems: "center",
                 gap: 8,
-                padding: "8px 10px",
-                borderRadius: 7,
+                padding: "8px 12px",
+                borderRadius: 8,
                 background: "var(--sf-surface-subtle)",
                 border: "1px solid var(--sf-border)",
                 opacity: p.revokedAt ? 0.55 : 1,
-                fontSize: 13,
+                fontSize: "var(--sf-font-body, 15px)",
+                lineHeight: "var(--sf-leading-body, 22px)",
               }}
             >
-              <div style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0, flex: 1 }}>
-                <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+              <div style={{ display: "flex", flexDirection: "column", gap: 4, minWidth: 0, flex: 1 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                   <Badge tone={p.effect === "allow" ? "ok" : "danger"}>{EFFECT_ZH[p.effect] ?? p.effect}</Badge>
                   <span>{labelSubject(p.subjectKind, p.subjectId)}</span>
-                  <span style={{ color: "var(--sf-ink-3)" }}>执行</span>
+                  <span style={{ color: "var(--sf-ink-2)" }}>执行</span>
                   <strong>{labelCapability(p.capability)}</strong>
-                  <span style={{ color: "var(--sf-ink-3)" }}>（{labelScope(p.scopeKind, p.scopeId)}）</span>
+                  <span style={{ color: "var(--sf-ink-2)" }}>（{labelScope(p.scopeKind, p.scopeId)}）</span>
                 </div>
                 {p.reason && (
-                  <span style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
+                  <span style={{ fontSize: "var(--sf-font-body, 15px)", color: "var(--sf-ink-2)" }}>
                     说明：{labelAuditReason(p.reason)}
                   </span>
                 )}
                 {props.showTechIds && (
-                  <span className="sf-mono" style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
+                  <span className="sf-mono" style={{ fontSize: "var(--sf-font-body, 15px)", color: "var(--sf-ink-2)" }}>
                     {p.subjectKind}:{p.subjectId} → {p.capability} ({p.scopeKind}/{p.scopeId})
                   </span>
                 )}
@@ -296,14 +297,14 @@ export function PoliciesSection(props: PoliciesSectionProps): ReactNode {
               {p.revokedAt ? (
                 <Badge tone="neutral">已吊销</Badge>
               ) : (
-                <button
-                  type="button"
-                  className="sf-btn"
+                <SfButton
+                  size="sm"
+                  loading={busyKey === `rev:${p.policyId}`}
                   disabled={busyKey === `rev:${p.policyId}`}
                   onClick={() => void revokePolicy(p.policyId)}
                 >
                   吊销
-                </button>
+                </SfButton>
               )}
             </div>
           ))}

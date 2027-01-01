@@ -13,6 +13,8 @@
  */
 import { createHash } from "node:crypto";
 import { redactCorpusText } from "./redact.ts";
+import { isRecord } from "../shared/guards.ts";
+import type { ProjectRole } from "../shared/project-role.ts";
 
 // ── Enumerations ──────────────────────────────────────────────────────────────────────────────
 
@@ -651,7 +653,7 @@ export interface AvatarContextBundleV1 {
     readonly membershipId: string;
     readonly projectId: string;
     readonly streamId: string | null;
-    readonly role: "pm" | "leader" | "worker";
+    readonly role: ProjectRole;
     readonly localSessionUid: string;
     readonly botDisplayName: string;
   };
@@ -764,7 +766,7 @@ const RUNTIME_BROAD_SIDS: ReadonlySet<string> = new Set([
  * never a silent fallback to v1.
  */
 export function isValidAvatarRuntimeCapabilities(raw: unknown): boolean {
-  if (!isPlainRecord(raw)) return false;
+  if (!isRecord(raw)) return false;
   const workerVersion = typeof raw.workerVersion === "string" ? raw.workerVersion : "";
   const major = /^(\d+)\./.exec(workerVersion);
   if (!major || Number(major[1]) < 2) return false;
@@ -781,7 +783,7 @@ export function isValidAvatarRuntimeCapabilities(raw: unknown): boolean {
   if (raw.aclSafe !== true) return false;
   const sids = Array.isArray(raw.allowedSids)
     ? raw.allowedSids
-    : (isPlainRecord(raw.acl) && Array.isArray(raw.acl.allowedSids) ? raw.acl.allowedSids : []);
+    : (isRecord(raw.acl) && Array.isArray(raw.acl.allowedSids) ? raw.acl.allowedSids : []);
   if (sids.length === 0 || sids.length > 8) return false;
   for (const rawSid of sids) {
     const sid = String(rawSid).trim().toUpperCase();
@@ -1154,6 +1156,8 @@ export function avatarEndpointSummary(ep: AvatarEndpointRecord): AvatarEndpointS
   };
 }
 
-export function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
-}
+/**
+ * Historical export name. The old local implementation only checked "non-null, non-array object",
+ * i.e. `isRecord` semantics (not the strict plain-object check). Kept as an alias for compatibility.
+ */
+export { isRecord as isPlainRecord };

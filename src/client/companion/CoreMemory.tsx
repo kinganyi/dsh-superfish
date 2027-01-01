@@ -3,8 +3,10 @@ import type {
   CompanionCoreMemoryCategory,
   CompanionCoreMemoryStatus,
 } from "../../domain/companion-core-memory.ts";
-import { SfGlassModal } from "../components/Primitives.tsx";
+import { SfDialog } from "../components/ui/SfDialog.tsx";
+import { Feedback, useFeedback } from "../components/Feedback.tsx";
 import { SfSelect } from "../components/SfSelect.tsx";
+import { SfLoading } from "../components/SfLoading.tsx";
 import { localTime } from "./client.ts";
 import {
   actCoreMemoryCapability,
@@ -113,7 +115,7 @@ function entryApproval(entry: CoreMemoryEntryDto): string {
  * returned binding, then reloads. The plaintext token stays in a local variable inside
  * runConfirm: never in state, rendered text, storage or logs.
  */
-export function CoreMemory({ onClose }: { readonly onClose: () => void }): ReactNode {
+export function CoreMemory({ onClose, embedded }: { readonly onClose: () => void; readonly embedded?: boolean }): ReactNode {
   const mounted = useRef(true);
   const formRef = useRef<HTMLDivElement>(null);
   const [snap, setSnap] = useState<CoreMemorySnapshotDto | null>(null);
@@ -122,8 +124,8 @@ export function CoreMemory({ onClose }: { readonly onClose: () => void }): React
   const [editing, setEditing] = useState<CoreMemoryEntryDto | null>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  const [notice, setNotice] = useState("");
+  const [invalid, setInvalid] = useState("");
+  const { error, setError, notice, setNotice } = useFeedback();
   const [confirm, setConfirm] = useState<PendingConfirm | null>(null);
   const [confirmNote, setConfirmNote] = useState("");
   const [supersedesChoice, setSupersedesChoice] = useState<Record<string, string>>({});
@@ -140,17 +142,18 @@ export function CoreMemory({ onClose }: { readonly onClose: () => void }): React
       }
       setLoading(false);
       if (!result.ok) {
-        setError(result.message);
+        setError({ code: result.code || "CORE_MEMORY_LOAD_FAILED", message: result.message });
         return;
       }
+      setError(null);
       setSnap(result.data);
       setHistoryOffset(offset);
     } catch {
       if (!mounted.current) return;
       setLoading(false);
-      setError("暂时无法连接本地服务，请稍后重试。");
+      setError({ code: "NETWORK_ERROR", message: "暂时无法连接本地服务，请稍后重试。" });
     }
-  }, []);
+  }, [setError]);
 
   useEffect(() => {
     mounted.current = true;
@@ -161,7 +164,7 @@ export function CoreMemory({ onClose }: { readonly onClose: () => void }): React
   }, [load]);
 
   const retryLoad = (): void => {
-    setError("");
+    setError(null);
     void load(historyOffset);
   };
 
@@ -174,8 +177,9 @@ export function CoreMemory({ onClose }: { readonly onClose: () => void }): React
     setEditing(entry);
     setForm({ category: entry.category, text: entry.text, refsText: entry.sourceRefs.join("\n") });
     setConfirm(null);
-    setNotice("");
-    setError("");
+    setInvalid("");
+    setNotice(null);
+    setError(null);
     window.requestAnimationFrame(() => {
       formRef.current?.scrollIntoView?.({ block: "nearest" });
     });
@@ -185,21 +189,22 @@ export function CoreMemory({ onClose }: { readonly onClose: () => void }): React
     if (!snap || busy || loading) return;
     const text = normalizeSingleLine(form.text);
     if (text.length === 0) {
-      setError("请先写下一条核心记忆。");
+      setInvalid("请先写下一条核心记忆。");
       return;
     }
     if (codePointLength(text) > snap.limits.textMaxChars) {
-      setError(`一条核心记忆最多 ${snap.limits.textMaxChars} 字。`);
+      setInvalid(`一条核心记忆最多 ${snap.limits.textMaxChars} 字。`);
       return;
     }
     const refs = form.refsText.split(/\r?\n/u).map((line) => line.trim()).filter((line) => line.length > 0);
     if (refs.length > snap.limits.maxSourceRefs) {
-      setError(`来源引用最多 ${snap.limits.maxSourceRefs} 条。`);
+      setInvalid(`来源引用最多 ${snap.limits.maxSourceRefs} 条。`);
       return;
     }
     setBusy(true);
-    setError("");
-    setNotice("");
+    setInvalid("");
+    setError(null);
+    setNotice(null);
     try {
       const result = editing
         ? await replaceCoreMemoryEntry({
@@ -215,7 +220,7 @@ export function CoreMemory({ onClose }: { readonly onClose: () => void }): React
           });
       if (!mounted.current) return;
       if (!result.ok) {
-        setError(result.message);
+        setError({ code: result.code || "CORE_MEMORY_SAVE_FAILED", message: result.message });
         return;
       }
       const wasEditing = editing !== null;
@@ -223,7 +228,7 @@ export function CoreMemory({ onClose }: { readonly onClose: () => void }): React
       setNotice(wasEditing ? "已保存：新版已生效，旧版进入只读历史。" : "已新增一条生效的核心记忆。");
       await load(historyOffset);
     } catch {
-      if (mounted.current) setError("暂时无法连接本地服务，请稍后重试。");
+      if (mounted.current) setError({ code: "NETWORK_ERROR", message: "暂时无法连接本地服务，请稍后重试。" });
     } finally {
       if (mounted.current) setBusy(false);
     }
@@ -232,16 +237,18 @@ export function CoreMemory({ onClose }: { readonly onClose: () => void }): React
   const askConfirm = (kind: ConfirmKind, id: string, title: string, supersedesId?: string): void => {
     setConfirm({ kind, id, title, ...(supersedesId ? { supersedesId } : {}) });
     setConfirmNote("");
-    setNotice("");
-    setError("");
+    setInvalid("");
+    setNotice(null);
+    setError(null);
   };
 
   const runConfirm = async (): Promise<void> => {
     if (!snap || !confirm || busy || loading) return;
     const pending = confirm;
     setBusy(true);
-    setError("");
-    setNotice("");
+    setInvalid("");
+    setError(null);
+    setNotice(null);
     try {
       if (pending.kind === "retire") {
         const note = normalizeSingleLine(confirmNote);
@@ -249,7 +256,7 @@ export function CoreMemory({ onClose }: { readonly onClose: () => void }): React
         if (!mounted.current) return;
         if (!result.ok) {
           setConfirm(null);
-          setError(result.message);
+          setError({ code: result.code || "CORE_MEMORY_RETIRE_FAILED", message: result.message });
           await load(historyOffset);
           return;
         }
@@ -264,7 +271,7 @@ export function CoreMemory({ onClose }: { readonly onClose: () => void }): React
       const proposal = snap.pending.find((row) => row.id === pending.id);
       if (!proposal) {
         setConfirm(null);
-        setError("提议状态已变化，请刷新后重新确认。");
+        setError({ code: "CORE_MEMORY_PROPOSAL_STALE", message: "提议状态已变化，请刷新后重新确认。" });
         await load(historyOffset);
         return;
       }
@@ -279,7 +286,7 @@ export function CoreMemory({ onClose }: { readonly onClose: () => void }): React
       if (!mounted.current) return;
       if (!issued.ok) {
         setConfirm(null);
-        setError(issued.message);
+        setError({ code: issued.code || "CORE_MEMORY_CAPABILITY_ISSUE_FAILED", message: issued.message });
         await load(historyOffset);
         return;
       }
@@ -295,7 +302,7 @@ export function CoreMemory({ onClose }: { readonly onClose: () => void }): React
       if (!mounted.current) return;
       if (!acted.ok) {
         setConfirm(null);
-        setError(acted.message);
+        setError({ code: acted.code || "CORE_MEMORY_CAPABILITY_ACT_FAILED", message: acted.message });
         await load(historyOffset);
         return;
       }
@@ -311,7 +318,7 @@ export function CoreMemory({ onClose }: { readonly onClose: () => void }): React
     } catch {
       if (mounted.current) {
         setConfirm(null);
-        setError("暂时无法连接本地服务，请稍后重试。");
+        setError({ code: "NETWORK_ERROR", message: "暂时无法连接本地服务，请稍后重试。" });
         await load(historyOffset);
       }
     } finally {
@@ -327,19 +334,21 @@ export function CoreMemory({ onClose }: { readonly onClose: () => void }): React
   for (const row of [...active, ...pending, ...history]) byId.set(row.id, row);
   const shortText = (value: string, max = 24): string => (value.length > max ? `${value.slice(0, max)}…` : value);
 
-  return <SfGlassModal
-    open
-    title="她的核心记忆"
-    subtitle="只有主人确认过的内容才会进入对话 · 待审提议尚未生效"
-    width={880}
-    onClose={onClose}
-    headerActions={<span className="sf-self-pill">仅主人可见</span>}
-  >
+  const body = (<>
     <style>{coreMemoryStyles}</style>
     <div className="sf-self" aria-busy={busy || loading} data-testid="core-memory-panel">
-      {error && <div className="sf-self-error" role="alert">{error}</div>}
-      {notice && <div className="sf-self-notice" role="status">{notice}</div>}
-      {!snap && loading && <div className="sf-self-loading">正在读取她的核心记忆…</div>}
+      {invalid && <div className="sf-self-error" role="alert">{invalid}</div>}
+      {error && (
+        <Feedback
+          key={error.code + error.message}
+          tone="danger"
+          code={error.code}
+          message={error.message}
+          onDismiss={() => setError(null)}
+        />
+      )}
+      {notice && <Feedback key={notice.id} tone="ok" message={notice.message} onDismiss={() => setNotice(null)} />}
+      {!snap && loading && <div className="sf-self-loading"><SfLoading label="正在读取她的核心记忆…" variant="block" /></div>}
       {!snap && !loading && <div className="sf-self-actions">
         <button type="button" className="sf-btn sf-btn-sm" onClick={retryLoad}>重试</button>
         <span className="sf-self-muted">尚未启用核心记忆，或当前无法读取。</span>
@@ -440,7 +449,7 @@ export function CoreMemory({ onClose }: { readonly onClose: () => void }): React
               {editing ? "保存并替换旧版" : "保存为核心记忆"}
             </button>
             {editing && <button type="button" className="sf-btn sf-btn-sm" disabled={disabled}
-              onClick={() => { resetForm(); setError(""); setNotice(""); }}>取消编辑</button>}
+              onClick={() => { resetForm(); setInvalid(""); setError(null); setNotice(null); }}>取消编辑</button>}
             <span className="sf-self-muted">保存会自动合并多余空格与换行；审批、作者、时间与生效状态由系统写入，不能由请求指定。</span>
           </div>
         </section>
@@ -552,5 +561,13 @@ export function CoreMemory({ onClose }: { readonly onClose: () => void }): React
         </p>
       </>}
     </div>
-  </SfGlassModal>;
+  </>);
+  if (embedded) return body;
+  return <SfDialog layoutKind="review" open
+    title="她的核心记忆"
+    description="只有主人确认过的内容才会进入对话 · 待审提议尚未生效"
+    width={880}
+    onClose={() => onClose()}
+    headerActions={<span className="sf-self-pill">仅主人可见</span>}
+  >{body}</SfDialog>;
 }

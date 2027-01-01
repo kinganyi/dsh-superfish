@@ -7,6 +7,10 @@
  */
 import { normalizeText } from "./hashing.ts";
 
+// Snippet shaping is owned by `./text-codepoint.ts` (code-point safe, zero `node:*` deps).
+// Re-exported here (and via `storage/store-helpers.ts`) so every existing caller keeps working.
+export { makeSnippet } from "./text-codepoint.ts";
+
 export const MAX_QUERY_BYTES = 4096;
 export const SHORT_QUERY_BIGRAMS = 3;
 export const COVERAGE_THRESHOLD = 0.25;
@@ -21,11 +25,6 @@ const CJK_RANGES: ReadonlyArray<readonly [number, number]> = [
   [0xf900, 0xfaff],
   [0x3040, 0x30ff],
 ];
-
-export function makeSnippet(text: string, maxLen: number = 180): string {
-  const clean = text.replace(/\s+/g, " ").trim();
-  return clean.length <= maxLen ? clean : `${clean.slice(0, maxLen)}…`;
-}
 
 export function isCjkChar(char: string): boolean {
   const code = char.charCodeAt(0);

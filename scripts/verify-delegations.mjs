@@ -21,6 +21,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { PLUGIN_DIR } from "./toolchain.mjs";
+import { checkMigrationFiles, expectedCounts, sqlTotal, versions } from "./lib/migration-manifest-check.mjs";
 
 const hostMod = await import(pathToFileURL(join(PLUGIN_DIR, "lib", "index.js")).href);
 const { applyForTest, DelegationCoordinator, M1DelegationsStore } = hostMod;
@@ -121,19 +122,20 @@ const submit = (rig, target, supersedesDeliveryId) => ok(rig.engine.submitKeyRes
   ...(supersedesDeliveryId ? { supersedesDeliveryId } : {}),
 }), "submit delivery").delivery.deliveryId;
 
-await test("D1. built artifact: control v31 + 44 SQL files + sf_delegation* tables + exported coordinator", async () => {
+await test(`D1. built artifact: control v${versions.control} + ${sqlTotal} SQL files + sf_delegation* tables + exported coordinator`, async () => {
+  checkMigrationFiles(join(PLUGIN_DIR, "lib", "migrations"));
   assert.equal(typeof DelegationCoordinator, "function");
   assert.equal(typeof M1DelegationsStore, "function");
   const counts = {};
   for (const kind of ["control", "memory", "corpus"]) {
     counts[kind] = readdirSync(join(PLUGIN_DIR, "lib", "migrations", kind)).filter((f) => f.endsWith(".sql")).length;
   }
-  assert.deepEqual(counts, { control: 45, memory: 9, corpus: 4 });
-  assert.equal(counts.control + counts.memory + counts.corpus, 58);
+  assert.deepEqual(counts, expectedCounts);
+  assert.equal(counts.control + counts.memory + counts.corpus, sqlTotal);
   const rig = makeHost();
   try {
     const h = ok(rig.engine.getHealth(), "health");
-    assert.equal(h.databases.control.version, 45);
+    assert.equal(h.databases.control.version, versions.control);
     assert.equal(h.databases.control.ok, true);
     assert.ok(rig.handle.delegations instanceof DelegationCoordinator, "runtime handle exposes delegations coordinator");
     const db = rig.handle.delegations["store"].db;

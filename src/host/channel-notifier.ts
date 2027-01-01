@@ -17,6 +17,9 @@ import type { SuperfishEngine } from "../domain/engine.ts";
 import type { ActorKind, AttributionEnvelope } from "../domain/executors-policy.ts";
 import { resolveDshHomeDir } from "./host-ctx.ts";
 import { nowIso } from "../domain/ids.ts";
+import { canonicalJson } from "../domain/events-hashchain.ts";
+import { sha256Hex } from "../domain/hashing.ts";
+import { computeOutboundActionDigest, OUTBOUND_APPROVAL_TTL_MS } from "../storage/m5-executors-policy-store.ts";
 import type {
   AttentionDeliveryMode,
   AttentionKind,
@@ -57,6 +60,12 @@ export interface ChannelAdapter {
 
 export interface ChannelDispatchRequest {
   readonly channel: string;
+  /** Logical recipient bound into the outbound action digest (default `channel:<channel>`). */
+  readonly target?: string | null;
+  /** Scheduled delivery window bound into the outbound action digest (default `immediate`). */
+  readonly scheduledWindow?: string;
+  /** Pre-computed attachments digest bound into the outbound action digest (default sha256("[]")). */
+  readonly attachmentsDigest?: string;
   readonly style?: NotificationStyle;
   readonly title: string;
   readonly content: string;
@@ -92,6 +101,7 @@ export interface ChannelDispatchResult {
   readonly policyLayer?: string;
   readonly externalMessageId?: string | null;
   readonly dryRun?: boolean;
+  readonly detail?: Record<string, unknown>;
 }
 
 export type ChannelNotifierEngineLike = Pick<
@@ -124,6 +134,53 @@ export interface ChannelNotifierOptions {
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly credentialsPath?: string;
   readonly timeoutMs?: number;
+  /** P0-07: injectable one-time outbound approval consumer (default: resolved from the engine). */
+  readonly outboundApprovalConsumer?: OutboundApprovalConsumer;
+}
+
+export type OutboundApprovalConsumer = (input: {
+  readonly approvalId: string;
+  readonly actionDigest: string;
+  readonly consumerRef: string;
+  /** Optional executor subject binding passed through to consumeOutboundApprovalTx. */
+  readonly executorId?: string;
+  readonly nowIso?: string;
+}) => unknown;
+
+/** sha256 of the canonical empty attachment list — deterministic default attachmentsDigest. */
+export const EMPTY_ATTACHMENTS_DIGEST = sha256Hex(canonicalJson([]));
+
+/** P0-07: canonical content digest component of a channel dispatch action digest. */
+export function computeChannelDispatchContentSha256(input: {
+  readonly style: NotificationStyle;
+  readonly title: string;
+  readonly content: string;
+}): string {
+  return sha256Hex(canonicalJson({
+    style: input.style,
+    title: String(input.title ?? "").trim(),
+    content: String(input.content ?? "").trim(),
+  }));
+}
+
+/** P0-07: the exact canonical action digest for one ChannelNotifier.dispatch attempt. */
+export function computeChannelDispatchActionDigest(input: {
+  readonly channel: string;
+  readonly target?: string | null;
+  readonly style: NotificationStyle;
+  readonly title: string;
+  readonly content: string;
+  readonly attachmentsDigest?: string;
+  readonly scheduledWindow?: string;
+}): string {
+  const channel = String(input.channel ?? "").trim().toLowerCase();
+  return computeOutboundActionDigest({
+    channel,
+    target: String(input.target ?? `channel:${channel}`).trim(),
+    contentSha256: computeChannelDispatchContentSha256(input),
+    attachmentsDigest: input.attachmentsDigest ?? EMPTY_ATTACHMENTS_DIGEST,
+    scheduledWindow: String(input.scheduledWindow ?? "immediate").trim(),
+  });
 }
 
 const DEFAULT_HTTP_TIMEOUT_MS = 10_000;
@@ -334,6 +391,7 @@ export class ChannelNotifier {
   private readonly envOverride: Readonly<Record<string, string | undefined>> | undefined;
   private readonly credentialsPath: string | undefined;
   private readonly timeoutMs: number;
+  private readonly outboundApprovalConsumer: OutboundApprovalConsumer | null;
   private readonly adapters = new Map<string, ChannelAdapter>();
 
   constructor(options: ChannelNotifierOptions) {
@@ -345,6 +403,7 @@ export class ChannelNotifier {
       typeof options.timeoutMs === "number" && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
         ? Math.min(options.timeoutMs, 60_000)
         : DEFAULT_HTTP_TIMEOUT_MS;
+    this.outboundApprovalConsumer = options.outboundApprovalConsumer ?? this.resolveEngineOutboundApprovalConsumer();
 
     const getEnv = (): Readonly<Record<string, string | undefined>> => this.envOverride ?? process.env;
     const getCredentialsPath = (): string | undefined => this.credentialsPath;
@@ -409,6 +468,60 @@ export class ChannelNotifier {
     const id = adapter.id.trim().toLowerCase();
     if (!id) throw new Error("ChannelAdapter.id must be non-empty");
     this.adapters.set(id, { ...adapter, id });
+  }
+
+  /**
+   * Resolve the P0-07 outbound approval consumer from the engine the host already passes in:
+   * either a dedicated `consumeOutboundApprovalTx` method on the engine (wiring) or the M5
+   * policy store reachable from `engine.storage` (no engine.ts edit needed).
+   */
+  private resolveEngineOutboundApprovalConsumer(): OutboundApprovalConsumer | null {
+    const engine = this.engine as unknown as Record<string, unknown>;
+    // Probe with `in` first: EngineForTools proxy `has` trap answers safely without throwing,
+    // whereas direct property access to non-whitelisted keys throws ENGINE_SCOPE_VIOLATION.
+    // When consumer stays null, outbound sending defaults to deny (never bypasses approval consumption).
+    if ("consumeOutboundApprovalTx" in engine && typeof engine.consumeOutboundApprovalTx === "function") {
+      const fn = engine.consumeOutboundApprovalTx as (input: unknown) => unknown;
+      return (input) => fn.call(engine, input);
+    }
+    const storage = ("storage" in engine ? engine.storage : undefined) as Record<string, unknown> | undefined;
+    const m5 = (storage && "m5" in storage ? storage.m5 : undefined) as Record<string, unknown> | undefined;
+    if (m5 && "consumeOutboundApprovalTx" in m5 && typeof m5.consumeOutboundApprovalTx === "function") {
+      const fn = m5.consumeOutboundApprovalTx as (input: unknown) => unknown;
+      return (input) => fn.call(m5, input);
+    }
+    return null;
+  }
+
+  private recordOutboundConsumptionAudit(entry: {
+    readonly decision: "allow" | "deny";
+    readonly reason: string;
+    readonly actorKind: ActorKind;
+    readonly actorId: string;
+    readonly channel: string;
+    readonly approvalId: string;
+  }): void {
+    try {
+      const storage = (this.engine as unknown as {
+        storage?: { appendAudit?: (row: Record<string, unknown>) => unknown };
+      }).storage;
+      if (!storage || typeof storage.appendAudit !== "function") return;
+      storage.appendAudit({
+        actorKind: entry.actorKind,
+        actorId: entry.actorId,
+        action: "channel.send",
+        targetKind: "channel",
+        targetId: entry.channel,
+        decision: entry.decision,
+        reason: entry.reason.slice(0, 500),
+        traceId: `channel-notifier-${Date.now()}`,
+        onBehalfOf: null,
+        recordedBy: "host:channel-notifier",
+        delegationRef: entry.approvalId,
+      });
+    } catch {
+      /* audit must never mask the dispatch outcome */
+    }
   }
 
   listAdapters(): ReadonlyArray<{ readonly id: string; readonly label: string; readonly isExternal: boolean }> {
@@ -502,7 +615,7 @@ export class ChannelNotifier {
     }
 
     const { item: attentionItem, downgradeLevel, deduplicated } = enqueueRes.data;
-    const hasApprovalRetry = Boolean(req.humanApprovalId?.trim()) || req.humanConfirmed === true;
+    const hasApprovalRetry = Boolean(req.humanApprovalId?.trim());
 
     // Step 2: Mandatory 6-layer `channel.send` policy & Layer 5 Human Gate for external channels
     // MUST execute BEFORE 24h `DEDUPLICATED` short-circuit so unauthorized replays always hit
@@ -517,13 +630,9 @@ export class ChannelNotifier {
             verifyFn.call(this.engine, approvalId, `channel:${channel}`)
             || verifyFn.call(this.engine, approvalId, channel);
         }
-      } else if (
-        req.actorKind === "human"
-        && req.humanConfirmed === true
-        && req.verifiedHumanOwner === true
-      ) {
-        humanApprovalVerified = true;
       }
+      // P0-07 Y3: the old humanConfirmed:true boolean bypass is removed. External delivery
+      // always requires a valid, unconsumed, unexpired requestApprovalId.
 
       const attribution: Partial<AttributionEnvelope> = {
         actorKind: req.actorKind,
@@ -554,11 +663,51 @@ export class ChannelNotifier {
       if (!policyRes.ok || !policyRes.data.allowed) {
         const verdict = policyRes.ok ? policyRes.data : null;
         if (verdict?.requiresHumanGate) {
-          const created = this.engine.requestOutboundApproval({
+          if (approvalId.length > 0) {
+            // A supplied approvalId that could not be verified (consumed / expired / wrong
+            // channel) is a typed single-use refusal — never mint a fresh approval here.
+            this.recordOutboundConsumptionAudit({
+              decision: "deny",
+              reason: "OUTBOUND_APPROVAL_INVALID_OR_CONSUMED: supplied approval not verified",
+              actorKind: req.actorKind,
+              actorId: req.actorId,
+              channel,
+              approvalId,
+            });
+            return {
+              ok: false,
+              code: "OUTBOUND_APPROVAL_INVALID_OR_CONSUMED",
+              message: "外发审批无效、已过期或已被消费，已拦截本次发送",
+              channel,
+              style,
+              delivered: false,
+              attentionId: attentionItem.attentionId,
+              attentionStatus: attentionItem.status,
+              deliveryMode: attentionItem.deliveryMode,
+              downgradeLevel,
+              deduplicated,
+              dryRun,
+            };
+          }
+          // P0-07: bind the exact action digest and a bounded expiry to the approval request, so
+          // the eventual approval can only ever be consumed by this exact action.
+          const boundDigest = computeChannelDispatchActionDigest({
+            channel,
+            target: req.target,
+            style,
+            title,
+            content,
+            attachmentsDigest: req.attachmentsDigest,
+            scheduledWindow: req.scheduledWindow,
+          });
+          const requestParams = {
             executorId: `channel:${channel}`,
             summary: `[${channel}/${style}] ${title || content.slice(0, 80)}`,
             requestedBy: `${req.actorKind}:${req.actorId}`,
-          });
+            boundActionDigest: boundDigest,
+            expiresAt: new Date(Date.now() + OUTBOUND_APPROVAL_TTL_MS).toISOString(),
+          };
+          const created = this.engine.requestOutboundApproval(requestParams);
           return {
             ok: false,
             code: "HUMAN_APPROVAL_REQUIRED",
@@ -677,6 +826,70 @@ export class ChannelNotifier {
       };
     }
 
+    // P0-07 / SEC-T06 — single-use outbound approval consumption, immediately before the real
+    // external HTTP send. All policy / dedupe / downgrade gates above have passed here; this is
+    // the last gate before adapter.send(). 0 affected rows (already used / expired / digest
+    // mismatch / unknown approvalId) blocks the send and returns a typed error code.
+    // dryRun never sends HTTP and must never burn an approval -> skipped.
+    const requestApprovalId = typeof req.humanApprovalId === "string" ? req.humanApprovalId.trim() : "";
+    let approvalConsumed = false;
+    if (adapter.isExternal && requestApprovalId && !dryRun) {
+      const actionDigest = computeChannelDispatchActionDigest({
+        channel,
+        target: req.target,
+        style,
+        title,
+        content,
+        attachmentsDigest: req.attachmentsDigest,
+        scheduledWindow: req.scheduledWindow,
+      });
+      try {
+        if (this.outboundApprovalConsumer === null) {
+          throw new Error("OUTBOUND_APPROVAL_CONSUMER_UNAVAILABLE");
+        }
+        this.outboundApprovalConsumer({
+          approvalId: requestApprovalId,
+          actionDigest,
+          consumerRef: `channel-notifier:${channel}`,
+          executorId: `channel:${channel}`,
+        });
+        approvalConsumed = true;
+        this.recordOutboundConsumptionAudit({
+          decision: "allow",
+          reason: `outbound_approval_consumed:${requestApprovalId}`,
+          actorKind: req.actorKind,
+          actorId: req.actorId,
+          channel,
+          approvalId: requestApprovalId,
+        });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        this.recordOutboundConsumptionAudit({
+          decision: "deny",
+          reason: `OUTBOUND_APPROVAL_INVALID_OR_CONSUMED: ${message}`,
+          actorKind: req.actorKind,
+          actorId: req.actorId,
+          channel,
+          approvalId: requestApprovalId,
+        });
+        return {
+          ok: false,
+          code: "OUTBOUND_APPROVAL_INVALID_OR_CONSUMED",
+          message: `外发审批无效、已过期或已被消费，已拦截本次发送：${message}`,
+          channel,
+          style,
+          delivered: false,
+          attentionId: attentionItem.attentionId,
+          attentionStatus: attentionItem.status,
+          deliveryMode: attentionItem.deliveryMode,
+          downgradeLevel,
+          deduplicated,
+          dryRun,
+          detail: { approvalId: requestApprovalId, actionDigest, reason: message.slice(0, 200) },
+        };
+      }
+    }
+
     // Step 4: Immediate delivery via registered adapter
     const formattedBody = formatNotificationBody({
       style,
@@ -699,6 +912,19 @@ export class ChannelNotifier {
     });
 
     if (!sendRes.ok) {
+      // P0-07 retry policy: consumption is irreversible and a consumed approval is NEVER
+      // re-usable. A network failure after consumption is recorded (audit below) and the caller
+      // must start a NEW approval request; we do not retry with the same approval (at most once).
+      if (approvalConsumed) {
+        this.recordOutboundConsumptionAudit({
+          decision: "deny",
+          reason: `OUTBOUND_APPROVAL_CONSUMED_SEND_FAILED:${sendRes.code}`,
+          actorKind: req.actorKind,
+          actorId: req.actorId,
+          channel,
+          approvalId: requestApprovalId,
+        });
+      }
       return {
         ok: false,
         code: sendRes.code,
@@ -712,6 +938,9 @@ export class ChannelNotifier {
         downgradeLevel,
         deduplicated,
         dryRun,
+        ...(approvalConsumed
+          ? { detail: { approvalConsumed: true, retryable: false, nextAction: "request_new_approval" } }
+          : {}),
       };
     }
 

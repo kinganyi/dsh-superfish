@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { Feedback, useFeedback } from "../components/Feedback.tsx";
+import { SfLoading } from "../components/SfLoading.tsx";
 import {
   fetchCompanionRuntimeConfig,
   saveCompanionRuntimeConfig,
@@ -189,8 +191,8 @@ export function CompanionRuntimeConfigSection({
   const [snap, setSnap] = useState<CompanionRuntimeConfigSnapshotDto | null>(null);
   const [form, setForm] = useState<RuntimeConfigFormState | null>(null);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState("");
-  const [notice, setNotice] = useState("");
+  const [invalid, setInvalid] = useState("");
+  const { notice, setNotice, error, setError } = useFeedback();
   const [confirming, setConfirming] = useState(false);
   const [pending, setPending] = useState<RuntimeConfigParsedForm | null>(null);
   const [busy, setBusy] = useState(false);
@@ -201,20 +203,20 @@ export function CompanionRuntimeConfigSection({
       const result = await fetchCompanionRuntimeConfig();
       if (!mounted.current) return;
       if (!result.ok) {
-        setError(companionRuntimeConfigErrorMessage(result.code));
+        setError({ code: result.code || "RUNTIME_CONFIG_LOAD_FAILED", message: companionRuntimeConfigErrorMessage(result.code) });
         return;
       }
       setSnap(result.data);
       setForm(runtimeConfigFormFromSnapshot(result.data));
       setConfirming(false);
       setPending(null);
-      setError("");
+      setError(null);
     } catch {
-      if (mounted.current) setError("暂时无法连接本地服务，请稍后重试。");
+      if (mounted.current) setError({ code: "NETWORK_ERROR", message: "暂时无法连接本地服务，请稍后重试。" });
     } finally {
       if (mounted.current) setLoading(false);
     }
-  }, []);
+  }, [setError]);
 
   useEffect(() => {
     mounted.current = true;
@@ -225,20 +227,22 @@ export function CompanionRuntimeConfigSection({
   const updateForm = (patch: Partial<RuntimeConfigFormState>): void => {
     setConfirming(false);
     setPending(null);
-    setError("");
-    setNotice("");
+    setInvalid("");
+    setError(null);
+    setNotice(null);
     setForm((prev) => (prev ? { ...prev, ...patch } : prev));
   };
 
   const requestSave = (): void => {
     if (busy || !snap || !snap.editable || !form) return;
-    setError("");
-    setNotice("");
+    setInvalid("");
+    setError(null);
+    setNotice(null);
     const parsed = parseRuntimeConfigForm(form, snap.limits);
     if (!parsed.ok) {
       setConfirming(false);
       setPending(null);
-      setError(parsed.error);
+      setInvalid(parsed.error);
       return;
     }
     setPending(parsed.value);
@@ -249,8 +253,9 @@ export function CompanionRuntimeConfigSection({
     if (busyRef.current || !pending) return;
     busyRef.current = true;
     setBusy(true);
-    setError("");
-    setNotice("");
+    setInvalid("");
+    setError(null);
+    setNotice(null);
     try {
       const result = await saveCompanionRuntimeConfig({
         enabled: pending.enabled,
@@ -259,7 +264,7 @@ export function CompanionRuntimeConfigSection({
       });
       if (!mounted.current) return;
       if (!result.ok) {
-        setError(companionRuntimeConfigErrorMessage(result.code));
+        setError({ code: result.code || "RUNTIME_CONFIG_SAVE_FAILED", message: companionRuntimeConfigErrorMessage(result.code) });
         setConfirming(false);
         return;
       }
@@ -270,11 +275,11 @@ export function CompanionRuntimeConfigSection({
       const message = result.data.reloadRequired
         ? "SuperFish 运行配置已保存；需重启或重新加载 SuperFish 宿主后生效。"
         : "SuperFish 运行配置已保存。";
-      setNotice(message);
-      onNotice?.(message);
+      if (onNotice) onNotice(message);
+      else setNotice(message);
       onSaved?.();
     } catch {
-      if (mounted.current) setError("暂时无法连接本地服务，请稍后重试。");
+      if (mounted.current) setError({ code: "NETWORK_ERROR", message: "暂时无法连接本地服务，请稍后重试。" });
     } finally {
       busyRef.current = false;
       if (mounted.current) setBusy(false);
@@ -291,12 +296,12 @@ export function CompanionRuntimeConfigSection({
       <h3 className="sf-cap-title">{RUNTIME_CONFIG_TITLE}</h3>
       <span className="sf-self-pill" data-testid="runtime-config-state"
         data-state={snap?.state ?? "loading"}>
-        {loading ? "正在读取…" : snap ? runtimeConfigStateLabel(snap.state) : "未读取"}
+        {loading ? <SfLoading label="正在读取…" variant="compact" /> : snap ? runtimeConfigStateLabel(snap.state) : "未读取"}
       </span>
       <span className="sf-self-pill" data-status="draft">仅主人可配置</span>
     </div>
     <p className="sf-cap-hint">{RUNTIME_CONFIG_DEFAULT_TEXT}</p>
-    {loading && <p className="sf-cap-hint">正在读取运行配置…</p>}
+    {loading && <p className="sf-cap-hint"><SfLoading label="正在读取运行配置…" variant="inline" /></p>}
     {!loading && snap && <>
       {snap.state === "missing" && <p className="sf-cap-hint" data-testid="runtime-config-missing">
         未找到 companion-v2.json（Companion V2 默认关闭）。填写下面的完整配置并保存会新建该文件；不保存不会创建或改动任何文件。
@@ -420,8 +425,17 @@ export function CompanionRuntimeConfigSection({
         <span className="sf-self-muted">无效文件不会被本区覆盖；请手动修复或移除后重新读取。</span>
       </div>}
     </>}
-    {error && <div className="sf-self-error" role="alert" data-testid="runtime-config-error">{error}</div>}
-    {notice && <div className="sf-self-notice" role="status" data-testid="runtime-config-notice">{notice}</div>}
+    {invalid && <div className="sf-self-error" role="alert" data-testid="runtime-config-error">{invalid}</div>}
+    {error && (
+      <Feedback
+        key={error.code + error.message}
+        tone="danger"
+        code={error.code}
+        message={error.message}
+        onDismiss={() => setError(null)}
+      />
+    )}
+    {notice && <Feedback key={notice.id} tone="ok" message={notice.message} onDismiss={() => setNotice(null)} />}
     {!loading && !snap && <div className="sf-self-actions">
       <button type="button" className="sf-btn sf-btn-sm" onClick={() => void load()}>重试读取运行配置</button>
     </div>}

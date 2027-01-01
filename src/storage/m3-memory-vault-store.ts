@@ -10,10 +10,13 @@
  * delegates, so StoragePort callers need no change.
  */
 import {
+  constants,
+  copyFileSync,
   existsSync,
   lstatSync,
   mkdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   unlinkSync,
@@ -44,6 +47,7 @@ import {
 import { extractFrontmatterTags } from "../domain/frontmatter.ts";
 import { bodyHash, contentHash, sha256Hex } from "../domain/hashing.ts";
 import { nextId, nowIso } from "../domain/ids.ts";
+import { redactMemoryFieldsForPersistence } from "../domain/redact.ts";
 import {
   defaultDecayClassForMemoryKind,
   type MemoryDecayClass,
@@ -100,7 +104,8 @@ import {
   type ScopeNameCache,
 } from "./m3-federated-search-store.ts";
 import { PushEngineStore } from "./m3-push-engine-store.ts";
-import { inImmediateTx, type SqlDatabase } from "./sqlite-engine.ts";
+import { inImmediateTx, openSqlite, type SqlDatabase } from "./sqlite-engine.ts";
+import { DEPENDENCY_RELATIONS, downstreamClosure, memorySourceIds } from "../domain/truth/index.ts";
 import {
   escapeLikePattern,
   makeSnippet,
@@ -109,15 +114,22 @@ import {
 } from "./store-helpers.ts";
 import {
   atomicWriteFile,
+  normalizePathForCompare,
   OptimisticLockError,
   PathSecurityError,
   VersionedFileStore,
 } from "./versioned-file-store.ts";
 
-function toVaultRelativePath(storageRel: string): string {
-  const norm = storageRel.replace(/\\/g, "/").replace(/^\/+/, "");
-  return norm.startsWith("vault/") ? norm.slice("vault/".length) : norm;
+interface VaultUndo {
+  readonly relPath: string;
+  readonly writtenSha: string;
+  readonly previous: string | null;
+  readonly docId?: string;
+  readonly version?: number;
 }
+
+type VaultIssue = { relPath: string; reason: string };
+type VaultRollbackReceipt = VaultImportBatchView & { restoredCount: number; skipped: VaultIssue[] };
 
 interface OverwrittenVaultDocRecord {
   readonly docId: string;
@@ -126,6 +138,9 @@ interface OverwrittenVaultDocRecord {
   readonly prevVersion: number;
   readonly prevTitle: string;
   readonly prevAiVisible: number;
+  readonly batchAiVisible?: number;
+  readonly batchUpdatedAt?: string;
+  readonly batchVersionId?: string;
   readonly prevSha256: string | null;
   readonly prevSize: number | null;
   readonly prevContent: string;
@@ -450,7 +465,18 @@ export class M3MemoryVaultStore {
         };
       }
     }
-    const hash = contentHash(input.title, input.body);
+    // P0-08 R3 last-line fallback: every path that reaches the single mem_entries INSERT
+    // (including storage-direct callers that bypass engine.writeMemory) is redacted here.
+    // The helper is idempotent: already-redacted text passes through byte-for-byte with count 0.
+    const redactedFields = redactMemoryFieldsForPersistence({
+      title: input.title,
+      body: input.body,
+      tags: input.tags,
+    });
+    const safeTitle = redactedFields.title;
+    const safeBody = redactedFields.body;
+    const safeTags = redactedFields.tags ?? [];
+    const hash = contentHash(safeTitle, safeBody);
     const entryId = nextId("memory");
     const now = nowIso();
     const traceId = input.traceId ?? nextId("trace");
@@ -476,13 +502,44 @@ export class M3MemoryVaultStore {
         if (tomb) {
           return { status: "tombstoned", tombEntryId: String(tomb.entry_id) };
         }
-
         // Validate supersedes target (must exist AND belong to the exact same scopeKind + scopeId)
         let inheritedTagsJson: string | null = null;
+        const explicitSourceRefs: readonly unknown[] = Array.isArray(input.sourceRefs) ? input.sourceRefs : [];
+        let effectiveSourceRefs: readonly unknown[] = explicitSourceRefs;
+        let oldEntry: Record<string, unknown> | undefined;
         if (cleanSupersedesId) {
-          const oldEntry = this.memoryDb
-            .prepare("SELECT entry_id, scope_kind, scope_id, status, tags_json FROM mem_entries WHERE entry_id = ? LIMIT 1")
+          oldEntry = this.memoryDb
+            .prepare(
+              "SELECT entry_id, scope_kind, scope_id, status, tags_json, source_refs_json FROM mem_entries WHERE entry_id = ? LIMIT 1",
+            )
             .get(cleanSupersedesId);
+          // Phase R2 (K-S3-02): a new version inherits the predecessor's provenance when the
+          // caller does not supply non-empty sourceRefs. This keeps edited memories linked to
+          // their original quotes/graph edges regardless of hop depth or same_scope neighbours.
+          if (oldEntry) {
+            const oldScopeKind = String(oldEntry.scope_kind);
+            const oldScopeId = String(oldEntry.scope_id);
+            if (oldScopeKind === input.scopeKind && oldScopeId === input.scopeId) {
+              const oldSourceRefs = parseJsonSafe<unknown[]>(oldEntry.source_refs_json, []);
+              if (explicitSourceRefs.length === 0 && Array.isArray(oldSourceRefs) && oldSourceRefs.length > 0) {
+                effectiveSourceRefs = oldSourceRefs;
+              }
+            }
+          }
+        }
+        // Tombstone protection runs on the EFFECTIVE source refs (explicit, or inherited above)
+        // plus the superseded id itself — never on an empty placeholder when the predecessor had
+        // provenance that may point at forgotten/deprecated memory entries.
+        const sourceIds = memorySourceIds(effectiveSourceRefs);
+        if (cleanSupersedesId) sourceIds.push(cleanSupersedesId);
+        if (sourceIds.length) {
+          const blocked = this.memoryDb.prepare(
+            `SELECT entry_id FROM mem_entries WHERE entry_id IN (SELECT value FROM json_each(?))
+             AND status IN ('forgotten','deprecated') LIMIT 1`,
+          ).get(JSON.stringify(sourceIds));
+          if (blocked) return { status: "tombstoned", tombEntryId: String(blocked.entry_id) };
+        }
+        if (cleanSupersedesId) {
           if (!oldEntry) {
             return { status: "supersede_not_found", targetId: cleanSupersedesId };
           }
@@ -497,7 +554,7 @@ export class M3MemoryVaultStore {
           }
           // Phase v2.7 (W3.2): tag inheritance — when superseding without explicit tags, carry
           // over the predecessor's tags so that refinement never silently drops graph coloring.
-          const explicitTags = input.tags ?? [];
+          const explicitTags = safeTags;
           if (explicitTags.length === 0) {
             const oldTagsJson = typeof oldEntry.tags_json === "string" ? oldEntry.tags_json.trim() : "";
             if (oldTagsJson.length > 2) inheritedTagsJson = oldTagsJson;
@@ -526,10 +583,10 @@ export class M3MemoryVaultStore {
               input.scopeKind,
               input.scopeId,
               input.kind,
-              input.title.trim(),
-              input.body,
-              inheritedTagsJson ?? JSON.stringify(input.tags ?? []),
-              JSON.stringify(input.sourceRefs ?? []),
+              safeTitle.trim(),
+              safeBody,
+              inheritedTagsJson ?? JSON.stringify(safeTags),
+              JSON.stringify(effectiveSourceRefs),
               aiVisible,
               cleanSupersedesId,
               hash,
@@ -587,7 +644,7 @@ export class M3MemoryVaultStore {
         }
 
         this.memoryDb.prepare("INSERT INTO mem_utility (entry_id) VALUES (?)").run(entryId);
-        this.indexMemoryEntry(entryId, input.title, input.body);
+        this.indexMemoryEntry(entryId, safeTitle, safeBody);
         return { status: "inserted", entryId, supersededId: cleanSupersedesId };
       },
     );
@@ -681,7 +738,12 @@ export class M3MemoryVaultStore {
          WHERE e.entry_id = ?`,
       )
       .get(entryId);
-    return r ? this.mapMemoryRow(r) : null;
+    if (!r) return null;
+    // Preserve lifecycle metadata for the human gate and audit receipt, never the old content.
+    if (r.status === "forgotten" || r.status === "deprecated") {
+      return this.mapMemoryRow({ ...r, title: "", body: "", ai_visible: 0, tags_json: "[]", source_refs_json: "[]" });
+    }
+    return this.mapMemoryRow(r);
   }
 
   /**
@@ -709,6 +771,8 @@ export class M3MemoryVaultStore {
         readonly forgottenAt: string;
         readonly ftsRowsDeleted: number;
         readonly linksRemoved: number;
+        readonly deprecatedEntryIds: readonly string[];
+        readonly rejectedAdmissions: number;
         readonly contentHash: string;
       }
     | { readonly ok: false; readonly code: string; readonly message: string } {
@@ -720,77 +784,79 @@ export class M3MemoryVaultStore {
     if (!reason) {
       return { ok: false, code: "INVALID_FORGET_REASON", message: "永久遗忘必须写明原因（写入不可变审计）" };
     }
-    const row = this.memoryDb.prepare("SELECT * FROM mem_entries WHERE entry_id = ?").get(entryId);
-    if (!row) {
-      return { ok: false, code: "MEMORY_NOT_FOUND", message: `未找到记忆：${entryId}` };
-    }
-    const currentStatus = String(row.status);
-    if (currentStatus === "forgotten") {
-      return { ok: false, code: "MEMORY_ALREADY_FORGOTTEN", message: `记忆 ${entryId} 已被永久遗忘，无需重复操作` };
-    }
-    if (currentStatus !== "active") {
-      return {
-        ok: false,
-        code: "MEMORY_NOT_ACTIVE",
-        message: `只有 active 记忆可以永久遗忘（当前 status=${currentStatus}）`,
-      };
-    }
-
     const now = nowIso();
     const forgotten = inImmediateTx(this.memoryDb, () => {
-      this.memoryDb
-        .prepare("UPDATE mem_entries SET status = 'forgotten', ai_visible = 0, updated_at = ? WHERE entry_id = ? AND status = 'active'")
-        .run(now, entryId);
-      const ftsMain = this.memoryDb.prepare("DELETE FROM mem_fts WHERE entry_id = ?").run(entryId);
-      const ftsChunk = this.memoryDb.prepare("DELETE FROM mem_chunk_fts WHERE entry_id = ?").run(entryId);
-      const links = this.memoryDb
-        .prepare("DELETE FROM mem_links WHERE from_entry_id = ? OR to_entry_id = ?")
-        .run(entryId, entryId);
-      // Immutable tombstone: also blocks a byte-identical re-write from resurrecting the content.
-      this.memoryDb
-        .prepare(
-          `INSERT INTO mem_tombstones
-           (entry_id, content_hash, scope_kind, scope_id, forgotten_at, reason, approved_by)
-           VALUES (?, ?, ?, ?, ?, ?, ?)
-           ON CONFLICT(entry_id) DO UPDATE SET
-             content_hash = excluded.content_hash,
-             scope_kind = excluded.scope_kind,
-             scope_id = excluded.scope_id,
-             forgotten_at = excluded.forgotten_at,
-             reason = excluded.reason,
-             approved_by = excluded.approved_by`,
-        )
-        .run(
-          entryId,
-          String(row.content_hash),
-          String(row.scope_kind),
-          String(row.scope_id),
-          now,
-          reason,
-          params.actorId,
-        );
+      const db = this.memoryDb;
+      const row = db.prepare("SELECT status, content_hash FROM mem_entries WHERE entry_id = ?").get(entryId);
+      if (!row) return { ok: false, code: "MEMORY_NOT_FOUND", message: `未找到记忆：${entryId}` } as const;
+      if (row.status === "forgotten") {
+        return { ok: false, code: "MEMORY_ALREADY_FORGOTTEN", message: `记忆 ${entryId} 已被永久遗忘，无需重复操作` } as const;
+      }
+      if (row.status !== "active") {
+        return { ok: false, code: "MEMORY_NOT_ACTIVE", message: `只有 active 记忆可以永久遗忘（当前 status=${row.status}）` } as const;
+      }
+
+      // Same direction as getDirectEdges: B (source/from) -> A (dependent/to).
+      // Resolve before removing links; never follow incoming edges back to B.
+      const downstream = db.prepare(`SELECT to_entry_id AS dependent FROM mem_links WHERE from_entry_id = ? AND rel IN (?,?,?)`);
+      const affected = downstreamClosure(entryId, sourceId =>
+        downstream.all(sourceId, ...DEPENDENCY_RELATIONS).map(row => String(row.dependent)));
+      const ids = JSON.stringify([...affected]);
+      const changed = db.prepare(
+        `UPDATE mem_entries SET status = CASE WHEN entry_id = ? THEN 'forgotten' ELSE 'deprecated' END,
+         ai_visible = 0, updated_at = ? WHERE status = 'active' AND entry_id IN (SELECT value FROM json_each(?))
+         RETURNING entry_id`,
+      ).all(entryId, now, ids).map(r => String(r.entry_id));
+      if (!changed.includes(entryId)) throw new Error("FORGET_TARGET_NOT_UPDATED");
+      const ftsMain = db.prepare("DELETE FROM mem_fts WHERE entry_id IN (SELECT value FROM json_each(?))").run(ids);
+      const ftsChunk = db.prepare("DELETE FROM mem_chunk_fts WHERE entry_id IN (SELECT value FROM json_each(?))").run(ids);
+      const links = db.prepare(
+        `DELETE FROM mem_links WHERE from_entry_id IN (SELECT value FROM json_each(?))
+          OR to_entry_id IN (SELECT value FROM json_each(?))`,
+      ).run(ids, ids);
+
+      const reject = db.prepare(
+        `UPDATE mem_admissions SET status = 'rejected', ready_state = 'decided', admission_note = 'SOURCE_FORGOTTEN',
+         decided_by = ?, decided_at = ? WHERE proposal_id = ? AND status IN ('proposed','admitted')`,
+      );
+      let rejectedAdmissions = 0;
+      for (const p of db.prepare(
+        `SELECT proposal_id, source_refs_json, supersedes_entry_id, published_entry_id FROM mem_admissions
+         WHERE status IN ('proposed','admitted')`,
+      ).all()) {
+        const refs = memorySourceIds(JSON.parse(String(p.source_refs_json)));
+        if (refs.some(id => affected.has(id)) || affected.has(String(p.supersedes_entry_id ?? "")) ||
+            affected.has(String(p.published_entry_id ?? ""))) {
+          rejectedAdmissions += Number(reject.run(params.actorId, now, p.proposal_id).changes);
+        }
+      }
+      // Only the explicit target is permanently forgotten; descendants await review.
+      db.prepare(`INSERT INTO mem_tombstones (entry_id, content_hash, scope_kind, scope_id, forgotten_at, reason, approved_by)
+        SELECT entry_id, content_hash, scope_kind, scope_id, ?, ?, ? FROM mem_entries WHERE entry_id = ?`)
+        .run(now, reason, params.actorId, entryId);
       return {
+        ok: true as const,
+        contentHash: String(row.content_hash),
+        deprecatedEntryIds: changed.filter(id => id !== entryId), rejectedAdmissions,
         ftsRowsDeleted: Number(ftsMain.changes ?? 0) + Number(ftsChunk.changes ?? 0),
         linksRemoved: Number(links.changes ?? 0),
       };
     });
+    if (!forgotten.ok) return forgotten;
 
     try {
       this.controlDb
-        .prepare("UPDATE sf_memory_refs SET status = 'deleted' WHERE memory_id = ?")
-        .run(entryId);
+        .prepare("UPDATE sf_memory_refs SET status = 'deleted' WHERE memory_id IN (SELECT value FROM json_each(?))")
+        .run(JSON.stringify([entryId, ...forgotten.deprecatedEntryIds]));
     } catch {
       // Mirror only; never fail a completed forgetting when the control mirror is unavailable.
     }
 
     return {
-      ok: true,
+      ...forgotten,
       entry: this.getMemoryDetail(entryId)!,
       tombstoneEntryId: entryId,
       forgottenAt: now,
-      ftsRowsDeleted: forgotten.ftsRowsDeleted,
-      linksRemoved: forgotten.linksRemoved,
-      contentHash: String(row.content_hash),
     };
   }
 
@@ -849,7 +915,7 @@ export class M3MemoryVaultStore {
 
   setMemoryAiVisible(entryId: string, aiVisible: boolean): MemoryEntryView | null {
     const res = this.memoryDb
-      .prepare("UPDATE mem_entries SET ai_visible = ?, updated_at = ? WHERE entry_id = ?")
+      .prepare("UPDATE mem_entries SET ai_visible = ?, updated_at = ? WHERE entry_id = ? AND status = 'active'")
       .run(aiVisible ? 1 : 0, nowIso(), entryId);
     return Number(res.changes) > 0 ? this.getMemoryDetail(entryId) : null;
   }
@@ -867,18 +933,97 @@ export class M3MemoryVaultStore {
 
   // ── Unified 2-Hop Provenance Graph Resolver ───────────────────────────────
 
+  private corpusArchiveDir(): string | null {
+    try {
+      const row = this.corpusDb.prepare("PRAGMA database_list").all().find((r) => String(r.name) === "main");
+      const file = typeof row?.file === "string" ? row.file : "";
+      return file ? join(dirname(file), "corpus-archive") : null;
+    } catch { return null; }
+  }
+
+  private listCorpusVolumeRows(): Array<{ volumeId: string; fileName: string }> {
+    try {
+      return this.corpusDb.prepare("SELECT volume_id, file_name FROM corpus_volumes ORDER BY sealed_at DESC, volume_id DESC").all()
+        .map((r) => ({ volumeId: String(r.volume_id), fileName: String(r.file_name) }));
+    } catch { return []; }
+  }
+
+  private withCorpusVolume<T>(volumeId: string, run: (db: SqlDatabase) => T): T | null {
+    if (volumeId === "hot") { try { return run(this.corpusDb); } catch { return null; } }
+    try {
+      const row = this.corpusDb.prepare("SELECT file_name FROM corpus_volumes WHERE volume_id = ?").get(volumeId);
+      if (!row) return null;
+      const dir = this.corpusArchiveDir();
+      if (!dir) return null;
+      const file = join(dir, String(row.file_name ?? ""));
+      if (!file || !existsSync(file)) return null;
+      const db = openSqlite(file, { readOnly: true, profile: "corpus_ro", busyTimeoutMs: 250 });
+      try { db.exec("PRAGMA query_only=ON"); return run(db); } finally { db.close(); }
+    } catch { return null; }
+  }
+
+  private findCorpusSegment(id: number, volumeHint?: string): { row: Record<string, unknown>; volumeId: string } | null {
+    const sql = `SELECT c.id, c.host, c.session_id, c.loc, c.part, c.role, c.occurred_at, c.text, c.record_kind, c.shadowed,
+                        s.title AS session_title, s.session_uid, s.project_id, s.bot_id, s.privacy_tier
+                 FROM corpus_segment c
+                 LEFT JOIN corpus_session s ON s.host = c.host AND s.session_id = c.session_id
+                 WHERE c.id = ?`;
+    const probe = (db: SqlDatabase, volumeId: string) => {
+      const row = db.prepare(sql).get(id);
+      return row ? { row, volumeId } : null;
+    };
+    if (volumeHint) {
+      const hinted = this.withCorpusVolume(volumeHint, db => probe(db, volumeHint));
+      if (hinted) return hinted;
+    }
+    // 卷身份可能已随冷热迁移改变（旧摘录记的是摘录时的 volumeId），按全卷兜底再找一次。
+    try { const hot = probe(this.corpusDb, "hot"); if (hot) return hot; } catch { /* fall through to cold */ }
+    for (const v of this.listCorpusVolumeRows()) {
+      const hit = this.withCorpusVolume(v.volumeId, db => probe(db, v.volumeId));
+      if (hit) return hit;
+    }
+    return null;
+  }
+
+  private findCorpusByPointer(p: NonNullable<ReturnType<typeof parseCorpusPointer>>): { id: number; volumeId: string } | null {
+    const probe = (db: SqlDatabase): number | null => {
+      const row = p.part !== null
+        ? db.prepare("SELECT id FROM corpus_segment WHERE host = ? AND session_id = ? AND loc = ? AND part = ? LIMIT 1")
+            .get(p.host, p.sessionId, p.loc, p.part)
+        : db.prepare("SELECT id FROM corpus_segment WHERE host = ? AND session_id = ? AND loc = ? ORDER BY part ASC LIMIT 1")
+            .get(p.host, p.sessionId, p.loc);
+      return row ? Number(row.id) : null;
+    };
+    try { const id = probe(this.corpusDb); if (id !== null) return { id, volumeId: "hot" }; } catch { /* cold */ }
+    for (const v of this.listCorpusVolumeRows()) {
+      const id = this.withCorpusVolume(v.volumeId, probe);
+      if (id !== null && id !== undefined) return { id, volumeId: v.volumeId };
+    }
+    return null;
+  }
+
+  private isCorpusTombstoned(host: string, sessionId: string): boolean {
+    try { return !!this.corpusDb.prepare("SELECT 1 AS hit FROM corpus_tombstones WHERE host = ? AND session_id = ? LIMIT 1").get(host, sessionId); }
+    catch { return false; }
+  }
+
+  private corpusVolumeUnavailableReason(volumeId: string): string {
+    try {
+      const row = this.corpusDb.prepare("SELECT file_name, status FROM corpus_volumes WHERE volume_id = ?").get(volumeId);
+      if (!row) return "语料卷不存在或未登记";
+      const dir = this.corpusArchiveDir();
+      if (!dir || !existsSync(join(dir, String(row.file_name ?? "")))) return "语料卷文件缺失";
+      if (String(row.status) === "missing") return "语料卷已标记缺失";
+      return "语料片段不存在或已删除";
+    } catch { return "语料卷查询失败"; }
+  }
+
   private resolveSourceRefNode(sr: unknown): ProvenanceRef | null {
     if (typeof sr === "string") {
       const parsedPtr = parseCorpusPointer(sr);
       if (parsedPtr) {
-        const row = parsedPtr.part !== null
-          ? this.corpusDb
-              .prepare("SELECT id FROM corpus_segment WHERE host = ? AND session_id = ? AND loc = ? AND part = ? LIMIT 1")
-              .get(parsedPtr.host, parsedPtr.sessionId, parsedPtr.loc, parsedPtr.part)
-          : this.corpusDb
-              .prepare("SELECT id FROM corpus_segment WHERE host = ? AND session_id = ? AND loc = ? ORDER BY part ASC LIMIT 1")
-              .get(parsedPtr.host, parsedPtr.sessionId, parsedPtr.loc);
-        if (row) return this.loadProvenanceNode("corpus_segment", String(row.id));
+        const hit = this.findCorpusByPointer(parsedPtr);
+        if (hit) return this.loadProvenanceNode("corpus_segment", String(hit.id), hit.volumeId);
       }
       const segPrefix = /^corpus_segment:(\d+)$/.exec(sr.trim());
       if (segPrefix) {
@@ -892,8 +1037,16 @@ export class M3MemoryVaultStore {
     const rawId = ref.id ?? ref.segmentId ?? ref.segment_id ?? ref.docId ?? ref.doc_id ?? ref.entry_id ?? ref.proposal_id;
     const rId = rawId !== undefined && rawId !== null ? String(rawId).trim() : "";
     if (rId && ["vault_doc", "doc", "memory", "session", "event", "corpus_segment", "admission", "function"].includes(rKind)) {
-      const node = this.loadProvenanceNode(rKind, rId);
+      const volumeId = typeof ref.volumeId === "string" ? ref.volumeId : typeof ref.volume_id === "string" ? ref.volume_id : undefined;
+      const node = rKind === "corpus_segment" && volumeId
+        ? this.loadProvenanceNode(rKind, rId, volumeId)
+        : this.loadProvenanceNode(rKind, rId);
       if (node) return node;
+      if (rKind === "corpus_segment" && volumeId) {
+        const reason = this.corpusVolumeUnavailableReason(volumeId);
+        return { kind: "corpus_segment", id: rId, title: "语料来源不可用", excerpt: `语料来源不可用：${reason}`,
+          timestamp: null, meta: { unavailable: true, unavailableReason: reason, volumeId } };
+      }
     }
     const ptr = typeof ref.pointer === "string" ? ref.pointer : typeof ref.ref === "string" ? ref.ref : "";
     if (ptr) {
@@ -902,10 +1055,10 @@ export class M3MemoryVaultStore {
     return null;
   }
 
-  private loadProvenanceNode(kind: ProvenanceNodeKind, id: string): ProvenanceRef | null {
+  private loadProvenanceNode(kind: ProvenanceNodeKind, id: string, volumeHint?: string): ProvenanceRef | null {
     if (kind === "memory") {
       const m = this.getMemoryDetail(id);
-      if (!m) return null;
+      if (!m || m.status === "forgotten" || m.status === "deprecated") return null;
       return {
         kind: "memory",
         id: m.entryId,
@@ -928,55 +1081,53 @@ export class M3MemoryVaultStore {
       };
     }
     if (kind === "corpus_segment") {
-      const r = this.corpusDb
-        .prepare(
-          `SELECT c.id, c.host, c.session_id, c.loc, c.part, c.role, c.occurred_at, c.text, c.record_kind, c.shadowed,
-                  s.title AS session_title, s.session_uid, s.project_id, s.bot_id, s.privacy_tier
-           FROM corpus_segment c
-           LEFT JOIN corpus_session s ON s.host = c.host AND s.session_id = c.session_id
-           WHERE c.id = ?`,
-        )
-        .get(Number(id));
-      if (!r) return null;
+      const hit = this.findCorpusSegment(Number(id), volumeHint);
+      if (!hit) return null;
+      const r = hit.row;
       const segId = Number(r.id);
       const host = String(r.host);
       const sessionId = String(r.session_id);
+      if (this.isCorpusTombstoned(host, sessionId)) return null;
       const loc = String(r.loc ?? "");
       const part = Number(r.part ?? 0);
       const fullText = String(r.text ?? "");
       const summary = makeSnippet(fullText, 220);
       const pointer = formatCorpusPointer(host, sessionId, loc, part, "corpus");
-      const contextBefore = this.corpusDb
-        .prepare(
-          `SELECT id, role, loc, occurred_at, text
-           FROM corpus_segment
-           WHERE host = ? AND session_id = ? AND shadowed = 0 AND record_kind = 'dialogue' AND id < ?
-           ORDER BY id DESC LIMIT 2`,
-        )
-        .all(host, sessionId, segId)
-        .reverse()
-        .map((n) => ({
-          id: Number(n.id),
-          role: String(n.role),
-          loc: String(n.loc),
-          occurredAt: String(n.occurred_at),
-          text: String(n.text ?? ""),
-        }));
-      const contextAfter = this.corpusDb
-        .prepare(
-          `SELECT id, role, loc, occurred_at, text
-           FROM corpus_segment
-           WHERE host = ? AND session_id = ? AND shadowed = 0 AND record_kind = 'dialogue' AND id > ?
-           ORDER BY id ASC LIMIT 2`,
-        )
-        .all(host, sessionId, segId)
-        .map((n) => ({
-          id: Number(n.id),
-          role: String(n.role),
-          loc: String(n.loc),
-          occurredAt: String(n.occurred_at),
-          text: String(n.text ?? ""),
-        }));
+      const ctx = this.withCorpusVolume(hit.volumeId, (db) => ({
+        before: db
+          .prepare(
+            `SELECT id, role, loc, occurred_at, text
+             FROM corpus_segment
+             WHERE host = ? AND session_id = ? AND shadowed = 0 AND record_kind = 'dialogue' AND id < ?
+             ORDER BY id DESC LIMIT 2`,
+          )
+          .all(host, sessionId, segId)
+          .reverse()
+          .map((n) => ({
+            id: Number(n.id),
+            role: String(n.role),
+            loc: String(n.loc),
+            occurredAt: String(n.occurred_at),
+            text: String(n.text ?? ""),
+          })),
+        after: db
+          .prepare(
+            `SELECT id, role, loc, occurred_at, text
+             FROM corpus_segment
+             WHERE host = ? AND session_id = ? AND shadowed = 0 AND record_kind = 'dialogue' AND id > ?
+             ORDER BY id ASC LIMIT 2`,
+          )
+          .all(host, sessionId, segId)
+          .map((n) => ({
+            id: Number(n.id),
+            role: String(n.role),
+            loc: String(n.loc),
+            occurredAt: String(n.occurred_at),
+            text: String(n.text ?? ""),
+          })),
+      })) ?? { before: [], after: [] };
+      const contextBefore = ctx.before;
+      const contextAfter = ctx.after;
       return {
         kind: "corpus_segment",
         id: String(segId),
@@ -995,6 +1146,7 @@ export class M3MemoryVaultStore {
           occurredAt: String(r.occurred_at),
           role: String(r.role),
           pointer,
+          volumeId: hit.volumeId,
           fullText,
           summary,
           contextBefore,
@@ -1108,7 +1260,7 @@ export class M3MemoryVaultStore {
     }
     if (kind === "admission") {
       const r = this.memoryDb.prepare("SELECT * FROM mem_admissions WHERE proposal_id = ?").get(id);
-      if (!r) return null;
+      if (!r || r.admission_note === "SOURCE_FORGOTTEN") return null;
       return {
         kind: "admission",
         id: String(r.proposal_id),
@@ -1670,6 +1822,8 @@ export class M3MemoryVaultStore {
     }
     let decoded: ReturnType<typeof decodeVaultBytes> | null = null;
     let diskHash: string | null = null;
+    const versionBeforeRead = Number(r.current_version ?? 0);
+    let newlyCapturedVersion: number | undefined;
     if (diskBuf !== null) {
       diskHash = sha256Hex(diskBuf);
       decoded = decodeVaultBytes(diskBuf);
@@ -1679,6 +1833,7 @@ export class M3MemoryVaultStore {
           try {
             this.syncVaultDocFromDiskBuffer(docId, diskBuf, decoded, diskHash);
             r = this.memoryDb.prepare(docSelect).get(docId) ?? r;
+            if (Number(r.current_version ?? 0) > versionBeforeRead) newlyCapturedVersion = Number(r.current_version);
           } catch {
             // keep serving the DB snapshot; diskChanged stays true
           }
@@ -1746,6 +1901,7 @@ export class M3MemoryVaultStore {
       currentVersion: Number(r.current_version),
       presence: String(r.presence),
       aiVisible: Number(r.ai_visible ?? 1) === 1,
+      ...(newlyCapturedVersion !== undefined ? { newlyCapturedVersion } : {}),
       brokenLinkCount: outgoingLinks.filter((l) => l.resolution === "missing" || l.resolution === "ambiguous").length,
       ...(meta && String(meta.category ?? "") ? { category: String(meta.category) } : {}),
       ...(meta && String(meta.summary ?? "") ? { analysisSummary: String(meta.summary) } : {}),
@@ -1765,9 +1921,11 @@ export class M3MemoryVaultStore {
   }
 
   setVaultDocAiVisible(docId: string, aiVisible: boolean): VaultDocDetailView | null {
+    const previous = this.memoryDb.prepare('SELECT updated_at FROM vault_doc WHERE doc_id = ?').get(docId);
+    const stamp = Date.parse(String(previous?.updated_at));
     const res = this.memoryDb
       .prepare("UPDATE vault_doc SET ai_visible = ?, updated_at = ? WHERE doc_id = ?")
-      .run(aiVisible ? 1 : 0, nowIso(), docId);
+      .run(aiVisible ? 1 : 0, Number.isFinite(stamp) ? new Date(Math.max(Date.now(), stamp + 1)).toISOString() : nowIso(), docId);
     return Number(res.changes) > 0 ? this.getVaultDocDetail(docId) : null;
   }
 
@@ -1834,9 +1992,19 @@ export class M3MemoryVaultStore {
       const code = (err as NodeJS.ErrnoException)?.code;
       if (code !== "EXDEV") throw err;
       const buf = readFileSync(fromAbs);
-      atomicWriteFile(toAbs, buf);
+      try {
+        copyFileSync(fromAbs, toAbs, constants.COPYFILE_EXCL);
+      } catch (copyErr) {
+        if ((copyErr as NodeJS.ErrnoException)?.code === "EEXIST") {
+          throw Object.assign(new Error(`同名文件已存在：${toAbs}`), { code: "VAULT_DOC_EXISTS" });
+        }
+        throw copyErr;
+      }
       if (sha256Hex(readFileSync(toAbs)) !== sha256Hex(buf)) {
         throw new Error("CROSS_VOLUME_COPY_VERIFY_FAILED");
+      }
+      if (sha256Hex(readFileSync(fromAbs)) !== sha256Hex(buf)) {
+        throw new Error("CROSS_VOLUME_SOURCE_CHANGED");
       }
       unlinkSync(fromAbs);
     }
@@ -1976,6 +2144,118 @@ export class M3MemoryVaultStore {
     }
     const doc = this.getVaultDocDetail(docId);
     if (!doc) return this.vaultFailure("VAULT_CREATE_FAILED", "文档已创建但无法读取详情");
+    return { ok: true, doc };
+  }
+
+  /**
+   * Owner renames/moves a vault document (same root): moves the real file and updates
+   * vault_doc.rel_path in one compensation-guarded step. Version history, tags and links stay.
+   */
+  moveVaultDoc(params: {
+    readonly docId: string;
+    readonly relPath: string;
+    readonly actorId: string;
+    readonly expectedRelPath?: string;
+    readonly baseVersion?: number;
+  }): VaultDocCreateResult {
+    const pathCheck = validateVaultRelPath(params.relPath);
+    if (!pathCheck.ok) return this.vaultFailure(pathCheck.code, pathCheck.message);
+    const relPath = pathCheck.relPath;
+    const row = this.readVaultDocRowForEdit(params.docId);
+    if (!row) return this.vaultFailure("VAULT_DOC_NOT_FOUND", `未找到知识库文档：${params.docId}`);
+    if (String(row.presence) !== "present") {
+      return this.vaultFailure("VAULT_DOC_NOT_PRESENT", "该文档当前不在磁盘上，无法重命名或移动");
+    }
+    const oldRel = String(row.rel_path);
+    if (params.expectedRelPath !== undefined && params.expectedRelPath !== oldRel) {
+      return this.vaultFailure("VAULT_MOVE_CONFLICT", "文件已被他人移动或修改，请刷新后重试", {
+        expectedRelPath: params.expectedRelPath,
+        actualRelPath: oldRel,
+      });
+    }
+    if (params.baseVersion !== undefined && Number(row.current_version) !== params.baseVersion) {
+      return this.vaultFailure("VAULT_MOVE_CONFLICT", "文件已被他人移动或修改，请刷新后重试", {
+        expectedVersion: params.baseVersion,
+        actualVersion: Number(row.current_version),
+      });
+    }
+    if (oldRel === relPath) {
+      const same = this.getVaultDocDetail(params.docId);
+      return same ? { ok: true, doc: same } : this.vaultFailure("VAULT_DOC_NOT_FOUND", "未找到知识库文档");
+    }
+    const rootFp = String(row.root_fingerprint);
+    // Root identity: the document's registered vault_root.root_path must be this store's root.
+    // Never resolve a relative path against a root the document was not registered under.
+    const rootRow = this.memoryDb
+      .prepare("SELECT root_path FROM vault_root WHERE root_fingerprint = ?")
+      .get(rootFp);
+    const registeredRoot = String(rootRow?.root_path ?? "").trim();
+    let sameRoot = false;
+    if (registeredRoot.length > 0) {
+      try {
+        sameRoot = normalizePathForCompare(realpathSync(registeredRoot)) === normalizePathForCompare(realpathSync(this.vaultFiles.rootDir));
+      } catch {
+        sameRoot = normalizePathForCompare(registeredRoot) === normalizePathForCompare(this.vaultFiles.rootDir);
+      }
+    }
+    if (!sameRoot) {
+      return this.vaultFailure("VAULT_ROOT_MISMATCH", "该文档登记的根目录与当前知识库根目录不一致，拒绝跨根移动");
+    }
+    const dup = this.memoryDb
+      .prepare("SELECT doc_id FROM vault_doc WHERE root_fingerprint = ? AND lower(rel_path) = lower(?) AND doc_id <> ? LIMIT 1")
+      .get(rootFp, relPath, params.docId);
+    if (dup) return this.vaultFailure("VAULT_DOC_EXISTS", `同名文档已存在（大小写不敏感）：${relPath}`, { relPath });
+    let fromAbs: string, toAbs: string;
+    try {
+      fromAbs = this.vaultFiles.resolvePath(oldRel);
+      toAbs = this.vaultFiles.resolvePath(relPath);
+    } catch (err) {
+      return this.vaultFailure("INVALID_VAULT_PATH", err instanceof Error ? err.message : String(err));
+    }
+    if (existsSync(toAbs)) return this.vaultFailure("VAULT_DOC_EXISTS", `同名文件已存在：${relPath}`, { relPath });
+    let fromStat;
+    try { fromStat = lstatSync(fromAbs); } catch { return this.vaultFailure("VAULT_FILE_MISSING", "磁盘文件不存在，无法移动"); }
+    if (!fromStat.isFile()) {
+      return this.vaultFailure("VAULT_SOURCE_NOT_REGULAR", "源路径不是普通文件，拒绝移动", { relPath: oldRel });
+    }
+    try { this.moveVaultFile(fromAbs, toAbs); }
+    catch (err) {
+      if ((err as { code?: string } | null)?.code === "VAULT_DOC_EXISTS") {
+        return this.vaultFailure("VAULT_DOC_EXISTS", `同名文件已存在：${relPath}`, { relPath });
+      }
+      return this.vaultFailure("VAULT_MOVE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+    try {
+      inImmediateTx(this.memoryDb, () => {
+        const upd = this.memoryDb
+          .prepare("UPDATE vault_doc SET rel_path = ?, updated_at = ? WHERE doc_id = ? AND rel_path = ? AND current_version = ?")
+          .run(relPath, nowIso(), params.docId, oldRel, Number(row.current_version));
+        if (Number(upd.changes) !== 1) {
+          throw Object.assign(new Error("文档已被他人移动或修改，请刷新后重试"), { code: "VAULT_MOVE_CONFLICT" });
+        }
+        this.rebuildVaultLinksInTx(rootFp);
+      });
+    } catch (err) {
+      let compensationOk = false;
+      let compensationDetail = "";
+      try {
+        if (existsSync(fromAbs)) throw new Error("原路径已被他人占用");
+        this.moveVaultFile(toAbs, fromAbs);
+        compensationOk = true;
+      } catch (err2) {
+        compensationDetail = err2 instanceof Error ? err2.message : String(err2);
+      }
+      if (!compensationOk) {
+        return this.vaultFailure(
+          "VAULT_MOVE_COMPENSATION_FAILED",
+          `文件已移动到新位置但数据库更新失败且回滚失败，请人工核对源路径与目标路径（${oldRel} → ${relPath}）：${compensationDetail}`,
+        );
+      }
+      const code = (err as { code?: string } | null)?.code === "VAULT_MOVE_CONFLICT" ? "VAULT_MOVE_CONFLICT" : "VAULT_MOVE_FAILED";
+      return this.vaultFailure(code, err instanceof Error ? err.message : String(err));
+    }
+    const doc = this.getVaultDocDetail(params.docId);
+    if (!doc) return this.vaultFailure("VAULT_MOVE_FAILED", "文档已移动但无法读取详情");
     return { ok: true, doc };
   }
 
@@ -2615,21 +2895,27 @@ export class M3MemoryVaultStore {
       readonly cleanRel: string;
       readonly storageRel: string;
       readonly content: string;
-      readonly aiVisible: number;
+      readonly aiVisible: number | undefined;
     }> = [];
     const seenCleanRel = new Set<string>();
-    for (const item of params.files) {
+    if (!Array.isArray(params.files) || !params.files.length) throw new Error('EMPTY_BATCH');
+    for (const [index, item] of params.files.entries()) {
+      if (!item || typeof item !== 'object' || Array.isArray(item) || typeof item.relPath !== 'string'
+        || typeof item.content !== 'string' || !isValidUtf8String(item.content.replace(/^\ufeff/, ''))
+        || (item.aiVisible !== undefined && typeof item.aiVisible !== 'boolean')) {
+        throw new Error(`INVALID_BATCH_FILE: files[${index}] 请检查文件路径、正文和可见性`);
+      }
       const rawRel = typeof item.relPath === "string" ? item.relPath : "";
       // v3.1: the same strict `.md` path rules as owner create (traversal / absolute / UNC /
       // reserved names / internal directories are rejected before ANY write).
       const pathCheck = validateVaultRelPath(rawRel);
       if (!pathCheck.ok) {
-        throw new PathSecurityError(pathCheck.code, pathCheck.message);
+        throw new PathSecurityError(pathCheck.code, `files[${index}] ${pathCheck.message}`);
       }
       const cleanRel = pathCheck.relPath;
       const pathKey = vaultRelPathKey(cleanRel);
       if (seenCleanRel.has(pathKey)) {
-        throw new Error(`DUPLICATE_VAULT_REL_PATH: 同一批次存在重复文件路径 ${cleanRel}`);
+        throw new Error(`DUPLICATE_VAULT_REL_PATH: files[${index}] 同一批次存在重复文件路径 ${cleanRel}`);
       }
       seenCleanRel.add(pathKey);
       const storageRel = `vault/${cleanRel}`;
@@ -2639,7 +2925,7 @@ export class M3MemoryVaultStore {
         cleanRel,
         storageRel,
         content: item.content,
-        aiVisible: item.aiVisible === false ? 0 : 1,
+        aiVisible: item.aiVisible === undefined ? undefined : Number(item.aiVisible),
       });
     }
 
@@ -2661,7 +2947,6 @@ export class M3MemoryVaultStore {
     const createdFiles: string[] = [];
     const createdDocIds: string[] = [];
     const overwrittenDocs: OverwrittenVaultDocRecord[] = [];
-    const overwrittenByRel = new Map<string, OverwrittenVaultDocRecord>();
 
     // Snapshot any pre-existing vault_doc / disk content BEFORE mutating disk files!
     const preWriteSnapshots = new Map<
@@ -2682,21 +2967,19 @@ export class M3MemoryVaultStore {
       if (preWriteSnapshots.has(cleanRel)) continue;
       const existingDoc = this.memoryDb
         .prepare(
-          `SELECT doc_id, current_version, title, ai_visible, observed_sha256, observed_size
+           `SELECT doc_id, current_version, title, ai_visible, observed_sha256, observed_size, presence
            FROM vault_doc
            WHERE root_fingerprint = ? AND lower(rel_path) = lower(?)`,
         )
         .get(rootFp, cleanRel);
+      const raw = this.vaultFiles.readBuffer(cleanRel);
+      if (!existingDoc && raw !== null) throw new Error(`VAULT_DOC_EXISTS: ${cleanRel} 已有未登记的文件，已保留原件`);
       if (existingDoc) {
         const docId = String(existingDoc.doc_id);
         const prevVersion = Number(existingDoc.current_version ?? 0);
-        const diskContent = this.vaultFiles.readText(cleanRel);
-        let prevContent = diskContent;
-        if (prevContent === null && prevVersion > 0) {
-          const prevVerRow = this.memoryDb
-            .prepare("SELECT body FROM vault_version WHERE doc_id = ? AND version = ?")
-            .get(docId, prevVersion);
-          prevContent = prevVerRow ? String(prevVerRow.body ?? "") : "";
+        if (!raw || existingDoc.presence !== 'present' || sha256Hex(raw) !== existingDoc.observed_sha256
+          || !Buffer.from(raw.toString('utf8')).equals(raw)) {
+          throw new Error(`VAULT_CONFLICT: ${cleanRel} 原件缺失、已变更或无法无损读取`);
         }
         preWriteSnapshots.set(cleanRel, {
           docId,
@@ -2708,52 +2991,33 @@ export class M3MemoryVaultStore {
             existingDoc.observed_size === null || existingDoc.observed_size === undefined
               ? null
               : Number(existingDoc.observed_size),
-          prevContent: prevContent ?? "",
+          prevContent: raw.toString('utf8'),
         });
       }
     }
 
-    // Expected raw hashes for overwrite protection: a DB-indexed document is overwritten only when
-    // the disk still matches its DB-observed hash (external edits make ingest fail, never clobber).
-    // Brand-new paths keep legacy overwrite semantics via the current on-disk hash (or null = absent).
-    const expectedByRel = new Map<string, string | null>();
-    for (const item of canonicalFiles) {
-      const prevBuffer = this.vaultFiles.readBuffer(item.cleanRel);
-      const snap = preWriteSnapshots.get(item.cleanRel);
-      if (prevBuffer !== null) {
-        expectedByRel.set(item.cleanRel, snap?.prevSha256 ?? sha256Hex(prevBuffer));
-      } else {
-        expectedByRel.set(item.cleanRel, null);
-      }
-    }
-
-    // Phase 1 & 2: Reversible disk writes + atomic SQLite commit with full compensating rollback on any error
-    const writtenThisBatch: Array<{
-      readonly cleanRel: string;
-      readonly storageRel: string;
-      readonly existedBefore: boolean;
-      readonly prevBuffer: Buffer | null;
-    }> = [];
+    const writtenThisBatch: VaultUndo[] = [];
+    const affectedDocVersions: Array<{ docId: string; version: number; aiVisible: boolean }> = [];
 
     try {
       const prepared = canonicalFiles.map((item) => {
-        const prevBuffer = this.vaultFiles.readBuffer(item.cleanRel);
-        const existedBefore = prevBuffer !== null;
+        const snap = preWriteSnapshots.get(item.cleanRel);
         const writeRes = this.vaultFiles.write(item.cleanRel, item.content, {
-          expectedRawSha256: expectedByRel.get(item.cleanRel) ?? null,
+          expectedRawSha256: snap?.prevSha256 ?? null,
         });
         writtenThisBatch.push({
-          cleanRel: item.cleanRel,
-          storageRel: item.storageRel,
-          existedBefore,
-          prevBuffer,
+          relPath: item.cleanRel,
+          writtenSha: writeRes.rawSha256,
+          previous: snap?.prevContent ?? null,
+          docId: snap?.docId,
+          version: snap?.prevVersion,
         });
         const parsed = parseVaultMarkdown(item.cleanRel, item.content);
         return {
           cleanRel: item.cleanRel,
           storageRel: item.storageRel,
           content: item.content,
-          aiVisible: item.aiVisible,
+          aiVisible: snap ? Math.min(Number(snap.prevAiVisible), item.aiVisible === undefined ? Number(snap.prevAiVisible) : (item.aiVisible ? 1 : 0)) : (item.aiVisible === 0 ? 0 : 1),
           writeRes,
           parsed,
         };
@@ -2763,34 +3027,23 @@ export class M3MemoryVaultStore {
         for (const item of prepared) {
           const prev = this.memoryDb
             .prepare(
-              "SELECT doc_id, current_version FROM vault_doc WHERE root_fingerprint = ? AND lower(rel_path) = lower(?) LIMIT 1",
+              "SELECT doc_id, current_version, ai_visible, observed_sha256 FROM vault_doc WHERE root_fingerprint = ? AND lower(rel_path) = lower(?) LIMIT 1",
             )
             .get(rootFp, item.cleanRel);
           const docId = prev ? String(prev.doc_id) : nextId("vaultDoc");
           const nextVer = prev ? Number(prev.current_version) + 1 : 1;
           const versionId = nextId("vaultVersion");
 
-          if (prev) {
-            const snap = preWriteSnapshots.get(item.cleanRel);
-            if (snap && !overwrittenByRel.has(item.cleanRel)) {
-              const ovRec: OverwrittenVaultDocRecord = {
-                docId: snap.docId,
-                relPath: item.cleanRel,
-                storageRel: item.storageRel,
-                prevVersion: snap.prevVersion,
-                prevTitle: snap.prevTitle,
-                prevAiVisible: snap.prevAiVisible,
-                prevSha256: snap.prevSha256,
-                prevSize: snap.prevSize,
-                prevContent: snap.prevContent,
-              };
-              overwrittenByRel.set(item.cleanRel, ovRec);
-              overwrittenDocs.push(ovRec);
-            }
+          const snap = preWriteSnapshots.get(item.cleanRel);
+          if (prev?.doc_id !== snap?.docId || prev?.current_version !== snap?.prevVersion || prev?.ai_visible !== snap?.prevAiVisible
+            || prev?.observed_sha256 !== snap?.prevSha256) throw new Error(`VAULT_CONFLICT: ${item.cleanRel}`);
+          if (snap) {
+            overwrittenDocs.push({ ...snap, relPath: item.cleanRel, storageRel: item.storageRel,
+              batchAiVisible: item.aiVisible, batchUpdatedAt: now, batchVersionId: versionId });
             this.memoryDb
               .prepare(
                 `UPDATE vault_doc
-                 SET title = ?, current_version = ?, presence = 'present', ai_visible = ?,
+                 SET title = ?, current_version = ?, presence = 'present', ai_visible = MIN(ai_visible, ?),
                      observed_sha256 = ?, observed_size = ?, updated_at = ?
                  WHERE doc_id = ?`,
               )
@@ -2827,6 +3080,11 @@ export class M3MemoryVaultStore {
               params.actorId,
             );
 
+          const postVisRow = this.memoryDb
+            .prepare("SELECT ai_visible FROM vault_doc WHERE doc_id = ?")
+            .get(docId) as { ai_visible?: unknown } | undefined;
+          affectedDocVersions.push({ docId, version: nextVer, aiVisible: Number(postVisRow?.ai_visible ?? 1) === 1 });
+
           // Update vault_fts & vault_tag synchronously inside the same transaction
           this.memoryDb.prepare("DELETE FROM vault_fts WHERE doc_id = ?").run(docId);
           this.memoryDb
@@ -2858,18 +3116,16 @@ export class M3MemoryVaultStore {
           );
       });
     } catch (err) {
-      // Compensating rollback in reverse write order: guarantee zero orphan files & byte-exact restoration
-      for (let i = writtenThisBatch.length - 1; i >= 0; i -= 1) {
-        const entry = writtenThisBatch[i]!;
+      const pending = this.compensateVaultWrites(writtenThisBatch.reverse());
+      if (pending.length) {
+        const report = pending.map(({ relPath, reason }) => `${relPath} (${reason})`).join(', ');
+        const message = `${String(err)}；补偿未完成 ${batchId} ${report}`;
+        // The failed transaction has no batch row. Keep its undo data in private program storage.
         try {
-          if (entry.existedBefore && entry.prevBuffer !== null) {
-            this.vaultFiles.write(entry.cleanRel, entry.prevBuffer);
-          } else {
-            this.vaultFiles.remove(entry.cleanRel);
-          }
-        } catch {
-          // Best-effort rollback so every remaining file is still restored
-        }
+          this.files.write(`vault-recovery/${batchId}.json`, JSON.stringify({ pending, root: this.vaultRootPath,
+            sourceKind: params.sourceKind, sourceLabel: params.sourceLabel, actorId: params.actorId, now }), { expectedRawSha256: null });
+        } catch (journalError) { throw new Error(`${message}；无法保存重试记录 ${String(journalError)}`); }
+        throw new Error(message);
       }
       throw err;
     }
@@ -2881,6 +3137,7 @@ export class M3MemoryVaultStore {
       sourceLabel: params.sourceLabel.trim(),
       files: createdFiles,
       docIds: createdDocIds,
+      affectedDocs: affectedDocVersions,
       status: "committed",
       createdBy: params.actorId,
       createdAt: now,
@@ -2889,11 +3146,69 @@ export class M3MemoryVaultStore {
     };
   }
 
+  private vaultDiskHash(relPath: string): string | null {
+    const bytes = this.vaultFiles.readBuffer(relPath);
+    return bytes === null ? null : sha256Hex(bytes);
+  }
+
+  /** Both rollback paths use the same vault-relative path for checks, mutations and verification. */
+  private undoVaultWrite({ relPath, writtenSha, previous }: VaultUndo): 'restored' | 'changed' {
+    const desired = previous === null ? null : sha256Hex(previous);
+    const current = this.vaultDiskHash(relPath);
+    if (current === desired) return 'restored'; // resumed after the file operation, before SQL commit
+    if (current !== writtenSha) return 'changed';
+    if (previous === null) {
+      if (!this.vaultFiles.remove(relPath)) throw new Error('未能移除导入文件');
+    } else {
+      this.vaultFiles.write(relPath, previous, { expectedRawSha256: writtenSha });
+    }
+    if (this.vaultDiskHash(relPath) !== desired) throw new Error('恢复后文件校验失败');
+    return 'restored';
+  }
+
+  private compensateVaultWrites(entries: VaultUndo[]): (VaultUndo & VaultIssue)[] {
+    const pending: (VaultUndo & VaultIssue)[] = [];
+    for (const entry of entries) {
+      try {
+        const cur = this.memoryDb.prepare('SELECT doc_id, current_version FROM vault_doc WHERE lower(rel_path)=lower(?)').get(entry.relPath);
+        if (cur?.doc_id !== entry.docId || cur?.current_version !== entry.version || this.undoVaultWrite(entry) === 'changed') {
+          pending.push({ ...entry, reason: '保留后续修改' });
+        }
+      } catch (error) { pending.push({ ...entry, reason: String(error) }); }
+    }
+    return pending;
+  }
+
+  private retryVaultCompensation(batchId: string, reason: string): VaultRollbackReceipt | null {
+    if (!/^vbt_[0-9A-Z]{26}$/.test(batchId)) return null;
+    const path = `vault-recovery/${batchId}.json`;
+    const record = this.files.readText(path);
+    if (record === null) return null;
+    const data = JSON.parse(record) as { root: string; pending: VaultUndo[]; sourceKind: VaultImportBatchView['sourceKind'];
+      sourceLabel: string; actorId: string; now: string };
+    if (data.root !== this.vaultRootPath || data.pending.some(p => !validateVaultRelPath(p.relPath).ok)) {
+      throw new Error('知识库位置与补偿记录不一致');
+    }
+    const pending = this.compensateVaultWrites(data.pending);
+    if (pending.length) {
+      this.files.write(path, JSON.stringify({ ...data, pending }), { expectedRawSha256: sha256Hex(record) });
+      throw new Error(`补偿未完成 ${batchId} ${pending.map(p => `${p.relPath} (${p.reason})`).join(', ')}`);
+    }
+    this.files.remove(path);
+    return { batchId, rootFingerprint: this.ensureDefaultVaultRoot(), sourceKind: data.sourceKind, sourceLabel: data.sourceLabel,
+      files: [], docIds: [], createdBy: data.actorId, createdAt: data.now, status: 'rolled_back', rolledBackAt: nowIso(),
+      rollbackReason: reason, restoredCount: data.pending.length, skipped: [] };
+  }
+
   listVaultImportBatches(): readonly VaultImportBatchView[] {
     return this.memoryDb
       .prepare("SELECT * FROM vault_import_batches ORDER BY created_at DESC LIMIT 50")
       .all()
-      .map((r) => ({
+      .map(r => this.mapVaultBatch(r));
+  }
+
+  private mapVaultBatch(r: Record<string, unknown>): VaultImportBatchView {
+    return {
         batchId: String(r.batch_id),
         rootFingerprint: String(r.root_fingerprint),
         sourceKind: String(r.source_kind) as VaultImportBatchView["sourceKind"],
@@ -2905,83 +3220,69 @@ export class M3MemoryVaultStore {
         createdAt: String(r.created_at),
         rolledBackAt: strOrNull(r.rolled_back_at),
         rollbackReason: strOrNull(r.rollback_reason),
-      }));
+    };
   }
 
-  rollbackVaultImportBatch(batchId: string, reason: string): VaultImportBatchView | null {
+  rollbackVaultImportBatch(batchId: string, reason: string): VaultRollbackReceipt | null {
     const row = this.memoryDb.prepare("SELECT * FROM vault_import_batches WHERE batch_id = ?").get(batchId);
-    if (!row || String(row.status) === "rolled_back") return null;
+    if (!row) return this.retryVaultCompensation(batchId, reason);
+    if (String(row.status) === 'rolled_back') return null;
 
     const rootFp = String(row.root_fingerprint);
-    const createdDocIds = parseJsonSafe<string[]>(row.doc_ids_json, []);
-    const overwrittenDocs = parseJsonSafe<OverwrittenVaultDocRecord[]>(row.overwritten_docs_json, []);
+    const createdDocIds = JSON.parse(String(row.doc_ids_json)) as string[];
+    const paths = JSON.parse(String(row.files_json)) as string[];
+    const overwrittenDocs = JSON.parse(String(row.overwritten_docs_json)) as OverwrittenVaultDocRecord[];
     const now = nowIso();
-
-    // v3.1 rollback protection: never swallow later manual edits, trashed docs or external disk
-    // changes. Only documents still exactly at the batch's version (and matching disk bytes) roll back.
-    const createdToDelete: Array<{ readonly docId: string; readonly relPath: string; readonly batchSha256: string }> = [];
-    for (const docId of createdDocIds) {
-      const cur = this.memoryDb
-        .prepare("SELECT rel_path, current_version, presence FROM vault_doc WHERE doc_id = ?")
-        .get(docId);
-      if (!cur || String(cur.presence) === "missing") continue;
-      if (Number(cur.current_version ?? 0) !== 1) continue;
-      const batchVer = this.memoryDb
-        .prepare("SELECT source_sha256 FROM vault_version WHERE doc_id = ? AND version = 1")
-        .get(docId);
-      if (!batchVer) continue;
-      const batchSha = String(batchVer.source_sha256);
-      // BUG-R9: never unlink a batch-created file whose on-disk bytes no longer match the bytes
-      // this batch wrote (e.g. the owner edited it externally before DB read-time sync ran).
-      // A missing file is safe to clean from the DB; a read error is treated as unknown -> keep.
-      let diskHash: string | null = null;
-      try {
-        const buf = this.vaultFiles.readBuffer(String(cur.rel_path));
-        diskHash = buf ? sha256Hex(buf) : null;
-      } catch {
+    // The immutable batch arrays are the plan. While committed, rollback_reason checkpoints
+    // completed IDs and remaining failures in the same transaction as the corresponding index changes.
+    const prior = row.rollback_reason ? JSON.parse(String(row.rollback_reason)) as { restored: string[]; skipped: VaultIssue[] } : null;
+    const restored = new Set(prior?.restored);
+    const skipped = prior?.skipped ?? [];
+    const failures: VaultIssue[] = [];
+    const plan: { docId: string; storageRel: string; ov?: OverwrittenVaultDocRecord }[] = [
+      ...createdDocIds.map((docId, i) => ({ docId, storageRel: paths[i]! })),
+      ...overwrittenDocs.map(ov => ({ docId: ov.docId, storageRel: ov.storageRel, ov })),
+    ];
+    const done: { docId: string; versionId: string; ov?: OverwrittenVaultDocRecord }[] = [];
+    const current = this.memoryDb.prepare(`SELECT d.rel_path,d.presence,d.current_version,v.version_id,v.source_sha256
+      FROM vault_doc d LEFT JOIN vault_version v ON v.doc_id=d.doc_id AND v.version=d.current_version
+      WHERE d.doc_id=? AND d.root_fingerprint=?`);
+    for (const { docId, storageRel, ov } of plan) {
+      if (restored.has(docId)) continue;
+      const cur = current.get(docId, rootFp);
+      const relPath = String(cur?.rel_path ?? ov?.relPath ?? storageRel);
+      if (skipped.some(s => s.relPath === relPath)) continue;
+      if (!cur || cur.presence !== 'present' || cur.current_version !== (ov?.prevVersion ?? 0) + 1
+        || storageRel !== `vault/${relPath}` || (ov && relPath !== ov.relPath)
+        || (ov?.batchVersionId && cur.version_id !== ov.batchVersionId)) {
+        skipped.push({ relPath, reason: '保留后续修改、移动或移入回收站的文档' });
         continue;
       }
-      if (diskHash !== null && diskHash !== batchSha) continue;
-      createdToDelete.push({ docId, relPath: String(cur.rel_path), batchSha256: batchSha });
-    }
-    const overwrittenToRestore: Array<{ readonly ov: OverwrittenVaultDocRecord; readonly batchSha256: string }> = [];
-    for (const ov of overwrittenDocs) {
-      const cur = this.memoryDb
-        .prepare("SELECT current_version, presence FROM vault_doc WHERE doc_id = ?")
-        .get(ov.docId);
-      if (!cur || String(cur.presence) === "missing") continue;
-      if (Number(cur.current_version ?? 0) !== ov.prevVersion + 1) continue;
-      const batchVer = this.memoryDb
-        .prepare("SELECT source_sha256 FROM vault_version WHERE doc_id = ? AND version = ?")
-        .get(ov.docId, ov.prevVersion + 1);
-      if (!batchVer) continue;
-      const batchSha = String(batchVer.source_sha256);
-      let diskHash: string | null = null;
       try {
-        const buf = this.vaultFiles.readBuffer(ov.relPath);
-        diskHash = buf ? sha256Hex(buf) : null;
-      } catch {
-        diskHash = null;
-      }
-      if (diskHash !== batchSha) continue;
-      overwrittenToRestore.push({ ov, batchSha256: batchSha });
+        if (!cur.version_id || !cur.source_sha256 || (ov && sha256Hex(ov.prevContent) !== ov.prevSha256)) {
+          throw new Error('版本或原件校验失败');
+        }
+        const outcome = this.undoVaultWrite({ relPath, writtenSha: String(cur.source_sha256), previous: ov?.prevContent ?? null });
+        if (outcome === 'changed') skipped.push({ relPath, reason: '保留外部修改' });
+        else done.push({ docId, versionId: String(cur.version_id), ov });
+      } catch (error) { failures.push({ relPath, reason: String(error) }); }
     }
-    const deletedCreatedPaths = new Map<string, string>();
 
     inImmediateTx(this.memoryDb, () => {
-      // 1. Delete ONLY newly created docs belonging to this batch (`vault_tag` cascades too)
-      for (const item of createdToDelete) {
-        const { docId, relPath, batchSha256 } = item;
+      for (const { docId, versionId, ov } of done) {
+        if (current.get(docId, rootFp)?.version_id !== versionId) throw new Error(`VAULT_CONFLICT: ${docId}`);
+        restored.add(docId);
+        if (ov) continue;
         this.memoryDb.prepare("DELETE FROM vault_fts WHERE doc_id = ?").run(docId);
         this.memoryDb.prepare("DELETE FROM vault_tag WHERE doc_id = ?").run(docId);
         this.memoryDb.prepare("DELETE FROM vault_link WHERE doc_id = ?").run(docId);
         this.memoryDb.prepare("DELETE FROM vault_version WHERE doc_id = ?").run(docId);
         this.memoryDb.prepare("DELETE FROM vault_doc WHERE doc_id = ?").run(docId);
-        deletedCreatedPaths.set(toVaultRelativePath(relPath), batchSha256);
       }
 
       // 2. Restore every pre-existing overwritten doc back to its pre-batch version, FTS & tags
-      for (const { ov } of overwrittenToRestore) {
+      for (const { ov } of done) {
+        if (!ov) continue;
         this.memoryDb
           .prepare("DELETE FROM vault_version WHERE doc_id = ? AND version > ?")
           .run(ov.docId, ov.prevVersion);
@@ -2989,13 +3290,19 @@ export class M3MemoryVaultStore {
         this.memoryDb
           .prepare(
             `UPDATE vault_doc
-             SET title = ?, current_version = ?, presence = 'present', ai_visible = ?,
+             SET title = ?, current_version = ?, presence = 'present',
+                 ai_visible = CASE WHEN updated_at = ? AND ai_visible = ? THEN ?
+                                   WHEN ? IS NULL THEN min(ai_visible, ?) ELSE ai_visible END,
                  observed_sha256 = ?, observed_size = ?, updated_at = ?
              WHERE doc_id = ?`,
           )
           .run(
             ov.prevTitle,
             ov.prevVersion,
+            ov.batchUpdatedAt ?? null,
+            ov.batchAiVisible ?? null,
+            ov.prevAiVisible,
+            ov.batchUpdatedAt ?? null,
             ov.prevAiVisible,
             ov.prevSha256,
             ov.prevSize,
@@ -3023,37 +3330,18 @@ export class M3MemoryVaultStore {
       // v3.1: rebuild every current-version link against the restored stem set.
       this.rebuildVaultLinksInTx(rootFp);
 
-      this.memoryDb
-        .prepare("UPDATE vault_import_batches SET status = 'rolled_back', rolled_back_at = ?, rollback_reason = ? WHERE batch_id = ?")
-        .run(now, reason || "owner_rollback", batchId);
+      const pending = failures.length > 0;
+      const updated = this.memoryDb.prepare(`UPDATE vault_import_batches SET status=?, rolled_back_at=?, rollback_reason=?
+        WHERE batch_id=? AND status='committed' AND rollback_reason IS ?`).run(
+        pending ? 'committed' : 'rolled_back', pending ? null : now,
+        pending ? JSON.stringify({ restored: [...restored], skipped, failures }) : reason || 'owner_rollback', batchId, row.rollback_reason);
+      if (!updated.changes) throw new Error(`VAULT_CONFLICT: ${batchId}`);
     });
-
-    // 3. Restore overwritten disk files atomically (NEVER delete them!)
-    for (const { ov, batchSha256 } of overwrittenToRestore) {
-      try {
-        this.vaultFiles.write(toVaultRelativePath(ov.relPath), ov.prevContent, {
-          expectedRawSha256: batchSha256,
-        });
-      } catch {
-        // best-effort disk restore after DB rollback
-      }
+    if (failures.length) {
+      throw new Error(`已恢复 ${restored.size} 项，保留 ${skipped.length} 项，待重试 ${failures.map(f => `${f.relPath} (${f.reason})`).join(', ')}`);
     }
-
-    // 4. Remove ONLY newly created disk files (guard against any overlap with overwritten files)
-    const overwrittenPaths = new Set(overwrittenToRestore.map(({ ov }) => toVaultRelativePath(ov.relPath)));
-    for (const [rel, batchSha256] of deletedCreatedPaths) {
-      if (overwrittenPaths.has(rel)) continue;
-      try {
-        // Re-check right before unlink: a disk edit between the DB transaction and here must win.
-        const curBuf = this.vaultFiles.readBuffer(rel);
-        if (curBuf !== null && sha256Hex(curBuf) !== batchSha256) continue;
-        this.vaultFiles.remove(rel);
-      } catch {
-        // best-effort file removal after DB rollback
-      }
-    }
-
-    return this.listVaultImportBatches().find((b) => b.batchId === batchId) ?? null;
+    const receipt = this.memoryDb.prepare('SELECT * FROM vault_import_batches WHERE batch_id=?').get(batchId)!;
+    return { ...this.mapVaultBatch(receipt), restoredCount: restored.size, skipped };
   }
 
   // ── Phase C2: Vault Tag Queries/Backfill, Memory Links & Dual-Brain Graph ──
@@ -3154,11 +3442,12 @@ export class M3MemoryVaultStore {
       return { ok: false, code: "INVALID_LINK_REL", message: `不支持的记忆连边关系类型：${String(input.rel)}` };
     }
 
-    const fromRow = this.memoryDb.prepare("SELECT entry_id FROM mem_entries WHERE entry_id = ? LIMIT 1").get(fromId);
+    const endpoint = this.memoryDb.prepare("SELECT entry_id FROM mem_entries WHERE entry_id = ? AND status NOT IN ('forgotten','deprecated')");
+    const fromRow = endpoint.get(fromId);
     if (!fromRow) {
       return { ok: false, code: "MEMORY_NOT_FOUND", message: `起点记忆不存在：${fromId}` };
     }
-    const toRow = this.memoryDb.prepare("SELECT entry_id FROM mem_entries WHERE entry_id = ? LIMIT 1").get(toId);
+    const toRow = endpoint.get(toId);
     if (!toRow) {
       return { ok: false, code: "MEMORY_NOT_FOUND", message: `终点记忆不存在：${toId}` };
     }
@@ -3229,7 +3518,7 @@ export class M3MemoryVaultStore {
 
     const allExistingIds = new Set<string>(
       this.memoryDb
-        .prepare("SELECT entry_id FROM mem_entries")
+        .prepare("SELECT entry_id FROM mem_entries WHERE status NOT IN ('forgotten','deprecated')")
         .all()
         .map((r) => String(r.entry_id)),
     );
@@ -3248,7 +3537,7 @@ export class M3MemoryVaultStore {
     for (const sr of supRows) {
       const fromId = String(sr.entry_id);
       const toId = String(sr.supersedes_entry_id).trim();
-      if (fromId && toId && fromId !== toId && allExistingIds.has(toId)) {
+      if (fromId && toId && fromId !== toId && allExistingIds.has(fromId) && allExistingIds.has(toId)) {
         plannedEdges.push({ fromEntryId: fromId, toEntryId: toId, rel: "supersedes", weight: 1.0 });
       }
     }

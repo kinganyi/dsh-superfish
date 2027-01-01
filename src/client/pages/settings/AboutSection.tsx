@@ -7,6 +7,7 @@
 import type { ReactNode } from "react";
 import type { DoctorDto, HealthDto } from "../../api.ts";
 import { CoordTag, StatusDot } from "../../components/Primitives.tsx";
+import { SfLoading } from "../../components/SfLoading.tsx";
 import { formatBuildTimeUtc, gitDirtyLabel, shortGitCommit } from "../../utils/build-info.ts";
 
 const DB_ROWS = [
@@ -15,9 +16,10 @@ const DB_ROWS = [
   ["corpus", "历史对话"],
 ] as const;
 
-function Row(props: { readonly label: string; readonly children: ReactNode }): ReactNode {
+function Row(props: { readonly label: string; readonly children: ReactNode; readonly anchor?: string }): ReactNode {
   return (
     <div
+      data-setting-anchor={props.anchor}
       style={{
         display: "flex",
         alignItems: "baseline",
@@ -26,8 +28,8 @@ function Row(props: { readonly label: string; readonly children: ReactNode }): R
         borderTop: "1px solid var(--sf-hairline)",
       }}
     >
-      <span style={{ fontSize: 13, color: "var(--sf-ink-3)", width: 104, flexShrink: 0 }}>{props.label}</span>
-      <span style={{ fontSize: 13, color: "var(--sf-ink)", minWidth: 0, wordBreak: "break-all", lineHeight: 1.5 }}>
+      <span style={{ fontSize: "var(--sf-font-body, 15px)", lineHeight: "var(--sf-leading-body, 22px)", color: "var(--sf-ink-2)", width: 104, flexShrink: 0 }}>{props.label}</span>
+      <span style={{ fontSize: "var(--sf-font-body, 15px)", color: "var(--sf-ink)", minWidth: 0, wordBreak: "break-all", lineHeight: "var(--sf-leading-body, 22px)" }}>
         {props.children}
       </span>
     </div>
@@ -45,60 +47,63 @@ export function AboutSection(props: {
   const shortCommit = shortGitCommit(build?.gitCommit);
   const buildTime = formatBuildTimeUtc(build?.builtAt);
   const dirtyNote = gitDirtyLabel(build?.gitDirty);
-  const versionTag =
-    health === null
-      ? "读取中"
-      : pluginVersion
-        ? `v${pluginVersion}${shortCommit ? ` · ${shortCommit}` : ""}`
-        : "版本未提供";
+  const versionTag = pluginVersion
+    ? `v${pluginVersion}${shortCommit ? ` · ${shortCommit}` : ""}`
+    : "版本未提供";
   const controlSchema = health?.databases.control;
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+    <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
       {/* 身份牌：插件名 + 插件版本（短提交）；数据结构版本在下方单独列出 */}
       <section
         style={{
           display: "flex",
           alignItems: "center",
-          gap: 14,
+          gap: 16,
           flexWrap: "wrap",
-          padding: "14px 16px",
+          padding: 16,
           border: "1px solid var(--sf-hairline)",
-          borderRadius: 6,
+          borderRadius: 8,
           background: "var(--sf-surface-subtle)",
         }}
       >
         <div style={{ display: "flex", flexDirection: "column", gap: 4, minWidth: 0 }}>
-          <div style={{ display: "flex", alignItems: "baseline", gap: 10, flexWrap: "wrap" }}>
-            <span style={{ fontSize: 26, fontWeight: 700, letterSpacing: "-0.02em", color: "var(--sf-ink)" }}>
+          <div style={{ display: "flex", alignItems: "baseline", gap: 8, flexWrap: "wrap" }}>
+            <span data-sf-cap="about.view" style={{ fontSize: "var(--sf-font-heading, 22px)", lineHeight: "var(--sf-leading-heading, 30px)", fontWeight: 600, color: "var(--sf-ink)" }}>
               SuperFish
             </span>
-            <span style={{ fontSize: 13, fontWeight: 500, color: "var(--sf-ink-3)" }}>dsh-superfish</span>
+            <span style={{ fontSize: "var(--sf-font-body, 15px)", fontWeight: 500, color: "var(--sf-ink-2)" }}>dsh-superfish</span>
           </div>
-          <span style={{ fontSize: 13, color: "var(--sf-ink-2)", lineHeight: 1.5 }}>
+          <span style={{ fontSize: "var(--sf-font-body, 15px)", color: "var(--sf-ink-2)", lineHeight: "var(--sf-leading-body, 22px)" }}>
             本地知识记忆与 AI 协作插件。
           </span>
         </div>
         <div style={{ marginLeft: "auto", display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
           <StatusDot tone={health === null ? "neutral" : health.ok ? "ok" : "danger"} />
-          <CoordTag tone="accent">{versionTag}</CoordTag>
+          {health === null ? (
+            <span className="sf-coord" data-tone="accent">
+              <SfLoading variant="compact" label="读取中" />
+            </span>
+          ) : (
+            <CoordTag tone="accent">{versionTag}</CoordTag>
+          )}
         </div>
       </section>
 
       {/* 运行时坐标 */}
-      <section style={{ padding: "2px 16px 12px", border: "1px solid var(--sf-hairline)", borderRadius: 3 }}>
+      <section data-setting-anchor="about-version" style={{ padding: "0 16px 12px", border: "1px solid var(--sf-hairline)", borderRadius: 8 }}>
         <Row label="插件版本">
           {health === null ? "—" : pluginVersion ? `v${pluginVersion}` : "未提供"}
         </Row>
         <Row label="构建号">
-          <span className="sf-mono" style={{ fontSize: 13 }}>
+          <span className="sf-mono" style={{ fontSize: "var(--sf-font-body, 15px)" }}>
             {build?.buildId ?? (health === null ? "—" : "未提供")}
           </span>
         </Row>
         <Row label="Git 提交">
           {build && shortCommit ? (
             <span title={build.gitCommit}>
-              <span className="sf-mono" style={{ fontSize: 13 }}>
+              <span className="sf-mono" style={{ fontSize: "var(--sf-font-body, 15px)" }}>
                 {shortCommit}
               </span>
               {dirtyNote ? `（${dirtyNote}）` : ""}
@@ -124,21 +129,21 @@ export function AboutSection(props: {
           {health?.edition ?? "—"}
           {controlSchema ? ` · user_version ${String(controlSchema.version)}` : ""}
         </Row>
-        <Row label="数据目录">
-          <span className="sf-mono" style={{ fontSize: 13 }}>
+        <Row label="数据目录" anchor="about-data-dir">
+          <span className="sf-mono" style={{ fontSize: "var(--sf-font-body, 15px)" }}>
             {health?.dataDir ?? "—"}
           </span>
         </Row>
         <Row label="数据库状态">
-          <span style={{ display: "inline-flex", alignItems: "center", gap: 14, flexWrap: "wrap" }}>
+          <span style={{ display: "inline-flex", alignItems: "center", gap: 16, flexWrap: "wrap" }}>
             {DB_ROWS.map(([key, label]) => {
               const db = health ? health.databases[key] : null;
               return (
-                <span key={key} style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                <span key={key} style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
                   <StatusDot tone={db === null ? "neutral" : db.ok ? "ok" : "danger"} />
-                  <span style={{ fontSize: 13 }}>{label}</span>
-                  <span style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
-                    {db === null ? "读取中" : db.ok ? "正常" : "异常"}
+                  <span style={{ fontSize: "var(--sf-font-body, 15px)" }}>{label}</span>
+                  <span style={{ fontSize: "var(--sf-font-body, 15px)", color: "var(--sf-ink-2)" }}>
+                    {db === null ? <SfLoading variant="compact" label="读取中" /> : db.ok ? "正常" : "异常"}
                   </span>
                 </span>
               );
@@ -151,7 +156,7 @@ export function AboutSection(props: {
             ? "暂时无法读取诊断结果，请稍后重试"
             : props.doctor
               ? "已连接，可在「健康检查与备份」中校验数据完整性。"
-              : "读取中"}
+              : <SfLoading variant="compact" label="读取中" />}
         </Row>
       </section>
     </div>

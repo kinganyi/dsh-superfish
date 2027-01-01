@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { localTime } from "./client.ts";
 import { provenanceStyles } from "./styles.ts";
+import { SfLoading } from "../components/SfLoading.tsx";
 import {
   fetchCompanionProvenance,
   isCompanionReadUnavailable,
@@ -94,7 +95,7 @@ export function CompanionProvenancePanel({ recordId, autoLoad = false }: {
     </div>;
   }
   if (phase === "loading") {
-    return <div className="sf-prov"><p className="sf-prov-note">正在读取来源线索…</p></div>;
+    return <div className="sf-prov"><p className="sf-prov-note"><SfLoading label="正在读取来源线索…" variant="inline" /></p></div>;
   }
   if (phase === "empty") {
     return <div className="sf-prov"><p className="sf-prov-note">没有更多来源线索。</p></div>;

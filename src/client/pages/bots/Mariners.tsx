@@ -1,6 +1,7 @@
+import { Plate } from "../../atelier/Print.tsx";
 import { useMemo, type ReactNode } from "react";
 import type { BotBriefDto, FunctionBriefDto } from "../../api.ts";
-import { useAvatar, type AvatarChoice } from "./avatar.ts";
+import { parseRobotAvatar, useAvatar, type AvatarChoice } from "./avatar.ts";
 
 // A role keeps its diving suit when the roster is filtered, resorted or reloaded.
 const suitColors = [
@@ -14,10 +15,6 @@ const suitColors = [
   ["#f6d379", "#cb993e", "#77563c"],
   ["#caa1f6", "#9975b3", "#603564"],
 ] as const;
-const suits: Record<string, number> = {
-  "product-manager": 1, architect: 2, engineer: 3, qa: 4, reviewer: 5,
-  security: 6, release: 7, retro: 8,
-};
 function signature(key: string): number {
   let value = 13;
   for (const ch of key) value = (Math.imul(value, 31) + ch.charCodeAt(0)) >>> 0;
@@ -37,18 +34,41 @@ export function Diver({ bot, size }: DiverProps): ReactNode {
 }
 
 export function DiverPortrait({ bot, size = 42, avatar }: DiverProps & { readonly avatar: AvatarChoice }): ReactNode {
-  if (typeof avatar === "string") {
+  if (typeof avatar === "string" && avatar.startsWith("data:image/")) {
     return <img className="sf-crew-diver" alt="" width={size} height={size} draggable={false}
       style={{ borderRadius: "50%", objectFit: "cover", flexShrink: 0 }} src={avatar}/>;
+  }
+  if (typeof avatar === "number" && avatar >= 9) {
+    const known = [/项目经理|总编|超级肥鱼|船长/,/设计|绘画|美术/,/工程|研发|架构/,/内容|文案|编辑/,/分析|研究|记忆/,/测试|交付|运营/];
+    const role = known.findIndex(pattern => pattern.test(bot.name));
+    const index = avatar - 9 >= 0 && avatar - 9 < 6 ? avatar - 9 : role >= 0 ? role : 0;
+    return <Plate subject={index} size={size} />;
   }
   // A new role does not have an ID until creation. Its name keeps the automatic
   // preview identical to the saved portrait. Explicit suits are always stable.
   const hash = signature(bot.roleKey ? bot.botId : bot.name.trim());
-  const index = avatar ?? (bot.isFlagship ? 0 : suits[bot.roleKey ?? ""] ?? (hash % suitColors.length));
+  const styled = typeof avatar === "string" ? parseRobotAvatar(avatar) : null;
+  let index: number;
+  let fin: number;
+  let eyes: number;
+  if (styled) {
+    index = styled.index;
+    fin = styled.fin;
+    eyes = styled.eyes;
+  } else if (typeof avatar === "number") {
+    // 0..8 keep their original stable look (0 is the crowned flagship suit).
+    index = avatar;
+    const crown = avatar === 0;
+    fin = crown ? 0 : 1 + (index || hash) % 4;
+    eyes = crown ? 0 : index % 4;
+  } else {
+    // Automatic look: the old animated robot returns as the default, tinted by identity.
+    const crown = !!bot.isFlagship;
+    index = crown ? 0 : hash % suitColors.length;
+    fin = crown ? 0 : 1 + hash % 4;
+    eyes = crown ? 0 : (hash >>> 8) % 4;
+  }
   const [shine, suit, shade] = suitColors[index] ?? suitColors[0];
-  const crown = avatar === null ? bot.isFlagship : avatar === 0;
-  const fin = crown ? 0 : 1 + (index || hash) % 4;
-  const eyes = crown ? 0 : avatar === null ? (hash >> 3 & 3) : index % 4;
   return (
     <svg aria-hidden="true" className="sf-crew-diver" width={size} height={size} viewBox="0 0 96 96">
       <circle cx="48" cy="48" r="47" fill={suit} opacity=".13"/>

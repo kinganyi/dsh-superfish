@@ -2,6 +2,7 @@
  * DecisionHub Evolution, High-Risk Approvals & Analysis Batches HTTP Routes
  * (`src/host/routes/evolution-analysis-routes.ts`).
  */
+import { isRegisteredAiTaskKind } from "../../app/ai-task-worker.ts";
 import { normalizeScopeIdZh } from "../../app/llm-runtime-helper.ts";
 import {
   isAnalysisAutoRunGroupKind,
@@ -10,6 +11,7 @@ import {
 import { parseAnalysisBatchItems, parseAnalysisGroupKind } from "../analysis-report.ts";
 import { parseEvolutionProposalKind } from "../../domain/decision-evolution.ts";
 import { SAFE_ID_RE, type RouteContext } from "../route-helpers.ts";
+import { FIRST_RUN_GATE_EXPLICIT_TRIGGERS } from "../../app/onboarding/first-run-gate/index.ts";
 
 /**
  * `analysisAutoRunner` is injected by `host/index.ts` into the shared route-deps object.
@@ -21,6 +23,40 @@ type EvolutionAnalysisDeps = RouteContext["deps"] & {
 
 function getAutoRunner(deps: RouteContext["deps"]): AnalysisAutoRunner | undefined {
   return (deps as EvolutionAnalysisDeps).analysisAutoRunner;
+}
+
+const FIRST_RUN_GATE_RESUME_FAILED_MESSAGE = "首启后台恢复未完成，请稍后重试。";
+
+/**
+ * Explicit `POST /analysis/auto-run { action: "start" }` only: release a pending first-run
+ * privacy gate before any model-driven analysis run starts (same semantics as the project /
+ * memory onboarding start routes). The production host always injects `deps.firstRunGate`; a
+ * missing port (older direct-call tests) keeps the original flow. Returns false when the route
+ * must answer 500 FIRST_RUN_GATE_RESUME_FAILED and must NOT call `autoRunner.start`.
+ */
+async function releaseFirstRunGateForAutoRunStart(deps: RouteContext["deps"]): Promise<boolean> {
+  const gate = deps.firstRunGate;
+  if (!gate || typeof gate.readPending !== "function" || typeof gate.allowExplicit !== "function") {
+    return true;
+  }
+  let pending: unknown;
+  try {
+    pending = gate.readPending();
+  } catch {
+    return false;
+  }
+  if (pending === false) return true;
+  if (pending !== true) return false; // malformed read: fail closed
+  let outcome: unknown;
+  try {
+    outcome = await gate.allowExplicit(FIRST_RUN_GATE_EXPLICIT_TRIGGERS.startTask);
+  } catch {
+    return false;
+  }
+  return outcome !== null
+    && typeof outcome === "object"
+    && (outcome as { readonly pending?: unknown }).pending === false
+    && typeof (outcome as { readonly changed?: unknown }).changed === "boolean";
 }
 
 export async function tryHandleEvolutionAnalysisRoutes(rctx: RouteContext): Promise<boolean> {
@@ -184,9 +220,17 @@ export async function tryHandleEvolutionAnalysisRoutes(rctx: RouteContext): Prom
     const parsedBody = await rctx.readJsonBodyOrReply();
     if (!parsedBody) return true;
     const b = parsedBody.body;
+    const rawKind: unknown = b.kind === undefined ? "judge" : b.kind;
+    if (!isRegisteredAiTaskKind(rawKind)) {
+      rctx.sendJson(400, false, null, {
+        code: "AI_TASK_KIND_UNREGISTERED",
+        message: "不支持的后台任务类型",
+      });
+      return true;
+    }
     await rctx.respondDomain(
       deps.engine.enqueueAiTask({
-        kind: String(b.kind ?? "judge"),
+        kind: rawKind,
         scope: typeof b.scope === "string" ? b.scope : "global",
         payload: (b.payload && typeof b.payload === "object" ? b.payload : {}) as Record<string, unknown>,
         estimateUnits: typeof b.estimateUnits === "number" ? b.estimateUnits : 1,
@@ -314,6 +358,13 @@ export async function tryHandleEvolutionAnalysisRoutes(rctx: RouteContext): Prom
         return true;
       }
       rctx.sendJson(200, true, stopped.state, null);
+      return true;
+    }
+    if (!(await releaseFirstRunGateForAutoRunStart(deps))) {
+      rctx.sendJson(500, false, null, {
+        code: "FIRST_RUN_GATE_RESUME_FAILED",
+        message: FIRST_RUN_GATE_RESUME_FAILED_MESSAGE,
+      });
       return true;
     }
     const started = autoRunner.start(rawGroupKind, {

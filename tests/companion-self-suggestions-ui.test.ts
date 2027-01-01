@@ -1,22 +1,17 @@
 // @vitest-environment jsdom
 /**
  * Phase II P2 identity self growth — Companion self-revision suggestion UI (T25–T28).
- * Mounts the real Self.tsx and ThreadSummarySheet with only the HTTP boundary faked.
+ * Mounts the real Self.tsx with only the HTTP boundary faked (classic ThreadSummarySheet retired in Phase 3).
  */
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { createElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CompanionSelf } from "../src/client/companion/Self.tsx";
-import { ThreadSummarySheet } from "../src/client/companion/ThreadSummarySheet.tsx";
 import type {
   CompanionSelfSnapshotDto,
   CompanionSelfSuggestionListDto,
   CompanionSelfSuggestionViewDto,
 } from "../src/client/companion/self-client.ts";
-import type {
-  ThreadSummarySnapshotDto,
-  ThreadSummaryViewDto,
-} from "../src/client/companion/thread-summary-client.ts";
 import type { CompanionSelfRevision } from "../src/domain/companion-self.ts";
 
 const SELF = "/superfish/api/companion/self";
@@ -274,39 +269,5 @@ describe("Self.tsx — 她根据经历提出的自我修订候选", () => {
     await waitFor(() => expect(callsTo(ACT, "POST")).toHaveLength(1));
     expect(callsTo(ACT, "POST")[0]!.body).toMatchObject({ action: "self_revision.activate", targetId: "self_9" });
     expect(await screen.findByText("已启用第 2 版自我修订。")).toBeTruthy();
-  });
-});
-
-describe("ThreadSummarySheet — 就此摘要征求自我修订候选", () => {
-  it("T28: the button exists only with a usable active summary; one click sends exactly one extract POST {threadId}; busy blocks; success shows the fixed notice; summary refresh never auto-POSTs", async () => {
-    installFetch();
-    const empty = render(createElement(ThreadSummarySheet, { threadId: THREAD, onClose: () => {} }));
-    await screen.findByText("还没有对话摘要。摘要只用于工作上下文，不是事实记录。");
-    expect(screen.queryByRole("button", { name: "就此摘要征求自我修订候选" })).toBeNull();
-    empty.unmount();
-
-    installFetch();
-    env.threadSnapshot = () => okReply(threadSnapshot(threadView()));
-    let release!: (r: Reply) => void;
-    env.extract = () => new Promise<Reply>((resolve) => { release = resolve; });
-    render(createElement(ThreadSummarySheet, { threadId: THREAD, onClose: () => {} }));
-    const button = await screen.findByRole("button", { name: "就此摘要征求自我修订候选" });
-    expect(screen.getAllByText("将调用当前对话模型 1 次，可能产生费用").length).toBeGreaterThan(0);
-    fireEvent.click(button);
-    await waitFor(() => expect(callsTo(EXTRACT, "POST")).toHaveLength(1));
-    expect(callsTo(EXTRACT, "POST")[0]!.body).toEqual({ threadId: THREAD });
-    expect(button.disabled).toBe(true);
-    fireEvent.click(button);
-    expect(callsTo(EXTRACT, "POST")).toHaveLength(1);
-    await act(async () => { release(okReply({ created: 1, duplicatesSkipped: 0, items: [suggestion()] })); });
-    expect(await screen.findByText("已生成 1 条候选，去「她的自我」查看")).toBeTruthy();
-    // summary refresh success must not automatically POST the self-suggestion extract
-    env.refresh = () => okReply({ summary: threadView({ id: "cts_fixture_v2", version: 2, text: "更新后的摘要" }), generated: true });
-    env.threadSnapshot = () => okReply(threadSnapshot(threadView({ id: "cts_fixture_v2", version: 2, text: "更新后的摘要" })));
-    const before = callsTo(EXTRACT, "POST").length;
-    fireEvent.click(screen.getByRole("button", { name: "更新摘要" }));
-    await waitFor(() => expect(callsTo(REFRESH, "POST")).toHaveLength(1));
-    await waitFor(() => expect(callsTo(SNAPSHOT, "GET").length).toBeGreaterThanOrEqual(2));
-    expect(callsTo(EXTRACT, "POST")).toHaveLength(before);
   });
 });

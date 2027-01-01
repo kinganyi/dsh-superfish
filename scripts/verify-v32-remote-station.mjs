@@ -40,6 +40,7 @@ import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 import { PLUGIN_DIR } from "./toolchain.mjs";
+import { versions } from "./lib/migration-manifest-check.mjs";
 
 const hostMod = await import(pathToFileURL(join(PLUGIN_DIR, "lib", "index.js")).href);
 const currentWorkerVersion = (() => {
@@ -468,7 +469,7 @@ await test("T1. fresh control schema v23 + schema_edition v3.2-unified + members
   const st = SqliteStorage.open({ dataDir: dir });
   try {
     const h = st.getMigrationHealth();
-  eq(h.control.version, 45, "control schema version = 31");
+    eq(h.control.version, versions.control, "control schema at reviewed ceiling");
     eq(String(st.controlDb.prepare("SELECT value FROM sf_meta WHERE key = 'schema_edition'").get()?.value ?? ""), "v3.2-unified");
     const tables = st.controlDb
       .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('sf_runtime_nodes','sf_station_tasks') ORDER BY name")
@@ -503,7 +504,7 @@ await test("T1. fresh control schema v23 + schema_edition v3.2-unified + members
   }
   const st2 = SqliteStorage.open({ dataDir: dir });
   try {
-  eq(st2.getMigrationHealth().control.version, 45, "reopen stays v31");
+    eq(st2.getMigrationHealth().control.version, versions.control, "reopen stays at reviewed ceiling");
   } finally {
     st2.close();
   }

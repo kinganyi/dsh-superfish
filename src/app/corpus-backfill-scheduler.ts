@@ -838,6 +838,9 @@ export class CorpusBackfillScheduler {
         }
 
         const res = await this.deps.emitBatch(batch, priority);
+        // W4 O7: never advance the in-memory watermark past rejected (unpersisted) rows.
+        // Replaying the range is idempotent via content-hash dedup; skipping a bad row is not.
+        const rejectedInBatch = Number(res.rejectedCount ?? 0) > 0;
 
         // Refresh in-memory watermark cache from committed batch sources
         const turns = "turns" in batch && Array.isArray(batch.turns) ? batch.turns : [batch];
@@ -857,8 +860,8 @@ export class CorpusBackfillScheduler {
             segmentsKept: (prev?.segmentsKept ?? 0) + t.segments.length,
             status: t.source.status ?? "ok",
             sourceKey: t.source.sourceKey ?? prev?.sourceKey ?? t.session.sessionId,
-            lastSeqSeen: t.source.lastSeqSeen ?? prev?.lastSeqSeen ?? null,
-            lastLineSeen: t.source.lastLineSeen ?? prev?.lastLineSeen ?? null,
+            lastSeqSeen: rejectedInBatch ? (prev?.lastSeqSeen ?? null) : (t.source.lastSeqSeen ?? prev?.lastSeqSeen ?? null),
+            lastLineSeen: rejectedInBatch ? (prev?.lastLineSeen ?? null) : (t.source.lastLineSeen ?? prev?.lastLineSeen ?? null),
             lastStepIdx: t.source.lastStepIdx ?? prev?.lastStepIdx ?? null,
             revisionToken: t.source.revisionToken ?? prev?.revisionToken ?? "",
             degradedReason: t.source.degradedReason ?? "",

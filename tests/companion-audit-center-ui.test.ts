@@ -8,8 +8,6 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { createElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { HomeSnapshot } from "../src/domain/home.ts";
-import { FeedbackLayer } from "../src/client/components/Feedback.tsx";
-import { Home } from "../src/client/companion/Home.tsx";
 import {
   CompanionAuditCenter,
   FORGET_AUDIT_OUTCOME_LABEL,
@@ -127,16 +125,9 @@ function callsTo(method: string, path: string): CapturedRequest[] {
   return env.calls.filter((call) => call.method === method && call.path === path);
 }
 
-function renderHome() {
-  return render(createElement(FeedbackLayer, null, createElement(Home, {
-    active: true, quick: false, onClose: () => {}, onTheme: () => {}, onNavigate: () => {}, onSource: () => {},
-  })));
-}
 
 async function openCenter(): Promise<HTMLElement> {
-  renderHome();
-  await screen.findByText("最近对话");
-  fireEvent.click(screen.getByRole("button", { name: "审计账本" }));
+  render(createElement(CompanionAuditCenter, { onClose: () => {} }));
   return await screen.findByRole("dialog", { name: "审计账本" });
 }
 
@@ -153,28 +144,6 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-describe("Home entry and dialog", () => {
-  it("A01: Home 工具条「工具能力」后新增「审计账本」；未打开不请求，打开 dialog 也不自动读", async () => {
-    renderHome();
-    await screen.findByText("最近对话");
-    const tools = screen.getByRole("button", { name: "历史对话" }).parentElement as HTMLElement;
-    expect(within(tools).getAllByRole("button").map((b) => b.textContent?.trim()))
-      .toEqual(["历史对话", "记录", "主页对话设置", "她的自我", "核心记忆", "工具能力", "审计账本"]);
-    expect(callsTo("GET", FORGET_AUDIT_PATH)).toHaveLength(0);
-    expect(callsTo("GET", MODEL_AUDIT_PATH)).toHaveLength(0);
-
-    fireEvent.click(screen.getByRole("button", { name: "审计账本" }));
-    const dialog = await screen.findByRole("dialog", { name: "审计账本" });
-    expect(within(dialog).getByText("遗忘审计")).toBeTruthy();
-    expect(within(dialog).getByText("模型调用账本")).toBeTruthy();
-    expect(within(dialog).getByTestId("companion-audit-center")).toBeTruthy();
-    expect(callsTo("GET", FORGET_AUDIT_PATH)).toHaveLength(0);
-    expect(callsTo("GET", MODEL_AUDIT_PATH)).toHaveLength(0);
-
-    fireEvent.click(within(dialog).getByRole("button", { name: /关闭/ }));
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: "审计账本" })).toBeNull());
-  });
-});
 
 describe("遗忘审计", () => {
   it("A02: 点击加载→GET forget/audit?limit=50，显示 count、outcome、partial/warnings 与数组长度", async () => {

@@ -1,0 +1,109 @@
+{
+  "version": 1,
+  "entries": [
+    {
+      "file": "src/client/agent-link/AgentLinkPanel.tsx",
+      "reason": "跨端保护组件（agent-link 目录，契约 14 保护不改内部原生 select 键盘交互），按 owner IN-2026-12-31-002 白名单登记保留。"
+    },
+    {
+      "file": "src/client/agent-link/AgentLinkSettings.tsx",
+      "reason": "跨端保护组件（agent-link 目录，契约 14 保护不改内部原生 select 键盘交互），按 owner IN-2026-12-31-002 白名单登记保留。"
+    },
+    {
+      "file": "src/client/agent-link/SessionLinkForm.tsx",
+      "reason": "跨端保护组件（agent-link 目录，契约 14 保护不改内部原生 select 键盘交互），按 owner IN-2026-12-31-002 白名单登记保留。"
+    },
+    {
+      "file": "src/client/delivery/DeliveryReader.tsx",
+      "reason": "已验收审片阅读器（多组测试直接挂载），原生 select 交互按 owner IN-2026-12-31-002 白名单登记保留，不改动已验收组件。"
+    },
+    {
+      "file": "src/client/modals/CorpusResourceModal.tsx",
+      "reason": "语料资源确认弹窗（底座已迁 SfDialog），内部品类/项目 select 属 Phase 1 已验收控件，按 owner IN-2026-12-31-002 白名单登记保留。"
+    },
+    {
+      "file": "src/client/onboarding/project-intake/ProjectIntakeDialog.tsx",
+      "reason": "一期锁定 2734e3ca 创建项目弹窗内「负责伙伴」BOT 分配原生下拉（精确 1 个，已经 54/54 接缝真机验收），按 owner IN-2026-12-31-002 白名单保留原生 select"
+    },
+    {
+      "file": "src/client/pages/projects/KrLifecycleActions.tsx",
+      "reason": "S1 现场治理已复用的 KR 生命周期操作组件（含 1 个原生 select），契约 05 #5 / §4 注记白名单登记保留，避免改动破坏 S1 验收测试与既有键盘交互。"
+    },
+    {
+      "file": "src/client/pages/settings/w3-storage/CapabilityTierPanel.tsx",
+      "reason": "Phase 1 已验收设置能力分层子面板，原生 select 按 owner IN-2026-12-31-002 与契约 05 §4 注记白名单登记保留。"
+    },
+    {
+      "file": "src/client/runtime-picker/RuntimePicker.tsx",
+      "reason": "被 surface-dsh BatchRuntimeDialog 复用的运行时选择器，Phase 1 已验收基线，按 owner IN-2026-12-31-002 白名单登记保留。"
+    },
+    {
+      "file": "src/client/session-mode/SessionModeDialog.tsx",
+      "reason": "隔壁 session-mode 正式锁定 64e79e66 且 13/13 隔离真机验收通过，按 owner IN-2026-12-31-002 白名单保留原生 select（精确 5 个）"
+    },
+    {
+      "file": "src/client/sidebar-rail/notes-pane.tsx",
+      "reason": "右栏批次并行写面（sidebar-rail 不在本批改造范围），按 owner IN-2026-12-31-002 白名单登记保留，合流后如已替换 SfSelect 可用 --prune 清理。"
+    },
+    {
+      "file": "src/client/sidebar-rail/view.tsx",
+      "reason": "右栏批次并行写面（sidebar-rail 不在本批改造范围），按 owner IN-2026-12-31-002 白名单登记保留，合流后如已替换 SfSelect 可用 --prune 清理。"
+    },
+    {
+      "file": "src/client/stage-n1/knowledge/Corpus.tsx",
+      "reason": "stage-n1 既有页面组件（非本批 SfSelect 改造范围），契约 05 §4 注记白名单登记保留原生 select。"
+    },
+    {
+      "file": "src/client/stage-n1/knowledge/DocActionToolbar.tsx",
+      "reason": "stage-n1 既有页面组件（非本批 SfSelect 改造范围），契约 05 §4 注记白名单登记保留原生 select。"
+    },
+    {
+      "file": "src/client/stage-n1/knowledge/DocVersionPanel.tsx",
+      "reason": "stage-n1 既有页面组件（非本批 SfSelect 改造范围），契约 05 §4 注记白名单登记保留原生 select。"
+    },
+    {
+      "file": "src/client/stage-n1/knowledge/MemoryRelationModal.tsx",
+      "reason": "stage-n1 既有页面组件（非本批 SfSelect 改造范围），契约 05 §4 注记白名单登记保留原生 select。"
+    },
+    {
+      "file": "src/client/stage-n1/knowledge/Reader.tsx",
+      "reason": "stage-n1 既有页面组件（非本批 SfSelect 改造范围），契约 05 §4 注记白名单登记保留原生 select。"
+    },
+    {
+      "file": "src/client/stage-n1/knowledge/VaultTree.tsx",
+      "reason": "stage-n1 既有页面组件（非本批 SfSelect 改造范围），契约 05 §4 注记白名单登记保留原生 select。"
+    },
+    {
+      "file": "src/client/stage-n1/partner-bot/FunctionLibrary.tsx",
+      "reason": "stage-n1 既有页面组件（非本批 SfSelect 改造范围），契约 05 §4 注记白名单登记保留原生 select。"
+    },
+    {
+      "file": "src/client/stage-n1/partner-bot/injection-receipt-dialog.tsx",
+      "reason": "stage-n1 既有页面组件（非本批 SfSelect 改造范围），契约 05 §4 注记白名单登记保留原生 select。"
+    },
+    {
+      "file": "src/client/stage-n1/partner-bot/w3-memory-buckets.tsx",
+      "reason": "stage-n1 既有页面组件（非本批 SfSelect 改造范围），契约 05 §4 注记白名单登记保留原生 select。"
+    },
+    {
+      "file": "src/client/stage-n1/project-follow/artifact-review.tsx",
+      "reason": "stage-n1 既有页面组件（非本批 SfSelect 改造范围），契约 05 §4 注记白名单登记保留原生 select。"
+    },
+    {
+      "file": "src/client/stage-n1/project-follow/follow.tsx",
+      "reason": "stage-n1 既有页面组件（非本批 SfSelect 改造范围），契约 05 §4 注记白名单登记保留原生 select。"
+    },
+    {
+      "file": "src/client/stage-n1/project-follow/overview.tsx",
+      "reason": "stage-n1 既有页面组件（非本批 SfSelect 改造范围），契约 05 §4 注记白名单登记保留原生 select。"
+    },
+    {
+      "file": "src/client/stage-n1/project-follow/panels.tsx",
+      "reason": "stage-n1 既有页面组件（非本批 SfSelect 改造范围），契约 05 §4 注记白名单登记保留原生 select。"
+    },
+    {
+      "file": "src/client/stage-n1/project-follow/quick-session.tsx",
+      "reason": "stage-n1 既有页面组件（非本批 SfSelect 改造范围），契约 05 §4 注记白名单登记保留原生 select。"
+    }
+  ]
+}

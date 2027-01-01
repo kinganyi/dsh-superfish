@@ -22,6 +22,35 @@ export function parseJsonSafe<T>(raw: unknown, fallback: T): T {
   }
 }
 
+/** Legacy onboarding and metadata readers accept SQLite values coercible to JSON text. */
+export function parseJsonValue<T>(raw: unknown, fallback: T): T {
+  try {
+    return parseJsonSafe(String(raw ?? ""), fallback);
+  } catch {
+    return fallback;
+  }
+}
+
+export function parseJsonObject<T extends object = Record<string, unknown>>(raw: unknown): T | null {
+  const parsed = parseJsonValue<unknown>(raw, null);
+  return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as T : null;
+}
+
+/** Optional projections tolerate unavailable databases. Migration checks must propagate errors. */
+export function tableExists(db: SqlDatabase, table: string, mode: "optional" | "strict" = "optional"): boolean {
+  try {
+    return db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1").get(table) !== undefined;
+  } catch (error) {
+    if (mode === "strict") throw error;
+    return false;
+  }
+}
+
+export function tableColumnNames(db: SqlDatabase, table: string): Set<string> {
+  const rows = db.prepare("SELECT name FROM pragma_table_info(?)").all(table);
+  return new Set(rows.map(row => String(row.name ?? "")));
+}
+
 export function strOrNull(v: unknown): string | null {
   return v === null || v === undefined ? null : String(v);
 }
