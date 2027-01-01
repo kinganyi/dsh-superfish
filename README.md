@@ -118,7 +118,7 @@
 
 ## 安装 3.0 Beta · 潮汐来信
 
-当前内测版 [`3.0.0-beta.5`](https://www.npmjs.com/package/dsh-superfish/v/3.0.0-beta.5) 走 npm 的 `beta` 通道。已安装 DSH 的用户可以在「插件 → 添加插件」填写 `dsh-superfish@beta`，也可以用命令行。把 `<profile>` 换成你正在使用的配置名。
+当前内测版 [`3.0.0-beta.6`](https://www.npmjs.com/package/dsh-superfish/v/3.0.0-beta.6) 走 npm 的 `beta` 通道。已安装 DSH 的用户可以在「插件 → 添加插件」填写 `dsh-superfish@beta`，也可以用命令行。把 `<profile>` 换成你正在使用的配置名。
 
 ```sh
 dsh plugin --profile <profile> add dsh-superfish@beta
@@ -132,7 +132,7 @@ dsh plugin --profile <profile> add dsh-superfish@beta
 <details>
 <summary>兼容范围、指定版本和本地安装包</summary>
 
-需要 Node.js `>=24.22.3` 和 DSH `>=0.3.0-rc.2 <0.5.0-0`，本版验证基线为 `0.4.1-alpha.1`。升级前建议备份已有数据。选择一种安装方式即可。
+需要 Node.js `>=24.22.3` 和 DSH `>=0.4.1-alpha.1 <0.5.0-0`，本版验证基线为 `0.4.1-alpha.1`。升级前建议备份已有数据。选择一种安装方式即可。
 
 ```sh
 # 固定 npm 版本，将 <version> 替换为实际版本号
@@ -163,7 +163,7 @@ dsh plugin --profile <profile> add <本地tgz路径>
 
 [![从发起项目到复用经验的系统数据流，点击放大](https://raw.githubusercontent.com/kinganyi/dsh-superfish/ac0a3088e3dd2c94138bc7c82b42772f6fef5dd7/atlas/13.svg)](https://raw.githubusercontent.com/kinganyi/dsh-superfish/ac0a3088e3dd2c94138bc7c82b42772f6fef5dd7/atlas/13.svg)
 
-<sub>全系统数据流 · <a href="https://raw.githubusercontent.com/kinganyi/dsh-superfish/ac0a3088e3dd2c94138bc7c82b42772f6fef5dd7/atlas/13.svg">打开矢量原图 ↗</a>　图集对应 <a href="https://github.com/kinganyi/dsh-superfish/tree/fa39f9ab113d929b02ffc32b2e7c672b939a4467">3.0.0-beta.5 发布源码</a></sub>
+<sub>全系统数据流 · <a href="https://raw.githubusercontent.com/kinganyi/dsh-superfish/ac0a3088e3dd2c94138bc7c82b42772f6fef5dd7/atlas/13.svg">打开矢量原图 ↗</a>　图集对应 <a href="https://github.com/kinganyi/dsh-superfish/tree/fa39f9ab113d929b02ffc32b2e7c672b939a4467">3.0.0-beta.6 发布源码</a></sub>
 
 | 从一个问题开始读 | 实现入口 |
 | --- | --- |
