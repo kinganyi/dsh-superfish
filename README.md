@@ -17,6 +17,8 @@
 
 **SuperFish 是 [DeepSeek Harness（DSH）](https://github.com/deepseek-ai/deepseek-harness) 的开源项目协作与记忆插件。** 你可以在一个对话里指挥多个 AI 会话分头工作，回到同一个地方审稿、改稿、定稿。下次再开会话，伙伴还能沿用你确认过的经验。
 
+> 🎏 **上手前先读**：[作者写的《必读丨SuperFish 说明》](https://larkcommunity.feishu.cn/wiki/Z314wIp1iif6YbkCgBgcFeQTnJd) —— 含适用边界（仅限个人本机使用）、作者小故事、3.0 Beta 演示与开发思路；也可以直接把这个链接交给你的 AI 读，帮它判断适不适合安装。
+
 <a name="desk"></a>
 
 ## 发一条消息，几个会话一起开工
