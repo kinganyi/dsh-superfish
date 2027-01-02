@@ -21,6 +21,8 @@
 
 <a name="desk"></a>
 
+https://github.com/user-attachments/assets/b68775dc-b479-40af-8bb8-c043d2015b0f
+
 ## 发一条消息，几个会话一起开工
 
 海边驿站攒了三百多封读者来信。你想把它们做成一期数字特刊。打开 DSH，在项目经理的会话里说：
